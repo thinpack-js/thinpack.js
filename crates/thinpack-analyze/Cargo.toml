@@ -11,7 +11,7 @@ thinpack-resolve = { workspace = true }
 oxc_allocator = "0.159"
 oxc_ast = "0.159"
 oxc_ast_visit = "0.159"
-oxc_parser = "0.159"
+oxc_parser = "0.160"
 oxc_semantic = "0.159"
 oxc_span = "0.159"
 oxc_str = "0.159"
