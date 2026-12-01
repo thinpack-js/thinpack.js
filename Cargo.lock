@@ -139,6 +139,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ast_node"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34b122e4595000b5d0ffa612edeb5e56a6d5a5df8f348d6a66b328ac25358ef1"
+dependencies = [
+ "quote",
+ "swc_macros_common",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -194,6 +205,15 @@ name = "better_scoped_tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd228125315b132eed175bf47619ac79b945b26e56b848ba203ae4ea8603609"
+dependencies = [
+ "scoped-tls",
+]
+
+[[package]]
+name = "better_scoped_tls"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a3be58af5656af939642a7953f8f890c7038604bb7c8b79ec787f2d531c9d66"
 dependencies = [
  "scoped-tls",
 ]
@@ -1301,6 +1321,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "from_variant"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bff1743d3da24557b54444a7ac6bb7b5730401a7ce6553d65bfee4665d81cfa"
+dependencies = [
+ "swc_macros_common",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "fslock"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1643,6 +1673,20 @@ name = "hstr"
 version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83bb87e4b300d73412f6dcc7022ee7741452b51b155c2b06e5994d0770c2dbe2"
+dependencies = [
+ "hashbrown 0.14.5",
+ "new_debug_unreachable",
+ "once_cell",
+ "rustc-hash 2.1.3",
+ "serde",
+ "triomphe",
+]
+
+[[package]]
+name = "hstr"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "931c3fce5dec69eacf7a22bf9f3c7ebf950406b0b0ed942083ddd5af88075cd7"
 dependencies = [
  "hashbrown 0.14.5",
  "new_debug_unreachable",
@@ -3806,6 +3850,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "string_enum"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4a16d4a157a0ad540a3c17dcc5d5c078c58213f095017792db227148d4cb915"
+dependencies = [
+ "quote",
+ "swc_macros_common",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "stringcase"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3856,7 +3911,18 @@ version = "9.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "845f31910b5236db42dba106e8277681098d183b9b65b8dfa88ca8abe464aeff"
 dependencies = [
- "hstr",
+ "hstr 3.0.6",
+ "once_cell",
+ "serde",
+]
+
+[[package]]
+name = "swc_atoms"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dc7367819a76b11456cdc06373f393dfb514fd7fb8e10819e17c8592cba9532"
+dependencies = [
+ "hstr 5.1.0",
  "once_cell",
  "serde",
 ]
@@ -3868,20 +3934,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "176fb11b1abd0a175e8ac47d4b061c5c8a9ae13b9196f30d44fe5db9cb7dfcbd"
 dependencies = [
  "anyhow",
- "ast_node",
- "better_scoped_tls",
+ "ast_node 5.0.0",
+ "better_scoped_tls 1.0.1",
  "bytes-str",
  "either",
- "from_variant",
+ "from_variant 3.0.0",
  "num-bigint 0.4.8",
  "once_cell",
  "rustc-hash 2.1.3",
  "serde",
  "siphasher 0.3.11",
- "swc_atoms",
- "swc_eq_ignore_macros",
+ "swc_atoms 9.0.3",
+ "swc_eq_ignore_macros 1.0.1",
  "swc_sourcemap",
- "swc_visit",
+ "swc_visit 2.0.2",
+ "tracing",
+ "unicode-width",
+ "url",
+]
+
+[[package]]
+name = "swc_common"
+version = "28.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4362316d2865a917e6f9915cb32fede122761f5c605d559ea380730e591c0e1e"
+dependencies = [
+ "anyhow",
+ "ast_node 8.0.0",
+ "better_scoped_tls 2.0.0",
+ "bytes-str",
+ "either",
+ "from_variant 4.0.0",
+ "num-bigint 0.4.8",
+ "once_cell",
+ "rustc-hash 2.1.3",
+ "serde",
+ "siphasher 1.0.4",
+ "swc_atoms 11.0.0",
+ "swc_eq_ignore_macros 2.0.0",
+ "swc_visit 3.0.0",
  "tracing",
  "unicode-width",
  "url",
@@ -3925,10 +4016,29 @@ dependencies = [
  "once_cell",
  "phf 0.11.3",
  "rustc-hash 2.1.3",
- "string_enum",
- "swc_atoms",
- "swc_common",
- "swc_visit",
+ "string_enum 1.0.2",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
+ "swc_visit 2.0.2",
+ "unicode-id-start",
+]
+
+[[package]]
+name = "swc_ecma_ast"
+version = "31.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1d3a9541fb51e6b8112991f219af1d2e23c656a0f1d5343a9f0c10389cdd2dc"
+dependencies = [
+ "bitflags",
+ "is-macro",
+ "num-bigint 0.4.8",
+ "once_cell",
+ "phf 0.11.3",
+ "rustc-hash 2.1.3",
+ "string_enum 2.0.0",
+ "swc_atoms 11.0.0",
+ "swc_common 28.0.0",
+ "swc_visit 3.0.0",
  "unicode-id-start",
 ]
 
@@ -3948,9 +4058,9 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "swc_allocator",
- "swc_atoms",
- "swc_common",
- "swc_ecma_ast",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
+ "swc_ecma_ast 25.0.0",
  "swc_ecma_codegen_macros",
  "tracing",
 ]
@@ -3972,9 +4082,9 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b3085866c59066b1346b50a70e12f28b9c06e44048370f7b20a25a769be92a0"
 dependencies = [
- "swc_atoms",
- "swc_common",
- "swc_ecma_ast",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
+ "swc_ecma_ast 25.0.0",
  "swc_ecma_visit",
 ]
 
@@ -3992,10 +4102,29 @@ dependencies = [
  "seq-macro",
  "serde",
  "smartstring",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
+ "swc_ecma_ast 25.0.0",
+ "tracing",
+]
+
+[[package]]
+name = "swc_ecma_parser"
+version = "48.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aeb93c8091af3f8347661a835cfb8f2e76d7da25b3e7d8c7341692c4dea6525"
+dependencies = [
+ "bitflags",
+ "either",
+ "num-bigint 0.4.8",
+ "phf 0.11.3",
+ "rustc-hash 2.1.3",
+ "seq-macro",
+ "serde",
  "stacker",
- "swc_atoms",
- "swc_common",
- "swc_ecma_ast",
+ "swc_atoms 11.0.0",
+ "swc_common 28.0.0",
+ "swc_ecma_ast 31.0.0",
  "tracing",
 ]
 
@@ -4005,17 +4134,17 @@ version = "44.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc20652dd5e4ca9d0b2964eaacfa8e319c51442a4e866fa37c6c367376f0b85b"
 dependencies = [
- "better_scoped_tls",
+ "better_scoped_tls 1.0.1",
  "indexmap",
  "once_cell",
  "par-core",
  "phf 0.11.3",
  "rustc-hash 2.1.3",
  "serde",
- "swc_atoms",
- "swc_common",
- "swc_ecma_ast",
- "swc_ecma_parser",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
+ "swc_ecma_ast 25.0.0",
+ "swc_ecma_parser 41.1.2",
  "swc_ecma_utils",
  "swc_ecma_visit",
  "tracing",
@@ -4034,13 +4163,13 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "sha1",
- "string_enum",
- "swc_atoms",
- "swc_common",
+ "string_enum 1.0.2",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
  "swc_config",
- "swc_ecma_ast",
+ "swc_ecma_ast 25.0.0",
  "swc_ecma_hooks",
- "swc_ecma_parser",
+ "swc_ecma_parser 41.1.2",
  "swc_ecma_transforms_base",
  "swc_ecma_utils",
  "swc_ecma_visit",
@@ -4055,9 +4184,9 @@ dependencies = [
  "bytes-str",
  "rustc-hash 2.1.3",
  "serde",
- "swc_atoms",
- "swc_common",
- "swc_ecma_ast",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
+ "swc_ecma_ast 25.0.0",
  "swc_ecma_transforms_base",
  "swc_ecma_transforms_react",
  "swc_ecma_utils",
@@ -4076,9 +4205,9 @@ dependencies = [
  "once_cell",
  "par-core",
  "rustc-hash 2.1.3",
- "swc_atoms",
- "swc_common",
- "swc_ecma_ast",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
+ "swc_ecma_ast 25.0.0",
  "swc_ecma_visit",
  "tracing",
 ]
@@ -4091,10 +4220,10 @@ checksum = "1f9cb1e958e57fa6427c106674a12190c4578684beee783e3a0508f048d1b372"
 dependencies = [
  "new_debug_unreachable",
  "num-bigint 0.4.8",
- "swc_atoms",
- "swc_common",
- "swc_ecma_ast",
- "swc_visit",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
+ "swc_ecma_ast 25.0.0",
+ "swc_visit 2.0.2",
  "tracing",
 ]
 
@@ -4103,6 +4232,17 @@ name = "swc_eq_ignore_macros"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c16ce73424a6316e95e09065ba6a207eba7765496fed113702278b7711d4b632"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "swc_eq_ignore_macros"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9de7905c0881b7f3a0d2385a072e1ebb92b290581680bb9ea6f8f7defb900de5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4148,11 +4288,11 @@ dependencies = [
  "anyhow",
  "bytes-str",
  "serde",
- "swc_atoms",
- "swc_common",
- "swc_ecma_ast",
+ "swc_atoms 9.0.3",
+ "swc_common 23.0.2",
+ "swc_ecma_ast 25.0.0",
  "swc_ecma_codegen",
- "swc_ecma_parser",
+ "swc_ecma_parser 41.1.2",
  "swc_ecma_transforms_base",
  "swc_ecma_transforms_react",
  "swc_ecma_transforms_typescript",
@@ -4164,6 +4304,15 @@ name = "swc_visit"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7df72a1be54e379864cebf04f26abb4d7ee637977f62f8ec8387233f7a27e88"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "swc_visit"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2590162a5acb3a8c1957cbb3fe560e95fae68d1ace8268ca35b644777ba05004"
 dependencies = [
  "either",
 ]
@@ -4352,8 +4501,8 @@ dependencies = [
  "oxc_semantic",
  "oxc_span",
  "oxc_str",
- "swc_common",
- "swc_ecma_parser",
+ "swc_common 23.0.2",
+ "swc_ecma_parser 48.1.0",
  "swc_ts_fast_strip",
  "thinpack-caps",
  "thinpack-resolve",
