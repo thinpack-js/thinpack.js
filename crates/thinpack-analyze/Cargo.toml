@@ -14,7 +14,7 @@ oxc_ast_visit = "0.159"
 oxc_parser = "0.159"
 oxc_semantic = "0.159"
 oxc_span = "0.159"
-oxc_str = "0.159"
+oxc_str = "0.160"
 # Node's type stripping is SWC's strip-only pass (the `amaro` engine); packing
 # runs the same pass so TypeScript becomes JavaScript before it is packed and
 # the runtime links no TypeScript parser.
