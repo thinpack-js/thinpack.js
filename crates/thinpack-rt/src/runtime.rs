@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -15,15 +15,19 @@ use crate::{bootstrap, registry};
 /// worker rebuilds its own `Vfs` and assets from this `Send` copy instead.
 static PACK: OnceLock<Arc<Pack>> = OnceLock::new();
 
-pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
-    let enabled: Vec<&str> = registry::enabled();
+/// Checks that this build can execute or warm `pack`.
+///
+/// A packed executable and the host `warm-cache` command both use this check, so a
+/// payload is never warmed by a template other than the one that produced it.
+fn validate_pack(pack: &Pack) -> Result<(), String> {
+    let enabled = registry::enabled();
     let template = &pack.manifest.template;
     let own_hash = thinpack_caps::capabilities_hash(&enabled);
     if template.version != env!("CARGO_PKG_VERSION")
         || template.backend != BACKEND
         || template.capabilities_hash != own_hash
     {
-        eprintln!(
+        return Err(format!(
             "this payload was packed for template {}/{}#{} but the running build is {}/{}#{}; \
              re-pack with the matching template",
             template.version,
@@ -32,8 +36,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
             env!("CARGO_PKG_VERSION"),
             BACKEND,
             own_hash,
-        );
-        return ExitCode::FAILURE;
+        ));
     }
 
     let missing: Vec<&str> = pack
@@ -45,12 +48,19 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         .collect();
 
     if !missing.is_empty() {
-        eprintln!(
+        return Err(format!(
             "this build is missing required capabilities: {}\n\
              rebuild the template with: --with={}",
             missing.join(", "),
             missing.join(", ")
-        );
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
+    if let Err(error) = validate_pack(pack) {
+        eprintln!("{error}");
         return ExitCode::FAILURE;
     }
 
@@ -86,7 +96,14 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     }
 }
 
+pub(crate) fn warm_from_executable(path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+    let pack = thinpack_pack::read_from_executable(path)?
+        .ok_or_else(|| format!("{} is not a packed executable", path.display()))?;
+    warm(&Arc::new(pack))
+}
+
 pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>> {
+    validate_pack(pack)?;
     crate::cache::prepare_bytecode_cache();
     let input = Main::File(PathBuf::from(&pack.manifest.entry));
     let fs = ModuleFs::Packed(Rc::new(Vfs::from_shared(Arc::clone(pack))?));

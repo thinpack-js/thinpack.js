@@ -2667,6 +2667,104 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
     }
 
     #[test]
+    fn warm_cache_uses_the_packed_template_without_running_the_artifact() {
+        let directory = TempDir::new("warm-cache-command");
+        let root = directory.path();
+        let cli = copy_cli(&directory);
+        let entry = root.join("main.js");
+        fs::write(
+            &entry,
+            "require('node:fs').writeFileSync('app-ran', 'yes');\n",
+        )
+        .expect("write entry");
+        let template = root.join("template-runtime");
+        let all = all_capability_names();
+        fake_template_with(&template, env!("CARGO_PKG_VERSION"), "quickjs", &all, true);
+        let packed = root.join("packed-app");
+        let packed_arg = packed.to_str().expect("packed path is UTF-8");
+        let template_arg = template.to_str().expect("template path is UTF-8");
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &["--template", template_arg, "--output", packed_arg],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let cache = root.join("cache");
+        let cached = cache
+            .join("templates")
+            .join(env!("CARGO_PKG_VERSION"))
+            .join("quickjs")
+            .join("0000000000000000");
+        fs::create_dir_all(&cached).expect("create cache entry");
+        fs::copy(&template, cached.join("thinpack-rt")).expect("install cached runtime");
+        write_cached_capabilities(&cached, &all);
+
+        let explicit_log = root.join("warm-explicit.log");
+        let explicit = run_warm(
+            &cli,
+            root,
+            &cache,
+            &explicit_log,
+            &["--template", template_arg, packed_arg],
+        );
+        assert!(
+            explicit.status.success(),
+            "explicit warm failed:\n{}",
+            String::from_utf8_lossy(&explicit.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&explicit.stdout).contains("warmed 0 modules"),
+            "unexpected warm output: {}",
+            String::from_utf8_lossy(&explicit.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(&explicit_log).expect("read explicit warm log"),
+            format!("--warm-cache\n{packed_arg}\n")
+        );
+        assert!(!root.join("app-ran").exists(), "warm ran the artifact");
+
+        let cached_log = root.join("warm-cached.log");
+        let cached_result = run_warm(&cli, root, &cache, &cached_log, &[packed_arg]);
+        assert!(
+            cached_result.status.success(),
+            "cached warm failed:\n{}",
+            String::from_utf8_lossy(&cached_result.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&cached_log).expect("read cached warm log"),
+            format!("--warm-cache\n{packed_arg}\n")
+        );
+
+        let wrong = root.join("wrong-runtime");
+        fake_template_with(&wrong, env!("CARGO_PKG_VERSION"), "v8", &all, true);
+        let mismatch_log = root.join("warm-mismatch.log");
+        let mismatch = run_warm(
+            &cli,
+            root,
+            &cache,
+            &mismatch_log,
+            &[
+                "--template",
+                wrong.to_str().expect("wrong path is UTF-8"),
+                packed_arg,
+            ],
+        );
+        assert!(
+            !mismatch.status.success(),
+            "mismatched template warmed the artifact"
+        );
+        let error = String::from_utf8_lossy(&mismatch.stderr);
+        assert!(error.contains("artifact was packed for"), "{error}");
+        assert!(!mismatch_log.exists(), "mismatched template was executed");
+    }
+
+    #[test]
     fn sibling_template_requires_current_version_and_capabilities() {
         for (name, version, missing_crypto) in [
             ("sibling-stale-version", "0.0.0", false),
@@ -2741,7 +2839,7 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
             ""
         };
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  --template-info)\n    printf 'version {version}\\nbackend {backend}\\n{template_api}capabilities-hash 0x0000000000000000\\n'\n    ;;\n  --capabilities)\n{module_output}    ;;\n  *) exit 2 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  --template-info)\n    printf 'version {version}\\nbackend {backend}\\n{template_api}capabilities-hash 0x0000000000000000\\n'\n    ;;\n  --capabilities)\n{module_output}    ;;\n  --warm-cache)\n    if [ -z \"$THINPACK_TEST_WARM_LOG\" ]; then exit 2; fi\n    printf '%s\\n' \"$@\" > \"$THINPACK_TEST_WARM_LOG\"\n    printf 'warmed 0 modules\\n'\n    ;;\n  *) exit 2 ;;\nesac\n",
         );
         let _guard = EXECUTABLE_FIXTURES
             .lock()
@@ -2781,6 +2879,17 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
     fn run_cli(cli: &Path, directory: &Path, args: &[&str]) -> Output {
         let mut command = Command::new(cli);
         command.current_dir(directory).args(args);
+        run_with_timeout(&mut command)
+    }
+
+    fn run_warm(cli: &Path, directory: &Path, cache: &Path, log: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new(cli);
+        command
+            .current_dir(directory)
+            .env("THINPACK_CACHE", cache)
+            .env("THINPACK_TEST_WARM_LOG", log)
+            .arg("warm-cache")
+            .args(args);
         run_with_timeout(&mut command)
     }
 

@@ -30,11 +30,11 @@ Usage: thinpack-rt <script.js>
        thinpack-rt -e <javascript>
        thinpack-rt --capabilities
        thinpack-rt --template-info
-       thinpack-rt --warm-cache";
+       thinpack-rt --warm-cache <packed-executable>";
 
 enum Command {
     Run(Main),
-    WarmCache,
+    WarmCache(PathBuf),
     Capabilities,
     TemplateInfo,
     Help,
@@ -50,20 +50,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Some(pack) = &packed
-        && args.first().and_then(|argument| argument.to_str()) == Some("--warm-cache")
-    {
-        return match runtime::warm(pack) {
-            Ok(compiled) => {
-                println!("warmed {compiled} modules");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
+    // A packed executable always runs its app: no argument is reserved for the
+    // runtime's own commands. Warming is a separate invocation of the template.
     if let Some(pack) = packed {
         return runtime::run_packed(&pack);
     }
@@ -102,10 +90,16 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::WarmCache => {
-            eprintln!("--warm-cache works on a packed executable");
-            ExitCode::from(2)
-        }
+        Command::WarmCache(packed) => match runtime::warm_from_executable(&packed) {
+            Ok(compiled) => {
+                println!("warmed {compiled} modules");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Capabilities => {
             print_capabilities();
             ExitCode::SUCCESS
@@ -139,7 +133,15 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Some("-h" | "--help") => Ok(Command::Help),
         Some("-v" | "--version") => Ok(Command::Version),
         Some("--capabilities") => Ok(Command::Capabilities),
-        Some("--warm-cache") => Ok(Command::WarmCache),
+        Some("--warm-cache") => {
+            let path = args
+                .next()
+                .ok_or_else(|| "missing argument for --warm-cache".to_owned())?;
+            if args.next().is_some() {
+                return Err("unexpected argument after --warm-cache <packed-executable>".to_owned());
+            }
+            Ok(Command::WarmCache(PathBuf::from(path)))
+        }
         Some("--template-info") => Ok(Command::TemplateInfo),
         Some("-e" | "--eval") => {
             let code = args

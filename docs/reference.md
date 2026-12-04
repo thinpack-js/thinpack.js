@@ -42,6 +42,7 @@ next to it; the release workflow concatenates the fragments into the manifest th
 | --- | --- |
 | `pack <entry> [-o <out>]` | analyze the module graph, trim capabilities, write a single-file artifact |
 | `run <entry> [-- <args>...]` | run with a matching template without packing |
+| `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
 | `templates` | list the template cache |
 | `capabilities` | list the module names accepted by this CLI |
 | `--template <path>` | use the given runtime template |
@@ -219,8 +220,11 @@ handled import fails at run time as it does under Node. A file also reached by a
 is still required, so its missing dependencies fail the pack.
 
 Compiled module bytecode is cached under `<cache-root>/bytecode`, which makes a warm start
-about 29% faster (pi: 983 ms → 702 ms); `V82JSC_NO_BC_CACHE=1` disables it, and
-`--warm-cache` pre-compiles the payload's modules at deploy time without running app code.
+about 29% faster (pi: 983 ms → 702 ms); `V82JSC_NO_BC_CACHE=1` disables it.
+`thinpack warm-cache <packed-executable>` pre-compiles the payload's modules at deploy time
+without running app code. It uses the runtime template recorded in the artifact, or an
+explicit `--template <thinpack-rt>`; the runtime must match the artifact's version, backend
+and capability set.
 
 ### Module format
 
@@ -353,7 +357,7 @@ for adding a module.
   lookup see the link location rather than the real path. Run Node with `--preserve-symlinks`
   when comparing a pnpm/workspace layout.
 - The artifact's `process.argv` is `[execPath, invoked path, ...args]` (same shape as Node
-  SEA); the only runtime switch is `--warm-cache`, every other argument goes to the app.
+  SEA); every argument goes to the app.
 - `require.extensions` handlers are invoked for required files (a custom handler replaces the
   default compile/parse path); `require.main` and `require.cache` are available. See
   [Compatibility gaps](gaps.md) for the recorded gaps.

@@ -33,6 +33,48 @@ impl TemplateInfo {
             .collect()
     }
 
+    fn matches_target(&self, target: &thinpack_pack::Template) -> bool {
+        self.version == target.version
+            && self.backend == target.backend
+            && self.capabilities_hash == target.capabilities_hash
+    }
+
+    fn validate_target(
+        &self,
+        binary: &Path,
+        target: &thinpack_pack::Template,
+        required: &[String],
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.matches_target(target) {
+            return Err(format!(
+                "{} is template {}/{}#{:016x}, but the artifact was packed for {}/{}#{:016x}; \
+                 pass --template with the matching runtime",
+                binary.display(),
+                self.version,
+                self.backend,
+                self.capabilities_hash,
+                target.version,
+                target.backend,
+                target.capabilities_hash,
+            )
+            .into());
+        }
+        let missing: Vec<&str> = required
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !self.capabilities.iter().any(|have| have == *name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "{} is missing capabilities required by the artifact: {}",
+                binary.display(),
+                missing.join(", ")
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn validate(
         &self,
         binary: &Path,
@@ -163,12 +205,16 @@ impl Cache {
         })
     }
 
-    fn entry_dir(&self, info: &TemplateInfo) -> PathBuf {
+    fn template_dir(&self, version: &str, backend: Backend, capabilities_hash: u64) -> PathBuf {
         self.root
             .join("templates")
-            .join(&info.version)
-            .join(info.backend.name())
-            .join(format!("{:016x}", info.capabilities_hash))
+            .join(version)
+            .join(backend.name())
+            .join(format!("{capabilities_hash:016x}"))
+    }
+
+    fn entry_dir(&self, info: &TemplateInfo) -> PathBuf {
+        self.template_dir(&info.version, info.backend, info.capabilities_hash)
     }
 
     pub(crate) fn install(
@@ -187,6 +233,22 @@ impl Cache {
         )?;
         Ok(installed)
     }
+    fn find_target(
+        &self,
+        target: &thinpack_pack::Template,
+        required: &[String],
+    ) -> Result<Option<ResolvedTemplate>, Box<dyn Error>> {
+        let binary = self
+            .template_dir(&target.version, target.backend, target.capabilities_hash)
+            .join(runtime_binary());
+        if !binary.is_file() {
+            return Ok(None);
+        }
+        let info = inspect(&binary)?;
+        info.validate_target(&binary, target, required)?;
+        Ok(Some(ResolvedTemplate { path: binary, info }))
+    }
+
     fn find(
         &self,
         required: &[&'static Module],
@@ -392,6 +454,57 @@ fn sibling_template() -> Option<PathBuf> {
         .join(runtime_binary());
     template.is_file().then_some(template)
 }
+
+pub(crate) fn resolve_packed_template(
+    packed: &Path,
+    template: Option<&Path>,
+    target: &thinpack_pack::Template,
+    required: &[String],
+) -> Result<ResolvedTemplate, Box<dyn Error>> {
+    let version = env!("CARGO_PKG_VERSION");
+    if target.version != version {
+        return Err(format!(
+            "{} was packed by thinpack {}; use the matching thinpack CLI instead of {version}",
+            packed.display(),
+            target.version
+        )
+        .into());
+    }
+    if let Some(template) = template {
+        let info = inspect(template)?;
+        info.validate_target(template, target, required)?;
+        return Ok(ResolvedTemplate {
+            path: template.to_path_buf(),
+            info,
+        });
+    }
+
+    let cache = Cache::from_env()?;
+    if let Some(found) = cache.find_target(target, required)? {
+        return Ok(found);
+    }
+    if let Some(sibling) = sibling_template() {
+        let info = inspect(&sibling)?;
+        if info.matches_target(target) {
+            info.validate_target(&sibling, target, required)?;
+            return Ok(ResolvedTemplate {
+                path: sibling,
+                info,
+            });
+        }
+    }
+
+    Err(format!(
+        "no runtime template matches the payload in {} ({}/{}#{:016x}); \
+         install a matching release or pass --template <thinpack-rt>",
+        packed.display(),
+        target.version,
+        target.backend,
+        target.capabilities_hash,
+    )
+    .into())
+}
+
 pub(crate) fn resolve_template(
     options: &Options,
     required: &[&'static Module],

@@ -313,19 +313,7 @@ impl Pack {
     /// Returns [`Error::Invalid`] when the payload framing is truncated or
     /// carries trailing data, and when the manifest or brotli blob is invalid.
     pub fn read(payload: &[u8]) -> Result<Self, Error> {
-        let mut reader = Reader {
-            bytes: payload,
-            index: 0,
-        };
-        let compression = Compression::from_byte(reader.byte()?)?;
-        let manifest_len = reader.u32()? as usize;
-        let manifest_bytes = reader.take(manifest_len)?;
-        let blob_len = reader.u32()? as usize;
-        let blob_bytes = reader.take(blob_len)?;
-        if reader.index != payload.len() {
-            return Err(Error::Invalid("trailing payload bytes".to_owned()));
-        }
-
+        let (compression, manifest_bytes, blob_bytes) = split_payload(payload)?;
         let blob = match compression {
             Compression::None => blob_bytes.to_vec(),
             Compression::Brotli => {
@@ -509,6 +497,28 @@ pub fn write_artifact(
 /// its trailer points past the end of the file or when the embedded payload does
 /// not decode.
 pub fn read_from_executable(path: &Path) -> Result<Option<Pack>, Error> {
+    payload_from_executable(path)?
+        .map(|payload| Pack::read(&payload))
+        .transpose()
+}
+
+/// Reads only the manifest embedded in an executable.
+///
+/// This is for callers that need the template identity or capability list, not
+/// the module sources; unlike [`read_from_executable`] it does not decompress the
+/// blob.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when the executable cannot be opened or read, when
+/// its trailer or payload framing is invalid, or when the manifest does not decode.
+pub fn read_manifest_from_executable(path: &Path) -> Result<Option<Manifest>, Error> {
+    payload_from_executable(path)?
+        .map(|payload| manifest_from_payload(&payload))
+        .transpose()
+}
+
+fn payload_from_executable(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     let mut file =
         File::open(path).map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
     let length = file
@@ -544,7 +554,28 @@ pub fn read_from_executable(path: &Path) -> Result<Option<Pack>, Error> {
     let mut payload = vec![0u8; payload_len];
     file.read_exact(&mut payload)
         .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
-    Ok(Some(Pack::read(&payload)?))
+    Ok(Some(payload))
+}
+
+fn split_payload(payload: &[u8]) -> Result<(Compression, &[u8], &[u8]), Error> {
+    let mut reader = Reader {
+        bytes: payload,
+        index: 0,
+    };
+    let compression = Compression::from_byte(reader.byte()?)?;
+    let manifest_len = reader.u32()? as usize;
+    let manifest_bytes = reader.take(manifest_len)?;
+    let blob_len = reader.u32()? as usize;
+    let blob_bytes = reader.take(blob_len)?;
+    if reader.index != payload.len() {
+        return Err(Error::Invalid("trailing payload bytes".to_owned()));
+    }
+    Ok((compression, manifest_bytes, blob_bytes))
+}
+
+fn manifest_from_payload(payload: &[u8]) -> Result<Manifest, Error> {
+    let (_, manifest_bytes, _) = split_payload(payload)?;
+    Manifest::decode(manifest_bytes)
 }
 
 #[must_use]
@@ -694,6 +725,16 @@ mod tests {
         assert_eq!(pack.slice_of(&files[1]), Some(&b"{}"[..]));
         assert_eq!(pack.asset("greeting"), Some(&b"hello"[..]));
         assert_eq!(pack.asset_keys().collect::<Vec<_>>(), vec!["greeting"]);
+    }
+
+    #[test]
+    fn manifest_read_ignores_the_blob() {
+        let manifest = manifest();
+        let payload = assemble(&manifest, b"main{}hello", Compression::None).unwrap();
+        assert_eq!(
+            manifest_from_payload(&payload).unwrap().encode().unwrap(),
+            manifest.encode().unwrap()
+        );
     }
 
     #[test]
