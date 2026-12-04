@@ -144,3 +144,29 @@
     configurable: true,
   });
 })();
+
+(() => {
+  const Original = globalThis.Intl?.DateTimeFormat;
+  if (typeof Original !== "function") return;
+  // Full Intl implementations honor this standard option. The QuickJS stub
+  // accepts it but discards it, as it does locale and other formatting options.
+  if (new Original("en-US", { dateStyle: "full" }).resolvedOptions().dateStyle === "full") return;
+
+  function DateTimeFormat(locales, options) {
+    if (locales !== undefined || options !== undefined) {
+      const error = new Error(
+        "Locale-aware Intl.DateTimeFormat is not supported by this Thinpack backend; use V8 for full Intl.",
+      );
+      error.code = "ERR_NOT_IMPLEMENTED";
+      throw error;
+    }
+    return new Original();
+  }
+  DateTimeFormat.prototype = Original.prototype;
+  Object.defineProperty(DateTimeFormat, "supportedLocalesOf", {
+    value: () => [],
+    configurable: true,
+    writable: true,
+  });
+  globalThis.Intl.DateTimeFormat = DateTimeFormat;
+})();
