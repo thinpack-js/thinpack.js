@@ -2021,12 +2021,20 @@ impl<'a> SpecifierCollector<'a, '_> {
         found
     }
 
-    /// Whether `call` invokes one of `direct` on a proven `fs` binding, or one of
-    /// `promises` on its `promises` property. Another object's method with the
-    /// same name is not an `fs` call.
+    /// Whether `call` invokes a requested operation through a proven `fs`
+    /// binding, including named imports and aliases.
     fn is_fs_call(&self, call: &CallExpression<'_>, direct: &[&str], promises: &[&str]) -> bool {
         let Some(member) = call.callee.as_member_expression() else {
-            return false;
+            return direct.iter().any(|name| {
+                require::named_import(&call.callee, self.semantic, name, &["fs", "node:fs"])
+            }) || promises.iter().any(|name| {
+                require::named_import(
+                    &call.callee,
+                    self.semantic,
+                    name,
+                    &["fs/promises", "node:fs/promises"],
+                )
+            });
         };
         let Some(property) = member
             .static_property_name()
@@ -3084,11 +3092,12 @@ mod tests {
                 "/app/cases/url.mjs",
                 "import fs from 'node:fs';\n\
                  import { URL as NodeURL } from 'node:url';\n\
+                 import { readFileSync as read } from 'node:fs';\n\
                  fs.readFileSync(new URL('./data.json', import.meta.url), 'utf8');\n\
                  const text = new URL('./text.txt', import.meta.url);\n\
                  fs.readFileSync(text, 'utf8');\n\
                  const imported = new NodeURL('./imported.txt', import.meta.url);\n\
-                 fs.readFileSync(imported, 'utf8');\n",
+                 read(imported, 'utf8');\n",
             ),
             ("/app/cases/data.json", "{}\n"),
             ("/app/cases/text.txt", "text\n"),

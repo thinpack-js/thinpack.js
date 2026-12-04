@@ -1229,11 +1229,11 @@ mod unix {
         fs::write(
             &entry,
             r"
-import fs from 'node:fs';
+import fs, { readFileSync as read } from 'node:fs';
 
 fs.readFileSync(new URL('./direct.json', import.meta.url), 'utf8');
 const aliased = new URL('./aliased.json', import.meta.url);
-fs.readFileSync(aliased, 'utf8');
+read(aliased, 'utf8');
 ",
         )
         .expect("write entry reading module URL assets");
