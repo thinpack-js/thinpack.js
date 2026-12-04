@@ -315,6 +315,9 @@ for adding a module.
 
 - No full Intl data, no Temporal, no inspector protocol, no native backtraces;
   `Intl.Segmenter` on QuickJS is a lazy fallback implementation.
+  QuickJS keeps legacy no-argument `Intl.DateTimeFormat()` output; explicit
+  locales and options throw `ERR_NOT_IMPLEMENTED` rather than silently using
+  the wrong format. Use V8 for locale-aware date formatting.
 - The `jsc` template is macOS-only. It has no bundled engine: it runs on the system
   `JavaScriptCore.framework`. Its ES module support is a source rewriter aimed at flattened
   bundles; packed apps keep their file boundaries, so live bindings, cycles and namespace edge
