@@ -23,6 +23,7 @@ use oxc_semantic::Semantic;
 use oxc_span::SourceType;
 use thinpack_resolve::{FileSystem, is_javascript};
 
+use crate::Resolver;
 use crate::require;
 
 /// The literal string properties of one module and its relative dependencies.
@@ -179,16 +180,16 @@ fn collect_object(object: &ObjectExpression<'_>, values: &mut BTreeMap<String, B
 pub(super) fn dependency_file(
     specifier: &str,
     from: &Path,
-    fs: &dyn FileSystem,
+    lookup: Resolver<'_>,
 ) -> Option<PathBuf> {
     if !specifier.starts_with('.') {
         return None;
     }
-    let resolved = thinpack_resolve::resolve_path(specifier, from, &fs).ok()?;
-    (is_javascript(&resolved) && fs.is_file(&resolved)).then_some(resolved)
+    let resolved = lookup.resolve_path(specifier, from).ok()?;
+    (is_javascript(&resolved) && lookup.fs().is_file(&resolved)).then_some(resolved)
 }
 
 /// Whether a member-derived specifier names a module this pack can carry.
-pub(super) fn resolves(specifier: &str, from: &Path, fs: &dyn FileSystem) -> bool {
-    thinpack_resolve::resolve_path(specifier, from, &fs).is_ok()
+pub(super) fn resolves(specifier: &str, from: &Path, lookup: Resolver<'_>) -> bool {
+    lookup.resolve_path(specifier, from).is_ok()
 }

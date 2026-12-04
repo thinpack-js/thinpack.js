@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,7 @@ pub(crate) struct Manifest {
 /// Resolution needs a handful of fields, while packing also reads `bin` and the
 /// optional dependency names. Parsing once and letting each consumer take its view
 /// keeps the runtime from building data that only the analyzer reads.
+#[derive(Debug)]
 struct PackageJson {
     value: Json,
     module_type: Option<bool>,
@@ -25,7 +27,7 @@ struct PackageJson {
 
 impl PackageJson {
     /// Reads `path`, or `None` when the file does not exist.
-    fn read(path: &Path, fs: &impl FileSystem) -> Result<Option<Self>, Error> {
+    fn read(path: &Path, fs: &(impl FileSystem + ?Sized)) -> Result<Option<Self>, Error> {
         if !fs.is_file(path) {
             return Ok(None);
         }
@@ -34,7 +36,11 @@ impl PackageJson {
             message: error.to_string(),
         })?;
         let text = String::from_utf8_lossy(&text);
-        let value = json::parse(&text).map_err(|message| Error::InvalidPackage {
+        Self::parse(path, &text).map(Some)
+    }
+
+    fn parse(path: &Path, text: &str) -> Result<Self, Error> {
+        let value = json::parse(text).map_err(|message| Error::InvalidPackage {
             path: path.to_path_buf(),
             message,
         })?;
@@ -49,27 +55,150 @@ impl PackageJson {
                 });
             }
         };
-        Ok(Some(Self { value, module_type }))
+        Ok(Self { value, module_type })
     }
 }
 
 impl Manifest {
-    pub(crate) fn read(path: &Path, fs: &impl FileSystem) -> Result<Self, Error> {
+    pub(crate) fn read(path: &Path, fs: &(impl FileSystem + ?Sized)) -> Result<Self, Error> {
         let Some(package) = PackageJson::read(path, fs)? else {
             return Ok(Self::default());
         };
+        Ok(Self::from_package(&package))
+    }
+
+    fn from_package(package: &PackageJson) -> Self {
         let value = &package.value;
-        Ok(Self {
+        Self {
             name: value.get("name").and_then(Json::as_str).map(str::to_owned),
             main: value.get("main").and_then(Json::as_str).map(str::to_owned),
             module_type: package.module_type,
             exports: value.get("exports").cloned(),
             imports: value.get("imports").cloned(),
-        })
+        }
     }
+
     pub(crate) fn is_module(&self) -> bool {
         self.module_type == Some(true)
     }
+}
+
+/// Parsed manifests shared by every query in one build pass.
+///
+/// Reuse one cache across resolution and manifest queries for a single analysis or
+/// build. It is not a process-wide or runtime cache: the runtime resolver must keep
+/// observing the live file system.
+#[derive(Debug, Default)]
+pub struct ManifestCache {
+    packages: RefCell<BTreeMap<PathBuf, PackageJson>>,
+}
+
+impl ManifestCache {
+    /// Runs `read` on the parsed manifest at `path`, or returns `None` when the
+    /// path is not a file.
+    fn with_package<T>(
+        &self,
+        path: &Path,
+        fs: &(impl FileSystem + ?Sized),
+        read: impl FnOnce(&PackageJson) -> T,
+    ) -> Result<Option<T>, Error> {
+        if !self.packages.borrow().contains_key(path) {
+            if !fs.is_file(path) {
+                return Ok(None);
+            }
+            let bytes = fs.read(path).map_err(|error| Error::Io {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })?;
+            let text = String::from_utf8_lossy(&bytes);
+            let package = PackageJson::parse(path, &text)?;
+            self.packages
+                .borrow_mut()
+                .insert(path.to_path_buf(), package);
+        }
+        let packages = self.packages.borrow();
+        let package = packages.get(path).expect("the manifest was cached");
+        Ok(Some(read(package)))
+    }
+
+    pub(crate) fn manifest_at(
+        &self,
+        path: &Path,
+        fs: &(impl FileSystem + ?Sized),
+    ) -> Result<Manifest, Error> {
+        Ok(self
+            .with_package(path, fs, Manifest::from_package)?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn declared_bin_at(
+        &self,
+        manifest: &Path,
+        name: &str,
+        fs: &(impl FileSystem + ?Sized),
+    ) -> Result<Option<PathBuf>, Error> {
+        let Some(bin) = self.with_package(manifest, fs, |package| {
+            declared_bin_in(package, manifest, name)
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(bin)
+    }
+
+    pub(crate) fn optional_dependencies_at(
+        &self,
+        path: &Path,
+        fs: &(impl FileSystem + ?Sized),
+    ) -> Vec<String> {
+        let mut directory = path.parent();
+        while let Some(current) = directory {
+            let manifest_path = current.join("package.json");
+            if fs.is_file(&manifest_path) {
+                let Ok(names) =
+                    self.with_package(&manifest_path, fs, |package| optional_names(&package.value))
+                else {
+                    return Vec::new();
+                };
+                return names.unwrap_or_default();
+            }
+            directory = current.parent();
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn package_type_at(
+        &self,
+        path: &Path,
+        fs: &(impl FileSystem + ?Sized),
+    ) -> Result<Option<bool>, Error> {
+        let mut directory = path.parent();
+        while let Some(current) = directory {
+            if current
+                .file_name()
+                .is_some_and(|name| name == "node_modules")
+            {
+                return Ok(None);
+            }
+            let manifest_path = current.join("package.json");
+            if fs.is_file(&manifest_path) {
+                return Ok(self
+                    .with_package(&manifest_path, fs, |package| package.module_type)?
+                    .flatten());
+            }
+            directory = current.parent();
+        }
+        Ok(None)
+    }
+}
+
+fn declared_bin_in(package: &PackageJson, manifest: &Path, name: &str) -> Option<PathBuf> {
+    let directory = manifest.parent()?;
+    let package_name = package.value.get("name").and_then(Json::as_str);
+    let bins = bin_targets(&package.value, package_name);
+    let target = bins.get(name)?;
+    let path = crate::normalize(&directory.join(target));
+    path.starts_with(directory).then_some(path)
 }
 
 fn bin_targets(value: &Json, name: Option<&str>) -> BTreeMap<String, String> {
@@ -117,39 +246,16 @@ pub fn declared_bin(
     name: &str,
     fs: &impl FileSystem,
 ) -> Result<Option<PathBuf>, Error> {
-    let Some(directory) = manifest.parent() else {
-        return Ok(None);
-    };
-    let Some(package) = PackageJson::read(manifest, fs)? else {
-        return Ok(None);
-    };
-    let package_name = package.value.get("name").and_then(Json::as_str);
-    let bins = bin_targets(&package.value, package_name);
-    let Some(target) = bins.get(name) else {
-        return Ok(None);
-    };
-    let path = crate::normalize(&directory.join(target));
-    Ok(path.starts_with(directory).then_some(path))
+    ManifestCache::default().declared_bin_at(manifest, name, fs)
 }
 
 /// The optional dependency names declared by the nearest package scope above `path`.
 ///
-/// `optionalDependencies` and optional `peerDependenciesMeta` both count. Read once per
-/// analyzed file so a resolved package outside the project root can still be classified
-/// as optional.
+/// `optionalDependencies` and optional `peerDependenciesMeta` both count. The
+/// nearest manifest decides, so a resolved package outside the project root can
+/// still be classified as optional.
 pub fn optional_dependencies(path: &Path, fs: &impl FileSystem) -> Vec<String> {
-    let mut directory = path.parent();
-    while let Some(current) = directory {
-        let manifest_path = current.join("package.json");
-        if fs.is_file(&manifest_path) {
-            let Ok(Some(package)) = PackageJson::read(&manifest_path, fs) else {
-                return Vec::new();
-            };
-            return optional_names(&package.value);
-        }
-        directory = current.parent();
-    }
-    Vec::new()
+    ManifestCache::default().optional_dependencies_at(path, fs)
 }
 
 #[must_use]
@@ -314,21 +420,7 @@ fn strip_relative(target: &str) -> Option<String> {
 ///
 /// Returns the manifest read and parse errors from the package scope walk.
 pub fn package_type(path: &Path, fs: &impl FileSystem) -> Result<Option<bool>, Error> {
-    let mut directory = path.parent();
-    while let Some(current) = directory {
-        if current
-            .file_name()
-            .is_some_and(|name| name == "node_modules")
-        {
-            return Ok(None);
-        }
-        let manifest_path = current.join("package.json");
-        if fs.is_file(&manifest_path) {
-            return Ok(Manifest::read(&manifest_path, fs)?.module_type);
-        }
-        directory = current.parent();
-    }
-    Ok(None)
+    ManifestCache::default().package_type_at(path, fs)
 }
 
 #[cfg(test)]

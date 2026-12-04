@@ -23,7 +23,7 @@ use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_parser::Parser;
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
-use thinpack_resolve::{Conditions, FileSystem, Format};
+use thinpack_resolve::{Conditions, FileSystem, Format, ManifestCache};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Warning {
@@ -282,6 +282,9 @@ pub fn analyze_roots_with(
     custom_conditions: &[String],
 ) -> Result<Analysis, Error> {
     let fs = ManifestRecorder::new(fs);
+    // The parsed manifests live for this analysis call; the next call starts fresh.
+    let cache = ManifestCache::new();
+    let lookup = Resolver::new(&fs, &cache);
     let roots: BTreeSet<PathBuf> = roots.iter().cloned().collect();
     // Declaration files, JSON and assets are payload data, not modules. They join
     // the result as required files after the walk instead of being parsed.
@@ -295,11 +298,9 @@ pub fn analyze_roots_with(
     let mut pending = VecDeque::with_capacity(module_roots.len() + 1);
     pending.push_back((entry.to_path_buf(), false));
     pending.extend(module_roots.into_iter().map(|root| (root, false)));
-    let mut files = BTreeSet::new();
-    let mut required = BTreeSet::new();
+    let (mut files, mut required) = (BTreeSet::new(), BTreeSet::new());
     let mut builtins: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
-    let mut formats = BTreeMap::new();
-    let mut output = WalkOutput::default();
+    let (mut formats, mut output) = (BTreeMap::new(), WalkOutput::default());
 
     while let Some((path, optional_subtree)) = pending.pop_front() {
         if !files.insert(path.clone()) {
@@ -315,8 +316,8 @@ pub fn analyze_roots_with(
             continue;
         }
 
-        let optional_dependencies = thinpack_resolve::optional_dependencies(&path, &fs);
-        let parsed = load_module(&path, &fs, &mut output)?;
+        let optional_dependencies = lookup.optional_dependencies(&path);
+        let parsed = load_module(&path, lookup, &mut output)?;
         if let Some(format) = parsed.detected {
             formats.insert(path.clone(), format);
         }
@@ -350,7 +351,7 @@ pub fn analyze_roots_with(
                 &specifier,
                 usage.with_optional(optional_edge),
                 &path,
-                &fs,
+                lookup,
                 &conditions,
                 allow_missing,
                 &mut output.warnings,
@@ -370,7 +371,7 @@ pub fn analyze_roots_with(
                         &resolved,
                         bins,
                         optional_edge,
-                        &fs,
+                        lookup,
                         &mut pending,
                         &mut output.data_files,
                         &mut output.warnings,
@@ -420,13 +421,15 @@ fn include_selected_bins(
     manifest: &Path,
     bins: &BTreeSet<String>,
     optional: bool,
-    fs: &impl FileSystem,
+    resolver: Resolver<'_>,
     pending: &mut VecDeque<(PathBuf, bool)>,
     data_files: &mut BTreeSet<PathBuf>,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), Error> {
     for bin in bins {
-        include_selected_bin(manifest, bin, optional, fs, pending, data_files, warnings)?;
+        include_selected_bin(
+            manifest, bin, optional, resolver, pending, data_files, warnings,
+        )?;
     }
     Ok(())
 }
@@ -439,20 +442,21 @@ fn include_selected_bin(
     manifest: &Path,
     name: &str,
     optional: bool,
-    fs: &impl FileSystem,
+    resolver: Resolver<'_>,
     pending: &mut VecDeque<(PathBuf, bool)>,
     data_files: &mut BTreeSet<PathBuf>,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), Error> {
-    let bin =
-        thinpack_resolve::declared_bin(manifest, name, fs).map_err(|error| Error::Format {
+    let bin = resolver
+        .declared_bin(manifest, name)
+        .map_err(|error| Error::Format {
             path: manifest.to_path_buf(),
             message: error.to_string(),
         })?;
     let Some(bin) = bin else {
         return Ok(());
     };
-    if !fs.is_file(&bin) {
+    if !resolver.fs().is_file(&bin) {
         warnings.push(Warning {
             message: format!(
                 "{}: declared bin {} is missing; the app must handle the error",
@@ -484,12 +488,12 @@ fn resolve_dependency(
     specifier: &str,
     usage: Usage,
     from: &Path,
-    fs: &impl FileSystem,
+    lookup: Resolver<'_>,
     conditions: &Conditions,
     allow_missing: &BTreeSet<String>,
     warnings: &mut Vec<Warning>,
 ) -> Result<Option<PathBuf>, Error> {
-    match thinpack_resolve::resolve_path_with_conditions(specifier, from, fs, conditions) {
+    match lookup.resolve_path_with_conditions(specifier, from, conditions) {
         Ok(resolved) => Ok(Some(resolved)),
         Err(error) if usage.optional => {
             warnings.push(Warning {
@@ -565,6 +569,64 @@ impl<F: FileSystem> FileSystem for ManifestRecorder<'_, F> {
             self.manifests.borrow_mut().insert(path.to_path_buf());
         }
         Ok(bytes)
+    }
+}
+
+/// The filesystem and parsed-manifest cache for one analysis pass.
+///
+/// The cache is build-local; the filesystem still supplies every byte and path
+/// query, so module and asset reads stay live.
+#[derive(Clone, Copy)]
+struct Resolver<'a> {
+    fs: &'a dyn FileSystem,
+    manifests: &'a ManifestCache,
+}
+
+impl<'a> Resolver<'a> {
+    const fn new(fs: &'a dyn FileSystem, manifests: &'a ManifestCache) -> Self {
+        Self { fs, manifests }
+    }
+
+    const fn fs(self) -> &'a dyn FileSystem {
+        self.fs
+    }
+
+    fn resolve_path(
+        self,
+        specifier: &str,
+        from: &Path,
+    ) -> Result<PathBuf, thinpack_resolve::Error> {
+        self.manifests.resolve_path(specifier, from, self.fs)
+    }
+
+    fn resolve_path_with_conditions(
+        self,
+        specifier: &str,
+        from: &Path,
+        conditions: &Conditions,
+    ) -> Result<PathBuf, thinpack_resolve::Error> {
+        self.manifests
+            .resolve_path_with_conditions(specifier, from, self.fs, conditions)
+    }
+
+    fn format_of(self, path: &Path) -> Result<Format, thinpack_resolve::Error> {
+        self.manifests.format_of(path, self.fs)
+    }
+
+    fn package_type(self, path: &Path) -> Result<Option<bool>, thinpack_resolve::Error> {
+        self.manifests.package_type(path, self.fs)
+    }
+
+    fn optional_dependencies(self, path: &Path) -> Vec<String> {
+        self.manifests.optional_dependencies(path, self.fs)
+    }
+
+    fn declared_bin(
+        self,
+        manifest: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>, thinpack_resolve::Error> {
+        self.manifests.declared_bin(manifest, name, self.fs)
     }
 }
 
@@ -653,7 +715,7 @@ fn record_builtin(
 /// is therefore not diagnosed against the manifest; `.ts` follows the `.js` rules.
 fn parser_dialect(
     path: &Path,
-    fs: &impl FileSystem,
+    resolver: Resolver<'_>,
 ) -> Result<(SourceType, Option<Format>), Error> {
     let extension = path.extension().and_then(|extension| extension.to_str());
     let source_type = match extension {
@@ -666,7 +728,7 @@ fn parser_dialect(
     if format_from_extension {
         return Ok((source_type, None));
     }
-    let format = thinpack_resolve::format_of(path, fs).map_err(|error| Error::Format {
+    let format = resolver.format_of(path).map_err(|error| Error::Format {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
@@ -743,10 +805,10 @@ struct ParsedModule {
 
 fn load_module(
     path: &Path,
-    fs: &impl FileSystem,
+    resolver: Resolver<'_>,
     output: &mut WalkOutput,
 ) -> Result<ParsedModule, Error> {
-    let bytes = fs.read(path).map_err(|error| Error::Read {
+    let bytes = resolver.fs().read(path).map_err(|error| Error::Read {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
@@ -755,28 +817,27 @@ fn load_module(
         message: "module is not valid UTF-8".to_owned(),
     })?;
     let source = typescript::strip(path, source, &mut output.stripped)?;
-    parse_specifiers(&source, path, fs, output)
+    parse_specifiers(&source, path, resolver, output)
 }
 
 fn parse_specifiers(
     source: &str,
     path: &Path,
-    fs: &impl FileSystem,
+    resolver: Resolver<'_>,
     output: &mut WalkOutput,
 ) -> Result<ParsedModule, Error> {
     let allocator = Allocator::default();
-    let (source_type, format) = parser_dialect(path, fs)?;
+    let (source_type, format) = parser_dialect(path, resolver)?;
     let mut parsed = Parser::new(&allocator, source, source_type).parse();
     let mut detected = None;
     if !parsed.diagnostics.is_empty() && format == Some(Format::CommonJs) {
         // Node's detect-module: a typeless `.js` that does not parse as CommonJS is
         // reparsed as an ES module. An explicit `"type": "commonjs"` keeps the strict
         // rule, so only a missing type opts in.
-        let package_type =
-            thinpack_resolve::package_type(path, fs).map_err(|error| Error::Format {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            })?;
+        let package_type = resolver.package_type(path).map_err(|error| Error::Format {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
         if package_type.is_none() {
             let esm_type = source_type.with_module(true);
             let esm = Parser::new(&allocator, source, esm_type).parse();
@@ -840,7 +901,7 @@ fn parse_specifiers(
         data_files: &mut output.data_files,
         static_dirs: &mut output.static_dirs,
         bin_selections: BTreeMap::new(),
-        fs,
+        resolver,
     };
     collector.visit_program(&parsed.program);
     collector.record_worker_modules();
@@ -948,7 +1009,7 @@ struct SpecifierCollector<'a, 's> {
     data_files: &'s mut BTreeSet<PathBuf>,
     static_dirs: &'s mut BTreeMap<PathBuf, StaticDir>,
     bin_selections: BTreeMap<String, BTreeSet<String>>,
-    fs: &'s dyn FileSystem,
+    resolver: Resolver<'s>,
 }
 
 impl<'a> SpecifierCollector<'a, '_> {
@@ -1288,7 +1349,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                 ) else {
                     continue;
                 };
-                if self.fs.is_file(&path) {
+                if self.resolver.fs().is_file(&path) {
                     self.record_asset(path);
                     found = true;
                 }
@@ -1316,12 +1377,13 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !self.dependencies_loaded {
             self.dependencies_loaded = true;
             for specifier in self.constants.specifiers.clone() {
-                let Some(path) = constants::dependency_file(&specifier, self.path, self.fs) else {
+                let Some(path) = constants::dependency_file(&specifier, self.path, self.resolver)
+                else {
                     continue;
                 };
                 self.dependency_constants
                     .entry(path.clone())
-                    .or_insert_with(|| constants::read(&path, self.fs));
+                    .or_insert_with(|| constants::read(&path, self.resolver.fs()));
             }
         }
         let mut values = BTreeSet::new();
@@ -1418,7 +1480,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     fn record_asset(&mut self, path: PathBuf) {
-        if self.fs.is_file(&path) {
+        if self.resolver.fs().is_file(&path) {
             self.data_files.insert(path);
         } else {
             self.warnings.push(Warning {
@@ -1452,7 +1514,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         // resolvable target may become required; a stale value must not fail a
         // pack that used to succeed with a warning.
         if !static_path::unresolved_member_properties(target, base, self.semantic).is_empty()
-            && !constants::resolves(&specifier, self.path, self.fs)
+            && !constants::resolves(&specifier, self.path, self.resolver)
         {
             return false;
         }
@@ -1487,7 +1549,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     &value,
                     |specifier| {
                         if thinpack_caps::module_for_builtin(&specifier).is_some()
-                            || constants::resolves(&specifier, path, self.fs)
+                            || constants::resolves(&specifier, path, self.resolver)
                         {
                             if resolve_only {
                                 resolved.push(specifier.clone());
@@ -1513,7 +1575,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     // A constant is a name-matched guess; only a resolvable
                     // target may become required, or a stale value would fail
                     // a pack that used to succeed with a warning.
-                    if constants::resolves(&specifier, path, self.fs) {
+                    if constants::resolves(&specifier, path, self.resolver) {
                         if resolve_only {
                             resolved.push(specifier.clone());
                         }
@@ -1589,7 +1651,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(path) = static_path::evaluate_rooted(expression, base, self.semantic) else {
             return;
         };
-        if thinpack_resolve::is_javascript(&path) && self.fs.is_file(&path) {
+        if thinpack_resolve::is_javascript(&path) && self.resolver.fs().is_file(&path) {
             let optional = self.try_depth > 0;
             self.worker_candidates
                 .entry(path)
@@ -1648,7 +1710,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             else {
                 continue;
             };
-            if !self.fs.is_dir(&directory) {
+            if !self.resolver.fs().is_dir(&directory) {
                 continue;
             }
             let filter = extension.map_or_else(StaticDir::modules, |extension| {
@@ -1676,7 +1738,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.record_constant_directory(call);
             return;
         };
-        if self.fs.is_dir(&path) {
+        if self.resolver.fs().is_dir(&path) {
             self.static_dirs
                 .entry(path)
                 .and_modify(|filter| filter.merge(&StaticDir::enumerated()))
@@ -1702,7 +1764,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                 ) else {
                     continue;
                 };
-                if self.fs.is_dir(&path) {
+                if self.resolver.fs().is_dir(&path) {
                     self.static_dirs
                         .entry(path)
                         .and_modify(|filter| filter.merge(&StaticDir::enumerated()))
@@ -1793,7 +1855,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .join(name);
-        if self.fs.is_file(&path) {
+        if self.resolver.fs().is_file(&path) {
             self.data_files.insert(path);
         }
     }
@@ -2422,6 +2484,27 @@ mod tests {
                 .contains(&PathBuf::from("/app/lib/package.json"))
         );
         assert_eq!(analysis.manifests.len(), 2);
+        assert_eq!(
+            fs.reads.borrow().get(Path::new("/app/package.json")),
+            Some(&1)
+        );
+        assert_eq!(
+            fs.reads.borrow().get(Path::new("/app/lib/package.json")),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn records_a_malformed_manifest_read_by_an_optional_lookup() {
+        let fs = MemoryFs::new(&[
+            ("/app/package.json", "{}"),
+            ("/app/main.js", "try { require('broken'); } catch {}\n"),
+            ("/app/node_modules/broken/package.json", "{invalid"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        let manifest = Path::new("/app/node_modules/broken/package.json");
+        assert!(analysis.manifests.contains(manifest));
+        assert_eq!(fs.reads.borrow().get(manifest), Some(&1));
     }
 
     #[test]
