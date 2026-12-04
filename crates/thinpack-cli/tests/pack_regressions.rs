@@ -2366,27 +2366,11 @@ module.exports = function loadSystemModule(networkEnabled) {
             env!("CARGO_PKG_VERSION"),
         );
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
-        fs::create_dir_all(source.join("crates/thinpack-rt")).expect("create fake checkout");
-        fs::write(source.join("crates/thinpack-rt/Cargo.toml"), "")
-            .expect("mark the fake checkout as thinpack");
+        fake_checkout(&source);
         // `--rebuild` shells out to cargo and inspects the binary the build leaves
         // behind; a stub that plants the fixture exercises that path without a
         // real multi-minute template build.
-        let cargo = directory.path().join("cargo");
-        fs::write(
-            &cargo,
-            r#"#!/bin/sh
-while [ $# -gt 0 ]; do
-  if [ "$1" = --target-dir ]; then shift; target=$1; fi
-  shift
-done
-mkdir -p "$target/release"
-cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
-"#,
-        )
-        .expect("write fake cargo");
-        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
-            .expect("make fake cargo executable");
+        let cargo = fake_cargo(directory.path());
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_thinpack"));
         command
@@ -2429,6 +2413,91 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
             !String::from_utf8_lossy(&regular.stderr).contains("Brotli"),
             "{regular:?}"
         );
+    }
+
+    #[test]
+    fn rebuild_discovers_a_checkout_and_guides_missing_source() {
+        let directory = TempDir::new("rebuild-source-discovery");
+        let entry = directory.path().join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        let template = fake_template(
+            &directory.path().join("thinpack-rt"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let source = directory.path().join("checkout");
+        fake_checkout(&source);
+        let cargo = fake_cargo(directory.path());
+        let cache = directory.path().join("cache");
+
+        let rebuild = |cli: &Path, cwd: &Path, output: &Path| {
+            let mut command = Command::new(cli);
+            command
+                .current_dir(cwd)
+                .env("THINPACK_CACHE", &cache)
+                .env("THINPACK_CARGO", &cargo)
+                .env("THINPACK_FAKE_TEMPLATE", &template)
+                .args(["pack"])
+                .arg(&entry)
+                .args(["--rebuild", "--output"])
+                .arg(output);
+            run_with_timeout(&mut command)
+        };
+
+        // A checkout in the app's working directory does not select compiler source.
+        let cli = copy_cli(&directory);
+        let from_cwd = rebuild(&cli, &source, &directory.path().join("from-cwd"));
+        assert!(
+            !from_cwd.status.success(),
+            "used the working directory as source"
+        );
+        assert!(!directory.path().join("from-cwd").exists());
+
+        // The CLI lives under checkout/target/release, while the working directory is not.
+        let target = source.join("target/release");
+        fs::create_dir_all(&target).expect("create target/release");
+        let installed = copy_cli_to(&target.join("thinpack"));
+        let from_executable = rebuild(
+            &installed,
+            directory.path(),
+            &directory.path().join("from-exe"),
+        );
+        assert!(
+            from_executable.status.success(),
+            "{}",
+            String::from_utf8_lossy(&from_executable.stderr)
+        );
+
+        // An installed CLI outside a checkout must not use the path of the machine that built it.
+        let outside = directory.path().join("outside");
+        fs::create_dir_all(&outside).expect("create unrelated directory");
+        let installed = copy_cli_to(&outside.join("thinpack"));
+        let missing = rebuild(&installed, &outside, &outside.join("packed"));
+        assert!(!missing.status.success(), "rebuilt without a checkout");
+        let error = String::from_utf8_lossy(&missing.stderr);
+        assert!(error.contains("--rebuild needs a thinpack"), "{error}");
+        assert!(error.contains("git -C thinpack.js checkout v"), "{error}");
+        assert!(error.contains("--rebuild --source thinpack.js"), "{error}");
+        assert!(error.contains("Rust 1.99.1"), "{error}");
+        assert!(!error.contains(env!("CARGO_MANIFEST_DIR")), "{error}");
+
+        let missing_source = outside.join("not-a-checkout");
+        let explicit = run_pack(
+            &installed,
+            &outside,
+            &entry,
+            &[
+                "--rebuild",
+                "--source",
+                missing_source.to_str().expect("path is UTF-8"),
+                "--output",
+                outside.join("explicit").to_str().expect("path is UTF-8"),
+            ],
+        );
+        assert!(!explicit.status.success(), "accepted a missing --source");
+        let error = String::from_utf8_lossy(&explicit.stderr);
+        assert!(error.contains("--source"), "{error}");
+        assert!(error.contains("not-a-checkout"), "{error}");
+        assert!(!error.contains("git clone"), "{error}");
     }
 
     #[test]
@@ -2657,6 +2726,31 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         }
     }
 
+    fn fake_checkout(root: &Path) {
+        fs::create_dir_all(root.join("crates/thinpack-rt")).expect("create fake checkout");
+        fs::write(root.join("crates/thinpack-rt/Cargo.toml"), "")
+            .expect("mark the fake checkout as thinpack");
+    }
+
+    fn fake_cargo(directory: &Path) -> PathBuf {
+        let cargo = directory.join("cargo");
+        fs::write(
+            &cargo,
+            r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  if [ "$1" = --target-dir ]; then shift; target=$1; fi
+  shift
+done
+mkdir -p "$target/release"
+cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
+"#,
+        )
+        .expect("write fake cargo");
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
+            .expect("make fake cargo executable");
+        cargo
+    }
+
     fn fake_template(path: &Path, version: &str) -> PathBuf {
         let capabilities = all_capability_names();
         fake_template_with(path, version, "quickjs", &capabilities, true)
@@ -2724,18 +2818,21 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
     }
 
     fn copy_cli(directory: &TempDir) -> PathBuf {
+        copy_cli_to(&directory.path().join("thinpack"))
+    }
+
+    fn copy_cli_to(destination: &Path) -> PathBuf {
         let source = Path::new(env!("CARGO_BIN_EXE_thinpack"));
-        let destination = directory.path().join("thinpack");
         let _guard = EXECUTABLE_FIXTURES
             .lock()
             .expect("lock executable fixtures");
-        fs::copy(source, &destination).expect("copy thinpack CLI into isolated directory");
+        fs::copy(source, destination).expect("copy thinpack CLI into isolated directory");
         fs::set_permissions(
-            &destination,
+            destination,
             fs::metadata(source).expect("CLI metadata").permissions(),
         )
         .expect("preserve CLI executable permissions");
-        destination
+        destination.to_path_buf()
     }
 
     fn run_with_timeout(command: &mut Command) -> Output {

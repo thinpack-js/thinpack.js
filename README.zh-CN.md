@@ -42,6 +42,14 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 
 两种方式都会输出 `Hello from Thinpack!`。把 `hello.js` 换成你的程序入口，按目标系统和 CPU 架构打包。打包机器上保留 `thinpack` 和运行时模板，发给用户的只需是生成的可执行文件。
 
+上面的快速开始使用预构建运行时，它包含全部 43 个内置模块。v0.3.1 QuickJS 预构建版在 Linux x64 上打包 `hello` 为 11,915,451 字节（11.36 MiB），macOS arm64 约为 9.43 MiB。下文 4.03 MiB 的结果不是安装器默认产物：它来自 `--rebuild`，只为本程序用到的内置模块编译运行时。这需要匹配版本的源码检出、Rust 1.99.1（由 `rust-toolchain.toml` 固定）、C 工具链和 CMake。它不会自动下载源码，首次构建需要几分钟：
+
+```sh
+git clone https://github.com/thinpack-js/thinpack.js.git
+git -C thinpack.js checkout v0.3.1  # thinpack --version 显示的版本
+"$HOME/.local/bin/thinpack" pack hello.js -o hello-trimmed --rebuild --source thinpack.js
+```
+
 ## 体积与兼容性
 
 一行 `console.log("hello")` 在 [Linux x64 CI](https://github.com/thinpack-js/thinpack.js/actions/runs/45758437086) 上用 QuickJS 和 `--rebuild` 打包后为 **4.03 MiB**（4,230,361 字节）。这是包含运行时的独立可执行文件。

@@ -294,6 +294,54 @@ struct CachedTemplate {
     capabilities: BTreeSet<String>,
 }
 
+/// The file that identifies a checkout. The CLI never looks at a path baked in
+/// at build time: an installed binary must not point at the machine that built it.
+const CHECKOUT_MARKER: &str = "crates/thinpack-rt/Cargo.toml";
+
+/// Keep in step with `rust-toolchain.toml`; a source checkout expects this toolchain.
+const RUST_TOOLCHAIN: &str = "1.99.1";
+
+fn is_checkout(path: &Path) -> bool {
+    path.join(CHECKOUT_MARKER).is_file()
+}
+
+fn explicit_source(path: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let source = path
+        .canonicalize()
+        .map_err(|error| format!("--source {}: {error}", path.display()))?;
+    if !is_checkout(&source) {
+        return Err(format!(
+            "--source {} is not a thinpack checkout: expected {CHECKOUT_MARKER}",
+            source.display()
+        )
+        .into());
+    }
+    Ok(source)
+}
+
+/// A checkout that built the CLI can be discovered from the binary's location.
+fn discover_source() -> Option<PathBuf> {
+    env::current_exe()
+        .ok()?
+        .ancestors()
+        .skip(1)
+        .find(|candidate| is_checkout(candidate))
+        .map(Path::to_path_buf)
+}
+
+fn source_help() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "--rebuild needs a thinpack {version} source checkout; none was found from the executable's location.\n\
+         Use a matching checkout, then rerun with `--rebuild --source <checkout>`:\n\
+         \x20 git clone https://github.com/thinpack-js/thinpack.js.git\n\
+         \x20 git -C thinpack.js checkout v{version}\n\
+         \x20 thinpack pack <entry> -o <output> --rebuild --source thinpack.js\n\
+         The checkout pins Rust {RUST_TOOLCHAIN} through rust-toolchain.toml and needs a C toolchain and CMake. \
+         The prebuilt template already covers every built-in; --rebuild only trims it to the app's capabilities."
+    )
+}
+
 impl Cache {
     fn rebuild(
         &self,
@@ -301,23 +349,10 @@ impl Cache {
         backend: Backend,
         source: Option<&Path>,
     ) -> Result<ResolvedTemplate, Box<dyn Error>> {
-        let source = source.map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-            Path::to_path_buf,
-        );
-        let source = source.canonicalize().map_err(|error| {
-            format!(
-                "{}: {error}; pass --source <thinpack checkout> to build a template",
-                source.display()
-            )
-        })?;
-        if !source.join("crates/thinpack-rt/Cargo.toml").is_file() {
-            return Err(format!(
-                "{} is not a thinpack checkout; pass --source <path>",
-                source.display()
-            )
-            .into());
-        }
+        let source = match source {
+            Some(path) => explicit_source(path)?,
+            None => discover_source().ok_or_else(source_help)?,
+        };
 
         let mut features = vec![backend.feature().to_owned()];
         for module in required {
@@ -356,19 +391,31 @@ impl Cache {
             .arg("--target-dir")
             .arg(&target_dir)
             .status()
-            .map_err(|error| format!("cannot run `{}`: {error}", cargo.to_string_lossy()))?;
+            .map_err(|error| {
+                format!(
+                    "cannot run `{}` in {}: {error}",
+                    cargo.to_string_lossy(),
+                    source.display()
+                )
+            })?;
         if !status.success() {
-            return Err("building the runtime template failed".into());
+            return Err(format!(
+                "building the runtime template in {} failed ({status}); the checkout needs Rust {RUST_TOOLCHAIN}, a C toolchain and CMake",
+                source.display()
+            )
+            .into());
         }
 
         let binary = target_dir.join("release").join(runtime_binary());
         let info = inspect(&binary)?;
         if info.version != env!("CARGO_PKG_VERSION") {
             return Err(format!(
-                "{} built template version {}; use a checkout for thinpack {}",
+                "{} builds thinpack {}, but this CLI is {}; check out v{} there and rerun with --source {}",
                 source.display(),
                 info.version,
-                env!("CARGO_PKG_VERSION")
+                env!("CARGO_PKG_VERSION"),
+                env!("CARGO_PKG_VERSION"),
+                source.display()
             )
             .into());
         }

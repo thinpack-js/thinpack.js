@@ -14,13 +14,21 @@ QuickJS is the default. For releases that contain matching archives:
 - **V8:** `THINPACK_BACKEND=v8` selects a `-v8-` archive. There is no static V8 build, so V8 on Linux needs a glibc host.
 - **JavaScriptCore:** `THINPACK_BACKEND=jsc` selects a `-jsc-` archive on macOS. It uses the system framework and has [module compatibility limits](#known-limits).
 
-The prebuilt runtime carries all built-ins. To reproduce the smaller `--rebuild` artifacts in the [benchmark](benchmarks.md), use a matching source checkout and a build toolchain:
+The prebuilt runtime carries all built-ins. For the v0.3.1 QuickJS Linux x64 archive, that makes a one-line `hello` 11,915,451 bytes; the macOS arm64 QuickJS archive is about 9.43 MiB. To reproduce the smaller `--rebuild` artifacts in the [benchmark](benchmarks.md), use a matching source checkout (Rust 1.99.1, a C toolchain and CMake):
 
 ```sh
-thinpack pack hello.js -o hello --rebuild --source /path/to/thinpack.js
+git clone https://github.com/thinpack-js/thinpack.js.git
+git -C thinpack.js checkout v0.3.1
+thinpack pack hello.js -o hello --rebuild --source thinpack.js
 ```
 
+Without `--source`, `--rebuild` looks for `crates/thinpack-rt/Cargo.toml` next to and above the CLI binary, not in the app’s working directory. It does not clone or download anything, and an installed binary carries no build-machine path. If no checkout is found, the error shows the exact clone, checkout, toolchain and rerun commands. An explicit `--source` is validated separately, so a mistyped path reports that path rather than the discovery instructions.
+
 Thinpack uses `oxc` to trace imports and links only the required built-ins into the rebuilt runtime, then appends the app's sources and assets.
+
+### Prebuilt capability presets
+
+The default archives intentionally carry every built-in, so packing works on a machine with no compiler. A smaller prebuilt preset is viable with the current architecture: a template reports its exact capability set, and the cache already resolves an app to the smallest installed superset. A release could ship, for example, an ambient-modules QuickJS template, install it under `templates/<version>/<backend>/<capabilities-hash>` using the hash it reports, together with its `capabilities` file, and leave the full `thinpack-rt` as the fallback. An app whose closure fits would use the preset; an app needing another built-in would use the full template. This is not shipped in v0.3.1, and `cargo xtask dist` does not build presets yet; it needs release assets, installer plumbing and a stable preset contract. The default must stay complete: shrinking it would turn packs that work today into missing-module errors.
 
 ## Build from source
 
@@ -46,7 +54,7 @@ next to it; the release workflow concatenates the fragments into the manifest th
 | `capabilities` | list the module names accepted by this CLI |
 | `--template <path>` | use the given runtime template |
 | `--backend <quickjs\|v8\|jsc>` | pick the template backend, `quickjs` by default; `jsc` is macOS-only |
-| `--rebuild` `--source <checkout>` | build a template for this app's own capability set and cache it |
+| `--rebuild` [`--source <checkout>`] | build a template for this app's own capability set and cache it; without `--source`, discover a checkout from the CLI location |
 | `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
 | `--include <path>` | pack extra files (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
@@ -60,6 +68,8 @@ backend and capability-set hash at startup. Templates live under `$THINPACK_CACH
 `~/.cache/thinpack`) as `templates/<version>/<backend>/<caps-hash>`, and resolve `--template` →
 `--rebuild` → exact hit → smallest superset → the `thinpack-rt` next to the CLI. `--rebuild`
 comes before the cache so an app always packs against its own closure and uses QuickJS by default.
+With no `--source`, it discovers a checkout from the CLI location; it
+never uses a compile-time path.
 For ordinary packing, `--backend` takes precedence over the backend of an installed template.
 When no matching installed template is available and the cache has both backends, pass `--backend`.
 
@@ -239,7 +249,11 @@ package scope like `.js`. Packing strips the types with Node's strip-only pass (
 behind `amaro`), so the executable carries JavaScript and links no TypeScript parser. Only
 erasable syntax is accepted: `enum`, `namespace`, parameter properties, `import x = require()`,
 `export =` and `.tsx` fail at pack time, as they do in Node without
-`--experimental-transform-types`. TypeScript under `node_modules` is not stripped either: Node
+`--experimental-transform-types`. This is expected Node behavior, not a missing Thinpack
+transform. Projects that use transform-only syntax or `.tsx` should run their normal compiler or
+bundler first (`tsc`, SWC, esbuild or Babel) and pack the emitted JavaScript; the packed app then
+needs no TypeScript parser at run time. For example, `tsc --project tsconfig.json --outDir dist`
+followed by `thinpack pack dist/cli.js -o cli`. TypeScript under `node_modules` is not stripped either: Node
 refuses it with `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`, so packing rejects it instead of
 building an artifact that behaves differently. TypeScript outside the payload is not stripped at
 run time. A declaration file that a packed module names and that sits beside it joins the payload
