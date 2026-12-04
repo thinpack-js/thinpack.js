@@ -4,7 +4,6 @@ mod static_path;
 mod typescript;
 mod worker;
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
@@ -23,7 +22,7 @@ use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_parser::Parser;
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
-use thinpack_resolve::{Conditions, FileSystem, Format, ManifestCache};
+use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Warning {
@@ -95,6 +94,69 @@ impl StaticDir {
                 .is_some_and(|extension| extensions.contains(extension))
         })
     }
+}
+
+/// The static directories the walk discovered and the ones touched since the
+/// last expansion.
+#[derive(Default)]
+struct StaticDirs {
+    entries: BTreeMap<PathBuf, StaticDir>,
+    dirty: BTreeSet<PathBuf>,
+}
+
+impl StaticDirs {
+    fn record(&mut self, directory: PathBuf, filter: StaticDir) {
+        self.entries
+            .entry(directory.clone())
+            .and_modify(|existing| existing.merge(&filter))
+            .or_insert(filter);
+        self.dirty.insert(directory);
+    }
+}
+
+/// The files one static directory contributes to the payload.
+#[derive(Debug, Default)]
+pub struct DirectoryExpansion {
+    /// Files the payload carries as data without parsing.
+    pub data: Vec<PathBuf>,
+    /// Files that join the graph as required module roots.
+    pub modules: Vec<PathBuf>,
+    /// Why the caller left the directory to the host. The walk reports it once as
+    /// a warning; a skipped directory contributes nothing.
+    pub skipped: Option<&'static str>,
+}
+
+impl DirectoryExpansion {
+    /// A directory the caller leaves to the host.
+    #[must_use]
+    pub const fn skipped(reason: &'static str) -> Self {
+        Self {
+            data: Vec::new(),
+            modules: Vec::new(),
+            skipped: Some(reason),
+        }
+    }
+}
+
+/// Expands a static directory during graph analysis.
+///
+/// The walk decides when a directory needs data files or new module extensions;
+/// the policy decides whether the directory is inside the payload and how to
+/// enumerate it.
+pub trait StaticDirPolicy {
+    /// Scan `directory`. `data` asks for every payload file, and `modules` asks
+    /// for the files `filter` accepts as module roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the directory cannot be read.
+    fn expand(
+        &self,
+        directory: &Path,
+        filter: &StaticDir,
+        data: bool,
+        modules: bool,
+    ) -> io::Result<DirectoryExpansion>;
 }
 
 #[derive(Debug)]
@@ -193,6 +255,11 @@ pub enum Error {
         specifier: String,
         from: PathBuf,
     },
+    /// A static directory named by the graph could not be scanned.
+    Scan {
+        directory: PathBuf,
+        message: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -218,6 +285,9 @@ impl fmt::Display for Error {
                 "unknown builtin `{specifier}` in {}",
                 from.display()
             ),
+            Self::Scan { directory, message } => {
+                write!(formatter, "{}: {message}", directory.display())
+            }
         }
     }
 }
@@ -281,128 +351,38 @@ pub fn analyze_roots_with(
     allow_missing: &BTreeSet<String>,
     custom_conditions: &[String],
 ) -> Result<Analysis, Error> {
-    let fs = ManifestRecorder::new(fs);
-    // The parsed manifests live for this analysis call; the next call starts fresh.
-    let cache = ManifestCache::new();
-    let lookup = Resolver::new(&fs, &cache);
-    let roots: BTreeSet<PathBuf> = roots.iter().cloned().collect();
-    // Declaration files, JSON and assets are payload data, not modules. They join
-    // the result as required files after the walk instead of being parsed.
-    let (data_roots, module_roots): (Vec<_>, Vec<_>) = roots
-        .into_iter()
-        .partition(|root| !thinpack_resolve::is_javascript(root));
-    // Required targets are queued in front of optional ones, so every root's
-    // non-optional closure is complete before any optional file is read and a file
-    // reached both ways is classified by its required edge. `files` doubles as the
-    // visited set: each module is read and parsed once however many roots reach it.
-    let mut pending = VecDeque::with_capacity(module_roots.len() + 1);
-    pending.push_back((entry.to_path_buf(), false));
-    pending.extend(module_roots.into_iter().map(|root| (root, false)));
-    let (mut files, mut required) = (BTreeSet::new(), BTreeSet::new());
-    let mut builtins: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
-    let (mut formats, mut output) = (BTreeMap::new(), WalkOutput::default());
+    AnalysisSession::new(
+        entry,
+        roots,
+        fs,
+        allow_missing,
+        custom_conditions,
+        &NoStaticDirs,
+    )
+    .analyze()
+}
 
-    while let Some((path, optional_subtree)) = pending.pop_front() {
-        if !files.insert(path.clone()) {
-            continue;
-        }
-        if !optional_subtree {
-            required.insert(path.clone());
-        }
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "json")
-        {
-            continue;
-        }
-
-        let optional_dependencies = lookup.optional_dependencies(&path);
-        let parsed = load_module(&path, lookup, &mut output)?;
-        if let Some(format) = parsed.detected {
-            formats.insert(path.clone(), format);
-        }
-        for ((specifier, is_import), usage) in parsed.specifiers {
-            // A dependency listed in `optionalDependencies` is optional even when the
-            // request is unguarded, so a hoisted install the payload cannot reach is
-            // omitted with a warning instead of failing the pack. The inherited edge is
-            // deliberately excluded here: `record_builtin` decides whether to link an
-            // optional builtin from the reference itself.
-            let direct_optional = usage.optional
-                || is_dependency_metadata(&specifier, is_import)
-                || thinpack_resolve::is_optional_dependency(&specifier, &optional_dependencies);
-            if record_builtin(
-                &specifier,
-                direct_optional,
-                &path,
-                &mut builtins,
-                &mut output.warnings,
-            )? {
-                continue;
-            }
-            // Every file under an optional edge is optional, however the file itself
-            // reaches its dependencies. Required targets are visited first, so a file
-            // also reachable by a required edge still fails the pack.
-            let optional_edge = optional_subtree || direct_optional;
-            let conditions = Conditions {
-                import: is_import,
-                custom: custom_conditions.to_vec(),
-            };
-            let Some(resolved) = resolve_dependency(
-                &specifier,
-                usage.with_optional(optional_edge),
-                &path,
-                lookup,
-                &conditions,
-                allow_missing,
-                &mut output.warnings,
-            )?
-            else {
-                continue;
-            };
-            // A resolve-only reference only locates the target, so its bytes join
-            // the payload without being parsed.
-            if usage.resolve_only {
-                if resolved
-                    .file_name()
-                    .is_some_and(|name| name == "package.json")
-                    && let Some(bins) = parsed.bin_selections.get(&specifier)
-                {
-                    include_selected_bins(
-                        &resolved,
-                        bins,
-                        optional_edge,
-                        lookup,
-                        &mut pending,
-                        &mut output.data_files,
-                        &mut output.warnings,
-                    )?;
-                }
-                output.data_files.insert(resolved);
-            } else if optional_edge {
-                pending.push_back((resolved, true));
-            } else {
-                pending.push_front((resolved, false));
-            }
-        }
-    }
-
-    output.warnings.sort();
-    output.warnings.dedup();
-    // An explicit include is required even if the graph only reaches it through an
-    // optional edge, or does not reach it at all.
-    files.extend(data_roots.iter().cloned());
-    required.extend(data_roots);
-    Ok(Analysis {
-        files: files.into_iter().collect(),
-        required,
-        manifests: fs.into_manifests(),
-        builtins,
-        formats,
-        data_files: output.data_files,
-        static_dirs: output.static_dirs,
-        stripped: output.stripped,
-        warnings: output.warnings,
-    })
+/// Analyze the entry and explicit include roots while expanding static
+/// directories through `policy` in the same walk.
+///
+/// A data directory contributes payload files; a computed module load's
+/// directory contributes required module roots. A directory can be both. A
+/// module root can scan another directory, so expansion continues until the
+/// frontier is empty.
+///
+/// # Errors
+///
+/// Returns the same errors as [`analyze`], plus [`Error::Scan`] when a static
+/// directory cannot be read.
+pub fn analyze_roots_with_directories(
+    entry: &Path,
+    roots: &[PathBuf],
+    fs: &impl FileSystem,
+    allow_missing: &BTreeSet<String>,
+    custom_conditions: &[String],
+    policy: &impl StaticDirPolicy,
+) -> Result<Analysis, Error> {
+    AnalysisSession::new(entry, roots, fs, allow_missing, custom_conditions, policy).analyze()
 }
 
 /// A dependency's `package.json` is metadata a program may probe: version
@@ -417,68 +397,6 @@ fn is_dependency_metadata(specifier: &str, is_import: bool) -> bool {
         && !Path::new(specifier).is_absolute()
 }
 
-fn include_selected_bins(
-    manifest: &Path,
-    bins: &BTreeSet<String>,
-    optional: bool,
-    resolver: Resolver<'_>,
-    pending: &mut VecDeque<(PathBuf, bool)>,
-    data_files: &mut BTreeSet<PathBuf>,
-    warnings: &mut Vec<Warning>,
-) -> Result<(), Error> {
-    for bin in bins {
-        include_selected_bin(
-            manifest, bin, optional, resolver, pending, data_files, warnings,
-        )?;
-    }
-    Ok(())
-}
-
-/// Queue one executable target that a computed module load selected from a
-/// resolved package manifest. The manifest can be resolved for its version without
-/// selecting anything; only a literal `pkg.bin[name]` used as a module target
-/// reaches this path.
-fn include_selected_bin(
-    manifest: &Path,
-    name: &str,
-    optional: bool,
-    resolver: Resolver<'_>,
-    pending: &mut VecDeque<(PathBuf, bool)>,
-    data_files: &mut BTreeSet<PathBuf>,
-    warnings: &mut Vec<Warning>,
-) -> Result<(), Error> {
-    let bin = resolver
-        .declared_bin(manifest, name)
-        .map_err(|error| Error::Format {
-            path: manifest.to_path_buf(),
-            message: error.to_string(),
-        })?;
-    let Some(bin) = bin else {
-        return Ok(());
-    };
-    if !resolver.fs().is_file(&bin) {
-        warnings.push(Warning {
-            message: format!(
-                "{}: declared bin {} is missing; the app must handle the error",
-                manifest.display(),
-                bin.display()
-            ),
-            strict: false,
-        });
-        return Ok(());
-    }
-    if thinpack_resolve::is_javascript(&bin) {
-        if optional {
-            pending.push_back((bin, true));
-        } else {
-            pending.push_front((bin, false));
-        }
-    } else {
-        data_files.insert(bin);
-    }
-    Ok(())
-}
-
 /// Resolves one dependency edge. `None` means an optional, `--allow-missing`, or
 /// resolve-only target is absent: each warns because the app owns the failure. A
 /// resolve-only reference locates a path without loading it, so a missing target
@@ -488,13 +406,13 @@ fn resolve_dependency(
     specifier: &str,
     usage: Usage,
     from: &Path,
-    lookup: Resolver<'_>,
+    resolver: &Resolver<'_>,
     conditions: &Conditions,
     allow_missing: &BTreeSet<String>,
     warnings: &mut Vec<Warning>,
 ) -> Result<Option<PathBuf>, Error> {
-    match lookup.resolve_path_with_conditions(specifier, from, conditions) {
-        Ok(resolved) => Ok(Some(resolved)),
+    match resolver.resolve_path_with_conditions(specifier, from, conditions) {
+        Ok(path) => Ok(Some(path)),
         Err(error) if usage.optional => {
             warnings.push(Warning {
                 message: format!(
@@ -530,103 +448,6 @@ fn resolve_dependency(
             from: from.to_path_buf(),
             message: error.to_string(),
         }),
-    }
-}
-
-/// A [`FileSystem`] that remembers every `package.json` it reads. The resolver and
-/// [`thinpack_resolve::format_of`] only read a manifest when the loader will read it
-/// too, so the recorded set is exactly what the payload has to carry.
-struct ManifestRecorder<'a, F> {
-    inner: &'a F,
-    manifests: RefCell<BTreeSet<PathBuf>>,
-}
-
-impl<'a, F: FileSystem> ManifestRecorder<'a, F> {
-    const fn new(inner: &'a F) -> Self {
-        Self {
-            inner,
-            manifests: RefCell::new(BTreeSet::new()),
-        }
-    }
-
-    fn into_manifests(self) -> BTreeSet<PathBuf> {
-        self.manifests.into_inner()
-    }
-}
-
-impl<F: FileSystem> FileSystem for ManifestRecorder<'_, F> {
-    fn is_file(&self, path: &Path) -> bool {
-        self.inner.is_file(path)
-    }
-
-    fn is_dir(&self, path: &Path) -> bool {
-        self.inner.is_dir(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        let bytes = self.inner.read(path)?;
-        if path.file_name().is_some_and(|name| name == "package.json") {
-            self.manifests.borrow_mut().insert(path.to_path_buf());
-        }
-        Ok(bytes)
-    }
-}
-
-/// The filesystem and parsed-manifest cache for one analysis pass.
-///
-/// The cache is build-local; the filesystem still supplies every byte and path
-/// query, so module and asset reads stay live.
-#[derive(Clone, Copy)]
-struct Resolver<'a> {
-    fs: &'a dyn FileSystem,
-    manifests: &'a ManifestCache,
-}
-
-impl<'a> Resolver<'a> {
-    const fn new(fs: &'a dyn FileSystem, manifests: &'a ManifestCache) -> Self {
-        Self { fs, manifests }
-    }
-
-    const fn fs(self) -> &'a dyn FileSystem {
-        self.fs
-    }
-
-    fn resolve_path(
-        self,
-        specifier: &str,
-        from: &Path,
-    ) -> Result<PathBuf, thinpack_resolve::Error> {
-        self.manifests.resolve_path(specifier, from, self.fs)
-    }
-
-    fn resolve_path_with_conditions(
-        self,
-        specifier: &str,
-        from: &Path,
-        conditions: &Conditions,
-    ) -> Result<PathBuf, thinpack_resolve::Error> {
-        self.manifests
-            .resolve_path_with_conditions(specifier, from, self.fs, conditions)
-    }
-
-    fn format_of(self, path: &Path) -> Result<Format, thinpack_resolve::Error> {
-        self.manifests.format_of(path, self.fs)
-    }
-
-    fn package_type(self, path: &Path) -> Result<Option<bool>, thinpack_resolve::Error> {
-        self.manifests.package_type(path, self.fs)
-    }
-
-    fn optional_dependencies(self, path: &Path) -> Vec<String> {
-        self.manifests.optional_dependencies(path, self.fs)
-    }
-
-    fn declared_bin(
-        self,
-        manifest: &Path,
-        name: &str,
-    ) -> Result<Option<PathBuf>, thinpack_resolve::Error> {
-        self.manifests.declared_bin(manifest, name, self.fs)
     }
 }
 
@@ -715,7 +536,7 @@ fn record_builtin(
 /// is therefore not diagnosed against the manifest; `.ts` follows the `.js` rules.
 fn parser_dialect(
     path: &Path,
-    resolver: Resolver<'_>,
+    resolver: &Resolver<'_>,
 ) -> Result<(SourceType, Option<Format>), Error> {
     let extension = path.extension().and_then(|extension| extension.to_str());
     let source_type = match extension {
@@ -792,7 +613,7 @@ fn format_mismatch(
 struct WalkOutput {
     warnings: Vec<Warning>,
     data_files: BTreeSet<PathBuf>,
-    static_dirs: BTreeMap<PathBuf, StaticDir>,
+    static_dirs: StaticDirs,
     stripped: BTreeMap<PathBuf, String>,
 }
 
@@ -803,12 +624,396 @@ struct ParsedModule {
     bin_selections: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// How strongly the graph reaches a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    Optional,
+    Required,
+}
+
+/// A module first reached through an optional edge. Its resolution warnings are
+/// kept aside so a later required edge can replace them with the required ones.
+struct OptionalModule {
+    parsed: ParsedModule,
+    warnings: Vec<Warning>,
+}
+
+struct NoStaticDirs;
+
+impl StaticDirPolicy for NoStaticDirs {
+    fn expand(
+        &self,
+        _directory: &Path,
+        _filter: &StaticDir,
+        _data: bool,
+        _modules: bool,
+    ) -> io::Result<DirectoryExpansion> {
+        Ok(DirectoryExpansion::default())
+    }
+}
+
+/// One graph walk. It owns the frontier, reachability, diagnostics, and static
+/// directory expansion, so a directory discovered late joins the same walk
+/// instead of restarting analysis over the whole graph.
+struct AnalysisSession<'a, P: StaticDirPolicy> {
+    fs: &'a dyn FileSystem,
+    resolver: Resolver<'a>,
+    allow_missing: &'a BTreeSet<String>,
+    custom_conditions: &'a [String],
+    policy: &'a P,
+    pending: VecDeque<(PathBuf, Reach)>,
+    visited: BTreeMap<PathBuf, Reach>,
+    required: BTreeSet<PathBuf>,
+    /// Initial and discovered non-module roots, which join the result as data
+    /// after the walk instead of being parsed.
+    data_roots: BTreeSet<PathBuf>,
+    /// Files found by an enumerated directory; a file also reached as a module
+    /// stays out of `data_files`.
+    scanned_data: BTreeSet<PathBuf>,
+    expanded_data: BTreeSet<PathBuf>,
+    expanded_extensions: BTreeMap<PathBuf, BTreeSet<String>>,
+    skipped: BTreeSet<PathBuf>,
+    /// Parsed modules first reached through an optional edge. A later required
+    /// edge promotes the module from this cache instead of reading it again.
+    optional_modules: BTreeMap<PathBuf, OptionalModule>,
+    builtins: BTreeMap<String, BTreeSet<PathBuf>>,
+    formats: BTreeMap<PathBuf, Format>,
+    output: WalkOutput,
+}
+
+impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
+    fn new(
+        entry: &Path,
+        roots: &[PathBuf],
+        fs: &'a dyn FileSystem,
+        allow_missing: &'a BTreeSet<String>,
+        custom_conditions: &'a [String],
+        policy: &'a P,
+    ) -> Self {
+        let roots: BTreeSet<PathBuf> = roots.iter().cloned().collect();
+        let mut data_roots = BTreeSet::new();
+        let mut module_roots = Vec::new();
+        for root in roots {
+            if thinpack_resolve::is_javascript(&root) {
+                module_roots.push(root);
+            } else {
+                data_roots.insert(root);
+            }
+        }
+        // Required targets are queued in front of optional ones, so every root's
+        // non-optional closure is complete before any optional file is read.
+        let mut pending = VecDeque::with_capacity(module_roots.len() + 1);
+        pending.push_back((entry.to_path_buf(), Reach::Required));
+        pending.extend(module_roots.into_iter().map(|root| (root, Reach::Required)));
+        Self {
+            fs,
+            resolver: Resolver::new(fs),
+            allow_missing,
+            custom_conditions,
+            policy,
+            pending,
+            visited: BTreeMap::new(),
+            required: BTreeSet::new(),
+            data_roots,
+            scanned_data: BTreeSet::new(),
+            expanded_data: BTreeSet::new(),
+            expanded_extensions: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+            optional_modules: BTreeMap::new(),
+            builtins: BTreeMap::new(),
+            formats: BTreeMap::new(),
+            output: WalkOutput::default(),
+        }
+    }
+
+    fn analyze(mut self) -> Result<Analysis, Error> {
+        while let Some((path, reach)) = self.pending.pop_front() {
+            self.visit(path, reach)?;
+        }
+
+        let mut files: BTreeSet<PathBuf> = self.visited.into_keys().collect();
+        let mut required = self.required;
+        files.extend(self.data_roots.iter().cloned());
+        required.extend(self.data_roots);
+        let mut data_files = self.output.data_files;
+        data_files.extend(
+            self.scanned_data
+                .into_iter()
+                .filter(|path| !files.contains(path)),
+        );
+        let mut warnings = self.output.warnings;
+        warnings.extend(
+            self.optional_modules
+                .into_values()
+                .flat_map(|module| module.warnings),
+        );
+        warnings.sort();
+        warnings.dedup();
+        Ok(Analysis {
+            files: files.into_iter().collect(),
+            required,
+            manifests: self.resolver.manifests(),
+            builtins: self.builtins,
+            formats: self.formats,
+            data_files,
+            static_dirs: self.output.static_dirs.entries,
+            stripped: self.output.stripped,
+            warnings,
+        })
+    }
+
+    fn visit(&mut self, path: PathBuf, reach: Reach) -> Result<(), Error> {
+        match self.visited.get(&path).copied() {
+            Some(Reach::Optional) if reach == Reach::Required => {
+                self.visited.insert(path.clone(), Reach::Required);
+                self.required.insert(path.clone());
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+                {
+                    return Ok(());
+                }
+                let Some(module) = self.optional_modules.remove(&path) else {
+                    return Ok(());
+                };
+                return self.walk_dependencies(&path, &module.parsed, Reach::Required);
+            }
+            Some(_) => return Ok(()),
+            None => {}
+        }
+
+        self.visited.insert(path.clone(), reach);
+        if reach == Reach::Required {
+            self.required.insert(path.clone());
+        }
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            return Ok(());
+        }
+
+        let parsed = load_module(&path, self.fs, &self.resolver, &mut self.output)?;
+        let warnings = self.output.warnings.len();
+        self.walk_dependencies(&path, &parsed, reach)?;
+        if reach == Reach::Optional {
+            let warnings = self.output.warnings.split_off(warnings);
+            self.optional_modules
+                .insert(path, OptionalModule { parsed, warnings });
+        }
+        self.expand_static_dirs()
+    }
+
+    fn walk_dependencies(
+        &mut self,
+        path: &Path,
+        parsed: &ParsedModule,
+        reach: Reach,
+    ) -> Result<(), Error> {
+        let optional_subtree = reach == Reach::Optional;
+        if let Some(format) = parsed.detected {
+            self.formats.insert(path.to_path_buf(), format);
+        }
+        let optional_dependencies = self.resolver.optional_dependencies(path);
+        for ((specifier, is_import), usage) in &parsed.specifiers {
+            // A dependency listed in `optionalDependencies` is optional even when the
+            // request is unguarded, so a hoisted install the payload cannot reach is
+            // omitted with a warning instead of failing the pack. The inherited edge is
+            // deliberately excluded here: `record_builtin` decides whether to link an
+            // optional builtin from the reference itself.
+            let direct_optional = usage.optional
+                || is_dependency_metadata(specifier, *is_import)
+                || thinpack_resolve::is_optional_dependency(specifier, &optional_dependencies);
+            if record_builtin(
+                specifier,
+                direct_optional,
+                path,
+                &mut self.builtins,
+                &mut self.output.warnings,
+            )? {
+                continue;
+            }
+            // Every file under an optional edge is optional, however the file itself
+            // reaches its dependencies. Required targets are visited first, so a file
+            // also reachable by a required edge still fails the pack.
+            let optional_edge = optional_subtree || direct_optional;
+            let conditions = Conditions {
+                import: *is_import,
+                custom: self.custom_conditions.to_vec(),
+            };
+            let Some(resolved) = resolve_dependency(
+                specifier,
+                usage.with_optional(optional_edge),
+                path,
+                &self.resolver,
+                &conditions,
+                self.allow_missing,
+                &mut self.output.warnings,
+            )?
+            else {
+                continue;
+            };
+            // A resolve-only reference only locates the target, so its bytes join
+            // the payload without being parsed.
+            if usage.resolve_only {
+                if resolved
+                    .file_name()
+                    .is_some_and(|name| name == "package.json")
+                    && let Some(bins) = parsed.bin_selections.get(specifier)
+                {
+                    self.include_selected_bins(&resolved, bins, optional_edge)?;
+                }
+                self.output.data_files.insert(resolved);
+            } else if optional_edge {
+                self.queue_optional(resolved);
+            } else {
+                self.queue_required(resolved);
+            }
+        }
+        Ok(())
+    }
+
+    fn include_selected_bins(
+        &mut self,
+        manifest: &Path,
+        bins: &BTreeSet<String>,
+        optional: bool,
+    ) -> Result<(), Error> {
+        for bin in bins {
+            self.include_selected_bin(manifest, bin, optional)?;
+        }
+        Ok(())
+    }
+
+    /// Queue one executable target that a computed module load selected from a
+    /// resolved package manifest. The manifest can be resolved for its version
+    /// without selecting anything; only a literal `pkg.bin[name]` used as a module
+    /// target reaches this path.
+    fn include_selected_bin(
+        &mut self,
+        manifest: &Path,
+        name: &str,
+        optional: bool,
+    ) -> Result<(), Error> {
+        let bin = self
+            .resolver
+            .declared_bin(manifest, name)
+            .map_err(|error| Error::Format {
+                path: manifest.to_path_buf(),
+                message: error.to_string(),
+            })?;
+        let Some(bin) = bin else {
+            return Ok(());
+        };
+        if !self.fs.is_file(&bin) {
+            self.output.warnings.push(Warning {
+                message: format!(
+                    "{}: declared bin {} is missing; the app must handle the error",
+                    manifest.display(),
+                    bin.display()
+                ),
+                strict: false,
+            });
+            return Ok(());
+        }
+        if thinpack_resolve::is_javascript(&bin) {
+            if optional {
+                self.pending.push_back((bin, Reach::Optional));
+            } else {
+                self.pending.push_front((bin, Reach::Required));
+            }
+        } else {
+            self.output.data_files.insert(bin);
+        }
+        Ok(())
+    }
+
+    fn queue_required(&mut self, path: PathBuf) {
+        if self.visited.get(&path) == Some(&Reach::Required) {
+            return;
+        }
+        self.pending.push_front((path, Reach::Required));
+    }
+
+    fn queue_optional(&mut self, path: PathBuf) {
+        if self.visited.contains_key(&path) {
+            return;
+        }
+        self.pending.push_back((path, Reach::Optional));
+    }
+
+    fn expand_static_dirs(&mut self) -> Result<(), Error> {
+        let dirty = std::mem::take(&mut self.output.static_dirs.dirty);
+        for directory in dirty {
+            if self.skipped.contains(&directory) {
+                continue;
+            }
+            let Some(filter) = self.output.static_dirs.entries.get(&directory).cloned() else {
+                continue;
+            };
+            let collect_data = filter.is_enumerated() && !self.expanded_data.contains(&directory);
+            let extensions = filter.module_extensions().cloned();
+            let collect_modules = extensions.as_ref().is_some_and(|extensions| {
+                self.expanded_extensions
+                    .get(&directory)
+                    .is_none_or(|expanded| !extensions.is_subset(expanded))
+            });
+            if !collect_data && !collect_modules {
+                continue;
+            }
+
+            let expansion = self
+                .policy
+                .expand(&directory, &filter, collect_data, collect_modules)
+                .map_err(|error| Error::Scan {
+                    directory: directory.clone(),
+                    message: error.to_string(),
+                })?;
+            if let Some(reason) = expansion.skipped {
+                self.output.warnings.push(Warning {
+                    message: format!(
+                        "static directory {} {reason}; add it with --include",
+                        directory.display()
+                    ),
+                    strict: false,
+                });
+                self.skipped.insert(directory);
+                continue;
+            }
+            if collect_data {
+                self.expanded_data.insert(directory.clone());
+                self.scanned_data.extend(expansion.data);
+            }
+            if collect_modules {
+                if let Some(extensions) = extensions {
+                    self.expanded_extensions
+                        .entry(directory.clone())
+                        .or_default()
+                        .extend(extensions);
+                }
+                let mut modules = expansion.modules;
+                modules.sort();
+                modules.dedup();
+                for path in modules {
+                    if thinpack_resolve::is_javascript(&path) {
+                        self.queue_required(path);
+                    } else {
+                        self.data_roots.insert(path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn load_module(
     path: &Path,
-    resolver: Resolver<'_>,
+    fs: &dyn FileSystem,
+    resolver: &Resolver<'_>,
     output: &mut WalkOutput,
 ) -> Result<ParsedModule, Error> {
-    let bytes = resolver.fs().read(path).map_err(|error| Error::Read {
+    let bytes = fs.read(path).map_err(|error| Error::Read {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
@@ -817,13 +1022,14 @@ fn load_module(
         message: "module is not valid UTF-8".to_owned(),
     })?;
     let source = typescript::strip(path, source, &mut output.stripped)?;
-    parse_specifiers(&source, path, resolver, output)
+    parse_specifiers(&source, path, fs, resolver, output)
 }
 
 fn parse_specifiers(
     source: &str,
     path: &Path,
-    resolver: Resolver<'_>,
+    fs: &dyn FileSystem,
+    resolver: &Resolver<'_>,
     output: &mut WalkOutput,
 ) -> Result<ParsedModule, Error> {
     let allocator = Allocator::default();
@@ -901,6 +1107,7 @@ fn parse_specifiers(
         data_files: &mut output.data_files,
         static_dirs: &mut output.static_dirs,
         bin_selections: BTreeMap::new(),
+        fs,
         resolver,
     };
     collector.visit_program(&parsed.program);
@@ -1007,9 +1214,10 @@ struct SpecifierCollector<'a, 's> {
     dependencies_loaded: bool,
     warnings: &'s mut Vec<Warning>,
     data_files: &'s mut BTreeSet<PathBuf>,
-    static_dirs: &'s mut BTreeMap<PathBuf, StaticDir>,
+    static_dirs: &'s mut StaticDirs,
     bin_selections: BTreeMap<String, BTreeSet<String>>,
-    resolver: Resolver<'s>,
+    fs: &'s dyn FileSystem,
+    resolver: &'s Resolver<'s>,
 }
 
 impl<'a> SpecifierCollector<'a, '_> {
@@ -1349,7 +1557,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                 ) else {
                     continue;
                 };
-                if self.resolver.fs().is_file(&path) {
+                if self.fs.is_file(&path) {
                     self.record_asset(path);
                     found = true;
                 }
@@ -1377,13 +1585,14 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !self.dependencies_loaded {
             self.dependencies_loaded = true;
             for specifier in self.constants.specifiers.clone() {
-                let Some(path) = constants::dependency_file(&specifier, self.path, self.resolver)
+                let Some(path) =
+                    constants::dependency_file(&specifier, self.path, self.fs, self.resolver)
                 else {
                     continue;
                 };
                 self.dependency_constants
                     .entry(path.clone())
-                    .or_insert_with(|| constants::read(&path, self.resolver.fs()));
+                    .or_insert_with(|| constants::read(&path, self.fs));
             }
         }
         let mut values = BTreeSet::new();
@@ -1480,7 +1689,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     fn record_asset(&mut self, path: PathBuf) {
-        if self.resolver.fs().is_file(&path) {
+        if self.fs.is_file(&path) {
             self.data_files.insert(path);
         } else {
             self.warnings.push(Warning {
@@ -1651,7 +1860,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(path) = static_path::evaluate_rooted(expression, base, self.semantic) else {
             return;
         };
-        if thinpack_resolve::is_javascript(&path) && self.resolver.fs().is_file(&path) {
+        if thinpack_resolve::is_javascript(&path) && self.fs.is_file(&path) {
             let optional = self.try_depth > 0;
             self.worker_candidates
                 .entry(path)
@@ -1710,16 +1919,13 @@ impl<'a> SpecifierCollector<'a, '_> {
             else {
                 continue;
             };
-            if !self.resolver.fs().is_dir(&directory) {
+            if !self.fs.is_dir(&directory) {
                 continue;
             }
             let filter = extension.map_or_else(StaticDir::modules, |extension| {
                 StaticDir::extensions([extension])
             });
-            self.static_dirs
-                .entry(directory)
-                .and_modify(|existing| existing.merge(&filter))
-                .or_insert(filter);
+            self.static_dirs.record(directory, filter);
             found = true;
         }
         found
@@ -1738,11 +1944,8 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.record_constant_directory(call);
             return;
         };
-        if self.resolver.fs().is_dir(&path) {
-            self.static_dirs
-                .entry(path)
-                .and_modify(|filter| filter.merge(&StaticDir::enumerated()))
-                .or_insert_with(StaticDir::enumerated);
+        if self.fs.is_dir(&path) {
+            self.static_dirs.record(path, StaticDir::enumerated());
         }
     }
 
@@ -1764,11 +1967,8 @@ impl<'a> SpecifierCollector<'a, '_> {
                 ) else {
                     continue;
                 };
-                if self.resolver.fs().is_dir(&path) {
-                    self.static_dirs
-                        .entry(path)
-                        .and_modify(|filter| filter.merge(&StaticDir::enumerated()))
-                        .or_insert_with(StaticDir::enumerated);
+                if self.fs.is_dir(&path) {
+                    self.static_dirs.record(path, StaticDir::enumerated());
                     found = true;
                 }
             }
@@ -1855,7 +2055,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .join(name);
-        if self.resolver.fs().is_file(&path) {
+        if self.fs.is_file(&path) {
             self.data_files.insert(path);
         }
     }
@@ -1980,6 +2180,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::path::{Path, PathBuf};
@@ -2034,6 +2235,34 @@ mod tests {
                 .entry(path.to_path_buf())
                 .or_default() += 1;
             Ok(contents.clone().into_bytes())
+        }
+    }
+
+    struct MemoryDirectories<'a> {
+        fs: &'a MemoryFs,
+    }
+
+    impl StaticDirPolicy for MemoryDirectories<'_> {
+        fn expand(
+            &self,
+            directory: &Path,
+            filter: &StaticDir,
+            data: bool,
+            modules: bool,
+        ) -> io::Result<DirectoryExpansion> {
+            let mut expansion = DirectoryExpansion::default();
+            for path in self.fs.files.keys() {
+                if path.as_path() == directory || !path.starts_with(directory) {
+                    continue;
+                }
+                if data {
+                    expansion.data.push(path.clone());
+                }
+                if modules && filter.accepts(path) {
+                    expansion.modules.push(path.clone());
+                }
+            }
+            Ok(expansion)
         }
     }
 
@@ -3248,6 +3477,80 @@ mod tests {
         let filter = &analysis.static_dirs[Path::new("/app/plugins")];
         assert!(filter.is_enumerated());
         assert!(filter.accepts(Path::new("/app/plugins/plugin.cjs")));
+    }
+
+    #[test]
+    fn static_directory_roots_join_the_walk_and_promote_later_required_files() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/main.cjs",
+                "try { require('./plugins/modules/shared.cjs'); } catch {}\n\
+                 try { require('./plugins/scanner.cjs'); } catch {}\n",
+            ),
+            (
+                "/app/plugins/scanner.cjs",
+                "const name = process.argv[2];\nrequire('./modules/' + name + '.cjs');\n",
+            ),
+            (
+                "/app/plugins/modules/shared.cjs",
+                "const path = require('node:path');\n\
+                 const name = process.argv[2];\n\
+                 require.resolve('./missing.cjs');\n\
+                 require(path.join(__dirname, '../extra', name + '.cjs'));\n",
+            ),
+            ("/app/plugins/extra/helper.cjs", "module.exports = 42;\n"),
+        ]);
+        let directories = MemoryDirectories { fs: &fs };
+        let analysis = analyze_roots_with_directories(
+            Path::new("/app/main.cjs"),
+            &[],
+            &fs,
+            &BTreeSet::new(),
+            &[],
+            &directories,
+        )
+        .unwrap();
+
+        assert_eq!(
+            analysis.files,
+            vec![
+                PathBuf::from("/app/main.cjs"),
+                PathBuf::from("/app/plugins/extra/helper.cjs"),
+                PathBuf::from("/app/plugins/modules/shared.cjs"),
+                PathBuf::from("/app/plugins/scanner.cjs"),
+            ]
+        );
+        for path in [
+            "/app/main.cjs",
+            "/app/plugins/extra/helper.cjs",
+            "/app/plugins/modules/shared.cjs",
+        ] {
+            assert!(analysis.required.contains(Path::new(path)), "{path}");
+            assert_eq!(
+                fs.reads.borrow().get(Path::new(path)),
+                Some(&1),
+                "{path} was read more than once"
+            );
+        }
+        assert!(
+            !analysis
+                .required
+                .contains(Path::new("/app/plugins/scanner.cjs"))
+        );
+        assert_eq!(
+            fs.reads.borrow().get(Path::new("/app/plugins/scanner.cjs")),
+            Some(&1)
+        );
+        let [warning] = analysis.warnings.as_slice() else {
+            panic!("expected one warning, got {:?}", analysis.warnings);
+        };
+        assert!(
+            warning
+                .message
+                .contains("resolve-only target `./missing.cjs`"),
+            "{}",
+            warning.message
+        );
     }
 
     #[test]

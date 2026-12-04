@@ -1,6 +1,6 @@
 use std::fmt;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use thinpack_resolve::Format;
@@ -365,6 +365,39 @@ impl Pack {
     }
 }
 
+fn push_payload_prefix(
+    bytes: &mut Vec<u8>,
+    manifest: &Manifest,
+    blob_len: usize,
+    compression: Compression,
+) -> Result<(), Error> {
+    let blob_len =
+        u32::try_from(blob_len).map_err(|_| Error::Invalid("blob too large".to_owned()))?;
+    let manifest_bytes = manifest.encode()?;
+    let manifest_len = u32::try_from(manifest_bytes.len())
+        .map_err(|_| Error::Invalid("manifest too large".to_owned()))?;
+    bytes.push(compression as u8);
+    push_u32(bytes, manifest_len);
+    bytes.extend_from_slice(&manifest_bytes);
+    push_u32(bytes, blob_len);
+    Ok(())
+}
+
+fn trailer(payload_len: u64) -> [u8; TRAILER_LEN] {
+    let mut trailer = [0u8; TRAILER_LEN];
+    trailer[0..8].copy_from_slice(&payload_len.to_le_bytes());
+    trailer[8..16].copy_from_slice(&MAGIC.to_le_bytes());
+    trailer[16..20].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    trailer
+}
+
+/// The number of payload and artifact bytes a [`write_artifact`] call wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArtifactSize {
+    pub payload: u64,
+    pub total: u64,
+}
+
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when the blob or the encoded manifest does not fit
@@ -374,16 +407,8 @@ pub fn assemble(
     blob: &[u8],
     compression: Compression,
 ) -> Result<Vec<u8>, Error> {
-    let blob_len =
-        u32::try_from(blob.len()).map_err(|_| Error::Invalid("blob too large".to_owned()))?;
-    let manifest_bytes = manifest.encode()?;
-    let manifest_len = u32::try_from(manifest_bytes.len())
-        .map_err(|_| Error::Invalid("manifest too large".to_owned()))?;
-    let mut payload = Vec::with_capacity(1 + 4 + manifest_bytes.len() + 4 + blob.len());
-    payload.push(compression as u8);
-    push_u32(&mut payload, manifest_len);
-    payload.extend_from_slice(&manifest_bytes);
-    push_u32(&mut payload, blob_len);
+    let mut payload = Vec::with_capacity(64 + blob.len());
+    push_payload_prefix(&mut payload, manifest, blob.len(), compression)?;
     payload.extend_from_slice(blob);
     Ok(payload)
 }
@@ -400,12 +425,82 @@ pub fn append_to_binary(runtime: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error
         binary.push(0);
     }
     binary.extend_from_slice(payload);
-
-    binary.extend_from_slice(&payload_len.to_le_bytes());
-    binary.extend_from_slice(&MAGIC.to_le_bytes());
-    binary.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    binary.extend_from_slice(&0u32.to_le_bytes());
+    binary.extend_from_slice(&trailer(payload_len));
     Ok(binary)
+}
+
+/// Writes a runtime template, its payload and the trailer to `output` without
+/// buffering either file.
+///
+/// `output` may name the template itself, including through a symbolic or hard
+/// link: the template is read before its previous contents are replaced.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when the manifest or blob does not fit the payload
+/// format, or when a file cannot be opened, read, resized or written.
+pub fn write_artifact(
+    template: &Path,
+    manifest: &Manifest,
+    blob: &[u8],
+    compression: Compression,
+    output: &Path,
+) -> Result<ArtifactSize, Error> {
+    let mut prefix = Vec::new();
+    push_payload_prefix(&mut prefix, manifest, blob.len(), compression)?;
+    let payload_len = prefix
+        .len()
+        .checked_add(blob.len())
+        .and_then(|length| u64::try_from(length).ok())
+        .ok_or_else(|| Error::Invalid("payload too large".to_owned()))?;
+
+    let mut template_file = File::open(template).map_err(|error| {
+        Error::Invalid(format!(
+            "cannot open template {}: {error}",
+            template.display()
+        ))
+    })?;
+    let mut output_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(output)
+        .map_err(|error| {
+            Error::Invalid(format!("cannot open output {}: {error}", output.display()))
+        })?;
+
+    let source: &mut dyn Read = &mut template_file;
+    let template_len = std::io::copy(source, &mut output_file).map_err(|error| {
+        Error::Invalid(format!(
+            "cannot copy template {} to output {}: {error}",
+            template.display(),
+            output.display()
+        ))
+    })?;
+    let write_error = |error: std::io::Error| {
+        Error::Invalid(format!("cannot write output {}: {error}", output.display()))
+    };
+    output_file.set_len(template_len).map_err(write_error)?;
+
+    let padding = (8 - template_len % 8) % 8;
+    for _ in 0..padding {
+        output_file.write_all(&[0]).map_err(write_error)?;
+    }
+    output_file
+        .write_all(&prefix)
+        .and_then(|()| output_file.write_all(blob))
+        .and_then(|()| output_file.write_all(&trailer(payload_len)))
+        .map_err(write_error)?;
+
+    let total = template_len
+        .checked_add(padding)
+        .and_then(|total| total.checked_add(payload_len))
+        .and_then(|total| total.checked_add(TRAILER_LEN as u64))
+        .ok_or_else(|| Error::Invalid("artifact too large".to_owned()))?;
+    Ok(ArtifactSize {
+        payload: payload_len,
+        total,
+    })
 }
 
 /// # Errors

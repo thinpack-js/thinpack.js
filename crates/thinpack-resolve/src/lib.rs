@@ -2,15 +2,16 @@ mod json;
 
 mod package;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use package::Manifest;
+use package::{Live, Manifest, ManifestCache, Pass};
 
 pub use package::{
-    ManifestCache, declared_bin, declares_optional, is_optional_dependency, optional_dependencies,
-    package_name, package_type,
+    declared_bin, declares_optional, is_optional_dependency, optional_dependencies, package_name,
+    package_type,
 };
 
 pub trait FileSystem {
@@ -70,6 +71,102 @@ impl FileSystem for HostFs {
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
+    }
+}
+
+/// A resolver bound to one file system for a single build pass.
+///
+/// [`Resolver::new`] keeps parsed package manifests for the lifetime of the
+/// resolver and records every manifest whose bytes it read, so analysis carries
+/// exactly those files in the payload. Runtime entry points resolve through an
+/// internal pass that reads the live file system on every call and carries no
+/// cache.
+pub struct Resolver<'a> {
+    fs: &'a dyn FileSystem,
+    manifests: ManifestCache,
+}
+
+impl fmt::Debug for Resolver<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Resolver")
+            .field("manifests", &self.manifests)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Resolver<'a> {
+    /// Creates the per-pass resolver used by analysis and packing.
+    #[must_use]
+    pub fn new(fs: &'a dyn FileSystem) -> Self {
+        Self {
+            fs,
+            manifests: ManifestCache::default(),
+        }
+    }
+
+    /// The `package.json` paths this resolver read, in path order.
+    #[must_use]
+    pub fn manifests(&self) -> BTreeSet<PathBuf> {
+        self.manifests.manifests()
+    }
+
+    /// [`resolve_path`] through this pass's manifest reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`resolve_path`].
+    pub fn resolve_path(&self, specifier: &str, parent: &Path) -> Result<PathBuf, Error> {
+        self.resolve_path_with_conditions(specifier, parent, &Conditions::require())
+    }
+
+    /// [`resolve_path_with_conditions`] through this pass's manifest reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`resolve_path_with_conditions`].
+    pub fn resolve_path_with_conditions(
+        &self,
+        specifier: &str,
+        parent: &Path,
+        conditions: &Conditions,
+    ) -> Result<PathBuf, Error> {
+        let path = resolve_with(specifier, parent, None, self, conditions)?;
+        reject_native_addon(&path)?;
+        Ok(path)
+    }
+
+    /// [`format_of`] through this pass's manifest reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`format_of`].
+    pub fn format_of(&self, path: &Path) -> Result<Format, Error> {
+        format_of_in(path, self)
+    }
+
+    /// [`package_type`] through this pass's manifest reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`package_type`].
+    pub fn package_type(&self, path: &Path) -> Result<Option<bool>, Error> {
+        package::package_type_in(path, self)
+    }
+
+    /// [`optional_dependencies`] through this pass's manifest reuse.
+    #[must_use]
+    pub fn optional_dependencies(&self, path: &Path) -> Vec<String> {
+        package::optional_dependencies_in(path, self)
+    }
+
+    /// [`declared_bin`] through this pass's manifest reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`declared_bin`].
+    pub fn declared_bin(&self, manifest: &Path, name: &str) -> Result<Option<PathBuf>, Error> {
+        package::declared_bin_in(manifest, name, self)
     }
 }
 
@@ -186,46 +283,6 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The manifest source for one resolution call: either the live file system or a
-/// build pass that reuses parsed `package.json` values.
-///
-/// `CACHED` is a compile-time choice. Live resolution always reads the file
-/// system; only [`ManifestCache`] queries use the parsed-manifest cache.
-struct Session<'a, F: ?Sized, const CACHED: bool> {
-    fs: &'a F,
-    manifests: Option<&'a ManifestCache>,
-}
-
-impl<'a, F: FileSystem + ?Sized> Session<'a, F, false> {
-    const fn live(fs: &'a F) -> Self {
-        Self {
-            fs,
-            manifests: None,
-        }
-    }
-}
-
-impl<'a, F: FileSystem + ?Sized> Session<'a, F, true> {
-    const fn cached(fs: &'a F, manifests: &'a ManifestCache) -> Self {
-        Self {
-            fs,
-            manifests: Some(manifests),
-        }
-    }
-}
-
-impl<F: FileSystem + ?Sized, const CACHED: bool> Session<'_, F, CACHED> {
-    fn manifest(&self, path: &Path) -> Result<Manifest, Error> {
-        if CACHED {
-            self.manifests
-                .expect("a cached session carries its manifest cache")
-                .manifest_at(path, self.fs)
-        } else {
-            Manifest::read(path, self.fs)
-        }
-    }
-}
-
 /// # Errors
 ///
 /// Returns [`Error::NotFound`] when the specifier cannot be resolved, and the
@@ -246,9 +303,9 @@ pub fn resolve_with_conditions(
     fs: &impl FileSystem,
     conditions: &Conditions,
 ) -> Result<Resolved, Error> {
-    let session = Session::live(fs);
-    let path = resolve_with(specifier, parent, None, &session, conditions)?;
-    let format = format_of_in(&path, &session)?;
+    let pass = Live::new(fs);
+    let path = resolve_with(specifier, parent, None, &pass, conditions)?;
+    let format = format_of_in(&path, &pass)?;
     Ok(Resolved { path, format })
 }
 
@@ -270,9 +327,9 @@ pub fn resolve_from_paths(
     fs: &impl FileSystem,
     conditions: &Conditions,
 ) -> Result<Resolved, Error> {
-    let session = Session::live(fs);
-    let path = resolve_with(specifier, parent, Some(paths), &session, conditions)?;
-    let format = format_of_in(&path, &session)?;
+    let pass = Live::new(fs);
+    let path = resolve_with(specifier, parent, Some(paths), &pass, conditions)?;
+    let format = format_of_in(&path, &pass)?;
     Ok(Resolved { path, format })
 }
 
@@ -313,8 +370,8 @@ pub fn resolve_path_with_conditions(
     fs: &impl FileSystem,
     conditions: &Conditions,
 ) -> Result<PathBuf, Error> {
-    let session = Session::live(fs);
-    let path = resolve_with(specifier, parent, None, &session, conditions)?;
+    let pass = Live::new(fs);
+    let path = resolve_with(specifier, parent, None, &pass, conditions)?;
     reject_native_addon(&path)?;
     Ok(path)
 }
@@ -331,91 +388,6 @@ pub fn resolve_import_path(
     resolve_path_with_conditions(specifier, parent, fs, &Conditions::import())
 }
 
-impl ManifestCache {
-    /// An empty cache for one build pass.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// [`crate::resolve_path`] against the cache.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`crate::resolve_path`].
-    pub fn resolve_path<F: FileSystem + ?Sized>(
-        &self,
-        specifier: &str,
-        parent: &Path,
-        fs: &F,
-    ) -> Result<PathBuf, Error> {
-        self.resolve_path_with_conditions(specifier, parent, fs, &Conditions::require())
-    }
-
-    /// [`crate::resolve_path_with_conditions`] against the cache.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`crate::resolve_path_with_conditions`].
-    pub fn resolve_path_with_conditions<F: FileSystem + ?Sized>(
-        &self,
-        specifier: &str,
-        parent: &Path,
-        fs: &F,
-        conditions: &Conditions,
-    ) -> Result<PathBuf, Error> {
-        let session = Session::cached(fs, self);
-        let path = resolve_with(specifier, parent, None, &session, conditions)?;
-        reject_native_addon(&path)?;
-        Ok(path)
-    }
-
-    /// [`crate::format_of`] against the cache.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`crate::format_of`].
-    pub fn format_of<F: FileSystem + ?Sized>(&self, path: &Path, fs: &F) -> Result<Format, Error> {
-        format_of_in(path, &Session::cached(fs, self))
-    }
-
-    /// [`crate::package_type`] against the cache.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`crate::package_type`].
-    pub fn package_type<F: FileSystem + ?Sized>(
-        &self,
-        path: &Path,
-        fs: &F,
-    ) -> Result<Option<bool>, Error> {
-        self.package_type_at(path, fs)
-    }
-
-    /// [`crate::optional_dependencies`] against the cache.
-    pub fn optional_dependencies<F: FileSystem + ?Sized>(
-        &self,
-        path: &Path,
-        fs: &F,
-    ) -> Vec<String> {
-        self.optional_dependencies_at(path, fs)
-    }
-
-    /// [`crate::declared_bin`] against the cache.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`crate::declared_bin`].
-    pub fn declared_bin<F: FileSystem + ?Sized>(
-        &self,
-        manifest: &Path,
-        name: &str,
-        fs: &F,
-    ) -> Result<Option<PathBuf>, Error> {
-        self.declared_bin_at(manifest, name, fs)
-    }
-}
-
 fn reject_native_addon(path: &Path) -> Result<(), Error> {
     if path
         .extension()
@@ -428,21 +400,21 @@ fn reject_native_addon(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn resolve_with<F: FileSystem + ?Sized, const CACHED: bool>(
+fn resolve_with<P: Pass + ?Sized>(
     specifier: &str,
     parent: &Path,
     search: Option<&[PathBuf]>,
-    session: &Session<'_, F, CACHED>,
+    pass: &P,
     conditions: &Conditions,
 ) -> Result<PathBuf, Error> {
     if specifier.starts_with('#') {
-        return resolve_package_import(specifier, parent, session, conditions);
+        return resolve_package_import(specifier, parent, pass, conditions);
     }
     // A leading `/` is rooted on Unix and virtual `/app` paths on Windows are
     // not host-absolute (they have no drive), but they are still absolute
     // specifiers, not package names.
     if Path::new(specifier).is_absolute() || specifier.starts_with('/') {
-        return load_path(&normalize(Path::new(specifier)), session);
+        return load_path(&normalize(Path::new(specifier)), pass);
     }
     if matches!(specifier, "." | "..")
         || specifier.starts_with("./")
@@ -450,8 +422,8 @@ fn resolve_with<F: FileSystem + ?Sized, const CACHED: bool>(
     {
         if let Some(paths) = search {
             for path in paths {
-                match load_path(&path.join(specifier), session) {
-                    Ok(resolved) => return Ok(resolved),
+                match load_path(&path.join(specifier), pass) {
+                    Ok(path) => return Ok(path),
                     Err(Error::NotFound) => {}
                     Err(error) => return Err(error),
                 }
@@ -459,40 +431,34 @@ fn resolve_with<F: FileSystem + ?Sized, const CACHED: bool>(
             return Err(Error::NotFound);
         }
         let base = parent.parent().unwrap_or_else(|| Path::new("/"));
-        return load_path(&normalize(&base.join(specifier)), session);
+        return load_path(&normalize(&base.join(specifier)), pass);
     }
-    load_package(specifier, parent, search, session, conditions)
+    load_package(specifier, parent, search, pass, conditions)
 }
 
-fn resolve_package_import<F: FileSystem + ?Sized, const CACHED: bool>(
+fn resolve_package_import<P: Pass + ?Sized>(
     specifier: &str,
     parent: &Path,
-    session: &Session<'_, F, CACHED>,
+    pass: &P,
     conditions: &Conditions,
 ) -> Result<PathBuf, Error> {
     let mut directory = parent.parent().unwrap_or_else(|| Path::new("/"));
     loop {
         let manifest_path = directory.join("package.json");
-        if session.fs.is_file(&manifest_path) {
-            let manifest = session.manifest(&manifest_path)?;
+        if pass.fs().is_file(&manifest_path) {
+            let manifest = package::manifest_in(&manifest_path, pass)?;
             let Some(imports) = manifest.imports else {
                 return Err(Error::NotFound);
             };
             let target =
                 package::resolve_import(&imports, specifier, conditions).ok_or(Error::NotFound)?;
             if target.starts_with("./") {
-                return load_path(&normalize(&directory.join(target)), session);
+                return load_path(&normalize(&directory.join(target)), pass);
             }
             if target.starts_with("../") {
                 return Err(Error::NotFound);
             }
-            return resolve_with(
-                &target,
-                &directory.join("index.js"),
-                None,
-                session,
-                conditions,
-            );
+            return resolve_with(&target, &directory.join("index.js"), None, pass, conditions);
         }
         match directory.parent() {
             Some(next) => directory = next,
@@ -501,18 +467,18 @@ fn resolve_package_import<F: FileSystem + ?Sized, const CACHED: bool>(
     }
 }
 
-fn load_package<F: FileSystem + ?Sized, const CACHED: bool>(
+fn load_package<P: Pass + ?Sized>(
     specifier: &str,
     parent: &Path,
     search: Option<&[PathBuf]>,
-    session: &Session<'_, F, CACHED>,
+    pass: &P,
     conditions: &Conditions,
 ) -> Result<PathBuf, Error> {
     let (name, subpath) = split_package(specifier);
     let base = parent.parent().unwrap_or_else(|| Path::new("/"));
-    if let Some(directory) = package_self_reference(name, base, session)? {
-        let manifest = session.manifest(&directory.join("package.json"))?;
-        return resolve_package(&directory, &manifest, subpath, conditions, session);
+    if let Some(directory) = package_self_reference(name, base, pass)? {
+        let manifest = package::manifest_in(&directory.join("package.json"), pass)?;
+        return resolve_package(&directory, &manifest, subpath, conditions, pass);
     }
     let directories: Vec<PathBuf> = search.map_or_else(
         || node_module_paths(base),
@@ -525,11 +491,11 @@ fn load_package<F: FileSystem + ?Sized, const CACHED: bool>(
     );
     for directory in directories {
         let directory = directory.join(name);
-        if !session.fs.is_dir(&directory) {
+        if !pass.fs().is_dir(&directory) {
             continue;
         }
-        let manifest = session.manifest(&directory.join("package.json"))?;
-        let result = resolve_package(&directory, &manifest, subpath, conditions, session);
+        let manifest = package::manifest_in(&directory.join("package.json"), pass)?;
+        let result = resolve_package(&directory, &manifest, subpath, conditions, pass);
         // A legacy miss may fall through to the next explicit directory.
         if search.is_some() && manifest.exports.is_none() && matches!(result, Err(Error::NotFound))
         {
@@ -542,10 +508,10 @@ fn load_package<F: FileSystem + ?Sized, const CACHED: bool>(
 
 /// Node's package self-reference: the nearest package scope may import its own
 /// `name` through its `exports` map before `node_modules` is searched.
-fn package_self_reference<F: FileSystem + ?Sized, const CACHED: bool>(
+fn package_self_reference<P: Pass + ?Sized>(
     name: &str,
     base: &Path,
-    session: &Session<'_, F, CACHED>,
+    pass: &P,
 ) -> Result<Option<PathBuf>, Error> {
     for ancestor in base.ancestors() {
         if ancestor
@@ -555,8 +521,8 @@ fn package_self_reference<F: FileSystem + ?Sized, const CACHED: bool>(
             return Ok(None);
         }
         let manifest = ancestor.join("package.json");
-        if session.fs.is_file(&manifest) {
-            let manifest = session.manifest(&manifest)?;
+        if pass.fs().is_file(&manifest) {
+            let manifest = package::manifest_in(&manifest, pass)?;
             return Ok(
                 (manifest.name.as_deref() == Some(name) && manifest.exports.is_some())
                     .then(|| ancestor.to_path_buf()),
@@ -566,12 +532,12 @@ fn package_self_reference<F: FileSystem + ?Sized, const CACHED: bool>(
     Ok(None)
 }
 
-fn resolve_package<F: FileSystem + ?Sized, const CACHED: bool>(
+fn resolve_package<P: Pass + ?Sized>(
     directory: &Path,
     manifest: &Manifest,
     subpath: &str,
     conditions: &Conditions,
-    session: &Session<'_, F, CACHED>,
+    pass: &P,
 ) -> Result<PathBuf, Error> {
     if let Some(exports) = &manifest.exports {
         let target = package::resolve_subpath(exports, subpath, conditions).ok_or_else(|| {
@@ -580,19 +546,19 @@ fn resolve_package<F: FileSystem + ?Sized, const CACHED: bool>(
             }
         })?;
         let path = directory.join(target);
-        return load_file(&path, session).ok_or(Error::NotFound);
+        return load_file(&path, pass).ok_or(Error::NotFound);
     }
 
     if subpath.is_empty() {
         if let Some(main) = &manifest.main
-            && let Some(resolved) = load_file_or_directory(&directory.join(main), session)?
+            && let Some(path) = load_file_or_directory(&directory.join(main), pass)?
         {
-            return Ok(resolved);
+            return Ok(path);
         }
-        return load_index(directory, session).ok_or(Error::NotFound);
+        return load_index(directory, pass).ok_or(Error::NotFound);
     }
 
-    load_path(&directory.join(subpath), session)
+    load_path(&directory.join(subpath), pass)
 }
 
 fn split_package(specifier: &str) -> (&str, &str) {
@@ -612,69 +578,57 @@ fn split_package(specifier: &str) -> (&str, &str) {
     )
 }
 
-fn load_path<F: FileSystem + ?Sized, const CACHED: bool>(
-    path: &Path,
-    session: &Session<'_, F, CACHED>,
-) -> Result<PathBuf, Error> {
-    load_file_or_directory(path, session)?.ok_or(Error::NotFound)
+fn load_path<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<PathBuf, Error> {
+    load_file_or_directory(path, pass)?.ok_or(Error::NotFound)
 }
 
-fn load_file_or_directory<F: FileSystem + ?Sized, const CACHED: bool>(
+fn load_file_or_directory<P: Pass + ?Sized>(
     path: &Path,
-    session: &Session<'_, F, CACHED>,
+    pass: &P,
 ) -> Result<Option<PathBuf>, Error> {
     // `main` may point outside its directory; the runtime's virtual file system only
     // knows normalized paths, so normalize before looking the joined path up.
     let path = normalize(path);
-    if let Some(resolved) = load_file(&path, session) {
-        return Ok(Some(resolved));
+    if let Some(path) = load_file(&path, pass) {
+        return Ok(Some(path));
     }
-    if session.fs.is_dir(&path) {
-        return load_directory(&path, session);
+    if pass.fs().is_dir(&path) {
+        return load_directory(&path, pass);
     }
     Ok(None)
 }
 
-fn load_file<F: FileSystem + ?Sized, const CACHED: bool>(
-    path: &Path,
-    session: &Session<'_, F, CACHED>,
-) -> Option<PathBuf> {
+fn load_file<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathBuf> {
     // Export targets and `main` may carry `.` segments, and the payload's virtual
     // file system only knows normalized paths.
     let path = normalize(path);
-    if session.fs.is_file(&path) {
+    if pass.fs().is_file(&path) {
         return Some(path);
     }
 
     for extension in ["js", "json", "cjs", "mjs"] {
         let candidate = append_extension(&path, extension);
-        if session.fs.is_file(&candidate) {
+        if pass.fs().is_file(&candidate) {
             return Some(candidate);
         }
     }
     None
 }
 
-fn load_directory<F: FileSystem + ?Sized, const CACHED: bool>(
-    directory: &Path,
-    session: &Session<'_, F, CACHED>,
-) -> Result<Option<PathBuf>, Error> {
-    let manifest = session.manifest(&directory.join("package.json"))?;
+fn load_directory<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Result<Option<PathBuf>, Error> {
+    let manifest = package::manifest_in(&directory.join("package.json"), pass)?;
     if let Some(main) = &manifest.main
-        && let Some(resolved) = load_file_or_directory(&directory.join(main), session)?
+        && let Some(path) = load_file_or_directory(&directory.join(main), pass)?
     {
-        return Ok(Some(resolved));
+        return Ok(Some(path));
     }
-    Ok(load_index(directory, session))
+    Ok(load_index(directory, pass))
 }
 
-fn load_index<F: FileSystem + ?Sized, const CACHED: bool>(
-    directory: &Path,
-    session: &Session<'_, F, CACHED>,
-) -> Option<PathBuf> {
+fn load_index<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Option<PathBuf> {
     for name in ["index.js", "index.json"] {
         let path = directory.join(name);
-        if session.fs.is_file(&path) {
+        if pass.fs().is_file(&path) {
             return Some(normalize(&path));
         }
     }
@@ -730,14 +684,11 @@ pub fn is_under_node_modules(path: &Path) -> bool {
 /// Returns [`Error::Unsupported`] for native addons and the manifest errors
 /// raised while looking for the nearest `package.json`.
 pub fn format_of(path: &Path, fs: &impl FileSystem) -> Result<Format, Error> {
-    format_of_in(path, &Session::live(fs))
+    format_of_in(path, &Live::new(fs))
 }
 
-fn format_of_in<F: FileSystem + ?Sized, const CACHED: bool>(
-    path: &Path,
-    resolver: &Session<'_, F, CACHED>,
-) -> Result<Format, Error> {
-    if let Some(format) = resolver.fs.format_override(path) {
+fn format_of_in<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<Format, Error> {
+    if let Some(format) = pass.fs().format_override(path) {
         return Ok(format);
     }
     // TypeScript follows Node's extension rules: `.mts` and `.cts` fix the
@@ -751,7 +702,7 @@ fn format_of_in<F: FileSystem + ?Sized, const CACHED: bool>(
         }),
         _ => {
             let directory = path.parent().unwrap_or_else(|| Path::new("/"));
-            if package_is_module(directory, resolver)? {
+            if package_is_module(directory, pass)? {
                 Ok(Format::Esm)
             } else {
                 Ok(Format::CommonJs)
@@ -760,10 +711,7 @@ fn format_of_in<F: FileSystem + ?Sized, const CACHED: bool>(
     }
 }
 
-fn package_is_module<F: FileSystem + ?Sized, const CACHED: bool>(
-    directory: &Path,
-    resolver: &Session<'_, F, CACHED>,
-) -> Result<bool, Error> {
+fn package_is_module<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Result<bool, Error> {
     // Node's getPackageScopeConfig: the nearest package.json decides, even when it
     // has no `type`, and the walk stops at a node_modules boundary. The filesystem
     // root is still a package scope, as it is in Node.
@@ -775,8 +723,8 @@ fn package_is_module<F: FileSystem + ?Sized, const CACHED: bool>(
             return Ok(false);
         }
         let manifest = ancestor.join("package.json");
-        if resolver.fs.is_file(&manifest) {
-            return Ok(resolver.manifest(&manifest)?.is_module());
+        if pass.fs().is_file(&manifest) {
+            return Ok(package::manifest_in(&manifest, pass)?.is_module());
         }
     }
     Ok(false)
@@ -1045,74 +993,82 @@ mod tests {
             ),
             ("/app/node_modules/pkg/index.js", ""),
         ]);
-        let cache = ManifestCache::new();
+        let resolver = Resolver::new(&fs);
         let manifest = Path::new("/app/node_modules/pkg/package.json");
 
         assert_eq!(
-            cache
+            resolver
                 .resolve_path_with_conditions(
                     "pkg",
                     Path::new("/app/main.js"),
-                    &fs,
                     &Conditions::require()
                 )
                 .unwrap(),
             PathBuf::from("/app/node_modules/pkg/index.js")
         );
         assert_eq!(
-            cache.format_of(Path::new("/app/node_modules/pkg/index.js"), &fs),
+            resolver.format_of(Path::new("/app/node_modules/pkg/index.js")),
             Ok(Format::Esm)
         );
         assert_eq!(
-            cache.package_type(Path::new("/app/node_modules/pkg/index.js"), &fs),
+            resolver.package_type(Path::new("/app/node_modules/pkg/index.js")),
             Ok(Some(true))
         );
         assert_eq!(
-            cache.optional_dependencies(Path::new("/app/node_modules/pkg/index.js"), &fs),
+            resolver.optional_dependencies(Path::new("/app/node_modules/pkg/index.js")),
             vec!["native-helper".to_owned()]
         );
         assert_eq!(
-            cache.declared_bin(manifest, "tool", &fs).unwrap(),
+            resolver.declared_bin(manifest, "tool").unwrap(),
             Some(PathBuf::from("/app/node_modules/pkg/bin/tool.js"))
+        );
+        assert_eq!(
+            resolver.manifests(),
+            BTreeSet::from([manifest.to_path_buf()])
         );
         assert_eq!(fs.package_reads.get(), 1);
 
-        // A new pass sees the file system again instead of a process-wide cache.
-        let next = ManifestCache::new();
+        // A new pass reads the file system again instead of sharing a cache.
+        let next = Resolver::new(&fs);
         assert_eq!(
-            next.package_type(Path::new("/app/node_modules/pkg/index.js"), &fs),
+            next.package_type(Path::new("/app/node_modules/pkg/index.js")),
             Ok(Some(true))
         );
         assert_eq!(fs.package_reads.get(), 2);
     }
 
     #[test]
-    fn a_cached_invalid_manifest_keeps_the_parse_error() {
+    fn a_resolver_records_a_malformed_manifest_it_read() {
         let fs = CountingFs::new(&[
             ("/app/package.json", r#"{"type":"modules"}"#),
             ("/app/main.js", ""),
         ]);
-        let cache = ManifestCache::new();
+        let resolver = Resolver::new(&fs);
+        let manifest = Path::new("/app/package.json");
 
-        let error = cache
-            .package_type(Path::new("/app/main.js"), &fs)
+        let error = resolver
+            .package_type(Path::new("/app/main.js"))
             .unwrap_err();
         assert!(
             matches!(error, Error::InvalidPackage { .. }),
             "unexpected error: {error}"
         );
+        assert_eq!(
+            resolver.manifests(),
+            BTreeSet::from([manifest.to_path_buf()])
+        );
         assert_eq!(fs.package_reads.get(), 1);
 
-        // A failed parse is not cached, so the next query reports the same error
-        // instead of silently treating the manifest as absent.
-        let error = cache
-            .package_type(Path::new("/app/main.js"), &fs)
+        // A failed parse is not cached, so the next query reports the same error.
+        let error = resolver
+            .package_type(Path::new("/app/main.js"))
             .unwrap_err();
         assert!(
             matches!(error, Error::InvalidPackage { .. }),
             "unexpected error: {error}"
         );
         assert_eq!(fs.package_reads.get(), 2);
+        assert!(resolver.manifests().contains(manifest));
     }
 
     struct OverrideFs(MemoryFs);

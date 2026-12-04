@@ -103,7 +103,7 @@ pub(crate) fn write(
     manifest: &Manifest,
     blob: &[u8],
     output: &Path,
-) -> Result<(usize, usize), Box<dyn Error>> {
+) -> Result<(u64, u64), Box<dyn Error>> {
     let mut compressed = Vec::new();
     brotli::enc::BrotliCompress(
         &mut Cursor::new(blob),
@@ -116,13 +116,16 @@ pub(crate) fn write(
     )
     .map_err(|error| format!("brotli: {error}"))?;
 
-    let payload = thinpack_pack::assemble(manifest, &compressed, Compression::Brotli)?;
-    let runtime = fs::read(template).map_err(|error| format!("{}: {error}", template.display()))?;
-    let binary = thinpack_pack::append_to_binary(&runtime, &payload)?;
-    fs::write(output, &binary).map_err(|error| format!("{}: {error}", output.display()))?;
+    let written = thinpack_pack::write_artifact(
+        template,
+        manifest,
+        &compressed,
+        Compression::Brotli,
+        output,
+    )?;
 
     copy_permissions(template, output)?;
-    Ok((payload.len(), binary.len()))
+    Ok((written.payload, written.total))
 }
 
 /// Carries the template's executable bit over to the artifact.
