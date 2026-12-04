@@ -23,6 +23,66 @@ mod unix {
     static EXECUTABLE_FIXTURES: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn packing_over_existing_files_and_template_aliases_preserves_artifact_bytes() {
+        let directory = TempDir::new("artifact-output-paths");
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "console.log('hello');").unwrap();
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+        let pack = |template: &Path, output: &Path| {
+            let result = run_pack(
+                cli,
+                root,
+                &entry,
+                &[
+                    "--template",
+                    template.to_str().unwrap(),
+                    "-o",
+                    output.to_str().unwrap(),
+                ],
+            );
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            fs::read(output).unwrap()
+        };
+
+        let template = fake_template(&root.join("runtime"), env!("CARGO_PKG_VERSION"));
+        let original = fs::read(&template).unwrap();
+        let expected = pack(&template, &root.join("reference"));
+        let existing = root.join("existing");
+        fs::write(&existing, vec![0; expected.len() + 4096]).unwrap();
+        assert_eq!(pack(&template, &existing), expected);
+
+        for alias in ["same", "hard", "sym"] {
+            let template = fake_template(
+                &root.join(format!("runtime-{alias}")),
+                env!("CARGO_PKG_VERSION"),
+            );
+            let output = root.join(alias);
+            let output = match alias {
+                "hard" => {
+                    fs::hard_link(&template, &output).unwrap();
+                    output
+                }
+                "sym" => {
+                    std::os::unix::fs::symlink(&template, &output).unwrap();
+                    output
+                }
+                _ => template.clone(),
+            };
+            assert_eq!(pack(&template, &output), expected, "{alias}");
+            assert_eq!(fs::read(&template).unwrap(), expected, "{alias}");
+            if alias == "sym" {
+                assert_eq!(fs::read_link(&output).unwrap(), template);
+            }
+        }
+        assert_eq!(fs::read(&template).unwrap(), original);
+    }
+
+    #[test]
     fn cjs_top_level_return_can_be_packed() {
         let directory = TempDir::new("cjs-top-level-return");
         let entry = directory.path().join("main.cjs");
