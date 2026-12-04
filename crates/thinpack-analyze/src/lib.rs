@@ -3078,6 +3078,63 @@ mod tests {
     }
 
     #[test]
+    fn records_assets_named_by_relative_module_urls() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/cases/url.mjs",
+                "import fs from 'node:fs';\n\
+                 import { URL as NodeURL } from 'node:url';\n\
+                 fs.readFileSync(new URL('./data.json', import.meta.url), 'utf8');\n\
+                 const text = new URL('./text.txt', import.meta.url);\n\
+                 fs.readFileSync(text, 'utf8');\n\
+                 const imported = new NodeURL('./imported.txt', import.meta.url);\n\
+                 fs.readFileSync(imported, 'utf8');\n",
+            ),
+            ("/app/cases/data.json", "{}\n"),
+            ("/app/cases/text.txt", "text\n"),
+            ("/app/cases/imported.txt", "imported\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/cases/url.mjs"), &fs).unwrap();
+        assert_eq!(
+            analysis.data_files,
+            BTreeSet::from([
+                PathBuf::from("/app/cases/data.json"),
+                PathBuf::from("/app/cases/imported.txt"),
+                PathBuf::from("/app/cases/text.txt"),
+            ])
+        );
+    }
+
+    #[test]
+    fn does_not_infer_assets_from_unproved_module_urls() {
+        let source = |body: &str| {
+            MemoryFs::new(&[
+                ("/app/main.mjs", body),
+                ("/app/data.json", "{}\n"),
+                ("/app/other.json", "{}\n"),
+            ])
+        };
+        for body in [
+            "import fs from 'node:fs';\nconst URL = class {};\nconst data = new URL('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+            "import fs from 'node:fs';\nconst Resource = URL;\nconst data = new Resource('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+            "import fs from 'node:fs';\nglobalThis.URL = function () { return '/app/other.json'; };\nconst data = new URL('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+            "import fs from 'node:fs';\nURL = function () { return '/app/other.json'; };\nconst data = new URL('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+            "import fs from 'node:fs';\nimport.meta.url = '/app/other.json';\nconst data = new URL('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+            "import fs from 'node:fs';\nconst name = process.argv[2];\nfs.readFileSync(new URL(name, import.meta.url));\n",
+            "import fs from 'node:fs';\nfs.readFileSync(new URL('file:///app/data.json'));\n",
+            "const data = new URL('./data.json', import.meta.url);\nconsole.log(data);\n",
+            "import fs from 'node:fs';\nlet data = new URL('./data.json', import.meta.url);\ndata = new URL('./other.json', import.meta.url);\nfs.readFileSync(data);\n",
+        ] {
+            let analysis = analyze(Path::new("/app/main.mjs"), &source(body)).unwrap();
+            assert!(
+                analysis.data_files.is_empty(),
+                "{body}: {:?}",
+                analysis.data_files
+            );
+        }
+    }
+
+    #[test]
     fn records_a_declaration_file_named_beside_a_module() {
         let fs = MemoryFs::new(&[
             (

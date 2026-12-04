@@ -1,10 +1,10 @@
-//! Evaluation of `__dirname`-rooted path expressions.
+//! Evaluation of filesystem paths built from `__dirname` or a module URL.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use oxc_ast::AstKind;
-use oxc_ast::ast::{BinaryExpression, BinaryOperator, CallExpression, Expression};
+use oxc_ast::ast::{BinaryExpression, BinaryOperator, CallExpression, Expression, NewExpression};
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{Semantic, SymbolId};
 use oxc_span::GetSpan;
@@ -13,9 +13,9 @@ use thinpack_resolve::normalize;
 use crate::require;
 
 /// Evaluate a path expression rooted at `__dirname` (`path.join`, `path.resolve`,
-/// `join`, `resolve`, or `__dirname + "..."`). Only literal segments and bindings
-/// assigned once to one of them are accepted, so arbitrary dynamic paths are left
-/// alone.
+/// `join`, `resolve`, `__dirname + "..."`, or a relative `new URL`). Only literal
+/// segments and bindings assigned once to one of them are accepted, so arbitrary
+/// dynamic paths are left alone.
 ///
 /// A relative result is anchored at `base`, the directory of the module that reads
 /// the asset.
@@ -43,6 +43,7 @@ pub(super) fn evaluate_with_member<'a>(
         semantic,
         &BTreeMap::new(),
         Some(Member { property, value }),
+        false,
     )
 }
 
@@ -55,7 +56,7 @@ pub(super) fn evaluate_with_bindings<'a>(
     semantic: &Semantic<'a>,
     bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
 ) -> Option<PathBuf> {
-    evaluate_with_bindings_member(expression, base, semantic, bindings, None)
+    evaluate_with_bindings_member(expression, base, semantic, bindings, None, true)
 }
 
 fn evaluate_with_bindings_member<'a>(
@@ -64,6 +65,7 @@ fn evaluate_with_bindings_member<'a>(
     semantic: &Semantic<'a>,
     bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
     member: Option<Member<'_>>,
+    allow_url: bool,
 ) -> Option<PathBuf> {
     let value = path_value(
         expression,
@@ -72,6 +74,7 @@ fn evaluate_with_bindings_member<'a>(
         bindings,
         &mut BTreeSet::new(),
         member,
+        allow_url,
     )?;
     Some(normalize(&if value.path.is_absolute() {
         value.path
@@ -96,6 +99,7 @@ pub(super) fn evaluate_rooted<'a>(
         &BTreeMap::new(),
         &mut BTreeSet::new(),
         None,
+        false,
     )?;
     (value.rooted && value.path.has_root()).then(|| normalize(&value.path))
 }
@@ -164,6 +168,7 @@ pub(super) fn module_directory<'a>(
             &BTreeMap::new(),
             &mut BTreeSet::new(),
             None,
+            false,
         ) {
             arguments.push(value);
             continue;
@@ -218,6 +223,7 @@ fn binary_directory<'a>(
         &BTreeMap::new(),
         &mut BTreeSet::new(),
         None,
+        false,
     )
     .is_some()
     {
@@ -234,6 +240,7 @@ fn binary_directory<'a>(
         &BTreeMap::new(),
         &mut BTreeSet::new(),
         None,
+        false,
     )?;
     if !value.rooted && !value.path.starts_with(".") {
         return None;
@@ -329,6 +336,7 @@ fn path_value<'a>(
     bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
     resolving: &mut BTreeSet<SymbolId>,
     member: Option<Member<'_>>,
+    allow_url: bool,
 ) -> Option<Value> {
     match expression.without_parentheses() {
         Expression::Identifier(identifier) if identifier.name == "__dirname" => Some(Value {
@@ -340,13 +348,16 @@ fn path_value<'a>(
         Expression::Identifier(identifier) => {
             let symbol = require::referenced_symbol(identifier, semantic.scoping())?;
             if let Some(bound) = bindings.get(&symbol) {
-                return path_value(bound, base, semantic, bindings, resolving, member);
+                return path_value(
+                    bound, base, semantic, bindings, resolving, member, allow_url,
+                );
             }
             if !resolving.insert(symbol) {
                 return None;
             }
-            let value = require::initializer(symbol, semantic)
-                .and_then(|init| path_value(init, base, semantic, bindings, resolving, member));
+            let value = require::initializer(symbol, semantic).and_then(|init| {
+                path_value(init, base, semantic, bindings, resolving, member, allow_url)
+            });
             resolving.remove(&symbol);
             value
         }
@@ -357,8 +368,24 @@ fn path_value<'a>(
         }),
         Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
             // String concatenation, so an absolute right operand never resets.
-            let left = path_value(&binary.left, base, semantic, bindings, resolving, member)?;
-            let right = path_value(&binary.right, base, semantic, bindings, resolving, member)?;
+            let left = path_value(
+                &binary.left,
+                base,
+                semantic,
+                bindings,
+                resolving,
+                member,
+                false,
+            )?;
+            let right = path_value(
+                &binary.right,
+                base,
+                semantic,
+                bindings,
+                resolving,
+                member,
+                false,
+            )?;
             let rooted = left.rooted || (left.path.as_os_str().is_empty() && right.rooted);
             let mut value = left.path.into_os_string();
             value.push(right.path);
@@ -377,11 +404,51 @@ fn path_value<'a>(
             let rooted = path.has_root();
             Some(Value { path, rooted })
         }
+        Expression::NewExpression(expression) if allow_url => {
+            url_path(expression, base, semantic).map(|path| Value { path, rooted: true })
+        }
         Expression::CallExpression(call) => {
             call_value(call, base, semantic, bindings, resolving, member)
         }
         _ => None,
     }
+}
+
+/// The path a `new URL(<relative literal>, import.meta.url)` expression names.
+///
+/// The constructor has to be the unmodified global or the immutable named import
+/// from `url`, and this module's URL has to stay its own. The literal is then
+/// resolved like the worker entry resolver: an absolute URL, a query, a fragment,
+/// an encoded segment, or a computed value needs URL evaluation the analyzer does
+/// not do.
+fn url_path<'a>(
+    expression: &'a NewExpression<'a>,
+    base: &Path,
+    semantic: &Semantic<'a>,
+) -> Option<PathBuf> {
+    if !require::is_url_constructor(&expression.callee, semantic)
+        || !require::importer_url_is_stable(semantic)
+        || !expression
+            .arguments
+            .get(1)
+            .and_then(|argument| argument.as_expression())
+            .is_some_and(|argument| require::is_import_meta_url(argument))
+    {
+        return None;
+    }
+    let target = match expression
+        .arguments
+        .first()?
+        .as_expression()?
+        .without_parentheses()
+    {
+        Expression::StringLiteral(literal) => literal.value.as_str()?,
+        Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
+            template.quasis.first()?.value.cooked?.as_str()?
+        }
+        _ => return None,
+    };
+    crate::worker::relative_path_from(target, base)
 }
 
 fn call_value<'a>(
@@ -411,6 +478,7 @@ fn call_value<'a>(
                 bindings,
                 resolving,
                 member,
+                false,
             )
         })
         .collect::<Option<Vec<_>>>()?;
@@ -504,6 +572,7 @@ pub(super) fn unresolved_member_properties<'a>(
                 &BTreeMap::new(),
                 &mut BTreeSet::new(),
                 None,
+                false,
             )
             .is_none()
             {

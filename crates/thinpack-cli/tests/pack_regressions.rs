@@ -1216,6 +1216,67 @@ mod unix {
     }
 
     #[test]
+    fn relative_module_url_assets_are_packed() {
+        let directory = TempDir::new("module-url-assets");
+        fs::write(
+            directory.path().join("package.json"),
+            r#"{ "name": "module-url-assets", "type": "module" }"#,
+        )
+        .expect("write package manifest");
+        let cases = directory.path().join("cases");
+        fs::create_dir(&cases).expect("create cases directory");
+        let entry = cases.join("url.mjs");
+        fs::write(
+            &entry,
+            r"
+import fs from 'node:fs';
+
+fs.readFileSync(new URL('./direct.json', import.meta.url), 'utf8');
+const aliased = new URL('./aliased.json', import.meta.url);
+fs.readFileSync(aliased, 'utf8');
+",
+        )
+        .expect("write entry reading module URL assets");
+        fs::write(cases.join("direct.json"), "{\"direct\":true}\n").expect("write direct asset");
+        fs::write(cases.join("aliased.json"), "{\"aliased\":true}\n").expect("write aliased asset");
+
+        let template = fake_template(
+            &directory.path().join("thinpack-rt"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            directory.path(),
+            &entry,
+            &[
+                "--template",
+                template.to_str().expect("template path is UTF-8"),
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let files = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>();
+        for expected in ["/app/cases/direct.json", "/app/cases/aliased.json"] {
+            assert!(files.contains(&expected), "{expected} missing: {files:?}");
+        }
+    }
+
+    #[test]
     fn a_named_worker_url_packs_the_worker_and_ignores_a_writable_url() {
         let directory = TempDir::new("named-worker-url");
         fs::write(
