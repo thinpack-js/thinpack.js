@@ -69,12 +69,12 @@ pub(super) fn entry<'a>(
     relative_path(target, module)
 }
 
-/// The path a relative URL path names from the module at `module`.
+/// The path a relative URL path names from the directory at `base`.
 ///
 /// An absolute URL, an encoded segment, a query, a fragment, or whitespace the
 /// parser strips would need URL evaluation the analyzer does not do; a path join
 /// reproduces the remaining literals exactly.
-fn relative_path(literal: &str, module: &Path) -> Option<PathBuf> {
+pub(super) fn relative_path_from(literal: &str, base: &Path) -> Option<PathBuf> {
     if literal.starts_with('/')
         || literal.ends_with('/')
         || literal.trim() != literal
@@ -91,12 +91,12 @@ fn relative_path(literal: &str, module: &Path) -> Option<PathBuf> {
     if matches!(literal.rsplit('/').next(), Some("." | "..")) {
         return None;
     }
-    Some(normalize(
-        &module
-            .parent()
-            .unwrap_or_else(|| Path::new("/"))
-            .join(relative),
-    ))
+    Some(normalize(&base.join(relative)))
+}
+
+/// [`relative_path_from`] for a URL based at the module file `module`.
+fn relative_path(literal: &str, module: &Path) -> Option<PathBuf> {
+    relative_path_from(literal, module.parent().unwrap_or_else(|| Path::new("/")))
 }
 
 /// Whether the `Worker` options leave the first argument a filename.

@@ -66,6 +66,55 @@ pub(super) fn named_import(
             .is_some_and(|module| modules.contains(&module))
 }
 
+/// Whether `expression` is a `URL` constructor the analyzer can trust.
+///
+/// The global `URL` is ordinary writable state, so a bare `URL` only proves the
+/// constructor while this module never writes it. A named import from `url` is
+/// immutable and stays valid even when the global is replaced.
+pub(super) fn is_url_constructor(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    if named_import(expression, semantic, "URL", &["url", "node:url"]) {
+        return true;
+    }
+    let Some(identifier) = expression.without_parentheses().get_identifier_reference() else {
+        return false;
+    };
+    identifier.name == "URL"
+        && identifier.is_global_reference(semantic.scoping())
+        && global_url_is_stable(semantic)
+}
+
+/// Whether this module leaves the global `URL` constructor untouched.
+fn global_url_is_stable(semantic: &Semantic<'_>) -> bool {
+    let scoping = semantic.scoping();
+    let url_is_read_only =
+        scoping
+            .root_unresolved_references()
+            .get("URL")
+            .is_none_or(|references| {
+                references
+                    .iter()
+                    .all(|&id| !scoping.get_reference(id).is_write())
+            });
+    let global_url_is_read_only = scoping
+        .root_unresolved_references()
+        .get("globalThis")
+        .is_none_or(|references| {
+            references.iter().all(|&id| {
+                let reference = scoping.get_reference(id);
+                if !reference.flags().is_member_write_target() {
+                    return true;
+                }
+                let AstKind::StaticMemberExpression(member) =
+                    semantic.nodes().parent_kind(reference.node_id())
+                else {
+                    return true;
+                };
+                member.property.name != "URL"
+            })
+        });
+    url_is_read_only && global_url_is_read_only
+}
+
 /// The argument index a `Function`-built import factory reads its specifier from.
 ///
 /// `new Function("module", "return import(module)")` creates a function that imports
