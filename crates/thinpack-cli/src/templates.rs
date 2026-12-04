@@ -461,6 +461,15 @@ pub(crate) fn resolve_packed_template(
     target: &thinpack_pack::Template,
     required: &[String],
 ) -> Result<ResolvedTemplate, Box<dyn Error>> {
+    let version = env!("CARGO_PKG_VERSION");
+    if target.version != version {
+        return Err(format!(
+            "{} was packed by thinpack {}; use the matching thinpack CLI instead of {version}",
+            packed.display(),
+            target.version
+        )
+        .into());
+    }
     if let Some(template) = template {
         let info = inspect(template)?;
         info.validate_target(template, target, required)?;
