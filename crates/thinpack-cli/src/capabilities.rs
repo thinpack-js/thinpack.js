@@ -1,8 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use thinpack_analyze::{Analysis, StaticDir};
+use thinpack_analyze::{
+    Analysis, DirectoryExpansion, StaticDir, StaticDirPolicy, analyze_roots_with_directories,
+};
 use thinpack_caps::Module;
 
 use thinpack_resolve::normalize;
@@ -30,7 +32,15 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed, B
     conditions.sort_unstable();
     conditions.dedup();
     let included = expand_includes(&root, &options.include)?;
-    let mut analysis = analyze_graph(&entry, &root, &included, &allow_missing, &conditions)?;
+    let directories = ProjectDirectories { root: &root };
+    let mut analysis = analyze_roots_with_directories(
+        &entry,
+        &included,
+        &thinpack_resolve::HostFs,
+        &allow_missing,
+        &conditions,
+        &directories,
+    )?;
     if pack {
         // A module outside the root cannot be reached from the payload. Pack leaves
         // optional ones out; the warning belongs with the other optional warnings so
@@ -67,79 +77,40 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed, B
     })
 }
 
-/// Analyze the entry and explicit include roots, expanding every
-/// package-relative directory the graph scans. An `fs.readdir` enumeration packs
-/// the entries as data; a computed module load packs its candidates as module
-/// roots. A directory can be both. A directory can contain a module that scans
-/// another directory, so repeat until no new module candidate appears.
-fn analyze_graph(
-    entry: &Path,
-    root: &Path,
-    includes: &[PathBuf],
-    allow_missing: &BTreeSet<String>,
-    conditions: &[String],
-) -> Result<Analysis, Box<dyn Error>> {
-    let mut includes = includes.to_vec();
-    let mut data_files = BTreeSet::new();
-    let mut expanded_data = BTreeSet::new();
-    let mut expanded_modules = BTreeSet::new();
-    let mut skipped = BTreeMap::new();
-    loop {
-        let mut analysis = thinpack_analyze::analyze_roots_with(
-            entry,
-            &includes,
-            &thinpack_resolve::HostFs,
-            allow_missing,
-            conditions,
-        )?;
-        let mut discovered = Vec::new();
-        for (directory, filter) in &analysis.static_dirs {
-            let directory = normalize(directory);
-            // The payload is rooted at the project, so a directory above it cannot
-            // be reached from `/app`. Leave it to the host.
-            if !directory.starts_with(root) {
-                skipped.insert(directory, "is outside the project root");
-                continue;
-            }
-            if !expandable_scan(root, &directory) {
-                skipped.insert(
-                    directory,
-                    "is the project root, a package root, node_modules, or a symlink",
-                );
-                continue;
-            }
-            if filter.is_enumerated() && expanded_data.insert(directory.clone()) {
-                let mut entries = Vec::new();
-                collect_files(&directory, false, None, &mut entries)?;
-                data_files.extend(entries);
-            }
-            if let Some(extensions) = filter.module_extensions()
-                && expanded_modules.insert((directory.clone(), extensions.clone()))
-            {
-                collect_files(&directory, false, Some(filter), &mut discovered)?;
-            }
+/// The project's policy for directories the graph discovers. The payload is
+/// rooted at the project, so a directory outside it or above a bounded scan
+/// boundary stays with the host. An implicit scan never follows a link.
+struct ProjectDirectories<'a> {
+    root: &'a Path,
+}
+
+impl StaticDirPolicy for ProjectDirectories<'_> {
+    fn expand(
+        &self,
+        directory: &Path,
+        filter: &StaticDir,
+        data: bool,
+        modules: bool,
+    ) -> std::io::Result<DirectoryExpansion> {
+        let directory = normalize(directory);
+        // The payload is rooted at the project, so a directory above it cannot
+        // be reached from `/app`. Leave it to the host.
+        if !directory.starts_with(self.root) {
+            return Ok(DirectoryExpansion::skipped("is outside the project root"));
         }
-        if discovered.is_empty() {
-            for (directory, reason) in skipped {
-                analysis.warnings.push(thinpack_analyze::Warning {
-                    message: format!(
-                        "static directory {} {reason}; add it with --include",
-                        directory.display()
-                    ),
-                    strict: false,
-                });
-            }
-            for path in data_files {
-                if !analysis.files.contains(&path) {
-                    analysis.data_files.insert(path);
-                }
-            }
-            analysis.warnings.sort();
-            return Ok(analysis);
+        if !expandable_scan(self.root, &directory) {
+            return Ok(DirectoryExpansion::skipped(
+                "is the project root, a package root, node_modules, or a symlink",
+            ));
         }
-        includes.extend(discovered);
-        includes.sort();
-        includes.dedup();
+        let mut expansion = DirectoryExpansion::default();
+        if data {
+            collect_files(&directory, false, None, &mut expansion.data)?;
+        }
+        if modules {
+            collect_files(&directory, false, Some(filter), &mut expansion.modules)?;
+        }
+        Ok(expansion)
     }
 }
 
@@ -213,7 +184,7 @@ fn collect_files(
     follow_links: bool,
     filter: Option<&StaticDir>,
     files: &mut Vec<PathBuf>,
-) -> Result<(), Box<dyn Error>> {
+) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
