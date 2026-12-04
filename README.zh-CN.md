@@ -32,7 +32,7 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 ./hello
 ```
 
-Windows x64 用户，请下载并解压[对应的发布包](https://github.com/thinpack-js/thinpack.js/releases/latest)（默认 QuickJS 请选择 `thinpack-<version>-x86_64-pc-windows-msvc.tar.gz`，若列表被折叠请点击底部的 **Show all assets** 展开，避免误下载体积更大的 `-v8-` 包），然后在解压目录中运行：
+Windows x64 用户，请下载并解压[对应的发布包](https://github.com/thinpack-js/thinpack.js/releases/latest)，然后在解压目录中运行：
 
 ```powershell
 'console.log("Hello from Thinpack!")' | Set-Content -Encoding Ascii hello.js
@@ -46,7 +46,7 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 
 一行 `console.log("hello")` 在 [Linux x64 CI](https://github.com/thinpack-js/thinpack.js/actions/runs/45758437086) 上用 QuickJS 和 `--rebuild` 打包后为 **4.03 MiB**（4,230,361 字节）。这是包含运行时的独立可执行文件。
 
-在 [Linux x64 基准测试](docs/benchmarks.md)中，同一个 `tsc` 用 Thinpack 打包后为 **9.0 MiB**，用 Bun `--compile` 打包后为 **109.6 MiB**。Thinpack 使用 QuickJS，配合 `--rebuild` 只链接所需的内置模块；预构建发行版为了开箱即用内置了全部 43 个模块（按系统与后端约 7.5–11.6 MiB，如 macOS arm64 QuickJS 开箱 `hello.js` 为 `9.43 MiB`、JSC 为 `7.54 MiB`），且 QuickJS 会以 4–8 倍较慢的冷启动换取更小的体积（需要更快启动可切 `--backend v8`）。
+在 [Linux x64 基准测试](docs/benchmarks.md)中，同一个 `tsc` 用 Thinpack 打包后为 **9.0 MiB**，用 Bun `--compile` 打包后为 **109.6 MiB**。Thinpack 使用 QuickJS，配合 `--rebuild` 只链接所需的内置模块。直接使用预构建模板，产物会更大；QuickJS 也可能用较慢的启动速度换取更小的体积。
 
 Thinpack 支持许多 Node.js API，但不能完全替代 Node.js，也不能加载 Node 原生扩展。额外资源文件或运行时才确定路径的本地导入，可以用 `--include <path>` 加入包内，路径相对于项目根目录。选择包的配置文件（例如 Babel 的 `.babelrc`）也需要一并加入包内；包内副本位于 `/app` 下，而不是当前目录。参见 [Babel 示例（英文）](docs/reference.md#commands)。分发前，请在每个目标平台上验证常用命令。
 
