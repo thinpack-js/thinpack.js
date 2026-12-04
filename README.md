@@ -32,7 +32,7 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 ./hello
 ```
 
-On Windows x64, extract the [matching release archive](https://github.com/thinpack-js/thinpack.js/releases/latest), then run this in the extracted directory:
+On Windows x64, extract the [matching release archive](https://github.com/thinpack-js/thinpack.js/releases/latest) (look for `thinpack-<version>-x86_64-pc-windows-msvc.tar.gz` for QuickJS — click **Show all assets** if collapsed, rather than the larger `-v8-` archive), then run this in the extracted directory:
 
 ```powershell
 'console.log("Hello from Thinpack!")' | Set-Content -Encoding Ascii hello.js
@@ -46,7 +46,7 @@ Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry poin
 
 A single-line `console.log("hello")` packs to **4.03 MiB** (4,230,361 bytes) on [Linux x64 CI](https://github.com/thinpack-js/thinpack.js/actions/runs/45758437086) with QuickJS and `--rebuild`. This is the standalone executable, including the runtime.
 
-In a [Linux x64 benchmark](docs/benchmarks.md), `tsc` packed to **9.0 MiB** with Thinpack and **109.6 MiB** with Bun `--compile`. Thinpack used QuickJS with `--rebuild` to link only the needed built-ins. The prebuilt template is larger, and QuickJS can trade startup speed for size.
+In a [Linux x64 benchmark](docs/benchmarks.md), `tsc` packed to **9.0 MiB** with Thinpack and **109.6 MiB** with Bun `--compile`. Thinpack used QuickJS with `--rebuild` to link only the needed built-ins. The prebuilt template bundles all 43 built-in modules for instant packing (~7.5–11.6 MiB depending on OS/backend, e.g. `9.43 MiB` QuickJS / `7.54 MiB` JSC on macOS arm64), and QuickJS trades 4–8× slower cold startup for size (`--backend v8` is available when startup speed matters).
 
 Thinpack supports many Node.js APIs, but it is not a drop-in replacement for Node.js. It does not load native Node addons. Use `--include <path>` to package extra files or computed local imports; paths are relative to the project root. A config file that selects a package, such as Babel's `.babelrc`, must be included too; the packed copy lives under `/app`, not in the working directory. See the [Babel example](docs/reference.md#commands). Verify important commands on every platform you ship.
 

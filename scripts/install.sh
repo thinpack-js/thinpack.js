@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs thinpack and its runtime template from a GitHub release.
 #
-#   curl -fsSL https://raw.githubusercontent.com/0x5457/thinpack.js/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/main/scripts/install.sh | sh
 #
 # The two binaries land in the same directory because that is where the CLI looks for its
 # fallback template after consulting the cache.
@@ -11,10 +11,10 @@
 #   THINPACK_INSTALL_DIR  where the binaries go (default: ~/.local/bin)
 #   THINPACK_BASE_URL     download location with the release assets (default: the GitHub release)
 #   THINPACK_STATIC       1 forces the static Linux build; ignored on other platforms
-#   THINPACK_BACKEND      quickjs (default) or v8
+#   THINPACK_BACKEND      quickjs (default), v8, or jsc (macOS)
 set -eu
 
-REPOSITORY="0x5457/thinpack.js"
+REPOSITORY="thinpack-js/thinpack.js"
 LATEST_URL="https://github.com/${REPOSITORY}/releases/latest"
 RELEASE_URL="https://github.com/${REPOSITORY}/releases/download"
 : "${HOME:?HOME is not set; set THINPACK_INSTALL_DIR to choose a directory}"
