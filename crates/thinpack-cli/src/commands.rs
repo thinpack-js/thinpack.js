@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::bundle;
 use crate::capabilities::{analyze_entry, print_capabilities};
-use crate::options::parse_options;
+use crate::options::{parse_options, parse_warm_cache};
 use crate::templates::{self, resolve_template};
 
 pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
@@ -56,6 +56,29 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         output.display()
     );
     Ok(())
+}
+
+pub(crate) fn warm_cache_command(args: Vec<String>) -> Result<i32, Box<dyn Error>> {
+    let parsed = parse_warm_cache(args)?;
+    if parsed.help {
+        println!("{}", crate::USAGE);
+        return Ok(0);
+    }
+    let packed = parsed.packed.expect("warm-cache checks for a packed path");
+    let manifest = thinpack_pack::read_manifest_from_executable(&packed)?
+        .ok_or_else(|| format!("{} is not a packed executable", packed.display()))?;
+    let template = templates::resolve_packed_template(
+        &packed,
+        parsed.template.as_deref(),
+        &manifest.template,
+        &manifest.capabilities,
+    )?;
+    let status = std::process::Command::new(&template.path)
+        .arg("--warm-cache")
+        .arg(&packed)
+        .status()
+        .map_err(|error| format!("{}: {error}", template.path.display()))?;
+    Ok(exit_code(status))
 }
 
 pub(crate) fn run_command(args: Vec<String>) -> Result<i32, Box<dyn Error>> {

@@ -16,6 +16,7 @@ Usage: thinpack pack <entry.js> [-o <output>] [--template <thinpack-rt>] [--rebu
        thinpack run <entry.js> [--template <thinpack-rt>] [--rebuild]
                      [--backend <quickjs|v8|jsc>] [--source <checkout>]
                      [--with <module[,module...]>]... [--without <module[,module...]>]... [-- <args>...]
+       thinpack warm-cache <packed-executable> [--template <thinpack-rt>]
        thinpack templates
        thinpack capabilities
        thinpack --version
@@ -24,7 +25,8 @@ Packages the entry's module graph into a single executable based on a runtime
 template. Templates come from `--template`, or from the cache
 ($THINPACK_CACHE/templates, deduplicated by version, backend and capability set);
 `--rebuild` builds one with cargo. `thinpack run` executes an entry with a matching
-template without packing. `jsc` is the macOS system JavaScriptCore framework and
+template without packing. `thinpack warm-cache` pre-compiles a packed executable's
+modules without running its app code. `jsc` is the macOS system JavaScriptCore framework and
 has no bundled engine. Assets are exposed through node:sea;
 `--list-capabilities` prints the derived capability set and exits. `--include` packs
 additional files (data, declarations) and analyzes them when they are JavaScript;
@@ -42,6 +44,8 @@ fn main() -> std::process::ExitCode {
     let result = match command.as_str() {
         "pack" => commands::pack_command(args.collect()).map(|()| std::process::ExitCode::SUCCESS),
         "run" => commands::run_command(args.collect())
+            .map(|code| std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))),
+        "warm-cache" => commands::warm_cache_command(args.collect())
             .map(|code| std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))),
         "templates" => commands::templates_command().map(|()| std::process::ExitCode::SUCCESS),
         "capabilities" => {

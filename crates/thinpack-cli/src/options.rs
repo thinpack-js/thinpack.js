@@ -39,6 +39,12 @@ pub(crate) struct Parsed {
     pub help: bool,
 }
 
+pub(crate) struct WarmOptions {
+    pub packed: Option<PathBuf>,
+    pub template: Option<PathBuf>,
+    pub help: bool,
+}
+
 pub(crate) struct AssetInput {
     pub key: String,
     pub path: PathBuf,
@@ -113,6 +119,38 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
         options,
         rest,
         help: false,
+    })
+}
+
+pub(crate) fn parse_warm_cache(args: Vec<String>) -> Result<WarmOptions, Usage> {
+    let mut packed = None;
+    let mut template = None;
+    let mut help = false;
+    let mut args = args.into_iter();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--template" => template = Some(PathBuf::from(value(&mut args, &arg)?)),
+            "-h" | "--help" => help = true,
+            other if other.starts_with('-') => {
+                return Err(Usage(format!("unknown option `{other}`")));
+            }
+            other if packed.is_none() => packed = Some(PathBuf::from(other)),
+            other => {
+                return Err(Usage(format!(
+                    "unexpected argument `{other}`; warm-cache takes one packed executable"
+                )));
+            }
+        }
+    }
+
+    if !help && packed.is_none() {
+        return Err(Usage("missing packed executable".to_owned()));
+    }
+    Ok(WarmOptions {
+        packed,
+        template,
+        help,
     })
 }
 

@@ -125,7 +125,7 @@ const fn posix_separators(path: String) -> String {
     path
 }
 
-/// The engine name and wrapped source `--warm-cache` precompiles for a
+/// The engine name and wrapped source the warm-cache command precompiles for a
 /// `CommonJS` module.
 ///
 /// The loader's JavaScript wrapper must build the same `(eval flags, source,
