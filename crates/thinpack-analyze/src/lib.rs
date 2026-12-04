@@ -4,7 +4,6 @@ mod static_path;
 mod typescript;
 mod worker;
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
@@ -23,7 +22,7 @@ use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_parser::Parser;
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
-use thinpack_resolve::{Conditions, FileSystem, Format};
+use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Warning {
@@ -398,65 +397,6 @@ fn is_dependency_metadata(specifier: &str, is_import: bool) -> bool {
         && !Path::new(specifier).is_absolute()
 }
 
-fn include_selected_bins(
-    manifest: &Path,
-    bins: &BTreeSet<String>,
-    optional: bool,
-    fs: &impl FileSystem,
-    pending: &mut VecDeque<(PathBuf, Reach)>,
-    data_files: &mut BTreeSet<PathBuf>,
-    warnings: &mut Vec<Warning>,
-) -> Result<(), Error> {
-    for bin in bins {
-        include_selected_bin(manifest, bin, optional, fs, pending, data_files, warnings)?;
-    }
-    Ok(())
-}
-
-/// Queue one executable target that a computed module load selected from a
-/// resolved package manifest. The manifest can be resolved for its version without
-/// selecting anything; only a literal `pkg.bin[name]` used as a module target
-/// reaches this path.
-fn include_selected_bin(
-    manifest: &Path,
-    name: &str,
-    optional: bool,
-    fs: &impl FileSystem,
-    pending: &mut VecDeque<(PathBuf, Reach)>,
-    data_files: &mut BTreeSet<PathBuf>,
-    warnings: &mut Vec<Warning>,
-) -> Result<(), Error> {
-    let bin =
-        thinpack_resolve::declared_bin(manifest, name, fs).map_err(|error| Error::Format {
-            path: manifest.to_path_buf(),
-            message: error.to_string(),
-        })?;
-    let Some(bin) = bin else {
-        return Ok(());
-    };
-    if !fs.is_file(&bin) {
-        warnings.push(Warning {
-            message: format!(
-                "{}: declared bin {} is missing; the app must handle the error",
-                manifest.display(),
-                bin.display()
-            ),
-            strict: false,
-        });
-        return Ok(());
-    }
-    if thinpack_resolve::is_javascript(&bin) {
-        if optional {
-            pending.push_back((bin, Reach::Optional));
-        } else {
-            pending.push_front((bin, Reach::Required));
-        }
-    } else {
-        data_files.insert(bin);
-    }
-    Ok(())
-}
-
 /// Resolves one dependency edge. `None` means an optional, `--allow-missing`, or
 /// resolve-only target is absent: each warns because the app owns the failure. A
 /// resolve-only reference locates a path without loading it, so a missing target
@@ -466,13 +406,13 @@ fn resolve_dependency(
     specifier: &str,
     usage: Usage,
     from: &Path,
-    fs: &impl FileSystem,
+    resolver: &Resolver<'_>,
     conditions: &Conditions,
     allow_missing: &BTreeSet<String>,
     warnings: &mut Vec<Warning>,
 ) -> Result<Option<PathBuf>, Error> {
-    match thinpack_resolve::resolve_path_with_conditions(specifier, from, fs, conditions) {
-        Ok(resolved) => Ok(Some(resolved)),
+    match resolver.resolve_path_with_conditions(specifier, from, conditions) {
+        Ok(path) => Ok(Some(path)),
         Err(error) if usage.optional => {
             warnings.push(Warning {
                 message: format!(
@@ -508,45 +448,6 @@ fn resolve_dependency(
             from: from.to_path_buf(),
             message: error.to_string(),
         }),
-    }
-}
-
-/// A [`FileSystem`] that remembers every `package.json` it reads. The resolver and
-/// [`thinpack_resolve::format_of`] only read a manifest when the loader will read it
-/// too, so the recorded set is exactly what the payload has to carry.
-struct ManifestRecorder<'a, F> {
-    inner: &'a F,
-    manifests: RefCell<BTreeSet<PathBuf>>,
-}
-
-impl<'a, F: FileSystem> ManifestRecorder<'a, F> {
-    const fn new(inner: &'a F) -> Self {
-        Self {
-            inner,
-            manifests: RefCell::new(BTreeSet::new()),
-        }
-    }
-
-    fn into_manifests(self) -> BTreeSet<PathBuf> {
-        self.manifests.into_inner()
-    }
-}
-
-impl<F: FileSystem> FileSystem for ManifestRecorder<'_, F> {
-    fn is_file(&self, path: &Path) -> bool {
-        self.inner.is_file(path)
-    }
-
-    fn is_dir(&self, path: &Path) -> bool {
-        self.inner.is_dir(path)
-    }
-
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        let bytes = self.inner.read(path)?;
-        if path.file_name().is_some_and(|name| name == "package.json") {
-            self.manifests.borrow_mut().insert(path.to_path_buf());
-        }
-        Ok(bytes)
     }
 }
 
@@ -635,7 +536,7 @@ fn record_builtin(
 /// is therefore not diagnosed against the manifest; `.ts` follows the `.js` rules.
 fn parser_dialect(
     path: &Path,
-    fs: &impl FileSystem,
+    resolver: &Resolver<'_>,
 ) -> Result<(SourceType, Option<Format>), Error> {
     let extension = path.extension().and_then(|extension| extension.to_str());
     let source_type = match extension {
@@ -648,7 +549,7 @@ fn parser_dialect(
     if format_from_extension {
         return Ok((source_type, None));
     }
-    let format = thinpack_resolve::format_of(path, fs).map_err(|error| Error::Format {
+    let format = resolver.format_of(path).map_err(|error| Error::Format {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
@@ -754,8 +655,9 @@ impl StaticDirPolicy for NoStaticDirs {
 /// One graph walk. It owns the frontier, reachability, diagnostics, and static
 /// directory expansion, so a directory discovered late joins the same walk
 /// instead of restarting analysis over the whole graph.
-struct AnalysisSession<'a, F: FileSystem, P: StaticDirPolicy> {
-    fs: ManifestRecorder<'a, F>,
+struct AnalysisSession<'a, P: StaticDirPolicy> {
+    fs: &'a dyn FileSystem,
+    resolver: Resolver<'a>,
     allow_missing: &'a BTreeSet<String>,
     custom_conditions: &'a [String],
     policy: &'a P,
@@ -779,11 +681,11 @@ struct AnalysisSession<'a, F: FileSystem, P: StaticDirPolicy> {
     output: WalkOutput,
 }
 
-impl<'a, F: FileSystem, P: StaticDirPolicy> AnalysisSession<'a, F, P> {
+impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
     fn new(
         entry: &Path,
         roots: &[PathBuf],
-        fs: &'a F,
+        fs: &'a dyn FileSystem,
         allow_missing: &'a BTreeSet<String>,
         custom_conditions: &'a [String],
         policy: &'a P,
@@ -804,7 +706,8 @@ impl<'a, F: FileSystem, P: StaticDirPolicy> AnalysisSession<'a, F, P> {
         pending.push_back((entry.to_path_buf(), Reach::Required));
         pending.extend(module_roots.into_iter().map(|root| (root, Reach::Required)));
         Self {
-            fs: ManifestRecorder::new(fs),
+            fs,
+            resolver: Resolver::new(fs),
             allow_missing,
             custom_conditions,
             policy,
@@ -849,7 +752,7 @@ impl<'a, F: FileSystem, P: StaticDirPolicy> AnalysisSession<'a, F, P> {
         Ok(Analysis {
             files: files.into_iter().collect(),
             required,
-            manifests: self.fs.into_manifests(),
+            manifests: self.resolver.manifests(),
             builtins: self.builtins,
             formats: self.formats,
             data_files,
@@ -890,7 +793,7 @@ impl<'a, F: FileSystem, P: StaticDirPolicy> AnalysisSession<'a, F, P> {
             return Ok(());
         }
 
-        let parsed = load_module(&path, &self.fs, &mut self.output)?;
+        let parsed = load_module(&path, self.fs, &self.resolver, &mut self.output)?;
         let warnings = self.output.warnings.len();
         self.walk_dependencies(&path, &parsed, reach)?;
         if reach == Reach::Optional {
@@ -911,7 +814,7 @@ impl<'a, F: FileSystem, P: StaticDirPolicy> AnalysisSession<'a, F, P> {
         if let Some(format) = parsed.detected {
             self.formats.insert(path.to_path_buf(), format);
         }
-        let optional_dependencies = thinpack_resolve::optional_dependencies(path, &self.fs);
+        let optional_dependencies = self.resolver.optional_dependencies(path);
         for ((specifier, is_import), usage) in &parsed.specifiers {
             // A dependency listed in `optionalDependencies` is optional even when the
             // request is unguarded, so a hoisted install the payload cannot reach is
@@ -942,7 +845,7 @@ impl<'a, F: FileSystem, P: StaticDirPolicy> AnalysisSession<'a, F, P> {
                 specifier,
                 usage.with_optional(optional_edge),
                 path,
-                &self.fs,
+                &self.resolver,
                 &conditions,
                 self.allow_missing,
                 &mut self.output.warnings,
@@ -958,15 +861,7 @@ impl<'a, F: FileSystem, P: StaticDirPolicy> AnalysisSession<'a, F, P> {
                     .is_some_and(|name| name == "package.json")
                     && let Some(bins) = parsed.bin_selections.get(specifier)
                 {
-                    include_selected_bins(
-                        &resolved,
-                        bins,
-                        optional_edge,
-                        &self.fs,
-                        &mut self.pending,
-                        &mut self.output.data_files,
-                        &mut self.output.warnings,
-                    )?;
+                    self.include_selected_bins(&resolved, bins, optional_edge)?;
                 }
                 self.output.data_files.insert(resolved);
             } else if optional_edge {
@@ -974,6 +869,61 @@ impl<'a, F: FileSystem, P: StaticDirPolicy> AnalysisSession<'a, F, P> {
             } else {
                 self.queue_required(resolved);
             }
+        }
+        Ok(())
+    }
+
+    fn include_selected_bins(
+        &mut self,
+        manifest: &Path,
+        bins: &BTreeSet<String>,
+        optional: bool,
+    ) -> Result<(), Error> {
+        for bin in bins {
+            self.include_selected_bin(manifest, bin, optional)?;
+        }
+        Ok(())
+    }
+
+    /// Queue one executable target that a computed module load selected from a
+    /// resolved package manifest. The manifest can be resolved for its version
+    /// without selecting anything; only a literal `pkg.bin[name]` used as a module
+    /// target reaches this path.
+    fn include_selected_bin(
+        &mut self,
+        manifest: &Path,
+        name: &str,
+        optional: bool,
+    ) -> Result<(), Error> {
+        let bin = self
+            .resolver
+            .declared_bin(manifest, name)
+            .map_err(|error| Error::Format {
+                path: manifest.to_path_buf(),
+                message: error.to_string(),
+            })?;
+        let Some(bin) = bin else {
+            return Ok(());
+        };
+        if !self.fs.is_file(&bin) {
+            self.output.warnings.push(Warning {
+                message: format!(
+                    "{}: declared bin {} is missing; the app must handle the error",
+                    manifest.display(),
+                    bin.display()
+                ),
+                strict: false,
+            });
+            return Ok(());
+        }
+        if thinpack_resolve::is_javascript(&bin) {
+            if optional {
+                self.pending.push_back((bin, Reach::Optional));
+            } else {
+                self.pending.push_front((bin, Reach::Required));
+            }
+        } else {
+            self.output.data_files.insert(bin);
         }
         Ok(())
     }
@@ -1059,7 +1009,8 @@ impl<'a, F: FileSystem, P: StaticDirPolicy> AnalysisSession<'a, F, P> {
 
 fn load_module(
     path: &Path,
-    fs: &impl FileSystem,
+    fs: &dyn FileSystem,
+    resolver: &Resolver<'_>,
     output: &mut WalkOutput,
 ) -> Result<ParsedModule, Error> {
     let bytes = fs.read(path).map_err(|error| Error::Read {
@@ -1071,28 +1022,28 @@ fn load_module(
         message: "module is not valid UTF-8".to_owned(),
     })?;
     let source = typescript::strip(path, source, &mut output.stripped)?;
-    parse_specifiers(&source, path, fs, output)
+    parse_specifiers(&source, path, fs, resolver, output)
 }
 
 fn parse_specifiers(
     source: &str,
     path: &Path,
-    fs: &impl FileSystem,
+    fs: &dyn FileSystem,
+    resolver: &Resolver<'_>,
     output: &mut WalkOutput,
 ) -> Result<ParsedModule, Error> {
     let allocator = Allocator::default();
-    let (source_type, format) = parser_dialect(path, fs)?;
+    let (source_type, format) = parser_dialect(path, resolver)?;
     let mut parsed = Parser::new(&allocator, source, source_type).parse();
     let mut detected = None;
     if !parsed.diagnostics.is_empty() && format == Some(Format::CommonJs) {
         // Node's detect-module: a typeless `.js` that does not parse as CommonJS is
         // reparsed as an ES module. An explicit `"type": "commonjs"` keeps the strict
         // rule, so only a missing type opts in.
-        let package_type =
-            thinpack_resolve::package_type(path, fs).map_err(|error| Error::Format {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            })?;
+        let package_type = resolver.package_type(path).map_err(|error| Error::Format {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
         if package_type.is_none() {
             let esm_type = source_type.with_module(true);
             let esm = Parser::new(&allocator, source, esm_type).parse();
@@ -1157,6 +1108,7 @@ fn parse_specifiers(
         static_dirs: &mut output.static_dirs,
         bin_selections: BTreeMap::new(),
         fs,
+        resolver,
     };
     collector.visit_program(&parsed.program);
     collector.record_worker_modules();
@@ -1265,6 +1217,7 @@ struct SpecifierCollector<'a, 's> {
     static_dirs: &'s mut StaticDirs,
     bin_selections: BTreeMap<String, BTreeSet<String>>,
     fs: &'s dyn FileSystem,
+    resolver: &'s Resolver<'s>,
 }
 
 impl<'a> SpecifierCollector<'a, '_> {
@@ -1632,7 +1585,9 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !self.dependencies_loaded {
             self.dependencies_loaded = true;
             for specifier in self.constants.specifiers.clone() {
-                let Some(path) = constants::dependency_file(&specifier, self.path, self.fs) else {
+                let Some(path) =
+                    constants::dependency_file(&specifier, self.path, self.fs, self.resolver)
+                else {
                     continue;
                 };
                 self.dependency_constants
@@ -1768,7 +1723,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         // resolvable target may become required; a stale value must not fail a
         // pack that used to succeed with a warning.
         if !static_path::unresolved_member_properties(target, base, self.semantic).is_empty()
-            && !constants::resolves(&specifier, self.path, self.fs)
+            && !constants::resolves(&specifier, self.path, self.resolver)
         {
             return false;
         }
@@ -1803,7 +1758,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     &value,
                     |specifier| {
                         if thinpack_caps::module_for_builtin(&specifier).is_some()
-                            || constants::resolves(&specifier, path, self.fs)
+                            || constants::resolves(&specifier, path, self.resolver)
                         {
                             if resolve_only {
                                 resolved.push(specifier.clone());
@@ -1829,7 +1784,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     // A constant is a name-matched guess; only a resolvable
                     // target may become required, or a stale value would fail
                     // a pack that used to succeed with a warning.
-                    if constants::resolves(&specifier, path, self.fs) {
+                    if constants::resolves(&specifier, path, self.resolver) {
                         if resolve_only {
                             resolved.push(specifier.clone());
                         }
@@ -2225,6 +2180,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::path::{Path, PathBuf};
@@ -2757,6 +2713,27 @@ mod tests {
                 .contains(&PathBuf::from("/app/lib/package.json"))
         );
         assert_eq!(analysis.manifests.len(), 2);
+        assert_eq!(
+            fs.reads.borrow().get(Path::new("/app/package.json")),
+            Some(&1)
+        );
+        assert_eq!(
+            fs.reads.borrow().get(Path::new("/app/lib/package.json")),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn records_a_malformed_manifest_read_by_an_optional_lookup() {
+        let fs = MemoryFs::new(&[
+            ("/app/package.json", "{}"),
+            ("/app/main.js", "try { require('broken'); } catch {}\n"),
+            ("/app/node_modules/broken/package.json", "{invalid"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        let manifest = Path::new("/app/node_modules/broken/package.json");
+        assert!(analysis.manifests.contains(manifest));
+        assert_eq!(fs.reads.borrow().get(manifest), Some(&1));
     }
 
     #[test]

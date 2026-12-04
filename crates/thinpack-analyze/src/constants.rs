@@ -21,7 +21,7 @@ use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_parser::Parser;
 use oxc_semantic::Semantic;
 use oxc_span::SourceType;
-use thinpack_resolve::{FileSystem, is_javascript};
+use thinpack_resolve::{FileSystem, Resolver, is_javascript};
 
 use crate::require;
 
@@ -180,15 +180,16 @@ pub(super) fn dependency_file(
     specifier: &str,
     from: &Path,
     fs: &dyn FileSystem,
+    resolver: &Resolver<'_>,
 ) -> Option<PathBuf> {
     if !specifier.starts_with('.') {
         return None;
     }
-    let resolved = thinpack_resolve::resolve_path(specifier, from, &fs).ok()?;
-    (is_javascript(&resolved) && fs.is_file(&resolved)).then_some(resolved)
+    let path = resolver.resolve_path(specifier, from).ok()?;
+    (is_javascript(&path) && fs.is_file(&path)).then_some(path)
 }
 
 /// Whether a member-derived specifier names a module this pack can carry.
-pub(super) fn resolves(specifier: &str, from: &Path, fs: &dyn FileSystem) -> bool {
-    thinpack_resolve::resolve_path(specifier, from, &fs).is_ok()
+pub(super) fn resolves(specifier: &str, from: &Path, resolver: &Resolver<'_>) -> bool {
+    resolver.resolve_path(specifier, from).is_ok()
 }
