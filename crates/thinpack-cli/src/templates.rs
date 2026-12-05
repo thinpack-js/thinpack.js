@@ -125,7 +125,7 @@ impl ResolvedTemplate {
     }
 }
 
-fn inspect(binary: &Path) -> Result<TemplateInfo, Box<dyn Error>> {
+pub(crate) fn inspect(binary: &Path) -> Result<TemplateInfo, Box<dyn Error>> {
     let info = run(binary, "--template-info")?;
     let mut version = None;
     let mut backend = None;
@@ -509,6 +509,16 @@ pub(crate) fn resolve_template(
     options: &Options,
     required: &[&'static Module],
 ) -> Result<ResolvedTemplate, Box<dyn Error>> {
+    if let Some(kit) = &options.link_kit {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        return crate::link_kit::resolve(kit, required, options.backend);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+        return Err(format!(
+            "{}: link kits require Linux x86_64 GNU and the QuickJS backend",
+            kit.display()
+        )
+        .into());
+    }
     if options.template.is_some() && options.rebuild {
         return Err("--template and --rebuild are mutually exclusive".into());
     }

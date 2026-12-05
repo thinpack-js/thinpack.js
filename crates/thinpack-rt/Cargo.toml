@@ -129,6 +129,7 @@ node-v8 = ["dep:thinpack-node-v8", "node-buffer"]
 node-vm = ["dep:thinpack-node-vm"]
 node-worker-threads = ["dep:thinpack-node-worker-threads", "node-events", "node-path"]
 node-zlib = ["dep:thinpack-node-zlib", "node-buffer", "node-stream"]
+link-kit = ["backend-quickjs", "node-all"]
 # END GENERATED FEATURES
 
 [lints]

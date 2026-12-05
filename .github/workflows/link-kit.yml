@@ -1,0 +1,38 @@
+name: Experimental link kit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64-quickjs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the Debian 12 kit and CLI
+        run: |
+          mkdir -p target/link-kit-output
+          docker build --platform linux/amd64 -t thinpack-link-kit scripts/link-kit
+          docker run --rm --platform linux/amd64 \
+            -v "$PWD:/work" thinpack-link-kit \
+            scripts/link-kit/build.sh /work/target/link-kit-output
+          tar -xf target/link-kit-output/thinpack-link-kit-x86_64-linux-gnu-quickjs.tar.gz \
+            -C target/link-kit-output
+      - name: Pack and execute without build tools
+        run: |
+          for image in debian:12-slim ubuntu:24.04; do
+            docker run --rm --network none --platform linux/amd64 \
+              -v "$PWD/target/link-kit-output:/product:ro" \
+              -v "$PWD/scripts/link-kit/smoke.sh:/smoke.sh:ro" "$image" \
+              /bin/bash /smoke.sh /product/thinpack /product/kit /tmp/thinpack-smoke
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: thinpack-link-kit-x86_64-linux-gnu-quickjs
+          path: |
+            target/link-kit-output/thinpack
+            target/link-kit-output/*.tar.gz
+            target/link-kit-output/*.sha256

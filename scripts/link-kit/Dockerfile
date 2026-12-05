@@ -1,0 +1,9 @@
+FROM rust:1.98-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
+
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends cmake libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup toolchain install 1.99.1 --profile minimal
+
+WORKDIR /work

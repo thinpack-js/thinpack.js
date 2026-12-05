@@ -1,6 +1,6 @@
 # Single source of module metadata. `cargo xtask gen` generates from it:
 #   - crates/thinpack-caps/src/table.rs   (module table)
-#   - crates/thinpack-rt/src/registry.rs  (registration expanded per feature)
+#   - crates/thinpack-rt/src/registry_entries.rs (ordered layer and builtin registration)
 #   - the [features] block of crates/thinpack-rt/Cargo.toml
 # Editing a generated file by hand is an error: change this file, then run `cargo xtask gen`.
 #

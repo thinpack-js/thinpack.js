@@ -9,6 +9,7 @@ pub(crate) struct Options {
     pub entry: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub template: Option<PathBuf>,
+    pub link_kit: Option<PathBuf>,
     pub assets: Vec<AssetInput>,
     pub with: Vec<String>,
     pub without: Vec<String>,
@@ -65,6 +66,7 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
                 options.output = Some(PathBuf::from(value(&mut args, &arg)?));
             }
             "--template" => options.template = Some(PathBuf::from(value(&mut args, &arg)?)),
+            "--link-kit" if pack => options.link_kit = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--asset" if pack => options.assets.push(parse_asset(&value(&mut args, &arg)?)?),
             "--with" => options
                 .with
@@ -115,6 +117,13 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
     }
     options.conditions.sort_unstable();
     options.conditions.dedup();
+    if options.link_kit.is_some()
+        && (options.template.is_some() || options.rebuild || options.source.is_some())
+    {
+        return Err(Usage(
+            "--link-kit cannot be combined with --template, --rebuild or --source".into(),
+        ));
+    }
     Ok(Parsed {
         options,
         rest,

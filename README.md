@@ -42,6 +42,8 @@ On Windows x64, extract the [matching release archive](https://github.com/thinpa
 
 Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry point. Pack for the target OS and architecture. Keep `thinpack` and its runtime template together on the build machine; ship just the output executable.
 
+Linux x86_64 GNU users can try the [experimental QuickJS link kit](docs/link-kit.md) to pack a runtime with the builtins the app uses.
+
 ## Size and compatibility
 
 A single-line `console.log("hello")` packs to **4.03 MiB** (4,230,361 bytes) on [Linux x64 CI](https://github.com/thinpack-js/thinpack.js/actions/runs/45758437086) with QuickJS and `--rebuild`. This is the standalone executable, including the runtime.
