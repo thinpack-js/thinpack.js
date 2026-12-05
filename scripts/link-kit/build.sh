@@ -42,6 +42,11 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/link-kit"
 export CFLAGS="-Os -fno-asynchronous-unwind-tables -fno-unwind-tables"
 if [[ $target == x86_64-unknown-linux-gnu ]]; then
     export CFLAGS_x86_64_unknown_linux_gnu="$CFLAGS"
+elif [[ $target == aarch64-unknown-linux-gnu ]]; then
+    # Inline C atomics so libffi does not require static libgcc in the kit.
+    CFLAGS+=" -mno-outline-atomics"
+    # libffi-sys does not tell Cargo to rebuild when CFLAGS changes.
+    CARGO_TARGET_DIR+="/inline-atomics"
 fi
 
 stage=$(mktemp -d "$output/.build.XXXXXX")
