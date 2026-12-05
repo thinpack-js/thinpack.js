@@ -43,8 +43,9 @@ jobs:
           }
           Write-Host "$package SHA-256 $hash"
           Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
-          "LLVM_MINGW_BIN=$env:RUNNER_TEMP/$package/bin" >> $env:GITHUB_ENV
-          "CARGO_TARGET_DIR=$env:RUNNER_TEMP/thinpack-target" >> $env:GITHUB_ENV
+          $temp = $env:RUNNER_TEMP.Replace('\', '/')
+          "LLVM_MINGW_BIN=$temp/$package/bin" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$temp/thinpack-target" >> $env:GITHUB_ENV
           rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --no-self-update
 
       - name: Build the minimal QuickJS runtime
