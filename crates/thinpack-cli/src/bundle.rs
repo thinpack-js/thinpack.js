@@ -32,8 +32,10 @@ impl Runtime {
         let cache = thinpack_pack::cache_root()?;
         #[cfg(unix)]
         if selected.packs_macho() {
-            // The system JSC path still caches its standalone runtime during pack.
-            if selected.info.backend != thinpack_pack::Backend::QuickJs {
+            // Explicit kits can disappear before warm-cache runs.
+            if options.link_kit.is_some()
+                || selected.info.backend != thinpack_pack::Backend::QuickJs
+            {
                 selected.resolve(&cache)?;
             }
             return Ok(Self::MachO(selected));

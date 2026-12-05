@@ -230,6 +230,13 @@ without running app code. It uses the runtime template recorded in the artifact,
 explicit `--template <thinpack-rt>`; the runtime must match the artifact's version, backend
 and capability set.
 
+On macOS with QuickJS, a cold pack with the distribution's kit links only the app.
+If the matching runtime is missing from the cache, `warm-cache` can link it using a
+compatible kit beside the Thinpack CLI. To warm an app after removing the distribution
+kit, warm it before removal and keep the cached runtime, or supply a matching
+`--template`. A cold pack with an explicit `--link-kit` also links and caches the
+standalone runtime so that `warm-cache` can use it after the custom kit is moved or removed.
+
 ### Module format
 
 Entry and dependency formats follow Node.js: `.mjs` is an ES module, `.cjs` is CommonJS, and a

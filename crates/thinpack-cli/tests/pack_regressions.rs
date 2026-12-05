@@ -2483,29 +2483,16 @@ module.exports = function loadSystemModule(networkEnabled) {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn quickjs_darwin_pack_links_only_the_payload() {
-        let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-pack");
-        let link_cache = fixture.link_cache();
-        let cached_kit = link_cache.join("kit");
+    fn quickjs_darwin_distribution_pack_links_only_the_payload() {
+        let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-pack", false);
         assert_eq!(
             fs::read_to_string(fixture.kit.join("link.log")).expect("read linker log"),
             "payload\n",
             "cold QuickJS pack should invoke the linker once with a payload"
         );
         assert!(
-            fs::symlink_metadata(&cached_kit)
-                .expect("read cached kit metadata")
-                .file_type()
-                .is_symlink(),
-            "cold pack did not store the canonical kit symlink"
-        );
-        assert_eq!(
-            fs::read_link(&cached_kit).expect("read cached kit link"),
-            fixture.kit.canonicalize().expect("canonicalize custom kit")
-        );
-        assert!(
-            !link_cache.join("thinpack-rt").exists(),
-            "cold QuickJS pack eagerly linked a standalone runtime"
+            !fixture.link_cache().exists(),
+            "cold distribution pack populated the link cache"
         );
 
         let observed = fs::read(fixture.kit.join("observed-payload"))
@@ -2529,33 +2516,9 @@ module.exports = function loadSystemModule(networkEnabled) {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn quickjs_darwin_warm_cache_makes_one_deferred_bare_link() {
-        let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-warm-cache");
-        let observed = fs::read(fixture.kit.join("observed-payload"))
-            .expect("read payload passed to fake linker");
-        let artifact = thinpack_pack::append_to_binary(b"fake Mach-O image", &observed)
-            .expect("append a readable payload trailer");
-        fs::write(&fixture.output, artifact).expect("write trailer-bearing artifact fixture");
-
-        let warm_log = fixture.directory.path().join("warm-cache.log");
-        let output_arg = fixture.output.to_str().expect("output path is UTF-8");
-        let warm = run_warm(
-            Path::new(env!("CARGO_BIN_EXE_thinpack")),
-            fixture.directory.path(),
-            &fixture.cache,
-            &warm_log,
-            &[output_arg],
-        );
-        assert!(
-            warm.status.success(),
-            "warm-cache failed:\n{}",
-            String::from_utf8_lossy(&warm.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&warm.stdout).contains("warmed 0 modules"),
-            "unexpected warm-cache output: {}",
-            String::from_utf8_lossy(&warm.stdout)
-        );
+    fn quickjs_darwin_distribution_warm_cache_makes_one_deferred_bare_link() {
+        let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-warm-cache", false);
+        fixture.assert_warm_cache();
         assert_eq!(
             fs::read_to_string(fixture.kit.join("link.log")).expect("read linker log after warm"),
             "payload\nbare\n",
@@ -2565,10 +2528,39 @@ module.exports = function loadSystemModule(networkEnabled) {
             fixture.link_cache().join("thinpack-rt").is_file(),
             "warm-cache did not store the standalone runtime"
         );
-        assert_eq!(
-            fs::read_to_string(warm_log).expect("read warm-cache runtime log"),
-            format!("--warm-cache\n{output_arg}\n")
-        );
+        fs::remove_dir_all(&fixture.kit).expect("remove distribution kit after warming");
+        fixture.assert_warm_cache();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quickjs_darwin_warm_cache_survives_custom_kit_removal_or_relocation() {
+        for relocate in [false, true] {
+            let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-custom-kit", true);
+            assert_eq!(
+                fs::read_to_string(fixture.kit.join("link.log")).expect("read linker log"),
+                "bare\npayload\n"
+            );
+            assert!(fixture.link_cache().join("thinpack-rt").is_file());
+            let installed = fixture.cli.with_file_name("link-kit");
+            if relocate {
+                fs::rename(&fixture.kit, fixture.kit.with_file_name("relocated-kit"))
+                    .expect("relocate the custom kit");
+                write_fake_darwin_kit(
+                    &installed,
+                    &fixture.kit_id,
+                    &darwin_ambient_capabilities(),
+                    fixture.capabilities_hash,
+                );
+            } else {
+                fs::remove_dir_all(&fixture.kit).expect("remove the custom kit");
+            }
+            fixture.assert_warm_cache();
+            assert!(
+                !installed.join("link.log").exists(),
+                "warm-cache relinked a runtime already cached by the custom kit"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2930,6 +2922,7 @@ module.exports = function loadSystemModule(networkEnabled) {
     #[cfg(target_os = "macos")]
     struct DarwinPackFixture {
         directory: TempDir,
+        cli: PathBuf,
         kit: PathBuf,
         output: PathBuf,
         cache: PathBuf,
@@ -2945,33 +2938,55 @@ module.exports = function loadSystemModule(networkEnabled) {
                 .join(&self.kit_id)
                 .join(format!("{:016x}", self.capabilities_hash))
         }
+
+        fn assert_warm_cache(&self) {
+            let payload = fs::read(&self.output).expect("read packed payload");
+            let artifact = thinpack_pack::append_to_binary(b"fake Mach-O image", &payload)
+                .expect("append a readable payload trailer");
+            let packed = self.output.with_file_name("warm-app");
+            fs::write(&packed, artifact).expect("write trailer-bearing artifact fixture");
+
+            let warm_log = self.directory.path().join("warm-cache.log");
+            let packed_arg = packed.to_str().expect("packed path is UTF-8");
+            let warm = run_warm(
+                &self.cli,
+                self.directory.path(),
+                &self.cache,
+                &warm_log,
+                &[packed_arg],
+            );
+            assert!(
+                warm.status.success(),
+                "warm-cache failed:\n{}",
+                String::from_utf8_lossy(&warm.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&warm.stdout), "warmed 0 modules\n");
+            assert_eq!(
+                fs::read_to_string(warm_log).expect("read warm-cache runtime log"),
+                format!("--warm-cache\n{packed_arg}\n")
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
-    fn quickjs_darwin_pack_fixture(name: &str) -> DarwinPackFixture {
+    fn quickjs_darwin_pack_fixture(name: &str, custom: bool) -> DarwinPackFixture {
         let directory = TempDir::new(name);
+        let cli = copy_cli(&directory);
         let root = directory.path();
-        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
         let entry = root.join("main.cjs");
         let output = root.join("packed-app");
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
         let capabilities = darwin_ambient_capabilities();
         let capabilities_hash = thinpack_caps::capabilities_hash(&capabilities);
         let kit_id = "d".repeat(64);
-        let kit = root.join("custom-kit");
+        let kit = root.join(if custom { "custom-kit" } else { "link-kit" });
         write_fake_darwin_kit(&kit, &kit_id, &capabilities, capabilities_hash);
 
-        let result = run_pack(
-            cli,
-            root,
-            &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
-        );
+        let mut args = vec!["--output", output.to_str().expect("output path is UTF-8")];
+        if custom {
+            args.extend(["--link-kit", kit.to_str().expect("kit path is UTF-8")]);
+        }
+        let result = run_pack(&cli, root, &entry, &args);
         assert!(
             result.status.success(),
             "pack failed:\n{}",
@@ -2981,6 +2996,7 @@ module.exports = function loadSystemModule(networkEnabled) {
         let cache = root.join("cache");
         DarwinPackFixture {
             directory,
+            cli,
             kit,
             output,
             cache,

@@ -232,34 +232,7 @@ impl Selection {
 
     #[cfg(unix)]
     pub(crate) fn link_macho(&self, payload: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
-        self.link(Some(payload), output)?;
-        if self.info.backend == Backend::QuickJs {
-            self.remember_kit(&self.cache_dir(&thinpack_pack::cache_root()?))?;
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn remember_kit(&self, cache: &Path) -> std::io::Result<()> {
-        // Remember the kit so warm-cache can link a standalone template on demand.
-        let kit = cache.join("kit");
-        if fs::read_link(&kit).is_ok_and(|path| path == self.root) {
-            return Ok(());
-        }
-        let record = (|| {
-            fs::create_dir_all(cache)?;
-            let staging = tempfile::tempdir_in(cache)?;
-            let link = staging.path().join("kit");
-            std::os::unix::fs::symlink(&self.root, &link)?;
-            fs::rename(link, kit)
-        })();
-        // An existing matching runtime already serves warm-cache, even in a read-only cache.
-        if record.is_err()
-            && inspect(&cache.join(runtime_file_name())).is_ok_and(|info| info == self.info)
-        {
-            return Ok(());
-        }
-        record
+        self.link(Some(payload), output)
     }
 
     fn cache_dir(&self, root: &Path) -> PathBuf {
@@ -284,7 +257,7 @@ pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<I
 }
 
 #[cfg(unix)]
-pub(crate) fn resolve_cached_selection(
+pub(crate) fn resolve_installed_selection(
     root: &Path,
     target: &thinpack_pack::Template,
     required: &[String],
@@ -301,24 +274,13 @@ pub(crate) fn resolve_cached_selection(
     else {
         return Ok(None);
     };
-    let mut link_error = None;
-    for directory in cached_selections(root, Some(target.capabilities_hash)) {
-        let path = directory.join("kit");
-        if !path.is_symlink() {
-            continue;
-        }
-        if let Ok(selection) =
-            Kit::load(Some(&path), Some(target.backend)).and_then(|kit| kit.select(&modules))
-            && selection.info.matches_target(target)
-            && selection.cache_dir(root) == directory
-        {
-            match selection.resolve(root) {
-                Ok(template) => return Ok(Some(template)),
-                Err(error) => link_error = Some(error),
-            }
-        }
+    if let Ok(selection) =
+        Kit::load(None, Some(target.backend)).and_then(|kit| kit.select(&modules))
+        && selection.info.matches_target(target)
+    {
+        return selection.resolve(root).map(Some);
     }
-    link_error.map_or(Ok(None), Err)
+    Ok(None)
 }
 
 fn cached_selections(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {

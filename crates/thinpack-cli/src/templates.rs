@@ -399,11 +399,12 @@ pub(crate) fn resolve_packed_template(
         }
     }
     #[cfg(unix)]
-    let kit_error = match crate::link_kit::resolve_cached_selection(&cache.root, target, required) {
-        Ok(Some(found)) => return Ok(found),
-        Ok(None) => None,
-        Err(error) => Some(error),
-    };
+    let kit_error =
+        match crate::link_kit::resolve_installed_selection(&cache.root, target, required) {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
     if let Some(sibling) = sibling_template() {
         let info = inspect(&sibling)?;
         if info.matches_target(target) {
