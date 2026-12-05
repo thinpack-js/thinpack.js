@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
-use std::io;
-use std::io::Cursor;
+use std::io::{self, Cursor, Write as _};
 use std::path::{Path, PathBuf};
 
 use thinpack_analyze::Analysis;
@@ -143,6 +142,13 @@ pub(crate) fn write(
     blob: &[u8],
     output: &Path,
 ) -> Result<(u64, u64), Box<dyn Error>> {
+    if blob.len() >= 1024 * 1024 {
+        let _ = writeln!(
+            io::stderr(),
+            "thinpack: compressing {} bytes...",
+            blob.len()
+        );
+    }
     let mut compressed = Vec::new();
     brotli::enc::BrotliCompress(
         &mut Cursor::new(blob),

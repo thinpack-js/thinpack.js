@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -162,6 +163,16 @@ impl Selection {
         } else {
             command.arg("-o").arg(output);
         }
+        let artifact = if payload.is_some() {
+            "executable"
+        } else {
+            "runtime"
+        };
+        let _ = writeln!(
+            io::stderr(),
+            "thinpack: linking {artifact} for {}...",
+            self.target.triple
+        );
         let result = command
             .output()
             .map_err(|error| format!("{}: cannot run kit linker: {error}", linker.display()))?;

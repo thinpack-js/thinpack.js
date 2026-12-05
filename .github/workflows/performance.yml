@@ -1,0 +1,57 @@
+name: Performance
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  node-comparison:
+    name: QuickJS and Node (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Build the Linux QuickJS distribution
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/thinpack-perf-target
+          DIST_DIR: ${{ runner.temp }}/thinpack-perf-dist
+        run: |
+          scripts/link-kit/dist.sh "$DIST_DIR"
+          (cd "$DIST_DIR" && sha256sum -c ./*.tar.gz.sha256)
+          for archive in "$DIST_DIR"/*.tar.gz; do
+            tar -xzf "$archive" -C "$DIST_DIR"
+          done
+
+      - name: Benchmark
+        id: benchmark
+        timeout-minutes: 45
+        env:
+          DIST_DIR: ${{ runner.temp }}/thinpack-perf-dist
+          RESULTS: ${{ runner.temp }}/thinpack-perf-results
+        run: |
+          dist=("$DIST_DIR"/thinpack-*/thinpack)
+          python3 tests/benchmarks/run.py --thinpack "${dist[0]}" --output "$RESULTS"
+
+      - name: Add the benchmark summary
+        if: ${{ !cancelled() && steps.benchmark.outcome != 'skipped' }}
+        env:
+          RESULTS: ${{ runner.temp }}/thinpack-perf-results
+        run: |
+          if [[ -f "$RESULTS/results.md" ]]; then
+            cat "$RESULTS/results.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark results
+        if: ${{ !cancelled() && steps.benchmark.outcome != 'skipped' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: thinpack-node-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/thinpack-perf-results/results.json
+            ${{ runner.temp }}/thinpack-perf-results/results.md

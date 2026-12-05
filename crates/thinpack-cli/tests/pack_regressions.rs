@@ -2446,6 +2446,36 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
+    fn pack_reports_large_payload_progress_on_stderr_only() {
+        let directory = TempDir::new("pack-progress");
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").unwrap();
+        fs::write(root.join("asset.bin"), vec![0; 1024 * 1024]).unwrap();
+        let template = fake_template(&root.join("thinpack-rt"), env!("CARGO_PKG_VERSION"));
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            root,
+            &entry,
+            &[
+                "--template",
+                template.to_str().unwrap(),
+                "--asset",
+                "large=asset.bin",
+                "-o",
+                "packed-app",
+            ],
+        );
+        assert!(result.status.success(), "{result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.starts_with("packed 1 files, "), "{stdout}");
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.starts_with("thinpack: compressing "), "{stderr}");
+        assert!(!stderr.contains("linking"), "{stderr}");
+    }
+
+    #[test]
     fn pack_requires_a_kit_unless_a_template_is_explicit() {
         let directory = TempDir::new("pack-distributed-kit");
         let root = directory.path();

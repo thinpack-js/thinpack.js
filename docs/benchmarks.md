@@ -30,6 +30,11 @@ extracted archive. [Fixture and baseline instructions](../tests/apps/README.md)
 
 ## Compared with other single-file approaches
 
+These are comparisons for the versions printed below, not a live view of the current
+release fixtures. In v0.4.0, the Size gate used Terser 5.51.3 and Pi 1.8.0; the tables
+retain the earlier versions used in the side-by-side comparisons. Use the lockfiles and
+`tests/apps/baseline.toml` in the release tag to reproduce its Size gate.
+
 Same app (`@earendil-works/pi-coding-agent@1.5.0`) on Linux x86_64. Thinpack sizes use
 the shipped QuickJS kit. Bun and Node SEA sizes and all peak RSS and startup measurements
 are from the prior comparison.

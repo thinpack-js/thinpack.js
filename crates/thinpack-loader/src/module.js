@@ -138,9 +138,6 @@
   };
 
   const evaluate = (id, url, source, json, stack, isMain = false, parent = null, file = false) => {
-    const cached = cache[id];
-    if (cached !== undefined) return cached.exports;
-
     const module = {
       __proto__: modulePrototype,
       id,
@@ -178,28 +175,38 @@
   };
 
   const load = (specifier, parent, stack, isMain = false) => {
-    const [kind, id, url, body] = split(ops.op_require(String(specifier), parent));
+    // Resolve every request against the live filesystem. Only a miss needs source.
+    const raw = ops.op_require_target(String(specifier), parent);
+    const kind = raw[0];
+    const idEnd = raw.indexOf("\0", 2);
+    const id = raw.slice(2, idEnd);
+    if (kind !== "e") {
+      const cached = cache[id];
+      if (cached !== undefined) return cached.exports;
+    }
+
+    const urlStart = idEnd + 1;
+    const url = raw.slice(urlStart, raw.indexOf("\0", urlStart));
     switch (kind) {
-      case "b":
-        return evaluate(id, url, body, false, stack, isMain);
-      case "f":
-        return evaluate(id, url, body, false, stack, isMain, parent, true);
-      case "j":
-        return evaluate(id, url, body, true, stack, isMain, parent, true);
-      case "m":
-        return requireEsm(id, url, parent);
       case "e":
         if (id === "MODULE_NOT_FOUND") {
           throw fail(id, "Cannot find module '" + specifier + "'" + report(stack));
         }
         throw fail(id, url);
+      case "b":
+        return evaluate(id, url, ops.op_require_source(url, false), false, stack, isMain);
+      case "f":
+      case "j": {
+        const json = kind === "j";
+        return evaluate(id, url, ops.op_require_source(url, json), json, stack, isMain, parent, true);
+      }
+      case "m":
+        return requireEsm(id, url, parent);
       default:
         throw fail("ERR_INTERNAL_LOADER", "unexpected loader reply: " + kind);
     }
   };
   const requireEsm = (filename, url, parent) => {
-    const cached = cache[filename];
-    if (cached !== undefined) return cached.exports;
     let namespace;
     try {
       namespace = ops.op_require_esm(url);
@@ -328,7 +335,7 @@
       throw fail(id, url);
     }
     if (kind === "v") {
-      evaluate(id, url, source, false, []);
+      if (cache[id] === undefined) evaluate(id, url, source, false, []);
       const require = makeRequire(id, [id]);
       Object.defineProperty(globalThis, "require", {
         value: require,
