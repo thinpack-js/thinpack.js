@@ -1,4 +1,4 @@
-"""Capture, replay, and prototype a native QuickJS GNU PE link kit."""
+"""Capture, replay, and build a native QuickJS GNU PE link kit."""
 
 import hashlib
 import json
@@ -170,8 +170,8 @@ def copy_linker(linker, llvm_bin, kit):
         source = pending.pop()
         if source in copied:
             continue
-        if source.resolve(strict=True).parent != llvm_bin:
-            raise ValueError(f"linker host input is outside pinned LLVM-MinGW bin: {source}")
+        if source.resolve(strict=True).parent != llvm_bin or source.name.lower() not in LINKER_FILES:
+            raise ValueError(f"unapproved linker host input: {source}")
         pe = sp.check_output([readobj, "--coff-imports", source], text=True)
         for dll in re.findall(r"^\s*Name: (.+\.dll)$", pe, re.M | re.I):
             if (not re.fullmatch(r"[A-Za-z0-9_.+-]+", dll)
@@ -187,7 +187,7 @@ def copy_linker(linker, llvm_bin, kit):
     return bin_dir / linker.name
 
 
-def stage_link(record, kit, env, selection=None):
+def stage_link(record, kit, env, selection=None, audit=None):
     cwd = Path((record / "cwd.txt").read_text(encoding="utf-8"))
     llvm_bin = Path(env["LLVM_MINGW_BIN"]).resolve(strict=True)
     cargo_home = Path(env.get("CARGO_HOME", Path.home() / ".cargo")).resolve(strict=True)
@@ -217,11 +217,14 @@ def stage_link(record, kit, env, selection=None):
         origin = input_origin(source, roots)
         directory = directories.setdefault(source.parent, Path("inputs") / str(len(directories)))
         relative = directory / source.name
+        source_name = source.relative_to(roots[origin])
+        if audit is not None:
+            audit(origin, source_name, relative)
         dest = kit / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, dest)
         inputs[source] = relative
-        print(f"input {relative.as_posix()} <- {origin}/{source.relative_to(roots[origin]).as_posix()}")
+        print(f"input {relative.as_posix()} <- {origin}/{source_name.as_posix()}")
 
     args = relocate(args, cwd, inputs, directories, selection)
     expected = {(kit / name).resolve(strict=True) for name in inputs.values()}
@@ -250,42 +253,18 @@ def replay(record, kit):
     print(f"PASS relocated GNU PE link opened exactly {len(expected)} staged inputs")
 
 
-def build_environment(scratch):
-    llvm_bin = Path(os.environ["LLVM_MINGW_BIN"]).resolve(strict=True)
-    cc = (llvm_bin / "x86_64-w64-mingw32-clang.exe").as_posix()
-    env = {key: value for key, value in os.environ.items()
-           if key not in {"INCLUDE", "LIB", "LIBPATH", "THINPACK_KIT_CAPTURE"}}
-    env.update({
-        "CC": cc,
-        "CXX": (llvm_bin / "x86_64-w64-mingw32-clang++.exe").as_posix(),
-        "AR": (llvm_bin / "llvm-ar.exe").as_posix(),
-        "RANLIB": (llvm_bin / "llvm-ranlib.exe").as_posix(),
-        "CXXFLAGS_x86_64_pc_windows_gnullvm": "-stdlib=libc++",
-        "CXXSTDLIB_x86_64_pc_windows_gnullvm": "c++",
-        "CXXSTDLIB_STATIC_x86_64_pc_windows_gnullvm": "1",
-        "CARGO_TARGET_DIR": str(scratch / "target"),
-        "CARGO_INCREMENTAL": "0",
-        "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER": cc,
-        "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS":
-            "-C link-self-contained=no -C target-feature=+crt-static",
-        "RUST_TARGET": RUST_TARGET,
-    })
-    return env
-
-
-def build(output):
+def build(output, xtask):
     if os.name != "nt":
-        raise ValueError("the GNU PE kit prototype requires native Windows x64")
-    if output.exists():
-        raise ValueError(f"expected a fresh output directory: {output}")
+        raise ValueError("the GNU PE release requires native Windows x64")
     import tomllib
 
     from manifest import finish
+    from windows_gnullvm_notice import Notice
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".gnu-pe-", dir=output.parent) as staging:
         scratch = Path(staging)
-        env = build_environment(scratch)
+        env = {**os.environ, "RUST_TARGET": RUST_TARGET}
         rustup = ["rustup", "run", TOOLCHAIN]
         env["THINPACK_PROBE_RUST_LIB"] = sp.check_output(
             [*rustup, "rustc", "--print", "target-libdir", "--target", RUST_TARGET],
@@ -301,10 +280,6 @@ def build(output):
             raise ValueError(f"{winpthreads} does not define clock_gettime64")
 
         cargo_args = ["--locked", "-j4", "--release", "--target", RUST_TARGET]
-        sp.run([*rustup, "cargo", "build", *cargo_args, "-p", "xtask", "-p", "thinpack-cli"],
-               cwd=ROOT, env=env, check=True)
-        release = Path(env["CARGO_TARGET_DIR"]) / RUST_TARGET / "release"
-        xtask = release / "xtask.exe"
         selection = scratch / "seed.o"
         sp.run([xtask, "link-selection", RUST_TARGET, selection], env=env, check=True)
         record = scratch / "record"
@@ -324,7 +299,8 @@ def build(output):
         distribution = scratch / "distribution"
         distribution.mkdir()
         kit = distribution / "link-kit"
-        tool, args, expected = stage_link(record, kit, env, selection.resolve(strict=True))
+        notice = Notice()
+        tool, args, expected = stage_link(record, kit, env, selection.resolve(strict=True), notice.add)
         if {path.name.lower() for path in tool.parent.iterdir()} != LINKER_FILES:
             raise ValueError(f"unexpected LLVM-MinGW linker host closure in {tool.parent}")
         if any("\n" in arg or "\r" in arg for arg in args):
@@ -346,8 +322,13 @@ def build(output):
         print(f"Seed capability catalog ({len(reported)} modules): {', '.join(sorted(reported))}")
         manifest_env = {**clean, "THINPACK_KIT_TARGET": RUST_TARGET, "THINPACK_KIT_BACKEND": "quickjs"}
         libraries = json.loads(sp.check_output([xtask, "pe-imports", seed], env=env, text=True))
+        notice.write(kit, ROOT, env)
         finish(kit, modules, seed, "gnu-pe-ucrt", "lld", libraries, env=manifest_env)
-        shutil.copyfile(release / "thinpack.exe", distribution / "thinpack.exe")
+        shutil.copyfile(xtask.with_name("thinpack.exe"), distribution / "thinpack.exe")
+        for document in ("LICENSE", "README.md"):
+            shutil.copyfile(ROOT / document, distribution / document)
+        if output.exists():
+            shutil.rmtree(output)
         distribution.rename(output)
 
 
@@ -355,7 +336,6 @@ if __name__ == "__main__":
     if sys.argv[1] == "capture":
         capture(sys.argv[2:])
     elif sys.argv[1] == "build":
-        [output] = sys.argv[2:]
-        build(Path(output).resolve())
+        build(*(Path(arg).resolve() for arg in sys.argv[2:]))
     else:
         replay(*(Path(arg).resolve() for arg in sys.argv[1:]))

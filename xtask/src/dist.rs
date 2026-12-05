@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use crate::build;
 use crate::capabilities;
+use thinpack_link::Platform;
 use thinpack_pack::{Backend, profile};
 
 const USAGE: &str =
@@ -133,8 +134,10 @@ fn dist(config: &Config) -> Result<(), String> {
     let table = capabilities::load()?;
 
     println!("staging {}", stage.display());
-    let built = build(config, &table)?;
-    stage_files(config, &stage, &built)?;
+    if target.platform != Platform::GnuPe {
+        let built = build(config, &table)?;
+        stage_files(config, &stage, &built)?;
+    }
     let status = kit_builder
         .status()
         .map_err(|error| format!("cannot build link kit: {error}"))?;
@@ -142,10 +145,9 @@ fn dist(config: &Config) -> Result<(), String> {
         return Err(format!("building the release link kit failed ({status})"));
     }
     let glibc = glibc_floor(config, &stage)?;
-    // Always `--target`, so the artifact is never published unverified: a static musl build
-    // runs on the glibc host that produced it, and a target that cannot run here is a mistake
-    // in the release matrix, not a reason to skip the check.
-    verify(config, &stage, &table)?;
+    if target.platform != Platform::GnuPe {
+        verify(config, &stage, &table)?;
+    }
     let archive = archive(config, &stage)?;
     let release = release_metadata(config, &archive, glibc)?;
 
@@ -160,52 +162,60 @@ fn dist(config: &Config) -> Result<(), String> {
         build::sha256_file(&archive)?
     );
     println!("metadata {}", release.display());
+    if target.platform == Platform::GnuPe {
+        let status = Command::new("python.exe")
+            .args(["-B", "-u"])
+            .arg(crate::repo_root().join("scripts/link-kit/verify-release.py"))
+            .arg(archive)
+            .status()
+            .map_err(|error| format!("cannot verify the Windows release archive: {error}"))?;
+        if !status.success() {
+            return Err(format!(
+                "verifying the Windows release archive failed ({status})"
+            ));
+        }
+    }
     Ok(())
 }
 
-fn kit_builder(
-    config: &Config,
-    platform: thinpack_link::Platform,
-    stage: &Path,
-) -> Result<Command, String> {
+fn kit_builder(config: &Config, platform: Platform, stage: &Path) -> Result<Command, String> {
     let xtask = env::current_exe().map_err(|error| format!("locate xtask: {error}"))?;
     let scripts = crate::repo_root().join("scripts/link-kit");
-    let mut command = match platform {
-        thinpack_link::Platform::Gnu | thinpack_link::Platform::Musl => {
+    let command = match platform {
+        Platform::Gnu | Platform::Musl => {
             let mut command = Command::new("bash");
             command
                 .arg(scripts.join("build.sh"))
-                .env("THINPACK_KIT_XTASK", &xtask);
+                .env("THINPACK_KIT_XTASK", &xtask)
+                .arg(stage)
+                .args([&config.target, config.backend.name()]);
             command
         }
-        thinpack_link::Platform::Darwin | thinpack_link::Platform::Msvc => {
-            let program = if platform == thinpack_link::Platform::Msvc {
-                "python"
-            } else {
-                "python3"
-            };
-            let mut command = Command::new(program);
-            command.arg(scripts.join("native.py"));
+        Platform::Darwin => {
+            let mut command = Command::new("python3");
+            command
+                .arg(scripts.join("native.py"))
+                .arg(stage)
+                .args([&config.target, config.backend.name()])
+                .arg(xtask);
             command
         }
-        thinpack_link::Platform::GnuPe => {
-            return Err(format!(
-                "unsupported release target {}/{}",
-                config.target, config.backend
-            ));
+        Platform::GnuPe if cfg!(all(target_os = "windows", target_abi = "llvm")) => {
+            let mut command = Command::new("python.exe");
+            command
+                .args(["-B", "-u"])
+                .arg(scripts.join("probe-windows-gnullvm.py"))
+                .arg("build")
+                .arg(stage)
+                .arg(xtask);
+            command
+        }
+        Platform::GnuPe | Platform::Msvc => {
+            return Err(
+                "build the Windows x64 release with scripts/link-kit/dist-windows.ps1".to_owned(),
+            );
         }
     };
-    command.args([
-        stage,
-        Path::new(&config.target),
-        Path::new(config.backend.name()),
-    ]);
-    if matches!(
-        platform,
-        thinpack_link::Platform::Darwin | thinpack_link::Platform::Msvc
-    ) {
-        command.arg(&xtask);
-    }
     Ok(command)
 }
 
@@ -234,22 +244,15 @@ fn build(config: &Config, table: &[capabilities::Module]) -> Result<PathBuf, Str
     command.arg(features.join(","));
     command.arg("--target-dir").arg(&target_dir);
     command.args(["--target", &config.target]);
-    let release_flags = if config.target.ends_with("-windows-msvc") {
-        "-C target-feature=+crt-static".to_owned()
-    } else {
-        profile::rust_flags_for_target(&config.target)
-    };
+    let release_flags = profile::rust_flags_for_target(&config.target);
     let rustflags = profile::append(env::var("RUSTFLAGS").ok(), &release_flags);
     if !rustflags.trim().is_empty() {
         command.env("RUSTFLAGS", rustflags);
     }
-    // MSVC has no gcc-style unwind flags; everything else is clang or gcc.
-    if !config.target.contains("msvc") {
-        command.env(
-            "CFLAGS",
-            profile::append(env::var("CFLAGS").ok(), profile::C_FLAGS),
-        );
-    }
+    command.env(
+        "CFLAGS",
+        profile::append(env::var("CFLAGS").ok(), profile::C_FLAGS),
+    );
 
     let status = command
         .status()
@@ -542,10 +545,14 @@ impl Config {
     /// The same name for the staging directory, archive stem and archive contents.
     fn stem(&self) -> String {
         let suffix = self.backend.archive_suffix();
+        // Older versions of the Pack action construct the Windows asset name directly.
+        let asset_target = match self.target.as_str() {
+            "x86_64-pc-windows-gnullvm" => "x86_64-pc-windows-msvc",
+            target => target,
+        };
         format!(
-            "thinpack-{}{suffix}-{}",
-            env!("CARGO_PKG_VERSION"),
-            self.target
+            "thinpack-{}{suffix}-{asset_target}",
+            env!("CARGO_PKG_VERSION")
         )
     }
 
@@ -583,7 +590,25 @@ fn output(command: &mut Command) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{glibc_requirements, parse_version, version_text};
+    use super::{Backend, Config, glibc_requirements, parse_version, version_text};
+
+    #[test]
+    fn windows_archive_keeps_the_published_asset_label() {
+        let config = Config {
+            backend: Backend::QuickJs,
+            target: "x86_64-pc-windows-gnullvm".to_owned(),
+            out: std::path::PathBuf::new(),
+        };
+        assert_eq!(
+            config.stem(),
+            concat!(
+                "thinpack-",
+                env!("CARGO_PKG_VERSION"),
+                "-x86_64-pc-windows-msvc"
+            ),
+        );
+        assert_eq!(config.file_name("thinpack", true), "thinpack.exe");
+    }
 
     /// Abridged `readelf --version-info` output of a Rust binary: version symbols, then the
     /// version needs section whose `Name:` lines carry the requirements.

@@ -8,6 +8,9 @@ distribution. Kit-based releases use the native link kit for the runner's target
 Run one job per target: the action does not cross-compile. Linux x64/arm64, macOS
 Intel/arm64, and Windows x64 use their respective published archives. Build or install
 your app's dependencies before packing. Users don't need Node.js to run the result.
+On Windows x64, `target` keeps the published asset label `x86_64-pc-windows-msvc`.
+For GNU PE releases, `thinpack-release.toml` records the build target
+`x86_64-pc-windows-gnullvm`.
 
 The action selects the GNU archive on Linux. Kit-bearing Linux GNU archives
 require glibc 2.36 or later. Consult the pinned release's metadata for its exact

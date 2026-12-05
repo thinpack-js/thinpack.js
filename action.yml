@@ -19,7 +19,7 @@ outputs:
     description: Absolute path to the standalone executable
     value: ${{ steps.pack.outputs.binary }}
   target:
-    description: Target triple of the executable
+    description: Platform label used by the published archive
     value: ${{ steps.pack.outputs.target }}
 runs:
   using: composite

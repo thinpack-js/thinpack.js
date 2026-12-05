@@ -1,4 +1,4 @@
-"""Exercise the private GNU PE kit through the default CLI on native Windows."""
+"""Exercise an extracted Windows QuickJS distribution on native Windows."""
 
 import hashlib
 import json
@@ -9,7 +9,6 @@ import shutil
 import struct
 import subprocess as sp
 import sys
-import tempfile
 import tomllib
 
 from manifest import file_hash
@@ -43,11 +42,10 @@ def check_pe(readobj, path, system, kit_dlls=()):
     if "Machine: IMAGE_FILE_MACHINE_AMD64" not in dump or "Magic: 0x20B" not in dump:
         raise ValueError(f"{path}: expected an AMD64 PE32+ image")
     imports = {dll.lower() for dll in re.findall(r"^\s*Name: (\S+\.dll)$", dump, re.M | re.I)}
-    if not kit_dlls and not any(dll.startswith("api-ms-win-crt-") or dll == "ucrtbase.dll"
-                               for dll in imports):
+    if not any(dll.startswith("api-ms-win-crt-") or dll == "ucrtbase.dll" for dll in imports):
         raise ValueError(f"{path}: expected a Windows system UCRT import")
     for dll in imports:
-        if re.match(r"^(vcruntime|msvcp\d|msvcr\d|concrt|ucrtbased)", dll):
+        if re.match(r"^(vcruntime|msvcp\d|msvcr[\dt]|concrt|ucrtbased)", dll):
             raise ValueError(f"{path}: unexpected runtime import {dll}")
         if dll not in kit_dlls and not dll.startswith(("api-ms-", "ext-ms-")) and not (system / dll).is_file():
             raise ValueError(f"{path}: import outside System32 and the allowed linker DLLs: {dll}")
@@ -103,6 +101,12 @@ def require_rejection(cli, entry, env, diagnostic):
         raise ValueError(f"expected {diagnostic!r}, got exit {result.returncode}: {result.stderr}")
 
 
+def standalone(output):
+    folder = output.parent / "standalone"
+    folder.mkdir()
+    return output.rename(folder / output.name)
+
+
 def accept(distribution, work, readobj):
     system_root = os.environ["SystemRoot"]
     system = Path(system_root) / "System32"
@@ -115,18 +119,27 @@ def accept(distribution, work, readobj):
     expected = (2, "x86_64-pc-windows-gnullvm", "gnu-pe-ucrt", "quickjs", "lld")
     if tuple(manifest[key] for key in ("format", "target", "abi", "backend", "linker")) != expected:
         raise ValueError(f"unexpected kit manifest {manifest}")
-    sums = (source_kit / "SHA256SUMS").read_text(encoding="utf-8")
+    sums = (source_kit / "SHA256SUMS").read_bytes()
     actual = {path.relative_to(source_kit).as_posix() for path in source_kit.rglob("*") if path.is_file()}
     actual -= {"SHA256SUMS", "kit.json"}
     listed = set()
-    for line in sums.splitlines():
+    for line in sums.decode("utf-8").splitlines():
         digest, relative = line.split("  ", 1)
-        if relative not in actual or file_hash(source_kit / relative) != digest:
+        if relative in listed or relative not in actual or file_hash(source_kit / relative) != digest:
             raise ValueError(f"unexpected checksum entry {relative}")
         listed.add(relative)
-    if listed != actual or hashlib.sha256(sums.encode()).hexdigest() != manifest["id"]:
+    if listed != actual or hashlib.sha256(sums).hexdigest() != manifest["id"]:
         raise ValueError("kit inventory or ID does not match SHA256SUMS")
-    print(f"Kit bytes {sum((source_kit / path).stat().st_size for path in actual)}", flush=True)
+    notice = (source_kit / "NOTICE").read_text(encoding="utf-8")
+    if {line.split(" <- ")[0] for line in notice.splitlines() if " <- " in line} != {
+            path for path in actual if path.startswith("inputs/")}:
+        raise ValueError("Windows NOTICE does not cover the staged link inputs")
+    print(notice, flush=True)
+    for path in sorted(actual):
+        if path.startswith("licenses/"):
+            print(f"License: {path}", flush=True)
+    files = listed | {"kit.json", "SHA256SUMS"}
+    print(f"Raw kit: {sum((source_kit / path).stat().st_size for path in files)} B", flush=True)
 
     detached = work / "relocated distribution"
     kit = detached / "link-kit"
@@ -137,8 +150,9 @@ def accept(distribution, work, readobj):
     catalog = set(tomllib.loads((ROOT / "capabilities.toml").read_text(encoding="utf-8"))["modules"])
     if capabilities(seed, env, empty) != catalog or set(manifest["modules"]) != catalog:
         raise ValueError("seed and kit must carry the full capability catalog")
-    for executable in (cli, seed):
-        check_pe(readobj, executable, system)
+    check_pe(readobj, cli, system)
+    if check_pe(readobj, seed, system) != {dll.lower() for dll in manifest["system_libraries"]}:
+        raise ValueError("seed imports differ from the kit manifest")
     bin_files = sorted((kit / "bin").iterdir())
     if {path.name.lower() for path in bin_files} != LINKER_DLLS | {"ld.lld.exe"}:
         raise ValueError(f"unexpected bundled linker host files {bin_files}")
@@ -151,6 +165,7 @@ def accept(distribution, work, readobj):
         cli, hello, env, "hello.js", (ROOT / "examples/hello.js").read_text(encoding="utf-8"),
         {"console"}, {"fs", "sea", "sqlite", "inspector"},
     )
+    hello_exe = standalone(hello_exe)
     greeting, microtask = run(hello_exe, env=env, cwd=empty).splitlines()
     if "answer: 42" not in greeting or microtask != "microtask completed":
         raise ValueError("hello failed to print the answer and drain its microtask")
@@ -165,6 +180,7 @@ def accept(distribution, work, readobj):
     )
     (app / "message.txt").unlink()
     (app / "asset.bin").unlink()
+    app_exe = standalone(app_exe)
     if json.loads(run(app_exe, env=env, cwd=empty)) != {"answer": 42, "file": "from fs", "asset": "from SEA"}:
         raise ValueError("packed app did not preserve FS, SEA, and SQLite behavior")
     for runtime, artifact in ((hello_runtime, hello_exe), (app_runtime, app_exe)):
@@ -176,6 +192,8 @@ def accept(distribution, work, readobj):
     shutil.copyfile(seed, detached / seed.name)
     denied = work / "denied.cjs"
     denied.write_text("console.log('would require a cold link');\n", encoding="utf-8")
+    if run(cli, "run", denied, env=env, cwd=empty).strip() != "would require a cold link":
+        raise ValueError("thinpack run did not use its sibling runtime")
     manifest_path = kit / "kit.json"
     manifest_path.write_text(json.dumps({**manifest, "abi": "msvc"}), encoding="utf-8")
     require_rejection(cli, denied, env, "unsupported link kit ABI msvc")
@@ -183,11 +201,3 @@ def accept(distribution, work, readobj):
     (kit / "bin" / "ld.lld.exe").unlink()
     require_rejection(cli, denied, env, "cannot run kit linker")
     print("PASS detached default pack, ABI rejection, and missing-linker rejection", flush=True)
-
-
-if __name__ == "__main__":
-    if os.name != "nt" or len(sys.argv) != 2:
-        sys.exit("usage on native Windows: accept-windows-gnullvm.py <prototype-output-dir>")
-    readobj = Path(os.environ["LLVM_MINGW_BIN"]).resolve(strict=True) / "llvm-readobj.exe"
-    with tempfile.TemporaryDirectory(prefix="thinpack GNU PE acceptance ") as scratch:
-        accept(Path(sys.argv[1]).resolve(strict=True), Path(scratch), readobj)

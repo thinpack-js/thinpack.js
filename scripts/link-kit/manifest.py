@@ -32,5 +32,5 @@ def finish(kit, modules, probe, abi, linker, libraries, *, env=None):
         "system_libraries": libraries,
         "id": hashlib.sha256(checksums.encode()).hexdigest(),
     }
-    (kit / "kit.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    (kit / "SHA256SUMS").write_text(checksums)
+    (kit / "kit.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (kit / "SHA256SUMS").write_text(checksums, encoding="utf-8", newline="\n")

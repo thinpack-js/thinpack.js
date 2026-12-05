@@ -152,7 +152,10 @@ def verify(archive, xtask, skip_install):
     stem = archive.name.removesuffix(".tar.gz")
     sums = dist / f"{archive.name}.sha256"
     metadata = dist / f"{stem}.release.toml"
-    verify_sums(dist, sums)
+    digest = sha256(archive)
+    if sums.read_text().splitlines() != [f"{digest}  {archive.name}"]:
+        raise ValueError(f"{archive}: checksum mismatch")
+    print(f"{archive.name}: {archive.stat().st_size} B, SHA-256 {digest}", flush=True)
     [asset] = tomllib.loads(metadata.read_text())["asset"]
     if asset["archive"] != archive.name:
         raise ValueError("release metadata does not identify the verified archive")
@@ -164,11 +167,20 @@ def verify(archive, xtask, skip_install):
             file.extractall(workspace / "unpacked", filter="data")
         extracted = workspace / "unpacked" / stem
         kit = extracted / "link-kit"
-        verify_sums(kit, kit / "SHA256SUMS")
         manifest = json.loads((kit / "kit.json").read_text())
         if (manifest["target"], manifest["backend"]) != (target, backend):
             raise ValueError("the link kit and release manifest name different targets")
-        if target.endswith("-gnu") and manifest["abi"] != f"glibc-{asset['min_glibc']}":
+        if target == "x86_64-pc-windows-gnullvm":
+            from accept_windows_gnullvm import accept
+
+            if (stem != f"thinpack-{manifest['version']}-x86_64-pc-windows-msvc"
+                    or "min_glibc" in asset):
+                raise ValueError("unexpected Windows archive filename or metadata")
+            readobj = Path(os.environ["LLVM_MINGW_BIN"]).resolve(strict=True) / "llvm-readobj.exe"
+            accept(extracted, workspace, readobj)
+            return
+        verify_sums(kit, kit / "SHA256SUMS")
+        if target.endswith("-linux-gnu") and manifest["abi"] != f"glibc-{asset['min_glibc']}":
             raise ValueError("the glibc floor differs between the release and its kit")
 
         detached(extracted, workspace / "archive smoke", target, backend, xtask)

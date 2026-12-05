@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Produce a relocatable kit using the native Darwin or MSVC toolchain."""
+"""Produce a relocatable kit using the native Darwin toolchain."""
 
 from collections import defaultdict
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
-import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -32,7 +32,6 @@ def build(output, target, backend, xtask):
     sysroot = Path(sp.check_output(
         ["rustup", "run", TOOLCHAIN, "rustc", "--print", "sysroot"], text=True,
     ).strip())
-    msvc = target.endswith("-msvc")
     env = {
         **os.environ,
         "THINPACK_KIT_TARGET": target,
@@ -42,27 +41,24 @@ def build(output, target, backend, xtask):
         "THINPACK_KIT_PYTHON": sys.executable,
         "THINPACK_KIT_CAPTURE": str(Path(__file__).resolve()),
         "CARGO_TARGET_DIR": str(target_root / "link-kit"),
-        "RUSTFLAGS": "-C target-feature=+crt-static" if msvc else "-C force-unwind-tables=no",
-    }
-    if msvc:
-        approved_crt()
-    else:
-        env["SDKROOT"] = sp.check_output(
+        "RUSTFLAGS": "-C force-unwind-tables=no",
+        "SDKROOT": sp.check_output(
             ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True,
-        ).strip()
+        ).strip(),
+    }
     with tempfile.TemporaryDirectory(dir=output, prefix=".build.") as scratch:
         env["THINPACK_KIT_STAGE"] = scratch
         # Cargo must invoke the capture driver for each clean staging directory.
         cargo(
             "rustc", "--locked", "-j4", "--release", "--target", target, "-p", "thinpack-rt",
             "--no-default-features", "--features", f"link-kit,backend-{backend}", "--",
-            "-C", f"linker={xtask}", "-C", "linker-flavor=" + ("lld-link" if msvc else "ld64.lld"),
+            "-C", f"linker={xtask}", "-C", "linker-flavor=ld64.lld",
             "-C", f"link-arg=--thinpack-kit-stage={scratch}", env=env,
         )
         shutil.move(Path(scratch) / "kit", output / "link-kit")
 
 
-def arguments(args, msvc):
+def arguments(args, msvc=False):
     for arg in args:
         if arg.startswith("@"):
             raw = Path(arg[1:]).read_bytes()
@@ -70,7 +66,6 @@ def arguments(args, msvc):
             if msvc:
                 yield from windows_response(text)
             else:
-                import shlex
                 yield from shlex.split(text)
         elif not arg.startswith("--thinpack-kit-stage="):
             yield arg
@@ -110,31 +105,24 @@ def capture(args):
     for notice in rust_docs.glob("COPYRIGHT*"):
         shutil.copyfile(notice, kit / "licenses" / notice.name)
 
-    msvc = target.endswith("-msvc")
-    linker_name = "rust-lld.exe" if msvc else "rust-lld"
-    lld = sysroot / "lib/rustlib" / target / "bin" / linker_name
-    shutil.copy2(lld, kit / "bin" / linker_name)
-    for library in (sysroot / ("bin" if msvc else "lib")).glob("*LLVM*"):
-        if library.is_file() and (library.name.endswith(".dll") or library.name.endswith(".dylib")):
-            shutil.copyfile(library, kit / ("bin" if msvc else "lib") / library.name)
+    lld = sysroot / "lib/rustlib" / target / "bin/rust-lld"
+    shutil.copy2(lld, kit / "bin/rust-lld")
+    for library in (sysroot / "lib").glob("*LLVM*.dylib"):
+        if library.is_file():
+            shutil.copyfile(library, kit / "lib" / library.name)
 
     selection = stage / "seed.o"
     run(xtask, "link-selection", target, selection, env=without_capture())
-    argv = list(arguments(args, msvc))
+    argv = list(arguments(args))
     if argv[:1] == ["-flavor"]:
         del argv[:2]
-    if msvc:
-        packed_args, probe, output, libraries = msvc_kit(lld, argv, stage, kit, selection)
-        abi = "msvc"
-    else:
-        packed_args, probe, output, libraries = darwin_kit(lld, argv, stage, kit, selection, target, xtask)
-        abi = "darwin"
+    packed_args, probe, output, libraries = darwin_kit(lld, argv, stage, kit, selection, target, xtask)
 
     if any("\n" in arg or "\r" in arg for arg in packed_args):
         raise ValueError("link kit arguments cannot contain newlines")
     (kit / "link.args").write_text("\n".join(packed_args) + "\n", encoding="utf-8", newline="\n")
     modules = tomllib.loads((ROOT / "capabilities.toml").read_text())["modules"]
-    finish(kit, modules, probe, abi, "lld", libraries)
+    finish(kit, modules, probe, "darwin", "lld", libraries)
     shutil.copy2(probe, output)
 
 
@@ -242,116 +230,6 @@ def darwin_interfaces(interfaces, target, kit):
     if dylibs:
         raise ValueError(f"missing Mach-O load commands for {sorted(dylibs)}")
     return args
-
-
-def approved_crt():
-    directory = os.environ.get("THINPACK_MSVC_RELINK_LIBS")
-    if not directory or not Path(directory).is_dir():
-        raise ValueError("MSVC kit requires THINPACK_MSVC_RELINK_LIBS containing approved CRT relink inputs")
-    return Path(directory).resolve()
-
-
-def msvc_kit(lld, argv, stage, kit, selection):
-    approved = approved_crt()
-    inputs = Inputs(kit)
-    portable = ["/lldignoreenv", "/libpath:lib", "/noimplib"]
-    searches = [Path(path) for path in os.environ.get("LIB", "").split(os.pathsep) if path]
-    searches.extend(Path(arg[9:]) for arg in argv if arg.lower().startswith("/libpath:"))
-    lib_dir = kit / "lib"
-    # Approved inputs also cover library directives embedded in the native objects.
-    for source in approved.glob("*.lib"):
-        shutil.copyfile(source, lib_dir / source.name)
-    libraries = set()
-    for arg in argv:
-        lower = arg.lower()
-        if lower.startswith("/out:"):
-            output = Path(arg[5:]).resolve()
-        elif lower.startswith(("/libpath:", "/pdb", "/debug", "/natvis:")):
-            continue
-        elif lower.startswith("/defaultlib:"):
-            name = arg[len("/defaultlib:"):]
-            if not name.lower().endswith(".lib"):
-                name += ".lib"
-            libraries.add(name)
-            portable.append(f"/defaultlib:{name}")
-        elif not arg.startswith("/") and Path(arg).suffix.lower() in {".lib", ".rlib", ".o", ".obj"}:
-            source = Path(arg)
-            if source.is_file() and not any(
-                source.resolve().is_relative_to(directory.resolve()) for directory in searches
-            ):
-                portable.append(inputs.add(source))
-            else:
-                libraries.add(source.name)
-                portable.append(source.name)
-        elif lower.startswith(("/nologo", "/nxcompat", "/opt:", "/dynamicbase", "/nodefaultlib:",
-                               "/ignore:", "/subsystem:", "/guard:", "/highentropyva", "/machine:",
-                               "/alternatename:", "/include:", "/delay:", "/entry:")):
-            portable.append(arg)
-        else:
-            raise ValueError(f"unsupported MSVC link argument {arg!r}")
-
-    for name in sorted(libraries):
-        if (lib_dir / name).is_file():
-            continue
-        source = next((directory / name for directory in searches if (directory / name).is_file()), None)
-        if source is None:
-            raise ValueError(f"missing system import interface {name}")
-        make_import_library(lld, source, stage, lib_dir / name)
-
-    probe = stage / "seed.exe"
-    run(kit / "bin/rust-lld.exe", "-flavor", "link", *portable, selection,
-        f"/OUT:{probe}", cwd=kit)
-    return portable, probe, output, sorted(libraries)
-
-
-def make_import_library(lld, source, stage, output):
-    """Regenerate a short COFF import library from public DLL identities, without archiving SDK objects."""
-    definitions = defaultdict(list)
-    archive = source.read_bytes()
-    if not archive.startswith(b"!<arch>\n"):
-        raise ValueError(f"invalid MSVC library {source}")
-    index = 8
-    while index < len(archive):
-        header = archive[index:index + 60]
-        length = int(header[48:58])
-        data = archive[index + 60:index + 60 + length]
-        index += 60 + length + (length % 2)
-        if header[:16].strip() in {b"/", b"//"}:
-            continue
-        if data[:4] != b"\0\0\xff\xff":
-            # Only import-table descriptor/thunk objects are replaced by the generator.
-            machine, count = struct.unpack_from("<HH", data)
-            sections = [data[20 + 40 * i:28 + 40 * i] for i in range(count)]
-            if machine != 0x8664 or not sections or any(not s.startswith(b".idata") for s in sections):
-                raise ValueError(f"{source} contains native code; supply a licensed relink input")
-            continue
-        _, _, _, machine, _, _, ordinal, flags = struct.unpack_from("<HHHHIIHH", data)
-        if machine != 0x8664:
-            raise ValueError(f"{source} has a non-x64 import object")
-        symbol, dll, *rest = data[20:].decode("ascii").split("\0")
-        name_type = (flags >> 2) & 7
-        if name_type == 0:
-            export = f"{symbol} @{ordinal} NONAME"
-        elif name_type == 1:
-            export = symbol
-        elif name_type == 4 and rest[0]:
-            export = f"{symbol}={rest[0]}"
-        else:
-            raise ValueError(f"{source}: unsupported import name type {name_type} for {symbol}")
-        if flags & 3:
-            export += " DATA"
-        definitions[dll].append(export)
-
-    if not definitions:
-        raise ValueError(f"{source} contains no recognized DLL import interface")
-    parts = []
-    for index, (dll, exports) in enumerate(definitions.items()):
-        spec = stage / "imports.def"
-        spec.write_text(f"LIBRARY {dll}\nEXPORTS\n" + "\n".join(exports) + "\n", encoding="ascii")
-        part = stage / f"import-part-{index}.lib"
-        run(lld, "-flavor", "link", "/lib", "/machine:x64", f"/def:{spec}", f"/out:{part}")
-        parts.append(part)
-    run(lld, "-flavor", "link", "/lib", "/machine:x64", f"/out:{output}", *parts)
 
 
 if __name__ == "__main__":

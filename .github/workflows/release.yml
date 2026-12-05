@@ -55,18 +55,20 @@ jobs:
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             backend: jsc
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
+          - runner: windows-2025
+            target: x86_64-pc-windows-gnullvm
             backend: quickjs
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        if: runner.os != 'Windows'
         with:
           rustflags: ""
           cache: false
           target: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        if: runner.os != 'Windows'
         with:
           cache-directories: ${{ endsWith(matrix.target, '-linux-gnu') && 'target/debian' || '' }}
           key: ${{ matrix.target }}-${{ matrix.backend }}
@@ -81,7 +83,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          version=$(cargo pkgid -p thinpack-cli | sed 's/.*[#@]//')
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "v${version}" = "${GITHUB_REF_NAME}"
 
       # musl-tools supplies a C wrapper, but the CommonJS lexer needs C++20.
@@ -129,13 +131,13 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist
 
-      - name: Build, verify, and archive (MSVC)
+      - name: Build and verify the Windows GNU PE archive
         if: runner.os == 'Windows'
-        env:
-          THINPACK_MSVC_RELINK_LIBS: ${{ vars.THINPACK_MSVC_RELINK_LIBS }}
-        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist
+        shell: pwsh
+        run: "& './scripts/link-kit/dist-windows.ps1' -Out dist"
 
       - name: Verify the archive and pack with no build tools on PATH
+        if: runner.os != 'Windows'
         shell: bash
         run: python scripts/link-kit/verify-release.py dist/*.tar.gz
 
@@ -185,7 +187,7 @@ jobs:
               assert pathlib.Path(archive).is_file(), f"{archive} is listed but not published"
               assert pathlib.Path(archive + ".sha256").is_file(), f"{archive} has no checksum"
               assert asset["backend"] in {"quickjs", "jsc"}, asset
-              assert asset["target"].endswith("-gnu") == ("min_glibc" in asset), asset
+              assert asset["target"].endswith("-linux-gnu") == ("min_glibc" in asset), asset
               listed.add(archive)
               combinations.add((asset["target"], asset["backend"]))
           assert len(assets) == len(listed) == len(combinations) == 9, assets
