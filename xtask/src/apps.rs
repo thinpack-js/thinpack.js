@@ -1,17 +1,11 @@
 //! `apps`: pack the programs the README compares, measure the artifacts, and hold them to a
 //! committed baseline.
 //!
-//! Artifact size is this project's headline claim, so it gets the same treatment as a test:
-//! one fixture per program under `tests/apps/<name>`, dependencies pinned by a lockfile, and
-//! a baseline a regression has to update deliberately. Every app is packed with `--rebuild`,
-//! so it carries a template built for its own capability closure — the smallest artifact the
-//! CLI can produce, and the size the README lists.
-//!
-//! The fixtures are installed with `npm ci`, and the report needs `gzip`: the command runs on
-//! Linux and macOS.
+//! Pinned app fixtures are installed with npm and packed with the distributed Linux x64
+//! GNU `QuickJS` CLI and its sibling link kit. Both raw and gzip sizes are compared with the
+//! app baseline.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,13 +17,12 @@ use crate::measure::{gzip_size, mib};
 
 const USAGE: &str = "\
 Usage: cargo xtask apps [--only <name,...>] [--baseline <path>] [--write-baseline]
-                        [--summary <path>]";
+                        [--summary <path>] [--dist <unpacked-release-directory>]";
 
 const DEFAULT_BASELINE: &str = "tests/apps/baseline.toml";
 const FIXTURES: &str = "tests/apps";
 
-/// `--rebuild` uses this backend and the small profile (`templates.rs`); the baseline records
-/// both so a run on another backend or profile can never be compared against it.
+/// Compare the shipped size-oriented `QuickJS` build against the existing small-profile budget.
 const BACKEND: &str = thinpack_pack::Backend::QuickJs.name();
 const PROFILE: &str = "small";
 
@@ -111,6 +104,7 @@ struct Config {
     baseline: PathBuf,
     write_baseline: bool,
     summary: Option<PathBuf>,
+    dist: PathBuf,
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
@@ -128,6 +122,10 @@ fn parse(args: &[String]) -> Result<Config, String> {
     let mut baseline = crate::repo_root().join(DEFAULT_BASELINE);
     let mut write_baseline = false;
     let mut summary = None;
+    let mut dist = crate::repo_root().join("dist").join(format!(
+        "thinpack-{}-x86_64-unknown-linux-gnu",
+        env!("CARGO_PKG_VERSION")
+    ));
 
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -136,6 +134,7 @@ fn parse(args: &[String]) -> Result<Config, String> {
             "--baseline" => baseline = PathBuf::from(value_of(&mut args, arg)?),
             "--write-baseline" => write_baseline = true,
             "--summary" => summary = Some(PathBuf::from(value_of(&mut args, arg)?)),
+            "--dist" => dist = PathBuf::from(value_of(&mut args, arg)?),
             _ => return Err(format!("unknown argument `{arg}`\n{USAGE}")),
         }
     }
@@ -149,6 +148,7 @@ fn parse(args: &[String]) -> Result<Config, String> {
         baseline,
         write_baseline,
         summary,
+        dist,
     })
 }
 
@@ -176,16 +176,30 @@ fn select(value: &str) -> Result<Vec<&'static App>, String> {
 
 fn measure_all(config: &Config) -> Result<(), String> {
     let host = crate::build::host_triple()?;
-    build_cli()?;
+    let dist = config.dist.canonicalize().map_err(|error| {
+        format!(
+            "{}: {error}; build the release with scripts/link-kit/dist.sh",
+            config.dist.display()
+        )
+    })?;
+    let cli = dist.join("thinpack");
+    if !cli.is_file() || !dist.join("link-kit/kit.json").is_file() {
+        return Err(format!(
+            "{} must contain the unpacked Linux x64 GNU QuickJS distribution with its link kit",
+            dist.display()
+        ));
+    }
 
-    let hello = config.only.is_none().then(measure_hello).transpose()?;
+    let hello = config
+        .only
+        .is_none()
+        .then(|| measure_hello(&cli))
+        .transpose()?;
     let apps: Vec<&'static App> = config.only.clone().unwrap_or_else(|| APPS.iter().collect());
     let mut measurements = Vec::with_capacity(apps.len());
     let measured = apps.into_iter().try_for_each(|app| {
-        // Template builds take minutes and their output is captured; one line per app keeps
-        // a CI log readable while the measurement runs.
         eprintln!("measuring {}", app.name);
-        measurements.push((app, measure(app)?));
+        measurements.push((app, measure(&cli, app)?));
         Ok::<(), String>(())
     });
 
@@ -222,37 +236,18 @@ fn measure_all(config: &Config) -> Result<(), String> {
     }
 }
 
-fn build_cli() -> Result<(), String> {
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let status = Command::new(&cargo)
-        .current_dir(crate::repo_root())
-        .args(["build", "--release", "--locked", "-p", "thinpack-cli"])
-        .status()
-        .map_err(|error| format!("cannot run `{cargo}`: {error}"))?;
-    if !status.success() {
-        return Err(format!("building thinpack-cli failed ({status})"));
-    }
-    Ok(())
-}
-
-fn cli_path() -> PathBuf {
-    crate::build::target_root()
-        .join("release")
-        .join(format!("thinpack{}", env::consts::EXE_SUFFIX))
-}
-
 fn artifact_root() -> PathBuf {
     crate::build::target_root().join("apps")
 }
 
-fn measure(app: &'static App) -> Result<Record, String> {
+fn measure(cli: &Path, app: &'static App) -> Result<Record, String> {
     let fixture = crate::repo_root().join(FIXTURES).join(app.name);
     install(&fixture)?;
     let package = installed(app, &fixture)?;
 
     let artifact = artifact_root().join(app.name);
     let includes = include_paths(app, &fixture);
-    pack(&fixture, &package.entry, &artifact, &includes)?;
+    pack(cli, &fixture, &package.entry, &artifact, &includes)?;
     verify(&artifact, &package.version)?;
     if let Some(source) = app.compile {
         verify_compile(&fixture, &artifact, app.name, source)?;
@@ -260,12 +255,12 @@ fn measure(app: &'static App) -> Result<Record, String> {
     measure_artifact(&artifact, app.package.to_owned(), package.version)
 }
 
-fn measure_hello() -> Result<Record, String> {
+fn measure_hello(cli: &Path) -> Result<Record, String> {
     eprintln!("measuring hello");
     let root = crate::repo_root();
-    let artifact = artifact_root().join(format!("hello{}", env::consts::EXE_SUFFIX));
+    let artifact = artifact_root().join("hello");
     let entry = Path::new(FIXTURES).join("hello/main.js");
-    pack(&root, &entry, &artifact, &[])?;
+    pack(cli, &root, &entry, &artifact, &[])?;
     let output = Command::new(&artifact)
         .output()
         .map_err(|error| format!("cannot run {}: {error}", artifact.display()))?;
@@ -378,6 +373,7 @@ fn include_paths(app: &App, fixture: &Path) -> Vec<PathBuf> {
 }
 
 fn pack(
+    cli: &Path,
     fixture: &Path,
     entry: &Path,
     artifact: &Path,
@@ -387,16 +383,14 @@ fn pack(
         fs::create_dir_all(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
     }
-    let cli = cli_path();
-    let mut command = Command::new(&cli);
+    let mut command = Command::new(cli);
     command
         .current_dir(fixture)
         .arg("pack")
         .arg(entry)
         .arg("-o")
         .arg(artifact)
-        .args(["--rebuild", "--source"])
-        .arg(crate::repo_root());
+        .env("THINPACK_CACHE", artifact_root().join("cache"));
     for include in includes {
         command.arg("--include").arg(include);
     }

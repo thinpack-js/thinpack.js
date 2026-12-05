@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cli=$(realpath "$1")
-kit=$(realpath "$2")
-scratch=$(realpath "$3")
-mkdir -p "$scratch/home"
+dist=$(realpath "$1")
+kit="$dist/link-kit"
+scratch=$(realpath -m "$2")
+mkdir -p "$scratch/home" "$scratch/bin"
+ln -s "$dist/thinpack" "$scratch/bin/thinpack"
 cd "$scratch"
-export THINPACK_CACHE="$scratch/cache"
 
 detached() {
-    env -i PATH=/nonexistent HOME="$scratch/home" THINPACK_CACHE="$THINPACK_CACHE" "$@"
+    env -i PATH="$scratch/bin" HOME="$scratch/home" THINPACK_CACHE="$scratch/cache" "$@"
 }
 
 echo "console.log('hello')" > hello.cjs
@@ -25,17 +25,26 @@ if (child.status !== 0) throw child.error || new Error(child.stderr);
 console.log(child.stdout.trim());
 JS
 
-detached "$cli" pack hello.cjs --link-kit "$kit" -o hello
+help=$(detached thinpack --help)
+case "$help" in *--rebuild*|*--source*) exit 1 ;; esac
+detached thinpack pack hello.cjs -o hello
 test "$(detached "$scratch/hello")" = hello
-detached "$cli" pack select.cjs --link-kit "$kit" --asset test=asset.txt --with cluster -o select
+test -d cache/link-kits
+detached thinpack pack select.cjs --asset test=asset.txt --with cluster -o select
 test "$(detached "$scratch/select")" = 'from bundle 42'
-detached "$cli" pack select.cjs --link-kit "$kit" --asset test=asset.txt --with cluster -o repeat
+detached thinpack pack select.cjs --link-kit "$kit" --asset test=asset.txt --with cluster -o repeat
 cmp select repeat
+detached thinpack templates | grep -F '/link-kits/'
+detached thinpack warm-cache "$scratch/select"
+test "$(detached thinpack run hello.cjs)" = hello
+detached thinpack pack hello.cjs --template "$dist/thinpack-rt" -o prebuilt
+test "$(detached "$scratch/prebuilt")" = hello
+test "$(wc -c < hello)" -lt "$(wc -c < prebuilt)"
 
 reject() {
     local expected=$1
     shift
-    if detached "$cli" pack hello.cjs "$@" -o rejected > rejection.log 2>&1; then
+    if detached thinpack pack hello.cjs "$@" -o rejected > rejection.log 2>&1; then
         echo "expected pack to reject: $*" >&2
         exit 1
     fi
@@ -43,8 +52,12 @@ reject() {
     test ! -e rejected
 }
 
+reject 'unknown option `--rebuild`' --rebuild
+reject 'unknown option `--source`' --source checkout
+reject 'cannot open link kit' --link-kit missing
+grep -F 'pass --template' rejection.log
 reject '--link-kit requires QuickJS' --link-kit "$kit" --backend v8
-reject '--link-kit cannot be combined' --link-kit "$kit" --rebuild
+reject '--link-kit cannot be combined' --link-kit "$kit" --template "$dist/thinpack-rt"
 mkdir -p incompatible
 sed 's/"format": 1/"format": 2/' "$kit/kit.json" > incompatible/kit.json
 reject 'unsupported link kit format 2' --link-kit incompatible

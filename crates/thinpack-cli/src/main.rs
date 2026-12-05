@@ -12,12 +12,12 @@ mod options;
 mod templates;
 
 const USAGE: &str = "\
-Usage: thinpack pack <entry.js> [-o <output>] [--template <thinpack-rt>] [--rebuild]
-                      [--link-kit <dir>] [--backend <quickjs|v8|jsc>] [--source <checkout>]
+Usage: thinpack pack <entry.js> [-o <output>] [--template <thinpack-rt>]
+                      [--link-kit <dir>] [--backend <quickjs|v8|jsc>]
                       [--asset <key>=<path>]... [--with <module[,module...]>]...
                       [--without <module[,module...]>]... [--allow-missing <package[,package...]>]...\n                      [--include <path>]... [--strict] [--list-capabilities]
-       thinpack run <entry.js> [--template <thinpack-rt>] [--rebuild]
-                     [--backend <quickjs|v8|jsc>] [--source <checkout>]
+       thinpack run <entry.js> [--template <thinpack-rt>]
+                     [--backend <quickjs|v8|jsc>]
                      [--with <module[,module...]>]... [--without <module[,module...]>]... [-- <args>...]
        thinpack warm-cache <packed-executable> [--template <thinpack-rt>]
        thinpack templates
@@ -25,11 +25,11 @@ Usage: thinpack pack <entry.js> [-o <output>] [--template <thinpack-rt>] [--rebu
        thinpack --version
 
 Packages the entry's module graph into a single executable based on a runtime
-template. Templates come from `--template`, or from the cache
-($THINPACK_CACHE/templates, deduplicated by version, backend and capability set);
-`--rebuild` builds one with cargo. `--link-kit <dir>` experimentally links a
-QuickJS template on Linux x86_64 with glibc 2.36 or later. `thinpack run` executes an entry with a matching
-template without packing. `thinpack warm-cache` pre-compiles a packed executable's
+template. On Linux x86_64 GNU, the QuickJS distribution links the built-ins
+each app needs using its bundled kit (glibc 2.36 or later). Use `--link-kit <dir>`
+to select another kit or `--template <thinpack-rt>` to select a prebuilt runtime.
+Other distributions use prebuilt templates. `thinpack run` executes an entry
+with a matching prebuilt template without packing. `thinpack warm-cache` pre-compiles a packed executable's
 modules without running its app code. `jsc` is the macOS system JavaScriptCore framework and
 has no bundled engine. Assets are exposed through node:sea;
 `--list-capabilities` prints the derived capability set and exits. `--include` packs

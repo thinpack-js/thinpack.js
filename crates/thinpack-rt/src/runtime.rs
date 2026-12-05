@@ -50,8 +50,7 @@ fn validate_pack(pack: &Pack) -> Result<(), String> {
     if !missing.is_empty() {
         return Err(format!(
             "this build is missing required capabilities: {}\n\
-             rebuild the template with: --with={}",
-            missing.join(", "),
+             pack with a runtime that provides them",
             missing.join(", ")
         ));
     }

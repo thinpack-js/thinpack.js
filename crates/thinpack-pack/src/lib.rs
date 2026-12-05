@@ -14,8 +14,7 @@ pub const TEMPLATE_API: &str = "1";
 
 pub const TRAILER_LEN: usize = 24;
 
-/// The size-oriented build profile shared by the CLI's `--rebuild`, `xtask dist` and
-/// `xtask size`. Keeping the flags here means a host or target rule changes once.
+/// The size-oriented build profile shared by `xtask dist` and `xtask size`. Keeping the flags here means a host or target rule changes once.
 pub mod profile {
     /// C flags for templates: no unwind tables.
     pub const C_FLAGS: &str = "-fno-asynchronous-unwind-tables -fno-unwind-tables";

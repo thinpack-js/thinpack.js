@@ -2,7 +2,7 @@
   <rect width="860" height="456" rx="16" fill="#0f172a"/>
   <rect x="1" y="1" width="858" height="454" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
   <text x="28" y="38" fill="#f8fafc" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="19" font-weight="700">Standalone Executable Size on Linux x86_64 (Lower is Better)</text>
-  <text x="28" y="60" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12">QuickJS + --rebuild capability trimming vs Bun 1.4.4 --compile vs Node 26.8.1 SEA (docs/benchmarks.md)</text>
+  <text x="28" y="60" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12">QuickJS release link kit vs Bun 1.4.4 --compile vs Node 26.8.1 SEA (docs/benchmarks.md)</text>
   <g font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12">
     <rect x="28" y="75" width="12" height="10" rx="2" fill="#10b981"/>
     <text x="46" y="84" fill="#34d399" font-weight="600">Thinpack (QuickJS)</text>
@@ -15,7 +15,7 @@
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
     <text x="28" y="122" fill="#e2e8f0" font-size="13" font-weight="600">Hello World</text>
     <rect x="164" y="104" width="14" height="10" rx="3" fill="#10b981"/>
-    <text x="186" y="113" fill="#34d399" font-size="11" font-weight="700">4.03 MiB</text>
+    <text x="186" y="113" fill="#34d399" font-size="11" font-weight="700">3.92 MiB</text>
     <rect x="164" y="117" width="372" height="7" rx="2" fill="#64748b"/>
     <text x="544" y="123" fill="#94a3b8" font-size="10">104.1</text>
     <rect x="164" y="127" width="514" height="7" rx="2" fill="#475569"/>
@@ -24,8 +24,8 @@
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
     <text x="28" y="167" fill="#e2e8f0" font-size="13" font-weight="600">js-yaml@5.5</text>
-    <rect x="164" y="149" width="21" height="10" rx="3" fill="#10b981"/>
-    <text x="193" y="158" fill="#34d399" font-size="11" font-weight="700">5.80 MiB</text>
+    <rect x="164" y="149" width="16" height="10" rx="3" fill="#10b981"/>
+    <text x="188" y="158" fill="#34d399" font-size="11" font-weight="700">4.38 MiB</text>
     <rect x="164" y="162" width="373" height="7" rx="2" fill="#64748b"/>
     <text x="545" y="168" fill="#94a3b8" font-size="10">104.3</text>
     <rect x="164" y="172" width="514" height="7" rx="2" fill="#475569"/>
@@ -34,8 +34,8 @@
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
     <text x="28" y="212" fill="#e2e8f0" font-size="13" font-weight="600">terser@5.51</text>
-    <rect x="164" y="194" width="22" height="10" rx="3" fill="#10b981"/>
-    <text x="194" y="203" fill="#34d399" font-size="11" font-weight="700">6.06 MiB</text>
+    <rect x="164" y="194" width="17" height="10" rx="3" fill="#10b981"/>
+    <text x="189" y="203" fill="#34d399" font-size="11" font-weight="700">4.67 MiB</text>
     <rect x="164" y="207" width="377" height="7" rx="2" fill="#64748b"/>
     <text x="549" y="213" fill="#94a3b8" font-size="10">105.4</text>
     <rect x="164" y="217" width="518" height="7" rx="2" fill="#475569"/>
@@ -44,8 +44,8 @@
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
     <text x="28" y="257" fill="#e2e8f0" font-size="13" font-weight="600">eslint@10.15</text>
-    <rect x="164" y="239" width="25" height="10" rx="3" fill="#10b981"/>
-    <text x="197" y="248" fill="#34d399" font-size="11" font-weight="700">6.93 MiB</text>
+    <rect x="164" y="239" width="22" height="10" rx="3" fill="#10b981"/>
+    <text x="194" y="248" fill="#34d399" font-size="11" font-weight="700">6.10 MiB</text>
     <rect x="164" y="252" width="383" height="7" rx="2" fill="#64748b"/>
     <text x="555" y="258" fill="#94a3b8" font-size="10">107.2</text>
     <rect x="164" y="262" width="527" height="7" rx="2" fill="#475569"/>
@@ -54,8 +54,8 @@
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
     <text x="28" y="302" fill="#e2e8f0" font-size="13" font-weight="600">prettier@3.10</text>
-    <rect x="164" y="284" width="26" height="10" rx="3" fill="#10b981"/>
-    <text x="198" y="293" fill="#34d399" font-size="11" font-weight="700">7.41 MiB</text>
+    <rect x="164" y="284" width="23" height="10" rx="3" fill="#10b981"/>
+    <text x="195" y="293" fill="#34d399" font-size="11" font-weight="700">6.52 MiB</text>
     <rect x="164" y="297" width="393" height="7" rx="2" fill="#64748b"/>
     <text x="565" y="303" fill="#94a3b8" font-size="10">110.0</text>
     <rect x="164" y="307" width="513" height="7" rx="2" fill="#475569"/>
@@ -64,8 +64,8 @@
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
     <text x="28" y="347" fill="#e2e8f0" font-size="13" font-weight="600">tsc (ts 5.9)</text>
-    <rect x="164" y="329" width="32" height="10" rx="3" fill="#10b981"/>
-    <text x="204" y="338" fill="#34d399" font-size="11" font-weight="700">9.00 MiB</text>
+    <rect x="164" y="329" width="22" height="10" rx="3" fill="#10b981"/>
+    <text x="194" y="338" fill="#34d399" font-size="11" font-weight="700">6.22 MiB</text>
     <rect x="164" y="342" width="392" height="7" rx="2" fill="#64748b"/>
     <text x="564" y="348" fill="#94a3b8" font-size="10">109.6</text>
     <rect x="164" y="352" width="536" height="7" rx="2" fill="#475569"/>
@@ -74,13 +74,13 @@
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
     <text x="28" y="392" fill="#e2e8f0" font-size="13" font-weight="600">pi-coding-agent</text>
-    <rect x="164" y="374" width="44" height="10" rx="3" fill="#10b981"/>
-    <text x="216" y="383" fill="#34d399" font-size="11" font-weight="700">12.42 MiB</text>
+    <rect x="164" y="374" width="43" height="10" rx="3" fill="#10b981"/>
+    <text x="215" y="383" fill="#34d399" font-size="11" font-weight="700">12.09 MiB</text>
     <rect x="164" y="387" width="412" height="7" rx="2" fill="#64748b"/>
     <text x="584" y="393" fill="#94a3b8" font-size="10">115.2</text>
     <rect x="164" y="397" width="564" height="7" rx="2" fill="#475569"/>
     <text x="736" y="403" fill="#94a3b8" font-size="10">157.8</text>
   </g>
   <line x1="28" y1="422" x2="832" y2="422" stroke="#1e293b" stroke-width="1"/>
-  <text x="28" y="441" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">thinpack.dev · QuickJS trades 4-8x slower startup for 12-25x smaller binaries (V8 backend also supported)</text>
+  <text x="28" y="441" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">thinpack.dev · See docs/benchmarks.md for the pinned fixtures and measurement methods</text>
 </svg>

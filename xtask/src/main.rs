@@ -25,7 +25,7 @@ Usage: cargo xtask gen [--check]
                         [--modules <all|core|name,...>]
        cargo xtask dist [--backend <quickjs|v8|jsc>] [--target <triple>] [--out <dir>]
        cargo xtask apps [--only <name,...>] [--baseline <path>] [--write-baseline]
-                        [--summary <path>]";
+                        [--summary <path>] [--dist <unpacked-release-directory>]";
 
 /// The workspace root: the parent directory of the `xtask` package.
 ///

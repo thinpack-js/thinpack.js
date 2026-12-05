@@ -1,46 +1,40 @@
-# Experimental QuickJS link kit
+# QuickJS link kit
 
-The Linux x86_64 GNU QuickJS kit requires glibc 2.36 or later. Build one kit and
-reuse it across applications. Thinpack analyzes each application, resolves its
-builtin dependency closure, and invokes the kit's LLD to link the selected
-runtime. Packing requires only the matching Thinpack CLI and the extracted kit.
-The packed application runs with the system glibc and GCC runtime libraries,
-including `libstdc++.so.6`.
+The Linux x64 GNU QuickJS archive includes one link kit for all built-in module
+combinations. It requires glibc 2.36 or later. Keep the release contents together
+when moving an unpacked distribution. The Linux installer keeps the kit and its
+matching binaries together in a hidden directory beside the installed commands.
+To pack an app, run:
 
 ```sh
-./thinpack pack app.mjs --link-kit ./kit -o app
+thinpack pack app.mjs -o app
 ./app
 ```
 
-`--with` and `--without` apply before linking. Use `--list-capabilities` to
-inspect the analyzed closure. A kit must match the CLI version and template API.
-Use a kit from a trusted build because Thinpack executes its linker. Thinpack
-reuses linked templates under `$THINPACK_CACHE/link-kits`, keyed by kit ID and
-capability hash. The linked template can also be passed to `thinpack warm-cache
---template` for a packed application.
+Thinpack analyzes the application and links a runtime for the selected capabilities.
+On subsequent packs, it reuses a runtime when the kit ID and capability set match.
+Packing works offline with the installed distribution. Distribute the resulting app
+executable to compatible Linux x64 GNU systems.
 
-## Build the kit
+Use `--template <thinpack-rt>` to select a prebuilt runtime or `--link-kit <dir>`
+to select a matching kit explicitly. Other distributions use their prebuilt templates,
+including the static QuickJS build selected by `THINPACK_STATIC=1`.
 
-The [experimental workflow](../.github/workflows/link-kit.yml) builds and tests the kit.
-It stores the CLI, archive, and archive checksum as workflow artifacts.
+## Build the release archive
 
-Run these commands from the checkout on an x86_64 Docker host.
+From a Thinpack checkout on a machine with Docker:
 
 ```sh
-mkdir -p target/link-kit-output
-docker build --platform linux/amd64 -t thinpack-link-kit scripts/link-kit
-docker run --rm --platform linux/amd64 -v "$PWD:/work" thinpack-link-kit \
-  scripts/link-kit/build.sh /work/target/link-kit-output
-
-cd target/link-kit-output
-sha256sum -c thinpack-link-kit-x86_64-linux-gnu-quickjs.tar.gz.sha256
-tar -xf thinpack-link-kit-x86_64-linux-gnu-quickjs.tar.gz
-(cd kit && sha256sum -c SHA256SUMS)
+scripts/link-kit/dist.sh dist
+(cd dist && sha256sum --check ./*.tar.gz.sha256)
+tar -xzf dist/*.tar.gz -C dist
 ```
 
-The build image uses Debian 12's C headers and startup objects. Rust 1.99.1
-provides LLVM 23.1.1 for the premerge and the final link. The kit contains the
-premerged bitcode, native link inputs, and LLD. The CLI writes the ELF selection
-object locally. LLVM and the linker discard unreferenced code and merge
-equivalent functions. Function addresses and backtrace symbol names can differ
-from those in a template built with `--rebuild`.
+The same build command runs in Release and Size. The builder compiles the release
+CLI and prebuilt template on Debian 12. It also prepares reusable QuickJS bitcode,
+native objects, the bundled LLD and its link inputs. During `pack`, Thinpack generates
+a small selection object and invokes the bundled linker. Linked runtimes are checked
+against the expected capability set before use.
+
+The [Linux release smoke workflow](../.github/workflows/link-kit.yml) unpacks the
+archive and uses its CLI in Debian 12 and Ubuntu 24.04 with build tools off PATH.

@@ -11,7 +11,7 @@ inputs:
     description: Output executable name without a platform suffix
     required: true
   args:
-    description: Additional thinpack pack arguments for the downloaded QuickJS runtime, one per line
+    description: Additional thinpack pack arguments for the downloaded QuickJS distribution, one per line
     required: false
     default: ''
 outputs:

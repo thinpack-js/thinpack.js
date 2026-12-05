@@ -1,9 +1,7 @@
 name: Release
 
-# `cargo xtask dist` builds the CLI and its runtime template, stages them side by side,
-# packs and runs `examples/hello.js` from the staged directory, then writes a reproducible
-# archive and its checksum. A target that cannot run its own artifacts fails the release
-# instead of shipping them.
+# Each distribution packs and runs a probe from its staged layout before archiving.
+# Linux x64 GNU QuickJS includes the single reusable kit built on Debian 12.
 on:
   push:
     tags: ["v*"]
@@ -34,13 +32,13 @@ jobs:
       # One broken target must not hide the others: a missing runner label or an
       # unavailable toolchain still leaves the other six assets diagnosable.
       fail-fast: false
-      # Two kinds of Linux artifact. The static musl build has no libc floor and runs on any
-      # distribution, Alpine included; the glibc build needs what its metadata records, which
-      # `dist` measures on this runner rather than taking the image's version on trust.
+      # Static musl archives have no glibc requirement. GNU archives record their glibc floor
+      # in the release metadata so the installer can choose an archive the host can run.
       matrix:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            link_kit: true
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
           - runner: ubuntu-24.04
@@ -64,6 +62,8 @@ jobs:
           cache: false
           target: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ${{ matrix.link_kit && 'target/debian' || '' }}
 
       # The asset name carries the crate version while the installer reads the tag: a tag that
       # disagrees with `Cargo.toml` publishes archives nobody can download.
@@ -126,8 +126,14 @@ jobs:
             done
           done
 
+      - name: Build, verify, and archive (Debian 12 QuickJS with link kit)
+        if: matrix.link_kit
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/debian
+        run: scripts/link-kit/dist.sh dist
+
       - name: Build, verify, and archive
-        if: ${{ !matrix.musl }}
+        if: ${{ !matrix.musl && !matrix.link_kit }}
         shell: bash
         run: cargo xtask dist --target ${{ matrix.target }} --out dist
 

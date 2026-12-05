@@ -1,11 +1,7 @@
 name: Size
 
-# Artifact size is the product's headline claim, so the programs the README compares are
-# packed from pinned fixtures in `tests/apps/` and measured against
-# `tests/apps/baseline.toml`. Each app is packed with `--rebuild`, which compiles a runtime
-# for its own capability closure; the job therefore costs several template builds, and a
-# pull request pays for it only when labelled `size`. Main, the weekly schedule and a
-# dispatch keep the baseline honest.
+# Pack the pinned tests/apps fixtures with the same QuickJS distribution as Release.
+# Compare raw and gzip bytes with tests/apps/baseline.toml.
 on:
   push:
     branches: [main]
@@ -19,6 +15,7 @@ on:
       - ".cargo/**"
       - "rust-toolchain.toml"
       - ".github/workflows/size.yml"
+      - "scripts/link-kit/**"
   pull_request:
     # `labeled` so adding the `size` label starts the job without a push.
     types: [opened, synchronize, reopened, labeled]
@@ -51,10 +48,15 @@ jobs:
           rustflags: ""
           cache: false
 
-      # The `--rebuild` templates share `target/templates`; caching it keeps the C
-      # dependencies (QuickJS/WAMR, sqlite) from compiling once per app on every
-      # run.
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Debian targets stay separate from host xtask builds.
+          cache-directories: target/debian
+
+      - name: Build the release distribution
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/debian
+        run: scripts/link-kit/dist.sh dist
 
       - uses: actions/setup-node@v7
         with:
@@ -65,4 +67,8 @@ jobs:
       # The command writes the table and every regression to the step summary before it
       # exits, so a failed run still shows what moved.
       - name: Pack and measure
-        run: cargo xtask apps --summary "$GITHUB_STEP_SUMMARY"
+        run: |
+          (cd dist && sha256sum -c ./*.tar.gz.sha256)
+          unpacked=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$unpacked"
+          cargo xtask apps --dist "$unpacked"/thinpack-* --summary "$GITHUB_STEP_SUMMARY"

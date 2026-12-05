@@ -1,6 +1,5 @@
 use std::error::Error;
 use std::process::ExitStatus;
-use std::time::Instant;
 
 use crate::bundle;
 use crate::capabilities::{analyze_entry, print_capabilities};
@@ -21,7 +20,7 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let template = resolve_template(&options, &analyzed.capabilities)?;
+    let template = templates::resolve_pack_template(&options, &analyzed.capabilities)?;
     let bundle = bundle::build(
         &analyzed.root,
         &analyzed.entry,
@@ -34,18 +33,8 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let output = options
         .output
         .unwrap_or_else(|| bundle::default_output(&analyzed.entry));
-    let writing = options.rebuild.then(|| {
-        eprintln!("compressing {} bytes with Brotli...", bundle.blob.len());
-        Instant::now()
-    });
     let (payload_len, total) =
         bundle::write(&template.path, &bundle.manifest, &bundle.blob, &output)?;
-    if let Some(started) = writing {
-        eprintln!(
-            "compressed and wrote executable in {:.2}s",
-            started.elapsed().as_secs_f64()
-        );
-    }
 
     println!(
         "packed {} files, {} capabilities ({} bytes payload, {} bytes total) -> {}",
@@ -117,9 +106,7 @@ fn exit_code(status: ExitStatus) -> i32 {
 pub(crate) fn templates_command() -> Result<(), Box<dyn Error>> {
     let entries = templates::Cache::from_env()?.entries()?;
     if entries.is_empty() {
-        println!(
-            "no templates cached yet; `thinpack pack --rebuild` or `thinpack run --rebuild` builds one"
-        );
+        println!("no templates cached yet");
         return Ok(());
     }
     println!("{:<10} {:<8} {:>9}  path", "version", "backend", "modules");

@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::ffi::CStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use object::write::{Object, Relocation, Symbol, SymbolSection};
@@ -32,6 +32,19 @@ struct Manifest {
     modules: Vec<String>,
 }
 
+pub(crate) fn installed() -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let exe = std::env::current_exe()?;
+    let Some(parent) = exe.parent() else {
+        return Ok(None);
+    };
+    let kit = parent.join("link-kit");
+    match fs::symlink_metadata(&kit) {
+        Ok(_) => Ok(Some(kit)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", kit.display()).into()),
+    }
+}
+
 pub(crate) fn resolve(
     directory: &Path,
     required: &[&Module],
@@ -52,8 +65,7 @@ pub(crate) fn resolve(
     modules.sort_unstable_by_key(|module| module.registration_order);
     let names: Vec<&str> = modules.iter().map(|module| module.name).collect();
     let hash = thinpack_caps::capabilities_hash(&names);
-    let cache = thinpack_pack::cache_root()?
-        .join("link-kits")
+    let cache = cache_root(&thinpack_pack::cache_root()?)
         .join(&manifest.id)
         .join(format!("{hash:016x}"));
     let runtime = cache.join("thinpack-rt");
@@ -93,6 +105,31 @@ pub(crate) fn resolve(
         path: runtime,
         info,
     })
+}
+
+pub(crate) fn cache_root(root: &Path) -> PathBuf {
+    root.join("link-kits")
+}
+
+pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {
+    let hash = hash.map(|hash| format!("{hash:016x}"));
+    fs::read_dir(cache_root(root))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(move |kit| {
+            let hash = hash.clone();
+            fs::read_dir(kit.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(move |entry| {
+                    hash.as_ref()
+                        .is_none_or(|hash| entry.file_name() == hash.as_str())
+                })
+                .map(|entry| entry.path().join("thinpack-rt"))
+                .filter(|path| path.is_file())
+        })
 }
 
 impl Manifest {

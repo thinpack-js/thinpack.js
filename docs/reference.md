@@ -6,7 +6,7 @@
 
 The installer fetches the [latest published release](https://github.com/thinpack-js/thinpack.js/releases/latest), not a build of `main`. Check the release assets for your OS, architecture, and backend. Archives can be checked against `SHA256SUMS`. Set `THINPACK_INSTALL_DIR` to change the install directory or `THINPACK_VERSION` to pin a published release.
 
-`thinpack-release.toml` lists every archive with its backend, target and, for the glibc builds, the oldest glibc it needs. `cargo xtask dist` measures that floor from the binaries, and the installer reads the file to choose an archive this host can run.
+`thinpack-release.toml` lists each archive's backend, target, and minimum glibc version where applicable. The installer uses it to choose a compatible archive.
 
 QuickJS is the default. For releases that contain matching archives:
 
@@ -14,13 +14,11 @@ QuickJS is the default. For releases that contain matching archives:
 - **V8:** `THINPACK_BACKEND=v8` selects a `-v8-` archive. There is no static V8 build, so V8 on Linux needs a glibc host.
 - **JavaScriptCore:** `THINPACK_BACKEND=jsc` selects a `-jsc-` archive on macOS. It uses the system framework and has [module compatibility limits](#known-limits).
 
-The prebuilt runtime carries all built-ins. To reproduce the smaller `--rebuild` artifacts in the [benchmark](benchmarks.md), use a matching source checkout and a build toolchain:
-
-```sh
-thinpack pack hello.js -o hello --rebuild --source /path/to/thinpack.js
-```
-
-Thinpack uses `oxc` to trace imports and links only the required built-ins into the rebuilt runtime, then appends the app's sources and assets.
+On Linux x64 GNU with glibc 2.36 or later, the QuickJS distribution includes a reusable
+[link kit](link-kit.md). `thinpack pack hello.js -o hello` analyzes the app, links the runtime
+with the required built-ins, then appends the app's sources and assets. Other distributions
+use the prebuilt runtime with all built-ins. The installer chooses the static QuickJS
+distribution on Linux when the GNU build requires a newer glibc.
 
 ## Build from source
 
@@ -32,22 +30,22 @@ cargo build --release -p thinpack-rt -p thinpack-cli
 ./hello
 ```
 
-`cargo xtask dist` builds the release archive for the host and verifies it by packing and running
-`examples/hello.js` from the staged pair. It writes the archive's `thinpack-release.toml` fragment
-next to it; the release workflow concatenates the fragments into the manifest the installer reads.
+Maintainers build release archives with `cargo xtask dist`. For Linux x64 GNU QuickJS,
+`scripts/link-kit/dist.sh` runs that command in the Debian 12 builder. Each archive
+includes a checksum and a metadata fragment for the release workflow. [Link kit development](link-kit.md#build-the-release-archive)
 
 ## Commands
 
 | Command / option | Effect |
 | --- | --- |
-| `pack <entry> [-o <out>]` | analyze the module graph, trim capabilities, write a single-file artifact |
+| `pack <entry> [-o <out>]` | analyze the module graph and write a single-file artifact |
 | `run <entry> [-- <args>...]` | run with a matching template without packing |
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
 | `templates` | list the template cache |
 | `capabilities` | list the module names accepted by this CLI |
 | `--template <path>` | use the given runtime template |
 | `--backend <quickjs\|v8\|jsc>` | pick the template backend, `quickjs` by default; `jsc` is macOS-only |
-| `--rebuild` `--source <checkout>` | build a template for this app's own capability set and cache it |
+| `--link-kit <dir>` | pack with an explicit Linux x64 GNU QuickJS kit |
 | `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
 | `--include <path>` | pack extra files (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
@@ -56,13 +54,21 @@ next to it; the release workflow concatenates the fragments into the manifest th
 | `--strict` | a `require`/`import` that cannot be statically evaluated is an error; missing optional dependencies only warn |
 | `--list-capabilities` | print the derived capability set and exit |
 
-The CLI checks the template API before packing, and the runtime verifies the payload's version,
-backend and capability-set hash at startup. Templates live under `$THINPACK_CACHE` (then `$XDG_CACHE_HOME/thinpack`, then
-`~/.cache/thinpack`) as `templates/<version>/<backend>/<caps-hash>`, and resolve `--template` →
-`--rebuild` → exact hit → smallest superset → the `thinpack-rt` next to the CLI. `--rebuild`
-comes before the cache so an app always packs against its own closure and uses QuickJS by default.
-For ordinary packing, `--backend` takes precedence over the backend of an installed template.
-When no matching installed template is available and the cache has both backends, pass `--backend`.
+The CLI checks the template API before packing. The runtime verifies the payload's version,
+backend and capability-set hash at startup. For `pack`, `--template` and `--link-kit` select an
+explicit runtime or kit and are mutually exclusive. The distributed kit takes precedence for
+QuickJS packing when installed beside the CLI. The CLI reuses a runtime linked for the same
+kit ID and capability set.
+
+For prebuilt templates, the CLI looks for the smallest compatible cached template and then
+for `thinpack-rt` beside the CLI. Pass `--backend` to select an engine explicitly. If the cache
+has multiple matching engines and there is no matching sibling to pick the backend, the CLI
+asks for `--backend`. `run` uses the prebuilt template path. `warm-cache` looks up the exact
+template used to pack the executable. Use `--template` to supply that runtime explicitly.
+
+The cache directory is `$THINPACK_CACHE`, `$XDG_CACHE_HOME/thinpack`, or `~/.cache/thinpack`,
+in that order. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>` and prebuilt cache
+entries are under `templates/<version>/<backend>/<caps-hash>`.
 
 The analyzer follows conditional `require` calls when both branches name modules. For module names
 supplied at runtime, use `--with` to include the required built-ins explicitly. `--strict` makes

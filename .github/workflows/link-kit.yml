@@ -1,4 +1,4 @@
-name: Experimental link kit
+name: Linux x64 GNU release smoke
 
 on:
   workflow_dispatch:
@@ -9,30 +9,51 @@ permissions:
 jobs:
   linux-x64-quickjs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - name: Build the Debian 12 kit and CLI
-        run: |
-          mkdir -p target/link-kit-output
-          docker build --platform linux/amd64 -t thinpack-link-kit scripts/link-kit
-          docker run --rm --platform linux/amd64 \
-            -v "$PWD:/work" thinpack-link-kit \
-            scripts/link-kit/build.sh /work/target/link-kit-output
-          tar -xf target/link-kit-output/thinpack-link-kit-x86_64-linux-gnu-quickjs.tar.gz \
-            -C target/link-kit-output
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          rustflags: ""
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: target/debian
+      - name: Build the release distribution on Debian 12
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/debian
+        run: scripts/link-kit/dist.sh dist
       - name: Pack and execute without build tools
         run: |
+          unpacked=$(mktemp -d)
+          (cd dist && sha256sum --check ./*.tar.gz.sha256)
+          tar -xzf dist/*.tar.gz -C "$unpacked"
+          product=$(realpath "$unpacked"/thinpack-*)
           for image in debian:12-slim ubuntu:24.04; do
             docker run --rm --network none --platform linux/amd64 \
-              -v "$PWD/target/link-kit-output:/product:ro" \
+              -v "$product:/product:ro" \
               -v "$PWD/scripts/link-kit/smoke.sh:/smoke.sh:ro" "$image" \
-              /bin/bash /smoke.sh /product/thinpack /product/kit /tmp/thinpack-smoke
+              /bin/bash /smoke.sh /product "/tmp/smoke with spaces"
           done
+      - name: Verify the installer against the release assets
+        run: |
+          cat dist/*.sha256 > dist/SHA256SUMS
+          cat dist/*.release.toml > dist/thinpack-release.toml
+          install_dir=$(mktemp -d)
+          asset=$(basename dist/*.tar.gz .tar.gz)
+          version=${asset#thinpack-}
+          THINPACK_VERSION="${version%-x86_64-unknown-linux-gnu}" \
+            THINPACK_BASE_URL="file://$PWD/dist" THINPACK_INSTALL_DIR="$install_dir" \
+            sh scripts/install.sh
+          scratch=$(mktemp -d)
+          THINPACK_CACHE="$scratch/cache" "$install_dir/thinpack" pack examples/hello.js -o "$scratch/hello"
+          test -d "$scratch/cache/link-kits"
+          test "$("$scratch/hello")" = "$(printf '%s\n' 'hello from a packed binary { answer: 42 }' 'microtask completed')"
       - uses: actions/upload-artifact@v7
         with:
-          name: thinpack-link-kit-x86_64-linux-gnu-quickjs
+          name: thinpack-x86_64-unknown-linux-gnu
           path: |
-            target/link-kit-output/thinpack
-            target/link-kit-output/*.tar.gz
-            target/link-kit-output/*.sha256
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/*.release.toml
+          if-no-files-found: error

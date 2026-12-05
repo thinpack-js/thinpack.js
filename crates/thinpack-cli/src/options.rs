@@ -14,8 +14,6 @@ pub(crate) struct Options {
     pub with: Vec<String>,
     pub without: Vec<String>,
     pub backend: Option<Backend>,
-    pub source: Option<PathBuf>,
-    pub rebuild: bool,
     pub strict: bool,
     pub include: Vec<PathBuf>,
     pub allow_missing: Vec<String>,
@@ -88,8 +86,6 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
                     ))
                 })?);
             }
-            "--source" => options.source = Some(PathBuf::from(value(&mut args, &arg)?)),
-            "--rebuild" => options.rebuild = true,
             "--strict" if pack => options.strict = true,
             "--include" if pack => options.include.push(PathBuf::from(value(&mut args, &arg)?)),
             "--list-capabilities" if pack => options.list_capabilities = true,
@@ -117,11 +113,9 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
     }
     options.conditions.sort_unstable();
     options.conditions.dedup();
-    if options.link_kit.is_some()
-        && (options.template.is_some() || options.rebuild || options.source.is_some())
-    {
+    if options.link_kit.is_some() && options.template.is_some() {
         return Err(Usage(
-            "--link-kit cannot be combined with --template, --rebuild or --source".into(),
+            "--link-kit cannot be combined with --template".into(),
         ));
     }
     Ok(Parsed {

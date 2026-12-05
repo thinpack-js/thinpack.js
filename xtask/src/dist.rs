@@ -1,14 +1,8 @@
 //! `dist`: build the artifacts users download, verify them end to end, and archive them.
 //!
-//! The two binaries ship side by side because that is how the CLI finds its runtime template
-//! (`templates::sibling_template`); a release that separated them would download but refuse to
-//! pack. Before writing the archive the command packs and runs `examples/hello.js` from the
-//! staging directory with an empty template cache — the exact path a user takes after
-//! unpacking — so no release ships a pair that cannot pack.
-//!
-//! The archive is reproducible for the same build: sorted entries, fixed uid/gid/mtime, explicit
-//! modes. The binaries themselves are not portable across checkouts — `templates.rs` compiles its
-//! own source directory in as the `--rebuild` default — so "same input" includes the source path.
+//! Stage the binaries together with the link kit when the target ships one. Pack and run
+//! `examples/hello.js` through the staged CLI with an empty cache before archiving. Archive
+//! entries use sorted paths and fixed timestamps, ownership and permissions.
 //!
 //! Each archive gets a `thinpack-<stem>.release.toml` fragment with one `[[asset]]` table: the
 //! archive name, backend, target and, for a glibc Linux target, the oldest glibc the pair needs.
@@ -33,6 +27,9 @@ const USAGE: &str =
 
 /// Binaries in the staging directory. The names carry no extension; the target decides that.
 const BINARIES: [&str; 2] = ["thinpack", "thinpack-rt"];
+const KIT_TARGET: &str = "x86_64-unknown-linux-gnu";
+const KIT_DIR: &str = "link-kit";
+const KIT_GLIBC_FLOOR: (u32, u32, u32) = (2, 36, 0);
 
 /// Documentation shipped next to the binaries.
 const DOCUMENTS: [&str; 2] = ["LICENSE", "README.md"];
@@ -130,12 +127,23 @@ fn dist(config: &Config) -> Result<(), String> {
     println!("staging {}", stage.display());
     let built = build(config, &table)?;
     stage_files(config, &stage, &built)?;
+    if config.ships_kit() {
+        let status = Command::new("bash")
+            .arg(crate::repo_root().join("scripts/link-kit/build.sh"))
+            .arg(&stage)
+            .status()
+            .map_err(|error| format!("cannot build link kit: {error}"))?;
+        if !status.success() {
+            return Err(format!("building the release link kit failed ({status})"));
+        }
+    }
+    let glibc = glibc_floor(config, &stage)?;
     // Always `--target`, so the artifact is never published unverified: a static musl build
     // runs on the glibc host that produced it, and a target that cannot run here is a mistake
     // in the release matrix, not a reason to skip the check.
     verify(config, &stage, &table)?;
     let archive = archive(config, &stage)?;
-    let release = release_metadata(config, &stage, &archive)?;
+    let release = release_metadata(config, &archive, glibc)?;
 
     let bytes = fs::metadata(&archive)
         .map_err(|error| format!("{}: {error}", archive.display()))?
@@ -176,10 +184,8 @@ fn build(config: &Config, table: &[capabilities::Module]) -> Result<PathBuf, Str
     command.arg(features.join(","));
     command.arg("--target-dir").arg(&target_dir);
     command.args(["--target", &config.target]);
-    // The template profile: `crates/thinpack-cli/src/templates.rs` rebuilds templates with the
-    // same flags, so a downloaded pair and a locally rebuilt one agree. An empty value would
-    // still shadow the per-target `rustflags` in `.cargo/config.toml`, which is where the MSVC
-    // link arguments live, so it is only applied when there is something to say.
+    // Leave RUSTFLAGS unset when the profile adds nothing so Cargo reads the MSVC
+    // link arguments from its target configuration.
     let rustflags = profile::append(
         env::var("RUSTFLAGS").ok(),
         &profile::rust_flags_for_target(&config.target),
@@ -223,8 +229,7 @@ fn stage_files(config: &Config, stage: &Path, built: &Path) -> Result<(), String
     Ok(())
 }
 
-/// What a user does after unpacking: `thinpack pack <app>` with nothing but the sibling runtime,
-/// in a cache that cannot answer for it.
+/// Pack from the same staged layout that consumers unpack, with an empty cache.
 fn verify(config: &Config, stage: &Path, table: &[capabilities::Module]) -> Result<(), String> {
     let runtime = stage.join(config.file_name("thinpack-rt", true));
     let info = output(Command::new(&runtime).arg("--template-info"))?;
@@ -270,10 +275,13 @@ fn verify(config: &Config, stage: &Path, table: &[capabilities::Module]) -> Resu
         Command::new(stage.join(config.file_name("thinpack", true)))
             .current_dir(crate::repo_root())
             .env("THINPACK_CACHE", &cache)
-            .args(["pack", PROBE, "--backend", config.backend.name(), "-o"])
+            .args(["pack", PROBE, "-o"])
             .arg(&artifact),
     )?;
 
+    if config.ships_kit() && !cache.join("link-kits").is_dir() {
+        return Err("the staged CLI did not link a QuickJS template".to_owned());
+    }
     let stdout = output(&mut Command::new(&artifact))?;
     for expected in PROBE_EXPECTED {
         if !stdout.contains(expected) {
@@ -300,19 +308,14 @@ fn archive(config: &Config, stage: &Path) -> Result<PathBuf, String> {
     let mut tar = tar::Builder::new(encoder);
 
     for (name, binary) in staged() {
-        let file_name = config.file_name(name, binary);
-        let file = stage.join(&file_name);
-        let bytes = fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
-        let mut header = tar::Header::new_ustar();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(bytes.len() as u64);
-        header.set_mode(if binary { 0o755 } else { 0o644 });
-        header.set_mtime(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_cksum();
-        tar.append_data(&mut header, format!("{stem}/{file_name}"), &bytes[..])
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let file = PathBuf::from(config.file_name(name, binary));
+        append_file(&mut tar, stage, &stem, &file, binary)?;
+    }
+    if config.ships_kit() {
+        for file in kit_files(stage)? {
+            let executable = file == Path::new(KIT_DIR).join("bin/rust-lld");
+            append_file(&mut tar, stage, &stem, &file, executable)?;
+        }
     }
     tar.into_inner()
         .and_then(GzEncoder::finish)
@@ -325,6 +328,51 @@ fn archive(config: &Config, stage: &Path) -> Result<PathBuf, String> {
     )
     .map_err(|error| format!("{}: {error}", sums.display()))?;
     Ok(path)
+}
+
+fn kit_files(stage: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    let mut directories = vec![PathBuf::from(KIT_DIR)];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(stage.join(&directory))
+            .map_err(|error| format!("{}: {error}", stage.join(&directory).display()))?
+        {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = directory.join(entry.file_name());
+            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file() {
+                files.push(path);
+            } else {
+                return Err(format!("unexpected kit entry {}", path.display()));
+            }
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+fn append_file(
+    tar: &mut tar::Builder<GzEncoder<File>>,
+    stage: &Path,
+    stem: &str,
+    file: &Path,
+    executable: bool,
+) -> Result<(), String> {
+    let path = stage.join(file);
+    let input = File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let size = input.metadata().map_err(|error| error.to_string())?.len();
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(size);
+    header.set_mode(if executable { 0o755 } else { 0o644 });
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_cksum();
+    tar.append_data(&mut header, Path::new(stem).join(file), input)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// One `[[asset]]` table, the unit the release job concatenates into the release manifest.
@@ -344,17 +392,16 @@ struct Asset {
     min_glibc: Option<String>,
 }
 
-fn release_metadata(config: &Config, stage: &Path, archive: &Path) -> Result<PathBuf, String> {
+fn release_metadata(
+    config: &Config,
+    archive: &Path,
+    min_glibc: Option<String>,
+) -> Result<PathBuf, String> {
     let name = archive
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("{}: the archive name is not UTF-8", archive.display()))?
         .to_owned();
-    let min_glibc = if config.target.ends_with("-linux-gnu") {
-        Some(glibc_floor(config, stage)?)
-    } else {
-        None
-    };
     let body = toml::to_string(&Release {
         asset: [Asset {
             archive: name,
@@ -370,14 +417,23 @@ fn release_metadata(config: &Config, stage: &Path, archive: &Path) -> Result<Pat
     Ok(path)
 }
 
-/// The oldest glibc both staged binaries run on, read from the version requirements the linker
-/// recorded in them. The builder's own glibc is not the answer: a runner one release newer links
-/// most symbols against the versions it always did, and a floor that moved with the image is what
-/// let `install.sh` claim an archive ran where it did not.
-fn glibc_floor(config: &Config, stage: &Path) -> Result<String, String> {
+fn glibc_floor(config: &Config, stage: &Path) -> Result<Option<String>, String> {
+    if !config.target.ends_with("-linux-gnu") {
+        return Ok(None);
+    }
+    let mut binaries = BINARIES
+        .map(|name| PathBuf::from(config.file_name(name, true)))
+        .to_vec();
+    if config.ships_kit() {
+        binaries.extend(kit_files(stage)?.into_iter().filter(|file| {
+            file.starts_with(Path::new(KIT_DIR).join("bin"))
+                || file.starts_with(Path::new(KIT_DIR).join("lib"))
+        }));
+    }
+
     let mut floor = (0, 0, 0);
-    for name in BINARIES {
-        let binary = stage.join(config.file_name(name, true));
+    for binary in binaries {
+        let binary = stage.join(binary);
         let mut readelf = Command::new("readelf");
         readelf.arg("--version-info").arg(&binary);
         let dump = output(&mut readelf)
@@ -390,7 +446,18 @@ fn glibc_floor(config: &Config, stage: &Path) -> Result<String, String> {
         })?;
         floor = floor.max(required);
     }
-    Ok(version_text(floor))
+    if config.ships_kit() {
+        if floor > KIT_GLIBC_FLOOR {
+            return Err(format!(
+                "the link kit distribution needs glibc {}, above the tested floor {}",
+                version_text(floor),
+                version_text(KIT_GLIBC_FLOOR)
+            ));
+        }
+        // The linker produces RELR executables, which need glibc 2.36.
+        floor = KIT_GLIBC_FLOOR;
+    }
+    Ok(Some(version_text(floor)))
 }
 
 /// The highest `GLIBC_<major>.<minor>[.<patch>]` a `readelf --version-info` dump names. Every
@@ -422,6 +489,10 @@ fn version_text((major, minor, patch): (u32, u32, u32)) -> String {
 }
 
 impl Config {
+    fn ships_kit(&self) -> bool {
+        self.backend == Backend::QuickJs && self.target == KIT_TARGET
+    }
+
     /// The same name for the staging directory, archive stem and archive contents.
     fn stem(&self) -> String {
         let suffix = self.backend.archive_suffix();
