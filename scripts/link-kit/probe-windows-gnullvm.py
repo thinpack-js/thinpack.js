@@ -80,7 +80,7 @@ def windows_rs_archive(path, cargo_home):
             and re.fullmatch(r"index[.]crates[.]io-[0-9a-f]+", parts[2])
             and parts[3:] == ("windows_x86_64_gnullvm-0.52.6", "lib", "libwindows.0.52.0.a")
             and hashlib.sha256(path.read_bytes()).hexdigest()
-            == "7d7617eae9e20e8026c39861f3c59906772bc8370996b9de45d12f53e4c78465  /home/tw/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/windows_x86_64_gnullvm-0.52.6/lib/libwindows.0.52.0.a")
+            == "7d7617eae9e20e8026c39861f3c59906772bc8370996b9de45d12f53e4c78465")
 
 
 def input_origin(path, roots):
