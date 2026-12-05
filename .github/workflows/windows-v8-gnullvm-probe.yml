@@ -75,8 +75,9 @@ jobs:
 
           @'
           #include <cstdio>
-          #if !defined(__MINGW32__) || !defined(__x86_64__) || defined(_MSC_VER) || !defined(_LIBCPP_VERSION)
-          #error Expected the x64 MinGW C++ ABI and libc++ headers
+          #if !defined(__MINGW32__) || !defined(__x86_64__) || defined(_MSC_VER) || \
+              !defined(_LIBCPP_VERSION) || !defined(_UCRT)
+          #error Expected the x64 MinGW C++ ABI, libc++, and UCRT headers
           #endif
           int main() { return std::puts("ucrt-control") < 0; }
           '@ | Set-Content -LiteralPath "$root/control.cc"
@@ -88,6 +89,42 @@ jobs:
               ($pe -match '^\s*Name: (msvcrt|(?:msvcr|msvcp|vcruntime|concrt)\d[^.]*)\.dll$')) {
             throw 'Expected an AMD64 C++ control executable importing UCRT'
           }
+
+          # Use the pinned UCRT headers' secure CRT functions in the extracted probe source.
+          $patch = @'
+          diff --git a/v8/src/base/platform/platform-win32.cc b/v8/src/base/platform/platform-win32.cc
+          --- a/v8/src/base/platform/platform-win32.cc
+          +++ b/v8/src/base/platform/platform-win32.cc
+          @@ -12,7 +12,7 @@
+           // would conflict with our own implementation.
+           #ifdef __MINGW32__
+           #include <_mingw.h>
+          -#ifdef MINGW_HAS_SECURE_API
+          +#if !defined(_UCRT) && defined(MINGW_HAS_SECURE_API)
+           #undef MINGW_HAS_SECURE_API
+          -#endif  // MINGW_HAS_SECURE_API
+          +#endif  // !defined(_UCRT) && defined(MINGW_HAS_SECURE_API)
+           #endif  // __MINGW32__
+          @@ -69,6 +69,6 @@
+           // Extra functions for MinGW. Most of these are the _s functions which are in
+           // the Microsoft Visual Studio C++ CRT.
+          -#ifdef __MINGW32__
+          +#if defined(__MINGW32__) && !defined(_UCRT)
+
+
+           #ifndef __MINGW64_VERSION_MAJOR
+          @@ -135,5 +135,5 @@
+           }
+
+          -#endif  // __MINGW32__
+          +#endif  // defined(__MINGW32__) && !defined(_UCRT)
+
+           namespace v8 {
+          '@
+          $patchFile = "$root/v8-ucrt.patch"
+          [IO.File]::WriteAllText($patchFile, ($patch.Replace("`r`n", "`n") + "`n"))
+          Write-Host 'Applying the UCRT patch to the extracted V8 Win32 source'
+          git -C $source apply -- $patchFile
 
           # Probe two translation units directly, without the stock GN Windows toolchain's CRT copy step.
           $common = @('-std=c++20', '-stdlib=libc++', '-DNDEBUG', '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00',
