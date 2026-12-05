@@ -48,6 +48,8 @@ A release includes a [link kit](docs/link-kit.md) for its target and JavaScript 
 Plain `thinpack pack` links the built-ins your app uses. Linux GNU releases specify a
 glibc minimum, and the installer selects the static QuickJS release on older Linux systems.
 
+On a cache miss, the first pack can spend around a minute linking, even for Hello World. Compatible runtime builds are cached locally. A cache hit avoids relinking on Linux, but Thinpack still analyzes and compresses the app. Packing with the shipped link kit does not require installing Rust or Cargo.
+
 ## Size and compatibility
 
 With the shipped Linux x64 GNU QuickJS kit, the single-line hello fixture packs to

@@ -210,6 +210,8 @@ pub fn run(runtime: &mut thinpack_core::Runtime) -> Result<(), thinpack_core::Er
 
 #[cfg(test)]
 mod tests {
+    mod require_cache;
+
     use super::commonjs_script;
     use std::path::Path;
 
