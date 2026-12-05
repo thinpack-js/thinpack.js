@@ -46,7 +46,7 @@ platform() {
         Linux:aarch64 | Linux:arm64) echo aarch64-unknown-linux ;;
         Darwin:arm64) echo aarch64-apple-darwin ;;
         Darwin:x86_64) echo x86_64-apple-darwin ;;
-        *) fail "no archive for ${system} ${machine}; see the releases page, or build from source" ;;
+        *) fail "no archive for ${system} ${machine}; see the releases page" ;;
     esac
 }
 
@@ -262,7 +262,7 @@ while read -r action name reason; do
     esac
 done < "${selection}"
 [ -n "${downloaded}" ] ||
-    fail "no archive this host can run in ${base} (backend ${backend}; tried${tried:- nothing}${skipped:+; skipped:${skipped}}); build from source"
+    fail "no archive this host can run in ${base} (backend ${backend}; tried${tried:- nothing}${skipped:+; skipped:${skipped}}); see the releases page"
 staging="${downloaded%.tar.gz}"
 say "downloaded ${downloaded}"
 
@@ -274,7 +274,7 @@ actual=$(digest "${work}/${downloaded}")
 mkdir -p "${INSTALL_DIR}"
 INSTALL_DIR=$(cd "${INSTALL_DIR}" && pwd -P)
 case "${platform}" in
-    *-unknown-linux)
+    *-unknown-linux | *-apple-darwin)
         # Extract beside the final destination so moving a verified kit is one rename.
         install_stage=$(mktemp -d "${INSTALL_DIR}/.thinpack.XXXXXX")
         tar -xzf "${work}/${downloaded}" -C "${install_stage}"
@@ -283,8 +283,11 @@ case "${platform}" in
             [ -x "${bundle}/${binary}" ] || fail "missing executable ${binary} in ${downloaded}"
         done
         if [ -d "${bundle}/link-kit" ]; then
-            [ -f "${bundle}/link-kit/kit.json" ] && [ -x "${bundle}/link-kit/bin/rust-lld" ] ||
+            [ -f "${bundle}/link-kit/kit.json" ] ||
                 fail "incomplete link kit in ${downloaded}"
+            if [ ! -x "${bundle}/link-kit/bin/rust-lld" ] && [ ! -x "${bundle}/link-kit/bin/ld" ]; then
+                fail "incomplete link kit in ${downloaded}"
+            fi
             installed=".thinpack-${actual}"
             if [ ! -d "${INSTALL_DIR}/${installed}" ]; then
                 mv "${bundle}" "${INSTALL_DIR}/${installed}"

@@ -5,7 +5,7 @@
 - Gzip decoding handles concatenated members. Crypto Hash and Hmac work as Transform streams, and `vm.compileFunction` honors `parsingContext`.
 - QuickJS runtimes no longer carry packer-only builtin metadata. SEA assets and loader-hook code are included only when their capabilities need them.
 
-- On Linux x64 GNU with glibc 2.36 or later, the QuickJS distribution ships a link kit. Plain `thinpack pack` links only the application's required built-ins. Other distributions use prebuilt runtimes.
+- Each distribution ships a link kit for its target and engine. Plain `thinpack pack` links the application's required built-ins offline.
 
 ## Install
 

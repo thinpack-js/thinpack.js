@@ -480,7 +480,7 @@ fn render_manifest(manifest: &str, modules: &[Module]) -> Result<String, String>
         entries.extend(module.layers.iter().map(|layer| format!("\"dep:{layer}\"")));
         let _ = writeln!(block, "{} = [{}]", module.feature, entries.join(", "));
     }
-    block.push_str("link-kit = [\"backend-quickjs\", \"node-all\"]\n");
+    block.push_str("link-kit = [\"node-all\"]\n");
     block.push_str(FEATURES_END);
 
     let mut rendered = String::with_capacity(manifest.len() + block.len());

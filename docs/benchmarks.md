@@ -13,8 +13,8 @@ compression: the transfer size, not a format the runtime executes.
 | V8 | 48,049,288 B (45.82 MiB), gzip 17,653,560 B (16.84 MiB) | 54,787,208 B (52.25 MiB), gzip 21,132,769 B (20.15 MiB) |
 
 The table covers maintainer-built templates. The Node.js sources are embedded with
-Brotli compression (`thinpack_js::js!`). Use `cargo xtask size` to build and measure
-these templates, with results under `measurements/`.
+Brotli compression (`thinpack_js::js!`). Use `cargo xtask size <executable>...` to
+measure an existing release runtime or packed app.
 
 The app sizes below come from the pinned fixtures in `tests/apps/`. The Size workflow
 builds and checksums the same Debian 12 release archive as Release, unpacks it and measures

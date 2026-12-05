@@ -3,13 +3,13 @@
 Use `thinpack-js/thinpack.js` as an action in your repository. Pin it to a reviewed
 commit SHA for reproducible CI. The action downloads the pinned Thinpack release, checks
 the archive against `SHA256SUMS`, and runs `thinpack pack` from the extracted QuickJS
-distribution. Releases that include the kit link the Linux x64 GNU runtime on demand. It returns the executable path as `binary` and the platform triple as `target`.
+distribution. Kit-based releases use the native link kit for the runner's target. It returns the executable path as `binary` and the platform triple as `target`.
 
 Run one job per target: the action does not cross-compile. Linux x64/arm64, macOS
 Intel/arm64, and Windows x64 use their respective published archives. Build or install
 your app's dependencies before packing. Users don't need Node.js to run the result.
 
-The action selects the GNU archive on Linux. Kit-bearing Linux x64 GNU archives
+The action selects the GNU archive on Linux. Kit-bearing Linux GNU archives
 require glibc 2.36 or later. Consult the pinned release's metadata for its exact
 requirement. For older Linux systems, use the standalone installer to select the
 static QuickJS release.
@@ -94,4 +94,4 @@ args: |
 ```
 
 The action uses the pinned QuickJS distribution. `--template` can point to a
-compatible runtime you supply. `--link-kit` can point to a custom kit on Linux x64 GNU.
+compatible runtime you supply. `--link-kit` can point to a custom kit for the runner's target.

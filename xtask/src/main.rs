@@ -6,6 +6,8 @@ mod capabilities;
 
 mod dist;
 
+mod kit;
+
 mod lint;
 
 mod llhttp;
@@ -14,15 +16,14 @@ mod measure;
 
 mod size;
 
-use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::{env, fs};
 
 const USAGE: &str = "\
 Usage: cargo xtask gen [--check]
        cargo xtask lint
-       cargo xtask size [--backend <quickjs|v8|jsc>] [--profile <release|small|all>]
-                        [--modules <all|core|name,...>]
+       cargo xtask size <executable>...
        cargo xtask dist [--backend <quickjs|v8|jsc>] [--target <triple>] [--out <dir>]
        cargo xtask apps [--only <name,...>] [--baseline <path>] [--write-baseline]
                         [--summary <path>] [--dist <unpacked-release-directory>]";
@@ -41,6 +42,9 @@ pub fn repo_root() -> PathBuf {
 }
 
 fn main() -> ExitCode {
+    if let Some(exit) = kit::capture() {
+        return exit;
+    }
     let mut args = env::args().skip(1);
     let Some(command) = args.next() else {
         eprintln!("{USAGE}");
@@ -50,6 +54,30 @@ fn main() -> ExitCode {
 
     match command.as_str() {
         "gen" => capabilities::run(&rest),
+        "link-selection" => match write_selection(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
+        "macho-imports" | "pe-imports" => {
+            let [path] = rest.as_slice() else {
+                return ExitCode::from(2);
+            };
+            let result = if command == "macho-imports" {
+                kit::macho_imports(Path::new(path))
+            } else {
+                kit::pe_imports(Path::new(path))
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "lint" => lint::run(&rest),
         "size" => size::run(&rest),
         "dist" => dist::run(&rest),
@@ -59,4 +87,18 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn write_selection(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [triple, output, names @ ..] = args else {
+        return Err("usage: cargo xtask link-selection <target> <object> [<module> ...]".into());
+    };
+    let target = thinpack_link::Target::parse(triple).ok_or("unknown link kit target")?;
+    let modules = if names.is_empty() {
+        thinpack_caps::MODULES.iter().collect()
+    } else {
+        thinpack_caps::closure(names)?
+    };
+    fs::write(output, thinpack_link::selection(target, &modules)?)?;
+    Ok(())
 }

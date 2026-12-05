@@ -42,11 +42,11 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 
 两种方式都会输出 `Hello from Thinpack!`。把 `hello.js` 换成程序入口，在目标操作系统和 CPU 架构上打包。打包时保留已安装的运行时文件，分发时只需提供生成的可执行文件。
 
-在使用 glibc 2.36 或更高版本的 Linux x64 系统上，QuickJS 的 GNU 发布包包含[链接套件](docs/link-kit.md)。直接运行 `thinpack pack` 即可链接程序所需的内置模块。其他发布包使用预构建运行时。
+发布包包含与目标平台和 JavaScript 引擎匹配的[链接套件](docs/link-kit.md)。直接运行 `thinpack pack` 即可链接程序所需的内置模块。Linux GNU 发布包标明最低 glibc 版本。版本不足时，安装脚本会选择静态 QuickJS 发布包。
 
 ## 体积与兼容性
 
-使用 Linux x64 GNU QuickJS 发布包中的链接套件，单行 hello 示例打包后为 **3.92 MiB**（4,106,217 字节），包含运行时。固定版本的 TypeScript 命令行工具（`tsc`）打包后为 **6.22 MiB**。在 Linux x64 基准对比中，Bun `--compile` 打包同一版本的 `tsc` 后为 **109.6 MiB**。[基准测试与测量方法（英文）](docs/benchmarks.md)
+使用 Linux x64 GNU QuickJS 发布包中的链接套件，单行 hello 示例打包后为 **3.92 MiB**（4,106,249 字节），包含运行时。固定版本的 TypeScript 命令行工具（`tsc`）打包后为 **6.22 MiB**。在 Linux x64 基准对比中，Bun `--compile` 打包同一版本的 `tsc` 后为 **109.6 MiB**。[基准测试与测量方法（英文）](docs/benchmarks.md)
 
 Thinpack 支持许多 Node.js API，但不能完全替代 Node.js，也不能加载 Node 原生扩展。额外资源文件或运行时才确定路径的本地导入，可以用 `--include <path>` 加入包内，路径相对于项目根目录。选择包的配置文件（例如 Babel 的 `.babelrc`）也需要一并加入包内；包内副本位于 `/app` 下，而不是当前目录。参见 [Babel 示例（英文）](docs/reference.md#commands)。分发前，请在每个目标平台上验证常用命令。
 

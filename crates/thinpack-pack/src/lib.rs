@@ -13,8 +13,10 @@ pub const FORMAT_VERSION: u32 = 6;
 pub const TEMPLATE_API: &str = "1";
 
 pub const TRAILER_LEN: usize = 24;
+pub const MACHO_PAYLOAD_SEGMENT: &str = "__DATA_CONST";
+pub const MACHO_PAYLOAD_SECTION: &str = "__thinpack";
 
-/// The size-oriented build profile shared by `xtask dist` and `xtask size`. Keeping the flags here means a host or target rule changes once.
+/// Size-oriented flags for the release template build.
 pub mod profile {
     /// C flags for templates: no unwind tables.
     pub const C_FLAGS: &str = "-fno-asynchronous-unwind-tables -fno-unwind-tables";
@@ -42,22 +44,6 @@ pub mod profile {
             format!("{UNWIND} {PACK_RELATIVE_RELOCS}")
         } else {
             UNWIND.to_owned()
-        }
-    }
-
-    /// [`rust_flags_for_target`] for the host, as a `'static` string.
-    #[must_use]
-    pub const fn rust_flags() -> &'static str {
-        if cfg!(target_env = "msvc") {
-            ""
-        } else if cfg!(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            not(target_env = "musl")
-        )) {
-            "-C force-unwind-tables=no -C link-arg=-Wl,-z,pack-relative-relocs"
-        } else {
-            UNWIND
         }
     }
 }
@@ -535,6 +521,9 @@ fn payload_from_executable(path: &Path) -> Result<Option<Vec<u8>>, Error> {
         .and_then(|_| file.read_exact(&mut trailer))
         .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
     let Some(payload_len) = trailer_payload_len(&trailer) else {
+        #[cfg(target_os = "macos")]
+        return macho_payload(file, path);
+        #[cfg(not(target_os = "macos"))]
         return Ok(None);
     };
     if payload_len
@@ -554,6 +543,35 @@ fn payload_from_executable(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     file.read_exact(&mut payload)
         .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
     Ok(Some(payload))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macho_payload(mut file: impl Read + Seek, path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    use object::read::macho::MachOFile64;
+    use object::{Object, ObjectSection, ReadCache};
+
+    let io_error = |error| Error::Invalid(format!("{}: {error}", path.display()));
+    let mut magic = [0; 4];
+    file.rewind()
+        .and_then(|()| file.read_exact(&mut magic))
+        .map_err(io_error)?;
+    if u32::from_le_bytes(magic) != object::macho::MH_MAGIC_64 {
+        return Ok(None);
+    }
+
+    let cached = ReadCache::new(file);
+    let object = MachOFile64::<object::LittleEndian, _>::parse(&cached)
+        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
+    let Some(section) = object.sections().find(|section| {
+        section.name() == Ok(MACHO_PAYLOAD_SECTION)
+            && section.segment_name() == Ok(Some(MACHO_PAYLOAD_SEGMENT))
+    }) else {
+        return Ok(None);
+    };
+    let data = section
+        .data()
+        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
+    Ok(Some(data.to_vec()))
 }
 
 fn split_payload(payload: &[u8]) -> Result<(Compression, &[u8], &[u8]), Error> {
@@ -598,6 +616,10 @@ pub fn cache_root() -> Result<PathBuf, Error> {
     }
     if let Some(root) = std::env::var_os("XDG_CACHE_HOME") {
         return Ok(PathBuf::from(root).join("thinpack"));
+    }
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+        return Ok(PathBuf::from(root).join("thinpack").join("cache"));
     }
     let home = std::env::var_os("HOME").ok_or_else(|| {
         Error::Invalid("none of THINPACK_CACHE, XDG_CACHE_HOME, HOME is set".to_owned())
@@ -733,6 +755,30 @@ mod tests {
         assert_eq!(
             manifest_from_payload(&payload).unwrap().encode().unwrap(),
             manifest.encode().unwrap()
+        );
+    }
+
+    #[test]
+    fn reads_an_in_section_macho_payload() {
+        use object::write::Object;
+        use object::{Architecture, BinaryFormat, Endianness, SectionKind};
+
+        let payload = assemble(&manifest(), b"main{}hello", Compression::None).unwrap();
+        let mut object = Object::new(
+            BinaryFormat::MachO,
+            Architecture::Aarch64,
+            Endianness::Little,
+        );
+        let section = object.add_section(
+            MACHO_PAYLOAD_SEGMENT.as_bytes().to_vec(),
+            MACHO_PAYLOAD_SECTION.as_bytes().to_vec(),
+            SectionKind::ReadOnlyData,
+        );
+        object.append_section_data(section, &payload, 8);
+        let file = std::io::Cursor::new(object.write().unwrap());
+        assert_eq!(
+            macho_payload(file, Path::new("app")).unwrap(),
+            Some(payload)
         );
     }
 

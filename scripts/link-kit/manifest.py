@@ -1,0 +1,35 @@
+"""Write the common manifest and checksums after the native seed runs."""
+
+import hashlib
+import json
+import os
+import subprocess as sp
+
+
+def file_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def finish(kit, modules, probe, abi, linker, libraries):
+    fields = dict(line.split(maxsplit=1) for line in
+                  sp.check_output([probe, "--template-info"], text=True).splitlines())
+    expected = os.environ["THINPACK_KIT_BACKEND"]
+    if fields["backend"] != expected:
+        raise ValueError(f"built {fields['backend']} kit instead of {expected}")
+    checksums = "\n".join(f"{file_hash(path)}  {path.relative_to(kit).as_posix()}" for path in
+                          sorted(kit.rglob("*")) if path.is_file()) + "\n"
+    manifest = {
+        "format": 2,
+        "target": os.environ["THINPACK_KIT_TARGET"],
+        "abi": abi,
+        "backend": fields["backend"],
+        "version": fields["version"],
+        "template_api": fields["template-api"],
+        "modules": sorted(modules),
+        "linker": linker,
+        "system_libraries": libraries,
+        "id": hashlib.sha256(checksums.encode()).hexdigest(),
+    }
+    (kit / "kit.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (kit / "SHA256SUMS").write_text(checksums)

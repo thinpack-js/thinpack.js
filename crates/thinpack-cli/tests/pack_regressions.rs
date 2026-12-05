@@ -2445,9 +2445,8 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert!(result.stderr.is_empty(), "{result:?}");
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     #[test]
-    fn pack_uses_distributed_kit_before_prebuilt_and_honors_overrides() {
+    fn pack_requires_a_kit_unless_a_template_is_explicit() {
         let directory = TempDir::new("pack-distributed-kit");
         let root = directory.path();
         let cli = copy_cli(&directory);
@@ -2457,6 +2456,10 @@ module.exports = function loadSystemModule(networkEnabled) {
             &cli.with_file_name("thinpack-rt"),
             env!("CARGO_PKG_VERSION"),
         );
+        let result = run_pack(&cli, root, &entry, &[]);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"));
+
         let kit = cli.with_file_name("link-kit");
         fs::create_dir(&kit).expect("create an incomplete distributed kit");
 
@@ -2517,7 +2520,6 @@ module.exports = function loadSystemModule(networkEnabled) {
         // Avoid the CLI's sibling-runtime fallback so only the cache is tested.
         let cli = copy_cli(&directory);
         let entry = directory.path().join("main.js");
-        let output = directory.path().join("packed-app");
         let cache = directory.path().join("cache");
         let stale = cache
             .join("templates")
@@ -2540,10 +2542,8 @@ module.exports = function loadSystemModule(networkEnabled) {
         command
             .current_dir(directory.path())
             .env("THINPACK_CACHE", &cache)
-            .args(["pack"])
-            .arg(&entry)
-            .arg("--output")
-            .arg(&output);
+            .args(["run"])
+            .arg(&entry);
         let result = run_with_timeout(&mut command);
         assert!(!result.status.success(), "stale template was selected");
         assert!(
@@ -2552,10 +2552,6 @@ module.exports = function loadSystemModule(networkEnabled) {
             "unexpected error: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(
-            !output.exists(),
-            "pack wrote an executable from a stale cache entry"
-        );
     }
 
     #[test]
@@ -2563,7 +2559,6 @@ module.exports = function loadSystemModule(networkEnabled) {
         let directory = TempDir::new("legacy-template-api");
         let cli = copy_cli(&directory);
         let entry = directory.path().join("main.js");
-        let output = directory.path().join("packed-app");
         let cache = directory.path().join("cache");
         let stale = cache
             .join("templates")
@@ -2582,22 +2577,13 @@ module.exports = function loadSystemModule(networkEnabled) {
         );
         write_cached_capabilities(&stale, &capabilities);
 
-        let result = run_pack(
-            &cli,
-            directory.path(),
-            &entry,
-            &["--output", output.to_str().expect("output path is UTF-8")],
-        );
+        let result = run_entry(&cli, directory.path(), &entry);
         assert!(!result.status.success(), "legacy runtime was selected");
         assert!(
             String::from_utf8_lossy(&result.stderr)
                 .contains("no quickjs template covers these capabilities"),
             "unexpected error: {}",
             String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(
-            !output.exists(),
-            "pack wrote an executable from a legacy runtime"
         );
     }
 
@@ -2606,7 +2592,6 @@ module.exports = function loadSystemModule(networkEnabled) {
         let directory = TempDir::new("cache-actual-capabilities");
         let cli = copy_cli(&directory);
         let entry = directory.path().join("main.js");
-        let output = directory.path().join("packed-app");
         let cache = directory.path().join("cache");
         let cached = cache
             .join("templates")
@@ -2631,12 +2616,7 @@ module.exports = function loadSystemModule(networkEnabled) {
         );
         write_cached_capabilities(&cached, &all);
 
-        let result = run_pack(
-            &cli,
-            directory.path(),
-            &entry,
-            &["--output", output.to_str().expect("output path is UTF-8")],
-        );
+        let result = run_entry(&cli, directory.path(), &entry);
         assert!(
             !result.status.success(),
             "insufficient cached runtime was selected"
@@ -2645,10 +2625,6 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert!(
             error.contains("no quickjs template covers these capabilities"),
             "{error}"
-        );
-        assert!(
-            !output.exists(),
-            "pack wrote an executable from an insufficient runtime"
         );
     }
 
@@ -2763,7 +2739,6 @@ module.exports = function loadSystemModule(networkEnabled) {
             let directory = TempDir::new(name);
             let cli = copy_cli(&directory);
             let entry = directory.path().join("main.js");
-            let output = directory.path().join("packed-app");
             fs::write(&entry, "require('node:crypto');\n").expect("write crypto entry");
 
             let all = all_capability_names();
@@ -2780,12 +2755,7 @@ module.exports = function loadSystemModule(networkEnabled) {
                 true,
             );
 
-            let result = run_pack(
-                &cli,
-                directory.path(),
-                &entry,
-                &["--output", output.to_str().expect("output path is UTF-8")],
-            );
+            let result = run_entry(&cli, directory.path(), &entry);
             assert!(
                 !result.status.success(),
                 "invalid sibling template was selected"
@@ -2794,10 +2764,6 @@ module.exports = function loadSystemModule(networkEnabled) {
             assert!(
                 error.contains("no quickjs template covers these capabilities"),
                 "{error}"
-            );
-            assert!(
-                !output.exists(),
-                "pack wrote an executable from an invalid sibling"
             );
         }
     }
@@ -2865,6 +2831,16 @@ module.exports = function loadSystemModule(networkEnabled) {
     fn run_cli(cli: &Path, directory: &Path, args: &[&str]) -> Output {
         let mut command = Command::new(cli);
         command.current_dir(directory).args(args);
+        run_with_timeout(&mut command)
+    }
+
+    fn run_entry(cli: &Path, directory: &Path, entry: &Path) -> Output {
+        let mut command = Command::new(cli);
+        command
+            .current_dir(directory)
+            .env("THINPACK_CACHE", directory.join("cache"))
+            .arg("run")
+            .arg(entry);
         run_with_timeout(&mut command)
     }
 

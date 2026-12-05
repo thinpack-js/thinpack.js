@@ -55,17 +55,17 @@ reject() {
 reject 'unknown option `--rebuild`' --rebuild
 reject 'unknown option `--source`' --source checkout
 reject 'cannot open link kit' --link-kit missing
-grep -F 'pass --template' rejection.log
-reject '--link-kit requires QuickJS' --link-kit "$kit" --backend v8
+grep -F -- '--template' rejection.log
+reject 'link kit uses quickjs' --link-kit "$kit" --backend v8
 reject '--link-kit cannot be combined' --link-kit "$kit" --template "$dist/thinpack-rt"
 mkdir -p incompatible
-sed 's/"format": 1/"format": 2/' "$kit/kit.json" > incompatible/kit.json
-reject 'unsupported link kit format 2' --link-kit incompatible
+sed 's/"format": 2/"format": 99/' "$kit/kit.json" > incompatible/kit.json
+reject 'unsupported link kit format 99' --link-kit incompatible
 sed 's/^  "version": "[^"]*"/  "version": "0.0.0"/' "$kit/kit.json" > incompatible/kit.json
 reject 'link kit is Thinpack 0.0.0' --link-kit incompatible
 sed 's/^  "template_api": "[^"]*"/  "template_api": "0"/' "$kit/kit.json" > incompatible/kit.json
 reject 'template API 0' --link-kit incompatible
-sed 's/glibc-2.36/glibc-2.44/' "$kit/kit.json" > incompatible/kit.json
+sed 's/glibc-2.36/unsupported-ABI/' "$kit/kit.json" > incompatible/kit.json
 reject 'unsupported link kit ABI' --link-kit incompatible
 sed 's/x86_64-unknown-linux-gnu/aarch64-unknown-linux-gnu/' "$kit/kit.json" > incompatible/kit.json
 reject 'unsupported link kit target' --link-kit incompatible

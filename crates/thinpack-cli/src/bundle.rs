@@ -10,6 +10,7 @@ use thinpack_caps::Module;
 use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest};
 use thinpack_resolve::normalize;
 
+use crate::link_kit::Kit;
 use crate::options::AssetInput;
 use crate::templates::TemplateInfo;
 
@@ -103,6 +104,7 @@ pub(crate) fn write(
     manifest: &Manifest,
     blob: &[u8],
     output: &Path,
+    kit: Option<(&Kit, &[&Module])>,
 ) -> Result<(u64, u64), Box<dyn Error>> {
     let mut compressed = Vec::new();
     brotli::enc::BrotliCompress(
@@ -115,6 +117,21 @@ pub(crate) fn write(
         },
     )
     .map_err(|error| format!("brotli: {error}"))?;
+
+    if let Some((kit, modules)) = kit
+        && kit.packs_macho()
+    {
+        let payload = thinpack_pack::assemble(manifest, &compressed, Compression::Brotli)?;
+        let output = std::path::absolute(output)?;
+        let parent = output.parent().ok_or("output has no parent directory")?;
+        let scratch = tempfile::tempdir_in(parent)?;
+        let input = scratch.path().canonicalize()?.join("payload");
+        fs::write(&input, &payload)?;
+        let signed = input.with_file_name("app");
+        kit.link(modules, Some(&input), &signed)?;
+        fs::rename(signed, &output)?;
+        return Ok((payload.len() as u64, fs::metadata(output)?.len()));
+    }
 
     let written = thinpack_pack::write_artifact(
         template,

@@ -58,13 +58,13 @@ struct Registration {
     init: fn(&mut Vec<Extension>, &IsolateInputs),
 }
 
-/// The selection object supplies a count and a pointer to an array of descriptor addresses.
+/// The selection object supplies a count followed by that many descriptor addresses.
 /// The descriptors themselves are Rust statics, opaque to the selection writer.
 #[cfg(feature = "link-kit")]
 #[repr(C)]
 struct Selection {
     count: usize,
-    entries: *const std::ffi::c_void,
+    entries: [*const std::ffi::c_void; 0],
 }
 
 #[cfg(feature = "link-kit")]
@@ -74,12 +74,12 @@ unsafe extern "C" {
 
 #[cfg(feature = "link-kit")]
 fn registrations() -> &'static [&'static Registration] {
-    // SAFETY: the selection writer emits an aligned array with one relocation per
-    // descriptor and a header containing its address and length. LLD resolves the
-    // relocations to the static descriptors above. Both live for the entire process.
+    // SAFETY: the selection writer allocates an aligned count and an inline array
+    // of that length. The linker resolves each slot to a static descriptor above.
     unsafe {
-        let selection = &THINPACK_LINK_REGISTRY;
-        std::slice::from_raw_parts(selection.entries.cast(), selection.count)
+        let selection = &raw const THINPACK_LINK_REGISTRY;
+        let entries = (&raw const (*selection).entries).cast();
+        std::slice::from_raw_parts(entries, (*selection).count)
     }
 }
 

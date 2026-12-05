@@ -44,14 +44,14 @@ Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry poin
 the target OS and architecture, keep the installed runtime files together, and distribute the
 output executable.
 
-On Linux x64 GNU with glibc 2.36 or later, the QuickJS distribution includes a
-[link kit](docs/link-kit.md). A plain `thinpack pack` links the built-ins your app uses.
-Other distributions use their prebuilt runtime.
+A release includes a [link kit](docs/link-kit.md) for its target and JavaScript engine.
+Plain `thinpack pack` links the built-ins your app uses. Linux GNU releases specify a
+glibc minimum, and the installer selects the static QuickJS release on older Linux systems.
 
 ## Size and compatibility
 
 With the shipped Linux x64 GNU QuickJS kit, the single-line hello fixture packs to
-**3.92 MiB** (4,106,217 bytes), including the runtime. The pinned TypeScript CLI (`tsc`)
+**3.92 MiB** (4,106,249 bytes), including the runtime. The pinned TypeScript CLI (`tsc`)
 packs to **6.22 MiB**. In the Linux x64 comparison, Bun `--compile` packages the same
 `tsc` release at **109.6 MiB**. [Benchmark fixtures and methods](docs/benchmarks.md)
 

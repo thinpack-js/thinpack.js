@@ -14,11 +14,10 @@ QuickJS is the default. For releases that contain matching archives:
 - **V8:** `THINPACK_BACKEND=v8` selects a `-v8-` archive. There is no static V8 build, so V8 on Linux needs a glibc host.
 - **JavaScriptCore:** `THINPACK_BACKEND=jsc` selects a `-jsc-` archive on macOS. It uses the system framework and has [module compatibility limits](#known-limits).
 
-On Linux x64 GNU with glibc 2.36 or later, the QuickJS distribution includes a reusable
-[link kit](link-kit.md). `thinpack pack hello.js -o hello` analyzes the app, links the runtime
-with the required built-ins, then appends the app's sources and assets. Other distributions
-use the prebuilt runtime with all built-ins. The installer chooses the static QuickJS
-distribution on Linux when the GNU build requires a newer glibc.
+Each distribution includes a [link kit](link-kit.md) for its target and engine.
+`thinpack pack hello.js -o hello` analyzes the app, links the runtime with the required
+built-ins and embeds the app's sources and assets. On Linux, the installer selects static
+QuickJS when the GNU archive requires a newer glibc.
 
 ## Build from source
 
@@ -26,13 +25,13 @@ Requires Rust 1.99.1 (pinned by `rust-toolchain.toml`), a C toolchain and CMake.
 
 ```sh
 cargo build --release -p thinpack-rt -p thinpack-cli
-./target/release/thinpack pack examples/hello.js -o hello
+./target/release/thinpack pack examples/hello.js --template ./target/release/thinpack-rt -o hello
 ./hello
 ```
 
-Maintainers build release archives with `cargo xtask dist`. For Linux x64 GNU QuickJS,
-`scripts/link-kit/dist.sh` runs that command in the Debian 12 builder. Each archive
-includes a checksum and a metadata fragment for the release workflow. [Link kit development](link-kit.md#build-the-release-archive)
+Maintainers build release archives with `cargo xtask dist`. The GNU release script runs
+that command in the Debian 12 builder. Release checks the archive and exercises native pack
+and execution before publication. [Link kit development](link-kit.md#build-the-release-archive)
 
 ## Commands
 
@@ -45,7 +44,7 @@ includes a checksum and a metadata fragment for the release workflow. [Link kit 
 | `capabilities` | list the module names accepted by this CLI |
 | `--template <path>` | use the given runtime template |
 | `--backend <quickjs\|v8\|jsc>` | pick the template backend, `quickjs` by default; `jsc` is macOS-only |
-| `--link-kit <dir>` | pack with an explicit Linux x64 GNU QuickJS kit |
+| `--link-kit <dir>` | pack with an explicit kit for the current target and selected engine |
 | `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
 | `--include <path>` | pack extra files (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
@@ -56,8 +55,8 @@ includes a checksum and a metadata fragment for the release workflow. [Link kit 
 
 The CLI checks the template API before packing. The runtime verifies the payload's version,
 backend and capability-set hash at startup. For `pack`, `--template` and `--link-kit` select an
-explicit runtime or kit and are mutually exclusive. The distributed kit takes precedence for
-QuickJS packing when installed beside the CLI. The CLI reuses a runtime linked for the same
+explicit runtime or kit and are mutually exclusive. Ordinary packing uses the kit
+installed beside the CLI. The CLI reuses a runtime linked for the same
 kit ID and capability set.
 
 For prebuilt templates, the CLI looks for the smallest compatible cached template and then
@@ -66,8 +65,8 @@ has multiple matching engines and there is no matching sibling to pick the backe
 asks for `--backend`. `run` uses the prebuilt template path. `warm-cache` looks up the exact
 template used to pack the executable. Use `--template` to supply that runtime explicitly.
 
-The cache directory is `$THINPACK_CACHE`, `$XDG_CACHE_HOME/thinpack`, or `~/.cache/thinpack`,
-in that order. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>` and prebuilt cache
+`$THINPACK_CACHE` and `$XDG_CACHE_HOME/thinpack` override the default cache directory.
+The default is `~/.cache/thinpack` on Unix and `%LOCALAPPDATA%\thinpack\cache` on Windows. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>` and prebuilt cache
 entries are under `templates/<version>/<backend>/<caps-hash>`.
 
 The analyzer follows conditional `require` calls when both branches name modules. For module names
@@ -308,7 +307,7 @@ cargo test
 cargo test -p thinpack-rt --test node   # Node.js compatibility suite
 cargo xtask gen --check                 # are generated files stale?
 cargo xtask lint                        # fmt + clippy, the commit gate
-cargo xtask size                        # build, strip, measure, record
+cargo xtask size <executable>           # measure raw and gzip bytes
 cargo xtask apps                        # pack tests/apps, check the size baseline
 cargo xtask dist                        # build, verify and archive a release
 ```

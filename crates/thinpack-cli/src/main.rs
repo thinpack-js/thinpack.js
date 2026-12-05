@@ -4,7 +4,6 @@ mod capabilities;
 
 mod commands;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod link_kit;
 
 mod options;
@@ -25,11 +24,9 @@ Usage: thinpack pack <entry.js> [-o <output>] [--template <thinpack-rt>]
        thinpack --version
 
 Packages the entry's module graph into a single executable based on a runtime
-template. On Linux x86_64 GNU, the QuickJS distribution links the built-ins
-each app needs using its bundled kit (glibc 2.36 or later). Use `--link-kit <dir>`
-to select another kit or `--template <thinpack-rt>` to select a prebuilt runtime.
-Other distributions use prebuilt templates. `thinpack run` executes an entry
-with a matching prebuilt template without packing. `thinpack warm-cache` pre-compiles a packed executable's
+template. The link kit links the built-ins each app needs. Use `--link-kit <dir>`
+to select another kit, or `--template <thinpack-rt>` to select a runtime explicitly.
+`thinpack run` executes an entry with a matching template without packing. `thinpack warm-cache` pre-compiles a packed executable's
 modules without running its app code. `jsc` is the macOS system JavaScriptCore framework and
 has no bundled engine. Assets are exposed through node:sea;
 `--list-capabilities` prints the derived capability set and exits. `--include` packs

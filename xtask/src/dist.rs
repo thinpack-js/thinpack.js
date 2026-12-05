@@ -27,7 +27,6 @@ const USAGE: &str =
 
 /// Binaries in the staging directory. The names carry no extension; the target decides that.
 const BINARIES: [&str; 2] = ["thinpack", "thinpack-rt"];
-const KIT_TARGET: &str = "x86_64-unknown-linux-gnu";
 const KIT_DIR: &str = "link-kit";
 const KIT_GLIBC_FLOOR: (u32, u32, u32) = (2, 36, 0);
 
@@ -88,6 +87,7 @@ fn parse(args: &[String]) -> Result<Config, String> {
         }
     }
 
+    let out = std::path::absolute(out).map_err(|error| error.to_string())?;
     Ok(Config {
         backend,
         target: target.map_or_else(build::host_triple, Ok)?,
@@ -121,22 +121,21 @@ fn value_of<'a>(
 
 fn dist(config: &Config) -> Result<(), String> {
     check_host(config)?;
+    let target = thinpack_link::Target::parse(&config.target)
+        .filter(|target| target.supports(config.backend.name()))
+        .ok_or_else(|| {
+            format!(
+                "unsupported release target {}/{}",
+                config.target, config.backend
+            )
+        })?;
     let table = capabilities::load()?;
     let stage = config.out.join(config.stem());
 
     println!("staging {}", stage.display());
     let built = build(config, &table)?;
     stage_files(config, &stage, &built)?;
-    if config.ships_kit() {
-        let status = Command::new("bash")
-            .arg(crate::repo_root().join("scripts/link-kit/build.sh"))
-            .arg(&stage)
-            .status()
-            .map_err(|error| format!("cannot build link kit: {error}"))?;
-        if !status.success() {
-            return Err(format!("building the release link kit failed ({status})"));
-        }
-    }
+    build_kit(config, target.platform, &stage)?;
     let glibc = glibc_floor(config, &stage)?;
     // Always `--target`, so the artifact is never published unverified: a static musl build
     // runs on the glibc host that produced it, and a target that cannot run here is a mistake
@@ -156,6 +155,52 @@ fn dist(config: &Config) -> Result<(), String> {
         build::sha256_file(&archive)?
     );
     println!("metadata {}", release.display());
+    Ok(())
+}
+
+fn build_kit(
+    config: &Config,
+    platform: thinpack_link::Platform,
+    stage: &Path,
+) -> Result<(), String> {
+    let xtask = env::current_exe().map_err(|error| format!("locate xtask: {error}"))?;
+    let scripts = crate::repo_root().join("scripts/link-kit");
+    let mut command = match platform {
+        thinpack_link::Platform::Gnu | thinpack_link::Platform::Musl => {
+            let mut command = Command::new("bash");
+            command
+                .arg(scripts.join("build.sh"))
+                .env("THINPACK_KIT_XTASK", &xtask);
+            command
+        }
+        thinpack_link::Platform::Darwin | thinpack_link::Platform::Msvc => {
+            let program = if platform == thinpack_link::Platform::Msvc {
+                "python"
+            } else {
+                "python3"
+            };
+            let mut command = Command::new(program);
+            command.arg(scripts.join("native.py"));
+            command
+        }
+    };
+    command.args([
+        stage,
+        Path::new(&config.target),
+        Path::new(config.backend.name()),
+    ]);
+    if matches!(
+        platform,
+        thinpack_link::Platform::Darwin | thinpack_link::Platform::Msvc
+    ) {
+        command.arg(&xtask);
+    }
+    let status = command
+        .status()
+        .map_err(|error| format!("cannot build link kit: {error}"))?;
+    if !status.success() {
+        return Err(format!("building the release link kit failed ({status})"));
+    }
     Ok(())
 }
 
@@ -186,10 +231,12 @@ fn build(config: &Config, table: &[capabilities::Module]) -> Result<PathBuf, Str
     command.args(["--target", &config.target]);
     // Leave RUSTFLAGS unset when the profile adds nothing so Cargo reads the MSVC
     // link arguments from its target configuration.
-    let rustflags = profile::append(
-        env::var("RUSTFLAGS").ok(),
-        &profile::rust_flags_for_target(&config.target),
-    );
+    let release_flags = if config.target.ends_with("-windows-msvc") {
+        "-C target-feature=+crt-static -C link-arg=/IGNORE:4098".to_owned()
+    } else {
+        profile::rust_flags_for_target(&config.target)
+    };
+    let rustflags = profile::append(env::var("RUSTFLAGS").ok(), &release_flags);
     if !rustflags.trim().is_empty() {
         command.env("RUSTFLAGS", rustflags);
     }
@@ -223,8 +270,16 @@ fn stage_files(config: &Config, stage: &Path, built: &Path) -> Result<(), String
         } else {
             crate::repo_root().join(&file)
         };
-        fs::copy(&source, stage.join(&file))
+        let destination = stage.join(&file);
+        fs::copy(&source, &destination)
             .map_err(|error| format!("{}: {error}", source.display()))?;
+        if binary && config.target.ends_with("-apple-darwin") {
+            output(
+                Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(&destination),
+            )?;
+        }
     }
     Ok(())
 }
@@ -279,7 +334,7 @@ fn verify(config: &Config, stage: &Path, table: &[capabilities::Module]) -> Resu
             .arg(&artifact),
     )?;
 
-    if config.ships_kit() && !cache.join("link-kits").is_dir() {
+    if !cache.join("link-kits").is_dir() {
         return Err("the staged CLI did not link a QuickJS template".to_owned());
     }
     let stdout = output(&mut Command::new(&artifact))?;
@@ -311,11 +366,9 @@ fn archive(config: &Config, stage: &Path) -> Result<PathBuf, String> {
         let file = PathBuf::from(config.file_name(name, binary));
         append_file(&mut tar, stage, &stem, &file, binary)?;
     }
-    if config.ships_kit() {
-        for file in kit_files(stage)? {
-            let executable = file == Path::new(KIT_DIR).join("bin/rust-lld");
-            append_file(&mut tar, stage, &stem, &file, executable)?;
-        }
+    for file in kit_files(stage)? {
+        let executable = file.starts_with(Path::new(KIT_DIR).join("bin"));
+        append_file(&mut tar, stage, &stem, &file, executable)?;
     }
     tar.into_inner()
         .and_then(GzEncoder::finish)
@@ -424,12 +477,10 @@ fn glibc_floor(config: &Config, stage: &Path) -> Result<Option<String>, String> 
     let mut binaries = BINARIES
         .map(|name| PathBuf::from(config.file_name(name, true)))
         .to_vec();
-    if config.ships_kit() {
-        binaries.extend(kit_files(stage)?.into_iter().filter(|file| {
-            file.starts_with(Path::new(KIT_DIR).join("bin"))
-                || file.starts_with(Path::new(KIT_DIR).join("lib"))
-        }));
-    }
+    binaries.extend(kit_files(stage)?.into_iter().filter(|file| {
+        file.starts_with(Path::new(KIT_DIR).join("bin"))
+            || file.starts_with(Path::new(KIT_DIR).join("lib"))
+    }));
 
     let mut floor = (0, 0, 0);
     for binary in binaries {
@@ -446,18 +497,14 @@ fn glibc_floor(config: &Config, stage: &Path) -> Result<Option<String>, String> 
         })?;
         floor = floor.max(required);
     }
-    if config.ships_kit() {
-        if floor > KIT_GLIBC_FLOOR {
-            return Err(format!(
-                "the link kit distribution needs glibc {}, above the tested floor {}",
-                version_text(floor),
-                version_text(KIT_GLIBC_FLOOR)
-            ));
-        }
-        // The linker produces RELR executables, which need glibc 2.36.
-        floor = KIT_GLIBC_FLOOR;
+    if floor > KIT_GLIBC_FLOOR {
+        return Err(format!(
+            "the link kit distribution needs glibc {}, above the tested floor {}",
+            version_text(floor),
+            version_text(KIT_GLIBC_FLOOR)
+        ));
     }
-    Ok(Some(version_text(floor)))
+    Ok(Some(version_text(KIT_GLIBC_FLOOR)))
 }
 
 /// The highest `GLIBC_<major>.<minor>[.<patch>]` a `readelf --version-info` dump names. Every
@@ -489,10 +536,6 @@ fn version_text((major, minor, patch): (u32, u32, u32)) -> String {
 }
 
 impl Config {
-    fn ships_kit(&self) -> bool {
-        self.backend == Backend::QuickJs && self.target == KIT_TARGET
-    }
-
     /// The same name for the staging directory, archive stem and archive contents.
     fn stem(&self) -> String {
         let suffix = self.backend.archive_suffix();

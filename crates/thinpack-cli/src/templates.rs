@@ -292,7 +292,6 @@ impl Cache {
                 path: entry.directory.join(runtime_binary()),
             })
             .collect();
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
         entries.extend(
             crate::link_kit::cached_runtimes(&self.root, None).filter_map(|path| {
                 let info = inspect(&path).ok()?;
@@ -357,6 +356,8 @@ pub(crate) struct CacheEntry {
 fn sibling_template() -> Option<PathBuf> {
     let template = std::env::current_exe()
         .ok()?
+        .canonicalize()
+        .ok()?
         .parent()?
         .join(runtime_binary());
     template.is_file().then_some(template)
@@ -390,14 +391,11 @@ pub(crate) fn resolve_packed_template(
     if let Some(found) = cache.find_target(target, required)? {
         return Ok(found);
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    if target.backend == Backend::QuickJs {
-        for path in crate::link_kit::cached_runtimes(&cache.root, Some(target.capabilities_hash)) {
-            if let Ok(info) = inspect(&path)
-                && info.validate_target(&path, target, required).is_ok()
-            {
-                return Ok(ResolvedTemplate { path, info });
-            }
+    for path in crate::link_kit::cached_runtimes(&cache.root, Some(target.capabilities_hash)) {
+        if let Ok(info) = inspect(&path)
+            && info.validate_target(&path, target, required).is_ok()
+        {
+            return Ok(ResolvedTemplate { path, info });
         }
     }
     if let Some(sibling) = sibling_template() {
@@ -420,41 +418,6 @@ pub(crate) fn resolve_packed_template(
         target.capabilities_hash,
     )
     .into())
-}
-
-pub(crate) fn resolve_pack_template(
-    options: &Options,
-    required: &[&'static Module],
-) -> Result<ResolvedTemplate, Box<dyn Error>> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    {
-        let installed = if options.template.is_none()
-            && options.link_kit.is_none()
-            && options.backend.unwrap_or(DEFAULT_BACKEND) == DEFAULT_BACKEND
-        {
-            crate::link_kit::installed()?
-        } else {
-            None
-        };
-        if let Some(kit) = options.link_kit.as_deref().or(installed.as_deref()) {
-            return crate::link_kit::resolve(kit, required, options.backend).map_err(|error| {
-                format!(
-                    "{error}\nUse a matching Linux x86_64 GNU QuickJS link kit or pass --template <thinpack-rt>."
-                )
-                .into()
-            });
-        }
-    }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
-    if let Some(kit) = &options.link_kit {
-        return Err(format!(
-            "{}: link kits require Linux x86_64 GNU and QuickJS; use the prebuilt runtime or pass --template <thinpack-rt>",
-            kit.display()
-        )
-        .into());
-    }
-
-    resolve_template(options, required)
 }
 
 pub(crate) fn resolve_template(

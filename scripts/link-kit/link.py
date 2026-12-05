@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Build-time rustc linker driver for the Debian 12 QuickJS kit."""
+"""Build-time rustc linker driver for the ELF link kits."""
 
+from collections import Counter
 import ctypes as c
-import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -11,8 +10,13 @@ import subprocess as sp
 import sys
 import tomllib
 
-TARGET = "x86_64-unknown-linux-gnu"
+from manifest import finish
+
+TARGET = os.environ["THINPACK_KIT_TARGET"]
+MUSL = TARGET.endswith("-musl")
+X64 = TARGET.startswith("x86_64-")
 SHARED = {
+    "atomic": "libatomic.so.1",
     "c": "libc.so.6",
     "dl": "libdl.so.2",
     "gcc_s": "libgcc_s.so.1",
@@ -24,7 +28,8 @@ SHARED = {
 }
 
 FLAGS = [
-    "-m", "elf_x86_64", "-pie", "--dynamic-linker=/lib64/ld-linux-x86-64.so.2",
+    "-m", "elf_x86_64" if X64 else "aarch64linux", "-pie",
+    "--dynamic-linker=" + ("/lib64/ld-linux-x86-64.so.2" if X64 else "/lib/ld-linux-aarch64.so.1"),
     "--as-needed", "--gc-sections", "--eh-frame-hdr", "--strip-all",
     "-z", "noexecstack", "-z", "relro", "-z", "now", "-z", "pack-relative-relocs",
     "--threads=4", "--lto-O2", "-mllvm", "-enable-merge-functions",
@@ -32,9 +37,9 @@ FLAGS = [
 
 
 def compiler_file(name):
-    path = Path(sp.check_output(["gcc", f"-print-file-name={name}"], text=True).strip())
+    path = Path(sp.check_output([os.environ.get("CC", "gcc"), f"-print-file-name={name}"], text=True).strip())
     if not path.is_absolute() or not path.is_file():
-        raise ValueError(f"missing Debian 12 sysroot input {name}")
+        raise ValueError(f"missing native toolchain input {name}")
     return path
 
 
@@ -54,30 +59,14 @@ def rust_inputs(args):
         elif arg not in {
             "--as-needed", "-Bstatic", "-Bdynamic", "--eh-frame-hdr",
             "--gc-sections", "-pie", "--strip-all", "--strip-debug",
-            "-plugin-opt=O2", "-plugin-opt=mcpu=x86-64",
-        } and not arg.startswith("--thinpack-kit-stage="):
+        } and not arg.startswith(("--thinpack-kit-stage=", "-plugin-opt=")):
             raise ValueError(f"unexpected rustc kit link argument {arg!r}")
     return inputs, libraries, output
 
 
-def compile_seed(stage, modules):
-    # The seed gets every descriptor into the preopt IR. It lives only in CI.
-    layers = {layer for entry in modules.values() for layer in entry.get("layers", [])}
-    symbols = [f"THINPACK_LINK_LAYER_{layer.upper().replace('-', '_')}" for layer in sorted(layers)]
-    symbols += [f"THINPACK_LINK_MODULE_{name.upper()}" for name in sorted(modules)]
-    source = [
-        '.section .data.rel.ro.thinpack,"aw",@progbits',
-        ".p2align 3",
-        ".global THINPACK_LINK_REGISTRY",
-        "THINPACK_LINK_REGISTRY:",
-        f".quad {len(symbols)}, .Ldescriptors",
-        ".Ldescriptors:",
-        *(f".quad {symbol}" for symbol in symbols),
-        '.section .note.GNU-stack,"",@progbits',
-    ]
+def compile_seed(stage):
     seed = stage / "seed.o"
-    sp.run(["gcc", "-c", "-x", "assembler", "-o", seed, "-"], input="\n".join(source) + "\n",
-           text=True, check=True)
+    sp.run([os.environ["THINPACK_KIT_XTASK"], "link-selection", TARGET, seed], check=True)
     return seed
 
 
@@ -162,40 +151,82 @@ def collect_native(inputs, stage, kit):
             directory = stage / f"archive-{index}"
             directory.mkdir()
             sp.run(["ar", "x", path], cwd=directory, check=True)
+            counts = Counter(sp.check_output(["ar", "t", path], text=True).splitlines())
             for obj in sorted(directory.glob("*.o")):
-                if is_elf(obj):
-                    unique = obj.with_name(f"{index}-{obj.name}")
-                    obj.rename(unique)
-                    archive_members.append(unique)
+                for occurrence in range(1, counts[obj.name] + 1):
+                    name = f"{index}-{obj.name}"
+                    if counts[obj.name] > 1:
+                        # V8 archives can contain different objects with identical member names.
+                        sp.run(["ar", "xN", str(occurrence), path, obj.name],
+                               cwd=directory, check=True)
+                        name = f"{index}-{occurrence}-{obj.name}"
+                    if is_elf(obj):
+                        unique = obj.with_name(name)
+                        obj.rename(unique)
+                        archive_members.append(unique)
     sp.run(["ar", "crsD", kit / "inputs/native.a", *archive_members], check=True)
     return explicit_objects
 
 
-def file_hash(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+def build_musl(args, stage, kit, seed, modules):
+    cc = os.environ["CC"]
+    configured = sp.check_output([cc, "-print-prog-name=ld"], text=True).strip()
+    linker = shutil.which(configured, path=str(Path(cc).resolve().parent))
+    if linker is None:
+        raise ValueError(f"cannot locate the musl linker reported by {cc}: {configured}")
+    tool = Path(linker).resolve()
+    if "INTERP" in sp.check_output(["readelf", "-lW", tool], text=True):
+        raise ValueError(f"musl kit linker is dynamic: {tool}")
+    shutil.copy2(tool, kit / "bin/ld")
+    search = [Path(args[i + 1]) for i, arg in enumerate(args) if arg == "-L"]
+    inputs = {}
+    def store(path):
+        if path not in inputs:
+            inputs[path] = f"inputs/{len(inputs):03}-{path.name}"
+            shutil.copyfile(path, kit / inputs[path])
+        return inputs[path]
+
+    remaining = iter(args)
+    link_args = []
+    libraries = []
+    for arg in remaining:
+        if arg in {"-flavor", "-L"}:
+            next(remaining)
+        elif arg == "-o":
+            output = Path(next(remaining)).resolve()
+        elif arg.startswith("-l"):
+            name = arg[3:] if arg.startswith("-l:") else f"lib{arg[2:]}.a"
+            path = next((directory / name for directory in search if (directory / name).is_file()), None)
+            if path is None:
+                path = compiler_file(name)
+            link_args.append(store(path))
+            libraries.append(name)
+        elif Path(arg).suffix in {".a", ".o", ".rlib"}:
+            link_args.append(store(Path(arg).resolve()))
+        elif not arg.startswith("--thinpack-kit-stage="):
+            link_args.append(arg)
+    (kit / "link.args").write_text("\n".join(link_args) + "\n")
+    probe = stage / "seed"
+    sp.run([kit / "bin/ld", seed, *link_args, "-o", probe], cwd=kit, check=True)
+    if "INTERP" in sp.check_output(["readelf", "-lW", probe], text=True):
+        raise ValueError("the musl seed executable is dynamically linked")
+    finish(kit, modules, probe, "musl-static", "gnu-ld", libraries)
+    shutil.copy2(probe, output)
 
 
-def build(args):
-    source = Path(__file__).resolve().parents[2]
-    stage = Path(os.environ["THINPACK_KIT_STAGE"])
+def build_gnu(args, stage, kit, seed, modules):
     rust = Path(os.environ["THINPACK_KIT_SYSROOT"])
     lld = rust / f"lib/rustlib/{TARGET}/bin/rust-lld"
     llvm = next((rust / "lib").glob("libLLVM.so.*"))
     inputs, libraries, output = rust_inputs(args)
-    modules = tomllib.loads((source / "capabilities.toml").read_text())["modules"]
-    seed = compile_seed(stage, modules)
-
-    kit = stage / "kit"
-    for directory in ["bin", "lib", "inputs", "sysroot"]:
-        (kit / directory).mkdir(parents=True, exist_ok=True)
     shutil.copy2(lld, kit / "bin/rust-lld")
     shutil.copyfile(llvm, kit / "lib" / llvm.name)
     shutil.copyfile(compiler_file("libz.so.1"), kit / "lib/libz.so.1")
 
     crt_start = ["Scrt1.o", "crti.o", "crtbeginS.o"]
     crt_end = ["crtendS.o", "crtn.o"]
-    syslibs = [*libraries, "libc_nonshared.a", "ld-linux-x86-64.so.2"]
+    loader = "ld-linux-x86-64.so.2" if X64 else "ld-linux-aarch64.so.1"
+    syslibs = [*libraries, "libc_nonshared.a", loader]
     for name in dict.fromkeys(crt_start + crt_end + syslibs):
         shutil.copyfile(compiler_file(name), kit / "sysroot" / name)
     start, dynamic, end = ([f"sysroot/{name}" for name in group]
@@ -216,8 +247,6 @@ def build(args):
          *start, seed, *copied, *dynamic, *end],
         cwd=kit, check=True,
     )
-    fields = dict(line.split(maxsplit=1) for line in
-                  sp.check_output([probe, "--template-info"], text=True).splitlines())
     runtime_bc = "inputs/runtime.bc"
     bitcode = sorted(seed_inputs.glob("*.0.preopt.bc")) + sorted(stage.glob("*.0.preopt.bc"))
     premerge(llvm, bitcode, stage / "runtime.ll", kit / runtime_bc)
@@ -225,21 +254,20 @@ def build(args):
     link_args = [*FLAGS, *start, *explicit_objects, runtime_bc, "inputs/native.a", *dynamic, *end]
     (kit / "link.args").write_text("\n".join(link_args) + "\n")
 
-    checksums = "\n".join(f"{file_hash(path)}  {path.relative_to(kit)}" for path in
-                          sorted(kit.rglob("*")) if path.is_file()) + "\n"
-    manifest = {
-        "format": 1,
-        "target": TARGET,
-        "abi": "glibc-2.36",
-        "backend": fields["backend"],
-        "version": fields["version"],
-        "template_api": fields["template-api"],
-        "modules": sorted(modules),
-        "id": hashlib.sha256(checksums.encode()).hexdigest(),
-    }
-    (kit / "kit.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    (kit / "SHA256SUMS").write_text(checksums)
+    finish(kit, modules, probe, "glibc-2.36", "lld", syslibs)
     shutil.copy2(probe, output)
+
+
+def build(args):
+    source = Path(__file__).resolve().parents[2]
+    stage = Path(os.environ["THINPACK_KIT_STAGE"])
+    modules = tomllib.loads((source / "capabilities.toml").read_text())["modules"]
+    seed = compile_seed(stage)
+    kit = stage / "kit"
+    for directory in ["bin", "lib", "inputs", "sysroot"]:
+        (kit / directory).mkdir(parents=True, exist_ok=True)
+    builder = build_musl if MUSL else build_gnu
+    builder(args, stage, kit, seed, modules)
 
 
 if __name__ == "__main__":

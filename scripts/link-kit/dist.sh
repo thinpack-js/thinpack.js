@@ -5,13 +5,20 @@ cd "$(dirname "$0")/../.."
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 target_dir=${CARGO_TARGET_DIR:-$PWD/target}
 out=${1:-dist}
+target=${2:-x86_64-unknown-linux-gnu}
+backend=${3:-quickjs}
+case "$target" in
+    x86_64-unknown-linux-gnu) platform=linux/amd64 ;;
+    aarch64-unknown-linux-gnu) platform=linux/arm64 ;;
+    *) echo "Expected a Linux GNU release target, got $target" >&2; exit 2 ;;
+esac
 mkdir -p "$cargo_home" "$target_dir" "$out"
 
-image=thinpack-dist-bookworm
-docker build --platform linux/amd64 -t "$image" scripts/link-kit
-docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
+image="thinpack-dist-bookworm-${platform#linux/}"
+docker build --platform "$platform" -t "$image" scripts/link-kit
+docker run --rm --platform "$platform" --user "$(id -u):$(id -g)" \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=4 \
     -e RUSTUP_TOOLCHAIN=1.99.1 -e HOME=/tmp \
     -v "$PWD:/work:ro" -v "$(realpath "$cargo_home"):/cargo" \
     -v "$(realpath "$target_dir"):/target" -v "$(realpath "$out"):/out" \
-    "$image" cargo xtask dist --target x86_64-unknown-linux-gnu --out /out
+    "$image" cargo xtask dist --target "$target" --backend "$backend" --out /out
