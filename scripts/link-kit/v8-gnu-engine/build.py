@@ -76,6 +76,7 @@ def prepare_source(root, revision):
 
     patches = [LANE / name for name in (
         "win32-ucrt.patch", "chromium-gn.patch", "win-gnu-export-template.patch",
+        "win-gnu-libbase.patch",
     )]
     patch_hashes = {patch.name: sha256(patch) for patch in patches}
     print(f"Patch SHA-256 {patch_hashes}", flush=True)

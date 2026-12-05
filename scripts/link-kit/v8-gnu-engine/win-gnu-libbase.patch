@@ -1,0 +1,64 @@
+diff --git a/v8/src/base/bits.h b/v8/src/base/bits.h
+--- a/v8/src/base/bits.h
++++ b/v8/src/base/bits.h
+@@ -269,6 +269,14 @@
+   return result;
+ }
+
++#if defined(__MINGW32__)
++// Keep winnt.h's rotate macros out of these declarations.
++#pragma push_macro("RotateRight32")
++#pragma push_macro("RotateLeft32")
++#undef RotateRight32
++#undef RotateLeft32
++#endif
++
+ // Precondition: 0 <= shift < 32
+ inline constexpr uint32_t RotateRight32(uint32_t value, uint32_t shift) {
+   return (value >> shift) | (value << ((32 - shift) & 31));
+@@ -278,6 +286,11 @@
+ inline constexpr uint32_t RotateLeft32(uint32_t value, uint32_t shift) {
+   return (value << shift) | (value >> ((32 - shift) & 31));
+ }
++
++#if defined(__MINGW32__)
++#pragma pop_macro("RotateLeft32")
++#pragma pop_macro("RotateRight32")
++#endif
+
+ // Precondition: 0 <= shift < 64
+ inline constexpr uint64_t RotateRight64(uint64_t value, uint64_t shift) {
+diff --git a/v8/src/base/platform/time.cc b/v8/src/base/platform/time.cc
+--- a/v8/src/base/platform/time.cc
++++ b/v8/src/base/platform/time.cc
+@@ -782,12 +782,12 @@
+ #elif defined(__PASE__)
+   // Thread CPU time accounting is unavailable in PASE
+   return false;
++#elif defined(V8_OS_WIN)
++  return IsSupportedWin();
+ #elif (defined(_POSIX_THREAD_CPUTIME) && (_POSIX_THREAD_CPUTIME >= 0)) || \
+     defined(V8_OS_DARWIN) || defined(V8_OS_ANDROID) ||                    \
+     defined(V8_OS_SOLARIS) || defined(V8_OS_ZOS)
+   return true;
+-#elif defined(V8_OS_WIN)
+-  return IsSupportedWin();
+ #else
+   return false;
+ #endif
+@@ -804,13 +804,13 @@
+   return ThreadTicks(ComputeThreadTicks());
+ #elif V8_OS_FUCHSIA
+   return ThreadTicks(GetFuchsiaThreadTicks());
++#elif V8_OS_WIN
++  return ThreadTicks::GetForThread(::GetCurrentThread());
+ #elif (defined(_POSIX_THREAD_CPUTIME) && (_POSIX_THREAD_CPUTIME >= 0)) || \
+     defined(V8_OS_ANDROID) || defined(V8_OS_ZOS)
+   return ThreadTicks(ClockNow(CLOCK_THREAD_CPUTIME_ID));
+ #elif V8_OS_SOLARIS
+   return ThreadTicks(gethrvtime() / Time::kNanosecondsPerMicrosecond);
+-#elif V8_OS_WIN
+-  return ThreadTicks::GetForThread(::GetCurrentThread());
+ #else
+   UNREACHABLE();
+ #endif
