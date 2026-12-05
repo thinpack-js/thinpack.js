@@ -44,6 +44,8 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 
 发布包包含与目标平台和 JavaScript 引擎匹配的[链接套件](docs/link-kit.md)。直接运行 `thinpack pack` 即可链接程序所需的内置模块。Linux GNU 发布包标明最低 glibc 版本。版本不足时，安装脚本会选择静态 QuickJS 发布包。
 
+未命中缓存时，即使是 Hello World，首次打包也可能花约一分钟链接。Linux 命中相同运行时的本地缓存后可跳过这次链接，但应用仍需要分析和压缩。使用随发布包提供的链接套件打包，不需要安装 Rust 或 Cargo。
+
 ## 体积与兼容性
 
 使用 Linux x64 GNU QuickJS 发布包中的链接套件，单行 hello 示例打包后为 **3.92 MiB**（4,106,249 字节），包含运行时。固定版本的 TypeScript 命令行工具（`tsc`）打包后为 **6.22 MiB**。在 Linux x64 基准对比中，Bun `--compile` 打包同一版本的 `tsc` 后为 **109.6 MiB**。[基准测试与测量方法（英文）](docs/benchmarks.md)
