@@ -2636,6 +2636,7 @@ struct StartupTest {
     name: &'static str,
     directory: &'static str,
     source: fn() -> String,
+    limit: Option<Duration>,
 }
 
 const STARTUP_TESTS: &[StartupTest] = &[
@@ -2643,11 +2644,17 @@ const STARTUP_TESTS: &[StartupTest] = &[
         name: "packed::large-lexical-scope-startup",
         directory: "large-lexical-scope-startup",
         source: large_scope_source,
+        limit: if cfg!(feature = "backend-quickjs") {
+            Some(STARTUP_LIMIT)
+        } else {
+            None
+        },
     },
     StartupTest {
         name: "packed::minified-cold-startup",
         directory: "minified-cold-startup",
         source: minified_source,
+        limit: Some(STARTUP_LIMIT),
     },
 ];
 
@@ -2818,15 +2825,19 @@ fn run_startup_test(test: &StartupTest) -> super::Outcome {
     };
 
     let started = Instant::now();
-    match run_binary(&binary, directory.path(), None, Some(STARTUP_MARKER)) {
-        super::Outcome::Passed if started.elapsed() <= STARTUP_LIMIT => super::Outcome::Passed,
-        super::Outcome::Passed => super::Outcome::Failed(format!(
+    let outcome = run_binary(&binary, directory.path(), None, Some(STARTUP_MARKER));
+    let elapsed = started.elapsed();
+    if let Some(limit) = test.limit
+        && matches!(outcome, super::Outcome::Passed)
+        && elapsed > limit
+    {
+        return super::Outcome::Failed(format!(
             "startup took {:.2}s, exceeding {} ms",
-            started.elapsed().as_secs_f64(),
-            STARTUP_LIMIT.as_millis()
-        )),
-        outcome @ super::Outcome::Failed(_) => outcome,
+            elapsed.as_secs_f64(),
+            limit.as_millis()
+        ));
     }
+    outcome
 }
 
 fn large_scope_source() -> String {

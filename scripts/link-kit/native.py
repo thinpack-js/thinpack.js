@@ -145,26 +145,31 @@ class Inputs:
 
 
 def darwin_kit(lld, argv, stage, kit, selection, target, xtask):
-    args = iter(argv)
+    args = enumerate(argv)
     portable = []
     inputs = Inputs(kit)
+    library_paths = []
     sdk = None
-    while (arg := next(args, None)) is not None:
+    for index, arg in args:
         if arg == "-o":
-            output = Path(next(args)).resolve()
+            output_index, path = next(args)
+            output = Path(path).resolve()
         elif arg == "-syslibroot":
-            sdk = Path(next(args)).resolve()
-        elif arg in {"-L", "-F", "-framework", "-weak_framework", "-needed_framework"}:
+            sdk = Path(next(args)[1]).resolve()
+        elif arg.startswith("-L"):
+            end, path = next(args) if arg == "-L" else (index, arg[2:])
+            library_paths.append((index, end + 1, Path(path)))
+        elif arg in {"-F", "-framework", "-weak_framework", "-needed_framework"}:
             next(args)
-        elif arg.startswith(("-l", "-L", "-F", "-weak-l", "-needed-l")):
+        elif arg.startswith(("-l", "-F", "-weak-l", "-needed-l")):
             pass
         elif arg in {"-force_load", "-hidden-l"}:
             if arg == "-hidden-l":
                 raise ValueError("unresolved hidden Darwin library in rustc link")
-            portable.extend([arg, inputs.add(Path(next(args)))])
+            portable.extend([arg, inputs.add(Path(next(args)[1]))])
         elif arg in {"-arch", "-platform_version"}:
             count = 1 if arg == "-arch" else 3
-            portable.extend([arg, *(next(args) for _ in range(count))])
+            portable.extend([arg, *(next(args)[1] for _ in range(count))])
         elif arg in {"-dead_strip", "-dead_strip_dylibs", "-no_compact_unwind", "-no_uuid"}:
             portable.append(arg)
         elif arg in {"-adhoc_codesign", "-no_adhoc_codesign", "-S", "-x"}:
@@ -183,7 +188,11 @@ def darwin_kit(lld, argv, stage, kit, selection, target, xtask):
 
     probe = stage / "seed"
     seed_args = argv.copy()
-    seed_args[seed_args.index("-o") + 1] = str(probe)
+    seed_args[output_index] = str(probe)
+    for start, end, path in reversed(library_paths):
+        if path.exists() or (path.is_absolute() and (sdk / path.relative_to(path.anchor)).is_dir()):
+            continue
+        del seed_args[start:end]
     run(lld, "-flavor", "darwin", selection, *seed_args)
     interfaces = json.loads(sp.check_output(
         [xtask, "macho-imports", probe], env=without_capture(), text=True,
