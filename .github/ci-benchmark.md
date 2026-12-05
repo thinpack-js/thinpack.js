@@ -1,0 +1,33 @@
+# Thinpack CI cache benchmark
+
+## Historical baseline
+
+The comparison starts from `f895e2f`. Its CI run was cancelled after 8m 32s. `6635bf4` has byte-identical CI, Size and Release workflow files and supplies the nearest successful full CI run below. [Cancelled CI](https://github.com/thinpack-js/thinpack.js/actions/runs/47547988029)
+
+| Workflow | Run wall time | Job and step evidence |
+| --- | ---: | --- |
+| [CI 47543821810](https://github.com/thinpack-js/thinpack.js/actions/runs/47543821810) | 18m 51s | Nine parallel jobs. macOS JSC Dist 17m 59s, macOS JSC tests 9m 59s, Windows runtime tests 9m 21s, Linux workspace tests 4m 30s, lint 4m 13s. The longest job leaves 52s of wall time outside its own duration. GitHub reports macOS runner capacity constraints. |
+| [Size 47543821949](https://github.com/thinpack-js/thinpack.js/actions/runs/47543821949) | 18m 14s | Job 18m 10s. The available `Pack and measure` log covers 7m 23s including fixture installation, packing and measurement. The step reported stale terser and pi version baselines. The other 10m 47s includes the distribution build, setup and caches. |
+| [Release rehearsal 47541899685](https://github.com/thinpack-js/thinpack.js/actions/runs/47541899685) | 31m 41s | Nine successful builds, with Publish skipped. The two visible arm64 macOS jobs took [19m 53s for QuickJS](https://github.com/thinpack-js/thinpack.js/actions/runs/47541899685/job/145741808453) and [13m 27s for JSC](https://github.com/thinpack-js/thinpack.js/actions/runs/47541899685/job/145741808087). The nine uploaded archives total about 523 MB as displayed by GitHub. |
+
+The public pages provide job durations. Step timestamps and the completion order of the release matrix require the Jobs API. The local environment could not reach that API. A partial log from the earlier, failed CI run 47539544712 records 3m 09s for JSC runtime tests and 12m 04s for the JSC Dist step. The runtime test log shows about 69s before test execution and 120s executing the suites. Those samples are diagnostic only.
+
+## Pilot and follow-up
+
+Linux workspace tests exercise QuickJS, native dependencies, Rust linking and the checked-in test suites on a fixed runner label. The new cache can reuse unchanged workspace outputs and carry mbx-managed incremental state for an edit. The action uses the full target restore on Cargo 1.99.1 because selective restore needs the newer build-directory layout. The cache includes the registry, so the Linux job replaces its two previous restores with one target cache plus the action's source-time metadata. Cold runs still compile from scratch and pay to prepare the payload. Linux results alone cannot establish a full CI speedup while macOS JSC Dist dominates the critical path. A 10× run against 18m 51s would need about 113s total, and 100× would need 11.3s. [mbx 2.0.0](https://github.com/jdx/mr-boxington/releases/tag/v2.0.0), [action v1.8.0](https://github.com/jdx/mr-boxington-action/releases/tag/v1.8.0), [Cargo build cache](https://doc.rust-lang.org/cargo/reference/build-cache.html)
+
+- The CI jobs already run in parallel. The Linux lint, workspace tests, macOS JSC tests and dist use different compiler outputs or feature sets. Windows host tools, sliced smokes and full runtime use distinct configurations. Keep the explicit runtime build and the existing test scopes. Sharding would duplicate compilation or add a build-to-test artifact transfer. Measure the test tail and the test-binary payload before choosing it.
+- The macOS JSC CI distribution and the arm64 JSC Release lane produce matching types of archives. Size and the x64 Linux GNU Release lane also build the same distribution configuration. Only reuse an archive from the same commit under matching target, backend, toolchain, flags and runner inputs on the trusted side. Archive verification and Size fixture measurement still run. Cross-workflow reuse requires a trusted producer and a measured transfer benefit.
+- Dist builds the full binaries and separately captures link-kit inputs with a custom linker and staging path. Profile those two Cargo invocations separately from archive/verification. Existing Cargo caches and the pinned toolchain stay in place for these lanes. Release LTO, target triples and artifact settings stay intact. SIMDe, container layers, toolchains, npm downloads and artifact transfers each have their own cost.
+
+## Hosted A/B
+
+1. Dispatch the existing **CI** workflow on a trusted benchmark branch with `mbx_benchmark_runner=ubuntu-24.04`. The normal CI checks still run. The benchmark uses fresh run-scoped keys and the same workspace test scope, toolchain and runner label in both arms. The cold pair seeds the current Rust/index caches and the mbx target cache. Four fresh runners then restore those seeds for the unchanged and single-crate-change pairs. The changed jobs edit `thinpack-rt`'s help string in a disposable checkout before restore. Rerun **all jobs** after a partial failure so the next attempt has matching seed keys.
+2. Compare each pair's checkout/toolchain setup, cache restore, test command, and post-job save. Report workload time and complete job time separately. Use runner image versions to match pairs. Read time to Cargo `Finished` as download/build/link combined, and use the subsequent test logs for runtime (including doctests). Use `Downloading` and `Compiling` timestamps, Cargo timing artifacts and mbx counters to attribute overlapping work. Cargo timings include link work in the crate turn. Use a separate linker diagnostic for link-only wall time. The cold mbx post step can run Cargo metadata and prune before uploading. Compare compressed cache bytes with the GitHub cache API and unpacked disk use with the job log.
+3. Repeat Linux on the same SHA for median and range. After Linux passes with acceptable restore/save time and disk use, dispatch `macos-latest` and `windows-latest` with the same inputs. The default native link-cache policy enables it on Linux, so the single-crate binary change can show different incremental behavior on other platforms. Compare the normal CI wall time with a separate successful full CI run on this commit, plus a subsequent normal CI run once its production cache is seeded. The benchmark's cold-to-warm dependency is for measurement only.
+
+```bash
+python3 .github/scripts/ci-timings.py thinpack-js/thinpack.js 47547988029 47543821810 47543821949 47541899685
+python3 .github/scripts/ci-timings.py thinpack-js/thinpack.js "$BENCHMARK_RUN_ID"
+gh cache list --repo thinpack-js/thinpack.js --key "thinpack-test-bench-${BENCHMARK_RUN_ID}-" --limit 100 --json key,sizeInBytes,ref
+```

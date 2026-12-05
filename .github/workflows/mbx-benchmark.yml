@@ -1,0 +1,148 @@
+name: Workspace test cache benchmark
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  seed:
+    name: ${{ matrix.cache }} / ${{ matrix.scenario }} (${{ inputs.runner }})
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && contains(fromJSON('["ubuntu-24.04", "macos-latest", "windows-latest"]'), inputs.runner)
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cache: [cargo, mbx]
+        scenario: [cold]
+    steps: &benchmark
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          rustflags: ""
+          cache: false
+
+      - name: Identify the inputs and record free disk before restore
+        id: inputs
+        shell: bash
+        env:
+          RUNNER_LABEL: ${{ inputs.runner }}
+          LOCK_HASH: ${{ hashFiles('Cargo.lock') }}
+        run: |
+          rustc -vV
+          identity=$(rustc -vV | git hash-object --stdin)
+          echo "key=thinpack-test-bench-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${RUNNER_LABEL}-${RUNNER_ARCH}-${identity}-${LOCK_HASH}" >> "$GITHUB_OUTPUT"
+          printf 'Commit %s, runner image %s\n' "$GITHUB_SHA" "${ImageVersion:-unknown}"
+          df -Pk . "$RUNNER_TEMP"
+
+      - name: Make the single-crate change
+        if: matrix.scenario == 'changed'
+        shell: bash
+        run: |
+          file=crates/thinpack-rt/src/main.rs
+          git grep -Fq 'Usage: thinpack-rt <script.js>' -- "$file"
+          sed 's/Usage: thinpack-rt <script.js>/Usage: thinpack-rt <script.js> (benchmark)/' "$file" > "$RUNNER_TEMP/mbx-bench-main.rs"
+          mv "$RUNNER_TEMP/mbx-bench-main.rs" "$file"
+          git -c user.name='Thinpack CI' -c user.email=ci@example.invalid commit -m 'Change runtime help for the cache benchmark' -- "$file"
+
+      - name: Restore the current Rust cache
+        if: matrix.cache == 'cargo'
+        id: cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ${{ steps.inputs.outputs.key }}-cargo
+          shared-key: quickjs-workspace-test
+          save-if: ${{ matrix.scenario == 'cold' }}
+
+      - name: Restore the current sparse index cache
+        if: matrix.cache == 'cargo'
+        id: index
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry/index
+          key: ${{ steps.inputs.outputs.key }}-index
+
+      - name: Install mbx and restore its target cache
+        if: matrix.cache == 'mbx'
+        id: mbx
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          version: "2.0.0"
+          github-cache-mode: target
+          cache-key: ${{ steps.inputs.outputs.key }}-mbx
+          restore-keys: ${{ steps.inputs.outputs.key }}-mbx
+          save-on-workflow-dispatch: ${{ matrix.scenario == 'cold' }}
+          compiler-warm: false
+          restore-generated-files: false
+
+      - name: Verify the cache scenario
+        shell: bash
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          CACHE: ${{ matrix.cache }}
+          CARGO_HIT: ${{ steps.cargo.outputs.cache-hit }}
+          INDEX_HIT: ${{ steps.index.outputs.cache-hit }}
+          MBX_HIT: ${{ steps.mbx.outputs.cache-hit }}
+          MBX_SAVE: ${{ steps.mbx.outputs.cache-save-eligible }}
+        run: |
+          printf '%s %s: Rust cache=%s, index=%s, mbx=%s, mbx save eligible=%s\n' \
+            "$CACHE" "$SCENARIO" "$CARGO_HIT" "$INDEX_HIT" "$MBX_HIT" "$MBX_SAVE"
+          case "$CACHE/$SCENARIO" in
+            cargo/cold) [[ $CARGO_HIT != true && $INDEX_HIT != true ]] ;;
+            cargo/*)    [[ $CARGO_HIT == true && $INDEX_HIT == true ]] ;;
+            mbx/cold)  [[ $MBX_HIT == false && $MBX_SAVE == true ]] ;;
+            mbx/*)     [[ $MBX_HIT == true && $MBX_SAVE == false ]] ;;
+          esac
+
+      - name: Run the workspace tests
+        shell: bash
+        env:
+          CARGO_NET_OFFLINE: ${{ steps.cargo.outputs.cache-hit == 'true' && steps.index.outputs.cache-hit == 'true' }}
+          CARGO_COMMAND: ${{ matrix.cache }}
+        run: time "$CARGO_COMMAND" test --workspace --timings -- --test-threads 8
+
+      - name: Record free disk and unpacked cache sizes
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo 'Disk and unpacked sizes (KiB)'
+            df -Pk . "$RUNNER_TEMP"
+            for path in target "${CARGO_HOME:-$HOME/.cargo}/registry" "${CARGO_HOME:-$HOME/.cargo}/git" "${MBX_CACHE_DIR:-}"; do
+              if [[ -d $path ]]; then du -sk "$path"; fi
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cargo-timings-${{ inputs.runner }}-${{ matrix.cache }}-${{ matrix.scenario }}
+          path: target/cargo-timings/cargo-timing.html
+          retention-days: 3
+
+  warm:
+    name: ${{ matrix.cache }} / ${{ matrix.scenario }} (${{ inputs.runner }})
+    needs: seed
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cache: [cargo, mbx]
+        scenario: [unchanged, changed]
+    steps: *benchmark
