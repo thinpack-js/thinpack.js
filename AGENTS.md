@@ -14,5 +14,5 @@
 ## Lint baseline
 
 `cargo xtask lint` is the only entry point and the commit gate: rustfmt + `cargo clippy
---workspace --all-targets` (QuickJS, all built-in modules) + clippy over the same code under
-the V8 backend, and on macOS under the JSC backend as well.
+--workspace --all-targets` (QuickJS, all built-in modules). On macOS it also checks
+the JSC backend with all built-in modules.

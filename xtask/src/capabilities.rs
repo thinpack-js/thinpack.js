@@ -8,15 +8,10 @@ use serde::Deserialize;
 
 const MANIFEST: &str = "capabilities.toml";
 const TABLE: &str = "crates/thinpack-caps/src/table.rs";
-const REGISTRY: &str = "crates/thinpack-rt/src/registry.rs";
+const REGISTRY: &str = "crates/thinpack-rt/src/registry_entries.rs";
 const RT_MANIFEST: &str = "crates/thinpack-rt/Cargo.toml";
 const FEATURES_BEGIN: &str = "# BEGIN GENERATED FEATURES";
 const FEATURES_END: &str = "# END GENERATED FEATURES";
-const BACKEND_FEATURES: [&str; 3] = [
-    thinpack_pack::Backend::QuickJs.feature(),
-    thinpack_pack::Backend::V8.feature(),
-    thinpack_pack::Backend::Jsc.feature(),
-];
 
 fn repo_path(relative: &str) -> PathBuf {
     crate::repo_root().join(relative)
@@ -125,7 +120,7 @@ fn generate(check: bool) -> Result<(), String> {
     let manifest = fs::read_to_string(repo_path(RT_MANIFEST))
         .map_err(|error| format!("{RT_MANIFEST}: {error}"))?;
     let sources = [
-        (TABLE, render_table(&modules)),
+        (TABLE, render_table(&modules, &order)),
         (REGISTRY, render_registry(&order)),
         (RT_MANIFEST, render_manifest(&manifest, &modules)?),
     ];
@@ -167,9 +162,9 @@ fn sync(path: &Path, expected: &str, check: bool) -> Result<bool, String> {
 }
 
 fn validate(modules: &[Module], runtime_manifest: &str) -> Result<(), String> {
-    let mut features: BTreeMap<&str, &str> = BACKEND_FEATURES
+    let mut features: BTreeMap<&str, &str> = thinpack_pack::Backend::ALL
         .into_iter()
-        .map(|feature| (feature, "thinpack-rt backend"))
+        .map(|backend| (backend.feature(), "thinpack-rt backend"))
         .collect();
     let mut builtins = BTreeMap::new();
     let mut globals = BTreeMap::new();
@@ -330,7 +325,7 @@ fn check_optional_dependency(manifest: &str, krate: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn render_table(modules: &[Module]) -> String {
+fn render_table(modules: &[Module], ordered: &[&Module]) -> String {
     // `optional_deps` stays in the manifest: xtask validates it and documents
     // the lazy dependencies, but no generated consumer reads it back.
     let mut source = String::from(
@@ -367,6 +362,8 @@ pub struct Module {
     pub builtins: &'static [&'static str],
     pub deps: &'static [&'static str],
     pub globals: &'static [&'static str],
+    pub layers: &'static [&'static str],
+    pub registration_order: usize,
     pub ambient: bool,
     pub optional: bool,
 }
@@ -390,85 +387,61 @@ pub const MODULES: &[Module] = &[
             "        globals: &{},",
             string_slice(&module.globals)
         );
+        let _ = writeln!(source, "        layers: &{},", string_slice(&module.layers));
+        let order = ordered
+            .iter()
+            .position(|entry| entry.name == module.name)
+            .unwrap();
+        let _ = writeln!(source, "        registration_order: {order},");
         let _ = writeln!(source, "        ambient: {},", module.ambient);
         let _ = writeln!(source, "        optional: {},", module.optional);
         source.push_str("    },\n");
     }
 
-    source.push_str("];\n");
+    let layer_names: Vec<String> = layers(ordered)
+        .into_iter()
+        .map(|(layer, _)| layer.to_owned())
+        .collect();
+    let _ = write!(
+        source,
+        "];\n\npub const LINK_LAYERS: &[&str] = &{};\n",
+        string_slice(&layer_names)
+    );
     source
 }
 
 fn render_registry(ordered: &[&Module]) -> String {
-    // Generated code goes through the same lints. The suppressions only hold for specific
-    // feature sets, so they are `allow` rather than `expect`.
-    let mut source = String::from(
-        r#"#[rustfmt::skip]
-#[allow(
-    clippy::vec_init_then_push,
-    reason = "one push per enabled capability mirrors the `cfg` list one to one"
-)]
-#[allow(
-    clippy::missing_const_for_fn,
-    reason = "the body is only const when every capability is compiled out"
-)]
-#[allow(
-    unused_variables,
-    reason = "only a per-isolate capability reads the inputs"
-)]
-pub(crate) fn extensions(isolate: &thinpack_core::IsolateInputs) -> Vec<deno_core::Extension> {
-    #[allow(unused_mut, reason = "nothing is pushed when every capability is compiled out")]
-    let mut extensions = Vec::new();
-"#,
-    );
+    let mut source = String::from("registrations! {\n");
     for (layer, users) in layers(ordered) {
-        let condition = if let [only] = users.as_slice() {
-            format!("#[cfg(feature = {:?})]", only.feature)
+        let features: Vec<String> = users
+            .iter()
+            .map(|module| format!("feature = {:?}", module.feature))
+            .collect();
+        let condition = if let [only] = features.as_slice() {
+            only.clone()
         } else {
-            let features: Vec<String> = users
-                .iter()
-                .map(|module| format!("feature = {:?}", module.feature))
-                .collect();
-            format!("#[cfg(any({}))]", features.join(", "))
+            format!("any({})", features.join(", "))
         };
-        let _ = writeln!(source, "    {condition}");
+        let krate = layer.replace('-', "_");
+        let symbol = krate.to_ascii_uppercase();
+        let _ = writeln!(source, "    #[cfg({condition})]");
         let _ = writeln!(
             source,
-            "    extensions.push({}::init());",
-            layer.replace('-', "_")
+            "    THINPACK_LINK_LAYER_{symbol}: None => push {krate},"
         );
     }
     for module in ordered {
-        let _ = writeln!(source, "    #[cfg(feature = {:?})]", module.feature);
+        let symbol = module.name.to_ascii_uppercase();
         let krate = module.krate.replace('-', "_");
-        if module.per_isolate {
-            let _ = writeln!(source, "    extensions.extend({krate}::init(isolate));");
-        } else {
-            let _ = writeln!(source, "    extensions.push({krate}::init());");
-        }
-    }
-    source.push_str("    extensions\n}\n\n");
-
-    source.push_str(
-        r#"#[rustfmt::skip]
-#[allow(
-    clippy::vec_init_then_push,
-    reason = "one push per enabled capability mirrors the `cfg` list one to one"
-)]
-#[allow(
-    clippy::missing_const_for_fn,
-    reason = "the body is only const when every capability is compiled out"
-)]
-pub(crate) fn enabled() -> Vec<&'static str> {
-    #[allow(unused_mut, reason = "nothing is pushed when every capability is compiled out")]
-    let mut names = Vec::new();
-"#,
-    );
-    for module in ordered {
+        let action = if module.per_isolate { "extend" } else { "push" };
         let _ = writeln!(source, "    #[cfg(feature = {:?})]", module.feature);
-        let _ = writeln!(source, "    names.push({:?});", module.name);
+        let _ = writeln!(
+            source,
+            "    THINPACK_LINK_MODULE_{symbol}: Some({:?}) => {action} {krate},",
+            module.name
+        );
     }
-    source.push_str("    names\n}\n");
+    source.push_str("}\n");
     source
 }
 
@@ -486,7 +459,8 @@ fn render_manifest(manifest: &str, modules: &[Module]) -> Result<String, String>
         .collect();
     let mut block =
         format!("{FEATURES_BEGIN}\n[features]\ndefault = [\"backend-quickjs\", \"node-all\"]\n");
-    for feature in BACKEND_FEATURES {
+    for backend in thinpack_pack::Backend::ALL {
+        let feature = backend.feature();
         let target = feature.replace("backend-", "thinpack-core/backend-");
         let _ = writeln!(block, "{feature} = [\"{target}\"]");
     }
@@ -502,6 +476,7 @@ fn render_manifest(manifest: &str, modules: &[Module]) -> Result<String, String>
         entries.extend(module.layers.iter().map(|layer| format!("\"dep:{layer}\"")));
         let _ = writeln!(block, "{} = [{}]", module.feature, entries.join(", "));
     }
+    block.push_str("link-kit = [\"node-all\"]\n");
     block.push_str(FEATURES_END);
 
     let mut rendered = String::with_capacity(manifest.len() + block.len());
@@ -616,8 +591,7 @@ mod tests {
         let order = dependency_order(&modules).expect("the graph is acyclic");
         let rendered = render_registry(&order);
 
-        assert!(rendered.contains("thinpack_node_isolate::init(isolate)"));
-        assert!(!rendered.contains("thinpack_node_isolate::init()"));
+        assert!(rendered.contains("Some(\"isolate\") => extend thinpack_node_isolate"));
     }
 
     #[test]
@@ -629,12 +603,12 @@ mod tests {
         let order = dependency_order(&modules).expect("the graph is acyclic");
         let rendered = render_registry(&order);
 
-        assert_eq!(rendered.matches("thinpack_child::init()").count(), 1);
+        assert_eq!(rendered.matches("None => push thinpack_child,").count(), 1);
         let layer = rendered
-            .find("thinpack_child::init()")
+            .find("None => push thinpack_child,")
             .expect("the layer is registered");
         let module = rendered
-            .find("thinpack_node_child_process::init()")
+            .find("Some(\"child_process\") => push thinpack_node_child_process")
             .expect("the module is registered");
         assert!(layer < module, "a layer is registered before its users");
         assert!(

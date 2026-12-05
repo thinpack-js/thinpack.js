@@ -2417,63 +2417,17 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
-    fn rebuild_progress_stays_on_stderr_and_regular_pack_stays_quiet() {
-        let directory = TempDir::new("rebuild-progress");
+    fn pack_output_stays_quiet_with_an_explicit_template() {
+        let directory = TempDir::new("pack-output");
         let entry = directory.path().join("main.js");
         let output = directory.path().join("packed-app");
-        let source = directory.path().join("checkout");
         let template = fake_template(
             &directory.path().join("thinpack-rt"),
             env!("CARGO_PKG_VERSION"),
         );
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
-        fs::create_dir_all(source.join("crates/thinpack-rt")).expect("create fake checkout");
-        fs::write(source.join("crates/thinpack-rt/Cargo.toml"), "")
-            .expect("mark the fake checkout as thinpack");
-        // `--rebuild` shells out to cargo and inspects the binary the build leaves
-        // behind; a stub that plants the fixture exercises that path without a
-        // real multi-minute template build.
-        let cargo = directory.path().join("cargo");
-        fs::write(
-            &cargo,
-            r#"#!/bin/sh
-while [ $# -gt 0 ]; do
-  if [ "$1" = --target-dir ]; then shift; target=$1; fi
-  shift
-done
-mkdir -p "$target/release"
-cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
-"#,
-        )
-        .expect("write fake cargo");
-        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
-            .expect("make fake cargo executable");
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_thinpack"));
-        command
-            .current_dir(directory.path())
-            .env("THINPACK_CACHE", directory.path().join("cache"))
-            .env("THINPACK_CARGO", &cargo)
-            .env("THINPACK_FAKE_TEMPLATE", &template)
-            .args(["pack"])
-            .arg(&entry)
-            .args(["--rebuild", "--source"])
-            .arg(&source)
-            .arg("--output")
-            .arg(&output);
-        let rebuilt = run_with_timeout(&mut command);
-        let stdout = String::from_utf8_lossy(&rebuilt.stdout);
-        let stderr = String::from_utf8_lossy(&rebuilt.stderr);
-        assert!(rebuilt.status.success(), "{stderr}");
-        assert!(stderr.contains("with Brotli..."), "{stderr}");
-        assert!(
-            stderr.contains("compressed and wrote executable in "),
-            "{stderr}"
-        );
-        assert!(stdout.starts_with("packed 1 files, "), "{stdout}");
-        assert_eq!(stdout.lines().count(), 1, "{stdout}");
-
-        let regular = run_pack(
+        let result = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
@@ -2484,12 +2438,47 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
                 output.to_str().expect("output path is UTF-8"),
             ],
         );
-        assert!(regular.status.success(), "{regular:?}");
-        assert_eq!(regular.stdout, rebuilt.stdout);
-        assert!(
-            !String::from_utf8_lossy(&regular.stderr).contains("Brotli"),
-            "{regular:?}"
+        assert!(result.status.success(), "{result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.starts_with("packed 1 files, "), "{stdout}");
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+    }
+
+    #[test]
+    fn pack_requires_a_kit_unless_a_template_is_explicit() {
+        let directory = TempDir::new("pack-distributed-kit");
+        let root = directory.path();
+        let cli = copy_cli(&directory);
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        fake_template(
+            &cli.with_file_name("thinpack-rt"),
+            env!("CARGO_PKG_VERSION"),
         );
+        let result = run_pack(&cli, root, &entry, &[]);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"));
+
+        let kit = cli.with_file_name("link-kit");
+        fs::create_dir(&kit).expect("create an incomplete distributed kit");
+
+        let result = run_pack(&cli, root, &entry, &[]);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("kit.json"));
+
+        let result = run_pack(&cli, root, &entry, &["--link-kit", "missing"]);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"));
+
+        let template = cli.with_file_name("thinpack-rt");
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &["--template", template.to_str().unwrap()],
+        );
+        assert!(result.status.success(), "{result:?}");
     }
 
     #[test]
@@ -2511,7 +2500,7 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
                 "--template",
                 template.to_str().expect("template path is UTF-8"),
                 "--backend",
-                "v8",
+                "jsc",
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -2519,7 +2508,7 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         assert!(!result.status.success());
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(
-            error.contains("uses the quickjs backend, but --backend v8 was requested"),
+            error.contains("uses the quickjs backend, but --backend jsc was requested"),
             "{error}"
         );
         assert!(!output.exists(), "wrote a pack from a mismatched template");
@@ -2531,7 +2520,6 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         // Avoid the CLI's sibling-runtime fallback so only the cache is tested.
         let cli = copy_cli(&directory);
         let entry = directory.path().join("main.js");
-        let output = directory.path().join("packed-app");
         let cache = directory.path().join("cache");
         let stale = cache
             .join("templates")
@@ -2554,10 +2542,8 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         command
             .current_dir(directory.path())
             .env("THINPACK_CACHE", &cache)
-            .args(["pack"])
-            .arg(&entry)
-            .arg("--output")
-            .arg(&output);
+            .args(["run"])
+            .arg(&entry);
         let result = run_with_timeout(&mut command);
         assert!(!result.status.success(), "stale template was selected");
         assert!(
@@ -2566,10 +2552,6 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
             "unexpected error: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(
-            !output.exists(),
-            "pack wrote an executable from a stale cache entry"
-        );
     }
 
     #[test]
@@ -2577,7 +2559,6 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         let directory = TempDir::new("legacy-template-api");
         let cli = copy_cli(&directory);
         let entry = directory.path().join("main.js");
-        let output = directory.path().join("packed-app");
         let cache = directory.path().join("cache");
         let stale = cache
             .join("templates")
@@ -2596,22 +2577,13 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         );
         write_cached_capabilities(&stale, &capabilities);
 
-        let result = run_pack(
-            &cli,
-            directory.path(),
-            &entry,
-            &["--output", output.to_str().expect("output path is UTF-8")],
-        );
+        let result = run_entry(&cli, directory.path(), &entry);
         assert!(!result.status.success(), "legacy runtime was selected");
         assert!(
             String::from_utf8_lossy(&result.stderr)
                 .contains("no quickjs template covers these capabilities"),
             "unexpected error: {}",
             String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(
-            !output.exists(),
-            "pack wrote an executable from a legacy runtime"
         );
     }
 
@@ -2620,7 +2592,6 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         let directory = TempDir::new("cache-actual-capabilities");
         let cli = copy_cli(&directory);
         let entry = directory.path().join("main.js");
-        let output = directory.path().join("packed-app");
         let cache = directory.path().join("cache");
         let cached = cache
             .join("templates")
@@ -2645,12 +2616,7 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         );
         write_cached_capabilities(&cached, &all);
 
-        let result = run_pack(
-            &cli,
-            directory.path(),
-            &entry,
-            &["--output", output.to_str().expect("output path is UTF-8")],
-        );
+        let result = run_entry(&cli, directory.path(), &entry);
         assert!(
             !result.status.success(),
             "insufficient cached runtime was selected"
@@ -2659,10 +2625,6 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         assert!(
             error.contains("no quickjs template covers these capabilities"),
             "{error}"
-        );
-        assert!(
-            !output.exists(),
-            "pack wrote an executable from an insufficient runtime"
         );
     }
 
@@ -2742,7 +2704,7 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
         );
 
         let wrong = root.join("wrong-runtime");
-        fake_template_with(&wrong, env!("CARGO_PKG_VERSION"), "v8", &all, true);
+        fake_template_with(&wrong, env!("CARGO_PKG_VERSION"), "jsc", &all, true);
         let mismatch_log = root.join("warm-mismatch.log");
         let mismatch = run_warm(
             &cli,
@@ -2777,7 +2739,6 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
             let directory = TempDir::new(name);
             let cli = copy_cli(&directory);
             let entry = directory.path().join("main.js");
-            let output = directory.path().join("packed-app");
             fs::write(&entry, "require('node:crypto');\n").expect("write crypto entry");
 
             let all = all_capability_names();
@@ -2794,12 +2755,7 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
                 true,
             );
 
-            let result = run_pack(
-                &cli,
-                directory.path(),
-                &entry,
-                &["--output", output.to_str().expect("output path is UTF-8")],
-            );
+            let result = run_entry(&cli, directory.path(), &entry);
             assert!(
                 !result.status.success(),
                 "invalid sibling template was selected"
@@ -2808,10 +2764,6 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
             assert!(
                 error.contains("no quickjs template covers these capabilities"),
                 "{error}"
-            );
-            assert!(
-                !output.exists(),
-                "pack wrote an executable from an invalid sibling"
             );
         }
     }
@@ -2879,6 +2831,16 @@ cp "$THINPACK_FAKE_TEMPLATE" "$target/release/thinpack-rt"
     fn run_cli(cli: &Path, directory: &Path, args: &[&str]) -> Output {
         let mut command = Command::new(cli);
         command.current_dir(directory).args(args);
+        run_with_timeout(&mut command)
+    }
+
+    fn run_entry(cli: &Path, directory: &Path, entry: &Path) -> Output {
+        let mut command = Command::new(cli);
+        command
+            .current_dir(directory)
+            .env("THINPACK_CACHE", directory.join("cache"))
+            .arg("run")
+            .arg(entry);
         run_with_timeout(&mut command)
     }
 

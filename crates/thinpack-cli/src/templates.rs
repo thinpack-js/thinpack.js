@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use thinpack_caps::Module;
-use thinpack_pack::{Backend, profile};
+use thinpack_pack::Backend;
 
 use crate::options::{DEFAULT_BACKEND, Options};
 
@@ -94,7 +93,7 @@ impl TemplateInfo {
         let missing = self.missing(required);
         if !missing.is_empty() {
             return Err(format!(
-                "{} is missing capabilities: {}\nrebuild it with those features or pass another --template",
+                "{} is missing capabilities: {}\npass --template with a runtime that provides them",
                 binary.display(),
                 missing.join(", ")
             )
@@ -125,7 +124,7 @@ impl ResolvedTemplate {
     }
 }
 
-fn inspect(binary: &Path) -> Result<TemplateInfo, Box<dyn Error>> {
+pub(crate) fn inspect(binary: &Path) -> Result<TemplateInfo, Box<dyn Error>> {
     let info = run(binary, "--template-info")?;
     let mut version = None;
     let mut backend = None;
@@ -155,7 +154,7 @@ fn inspect(binary: &Path) -> Result<TemplateInfo, Box<dyn Error>> {
 
     if template_api != Some(thinpack_pack::TEMPLATE_API) {
         return Err(format!(
-            "{} reports template API {}; expected {}. Use a matching release or rebuild the template.",
+            "{} reports template API {}; expected {}. Use a runtime from a matching release.",
             binary.display(),
             template_api.unwrap_or("(unreported)"),
             thinpack_pack::TEMPLATE_API,
@@ -213,26 +212,6 @@ impl Cache {
             .join(format!("{capabilities_hash:016x}"))
     }
 
-    fn entry_dir(&self, info: &TemplateInfo) -> PathBuf {
-        self.template_dir(&info.version, info.backend, info.capabilities_hash)
-    }
-
-    pub(crate) fn install(
-        &self,
-        binary: &Path,
-        info: &TemplateInfo,
-    ) -> Result<PathBuf, Box<dyn Error>> {
-        let directory = self.entry_dir(info);
-        fs::create_dir_all(&directory)?;
-        let installed = directory.join(runtime_binary());
-        fs::copy(binary, &installed)?;
-        fs::set_permissions(&installed, fs::metadata(binary)?.permissions())?;
-        fs::write(
-            directory.join("capabilities"),
-            info.capabilities.join("\n") + "\n",
-        )?;
-        Ok(installed)
-    }
     fn find_target(
         &self,
         target: &thinpack_pack::Template,
@@ -313,6 +292,17 @@ impl Cache {
                 path: entry.directory.join(runtime_binary()),
             })
             .collect();
+        entries.extend(
+            crate::link_kit::cached_runtimes(&self.root, None).filter_map(|path| {
+                let info = inspect(&path).ok()?;
+                Some(CacheEntry {
+                    version: info.version,
+                    backend: info.backend,
+                    capabilities: info.capabilities.len(),
+                    path,
+                })
+            }),
+        );
         entries.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(entries)
     }
@@ -356,90 +346,6 @@ struct CachedTemplate {
     capabilities: BTreeSet<String>,
 }
 
-impl Cache {
-    fn rebuild(
-        &self,
-        required: &[&'static Module],
-        backend: Backend,
-        source: Option<&Path>,
-    ) -> Result<ResolvedTemplate, Box<dyn Error>> {
-        let source = source.map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-            Path::to_path_buf,
-        );
-        let source = source.canonicalize().map_err(|error| {
-            format!(
-                "{}: {error}; pass --source <thinpack checkout> to build a template",
-                source.display()
-            )
-        })?;
-        if !source.join("crates/thinpack-rt/Cargo.toml").is_file() {
-            return Err(format!(
-                "{} is not a thinpack checkout; pass --source <path>",
-                source.display()
-            )
-            .into());
-        }
-
-        let mut features = vec![backend.feature().to_owned()];
-        for module in required {
-            features.push(module.feature.to_owned());
-        }
-        features.sort();
-        features.dedup();
-
-        let target_dir = source.join("target/templates");
-        let cargo = env::var_os("THINPACK_CARGO").unwrap_or_else(|| "cargo".into());
-        let status = Command::new(&cargo)
-            .current_dir(&source)
-            .env(
-                "RUSTFLAGS",
-                profile::append(env::var("RUSTFLAGS").ok(), profile::rust_flags()),
-            )
-            // MSVC drives cl.exe, which knows none of these.
-            .env(
-                "CFLAGS",
-                if cfg!(target_env = "msvc") {
-                    env::var("CFLAGS").unwrap_or_default()
-                } else {
-                    profile::append(env::var("CFLAGS").ok(), profile::C_FLAGS)
-                },
-            )
-            .args([
-                "build",
-                "--locked",
-                "-p",
-                "thinpack-rt",
-                "--release",
-                "--no-default-features",
-                "--features",
-            ])
-            .arg(features.join(","))
-            .arg("--target-dir")
-            .arg(&target_dir)
-            .status()
-            .map_err(|error| format!("cannot run `{}`: {error}", cargo.to_string_lossy()))?;
-        if !status.success() {
-            return Err("building the runtime template failed".into());
-        }
-
-        let binary = target_dir.join("release").join(runtime_binary());
-        let info = inspect(&binary)?;
-        if info.version != env!("CARGO_PKG_VERSION") {
-            return Err(format!(
-                "{} built template version {}; use a checkout for thinpack {}",
-                source.display(),
-                info.version,
-                env!("CARGO_PKG_VERSION")
-            )
-            .into());
-        }
-        info.validate(&binary, required, Some(backend))?;
-        let path = self.install(&binary, &info)?;
-        Ok(ResolvedTemplate { path, info })
-    }
-}
-
 pub(crate) struct CacheEntry {
     pub version: String,
     pub backend: Backend,
@@ -449,6 +355,8 @@ pub(crate) struct CacheEntry {
 
 fn sibling_template() -> Option<PathBuf> {
     let template = std::env::current_exe()
+        .ok()?
+        .canonicalize()
         .ok()?
         .parent()?
         .join(runtime_binary());
@@ -483,6 +391,13 @@ pub(crate) fn resolve_packed_template(
     if let Some(found) = cache.find_target(target, required)? {
         return Ok(found);
     }
+    for path in crate::link_kit::cached_runtimes(&cache.root, Some(target.capabilities_hash)) {
+        if let Ok(info) = inspect(&path)
+            && info.validate_target(&path, target, required).is_ok()
+        {
+            return Ok(ResolvedTemplate { path, info });
+        }
+    }
     if let Some(sibling) = sibling_template() {
         let info = inspect(&sibling)?;
         if info.matches_target(target) {
@@ -509,10 +424,6 @@ pub(crate) fn resolve_template(
     options: &Options,
     required: &[&'static Module],
 ) -> Result<ResolvedTemplate, Box<dyn Error>> {
-    if options.template.is_some() && options.rebuild {
-        return Err("--template and --rebuild are mutually exclusive".into());
-    }
-
     if let Some(template) = &options.template {
         let info = inspect(template)?;
         info.validate(template, required, options.backend)?;
@@ -523,12 +434,6 @@ pub(crate) fn resolve_template(
     }
 
     let cache = Cache::from_env()?;
-    // `--rebuild` answers "this app's own closure": reusing a cached superset
-    // here would silently ship a runtime larger than the app needs.
-    if options.rebuild {
-        let backend = options.backend.unwrap_or(DEFAULT_BACKEND);
-        return cache.rebuild(required, backend, options.source.as_deref());
-    }
     let sibling = sibling_template()
         .and_then(|path| ResolvedTemplate::discover(path, required, options.backend));
     let backend = options
@@ -544,7 +449,7 @@ pub(crate) fn resolve_template(
     let backend = options.backend.unwrap_or(DEFAULT_BACKEND);
     Err(format!(
         "no {backend} template covers these capabilities: {}\n\
-         install a matching release, pass --template <thinpack-rt>, or use --rebuild with a source checkout",
+         install a matching release or pass --template <thinpack-rt>",
         required
             .iter()
             .map(|module| module.name)

@@ -9,12 +9,11 @@ pub(crate) struct Options {
     pub entry: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub template: Option<PathBuf>,
+    pub link_kit: Option<PathBuf>,
     pub assets: Vec<AssetInput>,
     pub with: Vec<String>,
     pub without: Vec<String>,
     pub backend: Option<Backend>,
-    pub source: Option<PathBuf>,
-    pub rebuild: bool,
     pub strict: bool,
     pub include: Vec<PathBuf>,
     pub allow_missing: Vec<String>,
@@ -65,6 +64,7 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
                 options.output = Some(PathBuf::from(value(&mut args, &arg)?));
             }
             "--template" => options.template = Some(PathBuf::from(value(&mut args, &arg)?)),
+            "--link-kit" if pack => options.link_kit = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--asset" if pack => options.assets.push(parse_asset(&value(&mut args, &arg)?)?),
             "--with" => options
                 .with
@@ -82,12 +82,10 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
                 let backend = value(&mut args, &arg)?;
                 options.backend = Some(Backend::parse(&backend).ok_or_else(|| {
                     Usage(format!(
-                        "unknown backend `{backend}`; expected quickjs, v8 or jsc"
+                        "unknown backend `{backend}`; expected quickjs or jsc"
                     ))
                 })?);
             }
-            "--source" => options.source = Some(PathBuf::from(value(&mut args, &arg)?)),
-            "--rebuild" => options.rebuild = true,
             "--strict" if pack => options.strict = true,
             "--include" if pack => options.include.push(PathBuf::from(value(&mut args, &arg)?)),
             "--list-capabilities" if pack => options.list_capabilities = true,
@@ -115,6 +113,11 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
     }
     options.conditions.sort_unstable();
     options.conditions.dedup();
+    if options.link_kit.is_some() && options.template.is_some() {
+        return Err(Usage(
+            "--link-kit cannot be combined with --template".into(),
+        ));
+    }
     Ok(Parsed {
         options,
         rest,

@@ -3,7 +3,7 @@ mod table;
 use std::collections::BTreeSet;
 
 use table::BUILTIN_MODULES;
-pub use table::{MODULES, Module};
+pub use table::{LINK_LAYERS, MODULES, Module};
 
 #[must_use]
 pub fn module(name: &str) -> Option<&'static Module> {

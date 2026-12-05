@@ -15,7 +15,7 @@ pub(crate) fn prepare_bytecode_cache() {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    // SAFETY: the cache is provisioned before this process creates a tokio runtime, a V8
+    // SAFETY: the cache is provisioned before this process creates a tokio runtime, an engine
     // isolate or a worker thread, so nothing else reads or writes the environment yet.
     unsafe { env::set_var("V82JSC_BC_CACHE_DIR", &dir) };
 }

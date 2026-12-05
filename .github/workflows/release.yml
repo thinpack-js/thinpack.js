@@ -1,9 +1,6 @@
 name: Release
 
-# `cargo xtask dist` builds the CLI and its runtime template, stages them side by side,
-# packs and runs `examples/hello.js` from the staged directory, then writes a reproducible
-# archive and its checksum. A target that cannot run its own artifacts fails the release
-# instead of shipping them.
+# Every archive must pass native packing and execution with the extracted link kit.
 on:
   push:
     tags: ["v*"]
@@ -27,43 +24,58 @@ env:
 
 jobs:
   dist:
-    name: dist ${{ matrix.target }}
+    name: dist ${{ matrix.target }} / ${{ matrix.backend }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
-      # One broken target must not hide the others: a missing runner label or an
-      # unavailable toolchain still leaves the other six assets diagnosable.
       fail-fast: false
-      # Two kinds of Linux artifact. The static musl build has no libc floor and runs on any
-      # distribution, Alpine included; the glibc build needs what its metadata records, which
-      # `dist` measures on this runner rather than taking the image's version on trust.
       matrix:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            backend: quickjs
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            backend: quickjs
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-            musl: true
+            backend: quickjs
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-            musl: true
+            backend: quickjs
           - runner: macos-latest
             target: aarch64-apple-darwin
+            backend: quickjs
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            backend: jsc
           - runner: macos-15-intel
             target: x86_64-apple-darwin
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
+            backend: quickjs
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            backend: jsc
+          - runner: windows-2025
+            target: x86_64-pc-windows-gnullvm
+            backend: quickjs
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        if: runner.os != 'Windows'
         with:
           rustflags: ""
           cache: false
           target: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        if: runner.os != 'Windows'
+        with:
+          cache-directories: ${{ endsWith(matrix.target, '-linux-gnu') && 'target/debian' || '' }}
+          key: ${{ matrix.target }}-${{ matrix.backend }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
 
       # The asset name carries the crate version while the installer reads the tag: a tag that
       # disagrees with `Cargo.toml` publishes archives nobody can download.
@@ -71,12 +83,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          version=$(cargo pkgid -p thinpack-cli | sed 's/.*[#@]//')
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "v${version}" = "${GITHUB_REF_NAME}"
 
       # musl-tools supplies a C wrapper, but the CommonJS lexer needs C++20.
       - name: Install the musl C and C++ toolchain
-        if: matrix.musl
+        if: endsWith(matrix.target, '-linux-musl')
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -103,47 +115,35 @@ jobs:
           printf 'CC=%s/gcc\nCXX=%s/g++\nAR=%s/ar\n%s=%s/gcc\n' \
             "$bin" "$bin" "$bin" "${linker_var//-/_}" "$bin" >> "$GITHUB_ENV"
 
-      - name: Build, verify, and archive (static)
-        if: matrix.musl
-        shell: bash
+      - name: Build, verify, and archive (GNU)
+        if: endsWith(matrix.target, '-linux-gnu')
         env:
-          # The Rust link line leaves out libgcc; arm64 C objects use its helpers.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/debian
+        run: scripts/link-kit/dist.sh dist ${{ matrix.target }} ${{ matrix.backend }}
+
+      - name: Build, verify, and archive (static musl)
+        if: endsWith(matrix.target, '-linux-musl')
+        env:
           RUSTFLAGS: -C link-arg=-lgcc
-        run: |
-          cargo xtask dist --target ${{ matrix.target }} --out dist
-          # The installer hands these archives to hosts with no musl loader at all, where a
-          # dynamic pair would install and then fail to start. Both binaries run on the runner
-          # either way, so only ELF itself can tell them apart: a static-pie has no PT_INTERP.
-          for archive in dist/*.tar.gz; do
-            tar -xzf "${archive}" -C dist
-            for binary in "${archive%.tar.gz}"/thinpack*; do
-              test -x "${binary}" || { echo "::error::no staged binary matched ${binary}"; exit 1; }
-              if readelf --program-headers "${binary}" | grep -q INTERP; then
-                echo "::error::${binary} is dynamically linked; the static artifacts must not be"
-                exit 1
-              fi
-              file "${binary}"
-            done
-          done
+        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist
 
-      - name: Build, verify, and archive
-        if: ${{ !matrix.musl }}
-        shell: bash
-        run: cargo xtask dist --target ${{ matrix.target }} --out dist
+      - name: Build, verify, and archive (Darwin)
+        if: runner.os == 'macOS'
+        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist
 
-      - name: Build, verify, and archive V8
-        if: ${{ !matrix.musl }}
-        shell: bash
-        run: cargo xtask dist --backend v8 --target ${{ matrix.target }} --out dist
+      - name: Build and verify the Windows GNU PE archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: "& './scripts/link-kit/dist-windows.ps1' -Out dist"
 
-      - name: Build, verify, and archive JSC
-        if: contains(matrix.target, 'apple-darwin')
+      - name: Verify the archive and pack with no build tools on PATH
+        if: runner.os != 'Windows'
         shell: bash
-        run: cargo xtask dist --backend jsc --target ${{ matrix.target }} --out dist
+        run: python scripts/link-kit/verify-release.py dist/*.tar.gz
 
       - uses: actions/upload-artifact@v7
         with:
-          name: thinpack-${{ matrix.target }}
+          name: thinpack-${{ matrix.target }}-${{ matrix.backend }}
           path: |
             dist/*.tar.gz
             dist/*.sha256
@@ -181,13 +181,16 @@ jobs:
 
           assets = tomllib.loads(pathlib.Path("thinpack-release.toml").read_text())["asset"]
           listed = set()
+          combinations = set()
           for asset in assets:
               archive = asset["archive"]
               assert pathlib.Path(archive).is_file(), f"{archive} is listed but not published"
               assert pathlib.Path(archive + ".sha256").is_file(), f"{archive} has no checksum"
-              assert asset["backend"] in {"quickjs", "v8", "jsc"}, asset
-              assert asset["target"].endswith("-gnu") == ("min_glibc" in asset), asset
+              assert asset["backend"] in {"quickjs", "jsc"}, asset
+              assert asset["target"].endswith("-linux-gnu") == ("min_glibc" in asset), asset
               listed.add(archive)
+              combinations.add((asset["target"], asset["backend"]))
+          assert len(assets) == len(listed) == len(combinations) == 9, assets
           shipped = {path.name for path in pathlib.Path(".").glob("*.tar.gz")}
           assert listed == shipped, f"listed {sorted(listed)}, published {sorted(shipped)}"
           print(f"{len(listed)} archives, one metadata table each")

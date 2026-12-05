@@ -12,6 +12,7 @@ members = [
     "crates/thinpack-pack",
     "crates/thinpack-vfs",
     "crates/thinpack-cli",
+    "crates/thinpack-link",
     "crates/thinpack-node-internals",
     "crates/thinpack-child",
     "crates/thinpack-rt",
@@ -39,7 +40,7 @@ edition = "2024"
 license = "MIT"
 
 # Strictest lint baseline. `cargo clippy --workspace --all-targets` must stay silent;
-# `cargo xtask lint` additionally checks the V8 backend and rustfmt.
+# `cargo xtask lint` additionally runs rustfmt and checks the JSC backend on macOS.
 # Every allowance needs a reason: either the lint is wrong or the constraint comes from outside
 # this workspace.
 [workspace.lints.rust]
@@ -81,6 +82,7 @@ redundant_pub_crate = "allow"
 deno_error = "0.7.1"
 thinpack-core = { path = "crates/thinpack-core", default-features = false }
 thinpack-caps = { path = "crates/thinpack-caps" }
+thinpack-link = { path = "crates/thinpack-link" }
 thinpack-js = { path = "crates/thinpack-js" }
 thinpack-resolve = { path = "crates/thinpack-resolve" }
 thinpack-loader = { path = "crates/thinpack-loader" }

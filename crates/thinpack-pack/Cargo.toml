@@ -9,5 +9,11 @@ license.workspace = true
 brotli-decompressor = "6"
 thinpack-resolve.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+object = { version = "0.39.1", default-features = false, features = ["read_core", "macho", "std"] }
+
+[dev-dependencies]
+object = { version = "0.39.1", default-features = false, features = ["read_core", "macho", "write_std"] }
+
 [lints]
 workspace = true

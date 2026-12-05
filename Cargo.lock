@@ -1527,6 +1527,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "allocator-api2",
+ "foldhash",
 ]
 
 [[package]]
@@ -2485,6 +2486,9 @@ version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
 dependencies = [
+ "crc32fast",
+ "hashbrown 0.17.1",
+ "indexmap",
  "memchr",
 ]
 
@@ -4297,6 +4301,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.3",
+ "once_cell",
+ "rustix 1.1.6",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "temporal_capi"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4388,8 +4405,12 @@ name = "thinpack-cli"
 version = "0.3.1"
 dependencies = [
  "brotli 9.1.3",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thinpack-analyze",
  "thinpack-caps",
+ "thinpack-link",
  "thinpack-pack",
  "thinpack-resolve",
 ]
@@ -4424,6 +4445,14 @@ dependencies = [
 name = "thinpack-jsc-rewrite"
 version = "0.2.0"
 source = "git+https://github.com/thinpack-js/v8x?rev=0b06c5644b73a684b716d6af54da413d8ea6165a#0b06c5644b73a684b716d6af54da413d8ea6165a"
+
+[[package]]
+name = "thinpack-link"
+version = "0.3.1"
+dependencies = [
+ "object",
+ "thinpack-caps",
+]
 
 [[package]]
 name = "thinpack-loader"
@@ -4896,6 +4925,7 @@ name = "thinpack-pack"
 version = "0.3.1"
 dependencies = [
  "brotli-decompressor 6.4.0",
+ "object",
  "thinpack-resolve",
 ]
 
@@ -5756,10 +5786,13 @@ name = "xtask"
 version = "0.3.1"
 dependencies = [
  "flate2",
+ "object",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tar",
+ "thinpack-caps",
+ "thinpack-link",
  "thinpack-pack",
  "toml",
 ]

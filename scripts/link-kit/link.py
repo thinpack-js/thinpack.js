@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Build-time rustc linker driver for the ELF link kits."""
+
+import ctypes as c
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tomllib
+
+from manifest import finish
+
+TARGET = os.environ["THINPACK_KIT_TARGET"]
+MUSL = TARGET.endswith("-musl")
+X64 = TARGET.startswith("x86_64-")
+SHARED = {
+    "atomic": "libatomic.so.1",
+    "c": "libc.so.6",
+    "dl": "libdl.so.2",
+    "gcc_s": "libgcc_s.so.1",
+    "m": "libm.so.6",
+    "pthread": "libpthread.so.0",
+    "rt": "librt.so.1",
+    "stdc++": "libstdc++.so.6",
+    "util": "libutil.so.1",
+}
+
+FLAGS = [
+    "-m", "elf_x86_64" if X64 else "aarch64linux", "-pie",
+    "--dynamic-linker=" + ("/lib64/ld-linux-x86-64.so.2" if X64 else "/lib/ld-linux-aarch64.so.1"),
+    "--as-needed", "--gc-sections", "--eh-frame-hdr", "--strip-all",
+    "-z", "noexecstack", "-z", "relro", "-z", "now", "-z", "pack-relative-relocs",
+    "--threads=4", "--lto-O2", "-mllvm", "-enable-merge-functions",
+]
+
+
+def compiler_file(name):
+    path = Path(sp.check_output([os.environ.get("CC", "gcc"), f"-print-file-name={name}"], text=True).strip())
+    if not path.is_absolute() or not path.is_file():
+        raise ValueError(f"missing native toolchain input {name}")
+    return path
+
+
+def rust_inputs(args):
+    inputs = []
+    libraries = []
+    remaining = iter(args)
+    for arg in remaining:
+        if arg in {"-flavor", "-L", "-z"}:
+            next(remaining)
+        elif arg == "-o":
+            output = Path(next(remaining)).resolve()
+        elif arg.startswith("-l"):
+            libraries.append(SHARED[arg[2:]])
+        elif Path(arg).suffix in {".rlib", ".a", ".o"}:
+            inputs.append(Path(arg).resolve())
+        elif arg not in {
+            "--as-needed", "-Bstatic", "-Bdynamic", "--eh-frame-hdr",
+            "--gc-sections", "-pie", "--strip-all", "--strip-debug",
+        } and not arg.startswith(("--thinpack-kit-stage=", "-plugin-opt=")):
+            raise ValueError(f"unexpected rustc kit link argument {arg!r}")
+    return inputs, libraries, output
+
+
+def compile_seed(stage):
+    seed = stage / "seed.o"
+    sp.run([os.environ["THINPACK_KIT_XTASK"], "link-selection", TARGET, seed], check=True)
+    return seed
+
+
+def premerge(llvm_path, bitcode, ir, output):
+    # Use rust-lld's LLVM for every phase, including the one-time CI premerge.
+    llvm = c.CDLL(str(llvm_path))
+    ptr, text, int_ = c.c_void_p, c.c_char_p, c.c_int
+
+    def api(name, result, *args):
+        fn = getattr(llvm, name)
+        fn.restype = result
+        fn.argtypes = args
+        return fn
+
+    create_context = api("LLVMContextCreate", ptr)
+    context = create_context()
+    read = api("LLVMCreateMemoryBufferWithContentsOfFile", int_, text, c.POINTER(ptr), ptr)
+    parse = api("LLVMParseBitcodeInContext2", int_, ptr, ptr, c.POINTER(ptr))
+    dispose = api("LLVMDisposeMemoryBuffer", None, ptr)
+    layout = api("LLVMGetDataLayoutStr", text, ptr)
+    set_layout = api("LLVMSetDataLayout", None, ptr, text)
+    merge = api("LLVMLinkModules2", int_, ptr, ptr)
+    dest = None
+    for path in bitcode:
+        buf, module = ptr(), ptr()
+        if read(os.fsencode(path), c.byref(buf), None) or parse(context, buf, c.byref(module)):
+            raise ValueError(f"could not read LLVM bitcode {path}")
+        dispose(buf)
+        if dest is None:
+            dest = module
+        else:
+            # LLD also writes a regular LTO module without a layout when all inputs use ThinLTO.
+            if not layout(module):
+                set_layout(module, layout(dest))
+            if merge(dest, module):
+                raise ValueError(f"could not merge LLVM bitcode {path}")
+    if dest is None:
+        raise ValueError("the kit seed link emitted no LLVM bitcode")
+
+    options = api("LLVMCreatePassBuilderOptions", ptr)()
+    run = api("LLVMRunPasses", ptr, ptr, text, ptr, ptr)
+    if error := run(dest, b"mergefunc", None, options):
+        message = api("LLVMGetErrorMessage", text, ptr)(error)
+        raise ValueError(f"LLVM mergefunc failed: {message.decode()}")
+    # LLVM 23 can serialize stale ThinLTO value GUIDs after the merge pass.
+    # Reparse the merged IR to serialize only the values that are still present.
+    message = c.c_char_p()
+    if api("LLVMPrintModuleToFile", int_, ptr, text, c.POINTER(text))(
+        dest, os.fsencode(ir), c.byref(message)
+    ):
+        raise ValueError(f"could not write LLVM IR: {message.value.decode()}")
+    api("LLVMDisposeModule", None, ptr)(dest)
+    api("LLVMContextDispose", None, ptr)(context)
+
+    context = create_context()
+    buf, module = ptr(), ptr()
+    parse_ir = api("LLVMParseIRInContext2", int_, ptr, ptr, c.POINTER(ptr), c.POINTER(text))
+    if read(os.fsencode(ir), c.byref(buf), c.byref(message)) or parse_ir(
+        context, buf, c.byref(module), c.byref(message)
+    ):
+        raise ValueError(f"could not reparse LLVM IR: {message.value.decode()}")
+    dispose(buf)
+    if api("LLVMWriteBitcodeToFile", int_, ptr, text)(module, os.fsencode(output)):
+        raise ValueError(f"could not write {output}")
+
+
+def is_elf(path):
+    with path.open("rb") as stream:
+        return stream.read(4) == b"\x7fELF"
+
+
+def collect_native(inputs, stage, kit):
+    archive_members = []
+    explicit_objects = []
+    for index, path in enumerate(inputs):
+        if path.suffix == ".o":
+            if is_elf(path):
+                name = f"inputs/{path.name}"
+                shutil.copyfile(path, kit / name)
+                explicit_objects.append(name)
+        else:
+            directory = stage / f"archive-{index}"
+            directory.mkdir()
+            sp.run(["ar", "x", path], cwd=directory, check=True)
+            for obj in sorted(directory.glob("*.o")):
+                if is_elf(obj):
+                    unique = obj.with_name(f"{index}-{obj.name}")
+                    obj.rename(unique)
+                    archive_members.append(unique)
+    sp.run(["ar", "crsD", kit / "inputs/native.a", *archive_members], check=True)
+    return explicit_objects
+
+
+def build_musl(args, stage, kit, seed, modules):
+    cc = os.environ["CC"]
+    configured = sp.check_output([cc, "-print-prog-name=ld"], text=True).strip()
+    linker = shutil.which(configured, path=str(Path(cc).resolve().parent))
+    if linker is None:
+        raise ValueError(f"cannot locate the musl linker reported by {cc}: {configured}")
+    tool = Path(linker).resolve()
+    if "INTERP" in sp.check_output(["readelf", "-lW", tool], text=True):
+        raise ValueError(f"musl kit linker is dynamic: {tool}")
+    shutil.copy2(tool, kit / "bin/ld")
+    search = [Path(args[i + 1]) for i, arg in enumerate(args) if arg == "-L"]
+    inputs = {}
+    def store(path):
+        if path not in inputs:
+            inputs[path] = f"inputs/{len(inputs):03}-{path.name}"
+            shutil.copyfile(path, kit / inputs[path])
+        return inputs[path]
+
+    remaining = iter(args)
+    link_args = []
+    libraries = []
+    for arg in remaining:
+        if arg in {"-flavor", "-L"}:
+            next(remaining)
+        elif arg == "-o":
+            output = Path(next(remaining)).resolve()
+        elif arg.startswith("-l"):
+            name = arg[3:] if arg.startswith("-l:") else f"lib{arg[2:]}.a"
+            path = next((directory / name for directory in search if (directory / name).is_file()), None)
+            if path is None:
+                path = compiler_file(name)
+            link_args.append(store(path))
+            libraries.append(name)
+        elif Path(arg).suffix in {".a", ".o", ".rlib"}:
+            link_args.append(store(Path(arg).resolve()))
+        elif not arg.startswith("--thinpack-kit-stage="):
+            link_args.append(arg)
+    (kit / "link.args").write_text("\n".join(link_args) + "\n")
+    probe = stage / "seed"
+    sp.run([kit / "bin/ld", seed, *link_args, "-o", probe], cwd=kit, check=True)
+    if "INTERP" in sp.check_output(["readelf", "-lW", probe], text=True):
+        raise ValueError("the musl seed executable is dynamically linked")
+    finish(kit, modules, probe, "musl-static", "gnu-ld", libraries)
+    shutil.copy2(probe, output)
+
+
+def build_gnu(args, stage, kit, seed, modules):
+    rust = Path(os.environ["THINPACK_KIT_SYSROOT"])
+    lld = rust / f"lib/rustlib/{TARGET}/bin/rust-lld"
+    llvm = next((rust / "lib").glob("libLLVM.so.*"))
+    inputs, libraries, output = rust_inputs(args)
+    shutil.copy2(lld, kit / "bin/rust-lld")
+    shutil.copyfile(llvm, kit / "lib" / llvm.name)
+    shutil.copyfile(compiler_file("libz.so.1"), kit / "lib/libz.so.1")
+
+    crt_start = ["Scrt1.o", "crti.o", "crtbeginS.o"]
+    crt_end = ["crtendS.o", "crtn.o"]
+    loader = "ld-linux-x86-64.so.2" if X64 else "ld-linux-aarch64.so.1"
+    syslibs = [*libraries, "libc_nonshared.a", loader]
+    for name in dict.fromkeys(crt_start + crt_end + syslibs):
+        shutil.copyfile(compiler_file(name), kit / "sysroot" / name)
+    start, dynamic, end = ([f"sysroot/{name}" for name in group]
+                           for group in (crt_start, syslibs, crt_end))
+
+    # LLD writes each preopt module beside its input. Copy inputs into scratch
+    # before the seed link so the Cargo cache and compiler sysroot stay intact.
+    seed_inputs = stage / "seed-inputs"
+    seed_inputs.mkdir()
+    copied = []
+    for index, path in enumerate(inputs):
+        name = seed_inputs / f"{index:03}-{path.name}"
+        shutil.copyfile(path, name)
+        copied.append(name)
+    probe = stage / "seed"
+    sp.run(
+        [lld, "-flavor", "gnu", *FLAGS, "--save-temps=preopt", "-o", probe,
+         *start, seed, *copied, *dynamic, *end],
+        cwd=kit, check=True,
+    )
+    runtime_bc = "inputs/runtime.bc"
+    bitcode = sorted(seed_inputs.glob("*.0.preopt.bc")) + sorted(stage.glob("*.0.preopt.bc"))
+    premerge(llvm, bitcode, stage / "runtime.ll", kit / runtime_bc)
+    explicit_objects = collect_native(inputs, stage, kit)
+    link_args = [*FLAGS, *start, *explicit_objects, runtime_bc, "inputs/native.a", *dynamic, *end]
+    (kit / "link.args").write_text("\n".join(link_args) + "\n")
+
+    finish(kit, modules, probe, "glibc-2.36", "lld", syslibs)
+    shutil.copy2(probe, output)
+
+
+def build(args):
+    source = Path(__file__).resolve().parents[2]
+    stage = Path(os.environ["THINPACK_KIT_STAGE"])
+    modules = tomllib.loads((source / "capabilities.toml").read_text())["modules"]
+    seed = compile_seed(stage)
+    kit = stage / "kit"
+    for directory in ["bin", "lib", "inputs", "sysroot"]:
+        (kit / directory).mkdir(parents=True, exist_ok=True)
+    builder = build_musl if MUSL else build_gnu
+    builder(args, stage, kit, seed, modules)
+
+
+if __name__ == "__main__":
+    build(sys.argv[1:])

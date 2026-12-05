@@ -20,10 +20,8 @@
       setDeserializeMainFunction() {},
     },
     getHeapStatistics: () => {
-      // The engine binding reports real heap usage on both backends
-      // (`JS_ComputeMemoryUsage` under QuickJS, V8's `GetHeapStatistics`
-      // under the V8 backend); it exposes no limit/peak counters, so
-      // `heap_size_limit` stays an honest zero.
+      // QuickJS reports heap usage via `JS_ComputeMemoryUsage`.
+      // The engine binding exposes no heap limit.
       const { heapTotal, heapUsed, external } = Deno.core.memoryUsage();
       return {
         total_heap_size: heapTotal,

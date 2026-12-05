@@ -11,7 +11,7 @@ the divergence, why it exists, and where it lives.
   Its ES module support is a source rewriter aimed at flattened bundles
   (`crates/thinpack-jsc-rewrite` in the `thinpack-js/v8x` fork);
   packed apps keep their file boundaries, so live bindings, cycles and namespace edge cases can
-  differ from the QuickJS and V8 templates. A missing named export evaluates as `undefined`
+  differ from the QuickJS template. A missing named export evaluates as `undefined`
   instead of failing instantiation, and Apple's framework does not parse import attributes
   (`import ... assert { ... }`).
 - That backend cannot create a `SharedArrayBuffer` over a transferred backing store through
@@ -185,7 +185,7 @@ the divergence, why it exists, and where it lives.
 
 - On unix platforms that are neither Linux nor macOS, `process.memoryUsage()`
   reports `rss` from `getrusage`'s high-water mark instead of a live value, and
-  the heap fields are zero (QuickJS has no V8 heap accounting)
+  the heap fields are zero
   (`crates/node/process/src/ops.rs`).
 - `v8.getHeapStatistics()` returns real usage where the engine reports it, but
   `heap_size_limit` stays zero: neither engine backend exposes a limit
@@ -286,6 +286,6 @@ the divergence, why it exists, and where it lives.
   `contextExtensions`, `lineOffset` and `columnOffset`: the pinned v8x port's
   `ScriptCompiler::CompileFunction` drops the extension objects, and its
   `ScriptOrigin` keeps no line or column offset (`src/jsc/module.rs` in the
-  `thinpack-js/v8x` fork). V8 and QuickJS implement them; the packed option
+  `thinpack-js/v8x` fork). QuickJS implements them; the packed option
   fixture is gated off on JSC until its port does
   (`crates/thinpack-rt/tests/packed.rs`).

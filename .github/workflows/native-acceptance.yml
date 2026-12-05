@@ -1,0 +1,93 @@
+name: Native acceptance
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.event.pull_request.number == 323 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feat/experimental-link-kit'
+    name: ${{ matrix.target }} / ${{ matrix.backend }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+        backend: [quickjs, jsc]
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-unknown-linux-gnu
+            backend: quickjs
+            runner: ubuntu-24.04-arm
+          - target: aarch64-unknown-linux-musl
+            backend: quickjs
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Build and verify the local archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BACKEND: ${{ matrix.backend }}
+          CARGO_INCREMENTAL: '0'
+        run: |
+          case "$RUNNER_ARCH:$TARGET" in
+            ARM64:aarch64-*|X64:x86_64-*) ;;
+            *) printf 'Runner architecture %s does not match %s\n' "$RUNNER_ARCH" "$TARGET" >&2; exit 1 ;;
+          esac
+
+          scratch=$(mktemp -d "$RUNNER_TEMP/thinpack-native.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          export CARGO_TARGET_DIR="$scratch/target"
+
+          if [[ $TARGET == *-linux-musl ]]; then
+            # Use Release's checksum-pinned C++20-capable native toolchain.
+            toolchain=aarch64-linux-musl-native
+            checksum=daf336cafa2c3c7daf42f6a46edc960f10a181fcf15ab9f1c43b192e8ad2a069
+            (
+              cd "$scratch"
+              curl --fail --silent --show-error --location --retry 3 --output "$toolchain.tgz" \
+                "https://github.com/musl-cc/musl.cc/releases/download/v0.0.1/$toolchain.tgz"
+              printf '%s  %s\n' "$checksum" "$toolchain.tgz" | sha256sum --check --quiet
+              tar -xzf "$toolchain.tgz"
+            )
+            bin="$scratch/$toolchain/bin"
+            export CC="$bin/gcc" CXX="$bin/g++" AR="$bin/ar"
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$bin/gcc"
+            export RUSTFLAGS='-C link-arg=-lgcc'
+            rustup target add "$TARGET"
+          fi
+
+          if [[ $TARGET == *-linux-gnu ]]; then
+            build=(scripts/link-kit/dist.sh "$scratch/dist" "$TARGET" "$BACKEND")
+          else
+            build=(cargo xtask dist --target "$TARGET" --backend "$BACKEND" --out "$scratch/dist")
+          fi
+          if ! "${build[@]}" >"$scratch/build.log" 2>&1; then
+            tail -n 40 "$scratch/build.log" >&2
+            exit 1
+          fi
+
+          # The verifier gives the archived and installed product an empty PATH.
+          if ! TMPDIR="$scratch" python3 scripts/link-kit/verify-release.py "$scratch"/dist/*.tar.gz >"$scratch/verify.log" 2>&1; then
+            tail -n 40 "$scratch/verify.log" >&2
+            exit 1
+          fi
+          printf 'PASS %s / %s at %s: native archive and local install verified\n' \
+            "$TARGET" "$BACKEND" "$(git rev-parse --short HEAD)"

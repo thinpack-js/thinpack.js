@@ -1,0 +1,38 @@
+name: Windows x64 QuickJS GNU PE default-pack diagnostic
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  native-pack:
+    if: >-
+      github.repository == 'thinpack-js/thinpack.js' &&
+      github.event.pull_request.number == 323 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feat/experimental-link-kit'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Produce and exercise a detached default pack
+        shell: pwsh
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
+              $env:PR_HEAD_REF -cne 'feat/experimental-link-kit' -or
+              (git rev-parse HEAD) -cne $env:PR_HEAD_SHA) {
+            throw 'Expected the exact Thinpack PR head on a native Windows x64 runner'
+          }
+          & './scripts/link-kit/dist-windows.ps1' -Out "$env:RUNNER_TEMP/thinpack-windows-dist"

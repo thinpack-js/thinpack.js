@@ -40,13 +40,20 @@ On Windows x64, extract the [matching release archive](https://github.com/thinpa
 .\hello.exe
 ```
 
-Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry point. Pack for the target OS and architecture. Keep `thinpack` and its runtime template together on the build machine; ship just the output executable.
+Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry point. Pack on
+the target OS and architecture, keep the installed runtime files together, and distribute the
+output executable.
+
+A release includes a [link kit](docs/link-kit.md) for its target and JavaScript engine.
+Plain `thinpack pack` links the built-ins your app uses. Linux GNU releases specify a
+glibc minimum, and the installer selects the static QuickJS release on older Linux systems.
 
 ## Size and compatibility
 
-A single-line `console.log("hello")` packs to **4.03 MiB** (4,230,361 bytes) on [Linux x64 CI](https://github.com/thinpack-js/thinpack.js/actions/runs/45758437086) with QuickJS and `--rebuild`. This is the standalone executable, including the runtime.
-
-In a [Linux x64 benchmark](docs/benchmarks.md), `tsc` packed to **9.0 MiB** with Thinpack and **109.6 MiB** with Bun `--compile`. Thinpack used QuickJS with `--rebuild` to link only the needed built-ins. The prebuilt template is larger, and QuickJS can trade startup speed for size.
+With the shipped Linux x64 GNU QuickJS kit, the single-line hello fixture packs to
+**3.92 MiB** (4,106,249 bytes), including the runtime. The pinned TypeScript CLI (`tsc`)
+packs to **6.22 MiB**. In the Linux x64 comparison, Bun `--compile` packages the same
+`tsc` release at **109.6 MiB**. [Benchmark fixtures and methods](docs/benchmarks.md)
 
 Thinpack supports many Node.js APIs, but it is not a drop-in replacement for Node.js. It does not load native Node addons. Use `--include <path>` to package extra files or computed local imports; paths are relative to the project root. A config file that selects a package, such as Babel's `.babelrc`, must be included too; the packed copy lives under `/app`, not in the working directory. See the [Babel example](docs/reference.md#commands). Verify important commands on every platform you ship.
 

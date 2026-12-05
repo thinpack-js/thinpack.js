@@ -50,8 +50,7 @@ fn validate_pack(pack: &Pack) -> Result<(), String> {
     if !missing.is_empty() {
         return Err(format!(
             "this build is missing required capabilities: {}\n\
-             rebuild the template with: --with={}",
-            missing.join(", "),
+             pack with a runtime that provides them",
             missing.join(", ")
         ));
     }
@@ -160,7 +159,9 @@ pub(crate) fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     crate::cache::prepare_bytecode_cache();
     #[cfg(feature = "node-worker-threads")]
-    thinpack_core::worker::install_boot(run_worker);
+    if registry::selected("worker_threads") {
+        thinpack_core::worker::install_boot(run_worker);
+    }
 
     let main = input;
     let entry = match &main {
@@ -237,13 +238,15 @@ fn extensions(
     let mut extensions = base_extensions(main, fs.clone(), isolate);
     let builtins = BuiltinSources::collect(&mut extensions)?;
     #[cfg(feature = "node-module")]
-    let loader = {
+    let loader = if registry::selected("module") {
         let packed = matches!(fs, ModuleFs::Packed(_));
         thinpack_loader::esm_loader_with_hooks(
             fs,
             builtins.clone(),
             Box::new(move || hook_parts(packed)),
         )
+    } else {
+        thinpack_loader::esm_loader(fs, builtins.clone())
     };
     #[cfg(not(feature = "node-module"))]
     let loader = thinpack_loader::esm_loader(fs, builtins.clone());
@@ -312,25 +315,21 @@ fn packed_parts(pack: &Arc<Pack>) -> Result<(Rc<Vfs>, Assets), thinpack_pack::Er
     Ok((Rc::new(Vfs::from_shared(Arc::clone(pack))?), assets))
 }
 
-/// Only a build with `node:sea` can expose the payload's assets, so only that
-/// build copies them out of the blob.
-#[cfg(feature = "node-sea")]
+/// All asset slices are validated; only a runtime with `node:sea` copies them.
 fn packed_assets(pack: &Pack) -> Result<Assets, thinpack_pack::Error> {
+    #[cfg(feature = "node-sea")]
+    let expose_assets = registry::selected("sea");
+    #[cfg(not(feature = "node-sea"))]
+    let expose_assets = false;
+
     let mut assets = Assets::packed();
     for key in pack.asset_keys() {
-        assets.insert(key.to_owned(), checked_asset(pack, key)?.to_vec());
+        let asset = checked_asset(pack, key)?;
+        if expose_assets {
+            assets.insert(key.to_owned(), asset.to_vec());
+        }
     }
     Ok(assets)
-}
-
-/// Without `node:sea` no module reads the assets; the records are still checked
-/// because a corrupt payload must fail at startup.
-#[cfg(not(feature = "node-sea"))]
-fn packed_assets(pack: &Pack) -> Result<Assets, thinpack_pack::Error> {
-    for key in pack.asset_keys() {
-        checked_asset(pack, key)?;
-    }
-    Ok(Assets::packed())
 }
 
 fn checked_asset<'a>(pack: &'a Pack, key: &str) -> Result<&'a [u8], thinpack_pack::Error> {

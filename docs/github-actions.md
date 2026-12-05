@@ -2,16 +2,20 @@
 
 Use `thinpack-js/thinpack.js` as an action in your repository. Pin it to a reviewed
 commit SHA for reproducible CI. The action downloads the pinned Thinpack release, checks
-the archive against `SHA256SUMS`, and packs your entry point with the prebuilt QuickJS
-runtime. It returns the executable path as `binary` and the platform triple as `target`.
+the archive against `SHA256SUMS`, and runs `thinpack pack` from the extracted QuickJS
+distribution. Kit-based releases use the native link kit for the runner's target. It returns the executable path as `binary` and the platform triple as `target`.
 
 Run one job per target: the action does not cross-compile. Linux x64/arm64, macOS
 Intel/arm64, and Windows x64 use their respective published archives. Build or install
 your app's dependencies before packing. Users don't need Node.js to run the result.
+On Windows x64, `target` keeps the published asset label `x86_64-pc-windows-msvc`.
+For GNU PE releases, `thinpack-release.toml` records the build target
+`x86_64-pc-windows-gnullvm`.
 
-The Linux archives are glibc builds. For v0.3.1 they need glibc 2.39 or newer;
-GitHub-hosted Ubuntu 24.04 meets this. Older distributions need the static archive or a
-source build, which this action does not select.
+The action selects the GNU archive on Linux. Kit-bearing Linux GNU archives
+require glibc 2.36 or later. Consult the pinned release's metadata for its exact
+requirement. For older Linux systems, use the standalone installer to select the
+static QuickJS release.
 
 ## Publish on a version tag
 
@@ -92,7 +96,5 @@ args: |
   assets with spaces
 ```
 
-This action downloads the QuickJS archive. Its `args` go to that runtime; `--backend`
-and `--rebuild` need a matching template or source checkout, which the action does not
-provide. For a smaller capability-trimmed build, see the
-[source build instructions](reference.md#build-from-source).
+The action uses the pinned QuickJS distribution. `--template` can point to a
+compatible runtime you supply. `--link-kit` can point to a custom kit for the runner's target.

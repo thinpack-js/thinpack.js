@@ -41,6 +41,7 @@ else
   actual=$(shasum -a 256 "$temp/$archive.tar.gz")
 fi
 [[ $digest == "${actual%% *}" ]] || { echo "::error::Thinpack archive checksum mismatch"; exit 1; }
+# Keep the extracted runtime files beside the CLI so it selects the shipped kit when present.
 tar -xzf "$temp/$archive.tar.gz" -C "$temp"
 
 ext=

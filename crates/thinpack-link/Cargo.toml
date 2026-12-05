@@ -1,0 +1,17 @@
+[package]
+name = "thinpack-link"
+description = "Native targets and link kit selection objects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+object = { version = "0.39.1", default-features = false, features = ["elf", "macho", "coff", "write_std"] }
+thinpack-caps.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+object = { version = "0.39.1", default-features = false, features = ["read_core"] }

@@ -1,17 +1,16 @@
 #!/bin/sh
-# Installs thinpack and its runtime template from a GitHub release.
+# Installs Thinpack and its runtime files from a GitHub release.
 #
 #   curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/main/scripts/install.sh | sh
 #
-# The two binaries land in the same directory because that is where the CLI looks for its
-# fallback template after consulting the cache.
+# The CLI finds its template and optional link kit beside the real executable.
 #
 # Environment:
 #   THINPACK_VERSION      version or tag to install (default: the latest release)
 #   THINPACK_INSTALL_DIR  where the binaries go (default: ~/.local/bin)
 #   THINPACK_BASE_URL     download location with the release assets (default: the GitHub release)
 #   THINPACK_STATIC       1 forces the static Linux build; ignored on other platforms
-#   THINPACK_BACKEND      quickjs (default) or v8
+#   THINPACK_BACKEND      quickjs (default) or jsc
 set -eu
 
 REPOSITORY="thinpack-js/thinpack.js"
@@ -47,19 +46,16 @@ platform() {
         Linux:aarch64 | Linux:arm64) echo aarch64-unknown-linux ;;
         Darwin:arm64) echo aarch64-apple-darwin ;;
         Darwin:x86_64) echo x86_64-apple-darwin ;;
-        *) fail "no archive for ${system} ${machine}; see the releases page, or build from source" ;;
+        *) fail "no archive for ${system} ${machine}; see the releases page" ;;
     esac
 }
 
-# Linux ships two archives: the smaller glibc build, and the static musl build that runs where
-# the host glibc is too old or is not glibc at all. `THINPACK_STATIC=1` narrows that to the
-# static build alone: it is what makes the artifacts you pack run on older distributions, at
-# about 1 MiB per artifact. Which archives a release has, and the glibc floor the glibc ones
-# need, is release data: `thinpack-release.toml` states it.
+# Linux prefers a runnable glibc archive, then the static musl archive. The release manifest
+# records the available builds and the glibc floor. THINPACK_STATIC=1 selects musl directly.
 backend=${THINPACK_BACKEND:-quickjs}
 case "${backend}" in
-    quickjs | v8 | jsc) ;;
-    *) fail "unknown THINPACK_BACKEND '${backend}'; expected quickjs, v8 or jsc" ;;
+    quickjs | jsc) ;;
+    *) fail "unknown THINPACK_BACKEND '${backend}'; expected quickjs or jsc" ;;
 esac
 platform=$(platform)
 if [ "${backend}" = jsc ]; then
@@ -158,16 +154,11 @@ select_assets() {
     printf 'install: no thinpack-release.toml in this release; using the layout and glibc floor it implies\n' >&2
     case "${backend}" in
         quickjs) suffix="" ;;
-        v8) suffix="-v8" ;;
         jsc) suffix="-jsc" ;;
     esac
     case "${platform}" in
         *-unknown-linux)
-            if [ "${backend}" = v8 ]; then
-                [ "${THINPACK_STATIC:-}" != 1 ] ||
-                    fail "V8 release archives on Linux need glibc, and there is no static V8 build"
-                candidates="${platform}-gnu"
-            elif [ "${THINPACK_STATIC:-}" = "1" ]; then
+            if [ "${THINPACK_STATIC:-}" = "1" ]; then
                 candidates="${platform}-musl"
             else
                 candidates="${platform}-gnu ${platform}-musl"
@@ -234,7 +225,12 @@ digest() {
 version=$(release_version)
 base=$(release_base "${version}")
 work=$(mktemp -d)
-trap 'rm -rf "${work}"' EXIT
+install_stage=""
+cleanup() {
+    rm -rf "${work}"
+    if [ -n "${install_stage}" ]; then rm -rf "${install_stage}"; fi
+}
+trap cleanup EXIT
 
 say "installing thinpack ${version}"
 # An older release has no manifest, and that is not a failure: `select_assets` describes its
@@ -261,7 +257,7 @@ while read -r action name reason; do
     esac
 done < "${selection}"
 [ -n "${downloaded}" ] ||
-    fail "no archive this host can run in ${base} (backend ${backend}; tried${tried:- nothing}${skipped:+; skipped:${skipped}}); build from source"
+    fail "no archive this host can run in ${base} (backend ${backend}; tried${tried:- nothing}${skipped:+; skipped:${skipped}}); see the releases page"
 staging="${downloaded%.tar.gz}"
 say "downloaded ${downloaded}"
 
@@ -270,12 +266,46 @@ expected=$(fetch "${base}/SHA256SUMS" | grep -F "  ${downloaded}" | cut -d' ' -f
 actual=$(digest "${work}/${downloaded}")
 [ "${expected}" = "${actual}" ] || fail "checksum mismatch: expected ${expected}, got ${actual}"
 
-tar -xzf "${work}/${downloaded}" -C "${work}"
 mkdir -p "${INSTALL_DIR}"
 INSTALL_DIR=$(cd "${INSTALL_DIR}" && pwd -P)
-for binary in thinpack thinpack-rt; do
-    install -m 0755 "${work}/${staging}/${binary}" "${INSTALL_DIR}/${binary}"
-done
+case "${platform}" in
+    *-unknown-linux | *-apple-darwin)
+        # Extract beside the final destination so moving a verified kit is one rename.
+        install_stage=$(mktemp -d "${INSTALL_DIR}/.thinpack.XXXXXX")
+        tar -xzf "${work}/${downloaded}" -C "${install_stage}"
+        bundle="${install_stage}/${staging}"
+        for binary in thinpack thinpack-rt; do
+            [ -x "${bundle}/${binary}" ] || fail "missing executable ${binary} in ${downloaded}"
+        done
+        if [ -d "${bundle}/link-kit" ]; then
+            [ -f "${bundle}/link-kit/kit.json" ] ||
+                fail "incomplete link kit in ${downloaded}"
+            if [ ! -x "${bundle}/link-kit/bin/rust-lld" ] && [ ! -x "${bundle}/link-kit/bin/ld" ]; then
+                fail "incomplete link kit in ${downloaded}"
+            fi
+            installed=".thinpack-${actual}"
+            if [ ! -d "${INSTALL_DIR}/${installed}" ]; then
+                mv "${bundle}" "${INSTALL_DIR}/${installed}"
+            fi
+            for binary in thinpack thinpack-rt; do
+                ln -s "${installed}/${binary}" "${install_stage}/${binary}"
+            done
+        else
+            for binary in thinpack thinpack-rt; do
+                install -m 0755 "${bundle}/${binary}" "${install_stage}/${binary}"
+            done
+        fi
+        for binary in thinpack-rt thinpack; do
+            mv -f "${install_stage}/${binary}" "${INSTALL_DIR}/${binary}"
+        done
+        ;;
+    *)
+        tar -xzf "${work}/${downloaded}" -C "${work}"
+        for binary in thinpack thinpack-rt; do
+            install -m 0755 "${work}/${staging}/${binary}" "${INSTALL_DIR}/${binary}"
+        done
+        ;;
+esac
 say "installed thinpack ${version} in ${INSTALL_DIR}"
 
 case ":${PATH:-}:" in

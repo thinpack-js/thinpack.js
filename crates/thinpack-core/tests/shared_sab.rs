@@ -4,13 +4,11 @@
 )]
 // The system-JSC backend cannot wrap a shared backing store in a SharedArrayBuffer through
 // JSC's public C API, and v8x's serializer copies SAB bytes instead of transferring ownership.
-// These cases test that engine primitive, so they only run on QuickJS and V8.
+// These cases test that engine primitive, so they only run on QuickJS.
 #![cfg(not(feature = "backend-jsc"))]
 
-#[cfg(not(feature = "backend-v8"))]
 use deno_core::{JsRuntime, RuntimeOptions, v8};
 
-#[cfg(not(feature = "backend-v8"))]
 fn install(rt: &mut JsRuntime, store: &v8::SharedRef<v8::BackingStore>) {
     let context = rt.main_context();
     v8::scope!(let handle_scope, rt.v8_isolate());
@@ -22,7 +20,6 @@ fn install(rt: &mut JsRuntime, store: &v8::SharedRef<v8::BackingStore>) {
     global.set(scope, key.into(), sab.into());
 }
 
-#[cfg(not(feature = "backend-v8"))]
 #[test]
 fn shared_array_buffer_crosses_isolates() {
     let mut rt_a = JsRuntime::new(RuntimeOptions::default());
@@ -54,7 +51,6 @@ fn shared_array_buffer_crosses_isolates() {
     assert_eq!(value, 42, "shared stores must be visible across isolates");
 }
 
-#[cfg(not(feature = "backend-v8"))]
 #[test]
 fn atomics_wait_notify_across_threads() {
     let store = {
