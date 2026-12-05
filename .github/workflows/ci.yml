@@ -230,18 +230,27 @@ jobs:
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
     runs-on: macos-latest
     timeout-minutes: 60
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          rustflags: ""
-          cache: false
-      # The index cache and the offline switch stay out of this job: `cargo xtask
-      # dist` cross-compiles the second Apple target, whose crates a host-target
-      # registry need not carry.
+      # The runner ships rustup, which reads the toolchain and components from
+      # rust-toolchain.toml. The setup action installs Homebrew Bash for its own scripts.
+      - name: Set up pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc -vV
+
       - uses: Swatinem/rust-cache@v2
         with:
+          # Match dist build inputs even when rust-cache uses its fallback prefix.
+          key: >-
+            jsc-dist-v1-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml',
+            'rust-toolchain.toml', 'capabilities.toml', 'xtask/src/dist.rs',
+            'scripts/link-kit/native.py', 'crates/thinpack-pack/src/lib.rs') }}
+          env-vars: ImageOS ImageVersion DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET SDKROOT
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: cargo xtask dist --backend jsc
