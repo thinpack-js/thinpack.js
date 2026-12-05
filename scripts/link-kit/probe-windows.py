@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import shutil
@@ -111,11 +112,36 @@ def capture(args):
     }
     selection = scratch / "selection.o"
     native.run(xtask, "link-selection", TARGET, selection, env=native.without_capture())
-    native.run(lld, "-flavor", "link", selection, "@relink.rsp", f"/OUT:{seed}", cwd=kit, env=env)
+    opened = scratch / "opened.rsp"
+    native.run(lld, "-flavor", "link", selection, "@relink.rsp", f"/OUT:{seed}",
+               f"/linkreprofullpathrsp:{opened}", cwd=kit, env=env)
+    report_sdk_inputs(opened)
     modules = tomllib.loads((native.ROOT / "capabilities.toml").read_text())["modules"]
     native.finish(kit, modules, seed, "msvc", "lld", [])
     print(f"PASS {backend}: all-module COFF seed build ({seed.stat().st_size} raw bytes)")
     verify(cli, kit, seed, backend, xtask, env)
+
+
+def report_sdk_inputs(opened):
+    roots = [(label, Path(path).resolve()) for label, variable in (
+        ("msvc", "VCToolsInstallDir"), ("sdk", "WindowsSdkDir"), ("ucrt", "UniversalCRTSdkDir"),
+    ) if (path := os.environ.get(variable))]
+    if not roots:
+        raise ValueError("no MSVC or SDK library roots")
+    summary = set()
+    for line in opened.read_text(encoding="utf-8").splitlines():
+        if not (line.startswith('"') and line.endswith('"')):
+            raise ValueError("unexpected LLD input record")
+        path = Path(line[1:-1])
+        if path.suffix.lower() != ".lib":
+            continue
+        origin = next((label for label, root in roots if path.is_relative_to(root)), None)
+        if origin is not None and re.fullmatch(r"[A-Za-z0-9_.+-]+", path.name):
+            summary.add((origin, path.name.lower()))
+    if not summary:
+        raise ValueError("no toolchain archives in the LLD input trace")
+    for origin, name in sorted(summary):
+        print(f"LINK opened {origin} {name}")
 
 
 def verify(cli, kit, seed, backend, xtask, env):
