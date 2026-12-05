@@ -156,7 +156,7 @@ def copy_linker(linker, llvm_bin, kit):
             raise ValueError(f"linker host input is outside pinned LLVM-MinGW bin: {source}")
         pe = sp.check_output([readobj, "--coff-imports", source], text=True)
         for dll in re.findall(r"^\s*Name: (.+\.dll)$", pe, re.M | re.I):
-            if (not re.fullmatch(r"[\w.-]+", dll)
+            if (not re.fullmatch(r"[A-Za-z0-9_.+-]+", dll)
                     or re.match(r"^(vcruntime|msvcp\d|msvcr\d|concrt)", dll, re.I)):
                 raise ValueError(f"unapproved linker host import {dll}")
             if (llvm_bin / dll).is_file():
