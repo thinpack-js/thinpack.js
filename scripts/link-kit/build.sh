@@ -13,6 +13,11 @@ target=$2
 backend=$3
 toolchain=1.99.1
 
+if [[ $backend != quickjs ]]; then
+    echo "Expected the quickjs backend for $target, got $backend" >&2
+    exit 2
+fi
+
 case "$target" in
     x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
         if [[ $(getconf GNU_LIBC_VERSION) != "glibc 2.36" ||
@@ -26,7 +31,6 @@ case "$target" in
         ;;
     x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)
         : "${CC:?set CC to the matching musl C compiler}"
-        [[ $backend == quickjs ]]
         export RUSTFLAGS="-C force-unwind-tables=no"
         ;;
     *)

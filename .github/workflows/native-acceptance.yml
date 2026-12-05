@@ -1,4 +1,4 @@
-name: Native acceptance (5fe7bbc)
+name: Native acceptance
 
 on: pull_request
 
@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
-        backend: [quickjs, v8, jsc]
+        backend: [quickjs, jsc]
         include:
           - target: aarch64-apple-darwin
             runner: macos-latest
@@ -27,17 +27,13 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             backend: quickjs
             runner: ubuntu-24.04-arm
-          - target: aarch64-unknown-linux-gnu
-            backend: v8
-            runner: ubuntu-24.04-arm
           - target: aarch64-unknown-linux-musl
             backend: quickjs
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
         with:
-          # Test the frozen product revision, independent of the workflow commit.
-          ref: 5fe7bbcef43f9203d6a60c05e009a556121f1689
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - uses: actions/setup-python@v6

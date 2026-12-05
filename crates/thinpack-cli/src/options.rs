@@ -82,7 +82,7 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
                 let backend = value(&mut args, &arg)?;
                 options.backend = Some(Backend::parse(&backend).ok_or_else(|| {
                     Usage(format!(
-                        "unknown backend `{backend}`; expected quickjs, v8 or jsc"
+                        "unknown backend `{backend}`; expected quickjs or jsc"
                     ))
                 })?);
             }

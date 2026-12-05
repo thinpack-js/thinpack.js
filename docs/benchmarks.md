@@ -10,7 +10,6 @@ compression: the transfer size, not a format the runtime executes.
 | Backend | Core (no built-in modules) | All modules |
 | --- | ---: | ---: |
 | QuickJS | 5,451,616 B (5.20 MiB), gzip 2,323,704 B (2.22 MiB) | 12,169,792 B (11.61 MiB), gzip 5,776,622 B (5.51 MiB) |
-| V8 | 48,049,288 B (45.82 MiB), gzip 17,653,560 B (16.84 MiB) | 54,787,208 B (52.25 MiB), gzip 21,132,769 B (20.15 MiB) |
 
 The table covers maintainer-built templates. The Node.js sources are embedded with
 Brotli compression (`thinpack_js::js!`). Use `cargo xtask size <executable>...` to

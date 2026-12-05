@@ -56,7 +56,8 @@ reject 'unknown option `--rebuild`' --rebuild
 reject 'unknown option `--source`' --source checkout
 reject 'cannot open link kit' --link-kit missing
 grep -F -- '--template' rejection.log
-reject 'link kit uses quickjs' --link-kit "$kit" --backend v8
+reject 'link kit uses quickjs' --link-kit "$kit" --backend jsc
+reject 'unknown backend `v8`' --link-kit "$kit" --backend v8
 reject '--link-kit cannot be combined' --link-kit "$kit" --template "$dist/thinpack-rt"
 mkdir -p incompatible
 sed 's/"format": 2/"format": 99/' "$kit/kit.json" > incompatible/kit.json

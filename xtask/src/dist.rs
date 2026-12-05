@@ -23,7 +23,7 @@ use crate::capabilities;
 use thinpack_pack::{Backend, profile};
 
 const USAGE: &str =
-    "Usage: cargo xtask dist [--backend <quickjs|v8|jsc>] [--target <triple>] [--out <dir>]";
+    "Usage: cargo xtask dist [--backend <quickjs|jsc>] [--target <triple>] [--out <dir>]";
 
 /// Binaries in the staging directory. The names carry no extension; the target decides that.
 const BINARIES: [&str; 2] = ["thinpack", "thinpack-rt"];
@@ -77,9 +77,8 @@ fn parse(args: &[String]) -> Result<Config, String> {
         match arg.as_str() {
             "--backend" => {
                 let value = value_of(&mut args, arg)?;
-                backend = Backend::parse(value).ok_or_else(|| {
-                    format!("unknown backend `{value}`; expected quickjs, v8 or jsc")
-                })?;
+                backend = Backend::parse(value)
+                    .ok_or_else(|| format!("unknown backend `{value}`; expected quickjs or jsc"))?;
             }
             "--target" => target = Some(value_of(&mut args, arg)?.to_owned()),
             "--out" => out = PathBuf::from(value_of(&mut args, arg)?),
@@ -235,10 +234,8 @@ fn build(config: &Config, table: &[capabilities::Module]) -> Result<PathBuf, Str
     command.arg(features.join(","));
     command.arg("--target-dir").arg(&target_dir);
     command.args(["--target", &config.target]);
-    // Leave RUSTFLAGS unset when the profile adds nothing so Cargo reads the MSVC
-    // link arguments from its target configuration.
     let release_flags = if config.target.ends_with("-windows-msvc") {
-        "-C target-feature=+crt-static -C link-arg=/IGNORE:4098".to_owned()
+        "-C target-feature=+crt-static".to_owned()
     } else {
         profile::rust_flags_for_target(&config.target)
     };

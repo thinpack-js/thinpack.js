@@ -113,7 +113,6 @@ impl Target {
     pub fn supports(self, backend: &str) -> bool {
         match backend {
             "quickjs" => true,
-            "v8" => !matches!(self.platform, Platform::Musl | Platform::GnuPe),
             "jsc" => self.platform == Platform::Darwin,
             _ => false,
         }

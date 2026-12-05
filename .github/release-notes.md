@@ -13,4 +13,4 @@
 curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/v0.3.1/scripts/install.sh | sh
 ```
 
-QuickJS is the default. Set `THINPACK_BACKEND=v8` for V8 or `THINPACK_BACKEND=jsc` on macOS. Set `THINPACK_STATIC=1` for a static Linux archive. Manual downloads can be checked against `SHA256SUMS`.
+QuickJS is the default. On macOS, set `THINPACK_BACKEND=jsc` to use the system JavaScriptCore framework. Set `THINPACK_STATIC=1` for a static Linux archive. Manual downloads can be checked against `SHA256SUMS`.

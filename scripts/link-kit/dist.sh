@@ -7,6 +7,10 @@ target_dir=${CARGO_TARGET_DIR:-$PWD/target}
 out=${1:-dist}
 target=${2:-x86_64-unknown-linux-gnu}
 backend=${3:-quickjs}
+if [[ $backend != quickjs ]]; then
+    echo "Expected the quickjs backend for $target, got $backend" >&2
+    exit 2
+fi
 case "$target" in
     x86_64-unknown-linux-gnu) platform=linux/amd64 ;;
     aarch64-unknown-linux-gnu) platform=linux/arm64 ;;

@@ -12,11 +12,6 @@ const REGISTRY: &str = "crates/thinpack-rt/src/registry_entries.rs";
 const RT_MANIFEST: &str = "crates/thinpack-rt/Cargo.toml";
 const FEATURES_BEGIN: &str = "# BEGIN GENERATED FEATURES";
 const FEATURES_END: &str = "# END GENERATED FEATURES";
-const BACKEND_FEATURES: [&str; 3] = [
-    thinpack_pack::Backend::QuickJs.feature(),
-    thinpack_pack::Backend::V8.feature(),
-    thinpack_pack::Backend::Jsc.feature(),
-];
 
 fn repo_path(relative: &str) -> PathBuf {
     crate::repo_root().join(relative)
@@ -167,9 +162,9 @@ fn sync(path: &Path, expected: &str, check: bool) -> Result<bool, String> {
 }
 
 fn validate(modules: &[Module], runtime_manifest: &str) -> Result<(), String> {
-    let mut features: BTreeMap<&str, &str> = BACKEND_FEATURES
+    let mut features: BTreeMap<&str, &str> = thinpack_pack::Backend::ALL
         .into_iter()
-        .map(|feature| (feature, "thinpack-rt backend"))
+        .map(|backend| (backend.feature(), "thinpack-rt backend"))
         .collect();
     let mut builtins = BTreeMap::new();
     let mut globals = BTreeMap::new();
@@ -464,7 +459,8 @@ fn render_manifest(manifest: &str, modules: &[Module]) -> Result<String, String>
         .collect();
     let mut block =
         format!("{FEATURES_BEGIN}\n[features]\ndefault = [\"backend-quickjs\", \"node-all\"]\n");
-    for feature in BACKEND_FEATURES {
+    for backend in thinpack_pack::Backend::ALL {
+        let feature = backend.feature();
         let target = feature.replace("backend-", "thinpack-core/backend-");
         let _ = writeln!(block, "{feature} = [\"{target}\"]");
     }

@@ -91,20 +91,19 @@ pub struct FormatRecord {
 /// CLI, xtask and the generated build wiring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Backend {
-    QuickJs,
-    V8,
+    QuickJs = 0,
+    // Discriminant 1 is reserved for the retired backend.
     /// The macOS system `JavaScriptCore` framework; never bundles an engine.
-    Jsc,
+    Jsc = 2,
 }
 
 impl Backend {
-    pub const ALL: [Self; 3] = [Self::QuickJs, Self::V8, Self::Jsc];
+    pub const ALL: [Self; 2] = [Self::QuickJs, Self::Jsc];
 
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "quickjs" => Some(Self::QuickJs),
-            "v8" => Some(Self::V8),
             "jsc" => Some(Self::Jsc),
             _ => None,
         }
@@ -114,7 +113,6 @@ impl Backend {
     pub const fn name(self) -> &'static str {
         match self {
             Self::QuickJs => "quickjs",
-            Self::V8 => "v8",
             Self::Jsc => "jsc",
         }
     }
@@ -123,7 +121,6 @@ impl Backend {
     pub const fn feature(self) -> &'static str {
         match self {
             Self::QuickJs => "backend-quickjs",
-            Self::V8 => "backend-v8",
             Self::Jsc => "backend-jsc",
         }
     }
@@ -132,7 +129,6 @@ impl Backend {
     pub const fn archive_suffix(self) -> &'static str {
         match self {
             Self::QuickJs => "",
-            Self::V8 => "-v8",
             Self::Jsc => "-jsc",
         }
     }
@@ -142,7 +138,6 @@ impl Backend {
     pub const fn engine(self) -> &'static str {
         match self {
             Self::QuickJs => "QuickJS-ng via v8x",
-            Self::V8 => "V8",
             Self::Jsc => "JavaScriptCore (macOS system framework)",
         }
     }

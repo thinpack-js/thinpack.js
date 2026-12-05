@@ -155,7 +155,7 @@
   function DateTimeFormat(locales, options) {
     if (locales !== undefined || options !== undefined) {
       const error = new Error(
-        "Locale-aware Intl.DateTimeFormat is not supported by this Thinpack backend; use V8 for full Intl.",
+        "Locale-aware Intl.DateTimeFormat is not supported by this Thinpack backend.",
       );
       error.code = "ERR_NOT_IMPLEMENTED";
       throw error;

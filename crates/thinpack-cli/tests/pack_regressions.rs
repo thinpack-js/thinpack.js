@@ -2500,7 +2500,7 @@ module.exports = function loadSystemModule(networkEnabled) {
                 "--template",
                 template.to_str().expect("template path is UTF-8"),
                 "--backend",
-                "v8",
+                "jsc",
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -2508,7 +2508,7 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert!(!result.status.success());
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(
-            error.contains("uses the quickjs backend, but --backend v8 was requested"),
+            error.contains("uses the quickjs backend, but --backend jsc was requested"),
             "{error}"
         );
         assert!(!output.exists(), "wrote a pack from a mismatched template");
@@ -2704,7 +2704,7 @@ module.exports = function loadSystemModule(networkEnabled) {
         );
 
         let wrong = root.join("wrong-runtime");
-        fake_template_with(&wrong, env!("CARGO_PKG_VERSION"), "v8", &all, true);
+        fake_template_with(&wrong, env!("CARGO_PKG_VERSION"), "jsc", &all, true);
         let mismatch_log = root.join("warm-mismatch.log");
         let mismatch = run_warm(
             &cli,

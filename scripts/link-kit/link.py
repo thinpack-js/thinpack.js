@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build-time rustc linker driver for the ELF link kits."""
 
-from collections import Counter
 import ctypes as c
 import os
 from pathlib import Path
@@ -151,19 +150,11 @@ def collect_native(inputs, stage, kit):
             directory = stage / f"archive-{index}"
             directory.mkdir()
             sp.run(["ar", "x", path], cwd=directory, check=True)
-            counts = Counter(sp.check_output(["ar", "t", path], text=True).splitlines())
             for obj in sorted(directory.glob("*.o")):
-                for occurrence in range(1, counts[obj.name] + 1):
-                    name = f"{index}-{obj.name}"
-                    if counts[obj.name] > 1:
-                        # V8 archives can contain different objects with identical member names.
-                        sp.run(["ar", "xN", str(occurrence), path, obj.name],
-                               cwd=directory, check=True)
-                        name = f"{index}-{occurrence}-{obj.name}"
-                    if is_elf(obj):
-                        unique = obj.with_name(name)
-                        obj.rename(unique)
-                        archive_members.append(unique)
+                if is_elf(obj):
+                    unique = obj.with_name(f"{index}-{obj.name}")
+                    obj.rename(unique)
+                    archive_members.append(unique)
     sp.run(["ar", "crsD", kit / "inputs/native.a", *archive_members], check=True)
     return explicit_objects
 

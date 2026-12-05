@@ -18,8 +18,7 @@ TARGET = "x86_64-pc-windows-msvc"
 REVISION = "1167d792072f964e0397adc729c9e9503b2b9a98"
 CRT_FLAGS = "-C target-feature=+crt-static"
 LEGACY_STDIO = "legacy_stdio_definitions.lib"
-CXX_CRT = "libcpmt.lib"
-CRT_LIBS = {LEGACY_STDIO, CXX_CRT, "libcmt.lib", "libucrt.lib", "libvcruntime.lib",
+CRT_LIBS = {LEGACY_STDIO, "libcpmt.lib", "libcmt.lib", "libucrt.lib", "libvcruntime.lib",
             "msvcrt.lib", "msvcprt.lib", "ucrt.lib", "vcruntime.lib", "oldnames.lib"}
 CRT_SYMBOLS = {"mainCRTStartup", "__scrt_common_main_seh", "__security_init_cookie",
                "__acrt_iob_func", "__stdio_common_vfprintf", "__CxxFrameHandler3",
@@ -31,7 +30,7 @@ sys.path.insert(0, str(product / "scripts/link-kit"))
 import native
 
 
-def build(backend):
+def build():
     if os.name != "nt" or not os.environ.get("LIB"):
         raise SystemExit("Run in a native x64 Visual Studio developer prompt")
     if sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != REVISION:
@@ -51,12 +50,12 @@ def build(backend):
         xtask = scratch / "target/debug/xtask.exe"
         native.cargo(
             "build", "--locked", "--release", "--target", TARGET, "-p", "thinpack-cli",
-            env={**env, "RUSTFLAGS": f"{CRT_FLAGS} -C link-arg=/IGNORE:4098"},
+            env={**env, "RUSTFLAGS": CRT_FLAGS},
         )
-        print(f"PASS {backend}: release CLI build")
+        print("PASS quickjs: release CLI build")
         native.cargo(
             "rustc", "--locked", "-j4", "--release", "--target", TARGET, "-p", "thinpack-rt",
-            "--no-default-features", "--features", f"link-kit,backend-{backend}", "--",
+            "--no-default-features", "--features", "link-kit,backend-quickjs", "--",
             "-C", f"linker={xtask}", "-C", "linker-flavor=lld-link",
             env={
                 **env,
@@ -66,7 +65,7 @@ def build(backend):
                 "THINPACK_KIT_XTASK": str(xtask),
                 "THINPACK_KIT_STAGE": str(scratch),
                 "THINPACK_KIT_SYSROOT": sysroot,
-                "THINPACK_KIT_BACKEND": backend,
+                "THINPACK_KIT_BACKEND": "quickjs",
                 "THINPACK_KIT_TARGET": TARGET,
                 "THINPACK_PROBE_PRODUCT": str(native.ROOT),
             },
@@ -131,17 +130,11 @@ def capture(args):
     native.finish(kit, modules, seed, "msvc", "lld", [])
     verify(cli, kit, seed, backend, xtask, env)
 
-    excluded = (LEGACY_STDIO, CXX_CRT) if backend == "v8" else (LEGACY_STDIO,)
     candidate = scratch / "exclude"
     candidate_kit = candidate / "link-kit"
     candidate_kit.mkdir(parents=True)
     candidate_seed = candidate / "seed.exe"
-    if not link_seed(lld, selection, candidate_seed, candidate_kit, env, relink, roots, "exclude", excluded):
-        if len(excluded) == 2:
-            for name in excluded:
-                single = scratch / f"without-{name}"
-                single.mkdir()
-                link_seed(lld, selection, single / "seed.exe", single, env, relink, roots, single.name, (name,))
+    if not link_seed(lld, selection, candidate_seed, candidate_kit, env, relink, roots, "exclude", (LEGACY_STDIO,)):
         raise SystemExit("Exclusion seed link failed")
     candidate_cli = candidate / cli.name
     shutil.copyfile(cli, candidate_cli)
@@ -286,7 +279,7 @@ def verify(cli, kit, seed, backend, xtask, env):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["capture"]:
         capture(sys.argv[2:])
-    elif sys.argv[1:] in (["quickjs"], ["v8"]):
-        build(sys.argv[1])
+    elif not sys.argv[1:]:
+        build()
     else:
-        raise SystemExit("Usage: probe-windows.py <quickjs|v8>")
+        raise SystemExit("Usage: probe-windows.py")

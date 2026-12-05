@@ -4,7 +4,7 @@
 )]
 // The system-JSC backend cannot wrap a shared backing store in a SharedArrayBuffer through
 // JSC's public C API, and v8x's serializer copies SAB bytes instead of transferring ownership.
-// These cases test that engine primitive, so they only run on QuickJS and V8.
+// These cases test that engine primitive, so they only run on QuickJS.
 #![cfg(not(feature = "backend-jsc"))]
 
 use std::borrow::Cow;

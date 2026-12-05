@@ -11,7 +11,6 @@ The installer fetches the [latest published release](https://github.com/thinpack
 QuickJS is the default. For releases that contain matching archives:
 
 - **Static Linux (QuickJS):** `THINPACK_STATIC=1` selects the musl archive for older Linux distributions. Its resolver reads `/etc/hosts` and `/etc/resolv.conf`; no NSS or mDNS.
-- **V8:** `THINPACK_BACKEND=v8` selects a `-v8-` archive. There is no static V8 build, so V8 on Linux needs a glibc host.
 - **JavaScriptCore:** `THINPACK_BACKEND=jsc` selects a `-jsc-` archive on macOS. It uses the system framework and has [module compatibility limits](#known-limits).
 
 Each distribution includes a [link kit](link-kit.md) for its target and engine.
@@ -43,7 +42,7 @@ and execution before publication. [Link kit development](link-kit.md#build-the-r
 | `templates` | list the template cache |
 | `capabilities` | list the module names accepted by this CLI |
 | `--template <path>` | use the given runtime template |
-| `--backend <quickjs\|v8\|jsc>` | pick the template backend, `quickjs` by default; `jsc` is macOS-only |
+| `--backend <quickjs\|jsc>` | pick the template backend, `quickjs` by default; `jsc` is macOS-only |
 | `--link-kit <dir>` | pack with an explicit kit for the current target and selected engine |
 | `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
 | `--include <path>` | pack extra files (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
@@ -289,10 +288,10 @@ crates/
   node/<name>/       one crate per Node built-in module
 ```
 
-The engine crates — `deno_core`, `deno_v8`, `deno_ffi` and `v8x` — are thinpack forks consumed
-as pinned git dependencies (`thinpack-js/deno` and `thinpack-js/v8x`). Each fork branch carries
-a `THINPACK.md` with its delta from upstream and its upgrade procedure; there is no copy of
-their sources in this repository.
+Thinpack pins the `deno_core`, `deno_v8` and `deno_ffi` crates from `thinpack-js/deno` and
+the `v8x` engine facade from `thinpack-js/v8x`. The facade provides QuickJS-ng and access to
+the macOS system JavaScriptCore framework. Each fork's `THINPACK.md` records its changes from
+upstream and its upgrade procedure.
 
 The engine appears only in `thinpack-core`; module crates declare their own
 `deno_core::Extension` and never depend on a backend; `capabilities.toml` is the single source
@@ -322,11 +321,11 @@ for adding a module.
   `Intl.Segmenter` on QuickJS is a lazy fallback implementation.
   QuickJS keeps legacy no-argument `Intl.DateTimeFormat()` output; explicit
   locales and options throw `ERR_NOT_IMPLEMENTED` rather than silently using
-  the wrong format. Use V8 for locale-aware date formatting.
+  the wrong format.
 - The `jsc` template is macOS-only. It has no bundled engine: it runs on the system
   `JavaScriptCore.framework`. Its ES module support is a source rewriter aimed at flattened
   bundles; packed apps keep their file boundaries, so live bindings, cycles and namespace edge
-  cases may differ from the QuickJS and V8 templates, and import attributes are unsupported.
+  cases may differ from the QuickJS template, and import attributes are unsupported.
 - `fetch`, `WebSocket` and their types are Node's own undici, vendored from
   `deps/undici/undici.js`, so they behave as Node does; `EventSource`, `MessageEvent`,
   `CloseEvent` and `ErrorEvent` are absent. `Blob`, `File` and `reportError` are present.

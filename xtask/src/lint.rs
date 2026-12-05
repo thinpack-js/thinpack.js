@@ -31,35 +31,6 @@ fn check_all() -> Result<(), String> {
     )?;
     println!("clippy (quickjs): ok");
 
-    // The three backends are mutually exclusive, so each needs its own run. Core tests are
-    // compiled for every backend as well, because their `cfg` branches depend on it.
-    cargo(
-        "clippy (v8, core)",
-        &[
-            "clippy",
-            "--package",
-            "thinpack-core",
-            "--all-targets",
-            "--no-default-features",
-            "--features",
-            "backend-v8",
-        ],
-    )?;
-    let features = backend_features("backend-v8")?;
-    cargo(
-        "clippy (v8, template)",
-        &[
-            "clippy",
-            "--package",
-            "thinpack-rt",
-            "--all-targets",
-            "--no-default-features",
-            "--features",
-            &features,
-        ],
-    )?;
-    println!("clippy (v8): ok");
-
     // JSC is the macOS system framework; no other host can compile it.
     if cfg!(target_os = "macos") {
         cargo(

@@ -10,7 +10,7 @@
 #   THINPACK_INSTALL_DIR  where the binaries go (default: ~/.local/bin)
 #   THINPACK_BASE_URL     download location with the release assets (default: the GitHub release)
 #   THINPACK_STATIC       1 forces the static Linux build; ignored on other platforms
-#   THINPACK_BACKEND      quickjs (default), v8 or jsc
+#   THINPACK_BACKEND      quickjs (default) or jsc
 set -eu
 
 REPOSITORY="thinpack-js/thinpack.js"
@@ -54,8 +54,8 @@ platform() {
 # records the available builds and the glibc floor. THINPACK_STATIC=1 selects musl directly.
 backend=${THINPACK_BACKEND:-quickjs}
 case "${backend}" in
-    quickjs | v8 | jsc) ;;
-    *) fail "unknown THINPACK_BACKEND '${backend}'; expected quickjs, v8 or jsc" ;;
+    quickjs | jsc) ;;
+    *) fail "unknown THINPACK_BACKEND '${backend}'; expected quickjs or jsc" ;;
 esac
 platform=$(platform)
 if [ "${backend}" = jsc ]; then
@@ -154,16 +154,11 @@ select_assets() {
     printf 'install: no thinpack-release.toml in this release; using the layout and glibc floor it implies\n' >&2
     case "${backend}" in
         quickjs) suffix="" ;;
-        v8) suffix="-v8" ;;
         jsc) suffix="-jsc" ;;
     esac
     case "${platform}" in
         *-unknown-linux)
-            if [ "${backend}" = v8 ]; then
-                [ "${THINPACK_STATIC:-}" != 1 ] ||
-                    fail "V8 release archives on Linux need glibc, and there is no static V8 build"
-                candidates="${platform}-gnu"
-            elif [ "${THINPACK_STATIC:-}" = "1" ]; then
+            if [ "${THINPACK_STATIC:-}" = "1" ]; then
                 candidates="${platform}-musl"
             else
                 candidates="${platform}-gnu ${platform}-musl"

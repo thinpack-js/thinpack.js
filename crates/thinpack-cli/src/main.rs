@@ -12,11 +12,11 @@ mod templates;
 
 const USAGE: &str = "\
 Usage: thinpack pack <entry.js> [-o <output>] [--template <thinpack-rt>]
-                      [--link-kit <dir>] [--backend <quickjs|v8|jsc>]
+                      [--link-kit <dir>] [--backend <quickjs|jsc>]
                       [--asset <key>=<path>]... [--with <module[,module...]>]...
                       [--without <module[,module...]>]... [--allow-missing <package[,package...]>]...\n                      [--include <path>]... [--strict] [--list-capabilities]
        thinpack run <entry.js> [--template <thinpack-rt>]
-                     [--backend <quickjs|v8|jsc>]
+                     [--backend <quickjs|jsc>]
                      [--with <module[,module...]>]... [--without <module[,module...]>]... [-- <args>...]
        thinpack warm-cache <packed-executable> [--template <thinpack-rt>]
        thinpack templates

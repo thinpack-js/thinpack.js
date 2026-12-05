@@ -1,6 +1,6 @@
 [package]
 name = "thinpack-node-inspector"
-description = "inspector import surface for thinpack (no V8 inspector)"
+description = "inspector import surface for thinpack (no inspector protocol)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

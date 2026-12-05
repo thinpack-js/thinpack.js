@@ -11,13 +11,9 @@ jobs:
       github.event.pull_request.number == 323 &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'feat/experimental-link-kit'
-    name: Windows x64 in-place / ${{ matrix.backend }}
+    name: Windows x64 in-place / quickjs
     runs-on: windows-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [quickjs, v8]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,10 +45,9 @@ jobs:
         shell: cmd
         working-directory: product
         env:
-          BACKEND: ${{ matrix.backend }}
           CARGO_INCREMENTAL: '0'
         run: |
           if /i not "%RUNNER_ARCH%"=="X64" exit /b 1
           call "%THINPACK_PROBE_VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           rustup toolchain install 1.99.1 --profile minimal || exit /b 1
-          python -u "%GITHUB_WORKSPACE%\probe\scripts\link-kit\probe-windows.py" %BACKEND%
+          python -u "%GITHUB_WORKSPACE%\probe\scripts\link-kit\probe-windows.py"

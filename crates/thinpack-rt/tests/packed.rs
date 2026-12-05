@@ -571,7 +571,7 @@ console.log('startup complete');
         error: None,
     },
     // Packing strips the payload's TypeScript. A file on the host was never
-    // stripped, so the loader refuses it with a diagnostic instead of handing V8
+    // stripped, so the loader refuses it with a diagnostic instead of handing the engine
     // source it cannot parse.
     PackedTest {
         name: "packed::host-typescript-diagnostic",
@@ -2519,7 +2519,7 @@ console.log('vm compileFunction ok');
     },
     // The pinned JSC port's ScriptCompiler::CompileFunction drops
     // contextExtensions, and its ScriptOrigin drops lineOffset/columnOffset
-    // (`thinpack-js/v8x`), so only QuickJS and V8 can assert those options.
+    // (`thinpack-js/v8x`), so only QuickJS can assert those options.
     // docs/gaps.md records the gap; drop this gate when the port implements them.
     #[cfg(not(feature = "backend-jsc"))]
     PackedTest {

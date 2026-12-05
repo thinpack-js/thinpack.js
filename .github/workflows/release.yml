@@ -34,15 +34,9 @@ jobs:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             backend: quickjs
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            backend: v8
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             backend: quickjs
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            backend: v8
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             backend: quickjs
@@ -54,25 +48,16 @@ jobs:
             backend: quickjs
           - runner: macos-latest
             target: aarch64-apple-darwin
-            backend: v8
-          - runner: macos-latest
-            target: aarch64-apple-darwin
             backend: jsc
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             backend: quickjs
           - runner: macos-15-intel
             target: x86_64-apple-darwin
-            backend: v8
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
             backend: jsc
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             backend: quickjs
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            backend: v8
     steps:
       - uses: actions/checkout@v7
 
@@ -199,11 +184,11 @@ jobs:
               archive = asset["archive"]
               assert pathlib.Path(archive).is_file(), f"{archive} is listed but not published"
               assert pathlib.Path(archive + ".sha256").is_file(), f"{archive} has no checksum"
-              assert asset["backend"] in {"quickjs", "v8", "jsc"}, asset
+              assert asset["backend"] in {"quickjs", "jsc"}, asset
               assert asset["target"].endswith("-gnu") == ("min_glibc" in asset), asset
               listed.add(archive)
               combinations.add((asset["target"], asset["backend"]))
-          assert len(assets) == len(listed) == len(combinations) == 14, assets
+          assert len(assets) == len(listed) == len(combinations) == 9, assets
           shipped = {path.name for path in pathlib.Path(".").glob("*.tar.gz")}
           assert listed == shipped, f"listed {sorted(listed)}, published {sorted(shipped)}"
           print(f"{len(listed)} archives, one metadata table each")

@@ -40,7 +40,7 @@ edition = "2024"
 license = "MIT"
 
 # Strictest lint baseline. `cargo clippy --workspace --all-targets` must stay silent;
-# `cargo xtask lint` additionally checks the V8 backend and rustfmt.
+# `cargo xtask lint` additionally runs rustfmt and checks the JSC backend on macOS.
 # Every allowance needs a reason: either the lint is wrong or the constraint comes from outside
 # this workspace.
 [workspace.lints.rust]
