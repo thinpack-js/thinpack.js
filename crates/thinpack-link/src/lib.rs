@@ -95,7 +95,11 @@ impl Target {
             Platform::Darwin
         } else if cfg!(all(target_os = "windows", target_env = "msvc")) {
             Platform::Msvc
-        } else if cfg!(all(target_os = "windows", target_env = "gnu", target_abi = "llvm")) {
+        } else if cfg!(all(
+            target_os = "windows",
+            target_env = "gnu",
+            target_abi = "llvm"
+        )) {
             Platform::GnuPe
         } else {
             return None;

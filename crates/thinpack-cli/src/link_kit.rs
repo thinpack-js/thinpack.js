@@ -175,7 +175,9 @@ impl Kit {
             Platform::Musl => {}
         }
         if self.target.platform == Platform::GnuPe {
-            command.env("TEMP", scratch.path()).env("TMP", scratch.path());
+            command
+                .env("TEMP", scratch.path())
+                .env("TMP", scratch.path());
         }
         command.arg(selection).args(args.lines());
         if let Some(payload) = payload {
