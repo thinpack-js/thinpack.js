@@ -2,7 +2,9 @@ name: Windows x64 QuickJS gnullvm probe
 
 on:
   pull_request:
-    paths: [.github/workflows/windows-quickjs-gnullvm-probe.yml]
+    paths:
+      - .github/workflows/windows-quickjs-gnullvm-probe.yml
+      - scripts/link-kit/probe-windows-gnullvm.py
 
 permissions:
   contents: read
@@ -26,6 +28,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.PRODUCT_REVISION }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: probe
+          sparse-checkout: scripts/link-kit/probe-windows-gnullvm.py
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Verify pinned runner inputs
@@ -101,43 +111,48 @@ jobs:
           if (-not ($symbols -cmatch '\sT clock_gettime64$')) {
             throw 'LLVM-MinGW static winpthreads does not define clock_gettime64'
           }
+          rustup run $env:RUST_TOOLCHAIN cargo build --locked --target $env:RUST_TARGET -p xtask
+          $xtask = "$env:CARGO_TARGET_DIR/$env:RUST_TARGET/debug/xtask.exe"
+          $rustLib = rustup run $env:RUST_TOOLCHAIN rustc --print target-libdir --target $env:RUST_TARGET
+          "THINPACK_PROBE_RUST_LIB=$rustLib" >> $env:GITHUB_ENV
+          $record = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/thinpack-link-record"
+          $env:THINPACK_PROBE_RECORD = $record.FullName
+          "THINPACK_PROBE_RECORD=$env:THINPACK_PROBE_RECORD" >> $env:GITHUB_ENV
+          $env:THINPACK_KIT_CAPTURE = "$env:GITHUB_WORKSPACE/probe/scripts/link-kit/probe-windows-gnullvm.py"
+          $env:THINPACK_KIT_PYTHON = (Get-Command python.exe).Source
+          # Keep the final rustc invocation's temporary link inputs until replay stages them.
           rustup run $env:RUST_TOOLCHAIN cargo rustc --locked --release --target $env:RUST_TARGET `
             -p thinpack-rt --bin thinpack-rt --no-default-features --features backend-quickjs -- `
-            -C "link-arg=$winpthreads"
+            -C "link-arg=$winpthreads" -C "linker=$xtask" -C save-temps
 
-      - name: Inspect PE imports
+      - name: Inspect and smoke-test the original and relocated runtimes
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $exe = "$env:CARGO_TARGET_DIR/$env:RUST_TARGET/release/thinpack-rt.exe"
-          Write-Host "Runtime bytes $((Get-Item -LiteralPath $exe).Length)"
-          Get-FileHash -Algorithm SHA256 -LiteralPath $exe | Format-List Hash
-          $pe = & "$env:LLVM_MINGW_BIN/llvm-readobj.exe" --file-headers --coff-imports $exe
-          $pe
-          if (-not ($pe -match '^\s*Machine: IMAGE_FILE_MACHINE_AMD64\b') -or
-              -not ($pe -match '^\s*Magic: 0x20B\b')) {
-            throw 'Expected an AMD64 PE32+ executable'
-          }
-          $imports = $pe | ForEach-Object { if ($_ -match '^\s*Name: (.+\.dll)$') { $Matches[1] } }
-          if (-not ($imports -match '^(ucrtbase\.dll|api-ms-win-crt-.*\.dll)$')) {
-            throw 'No UCRT import found'
-          }
-          foreach ($dll in $imports) {
-            if ($dll -match '^(vcruntime|msvcp\d|msvcr\d|concrt)') {
-              throw "Unexpected VC redistributable import ($dll)"
-            }
-            if ($dll -notmatch '^(api|ext)-ms-' -and -not (Test-Path "$env:SystemRoot/System32/$dll")) {
-              throw "Import is absent from the runner's System32 directory ($dll)"
-            }
-          }
-
-      - name: Run JS and WASM with a Windows-only PATH
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $smoke = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/thinpack-smoke"
-          Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR/$env:RUST_TARGET/release/thinpack-rt.exe" -Destination $smoke.FullName
-          Set-Location -LiteralPath $smoke.FullName
-          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
           Remove-Item Env:INCLUDE, Env:LIB, Env:LIBPATH -ErrorAction SilentlyContinue
+          function Inspect-Runtime($exe) {
+            Write-Host "Runtime $exe bytes $((Get-Item -LiteralPath $exe).Length)"
+            Get-FileHash -Algorithm SHA256 -LiteralPath $exe | Format-List Hash | Out-Host
+            $pe = & "$env:LLVM_MINGW_BIN/llvm-readobj.exe" --file-headers --coff-imports $exe
+            $pe | Out-Host
+            if (-not ($pe -match '^\s*Machine: IMAGE_FILE_MACHINE_AMD64\b') -or
+                -not ($pe -match '^\s*Magic: 0x20B\b')) {
+              throw 'Expected an AMD64 PE32+ executable'
+            }
+            $imports = $pe | ForEach-Object { if ($_ -match '^\s*Name: (.+\.dll)$') { $Matches[1] } }
+            if (-not ($imports -match '^(ucrtbase\.dll|api-ms-win-crt-.*\.dll)$')) {
+              throw 'No UCRT import found'
+            }
+            foreach ($dll in $imports) {
+              if ($dll -match '^(vcruntime|msvcp\d|msvcr\d|concrt)') {
+                throw "Unexpected VC redistributable import ($dll)"
+              }
+              if ($dll -notmatch '^(api|ext)-ms-' -and -not (Test-Path "$env:SystemRoot/System32/$dll")) {
+                throw "Import is absent from the runner's System32 directory ($dll)"
+              }
+            }
+            [regex]::Match(($pe -join "`n"), '(?ms)^(?:Import|DelayImport) \{.*\z').Value
+          }
+
           $source = @'
           if (6 * 7 !== 42) throw new Error('JS arithmetic failed');
           const bytes = new Uint8Array([
@@ -148,7 +163,35 @@ jobs:
           if (wasm.exports.f() !== 42) throw new Error('WASM returned the wrong value');
           Deno.core.print('quickjs-wasm-ok', false);
           '@
-          & .\thinpack-rt.exe --version
-          $result = & .\thinpack-rt.exe -e $source
-          if ($result -cne 'quickjs-wasm-ok') { throw "Unexpected eval output ($result)" }
-          Write-Host $result
+          function Test-Runtime($exe, $name) {
+            $smoke = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/thinpack-smoke-$name"
+            Copy-Item -LiteralPath $exe -Destination $smoke.FullName
+            Push-Location -LiteralPath $smoke.FullName
+            $savedPath = $env:Path
+            try {
+              $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+              & .\thinpack-rt.exe --version
+              $result = & .\thinpack-rt.exe -e $source
+              if ($result -cne 'quickjs-wasm-ok') { throw "Unexpected eval output ($result)" }
+              Write-Host "$name $result"
+            } finally {
+              $env:Path = $savedPath
+              Pop-Location
+            }
+          }
+
+          $original = "$env:CARGO_TARGET_DIR/$env:RUST_TARGET/release/thinpack-rt.exe"
+          $originalImports = Inspect-Runtime $original
+          Test-Runtime $original 'original'
+
+          $detached = "$env:RUNNER_TEMP/thinpack detached replay"
+          python.exe -u "$env:GITHUB_WORKSPACE/probe/scripts/link-kit/probe-windows-gnullvm.py" $env:THINPACK_PROBE_RECORD $detached
+          $replayed = "$detached/thinpack-rt.exe"
+          $replayedImports = Inspect-Runtime $replayed
+          if (-not $originalImports -or $originalImports -cne $replayedImports) {
+            throw 'Relocated link changed the PE import tables'
+          }
+          if ((Get-Item -LiteralPath $original).Length -ne (Get-Item -LiteralPath $replayed).Length) {
+            throw 'Relocated link changed the raw executable size'
+          }
+          Test-Runtime $replayed 'replayed'

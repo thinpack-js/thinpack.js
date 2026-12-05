@@ -1,0 +1,207 @@
+"""Capture and replay the native QuickJS probe's GNU PE link."""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import sys
+
+
+TRACE = "--Xlink=/linkreprofullpathrsp:"
+OUTPUT = "thinpack-rt.exe"
+RESPONSE = "replay.rsp"
+FLAGS = frozenset("""
+    -s -S -Bstatic -Bdynamic --as-needed --no-as-needed --start-group --end-group
+    --push-state --pop-state --whole-archive --no-whole-archive --gc-sections
+    --no-gc-sections --strip-all --strip-debug --no-undefined --no-demangle
+    --enable-auto-image-base --disable-auto-image-base --dynamicbase --nxcompat
+    --high-entropy-va --large-address-aware --no-insert-timestamp --insert-timestamp
+    --disable-auto-import --guard-cf --no-guard-cf --tsaware --pic-executable
+""".split())
+VALUE_FLAGS = {"-m", "--subsystem", "-e", "--entry", "-u", "--undefined", "--require-defined",
+               "--exclude-symbols", "--exclude-libs", "--major-image-version",
+               "--minor-image-version", "--stack", "--build-id", "--icf", "--error-limit"}
+
+
+def capture(args):
+    record = Path(os.environ["THINPACK_PROBE_RECORD"])
+    (record / "cwd.txt").write_text(str(Path.cwd()), encoding="utf-8")
+    env = {**os.environ, "CC_PRINT_OPTIONS": "1",
+           "CC_PRINT_OPTIONS_FILE": str(record / "clang.log")}
+    # Keep rustc's arguments (including any @file) and let Clang expand them.
+    sp.run([os.environ["CC"], *args, "-Xlinker", f"{TRACE}{(record / 'opened.rsp').as_posix()}"],
+           env=env, check=True)
+
+
+def clang_words(text):
+    # Clang quotes every word and backslash-escapes it in CC_PRINT_OPTIONS.
+    words = re.findall(r'"((?:[^"\\]|\\.)*)"', text)
+    if re.sub(r'"(?:[^"\\]|\\.)*"', "", text).strip():
+        raise ValueError("unexpected Clang command log syntax")
+    return [re.sub(r"\\(.)", r"\1", word) for word in words]
+
+
+def clang_command(log):
+    _, header, jobs = log.partition("[Logging clang options]\n")
+    if not header or not jobs.strip():
+        raise ValueError("Clang did not log its final linker command")
+    command, *response = jobs.strip().splitlines()
+    linker, *args = clang_words(command)
+    if response:
+        header, *body, end = response
+        if (header.strip() != "Arguments passed via response file:"
+                or end.strip() != "(end of response file)" or len(args) != 1
+                or not args[0].startswith("@")):
+            raise ValueError("unexpected Clang response log")
+        args = clang_words("\n".join(body))
+    return linker, args
+
+
+def opened_paths(trace):
+    for line in trace.read_text(encoding="utf-8").splitlines():
+        if not (line.startswith('"') and line.endswith('"')):
+            raise ValueError(f"unexpected LLD input record {line!r}")
+        record = line[1:-1]
+        if record.startswith("/defaultlib:"):
+            raise ValueError(f"implicit COFF library is outside this probe: {record}")
+        path = Path(record.removeprefix("/wholearchive:"))
+        if not path.is_absolute():
+            raise ValueError(f"expected an explicit LLD input, got {line!r}")
+        yield path.resolve(strict=True)
+
+
+def input_origin(path, roots):
+    for origin, root in roots.items():
+        if path.is_relative_to(root):
+            break
+    else:
+        raise ValueError(f"LLD opened an unapproved input {path}")
+    suffix = path.suffix.lower()
+    rust_import = (origin == "project" and path.parent.name.startswith("rustc")
+                   and path.name.lower().endswith(("_imports.lib", "_imports_indirect.lib")))
+    if suffix not in {".o", ".obj", ".a", ".rlib"} and not rust_import:
+        raise ValueError(f"unapproved link input type {path}")
+    if suffix in {".a", ".rlib", ".lib"}:
+        with path.open("rb") as archive:
+            if archive.read(8) != b"!<arch>\n":
+                raise ValueError(f"expected a self-contained archive {path}")
+    return origin
+
+
+def relocate(args, cwd, inputs, directories):
+    output = []
+    arguments = iter(args)
+    machine = None
+    outputs = traces = 0
+    for arg in arguments:
+        flag, equals, value = arg.partition("=")
+        if arg == "-o":
+            if Path(next(arguments)).suffix.lower() != ".exe":
+                raise ValueError("expected a PE executable output")
+            output.extend(["-o", OUTPUT])
+            outputs += 1
+        elif arg.startswith(TRACE):
+            traces += 1
+        elif flag == "--sysroot" and equals:
+            # MinGW LLD ignores this Clang driver option.
+            continue
+        elif arg.startswith("-L"):
+            directory = (cwd / (arg[2:] or next(arguments))).resolve()
+            if directory in directories:
+                output.append(f"-L{directories[directory].as_posix()}")
+        elif flag in VALUE_FLAGS:
+            value = value if equals else next(arguments)
+            if not re.fullmatch(r"[\w$@?.+,-]+", value):
+                raise ValueError(f"unexpected LLD option value {arg!r} {value!r}")
+            if flag == "-m":
+                machine = value
+            output.extend([arg] if equals else [arg, value])
+        elif arg in FLAGS or re.fullmatch(r"-O[0-3]|-l:?[\w.+-]+", arg):
+            output.append(arg)
+        elif not arg.startswith(("-", "@")) and (source := (cwd / arg).resolve()) in inputs:
+            output.append(inputs[source].as_posix())
+        else:
+            raise ValueError(f"unsupported or unopened GNU PE argument {arg!r}")
+    if machine != "i386pep" or outputs != 1 or traces != 1:
+        raise ValueError("expected a single traced i386pep executable link")
+    # No implicit .drectve library lookup is needed: opened_paths rejects /defaultlib.
+    return [*output, "--Xlink=/nodefaultlib", f"{TRACE}opened.rsp"]
+
+
+def copy_linker(linker, llvm_bin, kit):
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    readobj = llvm_bin / "llvm-readobj.exe"
+    bin_dir = kit / "bin"
+    bin_dir.mkdir()
+    pending = [linker]
+    copied = set()
+    while pending:
+        source = pending.pop()
+        if source in copied:
+            continue
+        if source.resolve(strict=True).parent != llvm_bin:
+            raise ValueError(f"linker host input is outside pinned LLVM-MinGW bin: {source}")
+        pe = sp.check_output([readobj, "--coff-imports", source], text=True)
+        for dll in re.findall(r"^\s*Name: (.+\.dll)$", pe, re.M | re.I):
+            if (not re.fullmatch(r"[\w.-]+", dll)
+                    or re.match(r"^(vcruntime|msvcp\d|msvcr\d|concrt)", dll, re.I)):
+                raise ValueError(f"unapproved linker host import {dll}")
+            if (llvm_bin / dll).is_file():
+                pending.append(llvm_bin / dll)
+            elif not dll.lower().startswith(("api-ms-", "ext-ms-")) and not (system / dll).is_file():
+                raise ValueError(f"unavailable linker host import {dll}")
+        shutil.copyfile(source, bin_dir / source.name)
+        copied.add(source)
+        print(f"host {source.name}")
+    return bin_dir / linker.name
+
+
+def replay(record, kit):
+    cwd = Path((record / "cwd.txt").read_text(encoding="utf-8"))
+    llvm_bin = Path(os.environ["LLVM_MINGW_BIN"]).resolve(strict=True)
+    roots = {
+        "llvm-mingw": llvm_bin.parent,
+        "rust": Path(os.environ["THINPACK_PROBE_RUST_LIB"]).resolve(strict=True),
+        "project": (Path(os.environ["CARGO_TARGET_DIR"]) / os.environ["RUST_TARGET"]
+                    / "release").resolve(strict=True),
+    }
+    exe, args = clang_command((record / "clang.log").read_text(encoding="utf-8-sig"))
+    linker = cwd / exe
+    if linker.resolve(strict=True).parent != llvm_bin or linker.name.lower() != "ld.lld.exe":
+        raise ValueError(f"expected the pinned GNU PE LLD, got {linker}")
+    kit.mkdir()
+    print(f"capture cwd {cwd}\nreplay cwd {kit}")
+    directories = {}
+    inputs = {}
+    for source in dict.fromkeys(opened_paths(record / "opened.rsp")):
+        origin = input_origin(source, roots)
+        directory = directories.setdefault(source.parent, Path("inputs") / str(len(directories)))
+        relative = directory / source.name
+        dest = kit / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, dest)
+        inputs[source] = relative
+        print(f"input {relative.as_posix()} <- {origin}/{source.relative_to(roots[origin]).as_posix()}")
+
+    args = relocate(args, cwd, inputs, directories)
+    response = sp.list2cmdline(args)
+    (kit / RESPONSE).write_text(response + "\n", encoding="utf-8")
+    print(f"{linker.name} @{RESPONSE}\n{response}")
+    tool = copy_linker(linker, llvm_bin, kit)
+    temp = kit / "tmp"
+    temp.mkdir()
+    env = {"SystemRoot": os.environ["SystemRoot"], "PATH": "", "TEMP": str(temp), "TMP": str(temp)}
+    sp.run([tool, f"@{RESPONSE}"], cwd=kit, env=env, check=True)
+    expected = {(kit / name).resolve(strict=True) for name in inputs.values()}
+    actual = set(opened_paths(kit / "opened.rsp"))
+    if actual != expected:
+        raise ValueError(f"relocated LLD inputs differ: extra={actual - expected}, missing={expected - actual}")
+    print(f"PASS relocated GNU PE link opened exactly {len(actual)} staged inputs")
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "capture":
+        capture(sys.argv[2:])
+    else:
+        replay(*(Path(arg).resolve() for arg in sys.argv[1:]))
