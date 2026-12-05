@@ -1,0 +1,58 @@
+name: Windows in-place link probe (1167d79)
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: >-
+      github.event.pull_request.number == 323 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feat/experimental-link-kit'
+    name: Windows x64 in-place / ${{ matrix.backend }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [quickjs, v8]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 1167d792072f964e0397adc729c9e9503b2b9a98
+          path: product
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: probe
+          sparse-checkout: scripts/link-kit/probe-windows.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Find preinstalled Visual Studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Preinstalled Visual Studio x64 tools are required' }
+          "THINPACK_PROBE_VS=$vs" >> $env:GITHUB_ENV
+
+      - name: Build, pack, and launch in place
+        shell: cmd
+        working-directory: product
+        env:
+          BACKEND: ${{ matrix.backend }}
+          CARGO_INCREMENTAL: '0'
+        run: |
+          if /i not "%RUNNER_ARCH%"=="X64" exit /b 1
+          call "%THINPACK_PROBE_VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          rustup toolchain install 1.99.1 --profile minimal || exit /b 1
+          python -u "%GITHUB_WORKSPACE%\probe\scripts\link-kit\probe-windows.py" %BACKEND%
