@@ -165,6 +165,7 @@ def verify(cli, kit, seed, backend, xtask, env):
         if result.returncode != 2 or f"unknown option `{removed}`" not in result.stderr:
             raise ValueError(f"retired pack option still exposed: {removed}")
     tools = kit / "bin"
+    os.environ.pop("THINPACK_KIT_CAPTURE")
     verifier["platform_checks"](
         [cli, seed, linked, packed, tools / "rust-lld.exe", *tools.glob("*.dll")], TARGET, xtask,
     )
