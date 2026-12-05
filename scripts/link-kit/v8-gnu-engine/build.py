@@ -74,7 +74,9 @@ def prepare_source(root, revision):
     deps_hash = sha256(source / "v8/DEPS")
     print(f"v8/DEPS SHA-256 {deps_hash}", flush=True)
 
-    patches = [LANE / name for name in ("win32-ucrt.patch", "chromium-gn.patch")]
+    patches = [LANE / name for name in (
+        "win32-ucrt.patch", "chromium-gn.patch", "win-gnu-export-template.patch",
+    )]
     patch_hashes = {patch.name: sha256(patch) for patch in patches}
     print(f"Patch SHA-256 {patch_hashes}", flush=True)
     run("git", "apply", "--check", "--whitespace=error", *patches, cwd=source)
