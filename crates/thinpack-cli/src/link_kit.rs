@@ -143,17 +143,21 @@ impl Kit {
             .map_err(|error| format!("{}: cannot read link.args: {error}", self.root.display()))?;
         let suffix = std::env::consts::EXE_SUFFIX;
         let linker = match self.manifest.linker {
+            Linker::Lld if self.target.platform == Platform::GnuPe => {
+                self.root.join("bin/ld.lld.exe")
+            }
             Linker::Lld => self.root.join(format!("bin/rust-lld{suffix}")),
             Linker::GnuLd => self.root.join("bin/ld"),
         };
         let mut command = Command::new(&linker);
         command.current_dir(&self.root).env_clear();
-        if matches!(self.manifest.linker, Linker::Lld) {
-            let flavor = match self.target.platform {
-                Platform::Gnu | Platform::Musl => "gnu",
-                Platform::Darwin => "darwin",
-                Platform::Msvc => "link",
-            };
+        let flavor = match (self.manifest.linker, self.target.platform) {
+            (Linker::Lld, Platform::Gnu | Platform::Musl) => Some("gnu"),
+            (Linker::Lld, Platform::Darwin) => Some("darwin"),
+            (Linker::Lld, Platform::Msvc) => Some("link"),
+            (Linker::Lld, Platform::GnuPe) | (Linker::GnuLd, _) => None,
+        };
+        if let Some(flavor) = flavor {
             command.args(["-flavor", flavor]);
         }
         match self.target.platform {
@@ -163,12 +167,15 @@ impl Kit {
             Platform::Darwin => {
                 command.env("DYLD_LIBRARY_PATH", self.root.join("lib"));
             }
-            Platform::Msvc => {
+            Platform::Msvc | Platform::GnuPe => {
                 if let Some(root) = std::env::var_os("SystemRoot") {
                     command.env("SystemRoot", root);
                 }
             }
             Platform::Musl => {}
+        }
+        if self.target.platform == Platform::GnuPe {
+            command.env("TEMP", scratch.path()).env("TMP", scratch.path());
         }
         command.arg(selection).args(args.lines());
         if let Some(payload) = payload {
@@ -255,6 +262,7 @@ impl Manifest {
             Platform::Musl => self.abi == "musl-static",
             Platform::Darwin => self.abi == "darwin",
             Platform::Msvc => self.abi == "msvc",
+            Platform::GnuPe => self.abi == "gnu-pe-ucrt",
         };
         if !supported_abi {
             return Err(format!(

@@ -13,6 +13,7 @@ pub enum Platform {
     Musl,
     Darwin,
     Msvc,
+    GnuPe,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,7 +23,7 @@ pub struct Target {
     pub architecture: Architecture,
 }
 
-const TARGETS: [Target; 7] = [
+const TARGETS: [Target; 8] = [
     Target::new(
         "x86_64-unknown-linux-gnu",
         Platform::Gnu,
@@ -58,6 +59,11 @@ const TARGETS: [Target; 7] = [
         Platform::Msvc,
         Architecture::X86_64,
     ),
+    Target::new(
+        "x86_64-pc-windows-gnullvm",
+        Platform::GnuPe,
+        Architecture::X86_64,
+    ),
 ];
 
 impl Target {
@@ -89,6 +95,8 @@ impl Target {
             Platform::Darwin
         } else if cfg!(all(target_os = "windows", target_env = "msvc")) {
             Platform::Msvc
+        } else if cfg!(all(target_os = "windows", target_env = "gnu", target_abi = "llvm")) {
+            Platform::GnuPe
         } else {
             return None;
         };
@@ -101,7 +109,7 @@ impl Target {
     pub fn supports(self, backend: &str) -> bool {
         match backend {
             "quickjs" => true,
-            "v8" => self.platform != Platform::Musl,
+            "v8" => !matches!(self.platform, Platform::Musl | Platform::GnuPe),
             "jsc" => self.platform == Platform::Darwin,
             _ => false,
         }
@@ -111,7 +119,7 @@ impl Target {
         match self.platform {
             Platform::Gnu | Platform::Musl => BinaryFormat::Elf,
             Platform::Darwin => BinaryFormat::MachO,
-            Platform::Msvc => BinaryFormat::Coff,
+            Platform::Msvc | Platform::GnuPe => BinaryFormat::Coff,
         }
     }
 }

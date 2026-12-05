@@ -129,13 +129,19 @@ fn dist(config: &Config) -> Result<(), String> {
                 config.target, config.backend
             )
         })?;
-    let table = capabilities::load()?;
     let stage = config.out.join(config.stem());
+    let mut kit_builder = kit_builder(config, target.platform, &stage)?;
+    let table = capabilities::load()?;
 
     println!("staging {}", stage.display());
     let built = build(config, &table)?;
     stage_files(config, &stage, &built)?;
-    build_kit(config, target.platform, &stage)?;
+    let status = kit_builder
+        .status()
+        .map_err(|error| format!("cannot build link kit: {error}"))?;
+    if !status.success() {
+        return Err(format!("building the release link kit failed ({status})"));
+    }
     let glibc = glibc_floor(config, &stage)?;
     // Always `--target`, so the artifact is never published unverified: a static musl build
     // runs on the glibc host that produced it, and a target that cannot run here is a mistake
@@ -158,11 +164,11 @@ fn dist(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-fn build_kit(
+fn kit_builder(
     config: &Config,
     platform: thinpack_link::Platform,
     stage: &Path,
-) -> Result<(), String> {
+) -> Result<Command, String> {
     let xtask = env::current_exe().map_err(|error| format!("locate xtask: {error}"))?;
     let scripts = crate::repo_root().join("scripts/link-kit");
     let mut command = match platform {
@@ -183,6 +189,12 @@ fn build_kit(
             command.arg(scripts.join("native.py"));
             command
         }
+        thinpack_link::Platform::GnuPe => {
+            return Err(format!(
+                "unsupported release target {}/{}",
+                config.target, config.backend
+            ));
+        }
     };
     command.args([
         stage,
@@ -195,13 +207,7 @@ fn build_kit(
     ) {
         command.arg(&xtask);
     }
-    let status = command
-        .status()
-        .map_err(|error| format!("cannot build link kit: {error}"))?;
-    if !status.success() {
-        return Err(format!("building the release link kit failed ({status})"));
-    }
-    Ok(())
+    Ok(command)
 }
 
 fn build(config: &Config, table: &[capabilities::Module]) -> Result<PathBuf, String> {
