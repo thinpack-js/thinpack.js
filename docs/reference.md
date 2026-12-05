@@ -253,6 +253,16 @@ building an artifact that behaves differently. TypeScript outside the payload is
 run time. A declaration file that a packed module names and that sits beside it joins the payload
 as data, so the TypeScript compiler finds its standard library without `--include`.
 
+If your project uses syntax that needs transformation, such as enums, parameter
+properties, or JSX in `.tsx` files, run your usual TypeScript build first. Pass
+the emitted JavaScript entry point to Thinpack, not
+the TypeScript source. For example, if your build emits `dist/cli.js`:
+
+```sh
+npm run build
+thinpack pack dist/cli.js -o my-cli
+```
+
 ## Built-in modules
 
 Ambient (every template): `console`, `process`, `timers`, `buffer`, `url`, plus `util` because
