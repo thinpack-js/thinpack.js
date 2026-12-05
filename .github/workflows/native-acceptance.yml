@@ -1,4 +1,4 @@
-name: Native acceptance (4568dab)
+name: Native acceptance (5fe7bbc)
 
 on: pull_request
 
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           # Test the frozen product revision, independent of the workflow commit.
-          ref: 4568dab6d359357208e7b95a7dcf867fd4b61b3e
+          ref: 5fe7bbcef43f9203d6a60c05e009a556121f1689
           persist-credentials: false
 
       - uses: actions/setup-python@v6
