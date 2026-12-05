@@ -1,0 +1,144 @@
+name: Windows x64 QuickJS gnullvm probe
+
+on:
+  pull_request:
+    paths: [.github/workflows/windows-quickjs-gnullvm-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: >-
+      github.repository == 'thinpack-js/thinpack.js' &&
+      github.event.pull_request.number == 323 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feat/experimental-link-kit'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      PRODUCT_REVISION: 05a2ac72ef8c7b5289ccc3fe685727f4bc96dae0
+      RUST_TARGET: x86_64-pc-windows-gnullvm
+      RUST_TOOLCHAIN: 1.99.1-x86_64-pc-windows-gnullvm
+      CARGO_INCREMENTAL: '0'
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.PRODUCT_REVISION }}
+          persist-credentials: false
+
+      - name: Verify pinned runner inputs
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RUNNER_ARCH -ne 'X64' -or (git rev-parse HEAD) -ne $env:PRODUCT_REVISION) {
+            throw 'Expected the pinned Thinpack revision on a native Windows x64 runner'
+          }
+          $package = 'llvm-mingw-20261117-ucrt-x86_64'
+          $zip = Join-Path $env:RUNNER_TEMP "$package.zip"
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/$package.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
+          if ($hash -ne '4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7336774aabd2c3a412') {
+            throw "LLVM-MinGW SHA-256 mismatch ($hash)"
+          }
+          Write-Host "$package SHA-256 $hash"
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          "LLVM_MINGW_BIN=$env:RUNNER_TEMP/$package/bin" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP/thinpack-target" >> $env:GITHUB_ENV
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --no-self-update
+
+      - name: Build the minimal QuickJS runtime
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $path = $env:Path -split ';' | Where-Object { $_ -notmatch 'Microsoft Visual Studio|Windows Kits' }
+          $env:Path = "$env:LLVM_MINGW_BIN;$($path -join ';')"
+          Remove-Item Env:INCLUDE, Env:LIB, Env:LIBPATH -ErrorAction SilentlyContinue
+          $env:CC = "$env:LLVM_MINGW_BIN/x86_64-w64-mingw32-clang.exe"
+          $env:CXX = "$env:LLVM_MINGW_BIN/x86_64-w64-mingw32-clang++.exe"
+          $env:AR = "$env:LLVM_MINGW_BIN/llvm-ar.exe"
+          $env:RANLIB = "$env:LLVM_MINGW_BIN/llvm-ranlib.exe"
+          $env:CXXFLAGS_x86_64_pc_windows_gnullvm = '-stdlib=libc++'
+          $env:CXXSTDLIB_x86_64_pc_windows_gnullvm = 'c++'
+          $env:CXXSTDLIB_STATIC_x86_64_pc_windows_gnullvm = '1'
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = $env:CC
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS = '-C link-self-contained=no -C target-feature=+crt-static'
+
+          $env:CMAKE_GENERATOR = 'Ninja'
+          $env:CMAKE_TOOLCHAIN_FILE = "$env:RUNNER_TEMP/thinpack-llvm-mingw.cmake"
+          @'
+          set(CMAKE_C_COMPILER "$ENV{CC}")
+          set(CMAKE_CXX_COMPILER "$ENV{CXX}")
+          set(CMAKE_ASM_COMPILER "$ENV{CC}")
+          set(CMAKE_AR "$ENV{AR}")
+          set(CMAKE_RANLIB "$ENV{RANLIB}")
+          set(CMAKE_RC_COMPILER "$ENV{LLVM_MINGW_BIN}/x86_64-w64-mingw32-windres.exe")
+          set(CMAKE_PROJECT_wamrvm_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/wamr-asm.cmake")
+          '@ | Set-Content -LiteralPath $env:CMAKE_TOOLCHAIN_FILE
+          # WAMR requests MASM for Windows even when it selects GNU .s files for MinGW.
+          @'
+          if(MINGW)
+            macro(enable_language language)
+              if("${language}" STREQUAL "ASM_MASM")
+                _enable_language(ASM)
+              else()
+                _enable_language(${ARGV})
+              endif()
+            endmacro()
+          endif()
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/wamr-asm.cmake"
+
+          & $env:CC --version
+          & $env:CXX --version
+          cmake --version
+          ninja --version
+          rustup run $env:RUST_TOOLCHAIN rustc -vV
+          rustup run $env:RUST_TOOLCHAIN cargo build --locked --release --target $env:RUST_TARGET `
+            -p thinpack-rt --no-default-features --features backend-quickjs
+
+      - name: Inspect PE imports
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = "$env:CARGO_TARGET_DIR/$env:RUST_TARGET/release/thinpack-rt.exe"
+          Write-Host "Runtime bytes $((Get-Item -LiteralPath $exe).Length)"
+          Get-FileHash -Algorithm SHA256 -LiteralPath $exe | Format-List Hash
+          $pe = & "$env:LLVM_MINGW_BIN/llvm-readobj.exe" --file-headers --coff-imports $exe
+          $pe
+          if (-not ($pe -match '^\s*Machine: IMAGE_FILE_MACHINE_AMD64\b') -or
+              -not ($pe -match '^\s*Magic: 0x20B\b')) {
+            throw 'Expected an AMD64 PE32+ executable'
+          }
+          $imports = $pe | ForEach-Object { if ($_ -match '^\s*Name: (.+\.dll)$') { $Matches[1] } }
+          if (-not ($imports -match '^(ucrtbase\.dll|api-ms-win-crt-.*\.dll)$')) {
+            throw 'No UCRT import found'
+          }
+          foreach ($dll in $imports) {
+            if ($dll -match '^(vcruntime|msvcp\d|msvcr\d|concrt)') {
+              throw "Unexpected VC redistributable import ($dll)"
+            }
+            if ($dll -notmatch '^(api|ext)-ms-' -and -not (Test-Path "$env:SystemRoot/System32/$dll")) {
+              throw "Import is absent from the runner's System32 directory ($dll)"
+            }
+          }
+
+      - name: Run JS and WASM with a Windows-only PATH
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $smoke = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/thinpack-smoke"
+          Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR/$env:RUST_TARGET/release/thinpack-rt.exe" -Destination $smoke.FullName
+          Set-Location -LiteralPath $smoke.FullName
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          Remove-Item Env:INCLUDE, Env:LIB, Env:LIBPATH -ErrorAction SilentlyContinue
+          $source = @'
+          if (6 * 7 !== 42) throw new Error('JS arithmetic failed');
+          const bytes = new Uint8Array([
+            0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0,
+            7,5,1,1,102,0,0, 10,6,1,4,0,65,42,11
+          ]);
+          const wasm = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+          if (wasm.exports.f() !== 42) throw new Error('WASM returned the wrong value');
+          Deno.core.print('quickjs-wasm-ok', false);
+          '@
+          & .\thinpack-rt.exe --version
+          $result = & .\thinpack-rt.exe -e $source
+          if ($result -cne 'quickjs-wasm-ok') { throw "Unexpected eval output ($result)" }
+          Write-Host $result
