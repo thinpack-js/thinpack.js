@@ -127,6 +127,25 @@ def detached(distribution, workspace, target, backend, xtask):
         runtime_files.extend([tools / "rust-lld.exe", *tools.glob("*.dll")])
     platform_checks(runtime_files, target, xtask)
 
+    if target == "aarch64-unknown-linux-gnu":
+        # Exercise the libffi closure allocator that needed the C atomic helper.
+        (workspace / "callback.cjs").write_text("""
+const { dlopen } = require('node:ffi');
+const { lib } = dlopen('libc.so.6', {});
+try {
+  const callback = lib.registerCallback({ arguments: ['i32'], return: 'i32' }, value => value + 1);
+  if (typeof callback !== 'bigint' || callback === 0n) throw new Error('missing callback pointer');
+  lib.unregisterCallback(callback);
+  console.log('ffi callback ok');
+} finally {
+  lib.close();
+}
+""", encoding="utf-8")
+        callback = workspace / "callback"
+        run(cli, "pack", "callback.cjs", "-o", callback, env=env, cwd=workspace)
+        if run(callback, env=env, cwd=empty_path).strip() != "ffi callback ok":
+            raise ValueError("linked runtime could not allocate and release an FFI callback")
+
 
 def verify(archive, xtask, skip_install):
     dist = archive.parent
