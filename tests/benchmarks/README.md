@@ -45,7 +45,7 @@ the harness commit and runner metadata. Compare repeated runs on matching hardwa
 and runner images before interpreting changes. Performance values carry no pass/fail
 threshold. Failed validations appear in the report and produce a failing exit code.
 
-The original fixtures follow [Bun’s release benchmark harness](https://github.com/oven-sh/bun/tree/main/bench/site)
+The Thinpack-authored fixtures follow [Bun’s release benchmark harness](https://github.com/oven-sh/bun/tree/main/bench/site)
 for pinned inputs, repeated samples and recorded versions, and
 [Node’s benchmark guide](https://github.com/nodejs/node/blob/main/doc/contributing/writing-and-running-benchmarks.md)
 for repeated, fixed-workload runtime comparisons. Bun’s
@@ -55,3 +55,22 @@ HTTP load generators for throughput tests. Bun’s public
 no dedicated benchmark workflow. Its [Buildkite bootstrap](https://github.com/oven-sh/bun/blob/main/.buildkite/bootstrap.yml)
 invokes a generated pipeline. The Thinpack job adapts the benchmark method and
 uses Thinpack’s release build script.
+
+## Upstream Bun fixtures
+
+Two cases execute byte-for-byte copies of Bun benchmarks with a fixed-iteration
+Thinpack adapter. The adapter runs each upstream callback 16 times and times the
+whole batch inside the process. Each timed sample checks a SHA-256 digest of the
+last result from every callback in registration order. Compare these samples
+between Node and Thinpack. Published Bun scores use a different runner and timing
+method. [Sources, hashes, and license](fixtures/bun/README.md)
+
+- `bun-hkdf` derives keys for Bun’s 14 synchronous and asynchronous SHA-256 and
+  SHA-512 HKDF variants and checks the derived bytes.
+- `bun-response-stream` reads in-memory `Response` bodies through a stream reader
+  at five fixed sizes from 100 bytes to 1 MiB and checks the byte counts.
+
+```sh
+python3 tests/benchmarks/run.py --thinpack /path/to/dist/thinpack --output /tmp/thinpack-bun-perf \
+  --case bun-hkdf --case bun-response-stream --runs 1 --warmups 0 --pack-runs 1
+```
