@@ -1,5 +1,6 @@
 """Capture and replay the native QuickJS probe's GNU PE link."""
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -71,9 +72,20 @@ def opened_paths(trace):
         yield path.resolve(strict=True)
 
 
+def windows_rs_archive(path, cargo_home):
+    if not path.is_relative_to(cargo_home):
+        return False
+    parts = path.relative_to(cargo_home).parts
+    return (len(parts) == 6 and parts[:2] == ("registry", "src")
+            and re.fullmatch(r"index[.]crates[.]io-[0-9a-f]+", parts[2])
+            and parts[3:] == ("windows_x86_64_gnullvm-0.52.6", "lib", "libwindows.0.52.0.a")
+            and hashlib.sha256(path.read_bytes()).hexdigest()
+            == "7d7617eae9e20e8026c39861f3c59906772bc8370996b9de45d12f53e4c78465  /home/tw/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/windows_x86_64_gnullvm-0.52.6/lib/libwindows.0.52.0.a")
+
+
 def input_origin(path, roots):
     for origin, root in roots.items():
-        if path.is_relative_to(root):
+        if windows_rs_archive(path, root) if origin == "windows-rs" else path.is_relative_to(root):
             break
     else:
         raise ValueError(f"LLD opened an unapproved input {path}")
@@ -160,7 +172,9 @@ def copy_linker(linker, llvm_bin, kit):
 def replay(record, kit):
     cwd = Path((record / "cwd.txt").read_text(encoding="utf-8"))
     llvm_bin = Path(os.environ["LLVM_MINGW_BIN"]).resolve(strict=True)
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve(strict=True)
     roots = {
+        "windows-rs": cargo_home,
         "llvm-mingw": llvm_bin.parent,
         "rust": Path(os.environ["THINPACK_PROBE_RUST_LIB"]).resolve(strict=True),
         "project": (Path(os.environ["CARGO_TARGET_DIR"]) / os.environ["RUST_TARGET"]
