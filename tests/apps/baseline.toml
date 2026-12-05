@@ -25,11 +25,11 @@ capabilities = 14
 
 [apps.pi]
 package = "@earendil-works/pi-coding-agent"
-version = "1.5.0"
-bytes = 13195923
-gzip_bytes = 8281215
-payload_bytes = 2676766
-files = 2304
+version = "1.8.0"
+bytes = 12851044
+gzip_bytes = 8291769
+payload_bytes = 3370620
+files = 2393
 capabilities = 35
 
 [apps.prettier]
@@ -43,10 +43,10 @@ capabilities = 20
 
 [apps.terser]
 package = "terser"
-version = "5.51.2"
-bytes = 5056302
-gzip_bytes = 2763330
-payload_bytes = 261702
+version = "5.51.3"
+bytes = 4895974
+gzip_bytes = 2737138
+payload_bytes = 261846
 files = 37
 capabilities = 14
 
