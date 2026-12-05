@@ -10,9 +10,45 @@ use thinpack_caps::Module;
 use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest};
 use thinpack_resolve::normalize;
 
-use crate::link_kit::Kit;
-use crate::options::AssetInput;
-use crate::templates::TemplateInfo;
+use crate::link_kit::Selection;
+use crate::options::{AssetInput, Options};
+use crate::templates::{ResolvedTemplate, TemplateInfo, resolve_template};
+
+pub(crate) enum Runtime {
+    Template(ResolvedTemplate),
+    #[cfg(unix)]
+    MachO(Selection),
+}
+
+impl Runtime {
+    pub(crate) fn resolve(
+        options: &Options,
+        required: &[&'static Module],
+    ) -> Result<Self, Box<dyn Error>> {
+        if options.template.is_some() {
+            return resolve_template(options, required).map(Self::Template);
+        }
+        let selected = Selection::open(options.link_kit.as_deref(), options.backend, required)?;
+        let cache = thinpack_pack::cache_root()?;
+        #[cfg(unix)]
+        if selected.packs_macho() {
+            // The system JSC path still caches its standalone runtime during pack.
+            if selected.info.backend != thinpack_pack::Backend::QuickJs {
+                selected.resolve(&cache)?;
+            }
+            return Ok(Self::MachO(selected));
+        }
+        selected.resolve(&cache).map(Self::Template)
+    }
+
+    pub(crate) const fn info(&self) -> &TemplateInfo {
+        match self {
+            Self::Template(template) => &template.info,
+            #[cfg(unix)]
+            Self::MachO(selected) => &selected.info,
+        }
+    }
+}
 
 pub(crate) struct Bundle {
     pub manifest: Manifest,
@@ -100,11 +136,10 @@ pub(crate) fn build(
     Ok(Bundle { manifest, blob })
 }
 pub(crate) fn write(
-    template: &Path,
+    runtime: &Runtime,
     manifest: &Manifest,
     blob: &[u8],
     output: &Path,
-    kit: Option<(&Kit, &[&Module])>,
 ) -> Result<(u64, u64), Box<dyn Error>> {
     let mut compressed = Vec::new();
     brotli::enc::BrotliCompress(
@@ -118,31 +153,32 @@ pub(crate) fn write(
     )
     .map_err(|error| format!("brotli: {error}"))?;
 
-    if let Some((kit, modules)) = kit
-        && kit.packs_macho()
-    {
-        let payload = thinpack_pack::assemble(manifest, &compressed, Compression::Brotli)?;
-        let output = std::path::absolute(output)?;
-        let parent = output.parent().ok_or("output has no parent directory")?;
-        let scratch = tempfile::tempdir_in(parent)?;
-        let input = scratch.path().canonicalize()?.join("payload");
-        fs::write(&input, &payload)?;
-        let signed = input.with_file_name("app");
-        kit.link(modules, Some(&input), &signed)?;
-        fs::rename(signed, &output)?;
-        return Ok((payload.len() as u64, fs::metadata(output)?.len()));
+    match runtime {
+        Runtime::Template(template) => {
+            let written = thinpack_pack::write_artifact(
+                &template.path,
+                manifest,
+                &compressed,
+                Compression::Brotli,
+                output,
+            )?;
+            copy_permissions(&template.path, output)?;
+            Ok((written.payload, written.total))
+        }
+        #[cfg(unix)]
+        Runtime::MachO(selection) => {
+            let payload = thinpack_pack::assemble(manifest, &compressed, Compression::Brotli)?;
+            let output = std::path::absolute(output)?;
+            let parent = output.parent().ok_or("output has no parent directory")?;
+            let scratch = tempfile::tempdir_in(parent)?;
+            let input = scratch.path().canonicalize()?.join("payload");
+            fs::write(&input, &payload)?;
+            let signed = input.with_file_name("app");
+            selection.link_macho(&input, &signed)?;
+            fs::rename(signed, &output)?;
+            Ok((payload.len() as u64, fs::metadata(output)?.len()))
+        }
     }
-
-    let written = thinpack_pack::write_artifact(
-        template,
-        manifest,
-        &compressed,
-        Compression::Brotli,
-        output,
-    )?;
-
-    copy_permissions(template, output)?;
-    Ok((written.payload, written.total))
 }
 
 /// Carries the template's executable bit over to the artifact.

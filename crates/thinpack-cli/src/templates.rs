@@ -15,7 +15,7 @@ fn runtime_binary() -> String {
     format!("thinpack-rt{}", std::env::consts::EXE_SUFFIX)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TemplateInfo {
     pub version: String,
     pub backend: Backend,
@@ -32,7 +32,7 @@ impl TemplateInfo {
             .collect()
     }
 
-    fn matches_target(&self, target: &thinpack_pack::Template) -> bool {
+    pub(crate) fn matches_target(&self, target: &thinpack_pack::Template) -> bool {
         self.version == target.version
             && self.backend == target.backend
             && self.capabilities_hash == target.capabilities_hash
@@ -398,6 +398,12 @@ pub(crate) fn resolve_packed_template(
             return Ok(ResolvedTemplate { path, info });
         }
     }
+    #[cfg(unix)]
+    let kit_error = match crate::link_kit::resolve_cached_selection(&cache.root, target, required) {
+        Ok(Some(found)) => return Ok(found),
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
     if let Some(sibling) = sibling_template() {
         let info = inspect(&sibling)?;
         if info.matches_target(target) {
@@ -407,6 +413,10 @@ pub(crate) fn resolve_packed_template(
                 info,
             });
         }
+    }
+    #[cfg(unix)]
+    if let Some(error) = kit_error {
+        return Err(error);
     }
 
     Err(format!(

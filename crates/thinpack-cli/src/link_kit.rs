@@ -8,7 +8,7 @@ use thinpack_caps::Module;
 use thinpack_link::{KIT_FORMAT, Platform, Target};
 use thinpack_pack::Backend;
 
-use crate::templates::{ResolvedTemplate, inspect};
+use crate::templates::{ResolvedTemplate, TemplateInfo, inspect};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -32,26 +32,23 @@ enum Linker {
     GnuLd,
 }
 
-pub(crate) struct Kit {
+struct Kit {
     root: PathBuf,
     target: Target,
     manifest: Manifest,
     backend: Backend,
 }
 
-impl Kit {
-    pub(crate) fn open(
-        directory: Option<&Path>,
-        backend: Option<Backend>,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::load(directory, backend).map_err(|error| {
-            format!(
-                "{error}\nInstall the matching Thinpack distribution, or pass --link-kit <dir> or --template <thinpack-rt>."
-            )
-            .into()
-        })
-    }
+pub(crate) struct Selection {
+    root: PathBuf,
+    target: Target,
+    kit_id: String,
+    linker: Linker,
+    modules: Vec<&'static Module>,
+    pub(crate) info: TemplateInfo,
+}
 
+impl Kit {
     fn load(directory: Option<&Path>, backend: Option<Backend>) -> Result<Self, Box<dyn Error>> {
         let target = Target::current().ok_or("link kits do not support this executable target")?;
         let directory = match directory {
@@ -79,70 +76,40 @@ impl Kit {
         })
     }
 
-    pub(crate) fn resolve(&self, required: &[&Module]) -> Result<ResolvedTemplate, Box<dyn Error>> {
+    fn select(self, required: &[&'static Module]) -> Result<Selection, Box<dyn Error>> {
         self.manifest.check_modules(required)?;
         let mut modules = required.to_vec();
         modules.sort_unstable_by_key(|module| module.registration_order);
-        let names: Vec<&str> = modules.iter().map(|module| module.name).collect();
-        let hash = thinpack_caps::capabilities_hash(&names);
-        let cache = cache_root(&thinpack_pack::cache_root()?)
-            .join(&self.manifest.id)
-            .join(format!("{hash:016x}"));
-        let runtime = cache.join(runtime_file_name());
-        let matches = |info: &crate::templates::TemplateInfo| {
-            info.version == VERSION
-                && info.backend == self.backend
-                && info.capabilities_hash == hash
-                && info.capabilities == names
+        let names: Vec<_> = modules.iter().map(|module| module.name).collect();
+        let info = TemplateInfo {
+            version: self.manifest.version.clone(),
+            backend: self.backend,
+            capabilities_hash: thinpack_caps::capabilities_hash(&names),
+            capabilities: names.into_iter().map(str::to_owned).collect(),
         };
-        if runtime.is_file()
-            && let Ok(info) = inspect(&runtime)
-            && matches(&info)
-        {
-            return Ok(ResolvedTemplate {
-                path: runtime,
-                info,
-            });
-        }
-
-        fs::create_dir_all(&cache)?;
-        let staging = tempfile::tempdir_in(cache.canonicalize()?)?;
-        let output = staging.path().join(runtime_file_name());
-        self.link(required, None, &output)?;
-        let info = inspect(&output)?;
-        if !matches(&info) {
-            return Err(format!(
-                "{}: linked runtime metadata does not match the selected {} closure ({})",
-                self.root.display(),
-                self.backend,
-                names.join(", ")
-            )
-            .into());
-        }
-        fs::rename(output, &runtime)?;
-        Ok(ResolvedTemplate {
-            path: runtime,
+        Ok(Selection {
+            root: self.root,
+            target: self.target,
+            kit_id: self.manifest.id,
+            linker: self.manifest.linker,
+            modules,
             info,
         })
     }
+}
 
-    pub(crate) fn packs_macho(&self) -> bool {
-        self.target.platform == Platform::Darwin
-    }
-
-    pub(crate) fn link(
-        &self,
-        modules: &[&Module],
-        payload: Option<&Path>,
-        output: &Path,
-    ) -> Result<(), Box<dyn Error>> {
+impl Selection {
+    fn link(&self, payload: Option<&Path>, output: &Path) -> Result<(), Box<dyn Error>> {
         let scratch = tempfile::tempdir()?;
         let selection = scratch.path().canonicalize()?.join("selection.o");
-        fs::write(&selection, thinpack_link::selection(self.target, modules)?)?;
+        fs::write(
+            &selection,
+            thinpack_link::selection(self.target, &self.modules)?,
+        )?;
         let args = fs::read_to_string(self.root.join("link.args"))
             .map_err(|error| format!("{}: cannot read link.args: {error}", self.root.display()))?;
         let suffix = std::env::consts::EXE_SUFFIX;
-        let linker = match self.manifest.linker {
+        let linker = match self.linker {
             Linker::Lld if self.target.platform == Platform::GnuPe => {
                 self.root.join("bin/ld.lld.exe")
             }
@@ -151,7 +118,7 @@ impl Kit {
         };
         let mut command = Command::new(&linker);
         command.current_dir(&self.root).env_clear();
-        let flavor = match (self.manifest.linker, self.target.platform) {
+        let flavor = match (self.linker, self.target.platform) {
             (Linker::Lld, Platform::Gnu | Platform::Musl) => Some("gnu"),
             (Linker::Lld, Platform::Darwin) => Some("darwin"),
             (Linker::Lld, Platform::Msvc) => Some("link"),
@@ -210,6 +177,96 @@ impl Kit {
         }
         Ok(())
     }
+    pub(crate) fn open(
+        directory: Option<&Path>,
+        backend: Option<Backend>,
+        required: &[&'static Module],
+    ) -> Result<Self, Box<dyn Error>> {
+        Kit::load(directory, backend)
+            .map_err(|error| {
+                format!(
+                    "{error}\nInstall the matching Thinpack distribution, or pass --link-kit <dir> or --template <thinpack-rt>."
+                )
+            })?
+            .select(required)
+    }
+
+    #[cfg(unix)]
+    pub(crate) const fn packs_macho(&self) -> bool {
+        matches!(self.target.platform, Platform::Darwin)
+    }
+
+    pub(crate) fn resolve(&self, root: &Path) -> Result<ResolvedTemplate, Box<dyn Error>> {
+        let cache = self.cache_dir(root);
+        let runtime = cache.join(runtime_file_name());
+        if runtime.is_file()
+            && let Ok(info) = inspect(&runtime)
+            && info == self.info
+        {
+            return Ok(ResolvedTemplate {
+                path: runtime,
+                info,
+            });
+        }
+
+        fs::create_dir_all(&cache)?;
+        let staging = tempfile::tempdir_in(cache.canonicalize()?)?;
+        let output = staging.path().join(runtime_file_name());
+        self.link(None, &output)?;
+        let info = inspect(&output)?;
+        if info != self.info {
+            return Err(format!(
+                "{}: linked runtime metadata does not match the selected {} closure ({})",
+                self.root.display(),
+                self.info.backend,
+                self.info.capabilities.join(", ")
+            )
+            .into());
+        }
+        fs::rename(output, &runtime)?;
+        Ok(ResolvedTemplate {
+            path: runtime,
+            info,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn link_macho(&self, payload: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
+        self.link(Some(payload), output)?;
+        if self.info.backend == Backend::QuickJs {
+            self.remember_kit(&self.cache_dir(&thinpack_pack::cache_root()?))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn remember_kit(&self, cache: &Path) -> std::io::Result<()> {
+        // Remember the kit so warm-cache can link a standalone template on demand.
+        let kit = cache.join("kit");
+        if fs::read_link(&kit).is_ok_and(|path| path == self.root) {
+            return Ok(());
+        }
+        let record = (|| {
+            fs::create_dir_all(cache)?;
+            let staging = tempfile::tempdir_in(cache)?;
+            let link = staging.path().join("kit");
+            std::os::unix::fs::symlink(&self.root, &link)?;
+            fs::rename(link, kit)
+        })();
+        // An existing matching runtime already serves warm-cache, even in a read-only cache.
+        if record.is_err()
+            && inspect(&cache.join(runtime_file_name())).is_ok_and(|info| info == self.info)
+        {
+            return Ok(());
+        }
+        record
+    }
+
+    fn cache_dir(&self, root: &Path) -> PathBuf {
+        cache_root(root)
+            .join(&self.kit_id)
+            .join(format!("{:016x}", self.info.capabilities_hash))
+    }
 }
 
 fn runtime_file_name() -> String {
@@ -221,6 +278,50 @@ fn cache_root(root: &Path) -> PathBuf {
 }
 
 pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {
+    cached_selections(root, hash)
+        .map(|path| path.join(runtime_file_name()))
+        .filter(|path| path.is_file())
+}
+
+#[cfg(unix)]
+pub(crate) fn resolve_cached_selection(
+    root: &Path,
+    target: &thinpack_pack::Template,
+    required: &[String],
+) -> Result<Option<ResolvedTemplate>, Box<dyn Error>> {
+    if target.backend != Backend::QuickJs
+        || !Target::current().is_some_and(|host| host.platform == Platform::Darwin)
+    {
+        return Ok(None);
+    }
+    let Some(modules) = required
+        .iter()
+        .map(|name| thinpack_caps::module(name))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let mut link_error = None;
+    for directory in cached_selections(root, Some(target.capabilities_hash)) {
+        let path = directory.join("kit");
+        if !path.is_symlink() {
+            continue;
+        }
+        if let Ok(selection) =
+            Kit::load(Some(&path), Some(target.backend)).and_then(|kit| kit.select(&modules))
+            && selection.info.matches_target(target)
+            && selection.cache_dir(root) == directory
+        {
+            match selection.resolve(root) {
+                Ok(template) => return Ok(Some(template)),
+                Err(error) => link_error = Some(error),
+            }
+        }
+    }
+    link_error.map_or(Ok(None), Err)
+}
+
+fn cached_selections(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {
     let hash = hash.map(|hash| format!("{hash:016x}"));
     fs::read_dir(cache_root(root))
         .into_iter()
@@ -236,8 +337,7 @@ pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<I
                     hash.as_ref()
                         .is_none_or(|hash| entry.file_name() == hash.as_str())
                 })
-                .map(|entry| entry.path().join(runtime_file_name()))
-                .filter(|path| path.is_file())
+                .map(|entry| entry.path())
         })
 }
 

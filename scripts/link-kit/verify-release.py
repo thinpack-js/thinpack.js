@@ -69,6 +69,15 @@ def platform_checks(runtimes, target, xtask):
                 raise ValueError(f"{runtime}: unexpected VC++ redistributable dependency")
 
 
+def verify_linked_runtime(linked, backend, env):
+    metadata = run(linked, "--template-info", env=env).splitlines()
+    if f"backend {backend}" not in metadata:
+        raise ValueError(f"linked runtime reports the wrong engine: {metadata}")
+    selected = run(linked, "--capabilities", env=env).splitlines()
+    if "module sqlite" not in selected or "module inspector" in selected:
+        raise ValueError(f"unexpected derived capability set: {selected}")
+
+
 def detached(distribution, workspace, target, backend, xtask):
     windows = target.endswith("-msvc")
     suffix = ".exe" if windows else ""
@@ -96,21 +105,26 @@ def detached(distribution, workspace, target, backend, xtask):
     output = workspace / f"app{suffix}"
     print(run(cli, "pack", "app.cjs", "--asset", "seed=asset.bin", "-o", output, env=env, cwd=workspace))
     runtimes = list((cache / "link-kits").glob(f"*/*/thinpack-rt{suffix}"))
-    if len(runtimes) != 1:
+    lazy_quickjs_darwin = target.endswith("-darwin") and backend == "quickjs"
+    if lazy_quickjs_darwin:
+        if runtimes:
+            raise ValueError(f"Darwin QuickJS pack eagerly linked a runtime: {runtimes}")
+    elif len(runtimes) != 1:
         raise ValueError(f"expected a freshly linked runtime, got {runtimes}")
-    linked = runtimes[0]
-    metadata = run(linked, "--template-info", env=env).splitlines()
-    if f"backend {backend}" not in metadata:
-        raise ValueError(f"linked runtime reports the wrong engine: {metadata}")
-    selected = run(linked, "--capabilities", env=env).splitlines()
-    if "module sqlite" not in selected or "module inspector" in selected:
-        raise ValueError(f"unexpected derived capability set: {selected}")
+    else:
+        verify_linked_runtime(runtimes[0], backend, env)
     expected = {"answer": 42, "greeting": "from fs", "hash": hashlib.sha256(b"from SEA").hexdigest()}
     (workspace / "message.txt").unlink()
     (workspace / "asset.bin").unlink()
     if json.loads(run(output, env=env, cwd=empty_path)) != expected:
         raise ValueError("packed executable did not preserve its files, SEA asset and SQLite result")
     run(cli, "warm-cache", output, env=env, cwd=empty_path)
+    if lazy_quickjs_darwin:
+        runtimes = list((cache / "link-kits").glob(f"*/*/thinpack-rt{suffix}"))
+        if len(runtimes) != 1:
+            raise ValueError(f"expected warm-cache to link one runtime, got {runtimes}")
+        verify_linked_runtime(runtimes[0], backend, env)
+    linked = runtimes[0]
 
     (workspace / "loose.cjs").write_text("console.log('loose')\n", encoding="utf-8")
     if run(cli, "run", workspace / "loose.cjs", env=env).strip() != "loose":
