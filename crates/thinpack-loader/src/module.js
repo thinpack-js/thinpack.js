@@ -176,17 +176,23 @@
 
   const load = (specifier, parent, stack, isMain = false) => {
     // Resolve every request against the live filesystem. Only a miss needs source.
-    const [kind, id, url] = split(ops.op_require_target(String(specifier), parent));
-    if (kind === "e") {
-      if (id === "MODULE_NOT_FOUND") {
-        throw fail(id, "Cannot find module '" + specifier + "'" + report(stack));
-      }
-      throw fail(id, url);
+    const raw = ops.op_require_target(String(specifier), parent);
+    const kind = raw[0];
+    const idEnd = raw.indexOf("\0", 2);
+    const id = raw.slice(2, idEnd);
+    if (kind !== "e") {
+      const cached = cache[id];
+      if (cached !== undefined) return cached.exports;
     }
-    const cached = cache[id];
-    if (cached !== undefined) return cached.exports;
 
+    const urlStart = idEnd + 1;
+    const url = raw.slice(urlStart, raw.indexOf("\0", urlStart));
     switch (kind) {
+      case "e":
+        if (id === "MODULE_NOT_FOUND") {
+          throw fail(id, "Cannot find module '" + specifier + "'" + report(stack));
+        }
+        throw fail(id, url);
       case "b":
         return evaluate(id, url, ops.op_require_source(url, false), false, stack, isMain);
       case "f":
