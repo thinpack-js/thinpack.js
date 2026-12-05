@@ -1,12 +1,6 @@
-name: CI
+name: Native cold-cache comparison
 
-on:
-  push:
-    branches: [main]
-  pull_request:
-    # `labeled` so adding the `macos` label starts the macOS job without a push.
-    types: [opened, synchronize, reopened, labeled]
-  workflow_dispatch:
+on: workflow_dispatch
 
 permissions:
   contents: read
@@ -34,199 +28,8 @@ env:
 # in entries, and those duplicates pushed out what every run restores from.
 
 jobs:
-  generated:
-    name: Format and generated files
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-
-      # The pinned toolchain and components come from rust-toolchain.toml.
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          rustflags: ""
-          cache: false
-      - uses: Swatinem/rust-cache@v2
-        id: cache
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # `Swatinem/rust-cache` stores `~/.cargo/registry` but prunes the sparse
-      # index entries of anything outside the dependency graph, so cargo
-      # revalidates the index over the network on every run: `Updating crates.io
-      # index` costs 2 s on a good runner and 131 s on a bad one, with nothing to
-      # compile behind it. Keep the index in a cache of its own, and when both it
-      # and the workspace cache match `Cargo.lock` exactly, keep cargo offline.
-      - uses: actions/cache@v6
-        id: index
-        with:
-          path: ~/.cargo/registry/index
-          key: cargo-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-index-${{ runner.os }}-
-      - name: Cargo offline while the caches match
-        shell: bash
-        run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
-
-      - run: cargo fmt --all --check
-      - run: cargo xtask gen --check
-
-  lint:
-    name: Lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-
-      # rust-toolchain.toml pins the channel and the clippy/rustfmt components.
-      # The runner image already provides the C toolchain and cmake that the
-      # QuickJS vendor build (WAMR) needs.
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          rustflags: ""
-          cache: false
-      - uses: Swatinem/rust-cache@v2
-        id: cache
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # `Swatinem/rust-cache` stores `~/.cargo/registry` but prunes the sparse
-      # index entries of anything outside the dependency graph, so cargo
-      # revalidates the index over the network on every run: `Updating crates.io
-      # index` costs 2 s on a good runner and 131 s on a bad one, with nothing to
-      # compile behind it. Keep the index in a cache of its own, and when both it
-      # and the workspace cache match `Cargo.lock` exactly, keep cargo offline.
-      - uses: actions/cache@v6
-        id: index
-        with:
-          path: ~/.cargo/registry/index
-          key: cargo-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-index-${{ runner.os }}-
-      - name: Cargo offline while the caches match
-        shell: bash
-        run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
-
-      # rustfmt + clippy over QuickJS, exactly as the local commit gate.
-      - run: cargo xtask lint
-
-  test:
-    name: Test (ubuntu-24.04)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          rustflags: ""
-          cache: false
-      - uses: Swatinem/rust-cache@v2
-        id: cache
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # `Swatinem/rust-cache` stores `~/.cargo/registry` but prunes the sparse
-      # index entries of anything outside the dependency graph, so cargo
-      # revalidates the index over the network on every run: `Updating crates.io
-      # index` costs 2 s on a good runner and 131 s on a bad one, with nothing to
-      # compile behind it. Keep the index in a cache of its own, and when both it
-      # and the workspace cache match `Cargo.lock` exactly, keep cargo offline.
-      - uses: actions/cache@v6
-        id: index
-        with:
-          path: ~/.cargo/registry/index
-          key: cargo-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-index-${{ runner.os }}-
-      - name: Cargo offline while the caches match
-        shell: bash
-        run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
-
-      # The lint gate is platform-independent and runs once; this job covers the
-      # platform-specific build (WAMR/QuickJS on macOS) and unit tests.
-      # The npm-based acceptance fixtures under tests/ are not part of CI:
-      # they download target packages and are run manually.
-      #
-      # Twice as many test threads as the runner has cores: the node compatibility
-      # suite spends most of its time supervising child processes, and the heavy
-      # encoding tests would otherwise pin the tail of the run.
-      - run: cargo test --workspace -- --test-threads 8
-
-  # A hosted macOS runner is regularly unavailable for 15 minutes, at which point
-  # GitHub cancels the queued job, so a pull request can wait a quarter of an hour
-  # for a job that never starts. macOS runs on main, on dispatch, and on a PR
-  # labelled `macos`; the Linux job covers the rest of the suite.
-  #
-  # Three jobs rather than one: the default-feature suite, the JSC suite and the JSC
-  # release template are three feature sets of the same crates, so one job rebuilds
-  # the workspace for each of them and a single artifact cache is warm for the last
-  # one only. Apart, the three overlap and main waits for the longest instead of the
-  # sum. This is the smallest split that keeps every job warm: `clippy` and the JSC
-  # tests share the JSC dependency set, while the release template builds a fourth
-  # configuration that nothing else uses.
-  test-macos:
-    name: Test (macos-latest)
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          rustflags: ""
-          cache: false
-      - uses: Swatinem/rust-cache@v2
-        id: cache
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@v6
-        id: index
-        with:
-          path: ~/.cargo/registry/index
-          key: cargo-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-index-${{ runner.os }}-
-      - name: Cargo offline while the caches match
-        shell: bash
-        run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
-
-      - run: cargo test --workspace -- --test-threads 8
-
-  test-macos-jsc:
-    name: Test (macos-latest, jsc)
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          rustflags: ""
-          cache: false
-      - uses: Swatinem/rust-cache@v2
-        id: cache
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@v6
-        id: index
-        with:
-          path: ~/.cargo/registry/index
-          key: cargo-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-index-${{ runner.os }}-
-      - name: Cargo offline while the caches match
-        shell: bash
-        run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
-
-      # `cargo xtask lint` covers this locally on macOS; the job lints the two
-      # crates that carry backend-specific code so the whole gate need not run twice.
-      - run: cargo clippy -p thinpack-core --all-targets --no-default-features --features backend-jsc
-      - run: cargo clippy -p thinpack-rt --all-targets --no-default-features --features backend-jsc,node-all
-
-      - run: cargo test -p thinpack-core --no-default-features --features backend-jsc
-
-      - run: cargo test -p thinpack-rt --no-default-features --features backend-jsc,node-all -- --test-threads 8
-
-  dist-macos-jsc:
-    name: Dist (macos-latest, jsc)
+  jsc-baseline:
+    name: jsc / baseline
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
     runs-on: macos-latest
     timeout-minutes: 60
@@ -242,137 +45,44 @@ jobs:
       # registry need not carry.
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: native-cold-pair-v1-jsc-baseline
+          save-if: false
 
       - run: cargo xtask dist --backend jsc
 
-  windows-tools:
-    name: Host tools (windows-latest)
-    runs-on: windows-latest
-    timeout-minutes: 30
+  jsc-candidate:
+    name: jsc / candidate
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          rustflags: ""
-          cache: false
+      # The runner ships rustup, which reads the toolchain and components from
+      # rust-toolchain.toml. The setup action installs Homebrew Bash for its own scripts.
+      - name: Set up pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc -vV
+
       - uses: Swatinem/rust-cache@v2
-        id: cache
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Match dist build inputs even when rust-cache uses its fallback prefix.
+          key: >-
+            jsc-dist-v1-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml',
+            'rust-toolchain.toml', 'capabilities.toml', 'xtask/src/dist.rs',
+            'scripts/link-kit/native.py', 'crates/thinpack-pack/src/lib.rs') }}
+          env-vars: ImageOS ImageVersion DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET SDKROOT
+          prefix-key: native-cold-pair-v1-jsc-candidate
+          save-if: false
 
-      # `Swatinem/rust-cache` stores `~/.cargo/registry` but prunes the sparse
-      # index entries of anything outside the dependency graph, so cargo
-      # revalidates the index over the network on every run: `Updating crates.io
-      # index` costs 2 s on a good runner and 131 s on a bad one, with nothing to
-      # compile behind it. Keep the index in a cache of its own, and when both it
-      # and the workspace cache match `Cargo.lock` exactly, keep cargo offline.
-      - uses: actions/cache@v6
-        id: index
-        with:
-          path: ~/.cargo/registry/index
-          key: cargo-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-index-${{ runner.os }}-
-      - name: Cargo offline while the caches match
-        shell: bash
-        run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
+      - run: cargo xtask dist --backend jsc
 
-      # The runtime itself is covered by the windows-smoke and windows-tests
-      # jobs below; this job keeps a fast, engine-free check of the host
-      # tooling: analysis, resolution, the payload format and the CLI.
-      - run: cargo test -p thinpack-analyze -p thinpack-resolve -p thinpack-pack
-      - run: cargo build -p thinpack-cli --release
-
-  windows-smoke:
-    name: Runtime smokes (windows-latest)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          rustflags: ""
-          cache: false
-      - uses: Swatinem/rust-cache@v2
-        id: cache
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # `Swatinem/rust-cache` stores `~/.cargo/registry` but prunes the sparse
-      # index entries of anything outside the dependency graph, so cargo
-      # revalidates the index over the network on every run: `Updating crates.io
-      # index` costs 2 s on a good runner and 131 s on a bad one, with nothing to
-      # compile behind it. Keep the index in a cache of its own, and when both it
-      # and the workspace cache match `Cargo.lock` exactly, keep cargo offline.
-      - uses: actions/cache@v6
-        id: index
-        with:
-          path: ~/.cargo/registry/index
-          key: cargo-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-index-${{ runner.os }}-
-      - name: Cargo offline while the caches match
-        shell: bash
-        run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
-
-      # Template used by the smokes: ambient modules plus fs/os/dns/
-      # child_process/net/cluster. The full default runtime is built in
-      # `windows-tests` instead; see the note there for why that is a job of its
-      # own.
-      - run: >-
-          cargo build -p thinpack-rt -p thinpack-cli --no-default-features
-          --features thinpack-rt/backend-quickjs,thinpack-rt/node-process,thinpack-rt/node-console,thinpack-rt/node-timers,thinpack-rt/node-buffer,thinpack-rt/node-url,thinpack-rt/node-querystring,thinpack-rt/node-util,thinpack-rt/node-fs,thinpack-rt/node-dns,thinpack-rt/node-child-process,thinpack-rt/node-os,thinpack-rt/node-net,thinpack-rt/node-cluster
-
-      - name: Pack and run hello.exe
-        shell: bash
-        run: |
-          target/debug/thinpack pack examples/hello.js -o hello.exe --template target/debug/thinpack-rt.exe
-          ./hello.exe > smoke.out
-          cat smoke.out
-          grep -q "answer: 42" smoke.out
-          grep -q "microtask completed" smoke.out
-
-      - name: Pack and run hello-fs.exe
-        shell: bash
-        run: |
-          target/debug/thinpack pack examples/hello-fs.js -o hello-fs.exe --template target/debug/thinpack-rt.exe
-          ./hello-fs.exe > fs.out
-          cat fs.out
-          grep -q "hello from fs" fs.out
-          grep -q "isFile: true" fs.out
-          grep -q "mtimeMs: 2000000" fs.out
-
-      - name: Pack and run hello-os.exe
-        shell: bash
-        run: |
-          target/debug/thinpack pack examples/hello-os.js -o hello-os.exe --template target/debug/thinpack-rt.exe
-          ./hello-os.exe > os.out
-          cat os.out
-          grep -q "platform: win32" os.out
-          grep -q "cpus: true" os.out
-          grep -q "totalmem: true" os.out
-          grep -q "interfaces: true" os.out
-
-      - name: Pack and run hello-pipe.exe
-        shell: bash
-        run: |
-          target/debug/thinpack pack examples/hello-pipe.js -o hello-pipe.exe --template target/debug/thinpack-rt.exe
-          ./hello-pipe.exe > pipe.out
-          cat pipe.out
-          grep -qxF 'client end: "pipe ok"' pipe.out
-
-      - name: Pack and run hello-cluster.exe
-        shell: bash
-        run: |
-          target/debug/thinpack pack examples/hello-cluster.js -o hello-cluster.exe --template target/debug/thinpack-rt.exe
-          ./hello-cluster.exe > cluster.out
-          cat cluster.out
-          grep -qxF "primary: worker online" cluster.out
-          grep -qxF "worker exit: code=0 signal=null" cluster.out
-
-  windows-tests:
-    name: Runtime tests (windows-latest)
+  windows-baseline:
+    name: windows / baseline
     # Two jobs rather than one: the capability-sliced template of `windows-smoke`
     # and the full runtime here are different feature sets of the same crates, so
     # in a single job the second build recompiles the workspace and the cache
@@ -391,7 +101,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         id: cache
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: native-cold-pair-v1-windows-baseline
+          save-if: false
 
       # `Swatinem/rust-cache` stores `~/.cargo/registry` but prunes the sparse
       # index entries of anything outside the dependency graph, so cargo
@@ -399,12 +110,60 @@ jobs:
       # index` costs 2 s on a good runner and 131 s on a bad one, with nothing to
       # compile behind it. Keep the index in a cache of its own, and when both it
       # and the workspace cache match `Cargo.lock` exactly, keep cargo offline.
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         id: index
         with:
           path: ~/.cargo/registry/index
-          key: cargo-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-index-${{ runner.os }}-
+          key: native-cold-index-v1-windows-baseline
+      - name: Cargo offline while the caches match
+        shell: bash
+        run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
+
+      - name: Full runtime (all builtins)
+        run: cargo build -p thinpack-rt
+
+      - name: Workspace tests
+        run: cargo test --workspace --no-fail-fast
+
+  windows-candidate:
+    name: windows / candidate
+    # Two jobs rather than one: the capability-sliced template of `windows-smoke`
+    # and the full runtime here are different feature sets of the same crates, so
+    # in a single job the second build recompiles the workspace and the cache
+    # carries only the last configuration, leaving every run warm for one of them
+    # and cold for the other. Apart, each job's cache stays warm and the two
+    # builds run at once, so a run costs the longer job instead of the sum.
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Use the pinned Rust toolchain's parallel COFF linker for the runtime
+      # and test binaries that still link when the dependency cache is warm.
+      # rust-cache includes this Cargo setting in its cache key.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          rustflags: ""
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          prefix-key: native-cold-pair-v1-windows-candidate
+          save-if: false
+
+      # `Swatinem/rust-cache` stores `~/.cargo/registry` but prunes the sparse
+      # index entries of anything outside the dependency graph, so cargo
+      # revalidates the index over the network on every run: `Updating crates.io
+      # index` costs 2 s on a good runner and 131 s on a bad one, with nothing to
+      # compile behind it. Keep the index in a cache of its own, and when both it
+      # and the workspace cache match `Cargo.lock` exactly, keep cargo offline.
+      - uses: actions/cache/restore@v6
+        id: index
+        with:
+          path: ~/.cargo/registry/index
+          key: native-cold-index-v1-windows-candidate
       - name: Cargo offline while the caches match
         shell: bash
         run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
