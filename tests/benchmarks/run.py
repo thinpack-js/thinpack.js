@@ -54,6 +54,14 @@ CASES = {
     "async": Case("async.cjs", 130816, "512 setImmediate and promise turns"),
     "worker": Case("worker.cjs", 24384, "Worker startup and 128 echoed messages"),
     "http": Case("http.cjs", 32, "32 sequential HTTP loopback round trips"),
+    "bun-hkdf": Case(
+        "bun/bench/crypto/hkdf.mjs", "bd76e52e96c23b38f93e9a30fcdd20ff56ca4f9375680f8475197e9e5301a21c",
+        "Bun fixture with fixed iterations, 16 derivations each for 14 sync and async HKDF inputs",
+    ),
+    "bun-response-stream": Case(
+        "bun/bench/snippets/response-body-stream.mjs", "a3226bab73de039a5719703710ab266384022799e8e4bbbbdc2092014fe11cd3",
+        "Bun fixture with fixed iterations, 16 in-memory Response body reads each at five sizes",
+    ),
     "tsc": Case(
         "node_modules/typescript/bin/tsc", None, f"Type-check and emit {TS_FILES} TypeScript files",
         ("--pretty", "false", "--project", "ts-project/tsconfig.json"),
@@ -271,6 +279,9 @@ def markdown(report):
             if row["status"] in {"failed", "unsupported", "unavailable"}:
                 reason = " ".join(row["reason"].splitlines()).replace("`", "'")
                 issues.append(f"- {name} / {label} · {row['status']} · `{reason}`")
+    if any(name.startswith("bun-") for name in report["cases"]):
+        lines.extend(["", "Bun fixtures use Thinpack’s fixed-iteration adapter. "
+                      "Compare these samples between Node and Thinpack."])
     lines.extend(["", "## Packaging and executable size", "",
                   f"Raw Node executable {environment['node_bytes']:,} bytes. "
                   f"Raw Thinpack CLI {environment['thinpack_cli_bytes']:,} bytes.", "",
