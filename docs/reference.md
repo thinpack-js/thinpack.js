@@ -347,6 +347,10 @@ for adding a module.
 - No N-API or native addon loading; code that needs native code goes through `node:ffi`.
   Jest 30.2.0's defaults (`jest-environment-node`, `jest-circus/runner`) are packed by the
   constant rule, but its `unrs-resolver` native addon still requires Node; run Jest under Node.
+- On Linux x64, the v0.4.0 release pack command succeeds for PM2 7.1.2 without extra
+  flags. PM2 6.0.13 can fail packing because its terminal UI dependency imports
+  undeclared packages such as `pty.js`. Use 7.1.2 if you need to pack PM2. This verifies
+  packaging only; daemon and terminal behavior have not been verified.
 - QuickJS stores a lexical scope id in 16 bits. AJV's standalone validator for a large
   schema creates more than 65,535 scopes in one function; Serverless 3.40.0 then fails with
   `ReferenceError: data911 is not defined`. The engine needs a wider scope operand or an
