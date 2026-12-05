@@ -1,0 +1,35 @@
+name: Windows x64 V8 GNU/UCRT native engine
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-v8-gnullvm-engine.yml
+      - scripts/link-kit/v8-gnu-engine/**
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    if: >-
+      github.repository == 'thinpack-js/thinpack.js' &&
+      github.event.pull_request.number == 323 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feat/experimental-link-kit'
+    runs-on: windows-2025
+    timeout-minutes: 180
+    env:
+      PRODUCT_REVISION: ${{ github.event.pull_request.head.sha }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.PRODUCT_REVISION }}
+          persist-credentials: false
+
+      - name: Configure and build the pinned V8 engine with native Windows mksnapshot
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ARCH -cne 'X64') { throw 'Expected a native Windows x64 runner' }
+          python -u scripts/link-kit/v8-gnu-engine/build.py --revision $env:PRODUCT_REVISION `
+            --root "$env:RUNNER_TEMP/thinpack-v8-gnu-engine"

@@ -1,0 +1,19 @@
+import("//build/toolchain/gcc_toolchain.gni")
+
+gcc_toolchain("x64") {
+  cc = "x86_64-w64-mingw32-clang"
+  cxx = "x86_64-w64-mingw32-clang++"
+  ld = cxx
+  ar = "llvm-ar"
+  executable_extension = ".exe"
+
+  extra_cppflags = "-fno-strict-aliasing"
+  extra_cxxflags = "-stdlib=libc++"
+  extra_ldflags = "-static -stdlib=libc++ -fuse-ld=lld"
+
+  toolchain_args = {
+    current_os = "win"
+    current_cpu = "x64"
+    is_clang = true
+  }
+}
