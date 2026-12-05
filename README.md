@@ -42,6 +42,14 @@ On Windows x64, extract the [matching release archive](https://github.com/thinpa
 
 Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry point. Pack for the target OS and architecture. Keep `thinpack` and its runtime template together on the build machine; ship just the output executable.
 
+The quick start uses the prebuilt template, which carries all 43 built-ins. With the v0.3.1 QuickJS archives, `hello` is about 11.36 MiB on Linux x64 and about 9.43 MiB on macOS arm64. The 4.03 MiB result below is not what the installer produces: it comes from `--rebuild`, which compiles a runtime for only the built-ins this app uses. That needs a matching source checkout, Rust 1.99.1 (pinned by `rust-toolchain.toml`), a C toolchain and CMake. It downloads no source automatically, and the first build takes minutes:
+
+```sh
+git clone https://github.com/thinpack-js/thinpack.js.git
+git -C thinpack.js checkout v0.3.1  # the version printed by thinpack --version
+"$HOME/.local/bin/thinpack" pack hello.js -o hello-trimmed --rebuild --source thinpack.js
+```
+
 ## Size and compatibility
 
 A single-line `console.log("hello")` packs to **4.03 MiB** (4,230,361 bytes) on [Linux x64 CI](https://github.com/thinpack-js/thinpack.js/actions/runs/45758437086) with QuickJS and `--rebuild`. This is the standalone executable, including the runtime.
