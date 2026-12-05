@@ -168,6 +168,8 @@ def replay(record, kit):
     }
     exe, args = clang_command((record / "clang.log").read_text(encoding="utf-8-sig"))
     linker = cwd / exe
+    if linker.name.lower() == "ld.lld":
+        linker = linker.with_name("ld.lld.exe")
     if linker.resolve(strict=True).parent != llvm_bin or linker.name.lower() != "ld.lld.exe":
         raise ValueError(f"expected the pinned GNU PE LLD, got {linker}")
     kit.mkdir()
