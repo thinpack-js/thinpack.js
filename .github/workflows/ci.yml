@@ -381,6 +381,11 @@ jobs:
     # builds run at once, so a run costs the longer job instead of the sum.
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      # Use the pinned Rust toolchain's parallel COFF linker for the runtime
+      # and test binaries that still link when the dependency cache is warm.
+      # rust-cache includes this Cargo setting in its cache key.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     steps:
       - uses: actions/checkout@v7
 
