@@ -93,8 +93,17 @@ jobs:
           cmake --version
           ninja --version
           rustup run $env:RUST_TOOLCHAIN rustc -vV
-          rustup run $env:RUST_TOOLCHAIN cargo build --locked --release --target $env:RUST_TARGET `
-            -p thinpack-rt --no-default-features --features backend-quickjs
+          $winpthreads = & $env:CC --print-file-name=libwinpthread.a
+          if (-not [IO.Path]::IsPathFullyQualified($winpthreads) -or -not (Test-Path -LiteralPath $winpthreads)) {
+            throw 'LLVM-MinGW static winpthreads archive is unavailable'
+          }
+          $symbols = & "$env:LLVM_MINGW_BIN/llvm-nm.exe" --defined-only $winpthreads
+          if (-not ($symbols -cmatch '\sT clock_gettime64$')) {
+            throw 'LLVM-MinGW static winpthreads does not define clock_gettime64'
+          }
+          rustup run $env:RUST_TOOLCHAIN cargo rustc --locked --release --target $env:RUST_TARGET `
+            -p thinpack-rt --bin thinpack-rt --no-default-features --features backend-quickjs -- `
+            -C "link-arg=$winpthreads"
 
       - name: Inspect PE imports
         run: |
