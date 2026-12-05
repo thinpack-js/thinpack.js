@@ -4,6 +4,7 @@
     reason = "op2 requires `Rc<RefCell<OpState>>` as the state argument"
 )]
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -12,7 +13,7 @@ use deno_core::error::CoreErrorKind;
 use deno_core::v8;
 use deno_core::{ModuleSpecifier, OpDecl, OpState, op2};
 use deno_error::JsErrorBox;
-use thinpack_core::{BuiltinSources, file_url};
+use thinpack_core::{BuiltinSources, file_url, path_from_url};
 use thinpack_resolve::{FileSystem, Format, Resolved};
 use url::Url;
 
@@ -22,7 +23,8 @@ use crate::error::LoaderError;
 use crate::{EsmLoader, Main, ModuleFs, missing_builtin_message, posix_separators};
 
 pub(crate) const OPS: &[OpDecl] = &[
-    op_require(),
+    op_require_target(),
+    op_require_source(),
     op_require_esm(),
     op_entry(),
     op_module_file_url(),
@@ -323,7 +325,7 @@ fn op_builtin_modules(state: Rc<RefCell<OpState>>) -> String {
 
 #[op2]
 #[string]
-fn op_require(
+fn op_require_target(
     state: Rc<RefCell<OpState>>,
     #[string] specifier: &str,
     #[string] parent: &str,
@@ -332,9 +334,9 @@ fn op_require(
     let builtins = op_state.borrow::<BuiltinSources>();
     let fs = op_state.borrow::<ModuleFs>();
 
-    if let Some(source) = lookup_builtin(builtins, specifier) {
-        let name = builtin_name(specifier);
-        return format!("b\0{name}\0{name}\0{source}");
+    let name = builtin_name(specifier);
+    if builtins.get(&name).is_some() {
+        return format!("b\0{name}\0{name}\0");
     }
     if specifier.starts_with("node:") || thinpack_caps::module_of_builtin(specifier).is_some() {
         return format!(
@@ -349,7 +351,7 @@ fn op_require(
         fs,
         &fs.conditions(false),
     ) {
-        Ok(resolved) => read(&resolved, fs),
+        Ok(resolved) => require_target(&resolved, fs),
         Err(error) => resolve_error(&error, fs),
     }
 }
@@ -483,11 +485,7 @@ fn builtin_name(specifier: &str) -> String {
     }
 }
 
-fn lookup_builtin<'a>(builtins: &'a BuiltinSources, specifier: &str) -> Option<&'a str> {
-    builtins.get(&builtin_name(specifier))
-}
-
-fn read(resolved: &Resolved, fs: &ModuleFs) -> String {
+fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
     let path = fs.js_path(&resolved.path);
 
     if let Some(message) = crate::unstripped_typescript(fs, &resolved.path) {
@@ -498,25 +496,65 @@ fn read(resolved: &Resolved, fs: &ModuleFs) -> String {
         return invalid_url(&path);
     };
 
-    if resolved.format == Format::Esm {
-        return format!("m\0{path}\0{url}\0");
+    let kind = match resolved.format {
+        Format::CommonJs => 'f',
+        Format::Json => 'j',
+        Format::Esm => 'm',
+    };
+    format!("{kind}\0{path}\0{url}\0")
+}
+
+/// Reads a cache miss using its resolved URL, which also serves as the script origin.
+#[op2]
+#[string]
+fn op_require_source(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: &str,
+    json: bool,
+) -> Result<String, JsErrorBox> {
+    let state = state.borrow();
+    if url.starts_with("node:") {
+        return state
+            .borrow::<BuiltinSources>()
+            .get(url)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                JsErrorBox::from_err(LoaderError::new(
+                    "ERR_UNKNOWN_BUILTIN_MODULE",
+                    missing_builtin_message(url),
+                ))
+            });
     }
 
-    match fs.read(&resolved.path) {
-        Ok(bytes) => String::from_utf8(bytes).map_or_else(
-            |_| format!("e\0ERR_MODULE_READ\0{path}: module is not valid UTF-8\0"),
-            |source| {
-                // JSON is parsed by the loader, not compiled; it keeps its raw text.
-                if resolved.format == Format::Json {
-                    return format!("j\0{path}\0{url}\0{source}");
-                }
-                // CommonJS source stays unwrapped: the loader wraps it once, and a
-                // delegated default `.js` handler compiles it through `_compile`.
-                format!("f\0{path}\0{url}\0{}", crate::strip_hashbang(&source))
-            },
-        ),
-        Err(error) => format!("e\0ERR_MODULE_READ\0{path}: {error}\0"),
-    }
+    let path = Url::parse(url)
+        .ok()
+        .and_then(|url| path_from_url(&url))
+        .ok_or_else(|| {
+            JsErrorBox::from_err(LoaderError::new(
+                "ERR_INVALID_URL",
+                format!("{url} is not a file URL"),
+            ))
+        })?;
+    let fs = state.borrow::<ModuleFs>();
+    let read_error = |message| {
+        JsErrorBox::from_err(LoaderError::new(
+            "ERR_MODULE_READ",
+            format!("{}: {message}", fs.js_path(&path)),
+        ))
+    };
+    let bytes = fs
+        .read(&path)
+        .map_err(|error| read_error(error.to_string()))?;
+    let source =
+        String::from_utf8(bytes).map_err(|_| read_error("module is not valid UTF-8".to_owned()))?;
+    Ok(if json {
+        source
+    } else {
+        match crate::strip_hashbang(&source) {
+            Cow::Borrowed(_) => source,
+            Cow::Owned(source) => source,
+        }
+    })
 }
 
 fn invalid_url(path: &str) -> String {
