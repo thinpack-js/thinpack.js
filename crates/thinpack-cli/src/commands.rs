@@ -3,7 +3,6 @@ use std::process::ExitStatus;
 
 use crate::bundle;
 use crate::capabilities::{analyze_entry, print_capabilities};
-use crate::link_kit::Kit;
 use crate::options::{parse_options, parse_warm_cache};
 use crate::templates::{self, resolve_template};
 
@@ -21,20 +20,12 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let kit = if options.template.is_none() {
-        Some(Kit::open(options.link_kit.as_deref(), options.backend)?)
-    } else {
-        None
-    };
-    let template = match &kit {
-        Some(kit) => kit.resolve(&analyzed.capabilities)?,
-        None => resolve_template(&options, &analyzed.capabilities)?,
-    };
+    let runtime = bundle::Runtime::resolve(&options, &analyzed.capabilities)?;
     let bundle = bundle::build(
         &analyzed.root,
         &analyzed.entry,
         &analyzed.capabilities,
-        &template.info,
+        runtime.info(),
         &analyzed.analysis,
         &options.assets,
         &options.conditions,
@@ -42,14 +33,7 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let output = options
         .output
         .unwrap_or_else(|| bundle::default_output(&analyzed.entry));
-    let (payload_len, total) = bundle::write(
-        &template.path,
-        &bundle.manifest,
-        &bundle.blob,
-        &output,
-        kit.as_ref()
-            .map(|kit| (kit, analyzed.capabilities.as_slice())),
-    )?;
+    let (payload_len, total) = bundle::write(&runtime, &bundle.manifest, &bundle.blob, &output)?;
 
     println!(
         "packed {} files, {} capabilities ({} bytes payload, {} bytes total) -> {}",

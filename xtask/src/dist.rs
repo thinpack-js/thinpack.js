@@ -340,8 +340,10 @@ fn verify(config: &Config, stage: &Path, table: &[capabilities::Module]) -> Resu
             .arg(&artifact),
     )?;
 
-    if !cache.join("link-kits").is_dir() {
-        return Err("the staged CLI did not link a QuickJS template".to_owned());
+    let caches_runtime_on_pack =
+        config.backend != Backend::QuickJs || !config.target.ends_with("-apple-darwin");
+    if cache.join("link-kits").is_dir() != caches_runtime_on_pack {
+        return Err("the staged CLI did not follow the expected runtime cache policy".to_owned());
     }
     let stdout = output(&mut Command::new(&artifact))?;
     for expected in PROBE_EXPECTED {
