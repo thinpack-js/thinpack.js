@@ -11,7 +11,7 @@ use crate::options::{DEFAULT_BACKEND, Options};
 
 /// The template binary: the CLI looks for it next to itself, and a cache entry is a copy of it.
 /// Windows binaries carry an extension, POSIX ones do not.
-fn runtime_binary() -> String {
+pub(crate) fn runtime_binary() -> String {
     format!("thinpack-rt{}", std::env::consts::EXE_SUFFIX)
 }
 

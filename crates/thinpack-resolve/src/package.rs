@@ -326,7 +326,7 @@ pub(crate) fn resolve_subpath(
             format!("./{subpath}")
         };
         if let Some(target) = lookup_exact(map, &key) {
-            return resolve_target(target, conditions);
+            return resolve_target(target, conditions, strip_relative);
         }
         return lookup_pattern(map, &key, conditions);
     }
@@ -334,7 +334,7 @@ pub(crate) fn resolve_subpath(
     if !subpath.is_empty() {
         return None;
     }
-    resolve_target(exports, conditions)
+    resolve_target(exports, conditions, strip_relative)
 }
 
 fn lookup_exact<'a>(map: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
@@ -344,7 +344,9 @@ fn lookup_exact<'a>(map: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
 }
 
 fn lookup_pattern(map: &[(String, Json)], key: &str, conditions: &Conditions) -> Option<String> {
-    lookup_star(map, key, &|target| resolve_target(target, conditions))
+    lookup_star(map, key, &|target| {
+        resolve_target(target, conditions, strip_relative)
+    })
 }
 
 fn lookup_star(
@@ -376,16 +378,20 @@ fn lookup_star(
     resolve(target).map(|path| path.replace('*', star))
 }
 
-fn resolve_target(value: &Json, conditions: &Conditions) -> Option<String> {
+fn resolve_target(
+    value: &Json,
+    conditions: &Conditions,
+    parse_path: impl Fn(&str) -> Option<String> + Copy,
+) -> Option<String> {
     match value {
-        Json::Str(target) => strip_relative(target),
+        Json::Str(target) => parse_path(target),
         Json::Array(targets) => targets
             .iter()
-            .find_map(|target| resolve_target(target, conditions)),
+            .find_map(|target| resolve_target(target, conditions, parse_path)),
         Json::Object(entries) => entries.iter().find_map(|(condition, target)| {
             conditions
                 .accepts(condition)
-                .then(|| resolve_target(target, conditions))
+                .then(|| resolve_target(target, conditions, parse_path))
                 .flatten()
         }),
         _ => None,
@@ -398,34 +404,11 @@ pub(crate) fn resolve_import(
     conditions: &Conditions,
 ) -> Option<String> {
     let map = imports.object_map()?;
+    let resolve = |target: &Json| resolve_target(target, conditions, |path| Some(path.to_owned()));
     if let Some(target) = lookup_exact(map, specifier) {
-        return import_target(target, conditions);
+        return resolve(target);
     }
-    lookup_import_pattern(map, specifier, conditions)
-}
-
-fn import_target(value: &Json, conditions: &Conditions) -> Option<String> {
-    match value {
-        Json::Str(target) => Some(target.clone()),
-        Json::Array(targets) => targets
-            .iter()
-            .find_map(|target| import_target(target, conditions)),
-        Json::Object(entries) => entries.iter().find_map(|(condition, target)| {
-            conditions
-                .accepts(condition)
-                .then(|| import_target(target, conditions))
-                .flatten()
-        }),
-        _ => None,
-    }
-}
-
-fn lookup_import_pattern(
-    map: &[(String, Json)],
-    key: &str,
-    conditions: &Conditions,
-) -> Option<String> {
-    lookup_star(map, key, &|target| import_target(target, conditions))
+    lookup_star(map, specifier, &resolve)
 }
 
 fn strip_relative(target: &str) -> Option<String> {
