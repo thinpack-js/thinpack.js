@@ -9,7 +9,7 @@ use thinpack_caps::Module;
 use thinpack_link::{KIT_FORMAT, Platform, Target};
 use thinpack_pack::Backend;
 
-use crate::templates::{ResolvedTemplate, TemplateInfo, inspect};
+use crate::templates::{ResolvedTemplate, TemplateInfo, inspect, runtime_binary};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -209,7 +209,7 @@ impl Selection {
 
     pub(crate) fn resolve(&self, root: &Path) -> Result<ResolvedTemplate, Box<dyn Error>> {
         let cache = self.cache_dir(root);
-        let runtime = cache.join(runtime_file_name());
+        let runtime = cache.join(runtime_binary());
         if runtime.is_file()
             && let Ok(info) = inspect(&runtime)
             && info == self.info
@@ -222,7 +222,7 @@ impl Selection {
 
         fs::create_dir_all(&cache)?;
         let staging = tempfile::tempdir_in(cache.canonicalize()?)?;
-        let output = staging.path().join(runtime_file_name());
+        let output = staging.path().join(runtime_binary());
         self.link(None, &output)?;
         let info = inspect(&output)?;
         if info != self.info {
@@ -253,17 +253,13 @@ impl Selection {
     }
 }
 
-fn runtime_file_name() -> String {
-    format!("thinpack-rt{}", std::env::consts::EXE_SUFFIX)
-}
-
 fn cache_root(root: &Path) -> PathBuf {
     root.join("link-kits")
 }
 
 pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {
     cached_selections(root, hash)
-        .map(|path| path.join(runtime_file_name()))
+        .map(|path| path.join(runtime_binary()))
         .filter(|path| path.is_file())
 }
 
