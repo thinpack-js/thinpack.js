@@ -24,14 +24,11 @@ impl Runtime {
         options: &Options,
         required: &[&'static Module],
     ) -> Result<Self, Box<dyn Error>> {
-        let selected = Selection::open(options.link_kit.as_deref(), options.backend, required)?;
+        let selected = Selection::open(options.backend, required)?;
         let cache = thinpack_pack::cache_root()?;
         #[cfg(unix)]
         if selected.packs_macho() {
-            // Explicit kits can disappear before warm-cache runs.
-            if options.link_kit.is_some()
-                || selected.info.backend != thinpack_pack::Backend::QuickJs
-            {
+            if selected.info.backend != thinpack_pack::Backend::QuickJs {
                 selected.resolve(&cache)?;
             }
             return Ok(Self::MachO(selected));

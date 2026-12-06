@@ -34,8 +34,7 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
 | `templates` | list cached linked runtimes |
 | `capabilities` | list the module names accepted by this CLI |
-| `--backend <quickjs\|jsc>` | require the selected kit to use this engine for `pack` or `run` |
-| `--link-kit <dir>` | use an explicit link kit for `pack`, `run`, or `warm-cache` |
+| `--backend <quickjs\|jsc>` | require the installed kit to use this engine for `pack` or `run` |
 | `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
 | `--include <path>` | pack extra files (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
@@ -44,9 +43,9 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `--strict` | a `require`/`import` that cannot be statically evaluated is an error; missing optional dependencies only warn |
 | `--list-capabilities` | print the derived capability set and exit |
 
-The default kit sits beside the CLI and determines the engine. Use
-`--link-kit <dir>` to select a kit for the current target. The CLI checks
-the kit's version, target and runtime API, and reuses a runtime linked for the
+The installed kit sits beside the CLI executable and determines the engine.
+Thinpack follows installer symlinks to find it. The CLI checks the kit's
+version, target and runtime API, and reuses a runtime linked for the
 same kit ID and capability set. The packed runtime verifies the payload's
 version, backend and capability-set hash at startup.
 
@@ -217,12 +216,10 @@ about 29% faster (pi: 983 ms → 702 ms); `V82JSC_NO_BC_CACHE=1` disables it.
 `thinpack warm-cache <packed-executable>` pre-compiles the payload's modules at deploy time
 without running app code. It looks for a linked runtime that matches the artifact's
 Thinpack version, backend and exact capability-set hash. On a cache miss it links one
-with the installed kit. Pass `--link-kit <dir>` to select another kit for the artifact's
-backend and the current target.
+with the installed kit, which must match the artifact's backend and the current target.
 
-On macOS with QuickJS, a cold pack with the distribution's kit links only the app.
-A cold pack with an explicit `--link-kit` also caches the standalone runtime, so
-`warm-cache` can reuse it after the custom kit is moved or removed.
+On macOS with QuickJS, a cold pack links only the app. A later `warm-cache`
+links the standalone runtime when needed.
 
 ### Module format
 

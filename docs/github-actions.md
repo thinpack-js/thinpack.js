@@ -96,5 +96,5 @@ args: |
   assets with spaces
 ```
 
-The action uses the pinned QuickJS distribution. `--link-kit` can point to a custom
-kit for the runner's target.
+The action uses the pinned QuickJS distribution and its bundled link kit for the
+runner's target.

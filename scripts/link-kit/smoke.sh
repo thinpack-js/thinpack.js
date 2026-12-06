@@ -2,14 +2,14 @@
 set -euo pipefail
 
 dist=$(realpath "$1")
-kit="$dist/link-kit"
+kit="$(dirname "$(realpath "$dist/thinpack")")/link-kit"
 scratch=$(realpath -m "$2")
 mkdir -p "$scratch/home" "$scratch/bin"
 ln -s "$dist/thinpack" "$scratch/bin/thinpack"
 cd "$scratch"
 
 detached() {
-    env -i PATH="$scratch/bin" HOME="$scratch/home" THINPACK_CACHE="$scratch/cache" "$@"
+    env -i PATH="$scratch/bin" HOME="$scratch/home" TMPDIR="$scratch" THINPACK_CACHE="$scratch/cache" "$@"
 }
 
 echo "console.log('hello')" > hello.cjs
@@ -26,13 +26,13 @@ console.log(child.stdout.trim());
 JS
 
 help=$(detached thinpack --help)
-case "$help" in *--rebuild*|*--source*|*--template*) exit 1 ;; esac
+case "$help" in *--rebuild*|*--source*|*--template*|*--link-kit*) exit 1 ;; esac
 detached thinpack pack hello.cjs -o hello
 test "$(detached "$scratch/hello")" = hello
 test -d cache/link-kits
 detached thinpack pack select.cjs --asset test=asset.txt --with cluster -o select
 test "$(detached "$scratch/select")" = 'from bundle 42'
-detached thinpack pack select.cjs --link-kit "$kit" --asset test=asset.txt --with cluster -o repeat
+detached thinpack pack select.cjs --asset test=asset.txt --with cluster -o repeat
 cmp select repeat
 detached thinpack templates | grep -F '/link-kits/'
 detached thinpack warm-cache "$scratch/select"
@@ -40,9 +40,9 @@ test "$(detached thinpack run hello.cjs)" = hello
 test "$(wc -c < hello)" -lt "$(wc -c < select)"
 
 reject() {
-    local expected=$1
-    shift
-    if detached thinpack pack hello.cjs "$@" -o rejected > rejection.log 2>&1; then
+    local cli=$1 expected=$2
+    shift 2
+    if detached "$cli" pack hello.cjs "$@" -o rejected > rejection.log 2>&1; then
         echo "expected pack to reject: $*" >&2
         exit 1
     fi
@@ -50,24 +50,27 @@ reject() {
     test ! -e rejected
 }
 
-reject 'unknown option `--rebuild`' --rebuild
-reject 'unknown option `--source`' --source checkout
-reject 'cannot open link kit' --link-kit missing
-grep -F -- '--link-kit' rejection.log
-reject 'link kit uses quickjs' --link-kit "$kit" --backend jsc
-reject 'unknown backend `v8`' --link-kit "$kit" --backend v8
-reject 'unknown option `--template`' --template unused
+reject thinpack 'unknown option `--rebuild`' --rebuild
+reject thinpack 'unknown option `--source`' --source checkout
+reject thinpack 'link kit uses quickjs' --backend jsc
+reject thinpack 'unknown backend `v8`' --backend v8
+reject thinpack 'unknown option `--template`' --template unused
+reject thinpack 'unknown option `--link-kit`' --link-kit unused
 mkdir -p incompatible
-reject 'kit.json' --link-kit incompatible
-sed 's/"format": 2/"format": 99/' "$kit/kit.json" > incompatible/kit.json
-reject 'unsupported link kit format 99' --link-kit incompatible
-sed 's/^  "version": "[^"]*"/  "version": "0.0.0"/' "$kit/kit.json" > incompatible/kit.json
-reject 'link kit is Thinpack 0.0.0' --link-kit incompatible
-sed 's/^  "template_api": "[^"]*"/  "template_api": "0"/' "$kit/kit.json" > incompatible/kit.json
-reject 'template API 0' --link-kit incompatible
-sed 's/glibc-2.36/unsupported-ABI/' "$kit/kit.json" > incompatible/kit.json
-reject 'unsupported link kit ABI' --link-kit incompatible
-sed 's/x86_64-unknown-linux-gnu/aarch64-unknown-linux-gnu/' "$kit/kit.json" > incompatible/kit.json
-reject 'unsupported link kit target' --link-kit incompatible
-sed '/^    "console",/d' "$kit/kit.json" > incompatible/kit.json
-reject 'link kit is missing capabilities: console' --link-kit incompatible
+invalid_cli="$scratch/incompatible/thinpack"
+cp "$dist/thinpack" "$invalid_cli"
+reject "$invalid_cli" 'cannot open link kit'
+mkdir -p incompatible/link-kit
+reject "$invalid_cli" 'kit.json'
+sed 's/"format": 2/"format": 99/' "$kit/kit.json" > incompatible/link-kit/kit.json
+reject "$invalid_cli" 'unsupported link kit format 99'
+sed 's/^  "version": "[^"]*"/  "version": "0.0.0"/' "$kit/kit.json" > incompatible/link-kit/kit.json
+reject "$invalid_cli" 'link kit is Thinpack 0.0.0'
+sed 's/^  "template_api": "[^"]*"/  "template_api": "0"/' "$kit/kit.json" > incompatible/link-kit/kit.json
+reject "$invalid_cli" 'template API 0'
+sed 's/glibc-2.36/unsupported-ABI/' "$kit/kit.json" > incompatible/link-kit/kit.json
+reject "$invalid_cli" 'unsupported link kit ABI'
+sed 's/x86_64-unknown-linux-gnu/aarch64-unknown-linux-gnu/' "$kit/kit.json" > incompatible/link-kit/kit.json
+reject "$invalid_cli" 'unsupported link kit target'
+sed '/^    "console",/d' "$kit/kit.json" > incompatible/link-kit/kit.json
+reject "$invalid_cli" 'link kit is missing capabilities: console'

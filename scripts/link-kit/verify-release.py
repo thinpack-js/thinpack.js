@@ -20,7 +20,9 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const { getAsset } = require('node:sea');
 const { DatabaseSync } = require('node:sqlite');
-fs.writeFileSync(process.env.THINPACK_APP_MARKER, 'executed');
+if (process.env.THINPACK_APP_MARKER) {
+  fs.writeFileSync(process.env.THINPACK_APP_MARKER, 'executed');
+}
 const db = new DatabaseSync(':memory:');
 const { answer } = db.prepare('SELECT 42 AS answer').get();
 const greeting = fs.readFileSync(__dirname + '/message.txt', 'utf8');
@@ -98,18 +100,17 @@ def verify_cached_runtime(cache, suffix, backend, version, expected, env, purpos
     return runtimes[0]
 
 
-def list_capabilities(cli, entry, env, cwd, link_kit):
-    args = [cli, "pack", entry.name, "--list-capabilities", *link_kit]
-    lines = run(*args, env=env, cwd=cwd).splitlines()
+def list_capabilities(cli, entry, env, cwd):
+    lines = run(cli, "pack", entry.name, "--list-capabilities", env=env, cwd=cwd).splitlines()
     return {line.split()[0] for line in lines[1:] if line.strip()}
 
 
-def usage_rejection(args, cwd, env, output=None):
+def usage_rejection(args, flag, cwd, env, output=None):
     result = sp.run(args, cwd=cwd, text=True, capture_output=True, env=env)
-    if result.returncode != 2 or "unknown option `--template`" not in result.stderr:
-        raise ValueError(f"expected retired --template rejection, got exit {result.returncode}: {result.stderr}")
+    if result.returncode != 2 or f"unknown option `{flag}`" not in result.stderr:
+        raise ValueError(f"expected retired {flag} rejection, got exit {result.returncode}: {result.stderr}")
     if output is not None and output.exists():
-        raise ValueError(f"retired --template command created {output}")
+        raise ValueError(f"retired {flag} command created {output}")
 
 
 def detached(distribution, workspace, target, backend, xtask):
@@ -117,130 +118,109 @@ def detached(distribution, workspace, target, backend, xtask):
     suffix = ".exe" if windows else ""
     cli = distribution / f"thinpack{suffix}"
     workspace.mkdir()
-    if cli.with_name(f"thinpack-rt{suffix}").exists():
+    installed_cli = cli.resolve(strict=True)
+    if installed_cli.with_name(f"thinpack-rt{suffix}").exists():
         raise ValueError("release distribution unexpectedly ships a sibling runtime")
-    adjacent_kit = distribution / "link-kit"
-    explicit_home = workspace / "explicit distribution"
-    explicit_home.mkdir()
-    explicit_cli = explicit_home / cli.name
-    shutil.copy2(cli, explicit_cli)
-    explicit_kit = workspace / "explicit kit"
-    shutil.copytree(adjacent_kit, explicit_kit)
-
-    modes = [
-        ("default", cli, []),
-        ("explicit", explicit_cli, ["--link-kit", str(explicit_kit)]),
-    ]
-    all_runtime_files = [cli]
+    kit = installed_cli.with_name("link-kit")
+    runtime_files = [installed_cli]
     lazy_quickjs_darwin = target.endswith("-darwin") and backend == "quickjs"
     expected_app = {"answer": 42, "greeting": "from fs", "hash": hashlib.sha256(b"from SEA").hexdigest()}
-    version = json.loads((adjacent_kit / "kit.json").read_text())["version"]
+    version = json.loads((kit / "kit.json").read_text())["version"]
 
-    for name, mode_cli, link_kit in modes:
-        mode = workspace / name
-        mode.mkdir()
-        empty_path = mode / "empty-path"
-        empty_path.mkdir()
+    empty_path = workspace / "empty-path"
+    empty_path.mkdir()
 
-        def fresh_env(label):
-            root = mode / label
-            root.mkdir()
-            env = {
-                "PATH": str(empty_path),
-                "HOME": str(root),
-                "LOCALAPPDATA": str(root),
-                "TMPDIR": str(root),
-                "TEMP": str(root),
-                "TMP": str(root),
-                "THINPACK_CACHE": str(root / "cache"),
-            }
-            if windows:
-                env["SystemRoot"] = os.environ["SystemRoot"]
-            return env, root / "cache"
+    def fresh_env(label):
+        root = workspace / label
+        root.mkdir()
+        env = {
+            "PATH": str(empty_path),
+            "HOME": str(root),
+            "LOCALAPPDATA": str(root),
+            "TMPDIR": str(root),
+            "TEMP": str(root),
+            "TMP": str(root),
+            "THINPACK_CACHE": str(root / "cache"),
+        }
+        if windows:
+            env["SystemRoot"] = os.environ["SystemRoot"]
+        return env, root / "cache"
 
-        loose = mode / "loose.cjs"
-        loose.write_text("console.log('loose')\n", encoding="utf-8")
-        run_env, run_cache = fresh_env("run")
-        run_expected = list_capabilities(mode_cli, loose, run_env, mode, link_kit)
-        if "console" not in run_expected:
-            raise ValueError("loose run did not derive the console capability")
-        if run(mode_cli, "run", loose.name, *link_kit, env=run_env, cwd=mode).strip() != "loose":
-            raise ValueError(f"{name} thinpack run did not execute the source")
-        run_runtime = verify_cached_runtime(run_cache, suffix, backend, version, run_expected,
-                                            run_env, f"{name} run")
-        all_runtime_files.append(run_runtime)
+    loose = workspace / "loose.cjs"
+    loose.write_text("console.log('loose')\n", encoding="utf-8")
+    run_env, run_cache = fresh_env("run")
+    run_expected = list_capabilities(cli, loose, run_env, workspace)
+    if "console" not in run_expected:
+        raise ValueError("loose run did not derive the console capability")
+    if run(cli, "run", loose.name, env=run_env, cwd=workspace).strip() != "loose":
+        raise ValueError("thinpack run did not execute the source")
+    run_runtime = verify_cached_runtime(run_cache, suffix, backend, version, run_expected,
+                                        run_env, "run")
+    runtime_files.append(run_runtime)
 
-        pack_env, pack_cache = fresh_env("pack")
-        (mode / "app.cjs").write_text(APP, encoding="utf-8")
-        (mode / "message.txt").write_text("from fs", encoding="utf-8", newline="")
-        (mode / "asset.bin").write_bytes(b"from SEA")
-        app_expected = list_capabilities(mode_cli, mode / "app.cjs", pack_env, mode, link_kit)
-        if not {"fs", "sea", "sqlite"} <= app_expected or "inspector" in app_expected:
-            raise ValueError(f"unexpected application capability set: {sorted(app_expected)}")
-        output = mode / f"app{suffix}"
-        print(run(mode_cli, "pack", "app.cjs", *link_kit, "--asset", "seed=asset.bin",
-                  "-o", output, env=pack_env, cwd=mode), end="", flush=True)
-        pack_runtimes = cached_runtimes(pack_cache, suffix)
-        if lazy_quickjs_darwin and name == "default":
-            if pack_runtimes:
-                raise ValueError(f"Darwin QuickJS pack eagerly linked a runtime: {pack_runtimes}")
-        else:
-            packed_runtime = verify_cached_runtime(pack_cache, suffix, backend, version, app_expected,
-                                                   pack_env, f"{name} pack")
-            all_runtime_files.append(packed_runtime)
+    pack_env, pack_cache = fresh_env("pack")
+    (workspace / "app.cjs").write_text(APP, encoding="utf-8")
+    (workspace / "message.txt").write_text("from fs", encoding="utf-8", newline="")
+    (workspace / "asset.bin").write_bytes(b"from SEA")
+    app_expected = list_capabilities(cli, workspace / "app.cjs", pack_env, workspace)
+    if not {"fs", "sea", "sqlite"} <= app_expected or "inspector" in app_expected:
+        raise ValueError(f"unexpected application capability set: {sorted(app_expected)}")
+    output = workspace / f"app{suffix}"
+    print(run(cli, "pack", "app.cjs", "--asset", "seed=asset.bin",
+              "-o", output, env=pack_env, cwd=workspace), end="", flush=True)
+    pack_runtimes = cached_runtimes(pack_cache, suffix)
+    if lazy_quickjs_darwin:
+        if pack_runtimes:
+            raise ValueError(f"Darwin QuickJS pack eagerly linked a runtime: {pack_runtimes}")
+    else:
+        packed_runtime = verify_cached_runtime(pack_cache, suffix, backend, version, app_expected,
+                                               pack_env, "pack")
+        runtime_files.append(packed_runtime)
 
-        marker = mode / "app executed.marker"
-        (mode / "message.txt").unlink()
-        (mode / "asset.bin").unlink()
-        launch_env = {**pack_env, "THINPACK_APP_MARKER": str(marker)}
-        if json.loads(run(output, env=launch_env, cwd=empty_path)) != expected_app or not marker.is_file():
-            raise ValueError(f"{name} packed executable did not preserve files, SEA asset and SQLite result")
+    marker = workspace / "app executed.marker"
+    (workspace / "message.txt").unlink()
+    (workspace / "asset.bin").unlink()
+    launch_env = {**pack_env, "THINPACK_APP_MARKER": str(marker)}
+    if json.loads(run(output, env=launch_env, cwd=empty_path)) != expected_app or not marker.is_file():
+        raise ValueError("packed executable did not preserve files, SEA asset and SQLite result")
 
-        warm_env, warm_cache = fresh_env("warm-cache")
-        warm_marker = mode / "warm-cache app marker"
-        warm_env["THINPACK_APP_MARKER"] = str(warm_marker)
-        warm_output = run(mode_cli, "warm-cache", output, *link_kit, env=warm_env, cwd=empty_path)
-        if not warm_output.startswith("warmed "):
-            raise ValueError(f"{name} warm-cache did not report completion: {warm_output!r}")
-        if warm_marker.exists() or "from fs" in warm_output or "from SEA" in warm_output:
-            raise ValueError(f"{name} warm-cache executed the packed app")
-        bytecode = warm_cache / "bytecode"
-        if backend == "quickjs" and (not bytecode.is_dir()
-                                      or not any(path.is_file() for path in bytecode.rglob("*"))):
-            raise ValueError(f"{name} cold warm-cache did not create QuickJS bytecode cache files")
-        warm_runtime = verify_cached_runtime(warm_cache, suffix, backend, version, app_expected,
-                                             warm_env, f"{name} warm-cache")
-        all_runtime_files.append(warm_runtime)
+    warm_env, warm_cache = fresh_env("warm-cache")
+    warm_marker = workspace / "warm-cache app marker"
+    warm_env["THINPACK_APP_MARKER"] = str(warm_marker)
+    warm_output = run(cli, "warm-cache", output, env=warm_env, cwd=empty_path)
+    if not warm_output.startswith("warmed "):
+        raise ValueError(f"warm-cache did not report completion: {warm_output!r}")
+    if warm_marker.exists() or "from fs" in warm_output or "from SEA" in warm_output:
+        raise ValueError("warm-cache executed the packed app")
+    bytecode = warm_cache / "bytecode"
+    if backend == "quickjs" and (not bytecode.is_dir()
+                                  or not any(path.is_file() for path in bytecode.rglob("*"))):
+        raise ValueError("cold warm-cache did not create QuickJS bytecode cache files")
+    warm_runtime = verify_cached_runtime(warm_cache, suffix, backend, version, app_expected,
+                                         warm_env, "warm-cache")
+    runtime_files.append(warm_runtime)
 
-        usage_rejection([mode_cli, "pack", "loose.cjs", *link_kit,
-                         "--template", "retired-runtime", "-o", mode / f"rejected{suffix}"],
-                        mode, run_env, mode / f"rejected{suffix}")
-        usage_rejection([mode_cli, "run", "loose.cjs", *link_kit,
-                         "--template", "retired-runtime"], mode, run_env)
-        usage_rejection([mode_cli, "warm-cache", output, *link_kit,
-                         "--template", "retired-runtime"], mode, warm_env)
+    rejected = workspace / f"rejected{suffix}"
+    for removed in ("--template", "--link-kit"):
+        usage_rejection([cli, "pack", loose.name, removed, "unused", "-o", rejected],
+                        removed, workspace, run_env, rejected)
+        usage_rejection([cli, "run", loose.name, removed, "unused"], removed, workspace, run_env)
+        usage_rejection([cli, "warm-cache", output, removed, "unused"], removed, workspace, warm_env)
+    for removed in ("--rebuild", "--source"):
+        usage_rejection([cli, "pack", "app.cjs", removed], removed, workspace, pack_env)
 
-        if name == "default":
-            for removed in ("--rebuild", "--source"):
-                result = sp.run([mode_cli, "pack", "app.cjs", removed], text=True,
-                                capture_output=True, env=pack_env, cwd=mode)
-                if result.returncode != 2 or f"unknown option `{removed}`" not in result.stderr:
-                    raise ValueError(f"retired pack option still exposed: {removed}")
-
-    runtime_files = [*all_runtime_files, explicit_cli]
-    # Check the ordinary artifacts after the runtimes so Darwin examines the signed payload image.
-    for name, _, _ in modes:
-        runtime_files.append(workspace / name / f"app{suffix}")
+    # Darwin checks the payload and signature of the final image in this list.
+    runtime_files.append(output)
     if target.endswith("-musl"):
-        runtime_files.insert(0, cli.resolve().with_name("link-kit") / "bin/ld")
+        runtime_files.insert(0, kit / "bin/ld")
     if windows:
-        tools = cli.with_name("link-kit") / "bin"
+        tools = kit / "bin"
         runtime_files.extend([tools / "rust-lld.exe", *tools.glob("*.dll")])
     platform_checks(runtime_files, target, xtask)
 
     if target == "aarch64-unknown-linux-gnu":
         # Exercise the libffi closure allocator that needed the C atomic helper.
-        callback = workspace / "default" / "callback.cjs"
+        callback = workspace / "callback.cjs"
         callback.write_text("""
 const { dlopen } = require('node:ffi');
 const { lib } = dlopen('libc.so.6', {});
@@ -254,15 +234,15 @@ try {
 }
 """, encoding="utf-8")
         callback_env = {
-            "PATH": str(workspace / "default" / "empty-path"),
-            "HOME": str(workspace / "default"),
-            "TMPDIR": str(workspace / "default"),
-            "THINPACK_CACHE": str(workspace / "default" / "callback cache"),
+            "PATH": str(empty_path),
+            "HOME": str(workspace),
+            "TMPDIR": str(workspace),
+            "THINPACK_CACHE": str(workspace / "callback cache"),
         }
-        callback_output = workspace / "default" / f"callback{suffix}"
+        callback_output = workspace / f"callback{suffix}"
         run(cli, "pack", callback.name, "-o", callback_output, env=callback_env,
             cwd=callback.parent)
-        if run(callback_output, env=callback_env, cwd=workspace / "default" / "empty-path").strip() != "ffi callback ok":
+        if run(callback_output, env=callback_env, cwd=empty_path).strip() != "ffi callback ok":
             raise ValueError("linked runtime could not allocate and release an FFI callback")
 
 

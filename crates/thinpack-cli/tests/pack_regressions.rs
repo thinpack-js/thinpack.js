@@ -27,7 +27,7 @@ mod unix {
         let directory = TempDir::new("cjs-top-level-return");
         let entry = directory.path().join("main.cjs");
         let output = directory.path().join("packed-app");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -37,12 +37,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -149,7 +144,7 @@ mod unix {
         fs::write(dependency.join("index.js"), "module.exports = 1;\n")
             .expect("write hoisted module");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -158,12 +153,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             !result.status.success(),
@@ -195,7 +185,7 @@ mod unix {
         fs::write(dependency.join("index.js"), "module.exports = 1;\n")
             .expect("write hoisted module");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -204,12 +194,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -258,7 +243,7 @@ mod unix {
         fs::write(dependency.join("index.js"), "module.exports = 1;\n")
             .expect("write hoisted module");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -267,12 +252,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -320,7 +300,7 @@ mod unix {
         .expect("write entry");
         let tool = b"#!/usr/bin/env bash\nset -e\necho never-run\n";
         fs::write(directory.path().join("tool"), tool).expect("write shell asset");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -330,12 +310,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -374,7 +349,7 @@ mod unix {
             "#!/usr/bin/env bash\nset -e\necho never-run\n",
         )
         .expect("write shell asset");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -384,12 +359,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             !result.status.success(),
@@ -410,7 +380,7 @@ mod unix {
         .expect("write package manifest");
         let entry = directory.path().join("main.cjs");
         fs::write(&entry, "console.log(require.resolve('./missing.js'));\n").expect("write entry");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -420,12 +390,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -489,7 +454,7 @@ mod unix {
                 "module.exports = 'needed';\n",
             )
             .expect("write needed target");
-            let kit = fake_link_kit(
+            fake_link_kit(
                 &directory.path().join("link-kit"),
                 env!("CARGO_PKG_VERSION"),
             );
@@ -500,8 +465,6 @@ mod unix {
                 &entry,
                 &[
                     "--strict",
-                    "--link-kit",
-                    kit.to_str().expect("link-kit path is UTF-8"),
                     "--output",
                     output.to_str().expect("output path is UTF-8"),
                 ],
@@ -527,7 +490,7 @@ mod unix {
             "try { throw new Error('config'); } catch { const pkg = require('missing-peer/package.json'); console.log(pkg.version); }\n",
         )
         .expect("write entry");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -535,7 +498,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &["--link-kit", kit.to_str().expect("link-kit path is UTF-8")],
+            &[],
         );
         assert!(
             result.status.success(),
@@ -553,7 +516,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &["--link-kit", kit.to_str().expect("link-kit path is UTF-8")],
+            &[],
         );
         assert!(
             !result.status.success(),
@@ -593,7 +556,7 @@ mod unix {
             .expect("write unselected bin");
         fs::write(package.join("unused.js"), "module.exports = 0;\n")
             .expect("write unused package file");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -603,12 +566,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -665,7 +623,7 @@ mod unix {
         .expect("write dependency manifest");
         fs::write(package.join("bin/tool.js"), "module.exports = 42;\n")
             .expect("write declared bin");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -675,12 +633,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -712,7 +665,7 @@ mod unix {
         fs::write(&entry, "export const answer = 42;\nconsole.log(answer);\n")
             .expect("write ESM entry without a package type");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -721,12 +674,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -783,7 +731,7 @@ mod unix {
             "declare const installed: number;\n",
         )
         .expect("write installed declaration file");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -794,8 +742,6 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
                 "--include",
@@ -918,7 +864,7 @@ mod unix {
             "export const greet = (name: string): string => `hello ${name}`;\n",
         )
         .expect("write dependency source");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -928,12 +874,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             !result.status.success(),
@@ -976,7 +917,7 @@ mod unix {
         let directory = TempDir::new("allow-missing");
         let entry = directory.path().join("main.js");
         fs::write(&entry, "require('spdy');\n").expect("write entry requiring a missing package");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -986,12 +927,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(!blocked.status.success(), "packed an unresolved package");
 
@@ -1000,8 +936,6 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
                 "--allow-missing",
@@ -1048,7 +982,7 @@ mod unix {
             "import 'optional-package-not-installed';\n",
         )
         .expect("write feature with a missing static dependency");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1058,12 +992,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -1108,7 +1037,7 @@ mod unix {
         .expect("write entry reading a sibling asset");
         fs::write(directory.path().join("data.css"), "body {}\n").expect("write the asset");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1117,12 +1046,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -1172,7 +1096,7 @@ read(aliased, 'utf8');
         fs::write(cases.join("direct.json"), "{\"direct\":true}\n").expect("write direct asset");
         fs::write(cases.join("aliased.json"), "{\"aliased\":true}\n").expect("write aliased asset");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1181,12 +1105,7 @@ read(aliased, 'utf8');
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -1260,7 +1179,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write the malformed decoy");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1273,8 +1192,6 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
                 "--strict",
                 "--include",
                 "control.mjs",
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1352,7 +1269,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write a non-matching sibling");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1361,12 +1278,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "pack failed:\n{stderr}");
@@ -1415,21 +1327,13 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         .expect("write entry reading a nested asset");
         fs::write(project.join("nested/public/style.css"), "body {}\n").expect("write the asset");
 
-        let kit = fake_link_kit(
-            &directory.path().join("link-kit"),
-            env!("CARGO_PKG_VERSION"),
-        );
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
         let output = directory.path().join("packed-app");
         let result = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             &project,
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -1489,7 +1393,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write a module in the second scanned directory");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1498,12 +1402,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -1560,21 +1459,13 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         fs::write(package.join("templates/starter/README.md"), "template\n")
             .expect("write the template readme");
 
-        let kit = fake_link_kit(
-            &directory.path().join("link-kit"),
-            env!("CARGO_PKG_VERSION"),
-        );
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
         let output = directory.path().join("packed-app");
         let result = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             &project,
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "pack failed:\n{stderr}");
@@ -1636,7 +1527,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write the plugin module");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1645,12 +1536,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             &project,
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success(), "pack succeeded:\n{stderr}");
@@ -1691,21 +1577,13 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         fs::write(project.join("lib/formatters/notes.txt"), "not a module\n")
             .expect("write unrelated file");
 
-        let kit = fake_link_kit(
-            &directory.path().join("link-kit"),
-            env!("CARGO_PKG_VERSION"),
-        );
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
         let output = directory.path().join("packed-app");
         let result = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             &project,
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -1761,21 +1639,13 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write the outside module");
 
-        let kit = fake_link_kit(
-            &directory.path().join("link-kit"),
-            env!("CARGO_PKG_VERSION"),
-        );
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
         let output = directory.path().join("packed-app");
         let result = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             &project,
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -1830,21 +1700,13 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             fs::write(project.join(path), source).expect("write fixture file");
         }
 
-        let kit = fake_link_kit(
-            &directory.path().join("link-kit"),
-            env!("CARGO_PKG_VERSION"),
-        );
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
         let output = directory.path().join("packed-app");
         let result = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             &project,
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -1902,7 +1764,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write default target");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1912,8 +1774,6 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             directory.path(),
             &entry,
             &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
                 "--conditions",
@@ -1971,7 +1831,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         std::os::unix::fs::symlink(&package, project.join("node_modules/linked"))
             .expect("link the package into node_modules");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1980,12 +1840,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -2028,7 +1883,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write main module");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -2037,12 +1892,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -2078,7 +1928,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             .expect("write nested manifest");
         fs::write(nested.join("x.js"), "export const x = 1;\n").expect("write ESM module");
 
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -2087,12 +1937,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -2349,11 +2194,11 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
-    fn pack_output_stays_quiet_with_an_explicit_link_kit() {
+    fn pack_output_stays_quiet_with_the_adjacent_link_kit() {
         let directory = TempDir::new("pack-output");
         let entry = directory.path().join("main.js");
         let output = directory.path().join("packed-app");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -2363,12 +2208,7 @@ module.exports = function loadSystemModule(networkEnabled) {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
-                "--output",
-                output.to_str().expect("output path is UTF-8"),
-            ],
+            &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(result.status.success(), "{result:?}");
         let stdout = String::from_utf8_lossy(&result.stdout);
@@ -2392,19 +2232,12 @@ module.exports = function loadSystemModule(networkEnabled) {
         let entry = root.join("main.js");
         fs::write(&entry, "module.exports = 1;\n").unwrap();
         fs::write(root.join("asset.bin"), vec![0; 1024 * 1024]).unwrap();
-        let kit = fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
         let result = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             root,
             &entry,
-            &[
-                "--link-kit",
-                kit.to_str().unwrap(),
-                "--asset",
-                "large=asset.bin",
-                "-o",
-                "packed-app",
-            ],
+            &["--asset", "large=asset.bin", "-o", "packed-app"],
         );
         assert!(result.status.success(), "{result:?}");
         let stdout = String::from_utf8_lossy(&result.stdout);
@@ -2448,34 +2281,32 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
-    fn template_option_is_rejected() {
+    fn removed_pack_overrides_are_rejected() {
         let directory = TempDir::new("pack-template-option-rejected");
         let cli = copy_cli(&directory);
         let entry = directory.path().join("main.js");
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
         let legacy_runtime = directory.path().join("thinpack-rt");
         fs::write(&legacy_runtime, "legacy runtime\n").expect("write legacy runtime");
-        let result = run_pack(
-            &cli,
-            directory.path(),
-            &entry,
-            &["--template", legacy_runtime.to_str().unwrap()],
-        );
-        assert!(
-            !result.status.success(),
-            "accepted the removed --template option"
-        );
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("unknown option `--template`"),
-            "unexpected error: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        for (option, value) in [
+            ("--template", legacy_runtime.to_str().unwrap()),
+            ("--link-kit", "link-kit"),
+        ] {
+            let result = run_pack(&cli, directory.path(), &entry, &[option, value]);
+            assert!(!result.status.success(), "accepted {option}");
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains(&format!("unknown option `{option}`")),
+                "unexpected {option} error: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn quickjs_darwin_distribution_pack_links_only_the_payload() {
-        let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-pack", false);
+        let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-pack");
         assert_eq!(
             fs::read_to_string(fixture.kit.join("link.log")).expect("read linker log"),
             "payload\n",
@@ -2518,7 +2349,7 @@ module.exports = function loadSystemModule(networkEnabled) {
     #[cfg(target_os = "macos")]
     #[test]
     fn quickjs_darwin_distribution_warm_cache_makes_one_deferred_bare_link() {
-        let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-warm-cache", false);
+        let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-warm-cache");
         fixture.assert_warm_cache();
         assert_eq!(
             fs::read_to_string(fixture.kit.join("link.log")).expect("read linker log after warm"),
@@ -2535,42 +2366,11 @@ module.exports = function loadSystemModule(networkEnabled) {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn quickjs_darwin_warm_cache_survives_custom_kit_removal_or_relocation() {
-        for relocate in [false, true] {
-            let fixture = quickjs_darwin_pack_fixture("darwin-quickjs-custom-kit", true);
-            assert_eq!(
-                fs::read_to_string(fixture.kit.join("link.log")).expect("read linker log"),
-                "bare\npayload\n"
-            );
-            assert!(fixture.link_cache().join("thinpack-rt").is_file());
-            let installed = fixture.cli.with_file_name("link-kit");
-            if relocate {
-                fs::rename(&fixture.kit, fixture.kit.with_file_name("relocated-kit"))
-                    .expect("relocate the custom kit");
-                write_fake_darwin_kit(
-                    &installed,
-                    &fixture.kit_id,
-                    &darwin_ambient_capabilities(),
-                    fixture.capabilities_hash,
-                );
-            } else {
-                fs::remove_dir_all(&fixture.kit).expect("remove the custom kit");
-            }
-            fixture.assert_warm_cache();
-            assert!(
-                !installed.join("link.log").exists(),
-                "warm-cache relinked a runtime already cached by the custom kit"
-            );
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
     fn invalid_darwin_kit_does_not_invoke_its_linker() {
         let directory = TempDir::new("darwin-invalid-kit");
         let entry = directory.path().join("main.cjs");
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
-        let kit = directory.path().join("invalid-kit");
+        let kit = directory.path().join("link-kit");
         write_fake_darwin_kit_for_target(
             &kit,
             &"e".repeat(64),
@@ -2582,7 +2382,7 @@ module.exports = function loadSystemModule(networkEnabled) {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &["--link-kit", kit.to_str().expect("kit path is UTF-8")],
+            &[],
         );
         assert!(
             !result.status.success(),
@@ -2600,10 +2400,10 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
-    fn explicit_link_kit_backend_must_match_request() {
-        let directory = TempDir::new("explicit-link-kit-backend");
+    fn adjacent_link_kit_backend_must_match_request() {
+        let directory = TempDir::new("adjacent-link-kit-backend");
         let entry = directory.path().join("main.js");
-        let kit = fake_link_kit(
+        fake_link_kit(
             &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
@@ -2615,8 +2415,6 @@ module.exports = function loadSystemModule(networkEnabled) {
             directory.path(),
             &entry,
             &[
-                "--link-kit",
-                kit.to_str().expect("link-kit path is UTF-8"),
                 "--backend",
                 "jsc",
                 "--output",
@@ -2698,13 +2496,40 @@ module.exports = function loadSystemModule(networkEnabled) {
                 &warm_log,
                 &[packed_arg],
             );
-            assert!(!result.status.success(), "selected {name} runtime");
             assert!(
-                String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"),
-                "unexpected {name} error: {}",
+                result.status.success(),
+                "default adjacent kit did not replace {name}: {}",
                 String::from_utf8_lossy(&result.stderr)
             );
-            assert!(!warm_log.exists(), "ran a cached runtime with {name}");
+            assert!(
+                fs::read_to_string(&warm_log)
+                    .expect("read warm-cache runtime log")
+                    .contains("--warm-cache"),
+                "fallback runtime did not warm after rejecting {name}"
+            );
+            let repaired = fs::read_to_string(path).expect("read rebuilt cache runtime");
+            assert!(
+                repaired.contains(&format!("version {}", manifest.template.version)),
+                "cache kept the wrong version after rejecting {name}"
+            );
+            assert!(
+                repaired.contains(&format!("backend {}", manifest.template.backend.name())),
+                "cache kept the wrong backend after rejecting {name}"
+            );
+            assert!(
+                repaired.contains(&format!("capabilities-hash 0x{expected_hash:016x}")),
+                "cache kept the wrong capability hash after rejecting {name}"
+            );
+            assert!(
+                repaired.contains(&format!("template-api {}", thinpack_pack::TEMPLATE_API)),
+                "cache kept the wrong template API after rejecting {name}"
+            );
+            if omit_crypto {
+                assert!(
+                    repaired.contains("printf 'module crypto\\n'"),
+                    "cache kept the runtime without its required crypto capability"
+                );
+            }
         }
     }
 
@@ -2738,28 +2563,41 @@ module.exports = function loadSystemModule(networkEnabled) {
             &[packed_arg],
         );
         assert!(
-            !result.status.success(),
-            "used a runtime cached under another hash"
-        );
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"),
-            "unexpected exact-hash error: {}",
+            result.status.success(),
+            "default adjacent kit did not rebuild the exact-hash runtime: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        assert!(warm_log.exists(), "default adjacent runtime did not warm");
+        let rebuilt = fs::read_to_string(&exact).expect("read exact-hash runtime");
         assert!(
-            !warm_log.exists(),
-            "ran a runtime cached under another hash"
+            rebuilt.contains(&format!("capabilities-hash 0x{expected_hash:016x}")),
+            "rebuilt cache runtime has the wrong capabilities hash"
         );
+        assert!(wrong_path.exists(), "wrong-hash cache entry was removed");
     }
 
     #[test]
-    fn warm_cache_uses_the_selected_runtime_and_explicit_kits_use_their_own_cache() {
+    fn warm_cache_prefers_matching_cache_then_uses_the_adjacent_kit() {
         let fixture = packed_runtime_fixture(
             "warm-cache-selected-kit",
             "a",
             "require('node:fs').writeFileSync('app-ran', 'yes');\n",
         );
         let packed_arg = fixture.packed.to_str().expect("packed path is UTF-8");
+        let manifest = thinpack_pack::read_manifest_from_executable(&fixture.packed)
+            .expect("read packed manifest")
+            .expect("packed artifact manifest");
+        let selected = selected_runtime_path(
+            &fixture.cache,
+            &fixture.kit_id,
+            manifest.template.capabilities_hash,
+        );
+        assert!(
+            selected.is_file(),
+            "fixture did not seed the matching runtime"
+        );
+        let link_log = fixture.directory.path().join("link-kit/link.log");
+        let links_before_warm = fs::read_to_string(&link_log).unwrap_or_default();
         let default_log = fixture.directory.path().join("warm-default.log");
         let default = run_warm(
             &fixture.cli,
@@ -2777,67 +2615,43 @@ module.exports = function loadSystemModule(networkEnabled) {
             fs::read_to_string(default_log).expect("read default warm log"),
             format!("--warm-cache\n{packed_arg}\n")
         );
+        assert_eq!(
+            fs::read_to_string(&link_log).unwrap_or_default(),
+            links_before_warm,
+            "warm-cache did not use the matching cached runtime first"
+        );
         assert!(
             !fixture.directory.path().join("app-ran").exists(),
             "warm-cache ran the artifact"
         );
 
-        let manifest = thinpack_pack::read_manifest_from_executable(&fixture.packed)
-            .expect("read packed manifest")
-            .expect("packed artifact manifest");
-        let capabilities = manifest
-            .capabilities
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let other_id = "b".repeat(64);
-        let other_kit = fixture.directory.path().join("other-kit");
-        write_fake_link_kit(
-            &other_kit,
-            &other_id,
-            &manifest.template.version,
-            manifest.template.backend.name(),
-            &capabilities,
-            true,
-        );
-        let explicit_log = fixture.directory.path().join("warm-explicit.log");
-        let explicit = run_warm(
+        fs::remove_file(&selected).expect("remove matching cached runtime");
+        let fallback_log = fixture.directory.path().join("warm-fallback.log");
+        let fallback = run_warm(
             &fixture.cli,
             fixture.directory.path(),
             &fixture.cache,
-            &explicit_log,
-            &[
-                "--link-kit",
-                other_kit.to_str().expect("other kit path is UTF-8"),
-                packed_arg,
-            ],
+            &fallback_log,
+            &[packed_arg],
         );
         assert!(
-            explicit.status.success(),
-            "explicit warm failed:\n{}",
-            String::from_utf8_lossy(&explicit.stderr)
+            fallback.status.success(),
+            "fallback warm failed:\n{}",
+            String::from_utf8_lossy(&fallback.stderr)
         );
         assert_eq!(
-            fs::read_to_string(explicit_log).expect("read explicit warm log"),
+            fs::read_to_string(fallback_log).expect("read fallback warm log"),
             format!("--warm-cache\n{packed_arg}\n")
         );
-        let other_cache = selected_runtime_path(
-            &fixture.cache,
-            &other_id,
-            manifest.template.capabilities_hash,
+        assert!(
+            selected.is_file(),
+            "adjacent kit did not populate the matching cache entry"
         );
         assert!(
-            other_cache.is_file(),
-            "explicit kit did not populate its cache"
-        );
-        assert!(
-            selected_runtime_path(
-                &fixture.cache,
-                &fixture.kit_id,
-                manifest.template.capabilities_hash
-            )
-            .is_file(),
-            "explicit kit replaced another kit's cache entry"
+            fs::read_to_string(&link_log)
+                .unwrap_or_default()
+                .ends_with("bare\n"),
+            "adjacent kit was not used after the matching cache entry was removed"
         );
     }
 
@@ -2855,10 +2669,22 @@ module.exports = function loadSystemModule(networkEnabled) {
         let root = directory.path();
         let entry = root.join("main.js");
         let packed = root.join("packed-app");
-        let kit = root.join("selected-kit");
+        let kit = root.join("link-kit");
         let kit_id = kit_prefix.repeat(64);
-        let capabilities = all_capability_names();
         fs::write(&entry, source).expect("write fixture entry");
+        let listed = run_pack_raw(&cli, root, &entry, &["--list-capabilities"]);
+        assert!(
+            listed.status.success(),
+            "capability listing failed:\n{}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        let listing = String::from_utf8_lossy(&listed.stdout);
+        let capabilities: Vec<_> = listing
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next())
+            .filter_map(|name| thinpack_caps::module(name).map(|module| module.name))
+            .collect();
         write_fake_link_kit(
             &kit,
             &kit_id,
@@ -2868,13 +2694,7 @@ module.exports = function loadSystemModule(networkEnabled) {
             true,
         );
         let output_arg = packed.to_str().expect("packed path is UTF-8");
-        let kit_arg = kit.to_str().expect("kit path is UTF-8");
-        let result = run_pack(
-            &cli,
-            root,
-            &entry,
-            &["--link-kit", kit_arg, "--output", output_arg],
-        );
+        let result = run_pack(&cli, root, &entry, &["--output", output_arg]);
         assert!(
             result.status.success(),
             "fixture pack failed:\n{}",
@@ -2898,9 +2718,9 @@ module.exports = function loadSystemModule(networkEnabled) {
             .join("thinpack-rt")
     }
 
-    fn fake_link_kit(path: &Path, version: &str) -> PathBuf {
+    fn fake_link_kit(path: &Path, version: &str) {
         let capabilities = all_capability_names();
-        fake_link_kit_with(path, version, "quickjs", &capabilities, true)
+        fake_link_kit_with(path, version, "quickjs", &capabilities, true);
     }
 
     fn fake_link_kit_with(
@@ -2909,10 +2729,9 @@ module.exports = function loadSystemModule(networkEnabled) {
         backend: &str,
         capabilities: &[&str],
         template_api: bool,
-    ) -> PathBuf {
+    ) {
         let id = "a".repeat(64);
         write_fake_link_kit(path, &id, version, backend, capabilities, template_api);
-        path.to_path_buf()
     }
 
     fn write_fake_link_kit(
@@ -3057,8 +2876,10 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$output" ] || exit 4
 if [ -n "$payload" ]; then
+  printf 'payload\n' >> "$kit/link.log"
   /bin/cat "$payload" > "$output"
 else
+  printf 'bare\n' >> "$kit/link.log"
   /bin/cp "$kit/runtime-template" "$output"
   /bin/chmod 755 "$output"
 fi
@@ -3142,7 +2963,7 @@ fi
     }
 
     #[cfg(target_os = "macos")]
-    fn quickjs_darwin_pack_fixture(name: &str, custom: bool) -> DarwinPackFixture {
+    fn quickjs_darwin_pack_fixture(name: &str) -> DarwinPackFixture {
         let directory = TempDir::new(name);
         let cli = copy_cli(&directory);
         let root = directory.path();
@@ -3152,14 +2973,11 @@ fi
         let capabilities = darwin_ambient_capabilities();
         let capabilities_hash = thinpack_caps::capabilities_hash(&capabilities);
         let kit_id = "d".repeat(64);
-        let kit = root.join(if custom { "custom-kit" } else { "link-kit" });
+        let kit = root.join("link-kit");
         write_fake_darwin_kit(&kit, &kit_id, &capabilities, capabilities_hash);
 
-        let mut args = vec!["--output", output.to_str().expect("output path is UTF-8")];
-        if custom {
-            args.extend(["--link-kit", kit.to_str().expect("kit path is UTF-8")]);
-        }
-        let result = run_pack_raw(&cli, root, &entry, &args);
+        let output_arg = output.to_str().expect("output path is UTF-8");
+        let result = run_pack_raw(&cli, root, &entry, &["--output", output_arg]);
         assert!(
             result.status.success(),
             "pack failed:\n{}",
@@ -3245,8 +3063,9 @@ fi
     }
 
     fn run_pack(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) -> Output {
-        preseed_selected_runtime(cli, directory, entry, args);
-        run_pack_raw(cli, directory, entry, args)
+        let cli = stage_cli(cli, directory);
+        preseed_selected_runtime(&cli, directory, entry, args);
+        run_pack_raw(&cli, directory, entry, args)
     }
 
     fn run_pack_raw(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) -> Output {
@@ -3261,14 +3080,7 @@ fi
     }
 
     fn preseed_selected_runtime(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) {
-        let Some(kit) = option_value(args, "--link-kit") else {
-            return;
-        };
-        let kit = if kit.is_absolute() {
-            kit.to_path_buf()
-        } else {
-            directory.join(kit)
-        };
+        let kit = cli.with_file_name("link-kit");
         let Ok(manifest_bytes) = fs::read(kit.join("kit.json")) else {
             return;
         };
@@ -3327,12 +3139,6 @@ fi
         );
     }
 
-    fn option_value<'a>(args: &'a [&'a str], option: &str) -> Option<&'a Path> {
-        args.windows(2)
-            .find(|pair| pair[0] == option)
-            .map(|pair| Path::new(pair[1]))
-    }
-
     fn run_cli(cli: &Path, directory: &Path, args: &[&str]) -> Output {
         let mut command = Command::new(cli);
         command.current_dir(directory).args(args);
@@ -3352,16 +3158,25 @@ fi
 
     fn copy_cli(directory: &TempDir) -> PathBuf {
         let source = Path::new(env!("CARGO_BIN_EXE_thinpack"));
-        let destination = directory.path().join("thinpack");
+        stage_cli(source, directory.path())
+    }
+
+    fn stage_cli(source: &Path, directory: &Path) -> PathBuf {
+        let destination = directory.join("thinpack");
+        if source == destination || destination.exists() {
+            return destination;
+        }
         let _guard = EXECUTABLE_FIXTURES
             .lock()
             .expect("lock executable fixtures");
-        fs::copy(source, &destination).expect("copy thinpack CLI into isolated directory");
-        fs::set_permissions(
-            &destination,
-            fs::metadata(source).expect("CLI metadata").permissions(),
-        )
-        .expect("preserve CLI executable permissions");
+        if fs::hard_link(source, &destination).is_err() {
+            fs::copy(source, &destination).expect("stage thinpack CLI into isolated directory");
+            fs::set_permissions(
+                &destination,
+                fs::metadata(source).expect("CLI metadata").permissions(),
+            )
+            .expect("preserve CLI executable permissions");
+        }
         destination
     }
 

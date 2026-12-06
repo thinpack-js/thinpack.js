@@ -16,8 +16,6 @@ runs offline. The output executable is the file to distribute to compatible syst
 CLI caches linked runtimes by kit ID and capability set. On macOS, the linker
 lays out the app data in a Mach-O section and signs the final image.
 
-Use `--link-kit <dir>` with any of these commands to point to another matching kit.
-
 ## Build and verify the release archive
 
 The [Release workflow](../.github/workflows/release.yml) tests one archive per target and

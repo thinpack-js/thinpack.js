@@ -50,14 +50,11 @@ pub(crate) struct Selection {
 }
 
 impl Kit {
-    fn load(directory: Option<&Path>, backend: Option<Backend>) -> Result<Self, Box<dyn Error>> {
+    fn load(backend: Option<Backend>) -> Result<Self, Box<dyn Error>> {
         let target = Target::current().ok_or("link kits do not support this executable target")?;
-        let directory = match directory {
-            Some(path) => path.to_path_buf(),
-            None => std::env::current_exe()?
-                .canonicalize()?
-                .with_file_name("link-kit"),
-        };
+        let directory = std::env::current_exe()?
+            .canonicalize()?
+            .with_file_name("link-kit");
         let root = directory
             .canonicalize()
             .map_err(|error| format!("{}: cannot open link kit: {error}", directory.display()))?;
@@ -189,16 +186,11 @@ impl Selection {
         Ok(())
     }
     pub(crate) fn open(
-        directory: Option<&Path>,
         backend: Option<Backend>,
         required: &[&'static Module],
     ) -> Result<Self, Box<dyn Error>> {
-        Kit::load(directory, backend)
-            .map_err(|error| {
-                format!(
-                    "{error}\nInstall the matching Thinpack distribution or pass --link-kit <dir>."
-                )
-            })?
+        Kit::load(backend)
+            .map_err(|error| format!("{error}\nInstall the matching Thinpack distribution."))?
             .select(required)
     }
 
@@ -265,7 +257,6 @@ pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<I
 
 pub(crate) fn resolve_artifact(
     packed: &Path,
-    directory: Option<&Path>,
     manifest: &thinpack_pack::Manifest,
 ) -> Result<ResolvedTemplate, Box<dyn Error>> {
     let target = &manifest.template;
@@ -278,17 +269,15 @@ pub(crate) fn resolve_artifact(
         .into());
     }
     let root = thinpack_pack::cache_root()?;
-    if directory.is_none() {
-        for path in cached_runtimes(&root, Some(target.capabilities_hash)) {
-            if let Ok(info) = inspect(&path)
-                && info.matches_target(target)
-                && manifest
-                    .capabilities
-                    .iter()
-                    .all(|name| info.capabilities.contains(name))
-            {
-                return Ok(ResolvedTemplate { path, info });
-            }
+    for path in cached_runtimes(&root, Some(target.capabilities_hash)) {
+        if let Ok(info) = inspect(&path)
+            && info.matches_target(target)
+            && manifest
+                .capabilities
+                .iter()
+                .all(|name| info.capabilities.contains(name))
+        {
+            return Ok(ResolvedTemplate { path, info });
         }
     }
     let modules = manifest
@@ -299,7 +288,7 @@ pub(crate) fn resolve_artifact(
                 .ok_or_else(|| format!("artifact requires unknown capability `{name}`"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let selection = Selection::open(directory, Some(target.backend), &modules)?;
+    let selection = Selection::open(Some(target.backend), &modules)?;
     if !selection.info.matches_target(target) {
         return Err(format!(
             "link kit selection has capabilities hash {:016x}; the artifact requires {:016x}",

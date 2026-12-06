@@ -62,27 +62,20 @@ def capabilities(exe, env, cwd):
     return {line.removeprefix("module ") for line in lines if line.startswith("module ")}
 
 
-def capability_listing(cli, entry, env, cwd, link_kit):
-    lines = run(cli, "pack", entry.name, *link_kit, "--list-capabilities", env=env, cwd=cwd).splitlines()
+def capability_listing(cli, entry, env, cwd):
+    lines = run(cli, "pack", entry.name, "--list-capabilities", env=env, cwd=cwd).splitlines()
     return {line.split()[0] for line in lines[1:] if line.strip()}
 
 
 def cached_runtime(cache, expected, version, env, cwd, purpose):
     runtimes = list((cache / "link-kits").glob("*/*/thinpack-rt.exe"))
-    matches = [runtime for runtime in runtimes if capabilities(runtime, env, cwd) == expected]
-    if len(matches) != 1:
-        raise ValueError(f"{purpose}: expected one cached runtime with {sorted(expected)}, got {matches}")
+    if len(runtimes) != 1 or capabilities(runtimes[0], env, cwd) != expected:
+        raise ValueError(f"{purpose}: expected one cached runtime with {sorted(expected)}, got {runtimes}")
     metadata = dict(line.split(maxsplit=1) for line in
-                    run(matches[0], "--template-info", env=env, cwd=cwd).splitlines() if " " in line)
+                    run(runtimes[0], "--template-info", env=env, cwd=cwd).splitlines() if " " in line)
     if metadata.get("version") != version:
         raise ValueError(f"{purpose}: runtime version differs from the release kit: {metadata}")
-    return matches[0]
-
-
-def require_single_cached_runtime(cache, purpose):
-    runtimes = list((cache / "link-kits").glob("*/*/thinpack-rt.exe"))
-    if len(runtimes) != 1:
-        raise ValueError(f"{purpose}: expected one freshly cached runtime, got {runtimes}")
+    return runtimes[0]
 
 
 def check_overlay(runtime, output):
@@ -96,18 +89,18 @@ def check_overlay(runtime, output):
         raise ValueError(f"{output}: expected the selected PE with a Thinpack payload overlay")
 
 
-def pack_case(cli, case, env, filename, source, required, excluded, assets=(), link_kit=()):
+def pack_case(cli, case, env, filename, source, required, excluded, assets=()):
     entry = case / filename
     entry.write_text(source, encoding="utf-8")
     output = entry.with_suffix(".exe")
     cache = case / "cold cache"
     env = {**env, "THINPACK_CACHE": str(cache)}
     expected = {line.split()[0] for line in
-                run(cli, "pack", entry.name, *link_kit, "--list-capabilities", *assets,
+                run(cli, "pack", entry.name, "--list-capabilities", *assets,
                     env=env, cwd=case).splitlines()[1:]}
     if cache.exists():
         raise ValueError(f"{filename}: capability listing created the pack cache")
-    print(run(cli, "pack", entry.name, *link_kit, *assets, "-o", output,
+    print(run(cli, "pack", entry.name, *assets, "-o", output,
               env=env, cwd=case), end="", flush=True)
     [runtime] = (cache / "link-kits").glob("*/*/thinpack-rt.exe")
     selected = capabilities(runtime, env, case)
@@ -119,20 +112,20 @@ def pack_case(cli, case, env, filename, source, required, excluded, assets=(), l
     return runtime, output
 
 
-def retired_template_rejection(cli, mode, link_kit, entry, packed, env):
-    rejected_output = mode / "retired-template.exe"
-    commands = [
-        ([cli, "pack", entry.name, *link_kit, "--template", "retired-runtime.exe", "-o", rejected_output],
-         rejected_output),
-        ([cli, "run", entry.name, *link_kit, "--template", "retired-runtime.exe"], None),
-        ([cli, "warm-cache", packed, *link_kit, "--template", "retired-runtime.exe"], None),
-    ]
-    for args, created_output in commands:
-        result = sp.run(args, cwd=mode, env=env, capture_output=True, text=True, timeout=180)
-        if result.returncode != 2 or "unknown option `--template`" not in result.stderr:
-            raise ValueError(f"expected retired --template rejection, got exit {result.returncode}: {result.stderr}")
-        if created_output is not None and created_output.exists():
-            raise ValueError(f"retired --template command created {created_output}")
+def retired_option_rejection(cli, mode, entry, packed, env):
+    rejected_output = mode / "rejected.exe"
+    for flag in ("--template", "--link-kit"):
+        commands = [
+            [cli, "pack", entry.name, flag, "unused", "-o", rejected_output],
+            [cli, "run", entry.name, flag, "unused"],
+            [cli, "warm-cache", packed, flag, "unused"],
+        ]
+        for args in commands:
+            result = sp.run(args, cwd=mode, env=env, capture_output=True, text=True, timeout=180)
+            if result.returncode != 2 or f"unknown option `{flag}`" not in result.stderr:
+                raise ValueError(f"expected retired {flag} rejection, got exit {result.returncode}: {result.stderr}")
+        if rejected_output.exists():
+            raise ValueError(f"retired {flag} command created {rejected_output}")
 
 
 def accept_windows_examples(cli, mode, env, readobj, system, empty):
@@ -165,16 +158,15 @@ def accept_windows_examples(cli, mode, env, readobj, system, empty):
     print("PASS packed Windows examples", flush=True)
 
 
-def accept_windows_run(cli, mode, env, link_kit, version):
+def accept_windows_run(cli, mode, env, version):
     entry = mode / "loose-run.cjs"
     entry.write_text("console.log('loose run')\n", encoding="utf-8")
     cache = mode / "run cache"
     run_env = {**env, "THINPACK_CACHE": str(cache)}
-    expected = capability_listing(cli, entry, run_env, mode, link_kit)
-    if run(cli, "run", entry.name, *link_kit, env=run_env, cwd=mode).strip() != "loose run":
+    expected = capability_listing(cli, entry, run_env, mode)
+    if run(cli, "run", entry.name, env=run_env, cwd=mode).strip() != "loose run":
         raise ValueError("thinpack run did not execute the loose source")
     cached_runtime(cache, expected, version, run_env, mode, "loose run")
-    require_single_cached_runtime(cache, "loose run")
 
 
 def require_rejection(cli, entry, env, diagnostic):
@@ -235,12 +227,6 @@ def accept(distribution, work, readobj, seed_size=None):
     shutil.copytree(source_kit, kit)
     cli = detached / "thinpack.exe"
     shutil.copyfile(distribution / cli.name, cli)
-    explicit_home = work / "explicit distribution"
-    explicit_home.mkdir()
-    explicit_cli = explicit_home / cli.name
-    shutil.copy2(cli, explicit_cli)
-    explicit_kit = work / "explicit kit"
-    shutil.copytree(source_kit, explicit_kit)
     check_pe(readobj, cli, system)
     bin_files = sorted((kit / "bin").iterdir())
     if {path.name.lower() for path in bin_files} != LINKER_DLLS | {"ld.lld.exe"}:
@@ -248,14 +234,6 @@ def accept(distribution, work, readobj, seed_size=None):
     for path in bin_files:
         check_pe(readobj, path, system, LINKER_DLLS)
 
-    default_mode = work / "default mode"
-    default_mode.mkdir()
-    explicit_mode = work / "explicit mode"
-    explicit_mode.mkdir()
-    link_modes = [
-        ("default", cli, [], default_mode),
-        ("explicit", explicit_cli, ["--link-kit", str(explicit_kit)], explicit_mode),
-    ]
     version = manifest["version"]
 
     # Keep the original full artifact smoke alongside the general release flow.
@@ -273,60 +251,54 @@ def accept(distribution, work, readobj, seed_size=None):
     if "answer: 42" not in greeting or microtask != "microtask completed":
         raise ValueError("hello failed to print the answer and drain its microtask")
 
-    artifacts = [hello_exe]
-    for name, mode_cli, link_kit, mode in link_modes:
-        mode_env = {**env, "THINPACK_CACHE": str(mode / "base cache")}
-        accept_windows_run(mode_cli, mode, mode_env, link_kit, version)
-        if name == "default":
-            examples = mode / "examples"
-            examples.mkdir()
-            accept_windows_examples(mode_cli, examples, mode_env, readobj, system, empty)
+    accept_windows_run(cli, work, env, version)
+    examples = work / "examples"
+    examples.mkdir()
+    accept_windows_examples(cli, examples, env, readobj, system, empty)
 
-        app = mode / "app case"
-        app.mkdir()
-        (app / "message.txt").write_bytes(b"from fs")
-        (app / "asset.bin").write_bytes(b"from SEA")
-        app_runtime, app_exe = pack_case(
-            mode_cli, app, mode_env, "app.cjs", APP, {"fs", "sea", "sqlite"}, {"inspector"},
-            ("--asset", "seed=asset.bin"), link_kit,
-        )
-        if not capabilities(app_runtime, mode_env, app) <= set(manifest["modules"]):
-            raise ValueError(f"{name}: selected app runtime exceeds the kit capability manifest")
-        app_imports = check_pe(readobj, app_runtime, system)
-        (app / "message.txt").unlink()
-        (app / "asset.bin").unlink()
-        app_exe = standalone(app_exe)
+    app = work / "app case"
+    app.mkdir()
+    (app / "message.txt").write_bytes(b"from fs")
+    (app / "asset.bin").write_bytes(b"from SEA")
+    app_runtime, app_exe = pack_case(
+        cli, app, env, "app.cjs", APP, {"fs", "sea", "sqlite"}, {"inspector"},
+        ("--asset", "seed=asset.bin"),
+    )
+    if not capabilities(app_runtime, env, app) <= set(manifest["modules"]):
+        raise ValueError("selected app runtime exceeds the kit capability manifest")
+    app_imports = check_pe(readobj, app_runtime, system)
+    (app / "message.txt").unlink()
+    (app / "asset.bin").unlink()
+    app_exe = standalone(app_exe)
 
-        marker = app / "app executed.marker"
-        warm_env = {**mode_env, "THINPACK_CACHE": str(app / "warm cache"),
-                    "THINPACK_APP_MARKER": str(marker)}
-        warm_result = run(mode_cli, "warm-cache", app_exe, *link_kit, env=warm_env, cwd=empty)
-        if not warm_result.startswith("warmed "):
-            raise ValueError(f"{name}: warm-cache did not report completion: {warm_result!r}")
-        if marker.exists() or "from fs" in warm_result or "from SEA" in warm_result:
-            raise ValueError(f"{name}: warm-cache executed the packed app")
-        bytecode = app / "warm cache" / "bytecode"
-        if not bytecode.is_dir() or not any(path.is_file() for path in bytecode.rglob("*")):
-            raise ValueError(f"{name}: cold QuickJS warm-cache did not create bytecode cache files")
-        warm_runtime = cached_runtime(app / "warm cache", capabilities(app_runtime, mode_env, app),
-                                      version, warm_env, empty, f"{name} warm-cache")
-        require_single_cached_runtime(app / "warm cache", f"{name} warm-cache")
-        warm_imports = check_pe(readobj, warm_runtime, system)
-        if warm_imports != app_imports:
-            raise ValueError(f"{name}: warm-cache linked different PE imports from pack")
+    marker = app / "app executed.marker"
+    warm_env = {**env, "THINPACK_CACHE": str(app / "warm cache"),
+                "THINPACK_APP_MARKER": str(marker)}
+    warm_result = run(cli, "warm-cache", app_exe, env=warm_env, cwd=empty)
+    if not warm_result.startswith("warmed "):
+        raise ValueError(f"warm-cache did not report completion: {warm_result!r}")
+    if marker.exists() or "from fs" in warm_result or "from SEA" in warm_result:
+        raise ValueError("warm-cache executed the packed app")
+    bytecode = app / "warm cache" / "bytecode"
+    if not bytecode.is_dir() or not any(path.is_file() for path in bytecode.rglob("*")):
+        raise ValueError("cold QuickJS warm-cache did not create bytecode cache files")
+    warm_runtime = cached_runtime(app / "warm cache", capabilities(app_runtime, env, app),
+                                  version, warm_env, empty, "warm-cache")
+    warm_imports = check_pe(readobj, warm_runtime, system)
+    if warm_imports != app_imports:
+        raise ValueError("warm-cache linked different PE imports from pack")
 
-        if json.loads(run(app_exe, env=warm_env, cwd=empty)) != {
-                "answer": 42, "file": "from fs", "asset": "from SEA"} or not marker.is_file():
-            raise ValueError(f"{name}: packed app did not preserve FS, SEA, and SQLite behavior")
-        if check_pe(readobj, app_exe, system) != app_imports:
-            raise ValueError(f"{app_exe}: packing changed PE imports")
-        artifacts.append(app_exe)
+    if json.loads(run(app_exe, env=warm_env, cwd=empty)) != {
+            "answer": 42, "file": "from fs", "asset": "from SEA"} or not marker.is_file():
+        raise ValueError("packed app did not preserve FS, SEA, and SQLite behavior")
+    if check_pe(readobj, app_exe, system) != app_imports:
+        raise ValueError(f"{app_exe}: packing changed PE imports")
 
-        retired_entry = mode / "retired-entry.cjs"
-        retired_entry.write_text("console.log('never run')\n", encoding="utf-8")
-        retired_template_rejection(mode_cli, mode, link_kit, retired_entry, app_exe, mode_env)
+    retired_entry = work / "retired-entry.cjs"
+    retired_entry.write_text("console.log('never run')\n", encoding="utf-8")
+    retired_option_rejection(cli, work, retired_entry, app_exe, env)
 
-    for artifact in artifacts:
+    for artifact in (hello_exe, app_exe):
         if seed_size is not None and artifact.stat().st_size >= seed_size:
             raise ValueError(f"{artifact}: packed PE is at least as large as the private all-module seed")
     if check_pe(readobj, hello_exe, system) != hello_imports:

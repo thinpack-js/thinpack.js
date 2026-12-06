@@ -6,7 +6,6 @@ use thinpack_pack::Backend;
 pub(crate) struct Options {
     pub entry: Option<PathBuf>,
     pub output: Option<PathBuf>,
-    pub link_kit: Option<PathBuf>,
     pub assets: Vec<AssetInput>,
     pub with: Vec<String>,
     pub without: Vec<String>,
@@ -37,7 +36,6 @@ pub(crate) struct Parsed {
 
 pub(crate) struct WarmOptions {
     pub packed: Option<PathBuf>,
-    pub link_kit: Option<PathBuf>,
     pub help: bool,
 }
 
@@ -60,7 +58,6 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
             "-o" | "--output" if pack => {
                 options.output = Some(PathBuf::from(value(&mut args, &arg)?));
             }
-            "--link-kit" => options.link_kit = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--asset" if pack => options.assets.push(parse_asset(&value(&mut args, &arg)?)?),
             "--with" => options
                 .with
@@ -118,13 +115,10 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
 
 pub(crate) fn parse_warm_cache(args: Vec<String>) -> Result<WarmOptions, Usage> {
     let mut packed = None;
-    let mut link_kit = None;
     let mut help = false;
-    let mut args = args.into_iter();
 
-    while let Some(arg) = args.next() {
+    for arg in args {
         match arg.as_str() {
-            "--link-kit" => link_kit = Some(PathBuf::from(value(&mut args, &arg)?)),
             "-h" | "--help" => help = true,
             other if other.starts_with('-') => {
                 return Err(Usage(format!("unknown option `{other}`")));
@@ -141,11 +135,7 @@ pub(crate) fn parse_warm_cache(args: Vec<String>) -> Result<WarmOptions, Usage> 
     if !help && packed.is_none() {
         return Err(Usage("missing packed executable".to_owned()));
     }
-    Ok(WarmOptions {
-        packed,
-        link_kit,
-        help,
-    })
+    Ok(WarmOptions { packed, help })
 }
 
 fn parse_asset(value: &str) -> Result<AssetInput, Usage> {

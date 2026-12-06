@@ -56,7 +56,7 @@ pub(crate) fn warm_cache_command(args: Vec<String>) -> Result<i32, Box<dyn Error
     let packed = parsed.packed.expect("warm-cache checks for a packed path");
     let manifest = thinpack_pack::read_manifest_from_executable(&packed)?
         .ok_or_else(|| format!("{} is not a packed executable", packed.display()))?;
-    let template = link_kit::resolve_artifact(&packed, parsed.link_kit.as_deref(), &manifest)?;
+    let template = link_kit::resolve_artifact(&packed, &manifest)?;
     let status = std::process::Command::new(&template.path)
         .arg("--warm-cache")
         .arg(&packed)
@@ -73,12 +73,8 @@ pub(crate) fn run_command(args: Vec<String>) -> Result<i32, Box<dyn Error>> {
     }
     let options = parsed.options;
     let analyzed = analyze_entry(&options, false)?;
-    let template = Selection::open(
-        options.link_kit.as_deref(),
-        options.backend,
-        &analyzed.capabilities,
-    )?
-    .resolve(&thinpack_pack::cache_root()?)?;
+    let template = Selection::open(options.backend, &analyzed.capabilities)?
+        .resolve(&thinpack_pack::cache_root()?)?;
     let status = std::process::Command::new(&template.path)
         .arg(&analyzed.entry)
         .args(&parsed.rest)
