@@ -2,7 +2,7 @@
 
 [English quick start](../README.md) · [简体中文](../README.zh-CN.md) · [Usage and runtime reference](reference.md)
 
-## Runtime template size
+## Runtime binary size
 
 Small profile, stripped, on Linux x86_64. `gzip -9` is the same file after maximum
 compression: the transfer size, not a format the runtime executes.
@@ -11,7 +11,7 @@ compression: the transfer size, not a format the runtime executes.
 | --- | ---: | ---: |
 | QuickJS | 5,451,616 B (5.20 MiB), gzip 2,323,704 B (2.22 MiB) | 12,169,792 B (11.61 MiB), gzip 5,776,622 B (5.51 MiB) |
 
-The table covers maintainer-built templates. The Node.js sources are embedded with
+The table covers maintainer-built runtime binaries. The Node.js sources are embedded with
 Brotli compression (`thinpack_js::js!`). Use `cargo xtask size <executable>...` to
 measure an existing release runtime or packed app.
 

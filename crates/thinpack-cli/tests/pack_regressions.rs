@@ -23,89 +23,27 @@ mod unix {
     static EXECUTABLE_FIXTURES: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn packing_over_existing_files_and_template_aliases_preserves_artifact_bytes() {
-        let directory = TempDir::new("artifact-output-paths");
-        let root = directory.path();
-        let entry = root.join("main.js");
-        fs::write(&entry, "console.log('hello');").unwrap();
-        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
-        let pack = |template: &Path, output: &Path| {
-            let result = run_pack(
-                cli,
-                root,
-                &entry,
-                &[
-                    "--template",
-                    template.to_str().unwrap(),
-                    "-o",
-                    output.to_str().unwrap(),
-                ],
-            );
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            fs::read(output).unwrap()
-        };
-
-        let template = fake_template(&root.join("runtime"), env!("CARGO_PKG_VERSION"));
-        let original = fs::read(&template).unwrap();
-        let expected = pack(&template, &root.join("reference"));
-        let existing = root.join("existing");
-        fs::write(&existing, vec![0; expected.len() + 4096]).unwrap();
-        assert_eq!(pack(&template, &existing), expected);
-
-        for alias in ["same", "hard", "sym"] {
-            let template = fake_template(
-                &root.join(format!("runtime-{alias}")),
-                env!("CARGO_PKG_VERSION"),
-            );
-            let output = root.join(alias);
-            let output = match alias {
-                "hard" => {
-                    fs::hard_link(&template, &output).unwrap();
-                    output
-                }
-                "sym" => {
-                    std::os::unix::fs::symlink(&template, &output).unwrap();
-                    output
-                }
-                _ => template.clone(),
-            };
-            assert_eq!(pack(&template, &output), expected, "{alias}");
-            assert_eq!(fs::read(&template).unwrap(), expected, "{alias}");
-            if alias == "sym" {
-                assert_eq!(fs::read_link(&output).unwrap(), template);
-            }
-        }
-        assert_eq!(fs::read(&template).unwrap(), original);
-    }
-
-    #[test]
     fn cjs_top_level_return_can_be_packed() {
         let directory = TempDir::new("cjs-top-level-return");
         let entry = directory.path().join("main.cjs");
         let output = directory.path().join("packed-app");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
-        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
         let source = "return;\nmodule.exports = 'after return';\n";
         fs::write(&entry, source).expect("write CJS entry");
-
-        let mut command = Command::new(cli);
-        command
-            .current_dir(directory.path())
-            .env("THINPACK_CACHE", directory.path().join("cache"))
-            .args(["pack"])
-            .arg(&entry)
-            .arg("--template")
-            .arg(&template)
-            .arg("--output")
-            .arg(&output);
-        let result = run_with_timeout(&mut command);
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            directory.path(),
+            &entry,
+            &[
+                "--link-kit",
+                kit.to_str().expect("kit path is UTF-8"),
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
         assert!(
             result.status.success(),
             "pack failed:\n{}",
@@ -211,8 +149,8 @@ mod unix {
         fs::write(dependency.join("index.js"), "module.exports = 1;\n")
             .expect("write hoisted module");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -221,8 +159,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -257,8 +195,8 @@ mod unix {
         fs::write(dependency.join("index.js"), "module.exports = 1;\n")
             .expect("write hoisted module");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -267,8 +205,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -320,8 +258,8 @@ mod unix {
         fs::write(dependency.join("index.js"), "module.exports = 1;\n")
             .expect("write hoisted module");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -330,8 +268,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -382,8 +320,8 @@ mod unix {
         .expect("write entry");
         let tool = b"#!/usr/bin/env bash\nset -e\necho never-run\n";
         fs::write(directory.path().join("tool"), tool).expect("write shell asset");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -393,8 +331,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -436,8 +374,8 @@ mod unix {
             "#!/usr/bin/env bash\nset -e\necho never-run\n",
         )
         .expect("write shell asset");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -447,8 +385,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -472,8 +410,8 @@ mod unix {
         .expect("write package manifest");
         let entry = directory.path().join("main.cjs");
         fs::write(&entry, "console.log(require.resolve('./missing.js'));\n").expect("write entry");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -483,8 +421,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -551,8 +489,8 @@ mod unix {
                 "module.exports = 'needed';\n",
             )
             .expect("write needed target");
-            let template = fake_template(
-                &directory.path().join("thinpack-rt"),
+            let kit = fake_link_kit(
+                &directory.path().join("link-kit"),
                 env!("CARGO_PKG_VERSION"),
             );
             let output = directory.path().join("packed-app");
@@ -562,8 +500,8 @@ mod unix {
                 &entry,
                 &[
                     "--strict",
-                    "--template",
-                    template.to_str().expect("template path is UTF-8"),
+                    "--link-kit",
+                    kit.to_str().expect("link-kit path is UTF-8"),
                     "--output",
                     output.to_str().expect("output path is UTF-8"),
                 ],
@@ -589,18 +527,15 @@ mod unix {
             "try { throw new Error('config'); } catch { const pkg = require('missing-peer/package.json'); console.log(pkg.version); }\n",
         )
         .expect("write entry");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let result = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
-            ],
+            &["--link-kit", kit.to_str().expect("link-kit path is UTF-8")],
         );
         assert!(
             result.status.success(),
@@ -618,10 +553,7 @@ mod unix {
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             directory.path(),
             &entry,
-            &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
-            ],
+            &["--link-kit", kit.to_str().expect("link-kit path is UTF-8")],
         );
         assert!(
             !result.status.success(),
@@ -661,8 +593,8 @@ mod unix {
             .expect("write unselected bin");
         fs::write(package.join("unused.js"), "module.exports = 0;\n")
             .expect("write unused package file");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -672,8 +604,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -733,8 +665,8 @@ mod unix {
         .expect("write dependency manifest");
         fs::write(package.join("bin/tool.js"), "module.exports = 42;\n")
             .expect("write declared bin");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -744,8 +676,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -780,8 +712,8 @@ mod unix {
         fs::write(&entry, "export const answer = 42;\nconsole.log(answer);\n")
             .expect("write ESM entry without a package type");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -790,8 +722,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -851,8 +783,8 @@ mod unix {
             "declare const installed: number;\n",
         )
         .expect("write installed declaration file");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -862,8 +794,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
                 "--include",
@@ -986,8 +918,8 @@ mod unix {
             "export const greet = (name: string): string => `hello ${name}`;\n",
         )
         .expect("write dependency source");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -997,8 +929,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1044,8 +976,8 @@ mod unix {
         let directory = TempDir::new("allow-missing");
         let entry = directory.path().join("main.js");
         fs::write(&entry, "require('spdy');\n").expect("write entry requiring a missing package");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1055,8 +987,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1068,8 +1000,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
                 "--allow-missing",
@@ -1116,8 +1048,8 @@ mod unix {
             "import 'optional-package-not-installed';\n",
         )
         .expect("write feature with a missing static dependency");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1127,8 +1059,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1176,8 +1108,8 @@ mod unix {
         .expect("write entry reading a sibling asset");
         fs::write(directory.path().join("data.css"), "body {}\n").expect("write the asset");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1186,8 +1118,8 @@ mod unix {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1240,8 +1172,8 @@ read(aliased, 'utf8');
         fs::write(cases.join("direct.json"), "{\"direct\":true}\n").expect("write direct asset");
         fs::write(cases.join("aliased.json"), "{\"aliased\":true}\n").expect("write aliased asset");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1250,8 +1182,8 @@ read(aliased, 'utf8');
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1328,8 +1260,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write the malformed decoy");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1341,8 +1273,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
                 "--strict",
                 "--include",
                 "control.mjs",
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1420,8 +1352,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write a non-matching sibling");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1430,8 +1362,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1483,8 +1415,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         .expect("write entry reading a nested asset");
         fs::write(project.join("nested/public/style.css"), "body {}\n").expect("write the asset");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1493,8 +1425,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             &project,
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1557,8 +1489,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write a module in the second scanned directory");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1567,8 +1499,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1628,8 +1560,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         fs::write(package.join("templates/starter/README.md"), "template\n")
             .expect("write the template readme");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1638,8 +1570,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             &project,
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1704,8 +1636,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write the plugin module");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1714,8 +1646,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             &project,
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1759,8 +1691,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         fs::write(project.join("lib/formatters/notes.txt"), "not a module\n")
             .expect("write unrelated file");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1769,8 +1701,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             &project,
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1829,8 +1761,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write the outside module");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1839,8 +1771,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             &project,
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1898,8 +1830,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             fs::write(project.join(path), source).expect("write fixture file");
         }
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1908,8 +1840,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             &project,
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -1970,8 +1902,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write default target");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -1980,8 +1912,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
                 "--conditions",
@@ -2039,8 +1971,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         std::os::unix::fs::symlink(&package, project.join("node_modules/linked"))
             .expect("link the package into node_modules");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -2049,8 +1981,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -2096,8 +2028,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         )
         .expect("write main module");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -2106,8 +2038,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -2146,8 +2078,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             .expect("write nested manifest");
         fs::write(nested.join("x.js"), "export const x = 1;\n").expect("write ESM module");
 
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -2156,8 +2088,8 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -2417,12 +2349,12 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
-    fn pack_output_stays_quiet_with_an_explicit_template() {
+    fn pack_output_stays_quiet_with_an_explicit_link_kit() {
         let directory = TempDir::new("pack-output");
         let entry = directory.path().join("main.js");
         let output = directory.path().join("packed-app");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
@@ -2432,8 +2364,8 @@ module.exports = function loadSystemModule(networkEnabled) {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--output",
                 output.to_str().expect("output path is UTF-8"),
             ],
@@ -2442,7 +2374,15 @@ module.exports = function loadSystemModule(networkEnabled) {
         let stdout = String::from_utf8_lossy(&result.stdout);
         assert!(stdout.starts_with("packed 1 files, "), "{stdout}");
         assert_eq!(stdout.lines().count(), 1, "{stdout}");
-        assert!(result.stderr.is_empty(), "{result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if cfg!(target_os = "macos") {
+            assert!(
+                stderr.starts_with("thinpack: linking executable for"),
+                "{stderr}"
+            );
+        } else {
+            assert!(stderr.is_empty(), "{result:?}");
+        }
     }
 
     #[test]
@@ -2452,14 +2392,14 @@ module.exports = function loadSystemModule(networkEnabled) {
         let entry = root.join("main.js");
         fs::write(&entry, "module.exports = 1;\n").unwrap();
         fs::write(root.join("asset.bin"), vec![0; 1024 * 1024]).unwrap();
-        let template = fake_template(&root.join("thinpack-rt"), env!("CARGO_PKG_VERSION"));
+        let kit = fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
         let result = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
             root,
             &entry,
             &[
-                "--template",
-                template.to_str().unwrap(),
+                "--link-kit",
+                kit.to_str().unwrap(),
                 "--asset",
                 "large=asset.bin",
                 "-o",
@@ -2472,43 +2412,64 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert_eq!(stdout.lines().count(), 1, "{stdout}");
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(stderr.starts_with("thinpack: compressing "), "{stderr}");
-        assert!(!stderr.contains("linking"), "{stderr}");
+        if cfg!(target_os = "macos") {
+            assert!(
+                stderr.contains("thinpack: linking executable for"),
+                "{stderr}"
+            );
+        } else {
+            assert!(!stderr.contains("linking"), "{stderr}");
+        }
     }
 
     #[test]
-    fn pack_requires_a_kit_unless_a_template_is_explicit() {
-        let directory = TempDir::new("pack-distributed-kit");
+    fn pack_does_not_fall_back_to_a_sibling_runtime() {
+        let directory = TempDir::new("pack-no-sibling-runtime-fallback");
         let root = directory.path();
         let cli = copy_cli(&directory);
         let entry = root.join("main.js");
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
-        fake_template(
+        let modules = all_capability_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let names = modules.iter().map(String::as_str).collect::<Vec<_>>();
+        fake_runtime(
             &cli.with_file_name("thinpack-rt"),
             env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            &modules,
+            thinpack_caps::capabilities_hash(&names),
+            thinpack_pack::TEMPLATE_API,
         );
-        let result = run_pack(&cli, root, &entry, &[]);
+        let result = run_pack_raw(&cli, root, &entry, &[]);
         assert!(!result.status.success(), "{result:?}");
         assert!(String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"));
+    }
 
-        let kit = cli.with_file_name("link-kit");
-        fs::create_dir(&kit).expect("create an incomplete distributed kit");
-
-        let result = run_pack(&cli, root, &entry, &[]);
-        assert!(!result.status.success(), "{result:?}");
-        assert!(String::from_utf8_lossy(&result.stderr).contains("kit.json"));
-
-        let result = run_pack(&cli, root, &entry, &["--link-kit", "missing"]);
-        assert!(!result.status.success(), "{result:?}");
-        assert!(String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"));
-
-        let template = cli.with_file_name("thinpack-rt");
+    #[test]
+    fn template_option_is_rejected() {
+        let directory = TempDir::new("pack-template-option-rejected");
+        let cli = copy_cli(&directory);
+        let entry = directory.path().join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        let legacy_runtime = directory.path().join("thinpack-rt");
+        fs::write(&legacy_runtime, "legacy runtime\n").expect("write legacy runtime");
         let result = run_pack(
             &cli,
-            root,
+            directory.path(),
             &entry,
-            &["--template", template.to_str().unwrap()],
+            &["--template", legacy_runtime.to_str().unwrap()],
         );
-        assert!(result.status.success(), "{result:?}");
+        assert!(
+            !result.status.success(),
+            "accepted the removed --template option"
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("unknown option `--template`"),
+            "unexpected error: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -2527,10 +2488,15 @@ module.exports = function loadSystemModule(networkEnabled) {
 
         let observed = fs::read(fixture.kit.join("observed-payload"))
             .expect("read payload passed to fake linker");
+        let artifact = fs::read(&fixture.output).expect("read fake linker output");
+        let trailer = &artifact[artifact.len() - thinpack_pack::TRAILER_LEN..];
+        let payload_len = u64::from_le_bytes(trailer[..8].try_into().expect("payload length"));
+        assert_eq!(usize::try_from(payload_len).unwrap(), observed.len());
+        let payload_start = artifact.len() - thinpack_pack::TRAILER_LEN - observed.len();
         assert_eq!(
-            fs::read(&fixture.output).expect("read fake linker output"),
+            &artifact[payload_start..payload_start + observed.len()],
             observed,
-            "fake linker output differs from the payload input"
+            "fake linker altered the exact payload"
         );
         let payload = thinpack_pack::Pack::read(&observed).expect("decode payload");
         assert_eq!(payload.manifest.entry, "/app/main.cjs");
@@ -2542,6 +2508,11 @@ module.exports = function loadSystemModule(networkEnabled) {
             payload.manifest.template.backend,
             thinpack_pack::Backend::QuickJs
         );
+        let artifact_pack = thinpack_pack::read_from_executable(&fixture.output)
+            .expect("read fake Mach-O artifact")
+            .expect("trailer-bearing artifact payload");
+        assert_eq!(artifact_pack.manifest.entry, payload.manifest.entry);
+        assert_eq!(artifact_pack.blob, payload.blob);
     }
 
     #[cfg(target_os = "macos")]
@@ -2629,11 +2600,11 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
-    fn explicit_template_backend_must_match_request() {
-        let directory = TempDir::new("explicit-template-backend");
+    fn explicit_link_kit_backend_must_match_request() {
+        let directory = TempDir::new("explicit-link-kit-backend");
         let entry = directory.path().join("main.js");
-        let template = fake_template(
-            &directory.path().join("thinpack-rt"),
+        let kit = fake_link_kit(
+            &directory.path().join("link-kit"),
             env!("CARGO_PKG_VERSION"),
         );
         let output = directory.path().join("packed-app");
@@ -2644,8 +2615,8 @@ module.exports = function loadSystemModule(networkEnabled) {
             directory.path(),
             &entry,
             &[
-                "--template",
-                template.to_str().expect("template path is UTF-8"),
+                "--link-kit",
+                kit.to_str().expect("link-kit path is UTF-8"),
                 "--backend",
                 "jsc",
                 "--output",
@@ -2655,298 +2626,473 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert!(!result.status.success());
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(
-            error.contains("uses the quickjs backend, but --backend jsc was requested"),
+            error.contains("link kit uses quickjs, but --backend jsc was requested"),
             "{error}"
         );
-        assert!(!output.exists(), "wrote a pack from a mismatched template");
+        assert!(!output.exists(), "wrote a pack from a mismatched link kit");
     }
 
     #[test]
-    fn cache_does_not_select_a_template_from_another_version() {
-        let directory = TempDir::new("stale-template-version");
-        // Avoid the CLI's sibling-runtime fallback so only the cache is tested.
-        let cli = copy_cli(&directory);
-        let entry = directory.path().join("main.js");
-        let cache = directory.path().join("cache");
-        let stale = cache
-            .join("templates")
-            .join("0.0.0")
-            .join("quickjs")
-            .join("0000000000000000");
-        fs::create_dir_all(&stale).expect("create stale template cache entry");
-        fs::write(&entry, "module.exports = 1;\n").expect("write app entry");
-        // A full capability list ensures the candidate reaches version matching.
-        fake_template(&stale.join("thinpack-rt"), "0.0.0");
-        let capabilities = thinpack_caps::MODULES
-            .iter()
-            .map(|module| module.name)
-            .collect::<Vec<_>>()
-            .join("\n");
-        fs::write(stale.join("capabilities"), format!("{capabilities}\n"))
-            .expect("write cached capabilities");
+    fn selected_runtime_cache_rejects_mismatched_metadata() {
+        for (name, version, backend, api, hash_delta, omit_crypto) in [
+            (
+                "cache-wrong-version",
+                "0.0.0",
+                "quickjs",
+                thinpack_pack::TEMPLATE_API,
+                0,
+                false,
+            ),
+            (
+                "cache-wrong-api",
+                env!("CARGO_PKG_VERSION"),
+                "quickjs",
+                "legacy",
+                0,
+                false,
+            ),
+            (
+                "cache-wrong-capabilities",
+                env!("CARGO_PKG_VERSION"),
+                "quickjs",
+                thinpack_pack::TEMPLATE_API,
+                1,
+                false,
+            ),
+            (
+                "cache-wrong-backend",
+                env!("CARGO_PKG_VERSION"),
+                "jsc",
+                thinpack_pack::TEMPLATE_API,
+                0,
+                false,
+            ),
+            (
+                "cache-missing-required-capability",
+                env!("CARGO_PKG_VERSION"),
+                "quickjs",
+                thinpack_pack::TEMPLATE_API,
+                0,
+                true,
+            ),
+        ] {
+            let fixture = packed_runtime_fixture(name, "a", "require('node:crypto');\n");
+            let manifest = thinpack_pack::read_manifest_from_executable(&fixture.packed)
+                .expect("read packed manifest")
+                .expect("packed artifact manifest");
+            let expected_hash = manifest.template.capabilities_hash;
+            let path = selected_runtime_path(&fixture.cache, &fixture.kit_id, expected_hash);
+            let mut capabilities = manifest.capabilities;
+            if omit_crypto {
+                capabilities.retain(|name| name != "crypto");
+            }
+            let selected_hash = expected_hash.wrapping_add(hash_delta);
+            fake_runtime(&path, version, backend, &capabilities, selected_hash, api);
 
-        let mut command = Command::new(cli);
-        command
-            .current_dir(directory.path())
-            .env("THINPACK_CACHE", &cache)
-            .args(["run"])
-            .arg(&entry);
-        let result = run_with_timeout(&mut command);
-        assert!(!result.status.success(), "stale template was selected");
-        assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains("no quickjs template covers these capabilities"),
-            "unexpected error: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+            let warm_log = fixture.directory.path().join("warm-cache.log");
+            let packed_arg = fixture.packed.to_str().expect("packed path is UTF-8");
+            let result = run_warm(
+                &fixture.cli,
+                fixture.directory.path(),
+                &fixture.cache,
+                &warm_log,
+                &[packed_arg],
+            );
+            assert!(!result.status.success(), "selected {name} runtime");
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"),
+                "unexpected {name} error: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(!warm_log.exists(), "ran a cached runtime with {name}");
+        }
     }
 
     #[test]
-    fn cache_skips_same_version_runtime_without_template_api_marker() {
-        let directory = TempDir::new("legacy-template-api");
-        let cli = copy_cli(&directory);
-        let entry = directory.path().join("main.js");
-        let cache = directory.path().join("cache");
-        let stale = cache
-            .join("templates")
-            .join(env!("CARGO_PKG_VERSION"))
-            .join("quickjs")
-            .join("0000000000000000");
-        fs::create_dir_all(&stale).expect("create same-version legacy cache entry");
-        fs::write(&entry, "module.exports = 1;\n").expect("write app entry");
-        let capabilities = all_capability_names();
-        fake_template_with(
-            &stale.join("thinpack-rt"),
-            env!("CARGO_PKG_VERSION"),
-            "quickjs",
-            &capabilities,
-            false,
+    fn warm_cache_requires_the_exact_artifact_capabilities_hash() {
+        let fixture = packed_runtime_fixture("warm-cache-exact-hash", "a", "module.exports = 1;\n");
+        let manifest = thinpack_pack::read_manifest_from_executable(&fixture.packed)
+            .expect("read packed manifest")
+            .expect("packed artifact manifest");
+        let expected_hash = manifest.template.capabilities_hash;
+        let exact = selected_runtime_path(&fixture.cache, &fixture.kit_id, expected_hash);
+        fs::remove_file(&exact).expect("remove the exact selected runtime");
+        let wrong_hash = expected_hash.wrapping_add(1);
+        let wrong_path = selected_runtime_path(&fixture.cache, &fixture.kit_id, wrong_hash);
+        fake_runtime(
+            &wrong_path,
+            &manifest.template.version,
+            manifest.template.backend.name(),
+            &manifest.capabilities,
+            expected_hash,
+            thinpack_pack::TEMPLATE_API,
         );
-        write_cached_capabilities(&stale, &capabilities);
 
-        let result = run_entry(&cli, directory.path(), &entry);
-        assert!(!result.status.success(), "legacy runtime was selected");
-        assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains("no quickjs template covers these capabilities"),
-            "unexpected error: {}",
-            String::from_utf8_lossy(&result.stderr)
+        let warm_log = fixture.directory.path().join("warm-cache.log");
+        let packed_arg = fixture.packed.to_str().expect("packed path is UTF-8");
+        let result = run_warm(
+            &fixture.cli,
+            fixture.directory.path(),
+            &fixture.cache,
+            &warm_log,
+            &[packed_arg],
         );
-    }
-
-    #[test]
-    fn cache_metadata_cannot_hide_missing_runtime_capabilities() {
-        let directory = TempDir::new("cache-actual-capabilities");
-        let cli = copy_cli(&directory);
-        let entry = directory.path().join("main.js");
-        let cache = directory.path().join("cache");
-        let cached = cache
-            .join("templates")
-            .join(env!("CARGO_PKG_VERSION"))
-            .join("quickjs")
-            .join("0000000000000000");
-        fs::create_dir_all(&cached).expect("create cache entry");
-        fs::write(&entry, "require('node:crypto');\n").expect("write crypto entry");
-
-        let all = all_capability_names();
-        let actual: Vec<_> = all
-            .iter()
-            .copied()
-            .filter(|name| *name != "crypto")
-            .collect();
-        fake_template_with(
-            &cached.join("thinpack-rt"),
-            env!("CARGO_PKG_VERSION"),
-            "quickjs",
-            &actual,
-            true,
-        );
-        write_cached_capabilities(&cached, &all);
-
-        let result = run_entry(&cli, directory.path(), &entry);
         assert!(
             !result.status.success(),
-            "insufficient cached runtime was selected"
+            "used a runtime cached under another hash"
         );
-        let error = String::from_utf8_lossy(&result.stderr);
         assert!(
-            error.contains("no quickjs template covers these capabilities"),
-            "{error}"
+            String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"),
+            "unexpected exact-hash error: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !warm_log.exists(),
+            "ran a runtime cached under another hash"
         );
     }
 
     #[test]
-    fn warm_cache_uses_the_packed_template_without_running_the_artifact() {
-        let directory = TempDir::new("warm-cache-command");
-        let root = directory.path();
-        let cli = copy_cli(&directory);
-        let entry = root.join("main.js");
-        fs::write(
-            &entry,
+    fn warm_cache_uses_the_selected_runtime_and_explicit_kits_use_their_own_cache() {
+        let fixture = packed_runtime_fixture(
+            "warm-cache-selected-kit",
+            "a",
             "require('node:fs').writeFileSync('app-ran', 'yes');\n",
-        )
-        .expect("write entry");
-        let template = root.join("template-runtime");
-        let all = all_capability_names();
-        fake_template_with(&template, env!("CARGO_PKG_VERSION"), "quickjs", &all, true);
-        let packed = root.join("packed-app");
-        let packed_arg = packed.to_str().expect("packed path is UTF-8");
-        let template_arg = template.to_str().expect("template path is UTF-8");
-        let result = run_pack(
-            &cli,
-            root,
-            &entry,
-            &["--template", template_arg, "--output", packed_arg],
+        );
+        let packed_arg = fixture.packed.to_str().expect("packed path is UTF-8");
+        let default_log = fixture.directory.path().join("warm-default.log");
+        let default = run_warm(
+            &fixture.cli,
+            fixture.directory.path(),
+            &fixture.cache,
+            &default_log,
+            &[packed_arg],
         );
         assert!(
-            result.status.success(),
-            "pack failed:\n{}",
-            String::from_utf8_lossy(&result.stderr)
+            default.status.success(),
+            "default warm failed:\n{}",
+            String::from_utf8_lossy(&default.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(default_log).expect("read default warm log"),
+            format!("--warm-cache\n{packed_arg}\n")
+        );
+        assert!(
+            !fixture.directory.path().join("app-ran").exists(),
+            "warm-cache ran the artifact"
         );
 
-        let cache = root.join("cache");
-        let cached = cache
-            .join("templates")
-            .join(env!("CARGO_PKG_VERSION"))
-            .join("quickjs")
-            .join("0000000000000000");
-        fs::create_dir_all(&cached).expect("create cache entry");
-        fs::copy(&template, cached.join("thinpack-rt")).expect("install cached runtime");
-        write_cached_capabilities(&cached, &all);
-
-        let explicit_log = root.join("warm-explicit.log");
+        let manifest = thinpack_pack::read_manifest_from_executable(&fixture.packed)
+            .expect("read packed manifest")
+            .expect("packed artifact manifest");
+        let capabilities = manifest
+            .capabilities
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let other_id = "b".repeat(64);
+        let other_kit = fixture.directory.path().join("other-kit");
+        write_fake_link_kit(
+            &other_kit,
+            &other_id,
+            &manifest.template.version,
+            manifest.template.backend.name(),
+            &capabilities,
+            true,
+        );
+        let explicit_log = fixture.directory.path().join("warm-explicit.log");
         let explicit = run_warm(
-            &cli,
-            root,
-            &cache,
+            &fixture.cli,
+            fixture.directory.path(),
+            &fixture.cache,
             &explicit_log,
-            &["--template", template_arg, packed_arg],
+            &[
+                "--link-kit",
+                other_kit.to_str().expect("other kit path is UTF-8"),
+                packed_arg,
+            ],
         );
         assert!(
             explicit.status.success(),
             "explicit warm failed:\n{}",
             String::from_utf8_lossy(&explicit.stderr)
         );
-        assert!(
-            String::from_utf8_lossy(&explicit.stdout).contains("warmed 0 modules"),
-            "unexpected warm output: {}",
-            String::from_utf8_lossy(&explicit.stdout)
-        );
         assert_eq!(
-            fs::read_to_string(&explicit_log).expect("read explicit warm log"),
+            fs::read_to_string(explicit_log).expect("read explicit warm log"),
             format!("--warm-cache\n{packed_arg}\n")
         );
-        assert!(!root.join("app-ran").exists(), "warm ran the artifact");
-
-        let cached_log = root.join("warm-cached.log");
-        let cached_result = run_warm(&cli, root, &cache, &cached_log, &[packed_arg]);
-        assert!(
-            cached_result.status.success(),
-            "cached warm failed:\n{}",
-            String::from_utf8_lossy(&cached_result.stderr)
-        );
-        assert_eq!(
-            fs::read_to_string(&cached_log).expect("read cached warm log"),
-            format!("--warm-cache\n{packed_arg}\n")
-        );
-
-        let wrong = root.join("wrong-runtime");
-        fake_template_with(&wrong, env!("CARGO_PKG_VERSION"), "jsc", &all, true);
-        let mismatch_log = root.join("warm-mismatch.log");
-        let mismatch = run_warm(
-            &cli,
-            root,
-            &cache,
-            &mismatch_log,
-            &[
-                "--template",
-                wrong.to_str().expect("wrong path is UTF-8"),
-                packed_arg,
-            ],
+        let other_cache = selected_runtime_path(
+            &fixture.cache,
+            &other_id,
+            manifest.template.capabilities_hash,
         );
         assert!(
-            !mismatch.status.success(),
-            "mismatched template warmed the artifact"
+            other_cache.is_file(),
+            "explicit kit did not populate its cache"
         );
-        let error = String::from_utf8_lossy(&mismatch.stderr);
-        assert!(error.contains("artifact was packed for"), "{error}");
-        assert!(!mismatch_log.exists(), "mismatched template was executed");
+        assert!(
+            selected_runtime_path(
+                &fixture.cache,
+                &fixture.kit_id,
+                manifest.template.capabilities_hash
+            )
+            .is_file(),
+            "explicit kit replaced another kit's cache entry"
+        );
     }
 
-    #[test]
-    fn sibling_template_requires_current_version_and_capabilities() {
-        for (name, version, missing_crypto) in [
-            ("sibling-stale-version", "0.0.0", false),
-            (
-                "sibling-missing-capability",
-                env!("CARGO_PKG_VERSION"),
-                true,
-            ),
-        ] {
-            let directory = TempDir::new(name);
-            let cli = copy_cli(&directory);
-            let entry = directory.path().join("main.js");
-            fs::write(&entry, "require('node:crypto');\n").expect("write crypto entry");
+    struct PackedRuntimeFixture {
+        directory: TempDir,
+        cli: PathBuf,
+        kit_id: String,
+        packed: PathBuf,
+        cache: PathBuf,
+    }
 
-            let all = all_capability_names();
-            let capabilities: Vec<_> = all
-                .iter()
-                .copied()
-                .filter(|capability| !missing_crypto || *capability != "crypto")
-                .collect();
-            fake_template_with(
-                &directory.path().join("thinpack-rt"),
-                version,
-                "quickjs",
-                &capabilities,
-                true,
-            );
-
-            let result = run_entry(&cli, directory.path(), &entry);
-            assert!(
-                !result.status.success(),
-                "invalid sibling template was selected"
-            );
-            let error = String::from_utf8_lossy(&result.stderr);
-            assert!(
-                error.contains("no quickjs template covers these capabilities"),
-                "{error}"
-            );
+    fn packed_runtime_fixture(name: &str, kit_prefix: &str, source: &str) -> PackedRuntimeFixture {
+        let directory = TempDir::new(name);
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        let packed = root.join("packed-app");
+        let kit = root.join("selected-kit");
+        let kit_id = kit_prefix.repeat(64);
+        let capabilities = all_capability_names();
+        fs::write(&entry, source).expect("write fixture entry");
+        write_fake_link_kit(
+            &kit,
+            &kit_id,
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            &capabilities,
+            true,
+        );
+        let output_arg = packed.to_str().expect("packed path is UTF-8");
+        let kit_arg = kit.to_str().expect("kit path is UTF-8");
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &["--link-kit", kit_arg, "--output", output_arg],
+        );
+        assert!(
+            result.status.success(),
+            "fixture pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let cache = root.join("cache");
+        PackedRuntimeFixture {
+            directory,
+            cli,
+            kit_id,
+            packed,
+            cache,
         }
     }
 
-    fn fake_template(path: &Path, version: &str) -> PathBuf {
-        let capabilities = all_capability_names();
-        fake_template_with(path, version, "quickjs", &capabilities, true)
+    fn selected_runtime_path(cache: &Path, kit_id: &str, hash: u64) -> PathBuf {
+        cache
+            .join("link-kits")
+            .join(kit_id)
+            .join(format!("{hash:016x}"))
+            .join("thinpack-rt")
     }
 
-    fn fake_template_with(
+    fn fake_link_kit(path: &Path, version: &str) -> PathBuf {
+        let capabilities = all_capability_names();
+        fake_link_kit_with(path, version, "quickjs", &capabilities, true)
+    }
+
+    fn fake_link_kit_with(
         path: &Path,
         version: &str,
         backend: &str,
         capabilities: &[&str],
         template_api: bool,
     ) -> PathBuf {
+        let id = "a".repeat(64);
+        write_fake_link_kit(path, &id, version, backend, capabilities, template_api);
+        path.to_path_buf()
+    }
+
+    fn write_fake_link_kit(
+        path: &Path,
+        id: &str,
+        version: &str,
+        backend: &str,
+        capabilities: &[&str],
+        template_api: bool,
+    ) {
+        fs::create_dir_all(path.join("bin")).expect("create fake linker directory");
+        fs::write(path.join("link.args"), "").expect("write fake link arguments");
+        let target = current_target();
+        let abi = current_abi();
+        let manifest_modules = all_capability_names()
+            .iter()
+            .map(|module| format!("\"{module}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let api = if template_api {
+            thinpack_pack::TEMPLATE_API
+        } else {
+            "legacy"
+        };
+        let manifest = format!(
+            "{{\n  \"format\": 2,\n  \"target\": \"{target}\",\n  \"abi\": \"{abi}\",\n  \"backend\": \"{backend}\",\n  \"version\": \"{version}\",\n  \"template_api\": \"{api}\",\n  \"id\": \"{id}\",\n  \"modules\": [{manifest_modules}],\n  \"linker\": \"lld\"\n}}\n"
+        );
+        fs::write(path.join("kit.json"), manifest).expect("write fake kit manifest");
+
+        let mut modules = capabilities
+            .iter()
+            .map(|module| (*module).to_owned())
+            .collect::<Vec<_>>();
+        modules.sort_unstable_by_key(|name| {
+            thinpack_caps::module(name)
+                .expect("fake runtime module exists in the capability table")
+                .registration_order
+        });
+        let names = modules.iter().map(String::as_str).collect::<Vec<_>>();
+        let hash = thinpack_caps::capabilities_hash(&names);
+        fake_runtime(
+            &path.join("runtime-template"),
+            version,
+            backend,
+            &modules,
+            hash,
+            api,
+        );
+        write_executable_fixture(&path.join("bin/rust-lld"), &fake_linker_script());
+    }
+
+    fn fake_runtime(
+        path: &Path,
+        version: &str,
+        backend: &str,
+        capabilities: &[String],
+        capabilities_hash: u64,
+        template_api: &str,
+    ) {
         let mut module_output = String::new();
-        for capability in capabilities {
-            writeln!(module_output, "    printf 'module {capability}\\n'")
+        for module in capabilities {
+            writeln!(module_output, "    printf 'module {module}\\n'")
                 .expect("writing to a String cannot fail");
         }
-        let template_api = if template_api {
-            "template-api 1\\n"
-        } else {
-            ""
-        };
+        fs::create_dir_all(path.parent().expect("runtime fixture directory"))
+            .expect("create runtime fixture directory");
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  --template-info)\n    printf 'version {version}\\nbackend {backend}\\n{template_api}capabilities-hash 0x0000000000000000\\n'\n    ;;\n  --capabilities)\n{module_output}    ;;\n  --warm-cache)\n    if [ -z \"$THINPACK_TEST_WARM_LOG\" ]; then exit 2; fi\n    printf '%s\\n' \"$@\" > \"$THINPACK_TEST_WARM_LOG\"\n    printf 'warmed 0 modules\\n'\n    ;;\n  *) exit 2 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  --template-info)\n    printf 'version {version}\\nbackend {backend}\\ntemplate-api {template_api}\\ncapabilities-hash 0x{capabilities_hash:016x}\\n'\n    ;;\n  --capabilities)\n{module_output}    ;;\n  --warm-cache)\n    if [ -z \"$THINPACK_TEST_WARM_LOG\" ]; then exit 2; fi\n    printf '%s\\n' \"$@\" > \"$THINPACK_TEST_WARM_LOG\"\n    printf 'warmed 0 modules\\n'\n    ;;\n  *)\n    if [ -n \"$THINPACK_TEST_RUNTIME_LOG\" ]; then printf '%s\\n' \"$@\" >> \"$THINPACK_TEST_RUNTIME_LOG\"; fi\n    exit 0\n    ;;\nesac\n"
         );
+        write_executable_fixture(path, &script);
+    }
+
+    fn fake_linker_script() -> String {
+        if cfg!(target_os = "macos") {
+            // This trailer lets projection tests inspect the payload; distribution
+            // acceptance still checks the real Mach-O section payload.
+            r#"#!/bin/sh
+set -eu
+kit=${0%/bin/rust-lld}
+payload=
+output=
+codesign=false
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -sectcreate)
+      [ "$2" = "__DATA_CONST" ] && [ "$3" = "__thinpack" ] || exit 3
+      payload=$4
+      shift 4
+      ;;
+    -adhoc_codesign)
+      codesign=true
+      shift
+      ;;
+    -o)
+      output=$2
+      shift 2
+      ;;
+    *) shift ;;
+  esac
+done
+[ "$codesign" = true ] && [ -n "$output" ] || exit 4
+if [ -n "$payload" ]; then
+  printf 'payload\n' >> "$kit/link.log"
+  /bin/cat "$payload" > "$kit/observed-payload"
+  payload_size=$(/usr/bin/wc -c < "$payload")
+  {
+    printf 'fake Mach-O image'
+    /bin/cat "$payload"
+    printf '%b' "$(printf '\\%03o\\%03o\\%03o\\%03o\\%03o\\%03o\\%03o\\%03o' \
+      "$((payload_size & 255))" "$(((payload_size >> 8) & 255))" \
+      "$(((payload_size >> 16) & 255))" "$(((payload_size >> 24) & 255))" \
+      "$(((payload_size >> 32) & 255))" "$(((payload_size >> 40) & 255))" \
+      "$(((payload_size >> 48) & 255))" "$(((payload_size >> 56) & 255))")"
+    printf 'THINPACK'
+    printf '\006\000\000\000\000\000\000\000'
+  } > "$output"
+else
+  printf 'bare\n' >> "$kit/link.log"
+  /bin/cp "$kit/runtime-template" "$output"
+  /bin/chmod 755 "$output"
+fi
+"#
+            .to_owned()
+        } else {
+            r#"#!/bin/sh
+set -eu
+kit=${0%/bin/rust-lld}
+payload=
+output=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o)
+      output=$2
+      shift 2
+      ;;
+    -sectcreate)
+      payload=$4
+      shift 4
+      ;;
+    *) shift ;;
+  esac
+done
+[ -n "$output" ] || exit 4
+if [ -n "$payload" ]; then
+  /bin/cat "$payload" > "$output"
+else
+  /bin/cp "$kit/runtime-template" "$output"
+  /bin/chmod 755 "$output"
+fi
+"#
+            .to_owned()
+        }
+    }
+
+    fn current_target() -> &'static str {
+        thinpack_link::Target::current()
+            .expect("link-kit test target is supported")
+            .triple
+    }
+
+    fn current_abi() -> &'static str {
+        match thinpack_link::Target::current()
+            .expect("link-kit test target is supported")
+            .platform
+        {
+            thinpack_link::Platform::Gnu => "glibc-2.17",
+            thinpack_link::Platform::Musl => "musl-static",
+            thinpack_link::Platform::Darwin => "darwin",
+            thinpack_link::Platform::Msvc => "msvc",
+            thinpack_link::Platform::GnuPe => "gnu-pe-ucrt",
+        }
+    }
+
+    fn write_executable_fixture(path: &Path, contents: &str) {
         let _guard = EXECUTABLE_FIXTURES
             .lock()
             .expect("lock executable fixtures");
-        fs::write(path, script).expect("write fake runtime template");
+        fs::write(path, contents).expect("write executable fixture");
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-            .expect("make fake runtime template executable");
-        path.to_path_buf()
+            .expect("make fixture executable");
     }
 
     #[cfg(target_os = "macos")]
@@ -2970,11 +3116,8 @@ module.exports = function loadSystemModule(networkEnabled) {
         }
 
         fn assert_warm_cache(&self) {
-            let payload = fs::read(&self.output).expect("read packed payload");
-            let artifact = thinpack_pack::append_to_binary(b"fake Mach-O image", &payload)
-                .expect("append a readable payload trailer");
             let packed = self.output.with_file_name("warm-app");
-            fs::write(&packed, artifact).expect("write trailer-bearing artifact fixture");
+            fs::copy(&self.output, &packed).expect("copy trailer-bearing artifact fixture");
 
             let warm_log = self.directory.path().join("warm-cache.log");
             let packed_arg = packed.to_str().expect("packed path is UTF-8");
@@ -3016,7 +3159,7 @@ module.exports = function loadSystemModule(networkEnabled) {
         if custom {
             args.extend(["--link-kit", kit.to_str().expect("kit path is UTF-8")]);
         }
-        let result = run_pack(&cli, root, &entry, &args);
+        let result = run_pack_raw(&cli, root, &entry, &args);
         assert!(
             result.status.success(),
             "pack failed:\n{}",
@@ -3090,18 +3233,8 @@ module.exports = function loadSystemModule(networkEnabled) {
         );
         write_executable_fixture(&path.join("runtime-template"), &runtime);
 
-        let linker = "#!/bin/sh\nset -eu\nkit=${0%/bin/rust-lld}\npayload=\noutput=\ncodesign=false\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -sectcreate)\n      [ \"$2\" = \"__DATA_CONST\" ] && [ \"$3\" = \"__thinpack\" ] || exit 3\n      payload=$4\n      shift 4\n      ;;\n    -adhoc_codesign)\n      codesign=true\n      shift\n      ;;\n    -o)\n      output=$2\n      shift 2\n      ;;\n    *) shift ;;\n  esac\ndone\n[ \"$codesign\" = true ] && [ -n \"$output\" ] || exit 4\nif [ -n \"$payload\" ]; then\n  printf 'payload\\n' >> \"$kit/link.log\"\n  /bin/cat \"$payload\" > \"$kit/observed-payload\"\n  /bin/cat \"$payload\" > \"$output\"\nelse\n  printf 'bare\\n' >> \"$kit/link.log\"\n  /bin/cp \"$kit/runtime-template\" \"$output\"\n  /bin/chmod 755 \"$output\"\nfi\n";
-        write_executable_fixture(&path.join("bin/rust-lld"), linker);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn write_executable_fixture(path: &Path, contents: &str) {
-        let _guard = EXECUTABLE_FIXTURES
-            .lock()
-            .expect("lock executable fixtures");
-        fs::write(path, contents).expect("write executable fixture");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-            .expect("make fixture executable");
+        let linker = fake_linker_script();
+        write_executable_fixture(&path.join("bin/rust-lld"), &linker);
     }
 
     fn all_capability_names() -> Vec<&'static str> {
@@ -3111,15 +3244,12 @@ module.exports = function loadSystemModule(networkEnabled) {
             .collect()
     }
 
-    fn write_cached_capabilities(directory: &Path, capabilities: &[&str]) {
-        fs::write(
-            directory.join("capabilities"),
-            capabilities.join("\n") + "\n",
-        )
-        .expect("write cached capabilities");
+    fn run_pack(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) -> Output {
+        preseed_selected_runtime(cli, directory, entry, args);
+        run_pack_raw(cli, directory, entry, args)
     }
 
-    fn run_pack(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) -> Output {
+    fn run_pack_raw(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) -> Output {
         let mut command = Command::new(cli);
         command
             .current_dir(directory)
@@ -3130,19 +3260,82 @@ module.exports = function loadSystemModule(networkEnabled) {
         run_with_timeout(&mut command)
     }
 
+    fn preseed_selected_runtime(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) {
+        let Some(kit) = option_value(args, "--link-kit") else {
+            return;
+        };
+        let kit = if kit.is_absolute() {
+            kit.to_path_buf()
+        } else {
+            directory.join(kit)
+        };
+        let Ok(manifest_bytes) = fs::read(kit.join("kit.json")) else {
+            return;
+        };
+        let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes) else {
+            return;
+        };
+        let Some(id) = manifest.get("id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let Some(version) = manifest.get("version").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let Some(backend) = manifest.get("backend").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let Some(template_api) = manifest
+            .get("template_api")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+
+        let mut listing_args = args.to_vec();
+        listing_args.push("--list-capabilities");
+        let listed = run_pack_raw(cli, directory, entry, &listing_args);
+        if !listed.status.success() {
+            return;
+        }
+        let mut capabilities: Vec<_> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next())
+            .filter_map(|name| thinpack_caps::module(name).map(|module| module.name))
+            .map(str::to_owned)
+            .collect();
+        capabilities.sort_unstable_by_key(|name| {
+            thinpack_caps::module(name)
+                .expect("listed module exists in the capability table")
+                .registration_order
+        });
+        let names: Vec<_> = capabilities.iter().map(String::as_str).collect();
+        let hash = thinpack_caps::capabilities_hash(&names);
+        let runtime = directory
+            .join("cache")
+            .join("link-kits")
+            .join(id)
+            .join(format!("{hash:016x}"))
+            .join("thinpack-rt");
+        fake_runtime(
+            &runtime,
+            version,
+            backend,
+            &capabilities,
+            hash,
+            template_api,
+        );
+    }
+
+    fn option_value<'a>(args: &'a [&'a str], option: &str) -> Option<&'a Path> {
+        args.windows(2)
+            .find(|pair| pair[0] == option)
+            .map(|pair| Path::new(pair[1]))
+    }
+
     fn run_cli(cli: &Path, directory: &Path, args: &[&str]) -> Output {
         let mut command = Command::new(cli);
         command.current_dir(directory).args(args);
-        run_with_timeout(&mut command)
-    }
-
-    fn run_entry(cli: &Path, directory: &Path, entry: &Path) -> Output {
-        let mut command = Command::new(cli);
-        command
-            .current_dir(directory)
-            .env("THINPACK_CACHE", directory.join("cache"))
-            .arg("run")
-            .arg(entry);
         run_with_timeout(&mut command)
     }
 

@@ -20,30 +20,22 @@ QuickJS when the GNU archive requires a newer glibc.
 
 ## Build from source
 
-Requires Rust 1.99.1 (pinned by `rust-toolchain.toml`), a C toolchain and CMake.
-
-```sh
-cargo build --release -p thinpack-rt -p thinpack-cli
-./target/release/thinpack pack examples/hello.js --template ./target/release/thinpack-rt -o hello
-./hello
-```
-
-Maintainers build release archives with `cargo xtask dist`. The GNU release script runs
-that command in the Debian 12 builder. Release checks the archive and exercises native pack
-and execution before publication. [Link kit development](link-kit.md#build-the-release-archive)
+Building a distribution requires Rust 1.99.1 (pinned by `rust-toolchain.toml`), a C
+toolchain and CMake. The release scripts build the CLI and its link kit together.
+Use the instructions for your platform, then run the CLI in the staging directory
+under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify-the-release-archive)
 
 ## Commands
 
 | Command / option | Effect |
 | --- | --- |
 | `pack <entry> [-o <out>]` | analyze the module graph and write a single-file artifact |
-| `run <entry> [-- <args>...]` | run with a matching template without packing |
+| `run <entry> [-- <args>...]` | run the entry with a linked runtime |
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
-| `templates` | list the template cache |
+| `templates` | list cached linked runtimes |
 | `capabilities` | list the module names accepted by this CLI |
-| `--template <path>` | use the given runtime template |
-| `--backend <quickjs\|jsc>` | pick the template backend, `quickjs` by default; `jsc` is macOS-only |
-| `--link-kit <dir>` | pack with an explicit kit for the current target and selected engine |
+| `--backend <quickjs\|jsc>` | require the selected kit to use this engine for `pack` or `run` |
+| `--link-kit <dir>` | use an explicit link kit for `pack`, `run`, or `warm-cache` |
 | `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
 | `--include <path>` | pack extra files (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
@@ -52,21 +44,15 @@ and execution before publication. [Link kit development](link-kit.md#build-the-r
 | `--strict` | a `require`/`import` that cannot be statically evaluated is an error; missing optional dependencies only warn |
 | `--list-capabilities` | print the derived capability set and exit |
 
-The CLI checks the template API before packing. The runtime verifies the payload's version,
-backend and capability-set hash at startup. For `pack`, `--template` and `--link-kit` select an
-explicit runtime or kit and are mutually exclusive. Ordinary packing uses the kit
-installed beside the CLI. The CLI reuses a runtime linked for the same
-kit ID and capability set.
-
-For prebuilt templates, the CLI looks for the smallest compatible cached template and then
-for `thinpack-rt` beside the CLI. Pass `--backend` to select an engine explicitly. If the cache
-has multiple matching engines and there is no matching sibling to pick the backend, the CLI
-asks for `--backend`. `run` uses the prebuilt template path. `warm-cache` looks up the exact
-template used to pack the executable. Use `--template` to supply that runtime explicitly.
+The default kit sits beside the CLI and determines the engine. Use
+`--link-kit <dir>` to select a kit for the current target. The CLI checks
+the kit's version, target and runtime API, and reuses a runtime linked for the
+same kit ID and capability set. The packed runtime verifies the payload's
+version, backend and capability-set hash at startup.
 
 `$THINPACK_CACHE` and `$XDG_CACHE_HOME/thinpack` override the default cache directory.
-The default is `~/.cache/thinpack` on Unix and `%LOCALAPPDATA%\thinpack\cache` on Windows. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>` and prebuilt cache
-entries are under `templates/<version>/<backend>/<caps-hash>`.
+The default is `~/.cache/thinpack` on Unix and `%LOCALAPPDATA%\thinpack\cache` on
+Windows. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>`.
 
 The analyzer follows conditional `require` calls when both branches name modules. For module names
 supplied at runtime, use `--with` to include the required built-ins explicitly. `--strict` makes
@@ -226,19 +212,17 @@ through the static dependencies it reaches: a missing module there becomes a war
 handled import fails at run time as it does under Node. A file also reached by a required edge
 is still required, so its missing dependencies fail the pack.
 
-Compiled module bytecode is cached under `<cache-root>/bytecode`, which makes a warm start
+QuickJS caches compiled module bytecode under `<cache-root>/bytecode`, which makes a warm start
 about 29% faster (pi: 983 ms → 702 ms); `V82JSC_NO_BC_CACHE=1` disables it.
 `thinpack warm-cache <packed-executable>` pre-compiles the payload's modules at deploy time
-without running app code. It uses the runtime template recorded in the artifact, or an
-explicit `--template <thinpack-rt>`; the runtime must match the artifact's version, backend
-and capability set.
+without running app code. It looks for a linked runtime that matches the artifact's
+Thinpack version, backend and exact capability-set hash. On a cache miss it links one
+with the installed kit. Pass `--link-kit <dir>` to select another kit for the artifact's
+backend and the current target.
 
 On macOS with QuickJS, a cold pack with the distribution's kit links only the app.
-If the matching runtime is missing from the cache, `warm-cache` can link it using a
-compatible kit beside the Thinpack CLI. To warm an app after removing the distribution
-kit, warm it before removal and keep the cached runtime, or supply a matching
-`--template`. A cold pack with an explicit `--link-kit` also links and caches the
-standalone runtime so that `warm-cache` can use it after the custom kit is moved or removed.
+A cold pack with an explicit `--link-kit` also caches the standalone runtime, so
+`warm-cache` can reuse it after the custom kit is moved or removed.
 
 ### Module format
 
@@ -275,7 +259,7 @@ thinpack pack dist/cli.js -o my-cli
 
 ## Built-in modules
 
-Ambient (every template): `console`, `process`, `timers`, `buffer`, `url`, plus `util` because
+Ambient (every linked runtime): `console`, `process`, `timers`, `buffer`, `url`, plus `util` because
 `console` formats through it.
 
 On demand: `assert`, `async_hooks`, `child_process`, `constants`, `crypto`, `dgram`,
@@ -342,10 +326,10 @@ for adding a module.
   QuickJS keeps legacy no-argument `Intl.DateTimeFormat()` output; explicit
   locales and options throw `ERR_NOT_IMPLEMENTED` rather than silently using
   the wrong format.
-- The `jsc` template is macOS-only. It has no bundled engine: it runs on the system
+- The `jsc` backend runs on the macOS system
   `JavaScriptCore.framework`. Its ES module support is a source rewriter aimed at flattened
   bundles; packed apps keep their file boundaries, so live bindings, cycles and namespace edge
-  cases may differ from the QuickJS template, and import attributes are unsupported.
+  cases may differ from QuickJS, and import attributes are unsupported.
 - `fetch`, `WebSocket` and their types are Node's own undici, vendored from
   `deps/undici/undici.js`, so they behave as Node does; `EventSource`, `MessageEvent`,
   `CloseEvent` and `ErrorEvent` are absent. `Blob`, `File` and `reportError` are present.

@@ -49,18 +49,14 @@ pub(crate) struct Selection {
     pub(crate) info: TemplateInfo,
 }
 
-pub(crate) fn installed_kit() -> io::Result<PathBuf> {
-    Ok(std::env::current_exe()?
-        .canonicalize()?
-        .with_file_name("link-kit"))
-}
-
 impl Kit {
     fn load(directory: Option<&Path>, backend: Option<Backend>) -> Result<Self, Box<dyn Error>> {
         let target = Target::current().ok_or("link kits do not support this executable target")?;
         let directory = match directory {
             Some(path) => path.to_path_buf(),
-            None => installed_kit()?,
+            None => std::env::current_exe()?
+                .canonicalize()?
+                .with_file_name("link-kit"),
         };
         let root = directory
             .canonicalize()
@@ -200,7 +196,7 @@ impl Selection {
         Kit::load(directory, backend)
             .map_err(|error| {
                 format!(
-                    "{error}\nInstall the matching Thinpack distribution, or pass --link-kit <dir> or --template <thinpack-rt>."
+                    "{error}\nInstall the matching Thinpack distribution or pass --link-kit <dir>."
                 )
             })?
             .select(required)
@@ -267,13 +263,36 @@ pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<I
         .filter(|path| path.is_file())
 }
 
-pub(crate) fn resolve_artifact_selection(
-    root: &Path,
+pub(crate) fn resolve_artifact(
+    packed: &Path,
     directory: Option<&Path>,
-    target: &thinpack_pack::Template,
-    required: &[String],
+    manifest: &thinpack_pack::Manifest,
 ) -> Result<ResolvedTemplate, Box<dyn Error>> {
-    let modules = required
+    let target = &manifest.template;
+    if target.version != VERSION {
+        return Err(format!(
+            "{} was packed by thinpack {}; use the matching thinpack CLI instead of {VERSION}",
+            packed.display(),
+            target.version
+        )
+        .into());
+    }
+    let root = thinpack_pack::cache_root()?;
+    if directory.is_none() {
+        for path in cached_runtimes(&root, Some(target.capabilities_hash)) {
+            if let Ok(info) = inspect(&path)
+                && info.matches_target(target)
+                && manifest
+                    .capabilities
+                    .iter()
+                    .all(|name| info.capabilities.contains(name))
+            {
+                return Ok(ResolvedTemplate { path, info });
+            }
+        }
+    }
+    let modules = manifest
+        .capabilities
         .iter()
         .map(|name| {
             thinpack_caps::module(name)
@@ -288,7 +307,7 @@ pub(crate) fn resolve_artifact_selection(
         )
         .into());
     }
-    selection.resolve(root)
+    selection.resolve(&root)
 }
 
 fn cached_selections(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {

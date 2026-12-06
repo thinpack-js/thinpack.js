@@ -258,6 +258,7 @@ def build(output, xtask):
         raise ValueError("the GNU PE release requires native Windows x64")
     import tomllib
 
+    from accept_windows_gnullvm import check_pe
     from manifest import finish
     from windows_gnullvm_notice import Notice
 
@@ -314,14 +315,12 @@ def build(output, xtask):
         check_trace(trace, expected | {selection.resolve(strict=True)})
         print(f"PASS GNU PE seed opened exactly {len(expected)} staged inputs plus its selection")
         modules = tomllib.loads((ROOT / "capabilities.toml").read_text(encoding="utf-8"))["modules"]
-        capabilities = sp.check_output([seed, "--capabilities"], cwd=distribution, env=clean, text=True)
-        reported = [line.removeprefix("module ") for line in capabilities.splitlines()
-                    if line.startswith("module ")]
-        if sorted(reported) != sorted(modules):
-            raise ValueError(f"seed modules don't match capabilities.toml: {reported}")
-        print(f"Seed capability catalog ({len(reported)} modules): {', '.join(sorted(reported))}")
         manifest_env = {**clean, "THINPACK_KIT_TARGET": RUST_TARGET, "THINPACK_KIT_BACKEND": "quickjs"}
         libraries = json.loads(sp.check_output([xtask, "pe-imports", seed], env=env, text=True))
+        readobj = llvm_bin / "llvm-readobj.exe"
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        if check_pe(readobj, seed, system) != {dll.lower() for dll in libraries}:
+            raise ValueError("seed imports differ from the kit manifest")
         notice.write(kit, ROOT, env)
         finish(kit, modules, seed, "gnu-pe-ucrt", "lld", libraries, env=manifest_env)
         shutil.copyfile(xtask.with_name("thinpack.exe"), distribution / "thinpack.exe")

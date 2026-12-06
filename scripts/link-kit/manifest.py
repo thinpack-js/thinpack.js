@@ -18,6 +18,11 @@ def finish(kit, modules, probe, abi, linker, libraries, *, env=None):
     expected = settings["THINPACK_KIT_BACKEND"]
     if fields["backend"] != expected:
         raise ValueError(f"built {fields['backend']} kit instead of {expected}")
+    capabilities = sp.check_output([probe, "--capabilities"], text=True, env=env)
+    reported = {line.removeprefix("module ") for line in capabilities.splitlines()
+                if line.startswith("module ")}
+    if reported != set(modules):
+        raise ValueError(f"seed capabilities differ from the catalog: {sorted(reported)}")
     checksums = "\n".join(f"{file_hash(path)}  {path.relative_to(kit).as_posix()}" for path in
                           sorted(kit.rglob("*")) if path.is_file()) + "\n"
     manifest = {

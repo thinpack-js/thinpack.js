@@ -11,23 +11,23 @@ mod options;
 mod templates;
 
 const USAGE: &str = "\
-Usage: thinpack pack <entry.js> [-o <output>] [--template <thinpack-rt>]
+Usage: thinpack pack <entry.js> [-o <output>]
                       [--link-kit <dir>] [--backend <quickjs|jsc>]
                       [--asset <key>=<path>]... [--with <module[,module...]>]...
                       [--without <module[,module...]>]... [--allow-missing <package[,package...]>]...\n                      [--include <path>]... [--strict] [--list-capabilities]
-       thinpack run <entry.js> [--link-kit <dir>] [--template <thinpack-rt>]
+       thinpack run <entry.js> [--link-kit <dir>]
                      [--backend <quickjs|jsc>]
                      [--with <module[,module...]>]... [--without <module[,module...]>]... [-- <args>...]
-       thinpack warm-cache <packed-executable> [--link-kit <dir>] [--template <thinpack-rt>]
+       thinpack warm-cache <packed-executable> [--link-kit <dir>]
        thinpack templates
        thinpack capabilities
        thinpack --version
 
-Packages the entry's module graph into a single executable based on a runtime
-template. The link kit links the built-ins each app needs. Use `--link-kit <dir>`
-to select another kit, or `--template <thinpack-rt>` to select a runtime explicitly.
-`thinpack run` executes an entry with a matching runtime without packing. `thinpack warm-cache` pre-compiles a packed executable's
-modules without running its app code. `jsc` is the macOS system JavaScriptCore framework and
+Packs the entry's module graph and the needed built-ins into a single executable.
+`thinpack run` executes an entry directly. `thinpack warm-cache` pre-compiles a
+packed executable's modules without running its app code. Use `--link-kit <dir>`
+to select a kit other than the one beside Thinpack.
+`jsc` is the macOS system JavaScriptCore framework and
 has no bundled engine. Assets are exposed through node:sea;
 `--list-capabilities` prints the derived capability set and exits. `--include` packs
 additional files (data, declarations) and analyzes them when they are JavaScript;

@@ -26,7 +26,7 @@ console.log(child.stdout.trim());
 JS
 
 help=$(detached thinpack --help)
-case "$help" in *--rebuild*|*--source*) exit 1 ;; esac
+case "$help" in *--rebuild*|*--source*|*--template*) exit 1 ;; esac
 detached thinpack pack hello.cjs -o hello
 test "$(detached "$scratch/hello")" = hello
 test -d cache/link-kits
@@ -37,9 +37,7 @@ cmp select repeat
 detached thinpack templates | grep -F '/link-kits/'
 detached thinpack warm-cache "$scratch/select"
 test "$(detached thinpack run hello.cjs)" = hello
-detached thinpack pack hello.cjs --template "$dist/thinpack-rt" -o prebuilt
-test "$(detached "$scratch/prebuilt")" = hello
-test "$(wc -c < hello)" -lt "$(wc -c < prebuilt)"
+test "$(wc -c < hello)" -lt "$(wc -c < select)"
 
 reject() {
     local expected=$1
@@ -55,11 +53,12 @@ reject() {
 reject 'unknown option `--rebuild`' --rebuild
 reject 'unknown option `--source`' --source checkout
 reject 'cannot open link kit' --link-kit missing
-grep -F -- '--template' rejection.log
+grep -F -- '--link-kit' rejection.log
 reject 'link kit uses quickjs' --link-kit "$kit" --backend jsc
 reject 'unknown backend `v8`' --link-kit "$kit" --backend v8
-reject '--link-kit cannot be combined' --link-kit "$kit" --template "$dist/thinpack-rt"
+reject 'unknown option `--template`' --template unused
 mkdir -p incompatible
+reject 'kit.json' --link-kit incompatible
 sed 's/"format": 2/"format": 99/' "$kit/kit.json" > incompatible/kit.json
 reject 'unsupported link kit format 99' --link-kit incompatible
 sed 's/^  "version": "[^"]*"/  "version": "0.0.0"/' "$kit/kit.json" > incompatible/kit.json
