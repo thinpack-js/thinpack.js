@@ -2,18 +2,20 @@ use deno_core::Extension;
 use thinpack_core::IsolateInputs;
 
 macro_rules! register {
-    (push $krate:ident, $extensions:ident, $isolate:ident) => {
+    (push $krate:path, $extensions:ident, $isolate:ident) => {{
+        use $krate as builtin;
         let _ = $isolate;
-        $extensions.push($krate::init());
-    };
-    (extend $krate:ident, $extensions:ident, $isolate:ident) => {
-        $extensions.extend($krate::init($isolate));
-    };
+        $extensions.push(builtin::init());
+    }};
+    (extend $krate:path, $extensions:ident, $isolate:ident) => {{
+        use $krate as builtin;
+        $extensions.extend(builtin::init($isolate));
+    }};
 }
 
 #[cfg(not(feature = "link-kit"))]
 macro_rules! registrations {
-    ($($(#[$cfg:meta])* $symbol:ident: $name:expr => $action:ident $krate:ident,)*) => {
+    ($($(#[$cfg:meta])* $symbol:ident: $name:expr => $action:ident $krate:path,)*) => {
         #[allow(clippy::vec_init_then_push, reason = "registration follows Cargo features")]
         #[allow(
             unused_variables,
@@ -36,7 +38,7 @@ macro_rules! registrations {
 
 #[cfg(feature = "link-kit")]
 macro_rules! registrations {
-    ($($(#[$cfg:meta])* $symbol:ident: $name:expr => $action:ident $krate:ident,)*) => {
+    ($($(#[$cfg:meta])* $symbol:ident: $name:expr => $action:ident $krate:path,)*) => {
         $(
             $(#[$cfg])*
             #[unsafe(no_mangle)]
@@ -107,11 +109,7 @@ pub(crate) fn selected(name: &str) -> bool {
 
 #[cfg(all(
     not(feature = "link-kit"),
-    any(
-        feature = "node-module",
-        feature = "node-sea",
-        feature = "node-worker-threads"
-    )
+    any(feature = "node-module", feature = "node-worker-threads")
 ))]
 pub(crate) const fn selected(_name: &str) -> bool {
     // Ordinary templates guard the call sites with the corresponding Cargo feature.

@@ -22,6 +22,7 @@ mod tty;
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_LIMIT: Duration = Duration::from_secs(1);
 const STARTUP_MARKER: &str = "startup complete";
+const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
 
 struct PackedTest {
     name: &'static str,
@@ -2650,6 +2651,566 @@ main('/app').catch((error) => {
         capabilities: &["assert", "events", "fs", "net", "stream", "tls"],
         error: None,
     },
+    PackedTest {
+        name: "packed::globals-encoding-and-blob-slice",
+        directory: "globals-encoding-and-blob-slice",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const {
+  Blob,
+  Buffer,
+  atob: bufferAtob,
+  btoa: bufferBtoa,
+} = require('node:buffer');
+
+assert.equal(globalThis.atob(globalThis.btoa('thinpack ASCII')), 'thinpack ASCII');
+const latin1 = String.fromCharCode(0, 0x41, 0x7f, 0x80, 0xff);
+assert.equal(globalThis.atob(globalThis.btoa(latin1)), latin1);
+assert.equal(bufferAtob(bufferBtoa(latin1)), latin1);
+assert.throws(() => globalThis.atob('%%%'), { name: 'InvalidCharacterError' });
+assert.throws(() => globalThis.btoa('\u0100'), { name: 'InvalidCharacterError' });
+
+const repeated = Buffer.alloc(1024 * 64).fill('abc');
+assert.equal(repeated.length, 1024 * 64);
+assert.ok(repeated.subarray(0, 12).equals(Buffer.from('abcabcabcabc')));
+assert.equal(repeated[repeated.length - 1], 'a'.charCodeAt(0));
+const singleByte = Buffer.alloc(1024 * 64).fill(0x5a);
+assert.ok(singleByte.every((byte) => byte === 0x5a));
+
+(async () => {
+  const blob = new Blob([Uint8Array.of(0, 1, 2, 3, 4, 5)]);
+  assert.equal(blob.size, 6);
+  assert.deepEqual(
+    [...new Uint8Array(await blob.slice(1, 4).arrayBuffer())],
+    [1, 2, 3],
+  );
+  assert.deepEqual(
+    [...new Uint8Array(await blob.slice(-3, -1).arrayBuffer())],
+    [3, 4],
+  );
+
+  const invalidUtf8 = Uint8Array.of(0xc3, 0x28);
+  assert.throws(() => new TextDecoder('utf-8', { fatal: true }).decode(invalidUtf8), TypeError);
+  const withBom = Uint8Array.of(0xef, 0xbb, 0xbf, 0x41);
+  assert.equal(new TextDecoder().decode(withBom), 'A');
+  assert.equal(new TextDecoder('utf-8', { ignoreBOM: true }).decode(withBom), '\ufeffA');
+
+  const windowsBytes = Uint8Array.of(0x80, 0x82, 0x91, 0x9f);
+  const decoded = '€‚‘Ÿ';
+  assert.equal(new TextDecoder('latin1').decode(windowsBytes), decoded);
+  assert.equal(new TextDecoder('windows-1252').decode(windowsBytes), decoded);
+  console.log('globals and encoding ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "buffer"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http2-large-flow-control",
+        directory: "http2-large-flow-control",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { Buffer } = require('node:buffer');
+const http2 = require('node:http2');
+
+const patternedBytes = (length, multiplier, addend) => {
+  const bytes = Buffer.alloc(length);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = (index * multiplier + addend) & 0xff;
+  }
+  return bytes;
+};
+const postBody = patternedBytes(192 * 1024, 17, 3);
+const responseBody = patternedBytes(320 * 1024, 31, 9);
+
+new Promise((resolve, reject) => {
+  const server = http2.createServer();
+  let client;
+  let settled = false;
+  const fail = (error) => {
+    if (settled) return;
+    settled = true;
+    client?.close();
+    if (server.listening) server.close();
+    reject(error);
+  };
+
+  server.on('error', fail);
+  server.on('stream', (stream, headers) => {
+    const requestChunks = [];
+    stream.on('error', fail);
+    stream.on('data', (chunk) => requestChunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      try {
+        assert.equal(headers[':method'], 'POST');
+        assert.ok(Buffer.concat(requestChunks).equals(postBody));
+        stream.respond({ ':status': 200 });
+        stream.end(responseBody);
+      } catch (error) {
+        fail(error);
+      }
+    });
+  });
+
+  server.listen({ port: 0, host: '127.0.0.1' }, () => {
+    try {
+      client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+      client.on('error', fail);
+      const request = client.request({ ':method': 'POST', ':path': '/' });
+      const responseChunks = [];
+      request.on('error', fail);
+      request.on('response', (headers) => {
+        try {
+          assert.equal(headers[':status'], 200);
+        } catch (error) {
+          fail(error);
+        }
+      });
+      request.on('data', (chunk) => responseChunks.push(Buffer.from(chunk)));
+      request.on('end', () => {
+        try {
+          const received = Buffer.concat(responseChunks);
+          assert.equal(received.length, responseBody.length);
+          assert.ok(received.equals(responseBody));
+          settled = true;
+          client.close();
+          server.close(resolve);
+        } catch (error) {
+          fail(error);
+        }
+      });
+      request.end(postBody);
+    } catch (error) {
+      fail(error);
+    }
+  });
+}).then(() => {
+  console.log('http2 large flow control ok');
+}, (error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "buffer", "http2"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::sqlite-multi-row-types",
+        directory: "sqlite-multi-row-types",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { DatabaseSync } = require('node:sqlite');
+
+const database = new DatabaseSync(':memory:');
+database.exec(`
+  CREATE TABLE values_table (
+    id INTEGER PRIMARY KEY,
+    nullable_value TEXT,
+    integer_value INTEGER,
+    bigint_value INTEGER,
+    real_value REAL,
+    text_value TEXT,
+    blob_value BLOB
+  )
+`);
+const insert = database.prepare(`
+  INSERT INTO values_table
+    (id, nullable_value, integer_value, bigint_value, real_value, text_value, blob_value)
+  VALUES (?, ?, ?, ?, ?, ?, ?)
+`);
+insert.run(1, null, 0, 9007199254740993n, 1.25, '雪だるま🌨', Uint8Array.of(0, 127, 255));
+insert.run(2, 'present', -9, -9223372036854775808n, -8.5, '你好，SQLite', Uint8Array.of(4, 5, 6));
+
+const all = database.prepare(`
+  SELECT id, nullable_value, integer_value, bigint_value, real_value, text_value, blob_value
+  FROM values_table WHERE id >= $minimum ORDER BY id
+`);
+all.setReadBigInts(true);
+const rows = all.all({ minimum: 1 });
+assert.equal(rows.length, 2);
+assert.equal(rows[0].id, 1n);
+assert.equal(rows[0].nullable_value, null);
+assert.equal(rows[0].integer_value, 0n);
+assert.equal(rows[0].bigint_value, 9007199254740993n);
+assert.equal(rows[0].real_value, 1.25);
+assert.equal(rows[0].text_value, '雪だるま🌨');
+assert.ok(Buffer.from(rows[0].blob_value).equals(Buffer.from([0, 127, 255])));
+assert.equal(rows[1].nullable_value, 'present');
+assert.equal(rows[1].integer_value, -9n);
+assert.equal(rows[1].bigint_value, -9223372036854775808n);
+assert.equal(rows[1].real_value, -8.5);
+assert.equal(rows[1].text_value, '你好，SQLite');
+assert.ok(Buffer.from(rows[1].blob_value).equals(Buffer.from([4, 5, 6])));
+
+const iterate = database.prepare(
+  'SELECT id, text_value FROM values_table WHERE id > ? ORDER BY id',
+);
+iterate.setReadBigInts(true);
+assert.deepEqual([...iterate.iterate(1)].map(({ id, text_value }) => [id, text_value]), [
+  [2n, '你好，SQLite'],
+]);
+
+const byPosition = database.prepare('SELECT id, bigint_value FROM values_table WHERE id = ?');
+byPosition.setReadBigInts(true);
+const positionalRow = byPosition.get(1);
+assert.equal(positionalRow.id, 1n);
+assert.equal(positionalRow.bigint_value, 9007199254740993n);
+const byName = database.prepare('SELECT id, bigint_value FROM values_table WHERE id = $id');
+byName.setReadBigInts(true);
+const namedRow = byName.get({ id: 2 });
+assert.equal(namedRow.id, 2n);
+assert.equal(namedRow.bigint_value, -9223372036854775808n);
+database.close();
+console.log('sqlite rows and types ok');
+",
+        )],
+        capabilities: &["assert", "buffer", "sqlite"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::fs-watch-callback-unref",
+        directory: "fs-watch-callback-unref",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'thinpack-watch-unref-'));
+const file = path.join(directory, 'created.txt');
+let completed = false;
+const timeout = setTimeout(() => {
+  completed = true;
+  watcher.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+  console.error('unrefed watcher did not deliver the file event');
+  process.exit(1);
+}, 5000);
+const watcher = fs.watch(directory, (eventType, filename) => {
+  if (completed || filename !== 'created.txt') return;
+  try {
+    assert.ok(eventType === 'rename' || eventType === 'change');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'watched');
+    completed = true;
+    clearTimeout(timeout);
+    watcher.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+    console.log('fs watch callback unref ok');
+  } catch (error) {
+    completed = true;
+    clearTimeout(timeout);
+    watcher.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+    throw error;
+  }
+});
+watcher.unref();
+fs.writeFileSync(file, 'watched');
+",
+        )],
+        capabilities: &["assert", "fs", "os"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::vm-cached-data-short-contexts",
+        directory: "vm-cached-data-short-contexts",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+const script = new vm.Script('globalThis.answer = 6 * 7; answer', {
+  filename: 'cached-data.js',
+  produceCachedData: true,
+});
+const cachedData = script.createCachedData();
+assert.ok(Buffer.isBuffer(cachedData));
+const context = vm.createContext();
+assert.equal(script.runInContext(context), 42);
+assert.equal(context.answer, 42);
+
+for (let index = 0; index < 64; index += 1) {
+  const shortLivedContext = vm.createContext();
+  assert.equal(vm.runInContext(`(${index} * 2) + 1`, shortLivedContext), index * 2 + 1);
+  assert.equal(vm.runInContext('typeof answer', shortLivedContext), 'undefined');
+}
+console.log('vm cached data and short contexts ok');
+",
+        )],
+        capabilities: &["assert", "buffer", "vm"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::string-decoder-chunk-splits",
+        directory: "string-decoder-chunk-splits",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { Buffer } = require('node:buffer');
+const { StringDecoder } = require('node:string_decoder');
+
+const utf8 = Buffer.from('A€𐍈Z');
+for (const chunkSize of [1, 2]) {
+  const decoder = new StringDecoder('utf8');
+  let decoded = '';
+  for (let offset = 0; offset < utf8.length; offset += chunkSize) {
+    decoded += decoder.write(utf8.subarray(offset, offset + chunkSize));
+  }
+  decoded += decoder.end();
+  assert.equal(decoded, 'A€𐍈Z');
+}
+
+const binary = Buffer.from([0xfb, 0xff, 0, 1, 0xfe]);
+for (const [encoding, expected] of [
+  ['base64', binary.toString('base64')],
+  ['base64url', binary.toString('base64url')],
+]) {
+  for (const chunkSize of [1, 2]) {
+    const decoder = new StringDecoder(encoding);
+    let encoded = '';
+    for (let offset = 0; offset < binary.length; offset += chunkSize) {
+      encoded += decoder.write(binary.subarray(offset, offset + chunkSize));
+    }
+    encoded += decoder.end();
+    assert.equal(encoded, expected, `${encoding} with ${chunkSize}-byte chunks`);
+  }
+}
+console.log('string decoder chunk splits ok');
+",
+        )],
+        capabilities: &["assert", "buffer", "string_decoder"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::zlib-crc32-async-compression",
+        directory: "zlib-crc32-async-compression",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { Buffer } = require('node:buffer');
+const zlib = require('node:zlib');
+
+(async () => {
+  const expectedCrc = 0x0d4a1185;
+  assert.equal(zlib.crc32('hello world'), expectedCrc);
+  const firstHalf = zlib.crc32(Buffer.from('hello '));
+  assert.equal(zlib.crc32(Buffer.from('world'), firstHalf), expectedCrc);
+
+  const input = Buffer.from('asynchronous compression keeps all payload bytes');
+  const compressed = await new Promise((resolve, reject) => {
+    zlib.gzip(input, (error, output) => error ? reject(error) : resolve(output));
+  });
+  const restored = await new Promise((resolve, reject) => {
+    zlib.gunzip(compressed, (error, output) => error ? reject(error) : resolve(output));
+  });
+  assert.ok(Buffer.from(restored).equals(input));
+  console.log('zlib crc32 and async compression ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "buffer", "zlib"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::readline-chunks-and-promises",
+        directory: "readline-chunks-and-promises",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+const readlinePromises = require('node:readline/promises');
+const { PassThrough } = require('node:stream');
+
+const chunks = ['first\r', '\nsec', 'ond\nthird\r', '\nfourth'];
+const readLines = async (createInterface) => {
+  const lines = [];
+  const input = new PassThrough();
+  const interface_ = createInterface({ input });
+  const reading = (async () => {
+    for await (const line of interface_) lines.push(line);
+  })();
+  for (const chunk of chunks) input.write(chunk);
+  input.end();
+  await reading;
+  return lines;
+};
+
+(async () => {
+  const [regularLines, promiseLines] = await Promise.all([
+    readLines(readline.createInterface),
+    readLines(readlinePromises.createInterface),
+  ]);
+  const expected = ['first', 'second', 'third', 'fourth'];
+  assert.deepEqual(regularLines, expected, 'readline.createInterface lines');
+  assert.deepEqual(promiseLines, expected, 'readline/promises lines');
+  console.log('readline chunk handling ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "readline", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::node-scheme-only-builtin-aliases",
+        directory: "node-scheme-only-builtin-aliases",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+
+for (const name of ['sqlite', 'test', 'sea']) {
+  assert.throws(() => require(name), { code: 'MODULE_NOT_FOUND' }, `bare ${name} alias`);
+}
+assert.equal(typeof require('node:sqlite').DatabaseSync, 'function');
+assert.equal(typeof require('node:test'), 'function');
+assert.equal(typeof require('node:sea'), 'object');
+console.log('node scheme only builtins ok');
+",
+        )],
+        capabilities: &["assert", "sea", "sqlite", "test"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::worker-message-terminate-lifecycle",
+        directory: "worker-message-terminate-lifecycle",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const { Worker } = require('node:worker_threads');
+
+const worker = new Worker('/app/worker.js');
+worker.once('error', (error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+const exited = new Promise((resolve) => worker.once('exit', resolve));
+worker.once('message', async (message) => {
+  try {
+    assert.deepEqual(message, { echo: { text: 'roundtrip', sequence: 17 } });
+    const exitCode = await worker.terminate();
+    assert.equal(await exited, exitCode);
+    console.log('worker lifecycle ok');
+  } catch (error) {
+    console.error(error);
+    process.exitCode = 1;
+  }
+});
+worker.postMessage({ text: 'roundtrip', sequence: 17 });
+",
+            ),
+            (
+                "/app/worker.js",
+                r"
+const { parentPort } = require('node:worker_threads');
+parentPort.on('message', (message) => parentPort.postMessage({ echo: message }));
+",
+            ),
+        ],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::esm-hashbang-nested-require-hooks",
+        directory: "esm-hashbang-nested-require-hooks",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import Module from 'node:module';
+import hashbangValue from './hashbang.cjs';
+
+assert.equal(hashbangValue, 'hashbang loaded');
+let resolvedHookedEsm = false;
+Module.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const result = nextResolve(specifier, context);
+    if (specifier === './hooked.mjs') resolvedHookedEsm = true;
+    return result;
+  },
+});
+const require = Module.createRequire(import.meta.url);
+assert.equal(require('./outer.cjs'), 42);
+assert.equal((await import('./hooked.mjs')).value, 'sync hook import');
+assert.equal(resolvedHookedEsm, true);
+console.log('esm hashbang nested require hooks ok');
+",
+            ),
+            (
+                "/app/hooked.mjs",
+                "export const value = 'sync hook import';\n",
+            ),
+            (
+                "/app/hashbang.cjs",
+                "#!/usr/bin/env node\nmodule.exports = 'hashbang loaded';\n",
+            ),
+            (
+                "/app/outer.cjs",
+                "module.exports = require('./inner.cjs');\n",
+            ),
+            (
+                "/app/inner.cjs",
+                "module.exports = require('./dep.mjs').value;\n",
+            ),
+            ("/app/dep.mjs", "export const value = 42;\n"),
+        ],
+        capabilities: &["assert", "module"],
+        error: None,
+    },
+    #[cfg(not(feature = "backend-jsc"))]
+    PackedTest {
+        name: "packed::bytecode-cache-env",
+        directory: "bytecode-cache-env",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                "const assert = require('node:assert/strict');\n\
+                 const value = require('./dependency.js');\n\
+                 assert.equal(value, 42);\n\
+                 console.log('bytecode cache app ok');\n",
+            ),
+            ("/app/dependency.js", "module.exports = 42;\n"),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {
@@ -2825,7 +3386,51 @@ fn run_test(test: &PackedTest) -> super::Outcome {
                 ));
             }
         };
+    if test.name == BYTECODE_CACHE_TEST_NAME {
+        return run_bytecode_cache_test(&binary, directory.path());
+    }
     run_binary(&binary, directory.path(), test.error, None)
+}
+
+fn run_bytecode_cache_test(binary: &Path, directory: &Path) -> super::Outcome {
+    let cache_directory = directory.join("bytecode-cache");
+    if let Err(error) = fs::create_dir(&cache_directory) {
+        return super::Outcome::Failed(format!("cannot create bytecode cache directory: {error}"));
+    }
+
+    for run in 1..=2 {
+        let mut command = Command::new(binary);
+        command
+            .current_dir(directory)
+            .env("THINPACK_BC_CACHE_DIR", &cache_directory)
+            .stdin(Stdio::null());
+        if let super::Outcome::Failed(report) =
+            run_command(command, None, Some("bytecode cache app ok"), None)
+        {
+            return super::Outcome::Failed(format!("packed run {run} failed:\n{report}"));
+        }
+    }
+
+    let entries = match fs::read_dir(&cache_directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return super::Outcome::Failed(format!(
+                "cannot read bytecode cache directory: {error}"
+            ));
+        }
+    };
+    let populated = entries.filter_map(Result::ok).any(|entry| {
+        entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    });
+    if populated {
+        super::Outcome::Passed
+    } else {
+        super::Outcome::Failed(
+            "THINPACK_BC_CACHE_DIR had no non-empty cache files after two packed runs".to_owned(),
+        )
+    }
 }
 
 fn run_startup_test(test: &StartupTest) -> super::Outcome {

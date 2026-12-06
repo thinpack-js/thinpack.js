@@ -281,6 +281,31 @@
     return headers;
   };
 
+  class OpRefs {
+    #unrefed = false;
+    #pending = new Set();
+
+    async wait(promise) {
+      this.#pending.add(promise);
+      if (this.#unrefed) Deno.core.unrefOpPromise(promise);
+      try {
+        return await promise;
+      } finally {
+        this.#pending.delete(promise);
+      }
+    }
+
+    ref() {
+      this.#unrefed = false;
+      for (const promise of this.#pending) Deno.core.refOpPromise(promise);
+    }
+
+    unref() {
+      this.#unrefed = true;
+      for (const promise of this.#pending) Deno.core.unrefOpPromise(promise);
+    }
+  }
+
   class ClientHttp2Stream extends Duplex {
     #id = 0;
     #pumping = false;
@@ -412,7 +437,7 @@
       while (this.#id !== 0) {
         let event;
         try {
-          event = await Deno.core.ops.op_http2_next_event(this.#id);
+          event = await this.session._waitForStreamEvent(this.#id);
         } catch (error) {
           this.#pumping = false;
           this.destroy(opError(error));
@@ -431,7 +456,7 @@
         const { endStream, status, headers } = event.value;
         const flags = endStream ? 1 : 0;
         const decoded = decodeHeaders(headers);
-        decoded[":status"] = String(status);
+        decoded[":status"] = status;
         this.emit("headers", decoded, flags);
         this.emit("response", decoded, flags);
       } else if (event.type === "data") {
@@ -491,6 +516,7 @@
   };
 
   class ClientHttp2Session extends EventEmitter {
+    #opRefs = new OpRefs();
     #id = 0;
     #closed = false;
     #destroyed = false;
@@ -558,11 +584,11 @@
           let id;
           if (tls) {
             await socket._thinpackReleaseTls();
-            id = await Deno.core.ops.op_http2_connect_tls(socket._thinpackTlsId);
+            id = await this.#opRefs.wait(Deno.core.ops.op_http2_connect_tls(socket._thinpackTlsId));
           } else {
             socket._thinpackUpgraded = true;
             await socket._thinpackReleaseSocket();
-            id = await Deno.core.ops.op_http2_connect(socket._thinpackConnectionId);
+            id = await this.#opRefs.wait(Deno.core.ops.op_http2_connect(socket._thinpackConnectionId));
           }
           if (this.#destroyed) {
             Deno.core.ops.op_http2_close_session(id);
@@ -674,11 +700,17 @@
       return this;
     }
 
+    _waitForStreamEvent(id) {
+      return this.#opRefs.wait(Deno.core.ops.op_http2_next_event(id));
+    }
+
     ref() {
+      this.#opRefs.ref();
       return this;
     }
 
     unref() {
+      this.#opRefs.unref();
       return this;
     }
     goaway(code = constants.NGHTTP2_NO_ERROR, lastStreamID = 0, opaqueData) {
@@ -702,7 +734,7 @@
       while (!this.#closed) {
         let event;
         try {
-          event = await Deno.core.ops.op_http2_session_event(this.#id);
+          event = await this.#opRefs.wait(Deno.core.ops.op_http2_session_event(this.#id));
         } catch (error) {
           this.destroy(opError(error));
           return;
@@ -874,7 +906,7 @@
       while (!this.#localClosed) {
         let event;
         try {
-          event = await Deno.core.ops.op_http2_next_event(this.#id);
+          event = await this.session._waitForStreamEvent(this.#id);
         } catch (error) {
           this.#pumping = false;
           this.destroy(opError(error));
@@ -910,6 +942,7 @@
     }
   }
   class ServerHttp2Session extends EventEmitter {
+    #opRefs = new OpRefs();
     #id = 0;
     #closed = false;
     #pumping = false;
@@ -984,11 +1017,17 @@
       return this;
     }
 
+    _waitForStreamEvent(id) {
+      return this.#opRefs.wait(Deno.core.ops.op_http2_next_event(id));
+    }
+
     ref() {
+      this.#opRefs.ref();
       return this;
     }
 
     unref() {
+      this.#opRefs.unref();
       return this;
     }
     goaway(code = constants.NGHTTP2_NO_ERROR, lastStreamID = 0, opaqueData) {
@@ -1021,7 +1060,7 @@
       while (!this.#closed) {
         let event;
         try {
-          event = await Deno.core.ops.op_http2_session_event(this.#id);
+          event = await this.#opRefs.wait(Deno.core.ops.op_http2_session_event(this.#id));
         } catch (error) {
           this.destroy(opError(error));
           return;
@@ -1059,6 +1098,7 @@
   }
 
   class Http2Server extends EventEmitter {
+    #opRefs = new OpRefs();
     #listenerId = 0;
     #closed = false;
     #local = "";
@@ -1118,7 +1158,7 @@
       while (!this.#closed && this.#listenerId !== 0) {
         let id;
         try {
-          id = await Deno.core.ops.op_http2_accept_session(this.#listenerId);
+          id = await this.#opRefs.wait(Deno.core.ops.op_http2_accept_session(this.#listenerId));
         } catch (error) {
           const failure = opError(error);
           if (this.#closed || failure.code === "ECANCELED" || failure.code === "EBADF") break;
@@ -1164,10 +1204,12 @@
     }
 
     ref() {
+      this.#opRefs.ref();
       return this;
     }
 
     unref() {
+      this.#opRefs.unref();
       return this;
     }
   }

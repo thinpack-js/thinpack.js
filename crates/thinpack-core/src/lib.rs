@@ -8,6 +8,8 @@ mod counter;
 
 mod error;
 
+pub mod io;
+
 mod isolate;
 
 mod js;
@@ -31,3 +33,6 @@ pub use virtual_files::{VirtualEntry, VirtualFiles, VirtualFilesRef, VirtualStat
 
 #[derive(Debug)]
 pub struct Invocation(pub String);
+
+#[derive(Clone, Copy, Debug)]
+pub struct IsMainIsolate(pub bool);

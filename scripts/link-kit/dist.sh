@@ -2,6 +2,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+toolchain=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+: "${toolchain:?rust-toolchain.toml must set a channel}"
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 target_dir=${CARGO_TARGET_DIR:-$PWD/target}
 out=${1:-dist}
@@ -19,10 +21,10 @@ esac
 mkdir -p "$cargo_home" "$target_dir" "$out"
 
 image="thinpack-dist-bookworm-${platform#linux/}"
-docker build --platform "$platform" -t "$image" scripts/link-kit
+docker build --platform "$platform" --build-arg "RUST_TOOLCHAIN=$toolchain" -t "$image" scripts/link-kit
 docker run --rm --platform "$platform" --user "$(id -u):$(id -g)" \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=4 \
-    -e RUSTUP_TOOLCHAIN=1.99.1 -e HOME=/tmp \
+    -e "RUSTUP_TOOLCHAIN=$toolchain" -e HOME=/tmp \
     -v "$PWD:/work:ro" -v "$(realpath "$cargo_home"):/cargo" \
     -v "$(realpath "$target_dir"):/target" -v "$(realpath "$out"):/out" \
     "$image" cargo xtask dist --target "$target" --backend "$backend" --out /out

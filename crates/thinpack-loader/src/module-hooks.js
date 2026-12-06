@@ -1,7 +1,6 @@
 // The ESM loader hook bridge (module.register, module.registerHooks, and the
-// resolve/load bridges the loader calls). It runs in the app's isolate and only
-// exists when the `esm-hooks` feature is enabled, i.e. when `node:module` is a
-// capability of this template; a template without it cannot install hooks.
+// resolve/load bridges the loader calls). The node:module extension registers
+// it in the app's isolate when that capability is selected.
 (() => {
   const { ops } = Deno.core;
   const importConditions = Object.freeze(["node", "import"]);
@@ -219,6 +218,7 @@
       throw hookFailure('The "hooks.load" property must be of type function', "ERR_INVALID_ARG_TYPE");
     }
     esmHookSets.push({ resolve: hooks.resolve, load: hooks.load, data: hooks.data });
+    ops.op_esm_set_sync_hooks_active();
   };
   const register = (specifier, parentURL, options) => {
     let parent;

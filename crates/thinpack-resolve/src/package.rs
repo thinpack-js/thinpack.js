@@ -1,24 +1,12 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::json::{self, Json};
 use crate::{Conditions, Error, FileSystem};
 
-#[derive(Debug, Default)]
-pub(crate) struct Manifest {
-    pub name: Option<String>,
-    pub main: Option<String>,
-    pub module_type: Option<bool>,
-    pub exports: Option<Json>,
-    pub imports: Option<Json>,
-}
-
-/// A parsed `package.json`, validated before either view reads it.
-///
-/// Resolution needs a handful of fields, while packing also reads `bin` and the
-/// optional dependency names. Parsing once and letting each consumer take its view
-/// keeps the runtime from building data that only the analyzer reads.
+/// The validated `package.json` fields used by resolution and packing.
 #[derive(Debug)]
 pub(crate) struct PackageJson {
     value: Json,
@@ -26,21 +14,22 @@ pub(crate) struct PackageJson {
 }
 
 impl PackageJson {
-    /// Reads `path`, or `None` when the file does not exist.
-    fn read(path: &Path, fs: &(impl FileSystem + ?Sized)) -> Result<Option<Self>, Error> {
-        if !fs.is_file(path) {
-            return Ok(None);
-        }
-        let text = fs.read(path).map_err(|error| Error::Io {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        })?;
-        let text = String::from_utf8_lossy(&text);
-        Self::parse(path, &text).map(Some)
-    }
-
-    fn parse(path: &Path, text: &str) -> Result<Self, Error> {
-        let value = json::parse(text).map_err(|message| Error::InvalidPackage {
+    fn parse(path: &Path, bytes: &[u8]) -> Result<Self, Error> {
+        let text = String::from_utf8_lossy(bytes);
+        let value = json::parse(&text, |key| {
+            matches!(
+                key,
+                "name"
+                    | "main"
+                    | "type"
+                    | "exports"
+                    | "imports"
+                    | "bin"
+                    | "optionalDependencies"
+                    | "peerDependenciesMeta"
+            )
+        })
+        .map_err(|message| Error::InvalidPackage {
             path: path.to_path_buf(),
             message,
         })?;
@@ -57,23 +46,32 @@ impl PackageJson {
         };
         Ok(Self { value, module_type })
     }
+
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.value.get("name").and_then(Json::as_str)
+    }
+
+    pub(crate) fn main(&self) -> Option<&str> {
+        self.value.get("main").and_then(Json::as_str)
+    }
+
+    pub(crate) fn exports(&self) -> Option<&Json> {
+        self.value.get("exports")
+    }
+
+    pub(crate) fn imports(&self) -> Option<&Json> {
+        self.value.get("imports")
+    }
 }
 
-impl Manifest {
-    fn from_package(package: &PackageJson) -> Self {
-        let value = &package.value;
-        Self {
-            name: value.get("name").and_then(Json::as_str).map(str::to_owned),
-            main: value.get("main").and_then(Json::as_str).map(str::to_owned),
-            module_type: package.module_type,
-            exports: value.get("exports").cloned(),
-            imports: value.get("imports").cloned(),
-        }
+fn read_manifest<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<Option<Vec<u8>>, Error> {
+    if !pass.is_file(path) {
+        return Ok(None);
     }
-
-    pub(crate) fn is_module(&self) -> bool {
-        self.module_type == Some(true)
-    }
+    pass.fs().read(path).map(Some).map_err(|error| Error::Io {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })
 }
 
 /// One resolution pass: a file system and the package manifests it reads.
@@ -88,13 +86,20 @@ pub(crate) trait Pass {
     /// The file system this pass reads.
     fn fs(&self) -> &Self::Fs;
 
-    /// Calls `read` with the parsed manifest at `path`, or returns `None` when
-    /// the file does not exist.
+    fn is_file(&self, path: &Path) -> bool {
+        self.fs().is_file(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.fs().is_dir(path)
+    }
+
+    /// Calls `read` with the parsed manifest at `path`, if the file exists.
     fn with_package<T>(
         &self,
         path: &Path,
-        read: impl FnOnce(&PackageJson) -> T,
-    ) -> Result<Option<T>, Error>;
+        read: impl FnOnce(Option<&PackageJson>) -> T,
+    ) -> Result<T, Error>;
 }
 
 /// A pass over the live file system, which re-reads every manifest it needs.
@@ -118,10 +123,21 @@ impl<F: FileSystem + ?Sized> Pass for Live<'_, F> {
     fn with_package<T>(
         &self,
         path: &Path,
-        read: impl FnOnce(&PackageJson) -> T,
-    ) -> Result<Option<T>, Error> {
-        Ok(PackageJson::read(path, self.fs)?.as_ref().map(read))
+        read: impl FnOnce(Option<&PackageJson>) -> T,
+    ) -> Result<T, Error> {
+        let bytes = read_manifest(path, self)?;
+        let package = bytes
+            .as_deref()
+            .map(|bytes| PackageJson::parse(path, bytes))
+            .transpose()?;
+        Ok(read(package.as_ref()))
     }
+}
+
+#[derive(Debug)]
+struct CachedManifest {
+    bytes: Option<Vec<u8>>,
+    package: Result<Option<Rc<PackageJson>>, Error>,
 }
 
 /// Parsed manifests and the paths read from them during one build pass.
@@ -130,41 +146,56 @@ impl<F: FileSystem + ?Sized> Pass for Live<'_, F> {
 /// [`Live`] pass never allocates one.
 #[derive(Debug, Default)]
 pub(crate) struct ManifestCache {
-    packages: RefCell<BTreeMap<PathBuf, PackageJson>>,
+    packages: RefCell<BTreeMap<PathBuf, CachedManifest>>,
     read: RefCell<BTreeSet<PathBuf>>,
 }
 
 impl ManifestCache {
-    fn with_package<T>(
+    fn with_package<T, P: Pass + ?Sized>(
         &self,
         path: &Path,
-        fs: &(impl FileSystem + ?Sized),
-        read: impl FnOnce(&PackageJson) -> T,
-    ) -> Result<Option<T>, Error> {
-        if !self.packages.borrow().contains_key(path) {
-            if !fs.is_file(path) {
-                return Ok(None);
-            }
-            let bytes = fs.read(path).map_err(|error| Error::Io {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            })?;
-            // Record the read before parsing: a malformed manifest is still a
-            // payload file when another query ignores its error.
-            self.read.borrow_mut().insert(path.to_path_buf());
-            let text = String::from_utf8_lossy(&bytes);
-            let package = PackageJson::parse(path, &text)?;
-            self.packages
-                .borrow_mut()
-                .insert(path.to_path_buf(), package);
-        }
-        let packages = self.packages.borrow();
-        let package = packages.get(path).expect("the manifest was cached");
-        Ok(Some(read(package)))
+        pass: &P,
+        read: impl FnOnce(Option<&PackageJson>) -> T,
+    ) -> Result<T, Error> {
+        // Own the handle so the callback can resolve through this cache again.
+        let cached = self
+            .packages
+            .borrow()
+            .get(path)
+            .map(|manifest| manifest.package.clone());
+        let package = if let Some(package) = cached {
+            package
+        } else {
+            let bytes = read_manifest(path, pass)?;
+            let package = bytes
+                .as_deref()
+                .map(|bytes| {
+                    self.read.borrow_mut().insert(path.to_path_buf());
+                    PackageJson::parse(path, bytes).map(Rc::new)
+                })
+                .transpose();
+            self.packages.borrow_mut().insert(
+                path.to_path_buf(),
+                CachedManifest {
+                    bytes,
+                    package: package.clone(),
+                },
+            );
+            package
+        }?;
+        Ok(read(package.as_deref()))
     }
 
     pub(crate) fn manifests(&self) -> BTreeSet<PathBuf> {
         self.read.borrow().clone()
+    }
+
+    pub(crate) fn into_contents(self) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.packages
+            .into_inner()
+            .into_iter()
+            .filter_map(|(path, manifest)| manifest.bytes.map(|bytes| (path, bytes)))
+            .collect()
     }
 }
 
@@ -175,46 +206,55 @@ impl<'a> Pass for crate::Resolver<'a> {
         self.fs
     }
 
+    fn is_file(&self, path: &Path) -> bool {
+        crate::Resolver::is_file(self, path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        crate::Resolver::is_dir(self, path)
+    }
+
     fn with_package<T>(
         &self,
         path: &Path,
-        read: impl FnOnce(&PackageJson) -> T,
-    ) -> Result<Option<T>, Error> {
-        self.manifests.with_package(path, self.fs, read)
+        read: impl FnOnce(Option<&PackageJson>) -> T,
+    ) -> Result<T, Error> {
+        self.manifests.with_package(path, self, read)
     }
 }
 
-/// The manifest at `path` through `pass`, or an empty one when it is absent.
-pub(crate) fn manifest_in<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<Manifest, Error> {
-    Ok(pass
-        .with_package(path, Manifest::from_package)?
-        .unwrap_or_default())
+pub(crate) fn with_package_scope<T, P: Pass + ?Sized>(
+    directory: &Path,
+    pass: &P,
+    read: impl Fn(&Path, &PackageJson) -> T,
+) -> Result<Option<T>, Error> {
+    for ancestor in directory.ancestors() {
+        if ancestor.file_name().is_some_and(crate::is_node_modules) {
+            break;
+        }
+        let manifest = ancestor.join("package.json");
+        if let Some(value) = pass.with_package(&manifest, |package| {
+            package.map(|package| read(ancestor, package))
+        })? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
 }
 
 fn package_bin(package: &PackageJson, manifest: &Path, name: &str) -> Option<PathBuf> {
     let directory = manifest.parent()?;
-    let package_name = package.value.get("name").and_then(Json::as_str);
-    let bins = bin_targets(&package.value, package_name);
-    let target = bins.get(name)?;
+    let target = match package.value.get("bin")? {
+        Json::Str(target) if package.name() == Some(name) => target,
+        Json::Object(entries) => entries
+            .iter()
+            .rev()
+            .filter(|(key, _)| key == name)
+            .find_map(|(_, target)| target.as_str())?,
+        _ => return None,
+    };
     let path = crate::normalize(&directory.join(target));
     path.starts_with(directory).then_some(path)
-}
-
-fn bin_targets(value: &Json, name: Option<&str>) -> BTreeMap<String, String> {
-    match value.get("bin") {
-        Some(Json::Str(target)) => name
-            .map(|name| BTreeMap::from([(name.to_owned(), target.clone())]))
-            .unwrap_or_default(),
-        Some(Json::Object(entries)) => entries
-            .iter()
-            .filter_map(|(name, target)| {
-                target
-                    .as_str()
-                    .map(|target| (name.clone(), target.to_owned()))
-            })
-            .collect(),
-        _ => BTreeMap::new(),
-    }
 }
 
 fn optional_names(value: &Json) -> Vec<String> {
@@ -253,9 +293,9 @@ pub(crate) fn declared_bin_in<P: Pass + ?Sized>(
     name: &str,
     pass: &P,
 ) -> Result<Option<PathBuf>, Error> {
-    Ok(pass
-        .with_package(manifest, |package| package_bin(package, manifest, name))?
-        .flatten())
+    pass.with_package(manifest, |package| {
+        package.and_then(|package| package_bin(package, manifest, name))
+    })
 }
 
 /// The optional dependency names declared by the nearest package scope above `path`.
@@ -268,20 +308,13 @@ pub fn optional_dependencies(path: &Path, fs: &(impl FileSystem + ?Sized)) -> Ve
 }
 
 pub(crate) fn optional_dependencies_in<P: Pass + ?Sized>(path: &Path, pass: &P) -> Vec<String> {
-    let mut directory = path.parent();
-    while let Some(current) = directory {
-        let manifest_path = current.join("package.json");
-        if pass.fs().is_file(&manifest_path) {
-            let Ok(Some(names)) =
-                pass.with_package(&manifest_path, |package| optional_names(&package.value))
-            else {
-                return Vec::new();
-            };
-            return names;
-        }
-        directory = current.parent();
-    }
-    Vec::new()
+    path.parent()
+        .and_then(|directory| {
+            with_package_scope(directory, pass, |_, package| optional_names(&package.value))
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default()
 }
 
 #[must_use]
@@ -296,21 +329,23 @@ pub fn declares_optional(specifier: &str, path: &Path, fs: &(impl FileSystem + ?
 
 #[must_use]
 pub fn package_name(specifier: &str) -> &str {
-    specifier.strip_prefix('@').map_or_else(
-        || {
-            specifier
+    split_package(specifier).0
+}
+
+pub(crate) fn split_package(specifier: &str) -> (&str, &str) {
+    let name_end = if specifier.starts_with('@') {
+        specifier.find('/').map_or(specifier.len(), |scope| {
+            specifier[scope + 1..]
                 .find('/')
-                .map_or(specifier, |index| &specifier[..index])
-        },
-        |rest| {
-            rest.find('/').map_or(specifier, |scope_end| {
-                rest[scope_end + 1..]
-                    .find('/')
-                    .map_or(specifier, |name_end| {
-                        &specifier[..=scope_end + name_end + 1]
-                    })
-            })
-        },
+                .map_or(specifier.len(), |name| scope + 1 + name)
+        })
+    } else {
+        specifier.find('/').unwrap_or(specifier.len())
+    };
+
+    (
+        &specifier[..name_end],
+        specifier[name_end..].trim_start_matches('/'),
     )
 }
 
@@ -429,30 +464,16 @@ fn strip_relative(target: &str) -> Option<String> {
 ///
 /// Returns the manifest read and parse errors from the package scope walk.
 pub fn package_type(path: &Path, fs: &(impl FileSystem + ?Sized)) -> Result<Option<bool>, Error> {
-    package_type_in(path, &Live::new(fs))
+    path.parent().map_or(Ok(None), |directory| {
+        package_type_in(directory, &Live::new(fs))
+    })
 }
 
 pub(crate) fn package_type_in<P: Pass + ?Sized>(
-    path: &Path,
+    directory: &Path,
     pass: &P,
 ) -> Result<Option<bool>, Error> {
-    let mut directory = path.parent();
-    while let Some(current) = directory {
-        if current
-            .file_name()
-            .is_some_and(|name| name == "node_modules")
-        {
-            return Ok(None);
-        }
-        let manifest_path = current.join("package.json");
-        if pass.fs().is_file(&manifest_path) {
-            return Ok(pass
-                .with_package(&manifest_path, |package| package.module_type)?
-                .flatten());
-        }
-        directory = current.parent();
-    }
-    Ok(None)
+    Ok(with_package_scope(directory, pass, |_, package| package.module_type)?.flatten())
 }
 
 #[cfg(test)]
@@ -460,7 +481,7 @@ mod tests {
     use super::*;
 
     fn exports(source: &str) -> Json {
-        json::parse(source).unwrap()
+        json::parse(source, |_| true).unwrap()
     }
 
     #[test]

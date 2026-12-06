@@ -8,12 +8,8 @@
   };
   const constants = require("node:thinpack/internal/constants").os;
 
-  const system = Deno.core.ops.op_os_system_info().split("\0");
-  const cpuCount = Number(system[0]) || 1;
-  const totalmem = Number(system[1]) || 0;
-  const release = system[2] || "unknown";
-  const version = system[3] || "unknown";
-  const hostname = system[4] || "localhost";
+  let system;
+  const systemInfo = () => system ??= Deno.core.ops.op_os_system_info().split("\0");
   const live = () => Deno.core.ops.op_os_live_info().split("\0");
 
   const os = {
@@ -27,9 +23,9 @@
       openbsd: "OpenBSD",
       sunos: "SunOS",
     })[process.platform] ?? process.platform,
-    release: () => release,
-    version: () => version,
-    hostname: () => hostname,
+    release: () => systemInfo()[1] || "unknown",
+    version: () => systemInfo()[2] || "unknown",
+    hostname: () => systemInfo()[3] || "localhost",
     homedir: () => homedir(),
     tmpdir: () => {
       let path = process.env.TMPDIR || process.env.TMP || process.env.TEMP;
@@ -58,7 +54,7 @@
       }
       return cpus;
     },
-    totalmem: () => totalmem,
+    totalmem: () => Number(systemInfo()[0]) || 0,
     freemem: () => Number(live()[0]) || 0,
     uptime: () => Number(live()[1]) || 0,
     loadavg: () => {
@@ -66,14 +62,15 @@
       return [fields[2], fields[3], fields[4]].map(Number);
     },
     userInfo: () => {
+      const env = process.env;
       // Windows has no uid/gid; Node reports -1 there (and no shell).
       const isWindows = process.platform === "win32";
       return {
         uid: isWindows ? -1 : process.getuid(),
         gid: isWindows ? -1 : process.getgid(),
-        username: process.env.USER || "unknown",
+        username: env.USER || (isWindows && env.USERNAME) || "unknown",
         homedir: homedir(),
-        shell: isWindows ? null : (process.env.SHELL || "/bin/sh"),
+        shell: isWindows ? null : (env.SHELL || "/bin/sh"),
       };
     },
     networkInterfaces: () => {
@@ -98,7 +95,7 @@
       return result;
     },
     machine: () => ({ x64: "x86_64", arm64: "aarch64", ia32: "i386" })[process.arch] ?? process.arch,
-    availableParallelism: () => cpuCount,
+    availableParallelism: () => Deno.core.ops.op_os_available_parallelism(),
     constants,
     // `os.constants.priority` is not implemented; the priority accessors are
     // loud instead of reporting fabricated values.

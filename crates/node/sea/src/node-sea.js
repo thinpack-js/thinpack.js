@@ -2,10 +2,6 @@
 // Patched: require("internal/...") -> require("node:thinpack/internal/...").
 
 'use strict';
-const {
-  ArrayBufferPrototypeSlice,
-} = primordials;
-
 const { isSea, getAsset: getAssetInternal, getAssetKeys: getAssetKeysInternal } = require('node:thinpack/internal/binding/sea');
 const { TextDecoder } = require('node:thinpack/internal/encoding');
 const { validateString } = require('node:thinpack/internal/validators');
@@ -18,8 +14,7 @@ const { Blob } = require('node:thinpack/internal/blob');
 /**
  * Look for the asset in the injected SEA blob using the key. If
  * no matching asset is found an error is thrown. The returned
- * ArrayBuffer should not be mutated or otherwise the process
- * can crash due to access violation.
+ * ArrayBuffer owns its bytes.
  * @param {string} key
  * @returns {ArrayBuffer}
  */
@@ -52,7 +47,7 @@ function getAsset(key, encoding) {
   }
   const asset = getRawAsset(key);
   if (encoding === undefined) {
-    return ArrayBufferPrototypeSlice(asset);
+    return asset;
   }
   const decoder = new TextDecoder(encoding);
   return decoder.decode(asset);

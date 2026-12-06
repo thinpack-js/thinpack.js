@@ -262,6 +262,7 @@ const fn inherit_fd(_command: &mut std::process::Command, _fd: Option<InheritedF
 ///
 /// Returns the spawn failure as the OS reported it.
 pub fn spawn(
+    state: &deno_core::OpState,
     request: &Spawn,
     stdio: Stdio,
     inherit: Option<InheritedFd>,
@@ -272,7 +273,7 @@ pub fn spawn(
     // kill a process the program is still waiting on.
     command.kill_on_drop(false);
     let child = command.spawn().map_err(ChildError::spawn)?;
-    table::register(child)
+    table::register(table::children(state), child)
 }
 
 /// A child that already exited, with everything it wrote.

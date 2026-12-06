@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -390,6 +391,7 @@ fn pack(
         .arg(entry)
         .arg("-o")
         .arg(artifact)
+        .args(["--compression", "max"])
         .env("THINPACK_CACHE", artifact_root().join("cache"));
     for include in includes {
         command.arg("--include").arg(include);
@@ -416,28 +418,33 @@ struct PackSummary {
 }
 
 impl PackSummary {
-    /// Decode the payload the same way the runtime does instead of parsing the CLI's
-    /// human-readable summary.
+    /// Read the manifest and the stored payload size without decoding the blob.
     fn read(artifact: &Path) -> Result<Self, String> {
-        let bytes =
-            fs::read(artifact).map_err(|error| format!("{}: {error}", artifact.display()))?;
-        let trailer_start = bytes
+        let file_error = |error| format!("{}: {error}", artifact.display());
+        let missing_trailer = || format!("{}: no thinpack trailer", artifact.display());
+        let mut file = fs::File::open(artifact).map_err(file_error)?;
+        let trailer_start = file
+            .metadata()
+            .map_err(file_error)?
             .len()
-            .checked_sub(thinpack_pack::TRAILER_LEN)
-            .ok_or_else(|| format!("{}: no thinpack trailer", artifact.display()))?;
-        let payload_len = thinpack_pack::trailer_payload_len(&bytes[trailer_start..])
-            .ok_or_else(|| format!("{}: no thinpack trailer", artifact.display()))?;
-        let payload_len = usize::try_from(payload_len)
-            .map_err(|_| format!("{}: payload is too large", artifact.display()))?;
-        let payload_start = trailer_start
-            .checked_sub(payload_len)
-            .ok_or_else(|| format!("{}: truncated payload", artifact.display()))?;
-        let pack = thinpack_pack::Pack::read(&bytes[payload_start..trailer_start])
-            .map_err(|error| format!("{}: {error}", artifact.display()))?;
+            .checked_sub(thinpack_pack::TRAILER_LEN as u64)
+            .ok_or_else(missing_trailer)?;
+        let mut trailer = [0; thinpack_pack::TRAILER_LEN];
+        file.seek(SeekFrom::Start(trailer_start))
+            .and_then(|_| file.read_exact(&mut trailer))
+            .map_err(file_error)?;
+        let payload_len =
+            thinpack_pack::trailer_payload_len(&trailer).ok_or_else(missing_trailer)?;
+        if payload_len > trailer_start {
+            return Err(format!("{}: truncated payload", artifact.display()));
+        }
+        let manifest = thinpack_pack::read_manifest_from_executable(artifact)
+            .map_err(|error| format!("{}: {error}", artifact.display()))?
+            .ok_or_else(missing_trailer)?;
         Ok(Self {
-            files: pack.manifest.files.len() as u64,
-            capabilities: pack.manifest.capabilities.len() as u64,
-            payload_bytes: payload_len as u64,
+            files: manifest.files.len() as u64,
+            capabilities: manifest.capabilities.len() as u64,
+            payload_bytes: payload_len,
         })
     }
 }
@@ -782,8 +789,12 @@ mod tests {
             formats: Vec::new(),
             assets: Vec::new(),
         };
-        let payload = thinpack_pack::assemble(&manifest, b"", thinpack_pack::Compression::None)
-            .expect("assemble");
+        let payload = thinpack_pack::assemble(
+            &manifest,
+            b"intentionally invalid Brotli",
+            thinpack_pack::Compression::ChunkedBrotli,
+        )
+        .expect("assemble");
         let binary = thinpack_pack::append_to_binary(b"", &payload).expect("append");
         let path =
             std::env::temp_dir().join(format!("thinpack-apps-summary-{}", std::process::id()));
@@ -802,7 +813,10 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("thinpack-apps-no-trailer-{}", std::process::id()));
         fs::write(&path, b"not a packed executable").expect("write the file");
-        assert!(PackSummary::read(&path).is_err());
+        let Err(error) = PackSummary::read(&path) else {
+            panic!("file without a trailer was accepted");
+        };
+        assert!(error.contains("no thinpack trailer"), "{error}");
         let _ = fs::remove_file(path);
     }
 

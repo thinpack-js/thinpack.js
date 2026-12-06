@@ -10,6 +10,7 @@
   } = require("node:thinpack/internal/validators");
 
   const contexts = new WeakMap();
+  const contextFinalizer = new FinalizationRegistry((id) => ops.op_vm_destroy_context(id));
   const DEFAULT_FILENAME = "evalmachine.<anonymous>";
 
   const optionsOf = (options) => {
@@ -69,8 +70,13 @@
     }
     const codeGeneration = options?.codeGeneration;
     const [id, global] = ops.op_vm_create_context(codeGeneration?.strings !== false);
-    contexts.set(global, id);
-    return global;
+    // The native realm keeps its global alive. Use the proxy handler as the
+    // lifetime token so the registry entry follows the caller's context object.
+    const token = Object.create(null);
+    const context = new Proxy(global, token);
+    contexts.set(context, id);
+    contextFinalizer.register(token, id);
+    return context;
   };
 
   const runInNewContext = (code, contextObject, options) => {
@@ -124,7 +130,7 @@
       return "Script";
     }
 
-    static createCachedData() {
+    createCachedData() {
       return Buffer.alloc(0);
     }
   }

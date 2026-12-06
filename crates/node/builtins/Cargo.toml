@@ -1,0 +1,67 @@
+[package]
+name = "thinpack-node-builtins"
+description = "JavaScript Node.js builtins for thinpack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deno_core.workspace = true
+thinpack-js.workspace = true
+thinpack-loader = { workspace = true, optional = true, features = ["esm-hooks"] }
+
+[features]
+default = ["all"]
+all = [
+    "assert",
+    "async-hooks",
+    "buffer",
+    "console",
+    "constants",
+    "diagnostics-channel",
+    "domain",
+    "events",
+    "fetch",
+    "http",
+    "https",
+    "inspector",
+    "module",
+    "path",
+    "punycode",
+    "querystring",
+    "readline",
+    "stream",
+    "string-decoder",
+    "test",
+    "timers",
+    "tty",
+    "util",
+    "v8",
+]
+assert = []
+async-hooks = []
+buffer = []
+console = []
+constants = []
+diagnostics-channel = []
+domain = []
+events = []
+fetch = []
+http = []
+https = []
+inspector = []
+module = ["dep:thinpack-loader"]
+path = []
+punycode = []
+querystring = []
+readline = []
+stream = []
+string-decoder = []
+test = []
+timers = []
+tty = []
+util = []
+v8 = []
+
+[lints]
+workspace = true

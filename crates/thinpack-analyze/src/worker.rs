@@ -13,9 +13,8 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{ScopeFlags, Semantic, SymbolId};
-use thinpack_resolve::normalize;
 
-use crate::require;
+use crate::{require, static_path};
 
 /// The path a `new Worker(new URL(<relative>, import.meta.url))` call loads.
 ///
@@ -23,7 +22,7 @@ use crate::require;
 /// the immutable named import from `url`, and the options have to leave the
 /// first argument a filename. A worker path the program computes stays a runtime
 /// value and still needs `--include`.
-pub(super) fn entry<'a>(
+pub(crate) fn entry<'a>(
     call: &'a NewExpression<'a>,
     semantic: &Semantic<'a>,
     module: &Path,
@@ -45,58 +44,11 @@ pub(super) fn entry<'a>(
     else {
         return None;
     };
-    if !require::named_import(&url.callee, semantic, "URL", &["url", "node:url"])
-        || !url
-            .arguments
-            .get(1)
-            .and_then(Argument::as_expression)
-            .is_some_and(require::is_import_meta_url)
-    {
+    if !require::named_import(&url.callee, semantic, "URL", &["url", "node:url"]) {
         return None;
     }
-    let target = match url
-        .arguments
-        .first()?
-        .as_expression()?
-        .without_parentheses()
-    {
-        Expression::StringLiteral(literal) => literal.value.as_str()?,
-        Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
-            template.quasis.first()?.value.cooked?.as_str()?
-        }
-        _ => return None,
-    };
-    relative_path(target, module)
-}
-
-/// The path a relative URL path names from the directory at `base`.
-///
-/// An absolute URL, an encoded segment, a query, a fragment, or whitespace the
-/// parser strips would need URL evaluation the analyzer does not do; a path join
-/// reproduces the remaining literals exactly.
-pub(super) fn relative_path_from(literal: &str, base: &Path) -> Option<PathBuf> {
-    if literal.starts_with('/')
-        || literal.ends_with('/')
-        || literal.trim() != literal
-        || literal.chars().any(|character| {
-            matches!(character, '?' | '#' | '\\' | ':' | '%') || character.is_ascii_control()
-        })
-    {
-        return None;
-    }
-    let relative = Path::new(literal);
-    // A URL that names a directory, or nothing, is not a module. A final `.`
-    // segment is a directory URL even though `Path` drops it as a component.
-    relative.file_name()?;
-    if matches!(literal.rsplit('/').next(), Some("." | "..")) {
-        return None;
-    }
-    Some(normalize(&base.join(relative)))
-}
-
-/// [`relative_path_from`] for a URL based at the module file `module`.
-fn relative_path(literal: &str, module: &Path) -> Option<PathBuf> {
-    relative_path_from(literal, module.parent().unwrap_or_else(|| Path::new("/")))
+    let base = module.parent().unwrap_or_else(|| Path::new("/"));
+    static_path::relative_url_path(&url.arguments, base)
 }
 
 /// Whether the `Worker` options leave the first argument a filename.
@@ -288,40 +240,5 @@ impl<'a> VisitJs<'a> for Returns<'_, 'a> {
             self.all = false;
         }
         walk_js::walk_return_statement(self, statement);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relative_url_paths_reject_literals_the_url_parser_rewrites() {
-        let module = Path::new("/app/main.mjs");
-        assert_eq!(
-            relative_path("./sub/../worker.mjs", module),
-            Some(PathBuf::from("/app/worker.mjs"))
-        );
-        for literal in [
-            "/app/worker.mjs",
-            "//host/worker.mjs",
-            "./worker.mjs?x",
-            "./worker.mjs#f",
-            "./w%20r.mjs",
-            "src\\worker.mjs",
-            "c:/worker.mjs",
-            ".",
-            "..",
-            "./worker.mjs/.",
-            "./worker.mjs/..",
-            "./dir/",
-            "",
-            " ./worker.mjs",
-            "./worker.mjs ",
-            "./wor\tker.mjs",
-            "./wor\u{0}ker.mjs",
-        ] {
-            assert_eq!(relative_path(literal, module), None, "{literal:?}");
-        }
     }
 }

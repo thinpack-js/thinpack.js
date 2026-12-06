@@ -209,7 +209,7 @@ fn apply_overrides(
     analysis: &Analysis,
     options: &Options,
 ) -> Result<Vec<&'static Module>, Box<dyn Error>> {
-    let mut roots: BTreeSet<String> = analysis
+    let mut roots: Vec<String> = analysis
         .builtins
         .keys()
         .filter_map(|builtin| thinpack_caps::module_for_builtin(builtin))
@@ -217,54 +217,27 @@ fn apply_overrides(
         .collect();
     roots.extend(thinpack_caps::baseline().map(|module| module.name.to_owned()));
 
-    for module_name in &options.without {
-        let module =
-            thinpack_caps::module(module_name).ok_or_else(|| unknown_module(module_name))?;
-        if module.ambient {
-            return Err(format!("cannot remove ambient module `{module_name}`").into());
-        }
-        for builtin in module.builtins {
-            if let Some(files) = analysis.builtins.get(*builtin) {
-                let files: Vec<String> = files
-                    .iter()
-                    .map(|file| file.display().to_string())
-                    .collect();
-                return Err(format!(
-                    "cannot remove `{module_name}`: `{builtin}` is required by {}",
-                    files.join(", ")
-                )
-                .into());
-            }
-        }
-        let dependents: Vec<&str> = thinpack_caps::MODULES
-            .iter()
-            .filter(|candidate| {
-                candidate.deps.contains(&module_name.as_str()) && roots.contains(candidate.name)
-            })
-            .map(|candidate| candidate.name)
-            .collect();
-        if !dependents.is_empty() {
-            return Err(format!(
-                "cannot remove `{module_name}`: required by {}",
-                dependents.join(", ")
-            )
-            .into());
-        }
-        if !roots.contains(module_name) {
-            return Err(format!("module `{module_name}` is not part of this build").into());
-        }
-        roots.remove(module_name);
-    }
-
     for module_name in &options.with {
         if thinpack_caps::module(module_name).is_none() {
             return Err(unknown_module(module_name).into());
         }
-        roots.insert(module_name.clone());
+        roots.push(module_name.clone());
     }
 
-    let roots: Vec<String> = roots.into_iter().collect();
-    Ok(thinpack_caps::closure(&roots)?)
+    let capabilities = thinpack_caps::closure(&roots)?;
+    for name in &options.without {
+        if thinpack_caps::module(name).is_none() {
+            return Err(unknown_module(name).into());
+        }
+        if !capabilities.iter().any(|module| module.name == name) {
+            return Err(format!("module `{name}` is not part of this build").into());
+        }
+    }
+    if options.without.is_empty() {
+        Ok(capabilities)
+    } else {
+        Ok(thinpack_caps::closure_excluding(&roots, &options.without)?)
+    }
 }
 
 fn unknown_module(name: &str) -> String {

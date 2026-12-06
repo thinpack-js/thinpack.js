@@ -14,7 +14,9 @@ thinpack warm-cache ./app
 The CLI analyzes the application and links a runtime for its selected built-ins. Packing
 runs offline. The output executable is the file to distribute to compatible systems. The
 CLI caches linked runtimes by kit ID and capability set. On macOS, the linker
-lays out the app data in a Mach-O section and signs the final image.
+lays out the app data in a Mach-O section and signs the final image. Use
+`--compression fast` to favor packing speed or `--compression max` to favor
+payload size. The default is `balanced`.
 
 ## Build and verify the release archive
 
@@ -35,7 +37,8 @@ python3 scripts/link-kit/verify-release.py dist/*.tar.gz
 
 On the matching macOS or musl build host, use
 `cargo xtask dist --target <triple> --backend <engine> --out dist`. The musl jobs use the
-checksum-pinned toolchain from Release. The macOS kit builder derives dylib interfaces from
+checksum-pinned toolchain from Release. Link kit builds read the Rust channel
+from `rust-toolchain.toml`. The macOS kit builder derives dylib interfaces from
 the native seed and keeps Apple SDK files out of the archive.
 
 CI and Release use the same producer on Windows x64.

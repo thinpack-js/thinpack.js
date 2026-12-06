@@ -54,13 +54,17 @@
   const getCallSites = (frameCount) => {
     const stackTraceLimit = Error.stackTraceLimit;
     const prepareStackTrace = Error.prepareStackTrace;
-    Error.stackTraceLimit = frameCount + 1;
-    Error.prepareStackTrace = (_, frames) => frames;
-    const error = new Error();
-    Error.captureStackTrace(error, getCallSites);
-    const frames = error.stack;
-    Error.stackTraceLimit = stackTraceLimit;
-    Error.prepareStackTrace = prepareStackTrace;
+    let frames;
+    try {
+      Error.stackTraceLimit = frameCount + 1;
+      Error.prepareStackTrace = (_, frames) => frames;
+      const error = new Error();
+      Error.captureStackTrace(error, getCallSites);
+      frames = error.stack;
+    } finally {
+      Error.stackTraceLimit = stackTraceLimit;
+      Error.prepareStackTrace = prepareStackTrace;
+    }
 
     return frames.map((frame) => ({
       __proto__: null,

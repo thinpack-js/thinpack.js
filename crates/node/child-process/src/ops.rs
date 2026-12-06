@@ -1,4 +1,4 @@
-use deno_core::{OpDecl, op2};
+use deno_core::{OpDecl, OpState, op2};
 use deno_error::JsErrorBox;
 
 use thinpack_child::{ChildError, Spawn, Stdio, run_to_completion};
@@ -20,6 +20,7 @@ fn wire_error(error: ChildError) -> JsErrorBox {
 #[op2]
 #[string]
 fn op_child_spawn(
+    state: &OpState,
     #[string] argv: &str,
     #[string] env: &str,
     #[string] cwd: &str,
@@ -29,11 +30,11 @@ fn op_child_spawn(
     let request = Spawn::parse(argv, env, cwd).map_err(wire_error)?;
     let stdio = Stdio::parse(stdio).map_err(wire_error)?;
     if ipc < 0 {
-        let spawned = thinpack_child::spawn(&request, stdio, None).map_err(wire_error)?;
+        let spawned = thinpack_child::spawn(state, &request, stdio, None).map_err(wire_error)?;
         return Ok(format!("{}\0{}\0-1\0-1", spawned.id, spawned.pid));
     }
-    let spawned =
-        thinpack_child::channel::spawn_with_channel(request, stdio, ipc).map_err(wire_error)?;
+    let spawned = thinpack_child::channel::spawn_with_channel(state, request, stdio, ipc)
+        .map_err(wire_error)?;
     Ok(format!(
         "{}\0{}\0{}\0{}",
         spawned.spawned.id, spawned.spawned.pid, spawned.channel, spawned.fd

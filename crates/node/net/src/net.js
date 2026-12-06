@@ -52,6 +52,9 @@
     #timeout = null;
     #timeoutDuration = 0;
     #reading = false;
+    #readPending = null;
+    #connectPending = null;
+    #unrefed = false;
     #released = false;
     #releaseWaiters = [];
     #attempt = 0;
@@ -136,8 +139,11 @@
       const connecting = path === undefined
         ? Deno.core.ops.op_net_connect(String(host), port, this.#attempt)
         : Deno.core.ops.op_net_connect_unix(path, this.#attempt);
+      this.#connectPending = connecting;
+      if (this.#unrefed) Deno.core.unrefOpPromise(connecting);
       connecting
         .then((id) => {
+          this.#connectPending = null;
           if (this.destroyed) {
             Deno.core.ops.op_net_close(id);
             return;
@@ -148,6 +154,7 @@
           this.#replayPending();
         })
         .catch((error) => {
+          this.#connectPending = null;
           this.connecting = false;
           this.#connecting = false;
           this.destroy(socketError(error, "connect", path ?? `${host}:${port}`));
@@ -179,14 +186,21 @@
       if (!this.readable || this.#released || this.#reading || this.#id === 0) return;
       this.#reading = true;
       const pump = () => {
-        Deno.core.ops
-          .op_net_read(this.#id)
+        const pending = Deno.core.ops.op_net_read(this.#id);
+        this.#readPending = pending;
+        if (this.#unrefed) Deno.core.unrefOpPromise(pending);
+        pending
           .then((chunk) => {
+            this.#readPending = null;
             if (this.#released) {
+              this.#reading = false;
               this.#settleRelease();
               return;
             }
-            if (this.destroyed) return;
+            if (this.destroyed) {
+              this.#reading = false;
+              return;
+            }
             if (chunk.length === 0) {
               this.#reading = false;
               this.push(null);
@@ -203,11 +217,19 @@
               return;
             }
             this.bytesRead += chunk.length;
-            this.push(chunk);
+            const wantsMore = this.push(chunk);
             this.#refreshTimeout();
-            pump();
+            if (this.#released) {
+              this.#reading = false;
+              this.#settleRelease();
+            } else if (wantsMore && !this.destroyed) {
+              pump();
+            } else {
+              this.#reading = false;
+            }
           })
           .catch((error) => {
+            this.#readPending = null;
             this.#reading = false;
             if (this.#released) {
               this.#settleRelease();
@@ -272,7 +294,7 @@
         // `op_net_close` only shuts the fd down (a no-op on a pipe-backed fd),
         // so a blocked read would keep the transport alive and the event loop
         // could never drain.
-        Deno.core.ops.op_net_cancel_read(this.#id);
+        if (this.#readPending !== null) Deno.core.ops.op_net_cancel_read(this.#id);
         Deno.core.ops.op_net_close(this.#id);
         this.#id = 0;
       } else {
@@ -296,7 +318,7 @@
     }
     _thinpackReleaseSocket() {
       this.#released = true;
-      Deno.core.ops.op_net_cancel_read(this.#id);
+      if (this.#readPending !== null) Deno.core.ops.op_net_cancel_read(this.#id);
       if (!this.#reading) return Promise.resolve();
       return new Promise((resolve) => this.#releaseWaiters.push(resolve));
     }
@@ -310,8 +332,10 @@
     // Node's socket timeout is idle-based: each read or write re-arms it, and a
     // timeout is advisory unless someone destroys the socket.
     #refreshTimeout() {
-      if (this.#timeout) clearTimeout(this.#timeout);
-      this.#timeout = null;
+      if (this.#timeout !== null) {
+        this.#timeout.refresh();
+        return;
+      }
       if (this.#timeoutDuration > 0) {
         this.#timeout = setTimeout(() => {
           this.#timeout = null;
@@ -322,7 +346,11 @@
     }
 
     setTimeout(milliseconds, callback) {
-      this.#timeoutDuration = milliseconds;
+      if (milliseconds !== this.#timeoutDuration) {
+        clearTimeout(this.#timeout);
+        this.#timeout = null;
+        this.#timeoutDuration = milliseconds;
+      }
       if (callback) {
         if (milliseconds > 0) this.once("timeout", callback);
         else this.removeListener("timeout", callback);
@@ -349,10 +377,16 @@
     }
 
     ref() {
+      this.#unrefed = false;
+      if (this.#readPending !== null) Deno.core.refOpPromise(this.#readPending);
+      if (this.#connectPending !== null) Deno.core.refOpPromise(this.#connectPending);
       return this;
     }
 
     unref() {
+      this.#unrefed = true;
+      if (this.#readPending !== null) Deno.core.unrefOpPromise(this.#readPending);
+      if (this.#connectPending !== null) Deno.core.unrefOpPromise(this.#connectPending);
       return this;
     }
   }
@@ -403,6 +437,7 @@
   class Server extends require("node:events").EventEmitter {
     #listenerId = 0;
     #accepting = null;
+    #unrefed = false;
     #connections = new Set();
     #local = "";
     #tcp = true;
@@ -512,6 +547,7 @@
       if (listenerId === 0 || this.#accepting !== null) return;
       const pending = Deno.core.ops.op_net_accept(listenerId);
       this.#accepting = pending;
+      if (this.#unrefed) Deno.core.unrefOpPromise(pending);
       pending
         .then((id) => {
           this.#accepting = null;
@@ -609,10 +645,14 @@
     }
 
     ref() {
+      this.#unrefed = false;
+      if (this.#accepting !== null) Deno.core.refOpPromise(this.#accepting);
       return this;
     }
 
     unref() {
+      this.#unrefed = true;
+      if (this.#accepting !== null) Deno.core.unrefOpPromise(this.#accepting);
       return this;
     }
   }

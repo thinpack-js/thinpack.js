@@ -10,6 +10,7 @@ mod hook;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use deno_core::{Extension, ExtensionFileSource};
 use thinpack_core::{BuiltinSources, file_url};
@@ -47,7 +48,7 @@ pub enum Main {
 #[derive(Clone, Debug)]
 pub enum ModuleFs {
     Host,
-    Packed(Rc<Vfs>),
+    Packed(Arc<Vfs>),
 }
 
 impl FileSystem for ModuleFs {
@@ -174,18 +175,25 @@ pub fn esm_loader_with_hooks(
     Rc::new(EsmLoader::with_hooks(fs, builtins, hooks))
 }
 
+#[cfg(feature = "esm-hooks")]
 #[must_use]
-pub fn init(main: Main, fs: ModuleFs) -> Extension {
+pub const fn hooks_js() -> &'static [ExtensionFileSource] {
     const JS: &[ExtensionFileSource] = &[
-        ExtensionFileSource::new_compressed("thinpack:loader", thinpack_js::js!("module.js")),
-        #[cfg(feature = "esm-hooks")]
         ExtensionFileSource::new_compressed(
             "thinpack:loader-hook-bridge",
             thinpack_js::js!("module-hooks.js"),
         ),
-        #[cfg(feature = "esm-hooks")]
         ExtensionFileSource::new_compressed("thinpack:loader-hooks", thinpack_js::js!("hooks.js")),
     ];
+    JS
+}
+
+#[must_use]
+pub fn init(main: Main, fs: ModuleFs) -> Extension {
+    const JS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
+        "thinpack:loader",
+        thinpack_js::js!("module.js"),
+    )];
 
     Extension {
         name: "thinpack_loader",

@@ -5,15 +5,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+encode = ["dep:brotli"]
+
 [dependencies]
+brotli = { version = "9", optional = true }
 brotli-decompressor = "6"
+same-file = "1"
 thinpack-resolve.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-object = { version = "0.39.1", default-features = false, features = ["read_core", "macho", "std"] }
+object = { workspace = true, features = ["read_core", "macho", "std"] }
 
 [dev-dependencies]
-object = { version = "0.39.1", default-features = false, features = ["read_core", "macho", "write_std"] }
+object = { workspace = true, features = ["read_core", "macho", "write_std"] }
 
 [lints]
 workspace = true

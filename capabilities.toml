@@ -5,11 +5,12 @@
 # Editing a generated file by hand is an error: change this file, then run `cargo xtask gen`.
 #
 # The module name determines the package and feature names: `[modules.foo_bar]` maps to package
-# `thinpack-node-foo-bar` and feature `node-foo-bar` (underscores become hyphens); the crate
-# directory follows the package: crates/node/<name>.
+# `thinpack-node-foo-bar` and feature `node-foo-bar` (underscores become hyphens).
+# JavaScript-only modules share the `thinpack-node-builtins` package.
 #
 # Fields:
 #   builtins       Node builtin names provided by this module, without the `node:` prefix; unique repo-wide.
+#   js_only        The module lives in `crates/node/builtins/src/<name>` and has its own feature there.
 #   deps           Hard dependencies: enabling this module enables them as well. Must be acyclic.
 #   optional_deps  Lazy dependencies: used by a single API only, excluded from the capability
 #                  closure; that API fails explicitly when the module is absent.
@@ -32,6 +33,7 @@
 # dependency order.
 
 [modules.assert]
+js_only = true
 builtins = ["assert", "assert/strict"]
 deps = ["util"]
 
@@ -41,10 +43,12 @@ deps = ["events", "net", "path", "process"]
 layers = ["thinpack-child"]
 
 [modules.constants]
+js_only = true
 builtins = ["constants"]
 deps = []
 
 [modules.console]
+js_only = true
 builtins = ["console"]
 deps = ["util"]
 ambient = true
@@ -52,6 +56,7 @@ ambient = true
 [modules.perf_hooks]
 builtins = ["perf_hooks"]
 deps = []
+globals = ["performance"]
 
 [modules.process]
 builtins = ["process"]
@@ -59,15 +64,18 @@ deps = []
 ambient = true
 
 [modules.timers]
+js_only = true
 builtins = ["timers", "timers/promises"]
 deps = []
 ambient = true
 
 [modules.inspector]
+js_only = true
 builtins = ["inspector"]
 deps = []
 
 [modules.module]
+js_only = true
 builtins = ["module"]
 deps = ["path"]
 
@@ -76,14 +84,18 @@ builtins = ["os"]
 deps = ["process"]
 
 [modules.path]
+js_only = true
 builtins = ["path", "path/posix", "path/win32"]
 deps = ["process"]
+layers = ["thinpack-glob"]
 
 [modules.domain]
+js_only = true
 builtins = ["domain"]
 deps = ["events"]
 
 [modules.events]
+js_only = true
 builtins = ["events"]
 deps = ["process"]
 optional_deps = ["async_hooks"]
@@ -97,12 +109,14 @@ builtins = ["dgram"]
 deps = ["events"]
 
 [modules.diagnostics_channel]
+js_only = true
 builtins = ["diagnostics_channel"]
 deps = []
 
 [modules.worker_threads]
 builtins = ["worker_threads"]
 deps = ["events", "path"]
+globals = ["MessageChannel", "MessagePort", "Worker"]
 
 [modules.child_process]
 builtins = ["child_process"]
@@ -110,17 +124,19 @@ deps = ["events", "stream"]
 layers = ["thinpack-child"]
 
 [modules.tty]
+js_only = true
 builtins = ["tty"]
 deps = ["process"]
 optional_deps = ["readline"]
 
 [modules.v8]
+js_only = true
 builtins = ["v8"]
 deps = ["buffer"]
 
 [modules.vm]
 builtins = ["vm"]
-deps = []
+deps = ["buffer"]
 
 [modules.zlib]
 builtins = ["zlib"]
@@ -129,6 +145,7 @@ deps = ["buffer", "stream"]
 [modules.crypto]
 builtins = ["crypto"]
 deps = ["buffer", "stream"]
+globals = ["crypto", "CryptoKey"]
 
 [modules.dns]
 builtins = ["dns", "dns/promises"]
@@ -139,12 +156,14 @@ builtins = ["tls"]
 deps = ["stream", "net", "events"]
 
 [modules.http]
+js_only = true
 builtins = ["http"]
 deps = ["stream", "net"]
 optional_deps = ["https", "crypto", "buffer"]
 
 # The internal bundle is the capability marker; a reference to any global below selects it.
 [modules.fetch]
+js_only = true
 builtins = ["thinpack/internal/undici"]
 deps = [
     "assert",
@@ -168,6 +187,7 @@ globals = ["fetch", "Headers", "Request", "Response", "FormData", "WebSocket"]
 optional_deps = ["http2", "sqlite"]
 
 [modules.https]
+js_only = true
 builtins = ["https"]
 deps = ["http", "tls"]
 
@@ -177,15 +197,29 @@ deps = ["stream", "net", "tls", "events", "buffer"]
 optional = true
 
 [modules.readline]
+js_only = true
 builtins = ["readline", "readline/promises"]
 deps = ["events"]
 
 [modules.stream]
+js_only = true
 builtins = ["stream", "stream/consumers", "stream/promises", "stream/web"]
 deps = ["buffer", "events", "string_decoder", "util"]
 optional_deps = ["zlib"]
+globals = [
+    "ReadableStream",
+    "WritableStream",
+    "TransformStream",
+    "ByteLengthQueuingStrategy",
+    "CountQueuingStrategy",
+    "TextEncoderStream",
+    "TextDecoderStream",
+    "CompressionStream",
+    "DecompressionStream",
+]
 
 [modules.string_decoder]
+js_only = true
 builtins = ["string_decoder"]
 deps = ["buffer"]
 
@@ -193,29 +227,35 @@ deps = ["buffer"]
 builtins = ["fs", "fs/promises"]
 deps = ["buffer", "path", "events", "readline", "string_decoder", "stream", "timers", "util"]
 per_isolate = true
+layers = ["thinpack-glob"]
 
 [modules.querystring]
+js_only = true
 builtins = ["querystring"]
 deps = ["buffer"]
 
 [modules.punycode]
+js_only = true
 builtins = ["punycode"]
 deps = ["process"]
 
 [modules.async_hooks]
+js_only = true
 builtins = ["async_hooks"]
 deps = []
 
 [modules.buffer]
+js_only = true
 builtins = ["buffer"]
 deps = ["process"]
 optional_deps = ["timers", "stream"]
 ambient = true
 
 [modules.util]
+js_only = true
 builtins = ["util", "util/types"]
-deps = []
-optional_deps = ["buffer", "timers", "worker_threads"]
+deps = ["timers"]
+optional_deps = ["buffer", "worker_threads"]
 
 [modules.url]
 builtins = ["url"]
@@ -227,6 +267,7 @@ builtins = ["sea"]
 deps = ["buffer"]
 
 [modules.test]
+js_only = true
 builtins = ["test"]
 deps = ["async_hooks"]
 

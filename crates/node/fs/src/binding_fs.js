@@ -42,6 +42,15 @@
     }
   };
 
+  const callAsync = async (syscall, path, dest, run) => {
+    try {
+      return await run();
+    } catch (error) {
+      if (error.name !== "FsError") throw error;
+      throw new UVException({ errno: Number(error.message), syscall, path, dest });
+    }
+  };
+
   const encodePath = (value, encoding) =>
     encoding === "buffer" ? Buffer.from(value) : value;
 
@@ -58,9 +67,7 @@
 
   const isNoEntry = (error) => error.errno === ENOENT || error.errno === ENOTDIR;
 
-  const readdirResult = (path, encoding, withFileTypes) => {
-    const result = call("scandir", path, undefined, () =>
-      ops.op_fs_readdir(toPath(path), Boolean(withFileTypes)));
+  const decodeDirectory = (result, encoding, withFileTypes) => {
     const fields = result === "" ? [] : result.split(kSep);
     if (!withFileTypes) return fields.map((name) => encodePath(name, encoding));
     const names = [];
@@ -72,13 +79,19 @@
     return [names, types];
   };
 
-  const writeAll = (fd, data) => {
-    const buffer = Buffer.isBuffer(data)
-      ? data
-      : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const readDirectory = (path, encoding, withFileTypes) =>
+    decodeDirectory(call("scandir", path, undefined, () =>
+      ops.op_fs_readdir(toPath(path), Boolean(withFileTypes))), encoding, withFileTypes);
+
+  const readDirectoryAsync = async (path, encoding, withFileTypes) =>
+    decodeDirectory(await callAsync("scandir", path, undefined, () =>
+      ops.op_fs_readdir_async(toPath(path), Boolean(withFileTypes))), encoding, withFileTypes);
+
+  const writeAll = async (fd, data) => {
+    const buffer = bytes(data);
     let offset = 0;
     while (offset < buffer.length) {
-      offset += ops.op_fs_write(fd, buffer.subarray(offset), -1);
+      offset += await ops.op_fs_write_async(fd, buffer.subarray(offset), -1);
     }
   };
   class ReadFileJob {
@@ -111,17 +124,8 @@
 
     run(path) {
       const request = typeof path === "number"
-        ? null
+        ? writeAll(path, this.data)
         : ops.op_fs_write_file_async(toPath(path), this.flags, this.mode, this.data);
-      if (request === null) {
-        try {
-          writeAll(path, this.data);
-          this.ondone(null);
-        } catch (error) {
-          this.ondone(uvError(error, "write", path));
-        }
-        return undefined;
-      }
       request.then(
         () => this.ondone(null),
         (error) => this.ondone(uvError(error, "write", path)),
@@ -167,6 +171,78 @@
     return run();
   };
 
+  const request = (req, sync, run) => {
+    if (req === undefined) return sync();
+    const result = run();
+    if (req === kUsePromises) return result;
+    result.then(
+      (value) => req.oncomplete(null, value),
+      (error) => req.oncomplete(error),
+    );
+    return undefined;
+  };
+
+  const runOp = (req, name, syscall, path, dest, ...args) =>
+    request(req, () => call(syscall, path, dest, () => ops[name](...args)),
+      () => callAsync(syscall, path, dest, () => ops[name + "_async"](...args)));
+
+  const read = async (fd, view, position) => {
+    const output = await ops.op_fs_read_async(fd, view.length, position);
+    view.set(output);
+    return output.length;
+  };
+
+  const stat = (req, name, path, bigint, throwIfNoEntry) => {
+    const handleError = (error) => {
+      if (throwIfNoEntry === false && isNoEntry(error)) return undefined;
+      throw error;
+    };
+    const decode = (value) => decodeStats(value, bigint);
+    return request(req, () => {
+      try {
+        return decode(call(name, path, undefined, () => ops["op_fs_" + name](toPath(path))));
+      } catch (error) {
+        return handleError(error);
+      }
+    }, () => callAsync(name, path, undefined, () =>
+      ops["op_fs_" + name + "_async"](toPath(path))).then(decode, handleError));
+  };
+
+  function* walkDirectory(path, withFileTypes) {
+    const names = [];
+    const types = [];
+    const counts = [];
+    const dirs = [];
+    const queue = [[toPath(path), ""]];
+    for (let index = 0; index < queue.length; index += 1) {
+      const [directory, prefix] = queue[index];
+      const [entries, entryTypes] = yield directory;
+      let count = 0;
+      for (let entry = 0; entry < entries.length; entry += 1) {
+        const name = entries[entry];
+        const relative = prefix === ""
+          ? name
+          : typeof name === "string"
+            ? prefix + "/" + name
+            : Buffer.concat([Buffer.from(prefix + "/"), name]);
+        names.push(withFileTypes ? name : relative);
+        types.push(entryTypes[entry]);
+        count += 1;
+        if (entryTypes[entry] === 2) {
+          const child = typeof name === "string"
+            ? directory + "/" + name
+            : Buffer.concat([Buffer.from(directory + "/"), name]);
+          queue.push([child, relative]);
+        }
+      }
+      counts.push(count);
+      dirs.push(prefix);
+    }
+
+    dirs[0] = "";
+    return withFileTypes ? { 0: names, 1: types, 2: counts, 3: dirs } : names;
+  }
+
   module.exports = {
     kUsePromises,
     FileHandle,
@@ -184,18 +260,14 @@
     },
 
     open(path, flags, mode_, req) {
-      return mode(req, () =>
-        call("open", path, undefined, () => ops.op_fs_open(toPath(path), flags, mode_)));
+      return runOp(req, "op_fs_open", "open", path, undefined, toPath(path), flags, mode_);
     },
 
     openFileHandle(path, flags, mode_, req) {
       if (req !== kUsePromises) {
         throw notImplemented("fs.open (asynchronous callback)");
       }
-      return promise(() =>
-        new FileHandle(
-          call("open", path, undefined, () => ops.op_fs_open(toPath(path), flags, mode_)),
-        ));
+      return module.exports.open(path, flags, mode_, req).then((fd) => new FileHandle(fd));
     },
 
     close(fd, req) {
@@ -203,9 +275,10 @@
     },
 
     read(fd, buffer, offset, length, position_, req) {
-      return mode(req, () =>
-        call("read", undefined, undefined, () =>
-          ops.op_fs_read(fd, bytes(buffer).subarray(offset, offset + length), position(position_))));
+      const view = bytes(buffer).subarray(offset, offset + length);
+      return request(req,
+        () => call("read", undefined, undefined, () => ops.op_fs_read(fd, view, position(position_))),
+        () => callAsync("read", undefined, undefined, () => read(fd, view, position(position_))));
     },
 
     readFileUtf8(pathOrFd, flags) {
@@ -225,9 +298,8 @@
     },
 
     write(fd, buffer, offset, length, position_, req) {
-      return mode(req, () =>
-        call("write", undefined, undefined, () =>
-          ops.op_fs_write(fd, bytes(buffer).subarray(offset, offset + length), position(position_))));
+      return runOp(req, "op_fs_write", "write", undefined, undefined,
+        fd, bytes(buffer).subarray(offset, offset + length), position(position_));
     },
 
     writeBuffer(fd, buffer, offset, length, position_, req) {
@@ -235,11 +307,8 @@
     },
 
     writeString(fd, value, position_, encoding, req) {
-      return mode(req, () => {
-        const data = Buffer.from(value, Buffer.isEncoding(encoding) ? encoding : "utf8");
-        return call("write", undefined, undefined, () =>
-          ops.op_fs_write(fd, data, position(position_)));
-      });
+      const data = Buffer.from(value, Buffer.isEncoding(encoding) ? encoding : "utf8");
+      return runOp(req, "op_fs_write", "write", undefined, undefined, fd, data, position(position_));
     },
 
     writeFileUtf8(pathOrFd, data, flags, mode_) {
@@ -261,11 +330,11 @@
     },
 
     fsync(fd, req) {
-      return mode(req, () => call("fsync", undefined, undefined, () => ops.op_fs_fsync(fd)));
+      return runOp(req, "op_fs_fsync", "fsync", undefined, undefined, fd);
     },
 
     fdatasync(fd, req) {
-      return mode(req, () => call("fdatasync", undefined, undefined, () => ops.op_fs_fdatasync(fd)));
+      return runOp(req, "op_fs_fdatasync", "fdatasync", undefined, undefined, fd);
     },
 
     ftruncate(fd, length, req) {
@@ -274,46 +343,40 @@
     },
 
     fstat(fd, bigint, req) {
-      return mode(req, () =>
-        decodeStats(call("fstat", undefined, undefined, () => ops.op_fs_fstat(fd)), bigint));
+      const decode = (payload) => decodeStats(payload, bigint);
+      return request(req,
+        () => decode(call("fstat", undefined, undefined, () => ops.op_fs_fstat(fd))),
+        () => callAsync("fstat", undefined, undefined, () => ops.op_fs_fstat_async(fd)).then(decode));
     },
 
     stat(path, bigint, req, throwIfNoEntry) {
-      return mode(req, () => {
-        try {
-          return decodeStats(call("stat", path, undefined, () => ops.op_fs_stat(toPath(path))), bigint);
-        } catch (error) {
-          if (throwIfNoEntry === false && isNoEntry(error)) return undefined;
-          throw error;
-        }
-      });
+      return stat(req, "stat", path, bigint, throwIfNoEntry);
     },
 
     lstat(path, bigint, req, throwIfNoEntry) {
-      return mode(req, () => {
-        try {
-          return decodeStats(call("lstat", path, undefined, () => ops.op_fs_lstat(toPath(path))), bigint);
-        } catch (error) {
-          if (throwIfNoEntry === false && isNoEntry(error)) return undefined;
-          throw error;
-        }
-      });
+      return stat(req, "lstat", path, bigint, throwIfNoEntry);
     },
 
     readdir(path, encoding, withFileTypes, req) {
-      return mode(req, () => readdirResult(path, encoding, withFileTypes));
+      return request(req, () => readDirectory(path, encoding, withFileTypes),
+        () => readDirectoryAsync(path, encoding, withFileTypes));
     },
 
     mkdir(path, mode_, recursive, req) {
-      return mode(req, () => {
-        const created = call("mkdir", path, undefined, () =>
-          ops.op_fs_mkdir(toPath(path), mode_, Boolean(recursive)));
-        return created === "" ? undefined : created;
-      });
+      const decode = (created) => created === "" ? undefined : created;
+      return request(req,
+        () => decode(call("mkdir", path, undefined, () =>
+          ops.op_fs_mkdir(toPath(path), mode_, Boolean(recursive)))),
+        () => callAsync("mkdir", path, undefined, () =>
+          ops.op_fs_mkdir_async(toPath(path), mode_, Boolean(recursive))).then(decode));
     },
 
     rmdir(path, req) {
       return mode(req, () => call("rmdir", path, undefined, () => ops.op_fs_rmdir(toPath(path))));
+    },
+
+    rm(path, recursive, req) {
+      return runOp(req, "op_fs_rm", "rm", path, undefined, toPath(path), Boolean(recursive));
     },
 
     rmSync(path, maxRetries, recursive, retryDelay) {
@@ -334,9 +397,8 @@
     },
 
     copyFile(source, destination, mode_, req) {
-      return mode(req, () =>
-        call("copyfile", source, destination, () =>
-          ops.op_fs_copy_file(toPath(source), toPath(destination), mode_ ?? 0)));
+      return runOp(req, "op_fs_copy_file", "copyfile", source, destination,
+        toPath(source), toPath(destination), mode_ ?? 0);
     },
 
     chmod(path, mode_, req) {
@@ -372,11 +434,11 @@
     },
 
     realpath(path, encoding, req) {
-      return mode(req, () =>
-        encodePath(
-          call("realpath", path, undefined, () => ops.op_fs_realpath(toPath(path))),
-          encoding,
-        ));
+      const decode = (value) => encodePath(value, encoding);
+      return request(req,
+        () => decode(call("realpath", path, undefined, () => ops.op_fs_realpath(toPath(path)))),
+        () => callAsync("realpath", path, undefined, () => ops.op_fs_realpath_async(toPath(path)))
+          .then(decode));
     },
     cpSyncCheckPaths(src, dest, dereference, recursive) {
       const fs = require("node:fs");
@@ -511,44 +573,21 @@
     },
 
     readdirRecursive(path, encoding, withFileTypes, req) {
-      return mode(req, () => {
-        const names = [];
-        const types = [];
-        const counts = [];
-        const dirs = [];
-        const queue = [[toPath(path), ""]];
-        for (let index = 0; index < queue.length; index += 1) {
-          const [directory, prefix] = queue[index];
-          const [entries, entryTypes] = readdirResult(directory, encoding, true);
-          let count = 0;
-          for (let entry = 0; entry < entries.length; entry += 1) {
-            const name = entries[entry];
-            const relative = prefix === ""
-              ? name
-              : typeof name === "string"
-                ? prefix + "/" + name
-                : Buffer.concat([Buffer.from(prefix + "/"), name]);
-            names.push(withFileTypes ? name : relative);
-            types.push(entryTypes[entry]);
-            count += 1;
-            if (entryTypes[entry] === 2) {
-              const child = typeof name === "string"
-                ? directory + "/" + name
-                : Buffer.concat([Buffer.from(directory + "/"), name]);
-              queue.push([child, relative]);
-            }
-          }
-          counts.push(count);
-          dirs.push(prefix);
-        }
-
-        dirs[0] = "";
-        return withFileTypes ? { 0: names, 1: types, 2: counts, 3: dirs } : names;
+      return request(req, () => {
+        const walk = walkDirectory(path, withFileTypes);
+        let next = walk.next();
+        while (!next.done) next = walk.next(readDirectory(next.value, encoding, true));
+        return next.value;
+      }, async () => {
+        const walk = walkDirectory(path, withFileTypes);
+        let next = walk.next();
+        while (!next.done) next = walk.next(await readDirectoryAsync(next.value, encoding, true));
+        return next.value;
       });
     },
 
     readBuffers(fd, buffers, position, req) {
-      return mode(req, () => {
+      return request(req, () => {
         let total = 0;
         for (const buffer of buffers) {
           const view = bytes(buffer);
@@ -558,16 +597,36 @@
           if (read < view.length) break;
         }
         return total;
+      }, async () => {
+        let total = 0;
+        for (const buffer of buffers) {
+          const view = bytes(buffer);
+          const offset = position === null || position === undefined ? -1 : position + total;
+          const count = await callAsync("read", undefined, undefined, () => read(fd, view, offset));
+          total += count;
+          if (count < view.length) break;
+        }
+        return total;
       });
     },
 
     writeBuffers(fd, buffers, position, req) {
-      return mode(req, () => {
+      return request(req, () => {
         let total = 0;
         for (const buffer of buffers) {
           const view = bytes(buffer);
           const offset = position === null || position === undefined ? -1 : position + total;
           total += call("write", undefined, undefined, () => ops.op_fs_write(fd, view, offset));
+        }
+        return total;
+      }, async () => {
+        let total = 0;
+        for (const buffer of buffers) {
+          const view = bytes(buffer);
+          const offset = position === null || position === undefined ? -1 : position + total;
+          const count = await callAsync("write", undefined, undefined, () => ops.op_fs_write_async(fd, view, offset));
+          total += count;
+          if (count < view.length) break;
         }
         return total;
       });

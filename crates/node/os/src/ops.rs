@@ -5,6 +5,7 @@ use deno_error::JsErrorBox;
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_os_system_info(),
+    op_os_available_parallelism(),
     op_os_live_info(),
     op_os_cpus(),
     op_os_network_interfaces(),
@@ -38,16 +39,10 @@ fn memory() -> (u64, u64) {
 
 #[cfg(target_os = "linux")]
 fn system_info() -> String {
-    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let cpu_count = cpuinfo
-        .lines()
-        .filter(|line| line.trim_start().starts_with("processor"))
-        .count()
-        .max(1);
     let (total, _) = memory();
 
     format!(
-        "{cpu_count}\0{total}\0{}\0{}\0{}",
+        "{total}\0{}\0{}\0{}",
         proc_text("/proc/sys/kernel/osrelease", "unknown"),
         proc_text("/proc/version", "unknown"),
         proc_text("/proc/sys/kernel/hostname", "localhost"),
@@ -78,14 +73,13 @@ fn live_info() -> String {
 fn system_info() -> String {
     use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
-    let cpu_count = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let system = System::new_with_specifics(
         RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
     );
     // `os.release()` is the kernel version on these platforms; sysinfo has no
     // `uname -v` equivalent for `os.version()`, so the product version stands in.
     format!(
-        "{cpu_count}\0{}\0{}\0{}\0{}",
+        "{}\0{}\0{}\0{}",
         system.total_memory(),
         System::kernel_version().unwrap_or_default(),
         System::long_os_version().unwrap_or_default(),
@@ -115,12 +109,11 @@ fn live_info() -> String {
 fn system_info() -> String {
     use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
-    let cpu_count = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let system = System::new_with_specifics(
         RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
     );
     format!(
-        "{cpu_count}\0{}\0{}\0{}\0{}",
+        "{}\0{}\0{}\0{}",
         system.total_memory(),
         System::os_version().unwrap_or_default(),
         System::long_os_version().unwrap_or_default(),
@@ -150,6 +143,12 @@ fn live_info() -> String {
 #[string]
 pub(crate) fn op_os_system_info() -> String {
     system_info()
+}
+
+#[op2(fast)]
+#[number]
+pub(crate) fn op_os_available_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 #[op2]

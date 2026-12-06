@@ -6,9 +6,6 @@ use std::borrow::Cow;
 
 use deno_core::{Extension, ExtensionFileSource};
 
-// `net-address` feature input: tls.js loads the parser it adds.
-use thinpack_node_internals as _;
-
 #[must_use]
 pub fn init() -> Extension {
     const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
@@ -24,6 +21,9 @@ pub fn init() -> Extension {
             "thinpack_node_net",
         ],
         ops: Cow::Borrowed(ops::OPS),
+        op_state_fn: Some(Box::new(|state| {
+            state.put(std::sync::Arc::new(ops::TlsState::default()));
+        })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         ..Default::default()
     }

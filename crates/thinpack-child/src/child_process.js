@@ -87,27 +87,36 @@
     }
 
     #readable(which) {
-      const stream = new Readable({ read() {} });
-      this.#drained.push(new Promise((resolve) => {
-        const pump = () => {
-          Deno.core.ops.op_child_read(this._id, which).then(
-            (chunk) => {
-              if (chunk.length === 0) {
-                resolve();
-                stream.push(null);
-                return;
-              }
-              stream.push(chunk);
-              pump();
-            },
-            (error) => {
-              resolve();
-              stream.destroy(opError(error));
-            },
-          );
-        };
-        pump();
-      }));
+      let finish;
+      let reading = false;
+      let ended = false;
+      const done = new Promise((resolve) => { finish = resolve; });
+      this.#drained.push(done);
+      const pump = () => {
+        if (reading || ended) return;
+        reading = true;
+        Deno.core.ops.op_child_read(this._id, which).then(
+          (chunk) => {
+            if (chunk.length === 0) {
+              ended = true;
+              finish();
+              stream.push(null);
+              return;
+            }
+            const wantsMore = stream.destroyed || stream.push(chunk);
+            reading = false;
+            if (wantsMore || stream.destroyed) pump();
+          },
+          (error) => {
+            ended = true;
+            finish();
+            stream.destroy(opError(error));
+          },
+        );
+      };
+      const stream = new Readable({ read: pump });
+      stream.once("close", pump);
+      pump();
       return stream;
     }
 
@@ -143,6 +152,12 @@
       this.exitCode = code >= 0 ? code : null;
       this.signalCode = signalName(signal);
       this.emit("exit", this.exitCode, this.signalCode);
+      // Drain untouched pipes so they can close even when no one reads them.
+      process.nextTick(() => {
+        for (const stream of [this.stdout, this.stderr]) {
+          if (stream?.readableFlowing === null) stream.resume();
+        }
+      });
       // `close` follows `exit` once every stdio stream has ended, as in Node, so a listener
       // that waits for it has seen all of the output.
       await Promise.all(this.#drained);

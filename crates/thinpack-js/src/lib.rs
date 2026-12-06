@@ -1,39 +1,28 @@
-//! Compile-time brotli compression for the embedded JavaScript sources.
+//! Compile-time Brotli compression for the embedded JavaScript sources.
 //!
-//! The runtime keeps the Node.js sources in its own binary. As plain text they
-//! are the largest incompressible-looking part of the template: 2.0 MB of
-//! JavaScript shrinks to 0.4 MB with brotli, and the decoder is already linked
-//! for the payload. [`js!`] replaces `include_str!` at the embed site, and
-//! `deno_core` decompresses a module the first time it loads it.
+//! [`js!`] embeds compressed sources in the runtime binary. `deno_core`
+//! decompresses each module the first time it loads it.
 
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use proc_macro::{Literal, TokenStream, TokenTree};
+use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 
-/// Brotli quality: the sources are compressed once, at build time, and decoded
-/// on every start, but 0.4 MB against 0.5 MB at quality 9 is worth the decode.
-const QUALITY: u32 = 11;
+const RELEASE_QUALITY: u32 = 11;
+const DEV_QUALITY: u32 = 4;
 const WINDOW: u32 = 22;
 
-/// Expands to the brotli-compressed bytes of `src/$file` of the calling crate, as
-/// a `&'static [u8]`.
+/// Expands to the Brotli-compressed bytes of `src/$file` in the calling crate.
 ///
-/// The path is resolved against the calling crate's `src/` directory
-/// (`$CARGO_MANIFEST_DIR/src/$file`), so an embed site always names a file
-/// relative to its own crate root; a `js!` call inside a nested module reads the
-/// same file as one at the crate root.
-///
-/// The expansion also mentions the file through `include_str!`, so cargo rebuilds
-/// the crate that embeds it when the JavaScript changes.
+/// Paths are relative to the crate's `src/` directory, including in nested modules.
+/// The expansion uses `include_str!` to track changes to the JavaScript source.
 ///
 /// # Panics
 ///
-/// Panics when `src/$file` is missing, is not UTF-8, or when the argument is not a
-/// single plain string literal; a bad embed site is a build error either way.
+/// Panics if the file cannot be read, contains invalid UTF-8, or the argument
+/// is anything other than a single plain string literal path.
 #[proc_macro]
 pub fn js(input: TokenStream) -> TokenStream {
     let path = string_literal(input);
@@ -48,22 +37,57 @@ pub fn js(input: TokenStream) -> TokenStream {
         "{path}: embedded JavaScript must be UTF-8"
     );
 
-    let compressed = compress(&source);
-    let bytes = Literal::byte_string(&compressed);
-    let tracking = Literal::string(&path);
-    let mut expansion = String::with_capacity(64);
-    write!(
-        expansion,
-        "{{ const _: &str = include_str!({tracking}); {bytes} }}"
-    )
-    .expect("writing to a string cannot fail");
-    expansion.parse().expect("the expansion is valid Rust")
+    let manifest_dir = macro_call("env", [Literal::string("CARGO_MANIFEST_DIR").into()]);
+    let absolute_path = macro_call(
+        "concat",
+        manifest_dir.into_iter().chain([
+            Punct::new(',', Spacing::Alone).into(),
+            Literal::string("/src/").into(),
+            Punct::new(',', Spacing::Alone).into(),
+            Literal::string(&path).into(),
+        ]),
+    );
+    let tracking = macro_call("include_str", absolute_path);
+    let span = Span::call_site();
+    let body = [
+        Ident::new("const", span).into(),
+        Ident::new("_", span).into(),
+        Punct::new(':', Spacing::Alone).into(),
+        Punct::new('&', Spacing::Alone).into(),
+        Ident::new("str", span).into(),
+        Punct::new('=', Spacing::Alone).into(),
+    ]
+    .into_iter()
+    .chain(tracking)
+    .chain([
+        Punct::new(';', Spacing::Alone).into(),
+        Literal::byte_string(&compress(&source)).into(),
+    ])
+    .collect();
+    TokenTree::from(Group::new(Delimiter::Brace, body)).into()
+}
+
+fn macro_call(name: &str, arguments: impl IntoIterator<Item = TokenTree>) -> [TokenTree; 3] {
+    [
+        Ident::new(name, Span::call_site()).into(),
+        Punct::new('!', Spacing::Alone).into(),
+        Group::new(Delimiter::Parenthesis, arguments.into_iter().collect()).into(),
+    ]
 }
 
 fn compress(source: &[u8]) -> Vec<u8> {
+    // Cargo sets PROFILE for build scripts. Rustc normally expands proc macros
+    // without it, so fall back to the assertions setting of the macro build.
+    let release =
+        env::var("PROFILE").map_or(!cfg!(debug_assertions), |profile| profile == "release");
+    let quality = if release {
+        RELEASE_QUALITY
+    } else {
+        DEV_QUALITY
+    };
     let mut compressed = Vec::with_capacity(source.len() / 4);
     {
-        let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, QUALITY, WINDOW);
+        let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, quality, WINDOW);
         writer
             .write_all(source)
             .expect("writing to an in-memory buffer cannot fail");

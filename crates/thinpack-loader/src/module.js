@@ -1,6 +1,8 @@
 (() => {
   const { ops } = Deno.core;
   const cache = Object.create(null);
+  const builtinCache = new Map();
+  const packedTargetCache = ops.op_loader_is_packed() ? new Map() : null;
   const split = (raw) => {
     const first = raw.indexOf("\0");
     const second = raw.indexOf("\0", first + 1);
@@ -15,10 +17,11 @@
 
   // Module ids are native host paths when the app runs from disk, and POSIX
   // `/app/...` payload paths when it runs from a packed binary.
+  const lastSeparator = (filename) => filename[0] === "/"
+    ? filename.lastIndexOf("/")
+    : Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\"));
   const dirname = (filename) => {
-    const slash = filename[0] === "/"
-      ? filename.lastIndexOf("/")
-      : filename.lastIndexOf("\\");
+    const slash = lastSeparator(filename);
     return slash <= 0 ? "/" : filename.slice(0, slash);
   };
 
@@ -129,7 +132,7 @@
   });
 
   const extensionHandler = (filename) => {
-    const base = filename.slice(filename.lastIndexOf("/") + 1);
+    const base = filename.slice(lastSeparator(filename) + 1);
     for (let index = base.indexOf("."); index !== -1; index = base.indexOf(".", index + 1)) {
       const handler = extensions[base.slice(index)];
       if (handler !== undefined) return handler;
@@ -174,25 +177,10 @@
     return module.exports;
   };
 
-  const load = (specifier, parent, stack, isMain = false) => {
-    // Resolve every request against the live filesystem. Only a miss needs source.
-    const raw = ops.op_require_target(String(specifier), parent);
-    const kind = raw[0];
-    const idEnd = raw.indexOf("\0", 2);
-    const id = raw.slice(2, idEnd);
-    if (kind !== "e") {
-      const cached = cache[id];
-      if (cached !== undefined) return cached.exports;
-    }
-
-    const urlStart = idEnd + 1;
-    const url = raw.slice(urlStart, raw.indexOf("\0", urlStart));
+  const loadTarget = ({ kind, id, url }, parent, stack, isMain) => {
+    const cached = cache[id];
+    if (cached !== undefined) return cached.exports;
     switch (kind) {
-      case "e":
-        if (id === "MODULE_NOT_FOUND") {
-          throw fail(id, "Cannot find module '" + specifier + "'" + report(stack));
-        }
-        throw fail(id, url);
       case "b":
       case "f":
       case "j":
@@ -210,6 +198,48 @@
       default:
         throw fail("ERR_INTERNAL_LOADER", "unexpected loader reply: " + kind);
     }
+  };
+
+  const load = (specifier, parent, stack, isMain = false) => {
+    const request = String(specifier);
+    const builtin = builtinCache.get(request);
+    if (builtin !== undefined) {
+      const cached = cache[builtin];
+      if (cached !== undefined) return cached.exports;
+      return loadTarget({ kind: "b", id: builtin, url: builtin }, parent, stack, isMain);
+    }
+
+    const key = packedTargetCache !== null && parent.startsWith("/app/")
+      ? parent + "\0" + request
+      : null;
+    if (key !== null) {
+      const target = packedTargetCache.get(key);
+      if (target !== undefined) {
+        const cached = cache[target.id];
+        if (cached !== undefined) return cached.exports;
+        // A cache eviction re-runs the extension handler. A failing handler
+        // leaves the next request to resolve normally.
+        packedTargetCache.delete(key);
+        const exports = loadTarget(target, parent, stack, isMain);
+        packedTargetCache.set(key, target);
+        return exports;
+      }
+    }
+
+    const [kind, id, url] = split(ops.op_require_target(request, parent));
+    if (kind === "e") {
+      if (id === "MODULE_NOT_FOUND") {
+        throw fail(id, "Cannot find module '" + request + "'" + report(stack));
+      }
+      throw fail(id, url);
+    }
+    if (kind === "b") builtinCache.set(request, id);
+    const target = { kind, id, url };
+    const exports = loadTarget(target, parent, stack, isMain);
+    if (key !== null && id.startsWith("/app/") && packedTargetCache.size < 16384) {
+      packedTargetCache.set(key, target);
+    }
+    return exports;
   };
   const requireEsm = (filename, url, parent) => {
     let namespace;
@@ -354,7 +384,8 @@
     } catch (error) {
       // Node reports a top-level throw from the CommonJS main module through the
       // process listeners before the runtime gives up on it.
-      if (!process._fatalException(error, false)) throw error;
+      const fatal = globalThis.process?._fatalException;
+      if (!fatal || !fatal(error, false)) throw error;
     }
   };
 
@@ -418,6 +449,9 @@
     value: () => {
       for (const hook of finishHooks) hook();
     },
+  });
+  Object.defineProperty(globalThis, "__thinpack_require_resolved__", {
+    value: (id, url) => loadTarget({ kind: "f", id, url }, null, [], false),
   });
   Object.defineProperty(globalThis, "__thinpack_require_source__", {
     value: (id, url, source) => {

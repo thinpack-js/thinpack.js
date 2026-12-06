@@ -1,6 +1,7 @@
 mod table;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 use table::BUILTIN_MODULES;
 pub use table::{LINK_LAYERS, MODULES, Module};
@@ -22,11 +23,20 @@ pub fn module_builtins(name: &str) -> Option<&'static [&'static str]> {
 /// Module that owns `builtin`, accepting the optional `node:` prefix.
 #[must_use]
 pub fn module_of_builtin(builtin: &str) -> Option<&'static str> {
+    static OWNERS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     let name = builtin.strip_prefix("node:").unwrap_or(builtin);
-    BUILTIN_MODULES
-        .iter()
-        .find(|module| module.builtins.contains(&name))
-        .map(|module| module.name)
+    OWNERS
+        .get_or_init(|| {
+            let mut owners = HashMap::new();
+            for module in BUILTIN_MODULES {
+                for &builtin in module.builtins {
+                    owners.entry(builtin).or_insert(module.name);
+                }
+            }
+            owners
+        })
+        .get(name)
+        .copied()
 }
 
 pub fn baseline() -> impl Iterator<Item = &'static Module> {
@@ -35,30 +45,68 @@ pub fn baseline() -> impl Iterator<Item = &'static Module> {
 
 #[must_use]
 pub fn module_for_builtin(builtin: &str) -> Option<&'static Module> {
+    static OWNERS: OnceLock<HashMap<&'static str, &'static Module>> = OnceLock::new();
     let name = builtin.strip_prefix("node:").unwrap_or(builtin);
-    MODULES
-        .iter()
-        .find(|module| module.builtins.contains(&name))
+    OWNERS
+        .get_or_init(|| index_modules(|module| module.builtins))
+        .get(name)
+        .copied()
 }
 
 #[must_use]
 pub fn module_for_global(global: &str) -> Option<&'static Module> {
-    MODULES
-        .iter()
-        .find(|module| module.globals.contains(&global))
+    static OWNERS: OnceLock<HashMap<&'static str, &'static Module>> = OnceLock::new();
+    OWNERS
+        .get_or_init(|| index_modules(|module| module.globals))
+        .get(global)
+        .copied()
+}
+
+fn index_modules(
+    names: impl Fn(&Module) -> &'static [&'static str],
+) -> HashMap<&'static str, &'static Module> {
+    let mut owners = HashMap::new();
+    for module in MODULES {
+        for &name in names(module) {
+            owners.entry(name).or_insert(module);
+        }
+    }
+    owners
 }
 
 /// # Errors
 ///
 /// Returns the name of a module that has no entry in the capability table.
 pub fn closure(roots: &[String]) -> Result<Vec<&'static Module>, String> {
+    closure_excluding(roots, &[])
+}
+
+/// Computes the transitive capability closure while excluding `excluded` modules and any
+/// dependencies only reachable through them.
+///
+/// # Errors
+///
+/// Returns the name of a module that has no entry in the capability table.
+pub fn closure_excluding(
+    roots: &[String],
+    excluded: &[String],
+) -> Result<Vec<&'static Module>, String> {
     let mut included: BTreeSet<&'static str> = BTreeSet::default();
     let mut pending: Vec<String> = roots.to_vec();
 
     while let Some(name) = pending.pop() {
         let module = module(&name).ok_or_else(|| format!("unknown module `{name}`"))?;
+        if excluded.iter().any(|skipped| skipped == module.name) {
+            continue;
+        }
         if included.insert(module.name) {
-            pending.extend(module.deps.iter().map(|dep| (*dep).to_owned()));
+            pending.extend(
+                module
+                    .deps
+                    .iter()
+                    .filter(|dep| !excluded.iter().any(|skipped| skipped == *dep))
+                    .map(|dep| (*dep).to_owned()),
+            );
         }
     }
 

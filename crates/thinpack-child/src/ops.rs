@@ -1,4 +1,6 @@
-use deno_core::{OpDecl, op2};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+use deno_core::{OpDecl, OpState, op2};
 use deno_error::JsErrorBox;
 
 use crate::ChildError;
@@ -23,35 +25,47 @@ fn wire_error(error: ChildError) -> JsErrorBox {
 
 #[op2(async(lazy), fast)]
 #[buffer]
-async fn op_child_read(id: u32, which: u32) -> Result<Box<[u8]>, JsErrorBox> {
+async fn op_child_read(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+    which: u32,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    let table = Arc::clone(table::children(&state.borrow()));
     let stream = if which == 1 {
         Stream::Stdout
     } else {
         Stream::Stderr
     };
-    table::read(id, stream).await.map_err(wire_error)
+    table::read(&table, id, stream).await.map_err(wire_error)
 }
 
 #[op2(async(lazy), fast)]
-async fn op_child_write(id: u32, #[buffer(copy)] data: Vec<u8>) -> Result<u32, JsErrorBox> {
-    table::write(id, &data).await.map_err(wire_error)
+async fn op_child_write(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+    #[buffer(copy)] data: Vec<u8>,
+) -> Result<u32, JsErrorBox> {
+    let table = Arc::clone(table::children(&state.borrow()));
+    table::write(&table, id, &data).await.map_err(wire_error)
 }
 
 #[op2(async(lazy), fast)]
-async fn op_child_close_stdin(id: u32) -> Result<(), JsErrorBox> {
-    table::close_stdin(id).await.map_err(wire_error)
+async fn op_child_close_stdin(state: Rc<RefCell<OpState>>, id: u32) -> Result<(), JsErrorBox> {
+    let table = Arc::clone(table::children(&state.borrow()));
+    table::close_stdin(&table, id).await.map_err(wire_error)
 }
 
 #[op2(async(lazy), fast)]
 #[string]
-async fn op_child_wait(id: u32) -> Result<String, JsErrorBox> {
-    table::wait(id)
+async fn op_child_wait(state: Rc<RefCell<OpState>>, id: u32) -> Result<String, JsErrorBox> {
+    let table = Arc::clone(table::children(&state.borrow()));
+    table::wait(&table, id)
         .await
         .map(|exited| exited.to_wire())
         .map_err(wire_error)
 }
 
 #[op2(fast)]
-fn op_child_kill(id: u32, signal: i32) -> Result<(), JsErrorBox> {
-    table::kill(id, signal).map_err(wire_error)
+fn op_child_kill(state: &OpState, id: u32, signal: i32) -> Result<(), JsErrorBox> {
+    table::kill(state, id, signal).map_err(wire_error)
 }

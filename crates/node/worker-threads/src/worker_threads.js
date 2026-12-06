@@ -155,6 +155,7 @@
     #port;
     #pumping = false;
     #waiting = null;
+    #exited;
     #unrefed = false;
 
     constructor(filename, options = {}) {
@@ -170,7 +171,7 @@
       this.#parent = parent;
       this.#port = new MessagePort(port, parent);
       this.#id = ops.op_worker_spawn(scriptPath(filename), data, parent, port);
-      this.#watch();
+      this.#exited = this.#watch();
     }
 
     on(event, listener) {
@@ -200,16 +201,16 @@
       const promise = ops.op_worker_exit(this.#id);
       this.#waiting = promise;
       if (this.#unrefed) core.unrefOpPromise(promise);
-      promise.then((code) => {
+      return promise.then(({ code, error: failure }) => {
         this.#waiting = null;
         this.#port.close();
-        const failure = ops.op_worker_error(this.#id);
         if (failure !== null) {
           const error = new Error(failure.message);
           if (failure.code !== null) error.code = failure.code;
           this.emit("error", error);
         }
         this.emit("exit", code);
+        return code;
       });
     }
 
@@ -226,7 +227,8 @@
     terminate() {
       this.#port.close();
       ops.op_worker_terminate(this.#id);
-      return Promise.resolve(0);
+      if (this.#waiting !== null) core.refOpPromise(this.#waiting);
+      return this.#exited;
     }
 
     ref() {

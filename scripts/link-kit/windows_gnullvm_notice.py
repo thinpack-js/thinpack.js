@@ -72,7 +72,7 @@ class Notice:
             raise ValueError(f"unreviewed Windows release link input: {origin}/{source.as_posix()}")
         self.inputs.append((origin, source, staged))
 
-    def write(self, kit, root, env):
+    def write(self, kit, root, env, rust_channel):
         licenses = kit / "licenses"
         llvm = Path(env["LLVM_MINGW_BIN"]).parent
         mingw = llvm / "x86_64-w64-mingw32"
@@ -92,7 +92,7 @@ class Notice:
         copy_notices(root / "crates/thinpack-cjs-lexer/vendor", licenses / "cjs-module-lexer", ("LICENSE-MIT",))
         self.cargo_notices(licenses, root, env)
 
-        text = """Thinpack Windows x64 QuickJS link kit
+        text = f"""Thinpack Windows x64 QuickJS link kit
 Actual target: x86_64-pc-windows-gnullvm (GNU PE and system UCRT).
 
 LLVM-MinGW 20261117 (LLVM 23.1.6) supplies ld.lld.exe, libLLVM-23.dll,
@@ -103,7 +103,7 @@ startup/compatibility code and import interfaces for Windows system DLLs.
 Windows supplies the DLLs themselves. LLVM and MinGW-w64 terms are in
 licenses/llvm and licenses/mingw-w64.
 
-Rust 1.99.1 supplies std and compiler_builtins; see licenses/rust.
+Rust {rust_channel} supplies std and compiler_builtins; see licenses/rust.
 windows_x86_64_gnullvm 0.52.6 supplies the windows-rs GNU import archive under
 the package's MIT or Apache-2.0 terms; see licenses/cargo.
 

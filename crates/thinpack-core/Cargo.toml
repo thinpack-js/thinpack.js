@@ -12,10 +12,10 @@ backend-jsc = ["deno_core/jsc"]
 
 [dependencies]
 deno_core.workspace = true
-deno_error = "0.7"
+deno_error.workspace = true
 percent-encoding = "2"
 thinpack-pack.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util"] }
 
 [lints]
 workspace = true

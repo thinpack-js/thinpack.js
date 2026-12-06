@@ -66,24 +66,9 @@ dependencies = [
 
 [[package]]
 name = "alloc-no-stdlib"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
-
-[[package]]
-name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
-
-[[package]]
-name = "alloc-stdlib"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
-dependencies = [
- "alloc-no-stdlib 2.0.4",
-]
 
 [[package]]
 name = "alloc-stdlib"
@@ -91,7 +76,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
 dependencies = [
- "alloc-no-stdlib 3.0.0",
+ "alloc-no-stdlib",
 ]
 
 [[package]]
@@ -310,34 +295,13 @@ dependencies = [
 
 [[package]]
 name = "brotli"
-version = "8.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
-dependencies = [
- "alloc-no-stdlib 2.0.4",
- "alloc-stdlib 0.2.4",
- "brotli-decompressor 5.0.3",
-]
-
-[[package]]
-name = "brotli"
 version = "9.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9071f285ed78f04f37d675abaaef5de7689e2f30a216c8dc6795465d81910a13"
 dependencies = [
- "alloc-no-stdlib 3.0.0",
- "alloc-stdlib 0.3.0",
- "brotli-decompressor 6.4.0",
-]
-
-[[package]]
-name = "brotli-decompressor"
-version = "5.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
-dependencies = [
- "alloc-no-stdlib 2.0.4",
- "alloc-stdlib 0.2.4",
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
 ]
 
 [[package]]
@@ -346,8 +310,8 @@ version = "6.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "664148598c930650998ef56df301329ffe7b4cdb02d49b2a3fca3bcaf2185bcb"
 dependencies = [
- "alloc-no-stdlib 3.0.0",
- "alloc-stdlib 0.3.0",
+ "alloc-no-stdlib",
+ "alloc-stdlib",
 ]
 
 [[package]]
@@ -854,7 +818,7 @@ dependencies = [
  "bit-set",
  "bit-vec",
  "boxed_error",
- "brotli-decompressor 6.4.0",
+ "brotli-decompressor",
  "bytes",
  "cooked-waker",
  "deno_error",
@@ -4404,7 +4368,6 @@ dependencies = [
 name = "thinpack-cli"
 version = "0.4.0"
 dependencies = [
- "brotli 9.1.3",
  "serde",
  "serde_json",
  "tempfile",
@@ -4427,18 +4390,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "thinpack-io"
+name = "thinpack-glob"
 version = "0.4.0"
 dependencies = [
  "deno_core",
- "tokio",
+ "thinpack-js",
 ]
 
 [[package]]
 name = "thinpack-js"
 version = "0.4.0"
 dependencies = [
- "brotli 9.1.3",
+ "brotli",
 ]
 
 [[package]]
@@ -4451,7 +4414,10 @@ name = "thinpack-link"
 version = "0.4.0"
 dependencies = [
  "object",
+ "serde",
+ "serde_json",
  "thinpack-caps",
+ "thinpack-pack",
 ]
 
 [[package]]
@@ -4471,27 +4437,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "thinpack-node-assert"
+name = "thinpack-node-builtins"
 version = "0.4.0"
 dependencies = [
  "deno_core",
  "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-async-hooks"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-buffer"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
+ "thinpack-loader",
 ]
 
 [[package]]
@@ -4512,22 +4463,6 @@ dependencies = [
  "deno_error",
  "libc",
  "thinpack-child",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-console"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-constants"
-version = "0.4.0"
-dependencies = [
- "deno_core",
  "thinpack-js",
 ]
 
@@ -4575,15 +4510,7 @@ dependencies = [
  "socket2 0.5.10",
  "thinpack-js",
  "tokio",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "thinpack-node-diagnostics-channel"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4597,31 +4524,6 @@ dependencies = [
  "thinpack-js",
  "tokio",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "thinpack-node-domain"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-events"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
- "thinpack-node-internals",
-]
-
-[[package]]
-name = "thinpack-node-fetch"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
 ]
 
 [[package]]
@@ -4645,17 +4547,8 @@ dependencies = [
  "notify",
  "thinpack-core",
  "thinpack-js",
- "thinpack-node-internals",
  "tokio",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "thinpack-node-http"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
 ]
 
 [[package]]
@@ -4669,26 +4562,9 @@ dependencies = [
  "http",
  "thinpack-core",
  "thinpack-js",
- "thinpack-node-internals",
  "thinpack-node-net",
  "thinpack-node-tls",
  "tokio",
-]
-
-[[package]]
-name = "thinpack-node-https"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-inspector"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
 ]
 
 [[package]]
@@ -4701,15 +4577,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thinpack-node-module"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
- "thinpack-loader",
-]
-
-[[package]]
 name = "thinpack-node-net"
 version = "0.4.0"
 dependencies = [
@@ -4719,7 +4586,6 @@ dependencies = [
  "socket2 0.5.10",
  "thinpack-core",
  "thinpack-js",
- "thinpack-node-internals",
  "tokio",
 ]
 
@@ -4733,15 +4599,6 @@ dependencies = [
  "netif",
  "sysinfo",
  "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-path"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
- "thinpack-node-internals",
 ]
 
 [[package]]
@@ -4764,30 +4621,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thinpack-node-punycode"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-querystring"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-readline"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
 name = "thinpack-node-sea"
 version = "0.4.0"
 dependencies = [
@@ -4807,39 +4640,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thinpack-node-stream"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
- "thinpack-node-internals",
-]
-
-[[package]]
-name = "thinpack-node-string-decoder"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-test"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-timers"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
 name = "thinpack-node-tls"
 version = "0.4.0"
 dependencies = [
@@ -4850,18 +4650,9 @@ dependencies = [
  "rustls-pemfile",
  "thinpack-core",
  "thinpack-js",
- "thinpack-node-internals",
  "thinpack-node-net",
  "tokio",
  "tokio-rustls",
-]
-
-[[package]]
-name = "thinpack-node-tty"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
 ]
 
 [[package]]
@@ -4871,22 +4662,6 @@ dependencies = [
  "deno_core",
  "thinpack-js",
  "url",
-]
-
-[[package]]
-name = "thinpack-node-util"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
-]
-
-[[package]]
-name = "thinpack-node-v8"
-version = "0.4.0"
-dependencies = [
- "deno_core",
- "thinpack-js",
 ]
 
 [[package]]
@@ -4912,7 +4687,7 @@ dependencies = [
 name = "thinpack-node-zlib"
 version = "0.4.0"
 dependencies = [
- "brotli 8.0.4",
+ "brotli",
  "deno_core",
  "deno_error",
  "flate2",
@@ -4924,8 +4699,10 @@ dependencies = [
 name = "thinpack-pack"
 version = "0.4.0"
 dependencies = [
- "brotli-decompressor 6.4.0",
+ "brotli",
+ "brotli-decompressor",
  "object",
+ "same-file",
  "thinpack-resolve",
 ]
 
@@ -4943,50 +4720,27 @@ dependencies = [
  "thinpack-caps",
  "thinpack-child",
  "thinpack-core",
- "thinpack-io",
+ "thinpack-glob",
  "thinpack-js",
  "thinpack-loader",
- "thinpack-node-assert",
- "thinpack-node-async-hooks",
- "thinpack-node-buffer",
+ "thinpack-node-builtins",
  "thinpack-node-child-process",
  "thinpack-node-cluster",
- "thinpack-node-console",
- "thinpack-node-constants",
  "thinpack-node-crypto",
  "thinpack-node-dgram",
- "thinpack-node-diagnostics-channel",
  "thinpack-node-dns",
- "thinpack-node-domain",
- "thinpack-node-events",
- "thinpack-node-fetch",
  "thinpack-node-ffi",
  "thinpack-node-fs",
- "thinpack-node-http",
  "thinpack-node-http2",
- "thinpack-node-https",
- "thinpack-node-inspector",
  "thinpack-node-internals",
- "thinpack-node-module",
  "thinpack-node-net",
  "thinpack-node-os",
- "thinpack-node-path",
  "thinpack-node-perf-hooks",
  "thinpack-node-process",
- "thinpack-node-punycode",
- "thinpack-node-querystring",
- "thinpack-node-readline",
  "thinpack-node-sea",
  "thinpack-node-sqlite",
- "thinpack-node-stream",
- "thinpack-node-string-decoder",
- "thinpack-node-test",
- "thinpack-node-timers",
  "thinpack-node-tls",
- "thinpack-node-tty",
  "thinpack-node-url",
- "thinpack-node-util",
- "thinpack-node-v8",
  "thinpack-node-vm",
  "thinpack-node-worker-threads",
  "thinpack-node-zlib",
@@ -5326,7 +5080,7 @@ source = "git+https://github.com/thinpack-js/v8x?rev=0b06c5644b73a684b716d6af54d
 dependencies = [
  "bindgen 0.70.1",
  "bitflags",
- "brotli-decompressor 6.4.0",
+ "brotli-decompressor",
  "cc",
  "icu_collator",
  "icu_locale",

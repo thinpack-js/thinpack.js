@@ -4,22 +4,25 @@ use std::borrow::Cow;
 
 use deno_core::{Extension, ExtensionFileSource};
 
-// `net-address` feature input: net.js loads the parser it adds.
-use thinpack_node_internals as _;
-
 pub use ops::{TakeStreamError, take_stream};
 
 #[must_use]
 pub fn init() -> Extension {
-    const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
-        "node:net",
-        thinpack_js::js!("net.js"),
-    )];
+    const BUILTINS: &[ExtensionFileSource] = &[
+        ExtensionFileSource::new_compressed("node:net", thinpack_js::js!("net.js")),
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/net/address",
+            thinpack_js::js!("net_address.js"),
+        ),
+    ];
 
     Extension {
         name: "thinpack_node_net",
         deps: &["thinpack_node_internals", "thinpack_node_stream"],
         ops: Cow::Borrowed(ops::OPS),
+        op_state_fn: Some(Box::new(|state| {
+            state.put(std::sync::Arc::new(ops::NetState::default()));
+        })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         ..Default::default()
     }
