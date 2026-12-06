@@ -366,6 +366,7 @@ fn sibling_template() -> Option<PathBuf> {
 pub(crate) fn resolve_packed_template(
     packed: &Path,
     template: Option<&Path>,
+    link_kit: Option<&Path>,
     target: &thinpack_pack::Template,
     required: &[String],
 ) -> Result<ResolvedTemplate, Box<dyn Error>> {
@@ -388,6 +389,14 @@ pub(crate) fn resolve_packed_template(
     }
 
     let cache = Cache::from_env()?;
+    if link_kit.is_some() {
+        return crate::link_kit::resolve_artifact_selection(
+            &cache.root,
+            link_kit,
+            target,
+            required,
+        );
+    }
     if let Some(found) = cache.find_target(target, required)? {
         return Ok(found);
     }
@@ -398,13 +407,14 @@ pub(crate) fn resolve_packed_template(
             return Ok(ResolvedTemplate { path, info });
         }
     }
-    #[cfg(unix)]
-    let kit_error =
-        match crate::link_kit::resolve_installed_selection(&cache.root, target, required) {
-            Ok(Some(found)) => return Ok(found),
-            Ok(None) => None,
+    let kit_error = if crate::link_kit::installed_kit()?.is_dir() {
+        match crate::link_kit::resolve_artifact_selection(&cache.root, None, target, required) {
+            Ok(found) => return Ok(found),
             Err(error) => Some(error),
-        };
+        }
+    } else {
+        None
+    };
     if let Some(sibling) = sibling_template() {
         let info = inspect(&sibling)?;
         if info.matches_target(target) {
@@ -415,7 +425,6 @@ pub(crate) fn resolve_packed_template(
             });
         }
     }
-    #[cfg(unix)]
     if let Some(error) = kit_error {
         return Err(error);
     }

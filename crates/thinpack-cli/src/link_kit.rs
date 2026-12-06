@@ -49,14 +49,18 @@ pub(crate) struct Selection {
     pub(crate) info: TemplateInfo,
 }
 
+pub(crate) fn installed_kit() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?
+        .canonicalize()?
+        .with_file_name("link-kit"))
+}
+
 impl Kit {
     fn load(directory: Option<&Path>, backend: Option<Backend>) -> Result<Self, Box<dyn Error>> {
         let target = Target::current().ok_or("link kits do not support this executable target")?;
         let directory = match directory {
             Some(path) => path.to_path_buf(),
-            None => std::env::current_exe()?
-                .canonicalize()?
-                .with_file_name("link-kit"),
+            None => installed_kit()?,
         };
         let root = directory
             .canonicalize()
@@ -263,31 +267,28 @@ pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<I
         .filter(|path| path.is_file())
 }
 
-#[cfg(unix)]
-pub(crate) fn resolve_installed_selection(
+pub(crate) fn resolve_artifact_selection(
     root: &Path,
+    directory: Option<&Path>,
     target: &thinpack_pack::Template,
     required: &[String],
-) -> Result<Option<ResolvedTemplate>, Box<dyn Error>> {
-    if target.backend != Backend::QuickJs
-        || !Target::current().is_some_and(|host| host.platform == Platform::Darwin)
-    {
-        return Ok(None);
-    }
-    let Some(modules) = required
+) -> Result<ResolvedTemplate, Box<dyn Error>> {
+    let modules = required
         .iter()
-        .map(|name| thinpack_caps::module(name))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
-    if let Ok(selection) =
-        Kit::load(None, Some(target.backend)).and_then(|kit| kit.select(&modules))
-        && selection.info.matches_target(target)
-    {
-        return selection.resolve(root).map(Some);
+        .map(|name| {
+            thinpack_caps::module(name)
+                .ok_or_else(|| format!("artifact requires unknown capability `{name}`"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let selection = Selection::open(directory, Some(target.backend), &modules)?;
+    if !selection.info.matches_target(target) {
+        return Err(format!(
+            "link kit selection has capabilities hash {:016x}; the artifact requires {:016x}",
+            selection.info.capabilities_hash, target.capabilities_hash,
+        )
+        .into());
     }
-    Ok(None)
+    selection.resolve(root)
 }
 
 fn cached_selections(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {

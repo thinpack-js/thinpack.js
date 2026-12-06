@@ -41,6 +41,7 @@ pub(crate) struct Parsed {
 pub(crate) struct WarmOptions {
     pub packed: Option<PathBuf>,
     pub template: Option<PathBuf>,
+    pub link_kit: Option<PathBuf>,
     pub help: bool,
 }
 
@@ -64,7 +65,7 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
                 options.output = Some(PathBuf::from(value(&mut args, &arg)?));
             }
             "--template" => options.template = Some(PathBuf::from(value(&mut args, &arg)?)),
-            "--link-kit" if pack => options.link_kit = Some(PathBuf::from(value(&mut args, &arg)?)),
+            "--link-kit" => options.link_kit = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--asset" if pack => options.assets.push(parse_asset(&value(&mut args, &arg)?)?),
             "--with" => options
                 .with
@@ -128,12 +129,14 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
 pub(crate) fn parse_warm_cache(args: Vec<String>) -> Result<WarmOptions, Usage> {
     let mut packed = None;
     let mut template = None;
+    let mut link_kit = None;
     let mut help = false;
     let mut args = args.into_iter();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--template" => template = Some(PathBuf::from(value(&mut args, &arg)?)),
+            "--link-kit" => link_kit = Some(PathBuf::from(value(&mut args, &arg)?)),
             "-h" | "--help" => help = true,
             other if other.starts_with('-') => {
                 return Err(Usage(format!("unknown option `{other}`")));
@@ -150,9 +153,15 @@ pub(crate) fn parse_warm_cache(args: Vec<String>) -> Result<WarmOptions, Usage> 
     if !help && packed.is_none() {
         return Err(Usage("missing packed executable".to_owned()));
     }
+    if link_kit.is_some() && template.is_some() {
+        return Err(Usage(
+            "--link-kit cannot be combined with --template".into(),
+        ));
+    }
     Ok(WarmOptions {
         packed,
         template,
+        link_kit,
         help,
     })
 }

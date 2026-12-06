@@ -15,10 +15,10 @@ Usage: thinpack pack <entry.js> [-o <output>] [--template <thinpack-rt>]
                       [--link-kit <dir>] [--backend <quickjs|jsc>]
                       [--asset <key>=<path>]... [--with <module[,module...]>]...
                       [--without <module[,module...]>]... [--allow-missing <package[,package...]>]...\n                      [--include <path>]... [--strict] [--list-capabilities]
-       thinpack run <entry.js> [--template <thinpack-rt>]
+       thinpack run <entry.js> [--link-kit <dir>] [--template <thinpack-rt>]
                      [--backend <quickjs|jsc>]
                      [--with <module[,module...]>]... [--without <module[,module...]>]... [-- <args>...]
-       thinpack warm-cache <packed-executable> [--template <thinpack-rt>]
+       thinpack warm-cache <packed-executable> [--link-kit <dir>] [--template <thinpack-rt>]
        thinpack templates
        thinpack capabilities
        thinpack --version
@@ -26,7 +26,7 @@ Usage: thinpack pack <entry.js> [-o <output>] [--template <thinpack-rt>]
 Packages the entry's module graph into a single executable based on a runtime
 template. The link kit links the built-ins each app needs. Use `--link-kit <dir>`
 to select another kit, or `--template <thinpack-rt>` to select a runtime explicitly.
-`thinpack run` executes an entry with a matching template without packing. `thinpack warm-cache` pre-compiles a packed executable's
+`thinpack run` executes an entry with a matching runtime without packing. `thinpack warm-cache` pre-compiles a packed executable's
 modules without running its app code. `jsc` is the macOS system JavaScriptCore framework and
 has no bundled engine. Assets are exposed through node:sea;
 `--list-capabilities` prints the derived capability set and exits. `--include` packs

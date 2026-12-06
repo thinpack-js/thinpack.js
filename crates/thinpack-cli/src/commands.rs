@@ -3,6 +3,7 @@ use std::process::ExitStatus;
 
 use crate::bundle;
 use crate::capabilities::{analyze_entry, print_capabilities};
+use crate::link_kit::{Selection, installed_kit};
 use crate::options::{parse_options, parse_warm_cache};
 use crate::templates::{self, resolve_template};
 
@@ -58,6 +59,7 @@ pub(crate) fn warm_cache_command(args: Vec<String>) -> Result<i32, Box<dyn Error
     let template = templates::resolve_packed_template(
         &packed,
         parsed.template.as_deref(),
+        parsed.link_kit.as_deref(),
         &manifest.template,
         &manifest.capabilities,
     )?;
@@ -77,7 +79,18 @@ pub(crate) fn run_command(args: Vec<String>) -> Result<i32, Box<dyn Error>> {
     }
     let options = parsed.options;
     let analyzed = analyze_entry(&options, false)?;
-    let template = resolve_template(&options, &analyzed.capabilities)?;
+    let template = if options.template.is_none()
+        && (options.link_kit.is_some() || installed_kit()?.is_dir())
+    {
+        Selection::open(
+            options.link_kit.as_deref(),
+            options.backend,
+            &analyzed.capabilities,
+        )?
+        .resolve(&thinpack_pack::cache_root()?)?
+    } else {
+        resolve_template(&options, &analyzed.capabilities)?
+    };
     let status = std::process::Command::new(&template.path)
         .arg(&analyzed.entry)
         .args(&parsed.rest)
