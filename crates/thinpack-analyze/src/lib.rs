@@ -1,4 +1,5 @@
 mod constants;
+mod payload;
 mod require;
 mod static_path;
 mod typescript;
@@ -8,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+
+pub use payload::{PayloadFile, PayloadSource, virtual_path};
 
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
@@ -255,6 +258,10 @@ pub enum Error {
         specifier: String,
         from: PathBuf,
     },
+    OutsideRoot {
+        path: PathBuf,
+        root: PathBuf,
+    },
     /// A static directory named by the graph could not be scanned.
     Scan {
         directory: PathBuf,
@@ -284,6 +291,12 @@ impl fmt::Display for Error {
                 formatter,
                 "unknown builtin `{specifier}` in {}",
                 from.display()
+            ),
+            Self::OutsideRoot { path, root } => write!(
+                formatter,
+                "{} resolves outside the project root {}; the payload is rooted there, so the file would be unreachable at run time. Copy it into the project or install the dependency inside the root",
+                path.display(),
+                root.display(),
             ),
             Self::Scan { directory, message } => {
                 write!(formatter, "{}: {message}", directory.display())

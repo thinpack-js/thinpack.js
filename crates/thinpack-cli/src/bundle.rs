@@ -1,13 +1,13 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Cursor, Write as _};
 use std::path::{Path, PathBuf};
 
-use thinpack_analyze::Analysis;
+use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
 use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest};
-use thinpack_resolve::normalize;
+use thinpack_resolve::HostFs;
 
 use crate::link_kit::Selection;
 use crate::options::{AssetInput, Options};
@@ -56,10 +56,6 @@ pub(crate) struct Bundle {
     pub blob: Vec<u8>,
 }
 
-pub(crate) struct PackedFile {
-    path: String,
-    contents: Vec<u8>,
-}
 pub(crate) fn project_root(entry: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let directory = entry
         .parent()
@@ -84,37 +80,9 @@ pub(crate) fn build(
     assets: &[AssetInput],
     conditions: &[String],
 ) -> Result<Bundle, Box<dyn Error>> {
-    let mut files = collect_analysis_files(root, analysis)?;
-    for path in &analysis.data_files {
-        let Some(virtual_path) = virtual_path(root, path) else {
-            eprintln!(
-                "warning: data file {} is outside the project root {}; it is left out of the payload",
-                path.display(),
-                root.display()
-            );
-            continue;
-        };
-        if files.iter().any(|file| file.path == virtual_path) {
-            continue;
-        }
-        files.push(PackedFile {
-            path: virtual_path,
-            contents: fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?,
-        });
-    }
-    let manifests = collect_manifests(root, &analysis.manifests, &files)?;
-    files.extend(manifests);
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-
-    let (mut manifest, mut blob) = build_manifest(
-        root,
-        entry,
-        capabilities,
-        info,
-        &files,
-        analysis,
-        conditions,
-    );
+    let files = analysis.payload_files(root, &HostFs, |message| eprintln!("warning: {message}"))?;
+    let (mut manifest, mut blob) =
+        build_manifest(root, entry, capabilities, info, files, analysis, conditions)?;
     for asset in assets {
         let contents =
             fs::read(&asset.path).map_err(|error| format!("{}: {error}", asset.path.display()))?;
@@ -212,85 +180,6 @@ pub(crate) fn default_output(entry: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn collect_analysis_files(
-    root: &Path,
-    analysis: &Analysis,
-) -> Result<Vec<PackedFile>, Box<dyn Error>> {
-    let mut files = Vec::with_capacity(analysis.files.len());
-    for path in &analysis.files {
-        // Resolution walks `node_modules` above the root, but the payload is rooted
-        // there: a file outside it cannot be reached by a specifier in the artifact.
-        let Some(virtual_path) = virtual_path(root, path) else {
-            if analysis.required.contains(path) {
-                return Err(format!(
-                    "{} resolves outside the project root {}; the payload is rooted there, so the file would be unreachable at run time. Copy it into the project or install the dependency inside the root",
-                    path.display(),
-                    root.display()
-                )
-                .into());
-            }
-            // `analyze_entry` already warned: only a guarded `require`, `import()`
-            // or optional dependency reaches this file.
-            continue;
-        };
-        // TypeScript ships as the JavaScript packing stripped it to; every other
-        // file ships byte for byte.
-        let contents = analysis.stripped.get(path).map_or_else(
-            || fs::read(path).map_err(|error| format!("{}: {error}", path.display())),
-            |javascript| Ok(javascript.clone().into_bytes()),
-        )?;
-        files.push(PackedFile {
-            path: virtual_path,
-            contents,
-        });
-    }
-    Ok(files)
-}
-
-/// The `package.json` files the payload needs: the ones the resolver and
-/// [`thinpack_resolve::format_of`] read during analysis, plus the app's own manifest
-/// at the root. The loader reads the same set at run time, and anything above the
-/// root could not be reached from `/app`.
-fn collect_manifests(
-    root: &Path,
-    manifests: &BTreeSet<PathBuf>,
-    packed: &[PackedFile],
-) -> Result<Vec<PackedFile>, Box<dyn Error>> {
-    let mut seen: BTreeSet<String> = packed.iter().map(|file| file.path.clone()).collect();
-    let root_manifest = root.join("package.json");
-    let candidates = manifests
-        .iter()
-        .map(PathBuf::as_path)
-        .chain(root_manifest.is_file().then_some(root_manifest.as_path()));
-    let mut files = Vec::new();
-    for manifest in candidates {
-        let Some(path) = virtual_path(root, manifest) else {
-            continue;
-        };
-        if seen.insert(path.clone()) {
-            files.push(PackedFile {
-                path,
-                contents: fs::read(manifest)
-                    .map_err(|error| format!("{}: {error}", manifest.display()))?,
-            });
-        }
-    }
-    Ok(files)
-}
-
-/// Maps a host path under `root` to its `/app` virtual path, or `None` when the
-/// path is outside the root and therefore unreachable in the payload. This is the
-/// one place that builds virtual paths, so `.` and `..` components never reach a
-/// manifest record: the runtime's lookup normalizes specifiers, and a record that
-/// kept them would never be found.
-fn virtual_path(root: &Path, path: &Path) -> Option<String> {
-    let relative = normalize(path.strip_prefix(root).ok()?);
-    Some(format!(
-        "/app/{}",
-        relative.to_string_lossy().replace('\\', "/")
-    ))
-}
-
 /// A manifest record stores lengths as `u32`; a longer file also pushes the blob past
 /// `u32::MAX`, which `thinpack_pack::assemble` rejects before a bundle is written.
 #[expect(
@@ -306,19 +195,25 @@ fn build_manifest(
     entry: &Path,
     capabilities: &[&'static Module],
     info: &TemplateInfo,
-    files: &[PackedFile],
+    files: Vec<PayloadFile<'_>>,
     analysis: &Analysis,
     conditions: &[String],
-) -> (Manifest, Vec<u8>) {
+) -> Result<(Manifest, Vec<u8>), Box<dyn Error>> {
     let mut blob = Vec::new();
     let mut records = Vec::with_capacity(files.len());
     for file in files {
+        let contents = match file.source {
+            PayloadSource::Host(path) => {
+                Cow::Owned(fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?)
+            }
+            PayloadSource::JavaScript(source) => Cow::Borrowed(source.as_bytes()),
+        };
         let offset = blob.len() as u64;
-        blob.extend_from_slice(&file.contents);
+        blob.extend_from_slice(&contents);
         records.push(FileRecord {
-            path: file.path.clone(),
+            path: file.path,
             offset,
-            length: record_length(&file.contents),
+            length: record_length(&contents),
         });
     }
     let manifest = Manifest {
@@ -346,5 +241,5 @@ fn build_manifest(
             .collect(),
         assets: Vec::new(),
     };
-    (manifest, blob)
+    Ok((manifest, blob))
 }
