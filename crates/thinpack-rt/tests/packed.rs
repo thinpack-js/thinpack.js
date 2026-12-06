@@ -86,6 +86,26 @@ const LARGE_ESM_FILES: &[(&str, &str)] = &[
 
 const TESTS: &[PackedTest] = &[
     PackedTest {
+        name: "packed::text-encoder",
+        directory: "text-encoder",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const encoder = new TextEncoder();
+for (const text of ['', 'abc\0é中😀\ud800', 'a'.repeat(2 ** 20), 'a'.repeat(2 ** 20 + 1)]) {
+  const bytes = encoder.encode(text);
+  assert.equal(bytes.byteOffset, 0);
+  assert.equal(bytes.buffer.byteLength, bytes.byteLength);
+  assert.ok(Buffer.from(bytes).equals(Buffer.from(text, 'utf8')));
+}
+",
+        )],
+        capabilities: &["assert", "buffer"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::stat-mode-birthtime",
         directory: "stat-mode-birthtime",
         entry: "/app/main.js",
