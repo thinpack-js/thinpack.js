@@ -274,6 +274,35 @@
       this.code = "ERR_FS_FILE_TOO_LARGE";
     }
   }
+
+  const ERR_SYSTEM_ERROR = class SystemError extends Error {
+    constructor(info) {
+      const { code, message, syscall } = info;
+      super("A system error occurred: " + syscall + " returned " + code + " (" + message + ")");
+      this.code = "ERR_SYSTEM_ERROR";
+      Object.defineProperties(this, {
+        name: { value: "SystemError", writable: true, configurable: true },
+        info: { value: info, enumerable: true, configurable: true },
+        errno: {
+          get: () => info.errno,
+          set: (value) => { info.errno = value; },
+          enumerable: true,
+          configurable: true,
+        },
+        syscall: {
+          get: () => info.syscall,
+          set: (value) => { info.syscall = value; },
+          enumerable: true,
+          configurable: true,
+        },
+      });
+    }
+
+    toString() {
+      return this.name + " [" + this.code + "]: " + this.message;
+    }
+  };
+
   class ERR_FS_EISDIR extends Error {
     constructor(context) {
       const prefix = "Path is a directory";
@@ -634,6 +663,7 @@
       ERR_ACCESS_DENIED,
       ERR_FS_EISDIR,
       ERR_FS_FILE_TOO_LARGE,
+      ERR_SYSTEM_ERROR,
       ERR_INCOMPATIBLE_OPTION_PAIR,
       ERR_INVALID_FILE_URL_HOST,
       ERR_INVALID_FILE_URL_PATH,

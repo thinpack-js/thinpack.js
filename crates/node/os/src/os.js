@@ -77,8 +77,25 @@
       };
     },
     networkInterfaces: () => {
+      let raw;
+      try {
+        raw = Deno.core.ops.op_os_network_interfaces();
+      } catch (error) {
+        // The op sends negative errno. Node's Linux binding reports the raw
+        // positive errno from getifaddrs for this syscall.
+        const errno = -Number(error.message);
+        if (process.platform !== "linux" || !Number.isInteger(errno) || errno <= 0) {
+          throw error;
+        }
+        const { getSystemErrorName, getSystemErrorMessage } = require("node:thinpack/internal/util");
+        throw new codes.ERR_SYSTEM_ERROR({
+          errno,
+          code: getSystemErrorName(errno),
+          message: getSystemErrorMessage(errno),
+          syscall: "uv_interface_addresses",
+        });
+      }
       const result = {};
-      const raw = Deno.core.ops.op_os_network_interfaces();
       for (const entry of raw.split("\n")) {
         if (entry === "") continue;
         const [name, address, netmask, family, mac, internal, cidr, scopeid] =
