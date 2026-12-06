@@ -3,8 +3,9 @@ use std::process::ExitStatus;
 
 use crate::bundle;
 use crate::capabilities::{analyze_entry, print_capabilities};
+use crate::link_kit::{self, Selection};
 use crate::options::{parse_options, parse_warm_cache};
-use crate::templates::{self, resolve_template};
+use crate::templates;
 
 pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let parsed = parse_options(args, true)?;
@@ -55,12 +56,7 @@ pub(crate) fn warm_cache_command(args: Vec<String>) -> Result<i32, Box<dyn Error
     let packed = parsed.packed.expect("warm-cache checks for a packed path");
     let manifest = thinpack_pack::read_manifest_from_executable(&packed)?
         .ok_or_else(|| format!("{} is not a packed executable", packed.display()))?;
-    let template = templates::resolve_packed_template(
-        &packed,
-        parsed.template.as_deref(),
-        &manifest.template,
-        &manifest.capabilities,
-    )?;
+    let template = link_kit::resolve_artifact(&packed, &manifest)?;
     let status = std::process::Command::new(&template.path)
         .arg("--warm-cache")
         .arg(&packed)
@@ -77,7 +73,8 @@ pub(crate) fn run_command(args: Vec<String>) -> Result<i32, Box<dyn Error>> {
     }
     let options = parsed.options;
     let analyzed = analyze_entry(&options, false)?;
-    let template = resolve_template(&options, &analyzed.capabilities)?;
+    let template = Selection::open(options.backend, &analyzed.capabilities)?
+        .resolve(&thinpack_pack::cache_root()?)?;
     let status = std::process::Command::new(&template.path)
         .arg(&analyzed.entry)
         .args(&parsed.rest)
@@ -103,19 +100,23 @@ fn exit_code(status: ExitStatus) -> i32 {
 }
 
 pub(crate) fn templates_command() -> Result<(), Box<dyn Error>> {
-    let entries = templates::Cache::from_env()?.entries()?;
+    let root = thinpack_pack::cache_root()?;
+    let mut entries = link_kit::cached_runtimes(&root, None)
+        .filter_map(|path| Some((templates::inspect(&path).ok()?, path)))
+        .collect::<Vec<_>>();
     if entries.is_empty() {
         println!("no templates cached yet");
         return Ok(());
     }
     println!("{:<10} {:<8} {:>9}  path", "version", "backend", "modules");
-    for entry in entries {
+    entries.sort_unstable_by(|left, right| left.1.cmp(&right.1));
+    for (info, path) in entries {
         println!(
             "{:<10} {:<8} {:>9}  {}",
-            entry.version,
-            entry.backend,
-            entry.capabilities,
-            entry.path.display()
+            info.version,
+            info.backend,
+            info.capabilities.len(),
+            path.display()
         );
     }
     Ok(())

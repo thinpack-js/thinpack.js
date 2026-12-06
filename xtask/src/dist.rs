@@ -1,11 +1,11 @@
 //! `dist`: build the artifacts users download, verify them end to end, and archive them.
 //!
-//! Stage the binaries together with the link kit when the target ships one. Pack and run
+//! Stage the CLI together with its link kit. Pack and run
 //! `examples/hello.js` through the staged CLI with an empty cache before archiving. Archive
 //! entries use sorted paths and fixed timestamps, ownership and permissions.
 //!
 //! Each archive gets a `thinpack-<stem>.release.toml` fragment with one `[[asset]]` table: the
-//! archive name, backend, target and, for a glibc Linux target, the oldest glibc the pair needs.
+//! archive name, backend, target and, for a glibc Linux target, the oldest glibc the distribution needs.
 //! The fragments are the release manifest once concatenated, and `scripts/install.sh` reads it
 //! instead of taking the archive layout and the glibc floor apart a second time.
 
@@ -19,38 +19,25 @@ use flate2::write::GzEncoder;
 use serde::Serialize;
 
 use crate::build;
-use crate::capabilities;
 use thinpack_link::Platform;
 use thinpack_pack::{Backend, profile};
 
 const USAGE: &str =
     "Usage: cargo xtask dist [--backend <quickjs|jsc>] [--target <triple>] [--out <dir>]";
 
-/// Binaries in the staging directory. The names carry no extension; the target decides that.
-const BINARIES: [&str; 2] = ["thinpack", "thinpack-rt"];
+const CLI: &str = "thinpack";
 const KIT_DIR: &str = "link-kit";
 const KIT_GLIBC_FLOOR: (u32, u32, u32) = (2, 36, 0);
 
-/// Documentation shipped next to the binaries.
-const DOCUMENTS: [&str; 2] = ["LICENSE", "README.md"];
+/// Entries staged beside the kit, sorted by archive name.
+const STAGED: [(&str, bool); 3] = [("LICENSE", false), ("README.md", false), (CLI, true)];
 
-/// The app the staged pair has to pack and run before the archive is written.
+/// The app the staged CLI has to pack and run before the archive is written.
 const PROBE: &str = "examples/hello.js";
 
 /// Output of `examples/hello.js`: a synchronous log and a microtask. Both have to appear, so a
 /// runtime that starts but never drains the microtask queue fails the release.
 const PROBE_EXPECTED: [&str; 2] = ["answer: 42", "microtask completed"];
-
-/// Everything the staging directory holds, sorted by name: the programs, then the documents.
-fn staged() -> Vec<(&'static str, bool)> {
-    let mut entries: Vec<(&str, bool)> = BINARIES
-        .map(|name| (name, true))
-        .into_iter()
-        .chain(DOCUMENTS.map(|name| (name, false)))
-        .collect();
-    entries.sort_unstable();
-    entries
-}
 
 struct Config {
     backend: Backend,
@@ -131,11 +118,10 @@ fn dist(config: &Config) -> Result<(), String> {
         })?;
     let stage = config.out.join(config.stem());
     let mut kit_builder = kit_builder(config, target.platform, &stage)?;
-    let table = capabilities::load()?;
 
     println!("staging {}", stage.display());
     if target.platform != Platform::GnuPe {
-        let built = build(config, &table)?;
+        let built = build(config)?;
         stage_files(config, &stage, &built)?;
     }
     let status = kit_builder
@@ -145,9 +131,19 @@ fn dist(config: &Config) -> Result<(), String> {
         return Err(format!("building the release link kit failed ({status})"));
     }
     let glibc = glibc_floor(config, &stage)?;
-    if target.platform != Platform::GnuPe {
-        verify(config, &stage, &table)?;
-    }
+    let windows_seed_size = if target.platform == Platform::GnuPe {
+        let seed = stage.join("thinpack-rt.exe");
+        let size = fs::metadata(&seed)
+            .and_then(|metadata| {
+                fs::remove_file(&seed)?;
+                Ok(metadata.len())
+            })
+            .map_err(|error| format!("{}: {error}", seed.display()))?;
+        Some(size)
+    } else {
+        verify(config, &stage)?;
+        None
+    };
     let archive = archive(config, &stage)?;
     let release = release_metadata(config, &archive, glibc)?;
 
@@ -162,11 +158,13 @@ fn dist(config: &Config) -> Result<(), String> {
         build::sha256_file(&archive)?
     );
     println!("metadata {}", release.display());
-    if target.platform == Platform::GnuPe {
+    if let Some(seed_size) = windows_seed_size {
         let status = Command::new("python.exe")
             .args(["-B", "-u"])
             .arg(crate::repo_root().join("scripts/link-kit/verify-release.py"))
             .arg(archive)
+            .arg("--windows-seed-size")
+            .arg(seed_size.to_string())
             .status()
             .map_err(|error| format!("cannot verify the Windows release archive: {error}"))?;
         if !status.success() {
@@ -219,15 +217,8 @@ fn kit_builder(config: &Config, platform: Platform, stage: &Path) -> Result<Comm
     Ok(command)
 }
 
-fn build(config: &Config, table: &[capabilities::Module]) -> Result<PathBuf, String> {
+fn build(config: &Config) -> Result<PathBuf, String> {
     let target_dir = build::target_root().join("dist");
-    let mut features = vec![format!("thinpack-rt/backend-{}", config.backend.name())];
-    features.extend(
-        table
-            .iter()
-            .map(|module| format!("thinpack-rt/{}", module.feature)),
-    );
-
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let mut command = Command::new(cargo);
     command.current_dir(crate::repo_root()).args([
@@ -236,12 +227,7 @@ fn build(config: &Config, table: &[capabilities::Module]) -> Result<PathBuf, Str
         "--locked",
         "--package",
         "thinpack-cli",
-        "--package",
-        "thinpack-rt",
-        "--no-default-features",
-        "--features",
     ]);
-    command.arg(features.join(","));
     command.arg("--target-dir").arg(&target_dir);
     command.args(["--target", &config.target]);
     let release_flags = profile::rust_flags_for_target(&config.target);
@@ -269,7 +255,7 @@ fn stage_files(config: &Config, stage: &Path, built: &Path) -> Result<(), String
     }
     fs::create_dir_all(stage).map_err(|error| format!("{}: {error}", stage.display()))?;
 
-    for (name, binary) in staged() {
+    for (name, binary) in STAGED {
         let file = config.file_name(name, binary);
         let source = if binary {
             built.join(&file)
@@ -291,39 +277,7 @@ fn stage_files(config: &Config, stage: &Path, built: &Path) -> Result<(), String
 }
 
 /// Pack from the same staged layout that consumers unpack, with an empty cache.
-fn verify(config: &Config, stage: &Path, table: &[capabilities::Module]) -> Result<(), String> {
-    let runtime = stage.join(config.file_name("thinpack-rt", true));
-    let info = output(Command::new(&runtime).arg("--template-info"))?;
-    let expected = [
-        format!("version {}", env!("CARGO_PKG_VERSION")),
-        format!("backend {}", config.backend.name()),
-    ];
-    for expected in &expected {
-        if !info.lines().any(|line| line == expected) {
-            return Err(format!(
-                "{} does not report `{expected}`:\n{info}",
-                runtime.display()
-            ));
-        }
-    }
-
-    // The probe is a packed executable, so it needs the target's executable suffix:
-    // Windows decides that by extension, and `thinpack pack -o hello` writes `hello`.
-    // The archive claims a template carrying every built-in module; a feature lost between
-    // `capabilities.toml` and the registry would otherwise pass the probe below, and the app
-    // that needs it would fail at `require` time on a user's machine.
-    let reported = output(Command::new(&runtime).arg("--capabilities"))?;
-    for module in table {
-        let expected = format!("module {}", module.name);
-        if !reported.lines().any(|have| have == expected) {
-            return Err(format!(
-                "{} does not carry `{}`; the packaged template is not the full set",
-                runtime.display(),
-                module.name
-            ));
-        }
-    }
-
+fn verify(config: &Config, stage: &Path) -> Result<(), String> {
     let scratch = build::target_root().join("dist/probe");
     let cache = scratch.join("cache");
     if cache.exists() {
@@ -333,7 +287,7 @@ fn verify(config: &Config, stage: &Path, table: &[capabilities::Module]) -> Resu
 
     let artifact = scratch.join(config.file_name("hello", true));
     output(
-        Command::new(stage.join(config.file_name("thinpack", true)))
+        Command::new(stage.join(config.file_name(CLI, true)))
             .current_dir(crate::repo_root())
             .env("THINPACK_CACHE", &cache)
             .args(["pack", PROBE, "-o"])
@@ -354,7 +308,7 @@ fn verify(config: &Config, stage: &Path, table: &[capabilities::Module]) -> Resu
             ));
         }
     }
-    println!("verified: the staged pair packs and runs {PROBE}");
+    println!("verified: the staged CLI packs and runs {PROBE}");
     Ok(())
 }
 
@@ -370,7 +324,7 @@ fn archive(config: &Config, stage: &Path) -> Result<PathBuf, String> {
     );
     let mut tar = tar::Builder::new(encoder);
 
-    for (name, binary) in staged() {
+    for (name, binary) in STAGED {
         let file = PathBuf::from(config.file_name(name, binary));
         append_file(&mut tar, stage, &stem, &file, binary)?;
     }
@@ -482,9 +436,7 @@ fn glibc_floor(config: &Config, stage: &Path) -> Result<Option<String>, String> 
     if !config.target.ends_with("-linux-gnu") {
         return Ok(None);
     }
-    let mut binaries = BINARIES
-        .map(|name| PathBuf::from(config.file_name(name, true)))
-        .to_vec();
+    let mut binaries = vec![PathBuf::from(config.file_name(CLI, true))];
     binaries.extend(kit_files(stage)?.into_iter().filter(|file| {
         file.starts_with(Path::new(KIT_DIR).join("bin"))
             || file.starts_with(Path::new(KIT_DIR).join("lib"))
@@ -781,14 +733,13 @@ Version needs section '.gnu.version_r' contains 3 entries:
                 fs::write(self.assets.join("SHA256SUMS"), sums).expect("write the checksums");
             }
 
-            /// Drops the manifest, leaving the layout of a release published before it existed.
+            /// Drops the manifest to exercise selection by archive name.
             fn predate_manifest(&self) {
                 fs::remove_file(self.assets.join("thinpack-release.toml"))
                     .expect("drop the manifest");
             }
 
-            /// A tarball whose two binaries are a marker naming their target, so the installed
-            /// file says which archive the installer chose.
+            /// The CLI contains the target name so the installed file identifies the archive.
             fn archive(&self, archive: &str, marker: &str) {
                 let stem = archive.strip_suffix(".tar.gz").expect("archive suffix");
                 let encoder = GzEncoder::new(
@@ -796,14 +747,14 @@ Version needs section '.gnu.version_r' contains 3 entries:
                     Compression::fast(),
                 );
                 let mut tar = Builder::new(encoder);
-                for binary in ["thinpack", "thinpack-rt"] {
+                for file in ["thinpack", "link-kit/kit.json", "link-kit/bin/rust-lld"] {
                     let mut header = Header::new_ustar();
                     header.set_entry_type(EntryType::Regular);
                     header.set_size(marker.len() as u64);
                     header.set_mode(0o755);
                     header.set_cksum();
-                    tar.append_data(&mut header, format!("{stem}/{binary}"), marker.as_bytes())
-                        .expect("append the staged binary");
+                    tar.append_data(&mut header, format!("{stem}/{file}"), marker.as_bytes())
+                        .expect("append the staged file");
                 }
                 tar.into_inner()
                     .expect("finish the tarball")
@@ -890,7 +841,7 @@ Version needs section '.gnu.version_r' contains 3 entries:
         }
 
         #[test]
-        fn legacy_layout_still_installs() {
+        fn archives_without_a_release_manifest_are_selected_by_name() {
             let release = Mirror::new("legacy", GLIBC_HOST);
             release.publish(&[(GNU, Some("2.39")), (MUSL, None)]);
             release.predate_manifest();

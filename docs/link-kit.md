@@ -1,27 +1,27 @@
 # Link kits
 
-A distribution's link kit contains reusable inputs for its target and JavaScript engine.
-Keep the distribution files together when moving an unpacked archive. The Unix installer
-places the complete kit and matching binaries in a directory beside the installed commands.
+A distribution ships the `thinpack` executable and a link kit for its target and JavaScript
+engine. Keep the kit next to the executable when moving an unpacked archive. The Unix
+installer places them together and exposes the command through a symlink.
 
 ```sh
+thinpack run app.mjs
 thinpack pack app.mjs -o app
+thinpack warm-cache ./app
 ./app
 ```
 
 The CLI analyzes the application and links a runtime for its selected built-ins. Packing
 runs offline. The output executable is the file to distribute to compatible systems. The
-CLI caches validated runtime templates by kit ID and capability set. On macOS, the linker
+CLI caches linked runtimes by kit ID and capability set. On macOS, the linker
 lays out the app data in a Mach-O section and signs the final image.
-
-Use `--link-kit <dir>` to point to another matching kit or `--template <thinpack-rt>` to
-supply a runtime explicitly. `thinpack run` uses the prebuilt runtime.
 
 ## Build and verify the release archive
 
 The [Release workflow](../.github/workflows/release.yml) tests one archive per target and
-engine on a native runner. It verifies checksums, extracts the archive, and runs plain
-`pack` with build tools off PATH. It also installs and exercises the archive on Unix.
+engine on a native runner. It verifies checksums, extracts the archive, and exercises
+`run`, `pack`, and `warm-cache` with build tools off PATH. It also installs and
+exercises the archive on Unix.
 Windows verification cold-packs Hello and an FS, SEA, and SQLite fixture with an empty
 PATH. It checks the DLL imports and runs each standalone executable after removing the
 loose sources. macOS verification checks that the embedded signature covers the payload.
@@ -38,7 +38,7 @@ On the matching macOS or musl build host, use
 checksum-pinned toolchain from Release. The macOS kit builder derives dylib interfaces from
 the native seed and keeps Apple SDK files out of the archive.
 
-Release and the native PR diagnostic use the same producer on Windows x64.
+CI and Release use the same producer on Windows x64.
 
 ```powershell
 pwsh -NoProfile -File scripts/link-kit/dist-windows.ps1 -Out dist

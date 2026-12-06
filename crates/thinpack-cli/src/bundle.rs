@@ -11,7 +11,7 @@ use thinpack_resolve::HostFs;
 
 use crate::link_kit::Selection;
 use crate::options::{AssetInput, Options};
-use crate::templates::{ResolvedTemplate, TemplateInfo, resolve_template};
+use crate::templates::{ResolvedTemplate, TemplateInfo};
 
 pub(crate) enum Runtime {
     Template(ResolvedTemplate),
@@ -24,17 +24,11 @@ impl Runtime {
         options: &Options,
         required: &[&'static Module],
     ) -> Result<Self, Box<dyn Error>> {
-        if options.template.is_some() {
-            return resolve_template(options, required).map(Self::Template);
-        }
-        let selected = Selection::open(options.link_kit.as_deref(), options.backend, required)?;
+        let selected = Selection::open(options.backend, required)?;
         let cache = thinpack_pack::cache_root()?;
         #[cfg(unix)]
         if selected.packs_macho() {
-            // Explicit kits can disappear before warm-cache runs.
-            if options.link_kit.is_some()
-                || selected.info.backend != thinpack_pack::Backend::QuickJs
-            {
+            if selected.info.backend != thinpack_pack::Backend::QuickJs {
                 selected.resolve(&cache)?;
             }
             return Ok(Self::MachO(selected));
@@ -242,4 +236,69 @@ fn build_manifest(
         assets: Vec::new(),
     };
     Ok((manifest, blob))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn writing_over_existing_paths_preserves_artifact_bytes_and_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let write = |source: &Path, output: &Path| {
+            let info = TemplateInfo {
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                backend: thinpack_pack::Backend::QuickJs,
+                capabilities_hash: 0,
+                capabilities: Vec::new(),
+            };
+            let manifest = Manifest {
+                entry: "/app/main.cjs".to_owned(),
+                capabilities: Vec::new(),
+                conditions: Vec::new(),
+                template: thinpack_pack::Template {
+                    version: info.version.clone(),
+                    backend: info.backend,
+                    capabilities_hash: info.capabilities_hash,
+                },
+                files: Vec::new(),
+                formats: Vec::new(),
+                assets: Vec::new(),
+            };
+            let runtime = Runtime::Template(ResolvedTemplate {
+                path: source.to_path_buf(),
+                info,
+            });
+            super::write(&runtime, &manifest, b"payload", output).unwrap();
+            assert_eq!(
+                fs::metadata(output).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            fs::read(output).unwrap()
+        };
+        let runtime_bytes = b"runtime image";
+        let runtime = root.join("runtime");
+        fs::write(&runtime, runtime_bytes).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = write(&runtime, &root.join("reference"));
+
+        let existing = root.join("existing");
+        fs::write(&existing, vec![0; expected.len() + 4096]).unwrap();
+        assert_eq!(write(&runtime, &existing), expected);
+        assert_eq!(fs::read(&runtime).unwrap(), runtime_bytes);
+
+        let hard = root.join("hard");
+        fs::hard_link(&runtime, &hard).unwrap();
+        let symbolic = root.join("symbolic");
+        symlink(&runtime, &symbolic).unwrap();
+        for output in [&runtime, &hard, &symbolic] {
+            fs::write(&runtime, runtime_bytes).unwrap();
+            assert_eq!(write(&runtime, output), expected);
+            assert_eq!(fs::read(&runtime).unwrap(), expected);
+        }
+        assert_eq!(fs::read_link(&symbolic).unwrap(), runtime);
+    }
 }

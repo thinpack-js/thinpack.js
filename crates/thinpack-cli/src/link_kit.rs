@@ -50,14 +50,11 @@ pub(crate) struct Selection {
 }
 
 impl Kit {
-    fn load(directory: Option<&Path>, backend: Option<Backend>) -> Result<Self, Box<dyn Error>> {
+    fn load(backend: Option<Backend>) -> Result<Self, Box<dyn Error>> {
         let target = Target::current().ok_or("link kits do not support this executable target")?;
-        let directory = match directory {
-            Some(path) => path.to_path_buf(),
-            None => std::env::current_exe()?
-                .canonicalize()?
-                .with_file_name("link-kit"),
-        };
+        let directory = std::env::current_exe()?
+            .canonicalize()?
+            .with_file_name("link-kit");
         let root = directory
             .canonicalize()
             .map_err(|error| format!("{}: cannot open link kit: {error}", directory.display()))?;
@@ -189,16 +186,11 @@ impl Selection {
         Ok(())
     }
     pub(crate) fn open(
-        directory: Option<&Path>,
         backend: Option<Backend>,
         required: &[&'static Module],
     ) -> Result<Self, Box<dyn Error>> {
-        Kit::load(directory, backend)
-            .map_err(|error| {
-                format!(
-                    "{error}\nInstall the matching Thinpack distribution, or pass --link-kit <dir> or --template <thinpack-rt>."
-                )
-            })?
+        Kit::load(backend)
+            .map_err(|error| format!("{error}\nInstall the matching Thinpack distribution."))?
             .select(required)
     }
 
@@ -263,31 +255,48 @@ pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<I
         .filter(|path| path.is_file())
 }
 
-#[cfg(unix)]
-pub(crate) fn resolve_installed_selection(
-    root: &Path,
-    target: &thinpack_pack::Template,
-    required: &[String],
-) -> Result<Option<ResolvedTemplate>, Box<dyn Error>> {
-    if target.backend != Backend::QuickJs
-        || !Target::current().is_some_and(|host| host.platform == Platform::Darwin)
-    {
-        return Ok(None);
+pub(crate) fn resolve_artifact(
+    packed: &Path,
+    manifest: &thinpack_pack::Manifest,
+) -> Result<ResolvedTemplate, Box<dyn Error>> {
+    let target = &manifest.template;
+    if target.version != VERSION {
+        return Err(format!(
+            "{} was packed by thinpack {}; use the matching thinpack CLI instead of {VERSION}",
+            packed.display(),
+            target.version
+        )
+        .into());
     }
-    let Some(modules) = required
+    let root = thinpack_pack::cache_root()?;
+    for path in cached_runtimes(&root, Some(target.capabilities_hash)) {
+        if let Ok(info) = inspect(&path)
+            && info.matches_target(target)
+            && manifest
+                .capabilities
+                .iter()
+                .all(|name| info.capabilities.contains(name))
+        {
+            return Ok(ResolvedTemplate { path, info });
+        }
+    }
+    let modules = manifest
+        .capabilities
         .iter()
-        .map(|name| thinpack_caps::module(name))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
-    if let Ok(selection) =
-        Kit::load(None, Some(target.backend)).and_then(|kit| kit.select(&modules))
-        && selection.info.matches_target(target)
-    {
-        return selection.resolve(root).map(Some);
+        .map(|name| {
+            thinpack_caps::module(name)
+                .ok_or_else(|| format!("artifact requires unknown capability `{name}`"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let selection = Selection::open(Some(target.backend), &modules)?;
+    if !selection.info.matches_target(target) {
+        return Err(format!(
+            "link kit selection has capabilities hash {:016x}; the artifact requires {:016x}",
+            selection.info.capabilities_hash, target.capabilities_hash,
+        )
+        .into());
     }
-    Ok(None)
+    selection.resolve(&root)
 }
 
 fn cached_selections(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {

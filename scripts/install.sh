@@ -1,13 +1,13 @@
 #!/bin/sh
-# Installs Thinpack and its runtime files from a GitHub release.
+# Installs Thinpack and its link kit from a GitHub release.
 #
 #   curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/main/scripts/install.sh | sh
 #
-# The CLI finds its template and optional link kit beside the real executable.
+# The CLI finds the link kit beside the real executable.
 #
 # Environment:
 #   THINPACK_VERSION      version or tag to install (default: the latest release)
-#   THINPACK_INSTALL_DIR  where the binaries go (default: ~/.local/bin)
+#   THINPACK_INSTALL_DIR  where the command goes (default: ~/.local/bin)
 #   THINPACK_BASE_URL     download location with the release assets (default: the GitHub release)
 #   THINPACK_STATIC       1 forces the static Linux build; ignored on other platforms
 #   THINPACK_BACKEND      quickjs (default) or jsc
@@ -26,7 +26,6 @@ fail() {
 }
 
 command -v tar >/dev/null 2>&1 || fail "tar is required"
-command -v install >/dev/null 2>&1 || fail "install (coreutils) is required"
 if command -v curl >/dev/null 2>&1; then
     fetch() { curl -fsSL "$1"; }
     download() { curl -fsSL -o "$2" "$1"; }
@@ -61,7 +60,7 @@ platform=$(platform)
 if [ "${backend}" = jsc ]; then
     case "${platform}" in
         *-apple-darwin) ;;
-        *) fail "the JSC pair uses the macOS system JavaScriptCore framework; it is available on macOS only" ;;
+        *) fail "the JSC distribution uses the macOS system JavaScriptCore framework; it is available on macOS only" ;;
     esac
 fi
 
@@ -268,44 +267,21 @@ actual=$(digest "${work}/${downloaded}")
 
 mkdir -p "${INSTALL_DIR}"
 INSTALL_DIR=$(cd "${INSTALL_DIR}" && pwd -P)
-case "${platform}" in
-    *-unknown-linux | *-apple-darwin)
-        # Extract beside the final destination so moving a verified kit is one rename.
-        install_stage=$(mktemp -d "${INSTALL_DIR}/.thinpack.XXXXXX")
-        tar -xzf "${work}/${downloaded}" -C "${install_stage}"
-        bundle="${install_stage}/${staging}"
-        for binary in thinpack thinpack-rt; do
-            [ -x "${bundle}/${binary}" ] || fail "missing executable ${binary} in ${downloaded}"
-        done
-        if [ -d "${bundle}/link-kit" ]; then
-            [ -f "${bundle}/link-kit/kit.json" ] ||
-                fail "incomplete link kit in ${downloaded}"
-            if [ ! -x "${bundle}/link-kit/bin/rust-lld" ] && [ ! -x "${bundle}/link-kit/bin/ld" ]; then
-                fail "incomplete link kit in ${downloaded}"
-            fi
-            installed=".thinpack-${actual}"
-            if [ ! -d "${INSTALL_DIR}/${installed}" ]; then
-                mv "${bundle}" "${INSTALL_DIR}/${installed}"
-            fi
-            for binary in thinpack thinpack-rt; do
-                ln -s "${installed}/${binary}" "${install_stage}/${binary}"
-            done
-        else
-            for binary in thinpack thinpack-rt; do
-                install -m 0755 "${bundle}/${binary}" "${install_stage}/${binary}"
-            done
-        fi
-        for binary in thinpack-rt thinpack; do
-            mv -f "${install_stage}/${binary}" "${INSTALL_DIR}/${binary}"
-        done
-        ;;
-    *)
-        tar -xzf "${work}/${downloaded}" -C "${work}"
-        for binary in thinpack thinpack-rt; do
-            install -m 0755 "${work}/${staging}/${binary}" "${INSTALL_DIR}/${binary}"
-        done
-        ;;
-esac
+# Extract beside the final destination so moving a verified kit is one rename.
+install_stage=$(mktemp -d "${INSTALL_DIR}/.thinpack.XXXXXX")
+tar -xzf "${work}/${downloaded}" -C "${install_stage}"
+bundle="${install_stage}/${staging}"
+[ -x "${bundle}/thinpack" ] || fail "missing executable thinpack in ${downloaded}"
+[ -f "${bundle}/link-kit/kit.json" ] || fail "incomplete link kit in ${downloaded}"
+if [ ! -x "${bundle}/link-kit/bin/rust-lld" ] && [ ! -x "${bundle}/link-kit/bin/ld" ]; then
+    fail "incomplete link kit in ${downloaded}"
+fi
+installed=".thinpack-${actual}"
+if [ ! -d "${INSTALL_DIR}/${installed}" ]; then
+    mv "${bundle}" "${INSTALL_DIR}/${installed}"
+fi
+ln -s "${installed}/thinpack" "${install_stage}/thinpack"
+mv -f "${install_stage}/thinpack" "${INSTALL_DIR}/thinpack"
 say "installed thinpack ${version} in ${INSTALL_DIR}"
 
 case ":${PATH:-}:" in

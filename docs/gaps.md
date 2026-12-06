@@ -7,11 +7,11 @@ the divergence, why it exists, and where it lives.
 
 ## Backends
 
-- The `jsc` template runs on macOS's `JavaScriptCore.framework` instead of bundling an engine.
+- The `jsc` backend uses the macOS system `JavaScriptCore.framework`.
   Its ES module support is a source rewriter aimed at flattened bundles
   (`crates/thinpack-jsc-rewrite` in the `thinpack-js/v8x` fork);
   packed apps keep their file boundaries, so live bindings, cycles and namespace edge cases can
-  differ from the QuickJS template. A missing named export evaluates as `undefined`
+  differ from QuickJS. A missing named export evaluates as `undefined`
   instead of failing instantiation, and Apple's framework does not parse import attributes
   (`import ... assert { ... }`).
 - That backend cannot create a `SharedArrayBuffer` over a transferred backing store through
