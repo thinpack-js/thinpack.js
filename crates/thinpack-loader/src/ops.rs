@@ -86,15 +86,7 @@ fn require_resolve(
         )));
     }
     let fs = op_state.borrow::<ModuleFs>();
-    let parent_path = Path::new(parent);
-    let conditions = fs.conditions(false);
-    let resolved = search.map_or_else(
-        || thinpack_resolve::resolve_with_conditions(specifier, parent_path, fs, &conditions),
-        |paths| {
-            thinpack_resolve::resolve_from_paths(specifier, parent_path, paths, fs, &conditions)
-        },
-    );
-    match resolved {
+    match resolve_required_file(fs, specifier, parent, search) {
         Ok(resolved) => Ok(fs.js_path(&resolved.path)),
         Err(error) => {
             let message = if matches!(error, thinpack_resolve::Error::NotFound) {
@@ -109,6 +101,22 @@ fn require_resolve(
             }))
         }
     }
+}
+
+fn resolve_required_file(
+    fs: &ModuleFs,
+    specifier: &str,
+    parent: &str,
+    search: Option<&[PathBuf]>,
+) -> Result<Resolved, thinpack_resolve::Error> {
+    let parent_path = Path::new(parent);
+    let conditions = fs.conditions(false);
+    search.map_or_else(
+        || thinpack_resolve::resolve_with_conditions(specifier, parent_path, fs, &conditions),
+        |paths| {
+            thinpack_resolve::resolve_from_paths(specifier, parent_path, paths, fs, &conditions)
+        },
+    )
 }
 
 fn builtin_specifier(builtins: &BuiltinSources, specifier: &str) -> Option<String> {
@@ -345,12 +353,7 @@ fn op_require_target(
         );
     }
 
-    match thinpack_resolve::resolve_with_conditions(
-        specifier,
-        Path::new(parent),
-        fs,
-        &fs.conditions(false),
-    ) {
+    match resolve_required_file(fs, specifier, parent, None) {
         Ok(resolved) => require_target(&resolved, fs),
         Err(error) => resolve_error(&error, fs),
     }

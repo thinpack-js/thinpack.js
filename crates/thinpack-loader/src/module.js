@@ -137,7 +137,7 @@
     return defaultJs;
   };
 
-  const evaluate = (id, url, source, json, stack, isMain = false, parent = null, file = false) => {
+  const evaluate = (kind, id, url, source, stack, parent = null, isMain = false) => {
     const module = {
       __proto__: modulePrototype,
       id,
@@ -151,7 +151,7 @@
     cache[id] = module;
 
     try {
-      const handler = file ? extensionHandler(id) : defaultJs;
+      const handler = kind === "f" || kind === "j" ? extensionHandler(id) : defaultJs;
       if (handler !== defaultJs && handler !== defaultJson && handler !== defaultNode) {
         // A wrapper only delegates during this call, so release the load however
         // the handler returns.
@@ -161,7 +161,7 @@
         } finally {
           handlerLoads.delete(module);
         }
-      } else if (json || handler === defaultJson) {
+      } else if (kind === "j" || handler === defaultJson) {
         module.exports = JSON.parse(source);
       } else {
         execute(module, id, url, source, stack);
@@ -194,12 +194,17 @@
         }
         throw fail(id, url);
       case "b":
-        return evaluate(id, url, ops.op_require_source(url, false), false, stack, isMain);
       case "f":
-      case "j": {
-        const json = kind === "j";
-        return evaluate(id, url, ops.op_require_source(url, json), json, stack, isMain, parent, true);
-      }
+      case "j":
+        return evaluate(
+          kind,
+          id,
+          url,
+          ops.op_require_source(url, kind === "j"),
+          stack,
+          kind === "b" ? null : parent,
+          isMain,
+        );
       case "m":
         return requireEsm(id, url, parent);
       default:
@@ -335,7 +340,7 @@
       throw fail(id, url);
     }
     if (kind === "v") {
-      if (cache[id] === undefined) evaluate(id, url, source, false, []);
+      if (cache[id] === undefined) evaluate("v", id, url, source, []);
       const require = makeRequire(id, [id]);
       Object.defineProperty(globalThis, "require", {
         value: require,
@@ -418,7 +423,7 @@
     value: (id, url, source) => {
       const cached = cache[id];
       if (cached !== undefined) return cached.exports;
-      return evaluate(id, url, source, false, [id]);
+      return evaluate("v", id, url, source, [id]);
     },
   });
   // `Module.prototype._compile` compiles source the caller already has, under the
