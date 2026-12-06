@@ -1,4 +1,5 @@
 (() => {
+  const { ArrayBufferPrototypeTransfer } = primordials;
   const { codes } = require("node:thinpack/internal/errors");
 
   const unsupported = (encoding) => {
@@ -20,8 +21,15 @@
     );
   };
 
-  const { op_binding_utf8_slice, op_binding_utf8_units, op_binding_utf8_write } =
-    Deno.core.ops;
+  const {
+    op_binding_utf8_length,
+    op_binding_utf8_slice,
+    op_binding_utf8_units,
+    op_binding_utf8_write,
+  } = Deno.core.ops;
+
+  // Limit the temporary buffer for the single-pass UTF-8 write to 3 MiB.
+  const MAX_UTF8_ENCODE_UNITS = 1024 * 1024;
 
   // `TextDecoder` drops a leading BOM unless `ignoreBOM` is set; decoding itself
   // is the buffer binding's maximal-subpart replacement, not one U+FFFD per byte.
@@ -120,7 +128,16 @@
     }
 
     encode(input = "") {
-      return new Uint8Array(Buffer.from(String(input), "utf8"));
+      const text = String(input);
+      const capacity =
+        text.length <= MAX_UTF8_ENCODE_UNITS
+          ? text.length * 3
+          : op_binding_utf8_length(text);
+      const bytes = new Uint8Array(capacity);
+      const written = op_binding_utf8_write(bytes, 0, capacity, text);
+      return written === capacity
+        ? bytes
+        : new Uint8Array(ArrayBufferPrototypeTransfer(bytes.buffer, written));
     }
 
     encodeInto(source, destination) {
