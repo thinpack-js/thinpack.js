@@ -127,8 +127,11 @@ thinpack pack node_modules/node-red/red.js \
   --include node_modules/@node-red/nodes -o node-red
 ```
 
-A headless HTTP-only flow needs only `node_modules/@node-red/nodes/core` and
-`node_modules/@node-red/nodes/examples`; the full package also carries the editor's locales and icons.
+For a headless HTTP-only flow, you can narrow the include to
+`node_modules/@node-red/nodes/core` and `node_modules/@node-red/nodes/examples`.
+If the editor is enabled, also pass `--include node_modules/@node-red/editor-client/templates`.
+Those templates are in a separate package; including all of `@node-red/nodes` does not include them.
+The editor may load additional assets depending on the configuration.
 
 A config file can also select a package. For Babel 7 or 8, import
 `@babel/preset-typescript` statically from a standard `babel.config.mjs` and include
