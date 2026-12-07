@@ -1,7 +1,6 @@
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 use crate::json::{self, Json};
 use crate::{Conditions, Error, FileSystem};
@@ -137,7 +136,7 @@ impl<F: FileSystem + ?Sized> Pass for Live<'_, F> {
 #[derive(Debug)]
 struct CachedManifest {
     bytes: Option<Vec<u8>>,
-    package: Result<Option<Rc<PackageJson>>, Error>,
+    package: Result<Option<Arc<PackageJson>>, Error>,
 }
 
 /// Parsed manifests and the paths read from them during one build pass.
@@ -146,8 +145,7 @@ struct CachedManifest {
 /// [`Live`] pass never allocates one.
 #[derive(Debug, Default)]
 pub(crate) struct ManifestCache {
-    packages: RefCell<BTreeMap<PathBuf, CachedManifest>>,
-    read: RefCell<BTreeSet<PathBuf>>,
+    packages: RwLock<BTreeMap<PathBuf, CachedManifest>>,
 }
 
 impl ManifestCache {
@@ -160,39 +158,49 @@ impl ManifestCache {
         // Own the handle so the callback can resolve through this cache again.
         let cached = self
             .packages
-            .borrow()
+            .read()
+            .unwrap()
             .get(path)
             .map(|manifest| manifest.package.clone());
         let package = if let Some(package) = cached {
             package
         } else {
-            let bytes = read_manifest(path, pass)?;
-            let package = bytes
-                .as_deref()
-                .map(|bytes| {
-                    self.read.borrow_mut().insert(path.to_path_buf());
-                    PackageJson::parse(path, bytes).map(Rc::new)
-                })
-                .transpose();
-            self.packages.borrow_mut().insert(
-                path.to_path_buf(),
-                CachedManifest {
-                    bytes,
-                    package: package.clone(),
-                },
-            );
-            package
+            let mut packages = self.packages.write().unwrap();
+            if let Some(manifest) = packages.get(path) {
+                manifest.package.clone()
+            } else {
+                let bytes = read_manifest(path, pass)?;
+                let package = bytes
+                    .as_deref()
+                    .map(|bytes| PackageJson::parse(path, bytes).map(Arc::new))
+                    .transpose();
+                packages.insert(
+                    path.to_path_buf(),
+                    CachedManifest {
+                        bytes,
+                        package: package.clone(),
+                    },
+                );
+                package
+            }
         }?;
         Ok(read(package.as_deref()))
     }
 
     pub(crate) fn manifests(&self) -> BTreeSet<PathBuf> {
-        self.read.borrow().clone()
+        self.packages
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, manifest)| manifest.bytes.is_some())
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     pub(crate) fn into_contents(self) -> BTreeMap<PathBuf, Vec<u8>> {
         self.packages
             .into_inner()
+            .unwrap()
             .into_iter()
             .filter_map(|(path, manifest)| manifest.bytes.map(|bytes| (path, bytes)))
             .collect()

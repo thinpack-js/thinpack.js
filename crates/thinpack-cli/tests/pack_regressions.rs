@@ -58,6 +58,181 @@ mod unix {
         assert_eq!(pack.slice_of(entry).as_deref(), Some(source.as_bytes()));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parallel_host_assets_pack_deterministically_and_run_in_quickjs() {
+        const ASSET_COUNT: usize = 16;
+
+        let directory = TempDir::new("parallel-host-assets");
+        let root = directory.path();
+        let (entry, expected_assets) = write_parallel_host_asset_project(root, ASSET_COUNT);
+
+        let test_target = std::env::current_exe()
+            .expect("test executable path")
+            .parent()
+            .and_then(Path::parent)
+            .expect("test executable lives under target/debug/deps")
+            .join("thinpack-rt");
+        let workspace_target =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt");
+        let quickjs = [test_target, workspace_target]
+            .into_iter()
+            .find(|path| path.is_file())
+            .expect("QuickJS runtime built by `cargo xtask lint`");
+        let cli = copy_cli(&directory);
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let runtime_template = root.join("link-kit/runtime-template");
+        fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
+        fs::set_permissions(
+            &runtime_template,
+            fs::metadata(&quickjs)
+                .expect("QuickJS runtime metadata")
+                .permissions(),
+        )
+        .expect("preserve QuickJS runtime permissions");
+
+        let output_a = root.join("packed-a");
+        let output_b = root.join("packed-b");
+        for output in [&output_a, &output_b] {
+            let output_arg = output.to_str().expect("output path is UTF-8");
+            let result = run_pack_raw(&cli, root, &entry, &["--output", output_arg]);
+            assert!(
+                result.status.success(),
+                "pack failed:\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+
+        let first_bytes = fs::read(&output_a).expect("read first packed artifact");
+        assert_eq!(
+            first_bytes,
+            fs::read(&output_b).expect("read second packed artifact"),
+            "repeated packs must produce identical executable bytes"
+        );
+        let pack = thinpack_pack::read_from_executable(&output_a)
+            .expect("read packed artifact")
+            .expect("packed payload");
+        let assets: Vec<_> = pack
+            .manifest
+            .files
+            .iter()
+            .filter(|file| file.path.starts_with("/app/assets/"))
+            .collect();
+        assert_eq!(assets.len(), ASSET_COUNT, "all host assets must be packed");
+        for (index, (file, expected)) in assets.iter().zip(&expected_assets).enumerate() {
+            assert_eq!(file.path, format!("/app/assets/{index:02}.txt"));
+            assert_eq!(
+                pack.slice_of(file).as_deref(),
+                Some(expected.as_bytes()),
+                "host asset bytes or manifest order differ for {index:02}"
+            );
+            if let Some(previous) = index.checked_sub(1).map(|previous| assets[previous]) {
+                assert!(
+                    previous.offset + u64::from(previous.length) <= file.offset,
+                    "asset payload offsets must preserve manifest order"
+                );
+            }
+        }
+
+        let mut command = Command::new(&output_a);
+        command.current_dir(root);
+        let result = run_with_timeout(&mut command);
+        assert!(
+            result.status.success(),
+            "packed QuickJS artifact failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let expected_stdout = format!(
+            "tier-zero|{}|{}\n",
+            expected_assets[1],
+            expected_assets.join("|")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            expected_stdout,
+            "packed app should execute its ESM, stripped TypeScript, and host assets"
+        );
+    }
+
+    fn write_parallel_host_asset_project(
+        root: &Path,
+        asset_count: usize,
+    ) -> (PathBuf, Vec<String>) {
+        let assets_dir = root.join("assets");
+        fs::create_dir(&assets_dir).expect("create asset directory");
+        let expected_assets: Vec<_> = (0..asset_count)
+            .map(|index| {
+                let path = assets_dir.join(format!("{index:02}.txt"));
+                let contents = format!("asset-{index:02}-{}", "x".repeat(index + 1));
+                fs::write(path, &contents).expect("write host data asset");
+                contents
+            })
+            .collect();
+        let asset_reads = (0..asset_count)
+            .map(|index| {
+                format!(
+                    "            fs.readFileSync(path.join(__dirname, \"assets/{index:02}.txt\"), \"utf8\").trim(),"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let builtin_loads: std::collections::BTreeSet<_> = thinpack_caps::MODULES
+            .iter()
+            .flat_map(|module| module.builtins.iter().copied())
+            .filter(|builtin| !builtin.starts_with("thinpack/internal/"))
+            .collect();
+        let builtin_loads = builtin_loads
+            .iter()
+            .map(|builtin| format!("    r(\"node:{builtin}\");"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let global_references: std::collections::BTreeSet<_> = thinpack_caps::MODULES
+            .iter()
+            .flat_map(|module| module.globals.iter().copied())
+            .collect();
+        let global_references = global_references
+            .iter()
+            .map(|global| format!("    typeof {global};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let entry = root.join("main.cjs");
+        fs::write(
+            &entry,
+            format!(
+                "const fs = require(\"node:fs\");\n\
+                 const path = require(\"node:path\");\n\
+                 const r = require;\n\
+                 if (false) {{\n{builtin_loads}\n{global_references}\n                 }}\n\
+                 (async () => {{\n\
+                   const {{ marker }} = await import(\"./tier0.mjs\");\n\
+                   const bridge = r(\"./bridge.ts\");\n\
+                   const assets = [\n{asset_reads}\n                   ];\n\
+                   console.log([marker, bridge, ...assets].join(\"|\"));\n\
+                 }})().catch(error => {{ console.error(error); process.exitCode = 1; }});\n"
+            ),
+        )
+        .expect("write project entry");
+        fs::write(
+            root.join("tier0.mjs"),
+            "export const marker = \"tier-zero\";\n",
+        )
+        .expect("write Tier 0 ESM module");
+        fs::write(
+            root.join("config.cjs"),
+            "exports.REL = \"assets/01.txt\";\n",
+        )
+        .expect("write path constants module");
+        fs::write(
+            root.join("bridge.ts"),
+            "const cfg: { REL: string } = require(\"./config.cjs\");\n\
+             const fs = require(\"node:fs\");\n\
+             const path = require(\"node:path\");\n\
+             module.exports = fs.readFileSync(path.join(__dirname, cfg.REL), \"utf8\").trim();\n",
+        )
+        .expect("write Tier 2 TypeScript module");
+        (entry, expected_assets)
+    }
+
     #[test]
     fn esm_syntax_in_an_explicit_commonjs_entry_fails_during_packing() {
         let directory = TempDir::new("esm-syntax-in-commonjs");
