@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-analyze"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -4341,11 +4341,11 @@ dependencies = [
 
 [[package]]
 name = "thinpack-caps"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "thinpack-child"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4358,14 +4358,14 @@ dependencies = [
 
 [[package]]
 name = "thinpack-cjs-lexer"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "thinpack-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4379,7 +4379,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4390,7 +4390,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-glob"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "thinpack-js",
@@ -4398,7 +4398,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-js"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "brotli",
  "swc_common",
@@ -4414,7 +4414,7 @@ source = "git+https://github.com/thinpack-js/v8x?rev=0b06c5644b73a684b716d6af54d
 
 [[package]]
 name = "thinpack-link"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "object",
  "serde",
@@ -4425,7 +4425,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-loader"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-builtins"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "thinpack-js",
@@ -4450,7 +4450,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-child-process"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4460,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-cluster"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4471,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-crypto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4505,7 +4505,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-dgram"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4518,7 +4518,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-dns"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4531,7 +4531,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-ffi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_ffi",
@@ -4541,7 +4541,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-fs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4556,7 +4556,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-http2"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "deno_core",
@@ -4572,7 +4572,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-internals"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "libc",
@@ -4581,7 +4581,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-net"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4594,7 +4594,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-os"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4606,7 +4606,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-perf-hooks"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "thinpack-js",
@@ -4614,7 +4614,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-process"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4625,7 +4625,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-sea"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "thinpack-core",
@@ -4634,7 +4634,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-sqlite"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4644,7 +4644,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-tls"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4660,7 +4660,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-url"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "thinpack-js",
@@ -4669,7 +4669,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-vm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4678,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-worker-threads"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -4688,7 +4688,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-zlib"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "brotli",
  "deno_core",
@@ -4700,7 +4700,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-pack"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -4711,11 +4711,11 @@ dependencies = [
 
 [[package]]
 name = "thinpack-resolve"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "thinpack-rt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "deno_core",
  "libc",
@@ -4756,7 +4756,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-vfs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thinpack-core",
  "thinpack-pack",
@@ -5540,7 +5540,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "object",
