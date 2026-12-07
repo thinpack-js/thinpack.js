@@ -1,19 +1,17 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use thinpack_core::{Assets, BACKEND, BuiltinSources, IsolateInputs, Runtime};
+use thinpack_core::worker::WorkerContext;
+use thinpack_core::{
+    Assets, BACKEND, BuiltinSources, Error, Invocation, IsMainIsolate, IsolateInputs, Runtime,
+};
 use thinpack_loader::{Main, ModuleFs};
 use thinpack_pack::Pack;
 use thinpack_vfs::Vfs;
 
 use crate::{bootstrap, registry};
-
-/// The payload of a packed executable, shared with worker threads. Workers
-/// boot on `std::thread`s while the main thread's `Vfs` is an `Rc`, so each
-/// worker rebuilds its own `Vfs` and assets from this `Send` copy instead.
-static PACK: OnceLock<Arc<Pack>> = OnceLock::new();
 
 /// Checks that this build can execute or warm `pack`.
 ///
@@ -64,29 +62,21 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     }
 
     let input = Main::File(PathBuf::from(&pack.manifest.entry));
-    let (vfs, assets) = match packed_parts(pack) {
+    let (fs, assets) = match packed_parts(pack) {
         Ok(parts) => parts,
         Err(error) => {
             eprintln!("{error}");
             return ExitCode::FAILURE;
         }
     };
-    PACK.set(Arc::clone(pack))
-        .expect("the packed payload is installed once");
-    let virtual_files: thinpack_core::VirtualFilesRef = vfs.clone();
-    match run(
-        input,
-        ModuleFs::Packed(vfs),
-        assets,
-        Some(Packed {
-            invocation: std::env::args_os()
-                .next()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            files: virtual_files,
-        }),
-    ) {
+    let invocation = Invocation(
+        std::env::args_os()
+            .next()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    match run(input, fs, assets, Some(invocation)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -105,7 +95,7 @@ pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>
     validate_pack(pack)?;
     crate::cache::prepare_bytecode_cache();
     let input = Main::File(PathBuf::from(&pack.manifest.entry));
-    let fs = ModuleFs::Packed(Rc::new(Vfs::from_shared(Arc::clone(pack))?));
+    let (fs, assets) = packed_parts(pack)?;
     let mut scripts = Vec::new();
     let mut modules = Vec::new();
     for file in &pack.manifest.files {
@@ -113,10 +103,10 @@ pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>
         if !thinpack_resolve::is_javascript(&path) {
             continue;
         }
-        let Some(contents) = pack.slice_of(file) else {
-            continue;
-        };
-        let Ok(source) = std::str::from_utf8(contents) else {
+        let contents = pack.slice_of(file).ok_or_else(|| {
+            thinpack_pack::Error::Invalid(format!("{}: cannot read payload contents", file.path))
+        })?;
+        let Ok(source) = std::str::from_utf8(contents.as_ref()) else {
             continue;
         };
         if thinpack_loader::is_esm(&path, &fs) {
@@ -127,76 +117,73 @@ pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>
     }
 
     let compiled = scripts.len() + modules.len();
-    let (extensions, builtins, loader) = extensions(input, fs, &IsolateInputs::new(None))?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .enable_io()
-        .build()?
-        .block_on(async move {
-            let mut runtime = Runtime::new(extensions, builtins, loader.clone())?;
-            runtime.put_state(loader);
-            for (name, source) in scripts {
-                runtime.execute_script(&name, source)?;
-            }
-            for path in modules {
-                runtime.precompile_esm(&path).await?;
-            }
-            Ok::<(), Box<dyn std::error::Error>>(())
-        })?;
+    event_loop()?.block_on(async move {
+        let mut runtime = isolate_runtime(input, &fs, assets, false, None, None)?;
+        for (name, source) in scripts {
+            runtime.execute_script(&name, source)?;
+        }
+        for path in modules {
+            runtime.precompile_esm(&path).await?;
+        }
+        Ok::<(), Error>(())
+    })?;
     Ok(compiled)
-}
-
-pub(crate) struct Packed {
-    pub invocation: String,
-    pub files: thinpack_core::VirtualFilesRef,
 }
 
 pub(crate) fn run(
     input: Main,
     fs: ModuleFs,
     assets: Assets,
-    packed: Option<Packed>,
+    invocation: Option<Invocation>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     crate::cache::prepare_bytecode_cache();
     #[cfg(feature = "node-worker-threads")]
     if registry::selected("worker_threads") {
-        thinpack_core::worker::install_boot(run_worker);
+        let worker_fs = fs.clone();
+        let worker_assets = assets.clone();
+        thinpack_core::worker::install_boot(move |spec| {
+            run_worker(spec, worker_fs.clone(), worker_assets.clone())
+        });
     }
 
-    let main = input;
-    let entry = match &main {
+    let entry = match &input {
         Main::File(path) => Some((path.clone(), thinpack_loader::is_esm(path, &fs))),
         Main::Eval(_) => None,
     };
-    let isolate = IsolateInputs::new(packed.as_ref().map(|packed| packed.files.clone()));
-    let (extensions, builtins, loader) = extensions(main, fs, &isolate)?;
+    event_loop()?.block_on(async move {
+        let mut runtime = isolate_runtime(input, &fs, assets, true, invocation, None)?;
+        execute(&mut runtime, entry).await
+    })?;
+    Ok(())
+}
 
-    let outcome = tokio::runtime::Builder::new_current_thread()
+fn event_loop() -> Result<tokio::runtime::Runtime, std::io::Error> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .enable_io()
-        .build()?
-        .block_on(async move {
-            let mut runtime = Runtime::new(extensions, builtins, loader.clone())?;
-            runtime.put_state(loader);
-            if let Some(packed) = packed {
-                runtime.install_invocation(&thinpack_core::Invocation(packed.invocation))?;
-            }
-            runtime.install_assets(assets);
-            runtime.execute_script(
-                "<child-ipc>",
-                "if (typeof globalThis.__thinpack_child_ipc_bootstrap__ === \"function\") \
-                 globalThis.__thinpack_child_ipc_bootstrap__();"
-                    .to_owned(),
-            )?;
-            runtime.execute_script(
-                "<cluster>",
-                "if (typeof globalThis.__thinpack_cluster_bootstrap__ === \"function\") \
-                 globalThis.__thinpack_cluster_bootstrap__();"
-                    .to_owned(),
-            )?;
-            execute(&mut runtime, entry).await
-        });
-    Ok(outcome?)
+        .build()
+}
+
+fn isolate_runtime(
+    input: Main,
+    fs: &ModuleFs,
+    assets: Assets,
+    is_main: bool,
+    invocation: Option<Invocation>,
+    worker: Option<WorkerContext>,
+) -> Result<Runtime, Error> {
+    let (extensions, builtins, loader) = isolate_parts(input, fs, &assets, true)?;
+    Runtime::with_state_init(extensions, builtins, loader.clone(), move |state| {
+        state.put(assets);
+        state.put(IsMainIsolate(is_main));
+        state.put(loader);
+        if let Some(invocation) = invocation {
+            state.put(invocation);
+        }
+        if let Some(worker) = worker {
+            state.put(worker);
+        }
+    })
 }
 
 async fn execute(
@@ -219,121 +206,104 @@ type RuntimeParts = (
     Rc<thinpack_loader::EsmLoader>,
 );
 
-fn base_extensions(main: Main, fs: ModuleFs, isolate: &IsolateInputs) -> Vec<deno_core::Extension> {
+fn isolate_parts(
+    main: Main,
+    fs: &ModuleFs,
+    assets: &Assets,
+    allow_hooks: bool,
+) -> Result<RuntimeParts, Error> {
+    let files: Option<thinpack_core::VirtualFilesRef> = match fs {
+        ModuleFs::Host => None,
+        ModuleFs::Packed(vfs) => Some(vfs.clone()),
+    };
+    let isolate = IsolateInputs::new(files);
     let mut extensions = vec![
-        thinpack_loader::init(main, fs),
-        thinpack_io::init(),
+        thinpack_loader::init(main, fs.clone()),
+        thinpack_core::io::init(),
         thinpack_node_internals::init(),
         bootstrap::init(),
     ];
-    extensions.extend(registry::extensions(isolate));
-    extensions
-}
-
-fn extensions(
-    main: Main,
-    fs: ModuleFs,
-    isolate: &IsolateInputs,
-) -> Result<RuntimeParts, Box<dyn std::error::Error>> {
-    let mut extensions = base_extensions(main, fs.clone(), isolate);
+    extensions.extend(capability_extensions(&isolate));
     let builtins = BuiltinSources::collect(&mut extensions)?;
-    #[cfg(feature = "node-module")]
-    let loader = if registry::selected("module") {
-        let packed = matches!(fs, ModuleFs::Packed(_));
-        thinpack_loader::esm_loader_with_hooks(
-            fs,
-            builtins.clone(),
-            Box::new(move || hook_parts(packed)),
-        )
-    } else {
-        thinpack_loader::esm_loader(fs, builtins.clone())
-    };
-    #[cfg(not(feature = "node-module"))]
-    let loader = thinpack_loader::esm_loader(fs, builtins.clone());
+    let loader = isolate_loader(fs, assets, allow_hooks, &builtins);
     Ok((extensions, builtins, loader))
 }
 
-/// Builds the isolate that runs `module.register` hooks. It is created on the hook
-/// thread from the same payload and capability set as the app's isolate.
+fn capability_extensions(isolate: &IsolateInputs) -> Vec<deno_core::Extension> {
+    let mut extensions = registry::extensions(isolate);
+    // The registry lists the shared child layer before module extensions.
+    // Its IPC startup script needs the process global.
+    if let Some(child) = extensions
+        .iter()
+        .position(|ext| ext.name == "thinpack_child")
+        && let Some(process) = extensions[child..]
+            .iter()
+            .position(|ext| ext.name == "thinpack_node_process")
+    {
+        extensions[child..=child + process].rotate_left(1);
+    }
+    extensions
+}
+
+fn isolate_loader(
+    fs: &ModuleFs,
+    assets: &Assets,
+    allow_hooks: bool,
+    builtins: &BuiltinSources,
+) -> Rc<thinpack_loader::EsmLoader> {
+    #[cfg(feature = "node-module")]
+    if allow_hooks && registry::selected("module") {
+        let fs = fs.clone();
+        let assets = assets.clone();
+        return thinpack_loader::esm_loader_with_hooks(
+            fs.clone(),
+            builtins.clone(),
+            Box::new(move || hook_parts(&fs, &assets)),
+        );
+    }
+    #[cfg(not(feature = "node-module"))]
+    let _ = (assets, allow_hooks);
+    thinpack_loader::esm_loader(fs.clone(), builtins.clone())
+}
+
 #[cfg(feature = "node-module")]
-fn hook_parts(packed: bool) -> Result<thinpack_loader::HookRuntimeParts, String> {
-    let (fs, assets, isolate) = if packed {
-        let pack = PACK
-            .get()
-            .ok_or_else(|| "the packed payload is not installed".to_owned())?;
-        let (vfs, assets) = packed_parts(pack).map_err(|error| error.to_string())?;
-        let isolate = IsolateInputs::new(Some(vfs.clone()));
-        (ModuleFs::Packed(vfs), assets, isolate)
-    } else {
-        (ModuleFs::Host, Assets::host(), IsolateInputs::new(None))
-    };
-    let mut extensions = base_extensions(Main::Eval(String::new()), fs.clone(), &isolate);
-    let builtins = BuiltinSources::collect(&mut extensions).map_err(|error| error.to_string())?;
-    let loader: Rc<dyn deno_core::ModuleLoader> = thinpack_loader::esm_loader(fs, builtins.clone());
+fn hook_parts(fs: &ModuleFs, assets: &Assets) -> Result<thinpack_loader::HookRuntimeParts, String> {
+    let (extensions, builtins, loader) =
+        isolate_parts(Main::Eval(String::new()), fs, assets, false)
+            .map_err(|error| error.to_string())?;
     Ok(thinpack_loader::HookRuntimeParts {
         extensions,
         builtins,
-        assets,
+        assets: assets.clone(),
         loader,
     })
 }
 
 #[cfg(feature = "node-worker-threads")]
-fn run_worker(spec: thinpack_core::worker::WorkerSpec) -> Result<(), thinpack_core::Error> {
-    let entry = spec.script.clone();
-    let (fs, assets, isolate) = match PACK.get().map(packed_parts) {
-        Some(Ok((vfs, assets))) => {
-            let isolate = IsolateInputs::new(Some(vfs.clone()));
-            (ModuleFs::Packed(vfs), assets, isolate)
-        }
-        Some(Err(error)) => return Err(thinpack_core::Error::new(error.to_string())),
-        None => (ModuleFs::Host, Assets::host(), IsolateInputs::new(None)),
-    };
+fn run_worker(
+    spec: thinpack_core::worker::WorkerSpec,
+    fs: ModuleFs,
+    assets: Assets,
+) -> Result<(), Error> {
+    let context = spec.context();
+    let entry = spec.script;
     let esm = thinpack_loader::is_esm(&entry, &fs);
-    let (extensions, builtins, loader) = extensions(Main::File(entry.clone()), fs, &isolate)
-        .map_err(|error| thinpack_core::Error::new(error.to_string()))?;
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .enable_io()
-        .build()
-        .map_err(thinpack_core::Error::from)?
-        .block_on(async move {
-            let mut runtime = Runtime::new(extensions, builtins, loader.clone())?;
-            runtime.put_state(loader);
-            runtime.install_worker_context(spec.context());
-            runtime.install_assets(assets);
-            execute(&mut runtime, Some((entry, esm))).await
-        })
-}
-
-/// Rebuilds the per-runtime virtual fs and assets from the payload. Asset
-/// slices outside the blob are corruption, so they fail like the file records
-/// in `Vfs::from_shared` instead of being skipped.
-fn packed_parts(pack: &Arc<Pack>) -> Result<(Rc<Vfs>, Assets), thinpack_pack::Error> {
-    let assets = packed_assets(pack)?;
-    Ok((Rc::new(Vfs::from_shared(Arc::clone(pack))?), assets))
-}
-
-/// All asset slices are validated; only a runtime with `node:sea` copies them.
-fn packed_assets(pack: &Pack) -> Result<Assets, thinpack_pack::Error> {
-    #[cfg(feature = "node-sea")]
-    let expose_assets = registry::selected("sea");
-    #[cfg(not(feature = "node-sea"))]
-    let expose_assets = false;
-
-    let mut assets = Assets::packed();
-    for key in pack.asset_keys() {
-        let asset = checked_asset(pack, key)?;
-        if expose_assets {
-            assets.insert(key.to_owned(), asset.to_vec());
-        }
-    }
-    Ok(assets)
-}
-
-fn checked_asset<'a>(pack: &'a Pack, key: &str) -> Result<&'a [u8], thinpack_pack::Error> {
-    pack.asset(key).ok_or_else(|| {
-        thinpack_pack::Error::Invalid(format!("{key}: missing from the payload blob"))
+    event_loop()?.block_on(async move {
+        let mut runtime = isolate_runtime(
+            Main::File(entry.clone()),
+            &fs,
+            assets,
+            false,
+            None,
+            Some(context),
+        )?;
+        execute(&mut runtime, Some((entry, esm))).await
     })
+}
+
+fn packed_parts(pack: &Arc<Pack>) -> Result<(ModuleFs, Assets), thinpack_pack::Error> {
+    let assets = Assets::from_pack(Arc::clone(pack))?;
+    let fs = ModuleFs::Packed(Arc::new(Vfs::from_shared(Arc::clone(pack))?));
+    Ok((fs, assets))
 }

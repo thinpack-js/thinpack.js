@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+
+use deno_core::OpState;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
@@ -30,14 +32,16 @@ struct Entry {
     exited: AtomicBool,
 }
 
-fn table() -> &'static Mutex<HashMap<u32, Arc<Entry>>> {
-    static TABLE: OnceLock<Mutex<HashMap<u32, Arc<Entry>>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+pub(crate) struct ChildTable(Mutex<HashMap<u32, Arc<Entry>>>);
+
+pub(crate) fn children(state: &OpState) -> &Arc<ChildTable> {
+    state.borrow::<Arc<ChildTable>>()
 }
 
 static ENTRIES: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
 
-pub(crate) fn register(child: Child) -> Result<Spawned, ChildError> {
+pub(crate) fn register(table: &ChildTable, child: Child) -> Result<Spawned, ChildError> {
     let pid = child.id().ok_or_else(|| {
         ChildError::new("ESRCH", "the process exited before it could be registered")
     })?;
@@ -51,15 +55,17 @@ pub(crate) fn register(child: Child) -> Result<Spawned, ChildError> {
         exited: AtomicBool::new(false),
     };
     let id = ENTRIES.next();
-    table()
+    table
+        .0
         .lock()
         .expect("child table")
         .insert(id, Arc::new(entry));
     Ok(Spawned { id, pid })
 }
 
-fn entry_of(id: u32) -> Result<Arc<Entry>, ChildError> {
-    table()
+fn entry_of(table: &ChildTable, id: u32) -> Result<Arc<Entry>, ChildError> {
+    table
+        .0
         .lock()
         .expect("child table")
         .get(&id)
@@ -72,14 +78,18 @@ fn entry_of(id: u32) -> Result<Arc<Entry>, ChildError> {
 /// # Errors
 ///
 /// Returns `ESRCH` once the entry is reaped and `EIO` when the pipe fails.
-pub(crate) async fn read(id: u32, stream: Stream) -> Result<Box<[u8]>, ChildError> {
-    let entry = entry_of(id)?;
+pub(crate) async fn read(
+    table: &ChildTable,
+    id: u32,
+    stream: Stream,
+) -> Result<Box<[u8]>, ChildError> {
+    let entry = entry_of(table, id)?;
     let mut buffer = vec![0u8; PIPE_CHUNK];
     let count = match stream {
         Stream::Stdout => read_pipe(&entry.stdout, &mut buffer).await?,
         Stream::Stderr => read_pipe(&entry.stderr, &mut buffer).await?,
     };
-    reap_if_drained(id, &entry);
+    reap_if_drained(table, id, &entry);
     buffer.truncate(count);
     Ok(buffer.into_boxed_slice())
 }
@@ -106,8 +116,8 @@ async fn read_pipe<T: AsyncRead + Unpin>(
 /// # Errors
 ///
 /// Returns `EPIPE` once stdin is closed or the pipe fails.
-pub(crate) async fn write(id: u32, data: &[u8]) -> Result<u32, ChildError> {
-    let entry = entry_of(id)?;
+pub(crate) async fn write(table: &ChildTable, id: u32, data: &[u8]) -> Result<u32, ChildError> {
+    let entry = entry_of(table, id)?;
     let mut pipe = entry.stdin.lock().await;
     let Some(stdin) = pipe.as_mut() else {
         return Err(ChildError::new("EPIPE", "stdin is closed"));
@@ -125,8 +135,8 @@ pub(crate) async fn write(id: u32, data: &[u8]) -> Result<u32, ChildError> {
 /// # Errors
 ///
 /// Returns `ESRCH` once the entry is reaped.
-pub(crate) async fn close_stdin(id: u32) -> Result<(), ChildError> {
-    entry_of(id)?.stdin.lock().await.take();
+pub(crate) async fn close_stdin(table: &ChildTable, id: u32) -> Result<(), ChildError> {
+    entry_of(table, id)?.stdin.lock().await.take();
     Ok(())
 }
 
@@ -135,8 +145,8 @@ pub(crate) async fn close_stdin(id: u32) -> Result<(), ChildError> {
 /// # Errors
 ///
 /// Returns `ESRCH` for an unknown entry and `ECHILD` when the wait itself fails.
-pub(crate) async fn wait(id: u32) -> Result<Exited, ChildError> {
-    let entry = entry_of(id)?;
+pub(crate) async fn wait(table: &ChildTable, id: u32) -> Result<Exited, ChildError> {
+    let entry = entry_of(table, id)?;
     let status = entry
         .child
         .lock()
@@ -145,7 +155,7 @@ pub(crate) async fn wait(id: u32) -> Result<Exited, ChildError> {
         .await
         .map_err(|error| ChildError::io("ECHILD", error))?;
     entry.exited.store(true, Ordering::Release);
-    reap_if_drained(id, &entry);
+    reap_if_drained(table, id, &entry);
     Ok(Exited::new(status))
 }
 
@@ -154,8 +164,8 @@ pub(crate) async fn wait(id: u32) -> Result<Exited, ChildError> {
 /// # Errors
 ///
 /// Returns `ESRCH` once the entry is reaped.
-pub fn pid(id: u32) -> Result<u32, ChildError> {
-    Ok(entry_of(id)?.pid)
+pub fn pid(state: &OpState, id: u32) -> Result<u32, ChildError> {
+    Ok(entry_of(children(state), id)?.pid)
 }
 
 /// Signals the child.
@@ -164,8 +174,12 @@ pub fn pid(id: u32) -> Result<u32, ChildError> {
 ///
 /// Returns `ESRCH` once the process is gone, `EPERM` when the signal is not permitted, and
 /// `EIO` for any other OS failure.
-pub fn kill(id: u32, signal: i32) -> Result<(), ChildError> {
-    let entry = entry_of(id)?;
+pub fn kill(state: &OpState, id: u32, signal: i32) -> Result<(), ChildError> {
+    kill_in_table(children(state), id, signal)
+}
+
+pub(crate) fn kill_in_table(table: &ChildTable, id: u32, signal: i32) -> Result<(), ChildError> {
+    let entry = entry_of(table, id)?;
     // A process that was reaped, or one whose `wait` has already returned, is gone: report
     // the same `ESRCH` a vanished entry does, which both surfaces turn into `kill()`
     // returning false.
@@ -179,7 +193,7 @@ pub fn kill(id: u32, signal: i32) -> Result<(), ChildError> {
 /// drained. The JavaScript wrapper always pumps both pipes to EOF, so the last event — the
 /// final pipe read or the wait — reaps the entry and releases the `Child` and its
 /// descriptors.
-fn reap_if_drained(id: u32, entry: &Entry) {
+fn reap_if_drained(table: &ChildTable, id: u32, entry: &Entry) {
     if !entry.exited.load(Ordering::Acquire) {
         return;
     }
@@ -195,7 +209,7 @@ fn reap_if_drained(id: u32, entry: &Entry) {
     if stderr.is_some() {
         return;
     }
-    table().lock().expect("child table").remove(&id);
+    table.0.lock().expect("child table").remove(&id);
 }
 
 #[cfg(unix)]

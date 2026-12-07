@@ -50,6 +50,10 @@ pub struct Analysis {
 /// module will fail when it executes, not while its exports are discovered.
 #[must_use]
 pub fn analyze(source: &str) -> Analysis {
+    // Named exports and re-exports require one of these lexer patterns.
+    if !source.contains("exports") && !source.contains("Object") && !source.contains("_export") {
+        return Analysis::default();
+    }
     let mut error = MerveErrorLoc { line: 0, column: 0 };
     // A few token checks in the vendored lexer read one byte past `end`. A NUL
     // sentinel keeps that read inside this allocation; without it, the same source

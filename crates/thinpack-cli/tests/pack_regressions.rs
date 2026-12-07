@@ -55,7 +55,7 @@ mod unix {
             .iter()
             .find(|file| file.path == "/app/main.cjs")
             .expect("packed CJS entry");
-        assert_eq!(pack.slice_of(entry), Some(source.as_bytes()));
+        assert_eq!(pack.slice_of(entry).as_deref(), Some(source.as_bytes()));
     }
 
     #[test]
@@ -327,7 +327,7 @@ mod unix {
             .iter()
             .find(|file| file.path == "/app/tool")
             .expect("the resolve-only target is in the payload");
-        assert_eq!(pack.slice_of(asset), Some(tool.as_slice()));
+        assert_eq!(pack.slice_of(asset).as_deref(), Some(tool.as_slice()));
     }
 
     #[test]
@@ -766,8 +766,12 @@ mod unix {
                 .iter()
                 .find(|file| file.path == path)
                 .unwrap_or_else(|| panic!("{path} is packed"));
-            std::str::from_utf8(pack.slice_of(file).expect("the file has contents"))
-                .expect("packed JavaScript is UTF-8")
+            String::from_utf8(
+                pack.slice_of(file)
+                    .expect("the file has contents")
+                    .into_owned(),
+            )
+            .expect("packed JavaScript is UTF-8")
         };
 
         assert_eq!(pack.manifest.entry, "/app/main.ts");
@@ -1493,7 +1497,10 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             .iter()
             .find(|file| file.path.ends_with("/templates/starter/index.cjs"))
             .expect("the template module is packed");
-        assert_eq!(pack.slice_of(data), Some(template_source.as_bytes()));
+        assert_eq!(
+            pack.slice_of(data).as_deref(),
+            Some(template_source.as_bytes())
+        );
     }
 
     #[test]
@@ -2059,6 +2066,10 @@ module.exports = function loadSystemModule(networkEnabled) {
             output.lines().any(|line| line.starts_with("dgram ")),
             "missing dgram:\n{output}"
         );
+        assert!(
+            output.lines().any(|line| line.starts_with("events ")),
+            "missing dgram's events dependency:\n{output}"
+        );
 
         let removed = run_pack(
             cli,
@@ -2066,10 +2077,248 @@ module.exports = function loadSystemModule(networkEnabled) {
             &entry,
             &["--list-capabilities", "--without", "dgram"],
         );
-        assert!(!removed.status.success(), "removed a required capability");
-        let error = String::from_utf8_lossy(&removed.stderr);
-        assert!(error.contains("cannot remove `dgram`"), "{error}");
-        assert!(error.contains("main.js"), "{error}");
+        assert!(removed.status.success(), "{removed:?}");
+        let output = String::from_utf8_lossy(&removed.stdout);
+        assert!(!output.lines().any(|line| line.starts_with("dgram ")));
+        assert!(
+            !output.lines().any(|line| line.starts_with("events ")),
+            "kept dgram's otherwise-unused dependency:\n{output}"
+        );
+
+        fake_link_kit(
+            &directory.path().join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let packed_output = directory.path().join("without-dgram");
+        let packed_output_arg = packed_output.to_str().expect("packed output path is UTF-8");
+        let packed = run_pack(
+            cli,
+            directory.path(),
+            &entry,
+            &["--without", "dgram", "--output", packed_output_arg],
+        );
+        assert!(
+            packed.status.success(),
+            "pack with --without dgram failed:\n{}",
+            String::from_utf8_lossy(&packed.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&packed_output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert_eq!(pack.manifest.capabilities, capability_names(&removed));
+        assert!(
+            !pack
+                .manifest
+                .capabilities
+                .iter()
+                .any(|name| name == "dgram")
+        );
+        assert!(
+            !pack
+                .manifest
+                .capabilities
+                .iter()
+                .any(|name| name == "events")
+        );
+    }
+
+    #[test]
+    fn auto_detected_globals_are_listed_and_packed() {
+        let directory = TempDir::new("auto-detected-globals");
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+        let cases = [
+            (
+                "performance",
+                "console.log(performance.now() >= 0 ? 'performance-ok' : 'bad');\n",
+                "perf_hooks",
+            ),
+            (
+                "crypto",
+                "console.log(crypto.randomUUID().length === 36 ? 'crypto-ok' : 'bad');\n",
+                "crypto",
+            ),
+            (
+                "readable-stream",
+                "const stream = new ReadableStream({ start(controller) { controller.close(); } });\n\
+                 console.log(stream.locked ? 'bad' : 'stream-ok');\n",
+                "stream",
+            ),
+            (
+                "message-channel",
+                "const channel = new MessageChannel();\n\
+                 channel.port1.close();\n\
+                 channel.port2.close();\n\
+                 console.log('message-channel-ok');\n",
+                "worker_threads",
+            ),
+            (
+                "buffer",
+                "console.log(Buffer.from('ok').toString());\n",
+                "buffer",
+            ),
+        ];
+
+        for (name, source, capability) in cases {
+            let app = directory.path().join(name);
+            fs::create_dir(&app).expect("create app directory");
+            let entry = app.join("main.js");
+            let output = app.join("packed-app");
+            fake_link_kit(&app.join("link-kit"), env!("CARGO_PKG_VERSION"));
+            fs::write(&entry, source).expect("write app entry");
+
+            let listed = run_pack(cli, &app, &entry, &["--list-capabilities"]);
+            assert!(
+                listed.status.success(),
+                "{name}: capability listing failed:\n{}",
+                String::from_utf8_lossy(&listed.stderr)
+            );
+            let listed_names = capability_names(&listed);
+            assert!(
+                listed_names.iter().any(|module| module == capability),
+                "{name}: missing {capability}: {listed_names:?}"
+            );
+
+            let output_arg = output.to_str().expect("packed output path is UTF-8");
+            let packed = run_pack(cli, &app, &entry, &["--output", output_arg]);
+            assert!(
+                packed.status.success(),
+                "{name}: packing failed:\n{}",
+                String::from_utf8_lossy(&packed.stderr)
+            );
+            let pack = thinpack_pack::read_from_executable(&output)
+                .expect("read packed executable")
+                .expect("packed payload");
+            assert!(
+                pack.manifest
+                    .capabilities
+                    .iter()
+                    .any(|module| module == capability),
+                "{name}: manifest is missing {capability}: {:?}",
+                pack.manifest.capabilities
+            );
+        }
+    }
+
+    #[test]
+    fn compression_modes_pack_and_decode() {
+        let directory = TempDir::new("compression-modes");
+        let entry = directory.path().join("main.js");
+        fs::write(&entry, "console.log('compression-ok');\n").expect("write app entry");
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+        fake_link_kit(
+            &directory.path().join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let output = directory.path().join("packed-app");
+        let output_arg = output.to_str().expect("packed output path is UTF-8");
+
+        for (mode, expected_compression) in [
+            ("fast", thinpack_pack::Compression::ChunkedBrotli as u8),
+            ("balanced", thinpack_pack::Compression::ChunkedBrotli as u8),
+            ("max", thinpack_pack::Compression::Brotli as u8),
+        ] {
+            let packed = run_pack(
+                cli,
+                directory.path(),
+                &entry,
+                &["--compression", mode, "--output", output_arg],
+            );
+            assert!(
+                packed.status.success(),
+                "--compression {mode} failed:\n{}",
+                String::from_utf8_lossy(&packed.stderr)
+            );
+            assert_eq!(
+                executable_compression(&output),
+                expected_compression,
+                "{mode}"
+            );
+
+            let pack = thinpack_pack::read_from_executable(&output)
+                .expect("decode packed executable")
+                .expect("packed payload");
+            let packed_entry = pack
+                .manifest
+                .files
+                .iter()
+                .find(|file| file.path == "/app/main.js")
+                .expect("packed entry");
+            assert_eq!(
+                pack.slice_of(packed_entry).as_deref(),
+                Some(b"console.log('compression-ok');\n".as_slice()),
+                "{mode}"
+            );
+        }
+
+        let invalid_output = directory.path().join("invalid-compression");
+        let invalid_output_arg = invalid_output
+            .to_str()
+            .expect("packed output path is UTF-8");
+        let invalid = run_pack(
+            cli,
+            directory.path(),
+            &entry,
+            &["--compression", "invalid", "--output", invalid_output_arg],
+        );
+        assert!(!invalid.status.success());
+        let error = String::from_utf8_lossy(&invalid.stderr);
+        assert!(
+            error.contains("unknown compression level `invalid`"),
+            "{error}"
+        );
+        assert!(!invalid_output.exists());
+    }
+
+    #[test]
+    fn minimal_esm_is_packed_without_node_module() {
+        let directory = TempDir::new("esm-without-node-module");
+        let entry = directory.path().join("main.mjs");
+        let output = directory.path().join("packed-esm");
+        fs::write(
+            &entry,
+            "export const answer = 42;\n\
+             console.log(answer === 42 ? 'esm-ok' : 'bad');\n",
+        )
+        .expect("write ESM entry");
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+        let listed = run_pack(cli, directory.path(), &entry, &["--list-capabilities"]);
+        assert!(
+            listed.status.success(),
+            "capability listing failed:\n{}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        assert!(
+            !capability_names(&listed)
+                .iter()
+                .any(|module| module == "module"),
+            "node:module was selected without an import:\n{}",
+            String::from_utf8_lossy(&listed.stdout)
+        );
+
+        fake_link_kit(
+            &directory.path().join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let output_arg = output.to_str().expect("packed output path is UTF-8");
+        let packed = run_pack(cli, directory.path(), &entry, &["--output", output_arg]);
+        assert!(
+            packed.status.success(),
+            "packing failed:\n{}",
+            String::from_utf8_lossy(&packed.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            !pack
+                .manifest
+                .capabilities
+                .iter()
+                .any(|module| module == "module"),
+            "node:module was included: {:?}",
+            pack.manifest.capabilities
+        );
     }
 
     #[test]
@@ -2902,7 +3151,6 @@ fi
             thinpack_link::Platform::Gnu => "glibc-2.17",
             thinpack_link::Platform::Musl => "musl-static",
             thinpack_link::Platform::Darwin => "darwin",
-            thinpack_link::Platform::Msvc => "msvc",
             thinpack_link::Platform::GnuPe => "gnu-pe-ucrt",
         }
     }
@@ -3060,6 +3308,38 @@ fi
             .iter()
             .map(|module| module.name)
             .collect()
+    }
+
+    fn capability_names(output: &Output) -> Vec<String> {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn executable_compression(path: &Path) -> u8 {
+        let executable = fs::read(path).expect("read packed executable");
+        let trailer_start = executable
+            .len()
+            .checked_sub(thinpack_pack::TRAILER_LEN)
+            .expect("packed executable has a trailer");
+        let trailer = &executable[trailer_start..];
+        assert_eq!(
+            u64::from_le_bytes(trailer[8..16].try_into().expect("trailer magic")),
+            thinpack_pack::MAGIC
+        );
+        let payload_len = usize::try_from(u64::from_le_bytes(
+            trailer[..8].try_into().expect("payload length"),
+        ))
+        .expect("payload length fits this platform");
+        let payload_start = trailer_start
+            .checked_sub(payload_len)
+            .expect("payload fits before trailer");
+        *executable
+            .get(payload_start)
+            .expect("packed payload has a compression header")
     }
 
     fn run_pack(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) -> Output {

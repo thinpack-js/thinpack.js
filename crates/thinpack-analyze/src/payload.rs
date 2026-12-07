@@ -16,6 +16,7 @@ pub struct PayloadFile<'a> {
 pub enum PayloadSource<'a> {
     Host(Cow<'a, Path>),
     JavaScript(&'a str),
+    Bytes(&'a [u8]),
 }
 
 impl Analysis {
@@ -45,7 +46,7 @@ impl Analysis {
             };
             seen.insert(project_path.clone());
             let source = self.stripped.get(path).map_or_else(
-                || PayloadSource::Host(Cow::Borrowed(path)),
+                || self.original_source(Cow::Borrowed(path)),
                 |source| PayloadSource::JavaScript(source),
             );
             files.push(PayloadFile {
@@ -82,12 +83,20 @@ impl Analysis {
             if seen.insert(project_path.clone()) {
                 files.push(PayloadFile {
                     path: project_path,
-                    source: PayloadSource::Host(path),
+                    source: self.original_source(path),
                 });
             }
         }
         files.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(files)
+    }
+
+    fn original_source<'a>(&'a self, path: Cow<'a, Path>) -> PayloadSource<'a> {
+        self.contents
+            .get(path.as_ref())
+            .map_or(PayloadSource::Host(path), |bytes| {
+                PayloadSource::Bytes(bytes)
+            })
     }
 }
 

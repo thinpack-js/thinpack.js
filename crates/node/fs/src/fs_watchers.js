@@ -8,16 +8,18 @@
   const kFSWatchStart = Symbol("kFSWatchStart");
   const kFSStatWatcherStart = Symbol("kFSStatWatcherStart");
   const kFSStatWatcherAddOrCleanRef = Symbol("kFSStatWatcherAddOrCleanRef");
-  const WATCH_POLL_MS = 50;
 
   class FSWatcher extends EventEmitter {
     #id = null;
-    #timer = null;
+    #pending = null;
     #encoding = "utf8";
     #closed = false;
     #persistent = true;
     #queue = [];
+    #head = 0;
+    #iterating = false;
     #waiters = [];
+    #waiterHead = 0;
     #ignoreMatcher = null;
 
     [kFSWatchStart](path, persistent = true, recursive = false, encoding = "utf8",
@@ -35,44 +37,20 @@
       }
       this.#id = Deno.core.ops.op_fs_watch_start(String(path), Boolean(recursive));
       this.#persistent = persistent;
-      if (persistent) this.#startDraining();
-      else this.#startPolling();
-      return this;
-    }
-
-    // A referenced watcher awaits the next batch; an unref'd one polls so the
-    // process can exit. `ref()`/`unref()` switch between the two.
-    #startPolling() {
-      if (this.#timer !== null) clearInterval(this.#timer);
-      this.#timer = setInterval(() => this.#poll(), WATCH_POLL_MS);
-      this.#timer.unref();
-    }
-
-    #startDraining() {
-      if (this.#timer !== null) {
-        clearInterval(this.#timer);
-        this.#timer = null;
-      }
       this.#drain();
+      return this;
     }
 
     async #drain() {
       while (!this.#closed) {
-        const payload = await Deno.core.ops.op_fs_watch_wait(this.#id);
-        if (this.#closed) return;
-        if (payload !== "") this.#deliver(payload);
-        if (!this.#persistent) {
-          this.#startPolling();
-          return;
-        }
-        if (payload === "") return;
+        const pending = Deno.core.ops.op_fs_watch_wait(this.#id);
+        this.#pending = pending;
+        if (!this.#persistent) Deno.core.unrefOpPromise(pending);
+        const payload = await pending;
+        this.#pending = null;
+        if (this.#closed || payload === "") return;
+        this.#deliver(payload);
       }
-    }
-
-    #poll() {
-      if (this.#closed) return;
-      const payload = Deno.core.ops.op_fs_watch_take(this.#id);
-      if (payload !== "") this.#deliver(payload);
     }
 
     #deliver(payload) {
@@ -84,30 +62,48 @@
           : parts[index + 1];
         if (this.#ignoreMatcher?.(filename)) continue;
         this.emit("change", eventType, filename);
-        this.#queue.push({ eventType, filename });
+        if (this.#iterating || this.#waiterHead < this.#waiters.length) {
+          this.#queue.push({ eventType, filename });
+        }
       }
       this.#flush();
     }
 
-    #flush() {
-      while (this.#waiters.length > 0 && this.#queue.length > 0) {
-        this.#waiters.shift().resolve({ value: this.#queue.shift(), done: false });
+    #take() {
+      const value = this.#queue[this.#head];
+      this.#queue[this.#head++] = undefined;
+      if (this.#head * 2 >= this.#queue.length) {
+        this.#queue = this.#queue.slice(this.#head);
+        this.#head = 0;
       }
-      if (this.#closed) {
-        while (this.#waiters.length > 0) {
-          this.#waiters.shift().resolve({ value: undefined, done: true });
-        }
+      return { value, done: false };
+    }
+
+    #flush() {
+      while (this.#waiterHead < this.#waiters.length) {
+        let result;
+        if (this.#head < this.#queue.length) result = this.#take();
+        else if (this.#closed) result = { value: undefined, done: true };
+        else break;
+        const resolve = this.#waiters[this.#waiterHead];
+        this.#waiters[this.#waiterHead++] = undefined;
+        resolve(result);
+      }
+      if (this.#waiterHead > 0 && this.#waiterHead * 2 >= this.#waiters.length) {
+        this.#waiters = this.#waiters.slice(this.#waiterHead);
+        this.#waiterHead = 0;
       }
     }
 
     next() {
-      if (this.#queue.length > 0) {
-        return Promise.resolve({ value: this.#queue.shift(), done: false });
+      this.#iterating = true;
+      if (this.#head < this.#queue.length) {
+        return Promise.resolve(this.#take());
       }
       if (this.#closed) {
         return Promise.resolve({ value: undefined, done: true });
       }
-      return new Promise((resolve) => this.#waiters.push({ resolve }));
+      return new Promise((resolve) => this.#waiters.push(resolve));
     }
 
     return() {
@@ -116,16 +112,13 @@
     }
 
     [Symbol.asyncIterator]() {
+      this.#iterating = true;
       return this;
     }
 
     close() {
       if (this.#closed) return;
       this.#closed = true;
-      if (this.#timer !== null) {
-        clearInterval(this.#timer);
-        this.#timer = null;
-      }
       if (this.#id !== null) {
         Deno.core.ops.op_fs_watch_close(this.#id);
         this.#id = null;
@@ -135,19 +128,14 @@
     }
 
     ref() {
-      if (!this.#closed && !this.#persistent) {
-        this.#persistent = true;
-        this.#startDraining();
-      }
+      this.#persistent = true;
+      if (this.#pending !== null) Deno.core.refOpPromise(this.#pending);
       return this;
     }
 
     unref() {
-      if (!this.#closed && this.#persistent) {
-        this.#persistent = false;
-        if (this.#id !== null) Deno.core.ops.op_fs_watch_wake(this.#id);
-      }
-      this.#timer?.unref();
+      this.#persistent = false;
+      if (this.#pending !== null) Deno.core.unrefOpPromise(this.#pending);
       return this;
     }
   }

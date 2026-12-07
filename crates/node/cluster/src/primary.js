@@ -1,6 +1,6 @@
 (() => {
   const { EventEmitter } = require("node:events");
-  const { codes, UVException } = require("node:thinpack/internal/errors");
+  const { codes, opErrorParts, UVException } = require("node:thinpack/internal/errors");
   const Worker = require("node:thinpack/internal/cluster/worker");
   const WorkerProcess = require("node:thinpack/internal/cluster/worker_process");
 
@@ -136,9 +136,10 @@
         id,
       );
     } catch (error) {
-      if (/^-?\d+$/.test(String(error.code))) {
+      const [code] = opErrorParts(error);
+      if (/^-?\d+$/.test(code)) {
         throw new UVException({
-          errno: Number(error.code),
+          errno: Number(code),
           syscall: "spawn",
           path: process.execPath,
         });
@@ -200,7 +201,8 @@
         try {
           port = Deno.core.ops.op_cluster_allocate_port(host);
         } catch (error) {
-          const errno = Number(error.code);
+          const [code] = opErrorParts(error);
+          const errno = Number(code);
           worker.process.sendInternal({
             act: "port",
             seq: message.seq,

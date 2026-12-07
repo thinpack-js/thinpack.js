@@ -1,20 +1,32 @@
 use deno_core::{OpDecl, op2};
 use url::{Host, Url};
 
-pub(crate) const OPS: &[OpDecl] = &[op_url_parse(), op_url_apply(), op_url_domain_to_ascii()];
+pub(crate) const OPS: &[OpDecl] = &[
+    op_url_parse(),
+    op_url_can_parse(),
+    op_url_apply(),
+    op_url_domain_to_ascii(),
+];
 
 #[op2]
 #[string]
 fn op_url_parse(#[string] input: &str, #[string] base: &str) -> String {
-    let parsed = if base.is_empty() {
-        Url::parse(input)
-    } else {
-        match Url::parse(base) {
-            Ok(base) => Url::options().base_url(Some(&base)).parse(input),
-            Err(_) => return String::new(),
-        }
-    };
-    parsed.map(|url| encode(&url)).unwrap_or_default()
+    parse(input, base)
+        .map(|url| encode(&url))
+        .unwrap_or_default()
+}
+
+#[op2(fast)]
+fn op_url_can_parse(#[string] input: &str, #[string] base: &str) -> bool {
+    parse(input, base).is_ok()
+}
+
+fn parse(input: &str, base: &str) -> Result<Url, url::ParseError> {
+    if base.is_empty() {
+        return Url::parse(input);
+    }
+    let base = Url::parse(base)?;
+    Url::options().base_url(Some(&base)).parse(input)
 }
 
 #[op2]

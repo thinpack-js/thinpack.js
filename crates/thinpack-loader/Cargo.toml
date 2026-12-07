@@ -16,7 +16,7 @@ deno_core.workspace = true
 thinpack-core.workspace = true
 thinpack-resolve.workspace = true
 thinpack-caps.workspace = true
-deno_error = "0.7"
+deno_error.workspace = true
 thinpack-vfs.workspace = true
 url = "2"
 tokio = { workspace = true, optional = true }

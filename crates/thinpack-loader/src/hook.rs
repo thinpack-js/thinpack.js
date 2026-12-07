@@ -12,15 +12,14 @@
 use std::fmt;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use deno_core::error::{CoreError, CoreErrorKind};
-use deno_core::{
-    Extension, JsRuntime, ModuleLoader, ModuleSpecifier, PollEventLoopOptions, RuntimeOptions, v8,
-};
+use deno_core::{Extension, JsRuntime, ModuleSpecifier, PollEventLoopOptions, v8};
 use deno_error::JsErrorClass;
-use thinpack_core::{Assets, BuiltinSources};
+use thinpack_core::{Assets, BuiltinSources, IsMainIsolate, Runtime};
 
+use crate::EsmLoader;
 use crate::error::HookError;
 
 /// The pieces a hook isolate needs. The runtime is built on the hook thread because a
@@ -29,7 +28,7 @@ pub struct HookRuntimeParts {
     pub extensions: Vec<Extension>,
     pub builtins: BuiltinSources,
     pub assets: Assets,
-    pub loader: Rc<dyn ModuleLoader>,
+    pub loader: Rc<EsmLoader>,
 }
 
 impl fmt::Debug for HookRuntimeParts {
@@ -71,16 +70,17 @@ enum Reply {
 }
 
 pub(crate) struct HookHost {
-    commands: Sender<Command>,
+    commands: Option<Sender<Command>>,
     replies: Receiver<Reply>,
     active: bool,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl HookHost {
     pub(crate) fn start(factory: HookRuntimeFactory) -> Result<Self, HookError> {
         let (commands, command_rx) = mpsc::channel();
         let (reply_tx, replies) = mpsc::channel();
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("thinpack-esm-hooks".to_owned())
             .spawn(move || run(&factory, &command_rx, &reply_tx))
             .map_err(|error| {
@@ -90,9 +90,10 @@ impl HookHost {
                 )
             })?;
         Ok(Self {
-            commands,
+            commands: Some(commands),
             replies,
             active: false,
+            thread: Some(thread),
         })
     }
 
@@ -154,8 +155,21 @@ impl HookHost {
     }
 
     fn exchange(&self, command: Command) -> Result<Reply, HookError> {
-        self.commands.send(command).map_err(|_| stopped())?;
+        self.commands
+            .as_ref()
+            .expect("hook command sender")
+            .send(command)
+            .map_err(|_| stopped())?;
         self.replies.recv().map_err(|_| stopped())
+    }
+}
+
+impl Drop for HookHost {
+    fn drop(&mut self) {
+        drop(self.commands.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -227,11 +241,11 @@ fn ensure_runtime<'a>(
 }
 
 struct HookRuntime {
-    js: JsRuntime,
-    tokio: tokio::runtime::Runtime,
     add: v8::Global<v8::Function>,
     resolve: v8::Global<v8::Function>,
     load: v8::Global<v8::Function>,
+    js: JsRuntime,
+    tokio: tokio::runtime::Runtime,
 }
 
 impl HookRuntime {
@@ -247,31 +261,29 @@ impl HookRuntime {
             })?;
         let mut js = tokio
             .block_on(async {
-                JsRuntime::try_new(RuntimeOptions {
-                    extensions: parts.extensions,
-                    module_loader: Some(parts.loader),
-                    shared_array_buffer_store: Some(
-                        thinpack_core::worker::shared_array_buffer_store(),
-                    ),
-                    ..Default::default()
+                let HookRuntimeParts {
+                    extensions,
+                    builtins,
+                    assets,
+                    loader,
+                } = parts;
+                Runtime::with_state_init(extensions, builtins, loader.clone(), move |state| {
+                    state.put(assets);
+                    state.put(IsMainIsolate(false));
+                    state.put(loader);
                 })
             })
-            .map_err(|error| core_error(&error))?;
-        {
-            let state = js.op_state();
-            let mut state = state.borrow_mut();
-            state.put(parts.builtins);
-            state.put(parts.assets);
-        }
+            .map_err(|error| HookError::new("Error", error.to_string()))?
+            .into_inner();
         let add = global_function(&mut js, "add")?;
         let resolve = global_function(&mut js, "resolve")?;
         let load = global_function(&mut js, "load")?;
         Ok(Self {
-            js,
-            tokio,
             add,
             resolve,
             load,
+            js,
+            tokio,
         })
     }
 

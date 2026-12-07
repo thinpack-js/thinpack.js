@@ -15,6 +15,15 @@ pub(crate) struct Options {
     pub allow_missing: Vec<String>,
     pub conditions: Vec<String>,
     pub list_capabilities: bool,
+    pub compression: CompressionLevel,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum CompressionLevel {
+    Fast,
+    #[default]
+    Balanced,
+    Max,
 }
 
 #[derive(Debug)]
@@ -65,9 +74,22 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
             "--without" => options
                 .without
                 .extend(module_list(&value(&mut args, &arg)?, &arg)?),
-            "--allow-missing" => options
+            "--allow-missing" if pack => options
                 .allow_missing
                 .extend(module_list(&value(&mut args, &arg)?, &arg)?),
+            "--compression" if pack => {
+                let level = value(&mut args, &arg)?;
+                options.compression = match level.as_str() {
+                    "fast" => CompressionLevel::Fast,
+                    "balanced" => CompressionLevel::Balanced,
+                    "max" => CompressionLevel::Max,
+                    _ => {
+                        return Err(Usage(format!(
+                            "unknown compression level `{level}`; expected fast, balanced or max"
+                        )));
+                    }
+                };
+            }
             "--conditions" => options
                 .conditions
                 .extend(module_list(&value(&mut args, &arg)?, &arg)?),
@@ -79,7 +101,7 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
                     ))
                 })?);
             }
-            "--strict" if pack => options.strict = true,
+            "--strict" => options.strict = true,
             "--include" if pack => options.include.push(PathBuf::from(value(&mut args, &arg)?)),
             "--list-capabilities" if pack => options.list_capabilities = true,
             "-h" | "--help" => {

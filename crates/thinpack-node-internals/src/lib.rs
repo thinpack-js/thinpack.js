@@ -26,10 +26,13 @@ const BUILTINS: &[ExtensionFileSource] = &[
         "node:thinpack/internal/binding/config",
         thinpack_js::js!("binding_config.js"),
     ),
-    #[cfg(feature = "binding-constants")]
     ExtensionFileSource::new_compressed(
         "node:thinpack/internal/binding/constants",
         thinpack_js::js!("binding_constants.js"),
+    ),
+    ExtensionFileSource::new_compressed(
+        "node:thinpack/internal/binding/errors",
+        thinpack_js::js!("binding_errors.js"),
     ),
     ExtensionFileSource::new_compressed(
         "node:thinpack/internal/binding/buffer",
@@ -86,11 +89,6 @@ const BUILTINS: &[ExtensionFileSource] = &[
         thinpack_js::js!("util_inspect.js"),
     ),
     ExtensionFileSource::new_compressed("node:thinpack/internal/url", thinpack_js::js!("url.js")),
-    #[cfg(feature = "net-address")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/net/address",
-        thinpack_js::js!("net_address.js"),
-    ),
     ExtensionFileSource::new_compressed(
         "node:thinpack/internal/validators",
         thinpack_js::js!("validators.js"),
@@ -114,51 +112,6 @@ const BUILTINS: &[ExtensionFileSource] = &[
     ExtensionFileSource::new_compressed(
         "node:thinpack/internal/event_target",
         thinpack_js::js!("event_target.js"),
-    ),
-    #[cfg(feature = "fixed-queue")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/fixed_queue",
-        thinpack_js::js!("fixed_queue.js"),
-    ),
-    #[cfg(feature = "glob")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/deps/minimatch/index",
-        thinpack_js::js!("minimatch.js"),
-    ),
-    #[cfg(feature = "glob")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/deps/minimatch/ast",
-        thinpack_js::js!("minimatch_ast.js"),
-    ),
-    #[cfg(feature = "glob")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/deps/minimatch/brace-expressions",
-        thinpack_js::js!("minimatch_brace_expressions.js"),
-    ),
-    #[cfg(feature = "glob")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/deps/minimatch/escape",
-        thinpack_js::js!("minimatch_escape.js"),
-    ),
-    #[cfg(feature = "glob")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/deps/minimatch/unescape",
-        thinpack_js::js!("minimatch_unescape.js"),
-    ),
-    #[cfg(feature = "glob")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/deps/minimatch/assert-valid-pattern",
-        thinpack_js::js!("minimatch_assert_valid_pattern.js"),
-    ),
-    #[cfg(feature = "glob")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/deps/brace-expansion",
-        thinpack_js::js!("brace_expansion.js"),
-    ),
-    #[cfg(feature = "glob")]
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/deps/balanced-match",
-        thinpack_js::js!("balanced_match.js"),
     ),
     ExtensionFileSource::new_compressed(
         "node:thinpack/internal/querystring",

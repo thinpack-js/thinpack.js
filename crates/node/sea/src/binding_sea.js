@@ -1,5 +1,6 @@
 (() => {
   const { ops } = Deno.core;
+  const { TypedArrayPrototypeGetBuffer } = primordials;
 
   const keys = () => {
     const raw = ops.op_sea_asset_keys();
@@ -9,8 +10,8 @@
   module.exports = {
     isSea: () => ops.op_sea_is_sea(),
     getAsset(key) {
-      if (!keys().includes(key)) return undefined;
-      return ops.op_sea_asset(key);
+      const bytes = ops.op_sea_asset(key);
+      return bytes === null ? undefined : TypedArrayPrototypeGetBuffer(bytes);
     },
     getAssetKeys: () => keys(),
   };

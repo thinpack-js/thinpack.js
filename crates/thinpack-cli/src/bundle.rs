@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::error::Error;
 use std::fs;
-use std::io::{self, Cursor, Write as _};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
@@ -10,7 +10,7 @@ use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest
 use thinpack_resolve::HostFs;
 
 use crate::link_kit::Selection;
-use crate::options::{AssetInput, Options};
+use crate::options::{AssetInput, CompressionLevel, Options};
 use crate::templates::{ResolvedTemplate, TemplateInfo};
 
 pub(crate) enum Runtime {
@@ -88,11 +88,12 @@ pub(crate) fn build(
             return Err(format!("duplicate asset key `{}`", asset.key).into());
         }
         let offset = blob.len() as u64;
+        let length = record_length(&contents)?;
         blob.extend_from_slice(&contents);
         manifest.assets.push(AssetRecord {
             key: asset.key.clone(),
             offset,
-            length: record_length(&contents),
+            length,
         });
     }
 
@@ -102,6 +103,7 @@ pub(crate) fn write(
     runtime: &Runtime,
     manifest: &Manifest,
     blob: &[u8],
+    level: CompressionLevel,
     output: &Path,
 ) -> Result<(u64, u64), Box<dyn Error>> {
     if blob.len() >= 1024 * 1024 {
@@ -111,17 +113,20 @@ pub(crate) fn write(
             blob.len()
         );
     }
-    let mut compressed = Vec::new();
-    brotli::enc::BrotliCompress(
-        &mut Cursor::new(blob),
-        &mut compressed,
-        &brotli::enc::BrotliEncoderParams {
-            quality: 11,
-            lgwin: 22,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| format!("brotli: {error}"))?;
+    let (compression, compressed) = match level {
+        CompressionLevel::Fast => (
+            Compression::ChunkedBrotli,
+            thinpack_pack::compress_chunked(blob, 2),
+        ),
+        CompressionLevel::Balanced => (
+            Compression::ChunkedBrotli,
+            thinpack_pack::compress_chunked(blob, 6),
+        ),
+        CompressionLevel::Max => (
+            Compression::Brotli,
+            thinpack_pack::compress_brotli(blob, 11),
+        ),
+    };
 
     match runtime {
         Runtime::Template(template) => {
@@ -129,7 +134,7 @@ pub(crate) fn write(
                 &template.path,
                 manifest,
                 &compressed,
-                Compression::Brotli,
+                compression,
                 output,
             )?;
             copy_permissions(&template.path, output)?;
@@ -137,7 +142,7 @@ pub(crate) fn write(
         }
         #[cfg(unix)]
         Runtime::MachO(selection) => {
-            let payload = thinpack_pack::assemble(manifest, &compressed, Compression::Brotli)?;
+            let payload = thinpack_pack::assemble(manifest, &compressed, compression)?;
             let output = std::path::absolute(output)?;
             let parent = output.parent().ok_or("output has no parent directory")?;
             let scratch = tempfile::tempdir_in(parent)?;
@@ -174,14 +179,8 @@ pub(crate) fn default_output(entry: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// A manifest record stores lengths as `u32`; a longer file also pushes the blob past
-/// `u32::MAX`, which `thinpack_pack::assemble` rejects before a bundle is written.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "lengths above `u32::MAX` cannot reach a written bundle"
-)]
-const fn record_length(contents: &[u8]) -> u32 {
-    contents.len() as u32
+fn record_length(contents: &[u8]) -> Result<u32, Box<dyn Error>> {
+    Ok(u32::try_from(contents.len())?)
 }
 
 fn build_manifest(
@@ -201,13 +200,15 @@ fn build_manifest(
                 Cow::Owned(fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?)
             }
             PayloadSource::JavaScript(source) => Cow::Borrowed(source.as_bytes()),
+            PayloadSource::Bytes(bytes) => Cow::Borrowed(bytes),
         };
         let offset = blob.len() as u64;
+        let length = record_length(&contents)?;
         blob.extend_from_slice(&contents);
         records.push(FileRecord {
             path: file.path,
             offset,
-            length: record_length(&contents),
+            length,
         });
     }
     let manifest = Manifest {
@@ -272,7 +273,14 @@ mod tests {
                 path: source.to_path_buf(),
                 info,
             });
-            super::write(&runtime, &manifest, b"payload", output).unwrap();
+            super::write(
+                &runtime,
+                &manifest,
+                b"payload",
+                CompressionLevel::default(),
+                output,
+            )
+            .unwrap();
             assert_eq!(
                 fs::metadata(output).unwrap().permissions().mode() & 0o777,
                 0o755

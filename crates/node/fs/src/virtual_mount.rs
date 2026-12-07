@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use thinpack_core::{VirtualEntry, VirtualFilesRef, VirtualStat};
 
@@ -21,7 +21,8 @@ impl fmt::Debug for VirtualMount {
 }
 
 struct Handle {
-    contents: Vec<u8>,
+    path: String,
+    len: u64,
     position: usize,
 }
 
@@ -47,13 +48,17 @@ impl VirtualMount {
     }
 
     pub fn open(&self, path: &str) -> Option<i32> {
-        let contents = self.files.read(path)?;
+        let stat = self.files.stat(path)?;
+        if !stat.is_file {
+            return None;
+        }
         let fd = self.next.get();
         self.next.set(fd + 1);
         self.handles.borrow_mut().insert(
             fd,
             Handle {
-                contents,
+                path: path.to_owned(),
+                len: stat.len,
                 position: 0,
             },
         );
@@ -70,10 +75,7 @@ impl VirtualMount {
     }
 
     pub fn len(&self, fd: i32) -> Option<u64> {
-        self.handles
-            .borrow()
-            .get(&fd)
-            .map(|handle| handle.contents.len() as u64)
+        self.handles.borrow().get(&fd).map(|handle| handle.len)
     }
 
     pub fn read_at(&self, fd: i32, buffer: &mut [u8], position: f64) -> Option<usize> {
@@ -89,8 +91,9 @@ impl VirtualMount {
         } else {
             position as usize
         };
-        let start = start.min(handle.contents.len());
-        let available = &handle.contents[start..];
+        let contents = self.files.read_cow(&handle.path)?;
+        let start = start.min(contents.len());
+        let available = &contents[start..];
         let copied = available.len().min(buffer.len());
         buffer[..copied].copy_from_slice(&available[..copied]);
         if position < 0.0 {
@@ -102,8 +105,9 @@ impl VirtualMount {
     pub fn read_to_end(&self, fd: i32) -> Option<Vec<u8>> {
         let mut handles = self.handles.borrow_mut();
         let handle = handles.get_mut(&fd)?;
-        let rest = handle.contents[handle.position.min(handle.contents.len())..].to_vec();
-        handle.position = handle.contents.len();
+        let contents = self.files.read_cow(&handle.path)?;
+        let rest = contents[handle.position.min(contents.len())..].to_vec();
+        handle.position = contents.len();
         Some(rest)
     }
 }
@@ -126,23 +130,32 @@ pub(crate) fn encode_stat(stat: &VirtualStat) -> String {
         stat.len,
         stat.len.div_ceil(512),
     ];
-    let mut encoded: Vec<String> = fields.iter().map(u64::to_string).collect();
-    // Four time pairs (atime, mtime, ctime, birthtime) — the JS `Stats` decoder
-    // reads 18 fields, with birthtime at offsets 16/17.
-    for _ in 0..4 {
-        encoded.push("0".to_owned());
-        encoded.push("0".to_owned());
+    let mut encoded = String::with_capacity(80);
+    for field in fields {
+        write!(encoded, "{field}\0").expect("writing into a String");
     }
-    encoded.join("\0")
+    // Four time pairs, with birthtime at offsets 16/17.
+    encoded.push('0');
+    for _ in 0..7 {
+        encoded.push('\0');
+        encoded.push('0');
+    }
+    encoded
 }
 
 pub(crate) fn encode_entries(entries: &[VirtualEntry], with_types: bool) -> String {
-    let mut fields: Vec<String> = Vec::new();
-    for entry in entries {
-        fields.push(entry.name.clone());
+    let extra = if with_types { 3 } else { 1 };
+    let capacity: usize = entries.iter().map(|entry| entry.name.len() + extra).sum();
+    let mut encoded = String::with_capacity(capacity);
+    for (index, entry) in entries.iter().enumerate() {
+        if index != 0 {
+            encoded.push('\0');
+        }
+        encoded.push_str(&entry.name);
         if with_types {
-            fields.push(if entry.is_dir { "2" } else { "1" }.to_owned());
+            encoded.push('\0');
+            encoded.push(if entry.is_dir { '2' } else { '1' });
         }
     }
-    fields.join("\0")
+    encoded
 }

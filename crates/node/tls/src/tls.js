@@ -71,6 +71,16 @@
       });
     }
 
+    ref() {
+      this.#stream.ref?.();
+      return this;
+    }
+
+    unref() {
+      this.#stream.unref?.();
+      return this;
+    }
+
     _read() {
       if (!this.#ended) this.#stream.resume();
     }
@@ -129,6 +139,9 @@
     #id = 0;
     #attempt = 0;
     #reading = false;
+    #readPending = null;
+    #connectPending = null;
+    #unrefed = false;
     #released = false;
     #releaseWaiters = [];
     #timeout = null;
@@ -170,6 +183,7 @@
 
     #attach(stream) {
       this.#transport = new JSStreamSocket(stream);
+      if (this.#unrefed) this.#transport.unref();
       this.#transport.on("error", (error) => {
         if (!this.#started) {
           this.#earlyError ??= error;
@@ -603,8 +617,13 @@
       const ca = pem(options.ca ?? context.ca);
       const cert = pem(options.cert ?? context.cert);
       const key = pem(options.key ?? context.key);
+      const track = (promise) => {
+        this.#connectPending = promise;
+        if (this.#unrefed) Deno.core.unrefOpPromise(promise);
+        return promise;
+      };
       const operation = upgrade === undefined
-        ? Deno.core.ops.op_tls_connect(
+        ? track(Deno.core.ops.op_tls_connect(
             String(host),
             port,
             String(servername),
@@ -614,12 +633,12 @@
             String(alpn),
             options.rejectUnauthorized !== false,
             this.#attempt,
-          )
+          ))
         : (async () => {
             const tcpId = upgrade._thinpackConnectionId;
             upgrade._thinpackUpgraded = true;
             await upgrade._thinpackReleaseSocket?.();
-            return Deno.core.ops.op_tls_connect_over(
+            return track(Deno.core.ops.op_tls_connect_over(
               tcpId,
               String(servername),
               ca,
@@ -628,10 +647,11 @@
               String(alpn),
               options.rejectUnauthorized !== false,
               this.#attempt,
-            );
+            ));
           })();
       operation
         .then((id) => {
+          this.#connectPending = null;
           if (this.destroyed) {
             Deno.core.ops.op_tls_close(id);
             return;
@@ -639,6 +659,7 @@
           this.#adopt(id);
         })
         .catch((error) => {
+          this.#connectPending = null;
           this.connecting = false;
           this.destroy(tlsError(error, "connect", `${host}:${port}`));
         });
@@ -668,23 +689,38 @@
       if (this.#released || this.#reading || this.#id === 0) return;
       this.#reading = true;
       const pump = () => {
-        Deno.core.ops
-          .op_tls_read(this.#id)
+        const pending = Deno.core.ops.op_tls_read(this.#id);
+        this.#readPending = pending;
+        if (this.#unrefed) Deno.core.unrefOpPromise(pending);
+        pending
           .then((chunk) => {
+            this.#readPending = null;
             if (this.#released) {
+              this.#reading = false;
               this.#settleRelease();
               return;
             }
-            if (this.destroyed) return;
+            if (this.destroyed) {
+              this.#reading = false;
+              return;
+            }
             if (chunk.length === 0) {
               this.#reading = false;
               this.push(null);
               return;
             }
-            this.push(chunk);
-            pump();
+            const wantsMore = this.push(chunk);
+            if (this.#released) {
+              this.#reading = false;
+              this.#settleRelease();
+            } else if (wantsMore && !this.destroyed) {
+              pump();
+            } else {
+              this.#reading = false;
+            }
           })
           .catch((error) => {
+            this.#readPending = null;
             this.#reading = false;
             if (this.#released) {
               this.#settleRelease();
@@ -699,7 +735,7 @@
     }
     _thinpackReleaseTls() {
       this.#released = true;
-      Deno.core.ops.op_tls_cancel_read(this.#id);
+      if (this.#readPending !== null) Deno.core.ops.op_tls_cancel_read(this.#id);
       if (!this.#reading) return Promise.resolve();
       return new Promise((resolve) => this.#releaseWaiters.push(resolve));
     }
@@ -819,10 +855,18 @@
     }
 
     ref() {
+      this.#unrefed = false;
+      if (this.#readPending !== null) Deno.core.refOpPromise(this.#readPending);
+      if (this.#connectPending !== null) Deno.core.refOpPromise(this.#connectPending);
+      this.#transport?.ref?.();
       return this;
     }
 
     unref() {
+      this.#unrefed = true;
+      if (this.#readPending !== null) Deno.core.unrefOpPromise(this.#readPending);
+      if (this.#connectPending !== null) Deno.core.unrefOpPromise(this.#connectPending);
+      this.#transport?.unref?.();
       return this;
     }
   }
@@ -851,6 +895,8 @@
 
   class Server extends EventEmitter {
     #listenerId = 0;
+    #accepting = null;
+    #unrefed = false;
     #closed = false;
     #options;
     #local = "";
@@ -911,7 +957,11 @@
     async #accept() {
       while (!this.#closed && this.#listenerId !== 0) {
         try {
-          const id = await Deno.core.ops.op_tls_accept(this.#listenerId);
+          const pending = Deno.core.ops.op_tls_accept(this.#listenerId);
+          this.#accepting = pending;
+          if (this.#unrefed) Deno.core.unrefOpPromise(pending);
+          const id = await pending;
+          this.#accepting = null;
           if (this.#closed) {
             Deno.core.ops.op_tls_close(id);
             break;
@@ -921,6 +971,7 @@
           socket._acceptServer(id);
           this.emit("secureConnection", socket);
         } catch (error) {
+          this.#accepting = null;
           if (this.#closed) break;
           this.emit("tlsClientError", tlsError(error, "handshake"));
         }
@@ -967,10 +1018,14 @@
     }
 
     ref() {
+      this.#unrefed = false;
+      if (this.#accepting !== null) Deno.core.refOpPromise(this.#accepting);
       return this;
     }
 
     unref() {
+      this.#unrefed = true;
+      if (this.#accepting !== null) Deno.core.unrefOpPromise(this.#accepting);
       return this;
     }
   }

@@ -1,6 +1,5 @@
 (() => {
   const { ArrayBufferPrototypeTransfer } = primordials;
-  const { codes } = require("node:thinpack/internal/errors");
 
   const unsupported = (encoding) => {
     const error = new RangeError(
@@ -22,106 +21,179 @@
   };
 
   const {
+    op_binding_is_utf8,
+    op_binding_latin1_slice,
     op_binding_utf8_length,
     op_binding_utf8_slice,
-    op_binding_utf8_units,
     op_binding_utf8_write,
+    op_binding_utf8_write_into,
   } = Deno.core.ops;
 
   // Limit the temporary buffer for the single-pass UTF-8 write to 3 MiB.
   const MAX_UTF8_ENCODE_UNITS = 1024 * 1024;
 
-  // `TextDecoder` drops a leading BOM unless `ignoreBOM` is set; decoding itself
-  // is the buffer binding's maximal-subpart replacement, not one U+FFFD per byte.
-  const decodeUtf8 = (bytes) => {
-    const decoded = op_binding_utf8_slice(bytes, 0, bytes.length);
-    return decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded;
-  };
+  const EMPTY_BYTES = new Uint8Array(0);
 
-  const decodeUtf16le = (bytes) => {
-    let index = 0;
-    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) index = 2;
-    let out = "";
-    for (; index + 1 < bytes.length; index += 2) {
-      out += String.fromCharCode(bytes[index] | (bytes[index + 1] << 8));
-    }
-    return out;
-  };
+  const invalidEncoding = (encoding) =>
+    new TypeError("The encoded data was not valid for encoding " + encoding);
 
-  // A multi-byte character may straddle two `decode(bytes, { stream: true })`
-  // calls; the incomplete tail is buffered on the decoder and completed by the
-  // next call, so a character split across reads is not replaced with U+FFFD.
-  // A non-stream call consumes any buffered tail and flushes a still-incomplete
-  // one, like Node.
-  const tailLengthOf = (bytes) => {
-    for (let back = 1; back <= 3 && back <= bytes.length; back += 1) {
-      const byte = bytes[bytes.length - back];
-      if ((byte & 0xc0) === 0x80) continue;
-      let expected;
-      if (byte < 0x80) return 0;
-      if (byte >= 0xf0) expected = 4;
-      else if (byte >= 0xe0) expected = 3;
-      else if (byte >= 0xc0) expected = 2;
-      else return 0;
-      return back < expected ? back : 0;
+  const utf8TailLength = (bytes) => {
+    const end = bytes.length;
+    for (let start = end - 1; start >= Math.max(0, end - 3); start--) {
+      const lead = bytes[start];
+      if ((lead & 0xc0) === 0x80) continue;
+      if (lead < 0xc2 || lead > 0xf4) return 0;
+      const expected = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+      if (end - start >= expected) return 0;
+      if (start + 1 < end) {
+        const next = bytes[start + 1];
+        if (
+          (lead === 0xe0 && next < 0xa0) ||
+          (lead === 0xed && next > 0x9f) ||
+          (lead === 0xf0 && next < 0x90) ||
+          (lead === 0xf4 && next > 0x8f)
+        ) return 0;
+      }
+      return end - start;
     }
     return 0;
   };
 
-  const decodeLatin1 = (bytes) => {
+  const utf16Unit = (bytes, index) => bytes[index] | (bytes[index + 1] << 8);
+  const isHighSurrogate = (unit) => unit >= 0xd800 && unit <= 0xdbff;
+  const isLowSurrogate = (unit) => unit >= 0xdc00 && unit <= 0xdfff;
+
+  const utf16TailLength = (bytes) => {
+    const remainder = bytes.length % 2;
+    const end = bytes.length - remainder;
+    return end >= 2 && isHighSurrogate(utf16Unit(bytes, end - 2))
+      ? remainder + 2
+      : remainder;
+  };
+
+  const decodeUtf16le = (bytes, end, fatal) => {
     let out = "";
-    for (const byte of bytes) out += String.fromCharCode(byte);
+    let index = 0;
+    while (index + 1 < end) {
+      const unit = utf16Unit(bytes, index);
+      index += 2;
+      if (isHighSurrogate(unit) && index + 1 < end) {
+        const next = utf16Unit(bytes, index);
+        if (isLowSurrogate(next)) {
+          out += String.fromCharCode(unit, next);
+          index += 2;
+          continue;
+        }
+      }
+      if (isHighSurrogate(unit) || isLowSurrogate(unit)) {
+        if (fatal) throw invalidEncoding("utf-16le");
+        out += "\uFFFD";
+        if (isHighSurrogate(unit) && index + 1 === end) index++;
+      } else {
+        out += String.fromCharCode(unit);
+      }
+    }
+    if (index < end) {
+      if (fatal) throw invalidEncoding("utf-16le");
+      out += "\uFFFD";
+    }
     return out;
   };
 
-  const EMPTY_BYTES = new Uint8Array(0);
+  const WINDOWS_1252_C1 = [
+    "\u20AC", "\u0081", "\u201A", "\u0192", "\u201E", "\u2026", "\u2020", "\u2021",
+    "\u02C6", "\u2030", "\u0160", "\u2039", "\u0152", "\u008D", "\u017D", "\u008F",
+    "\u0090", "\u2018", "\u2019", "\u201C", "\u201D", "\u2022", "\u2013", "\u2014",
+    "\u02DC", "\u2122", "\u0161", "\u203A", "\u0153", "\u009D", "\u017E", "\u0178",
+  ];
 
-  const concatBytes = (left, right) => {
-    if (left.length === 0) return right === undefined ? left : toBytes(right);
-    if (right === undefined) return left;
-    const bytes = new Uint8Array(left.length + toBytes(right).length);
+  const decodeLatin1 = (bytes) => {
+    const length = bytes.length;
+    if (length === 0) return "";
+    let out = "";
+    let start = 0;
+    for (let i = 0; i < length; i++) {
+      const byte = bytes[i];
+      if (byte >= 0x80 && byte <= 0x9f) {
+        if (i > start) out += op_binding_latin1_slice(bytes, start, i);
+        out += WINDOWS_1252_C1[byte - 0x80];
+        start = i + 1;
+      }
+    }
+    if (start === 0) return op_binding_latin1_slice(bytes, 0, length);
+    if (start < length) out += op_binding_latin1_slice(bytes, start, length);
+    return out;
+  };
+
+  const concatBytes = (left, input) => {
+    if (input === undefined) return left;
+    const right = toBytes(input);
+    if (left.length === 0) return right;
+    const bytes = new Uint8Array(left.length + right.length);
     bytes.set(left, 0);
-    bytes.set(toBytes(right), left.length);
+    bytes.set(right, left.length);
     return bytes;
   };
 
   class TextDecoder {
-    constructor(encoding = "utf-8") {
-      const label = String(encoding).toLowerCase();
+    #tail = EMPTY_BYTES;
+    #bomSeen = false;
+
+    constructor(encoding = "utf-8", options) {
+      const label = String(encoding).trim().toLowerCase();
       if (label === "utf-8" || label === "utf8") {
         this.encoding = "utf-8";
-      } else if (label === "utf-16le" || label === "utf16le") {
+      } else if (label === "utf-16le" || label === "utf16le" || label === "utf-16") {
         this.encoding = "utf-16le";
-      } else if (label === "latin1" || label === "ascii" || label === "windows-1252") {
+      } else if (
+        label === "latin1" ||
+        label === "ascii" ||
+        label === "windows-1252" ||
+        label === "iso-8859-1" ||
+        label === "cp1252"
+      ) {
         this.encoding = "windows-1252";
       } else {
         throw unsupported(encoding);
       }
-      this.fatal = false;
-      this.ignoreBOM = false;
-      this._tail = EMPTY_BYTES;
+      this.fatal = Boolean(options?.fatal);
+      this.ignoreBOM = Boolean(options?.ignoreBOM);
     }
 
     decode(input, options) {
-      if (input === undefined && this._tail.length === 0) return "";
-      const stream = options?.stream === true;
-      const bytes = concatBytes(this._tail, input);
+      const stream = Boolean(options?.stream);
+      const bytes = concatBytes(this.#tail, input);
       let tail = 0;
       let out;
-      if (this.encoding === "utf-8") {
-        tail = stream ? tailLengthOf(bytes) : 0;
-        out = decodeUtf8(bytes.subarray(0, bytes.length - tail));
-      } else if (this.encoding === "utf-16le") {
-        tail = stream ? bytes.length & 1 : 0;
-        out = decodeUtf16le(bytes.subarray(0, bytes.length - tail));
-        if ((bytes.length & 1) === 1 && !stream) out += "\uFFFD";
-      } else {
-        out = decodeLatin1(bytes);
+      try {
+        if (this.encoding === "utf-8") {
+          tail = stream ? utf8TailLength(bytes) : 0;
+          const end = bytes.length - tail;
+          if (this.fatal && !op_binding_is_utf8(bytes.subarray(0, end))) {
+            throw invalidEncoding(this.encoding);
+          }
+          out = op_binding_utf8_slice(bytes, 0, end);
+        } else if (this.encoding === "utf-16le") {
+          tail = stream ? utf16TailLength(bytes) : 0;
+          out = decodeUtf16le(bytes, bytes.length - tail, this.fatal);
+        } else {
+          out = decodeLatin1(bytes);
+        }
+      } catch (error) {
+        this.#tail = EMPTY_BYTES;
+        this.#bomSeen = false;
+        throw error;
       }
-      this._tail = tail === 0 ? EMPTY_BYTES : bytes.slice(bytes.length - tail);
+      if (!this.#bomSeen && out.length !== 0) {
+        this.#bomSeen = true;
+        if (!this.ignoreBOM && out.charCodeAt(0) === 0xfeff) out = out.slice(1);
+      }
+      this.#tail = tail === 0 ? EMPTY_BYTES : bytes.slice(bytes.length - tail);
+      if (!stream) this.#bomSeen = false;
       return out;
     }
   }
+
   class TextEncoder {
     constructor() {
       this.encoding = "utf-8";
@@ -142,11 +214,8 @@
 
     encodeInto(source, destination) {
       const text = String(source);
-      const written = op_binding_utf8_write(destination, 0, destination.length, text);
-      return {
-        read: op_binding_utf8_units(destination.subarray(0, written)),
-        written,
-      };
+      const [read, written] = op_binding_utf8_write_into(destination, text);
+      return { read, written };
     }
   }
 

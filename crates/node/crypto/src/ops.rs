@@ -14,12 +14,20 @@ mod keys;
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_crypto_random(),
+    op_crypto_random_async(),
+    op_crypto_random_fill(),
+    op_crypto_import_raw_async(),
     op_crypto_hash(),
+    op_crypto_hash_async(),
     op_crypto_hmac(),
+    op_crypto_hmac_async(),
     op_crypto_timing_safe_equal(),
     op_crypto_verify(),
+    op_crypto_verify_async(),
     op_crypto_sign(),
+    op_crypto_sign_async(),
     op_crypto_cipher(),
+    op_crypto_cipher_async(),
     op_crypto_pbkdf2(),
     op_crypto_pbkdf2_async(),
     op_crypto_scrypt(),
@@ -29,8 +37,10 @@ pub(crate) const OPS: &[OpDecl] = &[
     keys::op_crypto_generate_key_pair(),
     keys::op_crypto_generate_key_pair_async(),
     keys::op_crypto_import_key(),
+    keys::op_crypto_import_key_async(),
     keys::op_crypto_export_key(),
     keys::op_crypto_import_jwk(),
+    keys::op_crypto_import_jwk_async(),
     keys::op_crypto_export_jwk(),
     keys::op_crypto_diffie_hellman(),
     keys::op_crypto_diffie_hellman_async(),
@@ -63,22 +73,75 @@ fn hmac_algorithm(name: &str) -> Option<hmac::Algorithm> {
 #[op2]
 #[buffer]
 fn op_crypto_random(#[smi] length: u32) -> Result<Box<[u8]>, JsErrorBox> {
+    random(length)
+}
+
+fn random(length: u32) -> Result<Box<[u8]>, JsErrorBox> {
     let mut buffer = vec![0u8; length as usize];
-    SystemRandom::new()
-        .fill(&mut buffer)
-        .map_err(|_| JsErrorBox::new("Error", "ERR_CRYPTO_RANDOM\0system random failed"))?;
+    fill_random(&mut buffer)?;
     Ok(buffer.into_boxed_slice())
+}
+
+#[op2(async(lazy), fast)]
+#[buffer]
+async fn op_crypto_random_async(#[smi] length: u32) -> Result<Box<[u8]>, JsErrorBox> {
+    blocking(move || random(length)).await
+}
+
+#[op2(fast)]
+fn op_crypto_random_fill(#[buffer] buffer: &mut [u8]) -> Result<(), JsErrorBox> {
+    fill_random(buffer)
+}
+
+fn fill_random(buffer: &mut [u8]) -> Result<(), JsErrorBox> {
+    SystemRandom::new()
+        .fill(buffer)
+        .map_err(|_| JsErrorBox::new("Error", "ERR_CRYPTO_RANDOM\0system random failed"))
+}
+
+#[op2(async(lazy), fast)]
+#[buffer]
+async fn op_crypto_import_raw_async(
+    #[buffer(copy)] data: Vec<u8>,
+    is_aes: bool,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    blocking(move || {
+        if is_aes && !matches!(data.len(), 16 | 24 | 32) {
+            return Err(JsErrorBox::new(
+                "Error",
+                format!(
+                    "ERR_CRYPTO_INVALID_KEYLEN\0Invalid AES key length: {}",
+                    data.len()
+                ),
+            ));
+        }
+        Ok(data.into_boxed_slice())
+    })
+    .await
 }
 
 #[op2]
 #[buffer]
 fn op_crypto_hash(#[string] name: &str, #[buffer] data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
+    hash(name, data)
+}
+
+fn hash(name: &str, data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
     if name.eq_ignore_ascii_case("md5") {
         return Ok(Md5::digest(data).to_vec().into_boxed_slice());
     }
     let algorithm = algorithm(name).ok_or_else(|| crypto_error(name))?;
     let digest = digest::digest(algorithm, data);
     Ok(digest.as_ref().to_vec().into_boxed_slice())
+}
+
+#[op2(async(lazy), fast)]
+#[buffer]
+async fn op_crypto_hash_async(
+    #[string] name: String,
+    #[buffer(copy)] data: Vec<u8>,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    blocking(move || hash(&name, &data)).await
 }
 
 #[op2]
@@ -88,6 +151,10 @@ fn op_crypto_hmac(
     #[buffer] key: &[u8],
     #[buffer] data: &[u8],
 ) -> Result<Box<[u8]>, JsErrorBox> {
+    hmac(name, key, data)
+}
+
+fn hmac(name: &str, key: &[u8], data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
     if name.eq_ignore_ascii_case("md5") {
         return Ok(hmac_md5(key, data).into_boxed_slice());
     }
@@ -97,6 +164,16 @@ fn op_crypto_hmac(
     Ok(tag.as_ref().to_vec().into_boxed_slice())
 }
 
+#[op2(async(lazy), fast)]
+#[buffer]
+async fn op_crypto_hmac_async(
+    #[string] name: String,
+    #[buffer(copy)] key: Vec<u8>,
+    #[buffer(copy)] data: Vec<u8>,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    blocking(move || hmac(&name, &key, &data)).await
+}
+
 #[op2]
 #[buffer]
 fn op_crypto_sign(
@@ -104,6 +181,10 @@ fn op_crypto_sign(
     #[buffer] key: &[u8],
     #[buffer] data: &[u8],
 ) -> Result<Box<[u8]>, JsErrorBox> {
+    sign(algorithm, key, data)
+}
+
+fn sign(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
     use ring::signature;
 
     let rng = ring::rand::SystemRandom::new();
@@ -142,6 +223,16 @@ fn op_crypto_sign(
     }
 }
 
+#[op2(async(lazy), fast)]
+#[buffer]
+async fn op_crypto_sign_async(
+    #[string] algorithm: String,
+    #[buffer(copy)] key: Vec<u8>,
+    #[buffer(copy)] data: Vec<u8>,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    blocking(move || sign(&algorithm, &key, &data)).await
+}
+
 #[op2(fast)]
 fn op_crypto_verify(
     #[string] algorithm: &str,
@@ -149,6 +240,10 @@ fn op_crypto_verify(
     #[buffer] signature: &[u8],
     #[buffer] data: &[u8],
 ) -> Result<bool, JsErrorBox> {
+    verify(algorithm, key, signature, data)
+}
+
+fn verify(algorithm: &str, key: &[u8], signature: &[u8], data: &[u8]) -> Result<bool, JsErrorBox> {
     use ring::signature;
     let algorithm: &'static dyn signature::VerificationAlgorithm = match algorithm {
         "rsa-sha256" => &signature::RSA_PKCS1_2048_8192_SHA256,
@@ -171,16 +266,24 @@ fn op_crypto_verify(
         .is_ok())
 }
 
+#[op2(async(lazy), fast)]
+async fn op_crypto_verify_async(
+    #[string] algorithm: String,
+    #[buffer(copy)] key: Vec<u8>,
+    #[buffer(copy)] signature: Vec<u8>,
+    #[buffer(copy)] data: Vec<u8>,
+) -> Result<bool, JsErrorBox> {
+    blocking(move || verify(&algorithm, &key, &signature, &data)).await
+}
+
 #[op2(fast)]
 fn op_crypto_timing_safe_equal(#[buffer] left: &[u8], #[buffer] right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        difference |= a ^ b;
-    }
-    difference == 0
+    #[allow(
+        deprecated,
+        reason = "ring exposes constant-time slice equality through this API"
+    )]
+    let equal = ring::constant_time::verify_slices_are_equal(left, right).is_ok();
+    equal
 }
 
 fn hmac_md5(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -216,6 +319,18 @@ fn op_crypto_cipher(
     #[buffer] data: &[u8],
     #[smi] encrypt: u32,
     #[smi] padding: u32,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    cipher(algorithm, key, iv, aad, data, encrypt, padding)
+}
+
+fn cipher(
+    algorithm: &str,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    data: &[u8],
+    encrypt: u32,
+    padding: u32,
 ) -> Result<Box<[u8]>, JsErrorBox> {
     let name = algorithm.to_ascii_lowercase();
     let rest = name
@@ -260,6 +375,20 @@ fn op_crypto_cipher(
         }
         _ => Err(cipher_error("ERR_CRYPTO_UNKNOWN_CIPHER")),
     }
+}
+
+#[op2(async(lazy), fast)]
+#[buffer]
+async fn op_crypto_cipher_async(
+    #[string] algorithm: String,
+    #[buffer(copy)] key: Vec<u8>,
+    #[buffer(copy)] iv: Vec<u8>,
+    #[buffer(copy)] aad: Vec<u8>,
+    #[buffer(copy)] data: Vec<u8>,
+    #[smi] encrypt: u32,
+    #[smi] padding: u32,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    blocking(move || cipher(&algorithm, &key, &iv, &aad, &data, encrypt, padding)).await
 }
 
 fn gcm_encrypt(key: &[u8], iv: &[u8], aad: &[u8], data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
@@ -376,10 +505,12 @@ fn ctr_apply(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Box<[u8]>, JsErrorBox
     Ok(output.into_boxed_slice())
 }
 
-/// `spawn_blocking` only fails when the task panics; surface it as an
-/// engine-level error instead of `JoinError`, which has no JS representation.
-fn join_error(error: &tokio::task::JoinError) -> JsErrorBox {
-    JsErrorBox::new("Error", format!("ERR_CRYPTO_INTERNAL\0{error}"))
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, JsErrorBox> + Send + 'static,
+) -> Result<T, JsErrorBox> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| JsErrorBox::new("Error", format!("ERR_CRYPTO_INTERNAL\0{error}")))?
 }
 
 fn pbkdf2_derive(
@@ -429,11 +560,7 @@ async fn op_crypto_pbkdf2_async(
 ) -> Result<Box<[u8]>, JsErrorBox> {
     let password = password.to_vec();
     let salt = salt.to_vec();
-    tokio::task::spawn_blocking(move || {
-        pbkdf2_derive(&digest_name, &password, &salt, iterations, keylen)
-    })
-    .await
-    .map_err(|error| join_error(&error))?
+    blocking(move || pbkdf2_derive(&digest_name, &password, &salt, iterations, keylen)).await
 }
 
 fn scrypt_derive(
@@ -479,9 +606,7 @@ async fn op_crypto_scrypt_async(
 ) -> Result<Box<[u8]>, JsErrorBox> {
     let password = password.to_vec();
     let salt = salt.to_vec();
-    tokio::task::spawn_blocking(move || scrypt_derive(&password, &salt, log_n, r, p, keylen))
-        .await
-        .map_err(|error| join_error(&error))?
+    blocking(move || scrypt_derive(&password, &salt, log_n, r, p, keylen)).await
 }
 
 struct HkdfLength(usize);
@@ -539,7 +664,5 @@ async fn op_crypto_hkdf_async(
     let ikm = ikm.to_vec();
     let salt = salt.to_vec();
     let info = info.to_vec();
-    tokio::task::spawn_blocking(move || hkdf_expand(&digest_name, &ikm, &salt, &info, keylen))
-        .await
-        .map_err(|error| join_error(&error))?
+    blocking(move || hkdf_expand(&digest_name, &ikm, &salt, &info, keylen)).await
 }

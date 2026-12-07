@@ -4,6 +4,7 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
     && apt-get update \
     && apt-get install -y --no-install-recommends cmake libclang-dev \
     && rm -rf /var/lib/apt/lists/*
-RUN rustup toolchain install 1.99.1 --profile minimal
+ARG RUST_TOOLCHAIN
+RUN rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
 
 WORKDIR /work

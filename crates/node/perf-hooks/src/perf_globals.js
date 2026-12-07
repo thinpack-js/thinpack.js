@@ -12,5 +12,10 @@
       });
       return value;
     },
+    set(value) {
+      Object.defineProperty(globalThis, "performance", {
+        value, writable: true, configurable: true, enumerable: true,
+      });
+    },
   });
 })();

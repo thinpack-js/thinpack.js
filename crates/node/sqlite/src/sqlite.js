@@ -50,12 +50,6 @@
     SQLITE_COPY: 0,
     SQLITE_RECURSIVE: 33,
   };
-  const NULL = 0;
-  const INTEGER = 1;
-  const REAL = 2;
-  const TEXT = 3;
-  const BLOB = 4;
-
   const MAX_SAFE_INTEGER = 9007199254740991n;
   const MIN_INT64 = -9223372036854775808n;
   const MAX_INT64 = 9223372036854775807n;
@@ -79,7 +73,7 @@
   const sqliteError = (error) => {
     const [code, message, errcode, errstr] = String(error.message).split("\0");
     if (message === undefined) return error;
-    const failure = new Error(message);
+    const failure = code === "ERR_OUT_OF_RANGE" ? new RangeError(message) : new Error(message);
     failure.code = code;
     if (errcode !== undefined) {
       failure.errcode = Number(errcode);
@@ -324,24 +318,25 @@
     }
   }
 
+  const READ_BIG_INTS = 0;
+  const RETURN_ARRAYS = 1;
+
   class Statement {
     #handle = 0;
     #sql;
-    #readBigInts;
-    #returnArrays;
+    #rowOptions;
     #allowBareNamedParameters;
     #allowUnknownNamedParameters;
     #parameters = null;
     #bare = null;
     #columns = null;
-    #names = null;
+    #parameterIndices = null;
 
     constructor(token, handle, sql, options) {
       if (token !== kStatement) throw new codes.ERR_ILLEGAL_CONSTRUCTOR();
       this.#handle = handle;
       this.#sql = sql;
-      this.#readBigInts = options.readBigInts;
-      this.#returnArrays = options.returnArrays;
+      this.#rowOptions = [options.readBigInts, options.returnArrays];
       this.#allowBareNamedParameters = options.allowBareNamedParameters;
       this.#allowUnknownNamedParameters = options.allowUnknownNamedParameters;
     }
@@ -358,14 +353,7 @@
 
     all(...parameters) {
       this.#execute(parameters);
-      const rows = [];
-      let row = this.#advance();
-      while (row !== undefined) {
-        rows.push(row);
-        row = this.#advance();
-      }
-      this.#reset();
-      return rows;
+      return runOp(() => ops.op_sqlite_all(this.#handle, this.#rowOptions));
     }
 
     get(...parameters) {
@@ -385,8 +373,8 @@
       const lastInsertRowid = view.getBigInt64(8, true);
       this.#reset();
       return {
-        changes: this.#readBigInts ? changes : toNumber(changes),
-        lastInsertRowid: this.#readBigInts ? lastInsertRowid : toNumber(lastInsertRowid),
+        changes: this.#rowOptions[READ_BIG_INTS] ? changes : toNumber(changes),
+        lastInsertRowid: this.#rowOptions[READ_BIG_INTS] ? lastInsertRowid : toNumber(lastInsertRowid),
       };
     }
 
@@ -440,13 +428,13 @@
     setReadBigInts(enabled) {
       this.#requireBoolean("readBigInts", enabled);
       this.#requireStatement();
-      this.#readBigInts = enabled;
+      this.#rowOptions[READ_BIG_INTS] = enabled;
     }
 
     setReturnArrays(enabled) {
       this.#requireBoolean("returnArrays", enabled);
       this.#requireStatement();
-      this.#returnArrays = enabled;
+      this.#rowOptions[RETURN_ARRAYS] = enabled;
     }
 
     setAllowBareNamedParameters(enabled) {
@@ -492,8 +480,7 @@
     }
 
     #advance() {
-      const row = runOp(() => ops.op_sqlite_step(this.#handle));
-      return row.length === 0 ? undefined : this.#decodeRow(row);
+      return runOp(() => ops.op_sqlite_step(this.#handle, this.#rowOptions));
     }
 
     #parameterNames() {
@@ -510,14 +497,15 @@
       return this.#parameters;
     }
     #parameterIndex(key) {
-      const names = this.#parameterNames();
-      const exact = names.findIndex((name) => name !== "" && name === key);
-      if (exact !== -1) return exact + 1;
-      if (/^[0-9]+$/.test(key)) {
-        const numbered = names.findIndex((name) => name === "?" + key);
-        if (numbered !== -1) return numbered + 1;
+      if (this.#parameterIndices === null) {
+        const indices = new Map();
+        this.#parameterNames().forEach((name, index) => {
+          if (name !== "" && !indices.has(name)) indices.set(name, index + 1);
+        });
+        this.#parameterIndices = indices;
       }
-      return 0;
+      const indices = this.#parameterIndices;
+      return indices.get(key) ?? (/^[0-9]+$/.test(key) ? indices.get("?" + key) : undefined) ?? 0;
     }
     #bareNameMap() {
       if (this.#bare === null) {
@@ -608,45 +596,6 @@
       return this.#columns;
     }
 
-
-    #columnNames() {
-      if (this.#names === null) {
-        this.#names = this.#columnMetadata().map((column) => column.name);
-      }
-      return this.#names;
-    }
-
-    #decodeRow(bytes) {
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const count = view.getUint32(0, true);
-      const names = this.#returnArrays ? null : this.#columnNames();
-      const row = this.#returnArrays ? new Array(count) : Object.create(null);
-      let offset = 4;
-      for (let index = 0; index < count; index += 1) {
-        const kind = bytes[offset];
-        offset += 1;
-        let value;
-        if (kind === INTEGER) {
-          const integer = view.getBigInt64(offset, true);
-          offset += 8;
-          value = this.#readBigInts ? integer : toNumber(integer);
-        } else if (kind === REAL) {
-          value = view.getFloat64(offset, true);
-          offset += 8;
-        } else if (kind === NULL) {
-          value = null;
-        } else {
-          const length = view.getUint32(offset, true);
-          offset += 4;
-          const payload = bytes.subarray(offset, offset + length);
-          offset += length;
-          value = kind === TEXT ? decoder.decode(payload) : payload.slice();
-        }
-        if (this.#returnArrays) row[index] = value;
-        else row[names[index]] = value;
-      }
-      return row;
-    }
   }
 
   class Session {

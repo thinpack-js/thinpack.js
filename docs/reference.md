@@ -40,6 +40,7 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
 | `--allow-missing <package>` | pack despite a missing package (it becomes a warning); use only for dependencies an inactive feature branch loads |
 | `--conditions <name>` | add custom `exports`/`imports` conditions, like Node's `--conditions`; the payload records them for runtime resolution |
+| `--compression <fast\|balanced\|max>` | compress the app payload. `balanced` is the default. `fast` favors packing speed and `max` compresses the whole payload for size. |
 | `--strict` | a `require`/`import` that cannot be statically evaluated is an error; missing optional dependencies only warn |
 | `--list-capabilities` | print the derived capability set and exit |
 
@@ -211,8 +212,9 @@ through the static dependencies it reaches: a missing module there becomes a war
 handled import fails at run time as it does under Node. A file also reached by a required edge
 is still required, so its missing dependencies fail the pack.
 
-QuickJS caches compiled module bytecode under `<cache-root>/bytecode`, which makes a warm start
-about 29% faster (pi: 983 ms → 702 ms); `V82JSC_NO_BC_CACHE=1` disables it.
+QuickJS caches compiled module bytecode under `<cache-root>/bytecode`. Set
+`THINPACK_BC_CACHE_DIR` to use a different directory or `THINPACK_NO_BC_CACHE=1`
+to disable the cache.
 `thinpack warm-cache <packed-executable>` pre-compiles the payload's modules at deploy time
 without running app code. It looks for a linked runtime that matches the artifact's
 Thinpack version, backend and exact capability-set hash. On a cache miss it links one
@@ -273,20 +275,22 @@ that was not compiled in throws `ERR_UNKNOWN_BUILTIN_MODULE` on `require`, match
 
 ```text
 crates/
-  thinpack-core/     engine lifecycle, event loop, backend selection
+  thinpack-core/     engine lifecycle, event loop, backend selection, shared stdio ops
   thinpack-caps/     capability table (generated from capabilities.toml, engine-free)
   thinpack-resolve/  Node resolution algorithm (over FileSystem, shared by compile and run time)
   thinpack-loader/   CJS and ESM module system
   thinpack-analyze/  oxc static analysis: module graph and capability closure
-  thinpack-pack/     payload format: manifest, compression, trailer
+  thinpack-pack/     payload format, compression, and executable trailer
+  thinpack-link/     kit manifest, native linker invocation, and registry selection objects
   thinpack-vfs/      virtual file system of an artifact (virtual root /app)
-  thinpack-io/       shared stdio ops
+  thinpack-glob/     glob matching shared by fs and path
   thinpack-child/    spawned-process table, stdio pipes and IPC channel shared by child_process and cluster
   thinpack-js/       proc macro: brotli-compress the embedded JavaScript at build time
   thinpack-node-internals/  vendored Node internals: primordials, errors, inspect, encoding bindings
   thinpack-cli/      the thinpack CLI, links no JS engine
   thinpack-rt/       the thinpack-rt runtime binary
-  node/<name>/       one crate per Node built-in module
+  node/builtins/     consolidated JavaScript-only Node built-ins
+  node/<name>/       Node built-ins with Rust code
 ```
 
 Thinpack pins the `deno_core`, `deno_v8` and `deno_ffi` crates from `thinpack-js/deno` and
@@ -331,10 +335,9 @@ for adding a module.
   `deps/undici/undici.js`, so they behave as Node does; `EventSource`, `MessageEvent`,
   `CloseEvent` and `ErrorEvent` are absent. `Blob`, `File` and `reportError` are present.
   The bundle belongs to the `fetch` capability: an HTTP-only pack carries only the llhttp
-  wasm payload extracted into `node:http`, not the bundle, while a
-  `fetch` or `WebSocket` reference pulls the same sixteen-module closure and decodes the
-  bundle at startup. Omitting the capability omits both globals. [Compatibility gaps](gaps.md) records what
-  remains different.
+  wasm payload extracted into `node:http`. A `fetch` or `WebSocket` reference
+  selects the same capability and bundle. Omitting it omits both globals.
+  [Compatibility gaps](gaps.md)
 - No N-API or native addon loading; code that needs native code goes through `node:ffi`.
   Jest 30.2.0's defaults (`jest-environment-node`, `jest-circus/runner`) are packed by the
   constant rule, but its `unrs-resolver` native addon still requires Node; run Jest under Node.

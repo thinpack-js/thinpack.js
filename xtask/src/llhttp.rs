@@ -1,6 +1,6 @@
 //! The llhttp wasm payload `node:http` drives, kept in step with the vendored undici bundle.
 //!
-//! `crates/node/fetch/src/vendor/undici.js` already embeds the wasm build of llhttp that Node
+//! `crates/node/builtins/src/fetch/vendor/undici.js` embeds the wasm build of llhttp that Node
 //! parses HTTP/1.1 with. `node:http` registers that payload as a module of its own, so parsing a
 //! request does not load the whole undici bundle or select the `fetch` capability. Extracting it
 //! here instead of committing a hand-copied blob means a new vendored bundle updates the parser
@@ -8,8 +8,8 @@
 
 use std::fs;
 
-const BUNDLE: &str = "crates/node/fetch/src/vendor/undici.js";
-const PAYLOAD: &str = "crates/node/http/src/vendor/llhttp-wasm.js";
+const BUNDLE: &str = "crates/node/builtins/src/fetch/vendor/undici.js";
+const PAYLOAD: &str = "crates/node/builtins/src/http/vendor/llhttp-wasm.js";
 
 /// The first `wasmBase64` literal in the bundle is `lib/llhttp/llhttp-wasm.js`, the module built
 /// without SIMD instructions, which every supported engine runs.

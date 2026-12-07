@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 thinpack-js.workspace = true
-thinpack-node-internals = { workspace = true, features = ["binding-constants", "glob"] }
 deno_core.workspace = true
 deno_error.workspace = true
 thinpack-core = { workspace = true }

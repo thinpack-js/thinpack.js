@@ -44,13 +44,14 @@ fn wire_error(error: ChildError) -> JsErrorBox {
     JsErrorBox::new("Error", error.to_wire())
 }
 
-fn channel_of<T>(
-    channels: &'static Mutex<HashMap<u32, Arc<T>>>,
-    id: u32,
-) -> Result<Arc<T>, ChildError> {
-    channels
-        .lock()
-        .expect("channel table")
+type ChannelTable<T> = Mutex<HashMap<u32, Arc<T>>>;
+
+fn lock_channels<T>(table: &ChannelTable<T>) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<T>>> {
+    table.lock().expect("channel table")
+}
+
+fn channel_of<T>(channels: &ChannelTable<T>, id: u32) -> Result<Arc<T>, ChildError> {
+    lock_channels(channels)
         .get(&id)
         .map(Arc::clone)
         .ok_or_else(|| ChildError::new("EPIPE", "IPC channel is closed"))
@@ -63,9 +64,41 @@ fn frame_bytes(frame: &str) -> Vec<u8> {
     bytes
 }
 
-fn utf8_frame(frame: Vec<u8>) -> Result<String, ChildError> {
-    String::from_utf8(frame)
-        .map_err(|_| ChildError::new("EINVAL", "the channel frame is not UTF-8"))
+#[derive(Default)]
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    start: usize,
+    scanned: usize,
+}
+
+impl FrameBuffer {
+    fn take(&mut self) -> Option<Result<String, ChildError>> {
+        if let Some(length) = self.bytes[self.scanned..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        {
+            let index = self.scanned + length;
+            let frame = std::str::from_utf8(&self.bytes[self.start..index])
+                .map(str::to_owned)
+                .map_err(|_| ChildError::new("EINVAL", "the channel frame is not UTF-8"));
+            self.start = index + 1;
+            self.scanned = self.start;
+            if self.start >= self.bytes.len() - self.start {
+                self.bytes.copy_within(self.start.., 0);
+                self.bytes.truncate(self.bytes.len() - self.start);
+                self.start = 0;
+                self.scanned = 0;
+            }
+            Some(frame)
+        } else {
+            self.scanned = self.bytes.len();
+            None
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.start == self.bytes.len()
+    }
 }
 
 #[cfg(unix)]
@@ -78,39 +111,53 @@ mod unix {
         reason = "`op2(async(lazy))` rejects a non-async op fn"
     )]
 
-    use std::collections::HashMap;
+    use std::cell::RefCell;
     use std::io;
     use std::mem::size_of;
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::rc::Rc;
+    use std::sync::Arc;
 
-    use deno_core::{OpDecl, op2};
+    use deno_core::{OpDecl, OpState, op2};
     use deno_error::JsErrorBox;
     use tokio::net::UnixStream;
 
-    use super::{SpawnedChannel, channel_of, frame_bytes, io_error, wire_error};
+    use super::{
+        ChannelTable, FrameBuffer, SpawnedChannel, channel_of, frame_bytes, io_error,
+        lock_channels, wire_error,
+    };
     use crate::{ChildError, InheritedFd, Spawn, Spawned, Stdio};
 
     struct ChannelEntry {
         stream: UnixStream,
-        read: tokio::sync::Mutex<Vec<u8>>,
+        read: tokio::sync::Mutex<FrameBuffer>,
         write: tokio::sync::Mutex<()>,
     }
 
-    fn channels() -> &'static Mutex<HashMap<u32, Arc<ChannelEntry>>> {
-        static CHANNELS: OnceLock<Mutex<HashMap<u32, Arc<ChannelEntry>>>> = OnceLock::new();
-        CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
+    #[derive(Default)]
+    pub(crate) struct Channels(ChannelTable<ChannelEntry>);
+
+    impl Drop for Channels {
+        fn drop(&mut self) {
+            for entry in self.0.get_mut().expect("channel table").values() {
+                close(entry);
+            }
+        }
+    }
+
+    fn channel_table(state: &OpState) -> &ChannelTable<ChannelEntry> {
+        &state.borrow::<Arc<Channels>>().0
     }
 
     static ENTRIES: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
 
-    fn insert(stream: UnixStream) -> u32 {
+    fn insert(state: &OpState, stream: UnixStream) -> u32 {
         let id = ENTRIES.next();
-        channels().lock().expect("channel table").insert(
+        lock_channels(channel_table(state)).insert(
             id,
             Arc::new(ChannelEntry {
                 stream,
-                read: tokio::sync::Mutex::new(Vec::new()),
+                read: tokio::sync::Mutex::new(FrameBuffer::default()),
                 write: tokio::sync::Mutex::new(()),
             }),
         );
@@ -123,6 +170,7 @@ mod unix {
     ///
     /// Returns the spawn failure, or the socketpair failure when one cannot be created.
     pub fn spawn_with_channel(
+        state: &OpState,
         request: Spawn,
         stdio: Stdio,
         target: i32,
@@ -136,13 +184,13 @@ mod unix {
             .with_env("NODE_CHANNEL_FD", target)
             .with_env("NODE_CHANNEL_SERIALIZATION_MODE", "json");
         let inherited = InheritedFd { source, target };
-        let spawned: Spawned = crate::spawn(&request, stdio, Some(inherited))?;
+        let spawned: Spawned = crate::spawn(state, &request, stdio, Some(inherited))?;
         drop(child_end);
 
         let stream = UnixStream::from_std(parent).map_err(io_error)?;
         Ok(SpawnedChannel {
             spawned,
-            channel: insert(stream),
+            channel: insert(state, stream),
             fd: parent_fd,
         })
     }
@@ -152,7 +200,7 @@ mod unix {
     /// # Errors
     ///
     /// Returns the descriptor validation failure from `fcntl` or `getsockopt`.
-    pub(crate) fn adopt(fd: i32) -> Result<u32, ChildError> {
+    pub(crate) fn adopt(state: &OpState, fd: i32) -> Result<u32, ChildError> {
         // SAFETY: `fcntl(F_GETFD)` only inspects the descriptor.
         if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
             return Err(io_error(io::Error::last_os_error()));
@@ -189,7 +237,10 @@ mod unix {
         let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
         stream.set_nonblocking(true).map_err(io_error)?;
         clear_channel_env();
-        Ok(insert(UnixStream::from_std(stream).map_err(io_error)?))
+        Ok(insert(
+            state,
+            UnixStream::from_std(stream).map_err(io_error)?,
+        ))
     }
 
     fn clear_channel_env() {
@@ -205,10 +256,8 @@ mod unix {
     async fn read_frame(entry: &ChannelEntry) -> Result<String, ChildError> {
         let mut pending = entry.read.lock().await;
         loop {
-            if let Some(index) = pending.iter().position(|&byte| byte == b'\n') {
-                let mut frame: Vec<u8> = pending.drain(..=index).collect();
-                frame.pop();
-                return super::utf8_frame(frame);
+            if let Some(frame) = pending.take() {
+                return frame;
             }
             let mut chunk = [0u8; 4096];
             entry.stream.readable().await.map_err(io_error)?;
@@ -219,7 +268,7 @@ mod unix {
                     }
                     return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
                 }
-                Ok(count) => pending.extend_from_slice(&chunk[..count]),
+                Ok(count) => pending.bytes.extend_from_slice(&chunk[..count]),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(io_error(error)),
             }
@@ -295,34 +344,49 @@ mod unix {
     }
 
     #[op2(fast)]
-    fn op_child_channel_adopt(fd: i32) -> Result<u32, JsErrorBox> {
-        adopt(fd).map_err(wire_error)
+    fn op_child_channel_adopt(state: &OpState, fd: i32) -> Result<u32, JsErrorBox> {
+        adopt(state, fd).map_err(wire_error)
     }
 
     #[op2(async(lazy), fast)]
     #[string]
-    async fn op_child_channel_read(id: u32) -> Result<String, JsErrorBox> {
-        let entry = channel_of(channels(), id).map_err(wire_error)?;
+    async fn op_child_channel_read(
+        state: Rc<RefCell<OpState>>,
+        id: u32,
+    ) -> Result<String, JsErrorBox> {
+        let entry = channel_of(channel_table(&state.borrow()), id).map_err(wire_error)?;
         read_frame(&entry).await.map_err(wire_error)
     }
 
     #[op2(async(lazy), fast)]
-    async fn op_child_channel_write(id: u32, #[string] frame: String) -> Result<(), JsErrorBox> {
-        let entry = channel_of(channels(), id).map_err(wire_error)?;
+    async fn op_child_channel_write(
+        state: Rc<RefCell<OpState>>,
+        id: u32,
+        #[string] frame: String,
+    ) -> Result<(), JsErrorBox> {
+        let entry = channel_of(channel_table(&state.borrow()), id).map_err(wire_error)?;
         write_frame(&entry, &frame).await.map_err(wire_error)
     }
 
     #[op2(fast)]
-    fn op_child_channel_write_sync(id: u32, #[string] frame: &str) -> Result<(), JsErrorBox> {
-        let entry = channel_of(channels(), id).map_err(wire_error)?;
+    fn op_child_channel_write_sync(
+        state: &OpState,
+        id: u32,
+        #[string] frame: &str,
+    ) -> Result<(), JsErrorBox> {
+        let entry = channel_of(channel_table(state), id).map_err(wire_error)?;
         write_frame_sync(&entry, frame).map_err(wire_error)
     }
 
     #[op2(fast)]
-    fn op_child_channel_close(id: u32) {
-        let Some(entry) = channels().lock().expect("channel table").remove(&id) else {
+    fn op_child_channel_close(state: &OpState, id: u32) {
+        let Some(entry) = lock_channels(channel_table(state)).remove(&id) else {
             return;
         };
+        close(&entry);
+    }
+
+    fn close(entry: &ChannelEntry) {
         // SAFETY: `shutdown` only reads the descriptor owned by `entry.stream`; it wakes a
         // pending read so the JS pump observes the close immediately.
         unsafe { libc::shutdown(entry.stream.as_raw_fd(), libc::SHUT_RDWR) };
@@ -335,23 +399,28 @@ mod windows {
     //! listens on an ephemeral port, passes the port in the child's environment and accepts
     //! the connection when the parent-side read loop starts.
 
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::io::{self, Write as _};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use deno_core::{OpDecl, op2};
+    use deno_core::{OpDecl, OpState, op2};
     use deno_error::JsErrorBox;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex as AsyncMutex;
 
-    use super::{SpawnedChannel, channel_of, frame_bytes, io_error, wire_error};
+    use super::{
+        ChannelTable, FrameBuffer, SpawnedChannel, channel_of, frame_bytes, io_error,
+        lock_channels, wire_error,
+    };
     use crate::{ChildError, Spawn, Stdio};
 
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
     struct ChannelEntry {
-        read: AsyncMutex<(tokio::net::tcp::OwnedReadHalf, Vec<u8>)>,
+        read: AsyncMutex<(tokio::net::tcp::OwnedReadHalf, FrameBuffer)>,
         write_stream: AsyncMutex<tokio::net::tcp::OwnedWriteHalf>,
         blocking: std::net::TcpStream,
         write: AsyncMutex<()>,
@@ -362,14 +431,22 @@ mod windows {
         child: u32,
     }
 
-    fn channels() -> &'static Mutex<HashMap<u32, Arc<ChannelEntry>>> {
-        static CHANNELS: OnceLock<Mutex<HashMap<u32, Arc<ChannelEntry>>>> = OnceLock::new();
-        CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
+    #[derive(Default)]
+    pub(crate) struct Channels {
+        channels: ChannelTable<ChannelEntry>,
+        listeners: Mutex<HashMap<u32, Listener>>,
     }
 
-    fn listeners() -> &'static Mutex<HashMap<u32, Listener>> {
-        static LISTENERS: OnceLock<Mutex<HashMap<u32, Listener>>> = OnceLock::new();
-        LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
+    impl Drop for Channels {
+        fn drop(&mut self) {
+            for entry in self.channels.get_mut().expect("channel table").values() {
+                let _ = entry.blocking.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    fn channel_table(state: &OpState) -> &ChannelTable<ChannelEntry> {
+        &state.borrow::<Arc<Channels>>().channels
     }
 
     static ENTRIES: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
@@ -380,19 +457,16 @@ mod windows {
         let stream = tokio::net::TcpStream::from_std(stream).map_err(io_error)?;
         let (read, write_stream) = stream.into_split();
         Ok(Arc::new(ChannelEntry {
-            read: AsyncMutex::new((read, Vec::new())),
+            read: AsyncMutex::new((read, FrameBuffer::default())),
             write_stream: AsyncMutex::new(write_stream),
             blocking,
             write: AsyncMutex::new(()),
         }))
     }
 
-    fn insert(stream: std::net::TcpStream) -> Result<u32, ChildError> {
+    fn insert(state: &OpState, stream: std::net::TcpStream) -> Result<u32, ChildError> {
         let id = ENTRIES.next();
-        channels()
-            .lock()
-            .expect("channel table")
-            .insert(id, channel_entry(stream)?);
+        lock_channels(channel_table(state)).insert(id, channel_entry(stream)?);
         Ok(id)
     }
 
@@ -402,6 +476,7 @@ mod windows {
     ///
     /// Returns the listener or spawn failure.
     pub fn spawn_with_channel(
+        state: &OpState,
         request: Spawn,
         stdio: Stdio,
         _target: i32,
@@ -415,14 +490,19 @@ mod windows {
         let request = request
             .with_env("NODE_CHANNEL_PORT", port)
             .with_env("NODE_CHANNEL_SERIALIZATION_MODE", "json");
-        let spawned = crate::spawn(&request, stdio, None)?;
-        listeners().lock().expect("listener table").insert(
-            channel,
-            Listener {
-                listener,
-                child: spawned.id,
-            },
-        );
+        let spawned = crate::spawn(state, &request, stdio, None)?;
+        state
+            .borrow::<Arc<Channels>>()
+            .listeners
+            .lock()
+            .expect("listener table")
+            .insert(
+                channel,
+                Listener {
+                    listener,
+                    child: spawned.id,
+                },
+            );
         Ok(SpawnedChannel {
             spawned,
             channel,
@@ -435,11 +515,19 @@ mod windows {
     /// # Errors
     ///
     /// Returns the accept failure, or `ETIMEDOUT` after killing a child that never connected.
-    pub(crate) async fn accept(channel: u32, _child: u32) -> Result<(), ChildError> {
+    async fn accept(
+        channels: &Channels,
+        children: &crate::table::ChildTable,
+        channel: u32,
+    ) -> Result<(), ChildError> {
         let Some(Listener {
             listener,
             child: recorded,
-        }) = listeners().lock().expect("listener table").remove(&channel)
+        }) = channels
+            .listeners
+            .lock()
+            .expect("listener table")
+            .remove(&channel)
         else {
             return Err(ChildError::new(
                 "EINVAL",
@@ -451,14 +539,14 @@ mod windows {
             Ok(Ok(pair)) => pair,
             Ok(Err(error)) => return Err(io_error(error)),
             Err(_) => {
-                let _ = crate::kill(recorded, 9);
+                let _ = crate::table::kill_in_table(children, recorded, 9);
                 return Err(ChildError::new(
                     "ETIMEDOUT",
                     "the IPC child did not connect",
                 ));
             }
         };
-        channels().lock().expect("channel table").insert(
+        lock_channels(&channels.channels).insert(
             channel,
             channel_entry(stream.into_std().map_err(io_error)?)?,
         );
@@ -470,10 +558,10 @@ mod windows {
     /// # Errors
     ///
     /// Returns the connection failure.
-    pub(crate) fn adopt_port(port: u16) -> Result<u32, ChildError> {
+    pub(crate) fn adopt_port(state: &OpState, port: u16) -> Result<u32, ChildError> {
         let stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(io_error)?;
         clear_channel_env();
-        insert(stream)
+        insert(state, stream)
     }
 
     fn clear_channel_env() {
@@ -490,10 +578,8 @@ mod windows {
         let mut guard = entry.read.lock().await;
         let (stream, pending) = &mut *guard;
         loop {
-            if let Some(index) = pending.iter().position(|&byte| byte == b'\n') {
-                let mut frame: Vec<u8> = pending.drain(..=index).collect();
-                frame.pop();
-                return super::utf8_frame(frame);
+            if let Some(frame) = pending.take() {
+                return frame;
             }
             let mut chunk = [0u8; 4096];
             let count = stream.read(&mut chunk).await.map_err(io_error)?;
@@ -503,7 +589,7 @@ mod windows {
                 }
                 return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
             }
-            pending.extend_from_slice(&chunk[..count]);
+            pending.bytes.extend_from_slice(&chunk[..count]);
         }
     }
 
@@ -533,48 +619,72 @@ mod windows {
     ];
 
     #[op2(async(lazy), fast)]
-    async fn op_child_channel_accept(channel: u32, child: u32) -> Result<(), JsErrorBox> {
-        accept(channel, child).await.map_err(wire_error)
+    async fn op_child_channel_accept(
+        state: Rc<RefCell<OpState>>,
+        channel: u32,
+        _child: u32,
+    ) -> Result<(), JsErrorBox> {
+        let (channels, children) = {
+            let state = state.borrow();
+            (
+                Arc::clone(state.borrow::<Arc<Channels>>()),
+                Arc::clone(crate::table::children(&state)),
+            )
+        };
+        accept(&channels, &children, channel)
+            .await
+            .map_err(wire_error)
     }
 
     #[op2(fast)]
-    fn op_child_channel_adopt_port(port: u16) -> Result<u32, JsErrorBox> {
-        adopt_port(port).map_err(wire_error)
+    fn op_child_channel_adopt_port(state: &OpState, port: u16) -> Result<u32, JsErrorBox> {
+        adopt_port(state, port).map_err(wire_error)
     }
 
     #[op2(async(lazy), fast)]
     #[string]
-    async fn op_child_channel_read(id: u32) -> Result<String, JsErrorBox> {
-        let entry = channel_of(channels(), id).map_err(wire_error)?;
+    async fn op_child_channel_read(
+        state: Rc<RefCell<OpState>>,
+        id: u32,
+    ) -> Result<String, JsErrorBox> {
+        let entry = channel_of(channel_table(&state.borrow()), id).map_err(wire_error)?;
         read_frame(&entry).await.map_err(wire_error)
     }
 
     #[op2(async(lazy), fast)]
-    async fn op_child_channel_write(id: u32, #[string] frame: String) -> Result<(), JsErrorBox> {
-        let entry = channel_of(channels(), id).map_err(wire_error)?;
+    async fn op_child_channel_write(
+        state: Rc<RefCell<OpState>>,
+        id: u32,
+        #[string] frame: String,
+    ) -> Result<(), JsErrorBox> {
+        let entry = channel_of(channel_table(&state.borrow()), id).map_err(wire_error)?;
         write_frame(&entry, &frame).await.map_err(wire_error)
     }
 
     #[op2(fast)]
-    fn op_child_channel_write_sync(id: u32, #[string] frame: &str) -> Result<(), JsErrorBox> {
-        let entry = channel_of(channels(), id).map_err(wire_error)?;
+    fn op_child_channel_write_sync(
+        state: &OpState,
+        id: u32,
+        #[string] frame: &str,
+    ) -> Result<(), JsErrorBox> {
+        let entry = channel_of(channel_table(state), id).map_err(wire_error)?;
         write_frame_sync(&entry, frame).map_err(wire_error)
     }
 
     #[op2(fast)]
-    fn op_child_channel_close(id: u32) {
-        if let Some(entry) = channels().lock().expect("channel table").remove(&id) {
+    fn op_child_channel_close(state: &OpState, id: u32) {
+        if let Some(entry) = lock_channels(channel_table(state)).remove(&id) {
             let _ = entry.blocking.shutdown(std::net::Shutdown::Both);
         }
     }
 }
 
 #[cfg(unix)]
-pub(crate) use unix::OPS;
-#[cfg(unix)]
 pub use unix::spawn_with_channel;
+#[cfg(unix)]
+pub(crate) use unix::{Channels, OPS};
 
 #[cfg(windows)]
-pub(crate) use windows::OPS;
-#[cfg(windows)]
 pub use windows::spawn_with_channel;
+#[cfg(windows)]
+pub(crate) use windows::{Channels, OPS};

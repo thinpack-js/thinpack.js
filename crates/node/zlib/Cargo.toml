@@ -10,7 +10,7 @@ thinpack-js.workspace = true
 deno_core.workspace = true
 deno_error.workspace = true
 flate2 = "1"
-brotli = "8"
+brotli = "9"
 zstd = "0.13"
 
 [lints]

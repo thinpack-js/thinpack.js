@@ -38,6 +38,12 @@
     const forced = forcedColor();
     if (forced !== undefined) return forced;
     if (process.env.NO_COLOR !== undefined) return false;
+    if (
+      process.env.NODE_DISABLE_COLORS !== undefined &&
+      process.env.NODE_DISABLE_COLORS !== ""
+    ) {
+      return false;
+    }
     return Boolean(stream && stream.isTTY);
   };
 

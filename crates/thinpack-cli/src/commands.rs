@@ -34,7 +34,13 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let output = options
         .output
         .unwrap_or_else(|| bundle::default_output(&analyzed.entry));
-    let (payload_len, total) = bundle::write(&runtime, &bundle.manifest, &bundle.blob, &output)?;
+    let (payload_len, total) = bundle::write(
+        &runtime,
+        &bundle.manifest,
+        &bundle.blob,
+        options.compression,
+        &output,
+    )?;
 
     println!(
         "packed {} files, {} capabilities ({} bytes payload, {} bytes total) -> {}",
@@ -76,7 +82,7 @@ pub(crate) fn run_command(args: Vec<String>) -> Result<i32, Box<dyn Error>> {
     let template = Selection::open(options.backend, &analyzed.capabilities)?
         .resolve(&thinpack_pack::cache_root()?)?;
     let status = std::process::Command::new(&template.path)
-        .arg(&analyzed.entry)
+        .arg(analyzed.entry)
         .args(&parsed.rest)
         .status()
         .map_err(|error| format!("{}: {error}", template.path.display()))?;
@@ -102,7 +108,7 @@ fn exit_code(status: ExitStatus) -> i32 {
 pub(crate) fn templates_command() -> Result<(), Box<dyn Error>> {
     let root = thinpack_pack::cache_root()?;
     let mut entries = link_kit::cached_runtimes(&root, None)
-        .filter_map(|path| Some((templates::inspect(&path).ok()?, path)))
+        .filter_map(|path| Some((templates::inspect_cached(&path, None).ok()?, path)))
         .collect::<Vec<_>>();
     if entries.is_empty() {
         println!("no templates cached yet");

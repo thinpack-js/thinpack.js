@@ -4,8 +4,8 @@ use crate::VirtualFilesRef;
 
 /// The per-isolate inputs a capability may consume while building its extensions.
 ///
-/// The runtime creates one for the main isolate and one for each worker. A host run has no
-/// packed files, so a capability that mounts a payload sees `None` and stays on the host.
+/// Packed isolates share the virtual file system. In a host run, capabilities
+/// receive `None` and use the host file system.
 pub struct IsolateInputs {
     files: Option<VirtualFilesRef>,
 }

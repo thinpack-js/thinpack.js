@@ -67,82 +67,31 @@
     (code >= 0x41 && code <= 0x46) ||
     (code >= 0x61 && code <= 0x66);
 
-  const REPLACEMENT = "\uFFFD";
-  const utf8Decode = (bytes) => {
-    let result = "";
-    let needed = 0;
-    let seen = 0;
-    let codePoint = 0;
-    let lower = 0x80;
-    let upper = 0xbf;
-
-    for (let index = 0; index < bytes.length; index += 1) {
-      const byte = bytes[index];
-      if (needed === 0) {
-        if (byte <= 0x7f) {
-          result += String.fromCharCode(byte);
-        } else if (byte >= 0xc2 && byte <= 0xdf) {
-          needed = 1;
-          codePoint = byte & 0x1f;
-        } else if (byte >= 0xe0 && byte <= 0xef) {
-          if (byte === 0xe0) lower = 0xa0;
-          else if (byte === 0xed) upper = 0x9f;
-          needed = 2;
-          codePoint = byte & 0x0f;
-        } else if (byte >= 0xf0 && byte <= 0xf4) {
-          if (byte === 0xf0) lower = 0x90;
-          else if (byte === 0xf4) upper = 0x8f;
-          needed = 3;
-          codePoint = byte & 0x07;
-        } else {
-          result += REPLACEMENT;
-        }
-        continue;
-      }
-      if (byte < lower || byte > upper) {
-        needed = 0;
-        seen = 0;
-        codePoint = 0;
-        lower = 0x80;
-        upper = 0xbf;
-        result += REPLACEMENT;
-        index -= 1;
-        continue;
-      }
-      lower = 0x80;
-      upper = 0xbf;
-      codePoint = (codePoint << 6) | (byte & 0x3f);
-      seen += 1;
-      if (seen === needed) {
-        result += String.fromCodePoint(codePoint);
-        needed = 0;
-        seen = 0;
-        codePoint = 0;
-      }
-    }
-    if (needed !== 0) result += REPLACEMENT;
-    return result;
-  };
   const percentDecode = (text) => {
     try {
       return decodeURIComponent(text);
     } catch {
       let result = "";
-      let bytes = [];
+      const bytes = new Uint8Array(Math.floor(text.length / 3));
+      let length = 0;
       for (let index = 0; index < text.length; index += 1) {
         if (
           text.charCodeAt(index) === 0x25 &&
           isHexDigit(text.charCodeAt(index + 1)) &&
           isHexDigit(text.charCodeAt(index + 2))
         ) {
-          bytes.push(parseInt(text.slice(index + 1, index + 3), 16));
+          bytes[length++] = parseInt(text.slice(index + 1, index + 3), 16);
           index += 2;
         } else {
-          result += utf8Decode(bytes) + text[index];
-          bytes = [];
+          if (length !== 0) {
+            result += ops.op_binding_utf8_slice(bytes, 0, length);
+            length = 0;
+          }
+          result += text[index];
         }
       }
-      return result + utf8Decode(bytes);
+      if (length !== 0) result += ops.op_binding_utf8_slice(bytes, 0, length);
+      return result;
     }
   };
 
@@ -467,11 +416,10 @@
     value: URLSearchParams.prototype.entries,
   });
   const components = (input, base) => {
-    const source = typeof input === "string" ? input : `${input}`;
-    const raw = ops.op_url_parse(
-      source,
-      base === undefined ? "" : `${base}`,
-    );
+    const source = toUSVString(input);
+    const baseString = base === undefined ? undefined : toUSVString(base);
+    if (baseString === "") return null;
+    const raw = ops.op_url_parse(source, baseString ?? "");
     return raw === "" ? null : raw.split("\0");
   };
 
@@ -495,9 +443,6 @@
       const fields = components(input, base);
       if (fields === null) throw invalidUrl(input, base);
       this.#fields = fields;
-      this.#params = new URLSearchParams();
-      setURLSearchParams(this.#params, fields[SEARCH].slice(1));
-      setURLSearchParamsContext(this.#params, this);
     }
     #setPart(name, value) {
       const raw = ops.op_url_apply(this.#fields[HREF], name, `${value}`);
@@ -507,7 +452,9 @@
     }
     #setQuery(name, value) {
       if (!this.#setPart(name, value)) return false;
-      setURLSearchParams(this.#params, this.#fields[SEARCH].slice(1));
+      if (this.#params !== undefined) {
+        setURLSearchParams(this.#params, this.#fields[SEARCH]);
+      }
       return true;
     }
 
@@ -588,6 +535,10 @@
     }
 
     get searchParams() {
+      if (this.#params === undefined) {
+        this.#params = new URLSearchParams(this.#fields[SEARCH]);
+        setURLSearchParamsContext(this.#params, this);
+      }
       return this.#params;
     }
 
@@ -609,7 +560,9 @@
 
     static canParse(input, base = undefined) {
       if (arguments.length === 0) throw missingArgs("url");
-      return components(input, base) !== null;
+      const source = toUSVString(input);
+      const baseString = base === undefined ? undefined : toUSVString(base);
+      return baseString !== "" && ops.op_url_can_parse(source, baseString ?? "");
     }
 
     static parse(input, base = undefined) {
@@ -668,14 +621,6 @@
     throw notImplemented("url.domainToUnicode (ICU)");
   };
 
-  const pathToFileURL = function () {
-    throw notImplemented("url.pathToFileURL");
-  };
-
-  const fileURLToPath = function () {
-    throw notImplemented("url.fileURLToPath");
-  };
-
   const fileURLToPathBuffer = function () {
     throw notImplemented("url.fileURLToPathBuffer");
   };
@@ -711,10 +656,8 @@
     URLSearchParams,
     domainToASCII,
     domainToUnicode,
-    fileURLToPath,
     fileURLToPathBuffer,
     hostlessProtocol,
-    pathToFileURL,
     slashedProtocol,
     unsafeProtocol,
     urlToHttpOptions,

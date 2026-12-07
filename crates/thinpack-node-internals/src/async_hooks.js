@@ -22,13 +22,15 @@
 
   let lastAsyncId = ROOT_ASYNC_ID;
   let lastStorageId = 0;
+  let activeHookCount = 0;
+  let activeAlsCount = 0;
   let executionId = ROOT_ASYNC_ID;
   let executionTriggerId = ROOT_TRIGGER_ASYNC_ID;
   let executionResource = ROOT_ASYNC_RESOURCE;
   const executionStack = [];
 
   const promiseScopes = new WeakMap();
-  let promiseHooksInstalled = false;
+  let promiseDepth = 0;
   const promiseFinalizer = typeof FinalizationRegistry === "function"
     ? new FinalizationRegistry((asyncId) => {
       for (let i = 0; i < destroyHooks.length; i++) {
@@ -46,9 +48,11 @@
   };
 
   function enabledHooksExist() {
-    return initHooks.length !== 0 || beforeHooks.length !== 0 ||
-      afterHooks.length !== 0 || destroyHooks.length !== 0 ||
-      promiseResolveHooks.length !== 0;
+    return activeHookCount !== 0;
+  }
+
+  function hasActiveAsyncContext() {
+    return activeAlsCount !== 0 || executionId !== ROOT_ASYNC_ID;
   }
 
   function newAsyncId() {
@@ -92,7 +96,9 @@
         if (enabled) return hook;
         enabled = true;
         for (const entry of entries) hookLists[entry.name].push(entry);
-        ensurePromiseHooks();
+        if (entries.length !== 0 && activeHookCount++ === 0 && promiseDepth === 0) {
+          core.ops.op_set_promise_hooks(promiseInit, promiseBefore, promiseAfter, promiseResolve);
+        }
         return hook;
       },
       disable() {
@@ -103,16 +109,18 @@
           const index = list.indexOf(entry);
           if (index !== -1) list.splice(index, 1);
         }
+        if (entries.length !== 0 && --activeHookCount === 0 && promiseDepth === 0) {
+          uninstallPromiseHooks();
+        }
         return hook;
       },
     };
     return hook;
   }
 
-  function ensurePromiseHooks() {
-    if (promiseHooksInstalled) return;
-    promiseHooksInstalled = true;
-    core.setPromiseHooks(promiseInit, promiseBefore, promiseAfter, promiseResolve);
+  function uninstallPromiseHooks() {
+    // Deno.core.setPromiseHooks accumulates callbacks. Its op replaces them.
+    core.ops.op_set_promise_hooks(undefined, undefined, undefined, undefined);
   }
   function promiseInit(promise, parent) {
     const parentScope = promiseScopes.get(parent);
@@ -132,6 +140,7 @@
   }
 
   function promiseBefore(promise) {
+    promiseDepth++;
     executionStack.push(executionId, executionTriggerId, executionResource);
     const scope = promiseScopes.get(promise);
     if (scope === undefined) return;
@@ -144,6 +153,7 @@
   }
 
   function promiseAfter(promise) {
+    if (promiseDepth === 0) return;
     const scope = promiseScopes.get(promise);
     if (scope !== undefined) {
       for (let i = 0; i < afterHooks.length; i++) {
@@ -153,6 +163,7 @@
     executionResource = executionStack.pop();
     executionTriggerId = executionStack.pop();
     executionId = executionStack.pop();
+    if (--promiseDepth === 0 && activeHookCount === 0) uninstallPromiseHooks();
   }
 
   function promiseResolve(promise) {
@@ -163,7 +174,8 @@
       promiseResolveHooks[i].callback(scope.asyncId);
     }
   }
-  function createResourceScope(type) {
+  function createResourceScope(type, force = false) {
+    if (!force && activeHookCount === 0 && !hasActiveAsyncContext()) return undefined;
     return {
       type,
       asyncId: newAsyncId(),
@@ -175,6 +187,7 @@
   }
 
   function attachResource(scope, resource) {
+    if (scope === undefined) return;
     scope.resource = resource;
     for (let i = 0; i < initHooks.length; i++) {
       initHooks[i].callback(scope.asyncId, scope.type, scope.triggerAsyncId, resource);
@@ -182,6 +195,7 @@
   }
 
   function runInScope(scope, callback, thisArg, args) {
+    if (scope === undefined) return Reflect.apply(callback, thisArg, args);
     const previousContext = core.getAsyncContext();
     if (previousContext !== scope.context) core.setAsyncContext(scope.context);
     executionStack.push(executionId, executionTriggerId, executionResource);
@@ -205,7 +219,7 @@
   }
 
   function destroyScope(scope) {
-    if (scope.destroyed) return;
+    if (scope === undefined || scope.destroyed) return;
     scope.destroyed = true;
     for (let i = 0; i < destroyHooks.length; i++) {
       destroyHooks[i].callback(scope.asyncId);
@@ -223,7 +237,7 @@
         error.code = "ERR_INVALID_ARG_TYPE";
         throw error;
       }
-      const scope = createResourceScope(type);
+      const scope = createResourceScope(type, true);
       if (options.triggerAsyncId !== undefined) {
         scope.triggerAsyncId = options.triggerAsyncId;
       }
@@ -276,17 +290,24 @@
   });
 
   class AsyncLocalStorage {
-    #id = lastStorageId++;
+    #id;
     #defaultValue;
 
     constructor(options = {}) {
       this.#defaultValue = options.defaultValue;
     }
 
+    #enable() {
+      if (this.#id !== undefined) return;
+      this.#id = lastStorageId++;
+      activeAlsCount++;
+    }
+
     run(store, callback, ...args) {
       if (Object.is(this.getStore(), store)) {
         return Reflect.apply(callback, undefined, args);
       }
+      this.#enable();
       const previousContext = core.getAsyncContext();
       core.setAsyncContext(enterStore(previousContext, this.#id, store));
       try {
@@ -301,10 +322,12 @@
     }
 
     enterWith(store) {
+      this.#enable();
       core.setAsyncContext(enterStore(core.getAsyncContext(), this.#id, store));
     }
 
     getStore() {
+      if (this.#id === undefined) return this.#defaultValue;
       const context = core.getAsyncContext();
       if (context === undefined || context === null || !(this.#id in context)) {
         return this.#defaultValue;
@@ -313,13 +336,16 @@
     }
 
     disable() {
+      if (this.#id === undefined) return;
+      const id = this.#id;
+      this.#id = undefined;
+      activeAlsCount--;
       const context = core.getAsyncContext();
-      if (context === undefined || context === null || !(this.#id in context)) {
-        return;
+      if (context != null && id in context) {
+        const mapping = { __proto__: null, ...context };
+        delete mapping[id];
+        core.setAsyncContext(mapping);
       }
-      const mapping = { __proto__: null, ...context };
-      delete mapping[this.#id];
-      core.setAsyncContext(mapping);
     }
   }
 

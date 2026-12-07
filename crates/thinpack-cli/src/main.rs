@@ -14,10 +14,13 @@ const USAGE: &str = "\
 Usage: thinpack pack <entry.js> [-o <output>]
                       [--backend <quickjs|jsc>]
                       [--asset <key>=<path>]... [--with <module[,module...]>]...
-                      [--without <module[,module...]>]... [--allow-missing <package[,package...]>]...\n                      [--include <path>]... [--strict] [--list-capabilities]
+                      [--without <module[,module...]>]... [--allow-missing <package[,package...]>]...
+                      [--conditions <name[,name...]>]... [--compression <fast|balanced|max>]
+                      [--include <path>]... [--strict] [--list-capabilities]
        thinpack run <entry.js>
                      [--backend <quickjs|jsc>]
-                     [--with <module[,module...]>]... [--without <module[,module...]>]... [-- <args>...]
+                     [--with <module[,module...]>]... [--without <module[,module...]>]...
+                     [--conditions <name[,name...]>]... [--strict] [-- <args>...]
        thinpack warm-cache <packed-executable>
        thinpack templates
        thinpack capabilities
@@ -31,8 +34,12 @@ link kit beside the installed executable.
 has no bundled engine. Assets are exposed through node:sea;
 `--list-capabilities` prints the derived capability set and exits. `--include` packs
 additional files (data, declarations) and analyzes them when they are JavaScript;
-its paths are relative to the project root (the entry's nearest package.json). A
-computed module path with a literal `__dirname` directory packs that directory's
+its paths are relative to the project root (the entry's nearest package.json).
+`--conditions` adds custom package exports and imports conditions. For
+`thinpack run`, these conditions apply during capability analysis.
+`--compression` defaults to balanced. Fast reduces pack time, and max uses
+solid Brotli for the smallest payload.
+A computed module path with a literal `__dirname` directory packs that directory's
 matching files; other computed paths need `--include`.";
 
 fn main() -> std::process::ExitCode {

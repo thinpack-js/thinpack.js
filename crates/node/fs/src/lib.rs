@@ -9,10 +9,6 @@ use std::borrow::Cow;
 use deno_core::{Extension, ExtensionFileSource};
 use thinpack_core::IsolateInputs;
 
-// `binding-constants` and `glob` feature inputs: the extension's own JS loads the
-// shims they add.
-use thinpack_node_internals as _;
-
 use crate::ops::OPS;
 
 /// Builds the file-system extension and, for a packed isolate, mounts its payload at `/app`.
@@ -95,6 +91,7 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
         name: "thinpack_node_fs",
         deps: &[
             "thinpack_node_internals",
+            "thinpack_glob",
             "thinpack_node_buffer",
             "thinpack_node_events",
             "thinpack_node_path",
@@ -106,6 +103,7 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
         ops: Cow::Borrowed(OPS),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         op_state_fn: Some(Box::new(move |state| {
+            state.put(std::sync::Arc::new(ops::WatchRegistry::default()));
             if let Some(files) = files {
                 state.put(VirtualMount::new(files));
             }

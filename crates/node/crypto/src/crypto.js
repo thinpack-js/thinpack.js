@@ -30,8 +30,9 @@
     return typeof hash === "string" ? hash : hash?.name ?? "SHA-256";
   };
 
-  const base64url = (value) =>
-    Buffer.from(String(value).replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  const hmacHash = (key, algorithm) => normalizeAlgorithm(
+    key.algorithm.hash?.name ?? (typeof algorithm === "string" ? "SHA-256" : hashNameOf(algorithm)),
+  );
 
   const derLength = (length) => {
     if (length < 0x80) return [length];
@@ -49,73 +50,34 @@
     if (value[0] & 0x80) value = Buffer.concat([Buffer.from([0]), value]);
     return Buffer.concat([Buffer.from([0x02, ...derLength(value.length)]), value]);
   };
-  const spkiToRing = (der) => {
-    const read = (offset) => {
-      const tag = der[offset];
-      let length = der[offset + 1];
-      let header = 2;
-      if (length & 0x80) {
-        const count = length & 0x7f;
-        length = 0;
-        for (let index = 0; index < count; index += 1) {
-          length = (length << 8) | der[offset + 2 + index];
-        }
-        header += count;
-      }
-      return { tag, start: offset + header, end: offset + header + length };
-    };
-    const outer = read(0);
-    const algorithm = read(outer.start);
-    const bits = read(algorithm.end);
-    return der.subarray(bits.start + 1, bits.end);
-  };
-
-  const bitLength = (bytes) => {
-    let index = 0;
-    while (index < bytes.length - 1 && bytes[index] === 0) index += 1;
-    return (bytes.length - index) * 8 - (Math.clz32(bytes[index]) - 24);
-  };
-  const rsaModulusBits = (pkcs1) => {
-    const read = (offset) => {
-      let length = pkcs1[offset + 1];
-      let header = 2;
-      if (length & 0x80) {
-        const count = length & 0x7f;
-        length = 0;
-        for (let index = 0; index < count; index += 1) {
-          length = (length << 8) | pkcs1[offset + 2 + index];
-        }
-        header += count;
-      }
-      return { start: offset + header, end: offset + header + length };
-    };
-    const sequence = read(0);
-    const modulus = read(sequence.start);
-    return bitLength(pkcs1.subarray(modulus.start, modulus.end));
-  };
-
-  const derRead = (bytes, offset) => {
-    let length = bytes[offset + 1];
+  const readDerElement = (der, offset) => {
+    let length = der[offset + 1];
     let header = 2;
     if (length & 0x80) {
       const count = length & 0x7f;
       length = 0;
       for (let index = 0; index < count; index += 1) {
-        length = (length << 8) | bytes[offset + 2 + index];
+        length = (length << 8) | der[offset + 2 + index];
       }
       header += count;
     }
-    return { start: offset + header, end: offset + header + length };
+    return { tag: der[offset], start: offset + header, end: offset + header + length };
+  };
+  const spkiToRing = (der) => {
+    const outer = readDerElement(der, 0);
+    const algorithm = readDerElement(der, outer.start);
+    const bits = readDerElement(der, algorithm.end);
+    return der.subarray(bits.start + 1, bits.end);
   };
 
   const base64urlEncode = (bytes) =>
-    Buffer.from(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    wrapBytes(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   const spkiToJwk = (spki, isEc) => {
     const ringKey = spkiToRing(spki);
     if (!isEc) {
-      const sequence = derRead(ringKey, 0);
-      const modulus = derRead(ringKey, sequence.start);
-      const exponent = derRead(ringKey, modulus.end);
+      const sequence = readDerElement(ringKey, 0);
+      const modulus = readDerElement(ringKey, sequence.start);
+      const exponent = readDerElement(ringKey, modulus.end);
       const unsigned = (bytes) => {
         let start = 0;
         while (start < bytes.length - 1 && bytes[start] === 0) start += 1;
@@ -134,21 +96,6 @@
       x: base64urlEncode(ringKey.subarray(1, 1 + size)),
       y: base64urlEncode(ringKey.subarray(1 + size)),
     };
-  };
-
-  const jwkToRing = (jwk) => {
-    const decode = (value) => Buffer.from(base64url(value));
-    if (jwk.kty === "RSA") {
-      const body = Buffer.concat([derInteger(decode(jwk.n)), derInteger(decode(jwk.e))]);
-      return { kind: "rsa", key: Buffer.concat([Buffer.from([0x30, ...derLength(body.length)]), body]) };
-    }
-    if (jwk.kty === "EC" && (jwk.crv === "P-256" || jwk.crv === "P-384")) {
-      return {
-        kind: jwk.crv === "P-384" ? "ec384" : "ec",
-        key: Buffer.concat([Buffer.from([0x04]), decode(jwk.x), decode(jwk.y)]),
-      };
-    }
-    throw notImplemented(`crypto.subtle.importKey(jwk.kty ?? "JWK")`);
   };
 
   const verifyAlgorithm = (algorithm, key) => {
@@ -188,19 +135,22 @@
     return Buffer.from(data);
   };
 
-  const output = (bytes, encoding) =>
-    encoding === undefined || encoding === "buffer"
-      ? Buffer.from(bytes)
-      : Buffer.from(bytes).toString(encoding);
+  const wrapBytes = (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const asArrayBuffer = ({ buffer, byteOffset, byteLength }) =>
+    byteOffset === 0 && byteLength === buffer.byteLength
+      ? buffer
+      : buffer.slice(byteOffset, byteOffset + byteLength);
 
-  // Node parses digest-level encodings leniently: unknown or non-string values
-  // fall back to a Buffer, while known names go through Buffer decoding.
+  const output = (bytes, encoding) => {
+    const buffer = Buffer.isBuffer(bytes) ? bytes : wrapBytes(bytes);
+    return encoding === undefined || encoding === "buffer" ? buffer : buffer.toString(encoding);
+  };
+
+  // Node falls back to a Buffer for unrecognized digest encodings.
   const digestOutput = (bytes, encoding) => {
-    if (!encoding) return Buffer.from(bytes);
-    const name = String(encoding);
-    return name.toLowerCase() !== "buffer" && Buffer.isEncoding(name)
-      ? Buffer.from(bytes).toString(name)
-      : Buffer.from(bytes);
+    const buffer = Buffer.isBuffer(bytes) ? bytes : wrapBytes(bytes);
+    const name = encoding ? String(encoding) : "buffer";
+    return name.toLowerCase() !== "buffer" && Buffer.isEncoding(name) ? buffer.toString(name) : buffer;
   };
 
   const hashFailure = (code, message) => {
@@ -293,7 +243,7 @@
     #computeDigest() {
       if (this.#digest === null) {
         const bytes = Deno.core.ops.op_crypto_hash(this.#algorithm, hashChunks(this.#chunks));
-        this.#digest = Buffer.from(bytes);
+        this.#digest = wrapBytes(bytes);
         this.#chunks = [];
       }
       return this.#digest;
@@ -371,7 +321,7 @@
         hashChunks(this.#chunks),
       );
       this.#chunks = [];
-      return Buffer.from(bytes);
+      return wrapBytes(bytes);
     }
   }
 
@@ -387,21 +337,28 @@
 
   const randomBytes = (size, callback) => {
     if (typeof callback === "function") {
-      queueMicrotask(() => {
-        try {
-          callback(null, Buffer.from(Deno.core.ops.op_crypto_random(size)));
-        } catch (error) {
-          callback(opError(error));
-        }
-      });
+      Deno.core.ops.op_crypto_random_async(size).then(
+        (bytes) => callback(null, wrapBytes(bytes)),
+        (error) => callback(opError(error)),
+      );
       return undefined;
     }
-    return Buffer.from(Deno.core.ops.op_crypto_random(size));
+    return wrapBytes(Deno.core.ops.op_crypto_random(size));
   };
 
-  const randomFillSync = (buffer, offset = 0, size = buffer.byteLength - offset) => {
-    const bytes = Deno.core.ops.op_crypto_random(size);
-    buffer.set(bytes, offset);
+  const randomTarget = (buffer, offset = 0, size) => {
+    const view = toBytes(buffer);
+    const stride = buffer.BYTES_PER_ELEMENT ?? 1;
+    const start = offset * stride;
+    const length = size === undefined ? view.byteLength - start : size * stride;
+    if (start < 0 || length < 0 || start + length > view.byteLength) {
+      throw new RangeError("Random fill exceeds the buffer bounds");
+    }
+    return view.subarray(start, start + length);
+  };
+
+  const randomFillSync = (buffer, offset, size) => {
+    Deno.core.ops.op_crypto_random_fill(randomTarget(buffer, offset, size));
     return buffer;
   };
 
@@ -409,7 +366,7 @@
     const bytes = Deno.core.ops.op_crypto_random(16);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    const hex = Buffer.from(bytes).toString("hex");
+    const hex = wrapBytes(bytes).toString("hex");
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   };
 
@@ -509,7 +466,7 @@
     final(outputEncoding) {
       if (this.#finalized) throw new Error("Cipher already finalized");
       this.#finalized = true;
-      const result = Buffer.from(Deno.core.ops.op_crypto_cipher(
+      const result = wrapBytes(Deno.core.ops.op_crypto_cipher(
         `aes-${this.#spec.bits}-${this.#spec.mode}`,
         this.#key,
         this.#iv,
@@ -596,7 +553,7 @@
         }
         data = Buffer.concat([data, this.#tag]);
       }
-      const result = Buffer.from(Deno.core.ops.op_crypto_cipher(
+      const result = wrapBytes(Deno.core.ops.op_crypto_cipher(
         `aes-${this.#spec.bits}-${this.#spec.mode}`,
         this.#key,
         this.#iv,
@@ -617,19 +574,6 @@
     return Buffer.from(match[1].replace(/\s+/g, ""), "base64");
   };
 
-  const readDerElement = (der, offset) => {
-    let length = der[offset + 1];
-    let header = 2;
-    if (length & 0x80) {
-      const count = length & 0x7f;
-      length = 0;
-      for (let index = 0; index < count; index += 1) {
-        length = (length << 8) | der[offset + 2 + index];
-      }
-      header += count;
-    }
-    return { tag: der[offset], start: offset + header, end: offset + header + length };
-  };
   const toVerifyKey = (key) => {
     const der = toDer(key);
     if (der[0] !== 0x30) return der;
@@ -705,7 +649,7 @@
       let failure;
       for (const algorithm of this.#algorithms) {
         try {
-          let signature = Buffer.from(Deno.core.ops.op_crypto_sign(algorithm, der, data));
+          let signature = wrapBytes(Deno.core.ops.op_crypto_sign(algorithm, der, data));
           if (algorithm.startsWith("ecdsa")) signature = ecdsaRawToDer(signature);
           return output(signature, outputEncoding);
         } catch (error) {
@@ -760,7 +704,7 @@
       iterations,
       keylen,
     );
-    return Buffer.from(bytes);
+    return wrapBytes(bytes);
   };
 
   // The async KDF forms keep their callback contract: argument errors reach
@@ -776,7 +720,7 @@
         return;
       }
       task.then(
-        (bytes) => callback(null, Buffer.from(bytes)),
+        (bytes) => callback(null, wrapBytes(bytes)),
         (error) => callback(opFailure(error)),
       );
     });
@@ -813,7 +757,7 @@
       p,
       keylen,
     );
-    return Buffer.from(bytes);
+    return wrapBytes(bytes);
   };
 
   const scrypt = (password, salt, keylen, options, callback) => {
@@ -837,7 +781,7 @@
       decode(info),
       keylen,
     );
-    return Buffer.from(bytes);
+    return wrapBytes(bytes);
   };
 
   const hkdf = (digest, ikm, salt, info, keylen, callback) => {
@@ -850,19 +794,17 @@
     if (typeof offset === "function") {
       callback = offset;
       offset = 0;
-      size = buffer.byteLength;
+      size = undefined;
     } else if (typeof size === "function") {
       callback = size;
-      size = buffer.byteLength - offset;
+      size = undefined;
     }
-    queueMicrotask(() => {
-      try {
-        randomFillSync(buffer, offset, size);
-        callback(null, buffer);
-      } catch (error) {
-        callback(error);
-      }
-    });
+    const fill = async () => {
+      const target = randomTarget(buffer, offset, size);
+      target.set(await Deno.core.ops.op_crypto_random_async(target.byteLength));
+      return buffer;
+    };
+    fill().then((result) => callback(null, result), (error) => callback(opError(error)));
   };
 
   const randomIntSync = (min, max) => {
@@ -988,41 +930,40 @@
       subtle: {
         async digest(algorithm, data) {
           const name = typeof algorithm === "string" ? algorithm : algorithm?.name;
-          const bytes = Deno.core.ops.op_crypto_hash(normalizeAlgorithm(name), toBytes(data));
-          return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          const bytes = await Deno.core.ops.op_crypto_hash_async(normalizeAlgorithm(name), toBytes(data));
+          return asArrayBuffer(bytes);
         },
 
         async importKey(format, keyData, algorithm, extractable, usages) {
           if (format === "raw") {
             const rawName = typeof algorithm === "string" ? algorithm : algorithm?.name;
             const normalized = normalizeAlgorithm(rawName);
-            if (normalized === "aesgcm" || normalized === "aescbc") {
-              const key = toBytes(keyData);
-              if (![16, 24, 32].includes(key.length)) {
-                throw cipherFailure("ERR_CRYPTO_INVALID_KEYLEN",
-                  `Invalid AES key length: ${key.length}`);
-              }
-              return new CryptoKey({
-                type: "secret",
-                extractable: Boolean(extractable),
-                algorithm: { name: rawName, length: key.length * 8 },
-                usages: Array.from(usages ?? []),
-                _kind: "aes",
-                _key: key,
-              });
+            const isAes = normalized === "aesgcm" || normalized === "aescbc";
+            let key;
+            try {
+              key = await Deno.core.ops.op_crypto_import_raw_async(toBytes(keyData), isAes);
+            } catch (error) {
+              throw opFailure(error);
+            }
+            const algorithm_ = { name: rawName };
+            if (isAes) algorithm_.length = key.length * 8;
+            if (normalized === "hmac" && algorithm?.hash !== undefined) {
+              algorithm_.hash = { name: hashNameOf(algorithm) };
             }
             return new CryptoKey({
               type: "secret",
               extractable: Boolean(extractable),
-              algorithm: { name: typeof algorithm === "string" ? algorithm : algorithm?.name },
+              algorithm: algorithm_,
               usages: Array.from(usages ?? []),
-              _key: toBytes(keyData),
+              _kind: isAes ? "aes" : undefined,
+              _key: key,
             });
           }
           const name = typeof algorithm === "string" ? algorithm : algorithm?.name;
           const hashName = hashNameOf(algorithm);
           if (format === "spki") {
-            const spki = toBytes(keyData);
+            const spki = toBytes(keyData).slice();
+            const parsed = await Deno.core.ops.op_crypto_import_key_async("public", "spki", spki);
             const ringKey = spkiToRing(spki);
             const isEc = name === "ECDSA" || name === "ECDSA_P384";
             const curve = isEc && (algorithm?.namedCurve === "P-384" || name === "ECDSA_P384")
@@ -1031,19 +972,20 @@
             const kind = isEc ? (curve === "P-384" ? "ec384" : "ec") : "rsa";
             const algorithm_ = { name: isEc ? "ECDSA" : name, hash: { name: hashName } };
             if (isEc) algorithm_.namedCurve = curve;
-            else algorithm_.modulusLength = rsaModulusBits(ringKey);
+            else algorithm_.modulusLength = parsed.modulusLength;
             return new CryptoKey({
               type: "public",
               extractable: Boolean(extractable),
               algorithm: algorithm_,
               usages: Array.from(usages ?? []),
               _kind: kind,
-              _key: Buffer.from(ringKey),
-              _spki: Buffer.from(spki),
+              _key: ringKey,
+              _spki: spki,
               _jwk: spkiToJwk(spki, isEc),
             });
           }
           if (format === "pkcs8") {
+            const { der } = await Deno.core.ops.op_crypto_import_key_async("private", "pkcs8", toBytes(keyData));
             const isEc = name === "ECDSA" || name === "ECDSA_P384";
             const curve = isEc && (algorithm?.namedCurve === "P-384" || name === "ECDSA_P384")
               ? "P-384"
@@ -1057,19 +999,25 @@
               algorithm: algorithm_,
               usages: Array.from(usages ?? []),
               _kind: kind,
-              _pkcs8: toBytes(keyData),
-              _key: toBytes(keyData),
+              _pkcs8: der,
+              _key: der,
             });
           }
           if (format === "jwk") {
-            const { kind, key } = jwkToRing(keyData);
-            const isEc = kind === "ec" || kind === "ec384";
+            const jwk = { ...keyData };
+            const isEc = jwk.kty === "EC" && (jwk.crv === "P-256" || jwk.crv === "P-384");
+            if (jwk.kty !== "RSA" && !isEc) {
+              throw notImplemented(`crypto.subtle.importKey(${jwk.kty ?? "JWK"})`);
+            }
+            const { der, modulusLength } = await Deno.core.ops.op_crypto_import_jwk_async(jwk);
+            const kind = isEc ? (jwk.crv === "P-384" ? "ec384" : "ec") : "rsa";
+            const key = spkiToRing(der);
             const algorithm_ = {
               name: isEc ? "ECDSA" : (name === "RSA-PSS" ? "RSA-PSS" : "RSASSA-PKCS1-v1_5"),
               hash: { name: hashName },
             };
             if (isEc) algorithm_.namedCurve = kind === "ec384" ? "P-384" : "P-256";
-            else algorithm_.modulusLength = rsaModulusBits(key);
+            else algorithm_.modulusLength = modulusLength;
             return new CryptoKey({
               type: "public",
               extractable: Boolean(extractable),
@@ -1077,7 +1025,7 @@
               usages: Array.from(usages ?? []),
               _kind: kind,
               _key: key,
-              _jwk: { ...keyData },
+              _jwk: jwk,
             });
           }
           throw notImplemented(`crypto.subtle.importKey(${format})`);
@@ -1097,18 +1045,18 @@
               algorithm: { name, length },
               usages: Array.from(usages ?? []),
               _kind: "aes",
-              _key: Buffer.from(Deno.core.ops.op_crypto_random(length / 8)),
+              _key: wrapBytes(await Deno.core.ops.op_crypto_random_async(length / 8)),
             });
           }
           if (normalized !== "hmac") {
             throw notImplemented(`crypto.subtle.generateKey(${name})`);
           }
           const length = algorithm?.length ?? 256;
-          const key = Buffer.from(Deno.core.ops.op_crypto_random(Math.ceil(length / 8)));
+          const key = wrapBytes(await Deno.core.ops.op_crypto_random_async(Math.ceil(length / 8)));
           return new CryptoKey({
             type: "secret",
             extractable: Boolean(extractable),
-            algorithm: { name: "HMAC", length },
+            algorithm: { name: "HMAC", length, hash: { name: typeof algorithm === "string" ? "SHA-256" : hashNameOf(algorithm) } },
             usages: Array.from(usages ?? []),
             _key: key,
           });
@@ -1142,8 +1090,8 @@
               : key._kind === "ec384"
                 ? `ecdsa-p384-${digest}`
                 : `ecdsa-p256-${digest}`;
-            const signature = Deno.core.ops.op_crypto_sign(op, key._pkcs8, toBytes(data));
-            return signature.buffer.slice(signature.byteOffset, signature.byteOffset + signature.byteLength);
+            const signature = await Deno.core.ops.op_crypto_sign_async(op, key._pkcs8, toBytes(data));
+            return asArrayBuffer(signature);
           }
           if (key.type === "public") {
             throw notImplemented(`crypto.subtle.sign(${name})`);
@@ -1151,12 +1099,12 @@
           if (normalizeAlgorithm(name) !== "hmac") {
             throw notImplemented(`crypto.subtle.sign(${name})`);
           }
-          const signature = Deno.core.ops.op_crypto_hmac(
-            normalizeAlgorithm(hashNameOf(algorithm)),
+          const signature = await Deno.core.ops.op_crypto_hmac_async(
+            hmacHash(key, algorithm),
             key._key,
             toBytes(data),
           );
-          return signature.buffer.slice(signature.byteOffset, signature.byteOffset + signature.byteLength);
+          return asArrayBuffer(signature);
         },
 
         async verify(algorithm, key, signature, data) {
@@ -1166,7 +1114,7 @@
             if (op === undefined) {
               throw notImplemented(`crypto.subtle.verify(${name})`);
             }
-            return Deno.core.ops.op_crypto_verify(
+            return Deno.core.ops.op_crypto_verify_async(
               op,
               key._key,
               toBytes(signature),
@@ -1176,13 +1124,13 @@
           if (normalizeAlgorithm(name) !== "hmac") {
             throw notImplemented(`crypto.subtle.verify(${name})`);
           }
-          const hash = typeof algorithm === "string" ? "SHA-256" : algorithm.hash?.name ?? "SHA-256";
-          const expected = Deno.core.ops.op_crypto_hmac(
-            normalizeAlgorithm(hashNameOf(algorithm)),
+          const candidate = toBytes(signature).slice();
+          const expected = await Deno.core.ops.op_crypto_hmac_async(
+            hmacHash(key, algorithm),
             key._key,
             toBytes(data),
           );
-          return timingSafeEqual(expected, new Uint8Array(signature));
+          return candidate.byteLength === expected.byteLength && timingSafeEqual(expected, candidate);
         },
 
         async encrypt(algorithm, key, data) {
@@ -1199,16 +1147,16 @@
               throw notImplemented("crypto.subtle.encrypt(AES-GCM tagLength != 128)");
             }
             const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : new Uint8Array();
-            const out = Deno.core.ops.op_crypto_cipher(
+            const out = await Deno.core.ops.op_crypto_cipher_async(
               `aes-${bits}-gcm`, key._key, iv, aad, toBytes(data), 1, 0,
             );
-            return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+            return asArrayBuffer(out);
           }
           if (name === "aescbc") {
-            const out = Deno.core.ops.op_crypto_cipher(
+            const out = await Deno.core.ops.op_crypto_cipher_async(
               `aes-${bits}-cbc`, key._key, iv, new Uint8Array(), toBytes(data), 1, 1,
             );
-            return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+            return asArrayBuffer(out);
           }
           throw notImplemented(`crypto.subtle.encrypt(${name})`);
         },
@@ -1228,16 +1176,16 @@
                 throw notImplemented("crypto.subtle.decrypt(AES-GCM tagLength != 128)");
               }
               const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : new Uint8Array();
-              const out = Deno.core.ops.op_crypto_cipher(
+              const out = await Deno.core.ops.op_crypto_cipher_async(
                 `aes-${bits}-gcm`, key._key, iv, aad, toBytes(data), 0, 0,
               );
-              return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+              return asArrayBuffer(out);
             }
             if (name === "aescbc") {
-              const out = Deno.core.ops.op_crypto_cipher(
+              const out = await Deno.core.ops.op_crypto_cipher_async(
                 `aes-${bits}-cbc`, key._key, iv, new Uint8Array(), toBytes(data), 0, 1,
               );
-              return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+              return asArrayBuffer(out);
             }
           } catch (error) {
             throw opFailure(error);

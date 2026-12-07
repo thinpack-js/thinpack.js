@@ -17,7 +17,7 @@ use der::Decode as _;
 use der::Encode as _;
 use rand_core::RngCore as _;
 
-use super::join_error;
+use super::blocking;
 
 mod ec;
 mod jwk;
@@ -303,9 +303,7 @@ pub(super) fn op_crypto_generate_key_pair(
 pub(super) async fn op_crypto_generate_key_pair_async(
     #[serde] generation: KeyGeneration,
 ) -> Result<KeyPair, JsErrorBox> {
-    tokio::task::spawn_blocking(move || generate_key_pair(generation))
-        .await
-        .map_err(|error| join_error(&error))?
+    blocking(move || generate_key_pair(generation)).await
 }
 
 fn parse_private_pkcs8(der: &[u8]) -> Result<PrivateKey, JsErrorBox> {
@@ -451,6 +449,26 @@ pub(super) fn op_crypto_import_key(
     #[buffer] key: &[u8],
     #[buffer] passphrase: &[u8],
 ) -> Result<KeyData, JsErrorBox> {
+    import_key(kind, format, encoding, key, passphrase)
+}
+
+#[op2(async(lazy), fast)]
+#[serde]
+pub(super) async fn op_crypto_import_key_async(
+    #[string] kind: String,
+    #[string] encoding: String,
+    #[buffer(copy)] key: Vec<u8>,
+) -> Result<KeyData, JsErrorBox> {
+    blocking(move || import_key(&kind, "der", &encoding, &key, &[])).await
+}
+
+fn import_key(
+    kind: &str,
+    format: &str,
+    encoding: &str,
+    key: &[u8],
+    passphrase: &[u8],
+) -> Result<KeyData, JsErrorBox> {
     if kind == "private" {
         return KeyData::from_private(&read_private(format, encoding, key, passphrase)?);
     }
@@ -473,6 +491,14 @@ pub(super) fn op_crypto_import_jwk(
     #[serde] jwk: jwk::Jwk,
 ) -> Result<KeyData, JsErrorBox> {
     jwk::import(jwk, kind == "private")
+}
+
+#[op2(async(lazy))]
+#[serde]
+pub(super) async fn op_crypto_import_jwk_async(
+    #[serde] jwk: jwk::Jwk,
+) -> Result<KeyData, JsErrorBox> {
+    blocking(move || jwk::import(jwk, false)).await
 }
 
 #[op2]
@@ -693,9 +719,7 @@ pub(super) async fn op_crypto_diffie_hellman_async(
 ) -> Result<Box<[u8]>, JsErrorBox> {
     let private = private.to_vec();
     let public = public.to_vec();
-    tokio::task::spawn_blocking(move || derive_secret(&private, &public))
-        .await
-        .map_err(|error| join_error(&error))?
+    blocking(move || derive_secret(&private, &public)).await
 }
 
 fn coded_error(code: &str, message: &str) -> JsErrorBox {

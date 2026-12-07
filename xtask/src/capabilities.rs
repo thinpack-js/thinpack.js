@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ const MANIFEST: &str = "capabilities.toml";
 const TABLE: &str = "crates/thinpack-caps/src/table.rs";
 const REGISTRY: &str = "crates/thinpack-rt/src/registry_entries.rs";
 const RT_MANIFEST: &str = "crates/thinpack-rt/Cargo.toml";
+const BUILTINS_CRATE: &str = "thinpack-node-builtins";
 const FEATURES_BEGIN: &str = "# BEGIN GENERATED FEATURES";
 const FEATURES_END: &str = "# END GENERATED FEATURES";
 
@@ -18,10 +19,15 @@ fn repo_path(relative: &str) -> PathBuf {
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent capability flags"
+)]
 pub(crate) struct Module {
     pub name: String,
     pub krate: String,
     pub feature: String,
+    pub js_only: bool,
     pub builtins: Vec<String>,
     pub deps: Vec<String>,
     pub optional_deps: Vec<String>,
@@ -36,8 +42,13 @@ impl Module {
     fn new(name: String, entry: Entry) -> Self {
         let slug = name.replace('_', "-");
         Self {
-            krate: format!("thinpack-node-{slug}"),
+            krate: if entry.js_only {
+                BUILTINS_CRATE.to_owned()
+            } else {
+                format!("thinpack-node-{slug}")
+            },
             feature: format!("node-{slug}"),
+            js_only: entry.js_only,
             builtins: entry.builtins,
             deps: entry.deps,
             optional_deps: entry.optional_deps,
@@ -58,8 +69,11 @@ struct Manifest {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(clippy::struct_excessive_bools, reason = "independent manifest flags")]
 struct Entry {
     builtins: Vec<String>,
+    #[serde(default)]
+    js_only: bool,
     #[serde(default)]
     deps: Vec<String>,
     #[serde(default)]
@@ -168,6 +182,7 @@ fn validate(modules: &[Module], runtime_manifest: &str) -> Result<(), String> {
         .collect();
     let mut builtins = BTreeMap::new();
     let mut globals = BTreeMap::new();
+    let mut checked_dependencies = BTreeSet::new();
 
     for module in modules {
         if !is_module_name(&module.name) {
@@ -202,7 +217,18 @@ fn validate(modules: &[Module], runtime_manifest: &str) -> Result<(), String> {
             }
         }
         check_crate_dir(&module.krate)?;
-        check_optional_dependency(runtime_manifest, &module.krate)?;
+        if module.js_only {
+            let relative = format!("crates/node/builtins/src/{}/mod.rs", module.name);
+            if !repo_path(&relative).is_file() {
+                return Err(format!(
+                    "no source file {relative} for module `{}`",
+                    module.name
+                ));
+            }
+        }
+        if checked_dependencies.insert(module.krate.as_str()) {
+            check_optional_dependency(runtime_manifest, &module.krate)?;
+        }
     }
 
     for module in modules {
@@ -238,7 +264,9 @@ fn validate(modules: &[Module], runtime_manifest: &str) -> Result<(), String> {
                 ));
             }
             check_crate_dir(layer)?;
-            check_optional_dependency(runtime_manifest, layer)?;
+            if checked_dependencies.insert(layer.as_str()) {
+                check_optional_dependency(runtime_manifest, layer)?;
+            }
         }
     }
 
@@ -432,7 +460,10 @@ fn render_registry(ordered: &[&Module]) -> String {
     }
     for module in ordered {
         let symbol = module.name.to_ascii_uppercase();
-        let krate = module.krate.replace('-', "_");
+        let mut krate = module.krate.replace('-', "_");
+        if module.js_only {
+            let _ = write!(krate, "::{}", module.name);
+        }
         let action = if module.per_isolate { "extend" } else { "push" };
         let _ = writeln!(source, "    #[cfg(feature = {:?})]", module.feature);
         let _ = writeln!(
@@ -467,6 +498,10 @@ fn render_manifest(manifest: &str, modules: &[Module]) -> Result<String, String>
     let _ = writeln!(block, "node-all = [{}]", all.join(", "));
     for module in modules {
         let mut entries = vec![format!("\"dep:{}\"", module.krate)];
+        if module.js_only {
+            let slug = module.name.replace('_', "-");
+            entries.push(format!("\"{}/{slug}\"", module.krate));
+        }
         entries.extend(
             module
                 .deps
@@ -555,12 +590,46 @@ mod tests {
     #[test]
     fn manifest_features_pull_in_dependencies() {
         let manifest = "# BEGIN GENERATED FEATURES\n# END GENERATED FEATURES\n";
-        let modules = [module("buffer", &[]), module("stream", &["buffer"])];
+        let modules = [
+            Module::new(
+                "path".to_owned(),
+                Entry {
+                    builtins: vec!["path".to_owned()],
+                    js_only: true,
+                    deps: vec!["process".to_owned()],
+                    layers: vec!["thinpack-glob".to_owned()],
+                    ..Entry::default()
+                },
+            ),
+            module("process", &[]),
+        ];
         let rendered = render_manifest(manifest, &modules).expect("markers exist");
 
-        assert!(rendered.contains("node-stream = [\"dep:thinpack-node-stream\", \"node-buffer\"]"));
+        assert!(rendered.contains("node-process = [\"dep:thinpack-node-process\"]"));
+        assert!(rendered.contains(concat!(
+            "node-path = [\"dep:thinpack-node-builtins\", \"thinpack-node-builtins/path\", ",
+            "\"node-process\", \"dep:thinpack-glob\"]"
+        )));
         assert!(rendered.contains("default = [\"backend-quickjs\", \"node-all\"]"));
-        assert!(rendered.contains("node-all = [\"node-buffer\", \"node-stream\"]"));
+        assert!(rendered.contains("node-all = [\"node-path\", \"node-process\"]"));
+    }
+
+    #[test]
+    fn js_only_module_preserves_its_link_symbol() {
+        let module = Module::new(
+            "async_hooks".to_owned(),
+            Entry {
+                builtins: vec!["async_hooks".to_owned()],
+                js_only: true,
+                ..Entry::default()
+            },
+        );
+        let rendered = render_registry(&[&module]);
+
+        assert!(rendered.contains(concat!(
+            "THINPACK_LINK_MODULE_ASYNC_HOOKS: Some(\"async_hooks\")",
+            " => push thinpack_node_builtins::async_hooks,"
+        )));
     }
 
     #[test]

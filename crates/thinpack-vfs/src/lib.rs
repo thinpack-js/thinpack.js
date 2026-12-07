@@ -12,7 +12,7 @@ use thinpack_resolve::{FileSystem, Format};
 pub struct Vfs {
     payload: Arc<thinpack_pack::Pack>,
     files: BTreeMap<PathBuf, Range<usize>>,
-    directories: BTreeSet<PathBuf>,
+    children: BTreeMap<PathBuf, Vec<VirtualEntry>>,
     formats: BTreeMap<PathBuf, Format>,
 }
 
@@ -30,27 +30,10 @@ fn file_range(record: &thinpack_pack::FileRecord, blob_len: usize) -> Option<Ran
 }
 
 impl Vfs {
-    /// Builds a virtual file system over a payload copy.
-    ///
-    /// The runtime shares its payload instead; this keeps the constructor for
-    /// callers that only have a borrowed [`thinpack_pack::Pack`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`thinpack_pack::Error::Invalid`] when a file in the manifest lives
-    /// outside `/app` or is missing from the payload blob.
-    pub fn from_pack(pack: &thinpack_pack::Pack) -> Result<Self, thinpack_pack::Error> {
-        Self::from_shared(Arc::new(thinpack_pack::Pack {
-            manifest: pack.manifest.clone(),
-            blob: pack.blob.clone(),
-        }))
-    }
-
     /// Builds a virtual file system that indexes the shared payload in place.
     ///
     /// File records become ranges into the payload blob, so the runtime, its
-    /// workers and its hook isolate share one copy of every file instead of each
-    /// keeping its own.
+    /// workers and its hook isolate share the underlying bytes.
     ///
     /// # Errors
     ///
@@ -68,7 +51,7 @@ impl Vfs {
                     record.path
                 )));
             }
-            let range = file_range(record, pack.blob.len()).ok_or_else(|| {
+            let range = file_range(record, pack.blob_len()).ok_or_else(|| {
                 thinpack_pack::Error::Invalid(format!(
                     "{}: missing from the payload blob",
                     record.path
@@ -96,10 +79,39 @@ impl Vfs {
             formats.insert(path, record.format);
         }
 
+        let mut children: BTreeMap<_, BTreeMap<_, _>> = directories
+            .iter()
+            .map(|directory| (directory.clone(), BTreeMap::new()))
+            .collect();
+        for (path, is_dir) in files.keys().map(|path| (path, false)).chain(
+            directories
+                .iter()
+                .filter(|path| path.starts_with(ROOT))
+                .map(|path| (path, true)),
+        ) {
+            if let Some((parent, name)) = path.parent().zip(path.file_name())
+                && let Some(entries) = children.get_mut(parent)
+            {
+                entries.insert(name.to_string_lossy().into_owned(), is_dir);
+            }
+        }
+        let children = children
+            .into_iter()
+            .map(|(path, entries)| {
+                (
+                    path,
+                    entries
+                        .into_iter()
+                        .map(|(name, is_dir)| VirtualEntry { name, is_dir })
+                        .collect(),
+                )
+            })
+            .collect();
+
         Ok(Self {
             payload: pack,
             files,
-            directories,
+            children,
             formats,
         })
     }
@@ -137,7 +149,7 @@ impl Vfs {
                     resolved.push(name);
                     // A segment with more path behind it must be a directory;
                     // nothing below a file or an unpacked directory exists.
-                    if segments.peek().is_some() && !self.directories.contains(&resolved) {
+                    if segments.peek().is_some() && !self.children.contains_key(&resolved) {
                         return None;
                     }
                 }
@@ -148,12 +160,20 @@ impl Vfs {
         }
         Some(Cow::Owned(resolved))
     }
+
+    fn contents(&self, path: &Path) -> Option<Cow<'_, [u8]>> {
+        let range = self.files.get(self.key(path)?.as_ref())?;
+        self.payload.read_range(range.clone())
+    }
 }
 
 impl VirtualFiles for Vfs {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        let range = self.files.get(self.key(Path::new(path))?.as_ref())?;
-        Some(self.payload.blob[range.clone()].to_vec())
+        self.read_cow(path).map(Cow::into_owned)
+    }
+
+    fn read_cow(&self, path: &str) -> Option<Cow<'_, [u8]>> {
+        self.contents(Path::new(path))
     }
 
     fn stat(&self, path: &str) -> Option<VirtualStat> {
@@ -166,7 +186,7 @@ impl VirtualFiles for Vfs {
                 is_dir: false,
             });
         }
-        self.directories.contains(path).then_some(VirtualStat {
+        self.children.contains_key(path).then_some(VirtualStat {
             len: 0,
             is_file: false,
             is_dir: true,
@@ -174,55 +194,31 @@ impl VirtualFiles for Vfs {
     }
 
     fn entries(&self, path: &str) -> Option<Vec<VirtualEntry>> {
-        let directory = self.key(Path::new(path))?;
-        let directory = directory.as_ref();
-        if !self.directories.contains(directory) {
-            return None;
-        }
-        let mut entries: BTreeMap<String, bool> = BTreeMap::new();
-        for file in self.files.keys() {
-            if file.parent() == Some(directory)
-                && let Some(name) = file.file_name()
-            {
-                entries.insert(name.to_string_lossy().into_owned(), false);
-            }
-        }
-        for child in &self.directories {
-            if child.parent() == Some(directory)
-                && let Some(name) = child.file_name()
-                && child.starts_with(ROOT)
-            {
-                entries.insert(name.to_string_lossy().into_owned(), true);
-            }
-        }
-        Some(
-            entries
-                .into_iter()
-                .map(|(name, is_dir)| VirtualEntry { name, is_dir })
-                .collect(),
-        )
+        self.children
+            .get(self.key(Path::new(path))?.as_ref())
+            .cloned()
     }
 }
 
 impl FileSystem for Vfs {
     fn is_file(&self, path: &Path) -> bool {
-        self.files.contains_key(path)
+        self.key(path)
+            .is_some_and(|path| self.files.contains_key(path.as_ref()))
     }
 
     fn is_dir(&self, path: &Path) -> bool {
-        self.directories.contains(path)
+        self.key(path)
+            .is_some_and(|path| self.children.contains_key(path.as_ref()))
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        let range = self
-            .files
-            .get(path)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        Ok(self.payload.blob[range.clone()].to_vec())
+        self.contents(path)
+            .map(Cow::into_owned)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
     }
 
     fn format_override(&self, path: &Path) -> Option<Format> {
-        self.formats.get(path).copied()
+        self.formats.get(self.key(path)?.as_ref()).copied()
     }
 
     fn custom_conditions(&self) -> &[String] {

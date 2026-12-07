@@ -18,9 +18,9 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::Serialize;
 
-use crate::build;
+use crate::build::{self, profile};
 use thinpack_link::Platform;
-use thinpack_pack::{Backend, profile};
+use thinpack_pack::Backend;
 
 const USAGE: &str =
     "Usage: cargo xtask dist [--backend <quickjs|jsc>] [--target <triple>] [--out <dir>]";
@@ -109,7 +109,7 @@ fn value_of<'a>(
 fn dist(config: &Config) -> Result<(), String> {
     check_host(config)?;
     let target = thinpack_link::Target::parse(&config.target)
-        .filter(|target| target.supports(config.backend.name()))
+        .filter(|target| target.supports(config.backend))
         .ok_or_else(|| {
             format!(
                 "unsupported release target {}/{}",
@@ -208,7 +208,7 @@ fn kit_builder(config: &Config, platform: Platform, stage: &Path) -> Result<Comm
                 .arg(xtask);
             command
         }
-        Platform::GnuPe | Platform::Msvc => {
+        Platform::GnuPe => {
             return Err(
                 "build the Windows x64 release with scripts/link-kit/dist-windows.ps1".to_owned(),
             );
@@ -231,14 +231,20 @@ fn build(config: &Config) -> Result<PathBuf, String> {
     command.arg("--target-dir").arg(&target_dir);
     command.args(["--target", &config.target]);
     let release_flags = profile::rust_flags_for_target(&config.target);
-    let rustflags = profile::append(env::var("RUSTFLAGS").ok(), &release_flags);
-    if !rustflags.trim().is_empty() {
-        command.env("RUSTFLAGS", rustflags);
-    }
+    command.env(
+        "RUSTFLAGS",
+        profile::append(env::var("RUSTFLAGS").ok(), &release_flags),
+    );
     command.env(
         "CFLAGS",
         profile::append(env::var("CFLAGS").ok(), profile::C_FLAGS),
     );
+    if config.target == "x86_64-unknown-linux-gnu"
+        && env::var_os("CFLAGS_x86_64_unknown_linux_gnu").is_none()
+    {
+        // CFLAGS already supplies -Os. Suppress the Cargo config default for this build.
+        command.env("CFLAGS_x86_64_unknown_linux_gnu", "");
+    }
 
     let status = command
         .status()

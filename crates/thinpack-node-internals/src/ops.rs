@@ -12,7 +12,7 @@
 //! a Rust `String` cannot. The `QuickJS` `UTF-16` entry points normalise those to
 //! `U+FFFD`, which is not the same thing.
 //!
-//! The UTF-8 three take a `v8::Local<v8::String>` rather than `#[string]`: the
+//! The UTF-8 string writers take a `v8::Local<v8::String>` rather than `#[string]`: the
 //! argument conversion decodes the `QuickJS` `WTF-8` bytes as UTF-8, which turns
 //! one unpaired surrogate into three `U+FFFD`. `write_utf8_v2` replaces it once,
 //! and a replacement is three bytes, so the length `utf8_length` reports still
@@ -41,6 +41,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_base64_decode(),
     op_binding_base64_slice(),
     op_binding_compare(),
+    op_binding_errnos(),
     op_binding_get_own_non_index_properties(),
     op_binding_hex_decode(),
     op_binding_hex_slice(),
@@ -54,9 +55,9 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_string_length_utf8(),
     op_binding_swap(),
     op_binding_utf8_length(),
-    op_binding_utf8_units(),
     op_binding_utf8_slice(),
     op_binding_utf8_write(),
+    op_binding_utf8_write_into(),
     op_binding_signals(),
 ];
 
@@ -158,17 +159,42 @@ pub(crate) fn op_binding_utf8_write<'s>(
     )
 }
 
-/// Decodes `bytes[start..end]` as UTF-8, replacing each malformed sequence with
+/// Encodes into the destination and returns the UTF-16 units read and bytes written.
+#[op2]
+pub(crate) fn op_binding_utf8_write_into<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    #[buffer] target: &mut [u8],
+    value: v8::Local<'s, v8::String>,
+) -> v8::Local<'s, v8::Array> {
+    let mut read = 0;
+    let written = value.write_utf8_v2(
+        scope,
+        target,
+        v8::WriteFlags::kReplaceInvalidUtf8,
+        Some(&mut read),
+    );
+    let read = v8::Integer::new_from_unsigned(scope, read as u32);
+    let written = v8::Integer::new_from_unsigned(scope, written as u32);
+    v8::Array::new_with_elements(scope, &[read.into(), written.into()])
+}
+
+/// Decodes `bytes[start..end]` as UTF-8, replacing malformed sequences with
 /// U+FFFD the way `Buffer#toString` does.
 #[op2]
-#[string]
-pub(crate) fn op_binding_utf8_slice(
+pub(crate) fn op_binding_utf8_slice<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     #[buffer] bytes: &[u8],
     #[number] start: usize,
     #[number] end: usize,
-) -> String {
+) -> v8::Local<'s, v8::Value> {
     let (start, end) = clamp_range(bytes.len(), start, end);
-    String::from_utf8_lossy(&bytes[start..end]).into_owned()
+    let decoded = String::from_utf8_lossy(&bytes[start..end]);
+    if let Some(decoded) = v8::String::new(scope, &decoded) {
+        return decoded.into();
+    }
+    let message = v8::String::new(scope, "Invalid string length").expect("short string");
+    let error = v8::Exception::range_error(scope, message);
+    scope.throw_exception(error)
 }
 
 /// `Buffer.compare` ordering: the first differing byte decides, then the length.
@@ -195,33 +221,35 @@ pub(crate) fn op_binding_index_of(
     forward: bool,
 ) -> i32 {
     let step = step.max(1);
-    let last = last.min(haystack.len());
     let from = from.min(haystack.len());
-    if needle.is_empty() {
+    let Some((&first, rest)) = needle.split_first() else {
         return -1;
-    }
-
+    };
+    let matches = |window: &[u8]| window[0] == first && window[1..] == *rest;
     if forward {
-        let mut position = from;
-        while position <= last {
-            if haystack[position..].starts_with(needle) {
-                return position as i32;
-            }
-            position += step;
-        }
-        return -1;
+        let end = last.saturating_add(needle.len()).min(haystack.len());
+        return haystack.get(from..end).map_or(-1, |search| {
+            search
+                .windows(needle.len())
+                .step_by(step)
+                .position(matches)
+                .map_or(-1, |index| (from + index * step) as i32)
+        });
     }
 
-    let mut position = from;
-    loop {
-        if haystack[position..].starts_with(needle) {
-            return position as i32;
-        }
-        if position < step {
-            return -1;
-        }
-        position -= step;
-    }
+    let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
+        return -1;
+    };
+    let skipped_steps = from.saturating_sub(last_start).div_ceil(step);
+    let Some(start) = from.checked_sub(skipped_steps * step) else {
+        return -1;
+    };
+    haystack[..start + needle.len()]
+        .windows(needle.len())
+        .rev()
+        .step_by(step)
+        .position(matches)
+        .map_or(-1, |index| (start - index * step) as i32)
 }
 
 /// First position of `value` (a byte) at `from, from + 1, ..` below `last` when
@@ -281,10 +309,10 @@ pub(crate) fn op_binding_ascii_slice(
     #[number] end: usize,
 ) -> String {
     let (start, end) = clamp_range(bytes.len(), start, end);
-    bytes[start..end]
-        .iter()
-        .map(|byte| char::from(byte & 0x7f))
-        .collect()
+    let slice = &bytes[start..end];
+    let mut out = String::with_capacity(slice.len());
+    out.extend(slice.iter().map(|byte| char::from(byte & 0x7f)));
+    out
 }
 
 /// `Buffer#toString('latin1')`.
@@ -296,10 +324,10 @@ pub(crate) fn op_binding_latin1_slice(
     #[number] end: usize,
 ) -> String {
     let (start, end) = clamp_range(bytes.len(), start, end);
-    bytes[start..end]
-        .iter()
-        .map(|byte| char::from(*byte))
-        .collect()
+    let slice = &bytes[start..end];
+    let mut out = String::with_capacity(slice.len() * 2);
+    out.extend(slice.iter().map(|byte| char::from(*byte)));
+    out
 }
 
 /// `Buffer#toString('hex')`.
@@ -345,14 +373,6 @@ pub(crate) fn op_binding_is_latin1(#[string] value: &str) -> bool {
 #[op2(fast)]
 #[number]
 pub(crate) fn op_binding_string_length_utf8(#[buffer] bytes: &[u8]) -> usize {
-    String::from_utf8_lossy(bytes).encode_utf16().count()
-}
-
-/// UTF-16 length of a valid UTF-8 prefix, so `TextEncoder#encodeInto` can report
-/// how many code units it consumed.
-#[op2(fast)]
-#[number]
-pub(crate) fn op_binding_utf8_units(#[buffer] bytes: &[u8]) -> usize {
     String::from_utf8_lossy(bytes).encode_utf16().count()
 }
 
@@ -444,11 +464,7 @@ const fn base64_value(byte: u8) -> Option<u8> {
 #[op2]
 #[string]
 pub(crate) fn op_binding_signals() -> String {
-    signals()
-        .into_iter()
-        .map(|(name, number)| format!("{name}={number}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    format_constants(signals())
 }
 
 #[cfg(unix)]
@@ -511,4 +527,76 @@ fn signals() -> Vec<(&'static str, i32)> {
         ("SIGTERM", 15),
         ("SIGBREAK", 21),
     ]
+}
+
+macro_rules! errno_entries {
+    ($($name:ident $(= $windows:literal)?),* $(,)?) => {
+        [$((stringify!($name), {
+            #[cfg(unix)]
+            { libc::$name }
+            $(#[cfg(windows)]
+            { $windows })?
+        })),*]
+    };
+}
+
+/// The host's errno numbers, one `NAME=NUMBER` per line.
+#[op2]
+#[string]
+pub(crate) fn op_binding_errnos() -> String {
+    format_constants(errnos())
+}
+
+#[rustfmt::skip]
+fn errnos() -> Vec<(&'static str, i32)> {
+    // The explicit values are from Microsoft's Universal C Runtime.
+    let mut entries = Vec::from(errno_entries![
+        EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8,
+        EBADF = 9, ECHILD = 10, EAGAIN = 11, EWOULDBLOCK = 140, ENOMEM = 12, EACCES = 13,
+        EFAULT = 14, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21,
+        EINVAL = 22, ENFILE = 23, EMFILE = 24, ENOTTY = 25, ETXTBSY = 139, EFBIG = 27,
+        ENOSPC = 28, ESPIPE = 29, EROFS = 30, EMLINK = 31, EPIPE = 32, EDOM = 33, ERANGE = 34,
+        EDEADLK = 36, ENAMETOOLONG = 38, ENOLCK = 39, ENOSYS = 40, ENOTEMPTY = 41, ELOOP = 114,
+        ENOMSG = 122, EIDRM = 111, ENOSTR = 125, ENODATA = 120, ETIME = 137, ENOSR = 124,
+        ENOLINK = 121, EPROTO = 134, EBADMSG = 104, EOVERFLOW = 132, EILSEQ = 42, ENOTSOCK = 128,
+        EDESTADDRREQ = 109, EMSGSIZE = 115, EPROTOTYPE = 136, ENOPROTOOPT = 123,
+        EPROTONOSUPPORT = 135, EOPNOTSUPP = 130, ENOTSUP = 129, EAFNOSUPPORT = 102,
+        EADDRINUSE = 100, EADDRNOTAVAIL = 101, ENETDOWN = 116, ENETUNREACH = 118, ENETRESET = 117,
+        ECONNABORTED = 106, ECONNRESET = 108, ENOBUFS = 119, EISCONN = 113, ENOTCONN = 126,
+        ETIMEDOUT = 138, ECONNREFUSED = 107, EHOSTUNREACH = 110, EALREADY = 103,
+        EINPROGRESS = 112, ECANCELED = 105, EOWNERDEAD = 133, ENOTRECOVERABLE = 127,
+    ]);
+    extend_platform_errnos(&mut entries);
+    entries
+}
+
+#[rustfmt::skip]
+fn extend_platform_errnos(entries: &mut Vec<(&'static str, i32)>) {
+    #[cfg(unix)]
+    entries.extend(errno_entries![
+        ENOTBLK, EREMOTE, EMULTIHOP, EUSERS, ESOCKTNOSUPPORT, EPFNOSUPPORT, ESHUTDOWN,
+        ETOOMANYREFS, EHOSTDOWN, ESTALE, EDQUOT,
+    ]);
+    #[cfg(target_os = "linux")]
+    entries.extend(errno_entries![
+        ECHRNG, EL2NSYNC, EL3HLT, EL3RST, ELNRNG, EUNATCH, ENOCSI, EL2HLT, EBADE, EBADR, EXFULL,
+        ENOANO, EBADRQC, EBADSLT, EBFONT, ENONET, ENOPKG, EADV, ESRMNT, ECOMM, EDOTDOT, ENOTUNIQ,
+        EBADFD, EREMCHG, ELIBACC, ELIBBAD, ELIBSCN, ELIBMAX, ELIBEXEC, EUCLEAN, ENOTNAM, ENAVAIL,
+        EISNAM, EREMOTEIO, ENOMEDIUM, EMEDIUMTYPE, ENOKEY, EKEYEXPIRED, EKEYREVOKED, EKEYREJECTED,
+        ERFKILL, EHWPOISON,
+    ]);
+    #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+    entries.extend(errno_entries![EDEADLOCK, ERESTART, ESTRPIPE]);
+    #[cfg(target_vendor = "apple")]
+    entries.push(("EDEADLOCK", libc::EDEADLK));
+    #[cfg(windows)]
+    entries.push(("EDEADLOCK", 36));
+}
+
+fn format_constants(entries: Vec<(&'static str, i32)>) -> String {
+    entries
+        .into_iter()
+        .map(|(name, number)| format!("{name}={number}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
