@@ -2,20 +2,21 @@
 
 [English quick start](../README.md) · [简体中文](../README.zh-CN.md) · [Usage and runtime reference](reference.md)
 
-## Runtime template size
+## Runtime binary size
 
-Small profile, stripped, on Linux x86_64. `gzip -9` is the same file after maximum
-compression: the transfer size, not a format the runtime executes.
+These figures were recorded on Linux x86_64 with stripped small-profile templates.
+The gzip column reports compressed transfer size. The current size tooling
+measures gzip in-process with flate2 at its maximum compression level.
 
 | Backend | Core (no built-in modules) | All modules |
 | --- | ---: | ---: |
 | QuickJS | 5,451,616 B (5.20 MiB), gzip 2,323,704 B (2.22 MiB) | 12,169,792 B (11.61 MiB), gzip 5,776,622 B (5.51 MiB) |
 
-The table covers maintainer-built templates. The Node.js sources are embedded with
+The table covers maintainer-built runtime binaries. The Node.js sources are embedded with
 Brotli compression (`thinpack_js::js!`). Use `cargo xtask size <executable>...` to
 measure an existing release runtime or packed app.
 
-The app sizes below come from the pinned fixtures in `tests/apps/`. The Size workflow
+The pinned app fixtures live in `tests/apps/`. The Size workflow
 builds and checksums the same Debian 12 release archive as Release, unpacks it and measures
 the executables written by plain `thinpack pack`. It compares both raw and gzip bytes to
 `tests/apps/baseline.toml` and fails growth beyond 1%. To run it locally:

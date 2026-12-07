@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -29,13 +30,7 @@ fn op_sea_asset_keys(state: Rc<RefCell<OpState>>) -> String {
 }
 
 #[op2]
-#[arraybuffer]
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "op2 exposes instance state as `&mut OpState` or `Rc<RefCell<OpState>>`; these ops only read it"
-)]
-fn op_sea_asset(state: Rc<RefCell<OpState>>, #[string] key: &str) -> Vec<u8> {
-    let state = state.borrow();
-    let assets = state.borrow::<Assets>();
-    assets.get(key).unwrap_or(&[]).to_vec()
+#[buffer]
+fn op_sea_asset(state: &OpState, #[string] key: &str) -> Option<Vec<u8>> {
+    state.borrow::<Assets>().get(key).map(Cow::into_owned)
 }

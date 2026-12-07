@@ -7,13 +7,12 @@ license.workspace = true
 
 [dependencies]
 thinpack-js.workspace = true
-thinpack-node-internals = { workspace = true, features = ["net-address"] }
 deno_core.workspace = true
 thinpack-core = { workspace = true }
 deno_error.workspace = true
 tokio.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"
 thinpack-node-net.workspace = true

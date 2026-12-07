@@ -34,7 +34,9 @@ try {
   ninja.exe --version
 
   $target = 'x86_64-pc-windows-gnullvm'
-  $toolchain = "1.99.1-$target"
+  $toolchainConfig = Join-Path $PSScriptRoot '../../rust-toolchain.toml'
+  $channel = python.exe -B -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], ''rb''))[''toolchain''][''channel''])' $toolchainConfig
+  $toolchain = "$channel-$target"
   rustup toolchain install $toolchain --profile minimal --no-self-update
   $rust = rustup run $toolchain rustc -vV
   $rust | Out-Host

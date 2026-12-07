@@ -1,6 +1,6 @@
 [package]
 name = "thinpack-js"
-description = "compile-time brotli compression for the JavaScript embedded in the runtime"
+description = "compile-time minification and Brotli compression for embedded JavaScript"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,10 @@ proc-macro = true
 
 [dependencies]
 brotli = "9"
+swc_common = "=23.0.2"
+swc_ecma_ast = "=25.0.0"
+swc_ecma_codegen = "=28.0.2"
+swc_ecma_parser = { version = "=41.1.2", default-features = false, features = ["stacker"] }
 
 [lints]
 workspace = true

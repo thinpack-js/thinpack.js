@@ -10,11 +10,10 @@ name = "thinpack"
 path = "src/main.rs"
 
 [dependencies]
-thinpack-pack = { workspace = true }
+thinpack-pack = { workspace = true, features = ["encode"] }
 thinpack-analyze = { workspace = true }
 thinpack-resolve = { workspace = true }
 thinpack-caps = { workspace = true }
-brotli = "9"
 thinpack-link.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

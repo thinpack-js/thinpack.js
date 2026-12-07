@@ -255,8 +255,7 @@
 
   let childState = null;
 
-  // The child side of a channel. It runs before user code, from the startup hook the runtime
-  // calls once the module sources are installed.
+  // The child side adopts its channel during extension startup.
   const setup = () => {
     if (childState !== null) return childState;
 

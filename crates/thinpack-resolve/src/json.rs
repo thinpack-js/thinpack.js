@@ -1,4 +1,6 @@
-#[derive(Debug, PartialEq, Clone)]
+use std::borrow::Cow;
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Json {
     Null,
     Bool(bool),
@@ -42,31 +44,43 @@ impl Json {
     }
 }
 
-pub(crate) fn parse(text: &str) -> Result<Json, String> {
+pub(crate) fn parse(text: &str, keep_field: impl Fn(&str) -> bool) -> Result<Json, String> {
     let mut parser = Parser {
-        bytes: text.as_bytes(),
+        source: text,
         index: 0,
     };
-    let value = parser.value()?;
     parser.skip_whitespace();
-    if parser.index != parser.bytes.len() {
+    let value = if parser.peek() == Some(b'{') {
+        parser.object(true, keep_field)?
+    } else {
+        parser.value(true)?
+    };
+    parser.skip_whitespace();
+    if parser.index != text.len() {
         return Err(format!("trailing input at byte {}", parser.index));
     }
     Ok(value)
 }
 
 struct Parser<'a> {
-    bytes: &'a [u8],
+    source: &'a str,
     index: usize,
 }
 
-impl Parser<'_> {
-    fn value(&mut self) -> Result<Json, String> {
+impl<'a> Parser<'a> {
+    fn value(&mut self, keep: bool) -> Result<Json, String> {
         self.skip_whitespace();
         match self.peek() {
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
-            Some(b'"') => Ok(Json::Str(self.string()?)),
+            Some(b'{') => self.object(keep, |_| true),
+            Some(b'[') => self.array(keep),
+            Some(b'"') => {
+                let value = self.string(keep)?;
+                Ok(if keep {
+                    Json::Str(value.into_owned())
+                } else {
+                    Json::Null
+                })
+            }
             Some(b't') => self.literal("true", Json::Bool(true)),
             Some(b'f') => self.literal("false", Json::Bool(false)),
             Some(b'n') => self.literal("null", Json::Null),
@@ -76,7 +90,7 @@ impl Parser<'_> {
         }
     }
 
-    fn object(&mut self) -> Result<Json, String> {
+    fn object(&mut self, keep: bool, keep_field: impl Fn(&str) -> bool) -> Result<Json, String> {
         self.expect(b'{')?;
         let mut entries = Vec::new();
         self.skip_whitespace();
@@ -86,10 +100,14 @@ impl Parser<'_> {
         }
         loop {
             self.skip_whitespace();
-            let key = self.string()?;
+            let key = self.string(keep)?;
             self.skip_whitespace();
             self.expect(b':')?;
-            entries.push((key, self.value()?));
+            let keep_entry = keep && keep_field(&key);
+            let value = self.value(keep_entry)?;
+            if keep_entry {
+                entries.push((key.into_owned(), value));
+            }
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => self.index += 1,
@@ -102,7 +120,7 @@ impl Parser<'_> {
         }
     }
 
-    fn array(&mut self) -> Result<Json, String> {
+    fn array(&mut self, keep: bool) -> Result<Json, String> {
         self.expect(b'[')?;
         let mut items = Vec::new();
         self.skip_whitespace();
@@ -111,7 +129,10 @@ impl Parser<'_> {
             return Ok(Json::Array(items));
         }
         loop {
-            items.push(self.value()?);
+            let item = self.value(keep)?;
+            if keep {
+                items.push(item);
+            }
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => self.index += 1,
@@ -124,25 +145,37 @@ impl Parser<'_> {
         }
     }
 
-    fn string(&mut self) -> Result<String, String> {
+    fn string(&mut self, keep: bool) -> Result<Cow<'a, str>, String> {
         self.expect(b'"')?;
-        let mut out: Vec<u8> = Vec::new();
+        let (text, escaped) = self.string_fragment()?;
+        if !escaped {
+            return Ok(Cow::Borrowed(text));
+        }
+        let mut value = keep.then(|| text.to_owned());
         loop {
+            let character = self.escape()?;
+            let (text, escaped) = self.string_fragment()?;
+            if let Some(value) = &mut value {
+                value.push(character);
+                value.push_str(text);
+            }
+            if !escaped {
+                return Ok(value.map_or(Cow::Borrowed(""), Cow::Owned));
+            }
+        }
+    }
+
+    fn string_fragment(&mut self) -> Result<(&'a str, bool), String> {
+        let start = self.index;
+        loop {
+            let end = self.index;
             let byte = self
                 .next()
                 .ok_or_else(|| "unterminated string".to_owned())?;
             match byte {
-                b'"' => {
-                    return String::from_utf8(out)
-                        .map_err(|_| "string is not valid UTF-8".to_owned());
-                }
-                b'\\' => {
-                    let escaped = self.escape()?;
-                    let mut buffer = [0u8; 4];
-                    out.extend_from_slice(escaped.encode_utf8(&mut buffer).as_bytes());
-                }
+                b'"' | b'\\' => return Ok((&self.source[start..end], byte == b'\\')),
                 0x00..=0x1f => return Err("control character in string".to_owned()),
-                byte => out.push(byte),
+                _ => {}
             }
         }
     }
@@ -203,15 +236,14 @@ impl Parser<'_> {
         ) {
             self.index += 1;
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.index])
-            .map_err(|_| "invalid number".to_owned())?;
+        let text = &self.source[start..self.index];
         text.parse::<f64>()
             .map(Json::Number)
             .map_err(|error| format!("invalid number {text:?}: {error}"))
     }
 
     fn literal(&mut self, text: &str, value: Json) -> Result<Json, String> {
-        if self.bytes[self.index..].starts_with(text.as_bytes()) {
+        if self.source.as_bytes()[self.index..].starts_with(text.as_bytes()) {
             self.index += text.len();
             return Ok(value);
         }
@@ -238,7 +270,7 @@ impl Parser<'_> {
     }
 
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.index).copied()
+        self.source.as_bytes().get(self.index).copied()
     }
 
     fn next(&mut self) -> Option<u8> {
@@ -251,6 +283,10 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(text: &str) -> Result<Json, String> {
+        super::parse(text, |_| true)
+    }
 
     #[test]
     fn keeps_object_key_order() {
@@ -290,7 +326,7 @@ mod unicode_tests {
 
     #[test]
     fn keeps_non_ascii_strings() {
-        let value = parse(r#"{"main":"entrée.js"}"#).unwrap();
+        let value = parse(r#"{"main":"entrée.js"}"#, |_| true).unwrap();
         assert_eq!(value.get("main").and_then(Json::as_str), Some("entrée.js"));
     }
 }

@@ -5,11 +5,10 @@ use std::rc::Rc;
 use percent_encoding::percent_decode_str;
 
 use deno_core::{
-    Extension, JsRuntime, ModuleLoader, PollEventLoopOptions, RuntimeOptions, url::Url,
+    Extension, JsRuntime, ModuleLoader, OpState, PollEventLoopOptions, RuntimeOptions, url::Url,
 };
 
-use crate::worker::WorkerContext;
-use crate::{Assets, BuiltinSources, Error, Invocation, js_string_literal};
+use crate::{BuiltinSources, Error, js_string_literal};
 
 pub struct Runtime {
     inner: JsRuntime,
@@ -31,38 +30,42 @@ impl Runtime {
         builtins: BuiltinSources,
         module_loader: Rc<dyn ModuleLoader>,
     ) -> Result<Self, Error> {
+        Self::with_state_init(extensions, builtins, module_loader, |_| {})
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error when the engine cannot be initialised with the given
+    /// extensions and module loader.
+    pub fn with_state_init(
+        mut extensions: Vec<Extension>,
+        builtins: BuiltinSources,
+        module_loader: Rc<dyn ModuleLoader>,
+        init_state: impl FnOnce(&mut OpState) + 'static,
+    ) -> Result<Self, Error> {
+        extensions.insert(
+            0,
+            Extension {
+                name: "thinpack_state_seed",
+                op_state_fn: Some(Box::new(move |state| {
+                    state.put(builtins);
+                    init_state(state);
+                })),
+                ..Default::default()
+            },
+        );
         let inner = JsRuntime::try_new(RuntimeOptions {
             extensions,
             module_loader: Some(module_loader),
             shared_array_buffer_store: Some(crate::worker::shared_array_buffer_store()),
             ..Default::default()
         })?;
-        inner.op_state().borrow_mut().put(builtins);
         Ok(Self { inner })
     }
 
-    pub fn put_state<T: 'static>(&self, value: T) {
-        self.inner.op_state().borrow_mut().put(value);
-    }
-
-    /// # Errors
-    ///
-    /// Returns an error when the invocation script fails to execute.
-    pub fn install_invocation(&mut self, invocation: &Invocation) -> Result<(), Error> {
-        let script = format!(
-            "if (typeof process !== \"undefined\" && Array.isArray(process.argv)) {{\n  process.argv.splice(1, 0, {});\n}}",
-            js_string_literal(&invocation.0)
-        );
-        self.inner.execute_script("<invocation>", script)?;
-        Ok(())
-    }
-
-    pub fn install_assets(&self, assets: Assets) {
-        self.inner.op_state().borrow_mut().put(assets);
-    }
-
-    pub fn install_worker_context(&self, context: WorkerContext) {
-        self.inner.op_state().borrow_mut().put(context);
+    #[must_use]
+    pub fn into_inner(self) -> JsRuntime {
+        self.inner
     }
 
     /// # Errors

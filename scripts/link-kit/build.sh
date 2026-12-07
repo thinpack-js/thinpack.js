@@ -11,7 +11,8 @@ output=$(realpath "$1")
 export THINPACK_KIT_TARGET=$2 THINPACK_KIT_BACKEND=$3
 target=$2
 backend=$3
-toolchain=1.99.1
+toolchain=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+: "${toolchain:?rust-toolchain.toml must set a channel}"
 
 if [[ $backend != quickjs ]]; then
     echo "Expected the quickjs backend for $target, got $backend" >&2
@@ -44,8 +45,10 @@ export THINPACK_KIT_SYSROOT
 THINPACK_KIT_SYSROOT=$(rustc +"$toolchain" --print sysroot)
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/link-kit"
 export CFLAGS="-Os -fno-asynchronous-unwind-tables -fno-unwind-tables"
+export CXXFLAGS="$CFLAGS"
 if [[ $target == x86_64-unknown-linux-gnu ]]; then
-    export CFLAGS_x86_64_unknown_linux_gnu="$CFLAGS"
+    # CFLAGS already supplies -Os. Suppress the Cargo config default for this build.
+    export CFLAGS_x86_64_unknown_linux_gnu=""
 elif [[ $target == aarch64-unknown-linux-gnu ]]; then
     # Inline C atomics so libffi does not require static libgcc in the kit.
     CFLAGS+=" -mno-outline-atomics"

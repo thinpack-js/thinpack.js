@@ -1,9 +1,13 @@
 (() => {
-  try {
-    if (typeof Intl?.Segmenter !== "function") throw new Error("no Segmenter");
-    const probe = [...new Intl.Segmenter("en", { granularity: "grapheme" }).segment("ab")];
-    if (probe.length === 2 && probe[0]?.segment === "a") return;
-  } catch {
+  const Original = globalThis.Intl?.Segmenter;
+  if (typeof Original === "function") {
+    try {
+      const segments = new Original("en").segment("ab")[Symbol.iterator]();
+      if (segments.next().value?.segment === "a" &&
+          segments.next().value?.segment === "b" &&
+          segments.next().done) return;
+    } catch {
+    }
   }
 
   const isMark = (code) =>

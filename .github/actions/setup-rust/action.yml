@@ -1,0 +1,36 @@
+name: Set up Rust
+description: Install the pinned Rust toolchain and restore Cargo caches
+inputs:
+  registry-index:
+    description: Cache the sparse registry index and run Cargo offline on exact cache hits
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    # The pinned toolchain and components come from rust-toolchain.toml.
+    - uses: actions-rust-lang/setup-rust-toolchain@v2
+      with:
+        rustflags: ""
+        cache: false
+    - uses: Swatinem/rust-cache@v2
+      id: cache
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    # `Swatinem/rust-cache` stores `~/.cargo/registry` but prunes the sparse
+    # index entries of anything outside the dependency graph, so cargo
+    # revalidates the index over the network on every run: `Updating crates.io
+    # index` costs 2 s on a good runner and 131 s on a bad one, with nothing to
+    # compile behind it. Keep the index in a cache of its own, and when both it
+    # and the workspace cache match `Cargo.lock` exactly, keep cargo offline.
+    - uses: actions/cache@v6
+      if: inputs.registry-index == 'true'
+      id: index
+      with:
+        path: ~/.cargo/registry/index
+        key: cargo-index-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-index-${{ runner.os }}-
+    - name: Cargo offline while the caches match
+      if: inputs.registry-index == 'true'
+      shell: bash
+      run: echo "CARGO_NET_OFFLINE=${{ steps.index.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"

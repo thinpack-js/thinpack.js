@@ -2,14 +2,10 @@ use std::path::PathBuf;
 
 use thinpack_pack::Backend;
 
-pub(crate) const DEFAULT_BACKEND: Backend = Backend::QuickJs;
-
 #[derive(Default)]
 pub(crate) struct Options {
     pub entry: Option<PathBuf>,
     pub output: Option<PathBuf>,
-    pub template: Option<PathBuf>,
-    pub link_kit: Option<PathBuf>,
     pub assets: Vec<AssetInput>,
     pub with: Vec<String>,
     pub without: Vec<String>,
@@ -19,6 +15,15 @@ pub(crate) struct Options {
     pub allow_missing: Vec<String>,
     pub conditions: Vec<String>,
     pub list_capabilities: bool,
+    pub compression: CompressionLevel,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum CompressionLevel {
+    Fast,
+    #[default]
+    Balanced,
+    Max,
 }
 
 #[derive(Debug)]
@@ -40,7 +45,6 @@ pub(crate) struct Parsed {
 
 pub(crate) struct WarmOptions {
     pub packed: Option<PathBuf>,
-    pub template: Option<PathBuf>,
     pub help: bool,
 }
 
@@ -63,8 +67,6 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
             "-o" | "--output" if pack => {
                 options.output = Some(PathBuf::from(value(&mut args, &arg)?));
             }
-            "--template" => options.template = Some(PathBuf::from(value(&mut args, &arg)?)),
-            "--link-kit" if pack => options.link_kit = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--asset" if pack => options.assets.push(parse_asset(&value(&mut args, &arg)?)?),
             "--with" => options
                 .with
@@ -72,9 +74,22 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
             "--without" => options
                 .without
                 .extend(module_list(&value(&mut args, &arg)?, &arg)?),
-            "--allow-missing" => options
+            "--allow-missing" if pack => options
                 .allow_missing
                 .extend(module_list(&value(&mut args, &arg)?, &arg)?),
+            "--compression" if pack => {
+                let level = value(&mut args, &arg)?;
+                options.compression = match level.as_str() {
+                    "fast" => CompressionLevel::Fast,
+                    "balanced" => CompressionLevel::Balanced,
+                    "max" => CompressionLevel::Max,
+                    _ => {
+                        return Err(Usage(format!(
+                            "unknown compression level `{level}`; expected fast, balanced or max"
+                        )));
+                    }
+                };
+            }
             "--conditions" => options
                 .conditions
                 .extend(module_list(&value(&mut args, &arg)?, &arg)?),
@@ -86,7 +101,7 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
                     ))
                 })?);
             }
-            "--strict" if pack => options.strict = true,
+            "--strict" => options.strict = true,
             "--include" if pack => options.include.push(PathBuf::from(value(&mut args, &arg)?)),
             "--list-capabilities" if pack => options.list_capabilities = true,
             "-h" | "--help" => {
@@ -113,11 +128,6 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
     }
     options.conditions.sort_unstable();
     options.conditions.dedup();
-    if options.link_kit.is_some() && options.template.is_some() {
-        return Err(Usage(
-            "--link-kit cannot be combined with --template".into(),
-        ));
-    }
     Ok(Parsed {
         options,
         rest,
@@ -127,13 +137,10 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
 
 pub(crate) fn parse_warm_cache(args: Vec<String>) -> Result<WarmOptions, Usage> {
     let mut packed = None;
-    let mut template = None;
     let mut help = false;
-    let mut args = args.into_iter();
 
-    while let Some(arg) = args.next() {
+    for arg in args {
         match arg.as_str() {
-            "--template" => template = Some(PathBuf::from(value(&mut args, &arg)?)),
             "-h" | "--help" => help = true,
             other if other.starts_with('-') => {
                 return Err(Usage(format!("unknown option `{other}`")));
@@ -150,11 +157,7 @@ pub(crate) fn parse_warm_cache(args: Vec<String>) -> Result<WarmOptions, Usage> 
     if !help && packed.is_none() {
         return Err(Usage("missing packed executable".to_owned()));
     }
-    Ok(WarmOptions {
-        packed,
-        template,
-        help,
-    })
+    Ok(WarmOptions { packed, help })
 }
 
 fn parse_asset(value: &str) -> Result<AssetInput, Usage> {

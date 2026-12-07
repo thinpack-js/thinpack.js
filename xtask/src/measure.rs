@@ -1,23 +1,21 @@
 //! Measurement helpers shared by the size commands: the transfer size of an artifact and
 //! the unit its report prints.
 
+use std::fs::File;
+use std::io;
 use std::path::Path;
-use std::process::Command;
 
-/// The artifact's transfer size: `gzip -9` of the same bytes, not a format the runtime reads.
+use flate2::Compression;
+use flate2::write::GzEncoder;
+
+/// The artifact's transfer size at maximum gzip compression.
 pub(crate) fn gzip_size(binary: &Path) -> Result<u64, String> {
-    let output = Command::new("gzip")
-        .args(["-9", "-n", "-c"])
-        .arg(binary)
-        .output()
-        .map_err(|error| format!("gzip: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "gzip failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output.stdout.len() as u64)
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    let error = |error| format!("{}: {error}", binary.display());
+    let mut file = File::open(binary).map_err(error)?;
+    io::copy(&mut file, &mut encoder).map_err(error)?;
+    let compressed = encoder.finish().map_err(error)?;
+    Ok(compressed.len() as u64)
 }
 
 #[expect(

@@ -11,30 +11,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use oxc_allocator::Allocator;
 use oxc_ast::ast::ObjectPropertyKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, Expression, ImportExpression, ObjectExpression, Program,
     VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
-use oxc_parser::Parser;
 use oxc_semantic::Semantic;
-use oxc_span::SourceType;
-use thinpack_resolve::{FileSystem, Resolver, is_javascript};
+use thinpack_resolve::{Resolver, is_javascript};
 
 use crate::require;
 
+pub(crate) type Properties = BTreeMap<String, BTreeSet<String>>;
+
 /// The literal string properties of one module and its relative dependencies.
 #[derive(Default)]
-pub(super) struct Constants {
-    pub local: BTreeMap<String, BTreeSet<String>>,
-    pub specifiers: BTreeSet<String>,
+pub(crate) struct Constants {
+    pub(crate) local: Properties,
+    pub(crate) specifiers: BTreeSet<String>,
 }
 
 impl Constants {
     /// Collect object properties and relative module requests in `program`.
-    pub(super) fn collect(program: &Program<'_>, semantic: &Semantic<'_>) -> Self {
+    pub(crate) fn collect(program: &Program<'_>, semantic: &Semantic<'_>) -> Self {
         if semantic.scoping().root_scope_flags().contains_direct_eval() {
             return Self::default();
         }
@@ -127,39 +126,26 @@ fn literal(expression: &Expression<'_>) -> Option<String> {
     }
 }
 
-/// The literal string properties a JavaScript module defines in object
-/// literals. A missing, unreadable, or unparsable file contributes nothing.
-pub(super) fn read(path: &Path, fs: &dyn FileSystem) -> BTreeMap<String, BTreeSet<String>> {
-    let Ok(bytes) = fs.read(path) else {
-        return BTreeMap::new();
-    };
-    let Ok(source) = String::from_utf8(bytes) else {
-        return BTreeMap::new();
-    };
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_default();
-    let parsed = Parser::new(&allocator, &source, source_type).parse();
-    if !parsed.diagnostics.is_empty() {
-        return BTreeMap::new();
-    }
-    let mut collector = Properties::default();
-    collector.visit_program(&parsed.program);
+/// The literal string properties a JavaScript module defines in object literals.
+pub(crate) fn read(program: &Program<'_>) -> Properties {
+    let mut collector = PropertyCollector::default();
+    collector.visit_program(program);
     collector.values
 }
 
 #[derive(Default)]
-struct Properties {
-    values: BTreeMap<String, BTreeSet<String>>,
+struct PropertyCollector {
+    values: Properties,
 }
 
-impl<'a> VisitJs<'a> for Properties {
+impl<'a> VisitJs<'a> for PropertyCollector {
     fn visit_object_expression(&mut self, object: &ObjectExpression<'a>) {
         collect_object(object, &mut self.values);
         walk_js::walk_object_expression(self, object);
     }
 }
 
-fn collect_object(object: &ObjectExpression<'_>, values: &mut BTreeMap<String, BTreeSet<String>>) {
+fn collect_object(object: &ObjectExpression<'_>, values: &mut Properties) {
     if !require::plain_object_expression(object) {
         return;
     }
@@ -176,17 +162,16 @@ fn collect_object(object: &ObjectExpression<'_>, values: &mut BTreeMap<String, B
 }
 
 /// Resolve a relative dependency to a JavaScript file in the same payload.
-pub(super) fn dependency_file(
+pub(crate) fn dependency_file(
     specifier: &str,
     from: &Path,
-    fs: &dyn FileSystem,
     resolver: &Resolver<'_>,
 ) -> Option<PathBuf> {
     if !specifier.starts_with('.') {
         return None;
     }
     let path = resolver.resolve_path(specifier, from).ok()?;
-    (is_javascript(&path) && fs.is_file(&path)).then_some(path)
+    is_javascript(&path).then_some(path)
 }
 
 /// Whether a member-derived specifier names a module this pack can carry.

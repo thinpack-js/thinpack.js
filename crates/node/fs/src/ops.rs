@@ -19,7 +19,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -32,33 +32,46 @@ use deno_error::JsErrorBox;
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_fs_open(),
+    op_fs_open_async(),
     op_fs_close(),
     op_fs_read(),
+    op_fs_read_async(),
     op_fs_read_all_utf8(),
     op_fs_read_file_async(),
     op_fs_read_fd_async(),
     op_fs_write_file_async(),
     op_fs_write(),
+    op_fs_write_async(),
     op_fs_write_all_utf8(),
     op_fs_fsync(),
+    op_fs_fsync_async(),
     op_fs_fdatasync(),
+    op_fs_fdatasync_async(),
     op_fs_ftruncate(),
     op_fs_fstat(),
+    op_fs_fstat_async(),
     op_fs_stat(),
+    op_fs_stat_async(),
     op_fs_lstat(),
+    op_fs_lstat_async(),
     op_fs_readdir(),
+    op_fs_readdir_async(),
     op_fs_mkdir(),
+    op_fs_mkdir_async(),
     op_fs_rmdir(),
     op_fs_rm(),
+    op_fs_rm_async(),
     op_fs_unlink(),
     op_fs_rename(),
     op_fs_copy_file(),
+    op_fs_copy_file_async(),
     op_fs_chmod(),
     op_fs_utimes(),
     op_fs_readlink(),
     op_fs_symlink(),
     op_fs_mkdtemp(),
     op_fs_realpath(),
+    op_fs_realpath_async(),
     op_fs_access(),
     op_fs_exists(),
     op_fs_link(),
@@ -70,9 +83,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_fs_futimes(),
     op_fs_lutimes(),
     op_fs_watch_start(),
-    op_fs_watch_take(),
     op_fs_watch_wait(),
-    op_fs_watch_wake(),
     op_fs_watch_close(),
 ];
 
@@ -401,17 +412,45 @@ fn op_fs_open(
     flags: i32,
     mode: u32,
 ) -> Result<i32, JsErrorBox> {
-    if let Some(mount) = mount(state)
-        && mount.stat(path).is_some()
-    {
-        let readonly =
-            flags & O_ACCMODE == 0 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0;
-        if !readonly {
-            return Err(errno_error(EROFS));
-        }
-        return mount.open(path).ok_or_else(|| errno_error(EIO));
+    if let Some(fd) = open_virtual(state, path, flags) {
+        return fd;
     }
-    let file = open(path, flags, mode).map_err(fs_error)?;
+    into_fd(open(path, flags, mode).map_err(fs_error)?)
+}
+
+fn open_virtual(state: &OpState, path: &str, flags: i32) -> Option<Result<RawFd, JsErrorBox>> {
+    let mount = mount(state)?;
+    mount.stat(path)?;
+    let readonly = flags & O_ACCMODE == 0 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0;
+    Some(if readonly {
+        mount.open(path).ok_or_else(|| errno_error(EIO))
+    } else {
+        Err(errno_error(EROFS))
+    })
+}
+
+#[op2(async(lazy), fast)]
+async fn op_fs_open_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    flags: i32,
+    mode: u32,
+) -> Result<RawFd, JsErrorBox> {
+    if let Some(fd) = open_virtual(&state.borrow(), &path, flags) {
+        return fd;
+    }
+    let file = blocking(move || open(&path, flags, mode).map_err(fs_error)).await?;
+    into_fd(file)
+}
+
+#[cfg_attr(
+    unix,
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "converting a Windows handle to a CRT descriptor can fail"
+    )
+)]
+fn into_fd(file: File) -> Result<RawFd, JsErrorBox> {
     #[cfg(unix)]
     {
         Ok(ManuallyDrop::new(file).as_raw_fd())
@@ -460,18 +499,54 @@ fn op_fs_read(
     position: f64,
 ) -> Result<u32, JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
-        return mount(state)
-            .and_then(|mount| mount.read_at(fd, buffer, position))
-            .map(byte_count)
-            .ok_or_else(|| errno_error(EIO));
+        return read_virtual(state, fd, buffer, position);
     }
-    let file = borrowed(fd);
+    read_fd(&borrowed(fd), buffer, position)
+}
+
+fn read_virtual(
+    state: &OpState,
+    fd: RawFd,
+    buffer: &mut [u8],
+    position: f64,
+) -> Result<u32, JsErrorBox> {
+    mount(state)
+        .and_then(|mount| mount.read_at(fd, buffer, position))
+        .map(byte_count)
+        .ok_or_else(|| errno_error(EIO))
+}
+
+fn read_fd(mut file: &File, buffer: &mut [u8], position: f64) -> Result<u32, JsErrorBox> {
     let read = if position < 0.0 {
-        (&*file).read(buffer)
+        file.read(buffer)
     } else {
-        read_at(&file, buffer, file_offset(position))
+        read_at(file, buffer, file_offset(position))
     };
     read.map(byte_count).map_err(fs_error)
+}
+
+#[op2(async(lazy))]
+#[buffer]
+async fn op_fs_read_async(
+    state: Rc<RefCell<OpState>>,
+    fd: RawFd,
+    length: u32,
+    position: f64,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    let mut buffer = vec![0; length as usize];
+    let read = if VirtualMount::is_virtual_fd(fd) {
+        read_virtual(&state.borrow(), fd, &mut buffer, position)?
+    } else {
+        let file = borrowed(fd).try_clone().map_err(fs_error)?;
+        return blocking(move || {
+            let read = read_fd(&file, &mut buffer, position)?;
+            buffer.truncate(read as usize);
+            Ok(buffer.into_boxed_slice())
+        })
+        .await;
+    };
+    buffer.truncate(read as usize);
+    Ok(buffer.into_boxed_slice())
 }
 
 #[op2]
@@ -502,27 +577,36 @@ async fn op_fs_read_file_async(
     if let Some(contents) = virtual_contents {
         return Ok(contents.into_boxed_slice());
     }
-    tokio::task::spawn_blocking(move || -> Result<Box<[u8]>, JsErrorBox> {
+    blocking(move || {
         let file = open(&path, flags, 0o666).map_err(fs_error)?;
-        let mut bytes = Vec::new();
+        let length = file.metadata().map_err(fs_error)?.len();
+        let capacity = usize::try_from(length).map_err(|_| errno_error(EFBIG))?;
+        let mut bytes = Vec::with_capacity(capacity);
         (&file).read_to_end(&mut bytes).map_err(fs_error)?;
         Ok(bytes.into_boxed_slice())
     })
     .await
-    .map_err(|_| errno_error(EIO))?
 }
 
 #[op2(async(lazy))]
 #[buffer]
-async fn op_fs_read_fd_async(fd: RawFd) -> Result<Box<[u8]>, JsErrorBox> {
+async fn op_fs_read_fd_async(
+    state: Rc<RefCell<OpState>>,
+    fd: RawFd,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return mount(&state.borrow())
+            .and_then(|mount| mount.read_to_end(fd))
+            .map(Vec::into_boxed_slice)
+            .ok_or_else(|| errno_error(EIO));
+    }
     let file = borrowed(fd).try_clone().map_err(fs_error)?;
-    tokio::task::spawn_blocking(move || -> Result<Box<[u8]>, JsErrorBox> {
+    blocking(move || {
         let mut bytes = Vec::new();
         (&file).read_to_end(&mut bytes).map_err(fs_error)?;
         Ok(bytes.into_boxed_slice())
     })
     .await
-    .map_err(|_| errno_error(EIO))?
 }
 
 #[op2(async(lazy))]
@@ -543,12 +627,11 @@ async fn op_fs_write_file_async(
         return Err(errno_error(EROFS));
     }
     let data = data.to_vec();
-    tokio::task::spawn_blocking(move || -> Result<(), JsErrorBox> {
+    blocking(move || {
         let file = open(&path, flags, mode).map_err(fs_error)?;
         (&file).write_all(&data).map_err(fs_error)
     })
     .await
-    .map_err(|_| errno_error(EIO))?
 }
 
 #[op2]
@@ -556,11 +639,27 @@ fn op_fs_write(fd: RawFd, #[buffer] buffer: &[u8], position: f64) -> Result<u32,
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(EROFS));
     }
-    let file = borrowed(fd);
+    write_fd(&borrowed(fd), buffer, position)
+}
+
+#[op2(async(lazy))]
+async fn op_fs_write_async(
+    fd: RawFd,
+    #[buffer(copy)] buffer: Vec<u8>,
+    position: f64,
+) -> Result<u32, JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Err(errno_error(EROFS));
+    }
+    let file = borrowed(fd).try_clone().map_err(fs_error)?;
+    blocking(move || write_fd(&file, &buffer, position)).await
+}
+
+fn write_fd(mut file: &File, buffer: &[u8], position: f64) -> Result<u32, JsErrorBox> {
     let written = if position < 0.0 {
-        (&*file).write(buffer)
+        file.write(buffer)
     } else {
-        write_at(&file, buffer, file_offset(position))
+        write_at(file, buffer, file_offset(position))
     };
     written.map(byte_count).map_err(fs_error)
 }
@@ -590,6 +689,24 @@ fn op_fs_fdatasync(fd: RawFd) -> Result<(), JsErrorBox> {
     borrowed(fd).sync_data().map_err(fs_error)
 }
 
+#[op2(async(lazy))]
+async fn op_fs_fsync_async(fd: RawFd) -> Result<(), JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Ok(());
+    }
+    let file = borrowed(fd).try_clone().map_err(fs_error)?;
+    blocking(move || file.sync_all().map_err(fs_error)).await
+}
+
+#[op2(async(lazy))]
+async fn op_fs_fdatasync_async(fd: RawFd) -> Result<(), JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Ok(());
+    }
+    let file = borrowed(fd).try_clone().map_err(fs_error)?;
+    blocking(move || file.sync_data().map_err(fs_error)).await
+}
+
 #[op2]
 fn op_fs_ftruncate(fd: RawFd, length: f64) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
@@ -604,19 +721,36 @@ fn op_fs_ftruncate(fd: RawFd, length: f64) -> Result<(), JsErrorBox> {
 #[string]
 fn op_fs_fstat(state: &OpState, fd: RawFd) -> Result<String, JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
-        let len = mount(state)
-            .and_then(|mount| mount.len(fd))
-            .ok_or_else(|| errno_error(EIO))?;
-        return Ok(virtual_mount::encode_stat(&thinpack_core::VirtualStat {
-            len,
-            is_file: true,
-            is_dir: false,
-        }));
+        return stat_virtual_fd(state, fd);
     }
-    borrowed(fd)
-        .metadata()
+    file_stats(&borrowed(fd))
+}
+
+fn stat_virtual_fd(state: &OpState, fd: RawFd) -> Result<String, JsErrorBox> {
+    let len = mount(state)
+        .and_then(|mount| mount.len(fd))
+        .ok_or_else(|| errno_error(EIO))?;
+    Ok(virtual_mount::encode_stat(&thinpack_core::VirtualStat {
+        len,
+        is_file: true,
+        is_dir: false,
+    }))
+}
+
+fn file_stats(file: &File) -> Result<String, JsErrorBox> {
+    file.metadata()
         .map(|metadata| encode_stats(&metadata))
         .map_err(fs_error)
+}
+
+#[op2(async(lazy))]
+#[string]
+async fn op_fs_fstat_async(state: Rc<RefCell<OpState>>, fd: RawFd) -> Result<String, JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return stat_virtual_fd(&state.borrow(), fd);
+    }
+    let file = borrowed(fd).try_clone().map_err(fs_error)?;
+    blocking(move || file_stats(&file)).await
 }
 
 #[op2]
@@ -625,9 +759,7 @@ fn op_fs_stat(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBo
     if let Some(stat) = mount(state).and_then(|mount| mount.stat(path)) {
         return Ok(virtual_mount::encode_stat(&stat));
     }
-    std::fs::metadata(path)
-        .map(|metadata| encode_stats(&metadata))
-        .map_err(fs_error)
+    stat_path(path, true)
 }
 
 #[op2]
@@ -636,9 +768,47 @@ fn op_fs_lstat(state: &OpState, #[string] path: &str) -> Result<String, JsErrorB
     if let Some(stat) = mount(state).and_then(|mount| mount.stat(path)) {
         return Ok(virtual_mount::encode_stat(&stat));
     }
-    std::fs::symlink_metadata(path)
+    stat_path(path, false)
+}
+
+fn stat_path(path: &str, follow_links: bool) -> Result<String, JsErrorBox> {
+    let metadata = if follow_links {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    };
+    metadata
         .map(|metadata| encode_stats(&metadata))
         .map_err(fs_error)
+}
+
+async fn stat_async(
+    state: &Rc<RefCell<OpState>>,
+    path: String,
+    follow_links: bool,
+) -> Result<String, JsErrorBox> {
+    if let Some(stat) = mount(&state.borrow()).and_then(|mount| mount.stat(&path)) {
+        return Ok(virtual_mount::encode_stat(&stat));
+    }
+    blocking(move || stat_path(&path, follow_links)).await
+}
+
+#[op2(async(lazy), fast)]
+#[string]
+async fn op_fs_stat_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<String, JsErrorBox> {
+    stat_async(&state, path, true).await
+}
+
+#[op2(async(lazy), fast)]
+#[string]
+async fn op_fs_lstat_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<String, JsErrorBox> {
+    stat_async(&state, path, false).await
 }
 
 #[op2]
@@ -651,6 +821,23 @@ fn op_fs_readdir(
     if let Some(entries) = mount(state).and_then(|mount| mount.entries(path)) {
         return Ok(virtual_mount::encode_entries(&entries, with_types));
     }
+    read_directory(path, with_types)
+}
+
+#[op2(async(lazy), fast)]
+#[string]
+async fn op_fs_readdir_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    with_types: bool,
+) -> Result<String, JsErrorBox> {
+    if let Some(entries) = mount(&state.borrow()).and_then(|mount| mount.entries(&path)) {
+        return Ok(virtual_mount::encode_entries(&entries, with_types));
+    }
+    blocking(move || read_directory(&path, with_types)).await
+}
+
+fn read_directory(path: &str, with_types: bool) -> Result<String, JsErrorBox> {
     let directory = std::fs::read_dir(path).map_err(fs_error)?;
     let mut entries: Vec<(String, Option<String>)> = Vec::new();
     for entry in directory {
@@ -681,6 +868,28 @@ fn op_fs_readdir(
 #[op2]
 #[string]
 fn op_fs_mkdir(#[string] path: &str, mode: u32, recursive: bool) -> Result<String, JsErrorBox> {
+    mkdir(path, mode, recursive)
+}
+
+#[op2(async(lazy), fast)]
+#[string]
+async fn op_fs_mkdir_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    mode: u32,
+    recursive: bool,
+) -> Result<String, JsErrorBox> {
+    if let Some(entry) = mount(&state.borrow()).and_then(|mount| mount.stat(&path)) {
+        return if recursive && entry.is_dir {
+            Ok(String::new())
+        } else {
+            Err(errno_error(EEXIST))
+        };
+    }
+    blocking(move || mkdir(&path, mode, recursive)).await
+}
+
+fn mkdir(path: &str, mode: u32, recursive: bool) -> Result<String, JsErrorBox> {
     if recursive {
         return make_directory(path, mode);
     }
@@ -697,6 +906,22 @@ fn op_fs_rmdir(#[string] path: &str) -> Result<(), JsErrorBox> {
 
 #[op2(nofast)]
 fn op_fs_rm(#[string] path: &str, recursive: bool) -> Result<(), JsErrorBox> {
+    remove(path, recursive)
+}
+
+#[op2(async(lazy), fast)]
+async fn op_fs_rm_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    recursive: bool,
+) -> Result<(), JsErrorBox> {
+    if mount(&state.borrow()).is_some_and(|mount| mount.stat(&path).is_some()) {
+        return Err(errno_error(EROFS));
+    }
+    blocking(move || remove(&path, recursive)).await
+}
+
+fn remove(path: &str, recursive: bool) -> Result<(), JsErrorBox> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -729,10 +954,47 @@ fn op_fs_copy_file(
     #[string] destination: &str,
     mode: u32,
 ) -> Result<(), JsErrorBox> {
+    copy_file(source, destination, mode, None)
+}
+
+#[op2(async(lazy), fast)]
+async fn op_fs_copy_file_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] source: String,
+    #[string] destination: String,
+    mode: u32,
+) -> Result<(), JsErrorBox> {
+    let virtual_contents = {
+        let state = state.borrow();
+        if let Some(mount) = mount(&state) {
+            if mount.stat(&destination).is_some() {
+                return Err(errno_error(EROFS));
+            }
+            mount.read(&source)
+        } else {
+            None
+        }
+    };
+    blocking(move || copy_file(&source, &destination, mode, virtual_contents)).await
+}
+
+fn copy_file(
+    source: &str,
+    destination: &str,
+    mode: u32,
+    virtual_contents: Option<Vec<u8>>,
+) -> Result<(), JsErrorBox> {
     if mode & COPYFILE_FICLONE_FORCE != 0 {
         return Err(errno_error(ENOTSUP));
     }
-    let mut source = File::open(source).map_err(fs_error)?;
+    if let Some(contents) = virtual_contents {
+        copy_to(contents.as_slice(), destination, mode)
+    } else {
+        copy_to(File::open(source).map_err(fs_error)?, destination, mode)
+    }
+}
+
+fn copy_to(mut source: impl Read, destination: &str, mode: u32) -> Result<(), JsErrorBox> {
     let mut options = OpenOptions::new();
     options.write(true);
     if mode & COPYFILE_EXCL != 0 {
@@ -838,6 +1100,22 @@ fn op_fs_realpath(state: &OpState, #[string] path: &str) -> Result<String, JsErr
     if mount(state).is_some_and(|mount| mount.stat(path).is_some()) {
         return Ok(path.to_owned());
     }
+    realpath(path)
+}
+
+#[op2(async(lazy), fast)]
+#[string]
+async fn op_fs_realpath_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<String, JsErrorBox> {
+    if mount(&state.borrow()).is_some_and(|mount| mount.stat(&path).is_some()) {
+        return Ok(path);
+    }
+    blocking(move || realpath(&path)).await
+}
+
+fn realpath(path: &str) -> Result<String, JsErrorBox> {
     std::fs::canonicalize(path)
         .map(host_path)
         .map(|resolved: PathBuf| resolved.to_string_lossy().into_owned())
@@ -1113,26 +1391,47 @@ fn op_fs_lutimes(#[string] path: &str, atime: f64, mtime: f64) -> Result<(), JsE
     std::fs::set_times_nofollow(path, file_times(atime, mtime)?).map_err(fs_error)
 }
 
+async fn blocking<T: Send + 'static>(
+    run: impl FnOnce() -> Result<T, JsErrorBox> + Send + 'static,
+) -> Result<T, JsErrorBox> {
+    tokio::task::spawn_blocking(run)
+        .await
+        .map_err(|_| errno_error(EIO))?
+}
+
 struct Watch {
     events: Arc<Mutex<Vec<String>>>,
     notify: Arc<tokio::sync::Notify>,
     closed: Arc<AtomicBool>,
-    wake: Arc<AtomicBool>,
     _watcher: notify::RecommendedWatcher,
 }
 
-fn watch_registry() -> &'static Mutex<HashMap<u32, Watch>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<u32, Watch>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
 }
+
+#[derive(Default)]
+pub(crate) struct WatchRegistry(Mutex<HashMap<u32, Watch>>);
 
 static WATCHES: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
 
 #[op2(fast)]
-fn op_fs_watch_start(#[string] path: &str, recursive: bool) -> Result<u32, JsErrorBox> {
+fn op_fs_watch_start(
+    state: &OpState,
+    #[string] path: &str,
+    recursive: bool,
+) -> Result<u32, JsErrorBox> {
     let watch = start_watch(path, recursive)?;
     let id = WATCHES.next();
-    watch_registry().lock().unwrap().insert(id, watch);
+    state
+        .borrow::<Arc<WatchRegistry>>()
+        .0
+        .lock()
+        .unwrap()
+        .insert(id, watch);
     Ok(id)
 }
 
@@ -1184,7 +1483,6 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
         events,
         notify,
         closed: Arc::new(AtomicBool::new(false)),
-        wake: Arc::new(AtomicBool::new(false)),
         _watcher: watcher,
     })
 }
@@ -1227,23 +1525,12 @@ fn take_events(events: &Mutex<Vec<String>>) -> Option<String> {
     Some(std::mem::take(&mut *events).join("\0"))
 }
 
-#[op2]
-#[string]
-fn op_fs_watch_take(#[smi] id: u32) -> String {
-    let registry = watch_registry().lock().unwrap();
-    let Some(watch) = registry.get(&id) else {
-        return String::new();
-    };
-    take_events(&watch.events).unwrap_or_default()
-}
-
-/// Wait for the watcher's next batch. A close or a `wake` (the JS side switching
-/// between the referenced async wait and the unref'd timer) returns an empty string.
 #[op2(async(lazy), fast)]
 #[string]
-async fn op_fs_watch_wait(#[smi] id: u32) -> String {
-    let (events, notify, closed, wake) = {
-        let registry = watch_registry().lock().unwrap();
+async fn op_fs_watch_wait(state: Rc<RefCell<OpState>>, #[smi] id: u32) -> String {
+    let (events, notify, closed) = {
+        let state = state.borrow();
+        let registry = state.borrow::<Arc<WatchRegistry>>().0.lock().unwrap();
         let Some(watch) = registry.get(&id) else {
             return String::new();
         };
@@ -1251,14 +1538,13 @@ async fn op_fs_watch_wait(#[smi] id: u32) -> String {
             Arc::clone(&watch.events),
             Arc::clone(&watch.notify),
             Arc::clone(&watch.closed),
-            Arc::clone(&watch.wake),
         )
     };
     loop {
         if let Some(payload) = take_events(&events) {
             return payload;
         }
-        if closed.load(Ordering::Relaxed) || wake.swap(false, Ordering::Relaxed) {
+        if closed.load(Ordering::Relaxed) {
             return String::new();
         }
         notify.notified().await;
@@ -1266,22 +1552,14 @@ async fn op_fs_watch_wait(#[smi] id: u32) -> String {
 }
 
 #[op2(fast)]
-fn op_fs_watch_wake(#[smi] id: u32) {
-    let registry = watch_registry().lock().unwrap();
-    let Some(watch) = registry.get(&id) else {
-        return;
-    };
-    watch.wake.store(true, Ordering::Relaxed);
-    watch.notify.notify_one();
-}
-
-#[op2(fast)]
-fn op_fs_watch_close(#[smi] id: u32) {
-    let watch = watch_registry().lock().unwrap().remove(&id);
-    if let Some(watch) = watch {
-        watch.closed.store(true, Ordering::Relaxed);
-        watch.notify.notify_one();
-    }
+fn op_fs_watch_close(state: &OpState, #[smi] id: u32) {
+    let watch = state
+        .borrow::<Arc<WatchRegistry>>()
+        .0
+        .lock()
+        .unwrap()
+        .remove(&id);
+    drop(watch);
 }
 
 #[cfg(test)]

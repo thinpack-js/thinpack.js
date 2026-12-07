@@ -39,6 +39,7 @@ impl Contexts {
 
 pub(crate) const OPS: &[deno_core::OpDecl] = &[
     op_vm_create_context(),
+    op_vm_destroy_context(),
     op_vm_run_in_context(),
     op_vm_compile_function(),
 ];
@@ -62,6 +63,11 @@ fn op_vm_create_context<'s>(
     out.set_index(scope, 0, v8::Integer::new(scope, id).into());
     out.set_index(scope, 1, context.global(scope).into());
     out
+}
+
+#[op2(fast)]
+fn op_vm_destroy_context(state: &mut OpState, #[smi] id: i32) {
+    state.borrow_mut::<Contexts>().by_id.remove(&id);
 }
 
 /// Evaluates `source` in the context `id` and returns `[threw, value]`: whether

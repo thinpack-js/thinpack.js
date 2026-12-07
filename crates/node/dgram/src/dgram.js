@@ -136,13 +136,19 @@
 
   const isIPv6 = (value) => {
     if (!value.includes(":")) return false;
-    const address = value.includes("%") ? value.slice(0, value.indexOf("%")) : value;
-    try {
-      new URL("http://[" + address + "]/");
-      return true;
-    } catch {
-      return false;
+    const zone = value.indexOf("%");
+    const address = zone === -1 ? value : value.slice(0, zone);
+    const halves = address.split("::");
+    if (halves.length > 2) return false;
+    const groups = halves.flatMap((half) => half === "" ? [] : half.split(":"));
+    let size = groups.length;
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i];
+      if (/^[\da-f]{1,4}$/i.test(group)) continue;
+      if (i !== groups.length - 1 || !address.endsWith(group) || !isIPv4(group)) return false;
+      size++;
     }
+    return halves.length === 2 ? size < 8 : size === 8;
   };
 
   const isIP = (value) => {
@@ -282,8 +288,9 @@
         if (bind) address = this.type === "udp4" ? "0.0.0.0" : "::";
         else address = this.type === "udp4" ? "127.0.0.1" : "::1";
       }
-      if (isIP(address) === this.#family) return Promise.resolve(address);
-      if (isIP(address) !== 0) return Promise.reject(dnsError(address));
+      const family = isIP(address);
+      if (family === this.#family) return Promise.resolve(address);
+      if (family !== 0) return Promise.reject(dnsError(address));
       const lookup = this[kState].lookup;
       if (lookup !== undefined) {
         return new Promise((resolve, reject) => {

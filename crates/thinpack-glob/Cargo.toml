@@ -1,0 +1,13 @@
+[package]
+name = "thinpack-glob"
+description = "Shared JavaScript glob matching for fs and path"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deno_core.workspace = true
+thinpack-js.workspace = true
+
+[lints]
+workspace = true

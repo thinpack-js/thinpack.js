@@ -41,7 +41,7 @@ On Windows x64, extract the [matching release archive](https://github.com/thinpa
 ```
 
 Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry point. Pack on
-the target OS and architecture, keep the installed runtime files together, and distribute the
+the target OS and architecture, keep Thinpack beside its link kit, and distribute the
 output executable.
 
 A release includes a [link kit](docs/link-kit.md) for its target and JavaScript engine.

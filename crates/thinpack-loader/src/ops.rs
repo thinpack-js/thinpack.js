@@ -13,7 +13,7 @@ use deno_core::error::CoreErrorKind;
 use deno_core::v8;
 use deno_core::{ModuleSpecifier, OpDecl, OpState, op2};
 use deno_error::JsErrorBox;
-use thinpack_core::{BuiltinSources, file_url, path_from_url};
+use thinpack_core::{BuiltinSources, Invocation, IsMainIsolate, file_url, path_from_url};
 use thinpack_resolve::{FileSystem, Format, Resolved};
 use url::Url;
 
@@ -23,6 +23,9 @@ use crate::error::LoaderError;
 use crate::{EsmLoader, Main, ModuleFs, missing_builtin_message, posix_separators};
 
 pub(crate) const OPS: &[OpDecl] = &[
+    op_thinpack_invocation(),
+    op_thinpack_is_main_isolate(),
+    op_loader_is_packed(),
     op_require_target(),
     op_require_source(),
     op_require_esm(),
@@ -39,12 +42,32 @@ pub(crate) const OPS: &[OpDecl] = &[
     #[cfg(feature = "esm-hooks")]
     op_esm_async_active(),
     #[cfg(feature = "esm-hooks")]
+    op_esm_set_sync_hooks_active(),
+    #[cfg(feature = "esm-hooks")]
     op_esm_async_resolve(),
     #[cfg(feature = "esm-hooks")]
     op_esm_async_load(),
     #[cfg(feature = "esm-hooks")]
     op_esm_register(),
 ];
+
+#[op2]
+#[string]
+fn op_thinpack_invocation(state: &OpState) -> Option<String> {
+    state.try_borrow::<Invocation>().map(|inv| inv.0.clone())
+}
+
+#[op2(fast)]
+fn op_thinpack_is_main_isolate(state: &OpState) -> bool {
+    state
+        .try_borrow::<IsMainIsolate>()
+        .is_some_and(|main| main.0)
+}
+
+#[op2(fast)]
+fn op_loader_is_packed(state: &OpState) -> bool {
+    matches!(state.borrow::<ModuleFs>(), ModuleFs::Packed(_))
+}
 
 #[op2]
 #[string]
@@ -76,25 +99,17 @@ fn require_resolve(
 ) -> Result<String, JsErrorBox> {
     let op_state = state.borrow();
     let builtins = op_state.borrow::<BuiltinSources>();
-    if let Some(name) = builtin_specifier(builtins, specifier) {
-        return Ok(name);
+    if builtin_name(specifier).is_some_and(|name| builtins.contains(&name)) {
+        return Ok(specifier.to_owned());
     }
-    if thinpack_caps::module_of_builtin(specifier).is_some() {
+    if specifier.starts_with("node:") || is_node_builtin(builtins, specifier) {
         return Err(JsErrorBox::from_err(LoaderError::new(
             "ERR_UNKNOWN_BUILTIN_MODULE",
             missing_builtin_message(specifier),
         )));
     }
     let fs = op_state.borrow::<ModuleFs>();
-    let parent_path = Path::new(parent);
-    let conditions = fs.conditions(false);
-    let resolved = search.map_or_else(
-        || thinpack_resolve::resolve_with_conditions(specifier, parent_path, fs, &conditions),
-        |paths| {
-            thinpack_resolve::resolve_from_paths(specifier, parent_path, paths, fs, &conditions)
-        },
-    );
-    match resolved {
+    match resolve_required_file(fs, specifier, parent, search) {
         Ok(resolved) => Ok(fs.js_path(&resolved.path)),
         Err(error) => {
             let message = if matches!(error, thinpack_resolve::Error::NotFound) {
@@ -111,26 +126,39 @@ fn require_resolve(
     }
 }
 
-fn builtin_specifier(builtins: &BuiltinSources, specifier: &str) -> Option<String> {
-    builtins
-        .get(&builtin_name(specifier))
-        .map(|_| specifier.to_owned())
+fn resolve_required_file(
+    fs: &ModuleFs,
+    specifier: &str,
+    parent: &str,
+    search: Option<&[PathBuf]>,
+) -> Result<Resolved, thinpack_resolve::Error> {
+    let parent_path = Path::new(parent);
+    let conditions = fs.conditions(false);
+    search.map_or_else(
+        || thinpack_resolve::resolve_with_conditions(specifier, parent_path, fs, &conditions),
+        |paths| {
+            thinpack_resolve::resolve_from_paths(specifier, parent_path, paths, fs, &conditions)
+        },
+    )
 }
 
-// Node exposes these built-ins only through the `node:` scheme; a bare name is
-// an ordinary package request.
+// These builtins require the `node:` prefix.
 const NODE_SCHEME_ONLY: &[&str] = &["ffi", "sea", "sqlite", "test"];
 
-fn is_node_builtin(builtins: &BuiltinSources, specifier: &str) -> bool {
-    let bare = specifier.strip_prefix("node:").unwrap_or(specifier);
-    if bare.starts_with("thinpack/") {
-        return false;
+fn builtin_name(specifier: &str) -> Option<Cow<'_, str>> {
+    if specifier.starts_with("node:") {
+        return Some(Cow::Borrowed(specifier));
     }
-    if NODE_SCHEME_ONLY.contains(&bare) && !specifier.starts_with("node:") {
-        return false;
+    if specifier.starts_with("thinpack/") || NODE_SCHEME_ONLY.contains(&specifier) {
+        return None;
     }
-    builtins.get(&builtin_name(specifier)).is_some()
-        || thinpack_caps::module_of_builtin(bare).is_some()
+    Some(Cow::Owned(format!("node:{specifier}")))
+}
+
+pub(crate) fn is_node_builtin(builtins: &BuiltinSources, specifier: &str) -> bool {
+    builtin_name(specifier).is_some_and(|name| {
+        builtins.contains(&name) || thinpack_caps::module_of_builtin(&name).is_some()
+    })
 }
 
 #[op2]
@@ -283,7 +311,17 @@ fn op_esm_resolve_default(
     } else {
         parent.to_owned()
     };
-    crate::esm::resolve(fs, specifier, &referrer).map(|url| url.to_string())
+    op_state.try_borrow::<Rc<EsmLoader>>().map_or_else(
+        || {
+            let builtins = op_state.borrow::<BuiltinSources>();
+            crate::esm::resolve(fs, builtins, specifier, &referrer).map(|(url, _)| url.to_string())
+        },
+        |loader| {
+            loader
+                .resolve_default(specifier, &referrer)
+                .map(|url| url.to_string())
+        },
+    )
 }
 
 #[op2]
@@ -297,7 +335,10 @@ fn op_esm_load_default(
     let op_state = state.borrow();
     let fs = op_state.borrow::<ModuleFs>();
     let builtins = op_state.borrow::<BuiltinSources>();
-    let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None)?;
+    let format = op_state
+        .try_borrow::<Rc<EsmLoader>>()
+        .and_then(|loader| loader.resolved_format(&specifier));
+    let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None, format)?;
     Ok(format!("{format}\0{source}"))
 }
 
@@ -310,7 +351,10 @@ fn op_esm_format(state: Rc<RefCell<OpState>>, #[string] url: &str) -> String {
     let op_state = state.borrow();
     let fs = op_state.borrow::<ModuleFs>();
     let builtins = op_state.borrow::<BuiltinSources>();
-    crate::esm::default_format(fs, builtins, &specifier)
+    let format = op_state
+        .try_borrow::<Rc<EsmLoader>>()
+        .and_then(|loader| loader.resolved_format(&specifier));
+    crate::esm::default_format(fs, builtins, &specifier, format)
         .unwrap_or_default()
         .to_owned()
 }
@@ -334,23 +378,19 @@ fn op_require_target(
     let builtins = op_state.borrow::<BuiltinSources>();
     let fs = op_state.borrow::<ModuleFs>();
 
-    let name = builtin_name(specifier);
-    if builtins.get(&name).is_some() {
+    if let Some(name) = builtin_name(specifier)
+        && builtins.contains(&name)
+    {
         return format!("b\0{name}\0{name}\0");
     }
-    if specifier.starts_with("node:") || thinpack_caps::module_of_builtin(specifier).is_some() {
+    if specifier.starts_with("node:") || is_node_builtin(builtins, specifier) {
         return format!(
             "e\0ERR_UNKNOWN_BUILTIN_MODULE\0{}\0",
             missing_builtin_message(specifier)
         );
     }
 
-    match thinpack_resolve::resolve_with_conditions(
-        specifier,
-        Path::new(parent),
-        fs,
-        &fs.conditions(false),
-    ) {
+    match resolve_required_file(fs, specifier, parent, None) {
         Ok(resolved) => require_target(&resolved, fs),
         Err(error) => resolve_error(&error, fs),
     }
@@ -363,6 +403,14 @@ fn op_esm_async_active(state: Rc<RefCell<OpState>>) -> bool {
         .borrow()
         .try_borrow::<Rc<EsmLoader>>()
         .is_some_and(|loader| loader.async_active())
+}
+
+#[cfg(feature = "esm-hooks")]
+#[op2(fast)]
+fn op_esm_set_sync_hooks_active(state: &OpState) {
+    if let Some(loader) = state.try_borrow::<Rc<EsmLoader>>() {
+        loader.activate_sync_hooks();
+    }
 }
 
 #[cfg(feature = "esm-hooks")]
@@ -429,14 +477,8 @@ fn op_require_esm<'s>(
     #[string] specifier: &str,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
     let loader = state.borrow().try_borrow::<Rc<EsmLoader>>().cloned();
-    if let Some(loader) = &loader {
-        loader.enter_require();
-    }
-    let result = deno_core::require_esm(scope, specifier);
-    if let Some(loader) = &loader {
-        loader.leave_require();
-    }
-    result
+    let _require = loader.as_deref().map(EsmLoader::enter_require);
+    deno_core::require_esm(scope, specifier)
         .map(|namespace| v8::Local::<v8::Object>::new(scope, namespace).into())
         .map_err(|error| {
             // The engine reports top-level await as a plain generic error with
@@ -475,14 +517,6 @@ fn op_entry(state: Rc<RefCell<OpState>>) -> String {
 #[string]
 fn op_module_file_url(#[string] filename: &str) -> String {
     file_url(Path::new(filename)).map_or_else(|| "thinpack:compile".to_owned(), String::from)
-}
-
-fn builtin_name(specifier: &str) -> String {
-    if specifier.starts_with("node:") {
-        specifier.to_owned()
-    } else {
-        format!("node:{specifier}")
-    }
 }
 
 fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {

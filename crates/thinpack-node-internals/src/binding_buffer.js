@@ -31,6 +31,7 @@
     op_binding_is_utf8,
     op_binding_latin1_slice,
     op_binding_latin1_write,
+    op_binding_string_length_utf8,
     op_binding_swap,
     op_binding_utf8_length,
     op_binding_utf8_slice,
@@ -244,9 +245,13 @@
     if (written === 0) return -1;
 
     buffer.set(pattern.subarray(0, written), offset);
-    for (let position = written; position < fillLength; position += written) {
-      const count = Math.min(written, fillLength - position);
+    let position = written;
+    let span = written;
+    while (position < fillLength) {
+      const count = Math.min(span, fillLength - position);
       buffer.copyWithin(offset + position, offset, offset + count);
+      position += count;
+      span *= 2;
     }
     return undefined;
   };
@@ -278,21 +283,13 @@
   const isUtf8 = (input) => op_binding_is_utf8(toBytes(input));
 
   const swap = (bytes, size) => op_binding_swap(bytes, size);
-  const asciiWhitespace = new Uint8Array(256);
-  for (const code of [0x09, 0x0a, 0x0c, 0x0d, 0x20]) asciiWhitespace[code] = 1;
   const atob = (string) => {
-    let payload = "";
-    for (let index = 0; index < string.length; index += 1) {
-      const code = string.charCodeAt(index);
-      if (code < 256 && asciiWhitespace[code] === 1) continue;
-      payload += string[index];
-    }
+    const compact = string.replace(/[\t\n\f\r ]/g, "");
+    const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+    const payload = padding === 0 ? compact : compact.slice(0, -padding);
+    if (/[^A-Za-z0-9+/]/.test(payload)) return -2;
     if (payload.length % 4 === 1) return -1;
-    for (let index = 0; index < payload.length; index += 1) {
-      const code = payload.charCodeAt(index);
-      if (code === 0x3d) break;
-      if (code > 255 || base64Value[code] === 0xff) return -2;
-    }
+    if (padding !== 0 && (payload.length === 0 || compact.length % 4 !== 0)) return -2;
     const decoded = base64Decode(payload);
     return latin1Slice(decoded, 0, decoded.length);
   };

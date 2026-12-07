@@ -6,6 +6,7 @@
     reason = "`op2(async(lazy))` rejects a non-async op fn"
 )]
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
@@ -13,9 +14,10 @@ use std::io;
 use std::mem::size_of;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use deno_core::{OpDecl, op2};
+use deno_core::{OpDecl, OpState, op2};
 use deno_error::JsErrorBox;
 #[cfg(unix)]
 use tokio::io::unix::AsyncFd;
@@ -28,10 +30,6 @@ use tokio::net::UnixStream;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 
 const EBADF: i32 = 9;
-
-static CONNECT_CANCELS: thinpack_core::CancelTable = thinpack_core::CancelTable::new();
-static READ_CANCELS: thinpack_core::CancelTable = thinpack_core::CancelTable::new();
-static ACCEPT_CANCELS: thinpack_core::CancelTable = thinpack_core::CancelTable::new();
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_net_listen(),
@@ -305,25 +303,72 @@ fn option_error(error: io::Error) -> JsErrorBox {
 
 struct Connection {
     stream: Arc<Transport>,
+    read_buffer: Arc<tokio::sync::Mutex<Vec<u8>>>,
     local: String,
     remote: String,
 }
 
-fn table() -> &'static Mutex<HashMap<u32, Connection>> {
-    static TABLE: OnceLock<Mutex<HashMap<u32, Connection>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+pub(crate) struct NetState {
+    connections: Mutex<HashMap<u32, Connection>>,
+    listeners: Mutex<HashMap<u32, Arc<Listener>>>,
+    read_cancelled: Mutex<HashSet<u32>>,
+    #[cfg(windows)]
+    shutdown_reads: Mutex<HashSet<u32>>,
+    connect_cancels: thinpack_core::CancelTable,
+    read_cancels: thinpack_core::CancelTable,
+    accept_cancels: thinpack_core::CancelTable,
+}
+
+impl NetState {
+    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Connection>> {
+        self.connections.lock().expect("connection table")
+    }
+
+    fn listeners(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<Listener>>> {
+        self.listeners.lock().expect("listener table")
+    }
+
+    fn read_cancelled(&self) -> std::sync::MutexGuard<'_, HashSet<u32>> {
+        self.read_cancelled.lock().expect("net read cancelled")
+    }
+}
+
+#[cfg(windows)]
+impl NetState {
+    fn take_pipe_eof(&self, id: u32) -> bool {
+        self.shutdown_reads
+            .lock()
+            .expect("net shutdown reads")
+            .remove(&id)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NetState {
+    fn drop(&mut self) {
+        for listener in self.listeners.get_mut().expect("listener table").values() {
+            if let Listener::Unix {
+                path: Some(path), ..
+            } = listener.as_ref()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 }
 
 static CONNECTIONS: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
 static LISTENERS: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
 
-fn insert_connection(stream: Transport) -> u32 {
+fn insert_connection(state: &NetState, stream: Transport) -> u32 {
     let (local, remote) = stream.addresses();
     let id = CONNECTIONS.next();
-    table().lock().expect("connection table").insert(
+    state.connections().insert(
         id,
         Connection {
             stream: Arc::new(stream),
+            read_buffer: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             local,
             remote,
         },
@@ -349,62 +394,82 @@ fn bad_connection() -> JsErrorBox {
 }
 
 #[op2(fast)]
-fn op_net_cancel_connect(attempt: u32) {
-    let _ = CONNECT_CANCELS.cancel(attempt);
+fn op_net_cancel_connect(state: &OpState, attempt: u32) {
+    let state = state.borrow::<Arc<NetState>>();
+    let _ = state.connect_cancels.cancel(attempt);
 }
 
-async fn with_connect_cancel<F>(attempt: u32, connect: F) -> Result<u32, JsErrorBox>
+async fn with_connect_cancel<F>(
+    state: &NetState,
+    attempt: u32,
+    connect: F,
+) -> Result<u32, JsErrorBox>
 where
     F: Future<Output = Result<u32, JsErrorBox>>,
 {
-    let cancelled_signal = CONNECT_CANCELS.register(attempt);
+    let cancelled_signal = state.connect_cancels.register(attempt);
     let result = tokio::select! {
         result = connect => result,
         _ = cancelled_signal => Err(cancelled("connect aborted")),
     };
-    CONNECT_CANCELS.remove(attempt);
+    state.connect_cancels.remove(attempt);
     result
 }
 
 #[op2(async(lazy), fast)]
 async fn op_net_connect(
+    state: Rc<RefCell<OpState>>,
     #[string] host: String,
     port: u16,
     attempt: u32,
 ) -> Result<u32, JsErrorBox> {
-    with_connect_cancel(attempt, connect_tcp(host, port)).await
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
+    with_connect_cancel(&state, attempt, connect_tcp(&state, host, port)).await
 }
 
-async fn connect_tcp(host: String, port: u16) -> Result<u32, JsErrorBox> {
+async fn connect_tcp(state: &NetState, host: String, port: u16) -> Result<u32, JsErrorBox> {
     let stream = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(io_error)?;
     let _ = stream.set_nodelay(true);
-    Ok(insert_connection(Transport::Tcp(stream)))
+    Ok(insert_connection(state, Transport::Tcp(stream)))
 }
 
 #[cfg(unix)]
 #[op2(async(lazy), fast)]
-async fn op_net_connect_unix(#[string] path: String, attempt: u32) -> Result<u32, JsErrorBox> {
-    with_connect_cancel(attempt, connect_unix(path)).await
+async fn op_net_connect_unix(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    attempt: u32,
+) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
+    with_connect_cancel(&state, attempt, connect_unix(&state, path)).await
 }
 
 #[cfg(unix)]
-async fn connect_unix(path: String) -> Result<u32, JsErrorBox> {
+async fn connect_unix(state: &NetState, path: String) -> Result<u32, JsErrorBox> {
     let stream = UnixStream::connect(&path).await.map_err(io_error)?;
-    Ok(insert_connection(Transport::Stream(stream)))
+    Ok(insert_connection(state, Transport::Stream(stream)))
 }
 
 #[cfg(windows)]
 #[op2(async(lazy), fast)]
-async fn op_net_connect_unix(#[string] path: String, attempt: u32) -> Result<u32, JsErrorBox> {
-    with_connect_cancel(attempt, connect_pipe(path)).await
+async fn op_net_connect_unix(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    attempt: u32,
+) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
+    with_connect_cancel(&state, attempt, connect_pipe(&state, path)).await
 }
 
 #[cfg(windows)]
-async fn connect_pipe(path: String) -> Result<u32, JsErrorBox> {
+async fn connect_pipe(state: &NetState, path: String) -> Result<u32, JsErrorBox> {
     let client = ClientOptions::new().open(&path).map_err(io_error)?;
-    Ok(insert_connection(Transport::Pipe(pipe_transport(client))))
+    Ok(insert_connection(
+        state,
+        Transport::Pipe(pipe_transport(client)),
+    ))
 }
 
 #[cfg(unix)]
@@ -523,7 +588,8 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 
 #[cfg(unix)]
 #[op2(fast)]
-fn op_net_from_fd(fd: i32) -> Result<u32, JsErrorBox> {
+fn op_net_from_fd(state: &OpState, fd: i32) -> Result<u32, JsErrorBox> {
+    let state = state.borrow::<Arc<NetState>>();
     let stream = match fd_kind(fd) {
         FdKind::Tcp => {
             set_nonblocking(fd).map_err(io_error)?;
@@ -553,7 +619,7 @@ fn op_net_from_fd(fd: i32) -> Result<u32, JsErrorBox> {
         }
         kind => return Err(invalid_fd_type(kind)),
     };
-    Ok(insert_connection(stream))
+    Ok(insert_connection(state, stream))
 }
 
 #[cfg(unix)]
@@ -570,71 +636,69 @@ fn op_net_from_fd(_fd: i32) -> Result<u32, JsErrorBox> {
     ))
 }
 
-fn read_cancelled() -> &'static Mutex<HashSet<u32>> {
-    static CANCELLED: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
-    CANCELLED.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-#[cfg(windows)]
-fn shutdown_reads() -> &'static Mutex<HashSet<u32>> {
-    static SHUTDOWN: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
-    SHUTDOWN.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 #[op2(fast)]
-fn op_net_cancel_read(id: u32) {
-    read_cancelled()
-        .lock()
-        .expect("net read cancelled")
-        .insert(id);
-    let _ = READ_CANCELS.cancel(id);
+fn op_net_cancel_read(state: &OpState, id: u32) {
+    let state = state.borrow::<Arc<NetState>>();
+    state.read_cancelled().insert(id);
+    let _ = state.read_cancels.cancel(id);
 }
 
 #[op2(async(lazy), fast)]
 #[buffer]
-async fn op_net_read(id: u32) -> Result<Box<[u8]>, JsErrorBox> {
-    let mut buffer = vec![0u8; 65536];
-    let stream = stream_of(id)?;
-    if read_cancelled()
-        .lock()
-        .expect("net read cancelled")
-        .remove(&id)
-    {
+async fn op_net_read(state: Rc<RefCell<OpState>>, id: u32) -> Result<Box<[u8]>, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
+    let (stream, read_buffer) = {
+        let connections = state.connections();
+        let Some(connection) = connections.get(&id) else {
+            #[cfg(windows)]
+            if state.take_pipe_eof(id) {
+                return Ok(Box::new([]));
+            }
+            return Err(bad_connection());
+        };
+        (
+            Arc::clone(&connection.stream),
+            Arc::clone(&connection.read_buffer),
+        )
+    };
+    let mut buffer = read_buffer.lock().await;
+    buffer.resize(65536, 0);
+    if state.read_cancelled().remove(&id) {
         return Err(cancelled("read aborted"));
     }
-    let cancelled_signal = READ_CANCELS.register(id);
+    let cancelled_signal = state.read_cancels.register(id);
     let outcome = tokio::select! {
         result = stream.read(&mut buffer) => Some(result),
         _ = cancelled_signal => None,
     };
-    READ_CANCELS.remove(id);
-    read_cancelled()
-        .lock()
-        .expect("net read cancelled")
-        .remove(&id);
+    state.read_cancels.remove(id);
+    state.read_cancelled().remove(&id);
     let read = match outcome {
         Some(result) => result.map_err(io_error)?,
         None => {
             // A Windows pipe shutdown cancels the pending read; report EOF so
             // the JS pump sees `end` rather than an error.
             #[cfg(windows)]
-            if shutdown_reads()
-                .lock()
-                .expect("net shutdown reads")
-                .remove(&id)
-            {
+            if state.take_pipe_eof(id) {
                 return Ok(Box::new([]));
             }
             return Err(cancelled("read aborted"));
         }
     };
-    buffer.truncate(read);
-    Ok(buffer.into_boxed_slice())
+    Ok(buffer[..read].into())
 }
 
 #[op2(async(lazy), fast)]
-async fn op_net_write(id: u32, #[buffer(copy)] data: Vec<u8>) -> Result<u32, JsErrorBox> {
-    stream_of(id)?.write_all(&data).await.map_err(io_error)?;
+async fn op_net_write(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+    #[buffer(copy)] data: Vec<u8>,
+) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
+    stream_of(&state, id)?
+        .write_all(&data)
+        .await
+        .map_err(io_error)?;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "op buffers come from V8 typed arrays, whose length stays below `u32::MAX`"
@@ -644,13 +708,18 @@ async fn op_net_write(id: u32, #[buffer(copy)] data: Vec<u8>) -> Result<u32, JsE
 }
 
 #[op2(async(lazy), fast)]
-async fn op_net_shutdown(id: u32) -> Result<(), JsErrorBox> {
-    shutdown(id, 1)
+async fn op_net_shutdown(state: Rc<RefCell<OpState>>, id: u32) -> Result<(), JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
+    shutdown(&state, id, 1)
 }
 
 #[op2(fast)]
-fn op_net_close(id: u32) {
-    let Some(connection) = table().lock().expect("connection table").remove(&id) else {
+fn op_net_close(state: &OpState, id: u32) {
+    let state = state.borrow::<Arc<NetState>>();
+    state.read_cancelled().remove(&id);
+    #[cfg(windows)]
+    state.take_pipe_eof(id);
+    let Some(connection) = state.connections().remove(&id) else {
         return;
     };
     let _ = connection.stream.shutdown(2);
@@ -658,49 +727,56 @@ fn op_net_close(id: u32) {
 
 #[op2]
 #[string]
-fn op_net_info(id: u32) -> String {
-    table()
-        .lock()
-        .expect("connection table")
-        .get(&id)
-        .map_or_else(
-            || "\0\0".to_owned(),
-            |connection| {
-                format!(
-                    "{}\0{}\0{}",
-                    connection.stream.kind(),
-                    connection.local,
-                    connection.remote
-                )
-            },
-        )
+fn op_net_info(state: &OpState, id: u32) -> String {
+    let state = state.borrow::<Arc<NetState>>();
+    state.connections().get(&id).map_or_else(
+        || "\0\0".to_owned(),
+        |connection| {
+            format!(
+                "{}\0{}\0{}",
+                connection.stream.kind(),
+                connection.local,
+                connection.remote
+            )
+        },
+    )
 }
 
 #[op2(fast)]
-fn op_net_set_no_delay(id: u32, no_delay: bool) -> Result<(), JsErrorBox> {
-    stream_of(id)?.set_no_delay(no_delay).map_err(option_error)
+fn op_net_set_no_delay(state: &OpState, id: u32, no_delay: bool) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Arc<NetState>>();
+    stream_of(state, id)?
+        .set_no_delay(no_delay)
+        .map_err(option_error)
 }
 
 #[op2(fast)]
-fn op_net_set_keep_alive(id: u32, enable: bool, delay_seconds: u32) -> Result<(), JsErrorBox> {
-    stream_of(id)?
+fn op_net_set_keep_alive(
+    state: &OpState,
+    id: u32,
+    enable: bool,
+    delay_seconds: u32,
+) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Arc<NetState>>();
+    stream_of(state, id)?
         .set_keep_alive(enable, delay_seconds)
         .map_err(option_error)
 }
 
-fn shutdown(id: u32, how: i32) -> Result<(), JsErrorBox> {
-    let stream = stream_of(id)?;
+fn shutdown(state: &NetState, id: u32, how: i32) -> Result<(), JsErrorBox> {
+    let stream = stream_of(state, id)?;
     #[cfg(windows)]
     if matches!(&*stream, Transport::Pipe(_)) {
         // Named pipes have no half-close. Cancel the pending read (it wakes on
-        // READ_CANCELS), then drop the table entry so the handle closes and the
+        // state.read_cancels), then drop the table entry so the handle closes and the
         // peer sees EOF. The read op maps this particular cancellation to EOF.
-        shutdown_reads()
+        state
+            .shutdown_reads
             .lock()
             .expect("net shutdown reads")
             .insert(id);
-        let _ = READ_CANCELS.cancel(id);
-        table().lock().expect("connection table").remove(&id);
+        let _ = state.read_cancels.cancel(id);
+        state.connections().remove(&id);
         return Ok(());
     }
     stream.shutdown(how).map_err(io_error)
@@ -726,24 +802,26 @@ pub enum TakeStreamError {
 /// # Panics
 ///
 /// Panics if the connection table lock is poisoned.
-pub fn take_stream(id: u32) -> Result<TcpStream, TakeStreamError> {
-    let entry = table()
-        .lock()
-        .expect("connection table")
+pub fn take_stream(state: &OpState, id: u32) -> Result<TcpStream, TakeStreamError> {
+    let state = state.borrow::<Arc<NetState>>();
+    let entry = state
+        .connections()
         .remove(&id)
         .ok_or(TakeStreamError::NotFound)?;
     let Connection {
         stream,
+        read_buffer,
         local,
         remote,
     } = entry;
     let transport = match Arc::try_unwrap(stream) {
         Ok(transport) => transport,
         Err(stream) => {
-            table().lock().expect("connection table").insert(
+            state.connections().insert(
                 id,
                 Connection {
                     stream,
+                    read_buffer,
                     local,
                     remote,
                 },
@@ -757,10 +835,11 @@ pub fn take_stream(id: u32) -> Result<TcpStream, TakeStreamError> {
         // like the Busy branch so the handle stays owned and usable instead of
         // silently closing the fd under the JS socket that still references it.
         transport => {
-            table().lock().expect("connection table").insert(
+            state.connections().insert(
                 id,
                 Connection {
                     stream: Arc::new(transport),
+                    read_buffer,
                     local,
                     remote,
                 },
@@ -772,10 +851,9 @@ pub fn take_stream(id: u32) -> Result<TcpStream, TakeStreamError> {
     TcpStream::from_std(stream).map_err(TakeStreamError::Io)
 }
 
-fn stream_of(id: u32) -> Result<Arc<Transport>, JsErrorBox> {
-    table()
-        .lock()
-        .expect("connection table")
+fn stream_of(state: &NetState, id: u32) -> Result<Arc<Transport>, JsErrorBox> {
+    state
+        .connections()
         .get(&id)
         .map(|connection| Arc::clone(&connection.stream))
         .ok_or_else(bad_connection)
@@ -819,17 +897,17 @@ impl Listener {
         }
     }
 
-    async fn accept(&self) -> Result<u32, JsErrorBox> {
+    async fn accept(&self, state: &NetState) -> Result<u32, JsErrorBox> {
         match self {
             Self::Tcp { listener, .. } => {
                 let (stream, _) = listener.accept().await.map_err(io_error)?;
                 let _ = stream.set_nodelay(true);
-                Ok(insert_connection(Transport::Tcp(stream)))
+                Ok(insert_connection(state, Transport::Tcp(stream)))
             }
             #[cfg(unix)]
             Self::Unix { listener, .. } => {
                 let (stream, _) = listener.accept().await.map_err(io_error)?;
-                Ok(insert_connection(Transport::Stream(stream)))
+                Ok(insert_connection(state, Transport::Stream(stream)))
             }
             #[cfg(windows)]
             Self::Pipe { server, name } => {
@@ -837,25 +915,23 @@ impl Listener {
                 server.connect().await.map_err(io_error)?;
                 let next = ServerOptions::new().create(name).map_err(io_error)?;
                 let connected = std::mem::replace(&mut *server, next);
-                Ok(insert_connection(Transport::Pipe(pipe_transport(
-                    connected,
-                ))))
+                Ok(insert_connection(
+                    state,
+                    Transport::Pipe(pipe_transport(connected)),
+                ))
             }
         }
     }
 }
 
-fn listeners() -> &'static Mutex<HashMap<u32, Arc<Listener>>> {
-    static LISTENERS: OnceLock<Mutex<HashMap<u32, Arc<Listener>>>> = OnceLock::new();
-    LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 #[op2(async(lazy), fast)]
 async fn op_net_listen(
+    state: Rc<RefCell<OpState>>,
     #[string] host: String,
     port: u16,
     reuse_port: bool,
 ) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
     let listener = if reuse_port {
         bind_reuse_port(&host, port).await.map_err(io_error)?
     } else {
@@ -868,9 +944,8 @@ async fn op_net_listen(
         .map(|address| address.to_string())
         .unwrap_or_default();
     let id = LISTENERS.next();
-    listeners()
-        .lock()
-        .expect("listener table")
+    state
+        .listeners()
         .insert(id, Arc::new(Listener::Tcp { listener, local }));
     Ok(id)
 }
@@ -905,10 +980,14 @@ async fn bind_reuse_port(host: &str, port: u16) -> io::Result<tokio::net::TcpLis
 
 #[cfg(unix)]
 #[op2(async(lazy), fast)]
-async fn op_net_listen_unix(#[string] path: String) -> Result<u32, JsErrorBox> {
+async fn op_net_listen_unix(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
     let listener = tokio::net::UnixListener::bind(&path).map_err(io_error)?;
     let id = LISTENERS.next();
-    listeners().lock().expect("listener table").insert(
+    state.listeners().insert(
         id,
         Arc::new(Listener::Unix {
             listener,
@@ -921,7 +1000,8 @@ async fn op_net_listen_unix(#[string] path: String) -> Result<u32, JsErrorBox> {
 
 #[cfg(unix)]
 #[op2(fast)]
-fn op_net_listen_fd(fd: i32) -> Result<u32, JsErrorBox> {
+fn op_net_listen_fd(state: &OpState, fd: i32) -> Result<u32, JsErrorBox> {
+    let state = state.borrow::<Arc<NetState>>();
     let kind = fd_kind(fd);
     if !matches!(kind, FdKind::Tcp | FdKind::Stream) {
         return Err(invalid_fd_type(kind));
@@ -957,19 +1037,20 @@ fn op_net_listen_fd(fd: i32) -> Result<u32, JsErrorBox> {
         }
     };
     let id = LISTENERS.next();
-    listeners()
-        .lock()
-        .expect("listener table")
-        .insert(id, Arc::new(listener));
+    state.listeners().insert(id, Arc::new(listener));
     Ok(id)
 }
 
 #[cfg(windows)]
 #[op2(async(lazy), fast)]
-async fn op_net_listen_unix(#[string] path: String) -> Result<u32, JsErrorBox> {
+async fn op_net_listen_unix(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
     let server = ServerOptions::new().create(&path).map_err(io_error)?;
     let id = LISTENERS.next();
-    listeners().lock().expect("listener table").insert(
+    state.listeners().insert(
         id,
         Arc::new(Listener::Pipe {
             server: tokio::sync::Mutex::new(server),
@@ -989,26 +1070,27 @@ fn op_net_listen_fd(_fd: i32) -> Result<u32, JsErrorBox> {
 }
 
 #[op2(async(lazy), fast)]
-async fn op_net_accept(id: u32) -> Result<u32, JsErrorBox> {
-    let listener = listeners()
-        .lock()
-        .expect("listener table")
+async fn op_net_accept(state: Rc<RefCell<OpState>>, id: u32) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<NetState>>());
+    let listener = state
+        .listeners()
         .get(&id)
         .map(Arc::clone)
         .ok_or_else(bad_connection)?;
-    let cancelled_signal = ACCEPT_CANCELS.register(id);
+    let cancelled_signal = state.accept_cancels.register(id);
     let result = tokio::select! {
-        accepted = listener.accept() => accepted,
+        accepted = listener.accept(&state) => accepted,
         _ = cancelled_signal => return Err(cancelled("accept aborted")),
     };
-    ACCEPT_CANCELS.remove(id);
+    state.accept_cancels.remove(id);
     result
 }
 
 #[op2(fast)]
-fn op_net_close_listener(id: u32) {
-    let listener = listeners().lock().expect("listener table").remove(&id);
-    let _ = ACCEPT_CANCELS.cancel(id);
+fn op_net_close_listener(state: &OpState, id: u32) {
+    let state = state.borrow::<Arc<NetState>>();
+    let listener = state.listeners().remove(&id);
+    let _ = state.accept_cancels.cancel(id);
     #[cfg(unix)]
     if let Some(Listener::Unix {
         path: Some(path), ..
@@ -1022,10 +1104,10 @@ fn op_net_close_listener(id: u32) {
 
 #[op2]
 #[string]
-fn op_net_listen_info(id: u32) -> String {
-    listeners()
-        .lock()
-        .expect("listener table")
+fn op_net_listen_info(state: &OpState, id: u32) -> String {
+    let state = state.borrow::<Arc<NetState>>();
+    state
+        .listeners()
         .get(&id)
         .map_or_else(String::new, |listener| {
             format!("{}\0{}", listener.kind(), listener.local())

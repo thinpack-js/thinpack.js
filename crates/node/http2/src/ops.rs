@@ -1,11 +1,13 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use deno_core::convert::ByteString;
-use deno_core::{OpDecl, op2};
+use deno_core::{OpDecl, OpState, op2};
 use deno_error::JsErrorBox;
 use h2::client::{self, SendRequest};
 use h2::server::{Connection as ServerConnection, SendResponse};
@@ -33,7 +35,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_http2_listen_secure(),
     op_http2_set_secure_context(),
     op_http2_listener_close(),
-    op_http2_listener_info(),
     op_http2_accept_session(),
     op_http2_session_event(),
     op_http2_respond(),
@@ -74,14 +75,51 @@ enum Outbound {
     Open(SendStream<Bytes>),
 }
 
-fn sessions() -> &'static Mutex<HashMap<u32, Arc<Session>>> {
-    static SESSIONS: OnceLock<Mutex<HashMap<u32, Arc<Session>>>> = OnceLock::new();
-    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+pub(crate) struct Http2State {
+    sessions: Mutex<HashMap<u32, Arc<Session>>>,
+    streams: Mutex<HashMap<u32, Arc<Stream>>>,
+    listeners: Mutex<HashMap<u32, Arc<Listener>>>,
 }
 
-fn streams() -> &'static Mutex<HashMap<u32, Arc<Stream>>> {
-    static STREAMS: OnceLock<Mutex<HashMap<u32, Arc<Stream>>>> = OnceLock::new();
-    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+impl Http2State {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<Session>>> {
+        self.sessions.lock().expect("http2 session table")
+    }
+
+    fn streams(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<Stream>>> {
+        self.streams.lock().expect("http2 stream table")
+    }
+
+    fn listeners(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<Listener>>> {
+        self.listeners.lock().expect("http2 listeners")
+    }
+}
+
+impl Drop for Http2State {
+    fn drop(&mut self) {
+        for session in self
+            .sessions
+            .get_mut()
+            .expect("http2 session table")
+            .values()
+        {
+            session.stop_driver();
+        }
+    }
+}
+
+impl Session {
+    fn stop_driver(&self) {
+        let driver = self.driver.lock().expect("http2 driver").take();
+        if let Some(driver) = driver {
+            driver.abort();
+        }
+        let inject = self.inject.lock().expect("http2 inject").take();
+        if let Some(inject) = inject {
+            let _ = inject.send(Inject::Close);
+        }
+    }
 }
 
 static SESSIONS: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
@@ -96,19 +134,17 @@ fn next_stream_id() -> u32 {
     STREAMS.next()
 }
 
-fn session_of(id: u32) -> Result<Arc<Session>, JsErrorBox> {
-    sessions()
-        .lock()
-        .expect("http2 session table")
+fn session_of(state: &Http2State, id: u32) -> Result<Arc<Session>, JsErrorBox> {
+    state
+        .sessions()
         .get(&id)
         .cloned()
         .ok_or_else(|| JsErrorBox::new("Error", "ERR_HTTP2_INVALID_SESSION\0session is closed"))
 }
 
-fn stream_of(id: u32) -> Result<Arc<Stream>, JsErrorBox> {
-    streams()
-        .lock()
-        .expect("http2 stream table")
+fn stream_of(state: &Http2State, id: u32) -> Result<Arc<Stream>, JsErrorBox> {
+    state
+        .streams()
         .get(&id)
         .cloned()
         .ok_or_else(|| JsErrorBox::new("Error", "ERR_HTTP2_INVALID_STREAM\0stream is closed"))
@@ -139,12 +175,9 @@ fn io_error(error: io::Error) -> JsErrorBox {
     JsErrorBox::new("Error", errno.to_string())
 }
 
-fn insert_session(session: Session) -> u32 {
+fn insert_session(state: &Http2State, session: Session) -> u32 {
     let id = next_session_id();
-    sessions()
-        .lock()
-        .expect("http2 session table")
-        .insert(id, Arc::new(session));
+    state.sessions().insert(id, Arc::new(session));
     id
 }
 
@@ -248,24 +281,26 @@ fn trailers_from_headers(headers: Headers) -> Result<HeaderMap, JsErrorBox> {
 }
 
 #[op2]
-async fn op_http2_connect(tcp_id: u32) -> Result<u32, JsErrorBox> {
-    let tcp = thinpack_node_net::take_stream(tcp_id).map_err(|error| match error {
-        thinpack_node_net::TakeStreamError::NotFound => {
-            JsErrorBox::new("Error", "EBADF\0unknown connection")
-        }
-        thinpack_node_net::TakeStreamError::Busy => {
-            JsErrorBox::new("Error", "EBUSY\0connection is busy")
-        }
-        thinpack_node_net::TakeStreamError::NotTcp => JsErrorBox::new(
-            "Error",
-            "ERR_NOT_IMPLEMENTED\0HTTP/2 over a Unix domain socket",
-        ),
-        thinpack_node_net::TakeStreamError::Io(error) => JsErrorBox::new(
-            "Error",
-            format!("-{}\0{error}", error.raw_os_error().unwrap_or(5)),
-        ),
-    })?;
-    connect_session(tcp).await
+async fn op_http2_connect(state: Rc<RefCell<OpState>>, tcp_id: u32) -> Result<u32, JsErrorBox> {
+    let http2 = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let tcp =
+        thinpack_node_net::take_stream(&state.borrow(), tcp_id).map_err(|error| match error {
+            thinpack_node_net::TakeStreamError::NotFound => {
+                JsErrorBox::new("Error", "EBADF\0unknown connection")
+            }
+            thinpack_node_net::TakeStreamError::Busy => {
+                JsErrorBox::new("Error", "EBUSY\0connection is busy")
+            }
+            thinpack_node_net::TakeStreamError::NotTcp => JsErrorBox::new(
+                "Error",
+                "ERR_NOT_IMPLEMENTED\0HTTP/2 over a Unix domain socket",
+            ),
+            thinpack_node_net::TakeStreamError::Io(error) => JsErrorBox::new(
+                "Error",
+                format!("-{}\0{error}", error.raw_os_error().unwrap_or(5)),
+            ),
+        })?;
+    connect_session(&http2, tcp).await
 }
 
 fn injectable_transport<S>(
@@ -287,7 +322,7 @@ where
         let reader_observer = Arc::clone(&observer);
         let reader = tokio::spawn(async move {
             let mut buffer = vec![0u8; 16 * 1024];
-            let mut pending = Vec::new();
+            let mut pending = BytesMut::new();
             loop {
                 match transport_read.read(&mut buffer).await {
                     Ok(0) | Err(_) => break,
@@ -356,7 +391,7 @@ fn goaway_frame(last_stream_id: u32, code: u32, debug: &[u8]) -> Vec<u8> {
 }
 
 fn observe_frames(
-    pending: &mut Vec<u8>,
+    pending: &mut BytesMut,
     data: &[u8],
     observer: &Arc<Mutex<Option<mpsc::UnboundedSender<SessionEvent>>>>,
 ) {
@@ -384,22 +419,28 @@ fn observe_frames(
                 let _ = sender.send(event);
             }
         }
-        pending.drain(..9 + length);
+        pending.advance(9 + length);
     }
 }
 
 #[op2]
-async fn op_http2_connect_tls(tls_id: u32) -> Result<u32, JsErrorBox> {
-    let tls = thinpack_node_tls::take_connection(tls_id).map_err(|error| match error {
-        thinpack_node_tls::TakeError::NotFound => {
-            JsErrorBox::new("Error", "EBADF\0unknown connection")
-        }
-        thinpack_node_tls::TakeError::Busy => JsErrorBox::new("Error", "EBUSY\0connection is busy"),
-    })?;
-    connect_session(tls).await
+async fn op_http2_connect_tls(state: Rc<RefCell<OpState>>, tls_id: u32) -> Result<u32, JsErrorBox> {
+    let http2 = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let tls =
+        thinpack_node_tls::take_connection(&state.borrow(), tls_id).map_err(
+            |error| match error {
+                thinpack_node_tls::TakeError::NotFound => {
+                    JsErrorBox::new("Error", "EBADF\0unknown connection")
+                }
+                thinpack_node_tls::TakeError::Busy => {
+                    JsErrorBox::new("Error", "EBUSY\0connection is busy")
+                }
+            },
+        )?;
+    connect_session(&http2, tls).await
 }
 
-async fn connect_session<S>(transport: S) -> Result<u32, JsErrorBox>
+async fn connect_session<S>(state: &Arc<Http2State>, transport: S) -> Result<u32, JsErrorBox>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
@@ -409,24 +450,26 @@ where
     let send = send.ready().await.map_err(http2_error)?;
     let ping = connection.ping_pong();
     let (session, _commands) = new_session(Some(send), None, ping, Some(inject));
-    let id = insert_session(session);
-    let events = session_of(id)?.events.clone();
+    let id = insert_session(state, session);
+    let events = session_of(state, id)?.events.clone();
     *observer.lock().expect("http2 goaway observer") = Some(events.clone());
     let driver = tokio::spawn(async move {
         let _ = connection.await;
         let _ = events.send(SessionEvent::Close);
     });
-    *session_of(id)?.driver.lock().expect("http2 driver") = Some(driver);
+    *session_of(state, id)?.driver.lock().expect("http2 driver") = Some(driver);
     Ok(id)
 }
 
 #[op2]
 fn op_http2_request(
+    state: &OpState,
     session_id: u32,
     #[scoped] headers: Headers,
     end_stream: bool,
 ) -> Result<u32, JsErrorBox> {
-    let session = session_of(session_id)?;
+    let state = state.borrow::<Arc<Http2State>>();
+    let session = session_of(state, session_id)?;
     let request = request_from_headers(headers)?;
     let stream_id = next_stream_id();
     let mut send = session.send.lock().expect("http2 send");
@@ -448,10 +491,7 @@ fn op_http2_request(
         .lock()
         .expect("http2 session streams")
         .insert(stream_id, stream.clone());
-    streams()
-        .lock()
-        .expect("http2 stream table")
-        .insert(stream_id, stream);
+    state.streams().insert(stream_id, stream);
     tokio::spawn(read_response(response, events));
     Ok(stream_id)
 }
@@ -484,6 +524,7 @@ async fn read_body(mut body: RecvStream, events: mpsc::UnboundedSender<StreamEve
         loop {
             match body.data().await {
                 Some(Ok(chunk)) => {
+                    let _ = body.flow_control().release_capacity(chunk.len());
                     if events
                         .send(StreamEvent::Data(chunk.to_vec().into()))
                         .is_err()
@@ -526,11 +567,13 @@ async fn read_body(mut body: RecvStream, events: mpsc::UnboundedSender<StreamEve
 
 #[op2]
 async fn op_http2_write(
+    state: Rc<RefCell<OpState>>,
     stream_id: u32,
     #[buffer(copy)] data: Vec<u8>,
     end_stream: bool,
 ) -> Result<(), JsErrorBox> {
-    let stream = stream_of(stream_id)?;
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let stream = stream_of(&state, stream_id)?;
     let mut outbound = stream.outbound.lock().await;
     {
         let sender = match outbound.as_mut() {
@@ -567,11 +610,13 @@ async fn op_http2_write(
 
 #[op2]
 async fn op_http2_respond(
+    state: Rc<RefCell<OpState>>,
     stream_id: u32,
     #[scoped] headers: Headers,
     end_stream: bool,
 ) -> Result<(), JsErrorBox> {
-    let stream = stream_of(stream_id)?;
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let stream = stream_of(&state, stream_id)?;
     let response = response_from_headers(headers)?;
     let mut outbound = stream.outbound.lock().await;
     let mut pending = match outbound.take() {
@@ -593,10 +638,12 @@ async fn op_http2_respond(
 
 #[op2]
 async fn op_http2_send_trailers(
+    state: Rc<RefCell<OpState>>,
     stream_id: u32,
     #[scoped] headers: Headers,
 ) -> Result<(), JsErrorBox> {
-    let stream = stream_of(stream_id)?;
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let stream = stream_of(&state, stream_id)?;
     let trailers = trailers_from_headers(headers)?;
     let mut outbound = stream.outbound.lock().await;
     match outbound.take() {
@@ -610,26 +657,23 @@ async fn op_http2_send_trailers(
 }
 
 #[op2(async(lazy), fast)]
-async fn op_http2_next_event(stream_id: u32) -> Result<Option<StreamEvent>, JsErrorBox> {
-    let stream = stream_of(stream_id)?;
+async fn op_http2_next_event(
+    state: Rc<RefCell<OpState>>,
+    stream_id: u32,
+) -> Result<Option<StreamEvent>, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let stream = stream_of(&state, stream_id)?;
     let mut incoming = stream.incoming.lock().await;
     Ok(incoming.recv().await)
 }
 
 #[op2]
-async fn op_http2_reset_stream(stream_id: u32, reason: u32) {
-    let Some(stream) = streams()
-        .lock()
-        .expect("http2 stream table")
-        .remove(&stream_id)
-    else {
+async fn op_http2_reset_stream(state: Rc<RefCell<OpState>>, stream_id: u32, reason: u32) {
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let Some(stream) = state.streams().remove(&stream_id) else {
         return;
     };
-    let session = sessions()
-        .lock()
-        .expect("http2 session table")
-        .get(&stream.session)
-        .cloned();
+    let session = state.sessions().get(&stream.session).cloned();
     if let Some(session) = session {
         session
             .streams
@@ -646,25 +690,15 @@ async fn op_http2_reset_stream(stream_id: u32, reason: u32) {
 }
 
 #[op2(fast)]
-fn op_http2_close_session(session_id: u32) {
-    let Some(session) = sessions()
-        .lock()
-        .expect("http2 session table")
-        .remove(&session_id)
-    else {
+fn op_http2_close_session(state: &OpState, session_id: u32) {
+    let state = state.borrow::<Arc<Http2State>>();
+    let Some(session) = state.sessions().remove(&session_id) else {
         return;
     };
     session.send.lock().expect("http2 send").take();
-    let driver = session.driver.lock().expect("http2 driver").take();
-    if let Some(driver) = driver {
-        driver.abort();
-    }
-    let inject = session.inject.lock().expect("http2 inject").take();
-    if let Some(inject) = inject {
-        let _ = inject.send(Inject::Close);
-    }
+    session.stop_driver();
     let pending = std::mem::take(&mut *session.streams.lock().expect("http2 session streams"));
-    let mut table = streams().lock().expect("http2 stream table");
+    let mut table = state.streams();
     for (stream_id, stream) in pending {
         let _ = stream.events.send(StreamEvent::Close { reason: 0 });
         table.remove(&stream_id);
@@ -673,18 +707,24 @@ fn op_http2_close_session(session_id: u32) {
 }
 
 #[op2]
-fn op_http2_session_info(session_id: u32) -> Result<Option<SessionInfo>, JsErrorBox> {
-    Ok(session_of(session_id)?.info.clone())
+fn op_http2_session_info(
+    state: &OpState,
+    session_id: u32,
+) -> Result<Option<SessionInfo>, JsErrorBox> {
+    let state = state.borrow::<Arc<Http2State>>();
+    Ok(session_of(state, session_id)?.info.clone())
 }
 
 #[op2(fast)]
 fn op_http2_goaway(
+    state: &OpState,
     session_id: u32,
     code: u32,
     last_stream_id: u32,
     #[buffer] opaque: &[u8],
 ) -> Result<(), JsErrorBox> {
-    let session = session_of(session_id)?;
+    let state = state.borrow::<Arc<Http2State>>();
+    let session = session_of(state, session_id)?;
     let is_client = session.send.lock().expect("http2 send").is_some();
     if is_client || last_stream_id != 0 || !opaque.is_empty() {
         let inject = session
@@ -711,13 +751,7 @@ fn op_http2_goaway(
 struct Listener {
     tcp: TcpListener,
     acceptor: Mutex<Option<Arc<thinpack_node_tls::ServerAcceptor>>>,
-    local: String,
     notify: Arc<tokio::sync::Notify>,
-}
-
-fn listeners() -> &'static Mutex<HashMap<u32, Arc<Listener>>> {
-    static LISTENERS: OnceLock<Mutex<HashMap<u32, Arc<Listener>>>> = OnceLock::new();
-    LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn next_listener_id() -> u32 {
@@ -735,6 +769,7 @@ const BAD_PREFACE_REPLY: [u8; 26] = [
 ];
 
 fn register_listener(
+    state: &Http2State,
     listener: TcpListener,
     acceptor: Option<thinpack_node_tls::ServerAcceptor>,
 ) -> Result<ListenerInfo, JsErrorBox> {
@@ -743,12 +778,11 @@ fn register_listener(
         .map(|address| address.to_string())
         .map_err(io_error)?;
     let id = next_listener_id();
-    listeners().lock().expect("http2 listeners").insert(
+    state.listeners().insert(
         id,
         Arc::new(Listener {
             tcp: listener,
             acceptor: Mutex::new(acceptor.map(Arc::new)),
-            local: local.clone(),
             notify: Arc::new(tokio::sync::Notify::new()),
         }),
     );
@@ -756,15 +790,21 @@ fn register_listener(
 }
 
 #[op2(async(lazy), fast)]
-async fn op_http2_listen(#[string] host: String, port: u16) -> Result<ListenerInfo, JsErrorBox> {
+async fn op_http2_listen(
+    state: Rc<RefCell<OpState>>,
+    #[string] host: String,
+    port: u16,
+) -> Result<ListenerInfo, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(io_error)?;
-    register_listener(listener, None)
+    register_listener(&state, listener, None)
 }
 
 #[op2(async(lazy), fast)]
 async fn op_http2_listen_secure(
+    state: Rc<RefCell<OpState>>,
     #[string] host: String,
     port: u16,
     #[string] cert_pem: String,
@@ -772,6 +812,7 @@ async fn op_http2_listen_secure(
     #[string] ca_pem: String,
     request_cert: bool,
 ) -> Result<ListenerInfo, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
     let acceptor = thinpack_node_tls::ServerAcceptor::new(
         &cert_pem,
         &key_pem,
@@ -782,15 +823,13 @@ async fn op_http2_listen_secure(
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(io_error)?;
-    register_listener(listener, Some(acceptor))
+    register_listener(&state, listener, Some(acceptor))
 }
 
 #[op2(fast)]
-fn op_http2_listener_close(listener_id: u32) {
-    let listener = listeners()
-        .lock()
-        .expect("http2 listeners")
-        .remove(&listener_id);
+fn op_http2_listener_close(state: &OpState, listener_id: u32) {
+    let state = state.borrow::<Arc<Http2State>>();
+    let listener = state.listeners().remove(&listener_id);
     if let Some(listener) = listener {
         listener.notify.notify_waiters();
     }
@@ -798,17 +837,18 @@ fn op_http2_listener_close(listener_id: u32) {
 
 #[op2(fast)]
 fn op_http2_set_secure_context(
+    state: &OpState,
     listener_id: u32,
     #[string] cert_pem: &str,
     #[string] key_pem: &str,
     #[string] ca_pem: &str,
     request_cert: bool,
 ) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Arc<Http2State>>();
     let acceptor =
         thinpack_node_tls::ServerAcceptor::new(cert_pem, key_pem, ca_pem, request_cert, ALPN_H2)?;
-    let listener = listeners()
-        .lock()
-        .expect("http2 listeners")
+    let listener = state
+        .listeners()
         .get(&listener_id)
         .cloned()
         .ok_or_else(|| JsErrorBox::new("Error", "EBADF\0listener closed"))?;
@@ -820,22 +860,14 @@ fn op_http2_set_secure_context(
     Ok(())
 }
 
-#[op2]
-#[string]
-fn op_http2_listener_info(listener_id: u32) -> Result<String, JsErrorBox> {
-    listeners()
-        .lock()
-        .expect("http2 listeners")
-        .get(&listener_id)
-        .map(|listener| listener.local.clone())
-        .ok_or_else(|| JsErrorBox::new("Error", "EBADF\0listener closed"))
-}
-
 #[op2(async(lazy), fast)]
-async fn op_http2_accept_session(listener_id: u32) -> Result<u32, JsErrorBox> {
-    let listener = listeners()
-        .lock()
-        .expect("http2 listeners")
+async fn op_http2_accept_session(
+    state: Rc<RefCell<OpState>>,
+    listener_id: u32,
+) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let listener = state
+        .listeners()
         .get(&listener_id)
         .cloned()
         .ok_or_else(|| JsErrorBox::new("Error", "EBADF\0listener closed"))?;
@@ -882,11 +914,20 @@ async fn op_http2_accept_session(listener_id: u32) -> Result<u32, JsErrorBox> {
         ping,
         Some(inject),
     );
-    let session_id = insert_session(session);
-    let events = session_of(session_id)?.events.clone();
+    let session_id = insert_session(&state, session);
+    let events = session_of(&state, session_id)?.events.clone();
     *observer.lock().expect("http2 goaway observer") = Some(events.clone());
-    let driver = tokio::spawn(accept_requests(connection, session_id, events, commands));
-    *session_of(session_id)?.driver.lock().expect("http2 driver") = Some(driver);
+    let driver = tokio::spawn(accept_requests(
+        connection,
+        Arc::downgrade(&state),
+        session_id,
+        events,
+        commands,
+    ));
+    *session_of(&state, session_id)?
+        .driver
+        .lock()
+        .expect("http2 driver") = Some(driver);
     Ok(session_id)
 }
 
@@ -912,6 +953,7 @@ async fn reject_bad_preface(tcp: &mut TcpStream) -> Result<bool, JsErrorBox> {
 
 async fn accept_requests<S>(
     mut connection: ServerConnection<S, Bytes>,
+    state: Weak<Http2State>,
     session_id: u32,
     events: mpsc::UnboundedSender<SessionEvent>,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
@@ -951,17 +993,19 @@ async fn accept_requests<S>(
             incoming: tokio::sync::Mutex::new(incoming),
             outbound: tokio::sync::Mutex::new(Some(Outbound::Pending(respond))),
         });
-        if let Ok(session) = session_of(session_id) {
+        {
+            let Some(state) = state.upgrade() else { break };
+            let sessions = state.sessions();
+            let Some(session) = sessions.get(&session_id) else {
+                break;
+            };
             session
                 .streams
                 .lock()
                 .expect("http2 session streams")
                 .insert(stream_id, stream.clone());
+            state.streams().insert(stream_id, stream);
         }
-        streams()
-            .lock()
-            .expect("http2 stream table")
-            .insert(stream_id, stream);
         let event = SessionEvent::Stream {
             id: stream_id,
             headers: request_entries(&request),
@@ -975,15 +1019,20 @@ async fn accept_requests<S>(
 }
 
 #[op2(async(lazy), fast)]
-async fn op_http2_session_event(session_id: u32) -> Result<Option<SessionEvent>, JsErrorBox> {
-    let session = session_of(session_id)?;
+async fn op_http2_session_event(
+    state: Rc<RefCell<OpState>>,
+    session_id: u32,
+) -> Result<Option<SessionEvent>, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let session = session_of(&state, session_id)?;
     let mut incoming = session.incoming.lock().await;
     Ok(incoming.recv().await)
 }
 
 #[op2(async(lazy), fast)]
-async fn op_http2_ping(session_id: u32) -> Result<(), JsErrorBox> {
-    let session = session_of(session_id)?;
+async fn op_http2_ping(state: Rc<RefCell<OpState>>, session_id: u32) -> Result<(), JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let session = session_of(&state, session_id)?;
     let mut ping = session.ping.lock().await;
     let ping = ping
         .as_mut()

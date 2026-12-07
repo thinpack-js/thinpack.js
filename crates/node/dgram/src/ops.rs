@@ -73,6 +73,7 @@ pub(crate) struct DgramSockets {
 struct DgramSocket {
     socket: UdpSocket,
     cancel: Rc<CancelHandle>,
+    recv_buffer: tokio::sync::Mutex<Vec<u8>>,
 }
 
 impl Default for DgramSockets {
@@ -93,6 +94,7 @@ impl DgramSockets {
             Rc::new(DgramSocket {
                 socket,
                 cancel: CancelHandle::new_rc(),
+                recv_buffer: tokio::sync::Mutex::new(vec![0; MAX_DATAGRAM]),
             }),
         );
         id
@@ -420,7 +422,7 @@ async fn op_dgram_send(
 #[op2(async(lazy), fast)]
 async fn op_dgram_recv(state: Rc<RefCell<OpState>>, id: u32) -> Result<Datagram, JsErrorBox> {
     let socket = socket_in(&state, id)?;
-    let mut buffer = vec![0u8; MAX_DATAGRAM];
+    let mut buffer = socket.recv_buffer.lock().await;
     let (read, remote) = match socket
         .socket
         .recv_from(&mut buffer)
@@ -430,9 +432,8 @@ async fn op_dgram_recv(state: Rc<RefCell<OpState>>, id: u32) -> Result<Datagram,
         Ok(result) => result.map_err(io_error)?,
         Err(_) => return Err(cancelled_error()),
     };
-    buffer.truncate(read);
     Ok(Datagram {
-        data: Uint8Array::from(buffer),
+        data: Uint8Array::from(buffer[..read].to_vec()),
         address: remote.ip().to_string(),
         port: remote.port(),
     })

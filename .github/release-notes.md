@@ -1,25 +1,21 @@
-## What's new in 0.4.0
+## What's new in 0.5.0
 
-**Pack smaller standalone executables without installing Rust.** Thinpack now ships a link kit for each supported platform and engine. Plain `thinpack pack` selects the Node built-ins your app needs and links them locally with the bundled linker. After installation, packing works offline without Rust, Node.js, or a platform SDK. Keep the kit next to the Thinpack CLI if you move a manually extracted distribution; only the packed executable needs to be distributed to users on compatible systems.
+- `pack`, `run`, and `warm-cache` now use the link kit shipped next to the Thinpack CLI. Packing still works offline after installation without Rust, Cargo, or Node.js.
+- Dependency analysis now processes independent modules in parallel and skips unnecessary parser analysis where possible.
+- `thinpack pack --compression fast|balanced|max` lets you choose the trade-off between pack time and executable size. `balanced` is the default; use `max` when payload size matters most.
+- The runtime fixes Node compatibility issues in buffers, encodings, HTTP/2, and other built-ins. The packed Pi CLI starts again, and macOS JavaScriptCore now exposes `atob` and `btoa`.
 
-- Relative files read through `new URL(..., import.meta.url)` can now be included in the packed app.
-- Packed executables pass `--warm-cache` through to the app. Use `thinpack warm-cache <packed-executable>` to warm the cache explicitly.
-- QuickJS reports unsupported localized date formatting instead of silently returning English output for unsupported locales.
-- Packing streams executable output and avoids repeated module discovery and package manifest reads.
+## Upgrading from 0.4.x
 
-## Upgrading from 0.3.x
-
-- Remove `--rebuild` and `--source` from packaging scripts. Use plain `thinpack pack` with the new distribution.
-- QuickJS is the default; macOS can also use JavaScriptCore. Thinpack does not ship a V8 engine.
-- Windows x64 keeps the previous archive filename for existing downloads and actions. The archive now contains the GNU/UCRT link kit; keep its files together when extracting it.
+Upgrade the CLI and its adjacent link kit together. Remove `--template` and `--link-kit` from packaging scripts and use plain `thinpack pack` instead. QuickJS remains the default, with JavaScriptCore available on macOS.
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/v0.4.0/scripts/install.sh | THINPACK_VERSION=v0.4.0 sh
+curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/v0.5.0/scripts/install.sh | THINPACK_VERSION=v0.5.0 sh
 thinpack pack hello.js -o hello
 ```
 
-On macOS, set `THINPACK_BACKEND=jsc` on the installer to select JavaScriptCore. On Linux, set `THINPACK_STATIC=1` to select musl. For manual downloads, verify the archive against `SHA256SUMS`.
+For manual downloads, verify the archive against `SHA256SUMS` and keep the extracted CLI and link kit together.
 
-[Full changelog](https://github.com/thinpack-js/thinpack.js/compare/v0.3.1...v0.4.0)
+[Full changelog](https://github.com/thinpack-js/thinpack.js/compare/v0.4.0...v0.5.0)

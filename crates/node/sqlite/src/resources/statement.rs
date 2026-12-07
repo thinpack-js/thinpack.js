@@ -155,11 +155,12 @@ impl Resources {
             .bind_blob(index, value)
     }
 
-    pub(crate) fn step(
-        scope: &mut v8::PinScope<'_, '_>,
+    pub(crate) fn step<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
         state: &Rc<RefCell<OpState>>,
         id: u32,
-    ) -> Result<Box<[u8]>, JsErrorBox> {
+        options: v8::Local<'s, v8::Array>,
+    ) -> Result<Option<v8::Local<'s, v8::Value>>, JsErrorBox> {
         let (raw, connection) = {
             let mut op_state = state.borrow_mut();
             let statement = op_state.borrow_mut::<Self>().statement(id)?;
@@ -185,14 +186,23 @@ impl Resources {
             let statement = op_state.borrow_mut::<Self>().statement(id)?;
             statement.busy = false;
             match rc {
-                ffi::SQLITE_ROW => Ok(statement.encode_row().into_boxed_slice()),
-                ffi::SQLITE_DONE => Ok(Box::default()),
+                ffi::SQLITE_ROW => {
+                    // SQL callbacks can change the statement's options during sqlite3_step.
+                    let read_big_ints = options
+                        .get_index(scope, 0)
+                        .is_some_and(|value| value.is_true());
+                    let as_arrays = options
+                        .get_index(scope, 1)
+                        .is_some_and(|value| value.is_true());
+                    statement.row(scope, read_big_ints, as_arrays).map(Some)
+                }
+                ffi::SQLITE_DONE => Ok(None),
                 _ => Err(connection_error(&connection)),
             }
         };
         match outcome {
             Ok(row) => callbacks::finish(state, None).map(|()| row),
-            Err(failure) => callbacks::finish(state, Some(failure)).map(|()| Box::default()),
+            Err(failure) => callbacks::finish(state, Some(failure)).map(|()| None),
         }
     }
 
@@ -435,54 +445,97 @@ impl PreparedStatement {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
-        reason = "column counts and indices are bounded by SQLITE_MAX_COLUMN"
+        reason = "column indices are bounded by SQLITE_MAX_COLUMN"
     )]
-    fn encode_row(&self) -> Vec<u8> {
+    fn row<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        read_big_ints: bool,
+        as_arrays: bool,
+    ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
         let count = self.column_count();
-        let mut out = Vec::with_capacity(16);
-        push_u32(&mut out, count as u32);
+        if as_arrays {
+            let values = (0..count)
+                .map(|index| self.column_value(scope, index as c_int, read_big_ints))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(v8::Array::new_with_elements(scope, &values).into());
+        }
+        let row =
+            v8::Object::with_prototype_and_properties(scope, v8::null(scope).into(), &[], &[]);
         for index in 0..count {
-            let column = index as c_int;
-            // SAFETY: `self.raw` is a live prepared statement holding the current
-            // row and `column` is one of its columns.
-            let kind = unsafe { ffi::sqlite3_column_type(self.raw, column) };
-            match kind {
-                ffi::SQLITE_NULL => out.push(0),
-                ffi::SQLITE_INTEGER => {
-                    out.push(1);
-                    // SAFETY: same live row and column.
-                    push_i64(&mut out, unsafe {
-                        ffi::sqlite3_column_int64(self.raw, column)
-                    });
-                }
-                ffi::SQLITE_FLOAT => {
-                    out.push(2);
-                    // SAFETY: same live row and column.
-                    push_f64(&mut out, unsafe {
-                        ffi::sqlite3_column_double(self.raw, column)
-                    });
-                }
-                ffi::SQLITE_TEXT => {
-                    // SAFETY: same live row and column; the returned text stays
-                    // valid until the statement is stepped or finalized.
-                    let text = unsafe { ffi::sqlite3_column_text(self.raw, column) };
-                    // SAFETY: same live row and column.
-                    let length = unsafe { ffi::sqlite3_column_bytes(self.raw, column) };
-                    out.push(3);
-                    push_bytes(&mut out, callbacks::slice(text.cast::<u8>(), length));
-                }
-                _ => {
-                    // SAFETY: same live row and column; the returned blob stays
-                    // valid until the statement is stepped or finalized.
-                    let blob = unsafe { ffi::sqlite3_column_blob(self.raw, column) };
-                    // SAFETY: same live row and column.
-                    let length = unsafe { ffi::sqlite3_column_bytes(self.raw, column) };
-                    out.push(4);
-                    push_bytes(&mut out, callbacks::slice(blob.cast::<u8>(), length));
+            let name =
+                v8::String::new(scope, &self.column_name(index)).ok_or_else(row_value_error)?;
+            let value = self.column_value(scope, index as c_int, read_big_ints)?;
+            row.create_data_property(scope, name.into(), value);
+        }
+        Ok(row.into())
+    }
+
+    fn column_value<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        column: c_int,
+        read_big_ints: bool,
+    ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
+        let raw = self.raw;
+        // SAFETY: the statement is holding a live row and column is in bounds.
+        let kind = unsafe { ffi::sqlite3_column_type(raw, column) };
+        let value = match kind {
+            ffi::SQLITE_INTEGER => {
+                // SAFETY: same live row and column.
+                let integer = unsafe { ffi::sqlite3_column_int64(raw, column) };
+                if read_big_ints {
+                    v8::BigInt::new_from_i64(scope, integer).into()
+                } else if let Ok(small) = i32::try_from(integer) {
+                    v8::Integer::new(scope, small).into()
+                } else {
+                    const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+                    if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&integer) {
+                        return Err(error(
+                            "ERR_OUT_OF_RANGE",
+                            &format!(
+                                "Value is too large to be represented as a JavaScript number: {integer}"
+                            ),
+                        ));
+                    }
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "the integer is in the exact f64 range"
+                    )]
+                    let number = integer as f64;
+                    v8::Number::new(scope, number).into()
                 }
             }
-        }
-        out
+            ffi::SQLITE_FLOAT => {
+                // SAFETY: same live row and column.
+                v8::Number::new(scope, unsafe { ffi::sqlite3_column_double(raw, column) }).into()
+            }
+            ffi::SQLITE_TEXT => {
+                // SAFETY: these accesses borrow text from the live row until the
+                // statement advances. V8 copies the bytes before that can happen.
+                let bytes = unsafe {
+                    let text = ffi::sqlite3_column_text(raw, column);
+                    callbacks::slice(text, ffi::sqlite3_column_bytes(raw, column))
+                };
+                let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+                v8::String::new_from_utf8(scope, bytes, v8::NewStringType::Normal)
+                    .ok_or_else(row_value_error)?
+                    .into()
+            }
+            ffi::SQLITE_BLOB => {
+                // SAFETY: these accesses borrow the blob from the current row,
+                // and blob_view copies it before the statement advances.
+                let bytes = unsafe {
+                    let blob = ffi::sqlite3_column_blob(raw, column);
+                    callbacks::slice(blob.cast(), ffi::sqlite3_column_bytes(raw, column))
+                };
+                callbacks::blob_view(scope, bytes)
+                    .ok_or_else(row_value_error)?
+                    .into()
+            }
+            _ => v8::null(scope).into(),
+        };
+        Ok(value)
     }
 
     #[expect(
@@ -519,12 +572,11 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn push_i64(out: &mut Vec<u8>, value: i64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn push_f64(out: &mut Vec<u8>, value: f64) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn row_value_error() -> JsErrorBox {
+    error(
+        "ERR_OUT_OF_RANGE",
+        "SQLite row value exceeds the JavaScript size limit",
+    )
 }
 
 #[expect(

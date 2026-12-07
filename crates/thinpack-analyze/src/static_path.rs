@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use oxc_ast::AstKind;
-use oxc_ast::ast::{BinaryExpression, BinaryOperator, CallExpression, Expression, NewExpression};
+use oxc_ast::ast::{
+    Argument, BinaryExpression, BinaryOperator, CallExpression, Expression, NewExpression,
+};
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{Semantic, SymbolId};
 use oxc_span::GetSpan;
@@ -19,12 +21,19 @@ use crate::require;
 ///
 /// A relative result is anchored at `base`, the directory of the module that reads
 /// the asset.
-pub(super) fn evaluate<'a>(
+pub(crate) fn evaluate<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
+    importer_url_stable: bool,
 ) -> Option<PathBuf> {
-    evaluate_with_bindings(expression, base, semantic, &BTreeMap::new())
+    evaluate_with_bindings(
+        expression,
+        base,
+        semantic,
+        &BTreeMap::new(),
+        importer_url_stable,
+    )
 }
 
 /// [`evaluate`] with one static member read replaced by `value`. The analyzer
@@ -50,13 +59,21 @@ pub(super) fn evaluate_with_member<'a>(
 /// [`evaluate`] with parameter bindings supplied by a call of the same-file
 /// function the read belongs to. A bound expression replaces the declaration
 /// lookup for its symbol.
-pub(super) fn evaluate_with_bindings<'a>(
+pub(crate) fn evaluate_with_bindings<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
+    importer_url_stable: bool,
 ) -> Option<PathBuf> {
-    evaluate_with_bindings_member(expression, base, semantic, bindings, None, true)
+    evaluate_with_bindings_member(
+        expression,
+        base,
+        semantic,
+        bindings,
+        None,
+        importer_url_stable,
+    )
 }
 
 fn evaluate_with_bindings_member<'a>(
@@ -65,7 +82,7 @@ fn evaluate_with_bindings_member<'a>(
     semantic: &Semantic<'a>,
     bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
     member: Option<Member<'_>>,
-    allow_url: bool,
+    importer_url_stable: bool,
 ) -> Option<PathBuf> {
     let value = path_value(
         expression,
@@ -74,13 +91,13 @@ fn evaluate_with_bindings_member<'a>(
         bindings,
         &mut BTreeSet::new(),
         member,
-        allow_url,
+        importer_url_stable,
     )?;
-    Some(normalize(&if value.path.is_absolute() {
-        value.path
+    Some(if value.path.is_absolute() {
+        normalize(&value.path)
     } else {
-        base.join(value.path)
-    }))
+        normalize(&base.join(value.path))
+    })
 }
 
 /// Evaluate a path expression that is rooted in the file system rather than in
@@ -157,11 +174,10 @@ pub(super) fn module_directory<'a>(
     if callee != "join" && callee != "resolve" {
         return None;
     }
-    let mut arguments = Vec::new();
-    let mut dynamic = None;
-    for (index, argument) in call.arguments.iter().enumerate() {
-        let expression = argument.as_expression()?;
-        if let Some(value) = path_value(
+    // Only a final computed segment can select from a fixed directory.
+    let (last, prefix) = call.arguments.split_last()?;
+    let value = |expression| {
+        path_value(
             expression,
             base,
             semantic,
@@ -169,19 +185,16 @@ pub(super) fn module_directory<'a>(
             &mut BTreeSet::new(),
             None,
             false,
-        ) {
-            arguments.push(value);
-            continue;
-        }
-        // A static argument after the computed one would make the directory
-        // depend on the computed value, so only a final computed segment is stable.
-        if index + 1 != call.arguments.len() {
-            return None;
-        }
-        dynamic = Some(expression);
-        break;
+        )
+    };
+    let arguments = prefix
+        .iter()
+        .map(|argument| value(argument.as_expression()?))
+        .collect::<Option<Vec<_>>>()?;
+    let dynamic = last.as_expression()?;
+    if value(dynamic).is_some() {
+        return None;
     }
-    let dynamic = dynamic?;
     if !arguments
         .first()
         .is_some_and(|first| first.path == base || first.path.starts_with(base))
@@ -336,7 +349,7 @@ fn path_value<'a>(
     bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
     resolving: &mut BTreeSet<SymbolId>,
     member: Option<Member<'_>>,
-    allow_url: bool,
+    importer_url_stable: bool,
 ) -> Option<Value> {
     match expression.without_parentheses() {
         Expression::Identifier(identifier) if identifier.name == "__dirname" => Some(Value {
@@ -349,14 +362,28 @@ fn path_value<'a>(
             let symbol = require::referenced_symbol(identifier, semantic.scoping())?;
             if let Some(bound) = bindings.get(&symbol) {
                 return path_value(
-                    bound, base, semantic, bindings, resolving, member, allow_url,
+                    bound,
+                    base,
+                    semantic,
+                    bindings,
+                    resolving,
+                    member,
+                    importer_url_stable,
                 );
             }
             if !resolving.insert(symbol) {
                 return None;
             }
             let value = require::initializer(symbol, semantic).and_then(|init| {
-                path_value(init, base, semantic, bindings, resolving, member, allow_url)
+                path_value(
+                    init,
+                    base,
+                    semantic,
+                    bindings,
+                    resolving,
+                    member,
+                    importer_url_stable,
+                )
             });
             resolving.remove(&symbol);
             value
@@ -404,8 +431,9 @@ fn path_value<'a>(
             let rooted = path.has_root();
             Some(Value { path, rooted })
         }
-        Expression::NewExpression(expression) if allow_url => {
-            url_path(expression, base, semantic).map(|path| Value { path, rooted: true })
+        Expression::NewExpression(expression) => {
+            url_path(expression, base, semantic, importer_url_stable)
+                .map(|path| Value { path, rooted: true })
         }
         Expression::CallExpression(call) => {
             call_value(call, base, semantic, bindings, resolving, member)
@@ -417,38 +445,60 @@ fn path_value<'a>(
 /// The path a `new URL(<relative literal>, import.meta.url)` expression names.
 ///
 /// The constructor has to be the unmodified global or the immutable named import
-/// from `url`, and this module's URL has to stay its own. The literal is then
-/// resolved like the worker entry resolver: an absolute URL, a query, a fragment,
-/// an encoded segment, or a computed value needs URL evaluation the analyzer does
-/// not do.
+/// from `url`, and this module's URL has to stay its own.
 fn url_path<'a>(
     expression: &'a NewExpression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
+    importer_url_stable: bool,
 ) -> Option<PathBuf> {
-    if !require::is_url_constructor(&expression.callee, semantic)
-        || !require::importer_url_is_stable(semantic)
-        || !expression
-            .arguments
-            .get(1)
-            .and_then(|argument| argument.as_expression())
-            .is_some_and(|argument| require::is_import_meta_url(argument))
+    if !importer_url_stable || !require::is_url_constructor(&expression.callee, semantic) {
+        return None;
+    }
+    relative_url_path(&expression.arguments, base)
+}
+
+/// The path named by a relative URL literal based at `import.meta.url`.
+pub(crate) fn relative_url_path(arguments: &[Argument<'_>], base: &Path) -> Option<PathBuf> {
+    if !arguments
+        .get(1)
+        .and_then(Argument::as_expression)
+        .is_some_and(require::is_import_meta_url)
     {
         return None;
     }
-    let target = match expression
-        .arguments
-        .first()?
-        .as_expression()?
-        .without_parentheses()
-    {
+    let target = match arguments.first()?.as_expression()?.without_parentheses() {
         Expression::StringLiteral(literal) => literal.value.as_str()?,
         Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
             template.quasis.first()?.value.cooked?.as_str()?
         }
         _ => return None,
     };
-    crate::worker::relative_path_from(target, base)
+    relative_path(target, base)
+}
+
+/// The path a relative URL path names from the directory at `base`.
+///
+/// An absolute URL, an encoded segment, a query, a fragment, or whitespace the
+/// parser strips would need URL evaluation the analyzer does not do; a path join
+/// reproduces the remaining literals exactly.
+fn relative_path(literal: &str, base: &Path) -> Option<PathBuf> {
+    if literal.starts_with('/')
+        || literal.ends_with('/')
+        || literal.trim() != literal
+        || literal.chars().any(|character| {
+            matches!(character, '?' | '#' | '\\' | ':' | '%') || character.is_ascii_control()
+        })
+    {
+        return None;
+    }
+    let relative = Path::new(literal);
+    // A final `.` segment is a directory URL even though `Path` drops it.
+    relative.file_name()?;
+    if matches!(literal.rsplit('/').next(), Some("." | "..")) {
+        return None;
+    }
+    Some(normalize(&base.join(relative)))
 }
 
 fn call_value<'a>(
@@ -592,4 +642,39 @@ pub(super) fn unresolved_member_properties<'a>(
     };
     collector.visit_expression(expression);
     collector.properties
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_url_paths_reject_literals_the_url_parser_rewrites() {
+        let base = Path::new("/app");
+        assert_eq!(
+            relative_path("./sub/../worker.mjs", base),
+            Some(PathBuf::from("/app/worker.mjs"))
+        );
+        for literal in [
+            "/app/worker.mjs",
+            "//host/worker.mjs",
+            "./worker.mjs?x",
+            "./worker.mjs#f",
+            "./w%20r.mjs",
+            "src\\worker.mjs",
+            "c:/worker.mjs",
+            ".",
+            "..",
+            "./worker.mjs/.",
+            "./worker.mjs/..",
+            "./dir/",
+            "",
+            " ./worker.mjs",
+            "./worker.mjs ",
+            "./wor\tker.mjs",
+            "./wor\u{0}ker.mjs",
+        ] {
+            assert_eq!(relative_path(literal, base), None, "{literal:?}");
+        }
+    }
 }

@@ -7,7 +7,7 @@ members = [
     "crates/thinpack-resolve",
     "crates/thinpack-loader",
     "crates/thinpack-cjs-lexer",
-    "crates/thinpack-io",
+    "crates/thinpack-glob",
     "crates/thinpack-analyze",
     "crates/thinpack-pack",
     "crates/thinpack-vfs",
@@ -16,26 +16,13 @@ members = [
     "crates/thinpack-node-internals",
     "crates/thinpack-child",
     "crates/thinpack-rt",
-    "crates/node/console",
-    "crates/node/constants",
-    "crates/node/process",
-    "crates/node/timers",
-    "crates/node/path",
-    "crates/node/events",
-    "crates/node/fs",
-    "crates/node/https",
-    "crates/node/querystring",
-    "crates/node/buffer",
-    "crates/node/util",
-    "crates/node/url",
-    "crates/node/sea",
-    "crates/node/test",
-    "crates/node/ffi",
+    "crates/node/builtins",
+    "crates/node/*",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 
@@ -80,6 +67,9 @@ redundant_pub_crate = "allow"
 
 [workspace.dependencies]
 deno_error = "0.7.1"
+object = { version = "0.39.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thinpack-core = { path = "crates/thinpack-core", default-features = false }
 thinpack-caps = { path = "crates/thinpack-caps" }
 thinpack-link = { path = "crates/thinpack-link" }
@@ -87,34 +77,20 @@ thinpack-js = { path = "crates/thinpack-js" }
 thinpack-resolve = { path = "crates/thinpack-resolve" }
 thinpack-loader = { path = "crates/thinpack-loader" }
 thinpack-cjs-lexer = { path = "crates/thinpack-cjs-lexer" }
-thinpack-io = { path = "crates/thinpack-io" }
+thinpack-glob = { path = "crates/thinpack-glob" }
+thinpack-node-builtins = { path = "crates/node/builtins", default-features = false }
 thinpack-node-internals = { path = "crates/thinpack-node-internals" }
 thinpack-child = { path = "crates/thinpack-child" }
 thinpack-pack = { path = "crates/thinpack-pack" }
 thinpack-analyze = { path = "crates/thinpack-analyze" }
 thinpack-vfs = { path = "crates/thinpack-vfs" }
-thinpack-node-console = { path = "crates/node/console" }
-thinpack-node-constants = { path = "crates/node/constants" }
 thinpack-node-process = { path = "crates/node/process" }
-thinpack-node-timers = { path = "crates/node/timers" }
-thinpack-node-path = { path = "crates/node/path" }
-thinpack-node-events = { path = "crates/node/events" }
 thinpack-node-fs = { path = "crates/node/fs" }
-thinpack-node-stream = { path = "crates/node/stream" }
 thinpack-node-net = { path = "crates/node/net" }
 thinpack-node-dns = { path = "crates/node/dns" }
 thinpack-node-dgram = { path = "crates/node/dgram" }
-thinpack-node-domain = { path = "crates/node/domain" }
 thinpack-node-tls = { path = "crates/node/tls" }
-thinpack-node-http = { path = "crates/node/http" }
-thinpack-node-fetch = { path = "crates/node/fetch" }
-thinpack-node-https = { path = "crates/node/https" }
 thinpack-node-http2 = { path = "crates/node/http2" }
-thinpack-node-inspector = { path = "crates/node/inspector" }
-thinpack-node-readline = { path = "crates/node/readline" }
-thinpack-node-assert = { path = "crates/node/assert" }
-thinpack-node-diagnostics-channel = { path = "crates/node/diagnostics-channel" }
-thinpack-node-async-hooks = { path = "crates/node/async-hooks" }
 thinpack-node-zlib = { path = "crates/node/zlib" }
 thinpack-node-perf-hooks = { path = "crates/node/perf-hooks" }
 thinpack-node-worker-threads = { path = "crates/node/worker-threads" }
@@ -122,22 +98,14 @@ thinpack-node-child-process = { path = "crates/node/child-process" }
 thinpack-node-cluster = { path = "crates/node/cluster" }
 thinpack-node-vm = { path = "crates/node/vm" }
 thinpack-node-os = { path = "crates/node/os" }
-thinpack-node-module = { path = "crates/node/module" }
-thinpack-node-v8 = { path = "crates/node/v8" }
-thinpack-node-tty = { path = "crates/node/tty" }
 thinpack-node-crypto = { path = "crates/node/crypto" }
-thinpack-node-string-decoder = { path = "crates/node/string-decoder" }
-thinpack-node-querystring = { path = "crates/node/querystring" }
-thinpack-node-punycode = { path = "crates/node/punycode" }
-thinpack-node-buffer = { path = "crates/node/buffer" }
-thinpack-node-util = { path = "crates/node/util" }
 thinpack-node-url = { path = "crates/node/url" }
 thinpack-node-sea = { path = "crates/node/sea" }
-thinpack-node-test = { path = "crates/node/test" }
 thinpack-node-ffi = { path = "crates/node/ffi" }
 thinpack-node-sqlite = { path = "crates/node/sqlite" }
 
 deno_core = { git = "https://github.com/thinpack-js/deno", rev = "894c3bbc9b5a16a43f8fc3c53fbd7698fa8f2eb9", default-features = false, features = ["reactor-tokio"] }
+deno_ffi = { git = "https://github.com/thinpack-js/deno", rev = "894c3bbc9b5a16a43f8fc3c53fbd7698fa8f2eb9" }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
 
 [profile.release]
@@ -146,6 +114,34 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.release.package.thinpack-cli]
+opt-level = 3
+
+[profile.release.package.thinpack-analyze]
+opt-level = 3
+
+[profile.release.package.thinpack-resolve]
+opt-level = 3
+
+[profile.release.package.oxc_parser]
+opt-level = 3
+
+[profile.release.package.oxc_semantic]
+opt-level = 3
+
+[profile.release.package.swc_ecma_parser]
+opt-level = 3
+
+[profile.release.package.swc_ts_fast_strip]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.build-override]
+opt-level = 2
 
 [patch.crates-io]
 # The forks carry the patches that used to live in `vendor/`; each branch's THINPACK.md records

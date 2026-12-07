@@ -1,9 +1,11 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Cursor, Read, Write};
 use std::net::TcpStream as StdTcpStream;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use deno_core::{OpDecl, op2};
+use deno_core::{OpDecl, OpState, op2};
 use deno_error::JsErrorBox;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -13,9 +15,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-
-static CONNECT_CANCELS: thinpack_core::CancelTable = thinpack_core::CancelTable::new();
-static READ_CANCELS: thinpack_core::CancelTable = thinpack_core::CancelTable::new();
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_tls_connect(),
@@ -31,7 +30,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_tls_accept(),
     op_tls_set_secure_context(),
     op_tls_listener_close(),
-    op_tls_listener_info(),
     op_tls_stream_client(),
     op_tls_stream_feed(),
     op_tls_stream_eof(),
@@ -43,36 +41,65 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_tls_stream_close(),
 ];
 
+#[derive(Default)]
+pub(crate) struct TlsState {
+    connections: Mutex<HashMap<u32, Arc<Connection>>>,
+    streams: Mutex<HashMap<u32, Arc<Mutex<StreamConnection>>>>,
+    listeners: Mutex<HashMap<u32, Arc<TlsListen>>>,
+    read_cancelled: Mutex<HashSet<u32>>,
+    connect_cancels: thinpack_core::CancelTable,
+    read_cancels: thinpack_core::CancelTable,
+}
+
+impl TlsState {
+    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<Connection>>> {
+        self.connections.lock().expect("tls table")
+    }
+
+    fn streams(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<Mutex<StreamConnection>>>> {
+        self.streams.lock().expect("tls streams")
+    }
+
+    fn listeners(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<TlsListen>>> {
+        self.listeners.lock().expect("tls listeners")
+    }
+
+    fn read_cancelled(&self) -> std::sync::MutexGuard<'_, HashSet<u32>> {
+        self.read_cancelled.lock().expect("tls read cancelled")
+    }
+
+    fn listener(&self, id: u32) -> Result<Arc<TlsListen>, JsErrorBox> {
+        self.listeners()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| tls_error("EBADF", "listener closed"))
+    }
+}
+
+struct ConnectionRead {
+    reader: Box<dyn AsyncRead + Send + Unpin>,
+    buffer: Vec<u8>,
+}
+
 struct Connection {
-    read: tokio::sync::Mutex<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    read: tokio::sync::Mutex<ConnectionRead>,
     write: tokio::sync::Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
     shutdown: StdTcpStream,
     alpn: String,
     authorized: bool,
 }
 
-fn read_cancelled() -> &'static Mutex<HashSet<u32>> {
-    static CANCELLED: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
-    CANCELLED.get_or_init(|| Mutex::new(HashSet::new()))
+#[op2(fast)]
+fn op_tls_cancel_connect(state: &OpState, attempt: u32) {
+    let state = state.borrow::<Arc<TlsState>>();
+    let _ = state.connect_cancels.cancel(attempt);
 }
 
 #[op2(fast)]
-fn op_tls_cancel_connect(attempt: u32) {
-    let _ = CONNECT_CANCELS.cancel(attempt);
-}
-
-#[op2(fast)]
-fn op_tls_cancel_read(id: u32) {
-    read_cancelled()
-        .lock()
-        .expect("tls read cancelled")
-        .insert(id);
-    let _ = READ_CANCELS.cancel(id);
-}
-
-fn table() -> &'static Mutex<HashMap<u32, Arc<Connection>>> {
-    static TABLE: OnceLock<Mutex<HashMap<u32, Arc<Connection>>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+fn op_tls_cancel_read(state: &OpState, id: u32) {
+    let state = state.borrow::<Arc<TlsState>>();
+    state.read_cancelled().insert(id);
+    let _ = state.read_cancels.cancel(id);
 }
 
 static CONNECTIONS: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
@@ -176,16 +203,25 @@ fn handshake_error(error: io::Error) -> JsErrorBox {
         )
 }
 
-fn insert_connection<S>(tls: S, shutdown: StdTcpStream, alpn: String, authorized: bool) -> u32
+fn insert_connection<S>(
+    state: &TlsState,
+    tls: S,
+    shutdown: StdTcpStream,
+    alpn: String,
+    authorized: bool,
+) -> u32
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let (read, write) = tokio::io::split(tls);
     let id = CONNECTIONS.next();
-    table().lock().expect("tls table").insert(
+    state.connections().insert(
         id,
         Arc::new(Connection {
-            read: tokio::sync::Mutex::new(Box::new(read)),
+            read: tokio::sync::Mutex::new(ConnectionRead {
+                reader: Box::new(read),
+                buffer: Vec::new(),
+            }),
             write: tokio::sync::Mutex::new(Box::new(write)),
             shutdown,
             alpn,
@@ -202,24 +238,51 @@ fn client_config(
     alpn: &str,
     reject_unauthorized: bool,
 ) -> Result<Arc<ClientConfig>, JsErrorBox> {
-    let mut roots = RootCertStore::empty();
-    if ca_pem.trim().is_empty() {
-        // System trust stores routinely hold entries rustls cannot consume (legacy
-        // signatures, stray files); loading them is best-effort, mirroring Node's
-        // use of the platform store, where one bad entry must not disable TLS.
-        // A user-supplied `ca`, by contrast, must parse or the connect fails loudly
-        // below.
-        let native = rustls_native_certs::load_native_certs();
-        for certificate in native.certs {
-            let _ = roots.add(certificate);
-        }
+    const DEFAULT_CLIENT_ALPN: &str = "http/1.1";
+    static DEFAULT_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+
+    if ca_pem.trim().is_empty()
+        && cert_pem.trim().is_empty()
+        && key_pem.is_empty()
+        && alpn == DEFAULT_CLIENT_ALPN
+        && reject_unauthorized
+    {
+        return DEFAULT_CONFIG
+            .get_or_init(|| {
+                build_client_config("", "", "", DEFAULT_CLIENT_ALPN, true)
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|error| JsErrorBox::new("Error", error.clone()));
+    }
+    build_client_config(ca_pem, cert_pem, key_pem, alpn, reject_unauthorized)
+}
+
+static NATIVE_ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+
+fn build_client_config(
+    ca_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    alpn: &str,
+    reject_unauthorized: bool,
+) -> Result<Arc<ClientConfig>, JsErrorBox> {
+    let roots = if ca_pem.trim().is_empty() {
+        Arc::clone(NATIVE_ROOTS.get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            Arc::new(roots)
+        }))
     } else {
+        let mut roots = RootCertStore::empty();
         for certificate in parse_certs(ca_pem)? {
             roots
                 .add(certificate)
                 .map_err(|error| tls_error("ERR_TLS_INVALID_CERT", error))?;
         }
-    }
+        Arc::new(roots)
+    };
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider)
@@ -254,8 +317,10 @@ fn client_config(
     Ok(Arc::new(config))
 }
 
-#[op2(async(lazy), fast)]
+// Async stubs count parameters from the signature unless the JS arity is explicit.
+#[op2(async(lazy), fast, required(9))]
 async fn op_tls_connect(
+    state: Rc<RefCell<OpState>>,
     #[string] host: String,
     port: u16,
     #[string] servername: String,
@@ -266,12 +331,13 @@ async fn op_tls_connect(
     reject_unauthorized: bool,
     attempt: u32,
 ) -> Result<u32, JsErrorBox> {
-    let cancelled = CONNECT_CANCELS.register(attempt);
+    let state = Arc::clone(state.borrow().borrow::<Arc<TlsState>>());
+    let cancelled = state.connect_cancels.register(attempt);
     let result = tokio::select! {
-        result = connect_tls(host, port, servername, ca_pem, cert_pem, key_pem, alpn, reject_unauthorized) => result,
+        result = connect_tls(&state, host, port, servername, ca_pem, cert_pem, key_pem, alpn, reject_unauthorized) => result,
         _ = cancelled => Err(tls_error("ECANCELED", "connect aborted")),
     };
-    CONNECT_CANCELS.remove(attempt);
+    state.connect_cancels.remove(attempt);
     result
 }
 
@@ -280,6 +346,7 @@ async fn op_tls_connect(
     reason = "the op ABI passes tls.connect's option bag positionally"
 )]
 async fn connect_tls(
+    state: &TlsState,
     host: String,
     port: u16,
     servername: String,
@@ -293,6 +360,7 @@ async fn connect_tls(
         .await
         .map_err(io_error)?;
     start_tls(
+        state,
         tcp,
         servername,
         ca_pem,
@@ -304,8 +372,9 @@ async fn connect_tls(
     .await
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy), fast, required(8))]
 async fn op_tls_connect_over(
+    state: Rc<RefCell<OpState>>,
     tcp_id: u32,
     #[string] servername: String,
     #[string] ca_pem: String,
@@ -315,24 +384,34 @@ async fn op_tls_connect_over(
     reject_unauthorized: bool,
     attempt: u32,
 ) -> Result<u32, JsErrorBox> {
-    let tcp = thinpack_node_net::take_stream(tcp_id).map_err(|error| match error {
-        thinpack_node_net::TakeStreamError::NotFound => tls_error("EBADF", "unknown connection"),
-        thinpack_node_net::TakeStreamError::Busy => tls_error("EBUSY", "connection is busy"),
-        thinpack_node_net::TakeStreamError::NotTcp => {
-            tls_error("ERR_NOT_IMPLEMENTED", "TLS over a Unix domain socket")
-        }
-        thinpack_node_net::TakeStreamError::Io(error) => io_error(error),
-    })?;
-    let cancelled = CONNECT_CANCELS.register(attempt);
+    let tls_state = Arc::clone(state.borrow().borrow::<Arc<TlsState>>());
+    let tcp =
+        thinpack_node_net::take_stream(&state.borrow(), tcp_id).map_err(|error| match error {
+            thinpack_node_net::TakeStreamError::NotFound => {
+                tls_error("EBADF", "unknown connection")
+            }
+            thinpack_node_net::TakeStreamError::Busy => tls_error("EBUSY", "connection is busy"),
+            thinpack_node_net::TakeStreamError::NotTcp => {
+                tls_error("ERR_NOT_IMPLEMENTED", "TLS over a Unix domain socket")
+            }
+            thinpack_node_net::TakeStreamError::Io(error) => io_error(error),
+        })?;
+    let state = tls_state;
+    let cancelled = state.connect_cancels.register(attempt);
     let result = tokio::select! {
-        result = start_tls(tcp, servername, ca_pem, cert_pem, key_pem, alpn, reject_unauthorized) => result,
+        result = start_tls(&state, tcp, servername, ca_pem, cert_pem, key_pem, alpn, reject_unauthorized) => result,
         _ = cancelled => Err(tls_error("ECANCELED", "connect aborted")),
     };
-    CONNECT_CANCELS.remove(attempt);
+    state.connect_cancels.remove(attempt);
     result
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "TLS connect options are passed positionally"
+)]
 async fn start_tls(
+    state: &TlsState,
     tcp: TcpStream,
     servername: String,
     ca_pem: String,
@@ -363,6 +442,7 @@ async fn start_tls(
         .map(|protocol| String::from_utf8_lossy(protocol).into_owned())
         .unwrap_or_default();
     Ok(insert_connection(
+        state,
         tls,
         shutdown,
         negotiated,
@@ -372,39 +452,38 @@ async fn start_tls(
 
 #[op2(async(lazy), fast)]
 #[buffer]
-async fn op_tls_read(id: u32) -> Result<Box<[u8]>, JsErrorBox> {
-    let connection = connection_of(id)?;
-    let mut buffer = vec![0u8; 65536];
-    if read_cancelled()
-        .lock()
-        .expect("tls read cancelled")
-        .remove(&id)
-    {
+async fn op_tls_read(state: Rc<RefCell<OpState>>, id: u32) -> Result<Box<[u8]>, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<TlsState>>());
+    let connection = connection_of(&state, id)?;
+    if state.read_cancelled().remove(&id) {
         return Err(tls_error("ECANCELED", "read aborted"));
     }
     let mut read = connection.read.lock().await;
-    let cancelled = READ_CANCELS.register(id);
+    let ConnectionRead { reader, buffer } = &mut *read;
+    buffer.resize(65536, 0);
+    let cancelled = state.read_cancels.register(id);
     let result = tokio::select! {
-        result = read.read(&mut buffer) => Some(result),
+        result = reader.read(buffer) => Some(result),
         _ = cancelled => None,
     };
-    READ_CANCELS.remove(id);
-    read_cancelled()
-        .lock()
-        .expect("tls read cancelled")
-        .remove(&id);
+    state.read_cancels.remove(id);
+    state.read_cancelled().remove(&id);
     let count = match result.ok_or_else(|| tls_error("ECANCELED", "read aborted"))? {
         Ok(count) => count,
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => 0,
         Err(error) => return Err(io_error(error)),
     };
-    buffer.truncate(count);
-    Ok(buffer.into_boxed_slice())
+    Ok(buffer[..count].into())
 }
 
 #[op2(async(lazy), fast)]
-async fn op_tls_write(id: u32, #[buffer(copy)] data: Vec<u8>) -> Result<u32, JsErrorBox> {
-    let connection = connection_of(id)?;
+async fn op_tls_write(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+    #[buffer(copy)] data: Vec<u8>,
+) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<TlsState>>());
+    let connection = connection_of(&state, id)?;
     let mut write = connection.write.lock().await;
     write.write_all(&data).await.map_err(io_error)?;
     #[expect(
@@ -416,15 +495,18 @@ async fn op_tls_write(id: u32, #[buffer(copy)] data: Vec<u8>) -> Result<u32, JsE
 }
 
 #[op2(async(lazy), fast)]
-async fn op_tls_shutdown(id: u32) -> Result<(), JsErrorBox> {
-    let connection = connection_of(id)?;
+async fn op_tls_shutdown(state: Rc<RefCell<OpState>>, id: u32) -> Result<(), JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<TlsState>>());
+    let connection = connection_of(&state, id)?;
     let mut write = connection.write.lock().await;
     write.shutdown().await.map_err(io_error)
 }
 
 #[op2(fast)]
-fn op_tls_close(id: u32) {
-    let connection = table().lock().expect("tls table").remove(&id);
+fn op_tls_close(state: &OpState, id: u32) {
+    let state = state.borrow::<Arc<TlsState>>();
+    state.read_cancelled().remove(&id);
+    let connection = state.connections().remove(&id);
     if let Some(connection) = connection {
         let _ = connection.shutdown.shutdown(std::net::Shutdown::Both);
     }
@@ -432,8 +514,9 @@ fn op_tls_close(id: u32) {
 
 #[op2]
 #[string]
-fn op_tls_info(id: u32) -> String {
-    table().lock().expect("tls table").get(&id).map_or_else(
+fn op_tls_info(state: &OpState, id: u32) -> String {
+    let state = state.borrow::<Arc<TlsState>>();
+    state.connections().get(&id).map_or_else(
         || "\0".to_owned(),
         |connection| {
             format!(
@@ -445,10 +528,9 @@ fn op_tls_info(id: u32) -> String {
     )
 }
 
-fn connection_of(id: u32) -> Result<Arc<Connection>, JsErrorBox> {
-    table()
-        .lock()
-        .expect("tls table")
+fn connection_of(state: &TlsState, id: u32) -> Result<Arc<Connection>, JsErrorBox> {
+    state
+        .connections()
         .get(&id)
         .map(Arc::clone)
         .ok_or_else(|| JsErrorBox::new("Error", "EBADF\0connection closed"))
@@ -477,17 +559,11 @@ struct StreamConnection {
     local_closed: bool,
 }
 
-fn streams() -> &'static Mutex<HashMap<u32, Arc<Mutex<StreamConnection>>>> {
-    static STREAMS: OnceLock<Mutex<HashMap<u32, Arc<Mutex<StreamConnection>>>>> = OnceLock::new();
-    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 static STREAM_CONNECTIONS: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
 
-fn stream_of(id: u32) -> Result<Arc<Mutex<StreamConnection>>, JsErrorBox> {
-    streams()
-        .lock()
-        .expect("tls streams")
+fn stream_of(state: &TlsState, id: u32) -> Result<Arc<Mutex<StreamConnection>>, JsErrorBox> {
+    state
+        .streams()
         .get(&id)
         .cloned()
         .ok_or_else(|| tls_error("EBADF", "connection closed"))
@@ -520,6 +596,7 @@ fn stream_plaintext(stream: &mut StreamConnection) -> Result<(), JsErrorBox> {
 
 #[op2(fast)]
 fn op_tls_stream_client(
+    state: &OpState,
     #[string] servername: &str,
     #[string] ca_pem: &str,
     #[string] cert_pem: &str,
@@ -527,6 +604,7 @@ fn op_tls_stream_client(
     #[string] alpn: &str,
     reject_unauthorized: bool,
 ) -> Result<u32, JsErrorBox> {
+    let state = state.borrow::<Arc<TlsState>>();
     let config = client_config(ca_pem, cert_pem, key_pem, alpn, reject_unauthorized)?;
     let name = ServerName::try_from(servername)
         .map_err(|error| tls_error("ERR_TLS_INVALID_SERVERNAME", error))?
@@ -542,16 +620,14 @@ fn op_tls_stream_client(
         local_closed: false,
     };
     let id = STREAM_CONNECTIONS.next();
-    streams()
-        .lock()
-        .expect("tls streams")
-        .insert(id, Arc::new(Mutex::new(stream)));
+    state.streams().insert(id, Arc::new(Mutex::new(stream)));
     Ok(id)
 }
 
 #[op2(fast)]
-fn op_tls_stream_feed(id: u32, #[buffer] data: &[u8]) -> Result<(), JsErrorBox> {
-    let stream = stream_of(id)?;
+fn op_tls_stream_feed(state: &OpState, id: u32, #[buffer] data: &[u8]) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Arc<TlsState>>();
+    let stream = stream_of(state, id)?;
     let mut stream = stream.lock().expect("tls stream");
     let mut input = data;
     while !input.is_empty() {
@@ -572,8 +648,9 @@ fn op_tls_stream_feed(id: u32, #[buffer] data: &[u8]) -> Result<(), JsErrorBox> 
 }
 
 #[op2(fast)]
-fn op_tls_stream_eof(id: u32) -> Result<(), JsErrorBox> {
-    let stream = stream_of(id)?;
+fn op_tls_stream_eof(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Arc<TlsState>>();
+    let stream = stream_of(state, id)?;
     let mut stream = stream.lock().expect("tls stream");
     if stream.eof {
         return Ok(());
@@ -592,8 +669,9 @@ fn op_tls_stream_eof(id: u32) -> Result<(), JsErrorBox> {
 }
 
 #[op2(fast)]
-fn op_tls_stream_write(id: u32, #[buffer] data: &[u8]) -> Result<(), JsErrorBox> {
-    let stream = stream_of(id)?;
+fn op_tls_stream_write(state: &OpState, id: u32, #[buffer] data: &[u8]) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Arc<TlsState>>();
+    let stream = stream_of(state, id)?;
     let mut stream = stream.lock().expect("tls stream");
     let mut input = data;
     while !input.is_empty() {
@@ -612,8 +690,9 @@ fn op_tls_stream_write(id: u32, #[buffer] data: &[u8]) -> Result<(), JsErrorBox>
 
 #[op2]
 #[buffer]
-fn op_tls_stream_read(id: u32) -> Result<Box<[u8]>, JsErrorBox> {
-    let stream = stream_of(id)?;
+fn op_tls_stream_read(state: &OpState, id: u32) -> Result<Box<[u8]>, JsErrorBox> {
+    let state = state.borrow::<Arc<TlsState>>();
+    let stream = stream_of(state, id)?;
     let mut stream = stream.lock().expect("tls stream");
     if stream.plaintext.is_empty() {
         if stream.peer_close == PeerClose::Unclean {
@@ -635,8 +714,9 @@ fn op_tls_stream_read(id: u32) -> Result<Box<[u8]>, JsErrorBox> {
 
 #[op2]
 #[buffer]
-fn op_tls_stream_output(id: u32) -> Result<Box<[u8]>, JsErrorBox> {
-    let stream = stream_of(id)?;
+fn op_tls_stream_output(state: &OpState, id: u32) -> Result<Box<[u8]>, JsErrorBox> {
+    let state = state.borrow::<Arc<TlsState>>();
+    let stream = stream_of(state, id)?;
     let mut stream = stream.lock().expect("tls stream");
     let mut output = Vec::new();
     let count = stream.connection.write_tls(&mut output).map_err(io_error)?;
@@ -645,8 +725,9 @@ fn op_tls_stream_output(id: u32) -> Result<Box<[u8]>, JsErrorBox> {
 }
 
 #[op2(fast)]
-fn op_tls_stream_shutdown(id: u32) -> Result<(), JsErrorBox> {
-    let stream = stream_of(id)?;
+fn op_tls_stream_shutdown(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Arc<TlsState>>();
+    let stream = stream_of(state, id)?;
     let mut stream = stream.lock().expect("tls stream");
     if !stream.local_closed {
         stream.connection.send_close_notify();
@@ -657,8 +738,9 @@ fn op_tls_stream_shutdown(id: u32) -> Result<(), JsErrorBox> {
 
 #[op2]
 #[string]
-fn op_tls_stream_info(id: u32) -> String {
-    streams().lock().expect("tls streams").get(&id).map_or_else(
+fn op_tls_stream_info(state: &OpState, id: u32) -> String {
+    let state = state.borrow::<Arc<TlsState>>();
+    state.streams().get(&id).map_or_else(
         || "\0\0\0\0".to_owned(),
         |stream| {
             let stream = stream.lock().expect("tls stream");
@@ -688,19 +770,15 @@ fn op_tls_stream_info(id: u32) -> String {
 }
 
 #[op2(fast)]
-fn op_tls_stream_close(id: u32) {
-    let _ = streams().lock().expect("tls streams").remove(&id);
+fn op_tls_stream_close(state: &OpState, id: u32) {
+    let state = state.borrow::<Arc<TlsState>>();
+    let _ = state.streams().remove(&id);
 }
 
 struct TlsListen {
     listener: Arc<TcpListener>,
     config: Mutex<Arc<ServerConfig>>,
     notify: Arc<tokio::sync::Notify>,
-}
-
-fn listeners() -> &'static Mutex<HashMap<u32, Arc<TlsListen>>> {
-    static LISTENERS: OnceLock<Mutex<HashMap<u32, Arc<TlsListen>>>> = OnceLock::new();
-    LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 static LISTENERS: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
@@ -749,6 +827,7 @@ fn server_config(
 #[op2(async(lazy), fast)]
 #[string]
 async fn op_tls_listen(
+    state: Rc<RefCell<OpState>>,
     #[string] host: String,
     port: u16,
     #[string] cert_pem: String,
@@ -757,13 +836,14 @@ async fn op_tls_listen(
     request_cert: bool,
     #[string] alpn: String,
 ) -> Result<String, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<TlsState>>());
     let config = server_config(&cert_pem, &key_pem, &ca_pem, request_cert, &alpn)?;
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(io_error)?;
     let address = listener.local_addr().map_err(io_error)?;
     let id = LISTENERS.next();
-    listeners().lock().expect("tls listeners").insert(
+    state.listeners().insert(
         id,
         Arc::new(TlsListen {
             listener: Arc::new(listener),
@@ -775,13 +855,9 @@ async fn op_tls_listen(
 }
 
 #[op2(async(lazy), fast)]
-async fn op_tls_accept(listener_id: u32) -> Result<u32, JsErrorBox> {
-    let listener = listeners()
-        .lock()
-        .expect("tls listeners")
-        .get(&listener_id)
-        .cloned()
-        .ok_or_else(|| tls_error("EBADF", "listener closed"))?;
+async fn op_tls_accept(state: Rc<RefCell<OpState>>, listener_id: u32) -> Result<u32, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<TlsState>>());
+    let listener = state.listener(listener_id)?;
 
     let accepted = tokio::select! {
         result = listener.listener.accept() => result,
@@ -804,11 +880,14 @@ async fn op_tls_accept(listener_id: u32) -> Result<u32, JsErrorBox> {
         .map(|protocol| String::from_utf8_lossy(protocol).into_owned())
         .unwrap_or_default();
     let authorized = tls.get_ref().1.peer_certificates().is_some();
-    Ok(insert_connection(tls, shutdown, negotiated, authorized))
+    Ok(insert_connection(
+        &state, tls, shutdown, negotiated, authorized,
+    ))
 }
 
 #[op2(fast)]
 fn op_tls_set_secure_context(
+    state: &OpState,
     listener_id: u32,
     #[string] cert_pem: &str,
     #[string] key_pem: &str,
@@ -816,39 +895,20 @@ fn op_tls_set_secure_context(
     request_cert: bool,
     #[string] alpn: &str,
 ) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Arc<TlsState>>();
     let config = server_config(cert_pem, key_pem, ca_pem, request_cert, alpn)?;
-    let listener = listeners()
-        .lock()
-        .expect("tls listeners")
-        .get(&listener_id)
-        .cloned()
-        .ok_or_else(|| tls_error("EBADF", "listener closed"))?;
+    let listener = state.listener(listener_id)?;
     *listener.config.lock().expect("tls listener config") = config;
     Ok(())
 }
 
 #[op2(fast)]
-fn op_tls_listener_close(listener_id: u32) {
-    let Some(listener) = listeners()
-        .lock()
-        .expect("tls listeners")
-        .remove(&listener_id)
-    else {
+fn op_tls_listener_close(state: &OpState, listener_id: u32) {
+    let state = state.borrow::<Arc<TlsState>>();
+    let Some(listener) = state.listeners().remove(&listener_id) else {
         return;
     };
     listener.notify.notify_waiters();
-}
-
-#[op2]
-#[string]
-fn op_tls_listener_info(listener_id: u32) -> String {
-    listeners()
-        .lock()
-        .expect("tls listeners")
-        .get(&listener_id)
-        .and_then(|listener| listener.listener.local_addr().ok())
-        .map(|address| address.to_string())
-        .unwrap_or_default()
 }
 
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -872,22 +932,19 @@ pub enum TakeError {
 /// # Panics
 ///
 /// Panics if the connection table lock is poisoned.
-pub fn take_connection(id: u32) -> Result<Box<dyn AsyncReadWrite>, TakeError> {
-    let entry = table()
-        .lock()
-        .expect("tls table")
-        .remove(&id)
-        .ok_or(TakeError::NotFound)?;
+pub fn take_connection(state: &OpState, id: u32) -> Result<Box<dyn AsyncReadWrite>, TakeError> {
+    let state = state.borrow::<Arc<TlsState>>();
+    let entry = state.connections().remove(&id).ok_or(TakeError::NotFound)?;
     let connection = match Arc::try_unwrap(entry) {
         Ok(connection) => connection,
         Err(entry) => {
-            table().lock().expect("tls table").insert(id, entry);
+            state.connections().insert(id, entry);
             return Err(TakeError::Busy);
         }
     };
     let Connection { read, write, .. } = connection;
     Ok(Box::new(tokio::io::join(
-        read.into_inner(),
+        read.into_inner().reader,
         write.into_inner(),
     )))
 }

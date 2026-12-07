@@ -86,8 +86,9 @@ Add `ubuntu-24.04-arm` or `macos-15-intel` to the matrix if you also ship those 
 Add your own smoke test before archiving, using the `binary` output. Only the final job
 needs release write permission.
 
-Use `args` for extra `thinpack pack` options. Put **one argument per line**; no shell
-quoting is needed even for a path containing spaces:
+Use `args` for extra `thinpack pack` options. Pass **one argument per line**, including
+option values. Write paths containing spaces as-is. Use flags supported by the
+pinned Thinpack version.
 
 ```yaml
 args: |
@@ -96,5 +97,5 @@ args: |
   assets with spaces
 ```
 
-The action uses the pinned QuickJS distribution. `--template` can point to a
-compatible runtime you supply. `--link-kit` can point to a custom kit for the runner's target.
+The action uses the pinned QuickJS distribution and its bundled link kit for the
+runner's target.

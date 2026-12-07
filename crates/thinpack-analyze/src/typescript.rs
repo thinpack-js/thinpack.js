@@ -6,8 +6,7 @@
 //! line breaks and therefore its `Function#toString` output. The pass and its
 //! diagnostics are Apache-2.0; the runtime never links a TypeScript parser.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use swc_common::Span;
@@ -19,18 +18,13 @@ use swc_ts_fast_strip::{ErrorCode, Mode, Options, operate};
 
 use crate::Error;
 
-/// Strips the types from a TypeScript module and records the JavaScript packing
-/// stores in `stripped`; a file that is already JavaScript comes back unchanged.
+/// Strips the types from a TypeScript module for the packed payload.
 ///
 /// Node's rules apply: only erasable syntax is accepted, so the transform-only
 /// constructs are rejected here rather than becoming broken JavaScript in the
 /// payload. `.tsx` is not supported at all, and TypeScript under `node_modules` is
 /// refused the way Node refuses it.
-pub(super) fn strip(
-    path: &Path,
-    source: String,
-    stripped: &mut BTreeMap<PathBuf, String>,
-) -> Result<String, Error> {
+pub(crate) fn strip(path: &Path, source: String) -> Result<String, Error> {
     let extension = path.extension().and_then(|extension| extension.to_str());
     if matches!(extension, Some("ts" | "mts" | "cts" | "tsx"))
         && thinpack_resolve::is_under_node_modules(path)
@@ -69,10 +63,7 @@ pub(super) fn strip(
     };
     let result = HANDLER.set(&handler, || operate(&source_map, &handler, source, options));
     match result {
-        Ok(output) => {
-            stripped.insert(path.to_path_buf(), output.code.clone());
-            Ok(output.code)
-        }
+        Ok(output) => Ok(output.code),
         Err(error) => {
             let diagnostics = seen
                 .0

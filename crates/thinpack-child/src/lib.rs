@@ -18,7 +18,7 @@ mod ops;
 mod spawn;
 mod table;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use deno_core::{Extension, ExtensionFileSource};
 
@@ -48,9 +48,13 @@ pub fn init() -> Extension {
 
     Extension {
         name: "thinpack_child",
-        deps: &["thinpack_node_internals"],
+        deps: &["thinpack_node_internals", "thinpack_node_process"],
         ops: Cow::Owned(ops),
         js_files: Cow::Borrowed(STARTUP),
+        op_state_fn: Some(Box::new(|state| {
+            state.put(Arc::new(table::ChildTable::default()));
+            state.put(Arc::new(channel::Channels::default()));
+        })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         ..Default::default()
     }

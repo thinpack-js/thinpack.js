@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use deno_core::{OpDecl, OpState, op2};
 use deno_error::JsErrorBox;
@@ -242,18 +242,33 @@ async fn op_dns_lookup(#[string] hostname: String, family: u8) -> Result<String,
 pub(crate) struct Resolvers(Mutex<HashMap<String, TokioResolver>>);
 
 impl Resolvers {
-    fn get(&self, servers: &str) -> Result<TokioResolver, JsErrorBox> {
-        let mut resolvers = self.0.lock().expect("dns resolver cache");
-        if let Some(resolver) = resolvers.get(servers) {
-            return Ok(resolver.clone());
+    async fn get(&self, servers: String) -> Result<TokioResolver, JsErrorBox> {
+        let cached = self
+            .0
+            .lock()
+            .expect("dns resolver cache")
+            .get(&servers)
+            .cloned();
+        if let Some(resolver) = cached {
+            return Ok(resolver);
         }
-        let resolver = if servers.is_empty() {
-            system_resolver()?
-        } else {
-            custom_resolver(servers)?
-        };
-        resolvers.insert(servers.to_owned(), resolver.clone());
-        Ok(resolver)
+        let (servers, resolver) = tokio::task::spawn_blocking(move || {
+            let resolver = if servers.is_empty() {
+                system_resolver()?
+            } else {
+                custom_resolver(&servers)?
+            };
+            Ok::<_, JsErrorBox>((servers, resolver))
+        })
+        .await
+        .map_err(|error| JsErrorBox::new("Error", format!("ESERVFAIL\0{error}")))??;
+        Ok(self
+            .0
+            .lock()
+            .expect("dns resolver cache")
+            .entry(servers)
+            .or_insert(resolver)
+            .clone())
     }
 }
 
@@ -413,10 +428,8 @@ async fn op_dns_resolve(
             ));
         }
     };
-    let resolver = {
-        let state = state.borrow();
-        state.borrow::<Resolvers>().get(&servers)?
-    };
+    let resolvers = Arc::clone(state.borrow().borrow::<Arc<Resolvers>>());
+    let resolver = resolvers.get(servers).await?;
     let lookup = resolver
         .lookup(hostname.as_str(), record_type)
         .await
@@ -434,10 +447,8 @@ async fn op_dns_reverse(
     let ip: IpAddr = address
         .parse()
         .map_err(|error| JsErrorBox::new("Error", format!("EINVAL\0{error}")))?;
-    let resolver = {
-        let state = state.borrow();
-        state.borrow::<Resolvers>().get(&servers)?
-    };
+    let resolvers = Arc::clone(state.borrow().borrow::<Arc<Resolvers>>());
+    let resolver = resolvers.get(servers).await?;
     let lookup = resolver
         .reverse_lookup(hickory_resolver::proto::rr::Name::from(ip))
         .await

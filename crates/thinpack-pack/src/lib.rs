@@ -1,58 +1,36 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use thinpack_resolve::Format;
+
+mod chunked;
+
+use chunked::ChunkedBlob;
+#[cfg(feature = "encode")]
+pub use chunked::{compress_brotli, compress_chunked};
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"THINPACK");
 
 pub const FORMAT_VERSION: u32 = 6;
 
 /// Runtime API level used when selecting templates with the same package version.
-pub const TEMPLATE_API: &str = "1";
+/// Level 2 adds support for chunked Brotli payloads.
+pub const TEMPLATE_API: &str = "2";
 
 pub const TRAILER_LEN: usize = 24;
 pub const MACHO_PAYLOAD_SEGMENT: &str = "__DATA_CONST";
 pub const MACHO_PAYLOAD_SECTION: &str = "__thinpack";
-
-/// Size-oriented flags for the release template build.
-pub mod profile {
-    /// C flags for templates: no unwind tables.
-    pub const C_FLAGS: &str = "-fno-asynchronous-unwind-tables -fno-unwind-tables";
-
-    const UNWIND: &str = "-C force-unwind-tables=no";
-    const PACK_RELATIVE_RELOCS: &str = "-C link-arg=-Wl,-z,pack-relative-relocs";
-
-    #[must_use]
-    pub fn append(existing: Option<String>, extra: &str) -> String {
-        match existing {
-            Some(existing) if !existing.trim().is_empty() => format!("{existing} {extra}"),
-            _ => extra.to_owned(),
-        }
-    }
-
-    /// `pack-relative-relocs` is `x86_64` GNU `ld` only, and a static musl `static-pie`
-    /// needs musl >= 1.2.4 for `DT_RELR` startup relocation; MSVC rejects
-    /// `force-unwind-tables=no`.
-    #[must_use]
-    pub fn rust_flags_for_target(target: &str) -> String {
-        if target.contains("msvc") {
-            String::new()
-        } else if target.contains("linux") && target.contains("x86_64") && !target.contains("musl")
-        {
-            format!("{UNWIND} {PACK_RELATIVE_RELOCS}")
-        } else {
-            UNWIND.to_owned()
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Compression {
     None = 0,
     Brotli = 1,
+    ChunkedBrotli = 2,
 }
 
 impl Compression {
@@ -60,6 +38,7 @@ impl Compression {
         match byte {
             0 => Ok(Self::None),
             1 => Ok(Self::Brotli),
+            2 => Ok(Self::ChunkedBrotli),
             other => Err(Error::Invalid(format!("unknown compression {other}"))),
         }
     }
@@ -92,7 +71,6 @@ pub struct FormatRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Backend {
     QuickJs = 0,
-    // Discriminant 1 is reserved for the retired backend.
     /// The macOS system `JavaScriptCore` framework; never bundles an engine.
     Jsc = 2,
 }
@@ -284,27 +262,32 @@ impl Manifest {
 #[derive(Debug)]
 pub struct Pack {
     pub manifest: Manifest,
-    pub blob: Vec<u8>,
+    blob: PackBlob,
+}
+
+#[derive(Debug)]
+enum PackBlob {
+    Solid(Vec<u8>),
+    Chunked(ChunkedBlob),
 }
 
 impl Pack {
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] when the payload framing is truncated or
-    /// carries trailing data, and when the manifest or brotli blob is invalid.
+    /// carries trailing data, or the manifest, solid Brotli stream or chunk
+    /// table is invalid. Chunk contents are validated when read.
     pub fn read(payload: &[u8]) -> Result<Self, Error> {
-        let (compression, manifest_bytes, blob_bytes) = split_payload(payload)?;
+        let (compression, manifest_bytes, mut blob_bytes) = split_payload(payload)?;
         let blob = match compression {
-            Compression::None => blob_bytes.to_vec(),
+            Compression::None => PackBlob::Solid(blob_bytes.to_vec()),
             Compression::Brotli => {
                 let mut output = Vec::new();
-                brotli_decompressor::BrotliDecompress(
-                    &mut std::io::Cursor::new(blob_bytes),
-                    &mut output,
-                )
-                .map_err(|error| Error::Invalid(format!("brotli: {error}")))?;
-                output
+                brotli_decompressor::BrotliDecompress(&mut blob_bytes, &mut output)
+                    .map_err(|error| Error::Invalid(format!("brotli: {error}")))?;
+                PackBlob::Solid(output)
             }
+            Compression::ChunkedBrotli => PackBlob::Chunked(ChunkedBlob::read(blob_bytes)?),
         };
 
         Ok(Self {
@@ -313,12 +296,12 @@ impl Pack {
         })
     }
     #[must_use]
-    pub fn slice_of(&self, file: &FileRecord) -> Option<&[u8]> {
+    pub fn slice_of(&self, file: &FileRecord) -> Option<Cow<'_, [u8]>> {
         self.slice(file.offset, file.length)
     }
 
     #[must_use]
-    pub fn asset(&self, key: &str) -> Option<&[u8]> {
+    pub fn asset(&self, key: &str) -> Option<Cow<'_, [u8]>> {
         let asset = self.manifest.assets.iter().find(|asset| asset.key == key)?;
         self.slice(asset.offset, asset.length)
     }
@@ -327,9 +310,25 @@ impl Pack {
         self.manifest.assets.iter().map(|asset| asset.key.as_str())
     }
 
-    fn slice(&self, offset: u64, length: u32) -> Option<&[u8]> {
+    #[must_use]
+    pub const fn blob_len(&self) -> usize {
+        match &self.blob {
+            PackBlob::Solid(bytes) => bytes.len(),
+            PackBlob::Chunked(blob) => blob.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn read_range(&self, range: Range<usize>) -> Option<Cow<'_, [u8]>> {
+        match &self.blob {
+            PackBlob::Solid(bytes) => bytes.get(range).map(Cow::Borrowed),
+            PackBlob::Chunked(blob) => blob.slice(range),
+        }
+    }
+
+    fn slice(&self, offset: u64, length: u32) -> Option<Cow<'_, [u8]>> {
         let start = usize::try_from(offset).ok()?;
-        self.blob.get(start..start + length as usize)
+        self.read_range(start..start.checked_add(length as usize)?)
     }
 }
 
@@ -401,7 +400,7 @@ pub fn append_to_binary(runtime: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error
 /// buffering either file.
 ///
 /// `output` may name the template itself, including through a symbolic or hard
-/// link: the template is read before its previous contents are replaced.
+/// link. In that case the existing template bytes are kept in place.
 ///
 /// # Errors
 ///
@@ -437,23 +436,37 @@ pub fn write_artifact(
             Error::Invalid(format!("cannot open output {}: {error}", output.display()))
         })?;
 
-    let source: &mut dyn Read = &mut template_file;
-    let template_len = std::io::copy(source, &mut output_file).map_err(|error| {
+    let copy_error = |error: std::io::Error| {
         Error::Invalid(format!(
             "cannot copy template {} to output {}: {error}",
             template.display(),
             output.display()
         ))
-    })?;
+    };
+    let template_handle =
+        same_file::Handle::from_file(template_file.try_clone().map_err(copy_error)?)
+            .map_err(copy_error)?;
+    let output_handle = same_file::Handle::from_file(output_file.try_clone().map_err(copy_error)?)
+        .map_err(copy_error)?;
+    let template_len = if template_handle == output_handle {
+        // The output already contains the template, including through a hard or symbolic link.
+        let length = template_file.metadata().map_err(copy_error)?.len();
+        output_file
+            .seek(SeekFrom::Start(length))
+            .map_err(copy_error)?;
+        length
+    } else {
+        std::io::copy(&mut template_file, &mut output_file).map_err(copy_error)?
+    };
     let write_error = |error: std::io::Error| {
         Error::Invalid(format!("cannot write output {}: {error}", output.display()))
     };
     output_file.set_len(template_len).map_err(write_error)?;
 
-    let padding = (8 - template_len % 8) % 8;
-    for _ in 0..padding {
-        output_file.write_all(&[0]).map_err(write_error)?;
-    }
+    let padding = ((8 - template_len % 8) % 8) as usize;
+    output_file
+        .write_all(&[0; 8][..padding])
+        .map_err(write_error)?;
     output_file
         .write_all(&prefix)
         .and_then(|()| output_file.write_all(blob))
@@ -461,7 +474,7 @@ pub fn write_artifact(
         .map_err(write_error)?;
 
     let total = template_len
-        .checked_add(padding)
+        .checked_add(padding as u64)
         .and_then(|total| total.checked_add(payload_len))
         .and_then(|total| total.checked_add(TRAILER_LEN as u64))
         .ok_or_else(|| Error::Invalid("artifact too large".to_owned()))?;
@@ -493,20 +506,77 @@ pub fn read_from_executable(path: &Path) -> Result<Option<Pack>, Error> {
 /// Returns [`Error::Invalid`] when the executable cannot be opened or read, when
 /// its trailer or payload framing is invalid, or when the manifest does not decode.
 pub fn read_manifest_from_executable(path: &Path) -> Result<Option<Manifest>, Error> {
-    payload_from_executable(path)?
-        .map(|payload| manifest_from_payload(&payload))
+    let (mut file, payload) = open_executable(path)?;
+    payload
+        .map(|payload| read_payload_manifest(&mut file, payload, path))
         .transpose()
 }
 
+fn read_payload_manifest(
+    file: &mut (impl Read + Seek),
+    payload: PayloadLocation,
+    path: &Path,
+) -> Result<Manifest, Error> {
+    let io_error = |error| executable_error(path, &error);
+    let mut header = [0; 5];
+    if payload.len < (header.len() + 4) as u64 {
+        return Err(Error::Invalid("unexpected end of payload".to_owned()));
+    }
+    file.seek(SeekFrom::Start(payload.start))
+        .and_then(|_| file.read_exact(&mut header))
+        .map_err(io_error)?;
+    Compression::from_byte(header[0])?;
+    let manifest_len = u32::from_le_bytes(header[1..].try_into().expect("4 bytes"));
+    let blob_length_offset = header.len() as u64 + u64::from(manifest_len);
+    let blob_offset = blob_length_offset + 4;
+    if blob_offset > payload.len {
+        return Err(Error::Invalid(
+            "manifest exceeds the payload size".to_owned(),
+        ));
+    }
+    let mut blob_length = [0; 4];
+    file.seek(SeekFrom::Start(payload.start + blob_length_offset))
+        .and_then(|_| file.read_exact(&mut blob_length))
+        .map_err(io_error)?;
+    if payload.len - blob_offset != u64::from(u32::from_le_bytes(blob_length)) {
+        return Err(Error::Invalid(
+            "blob length does not match the payload size".to_owned(),
+        ));
+    }
+
+    let mut manifest = vec![0; manifest_len as usize];
+    file.seek(SeekFrom::Start(payload.start + header.len() as u64))
+        .and_then(|_| file.read_exact(&mut manifest))
+        .map_err(io_error)?;
+    Manifest::decode(&manifest)
+}
+
 fn payload_from_executable(path: &Path) -> Result<Option<Vec<u8>>, Error> {
-    let mut file =
-        File::open(path).map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
-    let length = file
-        .metadata()
-        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?
-        .len();
-    if length < TRAILER_LEN as u64 {
+    let (mut file, payload) = open_executable(path)?;
+    let Some(payload) = payload else {
         return Ok(None);
+    };
+    let payload_len = usize::try_from(payload.len)
+        .map_err(|_| Error::Invalid("payload is too large for this platform".to_owned()))?;
+    let mut bytes = vec![0; payload_len];
+    file.seek(SeekFrom::Start(payload.start))
+        .and_then(|_| file.read_exact(&mut bytes))
+        .map_err(|error| executable_error(path, &error))?;
+    Ok(Some(bytes))
+}
+
+#[derive(Clone, Copy)]
+struct PayloadLocation {
+    start: u64,
+    len: u64,
+}
+
+fn open_executable(path: &Path) -> Result<(File, Option<PayloadLocation>), Error> {
+    let io_error = |error| executable_error(path, &error);
+    let mut file = File::open(path).map_err(io_error)?;
+    let length = file.metadata().map_err(io_error)?.len();
+    if length < TRAILER_LEN as u64 {
+        return Ok((file, None));
     }
 
     let mut trailer = [0u8; TRAILER_LEN];
@@ -514,38 +584,40 @@ fn payload_from_executable(path: &Path) -> Result<Option<Vec<u8>>, Error> {
         .map_err(|_| Error::Invalid("trailer is too large".to_owned()))?;
     file.seek(SeekFrom::End(-trailer_len))
         .and_then(|_| file.read_exact(&mut trailer))
-        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
+        .map_err(io_error)?;
     let Some(payload_len) = trailer_payload_len(&trailer) else {
         #[cfg(target_os = "macos")]
-        return macho_payload(file, path);
+        let payload = macho_payload_location(&mut file, length, path)?;
         #[cfg(not(target_os = "macos"))]
-        return Ok(None);
+        let payload = None;
+        return Ok((file, payload));
     };
-    if payload_len
-        .checked_add(TRAILER_LEN as u64)
-        .is_none_or(|total| length < total)
-    {
-        return Err(Error::Invalid(
-            "payload length exceeds the executable size".to_owned(),
-        ));
-    }
+    let start = (length - TRAILER_LEN as u64)
+        .checked_sub(payload_len)
+        .ok_or_else(|| Error::Invalid("payload length exceeds the executable size".to_owned()))?;
+    Ok((
+        file,
+        Some(PayloadLocation {
+            start,
+            len: payload_len,
+        }),
+    ))
+}
 
-    file.seek(SeekFrom::Start(length - payload_len - TRAILER_LEN as u64))
-        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
-    let payload_len = usize::try_from(payload_len)
-        .map_err(|_| Error::Invalid("payload is too large for this platform".to_owned()))?;
-    let mut payload = vec![0u8; payload_len];
-    file.read_exact(&mut payload)
-        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
-    Ok(Some(payload))
+fn executable_error(path: &Path, error: &std::io::Error) -> Error {
+    Error::Invalid(format!("{}: {error}", path.display()))
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn macho_payload(mut file: impl Read + Seek, path: &Path) -> Result<Option<Vec<u8>>, Error> {
+fn macho_payload_location(
+    mut file: impl Read + Seek,
+    length: u64,
+    path: &Path,
+) -> Result<Option<PayloadLocation>, Error> {
     use object::read::macho::MachOFile64;
     use object::{Object, ObjectSection, ReadCache};
 
-    let io_error = |error| Error::Invalid(format!("{}: {error}", path.display()));
+    let io_error = |error| executable_error(path, &error);
     let mut magic = [0; 4];
     file.rewind()
         .and_then(|()| file.read_exact(&mut magic))
@@ -563,10 +635,11 @@ fn macho_payload(mut file: impl Read + Seek, path: &Path) -> Result<Option<Vec<u
     }) else {
         return Ok(None);
     };
-    let data = section
-        .data()
-        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
-    Ok(Some(data.to_vec()))
+    let (start, len) = section
+        .file_range()
+        .filter(|(start, len)| start.checked_add(*len).is_some_and(|end| end <= length))
+        .ok_or_else(|| Error::Invalid("Mach-O payload exceeds the executable size".to_owned()))?;
+    Ok(Some(PayloadLocation { start, len }))
 }
 
 fn split_payload(payload: &[u8]) -> Result<(Compression, &[u8], &[u8]), Error> {
@@ -583,11 +656,6 @@ fn split_payload(payload: &[u8]) -> Result<(Compression, &[u8], &[u8]), Error> {
         return Err(Error::Invalid("trailing payload bytes".to_owned()));
     }
     Ok((compression, manifest_bytes, blob_bytes))
-}
-
-fn manifest_from_payload(payload: &[u8]) -> Result<Manifest, Error> {
-    let (_, manifest_bytes, _) = split_payload(payload)?;
-    Manifest::decode(manifest_bytes)
 }
 
 #[must_use]
@@ -737,18 +805,79 @@ mod tests {
         let pack = Pack::read(&payload).unwrap();
         assert_eq!(pack.manifest.entry, "/app/main.js");
         let files = &pack.manifest.files;
-        assert_eq!(pack.slice_of(&files[0]), Some(&b"main"[..]));
-        assert_eq!(pack.slice_of(&files[1]), Some(&b"{}"[..]));
-        assert_eq!(pack.asset("greeting"), Some(&b"hello"[..]));
+        assert_eq!(pack.slice_of(&files[0]), Some(Cow::Borrowed(&b"main"[..])));
+        assert_eq!(pack.slice_of(&files[1]), Some(Cow::Borrowed(&b"{}"[..])));
+        assert_eq!(pack.asset("greeting"), Some(Cow::Borrowed(&b"hello"[..])));
         assert_eq!(pack.asset_keys().collect::<Vec<_>>(), vec!["greeting"]);
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn chunked_reads_borrow_within_chunks_and_copy_across_them() {
+        use chunked::CHUNK_SIZE;
+
+        let bytes = [
+            vec![b'a'; CHUNK_SIZE],
+            vec![b'b'; CHUNK_SIZE],
+            vec![b'c'; 5],
+        ]
+        .concat();
+        let framed = compress_chunked(&bytes, 2);
+        let payload = assemble(&manifest(), &framed, Compression::ChunkedBrotli).unwrap();
+        let pack = Pack::read(&payload).unwrap();
+        assert_eq!(pack.blob_len(), bytes.len());
+        let first = pack.read_range(CHUNK_SIZE - 2..CHUNK_SIZE).unwrap();
+        assert!(matches!(first, Cow::Borrowed(b"aa")));
+        let across = pack.read_range(CHUNK_SIZE - 2..bytes.len()).unwrap();
+        assert!(matches!(across, Cow::Owned(_)));
+        assert_eq!(&*across, &bytes[CHUNK_SIZE - 2..]);
+        assert!(matches!(
+            pack.read_range(bytes.len()..bytes.len()),
+            Some(Cow::Borrowed(b""))
+        ));
+        assert!(pack.read_range(bytes.len()..bytes.len() + 1).is_none());
+
+        let empty = compress_chunked(&[], 6);
+        let payload = assemble(&manifest(), &empty, Compression::ChunkedBrotli).unwrap();
+        let pack = Pack::read(&payload).unwrap();
+        assert_eq!(pack.blob_len(), 0);
+        assert!(matches!(pack.read_range(0..0), Some(Cow::Borrowed(b""))));
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn bad_chunk_streams_are_detected_on_access() {
+        use chunked::CHUNK_SIZE;
+
+        let bytes = vec![b'x'; CHUNK_SIZE + 1];
+        let mut framed = compress_chunked(&bytes, 6);
+        let first_chunk_len = u32::from_le_bytes(framed[16..20].try_into().unwrap()) as usize;
+        framed[24 + first_chunk_len..].fill(0xff);
+        let payload = assemble(&manifest(), &framed, Compression::ChunkedBrotli).unwrap();
+        let pack = Pack::read(&payload).unwrap();
+        assert_eq!(pack.read_range(0..1).as_deref(), Some(&b"x"[..]));
+        assert!(pack.read_range(CHUNK_SIZE..CHUNK_SIZE + 1).is_none());
     }
 
     #[test]
     fn manifest_read_ignores_the_blob() {
         let manifest = manifest();
-        let payload = assemble(&manifest, b"main{}hello", Compression::None).unwrap();
+        let blob = b"unread blob";
+        let payload = assemble(&manifest, blob, Compression::Brotli).unwrap();
+        let location = PayloadLocation {
+            start: 0,
+            len: payload.len() as u64,
+        };
+        let prefix = &payload[..payload.len() - blob.len()];
         assert_eq!(
-            manifest_from_payload(&payload).unwrap().encode().unwrap(),
+            read_payload_manifest(
+                &mut std::io::Cursor::new(prefix),
+                location,
+                Path::new("app")
+            )
+            .unwrap()
+            .encode()
+            .unwrap(),
             manifest.encode().unwrap()
         );
     }
@@ -770,11 +899,17 @@ mod tests {
             SectionKind::ReadOnlyData,
         );
         object.append_section_data(section, &payload, 8);
-        let file = std::io::Cursor::new(object.write().unwrap());
-        assert_eq!(
-            macho_payload(file, Path::new("app")).unwrap(),
-            Some(payload)
-        );
+        let file = object.write().unwrap();
+        let location = macho_payload_location(
+            std::io::Cursor::new(&file),
+            file.len() as u64,
+            Path::new("app"),
+        )
+        .unwrap()
+        .unwrap();
+        let start = usize::try_from(location.start).unwrap();
+        assert_eq!(location.len, payload.len() as u64);
+        assert_eq!(&file[start..start + payload.len()], payload);
     }
 
     #[test]

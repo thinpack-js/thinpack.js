@@ -4,6 +4,11 @@ use object::{
     SymbolFlags, SymbolKind, SymbolScope,
 };
 use thinpack_caps::Module;
+use thinpack_pack::Backend;
+
+mod manifest;
+
+pub use manifest::{KitManifest, Linker};
 
 pub const KIT_FORMAT: u32 = 2;
 
@@ -12,7 +17,6 @@ pub enum Platform {
     Gnu,
     Musl,
     Darwin,
-    Msvc,
     GnuPe,
 }
 
@@ -23,7 +27,7 @@ pub struct Target {
     pub architecture: Architecture,
 }
 
-const TARGETS: [Target; 8] = [
+const TARGETS: [Target; 7] = [
     Target::new(
         "x86_64-unknown-linux-gnu",
         Platform::Gnu,
@@ -53,11 +57,6 @@ const TARGETS: [Target; 8] = [
         "aarch64-apple-darwin",
         Platform::Darwin,
         Architecture::Aarch64,
-    ),
-    Target::new(
-        "x86_64-pc-windows-msvc",
-        Platform::Msvc,
-        Architecture::X86_64,
     ),
     Target::new(
         "x86_64-pc-windows-gnullvm",
@@ -93,8 +92,6 @@ impl Target {
             Platform::Musl
         } else if cfg!(target_os = "macos") {
             Platform::Darwin
-        } else if cfg!(all(target_os = "windows", target_env = "msvc")) {
-            Platform::Msvc
         } else if cfg!(all(
             target_os = "windows",
             target_env = "gnu",
@@ -110,11 +107,10 @@ impl Target {
     }
 
     #[must_use]
-    pub fn supports(self, backend: &str) -> bool {
+    pub const fn supports(&self, backend: Backend) -> bool {
         match backend {
-            "quickjs" => true,
-            "jsc" => self.platform == Platform::Darwin,
-            _ => false,
+            Backend::QuickJs => true,
+            Backend::Jsc => matches!(self.platform, Platform::Darwin),
         }
     }
 
@@ -122,7 +118,7 @@ impl Target {
         match self.platform {
             Platform::Gnu | Platform::Musl => BinaryFormat::Elf,
             Platform::Darwin => BinaryFormat::MachO,
-            Platform::Msvc | Platform::GnuPe => BinaryFormat::Coff,
+            Platform::GnuPe => BinaryFormat::Coff,
         }
     }
 }
@@ -204,12 +200,15 @@ mod tests {
     use super::{TARGETS, selection};
 
     #[test]
-    fn selection_has_one_layer_and_the_same_pointer_abi_on_every_target() {
+    fn selection_lists_shared_layers_once_and_has_the_same_pointer_abi_on_every_target() {
         let modules = thinpack_caps::closure(&["child_process".to_owned(), "cluster".to_owned()])
             .expect("known builtin modules");
         let mut ordered = modules.clone();
         ordered.sort_unstable_by_key(|module| module.registration_order);
-        let mut names = vec!["THINPACK_LINK_LAYER_THINPACK_CHILD".to_owned()];
+        let mut names = vec![
+            "THINPACK_LINK_LAYER_THINPACK_GLOB".to_owned(),
+            "THINPACK_LINK_LAYER_THINPACK_CHILD".to_owned(),
+        ];
         names.extend(
             ordered
                 .iter()

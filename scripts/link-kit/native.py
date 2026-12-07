@@ -16,7 +16,7 @@ from manifest import finish
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOLCHAIN = "1.99.1"
+TOOLCHAIN = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
 
 
 def run(*args, **kwargs):
@@ -58,37 +58,14 @@ def build(output, target, backend, xtask):
         shutil.move(Path(scratch) / "kit", output / "link-kit")
 
 
-def arguments(args, msvc=False):
+def arguments(args):
     for arg in args:
         if arg.startswith("@"):
             raw = Path(arg[1:]).read_bytes()
             text = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
-            if msvc:
-                yield from windows_response(text)
-            else:
-                yield from shlex.split(text)
+            yield from shlex.split(text)
         elif not arg.startswith("--thinpack-kit-stage="):
             yield arg
-
-
-def windows_response(text):
-    # Use Windows argv quoting rules for rustc's MSVC response file.
-    import ctypes as c
-
-    count = c.c_int()
-    parse = c.windll.shell32.CommandLineToArgvW
-    parse.argtypes = [c.c_wchar_p, c.POINTER(c.c_int)]
-    parse.restype = c.POINTER(c.c_wchar_p)
-    free = c.windll.kernel32.LocalFree
-    free.argtypes = [c.c_void_p]
-    free.restype = c.c_void_p
-    vector = parse("link.exe " + " ".join(text.splitlines()), c.byref(count))
-    if not vector:
-        raise OSError("CommandLineToArgvW could not parse rustc's response file")
-    try:
-        return vector[1:count.value]
-    finally:
-        free(vector)
 
 
 def capture(args):

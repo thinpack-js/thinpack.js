@@ -1,28 +1,56 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 use std::error::Error;
 use std::fs;
-use std::io;
-use std::io::Cursor;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::thread;
 
-use thinpack_analyze::Analysis;
+use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
 use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest};
-use thinpack_resolve::normalize;
+use thinpack_resolve::HostFs;
 
-use crate::link_kit::Kit;
-use crate::options::AssetInput;
-use crate::templates::TemplateInfo;
+use crate::link_kit::Selection;
+use crate::options::{AssetInput, CompressionLevel, Options};
+use crate::templates::{ResolvedTemplate, TemplateInfo};
+
+pub(crate) enum Runtime {
+    Template(ResolvedTemplate),
+    #[cfg(unix)]
+    MachO(Selection),
+}
+
+impl Runtime {
+    pub(crate) fn resolve(
+        options: &Options,
+        required: &[&'static Module],
+    ) -> Result<Self, Box<dyn Error>> {
+        let selected = Selection::open(options.backend, required)?;
+        let cache = thinpack_pack::cache_root()?;
+        #[cfg(unix)]
+        if selected.packs_macho() {
+            if selected.info.backend != thinpack_pack::Backend::QuickJs {
+                selected.resolve(&cache)?;
+            }
+            return Ok(Self::MachO(selected));
+        }
+        selected.resolve(&cache).map(Self::Template)
+    }
+
+    pub(crate) const fn info(&self) -> &TemplateInfo {
+        match self {
+            Self::Template(template) => &template.info,
+            #[cfg(unix)]
+            Self::MachO(selected) => &selected.info,
+        }
+    }
+}
 
 pub(crate) struct Bundle {
     pub manifest: Manifest,
     pub blob: Vec<u8>,
 }
 
-pub(crate) struct PackedFile {
-    path: String,
-    contents: Vec<u8>,
-}
 pub(crate) fn project_root(entry: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let directory = entry
         .parent()
@@ -47,37 +75,9 @@ pub(crate) fn build(
     assets: &[AssetInput],
     conditions: &[String],
 ) -> Result<Bundle, Box<dyn Error>> {
-    let mut files = collect_analysis_files(root, analysis)?;
-    for path in &analysis.data_files {
-        let Some(virtual_path) = virtual_path(root, path) else {
-            eprintln!(
-                "warning: data file {} is outside the project root {}; it is left out of the payload",
-                path.display(),
-                root.display()
-            );
-            continue;
-        };
-        if files.iter().any(|file| file.path == virtual_path) {
-            continue;
-        }
-        files.push(PackedFile {
-            path: virtual_path,
-            contents: fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?,
-        });
-    }
-    let manifests = collect_manifests(root, &analysis.manifests, &files)?;
-    files.extend(manifests);
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-
-    let (mut manifest, mut blob) = build_manifest(
-        root,
-        entry,
-        capabilities,
-        info,
-        &files,
-        analysis,
-        conditions,
-    );
+    let files = analysis.payload_files(root, &HostFs, |message| eprintln!("warning: {message}"))?;
+    let (mut manifest, mut blob) =
+        build_manifest(root, entry, capabilities, info, files, analysis, conditions)?;
     for asset in assets {
         let contents =
             fs::read(&asset.path).map_err(|error| format!("{}: {error}", asset.path.display()))?;
@@ -89,60 +89,72 @@ pub(crate) fn build(
             return Err(format!("duplicate asset key `{}`", asset.key).into());
         }
         let offset = blob.len() as u64;
+        let length = record_length(&contents)?;
         blob.extend_from_slice(&contents);
         manifest.assets.push(AssetRecord {
             key: asset.key.clone(),
             offset,
-            length: record_length(&contents),
+            length,
         });
     }
 
     Ok(Bundle { manifest, blob })
 }
 pub(crate) fn write(
-    template: &Path,
+    runtime: &Runtime,
     manifest: &Manifest,
     blob: &[u8],
+    level: CompressionLevel,
     output: &Path,
-    kit: Option<(&Kit, &[&Module])>,
 ) -> Result<(u64, u64), Box<dyn Error>> {
-    let mut compressed = Vec::new();
-    brotli::enc::BrotliCompress(
-        &mut Cursor::new(blob),
-        &mut compressed,
-        &brotli::enc::BrotliEncoderParams {
-            quality: 11,
-            lgwin: 22,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| format!("brotli: {error}"))?;
-
-    if let Some((kit, modules)) = kit
-        && kit.packs_macho()
-    {
-        let payload = thinpack_pack::assemble(manifest, &compressed, Compression::Brotli)?;
-        let output = std::path::absolute(output)?;
-        let parent = output.parent().ok_or("output has no parent directory")?;
-        let scratch = tempfile::tempdir_in(parent)?;
-        let input = scratch.path().canonicalize()?.join("payload");
-        fs::write(&input, &payload)?;
-        let signed = input.with_file_name("app");
-        kit.link(modules, Some(&input), &signed)?;
-        fs::rename(signed, &output)?;
-        return Ok((payload.len() as u64, fs::metadata(output)?.len()));
+    if blob.len() >= 1024 * 1024 {
+        let _ = writeln!(
+            io::stderr(),
+            "thinpack: compressing {} bytes...",
+            blob.len()
+        );
     }
+    let (compression, compressed) = match level {
+        CompressionLevel::Fast => (
+            Compression::ChunkedBrotli,
+            thinpack_pack::compress_chunked(blob, 2),
+        ),
+        CompressionLevel::Balanced => (
+            Compression::ChunkedBrotli,
+            thinpack_pack::compress_chunked(blob, 6),
+        ),
+        CompressionLevel::Max => (
+            Compression::Brotli,
+            thinpack_pack::compress_brotli(blob, 11),
+        ),
+    };
 
-    let written = thinpack_pack::write_artifact(
-        template,
-        manifest,
-        &compressed,
-        Compression::Brotli,
-        output,
-    )?;
-
-    copy_permissions(template, output)?;
-    Ok((written.payload, written.total))
+    match runtime {
+        Runtime::Template(template) => {
+            let written = thinpack_pack::write_artifact(
+                &template.path,
+                manifest,
+                &compressed,
+                compression,
+                output,
+            )?;
+            copy_permissions(&template.path, output)?;
+            Ok((written.payload, written.total))
+        }
+        #[cfg(unix)]
+        Runtime::MachO(selection) => {
+            let payload = thinpack_pack::assemble(manifest, &compressed, compression)?;
+            let output = std::path::absolute(output)?;
+            let parent = output.parent().ok_or("output has no parent directory")?;
+            let scratch = tempfile::tempdir_in(parent)?;
+            let input = scratch.path().canonicalize()?.join("payload");
+            fs::write(&input, &payload)?;
+            let signed = input.with_file_name("app");
+            selection.link_macho(&input, &signed)?;
+            fs::rename(signed, &output)?;
+            Ok((payload.len() as u64, fs::metadata(output)?.len()))
+        }
+    }
 }
 
 /// Carries the template's executable bit over to the artifact.
@@ -168,93 +180,35 @@ pub(crate) fn default_output(entry: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn collect_analysis_files(
-    root: &Path,
-    analysis: &Analysis,
-) -> Result<Vec<PackedFile>, Box<dyn Error>> {
-    let mut files = Vec::with_capacity(analysis.files.len());
-    for path in &analysis.files {
-        // Resolution walks `node_modules` above the root, but the payload is rooted
-        // there: a file outside it cannot be reached by a specifier in the artifact.
-        let Some(virtual_path) = virtual_path(root, path) else {
-            if analysis.required.contains(path) {
-                return Err(format!(
-                    "{} resolves outside the project root {}; the payload is rooted there, so the file would be unreachable at run time. Copy it into the project or install the dependency inside the root",
-                    path.display(),
-                    root.display()
-                )
-                .into());
-            }
-            // `analyze_entry` already warned: only a guarded `require`, `import()`
-            // or optional dependency reaches this file.
-            continue;
-        };
-        // TypeScript ships as the JavaScript packing stripped it to; every other
-        // file ships byte for byte.
-        let contents = analysis.stripped.get(path).map_or_else(
-            || fs::read(path).map_err(|error| format!("{}: {error}", path.display())),
-            |javascript| Ok(javascript.clone().into_bytes()),
-        )?;
-        files.push(PackedFile {
-            path: virtual_path,
-            contents,
-        });
-    }
-    Ok(files)
+fn record_length(contents: &[u8]) -> Result<u32, Box<dyn Error>> {
+    Ok(u32::try_from(contents.len())?)
 }
 
-/// The `package.json` files the payload needs: the ones the resolver and
-/// [`thinpack_resolve::format_of`] read during analysis, plus the app's own manifest
-/// at the root. The loader reads the same set at run time, and anything above the
-/// root could not be reached from `/app`.
-fn collect_manifests(
-    root: &Path,
-    manifests: &BTreeSet<PathBuf>,
-    packed: &[PackedFile],
-) -> Result<Vec<PackedFile>, Box<dyn Error>> {
-    let mut seen: BTreeSet<String> = packed.iter().map(|file| file.path.clone()).collect();
-    let root_manifest = root.join("package.json");
-    let candidates = manifests
+fn read_host_files(files: &[PayloadFile<'_>]) -> Vec<io::Result<Vec<u8>>> {
+    let paths: Vec<_> = files
         .iter()
-        .map(PathBuf::as_path)
-        .chain(root_manifest.is_file().then_some(root_manifest.as_path()));
-    let mut files = Vec::new();
-    for manifest in candidates {
-        let Some(path) = virtual_path(root, manifest) else {
-            continue;
-        };
-        if seen.insert(path.clone()) {
-            files.push(PackedFile {
-                path,
-                contents: fs::read(manifest)
-                    .map_err(|error| format!("{}: {error}", manifest.display()))?,
-            });
-        }
+        .filter_map(|file| match &file.source {
+            PayloadSource::Host(path) => Some(path.as_ref()),
+            PayloadSource::JavaScript(_) | PayloadSource::Bytes(_) => None,
+        })
+        .collect();
+    if paths.len() < 4 {
+        return paths.into_iter().map(fs::read).collect();
     }
-    Ok(files)
-}
 
-/// Maps a host path under `root` to its `/app` virtual path, or `None` when the
-/// path is outside the root and therefore unreachable in the payload. This is the
-/// one place that builds virtual paths, so `.` and `..` components never reach a
-/// manifest record: the runtime's lookup normalizes specifiers, and a record that
-/// kept them would never be found.
-fn virtual_path(root: &Path, path: &Path) -> Option<String> {
-    let relative = normalize(path.strip_prefix(root).ok()?);
-    Some(format!(
-        "/app/{}",
-        relative.to_string_lossy().replace('\\', "/")
-    ))
-}
-
-/// A manifest record stores lengths as `u32`; a longer file also pushes the blob past
-/// `u32::MAX`, which `thinpack_pack::assemble` rejects before a bundle is written.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "lengths above `u32::MAX` cannot reach a written bundle"
-)]
-const fn record_length(contents: &[u8]) -> u32 {
-    contents.len() as u32
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(paths.len());
+    thread::scope(|scope| {
+        let mut reads = Vec::with_capacity(workers);
+        for chunk in paths.chunks(paths.len().div_ceil(workers)) {
+            reads.push(scope.spawn(|| chunk.iter().map(fs::read).collect::<Vec<_>>()));
+        }
+        reads
+            .into_iter()
+            .flat_map(|read| read.join().unwrap())
+            .collect()
+    })
 }
 
 fn build_manifest(
@@ -262,19 +216,37 @@ fn build_manifest(
     entry: &Path,
     capabilities: &[&'static Module],
     info: &TemplateInfo,
-    files: &[PackedFile],
+    files: Vec<PayloadFile<'_>>,
     analysis: &Analysis,
     conditions: &[String],
-) -> (Manifest, Vec<u8>) {
-    let mut blob = Vec::new();
-    let mut records = Vec::with_capacity(files.len());
+) -> Result<(Manifest, Vec<u8>), Box<dyn Error>> {
+    let mut host_files = read_host_files(&files).into_iter();
+    let mut payload = Vec::with_capacity(files.len());
+    let mut total_len = 0;
     for file in files {
+        let contents = match file.source {
+            PayloadSource::Host(path) => Cow::Owned(
+                host_files
+                    .next()
+                    .expect("read host file")
+                    .map_err(|error| format!("{}: {error}", path.display()))?,
+            ),
+            PayloadSource::JavaScript(source) => Cow::Borrowed(source.as_bytes()),
+            PayloadSource::Bytes(bytes) => Cow::Borrowed(bytes),
+        };
+        let length = record_length(&contents)?;
+        total_len += contents.len();
+        payload.push((file.path, contents, length));
+    }
+    let mut blob = Vec::with_capacity(total_len);
+    let mut records = Vec::with_capacity(payload.len());
+    for (path, contents, length) in payload {
         let offset = blob.len() as u64;
-        blob.extend_from_slice(&file.contents);
+        blob.extend_from_slice(&contents);
         records.push(FileRecord {
-            path: file.path.clone(),
+            path,
             offset,
-            length: record_length(&file.contents),
+            length,
         });
     }
     let manifest = Manifest {
@@ -302,5 +274,122 @@ fn build_manifest(
             .collect(),
         assets: Vec::new(),
     };
-    (manifest, blob)
+    Ok((manifest, blob))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn parallel_host_reads_keep_manifest_order_and_offsets() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let entry = root.join("main.cjs");
+        fs::write(&entry, b"entry").unwrap();
+        let analysis = thinpack_analyze::analyze(&entry, &HostFs).unwrap();
+        let mut files = vec![PayloadFile {
+            path: "/app/main.cjs".to_owned(),
+            source: PayloadSource::Bytes(b"entry"),
+        }];
+        for name in ["four", "three", "two", "one"] {
+            let path = root.join(name);
+            fs::write(&path, name).unwrap();
+            files.push(PayloadFile {
+                path: format!("/app/{name}"),
+                source: PayloadSource::Host(Cow::Owned(path)),
+            });
+        }
+        let info = TemplateInfo {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            backend: thinpack_pack::Backend::QuickJs,
+            capabilities_hash: 0,
+            capabilities: Vec::new(),
+        };
+        let (manifest, blob) =
+            build_manifest(root, &entry, &[], &info, files, &analysis, &[]).unwrap();
+
+        assert_eq!(blob, b"entryfourthreetwoone");
+        assert_eq!(
+            manifest
+                .files
+                .iter()
+                .map(|file| (file.path.as_str(), file.offset, file.length))
+                .collect::<Vec<_>>(),
+            [
+                ("/app/main.cjs", 0, 5),
+                ("/app/four", 5, 4),
+                ("/app/three", 9, 5),
+                ("/app/two", 14, 3),
+                ("/app/one", 17, 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn writing_over_existing_paths_preserves_artifact_bytes_and_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let write = |source: &Path, output: &Path| {
+            let info = TemplateInfo {
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                backend: thinpack_pack::Backend::QuickJs,
+                capabilities_hash: 0,
+                capabilities: Vec::new(),
+            };
+            let manifest = Manifest {
+                entry: "/app/main.cjs".to_owned(),
+                capabilities: Vec::new(),
+                conditions: Vec::new(),
+                template: thinpack_pack::Template {
+                    version: info.version.clone(),
+                    backend: info.backend,
+                    capabilities_hash: info.capabilities_hash,
+                },
+                files: Vec::new(),
+                formats: Vec::new(),
+                assets: Vec::new(),
+            };
+            let runtime = Runtime::Template(ResolvedTemplate {
+                path: source.to_path_buf(),
+                info,
+            });
+            super::write(
+                &runtime,
+                &manifest,
+                b"payload",
+                CompressionLevel::default(),
+                output,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::metadata(output).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            fs::read(output).unwrap()
+        };
+        let runtime_bytes = b"runtime image";
+        let runtime = root.join("runtime");
+        fs::write(&runtime, runtime_bytes).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = write(&runtime, &root.join("reference"));
+
+        let existing = root.join("existing");
+        fs::write(&existing, vec![0; expected.len() + 4096]).unwrap();
+        assert_eq!(write(&runtime, &existing), expected);
+        assert_eq!(fs::read(&runtime).unwrap(), runtime_bytes);
+
+        let hard = root.join("hard");
+        fs::hard_link(&runtime, &hard).unwrap();
+        let symbolic = root.join("symbolic");
+        symlink(&runtime, &symbolic).unwrap();
+        for output in [&runtime, &hard, &symbolic] {
+            fs::write(&runtime, runtime_bytes).unwrap();
+            assert_eq!(write(&runtime, output), expected);
+            assert_eq!(fs::read(&runtime).unwrap(), expected);
+        }
+        assert_eq!(fs::read_link(&symbolic).unwrap(), runtime);
+    }
 }

@@ -11,7 +11,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_worker_spawn(),
     op_worker_terminate(),
     op_worker_exit(),
-    op_worker_error(),
     op_worker_context(),
     op_worker_data(),
     op_port_send(),
@@ -49,18 +48,22 @@ fn op_worker_terminate(id: u32) {
     worker::terminate(id);
 }
 
-#[op2(async(lazy), fast)]
-async fn op_worker_exit(id: u32) -> u32 {
-    // The exit code follows Node's convention: 0 for a clean worker, 1 when
-    // the worker ended with an error (surfaced separately through
-    // `op_worker_error`).
-    u32::from(!worker::wait_exit(id).await)
+#[derive(deno_core::serde::Serialize)]
+#[serde(crate = "deno_core::serde")]
+struct WorkerExit {
+    code: u32,
+    error: Option<worker::WorkerError>,
 }
 
-#[op2]
+#[op2(async(lazy), fast)]
 #[serde]
-fn op_worker_error(id: u32) -> Option<worker::WorkerError> {
-    worker::worker_error(id)
+async fn op_worker_exit(id: u32) -> WorkerExit {
+    let code = u32::from(!worker::wait_exit(id).await);
+    // Reading the outcome releases the completed worker record in thinpack-core.
+    WorkerExit {
+        code,
+        error: worker::worker_error(id),
+    }
 }
 
 #[op2]

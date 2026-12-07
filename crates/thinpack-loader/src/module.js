@@ -1,6 +1,8 @@
 (() => {
   const { ops } = Deno.core;
   const cache = Object.create(null);
+  const builtinCache = new Map();
+  const packedTargetCache = ops.op_loader_is_packed() ? new Map() : null;
   const split = (raw) => {
     const first = raw.indexOf("\0");
     const second = raw.indexOf("\0", first + 1);
@@ -15,10 +17,11 @@
 
   // Module ids are native host paths when the app runs from disk, and POSIX
   // `/app/...` payload paths when it runs from a packed binary.
+  const lastSeparator = (filename) => filename[0] === "/"
+    ? filename.lastIndexOf("/")
+    : Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\"));
   const dirname = (filename) => {
-    const slash = filename[0] === "/"
-      ? filename.lastIndexOf("/")
-      : filename.lastIndexOf("\\");
+    const slash = lastSeparator(filename);
     return slash <= 0 ? "/" : filename.slice(0, slash);
   };
 
@@ -129,7 +132,7 @@
   });
 
   const extensionHandler = (filename) => {
-    const base = filename.slice(filename.lastIndexOf("/") + 1);
+    const base = filename.slice(lastSeparator(filename) + 1);
     for (let index = base.indexOf("."); index !== -1; index = base.indexOf(".", index + 1)) {
       const handler = extensions[base.slice(index)];
       if (handler !== undefined) return handler;
@@ -137,7 +140,7 @@
     return defaultJs;
   };
 
-  const evaluate = (id, url, source, json, stack, isMain = false, parent = null, file = false) => {
+  const evaluate = (kind, id, url, source, stack, parent = null, isMain = false) => {
     const module = {
       __proto__: modulePrototype,
       id,
@@ -151,7 +154,7 @@
     cache[id] = module;
 
     try {
-      const handler = file ? extensionHandler(id) : defaultJs;
+      const handler = kind === "f" || kind === "j" ? extensionHandler(id) : defaultJs;
       if (handler !== defaultJs && handler !== defaultJson && handler !== defaultNode) {
         // A wrapper only delegates during this call, so release the load however
         // the handler returns.
@@ -161,7 +164,7 @@
         } finally {
           handlerLoads.delete(module);
         }
-      } else if (json || handler === defaultJson) {
+      } else if (kind === "j" || handler === defaultJson) {
         module.exports = JSON.parse(source);
       } else {
         execute(module, id, url, source, stack);
@@ -174,31 +177,69 @@
     return module.exports;
   };
 
-  const load = (specifier, parent, stack, isMain = false) => {
-    // Resolve every request against the live filesystem. Only a miss needs source.
-    const [kind, id, url] = split(ops.op_require_target(String(specifier), parent));
-    if (kind === "e") {
-      if (id === "MODULE_NOT_FOUND") {
-        throw fail(id, "Cannot find module '" + specifier + "'" + report(stack));
-      }
-      throw fail(id, url);
-    }
+  const loadTarget = ({ kind, id, url }, parent, stack, isMain) => {
     const cached = cache[id];
     if (cached !== undefined) return cached.exports;
-
     switch (kind) {
       case "b":
-        return evaluate(id, url, ops.op_require_source(url, false), false, stack, isMain);
       case "f":
-      case "j": {
-        const json = kind === "j";
-        return evaluate(id, url, ops.op_require_source(url, json), json, stack, isMain, parent, true);
-      }
+      case "j":
+        return evaluate(
+          kind,
+          id,
+          url,
+          ops.op_require_source(url, kind === "j"),
+          stack,
+          kind === "b" ? null : parent,
+          isMain,
+        );
       case "m":
         return requireEsm(id, url, parent);
       default:
         throw fail("ERR_INTERNAL_LOADER", "unexpected loader reply: " + kind);
     }
+  };
+
+  const load = (specifier, parent, stack, isMain = false) => {
+    const request = String(specifier);
+    const builtin = builtinCache.get(request);
+    if (builtin !== undefined) {
+      const cached = cache[builtin];
+      if (cached !== undefined) return cached.exports;
+      return loadTarget({ kind: "b", id: builtin, url: builtin }, parent, stack, isMain);
+    }
+
+    const key = packedTargetCache !== null && parent.startsWith("/app/")
+      ? parent + "\0" + request
+      : null;
+    if (key !== null) {
+      const target = packedTargetCache.get(key);
+      if (target !== undefined) {
+        const cached = cache[target.id];
+        if (cached !== undefined) return cached.exports;
+        // A cache eviction re-runs the extension handler. A failing handler
+        // leaves the next request to resolve normally.
+        packedTargetCache.delete(key);
+        const exports = loadTarget(target, parent, stack, isMain);
+        packedTargetCache.set(key, target);
+        return exports;
+      }
+    }
+
+    const [kind, id, url] = split(ops.op_require_target(request, parent));
+    if (kind === "e") {
+      if (id === "MODULE_NOT_FOUND") {
+        throw fail(id, "Cannot find module '" + request + "'" + report(stack));
+      }
+      throw fail(id, url);
+    }
+    if (kind === "b") builtinCache.set(request, id);
+    const target = { kind, id, url };
+    const exports = loadTarget(target, parent, stack, isMain);
+    if (key !== null && id.startsWith("/app/") && packedTargetCache.size < 16384) {
+      packedTargetCache.set(key, target);
+    }
+    return exports;
   };
   const requireEsm = (filename, url, parent) => {
     let namespace;
@@ -329,7 +370,7 @@
       throw fail(id, url);
     }
     if (kind === "v") {
-      if (cache[id] === undefined) evaluate(id, url, source, false, []);
+      if (cache[id] === undefined) evaluate("v", id, url, source, []);
       const require = makeRequire(id, [id]);
       Object.defineProperty(globalThis, "require", {
         value: require,
@@ -343,7 +384,8 @@
     } catch (error) {
       // Node reports a top-level throw from the CommonJS main module through the
       // process listeners before the runtime gives up on it.
-      if (!process._fatalException(error, false)) throw error;
+      const fatal = globalThis.process?._fatalException;
+      if (!fatal || !fatal(error, false)) throw error;
     }
   };
 
@@ -408,11 +450,14 @@
       for (const hook of finishHooks) hook();
     },
   });
+  Object.defineProperty(globalThis, "__thinpack_require_resolved__", {
+    value: (id, url) => loadTarget({ kind: "f", id, url }, null, [], false),
+  });
   Object.defineProperty(globalThis, "__thinpack_require_source__", {
     value: (id, url, source) => {
       const cached = cache[id];
       if (cached !== undefined) return cached.exports;
-      return evaluate(id, url, source, false, [id]);
+      return evaluate("v", id, url, source, [id]);
     },
   });
   // `Module.prototype._compile` compiles source the caller already has, under the

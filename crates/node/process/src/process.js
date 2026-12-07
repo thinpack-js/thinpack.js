@@ -8,13 +8,21 @@
   const [uid, gid, euid, egid] = fields(ops.op_process_ids()).map(Number);
   const argv = fields(ops.op_process_argv());
   const executable = argv[0];
-  const env = {};
-  for (const entry of fields(ops.op_process_env())) {
-    const separator = entry.indexOf("=");
-    if (separator > 0) {
-      env[entry.slice(0, separator)] = entry.slice(separator + 1);
-    }
+  const invocation = ops.op_thinpack_invocation?.();
+  if (typeof invocation === "string" && invocation.length > 0) {
+    argv.splice(1, 0, invocation);
   }
+
+  const loadEnv = () => {
+    const env = {};
+    for (const entry of fields(ops.op_process_env())) {
+      const separator = entry.indexOf("=");
+      if (separator > 0) {
+        env[entry.slice(0, separator)] = entry.slice(separator + 1);
+      }
+    }
+    return env;
+  };
 
   const invalidArgument = (name, expected) => {
     const error = new TypeError(
@@ -74,13 +82,14 @@
     );
 
   const nextTickQueue = [];
+  let nextTickHead = 0;
   let nextTickScheduled = false;
   const drainNextTick = () => {
-    nextTickScheduled = false;
     const hooks = internalAsyncHooks();
     try {
-      while (nextTickQueue.length > 0) {
-        const tick = nextTickQueue.shift();
+      while (nextTickHead < nextTickQueue.length) {
+        const tick = nextTickQueue[nextTickHead];
+        nextTickQueue[nextTickHead++] = undefined;
         try {
           hooks.runInScope(tick.scope, tick.callback, undefined, tick.args);
         } finally {
@@ -90,9 +99,12 @@
     } finally {
       // A callback that throws stops this drain. Keep the rest of the queue
       // draining instead of dropping those callbacks.
-      if (nextTickQueue.length > 0 && !nextTickScheduled) {
-        nextTickScheduled = true;
+      if (nextTickHead < nextTickQueue.length) {
         queueMicrotask(drainNextTick);
+      } else {
+        nextTickQueue.length = 0;
+        nextTickHead = 0;
+        nextTickScheduled = false;
       }
     }
   };
@@ -190,7 +202,11 @@
       const [columns, rows] = fields(ops.op_process_tty_size(fd)).map(Number);
       result.columns = columns;
       result.rows = rows;
-      result.getWindowSize = () => [columns, rows];
+      result.getWindowSize = () => {
+        const size = fields(ops.op_process_tty_size(fd)).map(Number);
+        [result.columns, result.rows] = size;
+        return size;
+      };
       result.getColorDepth = (environment = process.env) =>
         ttyColorSupport().getColorDepth(environment);
       result.hasColors = (count, environment) =>
@@ -294,7 +310,7 @@
     version: "v26.13.1",
     versions: {
       node: "26.13.1",
-      thinpack: "0.4.0",
+      thinpack: "0.5.0",
       undici: "8.12.4",
       v8: "14.9.0",
     },
@@ -323,7 +339,12 @@
         involuntaryContextSwitches: values[15],
       };
     },
-    env,
+    get env() { return process.env = loadEnv(); },
+    set env(value) {
+      Object.defineProperty(process, "env", {
+        value, writable: true, configurable: true, enumerable: true,
+      });
+    },
     on: (event, listener) => addProcessListener(event, listener),
     addListener: (event, listener) => addProcessListener(event, listener),
     prependListener: (event, listener) => addProcessListener(event, listener, true),
@@ -799,5 +820,4 @@
     configurable: true,
     writable: true,
   });
-
 })();

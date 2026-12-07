@@ -17,19 +17,51 @@
         return String(value);
       }
     },
+    format: (...values) => values.map((value) =>
+      typeof value === "string" ? value : fallback.inspect(value)
+    ).join(" "),
+    formatWithOptions: (_options, ...values) => fallback.format(...values),
+    stripVTControlCharacters: (value) => value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""),
     identicalSequenceRange: () => ({ len: 0, offset: 0 }),
   };
 
+  let implementation;
   const load = () => {
+    if (implementation !== undefined) return implementation;
     try {
-      return require(IMPLEMENTATION);
+      return implementation = require(IMPLEMENTATION);
     } catch (error) {
       const missingImplementation = error.code === "ERR_UNKNOWN_BUILTIN_MODULE" &&
         String(error.message).includes(IMPLEMENTATION);
       if (!missingImplementation) throw error;
-      return fallback;
+      return implementation = fallback;
     }
   };
 
-  module.exports = load();
+  function inspect(value, options, ...legacyOptions) {
+    return load().inspect(value, options, ...legacyOptions);
+  }
+
+  Object.defineProperty(inspect, "custom", {
+    value: Symbol.for("nodejs.util.inspect.custom"),
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  for (const name of ["defaultOptions", "styles", "colors", "replDefaults"]) {
+    Object.defineProperty(inspect, name, {
+      configurable: true,
+      enumerable: name !== "replDefaults",
+      get() { return load().inspect[name]; },
+      set(value) { load().inspect[name] = value; },
+    });
+  }
+
+  module.exports = {
+    inspect,
+    format: (...args) => load().format(...args),
+    formatWithOptions: (...args) => load().formatWithOptions(...args),
+    stripVTControlCharacters: (...args) => load().stripVTControlCharacters(...args),
+    identicalSequenceRange: (...args) => load().identicalSequenceRange(...args),
+  };
 })();

@@ -247,7 +247,7 @@ fn record_range_error(
     record(scope, state, exception);
 }
 
-fn blob_view<'s>(
+pub(crate) fn blob_view<'s>(
     scope: &v8::PinScope<'s, '_>,
     bytes: &[u8],
 ) -> Option<v8::Local<'s, v8::Uint8Array>> {

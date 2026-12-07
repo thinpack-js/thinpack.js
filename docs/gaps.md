@@ -1,17 +1,15 @@
 # Node compatibility gaps
 
-Where a built-in deviates from Node.js, this file is the record. The rule every
-entry follows: a feature either behaves like Node or it fails loudly
-(`ERR_NOT_IMPLEMENTED`); it never returns a fabricated value. Each entry names
-the divergence, why it exists, and where it lives.
+This file records observable differences from Node.js and points to the
+implementations that account for them.
 
 ## Backends
 
-- The `jsc` template runs on macOS's `JavaScriptCore.framework` instead of bundling an engine.
+- The `jsc` backend uses the macOS system `JavaScriptCore.framework`.
   Its ES module support is a source rewriter aimed at flattened bundles
   (`crates/thinpack-jsc-rewrite` in the `thinpack-js/v8x` fork);
   packed apps keep their file boundaries, so live bindings, cycles and namespace edge cases can
-  differ from the QuickJS template. A missing named export evaluates as `undefined`
+  differ from QuickJS. A missing named export evaluates as `undefined`
   instead of failing instantiation, and Apple's framework does not parse import attributes
   (`import ... assert { ... }`).
 - That backend cannot create a `SharedArrayBuffer` over a transferred backing store through
@@ -34,26 +32,10 @@ the divergence, why it exists, and where it lives.
 
 ## Globals
 
-- `fetch`, `Headers`, `Request`, `Response` and `FormData` are Node's own undici, vendored
-  byte for byte from `deps/undici/undici.js` at the Node tag this repo tracks
-  (`crates/node/fetch/src/vendor/undici.js`). They are the same code Node runs, so request
-  construction, redirects, `AbortSignal`, multipart encoding and the error shapes are Node's,
-  and the module needs no seams: the bundle requires only `node:` builtins.
-  - That bundle is the reason a `fetch` or `WebSocket` reference selects the `fetch` capability
-    and pulls sixteen modules into the payload (`assert`, `async_hooks`, `buffer`, `crypto`,
-    `diagnostics_channel`, `events`, `http`, `net`, `perf_hooks`, `querystring`, `stream`,
-    `tls`, `url`, `util`, `worker_threads`, `zlib`), which closes over 22 capabilities once
-    the ambient modules are added. `http2` and `sqlite` stay out of both sets: undici probes
-    them and handles their absence, so the analyzer does not pull them and
-    `--without http2`/`--without sqlite` keep working.
-  - `WebSocket` is the bundle's implementation, not a separate stack, so it shares the same
-    closure and the same protocol behavior as Node.
-  - Loading is lazy, the payload is not: the bundle is a lazy source of the `fetch` extension,
-    and every lazy source is decompressed and retained as a string per realm when the runtime
-    is created. An app that selects `fetch` — including one that only uses `new WebSocket(…)`
-    — therefore pays its 132 KiB of template, a brotli decode per realm and its 812 KiB of
-    JavaScript kept for the life of the process, whether or not `fetch` is ever evaluated;
-    only evaluation is lazy. An HTTP-only pack carries none of it.
+- `fetch`, `Headers`, `Request`, `Response`, `FormData` and `WebSocket` come from
+  Node's vendored undici bundle (`crates/node/builtins/src/fetch/vendor/undici.js`).
+  A reference to any of these globals selects the `fetch` capability. Undici
+  handles the absence of its optional `http2` and `sqlite` dependencies.
   - `EventSource` is exported by that bundle but absent here: Node gates the global behind
     `--experimental-eventsource` and deletes it otherwise, and this runtime has no equivalent
     switch, so the global is never installed.
@@ -66,20 +48,13 @@ the divergence, why it exists, and where it lives.
     (`crates/thinpack-rt/src/bootstrap/report_error.js`).
   - Everything undici builds on is still this runtime's implementation, so the entries below
     for `net`, `tls`, `zlib` and the streams apply to it too.
-- `Blob` parts are read through a JS reader (`crates/node/buffer/src/binding_blob.js`). Node's
+- `Blob` parts are read through a JS reader (`crates/node/builtins/src/buffer/binding_blob.js`). Node's
   reader is C++ and can answer `STATUS_BLOCK`; these parts are already in memory and always
   answer synchronously, so `setWakeup` accepts Node's callback and never invokes it.
 - `EventTarget`, `CustomEvent` and `AbortSignal` share one listener table, so
   `events.getEventListeners()` sees the same listeners and `AbortSignal` dispatches real
   `Event`s. Node's max-listener warning and weak-listener cleanup are not implemented
   (`crates/thinpack-rt/src/bootstrap/event_globals.js`).
-
-## Event loop
-
-- `setImmediate` shares the timer queue as a 0 ms timer instead of running in a
-  separate check phase after I/O; ordering versus `setTimeout(…, 1)` and I/O
-  callbacks differs, and the handle lacks Node's `Immediate` shape
-  (`crates/node/timers/src/timers.js`).
 
 ## Async hooks
 
@@ -98,7 +73,7 @@ the divergence, why it exists, and where it lives.
   are enforced on ordinary connections. Header and request deadlines use direct
   per-request timers rather than Node's sampled `connectionsCheckingInterval`,
   and the advisory `Keep-Alive` header and `res.setTimeout` are still absent
-  (`crates/node/http/src/http.js`, tracked in #212).
+  (`crates/node/builtins/src/http/http.js`, tracked in #212).
 
 ## TLS
 
@@ -120,9 +95,8 @@ the divergence, why it exists, and where it lives.
 - `Cipheriv`/`Decipheriv` buffer all output until `final()`: the one-shot
   cipher op has no incremental state machine, so `update()` returns empty
   buffers and `final()` returns everything (`crates/node/crypto/src/crypto.js`).
-- `zlib` streams compress in one shot per stream; `fs.cp`/`fs.rm` callbacks run
-  their work inside a microtask, so a large tree blocks the event loop for the
-  duration (`crates/node/zlib/src/zlib.js`, `crates/node/fs/src/fs_rimraf.js`).
+- `zlib` transform streams buffer input and compress or decompress it in one
+  operation at flush time (`crates/node/zlib/src/zlib.js`).
 
 ## Crypto
 
@@ -151,11 +125,11 @@ the divergence, why it exists, and where it lives.
   (`crates/node/fs/src/ops.rs`).
 - `fs.openAsBlob` reads the file eagerly into memory; Node keeps the blob
   file-backed and reads lazily (`crates/node/fs/src/node-fs.js`).
-- `fs.watch` has no retry loop: `maxRetries`/`retryDelay` are accepted and
-  ignored, a rename of the watched directory does not re-arm the watcher, and
-  closing a watcher that never started (missing path with
-  `throwIfNoEntry: false`) still emits `close` where Node stays silent
-  (`crates/node/fs/src/fs_watchers.js`).
+- A rename of a directory watched by `fs.watch` does not re-arm the watcher.
+  Closing a watcher that never started because the path was missing and
+  `throwIfNoEntry` was false still emits `close` (`crates/node/fs/src/fs_watchers.js`).
+  The `ignore` patterns use the same matcher as `path.matchesGlob`
+  (`crates/thinpack-glob/src/lib.rs`).
 - `rmSync` ignores `maxRetries`/`retryDelay`; the retryable failures Node loops
   over (EBUSY, EMFILE, …) surface directly
   (`crates/node/fs/src/binding_fs.js`).
@@ -183,26 +157,26 @@ the divergence, why it exists, and where it lives.
 
 ## Process and platform
 
-- On unix platforms that are neither Linux nor macOS, `process.memoryUsage()`
-  reports `rss` from `getrusage`'s high-water mark instead of a live value, and
-  the heap fields are zero
+- `process.memoryUsage()` reports resident set size and leaves the heap,
+  external memory, and array buffer fields at zero. On Unix platforms other
+  than Linux and macOS, `rss` is the high-water mark from `getrusage`
   (`crates/node/process/src/ops.rs`).
 - `v8.getHeapStatistics()` returns real usage where the engine reports it, but
   `heap_size_limit` stays zero: neither engine backend exposes a limit
-  (`crates/node/v8/src/v8.js`).
+  (`crates/node/builtins/src/v8/v8.js`).
 - `os.getPriority`/`os.setPriority` throw `ERR_NOT_IMPLEMENTED`; a real
   implementation needs the platform priority mapping plus
   `os.constants.priority` (`crates/node/os/src/os.js`).
-- `process.versions.undici` reports the vendored bundle's version even in a build without
-  `http`, where that bundle is not compiled in
+- `process.versions.undici` reports the vendored bundle's version even in a build
+  that omits the `fetch` capability
   (`crates/node/process/src/process.js`).
 - `domain` implements the synchronous `create/run/bind/intercept/add/remove/enter/exit`
   subset. The active domain is not carried through timers or promises (no
   `AsyncLocalStorage`-backed store), so an async error is not routed to its domain
-  (`crates/node/domain/src/domain.js`).
-- HTTP/2 over UNIX-domain sockets and TLS over non-TCP transports fail with
+  (`crates/node/builtins/src/domain/domain.js`).
+- Passing a native Unix-domain socket to HTTP/2 or TLS fails with
   `ERR_NOT_IMPLEMENTED` (`crates/node/http2/src/ops.rs`,
-  `crates/node/net/src/ops.rs`).
+  `crates/node/tls/src/ops.rs`).
 
 ## Child processes
 
@@ -242,7 +216,7 @@ the divergence, why it exists, and where it lives.
 
 - `inspector` exposes `Session`, but `connect`/`post` throw
   `ERR_NOT_IMPLEMENTED`; there is no inspector protocol implementation
-  (`crates/node/inspector/src/inspector.js`).
+  (`crates/node/builtins/src/inspector/inspector.js`).
 
 ## Test runner
 
@@ -254,8 +228,8 @@ the divergence, why it exists, and where it lives.
   the reporters and the `--test` CLI are not implemented; a test context exposes
   no `assert`, `plan`, `snapshot`, `waitFor` or `setTimeout`; and a mock tracker
   has no `timers`, `getter`, `setter` or `property`
-  (`crates/node/test/src/node-test.js`,
-  `crates/node/test/src/node-test-runner.js`).
+  (`crates/node/builtins/src/test/node-test.js`,
+  `crates/node/builtins/src/test/node-test-runner.js`).
 - Mocks follow Node's scoping: `t.mock` is reset when that test finishes, while
   the module-level `mock` tracker is only reset when the test calls `reset()` or
   `restoreAll()`, so a mock installed through it in `before()` survives the
@@ -268,10 +242,6 @@ the divergence, why it exists, and where it lives.
   a suite's `timeout` does not apply to its children (a hung child falls through
   to the caller's timeout) and `concurrency` has no effect, because tests run
   one at a time.
-- A test that drives workers and so depends on cross-thread cloning
-  (`structuredClone`, `markAsUncloneable`, `getEnvironmentData`) inherits the
-  limits recorded under Worker threads: those helpers throw
-  `ERR_NOT_IMPLEMENTED` (`crates/node/worker-threads/src/worker_threads.js`).
 
 ## vm
 

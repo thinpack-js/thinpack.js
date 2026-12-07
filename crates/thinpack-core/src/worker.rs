@@ -56,16 +56,21 @@ impl Inbox {
             let mut waiters = self.waiters.lock().expect("port waiters");
             let message = self.messages.lock().expect("port inbox").pop_front();
             if let Some(message) = message {
-                waiters.clear();
                 return Poll::Ready(Some(message));
             }
             if self.closed.load(Ordering::SeqCst) {
                 return Poll::Ready(None);
             }
-            waiters.push(context.waker().clone());
+            add_waiter(&mut waiters, context.waker());
             Poll::Pending
         })
         .await
+    }
+}
+
+fn add_waiter(waiters: &mut Vec<Waker>, waker: &Waker) {
+    if !waiters.iter().any(|waiting| waiting.will_wake(waker)) {
+        waiters.push(waker.clone());
     }
 }
 
@@ -230,20 +235,16 @@ impl WorkerState {
         poll_fn(|context| {
             let mut waiters = self.waiters.lock().expect("worker waiters");
             if self.outcome.lock().expect("worker outcome").is_some() {
-                waiters.clear();
                 return Poll::Ready(());
             }
-            waiters.push(context.waker().clone());
+            add_waiter(&mut waiters, context.waker());
             Poll::Pending
         })
         .await;
     }
 
-    fn error(&self) -> Option<WorkerError> {
-        match &*self.outcome.lock().expect("worker outcome") {
-            Some(Err(error)) => Some(error.clone()),
-            Some(Ok(())) | None => None,
-        }
+    fn outcome(&self) -> Option<Result<(), WorkerError>> {
+        self.outcome.lock().expect("worker outcome").clone()
     }
 
     fn succeeded(&self) -> bool {
@@ -308,9 +309,13 @@ pub async fn wait_exit(id: WorkerId) -> bool {
     }
 }
 
+/// Takes the reported failure and releases the completed worker record.
 #[must_use]
 pub fn worker_error(id: WorkerId) -> Option<WorkerError> {
-    workers().get(&id).and_then(|state| state.error())
+    let mut table = workers();
+    let outcome = table.get(&id)?.outcome()?;
+    table.remove(&id);
+    outcome.err()
 }
 
 pub fn terminate(id: WorkerId) {

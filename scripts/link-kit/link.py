@@ -29,9 +29,9 @@ SHARED = {
 FLAGS = [
     "-m", "elf_x86_64" if X64 else "aarch64linux", "-pie",
     "--dynamic-linker=" + ("/lib64/ld-linux-x86-64.so.2" if X64 else "/lib/ld-linux-aarch64.so.1"),
-    "--as-needed", "--gc-sections", "--eh-frame-hdr", "--strip-all",
+    "--as-needed", "--gc-sections", "--icf=safe", "--eh-frame-hdr", "--strip-all",
     "-z", "noexecstack", "-z", "relro", "-z", "now", "-z", "pack-relative-relocs",
-    "--threads=4", "--lto-O2", "-mllvm", "-enable-merge-functions",
+    "--lto-O2", "-mllvm", "-enable-merge-functions",
 ]
 
 

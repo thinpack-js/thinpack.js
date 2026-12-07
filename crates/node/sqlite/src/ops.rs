@@ -24,6 +24,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_sqlite_bind_text(),
     op_sqlite_bind_blob(),
     op_sqlite_step(),
+    op_sqlite_all(),
     op_sqlite_reset(),
     op_sqlite_columns(),
     op_sqlite_changes(),
@@ -162,19 +163,34 @@ fn op_sqlite_bind_blob(
     state: Rc<RefCell<OpState>>,
     #[smi] id: u32,
     #[smi] index: u32,
-    #[buffer(copy)] value: Vec<u8>,
+    #[buffer] value: &[u8],
 ) -> Result<(), JsErrorBox> {
-    Resources::bind_blob(&state, id, index, &value)
+    Resources::bind_blob(&state, id, index, value)
 }
 
 #[op2(reentrant)]
-#[buffer]
-fn op_sqlite_step(
-    scope: &mut v8::PinScope<'_, '_>,
+fn op_sqlite_step<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     state: Rc<RefCell<OpState>>,
     #[smi] id: u32,
-) -> Result<Box<[u8]>, JsErrorBox> {
-    Resources::step(scope, &state, id)
+    options: v8::Local<'s, v8::Array>,
+) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
+    Ok(Resources::step(scope, &state, id, options)?.unwrap_or_else(|| v8::undefined(scope).into()))
+}
+
+#[op2(reentrant)]
+fn op_sqlite_all<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+    options: v8::Local<'s, v8::Array>,
+) -> Result<v8::Local<'s, v8::Array>, JsErrorBox> {
+    let mut rows = Vec::new();
+    while let Some(row) = Resources::step(scope, &state, id, options)? {
+        rows.push(row);
+    }
+    Resources::reset(&state, id)?;
+    Ok(v8::Array::new_with_elements(scope, &rows))
 }
 
 #[op2(fast)]
