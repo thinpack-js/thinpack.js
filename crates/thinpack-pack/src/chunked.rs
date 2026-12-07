@@ -155,16 +155,39 @@ pub fn compress_chunked(blob: &[u8], quality: u32) -> Vec<u8> {
             .collect::<Vec<_>>()
     };
     let chunks: Vec<_> = if workers > 1 {
-        let group_size = count.div_ceil(workers) * CHUNK_SIZE;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let chunks_per_worker = count.div_ceil(workers);
+        let active_workers = count.div_ceil(chunks_per_worker);
+        let claim_size = if active_workers == 2 {
+            chunks_per_worker
+        } else {
+            1
+        };
+        let cursor = AtomicUsize::new(0);
+        let results: Vec<_> = (0..count).map(|_| OnceLock::new()).collect();
+        let slots = results.chunks(claim_size);
+        let batches = blob.chunks(claim_size * CHUNK_SIZE);
         std::thread::scope(|scope| {
-            let mut jobs = Vec::with_capacity(workers);
-            for group in blob.chunks(group_size) {
-                jobs.push(scope.spawn(move || encode(group)));
+            for _ in 0..active_workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(bytes) = batches.clone().nth(index) else {
+                            break;
+                        };
+                        let slots = slots.clone().nth(index).expect("Brotli batch slots");
+                        for (slot, chunk) in slots.iter().zip(bytes.chunks(CHUNK_SIZE)) {
+                            slot.get_or_init(|| compress(chunk, quality, 17));
+                        }
+                    }
+                });
             }
-            jobs.into_iter()
-                .flat_map(|job| job.join().expect("Brotli worker completed"))
-                .collect()
-        })
+        });
+        results
+            .into_iter()
+            .map(|result| result.into_inner().expect("Brotli worker completed"))
+            .collect()
     } else {
         encode(blob)
     };
