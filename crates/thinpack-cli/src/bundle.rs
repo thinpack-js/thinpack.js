@@ -3,6 +3,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
@@ -183,6 +184,33 @@ fn record_length(contents: &[u8]) -> Result<u32, Box<dyn Error>> {
     Ok(u32::try_from(contents.len())?)
 }
 
+fn read_host_files(files: &[PayloadFile<'_>]) -> Vec<io::Result<Vec<u8>>> {
+    let paths: Vec<_> = files
+        .iter()
+        .filter_map(|file| match &file.source {
+            PayloadSource::Host(path) => Some(path.as_ref()),
+            PayloadSource::JavaScript(_) | PayloadSource::Bytes(_) => None,
+        })
+        .collect();
+    if paths.len() < 4 {
+        return paths.into_iter().map(fs::read).collect();
+    }
+
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(paths.len());
+    thread::scope(|scope| {
+        let mut reads = Vec::with_capacity(workers);
+        for chunk in paths.chunks(paths.len().div_ceil(workers)) {
+            reads.push(scope.spawn(|| chunk.iter().map(fs::read).collect::<Vec<_>>()));
+        }
+        reads
+            .into_iter()
+            .flat_map(|read| read.join().unwrap())
+            .collect()
+    })
+}
+
 fn build_manifest(
     root: &Path,
     entry: &Path,
@@ -192,21 +220,31 @@ fn build_manifest(
     analysis: &Analysis,
     conditions: &[String],
 ) -> Result<(Manifest, Vec<u8>), Box<dyn Error>> {
-    let mut blob = Vec::new();
-    let mut records = Vec::with_capacity(files.len());
+    let mut host_files = read_host_files(&files).into_iter();
+    let mut payload = Vec::with_capacity(files.len());
+    let mut total_len = 0;
     for file in files {
         let contents = match file.source {
-            PayloadSource::Host(path) => {
-                Cow::Owned(fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?)
-            }
+            PayloadSource::Host(path) => Cow::Owned(
+                host_files
+                    .next()
+                    .expect("read host file")
+                    .map_err(|error| format!("{}: {error}", path.display()))?,
+            ),
             PayloadSource::JavaScript(source) => Cow::Borrowed(source.as_bytes()),
             PayloadSource::Bytes(bytes) => Cow::Borrowed(bytes),
         };
-        let offset = blob.len() as u64;
         let length = record_length(&contents)?;
+        total_len += contents.len();
+        payload.push((file.path, contents, length));
+    }
+    let mut blob = Vec::with_capacity(total_len);
+    let mut records = Vec::with_capacity(payload.len());
+    for (path, contents, length) in payload {
+        let offset = blob.len() as u64;
         blob.extend_from_slice(&contents);
         records.push(FileRecord {
-            path: file.path,
+            path,
             offset,
             length,
         });
@@ -244,6 +282,51 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
+
+    #[test]
+    fn parallel_host_reads_keep_manifest_order_and_offsets() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let entry = root.join("main.cjs");
+        fs::write(&entry, b"entry").unwrap();
+        let analysis = thinpack_analyze::analyze(&entry, &HostFs).unwrap();
+        let mut files = vec![PayloadFile {
+            path: "/app/main.cjs".to_owned(),
+            source: PayloadSource::Bytes(b"entry"),
+        }];
+        for name in ["four", "three", "two", "one"] {
+            let path = root.join(name);
+            fs::write(&path, name).unwrap();
+            files.push(PayloadFile {
+                path: format!("/app/{name}"),
+                source: PayloadSource::Host(Cow::Owned(path)),
+            });
+        }
+        let info = TemplateInfo {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            backend: thinpack_pack::Backend::QuickJs,
+            capabilities_hash: 0,
+            capabilities: Vec::new(),
+        };
+        let (manifest, blob) =
+            build_manifest(root, &entry, &[], &info, files, &analysis, &[]).unwrap();
+
+        assert_eq!(blob, b"entryfourthreetwoone");
+        assert_eq!(
+            manifest
+                .files
+                .iter()
+                .map(|file| (file.path.as_str(), file.offset, file.length))
+                .collect::<Vec<_>>(),
+            [
+                ("/app/main.cjs", 0, 5),
+                ("/app/four", 5, 4),
+                ("/app/three", 9, 5),
+                ("/app/two", 14, 3),
+                ("/app/one", 17, 3)
+            ]
+        );
+    }
 
     #[test]
     fn writing_over_existing_paths_preserves_artifact_bytes_and_permissions() {

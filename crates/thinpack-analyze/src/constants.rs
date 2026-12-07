@@ -11,7 +11,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::ObjectPropertyKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, Expression, ImportExpression, ObjectExpression, Program,
@@ -132,16 +131,6 @@ pub(crate) fn read(program: &Program<'_>) -> Properties {
     let mut collector = PropertyCollector::default();
     collector.visit_program(program);
     collector.values
-}
-
-pub(crate) fn read_nodes(semantic: &Semantic<'_>) -> Properties {
-    let mut values = Properties::default();
-    for node in semantic.nodes().iter() {
-        if let AstKind::ObjectExpression(object) = node.kind() {
-            collect_object(object, &mut values);
-        }
-    }
-    values
 }
 
 #[derive(Default)]

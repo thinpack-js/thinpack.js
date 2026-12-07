@@ -2,12 +2,12 @@ mod json;
 
 mod package;
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::RwLock;
 
 use json::Json;
 use package::{Live, ManifestCache, PackageJson, Pass};
@@ -17,7 +17,7 @@ pub use package::{
     package_type,
 };
 
-pub trait FileSystem {
+pub trait FileSystem: Sync {
     fn is_file(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
 
@@ -87,8 +87,8 @@ impl FileSystem for HostFs {
 pub struct Resolver<'a> {
     fs: &'a dyn FileSystem,
     manifests: ManifestCache,
-    files: RefCell<BTreeMap<PathBuf, bool>>,
-    directories: RefCell<BTreeMap<PathBuf, bool>>,
+    files: RwLock<BTreeMap<PathBuf, bool>>,
+    directories: RwLock<BTreeMap<PathBuf, bool>>,
 }
 
 impl fmt::Debug for Resolver<'_> {
@@ -107,8 +107,8 @@ impl<'a> Resolver<'a> {
         Self {
             fs,
             manifests: ManifestCache::default(),
-            files: RefCell::default(),
-            directories: RefCell::default(),
+            files: RwLock::default(),
+            directories: RwLock::default(),
         }
     }
 
@@ -212,16 +212,19 @@ impl<'a> Resolver<'a> {
 }
 
 fn cached_probe(
-    cache: &RefCell<BTreeMap<PathBuf, bool>>,
+    cache: &RwLock<BTreeMap<PathBuf, bool>>,
     path: &Path,
     probe: impl FnOnce() -> bool,
 ) -> bool {
-    if let Some(&exists) = cache.borrow().get(path) {
+    if let Some(&exists) = cache.read().unwrap().get(path) {
         return exists;
     }
     let exists = probe();
-    cache.borrow_mut().insert(path.to_path_buf(), exists);
-    exists
+    *cache
+        .write()
+        .unwrap()
+        .entry(path.to_path_buf())
+        .or_insert(exists)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -798,8 +801,8 @@ pub fn normalize(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
@@ -978,14 +981,14 @@ mod tests {
 
     struct CountingFs {
         inner: MemoryFs,
-        package_reads: Cell<usize>,
+        package_reads: AtomicUsize,
     }
 
     impl CountingFs {
         fn new(files: &[(&str, &str)]) -> Self {
             Self {
                 inner: MemoryFs::new(files),
-                package_reads: Cell::new(0),
+                package_reads: AtomicUsize::new(0),
             }
         }
     }
@@ -1001,7 +1004,7 @@ mod tests {
 
         fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
             if path.file_name().is_some_and(|name| name == "package.json") {
-                self.package_reads.set(self.package_reads.get() + 1);
+                self.package_reads.fetch_add(1, Ordering::Relaxed);
             }
             self.inner.read(path)
         }
@@ -1050,7 +1053,7 @@ mod tests {
             resolver.manifests(),
             BTreeSet::from([manifest.to_path_buf()])
         );
-        assert_eq!(fs.package_reads.get(), 1);
+        assert_eq!(fs.package_reads.load(Ordering::Relaxed), 1);
 
         // A new pass reads the file system again instead of sharing a cache.
         let next = Resolver::new(&fs);
@@ -1058,7 +1061,7 @@ mod tests {
             next.package_type(Path::new("/app/node_modules/pkg/index.js")),
             Ok(Some(true))
         );
-        assert_eq!(fs.package_reads.get(), 2);
+        assert_eq!(fs.package_reads.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1082,10 +1085,10 @@ mod tests {
             resolver.manifests(),
             BTreeSet::from([manifest.to_path_buf()])
         );
-        assert_eq!(fs.package_reads.get(), 1);
+        assert_eq!(fs.package_reads.load(Ordering::Relaxed), 1);
 
         assert_eq!(resolver.package_type(Path::new("/app/main.js")), Err(error));
-        assert_eq!(fs.package_reads.get(), 1);
+        assert_eq!(fs.package_reads.load(Ordering::Relaxed), 1);
         assert_eq!(
             resolver.into_manifest_contents(),
             BTreeMap::from([(manifest.to_path_buf(), invalid_manifest.as_bytes().to_vec())])
