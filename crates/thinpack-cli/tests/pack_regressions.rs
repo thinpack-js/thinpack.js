@@ -154,6 +154,7 @@ mod unix {
         );
     }
 
+    #[cfg(target_os = "linux")]
     fn write_parallel_host_asset_project(
         root: &Path,
         asset_count: usize,
