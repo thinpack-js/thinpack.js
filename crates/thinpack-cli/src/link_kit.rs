@@ -207,7 +207,7 @@ pub(crate) fn resolve_artifact(
     }
     let root = thinpack_pack::cache_root()?;
     for path in cached_runtimes(&root, Some(target.capabilities_hash)) {
-        if let Ok(info) = inspect(&path)
+        if let Ok(info) = inspect_cached(&path, None)
             && info.matches_target(target)
             && manifest
                 .capabilities
