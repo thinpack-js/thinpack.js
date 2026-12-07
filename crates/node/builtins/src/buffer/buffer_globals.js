@@ -1,5 +1,5 @@
 (() => {
-  for (const name of ["Blob", "File"]) {
+  for (const name of ["Blob", "File", "atob", "btoa"]) {
     Object.defineProperty(globalThis, name, {
       configurable: true,
       enumerable: false,

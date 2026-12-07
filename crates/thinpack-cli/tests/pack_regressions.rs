@@ -154,6 +154,7 @@ mod unix {
         );
     }
 
+    #[cfg(target_os = "linux")]
     fn write_parallel_host_asset_project(
         root: &Path,
         asset_count: usize,
@@ -2767,7 +2768,10 @@ module.exports = function loadSystemModule(networkEnabled) {
             .expect("read fake Mach-O artifact")
             .expect("trailer-bearing artifact payload");
         assert_eq!(artifact_pack.manifest.entry, payload.manifest.entry);
-        assert_eq!(artifact_pack.blob, payload.blob);
+        assert_eq!(
+            artifact_pack.read_range(0..artifact_pack.blob_len()),
+            payload.read_range(0..payload.blob_len()),
+        );
     }
 
     #[cfg(target_os = "macos")]
