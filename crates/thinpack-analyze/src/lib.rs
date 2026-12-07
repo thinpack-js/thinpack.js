@@ -659,6 +659,7 @@ struct AnalysisSession<'a, P: StaticDirPolicy> {
     allow_missing: &'a BTreeSet<String>,
     custom_conditions: &'a [String],
     policy: &'a P,
+    workers: OnceLock<usize>,
     pending_required: VecDeque<PathBuf>,
     pending_optional: VecDeque<PathBuf>,
     visited: BTreeMap<PathBuf, Reach>,
@@ -710,6 +711,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             allow_missing,
             custom_conditions,
             policy,
+            workers: OnceLock::new(),
             pending_required,
             pending_optional: VecDeque::new(),
             visited: BTreeMap::new(),
@@ -837,7 +839,15 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         let (modules, fs, resolver) = (&self.modules, self.fs, &self.resolver);
         let analyze_file =
             |path, allocator: &Allocator| modules.analyze_file(path, fs, resolver, allocator);
-        if batch.len() < 2 {
+        let workers = match batch.len() {
+            count @ 0..=1 => count,
+            count => count.min(
+                *self
+                    .workers
+                    .get_or_init(|| thread::available_parallelism().map_or(1, usize::from)),
+            ),
+        };
+        if workers < 2 {
             return batch
                 .iter()
                 .map(|&path| {
@@ -848,23 +858,21 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 .collect();
         }
 
-        let workers = thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(batch.len());
         let cursor = AtomicUsize::new(0);
         let results: Vec<_> = batch.iter().map(|_| OnceLock::new()).collect();
-        thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    let mut allocator = Allocator::default();
-                    loop {
-                        let index = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some(&path) = batch.get(index) else { break };
-                        results[index].get_or_init(|| analyze_file(path, &allocator));
-                        allocator.reset();
-                    }
-                });
+        let run = |allocator: &mut Allocator| {
+            loop {
+                let index = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&path) = batch.get(index) else { break };
+                results[index].get_or_init(|| analyze_file(path, allocator));
+                allocator.reset();
             }
+        };
+        thread::scope(|scope| {
+            for _ in 1..workers {
+                scope.spawn(|| run(&mut Allocator::default()));
+            }
+            run(allocator);
         });
         results
             .into_iter()
