@@ -11,7 +11,7 @@ deno_core.workspace = true
 deno_error.workspace = true
 flate2 = "1"
 brotli = "9"
-zstd = "0.13"
+zstd = { version = "0.13", default-features = false, features = ["thin"] }
 
 [lints]
 workspace = true

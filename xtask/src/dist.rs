@@ -239,6 +239,10 @@ fn build(config: &Config) -> Result<PathBuf, String> {
         "CFLAGS",
         profile::append(env::var("CFLAGS").ok(), profile::C_FLAGS),
     );
+    command.env(
+        "CXXFLAGS",
+        profile::append(env::var("CXXFLAGS").ok(), profile::C_FLAGS),
+    );
     if config.target == "x86_64-unknown-linux-gnu"
         && env::var_os("CFLAGS_x86_64_unknown_linux_gnu").is_none()
     {

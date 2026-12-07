@@ -23,6 +23,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_LIMIT: Duration = Duration::from_secs(1);
 const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
+const DENO_ARGS_TEST_NAME: &str = "packed::deno-args";
 
 struct PackedTest {
     name: &'static str,
@@ -2037,6 +2038,29 @@ console.log('module compile ok');
         error: None,
     },
     PackedTest {
+        name: DENO_ARGS_TEST_NAME,
+        directory: "deno-args",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+
+assert.notEqual(globalThis.Deno, undefined);
+assert.ok(Array.isArray(Deno.args));
+assert.deepEqual(Deno.args, process.argv.slice(2));
+if (process.argv.length === 2) {
+  assert.deepEqual(Deno.args, []);
+} else {
+  assert.deepEqual(Deno.args, ['--flag', 'value']);
+  assert.equal(Deno.args.indexOf('--flag'), 0);
+}
+",
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::process-listeners",
         directory: "process-listeners",
         entry: "/app/main.js",
@@ -3389,7 +3413,25 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     if test.name == BYTECODE_CACHE_TEST_NAME {
         return run_bytecode_cache_test(&binary, directory.path());
     }
+    if test.name == DENO_ARGS_TEST_NAME {
+        return run_deno_args_test(&binary, directory.path());
+    }
     run_binary(&binary, directory.path(), test.error, None)
+}
+
+fn run_deno_args_test(binary: &Path, directory: &Path) -> super::Outcome {
+    let runs: [(&str, &[&str]); 2] = [
+        ("zero-argument", &[]),
+        ("CLI-argument", &["--flag", "value"]),
+    ];
+    for (name, args) in runs {
+        if let super::Outcome::Failed(report) =
+            run_binary_with_args(binary, directory, args, None, None)
+        {
+            return super::Outcome::Failed(format!("{name} run failed:\n{report}"));
+        }
+    }
+    super::Outcome::Passed
 }
 
 fn run_bytecode_cache_test(binary: &Path, directory: &Path) -> super::Outcome {
@@ -3587,7 +3629,18 @@ fn run_binary(
     expected: Option<&[&str]>,
     expected_stdout: Option<&str>,
 ) -> super::Outcome {
+    run_binary_with_args(binary, directory, &[], expected, expected_stdout)
+}
+
+fn run_binary_with_args(
+    binary: &Path,
+    directory: &Path,
+    args: &[&str],
+    expected: Option<&[&str]>,
+    expected_stdout: Option<&str>,
+) -> super::Outcome {
     let mut command = Command::new(binary);
+    command.args(args);
     command.current_dir(directory).stdin(Stdio::null());
     run_command(command, expected, expected_stdout, None)
 }

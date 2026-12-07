@@ -815,4 +815,9 @@
       ops.op_process_exit(exitCode | 0);
     }
   });
+  Object.defineProperty(Deno, "args", {
+    value: process.argv.slice(2),
+    configurable: true,
+    writable: true,
+  });
 })();

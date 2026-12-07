@@ -136,8 +136,9 @@ opt-level = 3
 [profile.release.package.swc_ts_fast_strip]
 opt-level = 3
 
-[profile.release.package.brotli]
+[profile.release.build-override]
 opt-level = 3
+debug-assertions = false
 
 [profile.dev.build-override]
 opt-level = 2
