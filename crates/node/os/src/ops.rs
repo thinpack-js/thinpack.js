@@ -69,73 +69,45 @@ fn live_info() -> String {
     )
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn system_info() -> String {
+#[cfg(not(target_os = "linux"))]
+fn memory_info() -> Result<sysinfo::System, sysinfo::Error> {
     use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
-    let system = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-    );
-    // `os.release()` is the kernel version on these platforms; sysinfo has no
-    // `uname -v` equivalent for `os.version()`, so the product version stands in.
+    System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_info() -> String {
+    use sysinfo::System;
+
+    #[cfg(windows)]
+    let release = System::os_version();
+    #[cfg(not(windows))]
+    let release = System::kernel_version();
+
     format!(
         "{}\0{}\0{}\0{}",
-        system.total_memory(),
-        System::kernel_version().unwrap_or_default(),
+        memory_info().map_or(0, |system| system.total_memory()),
+        release.unwrap_or_default(),
         System::long_os_version().unwrap_or_default(),
         System::host_name().unwrap_or_default(),
     )
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn live_info() -> String {
-    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+    use sysinfo::System;
 
-    let system = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-    );
-    let loads = System::load_average();
+    #[cfg(windows)]
+    let [one, five, fifteen] = [0.0; 3];
+    #[cfg(not(windows))]
+    let [one, five, fifteen] =
+        System::load_average().map_or([0.0; 3], |loads| [loads.one, loads.five, loads.fifteen]);
+
     format!(
-        "{}\0{}\0{}\0{}\0{}",
-        system.available_memory(),
-        System::uptime(),
-        loads.one,
-        loads.five,
-        loads.fifteen,
-    )
-}
-
-#[cfg(windows)]
-fn system_info() -> String {
-    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-
-    let system = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-    );
-    format!(
-        "{}\0{}\0{}\0{}",
-        system.total_memory(),
-        System::os_version().unwrap_or_default(),
-        System::long_os_version().unwrap_or_default(),
-        System::host_name().unwrap_or_default(),
-    )
-}
-
-#[cfg(windows)]
-fn live_info() -> String {
-    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-
-    let system = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-    );
-    // Windows has no load average; Node reports zeros there as well.
-    format!(
-        "{}\0{}\0{}\0{}\0{}",
-        system.available_memory(),
-        System::uptime(),
-        "0",
-        "0",
-        "0",
+        "{}\0{}\0{one}\0{five}\0{fifteen}",
+        memory_info().map_or(0, |system| system.available_memory()),
+        System::uptime().unwrap_or_default(),
     )
 }
 
@@ -239,9 +211,11 @@ fn cpus() -> String {
 fn cpus() -> String {
     use sysinfo::{CpuRefreshKind, RefreshKind, System};
 
-    let system = System::new_with_specifics(
+    let Ok(system) = System::new_with_specifics(
         RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_frequency()),
-    );
+    ) else {
+        return String::new();
+    };
     let cpus = system.cpus();
     let model = cpus.first().map_or("unknown", sysinfo::Cpu::brand);
     let speed = cpus.first().map_or(0, sysinfo::Cpu::frequency);

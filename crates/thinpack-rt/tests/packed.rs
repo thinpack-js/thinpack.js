@@ -1617,6 +1617,39 @@ setTimeout(() => {
         error: Some(&["late boom"]),
     },
     PackedTest {
+        name: "packed::os-host-metrics",
+        directory: "os-host-metrics",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const os = require('node:os');
+const total = os.totalmem();
+const free = os.freemem();
+const uptime = os.uptime();
+assert.ok(Number.isFinite(total) && total > 0);
+assert.ok(Number.isFinite(free) && free >= 0 && free <= total);
+assert.ok(Number.isFinite(uptime) && uptime >= 0);
+const loads = os.loadavg();
+assert.equal(loads.length, 3);
+assert.ok(loads.every(value => Number.isFinite(value) && value >= 0));
+if (process.platform === 'win32') assert.deepEqual(loads, [0, 0, 0]);
+const cpus = os.cpus();
+assert.ok(cpus.length > 0);
+for (const cpu of cpus) {
+  assert.equal(typeof cpu.model, 'string');
+  assert.ok(Number.isFinite(cpu.speed) && cpu.speed >= 0);
+  for (const key of ['user', 'nice', 'sys', 'idle', 'irq']) {
+    assert.ok(Number.isFinite(cpu.times[key]) && cpu.times[key] >= 0);
+  }
+}
+",
+        )],
+        capabilities: &["assert", "os"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::signals-shared-table",
         directory: "signals-shared-table",
         entry: "/app/main.js",

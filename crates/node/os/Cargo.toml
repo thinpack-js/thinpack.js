@@ -16,4 +16,4 @@ netif = "0.1.6"
 workspace = true
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-sysinfo = { version = "0.35", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
