@@ -20,7 +20,7 @@ oxc_str = "0.160"
 # the runtime links no TypeScript parser.
 # Keep these versions in sync with the target Node release's amaro.
 swc_common = "=23.0.2"
-swc_ecma_parser = "=41.1.2"
+swc_ecma_parser = "=48.1.1"
 swc_ts_fast_strip = "=53.0.0"
 
 [lints]
