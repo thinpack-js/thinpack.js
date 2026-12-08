@@ -8,6 +8,7 @@ use deno_error::JsErrorBox;
 use der::asn1::{BitString, ObjectIdentifier, OctetString, OctetStringRef};
 use der::{Decode as _, Encode as _};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use getrandom::{SysRng, rand_core::UnwrapErr};
 use pkcs8::PrivateKeyInfo;
 use spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoOwned};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -18,11 +19,11 @@ const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
 
 pub(super) fn generate_ed25519() -> SigningKey {
-    SigningKey::generate(&mut rand_core::OsRng)
+    SigningKey::generate(&mut UnwrapErr(SysRng))
 }
 
 pub(super) fn generate_x25519() -> StaticSecret {
-    StaticSecret::random_from_rng(rand_core::OsRng)
+    StaticSecret::random()
 }
 
 pub(super) fn ed25519_private_der(key: &SigningKey) -> Result<Vec<u8>, JsErrorBox> {
