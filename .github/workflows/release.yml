@@ -73,7 +73,7 @@ jobs:
           cache-directories: ${{ endsWith(matrix.target, '-linux-gnu') && 'target/debian' || '' }}
           key: ${{ matrix.target }}-${{ matrix.backend }}
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
