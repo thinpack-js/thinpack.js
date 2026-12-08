@@ -27,7 +27,7 @@ k256 = { version = "0.13", default-features = false, features = ["arithmetic", "
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
 p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
 p521 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
-pkcs1 = "0.7"
+pkcs1 = "0.8"
 pkcs5 = { version = "0.7", features = ["alloc", "pbes2"] }
 pkcs8 = { version = "0.10", features = ["encryption"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
