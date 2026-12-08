@@ -1,8 +1,8 @@
 use aes::cipher::block_padding::{NoPadding, Pkcs7};
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, StreamCipher};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, StreamCipher};
+use aes_gcm::aead::AeadInOut;
 use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::{AeadInPlace, generic_array::GenericArray};
-use aes_gcm::{AesGcm, KeyInit as GcmKeyInit};
+use aes_gcm::{AesGcm, KeyInit as GcmKeyInit, Nonce};
 use deno_core::{JsBuffer, OpDecl, op2};
 use deno_error::JsErrorBox;
 use md5::{Digest as _, Md5};
@@ -348,9 +348,9 @@ fn cipher(
 
     match mode {
         "gcm" => {
-            if iv.len() != 12 {
-                return Err(cipher_error("ERR_CRYPTO_INVALID_IVLEN"));
-            }
+            let iv = iv
+                .try_into()
+                .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_IVLEN"))?;
             if encrypt != 0 {
                 gcm_encrypt(key, iv, aad, data)
             } else {
@@ -391,16 +391,21 @@ async fn op_crypto_cipher_async(
     blocking(move || cipher(&algorithm, &key, &iv, &aad, &data, encrypt, padding)).await
 }
 
-fn gcm_encrypt(key: &[u8], iv: &[u8], aad: &[u8], data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
+fn gcm_encrypt(
+    key: &[u8],
+    iv: &Nonce<U12>,
+    aad: &[u8],
+    data: &[u8],
+) -> Result<Box<[u8]>, JsErrorBox> {
     macro_rules! run {
         ($cipher:ty) => {{
             let cipher = <$cipher>::new_from_slice(key)
                 .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_KEYLEN"))?;
             let mut output = data.to_vec();
             let tag = cipher
-                .encrypt_in_place_detached(GenericArray::from_slice(iv), aad, &mut output)
+                .encrypt_inout_detached(iv, aad, output.as_mut_slice().into())
                 .map_err(|_| cipher_error("ERR_CRYPTO_BAD_DECRYPT"))?;
-            output.extend_from_slice(tag.as_slice());
+            output.extend_from_slice(&tag);
             output.into_boxed_slice()
         }};
     }
@@ -413,7 +418,12 @@ fn gcm_encrypt(key: &[u8], iv: &[u8], aad: &[u8], data: &[u8]) -> Result<Box<[u8
     Ok(output)
 }
 
-fn gcm_decrypt(key: &[u8], iv: &[u8], aad: &[u8], data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
+fn gcm_decrypt(
+    key: &[u8],
+    iv: &Nonce<U12>,
+    aad: &[u8],
+    data: &[u8],
+) -> Result<Box<[u8]>, JsErrorBox> {
     if data.len() < 16 {
         return Err(cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"));
     }
@@ -424,11 +434,12 @@ fn gcm_decrypt(key: &[u8], iv: &[u8], aad: &[u8], data: &[u8]) -> Result<Box<[u8
                 .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_KEYLEN"))?;
             let mut output = ciphertext.to_vec();
             cipher
-                .decrypt_in_place_detached(
-                    GenericArray::from_slice(iv),
+                .decrypt_inout_detached(
+                    iv,
                     aad,
-                    &mut output,
-                    GenericArray::from_slice(tag),
+                    output.as_mut_slice().into(),
+                    tag.try_into()
+                        .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?,
                 )
                 .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?;
             output.into_boxed_slice()
@@ -449,9 +460,9 @@ fn cbc_encrypt(key: &[u8], iv: &[u8], data: &[u8], padding: bool) -> Result<Box<
             let cipher = cbc::Encryptor::<$cipher>::new_from_slices(key, iv)
                 .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_IVLEN"))?;
             if padding {
-                cipher.encrypt_padded_vec_mut::<Pkcs7>(data)
+                cipher.encrypt_padded_vec::<Pkcs7>(data)
             } else {
-                cipher.encrypt_padded_vec_mut::<NoPadding>(data)
+                cipher.encrypt_padded_vec::<NoPadding>(data)
             }
         }};
     }
@@ -470,9 +481,9 @@ fn cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8], padding: bool) -> Result<Box<
             let cipher = cbc::Decryptor::<$cipher>::new_from_slices(key, iv)
                 .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_IVLEN"))?;
             let result = if padding {
-                cipher.decrypt_padded_vec_mut::<Pkcs7>(data)
+                cipher.decrypt_padded_vec::<Pkcs7>(data)
             } else {
-                cipher.decrypt_padded_vec_mut::<NoPadding>(data)
+                cipher.decrypt_padded_vec::<NoPadding>(data)
             };
             result.map_err(|_| cipher_error("ERR_CRYPTO_BAD_DECRYPT"))?
         }};
