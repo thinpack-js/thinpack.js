@@ -100,11 +100,11 @@ impl PrivateKey {
         }
     }
 
-    fn details(&self) -> Result<KeyDetails, JsErrorBox> {
+    fn details(&self) -> KeyDetails {
         match self {
             Self::Rsa { key, .. } => KeyDetails::rsa(&key.key.to_public_key()),
-            Self::Ec(key) => Ok(KeyDetails::ec(ec::curve(key))),
-            Self::Ed25519(_) | Self::X25519(_) => Ok(KeyDetails::default()),
+            Self::Ec(key) => KeyDetails::ec(ec::curve(key)),
+            Self::Ed25519(_) | Self::X25519(_) => KeyDetails::default(),
         }
     }
 
@@ -144,11 +144,11 @@ impl PublicKey {
         }
     }
 
-    fn details(&self) -> Result<KeyDetails, JsErrorBox> {
+    fn details(&self) -> KeyDetails {
         match self {
             Self::Rsa { key, .. } => KeyDetails::rsa(&key.key),
-            Self::Ec(key) => Ok(KeyDetails::ec(ec::public_curve(key))),
-            Self::Ed25519(_) | Self::X25519(_) => Ok(KeyDetails::default()),
+            Self::Ec(key) => KeyDetails::ec(ec::public_curve(key)),
+            Self::Ed25519(_) | Self::X25519(_) => KeyDetails::default(),
         }
     }
 
@@ -185,13 +185,13 @@ struct KeyDetails {
 }
 
 impl KeyDetails {
-    fn rsa(key: &::rsa::RsaPublicKey) -> Result<Self, JsErrorBox> {
+    fn rsa(key: &::rsa::PublicKey) -> Self {
         let (_, exponent) = rsa::public_numbers(key);
-        Ok(Self {
-            modulus_length: Some(rsa::modulus_length(key)?),
+        Self {
+            modulus_length: Some(rsa::modulus_length(key)),
             public_exponent: Some(exponent.into()),
             ..Self::default()
-        })
+        }
     }
 
     const fn ec(curve: ec::Curve) -> Self {
@@ -209,7 +209,7 @@ impl KeyData {
         Ok(Self {
             der: key.to_pkcs8_der()?.into(),
             kind: key.kind().as_str(),
-            details: key.details()?,
+            details: key.details(),
         })
     }
 
@@ -217,7 +217,7 @@ impl KeyData {
         Ok(Self {
             der: key.to_spki_der()?.into(),
             kind: key.kind().as_str(),
-            details: key.details()?,
+            details: key.details(),
         })
     }
 }

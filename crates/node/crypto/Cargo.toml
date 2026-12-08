@@ -22,15 +22,15 @@ scrypt = "0.11"
 
 der = { version = "0.7", features = ["oid", "pem"] }
 ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
 p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
 p521 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
-pkcs1 = "0.7"
 pkcs5 = { version = "0.7", features = ["alloc", "pbes2"] }
 pkcs8 = { version = "0.10", features = ["encryption"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-rsa = "0.9"
+rsa = "0.10"
 sec1 = "0.7"
 spki = "0.7"
 x25519-dalek = { version = "2", features = ["getrandom", "static_secrets"] }
