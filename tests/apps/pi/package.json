@@ -1,5 +1,6 @@
 {
   "name": "thinpack-pi-fixture",
   "private": true,
-  "dependencies": { "@earendil-works/pi-coding-agent": "1.8.0" }
+  "dependencies": { "@earendil-works/pi-coding-agent": "1.8.0" },
+  "overrides": { "minimatch": "11.0.10" }
 }
