@@ -424,9 +424,14 @@ fn resolve_dependency(
     match resolver.resolve_path_with_conditions(specifier, from, conditions) {
         Ok(path) => Ok(Some(path)),
         Err(error) if usage.optional => {
+            let status = if matches!(error, thinpack_resolve::Error::NotFound) {
+                "is missing"
+            } else {
+                "could not be resolved"
+            };
             warnings.push(Warning {
                 message: format!(
-                    "{}: optional dependency `{specifier}` is missing ({error}); the app must handle the error",
+                    "{}: optional dependency `{specifier}` {status} ({error}). The app must handle the error",
                     from.display()
                 ),
                 strict: false,
@@ -436,7 +441,7 @@ fn resolve_dependency(
         Err(error) if allow_missing.contains(thinpack_resolve::package_name(specifier)) => {
             warnings.push(Warning {
                 message: format!(
-                    "{}: dependency `{specifier}` is missing ({error}); excluded by --allow-missing",
+                    "{}: dependency `{specifier}` excluded by --allow-missing ({error})",
                     from.display()
                 ),
                 strict: false,
@@ -3052,6 +3057,31 @@ mod tests {
 
         let required = MemoryFs::new(&[("/app/main.js", "require('required-dep');\n")]);
         assert!(analyze(Path::new("/app/main.js"), &required).is_err());
+    }
+
+    #[test]
+    fn an_optional_native_addon_warns_that_thinpack_cannot_load_it() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", "try { require('./addon.node'); } catch {}"),
+            ("/app/addon.node", ""),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        let [warning] = analysis.warnings.as_slice() else {
+            panic!("expected one warning, got {:?}", analysis.warnings);
+        };
+        assert!(!warning.strict);
+        assert!(
+            warning
+                .message
+                .contains("optional dependency `./addon.node` could not be resolved"),
+            "{warning:?}"
+        );
+        assert!(
+            warning
+                .message
+                .contains("Thinpack cannot load native Node.js addons"),
+            "{warning:?}"
+        );
     }
 
     #[test]

@@ -321,9 +321,10 @@ impl Error {
         match self {
             Self::NotFound => "module not found".to_owned(),
             Self::NotExported { subpath } => format!("package subpath '{subpath}' is not exported"),
-            Self::Unsupported { path } => {
-                format!("{} is not a supported module type", render(path))
-            }
+            Self::Unsupported { path } => format!(
+                "{}: Thinpack cannot load native Node.js addons. Run the app with Node.js if it requires this addon",
+                render(path)
+            ),
             Self::InvalidPackage { path, message } => {
                 format!("invalid {}: {message}", render(path))
             }
@@ -1442,11 +1443,11 @@ mod tests {
         };
         assert_eq!(
             unsupported.to_string(),
-            "/app/addon.node is not a supported module type"
+            "/app/addon.node: Thinpack cannot load native Node.js addons. Run the app with Node.js if it requires this addon"
         );
         assert_eq!(
             unsupported.message(|path| path.display().to_string().replace('/', "\\")),
-            "\\app\\addon.node is not a supported module type"
+            "\\app\\addon.node: Thinpack cannot load native Node.js addons. Run the app with Node.js if it requires this addon"
         );
     }
 
