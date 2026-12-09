@@ -19,9 +19,9 @@ static QuickJS release.
 
 ## Publish on a version tag
 
-Save as `.github/workflows/release.yml` in your app repo. The example uses `@main`;
-replace it with the reviewed commit SHA. Change `src/cli.js` and `my-cli` to match your
-app. If it doesn't need an install step, remove `npm ci`.
+Save as `.github/workflows/release.yml` in your app repo. This example pins both the
+action source and the CLI to the v0.5.0 release. Change `src/cli.js` and `my-cli`
+to match your app. If it doesn't need an install step, remove `npm ci`.
 
 ```yaml
 name: Release
@@ -43,12 +43,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@main
+      - uses: thinpack-js/thinpack.js@4de2aed33d6c393a8a34f626e3c820f1886b31c5 # v0.5.0
         id: pack
         with:
-          version: v0.3.1
+          version: v0.5.0
           entry: src/cli.js
           name: my-cli
+      - name: Smoke-test the executable
+        shell: bash
+        env:
+          BINARY: ${{ steps.pack.outputs.binary }}
+        run: |
+          work=$(mktemp -d)
+          cd "$work"
+          "$BINARY" --version
       - name: Archive the executable
         shell: bash
         env:
@@ -83,8 +91,10 @@ jobs:
 ```
 
 Add `ubuntu-24.04-arm` or `macos-15-intel` to the matrix if you also ship those targets.
-Add your own smoke test before archiving, using the `binary` output. Only the final job
-needs release write permission.
+Replace `--version` with a command that exercises your app's real behavior and check
+its output. The smoke step runs outside the source checkout so a missing packaged file
+is less likely to be hidden by the local installation. Only the final job needs release
+write permission.
 
 Use `args` for extra `thinpack pack` options. Pass **one argument per line**, including
 option values. Write paths containing spaces as-is. Use flags supported by the
