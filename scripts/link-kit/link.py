@@ -243,6 +243,8 @@ def build_gnu(args, stage, kit, seed, modules):
     premerge(llvm, bitcode, stage / "runtime.ll", kit / runtime_bc)
     explicit_objects = collect_native(inputs, stage, kit)
     link_args = [*FLAGS, *start, *explicit_objects, runtime_bc, "inputs/native.a", *dynamic, *end]
+    if X64:
+        link_args.append("--lto-partitions=4")
     (kit / "link.args").write_text("\n".join(link_args) + "\n")
 
     finish(kit, modules, probe, "glibc-2.36", "lld", syslibs)
