@@ -144,7 +144,14 @@ def collect_native(inputs, stage, kit):
         if path.suffix == ".o":
             if is_elf(path):
                 name = f"inputs/{path.name}"
-                shutil.copyfile(path, kit / name)
+                if X64 and path.name == "symbols.o":
+                    # Replace rustc's synthetic descriptor references with the
+                    # per-app selection's relocations at the final link.
+                    sp.run(["objcopy", "--wildcard",
+                            "--strip-symbol=THINPACK_LINK_MODULE_*",
+                            "--strip-symbol=THINPACK_LINK_LAYER_*", path, kit / name], check=True)
+                else:
+                    shutil.copyfile(path, kit / name)
                 explicit_objects.append(name)
         else:
             directory = stage / f"archive-{index}"
