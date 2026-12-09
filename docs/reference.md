@@ -102,6 +102,27 @@ under `/app` at its path relative to the project root. A directory include also 
 files and analyzes their imports. To check that a packed CLI is standalone, copy it and its
 runtime inputs to a directory outside the build project with no `node_modules`.
 
+If a packed app reports `ENOENT` for a shipped resource at a computed path under `/app`,
+remove the `/app/` prefix and pass the remaining path to `--include`.
+
+Pi 1.5.0 and 1.8.0 compute their HTML export directory at runtime and need six explicit
+includes. Run the following from the npm project where `@earendil-works/pi-coding-agent`
+is installed, using a saved `session.jsonl`.
+
+```sh
+pi_dir=node_modules/@earendil-works/pi-coding-agent
+export_dir="$pi_dir/dist/core/export-html"
+thinpack pack "$pi_dir/dist/cli.js" \
+  --include "$export_dir/template.html" \
+  --include "$export_dir/template.css" \
+  --include "$export_dir/template.js" \
+  --include "$export_dir/vendor/marked.min.js" \
+  --include "$export_dir/vendor/marked-cjk-friendly.min.js" \
+  --include "$export_dir/vendor/highlight.min.js" \
+  -o pi-packed
+./pi-packed --export session.jsonl export.html
+```
+
 If an app scans a package directory at run time, include that directory explicitly. Node-RED 5.0.10
 resolves `@node-red/nodes`, then scans that package root for node `.js`/`.html` pairs and walks its
 `examples` tree. A bare pack carries only the resolved entry, so startup fails on the missing
