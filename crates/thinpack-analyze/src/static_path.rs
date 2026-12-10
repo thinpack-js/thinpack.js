@@ -435,9 +435,15 @@ fn path_value<'a>(
             url_path(expression, base, semantic, importer_url_stable)
                 .map(|path| Value { path, rooted: true })
         }
-        Expression::CallExpression(call) => {
-            call_value(call, base, semantic, bindings, resolving, member)
-        }
+        Expression::CallExpression(call) => call_value(
+            call,
+            base,
+            semantic,
+            bindings,
+            resolving,
+            member,
+            importer_url_stable,
+        ),
         _ => None,
     }
 }
@@ -501,6 +507,11 @@ fn relative_path(literal: &str, base: &Path) -> Option<PathBuf> {
     Some(normalize(&base.join(relative)))
 }
 
+fn is_import_meta_dirname(expression: &Expression<'_>) -> bool {
+    matches!(expression, Expression::StaticMemberExpression(member)
+        if member.property.name == "dirname" && matches!(member.object, Expression::ImportMeta(_)))
+}
+
 fn call_value<'a>(
     call: &'a CallExpression<'a>,
     base: &Path,
@@ -508,6 +519,7 @@ fn call_value<'a>(
     bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
     resolving: &mut BTreeSet<SymbolId>,
     member: Option<Member<'_>>,
+    importer_url_stable: bool,
 ) -> Option<Value> {
     let callee = match call.callee.without_parentheses() {
         Expression::Identifier(identifier) => identifier.name.as_str(),
@@ -521,14 +533,22 @@ fn call_value<'a>(
         .arguments
         .iter()
         .map(|argument| {
+            let expression = argument.as_expression()?.without_parentheses();
+            if is_import_meta_dirname(expression) {
+                return (importer_url_stable
+                    && require::named_import(
+                        &call.callee,
+                        semantic,
+                        callee,
+                        &["node:path", "path"],
+                    ))
+                .then(|| Value {
+                    path: base.to_path_buf(),
+                    rooted: true,
+                });
+            }
             path_value(
-                argument.as_expression()?,
-                base,
-                semantic,
-                bindings,
-                resolving,
-                member,
-                false,
+                expression, base, semantic, bindings, resolving, member, false,
             )
         })
         .collect::<Option<Vec<_>>>()?;

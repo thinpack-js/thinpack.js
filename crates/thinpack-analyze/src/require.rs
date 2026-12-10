@@ -992,7 +992,7 @@ pub(super) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
     member.property.name == "url" && matches!(&member.object, Expression::ImportMeta(_))
 }
 
-/// Whether every `import.meta` in the module is a `.url` read passed as a value.
+/// Whether every `import.meta` use passes a path property as a value.
 ///
 /// `import.meta.url` is an ordinary writable property, so a syntactic member read
 /// is only the module URL while no other expression can write it or expose
@@ -1008,7 +1008,11 @@ pub(super) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
         let AstKind::StaticMemberExpression(member) = nodes.parent_kind(node.id()) else {
             return false;
         };
-        if member.property.name != "url" || !matches!(&member.object, Expression::ImportMeta(_)) {
+        if !matches!(
+            member.property.name.as_str(),
+            "url" | "dirname" | "filename"
+        ) || !matches!(&member.object, Expression::ImportMeta(_))
+        {
             return false;
         }
         match nodes.parent_kind(nodes.parent_id(node.id())) {

@@ -3610,6 +3610,42 @@ mod tests {
     }
 
     #[test]
+    fn records_assets_only_from_the_stable_module_directory() {
+        let entry = Path::new("/app/main.mjs");
+        let builtin = "import { join } from 'node:path';";
+        for (join, change, expected) in [
+            (builtin, "", true),
+            (builtin, "import.meta.dirname = '/app/other';", false),
+            (
+                builtin,
+                "const meta = import.meta; meta.dirname = '/app/other';",
+                false,
+            ),
+            (
+                "function join() { return '/app/other/template.txt'; }",
+                "",
+                false,
+            ),
+        ] {
+            let source = format!(
+                "import {{ readFileSync }} from 'node:fs';
+                 {join}
+                 {change}
+                 readFileSync(join(import.meta.dirname, 'template.txt'));"
+            );
+            let fs = MemoryFs::new(&[
+                ("/app/main.mjs", &source),
+                ("/app/template.txt", "template"),
+            ]);
+            let analysis = analyze(entry, &fs).unwrap();
+            assert_eq!(
+                analysis.data_files.contains(Path::new("/app/template.txt")),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn records_assets_named_by_relative_module_urls() {
         let fs = MemoryFs::new(&[
             (
