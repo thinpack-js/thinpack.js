@@ -7,6 +7,8 @@ use serde::Deserialize;
 use crate::bundle::{check_output, default_output};
 use crate::options::Options;
 
+const VERIFIED_COMPILER: &str = "0.5.2";
+
 pub(crate) fn pack(options: &Options) -> Result<(), Box<dyn Error>> {
     let entry = options.entry.as_ref().expect("pack checks for an entry");
     let output = std::path::absolute(options.output.clone().unwrap_or_else(|| {
@@ -63,6 +65,7 @@ pub(crate) fn pack(options: &Options) -> Result<(), Box<dyn Error>> {
 struct Diagnostics {
     schema: String,
     schema_version: u32,
+    compiler_version: String,
     success: bool,
     groups: Vec<Diagnostic>,
 }
@@ -90,6 +93,13 @@ fn accept_build(status: ExitStatus, stdout: &[u8]) -> Result<(), Box<dyn Error>>
         return Err(format!(
             "unsupported scriptc diagnostics schema {} version {}",
             report.schema, report.schema_version
+        )
+        .into());
+    }
+    if report.compiler_version != VERIFIED_COMPILER {
+        return Err(format!(
+            "experimental native packing requires scriptc {VERIFIED_COMPILER}; scriptc {} has an unverified deferred diagnostic contract",
+            report.compiler_version
         )
         .into());
     }

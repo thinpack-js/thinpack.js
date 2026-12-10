@@ -91,3 +91,24 @@ scriptc 0.5.2 直接拒绝无扩展名的 TSC/Terser 官方入口（SC3004）。
 另外试了 esbuild 0.25.12 的 `--bundle --platform=node --format=cjs`，只作为诊断，不进入默认流程，也不修改 npm 包。Terser 仍因跨类型的 `var` 重声明拒绝编译；js-yaml 仍不支持继承 `Function`。semver 7.7.2 合并模块后确实能生成 3,055,072 字节的可执行文件，但 scriptc 0.5.2 把 16 处不支持的操作留到运行时抛错（SC6015），显式使用 `--tier static-only` 也没有消除这些诊断。Node 运行原入口和预打包入口的范围筛选、排序、预发行、升级、无匹配及宽松版本等 7 个用例全部一致；隔离运行原生产物，7 个都触发了延迟错误。
 
 `thinpack pack --native` 现在读取 scriptc 的结构化构建诊断，在替换输出之前拒绝任何 SC6015；性能提示不会阻止构建。该检查只挡住编译器已知会偏离 Node 的延迟错误，不替代实际运行验收。原生矩阵仍为 0/12。
+
+### 原版 semver 局部原生验证
+
+整包失败来自编译器对 JS 语义的支持，不是链接器。对同一个发布包，esbuild 产物切到 ESM、或只精简语法和变量名，仍留下 12–16 组延迟错误，涉及从构造函数返回已有对象、跨模块取出的绑定，以及依赖这些绑定的表达式。scriptc 0.5.2 的 `--node-islands` 只生成分析报告，不能让 QuickJS 接管这些代码。
+
+scriptc 0.4.14 的相同版本号诊断格式也会成功生成有延迟错误的二进制，却不报告 SC6015：打成单文件的 semver 对照仍是 0/7，直接编译原入口也只与 Node 对上 3/7。原生试验因此暂锁在已验证的 0.5.2，不接受旧版本，也不假设未来版本有同样的诊断契约。
+
+不改原包，从 semver 7.7.2 读取原版 `compareIdentifiers`，只剥掉末尾的 CommonJS 导出包装。原版 Node 导出、scriptc 及 QuickJS 对同一组 400 对输入逐条一致，覆盖混合数字/字符串、前导零、极大整数和 Unicode；后两者都在无 Node、无源码和断网的环境里运行。另用固定的 200 万次字符串比较，同核交错启动 31 次取中位数（Linux x64 / i5-13600KF）：
+
+| 后端 | 中位数 | 测试程序体积 |
+|---|---:|---:|
+| Node 26.13.1 | 83.198 ms | — |
+| scriptc 0.5.2 | 121.826 ms | 472,320 B |
+| Thinpack QuickJS | 1,598.075 ms | 4,034,018 B |
+
+这是比较函数的独立微基准，原生比 QuickJS 快约 13 倍，但仍慢于 Node；不包含跨运行时传参成本，不等于 semver 整体加速，原生整应用矩阵仍为 0/12。后续若做混合路径，应先验证同进程、批量传递的边界能否在实际命令上获得收益，再决定是否进入产品代码。
+
+```sh
+BENCHMARK=1 taskset -c 7 experiments/native-hybrid/semver-identifiers.sh \
+  /path/to/semver-7.7.2 /path/to/scriptc /path/to/thinpack
+```
