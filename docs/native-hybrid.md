@@ -63,4 +63,4 @@ Node 26.13.1 的六个功能对照均通过。QuickJS 对照使用实验分支�
 | Marp CLI 4.5.1 Markdown → HTML | 成功生成 HTML | 无产物；`batch` 的备用分支引用未声明的 `emitter` | 编译时 TypeScript 服务达到堆上限并退出；未得出语义兼容性结论 |
 | Jest 30.2.0 执行测试断言 | 1/1 通过 | 产物 6,824,973 B，首次打包 34.440 秒；默认解析没找到 `jest-circus/build/runner.js`，断言未执行 | SC1010，`jest-cli/bin/jest` 未编译 |
 
-已复验 12 个应用：Node 12/12、QuickJS 8/12、实验原生 0/12。Jest 当前先遇到打包闭包缺文件；修复这一层不能代表其后续原生模块加载已兼容。
+已复验 12 个应用：Node 12/12、QuickJS 8/12、实验原生 0/12。Jest 的报错不能当作漏打包：产物清单含 `jest-circus/build/runner.js`。默认解析器会吞掉内部异常，仍需定位具体解析或加载错误。
