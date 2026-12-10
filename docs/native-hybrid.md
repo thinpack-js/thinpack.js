@@ -64,3 +64,9 @@ Node 26.13.1 的六个功能对照均通过。QuickJS 对照使用实验分支�
 | Jest 30.2.0 执行测试断言 | 1/1 通过 | 产物 6,824,973 B，首次打包 34.440 秒；默认解析没找到 `jest-circus/build/runner.js`，断言未执行 | SC1010，`jest-cli/bin/jest` 未编译 |
 
 已复验 12 个应用：Node 12/12、QuickJS 8/12、实验原生 0/12。Jest 的报错不能当作漏打包：产物清单含 `jest-circus/build/runner.js`。默认解析器会吞掉内部异常，仍需定位具体解析或加载错误。
+
+### 补充验收：Bun 入口与原生子进程
+
+- Velxio CLI 0.2.4（源码提交 `2ba9f960`）：原版 `src/cli.ts` 在 Bun 断网环境成功完成 `init` 及示例项目 `lint --json`。Node 26.13.1 直跑该入口拒绝缺少属性的 JSON import；QuickJS 打包拒绝 TypeScript 参数属性，scriptc 拒绝部分 WebSocket 源码。不把 Bun 专用入口纳入 Node 应用通过率，也不把历史预编译结果算作直打通过。
+- esbuild 0.25.12 同步转换和构建：Node 成功。QuickJS 默认打包产物为 5,606,347 B，但断网运行超过 20 秒无输出。关闭 esbuild worker 后，运行立即报告找不到平台二进制；保留 worker、仅显式提供原版平台二进制后，两个输出都与 Node 逐字节一致。这是诊断，不是单文件验收通过。原生编译不支持此依赖使用的 `Object.defineProperty`。
+- 同仓 esbuild 生成的 `createRequire` 包装夹具是独立测试。默认 QuickJS 的行为与 Node 一致；scriptc 虽生成产物，但执行时拒绝计算得到的内置模块名（SC2020）。
