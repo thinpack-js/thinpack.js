@@ -1,0 +1,11 @@
+const { getAsset } = require("node:sea");
+const { mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { tmpdir } = require("node:os");
+const data = getAsset("esbuild-program");
+const dir = mkdtempSync(join(tmpdir(), "thinpack-esbuild-"));
+process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
+const program = join(dir, "esbuild");
+writeFileSync(program, new Uint8Array(data), { flag: "wx", mode: 0o700 });
+process.env.ESBUILD_BINARY_PATH = program;
+require("./sync.js");
