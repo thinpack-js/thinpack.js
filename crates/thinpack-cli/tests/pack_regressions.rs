@@ -23,6 +23,33 @@ mod unix {
     static EXECUTABLE_FIXTURES: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn pack_does_not_overwrite_its_entry() {
+        let directory = TempDir::new("entry-output-collision");
+        let root = directory.path();
+        let entry = root.join("app");
+        let alias = root.join("alias");
+        let source = b"console.log('original');\n";
+        fs::write(root.join("package.json"), br#"{"type":"commonjs"}"#).expect("write package");
+        fs::write(&entry, source).expect("write entry");
+        fs::hard_link(&entry, &alias).expect("link entry");
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+        let alias_path = alias.to_str().expect("UTF-8 alias");
+        for args in [
+            vec![],
+            vec!["-o", alias_path],
+            vec!["--native", "-o", alias_path],
+        ] {
+            let result = run_pack_raw(cli, root, &entry, &args);
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("would overwrite the entry"),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(&entry).expect("read entry"), source);
+        }
+    }
+
+    #[test]
     fn cjs_top_level_return_can_be_packed() {
         let directory = TempDir::new("cjs-top-level-return");
         let entry = directory.path().join("main.cjs");

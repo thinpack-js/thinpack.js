@@ -2,7 +2,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use crate::bundle::default_output;
+use crate::bundle::{check_output, default_output};
 use crate::options::Options;
 
 pub(crate) fn pack(options: &Options) -> Result<(), Box<dyn Error>> {
@@ -14,6 +14,7 @@ pub(crate) fn pack(options: &Options) -> Result<(), Box<dyn Error>> {
         }
         path
     }))?;
+    check_output(entry, &output)?;
     let parent = output.parent().ok_or("output has no parent directory")?;
     let scratch = tempfile::tempdir_in(parent)?;
     let staged = scratch

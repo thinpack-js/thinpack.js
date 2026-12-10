@@ -14,7 +14,7 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         println!("{}", crate::USAGE);
         return Ok(());
     }
-    let options = parsed.options;
+    let mut options = parsed.options;
     if options.native {
         return native::pack(&options);
     }
@@ -24,6 +24,12 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         print_capabilities(&analyzed.analysis, &analyzed.capabilities, &analyzed.root);
         return Ok(());
     }
+
+    let output = options
+        .output
+        .take()
+        .unwrap_or_else(|| bundle::default_output(&analyzed.entry));
+    bundle::check_output(&analyzed.entry, &output)?;
 
     let runtime = bundle::Runtime::resolve(&options, &analyzed.capabilities)?;
     let bundle = bundle::build(
@@ -35,9 +41,6 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         &options.assets,
         &options.conditions,
     )?;
-    let output = options
-        .output
-        .unwrap_or_else(|| bundle::default_output(&analyzed.entry));
     let (payload_len, total) = bundle::write(
         &runtime,
         &bundle.manifest,

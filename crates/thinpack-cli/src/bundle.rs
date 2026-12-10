@@ -172,6 +172,24 @@ fn copy_permissions(_template: &Path, _output: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
+    let output_handle = match same_file::Handle::from_path(output) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!("cannot open output {}: {error}", output.display()).into());
+        }
+    };
+    if same_file::Handle::from_path(entry)? == output_handle {
+        return Err(format!(
+            "output {} would overwrite the entry; choose a different -o path",
+            output.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) fn default_output(entry: &Path) -> PathBuf {
     let name = entry.file_stem().map_or_else(
         || "app".to_owned(),
