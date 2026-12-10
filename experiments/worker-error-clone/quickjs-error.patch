@@ -1,0 +1,114 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -40428,6 +40428,7 @@
+     BC_TAG_SNAPSHOT_ARRAY,
+     BC_TAG_CONTEXT_GLOBAL,
+     BC_TAG_SNAPSHOT_INTRINSIC,
++    BC_TAG_ERROR,
+ } BCTagEnum;
+
+ #define BC_VERSION_LEGACY 27
+@@ -41933,6 +41934,43 @@
+ static int JS_WriteWeakSet(BCWriterState *s, struct JSMapState *map_state);
+ static int JS_WriteFinalizationRegistry(BCWriterState *s, JSValueConst obj);
+
++static const JSAtom clone_error_fields[] = { JS_ATOM_message, JS_ATOM_stack, JS_ATOM_cause };
++
++static int JS_WriteError(BCWriterState *s, JSValue obj)
++{
++    JSContext *ctx = s->ctx;
++    JSValue proto = JS_GetPrototype(ctx, obj);
++    if (JS_IsException(proto))
++        return -1;
++    int kind = JS_NATIVE_ERROR_COUNT;
++    for (int i = 0; i < JS_INTERNAL_ERROR; i++) {
++        if (js_same_value(ctx, proto, ctx->native_error_proto[i])) {
++            kind = i;
++            break;
++        }
++    }
++    JS_FreeValue(ctx, proto);
++    bc_put_u8(s, BC_TAG_ERROR);
++    bc_put_u8(s, kind);
++    for (unsigned i = 0; i < countof(clone_error_fields); i++) {
++        JSPropertyDescriptor desc;
++        int result = JS_GetOwnProperty(ctx, &desc, obj, clone_error_fields[i]);
++        if (result < 0)
++            return -1;
++        bool exists = result && !(desc.flags & JS_PROP_GETSET);
++        bc_put_u8(s, exists);
++        int status = exists ? JS_WriteObjectRec(s, desc.value) : 0;
++        if (result) {
++            JS_FreeValue(ctx, desc.value);
++            JS_FreeValue(ctx, desc.getter);
++            JS_FreeValue(ctx, desc.setter);
++        }
++        if (status)
++            return -1;
++    }
++    return 0;
++}
++
+ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
+ {
+     uint32_t tag;
+@@ -42062,6 +42100,9 @@
+                 bc_put_u8(s, BC_TAG_REGEXP);
+                 ret = JS_WriteRegExp(s, p->u.regexp);
+                 break;
++            case JS_CLASS_ERROR:
++                ret = JS_WriteError(s, obj);
++                break;
+             case JS_CLASS_DATE:
+                 bc_put_u8(s, BC_TAG_DATE);
+                 ret = JS_WriteObjectRec(s, p->u.object_data);
+@@ -44075,6 +44116,39 @@
+ static JSValue JS_ReadWeakSet(BCReaderState *s);
+ static JSValue JS_ReadFinalizationRegistry(BCReaderState *s);
+
++static JSValue JS_ReadError(BCReaderState *s)
++{
++    JSContext *ctx = s->ctx;
++    uint8_t kind;
++    if (bc_get_u8(s, &kind))
++        return JS_EXCEPTION;
++    if (kind >= JS_INTERNAL_ERROR && kind != JS_NATIVE_ERROR_COUNT)
++        return JS_ThrowSyntaxError(ctx, "invalid error kind");
++    JSValue proto = kind == JS_NATIVE_ERROR_COUNT
++        ? ctx->class_proto[JS_CLASS_ERROR] : ctx->native_error_proto[kind];
++    JSValue obj = JS_NewObjectProtoClass(ctx, proto, JS_CLASS_ERROR);
++    if (JS_IsException(obj))
++        return obj;
++    if (BC_add_object_ref(s, obj))
++        goto fail;
++    for (unsigned i = 0; i < countof(clone_error_fields); i++) {
++        uint8_t exists;
++        if (bc_get_u8(s, &exists))
++            goto fail;
++        if (!exists)
++            continue;
++        JSValue value = JS_ReadObjectRec(s);
++        if (JS_IsException(value) ||
++            JS_DefinePropertyValue(ctx, obj, clone_error_fields[i], value,
++                                   JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
++            goto fail;
++    }
++    return obj;
++ fail:
++    JS_FreeValue(ctx, obj);
++    return JS_EXCEPTION;
++}
++
+ static JSValue JS_ReadObjectRec(BCReaderState *s)
+ {
+     JSContext *ctx = s->ctx;
+@@ -44199,6 +44273,9 @@
+     case BC_TAG_REGEXP:
+         obj = JS_ReadRegExp(s);
+         break;
++    case BC_TAG_ERROR:
++        obj = JS_ReadError(s);
++        break;
+     case BC_TAG_DATE:
+         obj = JS_ReadDate(s);
+         break;
