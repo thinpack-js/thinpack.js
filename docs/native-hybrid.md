@@ -70,3 +70,8 @@ Node 26.13.1 的六个功能对照均通过。QuickJS 对照使用实验分支�
 - Velxio CLI 0.2.4（源码提交 `2ba9f960`）：原版 `src/cli.ts` 在 Bun 断网环境成功完成 `init` 及示例项目 `lint --json`。Node 26.13.1 直跑该入口拒绝缺少属性的 JSON import；QuickJS 打包拒绝 TypeScript 参数属性，scriptc 拒绝部分 WebSocket 源码。不把 Bun 专用入口纳入 Node 应用通过率，也不把历史预编译结果算作直打通过。
 - esbuild 0.25.12 同步转换和构建：Node 成功。QuickJS 默认打包产物为 5,606,347 B，但断网运行超过 20 秒无输出。关闭 esbuild worker 后，运行立即报告找不到平台二进制；保留 worker、仅显式提供原版平台二进制后，两个输出都与 Node 逐字节一致。这是诊断，不是单文件验收通过。原生编译不支持此依赖使用的 `Object.defineProperty`。
 - 同仓 esbuild 生成的 `createRequire` 包装夹具是独立测试。默认 QuickJS 的行为与 Node 一致；scriptc 虽生成产物，但执行时拒绝计算得到的内置模块名（SC2020）。
+
+### 补充验收：服务夹具
+
+- WebSocket：在仅有回环网卡的网络命名空间，Node 对照与默认 QuickJS 打包的原版 `ws` 服务端 + 客户端都真实收发 `echo:hello`，并产生相同的关闭事件。scriptc 生成客户端二进制，但连 Node 服务端未完成交互；服务端也未能编译。不算原生通过。
+- gRPC 明文：Node 客户端对原版 Node 服务端通过一元调用、状态码 3 和三条服务端流消息。QuickJS 默认产物缺少 `echo.proto`；即使用显式 include，客户端还是在 TCP 已连接后等不到 HTTP/2 `remoteSettings`。分支调试运行时直接跑原始 JS 也会等待，因此不只是打包资源问题。最小回环复验让对端把 `maxConcurrentStreams` 设为 19，Node 在真实事件中读到 19，Thinpack 只触发 `connect`。修复需传递真实 peer SETTINGS；不能用默认值模拟事件。scriptc 在 gRPC 的 CommonJS 循环依赖处拒绝编译。
