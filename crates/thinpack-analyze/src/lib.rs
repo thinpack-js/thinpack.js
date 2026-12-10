@@ -617,6 +617,7 @@ struct ParsedModule {
     specifiers: Specifiers,
     detected: Option<Format>,
     static_dirs: BTreeMap<PathBuf, StaticDir>,
+    guarded_dirs: BTreeMap<PathBuf, StaticDir>,
     // Manifest specifiers resolve relative to this module, not the whole graph.
     bin_selections: BTreeMap<String, BTreeSet<String>>,
 }
@@ -899,7 +900,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                     return Ok(());
                 };
                 self.walk_dependencies(&path, &module.parsed, reach)?;
-                return self.expand_static_dirs(&module.parsed.static_dirs, reach);
+                return self.expand_module_dirs(&module.parsed, reach);
             }
             Some(_) => return Ok(()),
             None => {}
@@ -920,7 +921,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         self.walk_dependencies(&path, &parsed, reach)?;
         let optional_warnings =
             (reach == Reach::Optional).then(|| self.output.warnings.split_off(warnings));
-        self.expand_static_dirs(&parsed.static_dirs, reach)?;
+        self.expand_module_dirs(&parsed, reach)?;
         if let Some(warnings) = optional_warnings {
             self.optional_modules
                 .insert(path, OptionalModule { parsed, warnings });
@@ -1064,6 +1065,11 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             return;
         }
         self.pending_optional.push_back(path);
+    }
+
+    fn expand_module_dirs(&mut self, parsed: &ParsedModule, reach: Reach) -> Result<(), Error> {
+        self.expand_static_dirs(&parsed.static_dirs, reach)?;
+        self.expand_static_dirs(&parsed.guarded_dirs, Reach::Optional)
     }
 
     fn expand_static_dirs(
@@ -1466,6 +1472,7 @@ fn collect_specifiers_isolated(
         warnings: &mut output.warnings,
         data_files: &mut output.data_files,
         static_dirs: BTreeMap::new(),
+        guarded_dirs: BTreeMap::new(),
         bin_selections: BTreeMap::new(),
         fs,
         resolver,
@@ -1478,6 +1485,7 @@ fn collect_specifiers_isolated(
         specifiers: collector.specifiers,
         detected,
         static_dirs: collector.static_dirs,
+        guarded_dirs: collector.guarded_dirs,
         bin_selections: collector.bin_selections,
     }
 }
@@ -1522,6 +1530,7 @@ impl<'s> StaticSpecifiers<'s> {
             specifiers: collector.specifiers,
             detected,
             static_dirs: BTreeMap::new(),
+            guarded_dirs: BTreeMap::new(),
             bin_selections: BTreeMap::new(),
         }
     }
@@ -1747,6 +1756,7 @@ struct SpecifierCollector<'a, 's> {
     warnings: &'s mut Vec<Warning>,
     data_files: &'s mut BTreeSet<PathBuf>,
     static_dirs: BTreeMap<PathBuf, StaticDir>,
+    guarded_dirs: BTreeMap<PathBuf, StaticDir>,
     bin_selections: BTreeMap<String, BTreeSet<String>>,
     fs: &'s dyn FileSystem,
     resolver: &'s Resolver<'s>,
@@ -1973,7 +1983,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         }
         let static_module_dir = !optional
             && !resolve_only
-            && expression.is_some_and(|argument| self.add_static_module_dir(argument));
+            && expression
+                .is_some_and(|argument| self.add_static_module_dir(argument, Reach::Required));
         let parameter_specifier = !complete
             && self.add_parameter_specifiers(expression, is_import, optional, resolve_only);
         if !complete && !static_module_dir && !parameter_specifier {
@@ -2483,7 +2494,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// `__dirname` prefix and one final computed segment. The filter keeps only
     /// files with the literal suffix that segment appends, or JavaScript modules
     /// when it has none.
-    fn add_static_module_dir(&mut self, expression: &Expression<'_>) -> bool {
+    fn add_static_module_dir(&mut self, expression: &Expression<'_>, reach: Reach) -> bool {
         let expression = module_target(expression);
         let values: Vec<&Expression<'_>> = match expression.without_parentheses() {
             Expression::Identifier(identifier) => {
@@ -2503,13 +2514,23 @@ impl<'a> SpecifierCollector<'a, '_> {
             else {
                 continue;
             };
+            if reach == Reach::Optional
+                && (extension.is_none()
+                    || !matches!(value.without_parentheses(), Expression::CallExpression(_)))
+            {
+                continue;
+            }
             if !self.resolver.is_dir(&directory) {
                 continue;
             }
             let filter = extension.map_or_else(StaticDir::modules, |extension| {
                 StaticDir::extensions([extension])
             });
-            record_static_dir(&mut self.static_dirs, directory, filter);
+            let dirs = match reach {
+                Reach::Required => &mut self.static_dirs,
+                Reach::Optional => &mut self.guarded_dirs,
+            };
+            record_static_dir(dirs, directory, filter);
             found = true;
         }
         found
@@ -2658,8 +2679,12 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                 false,
                 &mut Vec::new(),
             );
-            let optional = self.try_depth > 0;
-            if !parameter && (optional || !self.add_static_module_dir(&expression.source)) {
+            let reach = if self.try_depth > 0 {
+                Reach::Optional
+            } else {
+                Reach::Required
+            };
+            if !parameter && !self.add_static_module_dir(&expression.source, reach) {
                 self.warnings.push(Warning {
                     message: format!(
                         "{}: `import(...)` with a non-literal argument cannot be analyzed; add computed local files with `--include <path>` (relative to the project root)",
@@ -4292,6 +4317,52 @@ mod tests {
         let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
         assert!(analysis.static_dirs.is_empty());
         assert_eq!(analysis.files, [PathBuf::from("/app/main.mjs")]);
+    }
+
+    #[test]
+    fn guarded_file_url_import_keeps_bounded_candidates_optional() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/lib/main.cjs",
+                r"const path = require('node:path');
+                   const { pathToFileURL } = require('node:url');
+                   async function load(name) {
+                     let target;
+                     try { target = require.resolve(name); }
+                     catch { target = path.resolve(__dirname, '../plugins', `${name}.cjs`); }
+                     try { return await import(pathToFileURL(target)); } catch {}
+                   }
+                   load(process.argv[2]);",
+            ),
+            ("/app/plugins/one.cjs", "require('./missing.cjs');"),
+            ("/app/plugins/two.js", "export default 2;"),
+        ]);
+        let entry = Path::new("/app/lib/main.cjs");
+        let analysis = analyze_roots_with_directories(
+            entry,
+            &[],
+            &fs,
+            &BTreeSet::new(),
+            &[],
+            &MemoryDirectories { fs: &fs },
+        )
+        .unwrap();
+        assert!(
+            analysis
+                .files
+                .contains(&PathBuf::from("/app/plugins/one.cjs"))
+        );
+        assert!(
+            !analysis
+                .files
+                .contains(&PathBuf::from("/app/plugins/two.js"))
+        );
+        assert_eq!(analysis.required, BTreeSet::from([entry.to_path_buf()]));
+        assert!(analysis.warnings.iter().any(|warning| {
+            warning
+                .message
+                .contains("optional dependency `./missing.cjs`")
+        }));
     }
 
     #[test]
