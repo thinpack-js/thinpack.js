@@ -4,6 +4,7 @@ use std::process::ExitStatus;
 use crate::bundle;
 use crate::capabilities::{analyze_entry, print_capabilities};
 use crate::link_kit::{self, Selection};
+use crate::native;
 use crate::options::{parse_options, parse_warm_cache};
 use crate::templates;
 
@@ -14,6 +15,9 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let options = parsed.options;
+    if options.native {
+        return native::pack(&options);
+    }
     let analyzed = analyze_entry(&options, true)?;
 
     if options.list_capabilities {
@@ -38,7 +42,7 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         &runtime,
         &bundle.manifest,
         &bundle.blob,
-        options.compression,
+        options.compression.unwrap_or_default(),
         &output,
     )?;
 

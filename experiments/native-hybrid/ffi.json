@@ -1,0 +1,1 @@
+{"ffi_format":3,"functions":[{"name":"compileDynamic","symbol":"compile_dynamic","params":["string"],"returns":"void"},{"name":"dynamicNumber","symbol":"dynamic_number","params":["f64"],"returns":"f64"}],"libraries":["./libbridge.a"]}

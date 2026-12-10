@@ -6,6 +6,8 @@ mod commands;
 
 mod link_kit;
 
+mod native;
+
 mod options;
 
 mod templates;
@@ -17,6 +19,7 @@ Usage: thinpack pack <entry.js> [-o <output>]
                       [--without <module[,module...]>]... [--allow-missing <package[,package...]>]...
                       [--conditions <name[,name...]>]... [--compression <fast|balanced|max>]
                       [--include <path>]... [--strict] [--list-capabilities]
+       thinpack pack <entry.js> [-o <output>] --native [--native-ffi <manifest>]
        thinpack run <entry.js>
                      [--backend <quickjs|jsc>]
                      [--with <module[,module...]>]... [--without <module[,module...]>]...
@@ -40,7 +43,11 @@ its paths are relative to the project root (the entry's nearest package.json).
 `--compression` defaults to balanced. Fast reduces pack time, and max uses
 solid Brotli for the smallest payload.
 A computed module path with a literal `__dirname` directory packs that directory's
-matching files; other computed paths need `--include`.";
+matching files; other computed paths need `--include`.
+`--native` is experimental. It uses the installed scriptc (THINPACK_SCRIPTC or
+PATH) with Node islands disabled and never falls back to a Thinpack runtime.
+`--native-ffi` supplies a scriptc native FFI manifest. A native build does not
+verify application compatibility at runtime.";
 
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);

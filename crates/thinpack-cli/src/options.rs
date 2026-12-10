@@ -15,7 +15,9 @@ pub(crate) struct Options {
     pub allow_missing: Vec<String>,
     pub conditions: Vec<String>,
     pub list_capabilities: bool,
-    pub compression: CompressionLevel,
+    pub compression: Option<CompressionLevel>,
+    pub native: bool,
+    pub native_ffi: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,9 +79,13 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
             "--allow-missing" if pack => options
                 .allow_missing
                 .extend(module_list(&value(&mut args, &arg)?, &arg)?),
+            "--native" if pack => options.native = true,
+            "--native-ffi" if pack => {
+                options.native_ffi = Some(PathBuf::from(value(&mut args, &arg)?));
+            }
             "--compression" if pack => {
                 let level = value(&mut args, &arg)?;
-                options.compression = match level.as_str() {
+                options.compression = Some(match level.as_str() {
                     "fast" => CompressionLevel::Fast,
                     "balanced" => CompressionLevel::Balanced,
                     "max" => CompressionLevel::Max,
@@ -88,7 +94,7 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
                             "unknown compression level `{level}`; expected fast, balanced or max"
                         )));
                     }
-                };
+                });
             }
             "--conditions" => options
                 .conditions
@@ -126,6 +132,7 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
     if options.entry.is_none() {
         return Err(Usage("missing entry file".to_owned()));
     }
+    validate_native_options(&options)?;
     options.conditions.sort_unstable();
     options.conditions.dedup();
     Ok(Parsed {
@@ -133,6 +140,34 @@ pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usa
         rest,
         help: false,
     })
+}
+
+fn validate_native_options(options: &Options) -> Result<(), Usage> {
+    if !options.native {
+        return if options.native_ffi.is_some() {
+            Err(Usage("`--native-ffi` requires `--native`".to_owned()))
+        } else {
+            Ok(())
+        };
+    }
+    let quickjs_options = [
+        (options.backend.is_some(), "--backend"),
+        (!options.assets.is_empty(), "--asset"),
+        (!options.with.is_empty(), "--with"),
+        (!options.without.is_empty(), "--without"),
+        (!options.allow_missing.is_empty(), "--allow-missing"),
+        (!options.conditions.is_empty(), "--conditions"),
+        (options.compression.is_some(), "--compression"),
+        (!options.include.is_empty(), "--include"),
+        (options.strict, "--strict"),
+        (options.list_capabilities, "--list-capabilities"),
+    ];
+    if let Some((_, option)) = quickjs_options.into_iter().find(|(enabled, _)| *enabled) {
+        return Err(Usage(format!(
+            "`--native` cannot be combined with `{option}`"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_warm_cache(args: Vec<String>) -> Result<WarmOptions, Usage> {
