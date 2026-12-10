@@ -11,7 +11,7 @@
 
 ## 验收
 
-`experiments/app-parity/check.py` 使用 `tests/apps` 中的原版包和锁文件，跑 Node 对照后，把可执行文件和测试输入放入不含 Node 或 npm 源码的断网 Linux 文件系统。两个模式分别验收，不把 QuickJS 的成功计作混合编译成功。
+`experiments/app-parity/check.py` 使用 `tests/apps` 和实验夹具中的原版包与锁文件，跑 Node 对照后，把可执行文件和测试输入放入不含 Node 或 npm 源码的断网 Linux 文件系统。两个模式分别验收，不把 QuickJS 的成功计作混合编译成功。
 
 ```sh
 python3 experiments/app-parity/check.py --cli /path/to/thinpack --mode quickjs
@@ -49,4 +49,6 @@ Node 26.13.1 的六个功能对照均通过。QuickJS 对照使用实验分支�
 
 目前自动回归为 Node 8/8、QuickJS 7/8、实验原生 0/8，以上均为 Linux x64 GNU。QuickJS 尚缺 Pi：默认打包仍解析不到 Babel。Node 对照证明，初始化前调用、循环依赖或状态变更都能令类似的分支实际运行；不能因为匹配到 Pi 当前代码形状就跳过依赖。若继续优化依赖分析，必须把已解析的静态 ESM 边和动态导入分开，并在证明分支不可达之后才省略该动态边。
 
-此前还验证过 Pi 其他版本及扩展加载、pnpm 离线安装、webpack 延迟分块、Node-RED、Marp、Jest、Velxio 和服务测试夹具。本轮尚未覆盖这些场景。PM2 历史记录只有打包；Garden 的历史记录是失败，不计入已通过。旧版运行成功不代替本分支复验。
+此前还验证过 Pi 其他版本及扩展加载、Node-RED、Marp、Jest、Velxio 和服务测试夹具。本轮尚未覆盖这些场景。PM2 历史记录只有打包；Garden 的历史记录是失败，不计入已通过。旧版运行成功不代替本分支复验。
+
+补充场景也在同一个分支验证：webpack 的延迟分块产物（入口及分块）与 Node 逐字节一致，生成的程序实际输出 `lazy:你好`。pnpm 10.34.9 从预置离线 store 安装 picocolors 1.1.1，隔离环境中没有 Node 或 npm 源码，安装后包清单和锁文件与 Node 一致；产物 9,633,071 B，单次冷打包 34.028 秒，不含安装。pnpm 原生编译在字符串与数字比较（SC0001）及跨类型 `var` 重声明（SC1090）处失败。这组补充测试另计：若按九个应用汇总，QuickJS 8/9、原生 0/9。
