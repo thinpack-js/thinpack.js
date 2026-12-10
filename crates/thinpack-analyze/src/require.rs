@@ -23,6 +23,77 @@ pub(super) fn bindings(semantic: &Semantic<'_>) -> BTreeSet<SymbolId> {
         .collect()
 }
 
+pub(super) fn exported_esbuild_wrappers(
+    program: &oxc_ast::ast::Program<'_>,
+    semantic: &Semantic<'_>,
+) -> BTreeSet<String> {
+    let scoping = semantic.scoping();
+    if scoping.root_scope_flags().contains_direct_eval() {
+        return BTreeSet::new();
+    }
+    let is_wrapper = |symbol| {
+        initializer(symbol, semantic).is_some_and(|init| is_esbuild_wrapper(init, semantic))
+    };
+    let mut names = BTreeSet::new();
+    for statement in &program.body {
+        match statement {
+            Statement::ExportNamedDeclaration(export) => {
+                for specifier in &export.specifiers {
+                    if scoping
+                        .get_root_binding(specifier.local.name().into())
+                        .is_some_and(is_wrapper)
+                    {
+                        names.insert(specifier.exported.name().to_string());
+                    }
+                }
+            }
+            Statement::ExportDeclaration(export) => {
+                if let oxc_ast::ast::Declaration::VariableDeclaration(declaration) =
+                    &export.declaration
+                {
+                    for item in &declaration.declarations {
+                        if let Some(binding) = item.id.get_binding_identifier()
+                            && binding.symbol_id.get().is_some_and(is_wrapper)
+                        {
+                            names.insert(binding.name.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+pub(super) fn named_imports<'a>(
+    program: &oxc_ast::ast::Program<'a>,
+) -> BTreeMap<SymbolId, (&'a str, &'a str)> {
+    program
+        .body
+        .iter()
+        .filter_map(|statement| {
+            let Statement::ImportDeclaration(import) = statement else {
+                return None;
+            };
+            Some((import.source.value.as_str()?, import.specifiers.as_ref()?))
+        })
+        .flat_map(|(source, specifiers)| {
+            specifiers.iter().filter_map(move |specifier| {
+                let oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(specifier) =
+                    specifier
+                else {
+                    return None;
+                };
+                Some((
+                    specifier.local.symbol_id.get()?,
+                    (source, specifier.imported.name().as_str()),
+                ))
+            })
+        })
+        .collect()
+}
+
 pub(super) fn referenced_symbol(
     identifier: &IdentifierReference<'_>,
     scoping: &Scoping,
