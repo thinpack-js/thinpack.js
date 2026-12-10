@@ -22,3 +22,18 @@ THINPACK_SCRIPTC=/path/to/scriptc \
 基础矩阵：TypeScript 类型检查和真正产出 JS、Prettier 的 Babel 格式化、ESLint 实际检查并返回 JSON、Terser 压缩、js-yaml 解析、Pi 官方 npm 入口离线导出 HTML。矩阵不因为失败就跳过其他应用，也不因产物生成或 `--help` 成功而计为通过。历史测试的其他应用要继续补齐原版本与真实入口；未测、打包失败和运行失败分别记录。Linux 本地验证不是 macOS / Windows 支持声明。
 
 首轮动作是建立原生路径、复现按需桥，以及把这些入口固定成可重复的行为对照。下一步按矩阵失败原因逐类修复，优先静态可解析模块和缺失静态资源；不改上游、不为 Pi 或 Prettier 写包名特判。
+
+### 首轮结果（Linux x64 GNU）
+
+Node 26.13.1 的六个功能对照均通过。QuickJS 对照使用实验分支的分析器和官方 0.5.0 Linux 链接包；原生路径使用 scriptc 0.5.2 严格模式。以下结果来自原始 npm 入口，不改源码、不加 `--include`。
+
+| 应用 | QuickJS 默认路径 | 实验原生路径 |
+|---|---|---|
+| TypeScript 5.9.3 | 产出的 JS 与 Node 逐字节一致 | 扩展名为空的官方入口未加载 |
+| Prettier 3.10.1 | Babel 格式化输出与 Node 一致 | `new Function()` 未编译 |
+| ESLint 10.15.0 | 打包成功，运行缺少 JSON formatter | `file-entry-cache` 的 `__toESM` 调用方式不受支持 |
+| Terser 5.51.3 | 压缩输出与 Node 一致 | 扩展名为空的官方入口未加载 |
+| js-yaml 5.5.0 | YAML 解析 stdout 与 Node 一致 | `argparse` 触发 scriptc 内部类型错误 |
+| Pi 1.8.0 | 打包分析进入未走的 Babel 分支而失败 | npm 入口跨模块 `createRequire` 未编译 |
+
+标量桥已经单独通过验收，但这六个应用的原生混合验收都还没通过。TypeScript/Terser 的无扩展名报错是第一个阻塞点，不代表只改入口文件名就能完整编译。
