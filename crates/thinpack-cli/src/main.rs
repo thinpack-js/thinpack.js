@@ -45,7 +45,8 @@ solid Brotli for the smallest payload.
 A computed module path with a literal `__dirname` directory packs that directory's
 matching files; other computed paths need `--include`.
 `--native` is experimental. It uses the installed scriptc (THINPACK_SCRIPTC or
-PATH) with Node islands disabled and never falls back to a Thinpack runtime.
+PATH) with Node islands disabled. Builds with known deferred runtime failures
+are rejected; there is no fallback to a Thinpack runtime.
 `--native-ffi` supplies a scriptc native FFI manifest. A native build does not
 verify application compatibility at runtime.";
 
