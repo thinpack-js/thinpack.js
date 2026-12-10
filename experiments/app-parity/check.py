@@ -9,18 +9,22 @@ import subprocess
 import tempfile
 import time
 
-REPO = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
 APPS = {
     "tsc": ("input.ts", "const value: string = '你好'; console.log(value);\n",
             ["--pretty", "false", "--target", "ES2020", "--outDir", "out", "input.ts"], "out/input.js"),
     "prettier": ("input.js", 'const x={hello:"你好",arr:[1,2,3]};\n',
                  ["--parser", "babel", "--no-config", "--no-editorconfig", "input.js"], None),
-    "eslint": ("input.js", "const value = 1; void value;\n",
-               ["--no-config-lookup", "--rule", "no-undef:error", "--format", "json", "input.js"], None),
+    "eslint": ("input.js", "const unused = 1;\n",
+               ["--no-config-lookup", "--rule", "no-unused-vars:error", "--format", "json", "input.js"], None),
     "terser": ("input.js", "function greet(name) {return 'hi '+name;} console.log(greet('world'));\n",
                ["input.js", "--compress", "--mangle"], None),
     "js-yaml": ("input.yaml", "message: 你好\ncount: 2\nitems: [alpha, beta]\n",
                 ["input.yaml"], None),
+    "semver": (None, None, ["-r", "^1.2.0", "2.0.0", "1.5.0", "1.1.0", "1.2.3"], None),
+    "webpack": ("input.js", 'console.log(["thin", "pack"].join(""));\n',
+                ["--entry", "./input.js", "--mode", "production", "--output-filename", "bundle.js"], "dist/bundle.js"),
     "pi": ("session.jsonl",
            '{"type":"session","version":3,"id":"c76d308c-081e-4e18-9847-d0573de96015","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/synthetic"}\n'
            '{"type":"message","id":"abcd1234","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"测试消息：导出验证"}],"timestamp":1767225601000}}\n',
@@ -45,11 +49,16 @@ def check(name, mode, cli, work, node, cache):
     run = base / "run"
     run.mkdir(parents=True)
     fixture.mkdir()
+    source = HERE / "fixtures" / name
+    if not source.is_dir():
+        source = REPO / "tests/apps" / name
     for file in ["package.json", "package-lock.json"]:
-        shutil.copy(REPO / "tests/apps" / name / file, fixture)
+        shutil.copy(source / file, fixture)
     package = next(iter(json.loads((fixture / "package.json").read_text())["dependencies"]))
     filename, contents, args, produced = APPS[name]
-    (run / filename).write_text(contents)
+    if filename is not None:
+        (run / filename).write_text(contents)
+    expected_exit = int(name == "eslint")
     record = {"app": name, "mode": mode}
 
     def report(stage, result=None):
@@ -75,7 +84,7 @@ def check(name, mode, cli, work, node, cache):
     result, _ = execute("node", ["unshare", "-Urn", node, str(entry), *args], run, base, env={
         **env, "PATH": "/usr/bin:/bin",
     }, limit=30)
-    if result.returncode or produced and not (run / produced).is_file():
+    if result.returncode != expected_exit or produced and not (run / produced).is_file():
         return report("node-control-failed", result)
     want = (run / produced).read_bytes() if produced else result.stdout
     if produced:
@@ -103,11 +112,12 @@ def check(name, mode, cli, work, node, cache):
         "--chdir", str(run), str(artifact), *args,
     ]
     result, _ = execute("packed", command, run, base, limit=30)
-    if result.returncode or produced and not (run / produced).is_file():
+    if result.returncode != expected_exit or produced and not (run / produced).is_file():
         return report("runtime-failed", result)
     got = (run / produced).read_bytes() if produced else result.stdout
     if got != want:
         return report("output-mismatch")
+    record["exit"] = result.returncode
     record["sha256"] = hashlib.sha256(got).hexdigest()
     return report("match")
 
