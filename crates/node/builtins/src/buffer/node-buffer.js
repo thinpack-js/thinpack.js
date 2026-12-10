@@ -1582,3 +1582,7 @@ defineLazyProperties(
   'node:thinpack/internal/file',
   ['File'],
 );
+
+globalThis.__thinpack_declare_builtin_exports__('node:buffer', [
+  'Blob', 'File', 'INSPECT_MAX_BYTES', 'resolveObjectURL',
+]);
