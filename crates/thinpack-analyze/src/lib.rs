@@ -1179,6 +1179,7 @@ struct CachedModule {
     source: OnceLock<Result<Arc<ModuleSource>, Error>>,
     dialect: OnceLock<Result<ParserDialect, Error>>,
     constants: OnceLock<Arc<constants::Properties>>,
+    require_exports: OnceLock<BTreeSet<String>>,
 }
 
 impl ModuleCache {
@@ -1246,6 +1247,40 @@ impl ModuleCache {
             });
             Arc::new(values.unwrap_or_default())
         }))
+    }
+
+    fn exports_require_wrapper(
+        &self,
+        path: &Path,
+        name: &str,
+        fs: &dyn FileSystem,
+        resolver: &Resolver<'_>,
+    ) -> bool {
+        let module = self.entry(path);
+        module
+            .require_exports
+            .get_or_init(|| {
+                let Ok(source) = module.source(path, fs) else {
+                    return BTreeSet::new();
+                };
+                let source = source.text();
+                if !source.contains("typeof") || !source.contains("require") {
+                    return BTreeSet::new();
+                }
+                let allocator = Allocator::default();
+                let Ok((program, _)) = module
+                    .dialect(path, resolver)
+                    .and_then(|dialect| parse_module(&allocator, source, path, resolver, dialect))
+                else {
+                    return BTreeSet::new();
+                };
+                let semantic = SemanticBuilder::new()
+                    .with_build_nodes(true)
+                    .build(&program)
+                    .semantic;
+                require::exported_esbuild_wrappers(&program, &semantic)
+            })
+            .contains(name)
     }
 
     fn into_sources(self) -> impl Iterator<Item = (PathBuf, Arc<ModuleSource>)> {
@@ -1410,6 +1445,7 @@ fn collect_specifiers_isolated(
         try_depth: 0,
         semantic: &semantic,
         require_bindings,
+        named_imports: None,
         late_import_bindings,
         late_import_factories,
         manifest_bindings: BTreeMap::new(),
@@ -1684,6 +1720,7 @@ struct SpecifierCollector<'a, 's> {
     try_depth: usize,
     semantic: &'s Semantic<'a>,
     require_bindings: BTreeSet<SymbolId>,
+    named_imports: Option<BTreeMap<SymbolId, (&'a str, &'a str)>>,
     late_import_bindings: BTreeMap<SymbolId, require::LateImport>,
     /// The constructor expressions that belong to a stable late-import binding.
     late_import_factories: BTreeSet<Span>,
@@ -1760,6 +1797,40 @@ impl<'a> SpecifierCollector<'a, '_> {
 
     fn is_require_binding(&self, identifier: &IdentifierReference<'_>) -> bool {
         require::is_require_binding(identifier, self.semantic.scoping(), &self.require_bindings)
+    }
+
+    fn imported_require_builtin(&mut self, call: &CallExpression<'_>) {
+        let Some(argument) = call.arguments.first().and_then(literal_module_argument) else {
+            return;
+        };
+        let Some(builtin) = argument.value.as_str() else {
+            return;
+        };
+        if thinpack_caps::module_for_builtin(builtin).is_none() {
+            return;
+        }
+        let Some(identifier) = call.callee.without_parentheses().get_identifier_reference() else {
+            return;
+        };
+        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+            return;
+        };
+        let Some(&(specifier, name)) = self
+            .named_imports
+            .get_or_insert_with(|| require::named_imports(self.program))
+            .get(&symbol)
+        else {
+            return;
+        };
+        let Some(producer) = constants::dependency_file(specifier, self.path, self.resolver) else {
+            return;
+        };
+        if self
+            .modules
+            .exports_require_wrapper(&producer, name, self.fs, self.resolver)
+        {
+            self.add_specifier(builtin.to_owned(), false);
+        }
     }
 
     fn literal_require_call(&mut self, call: &CallExpression<'_>) {
@@ -2606,6 +2677,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             self.static_asset(call);
             self.static_directory(call);
         }
+        self.imported_require_builtin(call);
         match self.module_loads {
             ModuleLoads::None => {}
             ModuleLoads::Literal => self.literal_require_call(call),
@@ -4590,6 +4662,33 @@ mod tests {
         assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
         assert!(analysis.builtins.contains_key("tty"));
         assert!(analysis.builtins.contains_key("constants"));
+    }
+
+    #[test]
+    fn follows_split_esbuild_require_for_builtin_calls_only() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/chunks/shim.mjs",
+                "import { createRequire } from 'node:module';
+                 const require = createRequire(import.meta.url);
+                 var r = (x => typeof require < 'u' ? require : x)(null);
+                 export { r };
+                 export { r as identity } from './identity.mjs';",
+            ),
+            ("/app/chunks/identity.mjs", "export const r = x => x;"),
+            (
+                "/app/main.mjs",
+                "import { r as load, identity } from './chunks/shim.mjs';
+                 load('constants');
+                 identity('os');
+                 function run(load) { return load('tty'); }
+                 run(x => x);",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(analysis.builtins.contains_key("constants"));
+        assert!(!analysis.builtins.contains_key("tty"));
+        assert!(!analysis.builtins.contains_key("os"));
     }
 
     #[test]
