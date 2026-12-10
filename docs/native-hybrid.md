@@ -76,4 +76,6 @@ Node 26.13.1 的六个功能对照均通过。QuickJS 对照使用实验分支�
 - WebSocket：在仅有回环网卡的网络命名空间，Node 对照与默认 QuickJS 打包的原版 `ws` 服务端 + 客户端都真实收发 `echo:hello`，并产生相同的关闭事件。scriptc 生成客户端二进制，但连 Node 服务端未完成交互；服务端也未能编译。不算原生通过。
 - gRPC 明文：Node 客户端对原版 Node 服务端通过一元调用、状态码 3 和三条服务端流消息。QuickJS 默认产物缺少 `echo.proto`；即使用显式 include，客户端还是在 TCP 已连接后等不到 HTTP/2 `remoteSettings`。分支调试运行时直接跑原始 JS 也会等待，因此不只是打包资源问题。最小回环复验让对端把 `maxConcurrentStreams` 设为 19，Node 在真实事件中读到 19，Thinpack 只触发 `connect`。修复需传递真实 peer SETTINGS；不能用默认值模拟事件。scriptc 在 gRPC 的 CommonJS 循环依赖处拒绝编译。
 - OIDC：使用仓库 RS256 夹具的公开 JWKS 和固定时间，原版 `jose@6.2.17` 在 Node 与隔离的默认 QuickJS 单文件中均完成真实验签，主体和算法输出一致。scriptc 拒绝编译该依赖的 `pending` 绑定（SC1090）。
-- Kubernetes：原版 `@kubernetes/client-node@2.0.2` 对本地 HTTPS 模拟 API 发起真实 `listNamespacedPod`，通过显式测试 CA 验证服务端。旧链接包的 `node:buffer` ESM 门面缺少 `File`，修复复用内建 getter 导出机制。原始依赖与产物有效载荷不变，换上修复后的全模块调试运行时后，在没有宿主 Node 和源文件的隔离环境里得到与 Node 一致的 Pod 名称及状态。未在正式链接包、真实集群或其他平台复验。scriptc 仍拒绝依赖中的 `vm` 和类型降级路径（SC2013/SC1010/SC1090）。
+- Kubernetes：原版 `@kubernetes/client-node@2.0.2` 对本地 HTTPS 模拟 API 发起真实 `listNamespacedPod`，通过显式测试 CA 验证服务端。旧链接包的 `node:buffer` ESM 门面缺少 `File`，修复复用内建 getter 导出机制。原始依赖与产物有效载荷不变，换上修复后的全模块调试运行时后，在没有宿主 Node 和源文件的隔离环境里得到与 Node 一致的 Pod 名称及状态。随后用相同提交重建的 Linux x64 GNU 链接包重新打包，隔离环境输出仍一致（10,362,344 字节）；未验证真实集群或其他平台。scriptc 仍拒绝依赖中的 `vm` 和类型降级路径（SC2013/SC1010/SC1090）。
+
+同一 Linux x64 GNU 链接包也验证了显式 esbuild 启动器：原版 worker 保持开启，无宿主 Node 或外部 esbuild 程序时，两项同步调用的输出与 Node 逐字节一致（9,713,251 字节）。不是 esbuild 默认打包通过；需要显式指定平台程序。
