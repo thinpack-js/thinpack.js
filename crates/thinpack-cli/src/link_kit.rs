@@ -134,20 +134,36 @@ impl Selection {
         matches!(self.target.platform, Platform::Darwin)
     }
 
+    fn cached_runtime(&self, runtime: &Path) -> Option<ResolvedTemplate> {
+        if !runtime.is_file() {
+            return None;
+        }
+        let info = inspect_cached(runtime, Some(&self.info)).ok()?;
+        (info == self.info).then(|| ResolvedTemplate {
+            path: runtime.to_owned(),
+            info,
+        })
+    }
+
     pub(crate) fn resolve(&self, root: &Path) -> Result<ResolvedTemplate, Box<dyn Error>> {
         let cache = self.cache_dir(root);
         let runtime = cache.join(runtime_binary());
-        if runtime.is_file()
-            && let Ok(info) = inspect_cached(&runtime, Some(&self.info))
-            && info == self.info
-        {
-            return Ok(ResolvedTemplate {
-                path: runtime,
-                info,
-            });
+        if let Some(cached) = self.cached_runtime(&runtime) {
+            return Ok(cached);
         }
 
         fs::create_dir_all(&cache)?;
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(cache.join("runtime.lock"))?;
+        lock.lock()?;
+        if let Some(cached) = self.cached_runtime(&runtime) {
+            return Ok(cached);
+        }
+
         let staging = tempfile::tempdir_in(cache.canonicalize()?)?;
         let output = staging.path().join(runtime_binary());
         self.link(None, &output)?;
