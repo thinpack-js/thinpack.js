@@ -112,3 +112,20 @@ scriptc 0.4.14 的相同版本号诊断格式也会成功生成有延迟错误�
 BENCHMARK=1 taskset -c 7 experiments/native-hybrid/semver-identifiers.sh \
   /path/to/semver-7.7.2 /path/to/scriptc /path/to/thinpack
 ```
+
+### 动态执行的诊断盲区
+
+scriptc 0.5.2 对下面这个例子会成功构建，构建 JSON 无诊断；`coverage --fail-on divergences` 也返回成功。Linux 隔离运行时，Node 和默认 Thinpack QuickJS 都输出 `42`，而原生产物输出 `caught`，同样以状态码 0 退出。记录到的异常是 `EvalError: Code generation from strings disallowed for this context`，不是 SC6015 延迟诊断。用 `--tier static-only` 也不改变这个结果。
+
+```js
+function read() {
+  try {
+    console.log(new Function('return 42')())
+  } catch {
+    console.log('caught')
+  }
+}
+read()
+```
+
+这类输入不能通过校验诊断或退出码来证明兼容。原生验收必须比较实际输出和行为。`--strict` 会在这个例子中报 SC6107，但也会拒绝无关的性能提示，不能用它精确筛出兼容性问题。
