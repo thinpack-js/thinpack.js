@@ -4404,6 +4404,7 @@ dependencies = [
 name = "thinpack-cli"
 version = "0.5.0"
 dependencies = [
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
