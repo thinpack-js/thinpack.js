@@ -1,6 +1,7 @@
 (() => {
   const { EventEmitter } = require("node:events");
   const { posix, resolve } = require("node:path");
+  const process = require("node:process");
   const { codes } = require("node:thinpack/internal/errors");
   const { toPathIfFileURL } = require("node:thinpack/internal/url");
 
@@ -164,13 +165,14 @@
       if (typeof filename !== "string") {
         throw new codes.ERR_INVALID_ARG_TYPE("filename", ["string", "URL"], filename);
       }
+      const env = JSON.stringify(process.env);
       const data = core.serialize(options.workerData, {
         transferredArrayBuffers: transferBuffers(options.transferList),
       });
       const [port, parent] = ids(ops.op_worker_channel());
       this.#parent = parent;
       this.#port = new MessagePort(port, parent);
-      this.#id = ops.op_worker_spawn(scriptPath(filename), data, parent, port);
+      this.#id = ops.op_worker_spawn(scriptPath(filename), data, env, parent, port);
       this.#exited = this.#watch();
     }
 

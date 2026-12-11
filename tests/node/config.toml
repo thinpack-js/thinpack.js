@@ -1344,6 +1344,10 @@ module = "process"
 [tests."parallel/test-thinpack-tty-color-methods.js"]
 module = "tty"
 
+[tests."parallel/test-thinpack-worker-env-snapshot.js"]
+module = "worker_threads"
+timeout_ms = 5000
+
 [tests."parallel/test-thinpack-messageport-peer-close.js"]
 module = "worker_threads"
 timeout_ms = 5000

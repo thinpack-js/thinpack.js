@@ -13,6 +13,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_worker_exit(),
     op_worker_context(),
     op_worker_data(),
+    op_worker_env(),
     op_port_send(),
     op_port_take(),
     op_port_wait(),
@@ -30,12 +31,14 @@ fn op_worker_channel() -> String {
 fn op_worker_spawn(
     #[string] script: String,
     #[buffer(copy)] data: Vec<u8>,
+    #[string] env: String,
     parent_port: u32,
     parent_peer: u32,
 ) -> Result<u32, JsErrorBox> {
     let spec = WorkerSpec {
         script: PathBuf::from(script),
         data,
+        env,
         parent_port,
         parent_peer,
         thread_id: worker::next_thread_id(),
@@ -92,6 +95,14 @@ fn op_worker_data(state: Rc<RefCell<OpState>>) -> Vec<u8> {
         .borrow()
         .try_borrow::<WorkerContext>()
         .map_or_else(Vec::new, |context| context.data.clone())
+}
+
+#[op2]
+#[string]
+fn op_worker_env(state: &OpState) -> String {
+    state
+        .try_borrow::<WorkerContext>()
+        .map_or_else(String::new, |context| context.env.clone())
 }
 
 #[op2(fast)]
