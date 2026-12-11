@@ -160,6 +160,7 @@ pub fn close(id: PortId) {
 pub struct WorkerSpec {
     pub script: PathBuf,
     pub data: Vec<u8>,
+    pub env: String,
     pub parent_port: PortId,
     pub parent_peer: PortId,
     pub thread_id: WorkerId,
@@ -171,6 +172,7 @@ pub struct WorkerContext {
     pub port: PortId,
     pub peer: PortId,
     pub data: Vec<u8>,
+    pub env: String,
 }
 
 impl WorkerSpec {
@@ -181,6 +183,7 @@ impl WorkerSpec {
             port: self.parent_port,
             peer: self.parent_peer,
             data: self.data.clone(),
+            env: self.env.clone(),
         }
     }
 }

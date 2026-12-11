@@ -14,6 +14,8 @@
   }
 
   const loadEnv = () => {
+    const snapshot = ops.op_worker_env?.();
+    if (snapshot) return JSON.parse(snapshot);
     const env = {};
     for (const entry of fields(ops.op_process_env())) {
       const separator = entry.indexOf("=");
