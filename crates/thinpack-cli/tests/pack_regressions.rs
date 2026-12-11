@@ -23,6 +23,33 @@ mod unix {
     static EXECUTABLE_FIXTURES: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn pack_preserves_entry_at_same_output_path() {
+        let directory = TempDir::new("entry-output-collision");
+        let root = directory.path();
+        let entry = root.join("app");
+        let hard_link = root.join("hard-link");
+        let symlink = root.join("symlink");
+        let source = b"console.log('original');\n";
+        fs::write(root.join("package.json"), br#"{"type":"commonjs"}"#).expect("write package");
+        fs::write(&entry, source).expect("write entry");
+        fs::hard_link(&entry, &hard_link).expect("hard link entry");
+        std::os::unix::fs::symlink(&entry, &symlink).expect("symlink entry");
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+        for output in [None, Some(&hard_link), Some(&symlink)] {
+            let output_arg = output.map(|p| p.to_str().expect("UTF-8 output path"));
+            let args = output_arg.map_or_else(Vec::new, |path| vec!["-o", path]);
+            let result = run_pack_raw(cli, root, &entry, &args);
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("would overwrite the entry"),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(&entry).expect("read entry"), source);
+        }
+    }
+
+    #[test]
     fn cjs_top_level_return_can_be_packed() {
         let directory = TempDir::new("cjs-top-level-return");
         let entry = directory.path().join("main.cjs");
