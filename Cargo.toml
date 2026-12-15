@@ -19,7 +19,6 @@ members = [
     "crates/thinpack-engine",
     "crates/thinpack-engine-rquickjs",
     "crates/thinpack-engine-contract",
-    "crates/thinpack-engine-legacy",
     "crates/thinpack-ops",
     "crates/thinpack-ops-macros",
     "crates/node/builtins",

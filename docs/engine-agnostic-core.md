@@ -247,8 +247,8 @@ The test-only `RQuickJsBackend::fail_install_after` field and
 `RQuickJsError::InstallFailure` variant are compiled only under `#[cfg(test)]`; they are
 not part of the public API. Current validation: `cargo test --workspace` passes
 (14 `thinpack-engine` tests, 10 `thinpack-engine-rquickjs` tests including the shared
-contract suite, 2 `thinpack-engine-legacy` tests, and 4 `thinpack-ops`/`thinpack-ops-macros`
-tests); `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets` are clean.
+contract suite, and 4 `thinpack-ops`/`thinpack-ops-macros` tests);
+`cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets` are clean.
 The rquickjs crate has no unsafe code except three `rquickjs` byte-slice accessors, each
 documented with `SAFETY:` because bytes are copied before any further JavaScript runs.
 
@@ -264,10 +264,10 @@ thinpack-engine (engine-independent op + runtime core)
   - promise IDs, async stubs, lifecycle/timer state
   - module cache and CJS/ESM orchestration
         │  EngineBackend trait
-        ├──────────────────────────────┬──────────────────────────┐
-        ▼                              ▼                          ▼
-thinpack-engine-rquickjs       legacy deno_core/v8x adapter   future engine
-(native QuickJS)               (V8/JSC/QuickJS compatibility) (if justified)
+        ├──────────────────────────────┐
+        ▼                              ▼
+thinpack-engine-rquickjs       future engine
+(native QuickJS)               (if justified)
 ```
 
 ### 1. Ops and conversions
@@ -318,6 +318,31 @@ top-level-await lifetime semantics. Implement them against backend hooks, then v
 with the existing packed tests and the shared Node-parity fixtures used by the native
 rquickjs backend.
 
+## Alternative engine evaluation (tsn / scriptc)
+
+Both candidates were checked against [`EngineBackend`] requirements: runtime script
+evaluation, module registration/evaluation, promise settlement and job draining,
+timer/immediate hooks, host op dispatch and interactive JS values.
+
+- [`typenoon/tsn`](https://github.com/typenoon/tsn) is a closed-world ahead-of-time
+  TypeScript-to-native compiler, not an embedded JavaScript engine. It refuses runtime
+  `eval`, rejects runtime `new Function`/`Function` strings, refuses dynamic
+  `import()`/`require()` specifiers that cannot be resolved at build time, seals built-in
+  prototypes and emits native executables/C rather than a host-embeddable runtime API.
+- [`vercel-labs/scriptc`](https://github.com/vercel-labs/scriptc) is an experimental
+  TypeScript/JavaScript-to-native/WASM ahead-of-time compiler. Its documentation states
+  that there is no runtime JavaScript engine tier; runtime `eval`/`new Function` throw
+  `EvalError`, dynamic imports require build-time-bounded specifiers, and its library mode
+  excludes promises, async functions and timers. Its dynamic fallback is a Node island
+  backed by `libnode`, not an embeddable engine backend.
+
+Neither can implement `EngineBackend` or replace QuickJS for Thinpack's arbitrary packed
+JavaScript/Node execution, `vm` and dynamic module loading, host op bridging, and
+promise/timer loop contract. They are only candidates for an ahead-of-time compilation
+target with a restricted static program model, which is a different runtime architecture.
+Any alternative engine backend must expose embeddable script/module evaluation and host
+callback APIs.
+
 ## Phased production migration plan
 
 Each phase keeps the default runtime behavior unchanged until its exit criteria are met.
@@ -334,27 +359,19 @@ The default QuickJS runtime remains on `deno_core`/`v8x` until Phase 6.
 - Exit criteria: both crates pass tests, rustfmt and workspace clippy; runtime behavior
   and pack format are unchanged.
 
-### Phase 2 — Backend seam/facade and legacy `deno_core`/`v8x` adapter
+### Phase 2 — Backend seam/facade and hidden runtime namespace
 
-- Introduce the backend facade/selection seam in the runtime while keeping
-  `deno_core`/`v8x` as the default backend. Wrap the existing V8-shaped runtime behind an
-  adapter that implements the same engine-neutral contract as `RQuickJsBackend`.
-- Re-export or alias `thinpack-engine` types from legacy compatibility layers during the
-  transition so capability code can move incrementally without source breaks. Keep
-  `deno_core` re-exports as compatibility aliases where needed.
-- Define the shared backend fixture contract first, so the mock, legacy adapter and native
-  rquickjs backend execute the same behavioral assertions. This landed as
+- Define the shared backend fixture contract first so backends execute the same
+  behavioral assertions. This landed as
   [`thinpack-engine-contract`](../crates/thinpack-engine-contract/), which exposes
   `run_suite(factory)` returning a `ContractFailure` tagged with the failing case name
   (the 18 individual cases stay private to the crate). It covers op installation/duplicate
-  rejection and the
-  hidden `globalThis.__thinpack.ops` namespace, sync/async/lazy dispatch and host
-  invoke, `OpState`/resources, engine-neutral value round trips and errors, promise
-  settlement/cancellation/ref-unref lifecycle, structured exceptions and unhandled
-  rejection snapshots, module registration/idempotence/relative imports/top-level
+  rejection and the hidden `globalThis.__thinpack.ops` namespace, sync/async/lazy
+  dispatch and host invoke, `OpState`/resources, engine-neutral value round trips and
+  errors, promise settlement/cancellation/ref-unref lifecycle, structured exceptions and
+  unhandled rejection snapshots, module registration/idempotence/relative imports/top-level
   await/rejection status, and timer/immediate ordering/clear/refresh/liveness/callback
-  exceptions. The suite runs against `RQuickJsBackend` in its tests and against
-  `LegacyBackend` in `crates/thinpack-engine-legacy/tests/contract.rs`.
+  exceptions. The suite runs against `RQuickJsBackend` in its tests.
 - Standardize the minimal JavaScript-visible backend contract on `EngineBackend`
   (hidden non-enumerable `globalThis.__thinpack.ops.<name>`, hidden promise lifecycle
   helpers and Node-style timer/immediate globals, with no public `Deno` global) so the
@@ -365,21 +382,10 @@ The default QuickJS runtime remains on `deno_core`/`v8x` until Phase 6.
   JavaScript accesses runtime ops through `globalThis.__thinpack.core` (commonly bound
   locally as `core`/`ops`); packed tests assert that `Deno` is absent and that the
   `__thinpack` descriptor is non-enumerable, non-writable and non-configurable.
-- Add [`thinpack-engine-legacy`](../crates/thinpack-engine-legacy/) as an isolated
-  compatibility adapter over `deno_core`/`v8x` for contract and differential testing.
-  It owns a single `deno_core::JsRuntime`, exposes engine-neutral ops under the hidden
-  `__thinpack` namespace, maps `OpValue` across the V8 boundary, bridges async promises,
-  installs Node-style timer/immediate globals through backend timer hooks, tracks
-  unhandled promise rejections, and compiles/evaluates the registered static ES module
-  graph with V8 module APIs so module status and TLA rejection map to the
-  engine-neutral `ModuleStatus`. It is not wired into `thinpack-core`, `thinpack-rt`,
-  or capability crates; the default `deno_core`/`v8x` runtime remains the active runtime
-  with unchanged Node.js behavior.
-- Exit criteria: existing tests and packed apps behave identically with the legacy
-  adapter; both adapters pass the shared contract suite; no public `Deno` global or
-  compatibility API appears; the native backend remains behind an internal/test switch
-  only. The contract suite part is now covered by crate tests; wiring a runtime facade
-  and extending the adapter to the full legacy loader/`ModuleMap` and capability surface
+- Exit criteria: existing tests and packed apps behave identically; the shared contract
+  suite passes on `RQuickJsBackend`; no public `Deno` global or compatibility API
+  appears; the native backend remains behind an internal/test switch only. Wiring the
+  runtime facade and migrating the production loader/`ModuleMap` and capability surface
   remain follow-ups.
 
 ### Phase 3 — `op2` macro lowering
@@ -415,9 +421,9 @@ The default QuickJS runtime remains on `deno_core`/`v8x` until Phase 6.
 - Connect microtask/job draining, unhandled rejection reporting, timers/immediates,
   cancellation and loop liveness to the production runtime facade without changing Node
   timing semantics or packed behavior.
-- Exit criteria: packed/module/bundled tests and Node-parity fixtures pass on both the
-  legacy adapter and native rquickjs; top-level-await and rejection handling are covered
-  by shared differential fixtures.
+- Exit criteria: packed/module/bundled tests and Node-parity fixtures pass on native
+  rquickjs; top-level-await and rejection handling are covered by shared differential
+  fixtures.
 
 ### Phase 5 — Capability migration
 
@@ -434,15 +440,15 @@ The default QuickJS runtime remains on `deno_core`/`v8x` until Phase 6.
   compatibility suites on native rquickjs; artifact size, cold start and op-dispatch
   benchmarks stay within the gates below.
 
-### Phase 6 — Cutover and legacy adapter retirement decision
+### Phase 6 — Cutover and compatibility retirement decision
 
-- Make native `rquickjs` the default backend for the QuickJS build, keeping the legacy
-  `deno_core`/`v8x` adapter available for V8 and JSC until those backends reach parity.
+- Make native `rquickjs` the default backend for the QuickJS build, keeping the
+  `deno_core`/`v8x` runtime available for V8 and JSC until those backends reach parity.
 - Remove V8 handle types from engine-neutral hot paths and retire compatibility aliases
   once no capability crate uses them. Decide whether `deno_core` remains the host crate
   with backend selection or `thinpack-engine` becomes the primary runtime host API.
 - Keep `deno_core`/`v8`/`v8x` out of `thinpack-engine` and
-  `thinpack-engine-rquickjs`; any optional legacy adapter stays isolated and documented.
+  `thinpack-engine-rquickjs`.
 - Exit criteria: default builds and tests pass on Linux and macOS; CI lint gate is clean
   for both QuickJS and JSC; performance/size gates are recorded; no production path
   requires V8-shaped types for QuickJS.
@@ -453,7 +459,7 @@ Every migration phase must pass these gates before landing:
 
 - **Differential behavior:** a shared fixture suite executes the same scripts, ops,
   promises, modules, timers, structured exceptions and rejection/cleanup cases on the
-  legacy `v8x` QuickJS backend and native `rquickjs`, normalizing only engine-specific
+  current `v8x` QuickJS runtime and native `rquickjs`, normalizing only engine-specific
   stack frame text.
 - **Node compatibility:** the Node compatibility suite runs against default Linux and
   macOS builds, covering packed and unpacked execution with no new skipped cases or
@@ -492,7 +498,7 @@ runtime wiring or cutover:
 - Unhandled rejections are exposed as snapshots and keyed by hashed rquickjs promise
   identity. A host reporting/event policy (fatal vs. report at turn boundaries,
   `rejectionhandled` events), stable promise identities without hashing and GC cleanup
-  of unhandled entries remain to be designed for the legacy adapter and core.
+  of unhandled entries remain to be designed for the core.
 - Op handlers are still function pointers over `OpValue` slices; `#[op2]` lowering,
   structured object/array/symbol/function conversion, `SharedArrayBuffer`/transferable
   ownership and snapshots stay outside phase 1. State-aware handlers receive
@@ -531,16 +537,12 @@ runtime wiring or cutover:
   or hot-reload path for committed extensions; installed ops live for the lifetime of the
   runtime and re-registering a committed name remains a duplicate error.
 - The shared contract suite exists in `crates/thinpack-engine-contract` and runs against
-  both the native rquickjs backend and the isolated `thinpack-engine-legacy` adapter.
-  Backend-failure injection such as rquickjs's private install rollback hook, dynamic
-  `import()` details, V8-specific ops and unsupported-value conversion cases stay in
-  backend-specific tests rather than the shared engine-neutral suite.
-- `thinpack-engine-legacy` is a contract/differential compatibility adapter, not yet a
-  production runtime host: it does not bridge existing `deno_core` extension/`#[op2]`
-  registrations, dynamic `import()`, Thinpack's `ModuleMap`/CommonJS loader, workers,
-  shared-memory transfer or V8-only capability shapes, and it has no facade/selection
-  wiring into `thinpack-core`/`thinpack-rt` yet. Raw V8 calls are isolated in that crate;
-  `thinpack-engine` and `thinpack-engine-rquickjs` remain free of V8 dependencies.
+  the native rquickjs backend. Backend-failure injection such as rquickjs's private
+  install rollback hook, dynamic `import()` details and unsupported-value conversion
+  cases stay in backend-specific tests rather than the shared engine-neutral suite.
+- The phase-1 crates are not yet wired into `thinpack-core`/`thinpack-rt` or capability
+  crates; `thinpack-engine` and `thinpack-engine-rquickjs` remain free of V8 and
+  `deno_core` dependencies.
 
 ## Open questions and risks
 
@@ -576,10 +578,9 @@ runtime wiring or cutover:
 - [x] Land `docs/engine-agnostic-core.md` describing the production crates, Node.js
   orientation and phased migration plan.
 - [x] Define the shared backend contract/fixture suite in
-  `crates/thinpack-engine-contract` and run it against native rquickjs and the isolated
-  `thinpack-engine-legacy` adapter in workspace tests.
-- [ ] Introduce the runtime backend facade/selection seam and legacy `deno_core`/`v8x`
-  adapter without changing default behavior.
+  `crates/thinpack-engine-contract` and run it against native rquickjs in workspace tests.
+- [ ] Introduce the runtime backend facade/selection seam without changing default
+  behavior.
 - [x] Add the shared `#[op2]` parser/metadata crate and engine-neutral `OpDecl`
   lowering (`thinpack-ops-macros`/`thinpack-ops`); the V8 lowering and capability
   migration remain pending.
@@ -588,7 +589,7 @@ runtime wiring or cutover:
 - [ ] Port capabilities (timers/Buffer/process/URL, fs, crypto, net, child processes,
   worker/VM, remaining caps) one at a time with differential checks.
 - [ ] Replace the QuickJS default backend with native rquickjs after Node, differential,
-  CI, perf and size gates pass; keep the legacy `deno_core`/`v8x` adapter for V8/JSC
-  until parity.
+  CI, perf and size gates pass; keep the `deno_core`/`v8x` runtime for V8/JSC until
+  parity.
 - [ ] Decide whether `deno_core` remains the host crate with backend selection or
   `thinpack-engine` becomes the primary host crate.
