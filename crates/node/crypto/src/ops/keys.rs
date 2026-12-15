@@ -100,11 +100,11 @@ impl PrivateKey {
         }
     }
 
-    fn details(&self) -> Result<KeyDetails, JsErrorBox> {
+    fn details(&self) -> KeyDetails {
         match self {
             Self::Rsa { key, .. } => KeyDetails::rsa(&key.key.to_public_key()),
-            Self::Ec(key) => Ok(KeyDetails::ec(ec::curve(key))),
-            Self::Ed25519(_) | Self::X25519(_) => Ok(KeyDetails::default()),
+            Self::Ec(key) => KeyDetails::ec(ec::curve(key)),
+            Self::Ed25519(_) | Self::X25519(_) => KeyDetails::default(),
         }
     }
 
@@ -144,11 +144,11 @@ impl PublicKey {
         }
     }
 
-    fn details(&self) -> Result<KeyDetails, JsErrorBox> {
+    fn details(&self) -> KeyDetails {
         match self {
             Self::Rsa { key, .. } => KeyDetails::rsa(&key.key),
-            Self::Ec(key) => Ok(KeyDetails::ec(ec::public_curve(key))),
-            Self::Ed25519(_) | Self::X25519(_) => Ok(KeyDetails::default()),
+            Self::Ec(key) => KeyDetails::ec(ec::public_curve(key)),
+            Self::Ed25519(_) | Self::X25519(_) => KeyDetails::default(),
         }
     }
 
@@ -185,13 +185,13 @@ struct KeyDetails {
 }
 
 impl KeyDetails {
-    fn rsa(key: &::rsa::RsaPublicKey) -> Result<Self, JsErrorBox> {
+    fn rsa(key: &::rsa::PublicKey) -> Self {
         let (_, exponent) = rsa::public_numbers(key);
-        Ok(Self {
-            modulus_length: Some(rsa::modulus_length(key)?),
+        Self {
+            modulus_length: Some(rsa::modulus_length(key)),
             public_exponent: Some(exponent.into()),
             ..Self::default()
-        })
+        }
     }
 
     const fn ec(curve: ec::Curve) -> Self {
@@ -209,7 +209,7 @@ impl KeyData {
         Ok(Self {
             der: key.to_pkcs8_der()?.into(),
             kind: key.kind().as_str(),
-            details: key.details()?,
+            details: key.details(),
         })
     }
 
@@ -217,7 +217,7 @@ impl KeyData {
         Ok(Self {
             der: key.to_spki_der()?.into(),
             kind: key.kind().as_str(),
-            details: key.details()?,
+            details: key.details(),
         })
     }
 }
@@ -433,8 +433,8 @@ fn read_public(format: &str, encoding: &str, key: &[u8]) -> Result<PublicKey, Js
 fn parse_certificate(der: &[u8]) -> Result<PublicKey, JsErrorBox> {
     let certificate = x509_cert::Certificate::from_der(der).map_err(invalid_key)?;
     let spki = certificate
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .to_der()
         .map_err(invalid_key)?;
     parse_public_spki(&spki)
@@ -644,18 +644,18 @@ fn encrypted_pkcs8(der: &[u8], cipher: Cipher, passphrase: &[u8]) -> Result<Vec<
     let mut iv = [0u8; 16];
     random.fill_bytes(&mut iv);
 
-    let kdf = pkcs5::pbes2::Pbkdf2Params::hmac_with_sha256(2048, &salt).map_err(invalid_key)?;
+    let kdf = pkcs5::pbes2::Pbkdf2Params::hmac_sha256(2048, &salt).map_err(invalid_key)?;
     let encryption = match cipher {
-        Cipher::Aes128 => pkcs5::pbes2::EncryptionScheme::Aes128Cbc { iv: &iv },
-        Cipher::Aes192 => pkcs5::pbes2::EncryptionScheme::Aes192Cbc { iv: &iv },
-        Cipher::Aes256 => pkcs5::pbes2::EncryptionScheme::Aes256Cbc { iv: &iv },
+        Cipher::Aes128 => pkcs5::pbes2::EncryptionScheme::Aes128Cbc { iv },
+        Cipher::Aes192 => pkcs5::pbes2::EncryptionScheme::Aes192Cbc { iv },
+        Cipher::Aes256 => pkcs5::pbes2::EncryptionScheme::Aes256Cbc { iv },
     };
     let parameters = pkcs5::pbes2::Parameters {
         kdf: pkcs5::pbes2::Kdf::Pbkdf2(kdf),
         encryption,
     };
 
-    pkcs8::PrivateKeyInfo::try_from(der)
+    pkcs8::PrivateKeyInfoRef::try_from(der)
         .map_err(invalid_key)?
         .encrypt_with_params(parameters, passphrase)
         .map(|document| document.as_bytes().to_vec())
@@ -663,7 +663,7 @@ fn encrypted_pkcs8(der: &[u8], cipher: Cipher, passphrase: &[u8]) -> Result<Vec<
 }
 
 fn decrypt_pkcs8(der: &[u8], passphrase: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
-    let encrypted = pkcs8::EncryptedPrivateKeyInfo::try_from(der).map_err(invalid_key)?;
+    let encrypted = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der).map_err(invalid_key)?;
     encrypted
         .decrypt(passphrase)
         .map(|document| document.as_bytes().to_vec())

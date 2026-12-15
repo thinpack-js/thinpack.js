@@ -51,10 +51,10 @@ pub(crate) fn check(rc: c_int, connection: &Connection) -> Result<(), JsErrorBox
 
 pub(crate) fn rusqlite_error(cause: rusqlite::Error) -> JsErrorBox {
     match cause {
-        rusqlite::Error::SqliteFailure(code, message) => sqlite_error(
-            code.extended_code,
-            &message.unwrap_or_else(|| errstr(code.extended_code)),
-        ),
+        rusqlite::Error::SqliteFailure(code, message) => {
+            let errcode = code.extended_code.get();
+            sqlite_error(errcode, &message.unwrap_or_else(|| errstr(errcode)))
+        }
         other => sqlite_error(ffi::SQLITE_ERROR, &other.to_string()),
     }
 }

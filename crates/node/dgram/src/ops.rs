@@ -480,7 +480,7 @@ fn op_dgram_set_broadcast(state: &OpState, id: u32, broadcast: bool) -> Result<(
 fn op_dgram_set_ttl(state: &OpState, id: u32, #[smi] ttl: i32) -> Result<(), JsErrorBox> {
     let ttl = ttl_value(ttl, 1)?;
     SockRef::from(&socket_of(state, id)?.socket)
-        .set_ttl(ttl)
+        .set_ttl_v4(ttl)
         .map_err(io_error)
 }
 

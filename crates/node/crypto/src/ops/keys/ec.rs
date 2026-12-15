@@ -7,7 +7,9 @@ use deno_error::JsErrorBox;
 use der::Decode as _;
 use der::Encode as _;
 use der::asn1::ObjectIdentifier;
-use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+use getrandom::{SysRng, rand_core::UnwrapErr};
+use p256::elliptic_curve::Generate as _;
+use p256::elliptic_curve::sec1::ToSec1Point as _;
 use pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use spki::{DecodePublicKey as _, EncodePublicKey as _};
 
@@ -102,12 +104,12 @@ pub(super) enum Public {
 }
 
 pub(super) fn generate(curve: Curve) -> Private {
-    let mut rng = rand_core::OsRng;
+    let mut rng = UnwrapErr(SysRng);
     match curve {
-        Curve::P256 => Private::P256(p256::SecretKey::random(&mut rng)),
-        Curve::P384 => Private::P384(p384::SecretKey::random(&mut rng)),
-        Curve::P521 => Private::P521(p521::SecretKey::random(&mut rng)),
-        Curve::Secp256k1 => Private::Secp256k1(k256::SecretKey::random(&mut rng)),
+        Curve::P256 => Private::P256(p256::SecretKey::generate_from_rng(&mut rng)),
+        Curve::P384 => Private::P384(p384::SecretKey::generate_from_rng(&mut rng)),
+        Curve::P521 => Private::P521(p521::SecretKey::generate_from_rng(&mut rng)),
+        Curve::Secp256k1 => Private::Secp256k1(k256::SecretKey::generate_from_rng(&mut rng)),
     }
 }
 
@@ -266,10 +268,10 @@ pub(super) fn secret_bytes(key: &Private) -> Vec<u8> {
 
 pub(super) fn public_point(key: &Public) -> Vec<u8> {
     match key {
-        Public::P256(key) => key.to_encoded_point(false).as_bytes().to_vec(),
-        Public::P384(key) => key.to_encoded_point(false).as_bytes().to_vec(),
-        Public::P521(key) => key.to_encoded_point(false).as_bytes().to_vec(),
-        Public::Secp256k1(key) => key.to_encoded_point(false).as_bytes().to_vec(),
+        Public::P256(key) => key.to_sec1_point(false).as_bytes().to_vec(),
+        Public::P384(key) => key.to_sec1_point(false).as_bytes().to_vec(),
+        Public::P521(key) => key.to_sec1_point(false).as_bytes().to_vec(),
+        Public::Secp256k1(key) => key.to_sec1_point(false).as_bytes().to_vec(),
     }
 }
 

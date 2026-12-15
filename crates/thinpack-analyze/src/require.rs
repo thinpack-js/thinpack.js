@@ -4,7 +4,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BinaryOperator, BindingPattern, CallExpression, Expression,
     FormalParameters, IdentifierReference, ObjectExpression, ObjectPropertyKind, PropertyKey,
-    PropertyKind, Statement, StaticMemberExpression,
+    Statement, StaticMemberExpression,
 };
 use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -564,7 +564,7 @@ pub(super) fn plain_object_expression(object: &ObjectExpression<'_>) -> bool {
         let ObjectPropertyKind::ObjectProperty(property) = entry else {
             return false;
         };
-        if property.kind != PropertyKind::Init || property.method || property.key.is_computed() {
+        if property.key.is_computed() {
             return false;
         }
         property_key(&property.key).is_some_and(|key| key != "__proto__" && keys.insert(key))

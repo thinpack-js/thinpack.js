@@ -33,14 +33,20 @@ pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error
     let executable = MachOFile64::<object::LittleEndian, _>::parse(bytes.as_slice())?;
     let imports = executable
         .imports()?
-        .iter()
         .map(|import| {
-            Ok((
+            let import = import?;
+            Ok::<_, Box<dyn std::error::Error>>((
                 std::str::from_utf8(import.library())?.to_owned(),
-                std::str::from_utf8(import.name())?.to_owned(),
+                std::str::from_utf8(
+                    import
+                        .name()
+                        .name()
+                        .ok_or("Mach-O imports identified only by ordinal are unsupported")?,
+                )?
+                .to_owned(),
             ))
         })
-        .collect::<Result<Vec<_>, std::str::Utf8Error>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     let endian = executable.endian();
     let mut libraries = Vec::new();
     let mut commands = executable.macho_load_commands()?;
@@ -49,12 +55,14 @@ pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error
             continue;
         };
         let name = std::str::from_utf8(command.string(endian, dylib.dylib.name)?)?;
-        let flags = command.dylib_use_flags(endian, dylib)?.unwrap_or(0);
-        if flags & !object::macho::DYLIB_USE_WEAK_LINK != 0 {
+        let flags = command.dylib_use_flags(endian, dylib)?.unwrap_or_default();
+        if flags.without(object::macho::DYLIB_USE_WEAK_LINK)
+            != object::macho::DylibUseFlags::default()
+        {
             return Err(format!("unsupported Mach-O dylib flags {flags:#x} for {name}").into());
         }
         let weak = match command.cmd() {
-            object::macho::LC_LOAD_DYLIB => flags & object::macho::DYLIB_USE_WEAK_LINK != 0,
+            object::macho::LC_LOAD_DYLIB => flags.contains(object::macho::DYLIB_USE_WEAK_LINK),
             object::macho::LC_LOAD_WEAK_DYLIB => true,
             kind => {
                 return Err(
@@ -64,8 +72,8 @@ pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error
         };
         libraries.push((
             name,
-            dylib.dylib.current_version.get(endian),
-            dylib.dylib.compatibility_version.get(endian),
+            dylib.dylib.current_version.get(endian).0,
+            dylib.dylib.compatibility_version.get(endian).0,
             weak,
         ));
     }
@@ -78,7 +86,7 @@ pub(crate) fn pe_imports(path: &Path) -> Result<(), Box<dyn std::error::Error>> 
     let executable = PeFile64::parse(bytes.as_slice())?;
     let mut libraries = std::collections::BTreeSet::new();
     for import in executable.imports()? {
-        libraries.insert(std::str::from_utf8(import.library())?);
+        libraries.insert(std::str::from_utf8(import?.library())?);
     }
     println!("{}", serde_json::to_string(&libraries)?);
     Ok(())

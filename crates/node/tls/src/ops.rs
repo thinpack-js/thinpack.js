@@ -153,9 +153,19 @@ impl ServerCertVerifier for NoVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(
+        deprecated,
+        reason = "thinpack ships the ring backend; rustls deprecates the ring provider only because it lacks post-quantum key exchange"
+    )]
+    {
+        Arc::new(rustls::crypto::ring::default_provider())
     }
 }
 
@@ -284,7 +294,7 @@ fn build_client_config(
         Arc::new(roots)
     };
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crypto_provider();
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| tls_error("ERR_TLS_CONFIG", error))?
@@ -795,8 +805,8 @@ fn server_config(
         .map_err(|error| tls_error("ERR_TLS_INVALID_KEY", error))?
         .ok_or_else(|| tls_error("ERR_TLS_INVALID_KEY", "no private key in key_pem"))?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = ServerConfig::builder_with_provider(provider)
+    let provider = crypto_provider();
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(|error| tls_error("ERR_TLS_CONFIG", error))?;
     let builder = if request_cert && !ca_pem.trim().is_empty() {
@@ -806,7 +816,7 @@ fn server_config(
                 .add(certificate)
                 .map_err(|error| tls_error("ERR_TLS_INVALID_CERT", error))?;
         }
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .map_err(|error| tls_error("ERR_TLS_CONFIG", error))?;
         builder.with_client_cert_verifier(verifier)

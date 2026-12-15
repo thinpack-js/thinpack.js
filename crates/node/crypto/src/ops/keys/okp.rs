@@ -9,8 +9,8 @@ use der::asn1::{BitString, ObjectIdentifier, OctetString, OctetStringRef};
 use der::{Decode as _, Encode as _};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use getrandom::{SysRng, rand_core::UnwrapErr};
-use pkcs8::PrivateKeyInfo;
-use spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoOwned};
+use pkcs8::PrivateKeyInfoOwned;
+use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::invalid_key;
@@ -88,20 +88,20 @@ fn rfc8410_private(oid: ObjectIdentifier, raw: &[u8]) -> Result<Vec<u8>, JsError
     let inner = OctetString::new(raw)
         .and_then(|inner| inner.to_der())
         .map_err(invalid_key)?;
-    PrivateKeyInfo::new(
-        AlgorithmIdentifierRef {
+    PrivateKeyInfoOwned::new(
+        AlgorithmIdentifierOwned {
             oid,
             parameters: None,
         },
-        &inner,
+        OctetString::new(inner).map_err(invalid_key)?,
     )
     .to_der()
     .map_err(invalid_key)
 }
 
 fn rfc8410_public(oid: ObjectIdentifier, raw: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
-    let info: SubjectPublicKeyInfoOwned = spki::SubjectPublicKeyInfo {
-        algorithm: spki::AlgorithmIdentifier {
+    let info = SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifierOwned {
             oid,
             parameters: None,
         },
@@ -111,13 +111,13 @@ fn rfc8410_public(oid: ObjectIdentifier, raw: &[u8]) -> Result<Vec<u8>, JsErrorB
 }
 
 fn rfc8410_private_bytes(der: &[u8], oid: ObjectIdentifier) -> Result<Option<Vec<u8>>, JsErrorBox> {
-    let Ok(info) = PrivateKeyInfo::try_from(der) else {
+    let Ok(info) = pkcs8::PrivateKeyInfoRef::try_from(der) else {
         return Ok(None);
     };
     if info.algorithm.oid != oid || info.algorithm.parameters.is_some() {
         return Ok(None);
     }
-    let inner = OctetStringRef::from_der(info.private_key).map_err(invalid_key)?;
+    let inner = <&OctetStringRef>::from_der(info.private_key.as_bytes()).map_err(invalid_key)?;
     Ok(Some(inner.as_bytes().to_vec()))
 }
 
