@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["probe", "support/crates/*"]
+members = ["probe", "probe/compile_fail", "support/crates/*"]
 exclude = ["probe/deno_ops"]
 
 [workspace.package]

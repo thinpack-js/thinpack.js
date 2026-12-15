@@ -1,0 +1,5 @@
+error: unsupported QuickJS op: config: async ops require the async(lazy) flag (only fast/nofast are additionally accepted)
+ --> tests/ui/async_without_lazy.rs:4:10
+  |
+4 | async fn op_async_without_lazy() -> i32 {
+  |          ^^^^^^^^^^^^^^^^^^^^^

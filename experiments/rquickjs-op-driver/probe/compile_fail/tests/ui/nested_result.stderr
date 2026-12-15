@@ -1,0 +1,5 @@
+error: unsupported QuickJS op: return value: nested or async Result values are not supported
+ --> tests/ui/nested_result.rs:4:23
+  |
+4 | fn op_nested_result() -> Result<Result<i32, ()>, ()> {
+  |                       ^

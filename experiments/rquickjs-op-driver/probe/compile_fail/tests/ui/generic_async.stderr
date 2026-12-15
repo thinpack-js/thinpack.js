@@ -1,0 +1,5 @@
+error: unsupported QuickJS op: generics/lifetimes: async ops cannot be generic
+ --> tests/ui/generic_async.rs:4:10
+  |
+4 | async fn op_generic_async<T: Clone>(value: T) -> i32 {
+  |          ^^^^^^^^^^^^^^^^

@@ -18,6 +18,7 @@ use reactor_tokio::TokioReactor;
 use web_timeout::UserTimer;
 use std::{task::Poll, time::Duration};
 mod op_driver;
+mod op2_support;
 
 use deno_error::{JsErrorBox, JsErrorClass};
 use op_driver::op_results::{OpMappingContextLifetime, UnmappedResult};
@@ -145,9 +146,12 @@ enum Turn<T> {
 
 enum OpValue {
     Bytes(Vec<u8>),
+    ArrayBuffer(Vec<u8>),
     Text(String),
     Bool(bool),
     Number(f64),
+    BigIntSigned(i64),
+    BigIntUnsigned(u64),
     Void,
     Error(JsErrorBox),
 }
@@ -208,9 +212,12 @@ fn resolve_op_result<'js>(
 ) -> rquickjs::Result<()> {
     let (value, ok) = match result.unwrap(&mut std::marker::PhantomData) {
         Ok(OpValue::Bytes(bytes)) => (TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(), true),
+        Ok(OpValue::ArrayBuffer(bytes)) => (rquickjs::ArrayBuffer::new(ctx.clone(), bytes)?.into_value(), true),
         Ok(OpValue::Text(text)) => (rquickjs::String::from_str(ctx.clone(), &text)?.into_value(), true),
         Ok(OpValue::Bool(value)) => (Value::new_bool(ctx.clone(), value), true),
         Ok(OpValue::Number(value)) => (Value::new_number(ctx.clone(), value), true),
+        Ok(OpValue::BigIntSigned(value)) => (rquickjs::BigInt::from_i64(ctx.clone(), value)?.into_value(), true),
+        Ok(OpValue::BigIntUnsigned(value)) => (rquickjs::BigInt::from_u64(ctx.clone(), value)?.into_value(), true),
         Ok(OpValue::Void) => (Value::new_undefined(ctx.clone()), true),
         Err(OpValue::Error(err)) => (js_error_value(ctx, &err)?, false),
         _ => unreachable!(),

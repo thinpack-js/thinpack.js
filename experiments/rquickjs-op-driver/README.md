@@ -31,17 +31,26 @@ The probe composes the slices built during the experiment:
 2. `Extension`/`#[op2]` installation over `Deno.core.ops`, including async stubs,
    promise ring, task queues and rquickjs job draining.
 3. Generalized `op2` lowering for sync and async(lazy) ops: bool/numeric scalars,
-   owned/ref strings, Option scalars/strings, `Uint8Array`-backed byte buffers
-   (read/copy/return), `Result` errors preserving JS error class/message/properties,
-   and harmless `fast`/`nofast` flags.
+   `#[bigint]` `i64`/`u64`/`isize`/`usize` with exact JS type/range validation,
+   `String`/`&str`/`Cow<str>` and `Option` string forms (including async
+   conversion to owned values), `#[buffer]` typed arrays with non-u8 elements,
+   `#[arraybuffer]` and `#[anybuffer]` byte sources including ArrayBuffer,
+   TypedArray and DataView views with offsets, `Option` buffers, owned
+   `Vec`/`Box<[u8]>`/`Vec<T>`/`Box<[T]>` returns, `Result` errors preserving JS
+   error class/message/properties, and harmless `fast`/`nofast` flags.
 4. Runtime regression tests that compile `#[op2]` declarations and exercise them
    through a real rquickjs `Runtime`/`Context`, `Extension` installation, the op
-   driver and promise resolution (sync/async success and error paths, buffers and
-   typed arrays, argument-rejection behavior).
-5. CJS/ESM module loading over Thinpack's pack, resolver, VFS and CommonJS cache.
-6. Timers, immediates, `nextTick`/microtask ordering, top-level-await lifetime,
+   driver and promise resolution (sync/async success and error paths, string/Cow
+   and Option forms, BigInt ranges, typed arrays and ArrayBuffer/DataView/offset
+   views, Option buffers, argument-copy/mutation semantics and pre-driver
+   rejection).
+5. Compile-fail UI tests (`probe/compile_fail`, using `trybuild`) covering the
+   custom lowering diagnostics for async without `(lazy)`, generic async ops,
+   unsupported arguments, nested `Result` returns and too many visible arguments.
+6. CJS/ESM module loading over Thinpack's pack, resolver, VFS and CommonJS cache.
+7. Timers, immediates, `nextTick`/microtask ordering, top-level-await lifetime,
    `beforeExit`/`exit`, unref/reref and unhandled-rejection behavior.
-7. Public Node-compatible slices: `node:fs` script bindings and VFS, `stat`/`lstat`,
+8. Public Node-compatible slices: `node:fs` script bindings and VFS, `stat`/`lstat`,
    file writes, `crypto` hashes, `os`, child processes, `url`, Buffer helpers and
    compressed built-in sources.
 
@@ -57,19 +66,21 @@ cd experiments/rquickjs-op-driver
 cargo test --offline
 ```
 
-The isolated workspace tests pass: 68 harness tests cover the probe
-(op driver, arena, timers, built-in source compression and the runtime `op2` lowering
-tests), plus the trimmed support crates' own tests (113 total). Node 26.13.1 acceptance comparisons for the integrated
+The isolated workspace tests pass: 118 tests in total — 72 probe harness tests
+(including 7 runtime `op2` tests), 45 tests in the trimmed support crates, and 1
+compile-fail harness test in `probe/compile_fail` that builds 5 UI failure cases
+(`trybuild` also runs in the isolated workspace). Node 26.13.1 acceptance comparisons for the integrated
 slices were run in the original sandbox on Linux x64; their release binaries and npm fixtures are external
 artifacts and are not committed here. See `probe/README.md` for the recorded scope and
 known limits.
 
 ## Next work
 
-- Extend `op2` lowering to the remaining Deno signature surface (bigint, Cow strings,
-  non-`Uint8Array` buffer sources and element types, `Option` buffers, serde/webidl/v8
-  types, object methods and async variants) and add compile-fail coverage for rejected
-  signatures.
+- Extend `op2` lowering to the remaining Deno signature surface: optional `#[bigint]`
+  values and async optional numeric scalars, non-u8 `ArrayBuffer`/`Any` and async
+  non-u8 buffer returns, borrowed async buffers, `bytes`/`JsBuffer`/`V8Slice` and raw
+  pointer buffers, `#[string(onebyte)] Cow<[u8]>`, serde/webidl/v8 types, object
+  methods and async(deferred)/fake variants.
 - Add cancellation and Worker coverage for the async op path.
 - Separate the engine bridge into a small explicit backend seam so the borrowed op
   driver and Tokio event-loop state can host other engines without V8-shaped types.

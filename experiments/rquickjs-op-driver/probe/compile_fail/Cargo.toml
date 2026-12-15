@@ -1,0 +1,14 @@
+[package]
+name = "op2-compile-fail-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+deno_ops = { path = "../deno_ops" }
+
+[dev-dependencies]
+trybuild = "1"
+
+[lints]
+workspace = true
