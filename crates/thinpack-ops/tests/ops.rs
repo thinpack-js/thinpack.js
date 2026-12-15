@@ -729,11 +729,15 @@ enum External {
     Struct { value: Option<i64> },
 }
 
+const CONST_OP_TABLE: &[OpDecl] = &[op_mul(), op_async_double(), op_shared_counter_add()];
+
 #[test]
 fn op_decl_mutable_buffer_mask_round_trips() {
     fn handler(_args: &[OpValue]) -> OpValue {
         OpValue::Void
     }
+    assert_eq!(CONST_OP_TABLE.len(), 3);
+    assert_eq!(CONST_OP_TABLE[0].name(), "op_mul");
     let masked = OpDecl::sync("masked", handler).with_mutable_buffer_mask(0b101);
     assert_eq!(masked.mutable_buffer_mask(), 0b101);
     assert_eq!(OpDecl::sync("plain", handler).mutable_buffer_mask(), 0);

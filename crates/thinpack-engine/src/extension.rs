@@ -62,49 +62,52 @@ impl OpDecl {
 
     /// Declares a synchronous op.
     #[must_use]
-    pub fn sync(name: &'static str, handler: fn(&[OpValue]) -> OpValue) -> Self {
+    pub const fn sync(name: &'static str, handler: fn(&[OpValue]) -> OpValue) -> Self {
         Self::new(name, OpHandler::Sync(handler))
     }
 
     /// Declares a synchronous op that receives the runtime's [`OpState`].
     #[must_use]
-    pub fn sync_with_state(name: &'static str, handler: SyncStateHandler) -> Self {
+    pub const fn sync_with_state(name: &'static str, handler: SyncStateHandler) -> Self {
         Self::new(name, OpHandler::SyncWithState(handler))
     }
 
     /// Declares an async op that is polled eagerly on invocation.
     #[must_use]
-    pub fn async_op(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
+    pub const fn async_op(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
         Self::new(name, OpHandler::Async(handler, false))
     }
 
     /// Declares an async op receiving [`OpState`], which may move resources into its future.
     #[must_use]
-    pub fn async_op_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
+    pub const fn async_op_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
         Self::new(name, OpHandler::AsyncWithState(handler, false))
     }
 
     /// Declares an async op whose first poll happens on a driver turn.
     #[must_use]
-    pub fn lazy_async(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
+    pub const fn lazy_async(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
         Self::new(name, OpHandler::Async(handler, true))
     }
 
     /// Declares a lazy async op receiving [`OpState`], which may move resources into its future.
     #[must_use]
-    pub fn lazy_async_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
+    pub const fn lazy_async_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
         Self::new(name, OpHandler::AsyncWithState(handler, true))
     }
 
     /// Declares a sync op receiving a shared [`OpState`] handle.
     #[must_use]
-    pub fn sync_with_shared_state(name: &'static str, handler: SyncSharedStateHandler) -> Self {
+    pub const fn sync_with_shared_state(
+        name: &'static str,
+        handler: SyncSharedStateHandler,
+    ) -> Self {
         Self::new(name, OpHandler::SyncWithSharedState(handler))
     }
 
     /// Declares an eager async op receiving a shared [`OpState`] handle.
     #[must_use]
-    pub fn async_op_with_shared_state(
+    pub const fn async_op_with_shared_state(
         name: &'static str,
         handler: AsyncSharedStateHandler,
     ) -> Self {
@@ -113,7 +116,7 @@ impl OpDecl {
 
     /// Declares a lazy async op receiving a shared [`OpState`] handle.
     #[must_use]
-    pub fn lazy_async_with_shared_state(
+    pub const fn lazy_async_with_shared_state(
         name: &'static str,
         handler: AsyncSharedStateHandler,
     ) -> Self {

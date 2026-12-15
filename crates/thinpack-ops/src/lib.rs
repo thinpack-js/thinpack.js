@@ -15,7 +15,8 @@
 //! ```
 //!
 //! The original body becomes a private nested function. Declaration functions are
-//! `fn` rather than `const fn` because [`OpDecl`] constructors are not `const`.
+//! `const fn`, so production `const OPS: &[OpDecl]` tables can list `op_name()` entries
+//! directly.
 //!
 //! # Supported syntax
 //!

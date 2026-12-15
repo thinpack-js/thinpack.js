@@ -18,7 +18,7 @@ pub(crate) fn lower(parsed: &ParsedOp) -> TokenStream {
     );
     quote! {
         #(#attributes)*
-        #visibility fn #ident() -> ::thinpack_ops::OpDecl {
+        #visibility const fn #ident() -> ::thinpack_ops::OpDecl {
             type __ThinpackResult = ::std::result::Result<::thinpack_ops::OpValue, ::thinpack_ops::OpError>;
             #inner_function
             #declaration
