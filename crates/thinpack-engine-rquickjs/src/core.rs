@@ -1,13 +1,18 @@
 //! Production-compatible hidden `__thinpack.core` facade for the rquickjs backend.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int};
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Opt;
-use rquickjs::{Array, Ctx, Exception, Function, Object, Value, qjs};
+use rquickjs::promise::PromiseHookType;
+use rquickjs::{Array, Ctx, Exception, Filter, Function, Object, Persistent, Runtime, Value, qjs};
 
 use crate::ModuleStore;
 
@@ -630,6 +635,14 @@ const CORE_FACADE: &str = r#"
   hidden(core, "setAsyncContext", (value) => {
     asyncContext = value;
   });
+  hidden(core, "getOwnNonIndexProperties", engineCore.getOwnNonIndexProperties);
+  hidden(core, "setPromiseHooks", engineCore.setPromiseHooks);
+  hidden(core, "registerCallback", engineCore.registerCallback);
+  hidden(core, "unregisterCallback", engineCore.unregisterCallback);
+  hidden(core, "realmCreate", engineCore.realmCreate);
+  hidden(core, "realmDestroy", engineCore.realmDestroy);
+  hidden(core, "realmRun", engineCore.realmRun);
+  hidden(core, "realmCompileFunction", engineCore.realmCompileFunction);
   hidden(core, "registerErrorClass", engineCore.registerErrorClass);
   hidden(core, "reportUnhandledException", (error) =>
     engineCore.coreReportUnhandledException(error));
@@ -702,9 +715,76 @@ const CORE_FACADE: &str = r#"
 })();
 "#;
 
+#[derive(Default)]
+pub(crate) struct RealmTable {
+    next_id: u32,
+    contexts: HashMap<u32, rquickjs::Context>,
+}
+
+impl RealmTable {
+    pub(crate) fn clear(&mut self) {
+        self.contexts.clear();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PromiseHooksState {
+    init: Option<Persistent<Value<'static>>>,
+    before: Option<Persistent<Value<'static>>>,
+    after: Option<Persistent<Value<'static>>>,
+    resolve: Option<Persistent<Value<'static>>>,
+}
+
+impl PromiseHooksState {
+    pub(crate) fn clear(&mut self) {
+        self.init = None;
+        self.before = None;
+        self.after = None;
+        self.resolve = None;
+    }
+}
+
+pub(crate) fn install_promise_hook(runtime: &Runtime, state: Rc<RefCell<PromiseHooksState>>) {
+    runtime.set_promise_hook(Some(Box::new(move |ctx, kind, promise, parent| {
+        let persistent = {
+            let Ok(hooks) = state.try_borrow() else {
+                return;
+            };
+            match kind {
+                PromiseHookType::Init => hooks.init.clone(),
+                PromiseHookType::Before => hooks.before.clone(),
+                PromiseHookType::After => hooks.after.clone(),
+                PromiseHookType::Resolve => hooks.resolve.clone(),
+            }
+        };
+        let Some(persistent) = persistent else {
+            return;
+        };
+        let Ok(value) = persistent.restore(&ctx) else {
+            return;
+        };
+        let Some(function) = value.into_function() else {
+            return;
+        };
+        let result: rquickjs::Result<Value<'_>> = match kind {
+            PromiseHookType::Init => function.call((promise, parent)),
+            PromiseHookType::Before | PromiseHookType::After | PromiseHookType::Resolve => {
+                function.call((promise,))
+            }
+        };
+        if matches!(result, Err(rquickjs::Error::Exception)) {
+            let _ = ctx.catch();
+        }
+    })));
+}
+
 pub(crate) fn install_core_facade<'js>(
     ctx: &Ctx<'js>,
     modules: &Rc<RefCell<ModuleStore>>,
+    callbacks: &Rc<RefCell<crate::host::CallbackTable>>,
+    realms: &Rc<RefCell<RealmTable>>,
+    runtime: &Runtime,
+    promise_hooks: &Rc<RefCell<PromiseHooksState>>,
 ) -> rquickjs::Result<()> {
     let helpers: Object<'js> = ctx.globals().get("__engineCore")?;
     helpers.set("coreEvalContext", eval_context_function(ctx)?)?;
@@ -714,6 +794,28 @@ pub(crate) fn install_core_facade<'js>(
     helpers.set(
         "coreReportUnhandledException",
         report_unhandled_exception_function(ctx)?,
+    )?;
+    helpers.set(
+        "getOwnNonIndexProperties",
+        get_own_non_index_properties_function(ctx)?,
+    )?;
+    helpers.set(
+        "setPromiseHooks",
+        set_promise_hooks_function(ctx, Rc::clone(promise_hooks))?,
+    )?;
+    crate::host::install_callback_helpers(ctx, &helpers, Rc::clone(callbacks))?;
+    helpers.set(
+        "realmCreate",
+        realm_create_function(ctx, Rc::clone(realms), runtime.clone())?,
+    )?;
+    helpers.set(
+        "realmDestroy",
+        realm_destroy_function(ctx, Rc::clone(realms))?,
+    )?;
+    helpers.set("realmRun", realm_run_function(ctx, Rc::clone(realms))?)?;
+    helpers.set(
+        "realmCompileFunction",
+        realm_compile_function(ctx, realms.clone())?,
     )?;
     crate::structured_clone::install_helpers(ctx, &helpers)?;
     ctx.eval::<(), _>(CORE_FACADE)?;
@@ -745,6 +847,73 @@ fn eval_context_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
     )
 }
 
+fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
+    if std::env::var_os("THINPACK_NO_BC_CACHE").is_some() {
+        return None;
+    }
+    let directory = std::env::var_os("THINPACK_BC_CACHE_DIR")?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    1_u32.hash(&mut hasher);
+    specifier.hash(&mut hasher);
+    source.hash(&mut hasher);
+    Some(PathBuf::from(directory).join(format!("{:016x}.qbc", hasher.finish())))
+}
+
+fn read_cached_bytecode(ctx: &Ctx<'_>, path: &PathBuf) -> Option<qjs::JSValue> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let flags = c_int::try_from(qjs::JS_READ_OBJ_BYTECODE).ok()?;
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is the live context and `bytes` stays alive for the call;
+    // `JS_ReadObject` copies and decodes the serialized bytecode before returning.
+    let value = unsafe {
+        qjs::JS_ReadObject(
+            ctx_ptr,
+            bytes.as_ptr(),
+            u64::try_from(bytes.len()).ok()?,
+            flags,
+        )
+    };
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned value.
+    let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) };
+    if tag == qjs::JS_TAG_EXCEPTION {
+        let _ = ctx.catch();
+        return None;
+    }
+    if tag != qjs::JS_TAG_OBJECT {
+        // SAFETY: the value is owned and not an exception; release it before falling
+        // back to compiling the source.
+        unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
+        return None;
+    }
+    Some(value)
+}
+
+fn write_cached_bytecode(ctx_ptr: *mut qjs::JSContext, path: &PathBuf, compiled: qjs::JSValue) {
+    let Ok(flags) = c_int::try_from(qjs::JS_WRITE_OBJ_BYTECODE) else {
+        return;
+    };
+    let mut size = 0_u64;
+    // SAFETY: `ctx_ptr` is the live context and `compiled` is a valid compiled function;
+    // `JS_WriteObject` returns a `js_malloc`-owned buffer that is copied and freed below.
+    let data = unsafe { qjs::JS_WriteObject(ctx_ptr, &raw mut size, compiled, flags) };
+    if data.is_null() {
+        return;
+    }
+    let Ok(size) = usize::try_from(size) else {
+        // SAFETY: `data` was allocated by `JS_WriteObject` and is freed exactly once here.
+        unsafe { qjs::js_free(ctx_ptr, data.cast()) };
+        return;
+    };
+    // SAFETY: `data` points to `size` initialized bytes written by `JS_WriteObject`.
+    let bytes = unsafe { std::slice::from_raw_parts(data, size) };
+    let _ = std::fs::write(path, bytes);
+    // SAFETY: `data` was allocated by `JS_WriteObject` and is freed exactly once here.
+    unsafe { qjs::js_free(ctx_ptr, data.cast()) };
+}
+
 fn eval_context_source<'js>(
     ctx: &Ctx<'js>,
     source: &str,
@@ -759,20 +928,33 @@ fn eval_context_source<'js>(
         .len()
         .try_into()
         .expect("source length fits QuickJS size_t");
-    let mut bytes = source.as_bytes().to_vec();
-    bytes.push(0);
-    // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
-    // and stays alive for the call, `filename` is NUL-terminated, and compile-only
-    // `JS_Eval` copies the source into bytecode before returning.
-    let compiled = unsafe {
-        qjs::JS_Eval(
-            ctx_ptr,
-            bytes.as_ptr().cast::<c_char>(),
-            source_len,
-            filename.as_ptr(),
-            flags,
-        )
-    };
+    let cache_path = bytecode_cache_path(specifier, source);
+    let cached = cache_path
+        .as_ref()
+        .and_then(|path| read_cached_bytecode(ctx, path));
+    let compiled = cached.unwrap_or_else(|| {
+        let mut bytes = source.as_bytes().to_vec();
+        bytes.push(0);
+        // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
+        // and stays alive for the call, `filename` is NUL-terminated, and compile-only
+        // `JS_Eval` copies the source into bytecode before returning.
+        let compiled = unsafe {
+            qjs::JS_Eval(
+                ctx_ptr,
+                bytes.as_ptr().cast::<c_char>(),
+                source_len,
+                filename.as_ptr(),
+                flags,
+            )
+        };
+        // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of `compiled`.
+        if unsafe { qjs::JS_VALUE_GET_NORM_TAG(compiled) } != qjs::JS_TAG_EXCEPTION
+            && let Some(path) = &cache_path
+        {
+            write_cached_bytecode(ctx_ptr, path, compiled);
+        }
+        compiled
+    });
     // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned `JSValue`.
     if unsafe { qjs::JS_VALUE_GET_NORM_TAG(compiled) } == qjs::JS_TAG_EXCEPTION {
         let thrown = ctx.catch();
@@ -953,4 +1135,302 @@ pub(crate) fn notify_handled_rejection<'js>(ctx: &Ctx<'js>, promise: Value<'js>)
     {
         let _ = ctx.catch();
     }
+}
+
+fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>,
+              value: Value<'js>,
+              filter_flags: u32|
+              -> rquickjs::Result<Value<'js>> {
+            let Some(object) = value.as_object() else {
+                return Err(Exception::throw_type(&call_ctx, "object expected"));
+            };
+            let mut filter = Filter::new().string();
+            if filter_flags & 2 != 0 {
+                filter = filter.enum_only();
+            }
+            let keys = Array::new(call_ctx.clone())?;
+            let mut index = 0_usize;
+            for key in object.own_keys::<rquickjs::String<'js>>(filter) {
+                let key = key?;
+                let text = key.to_string_lossy()?;
+                if is_array_index(&text) {
+                    continue;
+                }
+                keys.set(index, text)?;
+                index += 1;
+            }
+            Ok(keys.into_value())
+        },
+    )
+}
+
+fn is_array_index(key: &str) -> bool {
+    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return false;
+    }
+    key.parse::<u32>().is_ok_and(|value| value != u32::MAX)
+}
+
+fn set_promise_hooks_function<'js>(
+    ctx: &Ctx<'js>,
+    state: Rc<RefCell<PromiseHooksState>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>,
+              init: Value<'js>,
+              before: Value<'js>,
+              after: Value<'js>,
+              resolve: Value<'js>|
+              -> rquickjs::Result<()> {
+            let init = save_hook(&call_ctx, &init)?;
+            let before = save_hook(&call_ctx, &before)?;
+            let after = save_hook(&call_ctx, &after)?;
+            let resolve = save_hook(&call_ctx, &resolve)?;
+            let mut hooks = state.borrow_mut();
+            hooks.init = init;
+            hooks.before = before;
+            hooks.after = after;
+            hooks.resolve = resolve;
+            Ok(())
+        },
+    )
+}
+
+fn save_hook<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+) -> rquickjs::Result<Option<Persistent<Value<'static>>>> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    if !value.is_function() {
+        return Err(Exception::throw_type(
+            ctx,
+            "promise hook must be a function",
+        ));
+    }
+    Ok(Some(Persistent::save(ctx, value.clone())))
+}
+
+fn realm_create_function<'js>(
+    ctx: &Ctx<'js>,
+    realms: Rc<RefCell<RealmTable>>,
+    runtime: Runtime,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>, _codegen_strings: Opt<bool>| -> rquickjs::Result<Value<'js>> {
+            // SAFETY: `call_ctx` is the live context and `JS_GetRuntime` returns its
+            // owning runtime without transferring ownership.
+            let runtime_ptr = unsafe { qjs::JS_GetRuntime(call_ctx.as_raw().as_ptr()) };
+            // SAFETY: the runtime is locked while this callback runs, and
+            // `JS_NewContext` creates a new context in that same runtime.
+            let raw_context = unsafe { qjs::JS_NewContext(runtime_ptr) };
+            let Some(raw_context) = std::ptr::NonNull::new(raw_context) else {
+                return Err(Exception::throw_internal(
+                    &call_ctx,
+                    "failed to create JavaScript realm",
+                ));
+            };
+            // SAFETY: `JS_NewContext` returned a context with an owned reference that
+            // `Context::from_raw` takes over and frees when the realm is destroyed.
+            let context = unsafe { rquickjs::Context::from_raw(raw_context, runtime.clone()) };
+            let raw_context = context.as_raw();
+            let id = {
+                let mut table = realms.borrow_mut();
+                table.next_id = table.next_id.wrapping_add(1).max(1);
+                let id = table.next_id;
+                table.contexts.insert(id, context);
+                id
+            };
+            // SAFETY: the realm context is stored in `realms` and the runtime lock is
+            // held; the temporary `Ctx` only borrows the context for this callback.
+            let realm_ctx: Ctx<'js> = unsafe { Ctx::from_raw(raw_context) };
+            let global = realm_ctx.globals().into_value();
+            let out = Array::new(call_ctx.clone())?;
+            out.set(0, id)?;
+            out.set(1, global)?;
+            Ok(out.into_value())
+        },
+    )
+}
+
+fn realm_destroy_function<'js>(
+    ctx: &Ctx<'js>,
+    realms: Rc<RefCell<RealmTable>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |_call_ctx: Ctx<'js>, id: u32| {
+        realms.borrow_mut().contexts.remove(&id);
+    })
+}
+
+fn target_realm_context<'js>(
+    call_ctx: &Ctx<'js>,
+    realms: &Rc<RefCell<RealmTable>>,
+    id: i32,
+) -> rquickjs::Result<Ctx<'js>> {
+    if id == 0 {
+        return Ok(call_ctx.clone());
+    }
+    let Some(id) = u32::try_from(id).ok() else {
+        return Err(Exception::throw_type(call_ctx, "Unknown vm context"));
+    };
+    let Some(raw) = realms
+        .borrow()
+        .contexts
+        .get(&id)
+        .map(rquickjs::Context::as_raw)
+    else {
+        return Err(Exception::throw_type(call_ctx, "Unknown vm context"));
+    };
+    // SAFETY: the target context is owned by `realms` for the duration of the runtime
+    // lock held by this call; `from_raw` duplicates its reference for the local `Ctx`.
+    Ok(unsafe { Ctx::from_raw(raw) })
+}
+
+fn make_eval_result<'js>(
+    call_ctx: &Ctx<'js>,
+    threw: bool,
+    value: Value<'js>,
+) -> rquickjs::Result<Value<'js>> {
+    let out = Array::new(call_ctx.clone())?;
+    out.set(0, threw)?;
+    out.set(1, value)?;
+    Ok(out.into_value())
+}
+
+fn realm_run_function<'js>(
+    ctx: &Ctx<'js>,
+    realms: Rc<RefCell<RealmTable>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>,
+              id: i32,
+              source: String,
+              filename: String,
+              line_offset: i32,
+              column_offset: i32|
+              -> rquickjs::Result<Value<'js>> {
+            let target = target_realm_context(&call_ctx, &realms, id)?;
+            let line_offset = usize::try_from(line_offset.max(0)).unwrap_or(0);
+            let column_offset = usize::try_from(column_offset.max(0)).unwrap_or(0);
+            let source = if line_offset == 0 && column_offset == 0 {
+                source
+            } else {
+                let mut adjusted =
+                    String::with_capacity(source.len() + line_offset + column_offset);
+                adjusted.extend(std::iter::repeat_n('\n', line_offset));
+                adjusted.extend(std::iter::repeat_n(' ', column_offset));
+                adjusted.push_str(&source);
+                adjusted
+            };
+            let mut options = EvalOptions::default();
+            options.global = true;
+            options.strict = false;
+            options.filename = Some(filename);
+            match target.eval_with_options::<Value<'js>, _>(source, options) {
+                Ok(value) => make_eval_result(&call_ctx, false, value),
+                Err(rquickjs::Error::Exception) => {
+                    let thrown = target.catch();
+                    make_eval_result(&call_ctx, true, thrown)
+                }
+                Err(error) => Err(error),
+            }
+        },
+    )
+}
+
+fn realm_compile_function<'js>(
+    ctx: &Ctx<'js>,
+    realms: Rc<RefCell<RealmTable>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>,
+              id: i32,
+              source: String,
+              params: Array<'js>,
+              extensions: Array<'js>,
+              filename: String,
+              offsets: Array<'js>|
+              -> rquickjs::Result<Value<'js>> {
+            let target = target_realm_context(&call_ctx, &realms, id)?;
+            let line_offset = offsets.get::<i32>(0).unwrap_or(0).max(0);
+            let column_offset = offsets.get::<i32>(1).unwrap_or(0).max(0);
+            let mut parameter_names = Vec::with_capacity(params.len());
+            for parameter in params.iter::<rquickjs::String<'js>>() {
+                parameter_names.push(parameter?.to_string_lossy()?);
+            }
+            let extension_values = extensions
+                .iter::<Value<'js>>()
+                .collect::<rquickjs::Result<Vec<_>>>()?;
+            let extension_count = extension_values.len();
+            let mut function_source = String::new();
+            if extension_count == 0 {
+                function_source.push_str("(function(");
+                function_source.push_str(&parameter_names.join(","));
+                function_source.push_str("){");
+            } else {
+                function_source.push_str("(function(__thinpack_exts){return function(");
+                function_source.push_str(&parameter_names.join(","));
+                function_source.push_str("){");
+                for index in 0..extension_count {
+                    let _ = write!(function_source, "with(__thinpack_exts[{index}]){{");
+                }
+            }
+            let line_offset = usize::try_from(line_offset.max(0)).unwrap_or(0);
+            let column_offset = usize::try_from(column_offset.max(0)).unwrap_or(0);
+            function_source.extend(std::iter::repeat_n('\n', line_offset));
+            function_source.extend(std::iter::repeat_n(' ', column_offset));
+            function_source.push_str(&source);
+            function_source.extend(std::iter::repeat_n('}', extension_count));
+            if extension_count == 0 {
+                function_source.push_str("})");
+            } else {
+                function_source.push_str("}})");
+            }
+            let mut options = EvalOptions::default();
+            options.global = true;
+            options.strict = false;
+            options.filename = Some(filename);
+            let factory = match target.eval_with_options::<Value<'js>, _>(function_source, options)
+            {
+                Ok(value) => value,
+                Err(rquickjs::Error::Exception) => {
+                    let thrown = target.catch();
+                    return make_eval_result(&call_ctx, true, thrown);
+                }
+                Err(error) => return Err(error),
+            };
+            if extension_count == 0 {
+                return make_eval_result(&call_ctx, false, factory);
+            }
+            let Some(factory) = factory.into_function() else {
+                return Err(Exception::throw_internal(
+                    &call_ctx,
+                    "failed to compile function factory",
+                ));
+            };
+            let extension_array = Array::new(target.clone())?;
+            for (index, extension) in extension_values.into_iter().enumerate() {
+                extension_array.set(index, extension)?;
+            }
+            match factory.call::<_, Value<'js>>((extension_array,)) {
+                Ok(function) => make_eval_result(&call_ctx, false, function),
+                Err(rquickjs::Error::Exception) => {
+                    let thrown = target.catch();
+                    make_eval_result(&call_ctx, true, thrown)
+                }
+                Err(error) => Err(error),
+            }
+        },
+    )
 }

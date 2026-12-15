@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use crate::dispatch::InstalledOp;
 use crate::error::{EngineError, ExceptionInfo};
+use crate::host::HostCallbacks;
 use crate::loader::ModuleLoader;
 use crate::module::{ModuleId, ModuleStatus};
 use crate::source::SourceError;
@@ -28,6 +29,15 @@ pub trait EngineBackend {
     /// # Errors
     /// Returns [`Self::Error`] when the backend cannot create its runtime state.
     fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error>;
+
+    /// Returns the backend host callback interface for `runtime`, when supported.
+    ///
+    /// The core installs the returned handle on its [`crate::OpState`] so capability
+    /// ops can synchronously invoke registered JavaScript callbacks while the runtime
+    /// is alive.
+    fn host(&self, _runtime: &Self::Runtime) -> Option<Rc<dyn HostCallbacks>> {
+        None
+    }
 
     /// Atomically installs a batch of registered ops.
     /// Exposes each binding under hidden `__thinpack.ops`, invokes it on JS calls, and

@@ -181,6 +181,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod core;
+mod host;
 mod sab;
 mod structured_clone;
 #[cfg(test)]
@@ -197,8 +198,9 @@ use rquickjs::{
     Runtime, String as JsString, Symbol, TypedArray, Value,
 };
 use thinpack_engine::{
-    EngineBackend, EngineError, ExceptionInfo, InstalledOp, ModuleError, ModuleFormat, ModuleHost,
-    ModuleLoader, ModuleSource, ModuleStatus, OpDispatcher, OpError, OpOutcome, OpValue, PromiseId,
+    EngineBackend, EngineError, ExceptionInfo, HostCallbacks, InstalledOp, ModuleError,
+    ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ModuleStatus, OpDispatcher, OpError,
+    OpOutcome, OpValue, PromiseId,
 };
 
 const BOOTSTRAP: &str = r#"
@@ -1010,6 +1012,22 @@ pub struct RQuickJsRuntime {
     module_loader: Rc<RefCell<Option<Rc<dyn ModuleLoader>>>>,
     timers: Rc<RefCell<TimerStore>>,
     dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
+    callbacks: Rc<RefCell<host::CallbackTable>>,
+    host: Rc<host::RQuickJsHost>,
+    realms: Rc<RefCell<core::RealmTable>>,
+    promise_hooks: Rc<RefCell<core::PromiseHooksState>>,
+}
+
+impl Drop for RQuickJsRuntime {
+    fn drop(&mut self) {
+        self.callbacks.borrow_mut().clear();
+        if let Ok(mut hooks) = self.promise_hooks.try_borrow_mut() {
+            hooks.clear();
+        }
+        if let Ok(mut realms) = self.realms.try_borrow_mut() {
+            realms.clear();
+        }
+    }
 }
 
 impl fmt::Debug for RQuickJsRuntime {
@@ -1064,12 +1082,17 @@ impl EngineBackend for RQuickJsBackend {
         let module_loader = Rc::new(RefCell::new(None));
         let timers = Rc::new(RefCell::new(TimerStore::default()));
         let dispatcher = Rc::new(RefCell::new(None));
+        let callbacks = Rc::new(RefCell::new(host::CallbackTable::default()));
+        let host_handle = Rc::new(host::RQuickJsHost::new(Rc::clone(&callbacks)));
+        let realms = Rc::new(RefCell::new(core::RealmTable::default()));
+        let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
         let registered = RegisteredModules {
             modules: Rc::clone(&modules),
             loader: Rc::clone(&module_loader),
             in_host_call: Rc::new(Cell::new(false)),
         };
         runtime.set_loader(registered.clone(), registered);
+        core::install_promise_hook(&runtime, Rc::clone(&promise_hooks));
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
         context.with(|ctx| {
             let install = || -> rquickjs::Result<()> {
@@ -1078,7 +1101,14 @@ impl EngineBackend for RQuickJsBackend {
                 install_promise_bridge(&ctx, &dispatcher)?;
                 install_module_hooks(&ctx, &modules)?;
                 install_timer_bridge(&ctx, &timers)?;
-                core::install_core_facade(&ctx, &modules)
+                core::install_core_facade(
+                    &ctx,
+                    &modules,
+                    &callbacks,
+                    &realms,
+                    &runtime,
+                    &promise_hooks,
+                )
             };
             install().map_err(|error| map_engine_error(&ctx, error))
         })?;
@@ -1090,7 +1120,17 @@ impl EngineBackend for RQuickJsBackend {
             module_loader,
             timers,
             dispatcher,
+            callbacks,
+            host: host_handle,
+            realms,
+            promise_hooks,
         })
+    }
+
+    fn host(&self, runtime: &Self::Runtime) -> Option<Rc<dyn HostCallbacks>> {
+        let host: Rc<host::RQuickJsHost> = Rc::clone(&runtime.host);
+        let host: Rc<dyn HostCallbacks> = host;
+        Some(host)
     }
 
     fn install_ops(
@@ -1571,6 +1611,7 @@ fn prepare_op_functions<'js>(
             move |call_ctx: Ctx<'js>, raw_args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
                 let (args, mutable_views) = convert_args(raw_args.0, mutable_buffer_mask)
                     .map_err(|error| argument_error_to_js(&call_ctx, error))?;
+                let _active = crate::host::ActiveContextGuard::enter(&call_ctx);
                 let outcome = binding.invoke(args);
                 write_mutable_views(&call_ctx, &mutable_views)?;
                 match outcome {
@@ -1680,7 +1721,7 @@ fn install_promise_bridge(
     Ok(())
 }
 
-enum ConversionError {
+pub(crate) enum ConversionError {
     Unsupported(String),
     QuickJs(rquickjs::Error),
 }
@@ -1737,7 +1778,7 @@ fn mutable_view_bytes(value: &Value<'_>) -> Result<Vec<u8>, ConversionError> {
         .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer view".to_owned()))
 }
 
-fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
+pub(crate) fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
     if value.is_undefined() {
         return Ok(OpValue::Void);
     }
@@ -1751,7 +1792,7 @@ fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
         return Ok(OpValue::Number(value));
     }
     if let Some(value) = value.as_string() {
-        return Ok(OpValue::Text(value.to_string()?));
+        return Ok(OpValue::Text(value.to_string_lossy()?));
     }
     if value.is_big_int() {
         let ctx = value.ctx().clone();
@@ -1832,7 +1873,7 @@ fn argument_error_to_js(ctx: &Ctx<'_>, error: ConversionError) -> rquickjs::Erro
     }
 }
 
-fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<Value<'js>> {
+pub(crate) fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<Value<'js>> {
     match value {
         OpValue::Void => Ok(Value::new_undefined(ctx.clone())),
         OpValue::Null => Ok(Value::new_null(ctx.clone())),
@@ -1942,7 +1983,7 @@ fn map_engine_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> RQuickJsError {
     }
 }
 
-fn exception_details(value: &Value<'_>) -> ExceptionInfo {
+pub(crate) fn exception_details(value: &Value<'_>) -> ExceptionInfo {
     let Some(exception) = value.as_exception() else {
         return ExceptionInfo::new("Error", thrown_value_message(value), None);
     };

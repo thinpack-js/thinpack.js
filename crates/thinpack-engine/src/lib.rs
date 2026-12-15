@@ -33,6 +33,7 @@ mod backend;
 mod dispatch;
 mod error;
 mod extension;
+mod host;
 mod loader;
 mod module;
 mod op_state;
@@ -48,6 +49,7 @@ pub use backend::{CoreError, EngineBackend};
 pub use dispatch::{DispatchError, InstalledOp, OpDispatcher};
 pub use error::{EngineError, ExceptionInfo};
 pub use extension::{Extension, OpDecl, OpFuture, OpMode, OpStateFn, SharedOpState};
+pub use host::{CallbackId, HostCallbackError, HostCallbacks};
 pub use loader::{
     ModuleError, ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule,
 };

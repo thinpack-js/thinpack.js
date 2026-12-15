@@ -63,6 +63,9 @@ impl<B: EngineBackend> RuntimeCore<B> {
         let op_state = Rc::new(RefCell::new(OpState::new()));
         let state = Rc::new(RefCell::new(CoreState::new(Rc::clone(&op_state))));
         let runtime = backend.create_runtime().map_err(CoreError::Backend)?;
+        if let Some(host) = backend.host(&runtime) {
+            op_state.borrow_mut().set_host(host);
+        }
         Ok(Self {
             backend,
             runtime,

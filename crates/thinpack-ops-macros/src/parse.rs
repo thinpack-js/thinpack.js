@@ -23,6 +23,7 @@ pub(crate) enum ValueKind {
     Vec,
     Boxed,
     JsBuffer,
+    OpValue,
     Serde,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -546,6 +547,7 @@ fn classify_base(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Re
             ValueKind::Boxed
         }
         "JsBuffer" => ValueKind::JsBuffer,
+        "OpValue" => ValueKind::OpValue,
         "ArrayBuffer" | "SharedArrayBuffer" => {
             return fail(span, "shared/raw ArrayBuffer unsupported; use `#[buffer]`");
         }
@@ -627,7 +629,7 @@ fn validate_value_attr(
         ValueKind::JsBuffer => {
             require_attr(attr, "buffer", "JsBuffer", span, JSBUFFER_NEEDS)?;
         }
-        ValueKind::Bool | ValueKind::Number { .. } | ValueKind::Serde => {}
+        ValueKind::Bool | ValueKind::Number { .. } | ValueKind::OpValue | ValueKind::Serde => {}
     }
     Ok(())
 }

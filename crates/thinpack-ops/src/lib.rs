@@ -44,6 +44,7 @@
 //!   optional mutable buffers, mutable returns, and mutable buffers in async ops are
 //!   rejected at compile time.
 //! - `#[buffer] JsBuffer`/`Option<JsBuffer>` arguments and returns through [`JsBuffer`].
+//! - `OpValue` arguments and returns pass an engine-neutral value through unchanged.
 //! - `#[serde] T` on an argument or the return type (including `#[serde] Result<T, E>`)
 //!   converts structured objects, arrays, sequences, maps, enums, and bytes through
 //!   [`from_serde`]/[`to_serde`]; `#[serde]` references are rejected.
@@ -87,5 +88,8 @@ pub use convert::{
 pub use error::{JsErrorBox, JsErrorClass};
 pub use serde;
 pub use serde_bridge::{from_serde, to_serde};
-pub use thinpack_engine::{OpDecl, OpError, OpFuture, OpState, OpValue, SharedOpState};
+pub use thinpack_engine::{
+    CallbackId, HostCallbackError, HostCallbacks, OpDecl, OpError, OpFuture, OpState, OpValue,
+    SharedOpState,
+};
 pub use thinpack_ops_macros::op2;

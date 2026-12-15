@@ -46,6 +46,18 @@ pub trait IntoOpError {
     /// Converts this error into the engine-neutral exception shape.
     fn into_op_error(self) -> OpError;
 }
+impl IntoOpValue for OpValue {
+    fn into_op_value(self) -> Result<OpValue, OpError> {
+        Ok(self)
+    }
+}
+
+impl<'a> FromOpValue<'a> for OpValue {
+    fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
+        Ok(value.clone())
+    }
+}
+
 impl IntoOpError for OpError {
     fn into_op_error(self) -> OpError {
         self

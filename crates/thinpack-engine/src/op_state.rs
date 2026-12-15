@@ -1,6 +1,9 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
+
+use crate::host::HostCallbacks;
 
 /// Engine-neutral resource id; ids are monotonic and never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -108,6 +111,7 @@ impl fmt::Debug for ResourceTable {
 pub struct OpState {
     resources: ResourceTable,
     data: HashMap<TypeId, Box<dyn Any>>,
+    host: Option<Rc<dyn HostCallbacks>>,
 }
 
 impl OpState {
@@ -115,6 +119,17 @@ impl OpState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Installs the backend host callback interface for this runtime.
+    pub fn set_host(&mut self, host: Rc<dyn HostCallbacks>) {
+        self.host = Some(host);
+    }
+
+    /// Returns the backend host callback interface, when installed.
+    #[must_use]
+    pub fn host(&self) -> Option<&Rc<dyn HostCallbacks>> {
+        self.host.as_ref()
     }
 
     /// Returns the owned resource table.
