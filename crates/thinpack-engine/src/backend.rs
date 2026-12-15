@@ -1,8 +1,10 @@
 use std::fmt;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::dispatch::InstalledOp;
 use crate::error::{EngineError, ExceptionInfo};
+use crate::loader::ModuleLoader;
 use crate::module::{ModuleId, ModuleStatus};
 use crate::source::SourceError;
 use crate::value::{OpError, OpId, OpValue, PromiseId};
@@ -89,6 +91,20 @@ pub trait EngineBackend {
         runtime: &mut Self::Runtime,
         specifier: &str,
     ) -> Result<ModuleStatus, Self::Error>;
+
+    /// Installs the synchronous host module resolver/loader used for specifiers
+    /// absent from the in-memory registered module store.
+    ///
+    /// Registered sources always take precedence. Install the loader before
+    /// evaluating modules; replacing it affects later resolutions and loads without
+    /// clearing already registered or loaded sources.
+    /// # Errors
+    /// Returns [`Self::Error`] when the backend rejects the loader.
+    fn set_module_loader(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        loader: Rc<dyn ModuleLoader>,
+    ) -> Result<(), Self::Error>;
 
     /// Delivers a settled value to a pending promise resolver.
     /// # Errors

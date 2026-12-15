@@ -1,10 +1,11 @@
 use std::cell::Cell;
 use std::fmt::Display;
+use std::rc::Rc;
 use std::time::Duration;
 
 use thinpack_engine::{
-    CoreError, EngineBackend, ExceptionInfo, Extension, LoopExit, ModuleId, ModuleStatus, OpError,
-    OpFuture, OpId, OpOutcome, OpValue, PromiseId, RuntimeCore,
+    CoreError, EngineBackend, ExceptionInfo, Extension, LoopExit, ModuleId, ModuleLoader,
+    ModuleStatus, OpError, OpFuture, OpId, OpOutcome, OpValue, PromiseId, RuntimeCore,
 };
 
 pub(crate) type CaseResult = Result<(), String>;
@@ -166,6 +167,15 @@ impl<B: EngineBackend> Engine<B> {
     pub(crate) fn evaluate_module(&mut self, specifier: &str) -> Result<ModuleId, String> {
         let result = self.core.evaluate_module(specifier);
         core_error("evaluate module", result)
+    }
+
+    pub(crate) fn evaluate_host_module(&mut self, specifier: &str) -> Result<ModuleId, String> {
+        let result = self.core.evaluate_host_module(specifier);
+        core_error("evaluate host module", result)
+    }
+
+    pub(crate) fn set_module_loader(&mut self, loader: Rc<dyn ModuleLoader>) -> CaseResult {
+        core_error("set module loader", self.core.set_module_loader(loader))
     }
 
     pub(crate) fn module_status(&mut self, id: ModuleId) -> Result<ModuleStatus, String> {

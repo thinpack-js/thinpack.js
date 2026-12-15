@@ -7,7 +7,7 @@ mod values;
 
 pub(crate) use exceptions::{structured_exceptions, unhandled_rejections_snapshot_and_cleanup};
 pub(crate) use modules::{
-    modules_registration_and_evaluation, modules_top_level_await_and_rejection,
+    modules_host_loader, modules_registration_and_evaluation, modules_top_level_await_and_rejection,
 };
 pub(crate) use ops::{
     op_dispatch_modes_and_host_invoke, op_installation_and_hidden_namespace,

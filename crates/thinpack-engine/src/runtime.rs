@@ -9,6 +9,7 @@ use crate::backend::{CoreError, EngineBackend};
 use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher};
 use crate::error::ExceptionInfo;
 use crate::extension::{Extension, OpDecl};
+use crate::loader::ModuleLoader;
 use crate::module::{ModuleId, ModuleRegistry, ModuleStatus, Registration};
 use crate::op_state::OpState;
 use crate::state::{CoreState, SettledOp};
@@ -220,8 +221,28 @@ impl<B: EngineBackend> RuntimeCore<B> {
         self.finish_backend_call(result)
     }
 
+    /// Installs a synchronous host module loader for specifiers not present in the
+    /// registered module store.
+    ///
+    /// Registered sources take precedence, and the loader must be installed before
+    /// evaluating modules that rely on it. Replacing the loader affects later
+    /// resolutions and loads without clearing already registered or loaded sources.
+    /// # Errors
+    /// Returns [`CoreError::Backend`] when the backend rejects the loader.
+    pub fn set_module_loader(
+        &mut self,
+        loader: Rc<dyn ModuleLoader>,
+    ) -> Result<(), CoreError<B::Error>> {
+        self.backend
+            .set_module_loader(&mut self.runtime, loader)
+            .map_err(CoreError::Backend)
+    }
+
     /// Registers a module source under `specifier`, idempotently for identical source;
     /// conflicts fail and keep the original.
+    ///
+    /// A specifier previously claimed by [`evaluate_host_module`](Self::evaluate_host_module)
+    /// is owned by the host loader and conflicts with registration.
     /// # Errors
     /// Returns [`CoreError::ConflictingModuleSource`] or [`CoreError::Backend`].
     pub fn register_module(
@@ -246,6 +267,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
 
     /// Starts evaluating a registered module once, returning its cached [`ModuleId`];
     /// failures surface via [`module_status`](Self::module_status).
+    ///
+    /// Unknown specifiers fail with [`CoreError::UnknownModuleSpecifier`]; entry
+    /// specifiers resolved by a host [`ModuleLoader`] use
+    /// [`evaluate_host_module`](Self::evaluate_host_module).
     /// # Errors
     /// Returns [`CoreError::UnknownModuleSpecifier`] or [`CoreError::Backend`].
     pub fn evaluate_module(&mut self, specifier: &str) -> Result<ModuleId, CoreError<B::Error>> {
@@ -256,13 +281,51 @@ impl<B: EngineBackend> RuntimeCore<B> {
         if started {
             return Ok(id);
         }
+        self.start_module_evaluation(specifier)?;
+        self.modules.mark_evaluation_started(id);
+        Ok(id)
+    }
+
+    /// Evaluates an entry specifier resolved by the installed host [`ModuleLoader`].
+    ///
+    /// If `specifier` is already in the core module registry, this follows the same
+    /// evaluation path as [`evaluate_module`](Self::evaluate_module). Otherwise it
+    /// allocates a [`ModuleId`] and records a host-loaded entry without source, then
+    /// asks the backend to evaluate the specifier through the loader. The backend
+    /// starts the entry in [`ModuleStatus::Pending`] and reports completion or
+    /// rejection through [`module_status`](Self::module_status).
+    ///
+    /// Repeated calls return the same id without re-evaluating; evaluation starts are
+    /// cached regardless of whether the module later evaluates or rejects, matching
+    /// [`evaluate_module`](Self::evaluate_module). A host-loaded entry conflicts with
+    /// a later [`register_module`](Self::register_module) call for the same specifier.
+    /// # Errors
+    /// Returns [`CoreError::Backend`] when no loader is installed or the backend
+    /// cannot start evaluation.
+    pub fn evaluate_host_module(
+        &mut self,
+        specifier: &str,
+    ) -> Result<ModuleId, CoreError<B::Error>> {
+        if let Some((id, started)) = self.modules.evaluation(specifier) {
+            if started {
+                return Ok(id);
+            }
+            self.start_module_evaluation(specifier)?;
+            self.modules.mark_evaluation_started(id);
+            return Ok(id);
+        }
+        let id = self.modules.next_id();
+        self.start_module_evaluation(specifier)?;
+        self.modules.insert_host(id, specifier.to_owned());
+        Ok(id)
+    }
+
+    fn start_module_evaluation(&mut self, specifier: &str) -> Result<(), CoreError<B::Error>> {
         let result = self
             .backend
             .evaluate_module(&mut self.runtime, specifier)
             .map_err(CoreError::Backend);
-        self.finish_backend_call(result)?;
-        self.modules.mark_evaluation_started(id);
-        Ok(id)
+        self.finish_backend_call(result)
     }
 
     /// Returns a registered module's backend evaluation status.

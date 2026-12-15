@@ -1,5 +1,9 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use thinpack_engine::{
-    CoreError, EngineBackend, Extension, ModuleId, ModuleStatus, OpDecl, OpValue,
+    CoreError, EngineBackend, Extension, ModuleError, ModuleHost, ModuleId, ModuleLoader,
+    ModuleSource, ModuleStatus, OpDecl, OpValue, ResolvedModule,
 };
 
 use crate::support::{
@@ -73,6 +77,258 @@ pub(crate) async fn modules_registration_and_evaluation<B: EngineBackend>(
         "1|dep,first,second|string|1:2|number|1",
     )?;
     Ok(())
+}
+
+#[derive(Default)]
+struct HostLoaderState {
+    resolved: RefCell<Vec<String>>,
+    loaded: RefCell<Vec<String>>,
+}
+
+struct HostLoader {
+    state: Rc<HostLoaderState>,
+}
+
+impl HostLoader {
+    fn resolve_test_specifier(specifier: &str, referrer: &str) -> String {
+        let relative = matches!(specifier, "." | "..")
+            || specifier.starts_with("./")
+            || specifier.starts_with("../");
+        if !relative {
+            return specifier.to_owned();
+        }
+        let joined = match referrer.rsplit_once('/') {
+            Some((directory, _)) if !directory.is_empty() => format!("{directory}/{specifier}"),
+            _ => specifier.to_owned(),
+        };
+        let mut segments = Vec::new();
+        for segment in joined.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    segments.pop();
+                }
+                segment => segments.push(segment),
+            }
+        }
+        segments.join("/")
+    }
+}
+
+impl ModuleLoader for HostLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        let resolved = Self::resolve_test_specifier(specifier, referrer);
+        let canonical =
+            host.call_global("__thinpack_test_resolve_hook__", &[&resolved, referrer])?;
+        self.state.resolved.borrow_mut().push(canonical.clone());
+        match canonical.as_str() {
+            "host/resolve-fail.js" => {
+                Err(ModuleError::new("RangeError", "resolve boom").with_code("ERR_RESOLVE_BOOM"))
+            }
+            "host/preloaded.js" => Ok(ResolvedModule::with_source(
+                canonical,
+                ModuleSource::javascript(
+                    r#"
+                    globalThis.hostPreloadedEvals = (globalThis.hostPreloadedEvals || 0) + 1;
+                    export const preloaded = "preloaded";
+                    "#,
+                ),
+            )),
+            _ => Ok(ResolvedModule::new(canonical)),
+        }
+    }
+
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        self.state.loaded.borrow_mut().push(specifier.to_owned());
+        match specifier {
+            "host/main.js" => Ok(ModuleSource::javascript(
+                r#"
+                import { value, increment } from "./counter.js";
+                import data from "./data.json";
+                import { label } from "virtual:alias";
+                import { preloaded } from "./preloaded.js";
+                import { registered } from "./registered.js";
+                globalThis.hostMainEvals = (globalThis.hostMainEvals || 0) + 1;
+                const first = increment();
+                const dyn = await import("./dynamic.js");
+                let dynamicError;
+                try {
+                  await import("./load-fail.js");
+                  dynamicError = "resolved";
+                } catch (error) {
+                  dynamicError = `${error.name}:${error.message}:${error.code}`;
+                }
+                globalThis.hostMainResult = [
+                  value, first, data.name, data.items.length, label, preloaded, registered,
+                  dyn.dynamicValue, dynamicError,
+                ].join("|");
+                export const result = globalThis.hostMainResult;
+                "#,
+            )),
+            "host/counter.js" => Ok(ModuleSource::javascript(
+                r"
+                globalThis.hostCounterEvals = (globalThis.hostCounterEvals || 0) + 1;
+                export let value = 0;
+                export function increment() { value += 1; return value; }
+                ",
+            )),
+            "host/alias.js" => Ok(ModuleSource::javascript(
+                r#"
+                import { increment } from "./counter.js";
+                export const label = `alias-${increment()}`;
+                "#,
+            )),
+            "host/dynamic.js" => Ok(ModuleSource::javascript(
+                r#"
+                import { value, increment } from "./counter.js";
+                export const dynamicValue = `${value}:${increment()}`;
+                "#,
+            )),
+            "host/data.json" => Ok(ModuleSource::json(
+                r#"{"name":"host-data","items":[1,2,3]}"#,
+            )),
+            "host/bad.json" => Ok(ModuleSource::json("{ invalid")),
+            "host/load-fail.js" => {
+                Err(ModuleError::new("TypeError", "load boom").with_code("ERR_LOAD_BOOM"))
+            }
+            other => Err(ModuleError::generic(format!(
+                "unknown host module `{other}`"
+            ))),
+        }
+    }
+}
+
+fn check_module_rejected<B: EngineBackend>(
+    engine: &mut Engine<B>,
+    id: ModuleId,
+    name: &str,
+    message: &str,
+    code: &str,
+) -> CaseResult {
+    match engine.module_status(id)? {
+        ModuleStatus::Rejected(exception) => {
+            ensure_eq!(exception.name.as_str(), name, "module rejection name");
+            ensure_eq!(
+                exception.message.as_str(),
+                message,
+                "module rejection message"
+            );
+            ensure_eq!(
+                exception.code.as_deref(),
+                Some(code),
+                "module rejection code"
+            );
+            Ok(())
+        }
+        other => Err(format!("expected Rejected, got {other:?}")),
+    }
+}
+
+pub(crate) async fn modules_host_loader<B: EngineBackend>(backend: B) -> CaseResult {
+    let mut engine = Engine::new(backend)?;
+    engine.exec(
+        r#"
+        globalThis.hostResolveHookCalls = 0;
+        globalThis.__thinpack_test_resolve_hook__ = (specifier, referrer) => {
+          globalThis.hostResolveHookCalls += 1;
+          if (specifier === "virtual:alias") return "host/alias.js";
+          return specifier;
+        };
+        0
+        "#,
+    )?;
+    let state = Rc::new(HostLoaderState::default());
+    engine.set_module_loader(Rc::new(HostLoader {
+        state: Rc::clone(&state),
+    }))?;
+    let registered = engine.register_module(
+        "host/registered.js",
+        r#"export const registered = "registered";"#,
+    )?;
+
+    let main = engine.evaluate_host_module("host/main.js")?;
+    let again = engine.evaluate_host_module("host/main.js")?;
+    ensure_eq!(again, main, "cached host module id");
+    engine.idle().await?;
+    engine.module_is(main, &ModuleStatus::Evaluated)?;
+    ensure_eq!(
+        engine.evaluate_host_module("host/main.js")?,
+        main,
+        "repeated host evaluation id"
+    );
+    engine.idle().await?;
+    engine.module_is(main, &ModuleStatus::Evaluated)?;
+    engine.text_is(
+        "globalThis.hostMainResult",
+        "3|2|host-data|3|alias-1|preloaded|registered|2:3|TypeError:load boom:ERR_LOAD_BOOM",
+    )?;
+    engine.text_is("String(globalThis.hostCounterEvals)", "1")?;
+    engine.text_is("String(globalThis.hostMainEvals)", "1")?;
+    engine.text_is("String(globalThis.hostPreloadedEvals)", "1")?;
+    engine.eval_is("globalThis.hostResolveHookCalls > 0", &OpValue::Bool(true))?;
+    ensure!(
+        !state
+            .resolved
+            .borrow()
+            .iter()
+            .any(|specifier| specifier == "host/registered.js"),
+        "registered module must bypass host resolve"
+    );
+    ensure!(
+        !state
+            .loaded
+            .borrow()
+            .iter()
+            .any(|specifier| specifier == "host/registered.js"),
+        "registered module must bypass host load"
+    );
+    ensure!(
+        !state
+            .loaded
+            .borrow()
+            .iter()
+            .any(|specifier| specifier == "host/preloaded.js"),
+        "preloaded source must bypass host load"
+    );
+    ensure!(
+        state
+            .loaded
+            .borrow()
+            .iter()
+            .any(|specifier| specifier == "host/main.js"),
+        "host load path must run"
+    );
+    let _ = registered;
+
+    check_host_loader_rejections(&mut engine).await?;
+    engine.rejections_empty()?;
+    Ok(())
+}
+
+async fn check_host_loader_rejections<B: EngineBackend>(engine: &mut Engine<B>) -> CaseResult {
+    let resolve_fail = engine.evaluate_host_module("host/resolve-fail.js")?;
+    let load_fail = engine.evaluate_host_module("host/load-fail.js")?;
+    let bad_json = engine.evaluate_host_module("host/bad.json")?;
+    ensure_eq!(
+        engine.evaluate_host_module("host/bad.json")?,
+        bad_json,
+        "rejected host module id caching"
+    );
+    engine.idle().await?;
+    check_module_rejected(
+        engine,
+        resolve_fail,
+        "RangeError",
+        "resolve boom",
+        "ERR_RESOLVE_BOOM",
+    )?;
+    check_module_rejected(engine, load_fail, "TypeError", "load boom", "ERR_LOAD_BOOM")?;
+    check_rejected(engine, bad_json, "SyntaxError", None)
 }
 
 pub(crate) async fn modules_top_level_await_and_rejection<B: EngineBackend>(

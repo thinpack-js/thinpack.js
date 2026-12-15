@@ -24,9 +24,13 @@ pub(crate) enum Registration {
 }
 
 #[derive(Debug)]
-struct RegisteredModule(String, String, bool);
+struct RegisteredModule {
+    specifier: String,
+    source: Option<String>,
+    evaluation_started: bool,
+}
 
-/// Core-owned module source cache keyed by specifier.
+/// Core-owned module cache keyed by specifier.
 #[derive(Debug, Default)]
 pub(crate) struct ModuleRegistry {
     modules: Vec<RegisteredModule>,
@@ -36,34 +40,58 @@ pub(crate) struct ModuleRegistry {
 impl ModuleRegistry {
     pub(crate) fn check_registration(&self, specifier: &str, source: &str) -> Registration {
         if let Some(&id) = self.ids.get(specifier) {
-            return if self.module(id).is_some_and(|module| module.1 == source) {
+            return if self
+                .module(id)
+                .is_some_and(|module| module.source.as_deref() == Some(source))
+            {
                 Registration::Existing(id)
             } else {
                 Registration::Conflicting
             };
         }
+        Registration::New(self.next_id())
+    }
+
+    pub(crate) fn next_id(&self) -> ModuleId {
         let raw_id = u32::try_from(self.modules.len()).expect("module registry exceeded u32 ids");
-        Registration::New(ModuleId(raw_id))
+        ModuleId(raw_id)
     }
 
     pub(crate) fn insert(&mut self, id: ModuleId, specifier: String, source: String) {
+        self.insert_entry(id, specifier, Some(source), false);
+    }
+
+    pub(crate) fn insert_host(&mut self, id: ModuleId, specifier: String) {
+        self.insert_entry(id, specifier, None, true);
+    }
+
+    fn insert_entry(
+        &mut self,
+        id: ModuleId,
+        specifier: String,
+        source: Option<String>,
+        evaluation_started: bool,
+    ) {
         self.ids.insert(specifier.clone(), id);
-        self.modules
-            .push(RegisteredModule(specifier, source, false));
+        self.modules.push(RegisteredModule {
+            specifier,
+            source,
+            evaluation_started,
+        });
     }
 
     pub(crate) fn evaluation(&self, specifier: &str) -> Option<(ModuleId, bool)> {
         let &id = self.ids.get(specifier)?;
-        Some((id, self.module(id)?.2))
+        Some((id, self.module(id)?.evaluation_started))
     }
 
     pub(crate) fn mark_evaluation_started(&mut self, id: ModuleId) {
         let index = usize::try_from(id.0).expect("module id does not fit usize");
-        self.modules[index].2 = true;
+        self.modules[index].evaluation_started = true;
     }
 
     pub(crate) fn specifier(&self, id: ModuleId) -> Option<&str> {
-        self.module(id).map(|module| module.0.as_str())
+        self.module(id).map(|module| module.specifier.as_str())
     }
 
     fn module(&self, id: ModuleId) -> Option<&RegisteredModule> {

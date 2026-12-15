@@ -76,6 +76,7 @@ where
         unhandled_rejections_snapshot_and_cleanup,
         modules_registration_and_evaluation,
         modules_top_level_await_and_rejection,
+        modules_host_loader,
         timers_and_immediates_ordering,
         timers_clear_interval_and_validation,
         timer_and_immediate_ref_unref_liveness,

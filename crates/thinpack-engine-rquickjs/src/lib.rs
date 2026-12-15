@@ -32,6 +32,27 @@
 //!   and loader; relative/absolute/bare specifier normalization rejects escapes above the
 //!   root. Static and dynamic imports evaluate each module once; status updates to
 //!   `Evaluated`/`Rejected(ExceptionInfo)` from observed evaluation promises.
+//! - Host module loading: [`EngineBackend::set_module_loader`] installs a synchronous
+//!   [`thinpack_engine::ModuleLoader`] consulted only for specifiers absent from the
+//!   registered source store (registered sources always win). Resolution normalizes
+//!   registered specifiers first, then calls the loader with raw `(specifier, referrer)`
+//!   and stores an optional `ResolvedModule::source` once for the following load; loading
+//!   calls `loader.load` only when no source was registered or preloaded. The loader can
+//!   call same-realm JavaScript helpers synchronously through
+//!   [`thinpack_engine::ModuleHost::call_global`]; re-entrant resolution or loading from
+//!   inside that call fails cleanly with a `ModuleError` instead of panicking. Loader
+//!   failures become thrown JS exceptions preserving name, message, `code` and `stack`,
+//!   and evaluation status becomes `Rejected(ExceptionInfo)` with those details.
+//! - Formats: `ModuleFormat::JavaScript` declares ECMAScript modules directly;
+//!   `ModuleFormat::Json` wraps the document as
+//!   `export default JSON.parse("<escaped source>")`, so invalid JSON surfaces as a
+//!   `SyntaxError` rejection during evaluation. Import attributes are accepted but not
+//!   validated or forwarded to the host loader; the loader chooses the format from the
+//!   specifier. Loaders are synchronous (no async resolve/load), must be installed before
+//!   evaluating modules that use them, and are simply replaced by a later
+//!   `set_module_loader` call without clearing registered or already loaded sources.
+//!   Entry points outside the registered store evaluate through
+//!   `RuntimeCore::evaluate_host_module` (backed by `Module::import`).
 //! - Node-style `setTimeout`/`setInterval`/`setImmediate` and clear globals support extra
 //!   arguments and handle `ref`/`unref`/`hasRef`/`refresh` (timers). Scheduling metadata
 //!   lives in a Rust timer store while callbacks stay in a JS Map; each callback returns
@@ -91,7 +112,7 @@
 
 #![deny(missing_docs)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -113,8 +134,8 @@ use rquickjs::{
     String as JsString, TypedArray, Value,
 };
 use thinpack_engine::{
-    EngineBackend, EngineError, ExceptionInfo, InstalledOp, ModuleStatus, OpDispatcher, OpError,
-    OpOutcome, OpValue, PromiseId,
+    EngineBackend, EngineError, ExceptionInfo, InstalledOp, ModuleError, ModuleFormat, ModuleHost,
+    ModuleLoader, ModuleSource, ModuleStatus, OpDispatcher, OpError, OpOutcome, OpValue, PromiseId,
 };
 
 const BOOTSTRAP: &str = r#"
@@ -374,23 +395,44 @@ impl RejectionState {
     }
 }
 
-/// Registered module sources, evaluation status and `QuickJS` declaration cache.
+/// Registered and host-loaded module sources, evaluation status and `QuickJS`
+/// declaration cache.
 #[derive(Default)]
 pub(crate) struct ModuleStore {
-    sources: HashMap<String, String>,
+    sources: HashMap<String, ModuleSource>,
     statuses: HashMap<String, ModuleStatus>,
     declared: HashSet<String>,
 }
 
 impl ModuleStore {
     fn register_source(&mut self, specifier: &str, source: &str) {
-        self.sources.insert(specifier.to_owned(), source.to_owned());
+        self.sources
+            .insert(specifier.to_owned(), ModuleSource::javascript(source));
         self.statuses
             .insert(specifier.to_owned(), ModuleStatus::Pending);
     }
 
+    fn store_source_once(&mut self, specifier: &str, source: ModuleSource) {
+        if self.sources.contains_key(specifier) {
+            return;
+        }
+        self.sources.insert(specifier.to_owned(), source);
+        self.statuses
+            .entry(specifier.to_owned())
+            .or_insert(ModuleStatus::Pending);
+    }
+
+    fn store_loaded_source(&mut self, specifier: &str, source: ModuleSource) {
+        self.sources.insert(specifier.to_owned(), source);
+        self.statuses
+            .entry(specifier.to_owned())
+            .or_insert(ModuleStatus::Pending);
+    }
+
     pub(crate) fn source(&self, specifier: &str) -> Option<String> {
-        self.sources.get(specifier).cloned()
+        self.sources
+            .get(specifier)
+            .map(|source| source.code.clone())
     }
 
     fn set_status(&mut self, specifier: &str, status: ModuleStatus) {
@@ -527,16 +569,50 @@ impl TimerStore {
     }
 }
 
-/// Resolves and loads registered module sources into `QuickJS`.
+/// Resolves and loads registered or host-loaded module sources into `QuickJS`.
 #[derive(Clone)]
 struct RegisteredModules {
     modules: Rc<RefCell<ModuleStore>>,
+    loader: Rc<RefCell<Option<Rc<dyn ModuleLoader>>>>,
+    in_host_call: Rc<Cell<bool>>,
+}
+
+impl RegisteredModules {
+    fn host_loader(&self) -> Option<Rc<dyn ModuleLoader>> {
+        self.loader.borrow().clone()
+    }
+}
+
+struct HostCallGuard {
+    active: Rc<Cell<bool>>,
+}
+
+impl HostCallGuard {
+    fn enter(active: &Rc<Cell<bool>>) -> Option<Self> {
+        if active.replace(true) {
+            None
+        } else {
+            Some(Self {
+                active: Rc::clone(active),
+            })
+        }
+    }
+}
+
+impl Drop for HostCallGuard {
+    fn drop(&mut self) {
+        self.active.set(false);
+    }
+}
+
+fn reentrant_module_error() -> ModuleError {
+    ModuleError::generic("re-entrant module resolution or loading is not supported")
 }
 
 impl Resolver for RegisteredModules {
     fn resolve<'js>(
         &mut self,
-        _ctx: &Ctx<'js>,
+        ctx: &Ctx<'js>,
         base: &str,
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
@@ -549,14 +625,28 @@ impl Resolver for RegisteredModules {
             )
         })?;
         if self.modules.borrow().sources.contains_key(&specifier) {
-            Ok(specifier)
-        } else {
-            Err(rquickjs::Error::new_resolving_message(
+            return Ok(specifier);
+        }
+        let Some(loader) = self.host_loader() else {
+            return Err(rquickjs::Error::new_resolving_message(
                 base,
                 name,
                 format!("module `{specifier}` is not registered"),
-            ))
+            ));
+        };
+        let Some(_guard) = HostCallGuard::enter(&self.in_host_call) else {
+            return Err(throw_module_error(ctx, &reentrant_module_error()));
+        };
+        let host = JsModuleHost { ctx };
+        let resolved = loader
+            .resolve(name, base, &host)
+            .map_err(|error| throw_module_error(ctx, &error))?;
+        if let Some(source) = resolved.source {
+            self.modules
+                .borrow_mut()
+                .store_source_once(&resolved.specifier, source);
         }
+        Ok(resolved.specifier)
     }
 }
 
@@ -567,19 +657,149 @@ impl Loader for RegisteredModules {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
-        let source = self
-            .modules
-            .borrow()
-            .sources
-            .get(name)
-            .cloned()
-            .ok_or_else(|| {
-                rquickjs::Error::new_loading_message(name, "module is not registered")
-            })?;
-        let module = Module::declare(ctx.clone(), name, source)?;
+        let stored = self.modules.borrow().sources.get(name).cloned();
+        let source = if let Some(source) = stored {
+            source
+        } else {
+            let Some(loader) = self.host_loader() else {
+                return Err(rquickjs::Error::new_loading_message(
+                    name,
+                    "module is not registered",
+                ));
+            };
+            let Some(_guard) = HostCallGuard::enter(&self.in_host_call) else {
+                return Err(throw_module_error(ctx, &reentrant_module_error()));
+            };
+            let host = JsModuleHost { ctx };
+            let module_source = loader
+                .load(name, &host)
+                .map_err(|error| throw_module_error(ctx, &error))?;
+            self.modules
+                .borrow_mut()
+                .store_loaded_source(name, module_source.clone());
+            module_source
+        };
+        let declaration = declaration_source(&source);
+        let module = Module::declare(ctx.clone(), name, declaration)?;
         self.modules.borrow_mut().declared.insert(name.to_owned());
         Ok(module)
     }
+}
+
+fn declaration_source(source: &ModuleSource) -> String {
+    match source.format {
+        ModuleFormat::JavaScript => source.code.clone(),
+        ModuleFormat::Json => json_module_source(&source.code),
+    }
+}
+
+fn json_module_source(json: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut js = String::with_capacity(json.len() + 48);
+    js.push_str("export default JSON.parse(\"");
+    for ch in json.chars() {
+        match ch {
+            '"' => js.push_str("\\\""),
+            '\\' => js.push_str("\\\\"),
+            '\n' => js.push_str("\\n"),
+            '\r' => js.push_str("\\r"),
+            '\t' => js.push_str("\\t"),
+            '\u{08}' => js.push_str("\\b"),
+            '\u{0c}' => js.push_str("\\f"),
+            '\u{2028}' => js.push_str("\\u2028"),
+            '\u{2029}' => js.push_str("\\u2029"),
+            ch if ch.is_control() => {
+                let _ = write!(js, "\\u{:04x}", u32::from(ch));
+            }
+            ch => js.push(ch),
+        }
+    }
+    js.push_str("\");\n");
+    js
+}
+
+struct JsModuleHost<'a, 'js> {
+    ctx: &'a Ctx<'js>,
+}
+
+impl ModuleHost for JsModuleHost<'_, '_> {
+    fn call_global(&self, name: &str, args: &[&str]) -> Result<String, ModuleError> {
+        let ctx = self.ctx;
+        let value: Value<'_> = ctx
+            .globals()
+            .get(name)
+            .map_err(|error| js_error_to_module_error(ctx, &error))?;
+        if value.is_undefined() {
+            return Err(ModuleError::new(
+                "TypeError",
+                format!("global `{name}` is not defined"),
+            ));
+        }
+        let function = Function::from_value(value).map_err(|_| {
+            ModuleError::new("TypeError", format!("global `{name}` is not a function"))
+        })?;
+        let mut call_args = rquickjs::function::Args::new_unsized(ctx.clone());
+        for argument in args {
+            call_args
+                .push_arg(*argument)
+                .map_err(|error| js_error_to_module_error(ctx, &error))?;
+        }
+        let result: Value<'_> = function
+            .call_arg(call_args)
+            .map_err(|error| js_error_to_module_error(ctx, &error))?;
+        let Some(text) = result.as_string() else {
+            return Err(ModuleError::new(
+                "TypeError",
+                format!("global `{name}` must return a string"),
+            ));
+        };
+        text.to_string().map_err(|error| {
+            ModuleError::generic(format!(
+                "cannot decode string result from global `{name}`: {error}"
+            ))
+        })
+    }
+}
+
+fn js_error_to_module_error(ctx: &Ctx<'_>, error: &rquickjs::Error) -> ModuleError {
+    if matches!(error, rquickjs::Error::Exception) {
+        module_error_from_exception(exception_details(&ctx.catch()))
+    } else {
+        ModuleError::generic(format!("JavaScript call failed: {error}"))
+    }
+}
+
+fn module_error_from_exception(info: ExceptionInfo) -> ModuleError {
+    let mut error = ModuleError::new(info.name, info.message);
+    if let Some(code) = info.code {
+        error = error.with_code(code);
+    }
+    if let Some(stack) = info.stack {
+        error = error.with_stack(stack);
+    }
+    error
+}
+
+fn throw_module_error(ctx: &Ctx<'_>, error: &ModuleError) -> rquickjs::Error {
+    match module_error_to_js(ctx, error) {
+        Ok(value) => ctx.throw(value),
+        Err(error) => error,
+    }
+}
+
+fn module_error_to_js<'js>(ctx: &Ctx<'js>, error: &ModuleError) -> rquickjs::Result<Value<'js>> {
+    let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
+    let value: Value<'js> = make_error.call((error.name.as_str(), error.message.as_str()))?;
+    if let Some(object) = value.as_object() {
+        if let Some(code) = &error.code {
+            object.set("code", code.as_str())?;
+        }
+        if let Some(stack) = &error.stack {
+            object.set("stack", stack.as_str())?;
+        }
+    }
+    Ok(value)
 }
 
 fn is_relative_specifier(specifier: &str) -> bool {
@@ -599,6 +819,20 @@ fn resolve_specifier(base: &str, name: &str) -> Option<String> {
 }
 
 fn normalize_specifier(path: &str) -> Option<String> {
+    let (scheme, path) = match path.split_once("://") {
+        Some((scheme, rest))
+            if scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            (Some(scheme), rest)
+        }
+        _ => (None, path),
+    };
     let absolute = path.starts_with('/');
     let mut segments = Vec::new();
     for segment in path.split('/') {
@@ -611,6 +845,10 @@ fn normalize_specifier(path: &str) -> Option<String> {
         }
     }
     let joined = segments.join("/");
+    if let Some(scheme) = scheme {
+        let slash = if absolute { "/" } else { "" };
+        return Some(format!("{scheme}://{slash}{joined}"));
+    }
     if absolute {
         return Some(format!("/{joined}"));
     }
@@ -627,6 +865,7 @@ pub struct RQuickJsRuntime {
     context: rquickjs::Context,
     unhandled_rejections: Rc<RefCell<RejectionState>>,
     modules: Rc<RefCell<ModuleStore>>,
+    module_loader: Rc<RefCell<Option<Rc<dyn ModuleLoader>>>>,
     timers: Rc<RefCell<TimerStore>>,
     dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
 }
@@ -678,10 +917,13 @@ impl EngineBackend for RQuickJsBackend {
             },
         )));
         let modules = Rc::new(RefCell::new(ModuleStore::default()));
+        let module_loader = Rc::new(RefCell::new(None));
         let timers = Rc::new(RefCell::new(TimerStore::default()));
         let dispatcher = Rc::new(RefCell::new(None));
         let registered = RegisteredModules {
             modules: Rc::clone(&modules),
+            loader: Rc::clone(&module_loader),
+            in_host_call: Rc::new(Cell::new(false)),
         };
         runtime.set_loader(registered.clone(), registered);
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
@@ -700,6 +942,7 @@ impl EngineBackend for RQuickJsBackend {
             context,
             unhandled_rejections,
             modules,
+            module_loader,
             timers,
             dispatcher,
         })
@@ -772,9 +1015,10 @@ impl EngineBackend for RQuickJsBackend {
         specifier: &str,
     ) -> Result<(), Self::Error> {
         let modules = Rc::clone(&runtime.modules);
+        let loader = Rc::clone(&runtime.module_loader);
         runtime
             .context
-            .with(|ctx| evaluate_module_in_ctx(&ctx, &modules, specifier))
+            .with(|ctx| evaluate_module_in_ctx(&ctx, &modules, &loader, specifier))
     }
 
     fn module_status(
@@ -789,6 +1033,15 @@ impl EngineBackend for RQuickJsBackend {
             .get(specifier)
             .cloned()
             .unwrap_or(ModuleStatus::Pending))
+    }
+
+    fn set_module_loader(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        loader: Rc<dyn ModuleLoader>,
+    ) -> Result<(), Self::Error> {
+        *runtime.module_loader.borrow_mut() = Some(loader);
+        Ok(())
     }
 
     fn resolve_promise(
@@ -983,6 +1236,7 @@ fn fire_timer(runtime: &RQuickJsRuntime, id: u32, repeating: bool) -> Result<boo
 fn evaluate_module_in_ctx(
     ctx: &Ctx<'_>,
     modules: &Rc<RefCell<ModuleStore>>,
+    loader: &Rc<RefCell<Option<Rc<dyn ModuleLoader>>>>,
     specifier: &str,
 ) -> Result<(), RQuickJsError> {
     let (source, declared) = {
@@ -992,18 +1246,22 @@ fn evaluate_module_in_ctx(
             store.declared.contains(specifier),
         )
     };
-    let source = source.ok_or_else(|| RQuickJsError::UnknownModule(specifier.to_owned()))?;
+    let loader_installed = loader.borrow().is_some();
+    if source.is_none() && !loader_installed {
+        return Err(RQuickJsError::UnknownModule(specifier.to_owned()));
+    }
     modules
         .borrow_mut()
         .set_status(specifier, ModuleStatus::Pending);
-
-    let evaluated = if declared {
-        Module::import(ctx, specifier)
-    } else {
-        Module::declare(ctx.clone(), specifier, source).and_then(|module| {
-            modules.borrow_mut().declared.insert(specifier.to_owned());
-            module.eval().map(|(_evaluated, promise)| promise)
-        })
+    let evaluated = match source {
+        Some(source) if !declared => {
+            let declaration = declaration_source(&source);
+            Module::declare(ctx.clone(), specifier, declaration).and_then(|module| {
+                modules.borrow_mut().declared.insert(specifier.to_owned());
+                module.eval().map(|(_evaluated, promise)| promise)
+            })
+        }
+        Some(_) | None => Module::import(ctx, specifier),
     };
     let promise = match evaluated {
         Ok(promise) => promise,
@@ -1373,11 +1631,16 @@ fn exception_details(value: &Value<'_>) -> ExceptionInfo {
         .ok()
         .flatten()
         .unwrap_or_else(|| "Error".to_owned());
-    ExceptionInfo::new(
+    let code = exception.get::<_, Option<String>>("code").ok().flatten();
+    let mut info = ExceptionInfo::new(
         name,
         exception.message().unwrap_or_default(),
         exception.stack(),
-    )
+    );
+    if let Some(code) = code {
+        info = info.with_code(code);
+    }
+    info
 }
 
 fn thrown_value_message(value: &Value<'_>) -> String {

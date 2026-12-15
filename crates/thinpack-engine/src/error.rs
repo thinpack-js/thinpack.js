@@ -7,6 +7,8 @@ pub struct ExceptionInfo {
     pub name: String,
     /// Exception message without the name prefix.
     pub message: String,
+    /// Machine-readable `code` own property when the JS exception carries one.
+    pub code: Option<String>,
     /// Engine-formatted stack trace when the engine exposes one.
     pub stack: Option<String>,
 }
@@ -18,8 +20,16 @@ impl ExceptionInfo {
         Self {
             name: name.into(),
             message: message.into(),
+            code: None,
             stack,
         }
+    }
+
+    /// Attaches a machine-readable error code.
+    #[must_use]
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
     }
 }
 

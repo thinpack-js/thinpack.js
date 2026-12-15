@@ -1,8 +1,11 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::Duration;
 
 use thinpack_engine::{
-    CoreError, Extension, LoopExit, ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpOutcome,
-    OpValue, RuntimeCore, Turn,
+    CoreError, Extension, LoopExit, ModuleError, ModuleHost, ModuleLoader, ModuleSource,
+    ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpOutcome, OpValue, ResolvedModule, RuntimeCore,
+    Turn,
 };
 
 use crate::{RQuickJsBackend, RQuickJsError};
@@ -370,6 +373,189 @@ fn converts_non_error_rejection_reasons() {
     assert_eq!(rejections[0].name, "Error");
     assert_eq!(rejections[0].message, "plain reason");
     assert_eq!(rejections[0].stack, None);
+}
+
+struct CountingLoader {
+    resolves: Rc<Cell<u32>>,
+    loads: Rc<Cell<u32>>,
+}
+
+impl ModuleLoader for CountingLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        self.resolves.set(self.resolves.get() + 1);
+        Ok(ResolvedModule::new(specifier))
+    }
+
+    fn load(&self, _specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        self.loads.set(self.loads.get() + 1);
+        Ok(ModuleSource::javascript(""))
+    }
+}
+
+#[test]
+fn reentrant_resolver_and_loader_guards_fail_cleanly() {
+    let resolves = Rc::new(Cell::new(0));
+    let loads = Rc::new(Cell::new(0));
+    let loader: Rc<dyn ModuleLoader> = Rc::new(CountingLoader {
+        resolves: Rc::clone(&resolves),
+        loads: Rc::clone(&loads),
+    });
+    let mut registered = crate::RegisteredModules {
+        modules: Rc::new(RefCell::new(crate::ModuleStore::default())),
+        loader: Rc::new(RefCell::new(Some(loader))),
+        in_host_call: Rc::new(Cell::new(true)),
+    };
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        ctx.eval::<(), _>(
+            r"
+            globalThis.__engineCore = {
+              makeError(name, message) {
+                const error = new Error(message);
+                error.name = name;
+                return error;
+              },
+            };
+            ",
+        )
+        .expect("minimal helper");
+        let resolve_error = <crate::RegisteredModules as rquickjs::loader::Resolver>::resolve(
+            &mut registered,
+            &ctx,
+            "",
+            "nested.js",
+            None,
+        )
+        .expect_err("reentrant resolve must fail");
+        assert!(matches!(resolve_error, rquickjs::Error::Exception));
+        let thrown = ctx.catch();
+        let message = thrown
+            .as_exception()
+            .and_then(rquickjs::Exception::message)
+            .unwrap_or_default();
+        assert_eq!(
+            message,
+            "re-entrant module resolution or loading is not supported"
+        );
+        let load_error = <crate::RegisteredModules as rquickjs::loader::Loader>::load(
+            &mut registered,
+            &ctx,
+            "nested.js",
+            None,
+        )
+        .expect_err("reentrant load must fail");
+        assert!(matches!(load_error, rquickjs::Error::Exception));
+        let _ = ctx.catch();
+    });
+    assert_eq!(resolves.get(), 0);
+    assert_eq!(loads.get(), 0);
+}
+
+struct HostCallErrorLoader {
+    bridge_error: Rc<RefCell<Option<ModuleError>>>,
+}
+
+impl ModuleLoader for HostCallErrorLoader {
+    fn resolve(
+        &self,
+        _specifier: &str,
+        _referrer: &str,
+        host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        let result = host.call_global("__thinpack_test_throw__", &[]);
+        match result {
+            Ok(text) => Ok(ResolvedModule::new(text)),
+            Err(error) => {
+                *self.bridge_error.borrow_mut() = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        Ok(ModuleSource::javascript(format!(
+            "export const name = {specifier:?};"
+        )))
+    }
+}
+
+#[tokio::test]
+async fn host_global_call_errors_preserve_js_exception_fields() {
+    let mut core = test_core(Extension::new("bridge"));
+    core.evaluate(
+        r#"
+        globalThis.__thinpack_test_throw__ = () => {
+          const error = new RangeError("hook boom");
+          error.code = "ERR_HOOK_BOOM";
+          throw error;
+        };
+        0
+        "#,
+    )
+    .expect("install throwing helper");
+    let bridge_error = Rc::new(RefCell::new(None));
+    core.set_module_loader(Rc::new(HostCallErrorLoader {
+        bridge_error: Rc::clone(&bridge_error),
+    }))
+    .expect("set loader");
+    let id = core
+        .evaluate_host_module("host/bridge.js")
+        .expect("host evaluation");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    let bridge_error = bridge_error.borrow().clone().expect("host call failure");
+    assert_eq!(bridge_error.name, "RangeError");
+    assert_eq!(bridge_error.message, "hook boom");
+    assert_eq!(bridge_error.code.as_deref(), Some("ERR_HOOK_BOOM"));
+    let ModuleStatus::Rejected(exception) = core.module_status(id).expect("status") else {
+        panic!("expected rejected module");
+    };
+    assert_eq!(exception.name, "RangeError");
+    assert_eq!(exception.message, "hook boom");
+    assert_eq!(exception.code.as_deref(), Some("ERR_HOOK_BOOM"));
+    assert!(
+        bridge_error
+            .stack
+            .as_deref()
+            .is_some_and(|stack| !stack.is_empty()),
+        "host exception stack: {:?}",
+        bridge_error.stack
+    );
+    assert_eq!(exception.stack, bridge_error.stack);
+    assert_eq!(
+        core.evaluate("typeof __thinpack_test_throw__")
+            .expect("usable"),
+        OpValue::Text("function".to_owned())
+    );
+}
+
+#[test]
+fn resolves_registered_file_url_relative_imports() {
+    let mut core = test_core(Extension::new("urls"));
+    core.register_module("file:///app/dep.js", "export const value = 'url-dep';")
+        .expect("register url dependency");
+    let main = core
+        .register_module(
+            "file:///app/main.js",
+            r#"
+            import { value } from "./dep.js";
+            globalThis.urlModuleValue = value;
+            export const result = value;
+            "#,
+        )
+        .expect("register url main");
+    core.evaluate_module("file:///app/main.js")
+        .expect("evaluate url main");
+    assert_eq!(
+        core.evaluate_module("file:///app/main.js").expect("cached"),
+        main
+    );
+    assert_eq!(eval_text(&mut core, "globalThis.urlModuleValue"), "url-dep");
 }
 
 #[tokio::test]

@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use crate::OpValue::{Array, ArrayBuffer, BigInt, Bool, Bytes, Null, Number, Object, Text, Void};
 use crate::{
     CoreError, DispatchError, EngineBackend, EngineError, ExceptionInfo, Extension, InstalledOp,
-    LoopExit, ModuleId, ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpMode, OpOutcome, OpState,
-    OpValue, PromiseId, ResourceId, ResourceTable, RuntimeCore, Turn,
+    LoopExit, ModuleError, ModuleId, ModuleLoader, ModuleSource, ModuleStatus, OpDecl, OpError,
+    OpFuture, OpId, OpMode, OpOutcome, OpState, OpValue, PromiseId, ResolvedModule, ResourceId,
+    ResourceTable, RuntimeCore, Turn,
 };
 
 type MockCore = RuntimeCore<MockBackend>;
@@ -56,6 +57,7 @@ struct MockRuntime {
     module_registrations: Vec<(String, String)>,
     module_evaluations: Vec<String>,
     module_statuses: HashMap<String, ModuleStatus>,
+    module_loader_installed: bool,
     module_error: Option<MockError>,
     install_failure: Option<(usize, MockError)>,
     timers: Vec<MockTimer>,
@@ -127,6 +129,10 @@ impl EngineBackend for MockBackend {
     fn module_status(&mut self, runtime: &mut Self::Runtime, specifier: &str) -> Result<ModuleStatus, Self::Error> {
         injected_error(&mut runtime.module_error)?;
         Ok(runtime.module_statuses.get(specifier).cloned().unwrap_or(ModuleStatus::Pending))
+    }
+    fn set_module_loader(&mut self, runtime: &mut Self::Runtime, _loader: Rc<dyn crate::ModuleLoader>) -> Result<(), Self::Error> {
+        runtime.module_loader_installed = true;
+        Ok(())
     }
     fn resolve_promise(&mut self, runtime: &mut Self::Runtime, promise: PromiseId, value: OpValue) -> Result<(), Self::Error> {
         runtime.resolutions.push((promise, value));
@@ -621,6 +627,87 @@ async fn unrefed_due_timer_runs_while_promise_waits_and_settles_race() {
     assert_eq!(core.runtime().callback_events, Vec::<&str>::new());
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
     assert_eq!(core.runtime().callback_events, ["later"]);
+}
+
+struct MockModuleLoader;
+
+impl ModuleLoader for MockModuleLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        _host: &dyn crate::ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        Ok(ResolvedModule::new(specifier))
+    }
+
+    fn load(
+        &self,
+        _specifier: &str,
+        _host: &dyn crate::ModuleHost,
+    ) -> Result<ModuleSource, ModuleError> {
+        Ok(ModuleSource::javascript(""))
+    }
+}
+
+#[test]
+fn host_module_evaluation_is_cached_and_conflicts_with_registration() {
+    let mut core = test_core();
+    core.set_module_loader(Rc::new(MockModuleLoader))
+        .expect("set loader");
+    assert!(core.runtime().module_loader_installed);
+    let id = core
+        .evaluate_host_module("host/main.js")
+        .expect("host eval");
+    assert_eq!(id, ModuleId(0));
+    assert_eq!(core.runtime().module_evaluations, ["host/main.js"]);
+    assert_eq!(
+        core.evaluate_host_module("host/main.js")
+            .expect("cached host id"),
+        id
+    );
+    assert_eq!(core.runtime().module_evaluations.len(), 1);
+    core.runtime_mut().module_statuses.insert(
+        "host/main.js".into(),
+        ModuleStatus::Rejected(ExceptionInfo::new("Error", "boom", None)),
+    );
+    assert_eq!(
+        core.evaluate_host_module("host/main.js")
+            .expect("rejected host module stays cached"),
+        id
+    );
+    assert_eq!(core.runtime().module_evaluations.len(), 1);
+    let conflict = core
+        .register_module("host/main.js", "export default 1;")
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        CoreError::ConflictingModuleSource(specifier) if specifier == "host/main.js"
+    ));
+    let unknown = core.evaluate_module("host/other.js").unwrap_err();
+    assert!(matches!(
+        unknown,
+        CoreError::UnknownModuleSpecifier(specifier) if specifier == "host/other.js"
+    ));
+
+    core.runtime_mut().module_error = Some(MockError("host eval failed", None));
+    let error = core.evaluate_host_module("host/fail.js").unwrap_err();
+    assert!(is_backend_error(&error, "host eval failed"));
+    assert!(matches!(
+        core.module_status(ModuleId(1)),
+        Err(CoreError::UnknownModule(ModuleId(1)))
+    ));
+
+    let registered = core.register_module("app/main.js", "v1").expect("register");
+    assert_eq!(
+        core.evaluate_host_module("app/main.js")
+            .expect("registered path"),
+        registered
+    );
+    assert_eq!(
+        core.runtime().module_evaluations,
+        ["host/main.js", "app/main.js"]
+    );
 }
 
 #[test]
