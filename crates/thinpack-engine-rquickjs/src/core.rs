@@ -143,10 +143,11 @@ const CORE_FACADE: &str = r#"
     engineCore.unregisterTimerCallback(id);
     engineCore.clearTimer(id);
   };
-  const immediateRefCount = (_increase) => {
-    for (const [id, immediate] of activeImmediates) {
-      engineCore.setTimerRef(id, immediate[kRefed] === true);
-    }
+  const immediateRefCount = (_increase, immediate) => {
+    if (immediate === null || immediate === undefined) return;
+    const id = timerIdOf(immediate);
+    if (id === null || !activeImmediates.has(id)) return;
+    engineCore.setTimerRef(id, immediate[kRefed] === true);
   };
   const setRejectionHandler = (name, handler) => {
     if (handler === null || handler === undefined) return null;

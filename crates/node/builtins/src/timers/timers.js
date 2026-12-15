@@ -90,14 +90,14 @@
     ref() {
       if (!this._destroyed && !this[core.kRefed]) {
         this[core.kRefed] = true;
-        core.immediateRefCount(true);
+        core.immediateRefCount(true, this);
       }
       return this;
     }
     unref() {
       if (!this._destroyed && this[core.kRefed]) {
         this[core.kRefed] = false;
-        core.immediateRefCount(false);
+        core.immediateRefCount(false, this);
       }
       return this;
     }

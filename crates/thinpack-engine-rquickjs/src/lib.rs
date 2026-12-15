@@ -170,7 +170,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -562,6 +562,11 @@ struct TimerEntry {
 struct TimerStore {
     next_id: u32,
     timers: HashMap<u32, TimerEntry>,
+    /// Deadlines ordered by `(due, id)` to keep lookup and expiry O(log N).
+    due_order: BTreeSet<(Instant, u32)>,
+    /// Number of active timer/immediate entries currently refed for loop liveness.
+    refed_count: usize,
+    /// FIFO immediate queue; cleared entries are skipped lazily in `take_immediate`.
     immediates: VecDeque<u32>,
 }
 
@@ -579,6 +584,12 @@ impl TimerStore {
             }
             TimerKind::Immediate => (Duration::ZERO, None),
         };
+        if let Some(due) = due {
+            self.due_order.insert((due, id));
+        }
+        if refed {
+            self.refed_count += 1;
+        }
         self.timers.insert(
             id,
             TimerEntry {
@@ -598,8 +609,11 @@ impl TimerStore {
         let Some(entry) = self.timers.remove(&id) else {
             return false;
         };
-        if entry.kind == TimerKind::Immediate {
-            self.immediates.retain(|queued| *queued != id);
+        if let Some(due) = entry.due {
+            self.due_order.remove(&(due, id));
+        }
+        if entry.refed {
+            self.refed_count -= 1;
         }
         true
     }
@@ -608,7 +622,14 @@ impl TimerStore {
         let Some(entry) = self.timers.get_mut(&id) else {
             return false;
         };
-        entry.refed = refed;
+        if entry.refed != refed {
+            entry.refed = refed;
+            if refed {
+                self.refed_count += 1;
+            } else {
+                self.refed_count -= 1;
+            }
+        }
         true
     }
 
@@ -623,34 +644,45 @@ impl TimerStore {
         if entry.kind == TimerKind::Immediate {
             return false;
         }
-        entry.due = Some(Instant::now() + entry.delay);
+        let previous = entry.due.replace(Instant::now() + entry.delay);
+        if let Some(previous) = previous {
+            self.due_order.remove(&(previous, id));
+        }
+        let due = entry.due.expect("refreshed timer has a deadline");
+        self.due_order.insert((due, id));
         true
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.timers.values().filter_map(|entry| entry.due).min()
+        self.due_order.first().map(|(due, _)| *due)
     }
 
-    fn has_refed(&self) -> bool {
-        self.timers.values().any(|entry| entry.refed)
+    const fn has_refed(&self) -> bool {
+        self.refed_count != 0
     }
 
     fn take_due_timer(&mut self, now: Instant) -> Option<(u32, bool)> {
-        let id = self
-            .timers
-            .iter()
-            .filter_map(|(id, entry)| {
-                let due = entry.due?;
-                (due <= now).then_some((*id, due))
-            })
-            .min_by_key(|(id, due)| (*due, *id))
-            .map(|(id, _)| id)?;
-        if self.timers.get(&id)?.kind == TimerKind::Interval {
+        let &(due, id) = self.due_order.first()?;
+        if due > now {
+            return None;
+        }
+        self.due_order.remove(&(due, id));
+        let (kind, refed) = {
+            let entry = self.timers.get(&id)?;
+            (entry.kind, entry.refed)
+        };
+        if kind == TimerKind::Interval {
+            let delay = self.timers.get(&id)?.delay;
+            let next_due = Instant::now().max(now) + delay;
             let entry = self.timers.get_mut(&id)?;
-            entry.due = Some(Instant::now().max(now) + entry.delay);
+            entry.due = Some(next_due);
+            self.due_order.insert((next_due, id));
             Some((id, true))
         } else {
-            self.timers.remove(&id);
+            self.timers.remove(&id)?;
+            if refed {
+                self.refed_count -= 1;
+            }
             Some((id, false))
         }
     }
@@ -662,7 +694,11 @@ impl TimerStore {
                 .get(&id)
                 .is_some_and(|entry| entry.kind == TimerKind::Immediate)
             {
-                self.timers.remove(&id);
+                if let Some(entry) = self.timers.remove(&id)
+                    && entry.refed
+                {
+                    self.refed_count -= 1;
+                }
                 return Some(id);
             }
         }
