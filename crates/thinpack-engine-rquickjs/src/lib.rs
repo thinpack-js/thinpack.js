@@ -12,11 +12,14 @@
 //!   string) map directly to [`OpValue`]. `Uint8Array` maps to [`OpValue::Bytes`];
 //!   `ArrayBuffer` and all `ArrayBuffer` views (`DataView`, clamped/other typed arrays)
 //!   map to copied bytes of [`OpValue::ArrayBuffer`], preserving view offset/length.
-//!   Other values are unsupported and throw `TypeError` or report
+//!   Arrays map to [`OpValue::Array`] and plain objects map to [`OpValue::Object`]
+//!   with their own enumerable string properties in insertion order. Functions,
+//!   symbols and other values are unsupported and throw `TypeError` or report
 //!   [`RQuickJsError::UnsupportedValue`].
 //! - [`OpValue`] converts back to `undefined`, `null`, booleans, numbers, bigints parsed
 //!   by JS `BigInt` (malformed strings surface as `SyntaxError`), strings, `Uint8Array`,
-//!   `ArrayBuffer` and JS errors preserving name/message. Values are copied across.
+//!   `ArrayBuffer`, arrays, plain objects and JS errors preserving name/message. Values
+//!   are copied across.
 //! - Script, op and job exceptions surface as [`RQuickJsError::JsException`] carrying
 //!   [`ExceptionInfo`] (name, message, stack when available); later-handled promise
 //!   rejections are removed from [`EngineBackend::unhandled_rejections`] snapshots.
@@ -53,10 +56,11 @@ mod tests;
 use rquickjs::function::Rest;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
+use rquickjs::object::Property;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    ArrayBuffer, Ctx, Exception, Function, Module, Object, Promise, Runtime, String as JsString,
-    TypedArray, Value,
+    Array, ArrayBuffer, Ctx, Exception, Filter, Function, Module, Object, Promise, Runtime,
+    String as JsString, TypedArray, Value,
 };
 use thinpack_engine::{
     EngineBackend, EngineError, ExceptionInfo, InstalledOp, ModuleStatus, OpDispatcher, OpError,
@@ -1097,6 +1101,14 @@ fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
         let ctx = value.ctx().clone();
         return Ok(OpValue::BigInt(big_int_to_string(&ctx, value)?));
     }
+    if value.is_function() || value.is_constructor() {
+        return Err(ConversionError::Unsupported(format!(
+            "unsupported JavaScript value of type `{}`; expected undefined, null, \
+             boolean, number, bigint, string, Uint8Array, ArrayBuffer, ArrayBuffer view, \
+             array or plain object",
+            describe_value_type(&value)
+        )));
+    }
     if let Some(object) = value.as_object() {
         if object.is_array_buffer() {
             let buffer = object.as_array_buffer().expect("array buffer checked");
@@ -1127,13 +1139,35 @@ fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
                     ConversionError::Unsupported("detached ArrayBuffer view".to_owned())
                 });
         }
+        if let Some(array) = value.as_array() {
+            let mut items = Vec::with_capacity(array.len());
+            for item in array.iter::<Value<'_>>() {
+                items.push(js_value_to_op_value(item?)?);
+            }
+            return Ok(OpValue::Array(items));
+        }
+        if is_plain_object(object) {
+            let mut entries = Vec::new();
+            for property in object.own_props::<String, Value<'_>>(Filter::default()) {
+                let (key, item) = property?;
+                entries.push((key, js_value_to_op_value(item)?));
+            }
+            return Ok(OpValue::Object(entries));
+        }
     }
 
     Err(ConversionError::Unsupported(format!(
         "unsupported JavaScript value of type `{}`; expected undefined, null, \
-         boolean, number, bigint, string, Uint8Array, ArrayBuffer or an ArrayBuffer view",
+         boolean, number, bigint, string, Uint8Array, ArrayBuffer, ArrayBuffer view, \
+         array or plain object",
         describe_value_type(&value)
     )))
+}
+
+fn is_plain_object(object: &Object<'_>) -> bool {
+    object
+        .get_prototype()
+        .is_none_or(|prototype| prototype.get_prototype().is_none())
 }
 
 fn argument_error_to_js(ctx: &Ctx<'_>, error: ConversionError) -> rquickjs::Error {
@@ -1153,6 +1187,24 @@ fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<Value
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), &text)?.into_value()),
         OpValue::Bytes(bytes) => Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes)?.into_value()),
         OpValue::ArrayBuffer(bytes) => Ok(ArrayBuffer::new_copy(ctx.clone(), bytes)?.into_value()),
+        OpValue::Array(items) => {
+            let array = Array::new(ctx.clone())?;
+            for (index, item) in items.into_iter().enumerate() {
+                array.set(index, op_value_to_js(ctx, item)?)?;
+            }
+            Ok(array.into_value())
+        }
+        OpValue::Object(entries) => {
+            let object = Object::new(ctx.clone())?;
+            for (key, item) in entries {
+                let item = op_value_to_js(ctx, item)?;
+                object.prop(
+                    key.as_str(),
+                    Property::from(item).writable().enumerable().configurable(),
+                )?;
+            }
+            Ok(object.into_value())
+        }
         OpValue::Error(error) => make_js_error(ctx, &error),
     }
 }

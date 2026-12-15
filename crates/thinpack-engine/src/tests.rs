@@ -4,7 +4,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::OpValue::{ArrayBuffer, BigInt, Bool, Bytes, Null, Number, Text, Void};
+use crate::OpValue::{Array, ArrayBuffer, BigInt, Bool, Bytes, Null, Number, Object, Text, Void};
 use crate::{
     CoreError, DispatchError, EngineBackend, EngineError, ExceptionInfo, Extension, InstalledOp,
     LoopExit, ModuleId, ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpMode, OpOutcome, OpState,
@@ -743,6 +743,14 @@ fn carries_value_and_error_variants() {
         Text("hello".into()),
         Bytes(vec![1, 2]),
         ArrayBuffer(vec![3, 4]),
+        Array(vec![Number(1.0), Text("two".into()), Null]),
+        Object(vec![
+            ("answer".into(), Number(42.0)),
+            (
+                "items".into(),
+                Array(vec![Text("a".into()), Object(Vec::new())]),
+            ),
+        ]),
     ];
     for value in values {
         let result = core.invoke(echo, vec![value.clone()]).expect("echo");

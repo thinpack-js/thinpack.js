@@ -2,6 +2,99 @@ use thinpack_engine::{EngineBackend, Extension, OpDecl, OpError, OpOutcome, OpVa
 
 use crate::support::{CaseResult, Engine, echo_value, ensure_eq, sync_fail};
 
+fn normalize(value: &OpValue) -> OpValue {
+    match value {
+        OpValue::Array(items) => OpValue::Array(items.iter().map(normalize).collect()),
+        OpValue::Object(entries) => {
+            let mut normalized: Vec<_> = entries
+                .iter()
+                .map(|(key, value)| (key.clone(), normalize(value)))
+                .collect();
+            normalized.sort_by(|left, right| left.0.cmp(&right.0));
+            OpValue::Object(normalized)
+        }
+        other => other.clone(),
+    }
+}
+
+fn eval_structured<B: EngineBackend>(
+    engine: &mut Engine<B>,
+    source: &str,
+    expected: &OpValue,
+) -> CaseResult {
+    let actual = engine.eval(source)?;
+    ensure_eq!(
+        normalize(&actual),
+        normalize(expected),
+        "structured value for `{source}`"
+    );
+    Ok(())
+}
+
+fn structured_value_round_trips<B: EngineBackend>(engine: &mut Engine<B>) -> CaseResult {
+    let values = [
+        OpValue::Array(vec![
+            OpValue::Number(1.0),
+            OpValue::Text("two".into()),
+            OpValue::Null,
+        ]),
+        OpValue::Object(vec![
+            ("answer".into(), OpValue::Number(42.0)),
+            (
+                "items".into(),
+                OpValue::Array(vec![OpValue::Text("a".into()), OpValue::Object(vec![])]),
+            ),
+        ]),
+    ];
+    for value in &values {
+        let outcome = engine.invoke("echo", vec![value.clone()])?;
+        ensure_eq!(
+            outcome,
+            OpOutcome::Value(value.clone()),
+            "host structured echo round trip"
+        );
+    }
+    for (source, expected) in [
+        (
+            "[1, 'two', null]",
+            OpValue::Array(vec![
+                OpValue::Number(1.0),
+                OpValue::Text("two".into()),
+                OpValue::Null,
+            ]),
+        ),
+        (
+            "({ answer: 42, items: ['a', {}] })",
+            OpValue::Object(vec![
+                ("answer".into(), OpValue::Number(42.0)),
+                (
+                    "items".into(),
+                    OpValue::Array(vec![OpValue::Text("a".into()), OpValue::Object(vec![])]),
+                ),
+            ]),
+        ),
+    ] {
+        eval_structured(engine, source, &expected)?;
+    }
+    engine.text_is(
+        r#"
+        (() => {
+          const echo = __thinpack.ops.echo;
+          const array = echo([1, "two", { nested: true }]);
+          const object = echo({ answer: 42, items: ["a", {}] });
+          const checks = [
+            Array.isArray(array) && array.length === 3 && array[1] === "two",
+            typeof object === "object" && !Array.isArray(object) &&
+              Object.keys(object).join(",") === "answer,items" &&
+              object.answer === 42 && object.items[0] === "a",
+          ];
+          return checks.join("|");
+        })()
+        "#,
+        "true|true",
+    )
+}
+
 pub(crate) async fn value_round_trips_and_error_mapping<B: EngineBackend>(
     backend: B,
 ) -> CaseResult {
@@ -77,6 +170,7 @@ pub(crate) async fn value_round_trips_and_error_mapping<B: EngineBackend>(
         OpOutcome::Value(OpValue::Error(OpError::named("TypeError", "bad sync"))),
         "host op error"
     );
+    structured_value_round_trips(&mut engine)?;
     engine.idle().await?;
     Ok(())
 }

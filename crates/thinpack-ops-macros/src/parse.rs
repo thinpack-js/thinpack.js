@@ -21,10 +21,19 @@ pub(crate) enum ValueKind {
     Slice,
     Vec,
     Boxed,
+    JsBuffer,
+    Serde,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ReturnKind {
+    #[default]
+    Value,
+    BigInt,
+    Serde,
 }
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ReturnValue {
-    pub(crate) bigint: bool,
+    pub(crate) kind: ReturnKind,
     pub(crate) optional: bool,
     pub(crate) fallible: bool,
 }
@@ -32,6 +41,7 @@ pub(crate) struct ReturnValue {
 pub(crate) struct ParsedValue {
     pub(crate) kind: ValueKind,
     pub(crate) optional: bool,
+    pub(crate) serde_type: Option<Box<Type>>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StateKind {
@@ -241,8 +251,13 @@ fn parse_output(func: &ItemFn, return_attr: Option<ValueAttr>) -> syn::Result<Re
         return unit_return(return_attr, fallible);
     }
     let parsed = classify_base(current, return_attr, true)?;
+    let kind = match &parsed.kind {
+        ValueKind::Number { bigint: true, .. } => ReturnKind::BigInt,
+        ValueKind::Serde => ReturnKind::Serde,
+        _ => ReturnKind::Value,
+    };
     Ok(ReturnValue {
-        bigint: matches!(&parsed.kind, ValueKind::Number { bigint: true, .. }),
+        kind,
         optional,
         fallible,
     })
@@ -286,7 +301,6 @@ fn parse_attrs(
             .map(|s| s.ident.to_string())
             .as_deref()
         {
-            Some("serde") => return Err(Error::new(attr.span(), "`serde` objects unsupported")),
             Some("op2") => return Err(Error::new(attr.span(), "duplicate `#[op2]`")),
             _ if on_item => passthrough.push(attr.clone()),
             Some("allow" | "expect" | "warn" | "deny" | "forbid" | "doc") => {}
@@ -322,6 +336,7 @@ fn parse_value_attr(attr: &Attribute) -> syn::Result<Option<ValueAttr>> {
         "number" => "number",
         "bigint" => "bigint",
         "buffer" => "buffer",
+        "serde" => "serde",
         "arraybuffer" => return fail(attr.span(), "`arraybuffer` unsupported; use `#[buffer]`"),
         _ => return Ok(None),
     };
@@ -438,6 +453,7 @@ const fn required(kind: ValueKind) -> ParsedValue {
     ParsedValue {
         kind,
         optional: false,
+        serde_type: None,
     }
 }
 
@@ -451,6 +467,9 @@ fn classify_value(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::R
         Some(inner) => {
             let mut value = classify_base(inner, attr, is_return)?;
             value.optional = true;
+            if value.kind == ValueKind::Serde {
+                value.serde_type = Some(Box::new(ty.clone()));
+            }
             Ok(value)
         }
         None => classify_base(ty, attr, is_return),
@@ -468,6 +487,18 @@ fn classify_base(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Re
     }
     if is_unit_type(ty) {
         return fail(span, format!("unit `()` invalid as {}", role(is_return)));
+    }
+    if let Some(value_attr) = attr
+        && value_attr.name == "serde"
+    {
+        if matches!(ty, Type::Reference(_)) {
+            return fail(span, "`#[serde]` does not support reference types");
+        }
+        return Ok(ParsedValue {
+            kind: ValueKind::Serde,
+            optional: false,
+            serde_type: Some(Box::new(ty.clone())),
+        });
     }
     if let Type::Reference(reference) = ty {
         return classify_reference(reference, ty, attr, is_return);
@@ -528,6 +559,10 @@ fn classify_base(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Re
             }
             validate_buffer_attr(attr, true, is_return, span)?;
             ValueKind::Boxed
+        }
+        "JsBuffer" => {
+            validate_js_buffer_attr(attr, span)?;
+            ValueKind::JsBuffer
         }
         "ArrayBuffer" | "SharedArrayBuffer" => {
             return fail(span, "shared/raw ArrayBuffer unsupported; use `#[buffer]`");
@@ -610,6 +645,13 @@ fn validate_buffer_attr(
         _ => Ok(()),
     }
 }
+fn validate_js_buffer_attr(attr: Option<ValueAttr>, span: Span) -> syn::Result<()> {
+    match attr {
+        None => fail(span, "`JsBuffer` needs `#[buffer]`"),
+        Some(attr) if attr.name == "buffer" => Ok(()),
+        Some(attr) => Err(invalid_attr(attr, "JsBuffer")),
+    }
+}
 fn is_u8(ty: &Type) -> bool {
     last_segment(ty).is_some_and(|segment| {
         segment.ident == "u8" && matches!(segment.arguments, PathArguments::None)
@@ -625,7 +667,7 @@ fn unsupported_type(ty: &Type, is_return: bool) -> Error {
     Error::new(
         ty.span(),
         format!(
-            "unsupported op {} type `{}`; use scalars, `#[string]`, `#[bigint]`, or `#[buffer]`",
+            "unsupported op {} type `{}`; use scalars, `#[string]`, `#[bigint]`, `#[buffer]`, or `#[serde]`",
             role(is_return),
             ty.to_token_stream()
         ),
@@ -641,6 +683,40 @@ mod tests {
         let item: ItemFn = syn::parse_str(source).expect("item");
         parse_op(attr_tokens, quote!(#item))
     }
+    #[test]
+    fn parses_serde_and_jsbuffer_shapes() {
+        let parsed = parse_with(
+            "",
+            "fn op(#[serde] value: Payload, #[buffer] data: Option<JsBuffer>) {}",
+        )
+        .expect("serde/JsBuffer args");
+        assert!(
+            matches!(&parsed.inputs[0], OpInput::Value(value) if value.kind == ValueKind::Serde && value.serde_type.is_some())
+        );
+        assert!(
+            matches!(&parsed.inputs[1], OpInput::Value(value) if value.kind == ValueKind::JsBuffer && value.optional)
+        );
+        let parsed = parse_with(
+            "",
+            "#[serde] fn op(#[serde] value: Payload) -> Result<Payload, JsErrorBox> { todo!() }",
+        )
+        .expect("serde return");
+        assert_eq!(parsed.return_value.kind, ReturnKind::Serde);
+        assert!(parsed.return_value.fallible);
+        let parsed =
+            parse_with("", "#[serde] fn op() -> Mode { todo!() }").expect("plain serde return");
+        assert_eq!(parsed.return_value.kind, ReturnKind::Serde);
+        assert!(!parsed.return_value.fallible);
+        let parsed = parse_with(
+            "",
+            "#[buffer] fn op(#[buffer] data: JsBuffer) -> Option<JsBuffer> { todo!() }",
+        )
+        .expect("JsBuffer returns");
+        assert!(
+            matches!(&parsed.inputs[0], OpInput::Value(value) if value.kind == ValueKind::JsBuffer)
+        );
+    }
+
     #[test]
     fn parses_modes_and_rejects_invalid_shapes() {
         let mode = |attrs: &str, source: &str| parse_with(attrs, source).expect("ok").async_kind;
@@ -659,7 +735,7 @@ mod tests {
             ("", "async fn op(state: &mut OpState) {}", "OpState"),
             ("", "fn op(a: &OpState, b: &mut OpState) {}", "at most one"),
             ("", "fn op(v: v8::Local<'_, v8::Value>) {}", "V8 handle"),
-            ("", "fn op(#[serde] v: Key) {}", "serde"),
+            ("", "fn op(#[serde] v: &str) {}", "reference"),
             ("", "fn op(#[buffer] v: &mut [u8]) {}", "mutable buffers"),
             ("", "fn op(v: SharedArrayBuffer) {}", "ArrayBuffer"),
             ("", "fn op(v: Promise) {}", "promise"),
@@ -678,6 +754,8 @@ mod tests {
             ("", "fn op(#[bigint] v: u32) {}", "#[bigint]"),
             ("", "fn op(#[smi] v: f64) {}", "integer"),
             ("", "fn op(v: Result<u32, OpError>) {}", "return type"),
+            ("", "#[serde] fn op() {}", "unit return"),
+            ("", "fn op(v: JsBuffer) {}", "#[buffer]"),
         ] {
             let message = parse_with(attrs, source).expect_err("error").to_string();
             assert!(message.contains(needle), "`{source}`: {message}");

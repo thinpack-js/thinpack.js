@@ -8,7 +8,11 @@ pub struct OpId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PromiseId(pub u32);
 
-/// Engine-neutral op value; a small result envelope, not a portable object model.
+/// Engine-neutral structured op value crossing the host/JavaScript boundary.
+///
+/// Objects preserve property insertion order as `(name, value)` pairs; arrays preserve
+/// element order. Values are copied across the boundary, and unsupported JavaScript
+/// values are rejected rather than coerced.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpValue {
     /// JavaScript `undefined`.
@@ -27,6 +31,10 @@ pub enum OpValue {
     Bytes(Vec<u8>),
     /// Copied `ArrayBuffer` bytes, distinct from [`Bytes`](Self::Bytes).
     ArrayBuffer(Vec<u8>),
+    /// JavaScript array; elements preserve their order.
+    Array(Vec<Self>),
+    /// Plain JavaScript object as ordered own enumerable string properties.
+    Object(Vec<(String, Self)>),
     /// Error thrown or rejected by an op.
     Error(OpError),
 }

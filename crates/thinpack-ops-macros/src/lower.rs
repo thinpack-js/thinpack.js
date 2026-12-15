@@ -3,7 +3,7 @@
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 
-use crate::parse::{AsyncKind, OpInput, ParsedOp, ParsedValue, StateKind, ValueKind};
+use crate::parse::{AsyncKind, OpInput, ParsedOp, ParsedValue, ReturnKind, StateKind, ValueKind};
 
 pub(crate) fn lower(parsed: &ParsedOp) -> TokenStream {
     let ident = &parsed.name;
@@ -136,6 +136,10 @@ fn convert_argument(
     args: &TokenStream,
 ) -> TokenStream {
     let raw = quote!(::thinpack_ops::arg_value(#args, #index));
+    if matches!(value.kind, ValueKind::Serde) {
+        let target = type_tokens(value);
+        return quote!(let #local: #target = ::thinpack_ops::from_serde::<#target>(#raw)?;);
+    }
     if let ValueKind::Number { name, bigint: true } = &value.kind {
         let ty = Ident::new(name, Span::call_site());
         return if value.optional {
@@ -153,6 +157,10 @@ fn convert_argument(
     quote!(let #local: #target = ::thinpack_ops::FromOpValue::from_op_value(#raw)?;)
 }
 fn type_tokens(value: &ParsedValue) -> TokenStream {
+    if matches!(value.kind, ValueKind::Serde) {
+        let ty = value.serde_type.as_deref().expect("serde type captured");
+        return quote!(#ty);
+    }
     let inner = match &value.kind {
         ValueKind::Bool => quote!(bool),
         ValueKind::Number { name, .. } => {
@@ -164,6 +172,8 @@ fn type_tokens(value: &ParsedValue) -> TokenStream {
         ValueKind::Slice => quote!(&[u8]),
         ValueKind::Vec => quote!(::std::vec::Vec<u8>),
         ValueKind::Boxed => quote!(::std::boxed::Box<[u8]>),
+        ValueKind::JsBuffer => quote!(::thinpack_ops::JsBuffer),
+        ValueKind::Serde => unreachable!("serde handled above"),
     };
     if value.optional {
         quote!(::std::option::Option<#inner>)
@@ -183,19 +193,18 @@ fn output_tokens(parsed: &ParsedOp, call: TokenStream, awaited: bool) -> TokenSt
     } else {
         quote!(let __value = #call;)
     };
-    let convert = if !return_value.bigint {
-        quote!(::thinpack_ops::IntoOpValue::into_op_value(__value))
-    } else if return_value.optional {
-        quote! {
+    let convert = match return_value.kind {
+        ReturnKind::Serde => quote!(::thinpack_ops::to_serde(&__value)),
+        ReturnKind::Value => quote!(::thinpack_ops::IntoOpValue::into_op_value(__value)),
+        ReturnKind::BigInt if return_value.optional => quote! {
             match __value {
                 ::std::option::Option::None => ::std::result::Result::Ok(::thinpack_ops::OpValue::Null),
                 ::std::option::Option::Some(__value) => ::std::result::Result::Ok(::thinpack_ops::bigint_to_op_value(__value)),
             }
-        }
-    } else {
-        quote!(::std::result::Result::Ok(
+        },
+        ReturnKind::BigInt => quote!(::std::result::Result::Ok(
             ::thinpack_ops::bigint_to_op_value(__value)
-        ))
+        )),
     };
     quote! {
         #bind

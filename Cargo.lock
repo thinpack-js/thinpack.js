@@ -4609,6 +4609,7 @@ dependencies = [
 name = "thinpack-ops"
 version = "0.5.0"
 dependencies = [
+ "serde",
  "thinpack-engine",
  "thinpack-engine-rquickjs",
  "thinpack-ops-macros",

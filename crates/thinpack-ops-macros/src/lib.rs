@@ -15,7 +15,8 @@ mod parse;
 /// `OpDecl`, keeping the original function body as a private nested item.
 ///
 /// Attribute arguments: `fast`, `nofast`, `async`, `async(lazy)`, `reentrant`.
-/// Value attributes: `#[string]`, `#[number]`, `#[smi]`, `#[bigint]`, `#[buffer]`.
+/// Value attributes: `#[string]`, `#[number]`, `#[smi]`, `#[bigint]`, `#[buffer]`,
+/// `#[serde]`.
 ///
 /// # Errors
 /// Emits compile-time diagnostics for unsupported or conflicting attributes and shapes.

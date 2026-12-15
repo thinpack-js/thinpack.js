@@ -16,7 +16,10 @@ use std::rc::Rc;
 use std::time::Duration;
 use thinpack_engine::{Extension, LoopExit, OpMode, OpOutcome, ResourceId, RuntimeCore};
 use thinpack_engine_rquickjs::RQuickJsBackend;
-use thinpack_ops::{OpError, OpState, OpValue, op2};
+use thinpack_ops::serde::{Deserialize, Serialize};
+use thinpack_ops::{
+    JsBuffer, JsErrorBox, OpError, OpState, OpValue, ToJsBuffer, from_serde, op2, to_serde,
+};
 #[derive(Debug)]
 struct Counter {
     value: u32,
@@ -346,4 +349,341 @@ async fn async_and_lazy_ops_settle_through_hidden_ops() {
         core.evaluate("globalThis.asyncResults").expect("results"),
         OpValue::Text("true|true|true|true|true|true|true".to_owned())
     );
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(crate = "thinpack_ops::serde", rename_all = "camelCase")]
+struct SerdeRequest {
+    name: String,
+    #[serde(default)]
+    count: u32,
+    tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    data: ToJsBuffer,
+    mode: Mode,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(crate = "thinpack_ops::serde", tag = "type", rename_all = "kebab-case")]
+enum Mode {
+    Fast,
+    Detailed { level: u32 },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(crate = "thinpack_ops::serde", rename_all = "camelCase")]
+struct SerdeSummary {
+    label: String,
+    payload: ToJsBuffer,
+    mode: Mode,
+}
+
+#[op2]
+#[serde]
+fn op_serde_echo(#[serde] request: SerdeRequest) -> Result<SerdeRequest, JsErrorBox> {
+    match request.name.as_str() {
+        "fail" => Err(JsErrorBox::new("RangeError", "ERR_BAD_INPUT\0bad request")),
+        "type-fail" => Err(JsErrorBox::type_error("bad type")),
+        "generic-fail" => Err(JsErrorBox::generic("generic failure")),
+        _ => Ok(request),
+    }
+}
+
+#[op2]
+#[serde]
+fn op_serde_summary(#[serde] request: SerdeRequest) -> SerdeSummary {
+    let label = format!("{}:{}", request.name, request.count);
+    SerdeSummary {
+        label,
+        payload: request.data,
+        mode: request.mode,
+    }
+}
+
+#[op2]
+#[string]
+fn op_buffer_describe(#[buffer] data: JsBuffer) -> String {
+    let bytes = data.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    format!("{}:{bytes}", data.len())
+}
+
+#[op2]
+fn op_buffer_len_optional(#[buffer] data: Option<JsBuffer>) -> usize {
+    data.as_ref().map_or(0, |buffer| buffer.len())
+}
+
+#[op2]
+#[buffer]
+fn op_buffer_reverse(#[buffer] data: JsBuffer) -> JsBuffer {
+    let mut bytes = data.into_vec();
+    bytes.reverse();
+    JsBuffer::from(bytes)
+}
+
+#[test]
+fn serde_ops_round_trip_structs_enums_buffers_and_errors() {
+    let mut core = test_core(
+        Extension::new("serde")
+            .op(op_serde_echo())
+            .op(op_serde_summary()),
+    );
+    let script = r#"
+        const ops = __thinpack.ops;
+        const request = {
+          name: "bob",
+          count: 3,
+          tags: ["a", "b"],
+          note: "hello",
+          data: new Uint8Array([1, 2, 3]),
+          mode: { type: "detailed", level: 7 },
+        };
+        const echoed = ops.op_serde_echo(request);
+        if (echoed.name !== "bob" || echoed.count !== 3 || echoed.note !== "hello") {
+          throw new Error("scalar fields");
+        }
+        if (echoed.tags.join(",") !== "a,b") throw new Error("sequence");
+        if (!(echoed.data instanceof Uint8Array) ||
+            Array.from(echoed.data).join(",") !== "1,2,3") {
+          throw new Error("bytes");
+        }
+        if (echoed.mode.type !== "detailed" || echoed.mode.level !== 7) {
+          throw new Error("enum");
+        }
+        const summary = ops.op_serde_summary(request);
+        if (summary.label !== "bob:3") throw new Error("summary label");
+        if (!(summary.payload instanceof Uint8Array) ||
+            Array.from(summary.payload).join(",") !== "1,2,3") {
+          throw new Error("summary bytes");
+        }
+        if (summary.mode.type !== "detailed" || summary.mode.level !== 7) {
+          throw new Error("summary enum");
+        }
+        const describe = (fn) => {
+          try { fn(); } catch (error) { return `${error.name}:${error.message}`; }
+          return "none";
+        };
+        const coded = describe(() => ops.op_serde_echo({ ...request, name: "fail" }));
+        if (coded !== "RangeError:ERR_BAD_INPUT\0bad request") {
+          throw new Error("coded error: " + JSON.stringify(coded));
+        }
+        if (describe(() => ops.op_serde_echo({ ...request, name: "type-fail" })) !==
+            "TypeError:bad type") {
+          throw new Error("type error");
+        }
+        if (describe(() => ops.op_serde_echo({ ...request, name: "generic-fail" })) !==
+            "Error:generic failure") {
+          throw new Error("generic error");
+        }
+        if (describe(() => ops.op_serde_echo({ name: 42 })) !== "TypeError:invalid type: number, expected string") {
+          throw new Error("invalid field error");
+        }
+        "ok";
+    "#;
+    assert_eq!(
+        core.evaluate(script).expect("serde script"),
+        OpValue::Text("ok".to_owned())
+    );
+
+    let echo_id = core.op_id("op_serde_echo").expect("echo id");
+    let input = OpValue::Object(vec![
+        ("name".into(), OpValue::Text("host".into())),
+        ("count".into(), OpValue::Number(2.0)),
+        (
+            "tags".into(),
+            OpValue::Array(vec![OpValue::Text("x".into())]),
+        ),
+        ("data".into(), OpValue::Bytes(vec![9, 8, 7])),
+        (
+            "mode".into(),
+            OpValue::Object(vec![("type".into(), OpValue::Text("fast".into()))]),
+        ),
+    ]);
+    let expected = OpValue::Object(vec![
+        ("name".into(), OpValue::Text("host".into())),
+        ("count".into(), OpValue::Number(2.0)),
+        (
+            "tags".into(),
+            OpValue::Array(vec![OpValue::Text("x".into())]),
+        ),
+        ("data".into(), OpValue::Bytes(vec![9, 8, 7])),
+        (
+            "mode".into(),
+            OpValue::Object(vec![("type".into(), OpValue::Text("fast".into()))]),
+        ),
+    ]);
+    assert_eq!(
+        core.invoke(echo_id, vec![input]).expect("host invoke"),
+        OpOutcome::Value(expected)
+    );
+
+    let failing = OpValue::Object(vec![
+        ("name".into(), OpValue::Text("fail".into())),
+        ("tags".into(), OpValue::Array(Vec::new())),
+        ("data".into(), OpValue::Bytes(Vec::new())),
+        (
+            "mode".into(),
+            OpValue::Object(vec![("type".into(), OpValue::Text("fast".into()))]),
+        ),
+    ]);
+    assert_eq!(
+        core.invoke(echo_id, vec![failing])
+            .expect("host error invoke"),
+        OpOutcome::Value(OpValue::Error(OpError::named(
+            "RangeError",
+            "ERR_BAD_INPUT\0bad request"
+        )))
+    );
+}
+
+#[test]
+fn jsbuffer_ops_accept_owned_and_optional_buffers() {
+    let mut core = test_core(
+        Extension::new("buffers")
+            .op(op_buffer_describe())
+            .op(op_buffer_len_optional())
+            .op(op_buffer_reverse()),
+    );
+    let script = r#"
+        const ops = __thinpack.ops;
+        if (ops.op_buffer_describe(new Uint8Array([1, 2, 255])) !== "3:1,2,255") {
+          throw new Error("describe");
+        }
+        if (ops.op_buffer_len_optional(null) !== 0) throw new Error("null");
+        if (ops.op_buffer_len_optional() !== 0) throw new Error("missing");
+        if (ops.op_buffer_len_optional(new Uint8Array([1, 2])) !== 2) {
+          throw new Error("optional");
+        }
+        const reversed = ops.op_buffer_reverse(new Uint8Array([1, 2, 3]));
+        if (!(reversed instanceof Uint8Array) ||
+            Array.from(reversed).join(",") !== "3,2,1") {
+          throw new Error("reverse");
+        }
+        "ok";
+    "#;
+    assert_eq!(
+        core.evaluate(script).expect("buffer script"),
+        OpValue::Text("ok".to_owned())
+    );
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(crate = "thinpack_ops::serde", tag = "kind")]
+enum Flattened {
+    #[serde(rename = "with")]
+    With {
+        id: u32,
+        #[serde(flatten)]
+        detail: Detail,
+    },
+    #[serde(rename = "none")]
+    None,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(crate = "thinpack_ops::serde")]
+struct Detail {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(crate = "thinpack_ops::serde", rename_all = "kebab-case")]
+enum External {
+    Unit,
+    Newtype(ToJsBuffer),
+    Tuple(u32, String),
+    Struct { value: Option<i64> },
+}
+
+#[test]
+fn serde_bridge_supports_tagged_flattened_maps_external_enums_and_large_ints() {
+    let flattened = Flattened::With {
+        id: 7,
+        detail: Detail {
+            name: "a".into(),
+            extra: Some(true),
+        },
+    };
+    let value = to_serde(&flattened).expect("flatten serialize");
+    let OpValue::Object(entries) = &value else {
+        panic!("expected object, got {value:?}");
+    };
+    let keys = entries
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect::<Vec<_>>();
+    assert!(keys.contains(&"kind"));
+    assert!(keys.contains(&"id"));
+    assert!(keys.contains(&"name"));
+    assert!(keys.contains(&"extra"));
+    assert_eq!(
+        from_serde::<Flattened>(&value).expect("flatten deserialize"),
+        flattened
+    );
+    assert_eq!(
+        to_serde(&Flattened::None).expect("unit tagged"),
+        OpValue::Object(vec![("kind".into(), OpValue::Text("none".into()))])
+    );
+
+    for (variant, expected) in [
+        (External::Unit, OpValue::Text("unit".into())),
+        (
+            External::Newtype(ToJsBuffer::from(vec![1_u8, 2])),
+            OpValue::Object(vec![("newtype".into(), OpValue::Bytes(vec![1, 2]))]),
+        ),
+        (
+            External::Tuple(3, "x".into()),
+            OpValue::Object(vec![(
+                "tuple".into(),
+                OpValue::Array(vec![OpValue::Number(3.0), OpValue::Text("x".into())]),
+            )]),
+        ),
+        (
+            External::Struct { value: Some(5) },
+            OpValue::Object(vec![(
+                "struct".into(),
+                OpValue::Object(vec![("value".into(), OpValue::Number(5.0))]),
+            )]),
+        ),
+    ] {
+        let value = to_serde(&variant).expect("external serialize");
+        assert_eq!(value, expected, "variant {variant:?}");
+        assert_eq!(
+            from_serde::<External>(&value).expect("external deserialize"),
+            variant
+        );
+    }
+
+    let map = std::collections::BTreeMap::from([("a".to_owned(), 1_u32), ("b".to_owned(), 2)]);
+    let value = to_serde(&map).expect("map serialize");
+    assert_eq!(
+        value,
+        OpValue::Object(vec![
+            ("a".into(), OpValue::Number(1.0)),
+            ("b".into(), OpValue::Number(2.0)),
+        ])
+    );
+    assert_eq!(
+        from_serde::<std::collections::BTreeMap<String, u32>>(&value).expect("map deserialize"),
+        map
+    );
+
+    let large = 9_007_199_254_740_992_i64;
+    assert_eq!(
+        to_serde(&large).expect("large int"),
+        OpValue::BigInt("9007199254740992".into())
+    );
+    assert_eq!(
+        from_serde::<i64>(&OpValue::BigInt("9007199254740992".into())).expect("large int"),
+        large
+    );
+    assert_eq!(to_serde(&Option::<u32>::None).expect("none"), OpValue::Null);
+    assert_eq!(to_serde(&()).expect("unit"), OpValue::Null);
+    assert_eq!(
+        from_serde::<Option<u32>>(&OpValue::Null).expect("none"),
+        None
+    );
+    assert_eq!(from_serde::<()>(&OpValue::Void).expect("unit"), ());
 }

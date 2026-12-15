@@ -32,17 +32,22 @@
 //! - `#[string] String`/`&str` via [`OpValue::Text`]; `Cow<'_, str>` is unsupported.
 //! - `#[buffer] &[u8]`, `#[buffer(copy)] Vec<u8>`/`Box<[u8]>` arguments, and owned
 //!   `#[buffer] Vec<u8>`/`Box<[u8]>` returns via [`OpValue::Bytes`] (`Uint8Array`).
-//! - `Result<T, E>` with `E: IntoOpError` ([`OpError`], [`std::io::Error`]) mapping to
-//!   [`OpValue::Error`] (thrown or rejected).
+//! - `#[buffer] JsBuffer`/`Option<JsBuffer>` arguments and returns through [`JsBuffer`].
+//! - `#[serde] T` on an argument or the return type (including `#[serde] Result<T, E>`)
+//!   converts structured objects, arrays, sequences, maps, enums, and bytes through
+//!   [`from_serde`]/[`to_serde`]; `#[serde]` references are rejected.
+//! - [`std::io::Error`] and [`JsErrorBox`] with `E: IntoOpError` inside
+//!   `Result<T, E>` mapping to [`OpValue::Error`] (thrown or rejected). Messages keep
+//!   embedded NUL separators such as `code\0detail`.
 //! - One `&mut OpState`/`&OpState` sync argument, or `Rc<RefCell<OpState>>` for sync and
 //!   async ops.
 //!
 //! Missing arguments read as `undefined` (required ones raise `TypeError`, optional
 //! ones become `None`); extra arguments are ignored. `None` returns map to
-//! [`OpValue::Null`]. Unsupported shapes (`v8::*`, `serde` objects, objects/promises,
-//! mutable/shared buffers, `#[arraybuffer]`, borrowed buffer returns, borrowed state in
-//! async ops, `impl Future`, const/unsafe/extern/generic/receiver forms, and other
-//! `OpState` shapes) fail at compile time. Async futures are `'static`, not `Send`.
+//! [`OpValue::Null`]. Unsupported shapes (`v8::*`, objects/promises, mutable/shared
+//! buffers, `#[arraybuffer]`, borrowed buffer returns, borrowed state in async ops,
+//! `impl Future`, const/unsafe/extern/generic/receiver forms, and other `OpState`
+//! shapes) fail at compile time. Async futures are `'static`, not `Send`.
 //!
 //! # Lowering seam
 //!
@@ -55,10 +60,17 @@
     reason = "rquickjs and tokio dev-dependencies are used only by the integration test target"
 )]
 
+mod buffer;
 mod convert;
+mod error;
+mod serde_bridge;
 
+pub use buffer::{JsBuffer, ToJsBuffer};
 pub use convert::{
     FromOpValue, IntoOpError, IntoOpValue, arg_value, bigint_to_op_value, from_op_bigint,
 };
+pub use error::JsErrorBox;
+pub use serde;
+pub use serde_bridge::{from_serde, to_serde};
 pub use thinpack_engine::{OpDecl, OpError, OpFuture, OpState, OpValue, SharedOpState};
 pub use thinpack_ops_macros::op2;

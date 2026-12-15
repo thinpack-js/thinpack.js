@@ -210,7 +210,7 @@ async fn converts_rich_values_through_views_bigints_and_promises() {
             try { __thinpack.ops.malformed_bigint(); } catch (error) { malformed = error.name; }
             globalThis.richMalformed = malformed;
             let wrongType = "";
-            try { __thinpack.ops.reverse_array_buffer({}); } catch (error) {
+            try { __thinpack.ops.reverse_array_buffer(() => {}); } catch (error) {
               wrongType = error instanceof TypeError ? error.message : "wrong-error";
             }
             globalThis.richWrongType = wrongType;
@@ -236,7 +236,7 @@ async fn converts_rich_values_through_views_bigints_and_promises() {
     );
     let wrong_type = eval_text(&mut core, "globalThis.richWrongType");
     assert!(
-        wrong_type.contains("unsupported JavaScript value of type `object`"),
+        wrong_type.contains("unsupported JavaScript value of type `function`"),
         "{wrong_type}"
     );
     assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
@@ -268,9 +268,96 @@ fn maps_raw_script_throws_and_rejects_unsupported_script_results() {
         other => panic!("unexpected error: {other:?}"),
     }
     assert!(matches!(
-        core.evaluate("({ answer: 42 })").unwrap_err(),
+        core.evaluate("(() => {})").unwrap_err(),
         CoreError::Backend(RQuickJsError::UnsupportedValue(_))
     ));
+    assert!(matches!(
+        core.evaluate("Symbol('x')").unwrap_err(),
+        CoreError::Backend(RQuickJsError::UnsupportedValue(_))
+    ));
+}
+
+#[test]
+fn round_trips_structured_values_and_skips_non_enumerable_properties() {
+    fn echo_value(args: &[OpValue]) -> OpValue {
+        match args {
+            [value] => value.clone(),
+            _ => OpValue::Error(OpError::named("TypeError", "echo expects one value")),
+        }
+    }
+
+    let mut core = test_core(Extension::new("structured").op(OpDecl::sync("echo", echo_value)));
+    let object = OpValue::Object(vec![
+        ("answer".into(), OpValue::Number(42.0)),
+        (
+            "list".into(),
+            OpValue::Array(vec![
+                OpValue::Number(1.0),
+                OpValue::Text("two".into()),
+                OpValue::Null,
+                OpValue::Bool(true),
+            ]),
+        ),
+        (
+            "nested".into(),
+            OpValue::Object(vec![
+                ("ok".into(), OpValue::Bool(false)),
+                ("bytes".into(), OpValue::Bytes(vec![1, 2])),
+            ]),
+        ),
+    ]);
+    assert_eq!(
+        core.evaluate(
+            r#"
+            (() => {
+              const symbol = Symbol("hidden");
+              const value = {
+                answer: 42,
+                list: [1, "two", null, true],
+                nested: { ok: false, bytes: new Uint8Array([1, 2]) },
+              };
+              Object.defineProperty(value, "hidden", { value: 1, enumerable: false });
+              value[symbol] = 2;
+              return value;
+            })()
+            "#,
+        )
+        .expect("structured script result"),
+        object
+    );
+    assert_eq!(
+        core.evaluate("Object.assign(Object.create(null), { a: 1 })")
+            .expect("null-prototype script result"),
+        OpValue::Object(vec![("a".into(), OpValue::Number(1.0))])
+    );
+    assert_eq!(
+        core.evaluate("__thinpack.ops.echo({ a: [1, { b: 'x' }], c: true })")
+            .expect("structured op round trip"),
+        OpValue::Object(vec![
+            (
+                "a".into(),
+                OpValue::Array(vec![
+                    OpValue::Number(1.0),
+                    OpValue::Object(vec![("b".into(), OpValue::Text("x".into()))]),
+                ]),
+            ),
+            ("c".into(), OpValue::Bool(true)),
+        ])
+    );
+    assert_eq!(
+        core.evaluate(
+            r#"
+            (() => {
+              const value = __thinpack.ops.echo({ a: [1, 2], b: {} });
+              return Array.isArray(value.a) && value.a.length === 2 &&
+                value.a[1] === 2 && Object.keys(value).join(",") === "a,b" &&
+                typeof value.b === "object" && !Array.isArray(value.b);
+            })()
+            "#,
+        )
+        .expect("structured op value shape"),
+        OpValue::Bool(true)
+    );
 }
 
 #[test]
