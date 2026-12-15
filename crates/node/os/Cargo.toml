@@ -9,7 +9,7 @@ license.workspace = true
 thinpack-js.workspace = true
 deno_core.workspace = true
 deno_error.workspace = true
-dirs = "6"
+dirs = "7"
 netif = "0.1.6"
 
 [lints]

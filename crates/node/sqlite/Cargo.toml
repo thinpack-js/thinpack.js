@@ -9,7 +9,7 @@ license.workspace = true
 thinpack-js.workspace = true
 deno_core.workspace = true
 deno_error.workspace = true
-rusqlite = { version = "0.40.1", default-features = false, features = ["bundled", "session"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "session"] }
 
 [lints]
 workspace = true
