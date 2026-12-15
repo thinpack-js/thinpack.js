@@ -19,7 +19,7 @@ fn io_error(ctx: &Ctx<'_>, error: io::Error) -> rquickjs::Error {
 }
 
 pub(crate) fn install(ctx: &Ctx<'_>, files: Arc<Vfs>) -> Result<()> {
-    let ops: Object = ctx.eval("Deno.core.ops")?;
+    let ops: Object = ctx.eval("__thinpack.ops")?;
     use rquickjs::{String as JsString, TypedArray};
     ops.set("op_binding_utf8_length", Func::from(|ctx: Ctx<'_>, value: JsString<'_>| {
         prefix(ctx, value, usize::MAX).map(|bytes| bytes.len())

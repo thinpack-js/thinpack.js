@@ -1,6 +1,6 @@
 (() => {
   const { FixedQueue } = __infra;
-  const { op_run_microtasks } = Deno.core.ops;
+  const { op_run_microtasks } = __thinpack.ops;
   const getAsyncContext = () => undefined;
   const setAsyncContext = () => {};
   const reportExceptionCallback = err => { throw err; };
@@ -24,7 +24,7 @@
   // Shared buffer with Rust - avoids JS-to-Rust op calls for tick scheduling.
   // Index 0: hasTickScheduled
   // Index 1: hasRejectionToWarn (set by Rust in promise_reject_callback)
-  // Set by Rust during store_js_callbacks via Deno.core.__tickInfo.
+  // Set by Rust during store_js_callbacks via __thinpack.__tickInfo.
   const kHasTickScheduled = 0;
   const kHasRejectionToWarn = 1;
   let tickInfo;

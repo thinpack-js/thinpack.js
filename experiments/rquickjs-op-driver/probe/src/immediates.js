@@ -135,7 +135,7 @@
   }
 
   globalThis.immediateInfo = immediateInfo = new Uint32Array(3);
-  Object.assign(Deno.core, {
+  Object.assign(__thinpack, {
     queueImmediate, clearImmediate, kRefed,
     immediateRefCount(increase) {
       if (increase) {

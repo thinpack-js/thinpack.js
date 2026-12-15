@@ -7,7 +7,9 @@ borrowed from the pinned Thinpack runtime fork
 v8x or `serde_v8` in the probe's dependency tree. The runtime bridge is rquickjs
 0.15.0.
 
-The experiment is a tracking branch, not a production replacement for the current
+Thinpack targets Node.js; the probe exposes only a hidden internal `__thinpack`
+binding and does not provide a `Deno` global or Deno API compatibility layer. The
+experiment is a tracking branch, not a production replacement for the current
 runtime. The main Thinpack crates and runtime are unchanged.
 
 ## Layout

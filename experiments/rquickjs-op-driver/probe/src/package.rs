@@ -86,7 +86,7 @@ impl Loader for PackageModules {
 
 impl PackageModules {
     pub(crate) fn install(&self, ctx: &Ctx<'_>) -> Result<()> {
-        let core: Object = ctx.eval("Deno.core")?;
+        let core: Object = ctx.eval("__thinpack")?;
         let ops: Object = core.get("ops")?;
         ops.set("op_builtin_modules", Func::from(builtin_sources::names))?;
         ops.set("op_module_global_paths", Func::from(|| module_global_paths().join("\0")))?;

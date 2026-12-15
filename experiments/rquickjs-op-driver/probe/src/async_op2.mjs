@@ -17,7 +17,7 @@ const errorOf = async promise => {
 const missing = host + ".missing";
 let invalid;
 if (probe) {
-  const op = Deno.core.ops.op_fs_read_file_async;
+  const op = __thinpack.ops.op_fs_read_file_async;
   if (pendingOps() !== 0) throw new Error("dirty op driver");
   const result = op({}, 0);
   if (!(result instanceof Promise) || pendingOps() !== 0) {

@@ -297,7 +297,7 @@ mod tests {
 
 pub(crate) fn install(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
     use rquickjs::{Object, function::Func};
-    let ops: Object = ctx.eval("Deno.core.ops")?;
+    let ops: Object = ctx.eval("__thinpack.ops")?;
     ops.set("op_os_system_info", Func::from(op_os_system_info))?;
     ops.set("op_os_available_parallelism", Func::from(op_os_available_parallelism))?;
     ops.set("op_os_live_info", Func::from(op_os_live_info))?;

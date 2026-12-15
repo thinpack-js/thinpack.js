@@ -34,6 +34,6 @@ fn hash_op<'js>(ctx: Ctx<'js>, name: String, data: TypedArray<'js, u8>) -> Resul
 }
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
-    let ops: Object = ctx.eval("Deno.core.ops")?;
+    let ops: Object = ctx.eval("__thinpack.ops")?;
     ops.set("op_crypto_hash", Func::from(hash_op))
 }

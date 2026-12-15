@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = __thinpack;
   const { Buffer } = require("node:buffer");
   const { UVException, codes } = require("node:thinpack/internal/errors");
 
@@ -15,7 +15,7 @@
       this.name = "FsError";
     }
   }
-  Deno.core.registerErrorClass("FsError", FsError);
+  __thinpack.registerErrorClass("FsError", FsError);
   const promise = (run) => Promise.resolve().then(run);
 
   const toPath = (value) =>

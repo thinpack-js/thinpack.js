@@ -38,7 +38,7 @@
   const promiseRing = ArrayPrototypeFill(new Array(RING_SIZE), NO_PROMISE);
   // TODO(bartlomieju): in the future use `v8::Private` so it's not visible
   // to users. Currently missing bindings.
-  const promiseIdSymbol = SymbolFor("Deno.core.internalPromiseId");
+  const promiseIdSymbol = SymbolFor("__thinpack.internalPromiseId");
 
   let isLeakTracingEnabled = false;
   let submitLeakTrace;
@@ -231,7 +231,7 @@
     if (typeof promiseId !== "number" || !hasPromise(promiseId)) {
       return false;
     }
-    const cancel = globalThis.Deno.core.__cancelOpPromiseById;
+    const cancel = globalThis.__thinpack.__cancelOpPromiseById;
     if (typeof cancel !== "function" || !cancel(promiseId)) {
       return false;
     }
@@ -558,8 +558,8 @@
     }
   }
 
-  // Extra Deno.core.* exports
-  const core = ObjectAssign(globalThis.Deno.core, {
+  // Extra internal runtime exports
+  const core = ObjectAssign(globalThis.__thinpack, {
     build,
     setBuildInfo,
     registerErrorBuilder,
@@ -583,5 +583,4 @@
 
   ObjectAssign(globalThis, { __infra: infra });
   ObjectAssign(globalThis.__bootstrap, { core });
-  ObjectAssign(globalThis.Deno, { core });
 })(globalThis);

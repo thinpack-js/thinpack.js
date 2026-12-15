@@ -17,7 +17,7 @@ fn error(ctx: &Ctx<'_>, error: ChildError) -> rquickjs::Error {
 }
 
 pub fn install<'js>(ctx: &Ctx<'js>, state: SharedState) -> rquickjs::Result<()> {
-    let core: Object = ctx.eval("Deno.core")?;
+    let core: Object = ctx.eval("__thinpack")?;
     let ops: Object = core.get("ops")?;
     let table = state.borrow().children.clone();
     let children = table.clone();

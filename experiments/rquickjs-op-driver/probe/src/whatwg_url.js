@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = __thinpack;
   const HREF = 0;
   const PROTOCOL = 1;
   const USERNAME = 2;

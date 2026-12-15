@@ -3,7 +3,9 @@
 This is the consolidated probe from the rquickjs op-driver experiment. It keeps the
 adapted op driver, future arena, async stubs, Promise handling, timers, immediates,
 lifecycle hooks and `op2` lowering while evaluating JavaScript with `rquickjs 0.15.0`.
-It is an experiment, not a production runtime change.
+It is an experiment, not a production runtime change. Thinpack targets Node.js; the
+probe uses a hidden internal `__thinpack` binding rather than exposing or emulating
+Deno globals/APIs.
 
 ## Scope
 

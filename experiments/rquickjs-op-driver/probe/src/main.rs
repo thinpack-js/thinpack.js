@@ -60,7 +60,7 @@ impl Extension {
         state: SharedState,
         extensions: &[&Extension],
     ) -> rquickjs::Result<()> {
-        let core: Object = ctx.eval("Deno.core")?;
+        let core: Object = ctx.eval("__thinpack")?;
         let ops: Object = core.get("ops")?;
         let stub: Function = core.get("setUpAsyncStub")?;
         for (id, op) in extensions
@@ -178,7 +178,7 @@ fn pending_op_count(state: &SharedState) -> usize {
 }
 
 fn install_op_cancellation(ctx: &Ctx<'_>, state: &SharedState) -> rquickjs::Result<()> {
-    let core: Object = ctx.eval("Deno.core")?;
+    let core: Object = ctx.eval("__thinpack")?;
     let cancel_state = state.clone();
     core.set(
         "__cancelOpPromiseById",
@@ -353,7 +353,7 @@ macro_rules! op_value_from_number {
 op_value_from_number!(i8, u8, i16, u16, i32, u32, i64, u64, isize, usize, f32, f64);
 
 fn js_error_value<'js>(ctx: &Ctx<'js>, err: &impl JsErrorClass) -> rquickjs::Result<Value<'js>> {
-    let constructors: Object = ctx.eval("Deno.core.errorConstructors")?;
+    let constructors: Object = ctx.eval("__thinpack.errorConstructors")?;
     let constructor: Option<rquickjs::function::Constructor> =
         constructors.get(err.get_class().as_ref())?;
     let constructor = constructor.unwrap_or(ctx.globals().get("Error")?);
@@ -545,7 +545,7 @@ async fn run(
         pending_ops: op_cancel::PendingLazyOps::default(),
     }));
     context.with(|ctx| {
-        let ops: Object = ctx.eval("globalThis.Deno = { core: {ops:{}} }; Deno.core.ops")?;
+        let ops: Object = ctx.eval(r#"Object.defineProperty(globalThis, "__thinpack", { value: { ops: {} }, writable: false, configurable: false, enumerable: false }); __thinpack.ops"#)?;
         ops.set("op_run_microtasks", Func::from(|ctx: Ctx<'_>| ctx.drain_jobs().map_err(|_| Exception::throw_message(&ctx, "job failed"))))?;
         ctx.globals().set("host", host)?;
         ctx.eval::<(), _>(r#"
@@ -564,8 +564,8 @@ async fn run(
         ctx.eval::<(), _>(include_str!("00_primordials.js"))?;
         ctx.eval::<(), _>(include_str!("00_infra.js"))?;
         ctx.eval::<(), _>(r#"
-            Deno.core.ops.op_binding_errnos = () => "ENOENT=2\nEIO=5\nEBADF=9\nEACCES=13\nEEXIST=17\nENOTDIR=20\nEISDIR=21\nEINVAL=22\nEROFS=30";
-            Deno.core.ops.op_binding_signals = () => "";
+            __thinpack.ops.op_binding_errnos = () => "ENOENT=2\nEIO=5\nEBADF=9\nEACCES=13\nEEXIST=17\nENOTDIR=20\nEISDIR=21\nEINVAL=22\nEROFS=30";
+            __thinpack.ops.op_binding_signals = () => "";
         "#)?;
         install_op_cancellation(&ctx, &state)?;
         let count_state = state.clone();
@@ -598,7 +598,7 @@ async fn run(
         ctx.eval::<(), _>(r#"
           __timers.__setTimerInfo(new Uint32Array(1));
           __timers.setRunNextTicks(checkpoint);
-          Object.assign(Deno.core, __timers);
+          Object.assign(__thinpack, __timers);
           globalThis.__thinpack_require__ = () => ({
             createResourceScope() {},
             attachResource() {},
@@ -625,7 +625,7 @@ async fn run(
                 thinpack_resolve::format_of(Path::new(&package_entry), files.as_ref()),
                 Ok(thinpack_resolve::Format::CommonJs)
             ) {
-                let ops: Object = ctx.eval("Deno.core.ops")?;
+                let ops: Object = ctx.eval("__thinpack.ops")?;
                 let entry = format!("f\0{package_entry}\0\0");
                 ops.set("op_entry", Func::from(move || entry.clone()))?;
                 ctx.eval::<(), _>(r#"

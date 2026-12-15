@@ -1056,7 +1056,7 @@ impl TestEnv {
             .with(|ctx| -> rquickjs::Result<()> {
                 ctx.eval::<(), _>(
                     r#"
-            globalThis.Deno = { core: { ops: {} } };
+            Object.defineProperty(globalThis, "__thinpack", { value: { ops: {} }, writable: false, configurable: false, enumerable: false });
             globalThis.global = globalThis;
             globalThis.process = {
               platform: "linux",
@@ -1105,7 +1105,7 @@ impl TestEnv {
     fn install_async_op(&self, name: &'static str, callback: impl Fn(i32) + 'static) {
         self.context
             .with(|ctx| -> rquickjs::Result<()> {
-                let core: Object = ctx.eval("Deno.core")?;
+                let core: Object = ctx.eval("__thinpack")?;
                 let ops: Object = core.get("ops")?;
                 let stub: Function = core.get("setUpAsyncStub")?;
                 let original = Function::new(ctx.clone(), move |promise_id: i32| {
@@ -1147,7 +1147,7 @@ fn sync_scalars_strings_and_options() {
     let env = TestEnv::new(&[&test_ops::EXTENSION]);
     env.eval(
         r#"
-      const ops = Deno.core.ops;
+      const ops = __thinpack.ops;
       const check = (label, actual, expected) => {
         if (!Object.is(actual, expected)) {
           throw new Error(`${label}: ${actual} !== ${expected}`);
@@ -1176,7 +1176,7 @@ fn sync_results_and_buffers() {
     let env = TestEnv::new(&[&test_ops::EXTENSION]);
     env.eval(
         r#"
-      const ops = Deno.core.ops;
+      const ops = __thinpack.ops;
       const check = (label, actual, expected) => {
         if (!Object.is(actual, expected)) {
           throw new Error(`${label}: ${actual} !== ${expected}`);
@@ -1241,7 +1241,7 @@ async fn async_lazy_results_buffers_and_fast_flag() {
       globalThis.asyncResults = [];
       globalThis.asyncErrors = [];
       globalThis.pending = 0;
-      const ops = Deno.core.ops;
+      const ops = __thinpack.ops;
       const record = (promise, label) => {
         pending += 1;
         promise.then(
@@ -1313,7 +1313,7 @@ fn sync_cow_strings() {
     let env = TestEnv::new(&[&test_ops::EXTENSION]);
     env.eval(
         r#"
-      const ops = Deno.core.ops;
+      const ops = __thinpack.ops;
       const check = (label, actual, expected) => {
         if (!Object.is(actual, expected)) {
           throw new Error(`${label}: ${actual} !== ${expected}`);
@@ -1342,7 +1342,7 @@ fn sync_bigint_integers() {
     let env = TestEnv::new(&[&test_ops::EXTENSION]);
     env.eval(
         r#"
-      const ops = Deno.core.ops;
+      const ops = __thinpack.ops;
       const check = (label, actual, expected) => {
         if (!Object.is(actual, expected)) {
           throw new Error(`${label}: ${actual} !== ${expected}`);
@@ -1384,7 +1384,7 @@ fn sync_buffer_sources_and_options() {
     let env = TestEnv::new(&[&test_ops::EXTENSION]);
     env.eval(
         r#"
-      const ops = Deno.core.ops;
+      const ops = __thinpack.ops;
       const check = (label, actual, expected) => {
         if (!Object.is(actual, expected)) {
           throw new Error(`${label}: ${actual} !== ${expected}`);
@@ -1510,7 +1510,7 @@ async fn async_lazy_cow_buffers_bigint_and_options() {
       globalThis.asyncResults = [];
       globalThis.asyncErrors = [];
       globalThis.pending = 0;
-      const ops = Deno.core.ops;
+      const ops = __thinpack.ops;
       const record = (promise, label) => {
         pending += 1;
         promise.then(
@@ -1680,11 +1680,11 @@ async fn async_lazy_cancel_before_poll_drops_futures() {
         r#"
       globalThis.beforePollErrors = [];
       globalThis.beforePollArgError = undefined;
-      const ops = Deno.core.ops;
+      const ops = __thinpack.ops;
       const fallible = ops.op_async_capture_fallible();
       const infallible = ops.op_async_capture_infallible();
-      globalThis.beforePollFallibleId = fallible[Deno.core.promiseIdSymbol];
-      globalThis.beforePollInfallibleId = infallible[Deno.core.promiseIdSymbol];
+      globalThis.beforePollFallibleId = fallible[__thinpack.promiseIdSymbol];
+      globalThis.beforePollInfallibleId = infallible[__thinpack.promiseIdSymbol];
       fallible.then(
         () => { throw new Error("cancelled fallible op resolved"); },
         (error) => { beforePollErrors.push(["fallible", error.name, error.message]); },
@@ -1694,18 +1694,18 @@ async fn async_lazy_cancel_before_poll_drops_futures() {
         (error) => { beforePollErrors.push(["infallible", error.name, error.message]); },
       );
       if (pendingOps() !== 2) throw new Error(`expected two pending ops, got ${pendingOps()}`);
-      if (Deno.core.cancelOpPromise({}) !== false) throw new Error("unknown object cancel");
-      if (Deno.core.cancelOpPromise(Promise.resolve()) !== false) throw new Error("plain promise cancel");
-      if (Deno.core.cancelOpPromise(null) !== false) throw new Error("null cancel");
-      if (Deno.core.cancelOpPromise(fallible) !== true) throw new Error("fallible cancel");
-      if (Deno.core.cancelOpPromise(fallible) !== false) throw new Error("fallible double cancel");
-      if (Deno.core.cancelOpPromise(infallible) !== true) throw new Error("infallible cancel");
-      if (Deno.core.cancelOpPromise(infallible) !== false) throw new Error("infallible double cancel");
+      if (__thinpack.cancelOpPromise({}) !== false) throw new Error("unknown object cancel");
+      if (__thinpack.cancelOpPromise(Promise.resolve()) !== false) throw new Error("plain promise cancel");
+      if (__thinpack.cancelOpPromise(null) !== false) throw new Error("null cancel");
+      if (__thinpack.cancelOpPromise(fallible) !== true) throw new Error("fallible cancel");
+      if (__thinpack.cancelOpPromise(fallible) !== false) throw new Error("fallible double cancel");
+      if (__thinpack.cancelOpPromise(infallible) !== true) throw new Error("infallible cancel");
+      if (__thinpack.cancelOpPromise(infallible) !== false) throw new Error("infallible double cancel");
       if (pendingOps() !== 0) throw new Error(`cancelled ops still pending: ${pendingOps()}`);
       const argError = ops.op_async_greet(null);
       globalThis.beforePollArgPromise = argError;
       if (pendingOps() !== 0) throw new Error("argument error entered driver");
-      if (Deno.core.cancelOpPromise(argError) !== false) throw new Error("pre-submission cancel");
+      if (__thinpack.cancelOpPromise(argError) !== false) throw new Error("pre-submission cancel");
       argError.then(
         () => { throw new Error("argument error resolved"); },
         (error) => { beforePollArgError = [error.name, error.message]; },
@@ -1741,7 +1741,7 @@ async fn async_lazy_cancel_before_poll_drops_futures() {
       check("infallible message", byLabel.infallible[1], "The operation was aborted");
       check("arg error name", beforePollArgError[0], "TypeError");
       check("pending after settle", pendingOps(), 0);
-      check("settled cancel", Deno.core.cancelOpPromise(beforePollArgPromise), false);
+      check("settled cancel", __thinpack.cancelOpPromise(beforePollArgPromise), false);
     "#,
     );
 }
@@ -1754,24 +1754,24 @@ async fn async_lazy_cancel_after_poll_drops_future_and_settles_siblings() {
         r#"
       globalThis.afterPollResults = {};
       globalThis.afterPollErrors = {};
-      const ops = Deno.core.ops;
+      const ops = __thinpack.ops;
       const hold = ops.op_async_hold(60000);
       globalThis.afterPollHold = hold;
-      globalThis.afterPollHoldId = hold[Deno.core.promiseIdSymbol];
+      globalThis.afterPollHoldId = hold[__thinpack.promiseIdSymbol];
       hold.then(
         () => { afterPollErrors.hold = ["resolved", ""]; },
         (error) => { afterPollErrors.hold = [error.name, error.message]; },
       );
       const quick = ops.op_async_sleep(1);
       globalThis.afterPollQuick = quick;
-      globalThis.afterPollQuickId = quick[Deno.core.promiseIdSymbol];
+      globalThis.afterPollQuickId = quick[__thinpack.promiseIdSymbol];
       quick.then(
         (value) => { afterPollResults.quick = value; },
         (error) => { afterPollErrors.quick = [error.name, error.message]; },
       );
       const failing = ops.op_async_sleep_checked(1, false);
       globalThis.afterPollFailing = failing;
-      globalThis.afterPollFailingId = failing[Deno.core.promiseIdSymbol];
+      globalThis.afterPollFailingId = failing[__thinpack.promiseIdSymbol];
       failing.then(
         (value) => { afterPollResults.failing = value; },
         (error) => { afterPollErrors.failing = [error.name, error.message]; },
@@ -1784,8 +1784,8 @@ async fn async_lazy_cancel_after_poll_drops_future_and_settles_siblings() {
     assert!(!dropped.get(), "hold future must stay alive while pending");
     env.eval(
         r#"
-      if (Deno.core.cancelOpPromise(afterPollHold) !== true) throw new Error("cancel after poll");
-      if (Deno.core.cancelOpPromise(afterPollHold) !== false) throw new Error("double cancel after poll");
+      if (__thinpack.cancelOpPromise(afterPollHold) !== true) throw new Error("cancel after poll");
+      if (__thinpack.cancelOpPromise(afterPollHold) !== false) throw new Error("double cancel after poll");
       if (pendingOps() !== 2) throw new Error(`siblings should stay pending: ${pendingOps()}`);
     "#,
     );
@@ -1813,8 +1813,8 @@ async fn async_lazy_cancel_after_poll_drops_future_and_settles_siblings() {
       check("failing name", afterPollErrors.failing?.[0], "RangeError");
       check("failing message", afterPollErrors.failing?.[1], "sleep failed");
       check("pending", pendingOps(), 0);
-      check("settled quick cancel", Deno.core.cancelOpPromise(afterPollQuick), false);
-      check("settled failing cancel", Deno.core.cancelOpPromise(afterPollFailing), false);
+      check("settled quick cancel", __thinpack.cancelOpPromise(afterPollQuick), false);
+      check("settled failing cancel", __thinpack.cancelOpPromise(afterPollFailing), false);
     "#,
     );
 }
@@ -1826,9 +1826,9 @@ async fn async_lazy_cancel_after_poll_fallible() {
     env.eval(
         r#"
       globalThis.fallibleHoldError = undefined;
-      const hold = Deno.core.ops.op_async_hold_checked(60000, false);
+      const hold = __thinpack.ops.op_async_hold_checked(60000, false);
       globalThis.fallibleHold = hold;
-      globalThis.fallibleHoldId = hold[Deno.core.promiseIdSymbol];
+      globalThis.fallibleHoldId = hold[__thinpack.promiseIdSymbol];
       hold.then(
         () => { fallibleHoldError = ["resolved", ""]; },
         (error) => { fallibleHoldError = [error.name, error.message]; },
@@ -1844,8 +1844,8 @@ async fn async_lazy_cancel_after_poll_fallible() {
     );
     env.eval(
         r#"
-      if (Deno.core.cancelOpPromise(fallibleHold) !== true) throw new Error("cancel fallible");
-      if (Deno.core.cancelOpPromise(fallibleHold) !== false) throw new Error("double cancel fallible");
+      if (__thinpack.cancelOpPromise(fallibleHold) !== true) throw new Error("cancel fallible");
+      if (__thinpack.cancelOpPromise(fallibleHold) !== false) throw new Error("double cancel fallible");
       if (pendingOps() !== 0) throw new Error(`cancelled fallible op still pending: ${pendingOps()}`);
     "#,
     );
@@ -1867,7 +1867,7 @@ async fn async_lazy_cancel_after_poll_fallible() {
       check("fallible name", fallibleHoldError?.[0], "AbortError");
       check("fallible message", fallibleHoldError?.[1], "The operation was aborted");
       check("pending", pendingOps(), 0);
-      check("settled fallible cancel", Deno.core.cancelOpPromise(fallibleHold), false);
+      check("settled fallible cancel", __thinpack.cancelOpPromise(fallibleHold), false);
     "#,
     );
 }
@@ -1908,9 +1908,9 @@ fn isolated_workers_cancel_and_complete_concurrently() {
             env.eval(
                 r#"
               globalThis.workerHoldError = undefined;
-              const hold = Deno.core.ops.op_async_hold(60000);
+              const hold = __thinpack.ops.op_async_hold(60000);
               globalThis.workerHold = hold;
-              globalThis.workerHoldId = hold[Deno.core.promiseIdSymbol];
+              globalThis.workerHoldId = hold[__thinpack.promiseIdSymbol];
               hold.then(
                 () => { workerHoldError = ["resolved", ""]; },
                 (error) => { workerHoldError = [error.name, error.message]; },
@@ -1925,12 +1925,12 @@ fn isolated_workers_cancel_and_complete_concurrently() {
             env.eval(
                 r#"
               globalThis.workerQuickValue = undefined;
-              if (Deno.core.cancelOpPromise(workerHold) !== true) throw new Error("worker cancel");
-              if (Deno.core.cancelOpPromise(workerHold) !== false) throw new Error("worker double cancel");
+              if (__thinpack.cancelOpPromise(workerHold) !== true) throw new Error("worker cancel");
+              if (__thinpack.cancelOpPromise(workerHold) !== false) throw new Error("worker double cancel");
               if (pendingOps() !== 0) throw new Error("worker hold still pending");
-              const quick = Deno.core.ops.op_async_sleep(2);
+              const quick = __thinpack.ops.op_async_sleep(2);
               globalThis.workerQuick = quick;
-              globalThis.workerQuickId = quick[Deno.core.promiseIdSymbol];
+              globalThis.workerQuickId = quick[__thinpack.promiseIdSymbol];
               quick.then(
                 (value) => { workerQuickValue = value; },
                 (error) => { throw new Error(`worker quick failed: ${error}`); },
@@ -1947,7 +1947,7 @@ fn isolated_workers_cancel_and_complete_concurrently() {
               if (workerHoldError?.[1] !== "The operation was aborted") throw new Error("worker error message");
               if (workerQuickValue !== 2) throw new Error("worker quick result");
               if (pendingOps() !== 0) throw new Error("worker driver not drained");
-              if (Deno.core.cancelOpPromise(workerHold) !== false) throw new Error("worker settled cancel");
+              if (__thinpack.cancelOpPromise(workerHold) !== false) throw new Error("worker settled cancel");
             "#,
             );
             let quick_id: i32 = env.eval_value("workerQuickId");
@@ -1976,16 +1976,16 @@ fn isolated_workers_cancel_and_complete_concurrently() {
                 r#"
               globalThis.workerGateValue = undefined;
               globalThis.workerResultQuickValue = undefined;
-              const gate = Deno.core.ops.op_async_wait_gate();
+              const gate = __thinpack.ops.op_async_wait_gate();
               globalThis.workerGate = gate;
-              globalThis.workerGateId = gate[Deno.core.promiseIdSymbol];
+              globalThis.workerGateId = gate[__thinpack.promiseIdSymbol];
               gate.then(
                 (value) => { workerGateValue = value; },
                 (error) => { throw new Error(`worker gate failed: ${error}`); },
               );
-              const quick = Deno.core.ops.op_async_sleep(2);
+              const quick = __thinpack.ops.op_async_sleep(2);
               globalThis.workerResultQuick = quick;
-              globalThis.workerResultQuickId = quick[Deno.core.promiseIdSymbol];
+              globalThis.workerResultQuickId = quick[__thinpack.promiseIdSymbol];
               quick.then(
                 (value) => { workerResultQuickValue = value; },
                 (error) => { throw new Error(`worker result quick failed: ${error}`); },
@@ -2050,7 +2050,7 @@ async fn async_eager_scheduling_immediate_and_pending() {
       globalThis.eagerResults = {};
       globalThis.eagerErrors = {};
       globalThis.eagerPending = 0;
-      var ops = Deno.core.ops;
+      var ops = __thinpack.ops;
       var check = (label, condition) => {
         if (!condition) throw new Error(label);
       };
@@ -2070,9 +2070,9 @@ async fn async_eager_scheduling_immediate_and_pending() {
 
       var add = ops.op_eager_add(20, 22);
       check("add promise", add instanceof Promise);
-      check("add immediate id", add[Deno.core.promiseIdSymbol] === undefined);
+      check("add immediate id", add[__thinpack.promiseIdSymbol] === undefined);
       check("add no pending", pendingOps() === 0);
-      check("add not cancellable", Deno.core.cancelOpPromise(add) === false);
+      check("add not cancellable", __thinpack.cancelOpPromise(add) === false);
       record(add, "add");
       record(ops.op_default_eager_double(21), "default");
       record(ops.op_eager_flip(true), "flip");
@@ -2088,17 +2088,17 @@ async fn async_eager_scheduling_immediate_and_pending() {
       record(ops.op_eager_option_bigint_u64(undefined), "opt_big_none");
       record(ops.op_eager_option_bigint_u64(9n), "opt_big_some");
       var eagerBuffer = ops.op_eager_u32_buffer_return(new Uint32Array([1, 2, 3]));
-      check("eager buffer id", eagerBuffer[Deno.core.promiseIdSymbol] === undefined);
+      check("eager buffer id", eagerBuffer[__thinpack.promiseIdSymbol] === undefined);
       check("eager buffer defined", eagerBuffer !== undefined);
       record(eagerBuffer, "buffer");
       check("immediate ops did not register", pendingOps() === 0);
 
       var first = ops.op_eager_hold(1);
       globalThis.eagerFirstPromise = first;
-      globalThis.eagerFirstId = first[Deno.core.promiseIdSymbol];
+      globalThis.eagerFirstId = first[__thinpack.promiseIdSymbol];
       record(first, "pending_one");
       var second = ops.op_eager_hold(1);
-      globalThis.eagerSecondId = second[Deno.core.promiseIdSymbol];
+      globalThis.eagerSecondId = second[__thinpack.promiseIdSymbol];
       record(second, "pending_two");
       check("two pending", pendingOps() === 2);
       check("pending ids", eagerFirstId === 0 && eagerSecondId === 1);
@@ -2138,7 +2138,7 @@ async fn async_eager_scheduling_immediate_and_pending() {
       check("div error message", eagerErrors.div_err[1], "eager division by zero");
       check("arg error name", eagerErrors.greet_arg_err[0], "TypeError");
       check("pending after settle", pendingOps(), 0);
-      check("settled cancel", Deno.core.cancelOpPromise(eagerFirstPromise), false);
+      check("settled cancel", __thinpack.cancelOpPromise(eagerFirstPromise), false);
     "#,
     );
 }
@@ -2151,7 +2151,7 @@ async fn async_deferred_scheduling_and_errors() {
       globalThis.deferredResults = {};
       globalThis.deferredErrors = {};
       globalThis.deferredSettled = 0;
-      var ops = Deno.core.ops;
+      var ops = __thinpack.ops;
       var check = (label, condition) => {
         if (!condition) throw new Error(label);
       };
@@ -2169,46 +2169,46 @@ async fn async_deferred_scheduling_and_errors() {
       };
 
       var ready = ops.op_deferred_ready(41);
-      globalThis.deferredReadyId = ready[Deno.core.promiseIdSymbol];
+      globalThis.deferredReadyId = ready[__thinpack.promiseIdSymbol];
       check("ready id", deferredReadyId === 0);
       record(ready, "ready");
       var divOk = ops.op_deferred_div(88, 4);
-      globalThis.deferredDivOkId = divOk[Deno.core.promiseIdSymbol];
+      globalThis.deferredDivOkId = divOk[__thinpack.promiseIdSymbol];
       check("div ok id", deferredDivOkId === 1);
       record(divOk, "div_ok");
       var divErr = ops.op_deferred_div(1, 0);
-      globalThis.deferredDivErrId = divErr[Deno.core.promiseIdSymbol];
+      globalThis.deferredDivErrId = divErr[__thinpack.promiseIdSymbol];
       check("div err id", deferredDivErrId === 2);
       record(divErr, "div_err");
       var greet = ops.op_deferred_greet("world");
-      globalThis.deferredGreetId = greet[Deno.core.promiseIdSymbol];
+      globalThis.deferredGreetId = greet[__thinpack.promiseIdSymbol];
       check("greet id", deferredGreetId === 3);
       record(greet, "greet_ok");
       var argErr = ops.op_deferred_greet(null);
-      check("arg error id", argErr[Deno.core.promiseIdSymbol] === undefined);
+      check("arg error id", argErr[__thinpack.promiseIdSymbol] === undefined);
       record(argErr, "greet_arg_err");
       var optNone = ops.op_deferred_option_numeric(undefined);
-      globalThis.deferredOptNoneId = optNone[Deno.core.promiseIdSymbol];
+      globalThis.deferredOptNoneId = optNone[__thinpack.promiseIdSymbol];
       check("option none id", deferredOptNoneId === 4);
       record(optNone, "opt_none");
       var optSome = ops.op_deferred_option_numeric(6);
-      globalThis.deferredOptSomeId = optSome[Deno.core.promiseIdSymbol];
+      globalThis.deferredOptSomeId = optSome[__thinpack.promiseIdSymbol];
       check("option some id", deferredOptSomeId === 5);
       record(optSome, "opt_some");
       var bigint = ops.op_deferred_option_bigint_isize(5n);
-      globalThis.deferredBigintId = bigint[Deno.core.promiseIdSymbol];
+      globalThis.deferredBigintId = bigint[__thinpack.promiseIdSymbol];
       check("bigint id", deferredBigintId === 6);
       record(bigint, "bigint");
       var bigintNone = ops.op_deferred_option_bigint_isize(null);
-      globalThis.deferredBigintNoneId = bigintNone[Deno.core.promiseIdSymbol];
+      globalThis.deferredBigintNoneId = bigintNone[__thinpack.promiseIdSymbol];
       check("bigint none id", deferredBigintNoneId === 7);
       record(bigintNone, "bigint_none");
       var floats = ops.op_deferred_f64_buffer_return(new Float64Array([2, 4]));
-      globalThis.deferredFloatsId = floats[Deno.core.promiseIdSymbol];
+      globalThis.deferredFloatsId = floats[__thinpack.promiseIdSymbol];
       check("floats id", deferredFloatsId === 8);
       record(floats, "floats");
       var bytes = ops.op_deferred_bytes_echo(new Uint8Array([5, 6]));
-      globalThis.deferredBytesId = bytes[Deno.core.promiseIdSymbol];
+      globalThis.deferredBytesId = bytes[__thinpack.promiseIdSymbol];
       check("bytes id", deferredBytesId === 9);
       record(bytes, "bytes");
       check("deferred pending", pendingOps() === 10);
@@ -2269,9 +2269,9 @@ async fn async_pending_cancellation_covers_eager_and_deferred() {
     env.eval(
         r#"
       globalThis.eagerCancelError = undefined;
-      var hold = Deno.core.ops.op_eager_hold(60000);
+      var hold = __thinpack.ops.op_eager_hold(60000);
       globalThis.eagerCancelHold = hold;
-      globalThis.eagerCancelId = hold[Deno.core.promiseIdSymbol];
+      globalThis.eagerCancelId = hold[__thinpack.promiseIdSymbol];
       hold.then(
         () => { eagerCancelError = ["resolved", ""]; },
         (error) => { eagerCancelError = [error.name, error.message]; },
@@ -2286,8 +2286,8 @@ async fn async_pending_cancellation_covers_eager_and_deferred() {
     );
     env.eval(
         r#"
-      if (Deno.core.cancelOpPromise(eagerCancelHold) !== true) throw new Error("eager cancel");
-      if (Deno.core.cancelOpPromise(eagerCancelHold) !== false) throw new Error("eager double cancel");
+      if (__thinpack.cancelOpPromise(eagerCancelHold) !== true) throw new Error("eager cancel");
+      if (__thinpack.cancelOpPromise(eagerCancelHold) !== false) throw new Error("eager double cancel");
       if (pendingOps() !== 0) throw new Error("eager hold still pending");
     "#,
     );
@@ -2309,9 +2309,9 @@ async fn async_pending_cancellation_covers_eager_and_deferred() {
     env.eval(
         r#"
       globalThis.deferredCancelError = undefined;
-      var hold = Deno.core.ops.op_deferred_hold(60000);
+      var hold = __thinpack.ops.op_deferred_hold(60000);
       globalThis.deferredCancelHold = hold;
-      globalThis.deferredCancelId = hold[Deno.core.promiseIdSymbol];
+      globalThis.deferredCancelId = hold[__thinpack.promiseIdSymbol];
       hold.then(
         () => { deferredCancelError = ["resolved", ""]; },
         (error) => { deferredCancelError = [error.name, error.message]; },
@@ -2326,8 +2326,8 @@ async fn async_pending_cancellation_covers_eager_and_deferred() {
     );
     env.eval(
         r#"
-      if (Deno.core.cancelOpPromise(deferredCancelHold) !== true) throw new Error("deferred cancel");
-      if (Deno.core.cancelOpPromise(deferredCancelHold) !== false) throw new Error("deferred double cancel");
+      if (__thinpack.cancelOpPromise(deferredCancelHold) !== true) throw new Error("deferred cancel");
+      if (__thinpack.cancelOpPromise(deferredCancelHold) !== false) throw new Error("deferred double cancel");
       if (pendingOps() !== 0) throw new Error("deferred hold still pending");
     "#,
     );
@@ -2348,9 +2348,9 @@ async fn async_pending_cancellation_covers_eager_and_deferred() {
     env.eval(
         r#"
       globalThis.deferredReadyCancelError = undefined;
-      var ready = Deno.core.ops.op_deferred_ready(5);
+      var ready = __thinpack.ops.op_deferred_ready(5);
       globalThis.deferredReadyCancelHold = ready;
-      globalThis.deferredReadyCancelId = ready[Deno.core.promiseIdSymbol];
+      globalThis.deferredReadyCancelId = ready[__thinpack.promiseIdSymbol];
       ready.then(
         () => { deferredReadyCancelError = ["resolved", ""]; },
         (error) => { deferredReadyCancelError = [error.name, error.message]; },
@@ -2360,7 +2360,7 @@ async fn async_pending_cancellation_covers_eager_and_deferred() {
     );
     env.eval(
         r#"
-      if (Deno.core.cancelOpPromise(deferredReadyCancelHold) !== true) throw new Error("deferred ready cancel");
+      if (__thinpack.cancelOpPromise(deferredReadyCancelHold) !== true) throw new Error("deferred ready cancel");
       if (pendingOps() !== 0) throw new Error("deferred ready still pending");
     "#,
     );
@@ -2383,7 +2383,7 @@ async fn async_optional_numeric_and_bigint_forms() {
       globalThis.optionResults = {};
       globalThis.optionErrors = {};
       globalThis.optionPending = 0;
-      var ops = Deno.core.ops;
+      var ops = __thinpack.ops;
       var record = (promise, label) => {
         optionPending += 1;
         promise.then(
@@ -2457,7 +2457,7 @@ fn sync_optional_bigint_forms() {
     let env = TestEnv::new(&[&test_ops::EXTENSION]);
     env.eval(
         r#"
-      var ops = Deno.core.ops;
+      var ops = __thinpack.ops;
       var check = (label, actual, expected) => {
         if (!Object.is(actual, expected)) {
           throw new Error(`${label}: ${actual} !== ${expected}`);
@@ -2511,7 +2511,7 @@ async fn sync_and_async_buffer_extensions() {
     let env = TestEnv::new(&[&test_ops::EXTENSION]);
     env.eval(
         r#"
-      var ops = Deno.core.ops;
+      var ops = __thinpack.ops;
       var check = (label, actual, expected) => {
         if (!Object.is(actual, expected)) {
           throw new Error(`${label}: ${actual} !== ${expected}`);
