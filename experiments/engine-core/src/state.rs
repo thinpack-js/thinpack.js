@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use crate::extension::{OpDecl, OpHandler};
+use crate::op_state::OpState;
 use crate::value::{OpError, OpId, OpValue, PromiseId};
 
 pub(crate) type PendingFuture = Pin<Box<dyn Future<Output = SettledOp> + 'static>>;
@@ -41,6 +42,7 @@ pub(crate) struct PendingOp {
 pub(crate) struct CoreState {
     pub(crate) ops: Vec<OpDecl>,
     pub(crate) op_ids: HashMap<&'static str, OpId>,
+    pub(crate) op_state: OpState,
     pub(crate) next_promise_id: u32,
     pub(crate) pending_promises: HashMap<PromiseId, PromiseState>,
     pub(crate) pending_ops: Vec<PendingOp>,
@@ -53,6 +55,7 @@ impl CoreState {
         Self {
             ops: Vec::new(),
             op_ids: HashMap::new(),
+            op_state: OpState::new(),
             next_promise_id: 0,
             pending_promises: HashMap::new(),
             pending_ops: Vec::new(),

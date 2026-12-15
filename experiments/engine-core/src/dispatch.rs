@@ -4,10 +4,10 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use crate::backend::CoreError;
-use crate::extension::{OpDecl, OpHandler, OpMode};
+use crate::extension::{OpDecl, OpFuture, OpHandler, OpMode};
 use crate::runtime::OpOutcome;
 use crate::state::{CoreState, PendingFuture, PromiseOrigin, SettledOp};
-use crate::value::{OpId, OpValue};
+use crate::value::{OpId, OpValue, PromiseId};
 
 /// Failure while dispatching an op through an [`OpDispatcher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,30 +76,50 @@ impl OpDispatcher {
             .ok_or(DispatchError::UnknownOp(op_id))?;
         match handler {
             OpHandler::Sync(handler) => Ok(OpOutcome::Value(handler(&args))),
+            OpHandler::SyncWithState(handler) => {
+                let value = {
+                    let mut state = self.state.borrow_mut();
+                    handler(&mut state.op_state, &args)
+                };
+                Ok(OpOutcome::Value(value))
+            }
             OpHandler::Async { call, lazy } => {
                 let promise_id = self.state.borrow_mut().allocate_promise(origin);
                 let value_future = call(args);
-                let mut future: PendingFuture = Box::pin(async move {
-                    SettledOp {
-                        promise_id,
-                        value: value_future.await,
-                    }
-                });
-
-                if !lazy {
-                    let mut context = Context::from_waker(Waker::noop());
-                    if let Poll::Ready(settled) = future.as_mut().poll(&mut context) {
-                        self.state.borrow_mut().queue_settlement(settled);
-                        return Ok(OpOutcome::Promise(promise_id));
-                    }
-                }
-
-                self.state
-                    .borrow_mut()
-                    .register_pending_op(promise_id, future);
-                Ok(OpOutcome::Promise(promise_id))
+                Ok(self.finish_async(promise_id, value_future, lazy))
+            }
+            OpHandler::AsyncWithState { call, lazy } => {
+                let (promise_id, value_future) = {
+                    let mut state = self.state.borrow_mut();
+                    let promise_id = state.allocate_promise(origin);
+                    let value_future = call(&mut state.op_state, args);
+                    (promise_id, value_future)
+                };
+                Ok(self.finish_async(promise_id, value_future, lazy))
             }
         }
+    }
+
+    fn finish_async(&self, promise_id: PromiseId, value_future: OpFuture, lazy: bool) -> OpOutcome {
+        let mut future: PendingFuture = Box::pin(async move {
+            SettledOp {
+                promise_id,
+                value: value_future.await,
+            }
+        });
+
+        if !lazy {
+            let mut context = Context::from_waker(Waker::noop());
+            if let Poll::Ready(settled) = future.as_mut().poll(&mut context) {
+                self.state.borrow_mut().queue_settlement(settled);
+                return OpOutcome::Promise(promise_id);
+            }
+        }
+
+        self.state
+            .borrow_mut()
+            .register_pending_op(promise_id, future);
+        OpOutcome::Promise(promise_id)
     }
 }
 

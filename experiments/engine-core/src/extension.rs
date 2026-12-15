@@ -1,13 +1,16 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::op_state::OpState;
 use crate::value::OpValue;
 
 /// Boxed future produced by an async or lazy op.
 pub type OpFuture = Pin<Box<dyn Future<Output = OpValue> + 'static>>;
 
 type SyncHandler = fn(&[OpValue]) -> OpValue;
+type SyncStateHandler = fn(&mut OpState, &[OpValue]) -> OpValue;
 type AsyncHandler = fn(Vec<OpValue>) -> OpFuture;
+type AsyncStateHandler = fn(&mut OpState, Vec<OpValue>) -> OpFuture;
 
 /// How an op is dispatched by the runtime core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +26,9 @@ pub enum OpMode {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum OpHandler {
     Sync(SyncHandler),
+    SyncWithState(SyncStateHandler),
     Async { call: AsyncHandler, lazy: bool },
+    AsyncWithState { call: AsyncStateHandler, lazy: bool },
 }
 
 /// Metadata and engine-neutral handler for one registered op.
@@ -42,11 +47,40 @@ impl OpDecl {
         }
     }
 
+    /// Declares a synchronous op that receives the runtime's [`OpState`].
+    pub fn sync_with_state(
+        name: &'static str,
+        handler: fn(&mut OpState, &[OpValue]) -> OpValue,
+    ) -> Self {
+        Self {
+            name,
+            handler: OpHandler::SyncWithState(handler),
+        }
+    }
+
     /// Declares an async op that is polled eagerly on invocation.
     pub fn async_op(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
         Self {
             name,
             handler: OpHandler::Async {
+                call: handler,
+                lazy: false,
+            },
+        }
+    }
+
+    /// Declares an async op that receives the runtime's [`OpState`] when started.
+    ///
+    /// The handler runs while dispatch holds the op state borrow; it can move resources
+    /// out of the state into the returned `'static` future, which is polled only after
+    /// the borrow is released.
+    pub fn async_op_with_state(
+        name: &'static str,
+        handler: fn(&mut OpState, Vec<OpValue>) -> OpFuture,
+    ) -> Self {
+        Self {
+            name,
+            handler: OpHandler::AsyncWithState {
                 call: handler,
                 lazy: false,
             },
@@ -64,6 +98,24 @@ impl OpDecl {
         }
     }
 
+    /// Declares a lazy async op that receives the runtime's [`OpState`] when started.
+    ///
+    /// The handler runs while dispatch holds the op state borrow; it can move resources
+    /// out of the state into the returned `'static` future, which is polled only after
+    /// the borrow is released.
+    pub fn lazy_async_with_state(
+        name: &'static str,
+        handler: fn(&mut OpState, Vec<OpValue>) -> OpFuture,
+    ) -> Self {
+        Self {
+            name,
+            handler: OpHandler::AsyncWithState {
+                call: handler,
+                lazy: true,
+            },
+        }
+    }
+
     /// Returns the op's JavaScript-visible name.
     pub fn name(&self) -> &'static str {
         self.name
@@ -72,9 +124,12 @@ impl OpDecl {
     /// Returns the op's dispatch mode.
     pub fn mode(&self) -> OpMode {
         match self.handler {
-            OpHandler::Sync(_) => OpMode::Sync,
-            OpHandler::Async { lazy: false, .. } => OpMode::Async,
-            OpHandler::Async { lazy: true, .. } => OpMode::Lazy,
+            OpHandler::Sync(_) | OpHandler::SyncWithState(_) => OpMode::Sync,
+            OpHandler::Async { lazy: false, .. }
+            | OpHandler::AsyncWithState { lazy: false, .. } => OpMode::Async,
+            OpHandler::Async { lazy: true, .. } | OpHandler::AsyncWithState { lazy: true, .. } => {
+                OpMode::Lazy
+            }
         }
     }
 

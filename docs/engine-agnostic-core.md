@@ -127,7 +127,21 @@ prototype.
 that turns the first seam into compile-tested Rust without touching production crates:
 
 - engine-neutral `OpId`/`PromiseId`, `OpValue`/`OpError`, `Extension`/`OpDecl` metadata
-  (`Sync`, `Async`, `Lazy`) and atomic extension op registration;
+  (`Sync`, `Async`, `Lazy`) and atomic extension op registration. `OpValue` covers
+  `Void` and `Null` (distinct `undefined`/`null`), `Bool`, `Number`, exact decimal-string
+  `BigInt`, `Text`, `Bytes` (`Uint8Array` copy semantics), `ArrayBuffer` (distinct
+  copied `ArrayBuffer` bytes) and `Error`;
+- an engine-neutral `OpState` owning a type-erased `ResourceTable` and typed extension
+  data. `ResourceId`s are monotonic and never reused, resources are dropped when taken,
+  removed or when the state is dropped, wrong-type lookups/takes leave resources in
+  place, and stale/out-of-range ids fail cleanly. `RuntimeCore::op_state`/`op_state_mut`
+  expose host access to the core-owned state (borrows must not overlap op invocation or
+  event-loop turns); `OpDecl::sync_with_state`, `async_op_with_state` and
+  `lazy_async_with_state` add state-aware handlers receiving `&mut OpState` alongside the
+  existing handler constructors. Sync handlers run with a short-lived state borrow;
+  async/lazy starters can move resources into their `'static` futures before dispatch
+  releases the borrow, and no `RefCell` borrow is held across backend calls or future
+  polling;
 - a shared structured exception contract: exported `ExceptionInfo { name, message,
   stack }`, an `EngineError: Error + 'static` trait with `exception() ->
   Option<&ExceptionInfo>` and an `EngineBackend::Error` bound on it, and
@@ -173,12 +187,19 @@ the seam with native `rquickjs = "=0.15.0"`:
   helpers keyed by `PromiseId`, and exposes installed ops under `__thinpack.ops.<name>`.
   Thinpack targets Node.js; there is no public `Deno` global or Deno compatibility
   layer. Module support adds only hidden internal helpers.
-- Sync JS calls convert `undefined`/boolean/number/string/`Uint8Array` arguments to
-  `OpValue` and convert `Void`/`Bool`/`Number`/`Text`/`Bytes` results back (`Bytes` is a
-  `Uint8Array`). Other argument shapes (including `null`, objects and other typed
-  arrays) throw a `TypeError`; `OpValue::Error` throws a JS error preserving the
+- Sync JS calls convert `undefined`, `null`, boolean, number, bigint, string,
+  `Uint8Array`, `ArrayBuffer` and `DataView`/other ArrayBuffer views to `OpValue`
+  (`Void`, `Null`, `Bool`, `Number`, decimal-string `BigInt`, `Text`, `Bytes`,
+  `ArrayBuffer`). `Uint8Array` including views maps to `Bytes`; `ArrayBuffer` and
+  non-`Uint8Array` views copy bytes into `ArrayBuffer` with view offsets/lengths
+  preserved. Results convert `Void`/`Null`/`Bool`/`Number`/`BigInt`/`Text`/`Bytes`/
+  `ArrayBuffer` back to `undefined`/`null`/boolean/number/bigint/string/`Uint8Array`/
+  `ArrayBuffer` (copied); malformed `BigInt` decimal strings surface as a JS
+  `SyntaxError`. Other argument shapes (plain objects, arrays, symbols, functions and
+  promises) throw a `TypeError`; `OpValue::Error` throws a JS error preserving the
   class/name and message. Async and lazy calls return real JS Promises whose stubs are
-  resolved or rejected when the core flushes later settlements.
+  resolved or rejected when the core flushes later settlements, and state-aware ops
+  reach the core-owned `OpState`/resources while handling sync, async and lazy calls.
 - `eval_script` converts script results to `OpValue` and reports script, op and queued
   job exceptions through `RQuickJsError::JsException(ExceptionInfo)`, reusing the
   engine-core exception shape; `CoreError::exception()` exposes name/message/stack
@@ -217,24 +238,31 @@ the seam with native `rquickjs = "=0.15.0"`:
 
 Validation: `cargo fmt --all`, `cargo test` and
 `cargo clippy --all-targets -- -D warnings` pass in both experiment crates on Linux with
-rquickjs 0.15.0. `experiments/engine-core/` passes 16 tests covering op registration,
-evaluation/errors, structured exception inspection, sync/async/lazy dispatch, eager
-settlement flushing after `evaluate` and job drains, ref/unref behavior, exit requests,
-host promise result observation without JS leakage, cancellation drop/cleanup/sibling
-settlement/idempotence, JS-promise cancellation isolation, module registration
-idempotence/conflict detection, cached one-time evaluation, backend status querying and
-registration rollback after backend errors. `experiments/engine-core-rquickjs/`
-passes 17 tests covering scalar/buffer conversions and thrown errors, structured
-exception surfacing, async/lazy Promise settlement with `.then` chaining, rejection
-name/message preservation, script/sync/job exception reporting, microtask and Promise
-ordering with idle termination, promise ref/unref behavior, exit requests, host promise
-settlement observation, cancellation rejection/drop behavior, unhandled rejection
-reporting (unhandled, non-Error reason, handled, and later-handled), static ES module
-import/export and shared one-time execution cache, top-level await waiting on async and
-lazy ops through `run_until_idle`, synchronous and TLA module rejection surfaced as
-`ModuleStatus::Rejected(ExceptionInfo)` with name/message/stack, repeated evaluation id
-reuse without re-execution, unknown static import failure, and dynamic `import()`
-resolution/caching including caught dynamic import failures. Timers/immediates,
+rquickjs 0.15.0. `experiments/engine-core/` passes 25 tests covering resource table and
+op state round-trips/wrong-type/stale-id behavior, host op-state access and typed
+extension data, state-aware sync/async/lazy dispatch, resource movement into futures,
+cancellation cleanup and richer `OpValue` host/promise forms, plus the existing op
+registration, evaluation/errors, structured exception inspection, sync/async/lazy
+dispatch, eager settlement flushing after `evaluate` and job drains, ref/unref behavior,
+exit requests, host promise result observation without JS leakage, cancellation
+drop/cleanup/sibling settlement/idempotence, JS-promise cancellation isolation, module
+registration idempotence/conflict detection, cached one-time evaluation, backend status
+querying and registration rollback after backend errors.
+`experiments/engine-core-rquickjs/` passes 19 tests covering state-aware ops using
+resources from JavaScript (sync, async/lazy, resource removal and missing-resource
+errors), `null`/`BigInt`/`ArrayBuffer`/`DataView`/typed-array-view conversions across
+host ops, scripts and Promises with wrong-type TypeErrors, error propagation and
+malformed-BigInt errors, plus the existing scalar/buffer conversions and thrown errors,
+structured exception surfacing, async/lazy Promise settlement with `.then` chaining,
+rejection name/message preservation, script/sync/job exception reporting, microtask and
+Promise ordering with idle termination, promise ref/unref behavior, exit requests, host
+promise settlement observation, cancellation rejection/drop behavior, unhandled
+rejection reporting (unhandled, non-Error reason, handled, and later-handled), static ES
+module import/export and shared one-time execution cache, top-level await waiting on
+async and lazy ops through `run_until_idle`, synchronous and TLA module rejection
+surfaced as `ModuleStatus::Rejected(ExceptionInfo)` with name/message/stack, repeated
+evaluation id reuse without re-execution, unknown static import failure, and dynamic
+`import()` resolution/caching including caught dynamic import failures. Timers/immediates,
 host-resolved/async module loading, CJS interop and the shared fixture suite are not
 covered yet.
 
@@ -253,9 +281,15 @@ Follow-ups discovered while building the slice:
   identity. A host reporting/event policy (fatal vs. report at turn boundaries,
   `rejectionhandled` events), stable promise identities without hashing and GC cleanup
   of unhandled entries remain to be designed for the `v8x` adapter and core.
-- Op handlers are still function pointers over `OpValue` slices; `OpState`, resource
-  tables, `#[op2]` lowering, timers/immediates, richer typed-array/object conversion and
-  snapshots stay outside the prototype.
+- Op handlers are still function pointers over `OpValue` slices; `#[op2]` lowering,
+  timers/immediates, structured object/array/symbol/function conversion,
+  `SharedArrayBuffer`/transferable ownership and snapshots stay outside the prototype.
+  State-aware handlers receive `&mut OpState` synchronously and can move resources into
+  their `'static` futures; host `op_state()`/`op_state_mut()` guards borrow the shared
+  core state, and reentrant op dispatch while a state borrow is active is not supported.
+  Resource ids are monotonic `u32`s that are never reused and panic on exhaustion; a
+  production resource table should consider generational reclamation, host resource
+  finalizers and transfer lists.
 - Module loading is an in-memory ES module registry only: there is no host-resolved or
   asynchronous module loader, import attributes are parsed but not interpreted (no
   JSON/text module semantics), there is no CJS/`require(esm)` or Thinpack `ModuleMap`
@@ -329,6 +363,9 @@ overhead to the default build is not acceptable without measured justification.
 - [x] Add the engine-neutral module registration/status seam and native `rquickjs` ES
   module evaluation with static/dynamic imports, shared module cache, top-level await
   and rejection status tracking in `experiments/engine-core-rquickjs/`.
+- [x] Add the engine-neutral `OpState`/resource table, state-aware sync/async/lazy op
+  handlers and richer `OpValue` forms (`Null`, decimal-string `BigInt`, `ArrayBuffer`)
+  with native `rquickjs` conversions and tests.
 - [ ] Extract op-driver/extension/resource/event-loop state from V8-specific types.
 - [ ] Add a production second backend adapter and make the shared fixture suite run on
   both engines.

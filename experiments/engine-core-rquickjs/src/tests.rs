@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use engine_core::{
-    CoreError, Extension, LoopExit, ModuleStatus, OpDecl, OpError, OpFuture, OpOutcome, OpValue,
-    RuntimeCore, Turn,
+    CoreError, Extension, LoopExit, ModuleStatus, OpDecl, OpError, OpFuture, OpOutcome, OpState,
+    OpValue, ResourceId, RuntimeCore, Turn,
 };
 
 use crate::{RQuickJsBackend, RQuickJsError};
@@ -207,7 +207,7 @@ fn installs_sync_ops_and_converts_arguments_and_results() {
         };
         globalThis.argErrors = [
           messageOf(() => __thinpack.ops.add({}, 1)),
-          messageOf(() => __thinpack.ops.add(null, 1)),
+          messageOf(() => __thinpack.ops.add([], 1)),
         ].join("|");
         0;
         "#,
@@ -215,11 +215,11 @@ fn installs_sync_ops_and_converts_arguments_and_results() {
     .expect("argument error script");
     let argument_errors = eval_text(&mut core, "globalThis.argErrors");
     assert!(
-        argument_errors.contains("unsupported op argument type `object`"),
+        argument_errors.contains("unsupported JavaScript value of type `object`"),
         "{argument_errors}"
     );
     assert!(
-        argument_errors.contains("unsupported op argument type `null`"),
+        argument_errors.contains("unsupported JavaScript value of type `array`"),
         "{argument_errors}"
     );
 
@@ -975,4 +975,388 @@ async fn resolves_dynamic_imports_and_reports_unknown_imports() {
         "{dynamic_error}"
     );
     assert!(dynamic_error.contains("nope.js"), "{dynamic_error}");
+}
+
+struct CounterResource {
+    value: i64,
+}
+
+#[derive(Clone, Copy)]
+struct CounterKey(ResourceId);
+
+#[derive(Clone, Copy)]
+struct TokenKeys {
+    async_token: ResourceId,
+    lazy_token: ResourceId,
+}
+
+struct TokenResource {
+    value: i64,
+}
+
+fn state_increment(state: &mut OpState, args: &[OpValue]) -> OpValue {
+    let Some(CounterKey(counter_id)) = state.get::<CounterKey>().copied() else {
+        return OpValue::Error(OpError::new("counter is not configured"));
+    };
+    let Some(counter) = state.get_resource_mut::<CounterResource>(counter_id) else {
+        return OpValue::Error(OpError::new("counter resource is missing"));
+    };
+    let delta = match args {
+        [OpValue::Number(delta)] => *delta as i64,
+        _ => return OpValue::Error(OpError::named("TypeError", "increment expects one number")),
+    };
+    counter.value += delta;
+    OpValue::Number(counter.value as f64)
+}
+
+fn state_take_counter(state: &mut OpState, _args: &[OpValue]) -> OpValue {
+    let Some(CounterKey(counter_id)) = state.get::<CounterKey>().copied() else {
+        return OpValue::Error(OpError::new("counter is not configured"));
+    };
+    match state.take_resource::<CounterResource>(counter_id) {
+        Some(counter) => OpValue::Number(counter.value as f64),
+        None => OpValue::Error(OpError::new("counter resource is missing")),
+    }
+}
+
+fn state_async_token(state: &mut OpState, _args: Vec<OpValue>) -> OpFuture {
+    let Some(keys) = state.get::<TokenKeys>().copied() else {
+        return Box::pin(async { OpValue::Error(OpError::new("tokens are not configured")) });
+    };
+    let Some(token) = state.take_resource::<TokenResource>(keys.async_token) else {
+        return Box::pin(async { OpValue::Error(OpError::new("async token is missing")) });
+    };
+    Box::pin(async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        OpValue::Text(format!("async:{}", token.value))
+    })
+}
+
+fn state_lazy_token(state: &mut OpState, _args: Vec<OpValue>) -> OpFuture {
+    let Some(keys) = state.get::<TokenKeys>().copied() else {
+        return Box::pin(async { OpValue::Error(OpError::new("tokens are not configured")) });
+    };
+    let Some(token) = state.take_resource::<TokenResource>(keys.lazy_token) else {
+        return Box::pin(async { OpValue::Error(OpError::new("lazy token is missing")) });
+    };
+    Box::pin(async move { OpValue::Text(format!("lazy:{}", token.value)) })
+}
+
+fn echo_rich_value(args: &[OpValue]) -> OpValue {
+    match args {
+        [
+            value @ (OpValue::Null
+            | OpValue::BigInt(_)
+            | OpValue::ArrayBuffer(_)
+            | OpValue::Bytes(_)),
+        ] => value.clone(),
+        _ => OpValue::Error(OpError::named("TypeError", "unexpected rich value")),
+    }
+}
+
+fn reverse_array_buffer(args: &[OpValue]) -> OpValue {
+    match args {
+        [OpValue::ArrayBuffer(bytes)] => {
+            let mut reversed = bytes.clone();
+            reversed.reverse();
+            OpValue::ArrayBuffer(reversed)
+        }
+        _ => OpValue::Error(OpError::named(
+            "TypeError",
+            "reverse_array_buffer expects ArrayBuffer or view",
+        )),
+    }
+}
+
+fn return_null(_args: &[OpValue]) -> OpValue {
+    OpValue::Null
+}
+
+fn malformed_bigint(_args: &[OpValue]) -> OpValue {
+    OpValue::BigInt("not-a-bigint".to_owned())
+}
+
+fn async_bigint(_args: Vec<OpValue>) -> OpFuture {
+    Box::pin(async { OpValue::BigInt("184467440737095516160000000000000000000000".to_owned()) })
+}
+
+fn lazy_array_buffer(_args: Vec<OpValue>) -> OpFuture {
+    Box::pin(async { OpValue::ArrayBuffer(vec![7, 8, 9]) })
+}
+
+#[tokio::test]
+async fn state_aware_ops_use_resources_from_javascript() {
+    let mut core = test_core(
+        Extension::new("state")
+            .op(OpDecl::sync_with_state("increment", state_increment))
+            .op(OpDecl::sync_with_state("take_counter", state_take_counter))
+            .op(OpDecl::async_op_with_state(
+                "async_token",
+                state_async_token,
+            ))
+            .op(OpDecl::lazy_async_with_state(
+                "lazy_token",
+                state_lazy_token,
+            )),
+    );
+
+    let counter_id = core
+        .op_state_mut()
+        .insert_resource(CounterResource { value: 5 });
+    core.op_state_mut().put(CounterKey(counter_id));
+    let async_token = core
+        .op_state_mut()
+        .insert_resource(TokenResource { value: 11 });
+    let lazy_token = core
+        .op_state_mut()
+        .insert_resource(TokenResource { value: 22 });
+    core.op_state_mut().put(TokenKeys {
+        async_token,
+        lazy_token,
+    });
+
+    core.evaluate(
+        r#"
+        globalThis.stateChecks = [];
+        globalThis.stateChecks.push(__thinpack.ops.increment(7) === 12);
+        globalThis.stateTrace = [];
+        const first = __thinpack.ops.async_token();
+        const second = __thinpack.ops.lazy_token();
+        Promise.all([first, second]).then((values) => {
+          globalThis.stateTrace.push(values.join("|"));
+        });
+        "started";
+        "#,
+    )
+    .expect("state script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.stateChecks.join('|')"),
+        "true"
+    );
+    assert_eq!(
+        core.op_state()
+            .get_resource::<CounterResource>(counter_id)
+            .map(|counter| counter.value),
+        Some(12)
+    );
+    assert!(!core.op_state().contains_resource(async_token));
+    assert!(!core.op_state().contains_resource(lazy_token));
+    assert_eq!(eval_text(&mut core, "globalThis.stateTrace.join('|')"), "");
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.stateTrace.join('|')"),
+        "async:11|lazy:22"
+    );
+
+    assert_eq!(
+        core.evaluate(
+            r#"
+            const value = __thinpack.ops.take_counter();
+            let takeError = "";
+            try {
+              __thinpack.ops.take_counter();
+            } catch (error) {
+              takeError = `${error.name}:${error.message}`;
+            }
+            globalThis.takeResult = `${value}|${takeError}`;
+            0;
+            "#,
+        )
+        .expect("take counter script"),
+        OpValue::Number(0.0)
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.takeResult"),
+        "12|Error:counter resource is missing"
+    );
+    assert!(!core.op_state().contains_resource(counter_id));
+}
+
+#[tokio::test]
+async fn converts_null_bigint_and_array_buffers_across_ops_and_scripts() {
+    let mut core = test_core(
+        Extension::new("rich")
+            .op(OpDecl::sync("echo_rich", echo_rich_value))
+            .op(OpDecl::sync("reverse_array_buffer", reverse_array_buffer))
+            .op(OpDecl::sync("return_null", return_null))
+            .op(OpDecl::sync("malformed_bigint", malformed_bigint))
+            .op(OpDecl::async_op("async_bigint", async_bigint))
+            .op(OpDecl::lazy_async("lazy_array_buffer", lazy_array_buffer)),
+    );
+
+    let echo_id = core.op_id("echo_rich").expect("echo_rich registered");
+    for value in [
+        OpValue::Null,
+        OpValue::BigInt("1234567890123456789012345678901234567890".to_owned()),
+        OpValue::BigInt("-999999999999999999999999999999999999999".to_owned()),
+        OpValue::ArrayBuffer(vec![1, 2, 3]),
+        OpValue::Bytes(vec![4, 5]),
+    ] {
+        assert_eq!(
+            core.invoke(echo_id, vec![value.clone()])
+                .expect("host invoke"),
+            OpOutcome::Value(value)
+        );
+    }
+
+    let result = core
+        .evaluate(
+            r#"
+            globalThis.richChecks = [];
+            richChecks.push(__thinpack.ops.return_null() === null);
+
+            const big = 1234567890123456789012345678901234567890n;
+            const negative = -999999999999999999999999999999999999999n;
+            richChecks.push(__thinpack.ops.echo_rich(big) === big);
+            richChecks.push(__thinpack.ops.echo_rich(negative) === negative);
+            richChecks.push(
+              __thinpack.ops.echo_rich(123456789012345678901234567890n) ===
+                123456789012345678901234567890n
+            );
+
+            const source = new Uint8Array([9, 1, 2, 3, 8]);
+            const byte_view = new Uint8Array(source.buffer, 1, 3);
+            const echoed_view = __thinpack.ops.echo_rich(byte_view);
+            richChecks.push(
+              echoed_view instanceof Uint8Array &&
+                Array.from(echoed_view).join(",") === "1,2,3"
+            );
+            const clamped_view = new Uint8ClampedArray(source.buffer, 1, 3);
+            const reversed_view =
+              __thinpack.ops.reverse_array_buffer(clamped_view);
+            richChecks.push(
+              reversed_view instanceof ArrayBuffer &&
+                !(reversed_view instanceof Uint8Array) &&
+                Array.from(new Uint8Array(reversed_view)).join(",") === "3,2,1"
+            );
+            const data_view = new DataView(source.buffer, 2, 2);
+            const reversed_data_view =
+              __thinpack.ops.reverse_array_buffer(data_view);
+            richChecks.push(
+              reversed_data_view instanceof ArrayBuffer &&
+                Array.from(new Uint8Array(reversed_data_view)).join(",") === "3,2"
+            );
+            const reversed_buffer =
+              __thinpack.ops.reverse_array_buffer(source.buffer);
+            richChecks.push(
+              reversed_buffer instanceof ArrayBuffer &&
+                Array.from(new Uint8Array(reversed_buffer)).join(",") ===
+                  "8,3,2,1,9"
+            );
+            const bytes = __thinpack.ops.echo_rich(new Uint8Array([4, 5]));
+            richChecks.push(
+              bytes instanceof Uint8Array &&
+                Array.from(bytes).join(",") === "4,5"
+            );
+
+            let wrong_type = "";
+            try {
+              __thinpack.ops.echo_rich({});
+            } catch (error) {
+              wrong_type =
+                error instanceof TypeError ? error.message : "wrong-error";
+            }
+            globalThis.richWrongType = wrong_type;
+
+            let op_error = "";
+            try {
+              __thinpack.ops.echo_rich(1);
+            } catch (error) {
+              op_error = `${error.name}:${error.message}`;
+            }
+            globalThis.richOpError = op_error;
+
+            let malformed = "";
+            try {
+              __thinpack.ops.malformed_bigint();
+            } catch (error) {
+              malformed = `${error.name}`;
+            }
+            globalThis.richMalformed = malformed;
+
+            globalThis.richTrace = [];
+            __thinpack.ops.async_bigint().then((value) => {
+              richTrace.push(`${typeof value}:${String(value)}`);
+            });
+            __thinpack.ops.lazy_array_buffer().then((value) => {
+              richTrace.push(
+                `${value instanceof ArrayBuffer}:${Array.from(
+                  new Uint8Array(value)
+                ).join(",")}`
+              );
+            });
+            "ok";
+            "#,
+        )
+        .expect("rich script");
+    assert_eq!(result, OpValue::Text("ok".to_owned()));
+    assert_eq!(
+        eval_text(&mut core, "globalThis.richChecks.join('|')"),
+        "true|true|true|true|true|true|true|true|true"
+    );
+    let wrong_type = eval_text(&mut core, "globalThis.richWrongType");
+    assert!(
+        wrong_type.contains("unsupported JavaScript value of type `object`"),
+        "{wrong_type}"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.richOpError"),
+        "TypeError:unexpected rich value"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.richMalformed"),
+        "SyntaxError"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.richTrace.join('|')"),
+        "bigint:184467440737095516160000000000000000000000|true:7,8,9"
+    );
+
+    assert_eq!(
+        core.evaluate("null").expect("valueTypeOf null"),
+        OpValue::Null
+    );
+    assert_eq!(core.evaluate("void 0").expect("void"), OpValue::Void);
+    assert_eq!(
+        core.evaluate("1234567890123456789012345678901234567890n")
+            .expect("script bigint"),
+        OpValue::BigInt("1234567890123456789012345678901234567890".to_owned())
+    );
+    assert_eq!(
+        core.evaluate("-999999999999999999999999999999999999999n")
+            .expect("negative script bigint"),
+        OpValue::BigInt("-999999999999999999999999999999999999999".to_owned())
+    );
+    assert_eq!(
+        core.evaluate("new Uint8Array([1, 2, 3]).buffer")
+            .expect("script ArrayBuffer"),
+        OpValue::ArrayBuffer(vec![1, 2, 3])
+    );
+    assert_eq!(
+        core.evaluate(
+            r#"
+            (() => {
+              const buffer = new Uint8Array([9, 8, 7, 6]).buffer;
+              return new DataView(buffer, 1, 2);
+            })()
+            "#,
+        )
+        .expect("script DataView"),
+        OpValue::ArrayBuffer(vec![8, 7])
+    );
+    assert!(matches!(
+        core.evaluate("({ answer: 42 })").unwrap_err(),
+        CoreError::Backend(RQuickJsError::UnsupportedValue(_))
+    ));
 }

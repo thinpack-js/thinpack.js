@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -7,6 +7,7 @@ use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher};
 use crate::error::ExceptionInfo;
 use crate::extension::{Extension, OpDecl};
 use crate::module::{ModuleId, ModuleRegistry, ModuleStatus, Registration};
+use crate::op_state::OpState;
 use crate::state::{CoreState, NextSettledOp, SettledOp};
 use crate::value::{OpError, OpId, OpValue, PromiseId};
 
@@ -72,6 +73,22 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// Returns the backend runtime state mutably for host setup.
     pub fn runtime_mut(&mut self) -> &mut B::Runtime {
         &mut self.runtime
+    }
+
+    /// Returns a shared borrow of the core-owned op state for host inspection.
+    ///
+    /// The returned guard borrows the shared core state. Hosts must not invoke ops or
+    /// run event-loop turns while the guard is alive; drop it first.
+    pub fn op_state(&self) -> Ref<'_, OpState> {
+        Ref::map(self.state.borrow(), |state| &state.op_state)
+    }
+
+    /// Returns a mutable borrow of the core-owned op state for host setup.
+    ///
+    /// The returned guard borrows the shared core state. Hosts must not invoke ops or
+    /// run event-loop turns while the guard is alive; drop it first.
+    pub fn op_state_mut(&mut self) -> RefMut<'_, OpState> {
+        RefMut::map(self.state.borrow_mut(), |state| &mut state.op_state)
     }
 
     /// Registers all ops from an extension.

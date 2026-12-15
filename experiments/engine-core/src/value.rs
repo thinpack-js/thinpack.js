@@ -11,15 +11,26 @@ pub struct PromiseId(pub u32);
 /// Engine-neutral value crossing the op boundary.
 ///
 /// This is deliberately a small operation result envelope rather than a portable
-/// JavaScript object model. Object, typed-array and module values stay behind the
-/// backend seam until a concrete extension needs them.
+/// JavaScript object model. Object, symbol, function, promise and module values stay
+/// behind the backend seam until a concrete extension needs them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpValue {
+    /// JavaScript `undefined`.
     Void,
+    /// JavaScript `null`, distinct from [`Void`](Self::Void).
+    Null,
     Bool(bool),
     Number(f64),
+    /// JavaScript `BigInt`, represented as a canonical base-10 string so arbitrary
+    /// precision round-trips without an engine-sized integer limit.
+    BigInt(String),
     Text(String),
+    /// Raw bytes that map to a `Uint8Array` in JavaScript and are copied at the
+    /// boundary.
     Bytes(Vec<u8>),
+    /// Raw bytes that map to an `ArrayBuffer` in JavaScript and are copied at the
+    /// boundary, distinct from [`Bytes`](Self::Bytes).
+    ArrayBuffer(Vec<u8>),
     Error(OpError),
 }
 

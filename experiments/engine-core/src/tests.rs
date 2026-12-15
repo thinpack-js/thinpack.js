@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use crate::{
     CoreError, DispatchError, EngineBackend, EngineError, ExceptionInfo, Extension, InstalledOp,
-    LoopExit, ModuleId, ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpMode, OpOutcome, OpValue,
-    PromiseId, RuntimeCore, Turn,
+    LoopExit, ModuleId, ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpMode, OpOutcome, OpState,
+    OpValue, PromiseId, ResourceId, RuntimeCore, Turn,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -900,4 +900,382 @@ fn surfaces_module_backend_errors_without_committing_registration() {
         id
     );
     assert_eq!(core.runtime().module_evaluations, ["app/fail.js"]);
+}
+
+#[derive(Debug, PartialEq)]
+struct Counter {
+    value: u32,
+}
+
+#[derive(Debug)]
+struct TestResources {
+    tracked: ResourceId,
+    lazy: ResourceId,
+}
+
+#[derive(Debug)]
+struct TrackedResource {
+    value: u32,
+    drop_flag: Rc<Cell<bool>>,
+}
+
+impl Drop for TrackedResource {
+    fn drop(&mut self) {
+        self.drop_flag.set(true);
+    }
+}
+
+fn state_sync_increment(state: &mut OpState, args: &[OpValue]) -> OpValue {
+    let Some(ResourceId(counter_id)) = state.get::<ResourceId>().copied() else {
+        return OpValue::Error(OpError::new("counter id is not configured"));
+    };
+    let Some(counter) = state.get_resource_mut::<Counter>(ResourceId(counter_id)) else {
+        return OpValue::Error(OpError::new("counter resource is missing"));
+    };
+    let delta = match args {
+        [OpValue::Number(delta)] => *delta,
+        _ => return OpValue::Error(OpError::named("TypeError", "expected one number")),
+    };
+    counter.value += delta as u32;
+    OpValue::Number(f64::from(counter.value))
+}
+
+fn state_async_take_tracked(state: &mut OpState, _args: Vec<OpValue>) -> OpFuture {
+    let tracked_id = state
+        .get::<TestResources>()
+        .map(|resources| resources.tracked)
+        .expect("test resources must be configured");
+    let tracked = state
+        .take_resource::<TrackedResource>(tracked_id)
+        .expect("tracked resource must be present");
+    Box::pin(async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let value = tracked.value;
+        drop(tracked);
+        OpValue::Number(f64::from(value))
+    })
+}
+
+fn state_lazy_take_resource(state: &mut OpState, _args: Vec<OpValue>) -> OpFuture {
+    let lazy_id = state
+        .get::<TestResources>()
+        .map(|resources| resources.lazy)
+        .expect("test resources must be configured");
+    let resource = state
+        .take_resource::<TrackedResource>(lazy_id)
+        .expect("lazy resource must be present");
+    Box::pin(async move {
+        let value = resource.value;
+        drop(resource);
+        OpValue::Number(f64::from(value))
+    })
+}
+
+fn state_async_never_with_state(state: &mut OpState, _args: Vec<OpValue>) -> OpFuture {
+    let tracked_id = state
+        .get::<TestResources>()
+        .map(|resources| resources.tracked)
+        .expect("test resources must be configured");
+    let tracked = state
+        .take_resource::<TrackedResource>(tracked_id)
+        .expect("tracked resource must be present");
+    Box::pin(async move {
+        let _tracked = tracked;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        OpValue::Void
+    })
+}
+
+fn echo_rich_value(args: &[OpValue]) -> OpValue {
+    match args {
+        [
+            value @ (OpValue::Null
+            | OpValue::BigInt(_)
+            | OpValue::ArrayBuffer(_)
+            | OpValue::Bytes(_)),
+        ] => value.clone(),
+        _ => OpValue::Error(OpError::named("TypeError", "unexpected value")),
+    }
+}
+
+fn ready_array_buffer(_args: Vec<OpValue>) -> OpFuture {
+    Box::pin(async { OpValue::ArrayBuffer(vec![1, 2, 3, 4]) })
+}
+
+#[test]
+fn host_accesses_op_state_resources_and_extension_data() {
+    let mut core = test_core();
+    let counter_id = core.op_state_mut().insert_resource(Counter { value: 4 });
+    assert_eq!(counter_id, ResourceId(0));
+    core.op_state_mut().put(counter_id);
+    core.op_state_mut().put("metadata".to_owned());
+
+    {
+        let mut state = core.op_state_mut();
+        assert_eq!(
+            state.get_resource::<Counter>(counter_id).map(|c| c.value),
+            Some(4)
+        );
+        state
+            .get_resource_mut::<Counter>(counter_id)
+            .expect("counter")
+            .value = 9;
+        assert!(state.contains_resource(counter_id));
+    }
+    {
+        let state = core.op_state();
+        assert_eq!(
+            state.get_resource::<Counter>(counter_id).map(|c| c.value),
+            Some(9)
+        );
+        assert_eq!(state.get::<String>().map(String::as_str), Some("metadata"));
+        assert_eq!(state.get::<ResourceId>(), Some(&counter_id));
+        assert!(!state.contains_resource(ResourceId(99)));
+    }
+    assert_eq!(
+        core.op_state_mut().take_resource::<Counter>(ResourceId(99)),
+        None
+    );
+    assert_eq!(
+        core.op_state_mut()
+            .take_resource::<Counter>(counter_id)
+            .map(|c| c.value),
+        Some(9)
+    );
+    assert!(!core.op_state().contains_resource(counter_id));
+    assert_eq!(
+        core.op_state_mut().take::<String>().as_deref(),
+        Some("metadata")
+    );
+    assert!(core.op_state().get::<String>().is_none());
+    assert_eq!(core.op_state_mut().take::<ResourceId>(), Some(counter_id));
+}
+
+#[test]
+fn dispatches_state_aware_sync_op_from_host_and_callback() {
+    let mut core = test_core();
+    let extension = Extension::new("state")
+        .op(OpDecl::sync_with_state("increment", state_sync_increment))
+        .op(OpDecl::async_op_with_state(
+            "take_tracked",
+            state_async_take_tracked,
+        ))
+        .op(OpDecl::lazy_async_with_state(
+            "take_lazy",
+            state_lazy_take_resource,
+        ));
+    core.register_extension(extension).expect("registration");
+
+    let increment_id = core.op_id("increment").expect("increment");
+    assert_eq!(
+        core.op_decl(increment_id).expect("decl").mode(),
+        OpMode::Sync
+    );
+    assert_eq!(
+        core.op_decl(core.op_id("take_tracked").expect("id"))
+            .expect("decl")
+            .mode(),
+        OpMode::Async
+    );
+    assert_eq!(
+        core.op_decl(core.op_id("take_lazy").expect("id"))
+            .expect("decl")
+            .mode(),
+        OpMode::Lazy
+    );
+
+    let counter_id = core.op_state_mut().insert_resource(Counter { value: 10 });
+    core.op_state_mut().put(counter_id);
+
+    assert_eq!(
+        core.invoke(increment_id, vec![OpValue::Number(5.0)])
+            .expect("host invoke"),
+        OpOutcome::Value(OpValue::Number(15.0))
+    );
+    assert_eq!(
+        core.op_state()
+            .get_resource::<Counter>(counter_id)
+            .map(|counter| counter.value),
+        Some(15)
+    );
+
+    core.runtime_mut()
+        .callback_dispatch
+        .push_back(("increment".to_owned(), vec![OpValue::Number(3.0)]));
+    core.runtime_mut().eval_result = OpValue::Number(18.0);
+    assert_eq!(
+        core.evaluate("__thinpack.ops.increment(3)").expect("eval"),
+        OpValue::Number(18.0)
+    );
+    assert_eq!(
+        core.runtime().callback_outcomes,
+        vec![Ok(OpOutcome::Value(OpValue::Number(18.0)))]
+    );
+    assert_eq!(
+        core.op_state()
+            .get_resource::<Counter>(counter_id)
+            .map(|counter| counter.value),
+        Some(18)
+    );
+}
+
+#[tokio::test]
+async fn state_aware_async_and_lazy_ops_move_resources_into_futures() {
+    let mut core = test_core();
+    let extension = Extension::new("state")
+        .op(OpDecl::async_op_with_state(
+            "take_tracked",
+            state_async_take_tracked,
+        ))
+        .op(OpDecl::lazy_async_with_state(
+            "take_lazy",
+            state_lazy_take_resource,
+        ));
+    core.register_extension(extension).expect("registration");
+
+    let tracked_flag = Rc::new(Cell::new(false));
+    let lazy_flag = Rc::new(Cell::new(false));
+    let tracked_id = core.op_state_mut().insert_resource(TrackedResource {
+        value: 42,
+        drop_flag: Rc::clone(&tracked_flag),
+    });
+    let lazy_id = core.op_state_mut().insert_resource(TrackedResource {
+        value: 7,
+        drop_flag: Rc::clone(&lazy_flag),
+    });
+    core.op_state_mut().put(TestResources {
+        tracked: tracked_id,
+        lazy: lazy_id,
+    });
+
+    let tracked_op = core.op_id("take_tracked").expect("take_tracked");
+    let OpOutcome::Promise(tracked_promise) = core.invoke(tracked_op, Vec::new()).expect("invoke")
+    else {
+        panic!("state-aware async op must return a promise");
+    };
+    assert!(
+        !core.op_state().contains_resource(tracked_id),
+        "resource must move out of op state when the future starts"
+    );
+    assert!(!tracked_flag.get());
+
+    let lazy_op = core.op_id("take_lazy").expect("take_lazy");
+    let OpOutcome::Promise(lazy_promise) = core.invoke(lazy_op, Vec::new()).expect("invoke") else {
+        panic!("state-aware lazy op must return a promise");
+    };
+    assert!(
+        !core.op_state().contains_resource(lazy_id),
+        "resource must move out of op state when the lazy future is created"
+    );
+    assert!(
+        !lazy_flag.get(),
+        "lazy future must not be polled during dispatch"
+    );
+    assert!(core.runtime().resolutions.is_empty());
+
+    assert_eq!(core.run_until_idle().await.expect("loop"), LoopExit::Idle);
+    assert!(tracked_flag.get());
+    assert!(lazy_flag.get());
+    assert_eq!(
+        core.take_promise_result(tracked_promise),
+        Some(Ok(OpValue::Number(42.0)))
+    );
+    assert_eq!(
+        core.take_promise_result(lazy_promise),
+        Some(Ok(OpValue::Number(7.0)))
+    );
+    assert!(core.op_state().resource_table().is_empty());
+}
+
+#[tokio::test]
+async fn canceling_state_aware_op_drops_moved_resource() {
+    let mut core = test_core();
+    let extension = Extension::new("state").op(OpDecl::async_op_with_state(
+        "never",
+        state_async_never_with_state,
+    ));
+    core.register_extension(extension).expect("registration");
+
+    let flag = Rc::new(Cell::new(false));
+    let tracked_id = core.op_state_mut().insert_resource(TrackedResource {
+        value: 1,
+        drop_flag: Rc::clone(&flag),
+    });
+    core.op_state_mut().put(TestResources {
+        tracked: tracked_id,
+        lazy: tracked_id,
+    });
+
+    let never_id = core.op_id("never").expect("never");
+    let OpOutcome::Promise(promise) = core.invoke(never_id, Vec::new()).expect("invoke") else {
+        panic!("state-aware async op must return a promise");
+    };
+    assert!(!flag.get());
+    assert!(!core.op_state().contains_resource(tracked_id));
+
+    core.cancel_promise(promise).expect("cancel");
+    assert!(
+        flag.get(),
+        "canceling must drop the resource moved into the future"
+    );
+    assert_eq!(
+        core.take_promise_result(promise),
+        Some(Err(OpError::named(
+            "AbortError",
+            "The operation was aborted"
+        )))
+    );
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("canceled promise must not keep loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+}
+
+#[tokio::test]
+async fn carries_null_bigint_and_array_buffer_values() {
+    assert_ne!(OpValue::Null, OpValue::Void);
+    let mut core = test_core();
+    let extension = Extension::new("rich")
+        .op(OpDecl::sync("echo_rich", echo_rich_value))
+        .op(OpDecl::async_op("ready_array_buffer", ready_array_buffer));
+    core.register_extension(extension).expect("registration");
+
+    let echo_id = core.op_id("echo_rich").expect("echo_rich");
+    for value in [
+        OpValue::Null,
+        OpValue::BigInt("123456789012345678901234567890".to_owned()),
+        OpValue::BigInt("-999999999999999999999999999999".to_owned()),
+        OpValue::ArrayBuffer(vec![1, 2, 3]),
+        OpValue::Bytes(vec![4, 5]),
+    ] {
+        assert_eq!(
+            core.invoke(echo_id, vec![value.clone()]).expect("invoke"),
+            OpOutcome::Value(value)
+        );
+    }
+
+    core.runtime_mut().eval_result = OpValue::Null;
+    assert_eq!(core.evaluate("null").expect("eval null"), OpValue::Null);
+    core.runtime_mut().eval_result =
+        OpValue::BigInt("340282366920938463463374607431768211456".into());
+    assert_eq!(
+        core.evaluate("2n ** 128n").expect("eval bigint"),
+        OpValue::BigInt("340282366920938463463374607431768211456".into())
+    );
+    core.runtime_mut().eval_result = OpValue::ArrayBuffer(vec![9, 8]);
+    assert_eq!(
+        core.evaluate("new ArrayBuffer(2)").expect("eval buffer"),
+        OpValue::ArrayBuffer(vec![9, 8])
+    );
+
+    let ready_id = core.op_id("ready_array_buffer").expect("ready");
+    let OpOutcome::Promise(promise) = core.invoke(ready_id, Vec::new()).expect("invoke") else {
+        panic!("async op must return a promise");
+    };
+    assert_eq!(core.run_until_idle().await.expect("loop"), LoopExit::Idle);
+    assert_eq!(
+        core.take_promise_result(promise),
+        Some(Ok(OpValue::ArrayBuffer(vec![1, 2, 3, 4])))
+    );
 }

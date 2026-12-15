@@ -2,19 +2,21 @@
 //! `docs/engine-agnostic-core.md`.
 //!
 //! The crate is an isolated experiment. It defines engine-neutral op metadata and
-//! values, structured exceptions through [`ExceptionInfo`]/[`EngineError`], an
-//! operation-centric [`EngineBackend`] seam, an engine-neutral module source cache
-//! with [`ModuleId`]/[`ModuleStatus`], and a small [`RuntimeCore`] driven
-//! asynchronously by the host's Tokio runtime. Host-invoked promises expose one-shot
-//! settlement results and cancellation, and backends can report unhandled rejection
-//! snapshots through [`EngineBackend::unhandled_rejections`]. It has no dependency on
-//! `deno_core`, V8 or `v8x`.
+//! values, an [`OpState`]/[`ResourceTable`] pair for extension state, structured
+//! exceptions through [`ExceptionInfo`]/[`EngineError`], an operation-centric
+//! [`EngineBackend`] seam, an engine-neutral module source cache with
+//! [`ModuleId`]/[`ModuleStatus`], and a small [`RuntimeCore`] driven asynchronously by
+//! the host's Tokio runtime. Host-invoked promises expose one-shot settlement results
+//! and cancellation, and backends can report unhandled rejection snapshots through
+//! [`EngineBackend::unhandled_rejections`]. It has no dependency on `deno_core`, V8 or
+//! `v8x`.
 
 mod backend;
 mod dispatch;
 mod error;
 mod extension;
 mod module;
+mod op_state;
 mod runtime;
 mod state;
 mod value;
@@ -27,5 +29,6 @@ pub use dispatch::{DispatchError, InstalledOp, OpDispatcher};
 pub use error::{EngineError, ExceptionInfo};
 pub use extension::{Extension, OpDecl, OpFuture, OpMode};
 pub use module::{ModuleId, ModuleStatus};
+pub use op_state::{OpState, ResourceId, ResourceTable};
 pub use runtime::{LoopExit, OpOutcome, RuntimeCore, Turn};
 pub use value::{OpError, OpId, OpValue, PromiseId};
