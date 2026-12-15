@@ -1,0 +1,13 @@
+[package]
+name = "thinpack-ops"
+description = "Engine-neutral typed op declarations and conversions for thinpack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thinpack-engine.workspace = true
+thinpack-ops-macros.workspace = true
+
+[lints]
+workspace = true
