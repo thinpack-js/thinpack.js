@@ -27,122 +27,69 @@ pub enum OpMode {
 pub(crate) enum OpHandler {
     Sync(SyncHandler),
     SyncWithState(SyncStateHandler),
-    Async { call: AsyncHandler, lazy: bool },
-    AsyncWithState { call: AsyncStateHandler, lazy: bool },
+    Async(AsyncHandler, bool),
+    AsyncWithState(AsyncStateHandler, bool),
 }
 
 /// Metadata and engine-neutral handler for one registered op.
 #[derive(Debug, Clone, Copy)]
-pub struct OpDecl {
-    name: &'static str,
-    handler: OpHandler,
-}
+pub struct OpDecl(&'static str, pub(crate) OpHandler);
 
 impl OpDecl {
     /// Declares a synchronous op.
     #[must_use]
     pub fn sync(name: &'static str, handler: fn(&[OpValue]) -> OpValue) -> Self {
-        Self {
-            name,
-            handler: OpHandler::Sync(handler),
-        }
+        Self(name, OpHandler::Sync(handler))
     }
 
     /// Declares a synchronous op that receives the runtime's [`OpState`].
     #[must_use]
-    pub fn sync_with_state(
-        name: &'static str,
-        handler: fn(&mut OpState, &[OpValue]) -> OpValue,
-    ) -> Self {
-        Self {
-            name,
-            handler: OpHandler::SyncWithState(handler),
-        }
+    pub fn sync_with_state(name: &'static str, handler: SyncStateHandler) -> Self {
+        Self(name, OpHandler::SyncWithState(handler))
     }
 
     /// Declares an async op that is polled eagerly on invocation.
     #[must_use]
     pub fn async_op(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
-        Self {
-            name,
-            handler: OpHandler::Async {
-                call: handler,
-                lazy: false,
-            },
-        }
+        Self(name, OpHandler::Async(handler, false))
     }
 
-    /// Declares an async op that receives the runtime's [`OpState`] when started.
-    ///
-    /// The handler runs while dispatch holds the op state borrow; it can move resources
-    /// out of the state into the returned `'static` future, which is polled only after
-    /// the borrow is released.
+    /// Declares an async op receiving [`OpState`], which may move resources into its future.
     #[must_use]
-    pub fn async_op_with_state(
-        name: &'static str,
-        handler: fn(&mut OpState, Vec<OpValue>) -> OpFuture,
-    ) -> Self {
-        Self {
-            name,
-            handler: OpHandler::AsyncWithState {
-                call: handler,
-                lazy: false,
-            },
-        }
+    pub fn async_op_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
+        Self(name, OpHandler::AsyncWithState(handler, false))
     }
 
     /// Declares an async op whose first poll happens on a driver turn.
     #[must_use]
     pub fn lazy_async(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
-        Self {
-            name,
-            handler: OpHandler::Async {
-                call: handler,
-                lazy: true,
-            },
-        }
+        Self(name, OpHandler::Async(handler, true))
     }
 
-    /// Declares a lazy async op that receives the runtime's [`OpState`] when started.
-    ///
-    /// The handler runs while dispatch holds the op state borrow; it can move resources
-    /// out of the state into the returned `'static` future, which is polled only after
-    /// the borrow is released.
+    /// Declares a lazy async op receiving [`OpState`], which may move resources into its future.
     #[must_use]
-    pub fn lazy_async_with_state(
-        name: &'static str,
-        handler: fn(&mut OpState, Vec<OpValue>) -> OpFuture,
-    ) -> Self {
-        Self {
-            name,
-            handler: OpHandler::AsyncWithState {
-                call: handler,
-                lazy: true,
-            },
-        }
+    pub fn lazy_async_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
+        Self(name, OpHandler::AsyncWithState(handler, true))
     }
 
     /// Returns the op's JavaScript-visible name.
     #[must_use]
     pub const fn name(&self) -> &'static str {
-        self.name
+        self.0
     }
 
     /// Returns the op's dispatch mode.
     #[must_use]
     pub const fn mode(&self) -> OpMode {
-        match self.handler {
+        match self.1 {
             OpHandler::Sync(_) | OpHandler::SyncWithState(_) => OpMode::Sync,
-            OpHandler::Async { lazy: false, .. }
-            | OpHandler::AsyncWithState { lazy: false, .. } => OpMode::Async,
-            OpHandler::Async { lazy: true, .. } | OpHandler::AsyncWithState { lazy: true, .. } => {
-                OpMode::Lazy
-            }
+            OpHandler::Async(_, false) | OpHandler::AsyncWithState(_, false) => OpMode::Async,
+            OpHandler::Async(_, true) | OpHandler::AsyncWithState(_, true) => OpMode::Lazy,
         }
     }
 
     pub(crate) const fn handler(&self) -> OpHandler {
-        self.handler
+        self.1
     }
 }
 

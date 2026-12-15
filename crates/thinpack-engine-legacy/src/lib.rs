@@ -1,36 +1,93 @@
 //! Legacy `deno_core`/`v8x` compatibility adapter for the engine-agnostic core seam.
 //!
-//! This crate implements [`thinpack_engine::EngineBackend`] on top of `deno_core`
-//! without changing the default Thinpack runtime. It exists so the shared engine-neutral
-//! contract can run against a V8-shaped engine during migration; production capability
-//! crates still use `deno_core`'s extension and `#[op2]` model until they migrate.
+//! This crate implements [`thinpack_engine::EngineBackend`] on top of `deno_core` for
+//! contract and differential tests: it installs ops under the hidden `globalThis.__thinpack`
+//! namespace, maps engine-neutral values, bridges async ops, module evaluation and timers,
+//! and tracks unhandled rejections without exposing a public `Deno` global.
 //!
-//! The adapter creates a single `deno_core::JsRuntime`, installs engine-neutral ops under
-//! the hidden non-enumerable `globalThis.__thinpack.ops` namespace, maps operation values
-//! to V8 primitives/byte buffers, settles async ops through a hidden promise-stub bridge,
-//! drains V8 microtasks, compiles and evaluates the registered static ES module graph with
-//! V8 module APIs so evaluation status and top-level-await rejection map to the
-//! engine-neutral `ModuleStatus`, tracks unhandled promise rejections, and schedules
-//! Node-style `setTimeout`/`setInterval`/`setImmediate` callbacks through the same timer
-//! hooks as the native rquickjs backend. No public `Deno` global or compatibility API
-//! remains visible to scripts.
-//!
-//! This adapter is intentionally a contract/differential compatibility seam, not the
-//! production runtime host. It does not bridge existing `deno_core` extensions or
-//! `#[op2]` registrations, dynamic `import()`, Thinpack's loader/`ModuleMap`/`CommonJS`
-//! integration, workers, shared-memory transfer or V8-only capability shapes; those
-//! remain follow-up milestones described in `docs/engine-agnostic-core.md`.
+//! It intentionally does not bridge `deno_core` extensions/`#[op2]` ops, dynamic `import()`,
+//! Thinpack's loader/`ModuleMap`/`CommonJS` integration, workers, shared-memory transfer,
+//! or V8-only capability shapes; see `docs/engine-agnostic-core.md`.
 #![deny(missing_docs)]
+#![allow(
+    unused_crate_dependencies,
+    reason = "dev-dependencies are exercised only by the integration contract test"
+)]
 
-mod bigint;
-mod error;
+use std::fmt;
+
+use deno_core::error::{CoreError, JsError};
+use thinpack_engine::{EngineError, ExceptionInfo};
+
 mod module;
 mod runtime;
-mod timer;
 mod value;
 
 #[cfg(test)]
 mod tests;
 
-pub use error::LegacyError;
 pub use runtime::{LegacyBackend, LegacyRuntime};
+
+/// Failure surfaced by the legacy `deno_core` compatibility backend.
+#[derive(Debug)]
+pub enum LegacyError {
+    /// Failure reported by the underlying `deno_core` runtime.
+    Engine(CoreError),
+    /// A JavaScript exception with engine-neutral structured details.
+    JsException(ExceptionInfo),
+    /// A JavaScript value that cannot cross the engine-neutral op boundary.
+    UnsupportedValue(String),
+    /// A module specifier that is not present in the registered module store.
+    UnknownModule(String),
+    /// Test-only injected op installation failure at the given batch index.
+    #[cfg(test)]
+    InstallFailure(usize),
+}
+
+impl LegacyError {
+    pub(crate) fn from_js_error(error: &JsError) -> Self {
+        let name = error.name.clone().unwrap_or_else(|| "Error".to_owned());
+        let message = error.message.clone().unwrap_or_else(|| {
+            let fallback = &error.exception_message;
+            if fallback.is_empty() {
+                error.to_string()
+            } else {
+                fallback.clone()
+            }
+        });
+        Self::JsException(ExceptionInfo::new(name, message, error.stack.clone()))
+    }
+}
+
+impl fmt::Display for LegacyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Engine(error) => write!(formatter, "engine backend error: {error}"),
+            Self::JsException(exception) => write!(formatter, "{exception}"),
+            Self::UnsupportedValue(message) => formatter.write_str(message),
+            Self::UnknownModule(specifier) => {
+                write!(formatter, "module `{specifier}` is not registered")
+            }
+            #[cfg(test)]
+            Self::InstallFailure(index) => write!(formatter, "op installation failed at {index}"),
+        }
+    }
+}
+
+impl std::error::Error for LegacyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Engine(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl EngineError for LegacyError {
+    fn exception(&self) -> Option<&ExceptionInfo> {
+        match self {
+            Self::JsException(exception) => Some(exception),
+            _ => None,
+        }
+    }
+}

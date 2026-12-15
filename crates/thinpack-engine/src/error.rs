@@ -33,10 +33,8 @@ impl fmt::Display for ExceptionInfo {
     }
 }
 
-/// Error contract for backend failures surfaced through [`crate::CoreError`].
-///
-/// Backends report JavaScript exceptions through the shared [`ExceptionInfo`] shape
-/// rather than duplicating backend-specific exception structures.
+/// Backend error contract surfaced through [`crate::CoreError`] with optional
+/// [`ExceptionInfo`].
 pub trait EngineError: std::error::Error + 'static {
     /// Returns the structured JavaScript exception carried by this error, if any.
     fn exception(&self) -> Option<&ExceptionInfo> {

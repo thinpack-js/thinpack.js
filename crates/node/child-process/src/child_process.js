@@ -1,4 +1,6 @@
 (() => {
+  const core = globalThis.__thinpack.core;
+  const { ops } = core;
   const { codes, opErrorParts } = require("node:thinpack/internal/errors");
   const {
     Child,
@@ -128,7 +130,7 @@
       const argv = [this.spawnfile, ...this.spawnargs.slice(1)].join("\0");
       let spawned;
       try {
-        spawned = globalThis.__thinpack.core.ops.op_child_spawn(
+        spawned = ops.op_child_spawn(
           argv,
           envString(this.#options.env),
           this.#options.cwd ? String(this.#options.cwd) : "",
@@ -148,7 +150,7 @@
       if (channel >= 0) {
         ipc.attach(this, channel, {
           fd,
-          connect: globalThis.__thinpack.core.ops.op_child_channel_accept(channel, id),
+          connect: ops.op_child_channel_accept(channel, id),
         });
       }
       queueMicrotask(() => this.emit("spawn"));
@@ -219,7 +221,7 @@
     const argv = [String(file), ...args.map(String)].join("\0");
     let payload;
     try {
-      payload = globalThis.__thinpack.core.ops.op_child_spawn_sync(
+      payload = ops.op_child_spawn_sync(
         argv,
         envString(options.env),
         options.cwd ? String(options.cwd) : "",

@@ -9,8 +9,7 @@ pub struct ModuleId(pub u32);
 /// Engine-neutral module evaluation status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleStatus {
-    /// The module has not finished evaluating, including while top-level await is
-    /// waiting on asynchronous work.
+    /// Evaluation has not finished, including while top-level await is pending.
     Pending,
     /// The module and its dependencies evaluated successfully.
     Evaluated,
@@ -25,36 +24,19 @@ pub(crate) enum Registration {
 }
 
 #[derive(Debug)]
-struct RegisteredModule {
-    specifier: String,
-    source: String,
-    evaluation_started: bool,
-}
+struct RegisteredModule(String, String, bool);
 
 /// Core-owned module source cache keyed by specifier.
-///
-/// The registry assigns stable ids, rejects conflicting re-registrations and ensures
-/// each module starts evaluation at most once.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct ModuleRegistry {
     modules: Vec<RegisteredModule>,
     ids: HashMap<String, ModuleId>,
 }
 
 impl ModuleRegistry {
-    pub(crate) fn new() -> Self {
-        Self {
-            modules: Vec::new(),
-            ids: HashMap::new(),
-        }
-    }
-
     pub(crate) fn check_registration(&self, specifier: &str, source: &str) -> Registration {
         if let Some(&id) = self.ids.get(specifier) {
-            return if self
-                .module(id)
-                .is_some_and(|module| module.source == source)
-            {
+            return if self.module(id).is_some_and(|module| module.1 == source) {
                 Registration::Existing(id)
             } else {
                 Registration::Conflicting
@@ -65,30 +47,23 @@ impl ModuleRegistry {
     }
 
     pub(crate) fn insert(&mut self, id: ModuleId, specifier: String, source: String) {
-        debug_assert_eq!(usize::try_from(id.0).ok(), Some(self.modules.len()));
         self.ids.insert(specifier.clone(), id);
-        self.modules.push(RegisteredModule {
-            specifier,
-            source,
-            evaluation_started: false,
-        });
+        self.modules
+            .push(RegisteredModule(specifier, source, false));
     }
 
     pub(crate) fn evaluation(&self, specifier: &str) -> Option<(ModuleId, bool)> {
-        let id = *self.ids.get(specifier)?;
-        let started = self
-            .module(id)
-            .is_some_and(|module| module.evaluation_started);
-        Some((id, started))
+        let &id = self.ids.get(specifier)?;
+        Some((id, self.module(id)?.2))
     }
 
     pub(crate) fn mark_evaluation_started(&mut self, id: ModuleId) {
         let index = usize::try_from(id.0).expect("module id does not fit usize");
-        self.modules[index].evaluation_started = true;
+        self.modules[index].2 = true;
     }
 
     pub(crate) fn specifier(&self, id: ModuleId) -> Option<&str> {
-        self.module(id).map(|module| module.specifier.as_str())
+        self.module(id).map(|module| module.0.as_str())
     }
 
     fn module(&self, id: ModuleId) -> Option<&RegisteredModule> {

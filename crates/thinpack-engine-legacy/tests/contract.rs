@@ -1,3 +1,8 @@
+#![allow(
+    unused_crate_dependencies,
+    reason = "integration tests only link the dependencies they exercise"
+)]
+
 use thinpack_engine_contract::run_suite;
 use thinpack_engine_legacy::LegacyBackend;
 

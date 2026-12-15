@@ -1,4 +1,6 @@
 (() => {
+  const core = globalThis.__thinpack.core;
+  const { ops } = core;
   const { EventEmitter } = require("node:events");
   const { Buffer } = require("node:buffer");
   const { UVException } = require("node:thinpack/internal/errors");
@@ -35,7 +37,7 @@
         if (throwIfNoEntry === false) return this;
         throw new UVException({ errno: -2, syscall: "watch", path: String(path) });
       }
-      this.#id = globalThis.__thinpack.core.ops.op_fs_watch_start(String(path), Boolean(recursive));
+      this.#id = ops.op_fs_watch_start(String(path), Boolean(recursive));
       this.#persistent = persistent;
       this.#drain();
       return this;
@@ -43,9 +45,9 @@
 
     async #drain() {
       while (!this.#closed) {
-        const pending = globalThis.__thinpack.core.ops.op_fs_watch_wait(this.#id);
+        const pending = ops.op_fs_watch_wait(this.#id);
         this.#pending = pending;
-        if (!this.#persistent) globalThis.__thinpack.core.unrefOpPromise(pending);
+        if (!this.#persistent) core.unrefOpPromise(pending);
         const payload = await pending;
         this.#pending = null;
         if (this.#closed || payload === "") return;
@@ -120,7 +122,7 @@
       if (this.#closed) return;
       this.#closed = true;
       if (this.#id !== null) {
-        globalThis.__thinpack.core.ops.op_fs_watch_close(this.#id);
+        ops.op_fs_watch_close(this.#id);
         this.#id = null;
       }
       this.#flush();
@@ -129,13 +131,13 @@
 
     ref() {
       this.#persistent = true;
-      if (this.#pending !== null) globalThis.__thinpack.core.refOpPromise(this.#pending);
+      if (this.#pending !== null) core.refOpPromise(this.#pending);
       return this;
     }
 
     unref() {
       this.#persistent = false;
-      if (this.#pending !== null) globalThis.__thinpack.core.unrefOpPromise(this.#pending);
+      if (this.#pending !== null) core.unrefOpPromise(this.#pending);
       return this;
     }
   }

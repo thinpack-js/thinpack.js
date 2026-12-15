@@ -1,408 +1,178 @@
 use std::time::Duration;
 
-use thinpack_engine::{
-    CoreError, EngineBackend, Extension, LoopExit, OpDecl, OpOutcome, OpValue, PromiseId,
-};
+use thinpack_engine::{EngineBackend, Extension, LoopExit, OpDecl, OpValue, PromiseId};
 
 use crate::support::{
-    self, check_op_error, ensure, eval, eval_text, host_invoke, never_eager, never_lazy,
-    never_value, new_core, register_extension, run_idle, run_idle_ok,
+    CaseResult, Engine, SHORT_IDLE, delayed_add, delayed_value, ensure, ensure_eq, failing_async,
+    install_probe, is_unknown_promise, lazy_ready, never_value, probe_drops, ready_value,
 };
 
-pub(crate) async fn check_settlement<B: EngineBackend>(backend: B) -> Result<(), String> {
-    let mut core = new_core(backend)?;
-    register_extension(
-        &mut core,
+pub(crate) async fn promise_settlement_and_rejection<B: EngineBackend>(backend: B) -> CaseResult {
+    let mut engine = Engine::new(backend)?;
+    engine.install(
         Extension::new("promises")
-            .op(OpDecl::async_op("delayed_add", support::delayed_add))
-            .op(OpDecl::async_op("ready_value", support::ready_value))
-            .op(OpDecl::lazy_async("lazy_ready", support::lazy_ready))
-            .op(OpDecl::async_op("failing_async", support::failing_async)),
+            .op(OpDecl::async_op("delayed_add", delayed_add))
+            .op(OpDecl::async_op("ready_value", ready_value))
+            .op(OpDecl::lazy_async("lazy_ready", lazy_ready))
+            .op(OpDecl::async_op("failing_async", failing_async)),
     )?;
 
-    let result = eval_text(
-        &mut core,
+    engine.text_is(
         r#"
         globalThis.trace = [];
         const first = __thinpack.ops.delayed_add(4, 6);
         globalThis.firstIsPromise = first instanceof Promise;
         first
-          .then((value) => {
-            trace.push(`a:${value}`);
-            return __thinpack.ops.lazy_ready();
-          })
-          .then((value) => {
-            trace.push(`b:${value}`);
-            return __thinpack.ops.ready_value();
-          })
-          .then((value) => {
-            trace.push(`c:${value}`);
-          });
-        globalThis.beforeJobs = trace.length;
+          .then((v) => { trace.push(`a:${v}`); return __thinpack.ops.lazy_ready(); })
+          .then((v) => { trace.push(`b:${v}`); return __thinpack.ops.ready_value(); })
+          .then((v) => { trace.push(`c:${v}`); });
         globalThis.rejection = "";
-        __thinpack.ops.failing_async().then(
-          () => {
-            globalThis.rejection = "resolved";
-          },
-          (error) => {
-            globalThis.rejection = `${error.name}:${error.message}`;
-          }
-        );
-        "started";
+        __thinpack.ops.failing_async().then(() => { globalThis.rejection = "resolved"; }, (e) => { globalThis.rejection = `${e.name}:${e.message}`; });
+        `started|${globalThis.firstIsPromise}|${trace.length}`;
         "#,
+        "started|true|0",
     )?;
-    ensure!(
-        result == "started",
-        "unexpected promise script result `{result}`"
-    );
-    ensure!(
-        eval(&mut core, "globalThis.firstIsPromise")? == OpValue::Bool(true),
-        "async op must return a real JS Promise"
-    );
-    ensure!(
-        eval(&mut core, "globalThis.beforeJobs")? == OpValue::Number(0.0),
-        "promise reactions must not run before the event loop drains jobs"
-    );
 
-    run_idle_ok(&mut core).await?;
-    ensure!(
-        eval_text(&mut core, "globalThis.trace.join('|')")? == "a:10|b:true|c:ready",
-        "promise chaining did not settle in order"
-    );
-    ensure!(
-        eval_text(&mut core, "globalThis.rejection")? == "RangeError:async boom",
-        "rejected op promise must preserve error name and message"
-    );
-    ensure!(
-        core.unhandled_rejections()
-            .map_err(|error| format!("unhandled rejection snapshot failed: {error}"))?
-            .is_empty(),
-        "handled op rejections must not remain unhandled"
-    );
+    engine.idle().await?;
+    engine.text_is("globalThis.trace.join('|')", "a:10|b:true|c:ready")?;
+    engine.text_is("globalThis.rejection", "RangeError:async boom")?;
+    engine.rejections_empty()?;
     Ok(())
 }
 
-pub(crate) async fn check_host_lifecycle<B: EngineBackend>(backend: B) -> Result<(), String> {
-    let mut core = new_core(backend)?;
-    register_extension(
-        &mut core,
+pub(crate) async fn host_promise_ref_unref_and_cancellation<B: EngineBackend>(
+    backend: B,
+) -> CaseResult {
+    let mut engine = Engine::new(backend)?;
+    engine.install(
         Extension::new("host")
-            .op(OpDecl::async_op("never_eager", never_eager))
-            .op(OpDecl::async_op("delayed_value", support::delayed_value)),
+            .op(OpDecl::async_op("never_eager", never_value))
+            .op(OpDecl::async_op("delayed_value", delayed_value)),
     )?;
-    let probe = support::install_probe();
+    install_probe();
 
-    let never_id = core.op_id("never_eager").ok_or("never_eager registered")?;
-    let outcome = host_invoke(&mut core, never_id, Vec::new())?;
-    let OpOutcome::Promise(canceled) = outcome else {
-        return Err(format!("expected a promise outcome, got {outcome:?}"));
-    };
-    ensure!(
-        probe.drops() == 0,
-        "pending host future must be alive before cancellation"
-    );
-    core.cancel_promise(canceled)
-        .map_err(|error| format!("host promise cancellation failed: {error}"))?;
-    ensure!(
-        probe.drops() == 1,
-        "host promise cancellation must drop the pending future synchronously"
-    );
-    match core.take_promise_result(canceled) {
-        Some(Err(error)) => check_op_error(&error, "AbortError")?,
-        Some(Ok(value)) => {
-            return Err(format!(
-                "canceled host promise resolved unexpectedly with {value:?}"
-            ));
-        }
-        None => return Err("canceled host promise must expose an AbortError result".to_owned()),
-    }
-    ensure!(
-        core.take_promise_result(canceled).is_none(),
-        "host promise result must be one-shot"
-    );
-    match core.cancel_promise(canceled) {
-        Err(CoreError::UnknownPromise(id)) => ensure!(
-            id == canceled,
-            "cancel returned the wrong unknown promise id {id:?}"
-        ),
-        Err(other) => return Err(format!("unexpected double cancel error: {other}")),
-        Ok(()) => return Err("double cancellation must fail".to_owned()),
-    }
-    match core.cancel_promise(PromiseId(99)) {
-        Err(CoreError::UnknownPromise(id)) => ensure!(
-            id == PromiseId(99),
-            "cancel returned the wrong unknown promise id {id:?}"
-        ),
-        Err(other) => return Err(format!("unexpected unknown cancel error: {other}")),
-        Ok(()) => return Err("canceling an unknown promise must fail".to_owned()),
-    }
-    run_idle_ok(&mut core).await?;
+    let canceled = engine.invoke_promise("never_eager", Vec::new())?;
+    ensure_eq!(probe_drops(), 0, "future alive before cancel");
+    engine.cancel(canceled)?;
+    ensure_eq!(probe_drops(), 1, "cancel drops pending future");
+    engine.result_error_is(canceled, "AbortError")?;
+    engine.result_none(canceled)?;
+    let double_cancel = engine.core.cancel_promise(canceled);
+    let double_ok = is_unknown_promise(&double_cancel, canceled);
+    ensure!(double_ok, "double cancel: {double_cancel:?}");
+    let unknown_cancel = engine.core.cancel_promise(PromiseId(99));
+    let unknown_ok = is_unknown_promise(&unknown_cancel, PromiseId(99));
+    ensure!(unknown_ok, "unknown cancel: {unknown_cancel:?}");
+    engine.idle().await?;
 
-    let delayed_id = core
-        .op_id("delayed_value")
-        .ok_or("delayed_value registered")?;
-    let outcome = host_invoke(&mut core, delayed_id, Vec::new())?;
-    let OpOutcome::Promise(delayed) = outcome else {
-        return Err(format!("expected a promise outcome, got {outcome:?}"));
-    };
-    ensure!(
-        core.take_promise_result(delayed).is_none(),
-        "pending host promise must not have a result"
-    );
-    core.unref_promise(delayed)
-        .map_err(|error| format!("host promise unref failed: {error}"))?;
-    let exit = run_idle(&mut core, Duration::from_millis(100)).await?;
-    ensure!(
-        exit == LoopExit::Idle,
-        "unrefed host promise must not keep the loop alive, got {exit:?}"
-    );
-    ensure!(
-        core.take_promise_result(delayed).is_none(),
-        "unrefed host promise must remain pending"
-    );
-    core.ref_promise(delayed)
-        .map_err(|error| format!("host promise ref failed: {error}"))?;
-    run_idle_ok(&mut core).await?;
-    ensure!(
-        core.take_promise_result(delayed) == Some(Ok(OpValue::Text("done".to_owned()))),
-        "refed host promise must settle"
-    );
-    ensure!(
-        core.take_promise_result(delayed).is_none(),
-        "host promise result must be one-shot"
-    );
-    match core.unref_promise(delayed) {
-        Err(CoreError::UnknownPromise(id)) => ensure!(
-            id == delayed,
-            "unref returned the wrong settled promise id {id:?}"
-        ),
-        Err(other) => return Err(format!("unexpected settled unref error: {other}")),
-        Ok(()) => return Err("unref after settlement must fail".to_owned()),
-    }
+    let delayed = engine.invoke_promise("delayed_value", Vec::new())?;
+    engine.result_none(delayed)?;
+    engine.set_promise_ref(delayed, false)?;
+    engine.idle_within(SHORT_IDLE, "unrefed promise").await?;
+    engine.result_none(delayed)?;
+    engine.set_promise_ref(delayed, true)?;
+    engine.idle().await?;
+    engine.result_is(delayed, OpValue::Text("done".into()))?;
+    engine.result_none(delayed)?;
+    let unref_settled = engine.core.unref_promise(delayed);
+    let unref_ok = is_unknown_promise(&unref_settled, delayed);
+    ensure!(unref_ok, "unref settled: {unref_settled:?}");
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single end-to-end contract case combining hidden lifecycle controls and JS cancellation assertions"
-)]
-pub(crate) async fn check_js_cancellation<B: EngineBackend>(backend: B) -> Result<(), String> {
-    let mut core = new_core(backend)?;
-    register_extension(
-        &mut core,
+pub(crate) async fn js_promise_cancel_controls<B: EngineBackend>(backend: B) -> CaseResult {
+    let mut engine = Engine::new(backend)?;
+    engine.install(
         Extension::new("cancel")
-            .op(OpDecl::lazy_async("never_lazy", never_lazy))
-            .op(OpDecl::async_op("never_eager", never_eager))
-            .op(OpDecl::async_op("ready_value", support::ready_value))
-            .op(OpDecl::async_op("delayed_value", support::delayed_value)),
+            .op(OpDecl::lazy_async("never_lazy", never_value))
+            .op(OpDecl::async_op("never_eager", never_value))
+            .op(OpDecl::async_op("ready_value", ready_value))
+            .op(OpDecl::async_op("delayed_value", delayed_value)),
     )?;
-    let probe = support::install_probe();
+    install_probe();
 
-    let result = eval(
-        &mut core,
+    engine.text_is(
         r#"
         globalThis.lifecycle = [];
-        const hidden = (name) => {
-          const descriptor = Object.getOwnPropertyDescriptor(__thinpack, name);
-          return descriptor !== undefined && descriptor.enumerable === false;
-        };
-        globalThis.lifecycleControls = [
-          typeof __thinpack.cancelPromise,
-          typeof __thinpack.refPromise,
-          typeof __thinpack.unrefPromise,
-          hidden("cancelPromise"),
-          hidden("refPromise"),
-          hidden("unrefPromise"),
+        const hidden = (n) => { const d = Object.getOwnPropertyDescriptor(__thinpack, n); return d !== undefined && !d.enumerable; };
+        const controls = [
+          typeof __thinpack.cancelPromise, typeof __thinpack.refPromise, typeof __thinpack.unrefPromise,
+          hidden("cancelPromise"), hidden("refPromise"), hidden("unrefPromise"),
         ].join("|");
         const lazy = __thinpack.ops.never_lazy();
-        globalThis.lazyCancel = __thinpack.cancelPromise(lazy);
-        globalThis.lazyCancelAgain = __thinpack.cancelPromise(lazy);
-        lazy.then(
-          () => {
-            lifecycle.push("lazy:resolved");
-          },
-          (error) => {
-            lifecycle.push(`lazy:${error.name}`);
-          }
-        );
+        const lazyFirst = __thinpack.cancelPromise(lazy);
+        const lazySecond = __thinpack.cancelPromise(lazy);
+        lazy.then(() => lifecycle.push("lazy:resolved"), (e) => lifecycle.push(`lazy:${e.name}`));
         const eager = __thinpack.ops.never_eager();
-        eager.then(
-          () => {
-            lifecycle.push("eager:resolved");
-          },
-          (error) => {
-            lifecycle.push(`eager:${error.name}`);
-          }
-        );
-        globalThis.eagerCancel = __thinpack.cancelPromise(eager);
+        eager.then(() => lifecycle.push("eager:resolved"), (e) => lifecycle.push(`eager:${e.name}`));
+        const eagerCancel = __thinpack.cancelPromise(eager);
         const ready = __thinpack.ops.ready_value();
-        globalThis.readyCancel = __thinpack.cancelPromise(ready);
+        const readyCancel = __thinpack.cancelPromise(ready);
         const sibling = __thinpack.ops.delayed_value();
-        sibling.then((value) => {
-          lifecycle.push(`sibling:${value}`);
-        });
-        globalThis.badCancels = [
-          __thinpack.cancelPromise(Promise.resolve()),
-          __thinpack.cancelPromise({}),
-          __thinpack.cancelPromise(null),
-          __thinpack.cancelPromise(undefined),
-          __thinpack.cancelPromise(123),
+        sibling.then((v) => lifecycle.push(`sibling:${v}`));
+        const cancels = [
+          lazyFirst, lazySecond, eagerCancel, readyCancel,
+          __thinpack.cancelPromise(Promise.resolve()), __thinpack.cancelPromise({}),
+          __thinpack.cancelPromise(null), __thinpack.cancelPromise(undefined), __thinpack.cancelPromise(123),
         ].join("|");
-        0;
+        `${controls}#${cancels}`;
         "#,
+        "function|function|function|true|true|true#true|false|true|false|false|false|false|false|false",
     )?;
-    ensure!(
-        result == OpValue::Number(0.0),
-        "unexpected cancel script result {result:?}"
-    );
-    ensure!(
-        eval_text(&mut core, "globalThis.lifecycleControls")?
-            == "function|function|function|true|true|true",
-        "promise lifecycle controls must be hidden functions on __thinpack"
-    );
-    ensure!(
-        eval(&mut core, "globalThis.lazyCancel")? == OpValue::Bool(true),
-        "canceling a pending lazy promise must return true"
-    );
-    ensure!(
-        eval(&mut core, "globalThis.lazyCancelAgain")? == OpValue::Bool(false),
-        "double cancellation must return false"
-    );
-    ensure!(
-        eval(&mut core, "globalThis.eagerCancel")? == OpValue::Bool(true),
-        "canceling a pending eager promise must return true"
-    );
-    ensure!(
-        eval(&mut core, "globalThis.readyCancel")? == OpValue::Bool(false),
-        "canceling an already-settled promise must return false"
-    );
-    ensure!(
-        eval_text(&mut core, "globalThis.badCancels")? == "false|false|false|false|false",
-        "canceling unknown or non-promise values must return false"
-    );
-    ensure!(
-        probe.drops() == 2,
-        "JS cancellation must drop lazy and eager pending futures synchronously; got {} drops",
-        probe.drops()
-    );
-    ensure!(
-        eval_text(&mut core, "globalThis.lifecycle.join('|')")?.is_empty(),
-        "canceled promises must not settle before the loop drains jobs"
-    );
-
-    run_idle_ok(&mut core).await?;
-    let lifecycle = eval_text(&mut core, "globalThis.lifecycle.join('|')")?;
-    ensure!(
-        lifecycle == "lazy:AbortError|eager:AbortError|sibling:done",
-        "unexpected canceled promise events `{lifecycle}`"
-    );
-    ensure!(
-        core.unhandled_rejections()
-            .map_err(|error| format!("unhandled rejection snapshot failed: {error}"))?
-            .is_empty(),
-        "handled canceled promise rejections must not be reported as unhandled"
-    );
+    ensure_eq!(probe_drops(), 2, "cancelled futures dropped");
+    engine.text_is("globalThis.lifecycle.join('|')", "")?;
+    engine.idle().await?;
+    engine.text_is(
+        "globalThis.lifecycle.join('|')",
+        "lazy:AbortError|eager:AbortError|sibling:done",
+    )?;
+    engine.rejections_empty()?;
     Ok(())
 }
 
-pub(crate) async fn check_js_liveness<B: EngineBackend>(backend: B) -> Result<(), String> {
-    let mut core = new_core(backend)?;
-    register_extension(
-        &mut core,
-        Extension::new("liveness").op(OpDecl::async_op("delayed_value", support::delayed_value)),
-    )?;
+pub(crate) async fn js_promise_ref_unref_liveness<B: EngineBackend>(backend: B) -> CaseResult {
+    let mut engine = Engine::new(backend)?;
+    let extension = Extension::new("liveness");
+    let extension = extension.op(OpDecl::async_op("delayed_value", delayed_value));
+    engine.install(extension)?;
 
-    let result = eval(
-        &mut core,
+    engine.text_is(
         r#"
         globalThis.refTrace = [];
         const pending = __thinpack.ops.delayed_value();
         globalThis.pendingPromise = pending;
-        pending.then((value) => {
-          globalThis.refTrace.push(`done:${value}`);
-        });
-        globalThis.unrefFirst = __thinpack.unrefPromise(pending);
-        globalThis.unrefSecond = __thinpack.unrefPromise(pending);
-        globalThis.unknownRefs = [
-          __thinpack.unrefPromise(Promise.resolve()),
-          __thinpack.refPromise({}),
-          __thinpack.refPromise(undefined),
-          __thinpack.refPromise(123),
-        ].join("|");
-        0;
-        "#,
-    )?;
-    ensure!(
-        result == OpValue::Number(0.0),
-        "unexpected liveness script result {result:?}"
-    );
-    ensure!(
-        eval(&mut core, "globalThis.unrefFirst")? == OpValue::Bool(true),
-        "unrefPromise must return true for a pending promise"
-    );
-    ensure!(
-        eval(&mut core, "globalThis.unrefSecond")? == OpValue::Bool(true),
-        "unrefPromise must keep returning true while the promise is pending"
-    );
-    ensure!(
-        eval_text(&mut core, "globalThis.unknownRefs")? == "false|false|false|false",
-        "ref/unref controls must return false for unknown or non-promise values"
-    );
-
-    let exit = run_idle(&mut core, Duration::from_millis(100)).await?;
-    ensure!(
-        exit == LoopExit::Idle,
-        "unrefed JS promise must not keep the loop alive, got {exit:?}"
-    );
-    ensure!(
-        eval_text(&mut core, "globalThis.refTrace.join('|')")?.is_empty(),
-        "unrefed JS promise must remain pending until refed"
-    );
-    ensure!(
-        eval(
-            &mut core,
-            "__thinpack.refPromise(globalThis.pendingPromise)"
-        )? == OpValue::Bool(true),
-        "refPromise must return true for a pending promise"
-    );
-    run_idle_ok(&mut core).await?;
-    ensure!(
-        eval_text(&mut core, "globalThis.refTrace.join('|')")? == "done:done",
-        "refed JS promise must settle"
-    );
-    let settled_controls = eval_text(
-        &mut core,
-        r#"
+        pending.then((v) => globalThis.refTrace.push(`done:${v}`));
+        const unrefFirst = __thinpack.unrefPromise(pending);
+        const unrefSecond = __thinpack.unrefPromise(pending);
         [
-          __thinpack.refPromise(globalThis.pendingPromise),
-          __thinpack.unrefPromise(globalThis.pendingPromise),
-          __thinpack.cancelPromise(globalThis.pendingPromise),
-        ].join("|")
+          unrefFirst, unrefSecond,
+          __thinpack.unrefPromise(Promise.resolve()), __thinpack.refPromise({}),
+          __thinpack.refPromise(undefined), __thinpack.refPromise(123),
+        ].join("|");
         "#,
+        "true|true|false|false|false|false",
     )?;
-    ensure!(
-        settled_controls == "false|false|false",
-        "settled promise lifecycle controls must return false, got `{settled_controls}`"
-    );
+    engine.idle_within(SHORT_IDLE, "unrefed promise").await?;
+    engine.text_is("globalThis.refTrace.join('|')", "")?;
+    engine.eval_is(
+        "__thinpack.refPromise(globalThis.pendingPromise)",
+        &OpValue::Bool(true),
+    )?;
+    engine.idle().await?;
+    engine.text_is("globalThis.refTrace.join('|')", "done:done")?;
+    engine.text_is(
+        r#"[__thinpack.refPromise(globalThis.pendingPromise), __thinpack.unrefPromise(globalThis.pendingPromise), __thinpack.cancelPromise(globalThis.pendingPromise)].join("|")"#,
+        "false|false|false",
+    )?;
     Ok(())
 }
 
-pub(crate) async fn check_exit<B: EngineBackend>(backend: B) -> Result<(), String> {
-    let mut core = new_core(backend)?;
-    register_extension(
-        &mut core,
-        Extension::new("exit").op(OpDecl::async_op("never_value", never_value)),
-    )?;
-    let result = eval(&mut core, "void __thinpack.ops.never_value(); 0")?;
-    ensure!(
-        result == OpValue::Number(0.0),
-        "unexpected exit script result {result:?}"
-    );
-    core.request_exit(7);
-    let exit = run_idle(&mut core, Duration::from_millis(200)).await?;
-    ensure!(
-        exit == LoopExit::Exit(7),
-        "exit request must terminate the loop before pending work, got {exit:?}"
-    );
+pub(crate) async fn exit_request_terminates_loop<B: EngineBackend>(backend: B) -> CaseResult {
+    let mut engine = Engine::new(backend)?;
+    engine.install(Extension::new("exit").op(OpDecl::async_op("never_value", never_value)))?;
+    engine.exec("void __thinpack.ops.never_value(); 0")?;
+    engine.core.request_exit(7);
+    let exit = engine.idle_exit(Duration::from_millis(200)).await?;
+    ensure_eq!(exit, LoopExit::Exit(7), "exit request");
     Ok(())
 }

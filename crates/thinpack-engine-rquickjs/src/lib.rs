@@ -1,80 +1,41 @@
 //! Native `rquickjs` backend for the engine-agnostic `thinpack-engine` core seam.
 //!
-//! The crate implements [`EngineBackend`] on top of `rquickjs` 0.15 with a single
-//! runtime/context, an explicit internal `__thinpack.ops` op installation path with atomic
-//! batch installation, promise stubs keyed by core-allocated [`PromiseId`]s, hidden JS
-//! promise lifecycle helpers, job draining, and exception reporting. Thinpack targets
-//! Node.js; the bootstrap adds no public `Deno` global or Deno compatibility layer.
-//! The backend implements the shared JavaScript-visible composition contract documented
-//! on [`thinpack_engine::EngineBackend`] (hidden non-enumerable
-//! `globalThis.__thinpack.ops` namespace, hidden promise lifecycle controls and
-//! Node-style timer/immediate globals) and runs the `thinpack-engine-contract` suite in
-//! its tests.
+//! The crate implements [`EngineBackend`] over a single `rquickjs` runtime/context:
+//! atomic hidden `__thinpack.ops` installation, promise stubs keyed by core-allocated
+//! [`PromiseId`]s with hidden cancel/ref/unref lifecycle helpers, job draining,
+//! structured exception reporting, and the shared JavaScript-visible composition contract
+//! (no public `Deno` global). It runs the `thinpack-engine-contract` suite in its tests.
 //!
-//! Module state is held in an in-memory registry shared with `rquickjs`'s loader, and the
-//! bootstrap installs Node-style timer/immediate globals backed by a backend-owned timer
-//! store.
+//! Value mapping at the op and script boundary:
 //!
-//! Value mapping at the op boundary:
-//!
-//! - JS `undefined` maps to [`OpValue::Void`], `null` maps to [`OpValue::Null`],
-//!   booleans/numbers/strings map directly, and `bigint` maps to
-//!   [`OpValue::BigInt`] as an exact base-10 string. `Uint8Array` maps to
-//!   [`OpValue::Bytes`]; `ArrayBuffer` maps to [`OpValue::ArrayBuffer`] copied bytes;
-//!   `DataView` and other `ArrayBuffer` views map to copied [`OpValue::ArrayBuffer`]
-//!   bytes with the view's byte offset and length preserved. Plain objects, arrays,
-//!   symbols, functions and promises are unsupported and throw a `TypeError`.
-//! - [`OpValue::Void`], `Null`, `Bool`, `Number`, `BigInt`, `Text`, `Bytes` and
-//!   `ArrayBuffer` convert to JavaScript `undefined`, `null`, booleans, numbers,
-//!   bigints, strings, `Uint8Array` and `ArrayBuffer` respectively. `BigInt` strings
-//!   are parsed by JavaScript `BigInt`, so malformed strings surface as a JS
-//!   `SyntaxError`; all values are copied across the boundary.
-//!   [`OpValue::Error`] becomes a JavaScript error preserving its name/class and
-//!   message: thrown from a sync op call or used to reject an async Promise.
-//! - `eval_script` uses the same JS-to-`OpValue` mapping; unsupported script results
-//!   surface as [`RQuickJsError::UnsupportedValue`]. JavaScript exceptions from script
-//!   evaluation, op callbacks and queued jobs surface as
-//!   [`RQuickJsError::JsException`] carrying thinpack-engine [`ExceptionInfo`] with name,
-//!   message and stack when available; [`thinpack_engine::CoreError::exception`] exposes the
-//!   same structured info through the core error.
-//! - Each JS promise created for an async/lazy op carries its core [`PromiseId`] on a
-//!   hidden non-enumerable symbol. Hidden `__thinpack.cancelPromise(promise)`,
-//!   `__thinpack.refPromise(promise)` and `__thinpack.unrefPromise(promise)` helpers
-//!   bridge to the shared dispatcher: cancellation drops the pending future, queues
-//!   `AbortError` for the core flush after the backend call returns, and rejects the real
-//!   JS promise; ref/unref update core loop liveness. Operations on unknown, settled or
-//!   already-canceled promises return `false`.
-//! - Promises allocated by host `RuntimeCore::invoke` calls have no JS-side stub; their
-//!   settlements are still observable by the host through
-//!   `RuntimeCore::take_promise_result`, and `RuntimeCore::cancel_promise` drops the
-//!   driver future and rejects the promise with `AbortError`.
-//! - The backend installs rquickjs's host promise rejection tracker and reports the
-//!   current unhandled rejections as engine-neutral [`ExceptionInfo`] snapshots through
-//!   [`EngineBackend::unhandled_rejections`]. Rejections that are later handled are
-//!   removed from the snapshot.
-//! - Registered modules live in an in-memory source map shared with a minimal
-//!   `rquickjs::loader` resolver/loader. Relative specifiers resolve against the
-//!   importing module's directory, absolute specifiers stay rooted and bare specifiers
-//!   are treated as root specifiers; path normalization rejects escapes above the root.
-//!   No filesystem or host module callbacks are involved. Root modules are declared and
-//!   evaluated with `Module::declare`/`Module::eval`, while modules already loaded as
-//!   static dependencies are retrieved through `Module::import` so `QuickJS`'s module
-//!   cache executes each module once. Evaluation promises are observed through
-//!   `__engineCore.trackModule` callbacks, updating `ModuleStatus` to `Evaluated` or
-//!   `Rejected(ExceptionInfo)`; static and dynamic imports both go through the loader.
-//! - The bootstrap installs Node-style timer globals: `setTimeout`/`clearTimeout`,
-//!   `setInterval`/`clearInterval` and `setImmediate`/`clearImmediate`, including basic
-//!   extra callback arguments and handle methods `ref`, `unref`, `hasRef` and
-//!   `refresh` (timers only). Scheduling metadata lives in a backend-owned
-//!   `Rc<RefCell<TimerStore>>`; callbacks stay in a JS-side Map and are invoked through
-//!   a hidden bridge so no non-`'static` rquickjs handles are stored in Rust. Delays
-//!   below 1 (including zero and non-finite values) are clamped to 1ms, repeating
-//!   intervals reschedule relative to callback time, and each due timer/immediate
-//!   callback returns to the core so jobs/microtasks drain after it. Callback
-//!   exceptions surface through `RQuickJsError::JsException`; the failed timer is
-//!   removed before the error propagates. Full Node timer coercion warnings,
-//!   `process.nextTick`, `AsyncLocalStorage` propagation and numeric `Timeout` coercion are
-//!   not implemented.
+//! - JS `undefined`, `null`, booleans, numbers, strings and `bigint` (exact base-10
+//!   string) map directly to [`OpValue`]. `Uint8Array` maps to [`OpValue::Bytes`];
+//!   `ArrayBuffer` and all `ArrayBuffer` views (`DataView`, clamped/other typed arrays)
+//!   map to copied bytes of [`OpValue::ArrayBuffer`], preserving view offset/length.
+//!   Other values are unsupported and throw `TypeError` or report
+//!   [`RQuickJsError::UnsupportedValue`].
+//! - [`OpValue`] converts back to `undefined`, `null`, booleans, numbers, bigints parsed
+//!   by JS `BigInt` (malformed strings surface as `SyntaxError`), strings, `Uint8Array`,
+//!   `ArrayBuffer` and JS errors preserving name/message. Values are copied across.
+//! - Script, op and job exceptions surface as [`RQuickJsError::JsException`] carrying
+//!   [`ExceptionInfo`] (name, message, stack when available); later-handled promise
+//!   rejections are removed from [`EngineBackend::unhandled_rejections`] snapshots.
+//! - JS promise lifecycle controls `__thinpack.cancelPromise`/`refPromise`/`unrefPromise`
+//!   bridge to the dispatcher: cancellation drops the future, queues `AbortError` and
+//!   rejects the JS promise; ref/unref control loop liveness. Unknown, settled or
+//!   already-canceled promises return `false`. Host-invoked ops have no JS stub and
+//!   report results through `RuntimeCore::take_promise_result`.
+//! - Registered modules live in an in-memory source map shared with `rquickjs`'s resolver
+//!   and loader; relative/absolute/bare specifier normalization rejects escapes above the
+//!   root. Static and dynamic imports evaluate each module once; status updates to
+//!   `Evaluated`/`Rejected(ExceptionInfo)` from observed evaluation promises.
+//! - Node-style `setTimeout`/`setInterval`/`setImmediate` and clear globals support extra
+//!   arguments and handle `ref`/`unref`/`hasRef`/`refresh` (timers). Scheduling metadata
+//!   lives in a Rust timer store while callbacks stay in a JS Map; each callback returns
+//!   to the core so microtasks drain after it. Delays below 1 clamp to 1 ms; repeating
+//!   intervals reschedule relative to callback time; callback exceptions surface and
+//!   remove the failed timer. Node coercion warnings, `process.nextTick`,
+//!   `AsyncLocalStorage` and numeric `Timeout` coercion are not implemented.
 
 #![deny(missing_docs)]
 
@@ -109,36 +70,26 @@ const BOOTSTRAP: &str = r#"
   const promiseIdSymbol = Symbol("thinpack.promiseId");
   const timerIdSymbol = Symbol("thinpack.timerId");
   const timerKindSymbol = Symbol("thinpack.timerKind");
-  const TIMEOUT_TIMER = 0;
-  const INTERVAL_TIMER = 1;
-  const IMMEDIATE_TIMER = 2;
-  const BigIntCtor = BigInt;
-  const NumberCtor = Number;
-  const StringCtor = String;
-  const TypeErrorCtor = TypeError;
-  const Uint8ArrayCtor = Uint8Array;
+  const TIMEOUT = 0, INTERVAL = 1, IMMEDIATE = 2;
+  const BigIntCtor = BigInt, NumberCtor = Number, StringCtor = String;
+  const TypeErrorCtor = TypeError, Uint8ArrayCtor = Uint8Array;
   const arrayBufferIsView = ArrayBuffer.isView;
-  const numberIsFinite = Number.isFinite;
-  const mathFloor = Math.floor;
+  const numberIsFinite = Number.isFinite, mathFloor = Math.floor;
   const builtinErrors = new Map([
-    ["Error", Error],
-    ["EvalError", EvalError],
-    ["RangeError", RangeError],
-    ["ReferenceError", ReferenceError],
-    ["SyntaxError", SyntaxError],
-    ["TypeError", TypeError],
-    ["URIError", URIError],
+    ["Error", Error], ["EvalError", EvalError], ["RangeError", RangeError],
+    ["ReferenceError", ReferenceError], ["SyntaxError", SyntaxError],
+    ["TypeError", TypeError], ["URIError", URIError],
   ]);
+  const hidden = (target, name, value) => Object.defineProperty(target, name, {
+    value, writable: false, configurable: false, enumerable: false,
+  });
   const makeError = (name, message) => {
     const Ctor = builtinErrors.get(name);
-    if (Ctor !== undefined) {
-      return new Ctor(message);
-    }
+    if (Ctor !== undefined) return new Ctor(message);
     const error = new Error(message);
     error.name = name;
     return error;
   };
-
   const core = {
     createPromise(id) {
       let resolve;
@@ -147,29 +98,20 @@ const BOOTSTRAP: &str = r#"
         resolve = res;
         reject = rej;
       });
-      Object.defineProperty(promise, promiseIdSymbol, {
-        value: id,
-        writable: false,
-        configurable: false,
-        enumerable: false,
-      });
+      hidden(promise, promiseIdSymbol, id);
       stubs.set(id, { resolve, reject });
       return promise;
     },
     resolvePromise(id, value) {
       const stub = stubs.get(id);
-      if (stub === undefined) {
-        return false;
-      }
+      if (stub === undefined) return false;
       stubs.delete(id);
       stub.resolve(value);
       return true;
     },
     rejectPromise(id, name, message) {
       const stub = stubs.get(id);
-      if (stub === undefined) {
-        return false;
-      }
+      if (stub === undefined) return false;
       stubs.delete(id);
       stub.reject(makeError(name, message));
       return true;
@@ -177,203 +119,88 @@ const BOOTSTRAP: &str = r#"
     moduleEvaluated() {},
     moduleRejected() {},
     trackModule(specifier, promise) {
-      promise.then(
-        () => {
-          core.moduleEvaluated(specifier);
-        },
-        (reason) => {
-          core.moduleRejected(specifier, reason);
-        },
-      );
+      promise.then(() => core.moduleEvaluated(specifier),
+                   (reason) => core.moduleRejected(specifier, reason));
     },
     invokeTimer(id, repeating) {
       const entry = timerCallbacks.get(id);
-      if (entry === undefined) {
-        return false;
-      }
-      if (!repeating) {
-        timerCallbacks.delete(id);
-      }
-      try {
-        entry.callback.apply(entry.handle, entry.args);
-      } catch (error) {
-        timerCallbacks.delete(id);
-        throw error;
-      }
+      if (entry === undefined) return false;
+      if (!repeating) timerCallbacks.delete(id);
+      try { entry.callback.apply(entry.handle, entry.args); }
+      catch (error) { timerCallbacks.delete(id); throw error; }
       return true;
     },
     makeError,
-    bigIntToString(value) {
-      return StringCtor(value);
-    },
-    bigIntFromString(text) {
-      return BigIntCtor(text);
-    },
-    arrayBufferViewBytes(value) {
-      if (!arrayBufferIsView(value)) {
-        return null;
-      }
-      return new Uint8ArrayCtor(
-        value.buffer,
-        value.byteOffset,
-        value.byteLength,
-      );
-    },
+    bigIntToString: (value) => StringCtor(value),
+    bigIntFromString: (text) => BigIntCtor(text),
+    arrayBufferViewBytes: (value) =>
+      arrayBufferIsView(value)
+        ? new Uint8ArrayCtor(value.buffer, value.byteOffset, value.byteLength)
+        : null,
   };
-
-  Object.defineProperty(globalThis, "__engineCore", {
-    value: core,
-    writable: false,
-    configurable: false,
-    enumerable: false,
-  });
+  hidden(globalThis, "__engineCore", core);
 
   const promiseIdOf = (promise) => {
-    if (
-      promise === null ||
-      (typeof promise !== "object" && typeof promise !== "function")
-    ) {
-      return null;
-    }
+    if (promise === null ||
+        (typeof promise !== "object" && typeof promise !== "function")) return null;
     const id = promise[promiseIdSymbol];
     return typeof id === "number" ? id : null;
   };
-
   const thinpack = { ops: {} };
-  const defineHidden = (name, value) => {
-    Object.defineProperty(thinpack, name, {
-      value,
-      writable: false,
-      configurable: false,
-      enumerable: false,
+  for (const name of ["cancelPromise", "refPromise", "unrefPromise"]) {
+    hidden(thinpack, name, (promise) => {
+      const id = promiseIdOf(promise);
+      return id === null ? false : core[name](id);
     });
-  };
-  defineHidden("cancelPromise", (promise) => {
-    const id = promiseIdOf(promise);
-    return id === null ? false : core.cancelPromise(id);
-  });
-  defineHidden("refPromise", (promise) => {
-    const id = promiseIdOf(promise);
-    return id === null ? false : core.refPromise(id);
-  });
-  defineHidden("unrefPromise", (promise) => {
-    const id = promiseIdOf(promise);
-    return id === null ? false : core.unrefPromise(id);
-  });
+  }
 
   const normalizeTimerDelay = (value) => {
     const number = NumberCtor(value);
-    if (!numberIsFinite(number) || number < 1) {
-      return 1;
-    }
-    if (number > 2147483647) {
-      return 2147483647;
-    }
-    return mathFloor(number);
+    if (!numberIsFinite(number) || number < 1) return 1;
+    return number > 2147483647 ? 2147483647 : mathFloor(number);
   };
-
   const timerHandlePrototype = {
-    ref() {
-      core.setTimerRef(this[timerIdSymbol], true);
-      return this;
-    },
-    unref() {
-      core.setTimerRef(this[timerIdSymbol], false);
-      return this;
-    },
-    hasRef() {
-      return core.timerHasRef(this[timerIdSymbol]);
-    },
-    refresh() {
-      core.refreshTimer(this[timerIdSymbol]);
-      return this;
-    },
+    ref() { core.setTimerRef(this[timerIdSymbol], true); return this; },
+    unref() { core.setTimerRef(this[timerIdSymbol], false); return this; },
+    hasRef() { return core.timerHasRef(this[timerIdSymbol]); },
+    refresh() { core.refreshTimer(this[timerIdSymbol]); return this; },
   };
-
-  const immediateHandlePrototype = {
-    ref() {
-      core.setTimerRef(this[timerIdSymbol], true);
-      return this;
-    },
-    unref() {
-      core.setTimerRef(this[timerIdSymbol], false);
-      return this;
-    },
-    hasRef() {
-      return core.timerHasRef(this[timerIdSymbol]);
-    },
-  };
-
+  const immediateHandlePrototype = { ...timerHandlePrototype };
+  delete immediateHandlePrototype.refresh;
   const makeTimerHandle = (id, kind) => {
     const handle = Object.create(
-      kind === IMMEDIATE_TIMER ? immediateHandlePrototype : timerHandlePrototype,
+      kind === IMMEDIATE ? immediateHandlePrototype : timerHandlePrototype,
     );
-    Object.defineProperty(handle, timerIdSymbol, {
-      value: id,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-    Object.defineProperty(handle, timerKindSymbol, {
-      value: kind,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
+    hidden(handle, timerIdSymbol, id);
+    hidden(handle, timerKindSymbol, kind);
     return handle;
   };
-
   const scheduleTimer = (kind, callback, delay, args) => {
-    if (typeof callback !== "function") {
-      throw new TypeErrorCtor("Callback must be a function");
-    }
+    if (typeof callback !== "function") throw new TypeErrorCtor("Callback must be a function");
     const id = core.scheduleTimer(kind, delay, true);
     const handle = makeTimerHandle(id, kind);
     timerCallbacks.set(id, { callback, args, handle });
     return handle;
   };
-
   const clearTimerHandle = (handle, expectedImmediate) => {
-    if (
-      handle === null ||
-      (typeof handle !== "object" && typeof handle !== "function")
-    ) {
-      return;
-    }
+    if (handle === null ||
+        (typeof handle !== "object" && typeof handle !== "function")) return;
     const id = handle[timerIdSymbol];
-    if (typeof id !== "number") {
-      return;
-    }
-    const isImmediate = handle[timerKindSymbol] === IMMEDIATE_TIMER;
-    if (isImmediate !== expectedImmediate) {
-      return;
-    }
+    if (typeof id !== "number") return;
+    if ((handle[timerKindSymbol] === IMMEDIATE) !== expectedImmediate) return;
     timerCallbacks.delete(id);
     core.clearTimer(id);
   };
-
   globalThis.setTimeout = (callback, delay = 0, ...args) =>
-    scheduleTimer(TIMEOUT_TIMER, callback, normalizeTimerDelay(delay), args);
+    scheduleTimer(TIMEOUT, callback, normalizeTimerDelay(delay), args);
   globalThis.setInterval = (callback, delay = 0, ...args) =>
-    scheduleTimer(INTERVAL_TIMER, callback, normalizeTimerDelay(delay), args);
+    scheduleTimer(INTERVAL, callback, normalizeTimerDelay(delay), args);
   globalThis.setImmediate = (callback, ...args) =>
-    scheduleTimer(IMMEDIATE_TIMER, callback, 0, args);
-  globalThis.clearTimeout = (handle) => {
-    clearTimerHandle(handle, false);
-  };
-  globalThis.clearInterval = (handle) => {
-    clearTimerHandle(handle, false);
-  };
-  globalThis.clearImmediate = (handle) => {
-    clearTimerHandle(handle, true);
-  };
-
-  Object.defineProperty(globalThis, "__thinpack", {
-    value: thinpack,
-    writable: false,
-    configurable: false,
-    enumerable: false,
-  });
+    scheduleTimer(IMMEDIATE, callback, 0, args);
+  globalThis.clearTimeout = globalThis.clearInterval =
+    (handle) => clearTimerHandle(handle, false);
+  globalThis.clearImmediate = (handle) => clearTimerHandle(handle, true);
+  hidden(globalThis, "__thinpack", thinpack);
 })();
 "#;
 
@@ -398,12 +225,8 @@ impl fmt::Display for RQuickJsError {
         match self {
             Self::Engine(error) => write!(f, "quickjs error: {error}"),
             Self::JsException(exception) => write!(f, "{exception}"),
-            Self::UnsupportedValue(message) => {
-                write!(f, "unsupported JavaScript value: {message}")
-            }
-            Self::UnknownModule(specifier) => {
-                write!(f, "module `{specifier}` is not registered")
-            }
+            Self::UnsupportedValue(message) => write!(f, "unsupported JavaScript value: {message}"),
+            Self::UnknownModule(specifier) => write!(f, "module `{specifier}` is not registered"),
             #[cfg(test)]
             Self::InstallFailure(index) => {
                 write!(f, "injected op installation failure at index {index}")
@@ -414,20 +237,20 @@ impl fmt::Display for RQuickJsError {
 
 impl std::error::Error for RQuickJsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Engine(error) => Some(error),
-            _ => None,
+        if let Self::Engine(error) = self {
+            Some(error)
+        } else {
+            None
         }
     }
 }
 
 impl EngineError for RQuickJsError {
     fn exception(&self) -> Option<&ExceptionInfo> {
-        match self {
-            Self::JsException(exception) => Some(exception),
-            Self::Engine(_) | Self::UnsupportedValue(_) | Self::UnknownModule(_) => None,
-            #[cfg(test)]
-            Self::InstallFailure(_) => None,
+        if let Self::JsException(exception) = self {
+            Some(exception)
+        } else {
+            None
         }
     }
 }
@@ -474,31 +297,8 @@ impl ModuleStore {
             .insert(specifier.to_owned(), ModuleStatus::Pending);
     }
 
-    fn source(&self, specifier: &str) -> Option<String> {
-        self.sources.get(specifier).cloned()
-    }
-
-    fn contains_source(&self, specifier: &str) -> bool {
-        self.sources.contains_key(specifier)
-    }
-
-    fn is_declared(&self, specifier: &str) -> bool {
-        self.declared.contains(specifier)
-    }
-
-    fn mark_declared(&mut self, specifier: &str) {
-        self.declared.insert(specifier.to_owned());
-    }
-
     fn set_status(&mut self, specifier: &str, status: ModuleStatus) {
         self.statuses.insert(specifier.to_owned(), status);
-    }
-
-    fn status(&self, specifier: &str) -> ModuleStatus {
-        self.statuses
-            .get(specifier)
-            .cloned()
-            .unwrap_or(ModuleStatus::Pending)
     }
 }
 
@@ -509,17 +309,6 @@ enum TimerKind {
     Immediate,
 }
 
-impl TimerKind {
-    const fn from_code(code: u32) -> Option<Self> {
-        match code {
-            0 => Some(Self::Timeout),
-            1 => Some(Self::Interval),
-            2 => Some(Self::Immediate),
-            _ => None,
-        }
-    }
-}
-
 struct TimerEntry {
     kind: TimerKind,
     delay: Duration,
@@ -527,11 +316,9 @@ struct TimerEntry {
     refed: bool,
 }
 
-/// Engine-side timer and immediate schedule shared with bootstrap bridge closures.
-///
-/// Callbacks stay in the JS-side Map; this store owns only scheduling metadata so no
-/// non-`'static` rquickjs handle is retained in Rust. Holding the borrow only for
-/// metadata transitions keeps callback re-entry into `clearTimeout`/`refresh` safe.
+/// Engine-side timer/immediate metadata shared with bootstrap bridge closures; callbacks
+/// stay in the JS Map so no non-`'static` handles are retained. Borrows span only metadata
+/// transitions, keeping callback re-entry into `clearTimeout`/`refresh` safe.
 #[derive(Default)]
 struct TimerStore {
     next_id: u32,
@@ -546,22 +333,22 @@ impl TimerStore {
             .next_id
             .checked_add(1)
             .expect("timer id space exhausted");
-        let delay = Duration::from_millis(u64::from(delay_ms));
-        let entry = match kind {
-            TimerKind::Timeout | TimerKind::Interval => TimerEntry {
+        let (delay, due) = match kind {
+            TimerKind::Timeout | TimerKind::Interval => {
+                let delay = Duration::from_millis(u64::from(delay_ms));
+                (delay, Some(Instant::now() + delay))
+            }
+            TimerKind::Immediate => (Duration::ZERO, None),
+        };
+        self.timers.insert(
+            id,
+            TimerEntry {
                 kind,
                 delay,
-                due: Some(Instant::now() + delay),
+                due,
                 refed,
             },
-            TimerKind::Immediate => TimerEntry {
-                kind,
-                delay: Duration::ZERO,
-                due: None,
-                refed,
-            },
-        };
-        self.timers.insert(id, entry);
+        );
         if kind == TimerKind::Immediate {
             self.immediates.push_back(id);
         }
@@ -569,25 +356,21 @@ impl TimerStore {
     }
 
     fn clear(&mut self, id: u32) -> bool {
-        match self.timers.remove(&id) {
-            Some(entry) => {
-                if entry.kind == TimerKind::Immediate {
-                    self.immediates.retain(|queued| *queued != id);
-                }
-                true
-            }
-            None => false,
+        let Some(entry) = self.timers.remove(&id) else {
+            return false;
+        };
+        if entry.kind == TimerKind::Immediate {
+            self.immediates.retain(|queued| *queued != id);
         }
+        true
     }
 
     fn set_refed(&mut self, id: u32, refed: bool) -> bool {
-        match self.timers.get_mut(&id) {
-            Some(entry) => {
-                entry.refed = refed;
-                true
-            }
-            None => false,
-        }
+        let Some(entry) = self.timers.get_mut(&id) else {
+            return false;
+        };
+        entry.refed = refed;
+        true
     }
 
     fn has_ref(&self, id: u32) -> bool {
@@ -598,13 +381,11 @@ impl TimerStore {
         let Some(entry) = self.timers.get_mut(&id) else {
             return false;
         };
-        match entry.kind {
-            TimerKind::Timeout | TimerKind::Interval => {
-                entry.due = Some(Instant::now() + entry.delay);
-                true
-            }
-            TimerKind::Immediate => false,
+        if entry.kind == TimerKind::Immediate {
+            return false;
         }
+        entry.due = Some(Instant::now() + entry.delay);
+        true
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -616,34 +397,31 @@ impl TimerStore {
     }
 
     fn take_due_timer(&mut self, now: Instant) -> Option<(u32, bool)> {
-        let (id, _) = self
+        let id = self
             .timers
             .iter()
             .filter_map(|(id, entry)| {
                 let due = entry.due?;
                 (due <= now).then_some((*id, due))
             })
-            .min_by_key(|(id, due)| (*due, *id))?;
-        let repeating = match self.timers.get(&id)?.kind {
-            TimerKind::Timeout => false,
-            TimerKind::Interval => true,
-            TimerKind::Immediate => return None,
-        };
-        if repeating {
-            let delay = self.timers.get(&id)?.delay;
+            .min_by_key(|(id, due)| (*due, *id))
+            .map(|(id, _)| id)?;
+        if self.timers.get(&id)?.kind == TimerKind::Interval {
             let entry = self.timers.get_mut(&id)?;
-            let base = Instant::now().max(now);
-            entry.due = Some(base + delay);
+            entry.due = Some(Instant::now().max(now) + entry.delay);
+            Some((id, true))
         } else {
             self.timers.remove(&id);
+            Some((id, false))
         }
-        Some((id, repeating))
     }
 
     fn take_immediate(&mut self) -> Option<u32> {
         while let Some(id) = self.immediates.pop_front() {
-            if let Some(entry) = self.timers.get(&id)
-                && entry.kind == TimerKind::Immediate
+            if self
+                .timers
+                .get(&id)
+                .is_some_and(|entry| entry.kind == TimerKind::Immediate)
             {
                 self.timers.remove(&id);
                 return Some(id);
@@ -653,12 +431,13 @@ impl TimerStore {
     }
 }
 
-/// Resolves static and dynamic import specifiers against the registered module map.
-struct RegisteredResolver {
+/// Resolves and loads registered module sources into `QuickJS`.
+#[derive(Clone)]
+struct RegisteredModules {
     modules: Rc<RefCell<ModuleStore>>,
 }
 
-impl Resolver for RegisteredResolver {
+impl Resolver for RegisteredModules {
     fn resolve<'js>(
         &mut self,
         _ctx: &Ctx<'js>,
@@ -673,7 +452,7 @@ impl Resolver for RegisteredResolver {
                 "module specifier escapes the module root",
             )
         })?;
-        if self.modules.borrow().contains_source(&specifier) {
+        if self.modules.borrow().sources.contains_key(&specifier) {
             Ok(specifier)
         } else {
             Err(rquickjs::Error::new_resolving_message(
@@ -685,32 +464,30 @@ impl Resolver for RegisteredResolver {
     }
 }
 
-/// Loads registered module sources into `QuickJS` as declared modules.
-struct RegisteredLoader {
-    modules: Rc<RefCell<ModuleStore>>,
-}
-
-impl Loader for RegisteredLoader {
+impl Loader for RegisteredModules {
     fn load<'js>(
         &mut self,
         ctx: &Ctx<'js>,
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
-        let source = self.modules.borrow().source(name).ok_or_else(|| {
-            rquickjs::Error::new_loading_message(name, "module is not registered")
-        })?;
+        let source = self
+            .modules
+            .borrow()
+            .sources
+            .get(name)
+            .cloned()
+            .ok_or_else(|| {
+                rquickjs::Error::new_loading_message(name, "module is not registered")
+            })?;
         let module = Module::declare(ctx.clone(), name, source)?;
-        self.modules.borrow_mut().mark_declared(name);
+        self.modules.borrow_mut().declared.insert(name.to_owned());
         Ok(module)
     }
 }
 
 fn is_relative_specifier(specifier: &str) -> bool {
-    specifier == "."
-        || specifier == ".."
-        || specifier.starts_with("./")
-        || specifier.starts_with("../")
+    matches!(specifier, "." | "..") || specifier.starts_with("./") || specifier.starts_with("../")
 }
 
 fn resolve_specifier(base: &str, name: &str) -> Option<String> {
@@ -737,15 +514,15 @@ fn normalize_specifier(path: &str) -> Option<String> {
             segment => segments.push(segment),
         }
     }
-    let mut normalized = String::new();
+    let joined = segments.join("/");
     if absolute {
-        normalized.push('/');
+        return Some(format!("/{joined}"));
     }
-    normalized.push_str(&segments.join("/"));
-    if normalized.is_empty() {
-        normalized.push('.');
-    }
-    Some(normalized)
+    Some(if joined.is_empty() {
+        ".".to_owned()
+    } else {
+        joined
+    })
 }
 
 /// Engine state owned by [`thinpack_engine::RuntimeCore`].
@@ -788,41 +565,34 @@ impl EngineBackend for RQuickJsBackend {
     fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error> {
         let runtime = Runtime::new().map_err(RQuickJsError::Engine)?;
         let unhandled_rejections = Rc::new(RefCell::new(RejectionState::default()));
-        {
-            let tracked = Rc::clone(&unhandled_rejections);
-            runtime.set_host_promise_rejection_tracker(Some(Box::new(
-                move |_ctx, promise, reason, is_handled| {
-                    let key = promise_key(&promise);
-                    if is_handled {
-                        tracked.borrow_mut().mark_handled(key);
-                    } else {
-                        let exception = exception_details(&reason);
-                        tracked.borrow_mut().record_unhandled(key, exception);
-                    }
-                },
-            )));
-        }
+        let tracked = Rc::clone(&unhandled_rejections);
+        runtime.set_host_promise_rejection_tracker(Some(Box::new(
+            move |_ctx, promise, reason, is_handled| {
+                let key = promise_key(&promise);
+                if is_handled {
+                    tracked.borrow_mut().mark_handled(key);
+                } else {
+                    let exception = exception_details(&reason);
+                    tracked.borrow_mut().record_unhandled(key, exception);
+                }
+            },
+        )));
         let modules = Rc::new(RefCell::new(ModuleStore::default()));
         let timers = Rc::new(RefCell::new(TimerStore::default()));
         let dispatcher = Rc::new(RefCell::new(None));
-        runtime.set_loader(
-            RegisteredResolver {
-                modules: Rc::clone(&modules),
-            },
-            RegisteredLoader {
-                modules: Rc::clone(&modules),
-            },
-        );
+        let registered = RegisteredModules {
+            modules: Rc::clone(&modules),
+        };
+        runtime.set_loader(registered.clone(), registered);
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
         context.with(|ctx| {
-            ctx.eval::<(), _>(BOOTSTRAP)
-                .map_err(|error| map_engine_error(&ctx, error))?;
-            install_promise_bridge(&ctx, Rc::clone(&dispatcher))
-                .map_err(|error| map_engine_error(&ctx, error))?;
-            install_module_hooks(&ctx, Rc::clone(&modules))
-                .map_err(|error| map_engine_error(&ctx, error))?;
-            install_timer_bridge(&ctx, Rc::clone(&timers))
-                .map_err(|error| map_engine_error(&ctx, error))
+            let install = || -> rquickjs::Result<()> {
+                ctx.eval::<(), _>(BOOTSTRAP)?;
+                install_promise_bridge(&ctx, &dispatcher)?;
+                install_module_hooks(&ctx, &modules)?;
+                install_timer_bridge(&ctx, &timers)
+            };
+            install().map_err(|error| map_engine_error(&ctx, error))
         })?;
         Ok(RQuickJsRuntime {
             runtime,
@@ -862,17 +632,12 @@ impl EngineBackend for RQuickJsBackend {
         runtime: &mut Self::Runtime,
         source: &str,
     ) -> Result<OpValue, Self::Error> {
-        runtime
-            .context
-            .with(|ctx| match ctx.eval::<Value<'_>, _>(source) {
-                Ok(value) => js_value_to_op_value(value).map_err(|error| match error {
-                    ConversionError::Unsupported(message) => {
-                        RQuickJsError::UnsupportedValue(message)
-                    }
-                    ConversionError::QuickJs(error) => map_engine_error(&ctx, error),
-                }),
-                Err(error) => Err(map_engine_error(&ctx, error)),
-            })
+        runtime.context.with(|ctx| {
+            let value = ctx
+                .eval::<Value<'_>, _>(source)
+                .map_err(|error| map_engine_error(&ctx, error))?;
+            js_value_to_op_value(value).map_err(|error| map_conversion_error(&ctx, error))
+        })
     }
 
     fn register_module(
@@ -904,7 +669,13 @@ impl EngineBackend for RQuickJsBackend {
         runtime: &mut Self::Runtime,
         specifier: &str,
     ) -> Result<ModuleStatus, Self::Error> {
-        Ok(runtime.modules.borrow().status(specifier))
+        Ok(runtime
+            .modules
+            .borrow()
+            .statuses
+            .get(specifier)
+            .cloned()
+            .unwrap_or(ModuleStatus::Pending))
     }
 
     fn resolve_promise(
@@ -986,18 +757,18 @@ impl EngineBackend for RQuickJsBackend {
 
 fn install_module_hooks<'js>(
     ctx: &Ctx<'js>,
-    modules: Rc<RefCell<ModuleStore>>,
+    modules: &Rc<RefCell<ModuleStore>>,
 ) -> rquickjs::Result<()> {
     let helpers = engine_helpers(ctx)?;
 
-    let evaluated_modules = Rc::clone(&modules);
+    let evaluated_modules = Rc::clone(modules);
     let on_evaluated = Function::new(ctx.clone(), move |specifier: String| {
         evaluated_modules
             .borrow_mut()
             .set_status(&specifier, ModuleStatus::Evaluated);
     })?;
 
-    let rejected_modules = modules;
+    let rejected_modules = Rc::clone(modules);
     let on_rejected = Function::new(ctx.clone(), move |specifier: String, reason: Value<'js>| {
         let exception = exception_details(&reason);
         rejected_modules
@@ -1006,53 +777,56 @@ fn install_module_hooks<'js>(
     })?;
 
     helpers.set("moduleEvaluated", on_evaluated)?;
-    helpers.set("moduleRejected", on_rejected)?;
-    Ok(())
+    helpers.set("moduleRejected", on_rejected)
+}
+
+fn timer_control<'js>(
+    ctx: &Ctx<'js>,
+    timers: &Rc<RefCell<TimerStore>>,
+    control: impl Fn(&mut TimerStore, u32) -> bool + 'static,
+) -> rquickjs::Result<Function<'js>> {
+    let timers = Rc::clone(timers);
+    Function::new(ctx.clone(), move |id: f64| -> bool {
+        js_u32_from_f64(id).is_some_and(|id| control(&mut timers.borrow_mut(), id))
+    })
 }
 
 fn install_timer_bridge<'js>(
     ctx: &Ctx<'js>,
-    timers: Rc<RefCell<TimerStore>>,
+    timers: &Rc<RefCell<TimerStore>>,
 ) -> rquickjs::Result<()> {
     let helpers = engine_helpers(ctx)?;
 
-    let schedule_timers = Rc::clone(&timers);
+    let schedule_timers = Rc::clone(timers);
     let schedule = Function::new(
         ctx.clone(),
         move |call_ctx: Ctx<'js>, kind: u32, delay_ms: u32, refed: bool| -> rquickjs::Result<u32> {
-            let Some(kind) = TimerKind::from_code(kind) else {
-                return Err(Exception::throw_type(&call_ctx, "invalid timer kind"));
+            let kind = match kind {
+                0 => TimerKind::Timeout,
+                1 => TimerKind::Interval,
+                2 => TimerKind::Immediate,
+                _ => return Err(Exception::throw_type(&call_ctx, "invalid timer kind")),
             };
             Ok(schedule_timers.borrow_mut().schedule(kind, delay_ms, refed))
         },
     )?;
 
-    let clear_timers = Rc::clone(&timers);
-    let clear = Function::new(ctx.clone(), move |id: f64| -> bool {
-        timer_id_from_js(id).is_some_and(|id| clear_timers.borrow_mut().clear(id))
-    })?;
-
-    let ref_timers = Rc::clone(&timers);
+    let set_ref_timers = Rc::clone(timers);
     let set_ref = Function::new(ctx.clone(), move |id: f64, refed: bool| -> bool {
-        timer_id_from_js(id).is_some_and(|id| ref_timers.borrow_mut().set_refed(id, refed))
-    })?;
-
-    let has_ref_timers = Rc::clone(&timers);
-    let has_ref = Function::new(ctx.clone(), move |id: f64| -> bool {
-        timer_id_from_js(id).is_some_and(|id| has_ref_timers.borrow().has_ref(id))
-    })?;
-
-    let refresh_timers = timers;
-    let refresh = Function::new(ctx.clone(), move |id: f64| -> bool {
-        timer_id_from_js(id).is_some_and(|id| refresh_timers.borrow_mut().refresh(id))
+        js_u32_from_f64(id).is_some_and(|id| set_ref_timers.borrow_mut().set_refed(id, refed))
     })?;
 
     helpers.set("scheduleTimer", schedule)?;
-    helpers.set("clearTimer", clear)?;
+    helpers.set("clearTimer", timer_control(ctx, timers, TimerStore::clear)?)?;
     helpers.set("setTimerRef", set_ref)?;
-    helpers.set("timerHasRef", has_ref)?;
-    helpers.set("refreshTimer", refresh)?;
-    Ok(())
+    helpers.set(
+        "timerHasRef",
+        timer_control(ctx, timers, |store, id| store.has_ref(id))?,
+    )?;
+    helpers.set(
+        "refreshTimer",
+        timer_control(ctx, timers, TimerStore::refresh),
+    )
 }
 
 #[expect(
@@ -1067,18 +841,13 @@ fn js_u32_from_f64(value: f64) -> Option<u32> {
     Some(value as u32)
 }
 
-fn timer_id_from_js(value: f64) -> Option<u32> {
-    js_u32_from_f64(value)
-}
-
 fn invoke_timer_in_ctx<'js>(
     ctx: &Ctx<'js>,
     id: u32,
     repeating: bool,
 ) -> Result<bool, RQuickJsError> {
-    let helpers = engine_helpers(ctx).map_err(|error| map_engine_error(ctx, error))?;
-    let invoke: Function<'js> = helpers
-        .get("invokeTimer")
+    let invoke: Function<'js> = engine_helpers(ctx)
+        .and_then(|helpers| helpers.get("invokeTimer"))
         .map_err(|error| map_engine_error(ctx, error))?;
     invoke
         .call::<_, bool>((id, repeating))
@@ -1086,18 +855,14 @@ fn invoke_timer_in_ctx<'js>(
 }
 
 fn fire_timer(runtime: &RQuickJsRuntime, id: u32, repeating: bool) -> Result<bool, RQuickJsError> {
-    let result = runtime
+    match runtime
         .context
-        .with(|ctx| invoke_timer_in_ctx(&ctx, id, repeating));
-    match result {
+        .with(|ctx| invoke_timer_in_ctx(&ctx, id, repeating))
+    {
         Ok(true) => Ok(true),
-        Ok(false) => {
+        other => {
             runtime.timers.borrow_mut().clear(id);
-            Ok(false)
-        }
-        Err(error) => {
-            runtime.timers.borrow_mut().clear(id);
-            Err(error)
+            other
         }
     }
 }
@@ -1109,49 +874,39 @@ fn evaluate_module_in_ctx(
 ) -> Result<(), RQuickJsError> {
     let (source, declared) = {
         let store = modules.borrow();
-        (store.source(specifier), store.is_declared(specifier))
+        (
+            store.sources.get(specifier).cloned(),
+            store.declared.contains(specifier),
+        )
     };
     let source = source.ok_or_else(|| RQuickJsError::UnknownModule(specifier.to_owned()))?;
     modules
         .borrow_mut()
         .set_status(specifier, ModuleStatus::Pending);
 
-    let promise = if declared {
-        match Module::import(ctx, specifier) {
-            Ok(promise) => promise,
-            Err(error) => return record_module_exception(ctx, modules, specifier, error),
-        }
+    let evaluated = if declared {
+        Module::import(ctx, specifier)
     } else {
-        let module = match Module::declare(ctx.clone(), specifier, source) {
-            Ok(module) => module,
-            Err(error) => return record_module_exception(ctx, modules, specifier, error),
-        };
-        modules.borrow_mut().mark_declared(specifier);
-        let (_evaluated, promise) = match module.eval() {
-            Ok(evaluated) => evaluated,
-            Err(error) => return record_module_exception(ctx, modules, specifier, error),
-        };
-        promise
+        Module::declare(ctx.clone(), specifier, source).and_then(|module| {
+            modules.borrow_mut().declared.insert(specifier.to_owned());
+            module.eval().map(|(_evaluated, promise)| promise)
+        })
     };
-
-    track_module_promise(ctx, modules, specifier, &promise)
-}
-
-fn record_module_exception(
-    ctx: &Ctx<'_>,
-    modules: &Rc<RefCell<ModuleStore>>,
-    specifier: &str,
-    error: rquickjs::Error,
-) -> Result<(), RQuickJsError> {
-    match map_engine_error(ctx, error) {
-        RQuickJsError::JsException(exception) => {
-            modules
-                .borrow_mut()
-                .set_status(specifier, ModuleStatus::Rejected(exception));
-            Ok(())
+    let promise = match evaluated {
+        Ok(promise) => promise,
+        Err(error) => {
+            return match map_engine_error(ctx, error) {
+                RQuickJsError::JsException(exception) => {
+                    modules
+                        .borrow_mut()
+                        .set_status(specifier, ModuleStatus::Rejected(exception));
+                    Ok(())
+                }
+                other => Err(other),
+            };
         }
-        other => Err(other),
-    }
+    };
+    track_module_promise(ctx, modules, specifier, &promise)
 }
 
 fn track_module_promise<'js>(
@@ -1165,16 +920,13 @@ fn track_module_promise<'js>(
             modules
                 .borrow_mut()
                 .set_status(specifier, ModuleStatus::Evaluated);
-            Ok(())
         }
         PromiseState::Rejected => {
             let _ = promise.result::<Value<'js>>();
-            let reason = ctx.catch();
-            let exception = exception_details(&reason);
+            let exception = exception_details(&ctx.catch());
             modules
                 .borrow_mut()
                 .set_status(specifier, ModuleStatus::Rejected(exception));
-            Ok(())
         }
         PromiseState::Pending => {
             let track: Function<'js> = engine_helpers(ctx)
@@ -1183,9 +935,9 @@ fn track_module_promise<'js>(
             track
                 .call::<_, ()>((specifier, promise.clone()))
                 .map_err(|error| map_engine_error(ctx, error))?;
-            Ok(())
         }
     }
+    Ok(())
 }
 
 fn promise_key(promise: &Value<'_>) -> u64 {
@@ -1212,9 +964,9 @@ fn prepare_op_functions<'js>(
                     }
                     Ok(OpOutcome::Value(value)) => op_value_to_js(&call_ctx, value),
                     Ok(OpOutcome::Promise(promise)) => {
-                        let helpers = engine_helpers(&call_ctx)?;
-                        let create_promise: Function<'js> = helpers.get("createPromise")?;
-                        create_promise.call((promise.0,))
+                        let create: Function<'js> =
+                            engine_helpers(&call_ctx)?.get("createPromise")?;
+                        create.call((promise.0,))
                     }
                     Err(error) => throw_op_error(&call_ctx, &OpError::new(error.to_string())),
                 }
@@ -1238,11 +990,9 @@ fn commit_op_functions<'js>(
     let mut previous = Vec::with_capacity(prepared.len());
     for (name, _) in &prepared {
         let existed = ops.contains_key(*name)?;
-        let value = if existed {
-            Some(ops.get::<_, Value<'js>>(*name)?)
-        } else {
-            None
-        };
+        let value = existed
+            .then(|| ops.get::<_, Value<'js>>(*name))
+            .transpose()?;
         previous.push((*name, existed, value));
     }
 
@@ -1261,47 +1011,36 @@ fn commit_op_functions<'js>(
     Ok(())
 }
 
-fn install_promise_bridge(
-    ctx: &Ctx<'_>,
-    dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
-) -> rquickjs::Result<()> {
-    let helpers = engine_helpers(ctx)?;
+type PromiseControl = fn(&OpDispatcher, PromiseId) -> bool;
 
-    let cancel_dispatcher = Rc::clone(&dispatcher);
-    let cancel = Function::new(ctx.clone(), move |promise_id: f64| -> bool {
-        let dispatcher = cancel_dispatcher.borrow().clone();
-        let Some(dispatcher) = dispatcher else {
+fn promise_control<'js>(
+    ctx: &Ctx<'js>,
+    dispatcher: &Rc<RefCell<Option<OpDispatcher>>>,
+    control: PromiseControl,
+) -> rquickjs::Result<Function<'js>> {
+    let dispatcher = Rc::clone(dispatcher);
+    Function::new(ctx.clone(), move |promise_id: f64| -> bool {
+        let Some(dispatcher) = dispatcher.borrow().clone() else {
             return false;
         };
-        promise_id_from_js(promise_id).is_some_and(|id| dispatcher.cancel_promise(id))
-    })?;
-
-    let ref_dispatcher = Rc::clone(&dispatcher);
-    let ref_promise = Function::new(ctx.clone(), move |promise_id: f64| -> bool {
-        let dispatcher = ref_dispatcher.borrow().clone();
-        let Some(dispatcher) = dispatcher else {
-            return false;
-        };
-        promise_id_from_js(promise_id).is_some_and(|id| dispatcher.ref_promise(id))
-    })?;
-
-    let unref_dispatcher = dispatcher;
-    let unref_promise = Function::new(ctx.clone(), move |promise_id: f64| -> bool {
-        let dispatcher = unref_dispatcher.borrow().clone();
-        let Some(dispatcher) = dispatcher else {
-            return false;
-        };
-        promise_id_from_js(promise_id).is_some_and(|id| dispatcher.unref_promise(id))
-    })?;
-
-    helpers.set("cancelPromise", cancel)?;
-    helpers.set("refPromise", ref_promise)?;
-    helpers.set("unrefPromise", unref_promise)?;
-    Ok(())
+        js_u32_from_f64(promise_id).is_some_and(|id| control(&dispatcher, PromiseId(id)))
+    })
 }
 
-fn promise_id_from_js(value: f64) -> Option<PromiseId> {
-    js_u32_from_f64(value).map(PromiseId)
+fn install_promise_bridge(
+    ctx: &Ctx<'_>,
+    dispatcher: &Rc<RefCell<Option<OpDispatcher>>>,
+) -> rquickjs::Result<()> {
+    let helpers = engine_helpers(ctx)?;
+    let controls: [(&str, PromiseControl); 3] = [
+        ("cancelPromise", OpDispatcher::cancel_promise),
+        ("refPromise", OpDispatcher::ref_promise),
+        ("unrefPromise", OpDispatcher::unref_promise),
+    ];
+    for (name, control) in controls {
+        helpers.set(name, promise_control(ctx, dispatcher, control)?)?;
+    }
+    Ok(())
 }
 
 enum ConversionError {
@@ -1312,6 +1051,13 @@ enum ConversionError {
 impl From<rquickjs::Error> for ConversionError {
     fn from(error: rquickjs::Error) -> Self {
         Self::QuickJs(error)
+    }
+}
+
+fn map_conversion_error(ctx: &Ctx<'_>, error: ConversionError) -> RQuickJsError {
+    match error {
+        ConversionError::Unsupported(message) => RQuickJsError::UnsupportedValue(message),
+        ConversionError::QuickJs(error) => map_engine_error(ctx, error),
     }
 }
 
@@ -1337,34 +1083,37 @@ fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
     }
     if value.is_big_int() {
         let ctx = value.ctx().clone();
-        let text = big_int_to_string(&ctx, value)?;
-        return Ok(OpValue::BigInt(text));
+        return Ok(OpValue::BigInt(big_int_to_string(&ctx, value)?));
     }
-    if value.as_object().is_some_and(Object::is_array_buffer) {
-        let object = value.as_object().expect("object checked");
-        let buffer = object.as_array_buffer().expect("array buffer checked");
-        // SAFETY: the bytes are copied before any further JavaScript runs.
-        let bytes = unsafe { buffer.as_bytes() }
-            .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer".to_owned()))?;
-        return Ok(OpValue::ArrayBuffer(bytes.to_vec()));
-    }
-    if value.as_object().is_some_and(Object::is_typed_array::<u8>) {
-        let typed = TypedArray::<u8>::from_value(value)?;
-        // SAFETY: the bytes are copied before any further JavaScript runs.
-        let bytes = unsafe { typed.as_bytes() }
-            .ok_or_else(|| ConversionError::Unsupported("detached Uint8Array".to_owned()))?;
-        return Ok(OpValue::Bytes(bytes.to_vec()));
-    }
-    if value.is_object() {
+    if let Some(object) = value.as_object() {
+        if object.is_array_buffer() {
+            let buffer = object.as_array_buffer().expect("array buffer checked");
+            // SAFETY: the bytes are copied before any further JavaScript runs.
+            return unsafe { buffer.as_bytes() }
+                .map(<[u8]>::to_vec)
+                .map(OpValue::ArrayBuffer)
+                .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer".to_owned()));
+        }
+        if object.is_typed_array::<u8>() {
+            let typed = TypedArray::<u8>::from_value(value)?;
+            // SAFETY: the bytes are copied before any further JavaScript runs.
+            return unsafe { typed.as_bytes() }
+                .map(<[u8]>::to_vec)
+                .map(OpValue::Bytes)
+                .ok_or_else(|| ConversionError::Unsupported("detached Uint8Array".to_owned()));
+        }
         let ctx = value.ctx().clone();
-        let view = array_buffer_view_bytes(&ctx, value.clone())?;
+        let to_bytes: Function<'_> = engine_helpers(&ctx)?.get("arrayBufferViewBytes")?;
+        let view: Value<'_> = to_bytes.call((value.clone(),))?;
         if !view.is_null() && !view.is_undefined() {
             let typed = TypedArray::<u8>::from_value(view)?;
             // SAFETY: the bytes are copied before any further JavaScript runs.
-            let bytes = unsafe { typed.as_bytes() }.ok_or_else(|| {
-                ConversionError::Unsupported("detached ArrayBuffer view".to_owned())
-            })?;
-            return Ok(OpValue::ArrayBuffer(bytes.to_vec()));
+            return unsafe { typed.as_bytes() }
+                .map(<[u8]>::to_vec)
+                .map(OpValue::ArrayBuffer)
+                .ok_or_else(|| {
+                    ConversionError::Unsupported("detached ArrayBuffer view".to_owned())
+                });
         }
     }
 
@@ -1401,25 +1150,14 @@ fn engine_helpers<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
 }
 
 fn big_int_to_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String, ConversionError> {
-    let helpers = engine_helpers(ctx)?;
-    let to_string: Function<'js> = helpers.get("bigIntToString")?;
+    let to_string: Function<'js> = engine_helpers(ctx)?.get("bigIntToString")?;
     let text: JsString<'_> = to_string.call((value,))?;
     Ok(text.to_string()?)
 }
 
 fn big_int_from_string<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>> {
-    let helpers = engine_helpers(ctx)?;
-    let from_string: Function<'js> = helpers.get("bigIntFromString")?;
+    let from_string: Function<'js> = engine_helpers(ctx)?.get("bigIntFromString")?;
     from_string.call((text,))
-}
-
-fn array_buffer_view_bytes<'js>(
-    ctx: &Ctx<'js>,
-    value: Value<'js>,
-) -> Result<Value<'js>, ConversionError> {
-    let helpers = engine_helpers(ctx)?;
-    let to_bytes: Function<'js> = helpers.get("arrayBufferViewBytes")?;
-    Ok(to_bytes.call((value,))?)
 }
 
 fn make_js_error<'js>(ctx: &Ctx<'js>, error: &OpError) -> rquickjs::Result<Value<'js>> {
@@ -1440,11 +1178,10 @@ fn resolve_promise_in_ctx<'js>(
     if let OpValue::Error(error) = value {
         return reject_promise_in_ctx(ctx, promise, &error);
     }
-    let js_value = op_value_to_js(ctx, value)?;
     let resolve: Function<'js> = engine_helpers(ctx)?.get("resolvePromise")?;
     // Host-invoked ops have core promise ids but no JS promise stub; settlement
     // returns false for those and is intentionally ignored.
-    let _: bool = resolve.call((promise.0, js_value))?;
+    let _: bool = resolve.call((promise.0, op_value_to_js(ctx, value)?))?;
     Ok(())
 }
 
@@ -1460,26 +1197,25 @@ fn reject_promise_in_ctx<'js>(
 
 fn map_engine_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> RQuickJsError {
     if matches!(error, rquickjs::Error::Exception) {
-        let value = ctx.catch();
-        RQuickJsError::JsException(exception_details(&value))
+        RQuickJsError::JsException(exception_details(&ctx.catch()))
     } else {
         RQuickJsError::Engine(error)
     }
 }
 
 fn exception_details(value: &Value<'_>) -> ExceptionInfo {
-    value.as_exception().map_or_else(
-        || ExceptionInfo::new("Error", thrown_value_message(value), None),
-        |exception| {
-            let name = exception
-                .get::<_, Option<String>>("name")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "Error".to_owned());
-            let message = exception.message().unwrap_or_default();
-            let stack = exception.stack();
-            ExceptionInfo::new(name, message, stack)
-        },
+    let Some(exception) = value.as_exception() else {
+        return ExceptionInfo::new("Error", thrown_value_message(value), None);
+    };
+    let name = exception
+        .get::<_, Option<String>>("name")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "Error".to_owned());
+    ExceptionInfo::new(
+        name,
+        exception.message().unwrap_or_default(),
+        exception.stack(),
     )
 }
 
@@ -1508,29 +1244,12 @@ fn thrown_value_message(value: &Value<'_>) -> String {
 }
 
 fn describe_value_type(value: &Value<'_>) -> &'static str {
-    if value.is_undefined() {
-        "undefined"
-    } else if value.is_null() {
-        "null"
-    } else if value.is_bool() {
-        "boolean"
-    } else if value.is_number() {
-        "number"
-    } else if value.is_string() {
-        "string"
-    } else if value.is_big_int() {
-        "bigint"
-    } else if value.is_symbol() {
-        "symbol"
-    } else if value.is_function() {
-        "function"
-    } else if value.is_array() {
-        "array"
-    } else if value.is_promise() {
-        "promise"
-    } else if value.is_object() {
-        "object"
-    } else {
-        value.type_name()
+    match value.type_name() {
+        "bool" => "boolean",
+        "int" | "float" => "number",
+        "big_int" => "bigint",
+        "constructor" | "function" => "function",
+        "exception" | "proxy" => "object",
+        other => other,
     }
 }

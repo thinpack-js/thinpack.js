@@ -1,7 +1,8 @@
 (() => {
+  const core = globalThis.__thinpack.core;
   const types = require("node:thinpack/internal/binding/types");
   const { codes } = require("node:thinpack/internal/errors");
-  const { op_binding_get_own_non_index_properties } = globalThis.__thinpack.core.ops;
+  const { op_binding_get_own_non_index_properties } = core.ops;
   const ALL_PROPERTIES = 0;
   const ONLY_ENUMERABLE = 2;
   const SKIP_SYMBOLS = 8;
@@ -26,10 +27,10 @@
     }
     return "";
   };
-  // `globalThis.__thinpack.core.getPromiseDetails` returns the engine's real
+  // `core.getPromiseDetails` returns the engine's real
   // promise state (0 pending, 1 fulfilled, 2 rejected) and settlement value.
   const getPromiseDetails = (value) =>
-    types.isPromise(value) ? globalThis.__thinpack.core.getPromiseDetails(value) : undefined;
+    types.isPromise(value) ? core.getPromiseDetails(value) : undefined;
   const getProxyDetails = () => undefined;
   const getExternalValue = () => undefined;
   const previewEntries = (value, withIsKeyValue) => {

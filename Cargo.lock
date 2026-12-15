@@ -4288,7 +4288,6 @@ name = "thinpack-engine-legacy"
 version = "0.5.0"
 dependencies = [
  "deno_core",
- "deno_error",
  "thinpack-engine",
  "thinpack-engine-contract",
  "tokio",

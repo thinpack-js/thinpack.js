@@ -1,5 +1,4 @@
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -12,7 +11,7 @@ use crate::error::ExceptionInfo;
 use crate::extension::{Extension, OpDecl};
 use crate::module::{ModuleId, ModuleRegistry, ModuleStatus, Registration};
 use crate::op_state::OpState;
-use crate::state::{CoreState, NextSettledOp, SettledOp};
+use crate::state::{CoreState, SettledOp};
 use crate::value::{OpError, OpId, OpValue, PromiseId};
 
 /// Result of invoking an op from the engine-facing binding.
@@ -27,8 +26,7 @@ pub enum OpOutcome {
 /// One event-loop turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Turn {
-    /// Jobs ran, a timer/immediate callback ran, or an op completed; the loop should
-    /// keep turning.
+    /// Jobs ran, a callback ran, or an op completed; keep turning.
     Work,
     /// No refed promises, timers or immediates remain and no jobs ran.
     Idle,
@@ -46,11 +44,7 @@ pub enum LoopExit {
 }
 
 /// Engine-neutral runtime state around an [`EngineBackend`].
-///
-/// The core owns the backend runtime state, the registered extension ops, pending
-/// op futures and pending promise ref state. Async turns are driven by the host's
-/// Tokio runtime; op futures and timer deadlines may use Tokio timers or scheduling,
-/// while the backend owns the engine-facing timer/immediate callbacks and handles.
+#[derive(Debug)]
 pub struct RuntimeCore<B: EngineBackend> {
     backend: B,
     runtime: B::Runtime,
@@ -59,34 +53,18 @@ pub struct RuntimeCore<B: EngineBackend> {
     exit_code: Option<i32>,
 }
 
-impl<B: EngineBackend + std::fmt::Debug> std::fmt::Debug for RuntimeCore<B>
-where
-    B::Runtime: std::fmt::Debug,
-{
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RuntimeCore")
-            .field("backend", &self.backend)
-            .field("runtime", &self.runtime)
-            .field("modules", &self.modules)
-            .field("exit_code", &self.exit_code)
-            .finish_non_exhaustive()
-    }
-}
-
 impl<B: EngineBackend> RuntimeCore<B> {
     /// Creates the backend runtime state and an empty core.
-    ///
     /// # Errors
-    ///
-    /// Returns [`CoreError::Backend`] when the backend cannot create its runtime state.
+    /// Returns [`CoreError::Backend`] on runtime creation failure.
     pub fn new(mut backend: B) -> Result<Self, CoreError<B::Error>> {
-        let state = Rc::new(RefCell::new(CoreState::new()));
+        let state = Rc::new(RefCell::new(CoreState::default()));
         let runtime = backend.create_runtime().map_err(CoreError::Backend)?;
         Ok(Self {
             backend,
             runtime,
             state,
-            modules: ModuleRegistry::new(),
+            modules: ModuleRegistry::default(),
             exit_code: None,
         })
     }
@@ -103,40 +81,23 @@ impl<B: EngineBackend> RuntimeCore<B> {
         &mut self.runtime
     }
 
-    /// Returns a shared borrow of the core-owned op state for host inspection.
-    ///
-    /// The returned guard borrows the shared core state. Hosts must not invoke ops or
-    /// run event-loop turns while the guard is alive; drop it first.
+    /// Borrows the core op state; drop the guard before invoking ops or running turns.
     #[must_use]
     pub fn op_state(&self) -> Ref<'_, OpState> {
         Ref::map(self.state.borrow(), |state| &state.op_state)
     }
 
-    /// Returns a mutable borrow of the core-owned op state for host setup.
-    ///
-    /// The returned guard borrows the shared core state. Hosts must not invoke ops or
-    /// run event-loop turns while the guard is alive; drop it first.
+    /// Mutably borrows the core op state; drop the guard before invoking ops or turns.
     #[must_use]
     pub fn op_state_mut(&mut self) -> RefMut<'_, OpState> {
         RefMut::map(self.state.borrow_mut(), |state| &mut state.op_state)
     }
 
-    /// Registers all ops from an extension atomically.
-    ///
-    /// Duplicate names against existing registrations or within the extension are
-    /// rejected before any state changes. The backend receives the whole batch through
-    /// [`EngineBackend::install_ops`] and must install all ops or none of them.
-    /// Metadata and registry entries are committed only after backend installation
-    /// succeeds, so a backend failure leaves previous ops intact and makes the failed
-    /// extension's names and ids unavailable for lookup or dispatch. Ids from a failed
-    /// batch are not consumed.
-    ///
+    /// Registers all ops from an extension atomically; duplicates fail first and ids
+    /// commit only after all-or-nothing backend installation.
     /// # Errors
-    ///
-    /// Returns [`CoreError::DuplicateOp`] before calling the backend, or [`CoreError::Backend`] when the backend rejects the batch.
-    ///
+    /// Returns [`CoreError::DuplicateOp`] for duplicates, or [`CoreError::Backend`] if rejected.
     /// # Panics
-    ///
     /// Panics if the op registry exceeds `u32::MAX` entries.
     pub fn register_extension(&mut self, extension: Extension) -> Result<(), CoreError<B::Error>> {
         let ops = extension.into_ops();
@@ -145,32 +106,30 @@ impl<B: EngineBackend> RuntimeCore<B> {
         }
         let first_id = {
             let state = self.state.borrow();
-            let mut seen = HashSet::with_capacity(ops.len());
-            for op in &ops {
-                if state.op_ids.contains_key(op.name()) || !seen.insert(op.name()) {
-                    return Err(CoreError::DuplicateOp(op.name()));
+            for (index, op) in ops.iter().enumerate() {
+                let name = op.name();
+                if state.op_ids.contains_key(name)
+                    || ops[..index].iter().any(|prev| prev.name() == name)
+                {
+                    return Err(CoreError::DuplicateOp(name));
                 }
             }
             u32::try_from(state.ops.len()).expect("op registry exceeded u32 ids")
         };
-
+        let count = u32::try_from(ops.len()).expect("extension contains too many ops");
+        let last_id = first_id
+            .checked_add(count - 1)
+            .expect("op registry exceeded u32 ids");
         let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
-        let mut bindings = Vec::with_capacity(ops.len());
-        for (offset, decl) in ops.iter().enumerate() {
-            let offset = u32::try_from(offset).expect("extension contains too many ops");
-            let raw_id = first_id
-                .checked_add(offset)
-                .expect("op registry exceeded u32 ids");
-            bindings.push(InstalledOp::new(OpId(raw_id), decl, dispatcher.clone()));
-        }
-
+        let bindings: Vec<_> = (first_id..=last_id)
+            .zip(&ops)
+            .map(|(raw_id, decl)| InstalledOp::new(OpId(raw_id), decl, dispatcher.clone()))
+            .collect();
         self.backend
             .install_ops(&mut self.runtime, &bindings)
             .map_err(CoreError::Backend)?;
-
         let mut state = self.state.borrow_mut();
-        for (offset, decl) in ops.into_iter().enumerate() {
-            let raw_id = first_id + u32::try_from(offset).expect("extension contains too many ops");
+        for (raw_id, decl) in (first_id..=last_id).zip(ops) {
             state.op_ids.insert(decl.name(), OpId(raw_id));
             state.ops.push(decl);
         }
@@ -190,15 +149,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
         self.state.borrow().ops.get(index).copied()
     }
 
-    /// Invokes a registered op with engine-neutral arguments.
-    ///
-    /// Promises created by this host invocation retain their settlement for
-    /// [`take_promise_result`](Self::take_promise_result); promises created while
-    /// JavaScript invokes an installed op do not.
-    ///
+    /// Invokes a registered op, retaining host promise results for
+    /// [`take_promise_result`](Self::take_promise_result).
     /// # Errors
-    ///
-    /// Returns [`CoreError::UnknownOp`] for an unregistered op id, or [`CoreError::Backend`] when settlement delivery fails.
+    /// Returns [`CoreError::UnknownOp`] or [`CoreError::Backend`].
     pub fn invoke(
         &mut self,
         op_id: OpId,
@@ -206,36 +160,22 @@ impl<B: EngineBackend> RuntimeCore<B> {
     ) -> Result<OpOutcome, CoreError<B::Error>> {
         let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
         let outcome = dispatcher
-            .invoke_from_host(op_id, args)
-            .map_err(DispatchError::into_core)?;
+            .invoke_with_origin(op_id, args, true)
+            .map_err(|DispatchError::UnknownOp(id)| CoreError::UnknownOp(id))?;
         self.flush_settlements()?;
         Ok(outcome)
     }
 
-    /// Takes the settled result of a host-invoked promise, if one is available.
-    ///
-    /// The result is one-shot: a successful call removes it from the core. `None` is
-    /// returned while the promise is still pending, when it was not created through
-    /// [`invoke`](Self::invoke), or after the result was already taken. Results for
-    /// host-invoked promises that are never taken remain stored until the core is
-    /// dropped.
+    /// Takes a host promise's one-shot result, or `None` while pending/unknown/taken.
     #[must_use]
     pub fn take_promise_result(&mut self, promise: PromiseId) -> Option<Result<OpValue, OpError>> {
         self.state.borrow_mut().host_results.remove(&promise)
     }
 
-    /// Cancels a pending async or lazy op promise.
-    ///
-    /// The driver future is removed and dropped immediately, the pending ref state is
-    /// cleared, and `AbortError` is queued for delivery through the backend's
-    /// [`reject_promise`](EngineBackend::reject_promise) path before this call returns.
-    /// If the promise was created by [`invoke`](Self::invoke), its host-visible result
-    /// is `Err(AbortError)`; JavaScript-created promises reject through their stub.
-    /// Unknown or already-settled promise ids return [`CoreError::UnknownPromise`].
-    ///
+    /// Cancels a pending promise, dropping its future and rejecting with `AbortError`
+    /// (exposed to host callers); unknown or settled ids fail.
     /// # Errors
-    ///
-    /// Returns [`CoreError::UnknownPromise`] when the promise is unknown or already settled, or [`CoreError::Backend`] when settlement delivery fails.
+    /// Returns [`CoreError::UnknownPromise`] or [`CoreError::Backend`].
     pub fn cancel_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
         let canceled = self.state.borrow_mut().cancel_promise(promise);
         if !canceled {
@@ -245,10 +185,8 @@ impl<B: EngineBackend> RuntimeCore<B> {
     }
 
     /// Evaluates a script through the backend.
-    ///
     /// # Errors
-    ///
-    /// Returns [`CoreError::Backend`] when script evaluation or settlement delivery fails.
+    /// Returns [`CoreError::Backend`] on evaluation or settlement failure.
     pub fn evaluate(&mut self, source: &str) -> Result<OpValue, CoreError<B::Error>> {
         let result = self
             .backend
@@ -257,17 +195,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
         self.finish_backend_call(result)
     }
 
-    /// Registers an ES module source under `specifier`.
-    ///
-    /// Registration is idempotent for identical source and returns the existing
-    /// [`ModuleId`]. Registering a different source under an already-used specifier
-    /// fails with [`CoreError::ConflictingModuleSource`] and leaves the original
-    /// registration intact. The module is not compiled or evaluated until
-    /// [`evaluate_module`](Self::evaluate_module) is called.
-    ///
+    /// Registers a module source under `specifier`, idempotently for identical source;
+    /// conflicts fail and keep the original.
     /// # Errors
-    ///
-    /// Returns [`CoreError::ConflictingModuleSource`] for a conflicting source, or [`CoreError::Backend`] when backend registration fails.
+    /// Returns [`CoreError::ConflictingModuleSource`] or [`CoreError::Backend`].
     pub fn register_module(
         &mut self,
         specifier: &str,
@@ -288,18 +219,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
         Ok(id)
     }
 
-    /// Starts evaluating a registered module and returns its cached [`ModuleId`].
-    ///
-    /// The first call asks the backend to evaluate the module. Repeated calls for the
-    /// same specifier return the cached id without invoking the backend again, so
-    /// module side effects execute at most once. Module compilation, linking and
-    /// evaluation failures are surfaced through [`module_status`](Self::module_status)
-    /// rather than as core errors; asynchronous evaluation, including top-level await,
-    /// settles as the event loop delivers op results and drains jobs.
-    ///
+    /// Starts evaluating a registered module once, returning its cached [`ModuleId`];
+    /// failures surface via [`module_status`](Self::module_status).
     /// # Errors
-    ///
-    /// Returns [`CoreError::UnknownModuleSpecifier`] for an unregistered specifier, or [`CoreError::Backend`] when backend evaluation fails.
+    /// Returns [`CoreError::UnknownModuleSpecifier`] or [`CoreError::Backend`].
     pub fn evaluate_module(&mut self, specifier: &str) -> Result<ModuleId, CoreError<B::Error>> {
         let (id, started) = self
             .modules
@@ -317,36 +240,29 @@ impl<B: EngineBackend> RuntimeCore<B> {
         Ok(id)
     }
 
-    /// Returns the backend's current evaluation status for a registered module.
-    ///
+    /// Returns a registered module's backend evaluation status.
     /// # Errors
-    ///
-    /// Returns [`CoreError::UnknownModule`] for an unknown module id, or [`CoreError::Backend`] when the backend query fails.
+    /// Returns [`CoreError::UnknownModule`] or [`CoreError::Backend`].
     pub fn module_status(&mut self, id: ModuleId) -> Result<ModuleStatus, CoreError<B::Error>> {
         let specifier = self
             .modules
             .specifier(id)
-            .ok_or(CoreError::UnknownModule(id))?
-            .to_owned();
+            .ok_or(CoreError::UnknownModule(id))?;
         self.backend
-            .module_status(&mut self.runtime, &specifier)
+            .module_status(&mut self.runtime, specifier)
             .map_err(CoreError::Backend)
     }
 
-    /// Keeps a pending op promise refed, so it holds the loop open.
-    ///
+    /// Keeps a pending op promise refed, holding the loop open.
     /// # Errors
-    ///
-    /// Returns [`CoreError::UnknownPromise`] when the promise is unknown or settled.
+    /// Returns [`CoreError::UnknownPromise`] for an unknown or settled promise.
     pub fn ref_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
         self.set_promise_refed(promise, true)
     }
 
     /// Drops the loop-keeping ref on a pending op promise.
-    ///
     /// # Errors
-    ///
-    /// Returns [`CoreError::UnknownPromise`] when the promise is unknown or settled.
+    /// Returns [`CoreError::UnknownPromise`] for an unknown or settled promise.
     pub fn unref_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
         self.set_promise_refed(promise, false)
     }
@@ -356,31 +272,19 @@ impl<B: EngineBackend> RuntimeCore<B> {
         self.exit_code = Some(code);
     }
 
-    /// Returns a snapshot of currently unhandled backend promise rejections.
-    ///
-    /// The snapshot does not clear the backend's rejection tracking; entries disappear
-    /// when the promise is later marked handled.
-    ///
+    /// Returns a snapshot of unhandled rejections without clearing tracking.
     /// # Errors
-    ///
-    /// Returns [`CoreError::Backend`] when the backend cannot snapshot rejections.
+    /// Returns [`CoreError::Backend`] if rejections cannot be snapshotted.
     pub fn unhandled_rejections(&mut self) -> Result<Vec<ExceptionInfo>, CoreError<B::Error>> {
         self.backend
             .unhandled_rejections(&mut self.runtime)
             .map_err(CoreError::Backend)
     }
 
-    /// Runs one event-loop turn.
-    ///
-    /// Jobs/microtasks are drained first. While any refed promise, timer or immediate
-    /// keeps the loop alive, the turn runs at most one due timer or queued immediate
-    /// callback and drains jobs after it. If no callback is ready, it waits for either
-    /// a refed pending op to settle or the next timer deadline. When only unrefed
-    /// handles remain, the turn reports [`Turn::Idle`] without running them.
-    ///
+    /// Runs one turn: drains jobs, fires at most one due timer/immediate while refed
+    /// handles remain, or waits for a settlement/timer; unrefed handles report [`Turn::Idle`].
     /// # Errors
-    ///
-    /// Returns [`CoreError::Backend`] when the backend fails during a turn.
+    /// Returns [`CoreError::Backend`] on backend failure.
     pub async fn turn(&mut self) -> Result<Turn, CoreError<B::Error>> {
         if let Some(code) = self.exit_code {
             return Ok(Turn::Exit(code));
@@ -389,7 +293,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
         let mut worked = self.drain_jobs()? > 0;
 
         loop {
-            let active_promises = self.has_refed_promise();
+            let active_promises = self.state.borrow().has_refed_promise();
             let active_timers = self
                 .backend
                 .has_refed_timers_or_immediates(&mut self.runtime)
@@ -398,21 +302,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
                 return Ok(if worked { Turn::Work } else { Turn::Idle });
             }
 
-            let timer_call = self
-                .backend
-                .run_due_timer(&mut self.runtime, Instant::now())
-                .map_err(CoreError::Backend);
-            if self.finish_backend_call(timer_call)? {
-                self.drain_jobs()?;
-                return Ok(Turn::Work);
-            }
-
-            let immediate_call = self
-                .backend
-                .run_immediate(&mut self.runtime)
-                .map_err(CoreError::Backend);
-            if self.finish_backend_call(immediate_call)? {
-                self.drain_jobs()?;
+            if self.run_due_callback(false)? || self.run_due_callback(true)? {
                 return Ok(Turn::Work);
             }
 
@@ -421,14 +311,8 @@ impl<B: EngineBackend> RuntimeCore<B> {
                 .next_timer_deadline(&mut self.runtime)
                 .map_err(CoreError::Backend)?;
             let wait = WaitForEvent {
-                next_op: active_promises.then(|| NextSettledOp {
-                    state: Rc::clone(&self.state),
-                }),
-                timer: deadline.map(|deadline| {
-                    Box::pin(tokio::time::sleep_until(tokio::time::Instant::from(
-                        deadline,
-                    )))
-                }),
+                next_op: active_promises.then(|| Rc::clone(&self.state)),
+                timer: deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into()))),
             };
             match wait.await {
                 LoopWait::Settled(settled) => {
@@ -437,21 +321,15 @@ impl<B: EngineBackend> RuntimeCore<B> {
                     self.drain_jobs()?;
                     return Ok(Turn::Work);
                 }
-                LoopWait::Timer => {
-                    worked = true;
-                }
-                LoopWait::NoWork => {
-                    return Ok(if worked { Turn::Work } else { Turn::Idle });
-                }
+                LoopWait::Timer => worked = true,
+                LoopWait::NoWork => return Ok(if worked { Turn::Work } else { Turn::Idle }),
             }
         }
     }
 
-    /// Turns the event loop until it is idle or an exit was requested.
-    ///
+    /// Turns the event loop until idle or exit was requested.
     /// # Errors
-    ///
-    /// Returns [`CoreError::Backend`] when the backend fails during a turn.
+    /// Returns [`CoreError::Backend`] on backend failure.
     pub async fn run_until_idle(&mut self) -> Result<LoopExit, CoreError<B::Error>> {
         loop {
             match self.turn().await? {
@@ -462,12 +340,24 @@ impl<B: EngineBackend> RuntimeCore<B> {
         }
     }
 
+    fn run_due_callback(&mut self, immediate: bool) -> Result<bool, CoreError<B::Error>> {
+        let result = if immediate {
+            self.backend.run_immediate(&mut self.runtime)
+        } else {
+            self.backend
+                .run_due_timer(&mut self.runtime, Instant::now())
+        };
+        let ran = self.finish_backend_call(result.map_err(CoreError::Backend))?;
+        if ran {
+            self.drain_jobs()?;
+        }
+        Ok(ran)
+    }
+
     fn flush_settlements(&mut self) -> Result<(), CoreError<B::Error>> {
-        loop {
-            let next = self.state.borrow_mut().take_queued_settlement();
-            let Some(SettledOp { promise_id, value }) = next else {
-                break;
-            };
+        while let Some(SettledOp { promise_id, value }) =
+            self.state.borrow_mut().queued_settlements.pop_front()
+        {
             let delivery = match value {
                 OpValue::Error(error) => {
                     self.backend
@@ -487,13 +377,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
         result: Result<T, CoreError<B::Error>>,
     ) -> Result<T, CoreError<B::Error>> {
         let flushed = self.flush_settlements();
-        match result {
-            Ok(value) => {
-                flushed?;
-                Ok(value)
-            }
-            Err(error) => Err(error),
-        }
+        result.and_then(|value| flushed.map(|()| value))
     }
 
     fn drain_jobs(&mut self) -> Result<usize, CoreError<B::Error>> {
@@ -504,20 +388,15 @@ impl<B: EngineBackend> RuntimeCore<B> {
         self.finish_backend_call(result)
     }
 
-    fn has_refed_promise(&self) -> bool {
-        self.state.borrow().has_refed_promise()
-    }
-
     fn set_promise_refed(
         &self,
         promise: PromiseId,
         refed: bool,
     ) -> Result<(), CoreError<B::Error>> {
-        if self.state.borrow_mut().set_promise_refed(promise, refed) {
-            Ok(())
-        } else {
-            Err(CoreError::UnknownPromise(promise))
-        }
+        let updated = self.state.borrow_mut().set_promise_refed(promise, refed);
+        updated
+            .then_some(())
+            .ok_or(CoreError::UnknownPromise(promise))
     }
 }
 
@@ -527,10 +406,8 @@ enum LoopWait {
     NoWork,
 }
 
-/// Waits for the next pending op settlement or timer deadline without holding any
-/// state borrow across the await.
 struct WaitForEvent {
-    next_op: Option<NextSettledOp>,
+    next_op: Option<Rc<RefCell<CoreState>>>,
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -539,15 +416,18 @@ impl Future for WaitForEvent {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<LoopWait> {
         let this = self.get_mut();
-        if let Some(mut next_op) = this.next_op.take() {
-            match Pin::new(&mut next_op).poll(cx) {
+        if let Some(state) = this.next_op.take() {
+            let polled = state.borrow_mut().poll_pending_ops(cx);
+            match polled {
                 Poll::Ready(Some(settled)) => return Poll::Ready(LoopWait::Settled(settled)),
+                Poll::Pending => this.next_op = Some(state),
                 Poll::Ready(None) => {}
-                Poll::Pending => this.next_op = Some(next_op),
             }
         }
-        if let Some(timer) = this.timer.as_mut()
-            && timer.as_mut().poll(cx).is_ready()
+        if this
+            .timer
+            .as_mut()
+            .is_some_and(|timer| timer.as_mut().poll(cx).is_ready())
         {
             this.timer = None;
             return Poll::Ready(LoopWait::Timer);

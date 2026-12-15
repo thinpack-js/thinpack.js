@@ -245,12 +245,12 @@ native `rquickjs = "=0.15.0"` (with the existing `loader` feature):
 
 The test-only `RQuickJsBackend::fail_install_after` field and
 `RQuickJsError::InstallFailure` variant are compiled only under `#[cfg(test)]`; they are
-not part of the public API. Validation at promotion time: `cargo test -p thinpack-engine
--p thinpack-engine-rquickjs` passes 33 tests per crate, including the thinpack-engine
-mock backend suite and the native rquickjs integration suite; `cargo fmt --all -- --check` and
-`cargo clippy --workspace --all-targets` are clean. The rquickjs crate has no unsafe code
-except three `rquickjs` byte-slice accessors, each documented with `SAFETY:` because
-bytes are copied before any further JavaScript runs.
+not part of the public API. Current validation: `cargo test --workspace` passes
+(14 `thinpack-engine` tests, 10 `thinpack-engine-rquickjs` tests including the shared
+contract suite, 2 `thinpack-engine-legacy` tests, and 4 `thinpack-ops`/`thinpack-ops-macros`
+tests); `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets` are clean.
+The rquickjs crate has no unsafe code except three `rquickjs` byte-slice accessors, each
+documented with `SAFETY:` because bytes are copied before any further JavaScript runs.
 
 ## Proposed layering
 
@@ -345,8 +345,9 @@ The default QuickJS runtime remains on `deno_core`/`v8x` until Phase 6.
 - Define the shared backend fixture contract first, so the mock, legacy adapter and native
   rquickjs backend execute the same behavioral assertions. This landed as
   [`thinpack-engine-contract`](../crates/thinpack-engine-contract/), which exposes
-  granular async cases plus `run_suite(factory)` returning a `ContractFailure` tagged
-  with the failing case name. It covers op installation/duplicate rejection and the
+  `run_suite(factory)` returning a `ContractFailure` tagged with the failing case name
+  (the 18 individual cases stay private to the crate). It covers op installation/duplicate
+  rejection and the
   hidden `globalThis.__thinpack.ops` namespace, sync/async/lazy dispatch and host
   invoke, `OpState`/resources, engine-neutral value round trips and errors, promise
   settlement/cancellation/ref-unref lifecycle, structured exceptions and unhandled
@@ -358,6 +359,12 @@ The default QuickJS runtime remains on `deno_core`/`v8x` until Phase 6.
   (hidden non-enumerable `globalThis.__thinpack.ops.<name>`, hidden promise lifecycle
   helpers and Node-style timer/immediate globals, with no public `Deno` global) so the
   contract suite stays engine-neutral.
+- The default production runtime now installs a hidden non-enumerable frozen
+  `globalThis.__thinpack = Object.freeze({ core })` in `crates/thinpack-core/src/bootstrap.js`
+  and deletes the public `Deno` global before extension or user scripts run. Production
+  JavaScript accesses runtime ops through `globalThis.__thinpack.core` (commonly bound
+  locally as `core`/`ops`); packed tests assert that `Deno` is absent and that the
+  `__thinpack` descriptor is non-enumerable, non-writable and non-configurable.
 - Add [`thinpack-engine-legacy`](../crates/thinpack-engine-legacy/) as an isolated
   compatibility adapter over `deno_core`/`v8x` for contract and differential testing.
   It owns a single `deno_core::JsRuntime`, exposes engine-neutral ops under the hidden
@@ -366,7 +373,8 @@ The default QuickJS runtime remains on `deno_core`/`v8x` until Phase 6.
   unhandled promise rejections, and compiles/evaluates the registered static ES module
   graph with V8 module APIs so module status and TLA rejection map to the
   engine-neutral `ModuleStatus`. It is not wired into `thinpack-core`, `thinpack-rt`,
-  or capability crates, and the default `deno_core`/`v8x` runtime remains unchanged.
+  or capability crates; the default `deno_core`/`v8x` runtime remains the active runtime
+  with unchanged Node.js behavior.
 - Exit criteria: existing tests and packed apps behave identically with the legacy
   adapter; both adapters pass the shared contract suite; no public `Deno` global or
   compatibility API appears; the native backend remains behind an internal/test switch
@@ -381,10 +389,11 @@ The default QuickJS runtime remains on `deno_core`/`v8x` until Phase 6.
   `crates/thinpack-ops-macros` with `crates/thinpack-ops` as the conversion/runtime
   support crate. The supported production subset covers `fast`/`nofast`/`async`/
   `async(lazy)`/`reentrant` declarations, sync/async/lazy ops, sync state-aware ops,
-  scalar/string/bigint/buffer/`Option`/`Result` values, and compile-time diagnostics for
-  unsupported V8/serde/object/mutable-buffer shapes. It generates engine-neutral
-  `OpDecl` values over `OpValue`; production capability crates still use
-  `deno_core::op2` until the facade and compatibility adapter migrate them.
+  scalar/string (`String`/`&str`; `Cow<'_, str>` is not supported)/bigint/buffer/
+  `Option`/`Result` values, and compile-time diagnostics for unsupported
+  V8/serde/object/mutable-buffer shapes. It generates engine-neutral `OpDecl` values over
+  `OpValue`; production capability crates still use `deno_core::op2` until the facade and
+  compatibility adapter migrate them.
 - Add a backend lowering layer: the V8 lowering preserves existing generated code and
   diagnostics; the rquickjs lowering emits native callback and value conversion for the
   supported op signatures (sync, async, lazy, state-aware, buffers/views).
@@ -530,9 +539,8 @@ runtime wiring or cutover:
   production runtime host: it does not bridge existing `deno_core` extension/`#[op2]`
   registrations, dynamic `import()`, Thinpack's `ModuleMap`/CommonJS loader, workers,
   shared-memory transfer or V8-only capability shapes, and it has no facade/selection
-  wiring into `thinpack-core`/`thinpack-rt` yet. Raw V8 calls are isolated in that crate
-  with documented `SAFETY:` invariants; `thinpack-engine` and
-  `thinpack-engine-rquickjs` remain free of V8 dependencies.
+  wiring into `thinpack-core`/`thinpack-rt` yet. Raw V8 calls are isolated in that crate;
+  `thinpack-engine` and `thinpack-engine-rquickjs` remain free of V8 dependencies.
 
 ## Open questions and risks
 

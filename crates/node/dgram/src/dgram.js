@@ -24,6 +24,8 @@
 // bound socket; that op is the handle that keeps the event loop alive, so close
 // cancels it before dropping the socket.
 (() => {
+  const core = globalThis.__thinpack.core;
+  const { ops } = core;
   const { EventEmitter } = require("node:events");
   const {
     codes,
@@ -300,7 +302,7 @@
           });
         });
       }
-      return globalThis.__thinpack.core.ops
+      return ops
         .op_dgram_lookup(String(address), this.#family)
         .catch(() => Promise.reject(dnsError(address)));
     }
@@ -321,9 +323,9 @@
       const state = this[kState];
       if (!state.handle || !state.bound || state.recv !== undefined) return;
       const id = state.id;
-      const pending = globalThis.__thinpack.core.ops.op_dgram_recv(id);
+      const pending = ops.op_dgram_recv(id);
       state.recv = pending;
-      if (state.unrefed) globalThis.__thinpack.core.unrefOpPromise(pending);
+      if (state.unrefed) core.unrefOpPromise(pending);
       pending.then(({ data, address, port }) => {
         if (this[kState] !== state || state.id !== id) return;
         state.recv = undefined;
@@ -402,14 +404,14 @@
         if (state.reuseAddr) flags |= 2;
         if (state.reusePort) flags |= 4;
         if (state.ipv6Only) flags |= 8;
-        const id = globalThis.__thinpack.core.ops.op_dgram_bind(ip, bindPort(port), flags);
+        const id = ops.op_dgram_bind(ip, bindPort(port), flags);
         state.id = id;
         state.bound = true;
         if (state.recvBufferSize) {
-          globalThis.__thinpack.core.ops.op_dgram_set_buffer_size(id, state.recvBufferSize, RECV_BUFFER);
+          ops.op_dgram_set_buffer_size(id, state.recvBufferSize, RECV_BUFFER);
         }
         if (state.sendBufferSize) {
-          globalThis.__thinpack.core.ops.op_dgram_set_buffer_size(id, state.sendBufferSize, SEND_BUFFER);
+          ops.op_dgram_set_buffer_size(id, state.sendBufferSize, SEND_BUFFER);
         }
         this.#startReceiving();
         this.emit("listening");
@@ -428,7 +430,7 @@
       healthCheck(this);
       const state = this[kState];
       this[kState] = { ...state, handle: null };
-      if (state.id !== 0) globalThis.__thinpack.core.ops.op_dgram_close(state.id);
+      if (state.id !== 0) ops.op_dgram_close(state.id);
       process.nextTick(() => this.emit("close"));
       return this;
     }
@@ -461,7 +463,7 @@
         try {
           const ip = await this.#resolve(address, false);
           if (this[kState] !== state || !state.handle) return;
-          await globalThis.__thinpack.core.ops.op_dgram_connect(state.id, ip, port);
+          await ops.op_dgram_connect(state.id, ip, port);
         } catch (error) {
           failure = socketError(error, "connect", address, port);
         }
@@ -493,7 +495,7 @@
       const state = this[kState];
       if (!state.connected) throw new ERR_SOCKET_DGRAM_NOT_CONNECTED();
       try {
-        globalThis.__thinpack.core.ops.op_dgram_disconnect(state.id);
+        ops.op_dgram_disconnect(state.id);
       } catch (error) {
         throw socketError(error, "connect");
       }
@@ -585,7 +587,7 @@
         state.sendQueueBytes += payload.length;
         state.sendQueueCount += 1;
         try {
-          const sent = await globalThis.__thinpack.core.ops.op_dgram_send(
+          const sent = await ops.op_dgram_send(
             state.id,
             payload,
             ip,
@@ -622,7 +624,7 @@
       const state = this[kState];
       if (!state.bound) throw new ErrnoException(-9, "getsockname");
       try {
-        return globalThis.__thinpack.core.ops.op_dgram_local_info(state.id);
+        return ops.op_dgram_local_info(state.id);
       } catch (error) {
         throw socketError(error, "getsockname");
       }
@@ -633,7 +635,7 @@
       const state = this[kState];
       if (!state.connected) throw new ERR_SOCKET_DGRAM_NOT_CONNECTED();
       try {
-        return globalThis.__thinpack.core.ops.op_dgram_remote_info(state.id);
+        return ops.op_dgram_remote_info(state.id);
       } catch (error) {
         throw socketError(error, "getpeername");
       }
@@ -642,7 +644,7 @@
     setBroadcast(arg) {
       const id = this.#id("setBroadcast");
       try {
-        globalThis.__thinpack.core.ops.op_dgram_set_broadcast(id, Boolean(arg));
+        ops.op_dgram_set_broadcast(id, Boolean(arg));
       } catch (error) {
         throw socketError(error, "setBroadcast");
       }
@@ -654,7 +656,7 @@
       try {
         // Node passes the value through a C int conversion, so NaN and Infinity
         // become 0 and a fraction truncates before libuv's 1..255 check.
-        globalThis.__thinpack.core.ops.op_dgram_set_ttl(this[kState].id, ttl | 0);
+        ops.op_dgram_set_ttl(this[kState].id, ttl | 0);
       } catch (error) {
         throw socketError(error, "setTTL");
       }
@@ -665,7 +667,7 @@
       validateNumber(ttl, "ttl");
       healthCheck(this);
       try {
-        globalThis.__thinpack.core.ops.op_dgram_set_multicast_ttl(this[kState].id, ttl | 0);
+        ops.op_dgram_set_multicast_ttl(this[kState].id, ttl | 0);
       } catch (error) {
         throw socketError(error, "setMulticastTTL");
       }
@@ -675,7 +677,7 @@
     setMulticastLoopback(arg) {
       const id = this.#id("setMulticastLoopback");
       try {
-        globalThis.__thinpack.core.ops.op_dgram_set_multicast_loopback(id, Boolean(arg));
+        ops.op_dgram_set_multicast_loopback(id, Boolean(arg));
       } catch (error) {
         throw socketError(error, "setMulticastLoopback");
       }
@@ -686,7 +688,7 @@
       healthCheck(this);
       validateString(interfaceAddress, "interfaceAddress");
       try {
-        globalThis.__thinpack.core.ops.op_dgram_set_multicast_interface(
+        ops.op_dgram_set_multicast_interface(
           this[kState].id,
           interfaceAddress,
         );
@@ -699,7 +701,7 @@
       healthCheck(this);
       if (!multicastAddress) throw new codes.ERR_MISSING_ARGS("multicastAddress");
       try {
-        globalThis.__thinpack.core.ops.op_dgram_add_membership(
+        ops.op_dgram_add_membership(
           this[kState].id,
           String(multicastAddress),
           interfaceAddress ?? null,
@@ -713,7 +715,7 @@
       healthCheck(this);
       if (!multicastAddress) throw new codes.ERR_MISSING_ARGS("multicastAddress");
       try {
-        globalThis.__thinpack.core.ops.op_dgram_drop_membership(
+        ops.op_dgram_drop_membership(
           this[kState].id,
           String(multicastAddress),
           interfaceAddress ?? null,
@@ -728,7 +730,7 @@
       validateString(sourceAddress, "sourceAddress");
       validateString(groupAddress, "groupAddress");
       try {
-        globalThis.__thinpack.core.ops.op_dgram_add_source_membership(
+        ops.op_dgram_add_source_membership(
           this[kState].id,
           sourceAddress,
           groupAddress,
@@ -744,7 +746,7 @@
       validateString(sourceAddress, "sourceAddress");
       validateString(groupAddress, "groupAddress");
       try {
-        globalThis.__thinpack.core.ops.op_dgram_drop_source_membership(
+        ops.op_dgram_drop_source_membership(
           this[kState].id,
           sourceAddress,
           groupAddress,
@@ -759,7 +761,7 @@
       const state = this[kState];
       if (state.handle) {
         state.unrefed = false;
-        if (state.recv !== undefined) globalThis.__thinpack.core.refOpPromise(state.recv);
+        if (state.recv !== undefined) core.refOpPromise(state.recv);
       }
       return this;
     }
@@ -768,7 +770,7 @@
       const state = this[kState];
       if (state.handle) {
         state.unrefed = true;
-        if (state.recv !== undefined) globalThis.__thinpack.core.unrefOpPromise(state.recv);
+        if (state.recv !== undefined) core.unrefOpPromise(state.recv);
       }
       return this;
     }
@@ -797,10 +799,10 @@
       if (id === 0) throw new ERR_SOCKET_BUFFER_SIZE(syscall);
       try {
         if (set) {
-          globalThis.__thinpack.core.ops.op_dgram_set_buffer_size(id, size, recv);
+          ops.op_dgram_set_buffer_size(id, size, recv);
           return undefined;
         }
-        return globalThis.__thinpack.core.ops.op_dgram_get_buffer_size(id, recv);
+        return ops.op_dgram_get_buffer_size(id, recv);
       } catch (error) {
         const [code] = opErrorParts(error);
         const errno = Number(code);

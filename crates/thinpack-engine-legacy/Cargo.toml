@@ -12,7 +12,6 @@ backend-jsc = ["deno_core/jsc"]
 
 [dependencies]
 deno_core.workspace = true
-deno_error.workspace = true
 thinpack-engine.workspace = true
 
 [dev-dependencies]

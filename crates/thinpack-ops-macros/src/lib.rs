@@ -14,13 +14,11 @@ mod parse;
 /// Replaces a free function with a function of the same name and visibility returning
 /// `OpDecl`, keeping the original function body as a private nested item.
 ///
-/// Attribute arguments: `fast`, `nofast`, `async`, `async(lazy)`, and `reentrant`.
-/// Return attributes: `#[string]`, `#[number]`, `#[smi]`, `#[bigint]`, and `#[buffer]`.
+/// Attribute arguments: `fast`, `nofast`, `async`, `async(lazy)`, `reentrant`.
+/// Value attributes: `#[string]`, `#[number]`, `#[smi]`, `#[bigint]`, `#[buffer]`.
 ///
 /// # Errors
-///
-/// Emits compile-time diagnostics for unsupported or conflicting attributes and
-/// unsupported parameter/return shapes.
+/// Emits compile-time diagnostics for unsupported or conflicting attributes and shapes.
 #[proc_macro_attribute]
 pub fn op2(
     attr: proc_macro::TokenStream,

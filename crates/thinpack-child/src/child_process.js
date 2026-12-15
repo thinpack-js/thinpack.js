@@ -1,4 +1,6 @@
 (() => {
+  const core = globalThis.__thinpack.core;
+  const { ops } = core;
   const { EventEmitter } = require("node:events");
   const { Readable, Writable } = require("node:stream");
   const { codes, opError, opErrorParts } = require("node:thinpack/internal/errors");
@@ -63,7 +65,7 @@
       // signal itself failing to reach the process becomes an `error` event.
       const number = signalNumber(signal);
       try {
-        globalThis.__thinpack.core.ops.op_child_kill(this._id, number);
+        ops.op_child_kill(this._id, number);
       } catch (error) {
         // `ESRCH` means the process is already gone, which `kill()` reports as false
         // rather than as an event, the same as Node.
@@ -77,12 +79,12 @@
     }
 
     ref() {
-      if (this.#waiting !== null) globalThis.__thinpack.core.refOpPromise(this.#waiting);
+      if (this.#waiting !== null) core.refOpPromise(this.#waiting);
       return this;
     }
 
     unref() {
-      if (this.#waiting !== null) globalThis.__thinpack.core.unrefOpPromise(this.#waiting);
+      if (this.#waiting !== null) core.unrefOpPromise(this.#waiting);
       return this;
     }
 
@@ -95,7 +97,7 @@
       const pump = () => {
         if (reading || ended) return;
         reading = true;
-        globalThis.__thinpack.core.ops.op_child_read(this._id, which).then(
+        ops.op_child_read(this._id, which).then(
           (chunk) => {
             if (chunk.length === 0) {
               ended = true;
@@ -123,13 +125,13 @@
     #writable() {
       return new Writable({
         write: (chunk, encoding, callback) => {
-          globalThis.__thinpack.core.ops.op_child_write(this._id, chunk).then(
+          ops.op_child_write(this._id, chunk).then(
             () => callback(),
             (error) => callback(opError(error)),
           );
         },
         final: (callback) => {
-          globalThis.__thinpack.core.ops.op_child_close_stdin(this._id).then(
+          ops.op_child_close_stdin(this._id).then(
             () => callback(),
             (error) => callback(opError(error)),
           );
@@ -139,7 +141,7 @@
 
     async #wait() {
       let payload;
-      this.#waiting = globalThis.__thinpack.core.ops.op_child_wait(this._id);
+      this.#waiting = ops.op_child_wait(this._id);
       try {
         payload = await this.#waiting;
       } catch (error) {

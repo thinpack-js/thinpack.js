@@ -1,11 +1,13 @@
 (() => {
+  const core = globalThis.__thinpack.core;
+  const { ops } = core;
   const { codes, opErrorParts } = require("node:thinpack/internal/errors");
 
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
 
   // Node re-exports the platform's getaddrinfo flags. `lookup` does not
   // forward `options.hints` yet (docs/gaps.md).
-  const [V4MAPPED, ADDRCONFIG, ALL] = globalThis.__thinpack.core.ops
+  const [V4MAPPED, ADDRCONFIG, ALL] = ops
     .op_dns_flags()
     .split("\0")
     .map(Number);
@@ -64,7 +66,7 @@
       throw new codes.ERR_INVALID_ARG_TYPE("callback", "Function", callback);
     }
     const { family = 0, all = false } = normalizeOptions(options);
-    globalThis.__thinpack.core.ops
+    ops
       .op_dns_lookup(String(hostname), Number(family))
       .then((result) => {
         const addresses = parseAddresses(result);
@@ -89,12 +91,12 @@
   };
 
   const query = (servers, hostname, rrtype) =>
-    globalThis.__thinpack.core.ops
+    ops
       .op_dns_resolve(servers, String(hostname), rrtype)
       .then((json) => JSON.parse(json), (error) => Promise.reject(queryError(error, hostname, rrtype)));
 
   const reverse = (servers, address) =>
-    globalThis.__thinpack.core.ops
+    ops
       .op_dns_reverse(servers, String(address))
       .then((json) => JSON.parse(json), (error) => {
         const [code, detail] = opErrorParts(error);
@@ -186,7 +188,7 @@
     reverse: (address) => reverse("", address),
     lookup: (hostname, options) => {
       const { family = 0, all = false } = normalizeOptions(options);
-      return globalThis.__thinpack.core.ops
+      return ops
         .op_dns_lookup(String(hostname), Number(family))
         .then((result) => {
           const addresses = parseAddresses(result);
