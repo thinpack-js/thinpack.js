@@ -449,8 +449,7 @@ async fn start_tls(
         .get_ref()
         .1
         .alpn_protocol()
-        .map(|protocol| String::from_utf8_lossy(protocol).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|protocol| String::from_utf8_lossy(protocol).into_owned());
     Ok(insert_connection(
         state,
         tls,
@@ -887,8 +886,7 @@ async fn op_tls_accept(state: Rc<RefCell<OpState>>, listener_id: u32) -> Result<
         .get_ref()
         .1
         .alpn_protocol()
-        .map(|protocol| String::from_utf8_lossy(protocol).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|protocol| String::from_utf8_lossy(protocol).into_owned());
     let authorized = tls.get_ref().1.peer_certificates().is_some();
     Ok(insert_connection(
         &state, tls, shutdown, negotiated, authorized,

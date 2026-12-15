@@ -1,0 +1,16 @@
+[package]
+name = "thinpack-engine-rquickjs"
+description = "Native rquickjs backend for the thinpack engine-agnostic core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rquickjs = { workspace = true }
+thinpack-engine = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "time"] }
+
+[lints]
+workspace = true

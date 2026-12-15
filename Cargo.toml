@@ -16,6 +16,8 @@ members = [
     "crates/thinpack-node-internals",
     "crates/thinpack-child",
     "crates/thinpack-rt",
+    "crates/thinpack-engine",
+    "crates/thinpack-engine-rquickjs",
     "crates/node/builtins",
     "crates/node/*",
     "xtask",
@@ -82,6 +84,7 @@ thinpack-node-builtins = { path = "crates/node/builtins", default-features = fal
 thinpack-node-internals = { path = "crates/thinpack-node-internals" }
 thinpack-child = { path = "crates/thinpack-child" }
 thinpack-pack = { path = "crates/thinpack-pack" }
+thinpack-engine = { path = "crates/thinpack-engine" }
 thinpack-analyze = { path = "crates/thinpack-analyze" }
 thinpack-vfs = { path = "crates/thinpack-vfs" }
 thinpack-node-process = { path = "crates/node/process" }
@@ -107,6 +110,7 @@ thinpack-node-sqlite = { path = "crates/node/sqlite" }
 deno_core = { git = "https://github.com/thinpack-js/deno", rev = "894c3bbc9b5a16a43f8fc3c53fbd7698fa8f2eb9", default-features = false, features = ["reactor-tokio"] }
 deno_ffi = { git = "https://github.com/thinpack-js/deno", rev = "894c3bbc9b5a16a43f8fc3c53fbd7698fa8f2eb9" }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
+rquickjs = { version = "=0.15.0", features = ["loader"] }
 
 [profile.release]
 opt-level = "z"

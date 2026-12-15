@@ -389,9 +389,7 @@ fn make_directory(path: &str, mode: u32) -> Result<String, JsErrorBox> {
             Err(error) => return Err(fs_error(error)),
         }
     }
-    Ok(first_created
-        .map(|directory| directory.to_string_lossy().into_owned())
-        .unwrap_or_default())
+    Ok(first_created.map_or_default(|directory| directory.to_string_lossy().into_owned()))
 }
 
 fn random_suffix() -> Result<String, getrandom::Error> {
@@ -1444,8 +1442,7 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
     let handler_notify = Arc::clone(&notify);
     let watched_name = Path::new(path)
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
 
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else {

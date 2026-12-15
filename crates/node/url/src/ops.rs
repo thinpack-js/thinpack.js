@@ -11,9 +11,7 @@ pub(crate) const OPS: &[OpDecl] = &[
 #[op2]
 #[string]
 fn op_url_parse(#[string] input: &str, #[string] base: &str) -> String {
-    parse(input, base)
-        .map(|url| encode(&url))
-        .unwrap_or_default()
+    parse(input, base).map_or_default(|url| encode(&url))
 }
 
 #[op2(fast)]
@@ -84,14 +82,12 @@ fn op_url_apply(#[string] href: &str, #[string] name: &str, #[string] value: &st
 #[op2]
 #[string]
 fn op_url_domain_to_ascii(#[string] domain: &str) -> String {
-    Host::parse(domain)
-        .map(|host| host.to_string())
-        .unwrap_or_default()
+    Host::parse(domain).map_or_default(|host| host.to_string())
 }
 
 fn encode(url: &Url) -> String {
     let hostname = url.host_str().unwrap_or_default();
-    let port = url.port().map(|port| port.to_string()).unwrap_or_default();
+    let port = url.port().map_or_default(|port| port.to_string());
     let host = if port.is_empty() {
         hostname.to_owned()
     } else {

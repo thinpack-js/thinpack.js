@@ -881,12 +881,10 @@ async fn op_http2_accept_session(
     let _ = tcp.set_nodelay(true);
     let local = tcp
         .local_addr()
-        .map(|address| address.to_string())
-        .unwrap_or_default();
+        .map_or_default(|address| address.to_string());
     let remote = tcp
         .peer_addr()
-        .map(|address| address.to_string())
-        .unwrap_or_default();
+        .map_or_default(|address| address.to_string());
     let acceptor = listener
         .acceptor
         .lock()

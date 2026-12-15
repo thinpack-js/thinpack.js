@@ -1,0 +1,15 @@
+[package]
+name = "thinpack-engine"
+description = "Engine-agnostic runtime core and backend seam for thinpack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "time"] }
+
+[lints]
+workspace = true

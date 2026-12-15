@@ -49,9 +49,7 @@ pub(crate) fn op_process_env() -> String {
 #[op2]
 #[string]
 pub(crate) fn op_process_cwd() -> String {
-    std::env::current_dir()
-        .map(|directory| directory.display().to_string())
-        .unwrap_or_default()
+    std::env::current_dir().map_or_default(|directory| directory.display().to_string())
 }
 
 #[op2(nofast)]

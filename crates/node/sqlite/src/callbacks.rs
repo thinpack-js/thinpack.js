@@ -209,14 +209,11 @@ pub(crate) fn to_sqlite(
         result_blob(context, &bytes);
     } else if let Ok(buffer) = value.try_cast::<v8::ArrayBuffer>() {
         let length = buffer.byte_length();
-        let bytes = buffer
-            .data()
-            .map(|data| {
-                // SAFETY: `data` starts the buffer's backing store, which holds
-                // `length` initialized bytes and stays alive with the buffer.
-                unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), length) }
-            })
-            .unwrap_or_default();
+        let bytes = buffer.data().map_or_default(|data| {
+            // SAFETY: `data` starts the buffer's backing store, which holds
+            // `length` initialized bytes and stays alive with the buffer.
+            unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), length) }
+        });
         result_blob(context, bytes);
     } else {
         result_error(

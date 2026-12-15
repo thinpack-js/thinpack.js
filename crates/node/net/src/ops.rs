@@ -153,12 +153,10 @@ impl Transport {
             Self::Tcp(stream) => (
                 stream
                     .local_addr()
-                    .map(|address| address.to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|address| address.to_string()),
                 stream
                     .peer_addr()
-                    .map(|address| address.to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|address| address.to_string()),
             ),
             #[cfg(unix)]
             Self::Stream(stream) => (
@@ -941,8 +939,7 @@ async fn op_net_listen(
     };
     let local = listener
         .local_addr()
-        .map(|address| address.to_string())
-        .unwrap_or_default();
+        .map_or_default(|address| address.to_string());
     let id = LISTENERS.next();
     state
         .listeners()
@@ -1018,8 +1015,7 @@ fn op_net_listen_fd(state: &OpState, fd: i32) -> Result<u32, JsErrorBox> {
         let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
         let local = listener
             .local_addr()
-            .map(|address| address.to_string())
-            .unwrap_or_default();
+            .map_or_default(|address| address.to_string());
         Listener::Tcp {
             listener: tokio::net::TcpListener::from_std(listener).map_err(io_error)?,
             local,
