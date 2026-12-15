@@ -1674,19 +1674,6 @@ fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
                 .map(OpValue::Bytes)
                 .ok_or_else(|| ConversionError::Unsupported("detached Uint8Array".to_owned()));
         }
-        let ctx = value.ctx().clone();
-        let to_bytes: Function<'_> = engine_helpers(&ctx)?.get("arrayBufferViewBytes")?;
-        let view: Value<'_> = to_bytes.call((value.clone(),))?;
-        if !view.is_null() && !view.is_undefined() {
-            let typed = TypedArray::<u8>::from_value(view)?;
-            // SAFETY: the bytes are copied before any further JavaScript runs.
-            return unsafe { typed.as_bytes() }
-                .map(<[u8]>::to_vec)
-                .map(OpValue::ArrayBuffer)
-                .ok_or_else(|| {
-                    ConversionError::Unsupported("detached ArrayBuffer view".to_owned())
-                });
-        }
         if let Some(array) = value.as_array() {
             let mut items = Vec::with_capacity(array.len());
             for item in array.iter::<Value<'_>>() {
@@ -1701,6 +1688,19 @@ fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
                 entries.push((key, js_value_to_op_value(item)?));
             }
             return Ok(OpValue::Object(entries));
+        }
+        let ctx = value.ctx().clone();
+        let to_bytes: Function<'_> = engine_helpers(&ctx)?.get("arrayBufferViewBytes")?;
+        let view: Value<'_> = to_bytes.call((value.clone(),))?;
+        if !view.is_null() && !view.is_undefined() {
+            let typed = TypedArray::<u8>::from_value(view)?;
+            // SAFETY: the bytes are copied before any further JavaScript runs.
+            return unsafe { typed.as_bytes() }
+                .map(<[u8]>::to_vec)
+                .map(OpValue::ArrayBuffer)
+                .ok_or_else(|| {
+                    ConversionError::Unsupported("detached ArrayBuffer view".to_owned())
+                });
         }
     }
 

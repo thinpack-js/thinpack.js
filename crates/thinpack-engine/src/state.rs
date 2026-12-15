@@ -29,6 +29,7 @@ pub(crate) struct CoreState {
     pub(crate) op_state: Rc<RefCell<OpState>>,
     pub(crate) next_promise_id: u32,
     pub(crate) pending_promises: HashMap<PromiseId, PromiseState>,
+    refed_promises: usize,
     pub(crate) pending_ops: Vec<PendingOp>,
     pub(crate) queued_settlements: VecDeque<SettledOp>,
     pub(crate) host_results: HashMap<PromiseId, Result<OpValue, OpError>>,
@@ -42,6 +43,7 @@ impl CoreState {
             op_state,
             next_promise_id: 0,
             pending_promises: HashMap::new(),
+            refed_promises: 0,
             pending_ops: Vec::new(),
             queued_settlements: VecDeque::new(),
             host_results: HashMap::new(),
@@ -61,6 +63,7 @@ impl CoreState {
             .expect("promise id space exhausted");
         self.pending_promises
             .insert(id, PromiseState { refed: true, host });
+        self.refed_promises += 1;
         id
     }
 
@@ -86,22 +89,23 @@ impl CoreState {
     }
 
     pub(crate) fn queue_settlement(&mut self, settled: SettledOp) {
-        if self
-            .pending_promises
-            .remove(&settled.promise_id)
-            .is_some_and(|state| state.host)
-        {
-            let result = match settled.value.clone() {
-                OpValue::Error(error) => Err(error),
-                value => Ok(value),
-            };
-            self.host_results.insert(settled.promise_id, result);
+        if let Some(state) = self.pending_promises.remove(&settled.promise_id) {
+            if state.refed {
+                self.refed_promises -= 1;
+            }
+            if state.host {
+                let result = match &settled.value {
+                    OpValue::Error(error) => Err(error.clone()),
+                    value => Ok(value.clone()),
+                };
+                self.host_results.insert(settled.promise_id, result);
+            }
         }
         self.queued_settlements.push_back(settled);
     }
 
-    pub(crate) fn has_refed_promise(&self) -> bool {
-        self.pending_promises.values().any(|state| state.refed)
+    pub(crate) const fn has_refed_promise(&self) -> bool {
+        self.refed_promises != 0
     }
 
     pub(crate) fn cancel_promise(&mut self, promise: PromiseId) -> bool {
@@ -126,7 +130,14 @@ impl CoreState {
         let Some(state) = self.pending_promises.get_mut(&promise) else {
             return false;
         };
-        state.refed = refed;
+        if state.refed != refed {
+            state.refed = refed;
+            if refed {
+                self.refed_promises += 1;
+            } else {
+                self.refed_promises -= 1;
+            }
+        }
         true
     }
 }
