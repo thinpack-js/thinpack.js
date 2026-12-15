@@ -21,7 +21,7 @@ mod op_driver;
 
 use deno_error::{JsErrorBox, JsErrorClass};
 use op_driver::op_results::{OpMappingContextLifetime, UnmappedResult};
-use op_driver::{FuturesUnorderedDriver, OpDriver, OpMappingContext, OpScheduling};
+use op_driver::{FuturesUnorderedDriver, OpDriver, OpMappingContext, OpResult, OpScheduling};
 use rquickjs::{Context, Ctx, Function, Module, Runtime, TypedArray, function::Func};
 use deno_ops::op2;
 use std::{cell::RefCell, convert::Infallible, future::{Future, poll_fn}, rc::Rc};
@@ -73,6 +73,9 @@ macro_rules! extension {
     };
 }
 
+#[cfg(test)]
+mod op2_tests;
+
 mod child;
 
 fn submit_lazy<T: Into<OpValue> + 'static>(
@@ -80,6 +83,16 @@ fn submit_lazy<T: Into<OpValue> + 'static>(
     future: impl Future<Output = Result<T, JsErrorBox>> + 'static,
 ) {
     let immediate = state.borrow().driver.submit_op_fallible_scheduling(
+        OpScheduling::Lazy, op, id, future, |value| Ok(value.into()),
+    );
+    debug_assert!(immediate.is_none());
+}
+
+fn submit_lazy_infallible<T: Into<OpValue> + 'static>(
+    state: &SharedState, op: OpId, id: PromiseId,
+    future: impl Future<Output = T> + 'static,
+) {
+    let immediate = state.borrow().driver.submit_op_infallible_scheduling(
         OpScheduling::Lazy, op, id, future, |value| Ok(value.into()),
     );
     debug_assert!(immediate.is_none());
@@ -133,7 +146,8 @@ enum Turn<T> {
 enum OpValue {
     Bytes(Vec<u8>),
     Text(String),
-    Number(u32),
+    Bool(bool),
+    Number(f64),
     Void,
     Error(JsErrorBox),
 }
@@ -146,11 +160,64 @@ impl From<Box<[u8]>> for OpValue {
 impl From<String> for OpValue {
     fn from(value: String) -> Self { Self::Text(value) }
 }
-impl From<u32> for OpValue {
-    fn from(value: u32) -> Self { Self::Number(value) }
+impl From<bool> for OpValue {
+    fn from(value: bool) -> Self { Self::Bool(value) }
 }
 impl From<()> for OpValue {
     fn from((): ()) -> Self { Self::Void }
+}
+macro_rules! op_value_from_number {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl From<$ty> for OpValue {
+            fn from(value: $ty) -> Self { Self::Number(value as f64) }
+        })+
+    };
+}
+op_value_from_number!(i8, u8, i16, u16, i32, u32, i64, u64, isize, usize, f32, f64);
+
+fn js_error_value<'js>(ctx: &Ctx<'js>, err: &impl JsErrorClass) -> rquickjs::Result<Value<'js>> {
+    let constructors: Object = ctx.eval("Deno.core.errorConstructors")?;
+    let constructor: Option<rquickjs::function::Constructor> =
+        constructors.get(err.get_class().as_ref())?;
+    let constructor = constructor.unwrap_or(ctx.globals().get("Error")?);
+    let instance: Object = constructor.construct((err.get_message().as_ref(),))?;
+    for (key, value) in err.get_additional_properties() {
+        match value {
+            deno_error::PropertyValue::String(value) => {
+                instance.set(key.as_ref(), value.as_ref())?;
+            }
+            deno_error::PropertyValue::Number(value) => {
+                instance.set(key.as_ref(), value)?;
+            }
+        }
+    }
+    Ok(instance.into_value())
+}
+
+fn throw_js_error(ctx: &Ctx<'_>, err: &impl JsErrorClass) -> rquickjs::Error {
+    match js_error_value(ctx, err) {
+        Ok(value) => ctx.throw(value),
+        Err(error) => error,
+    }
+}
+
+fn resolve_op_result<'js>(
+    ctx: &Ctx<'js>,
+    promise_id: PromiseId,
+    result: OpResult<JsOpMapping>,
+) -> rquickjs::Result<()> {
+    let (value, ok) = match result.unwrap(&mut std::marker::PhantomData) {
+        Ok(OpValue::Bytes(bytes)) => (TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(), true),
+        Ok(OpValue::Text(text)) => (rquickjs::String::from_str(ctx.clone(), &text)?.into_value(), true),
+        Ok(OpValue::Bool(value)) => (Value::new_bool(ctx.clone(), value), true),
+        Ok(OpValue::Number(value)) => (Value::new_number(ctx.clone(), value), true),
+        Ok(OpValue::Void) => (Value::new_undefined(ctx.clone()), true),
+        Err(OpValue::Error(err)) => (js_error_value(ctx, &err)?, false),
+        _ => unreachable!(),
+    };
+    let infra: Object = ctx.globals().get("__infra")?;
+    let resolve: Function = infra.get("__resolvePromise")?;
+    resolve.call((promise_id, value, ok))
 }
 
 struct JsOpMapping;
@@ -388,26 +455,7 @@ async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<
         }
         Turn::Check => {}
         Turn::Op((promise, _, result)) => {
-        context.with(|ctx| {
-            let infra: Object = ctx.globals().get("__infra")?;
-            let resolve: Function = infra.get("__resolvePromise")?;
-            let (value, ok) = match result.unwrap(&mut std::marker::PhantomData) {
-                Ok(OpValue::Bytes(bytes)) => (TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(), true),
-                Ok(OpValue::Text(text)) => (rquickjs::String::from_str(ctx.clone(), &text)?.into_value(), true),
-                Ok(OpValue::Number(n)) => (Value::new_number(ctx.clone(), f64::from(n)), true),
-                Ok(OpValue::Void) => (Value::new_undefined(ctx.clone()), true),
-                Err(OpValue::Error(err)) => {
-                    let core: Object = ctx.eval("Deno.core.errorConstructors")?;
-                    let error: Option<rquickjs::function::Constructor> = core.get(err.get_class().as_ref())?;
-                    let error = error.unwrap_or(ctx.globals().get("Error")?);
-                    let instance: Object = error.construct((err.get_message().as_ref(),))?;
-                    (instance.into_value(), false)
-                }
-                _ => unreachable!(),
-            };
-            resolve.call::<_, ()>((promise, value, ok))
-
-        })?;
+            context.with(|ctx| resolve_op_result(&ctx, promise, result))?;
         }
         }
         context.with(|ctx| ctx.eval::<(), _>(

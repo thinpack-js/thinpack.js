@@ -11,7 +11,9 @@ The probe exercises the following seams together:
 
 - Tokio `current_thread` + `LocalSet` driving the borrowed futures-unordered op driver.
 - A local `deno_ops` macro crate lowered to rquickjs callbacks for synchronous and
-  `async(lazy)` `#[op2]` declarations.
+  `async(lazy)` `#[op2]` declarations, with runtime regression tests in
+  `src/op2_tests.rs` that install the ops through `Extension` and execute them in a
+  real rquickjs `Runtime`/`Context`.
 - Deno's `00_primordials.js`, `00_infra.js`, `02_timers.js`, async stub, promise ring and
   task queue code, with rquickjs job draining and promise-rejection tracking.
 - `Extension`/op installation over `Deno.core.ops`, including per-runtime state and
@@ -34,9 +36,14 @@ From `experiments/rquickjs-op-driver`:
 cargo test --offline
 ```
 
-Expected: the probe's 65 harness tests pass (`arena`, `op_driver`, `os`,
-`web_timeout`, `builtin_sources`), alongside the support crates' tests. The probe's release/debug binary can be built with the same command
-using `cargo build --offline`.
+Expected: the probe's 68 harness tests pass (`arena`, `op_driver`, `os`,
+`web_timeout`, `builtin_sources`, `op2_tests`), alongside the support crates' tests.
+The `op2_tests` suite covers sync scalar/string/Option/`Result`/buffer behavior and
+`async(lazy)` scalar/string/buffer/`Result`/state/`fast` behavior through the
+extension installation, driver and promise-resolution path (including JS-visible error
+classes, typed-array return values, argument-copy behavior and pre-driver rejection).
+The probe's release/debug binary can be built with the same command using
+`cargo build --offline`.
 
 The sandbox verification logs also recorded Node-parity results for the integrated
 features listed above. They are not checked in as test fixtures because the release
@@ -45,8 +52,23 @@ binaries and npm application fixtures are external artifacts.
 ## Known limits
 
 - The prototype is Linux x64 exploratory code, not a supported cross-platform runtime.
-- `op2` lowering covers the signatures used by this probe, not the full generic Deno
-  macro surface.
+- `op2` lowering now supports:
+  - Sync: `&OpState`/`&mut OpState`/`Rc<RefCell<OpState>>`; bool and numeric scalars
+    (including `#[number]`, excluding `#[bigint]`); owned/ref `String`/`&str` and
+    `Option` scalars/strings; `#[buffer]` `Uint8Array`-backed u8 slices (read-only and
+    mutable), copied `Vec<u8>`/`Box<[u8]>` arguments, and owned `Vec<u8>`/`Box<[u8]>`
+    returns; `Result<T, E: JsErrorClass>` preserving JS error class/message/additional
+    properties; harmless `fast`/`nofast` flags.
+  - `async(lazy)`: `Rc<RefCell<OpState>>`; bool/numeric arguments and returns; owned
+    `String` arguments/returns; copied and returned `Vec<u8>`/`Box<[u8]>` buffers;
+    infallible or `Result` forms; harmless `fast`/`nofast` flags. Argument conversion
+    failures reject the returned promise before the op enters the driver.
+- Remaining `op2` limits: no `#[bigint]`, `Cow` strings, `ArrayBuffer`/`DataView`/`Any`
+    buffer sources, non-u8 typed arrays, `Option` buffers, async `Option`/ref strings,
+    serde/webidl/v8 local/ref types, `this`/varargs/cppgc, object methods, or
+    async(deferred)/fake variants; async ops cannot be generic; fallible ops require
+    `JsErrorClass` errors; rquickjs limits callbacks to 7 visible sync arguments and 6
+    visible async arguments; `None` option returns map to `undefined`.
 - Cancellation, workers, complete Node event-loop phases and complete `node:fs` public
   APIs are not implemented.
 - This directory is an isolated Cargo workspace and is excluded from the root
