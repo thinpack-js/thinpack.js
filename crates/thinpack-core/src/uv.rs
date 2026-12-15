@@ -47,14 +47,13 @@ pub fn io_error_to_uv(error: &std::io::Error) -> c_int {
     }
     match error.kind() {
         ErrorKind::AddrInUse => UV_EADDRINUSE,
-        ErrorKind::AddrNotAvailable => UV_EINVAL,
         ErrorKind::ConnectionRefused => UV_ECONNREFUSED,
         ErrorKind::ConnectionReset => UV_ECONNRESET,
         ErrorKind::ConnectionAborted => UV_ECONNABORTED,
         ErrorKind::NotConnected => UV_ENOTCONN,
         ErrorKind::NotFound => UV_ENOENT,
         ErrorKind::BrokenPipe => UV_EPIPE,
-        ErrorKind::InvalidInput => UV_EINVAL,
+        ErrorKind::AddrNotAvailable | ErrorKind::InvalidInput => UV_EINVAL,
         ErrorKind::WouldBlock => UV_EAGAIN,
         ErrorKind::TimedOut => UV_ETIMEDOUT,
         ErrorKind::PermissionDenied => UV_EACCES,
