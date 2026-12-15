@@ -1,6 +1,6 @@
 //! Compile-time minification and Brotli compression for embedded JavaScript.
 //!
-//! [`js!`] embeds compressed sources in the runtime binary. `deno_core`
+//! [`js!`] embeds compressed sources in the runtime binary. The runtime
 //! decompresses each module the first time it loads it.
 
 use std::env;

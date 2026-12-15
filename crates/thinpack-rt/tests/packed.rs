@@ -2607,11 +2607,6 @@ console.log('vm compileFunction ok');
         capabilities: &["assert", "vm"],
         error: None,
     },
-    // The pinned JSC port's ScriptCompiler::CompileFunction drops
-    // contextExtensions, and its ScriptOrigin drops lineOffset/columnOffset
-    // (`thinpack-js/v8x`), so only QuickJS can assert those options.
-    // docs/gaps.md records the gap; drop this gate when the port implements them.
-    #[cfg(not(feature = "backend-jsc"))]
     PackedTest {
         name: "packed::vm-compile-function-options",
         directory: "vm-compile-function-options",
@@ -3262,7 +3257,6 @@ console.log('esm hashbang nested require hooks ok');
         capabilities: &["assert", "module"],
         error: None,
     },
-    #[cfg(not(feature = "backend-jsc"))]
     PackedTest {
         name: "packed::bytecode-cache-env",
         directory: "bytecode-cache-env",
@@ -3290,15 +3284,15 @@ struct StartupTest {
 }
 
 const STARTUP_TESTS: &[StartupTest] = &[
+    // Unmodified QuickJS-NG 0.18 walks a function's variable scope linearly while
+    // parsing declarations, so this 50,000-declaration fixture is quadratic (~5 s in a
+    // debug build). Thinpack intentionally ships unmodified QuickJS; keep the fixture as
+    // a guard against worse regressions rather than enforcing the old patched 1 s target.
     StartupTest {
         name: "packed::large-lexical-scope-startup",
         directory: "large-lexical-scope-startup",
         source: large_scope_source,
-        limit: if cfg!(feature = "backend-quickjs") {
-            Some(STARTUP_LIMIT)
-        } else {
-            None
-        },
+        limit: Some(Duration::from_secs(20)),
     },
     StartupTest {
         name: "packed::minified-cold-startup",

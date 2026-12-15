@@ -617,6 +617,11 @@ async function waitForActual(promiseFn) {
   try {
     await resultPromise;
   } catch (e) {
+    if (e !== null && typeof e === "object" &&
+        typeof e.message === "string" &&
+        e.message.startsWith("Could not find export '")) {
+      globalThis.__thinpack?.core?.normalizeModuleLinkError(e);
+    }
     return e;
   }
   return NO_EXCEPTION_SENTINEL;

@@ -8,10 +8,7 @@ The installer fetches the [latest published release](https://github.com/thinpack
 
 `thinpack-release.toml` lists each archive's backend, target, and minimum glibc version where applicable. The installer uses it to choose a compatible archive.
 
-QuickJS is the default. For releases that contain matching archives:
-
-- **Static Linux (QuickJS):** `THINPACK_STATIC=1` selects the musl archive for older Linux distributions. Its resolver reads `/etc/hosts` and `/etc/resolv.conf`; no NSS or mDNS.
-- **JavaScriptCore:** `THINPACK_BACKEND=jsc` selects a `-jsc-` archive on macOS. It uses the system framework and has [module compatibility limits](#known-limits).
+Releases use QuickJS-NG through rquickjs. For releases that contain matching archives, **Static Linux:** `THINPACK_STATIC=1` selects the musl archive for older Linux distributions. Its resolver reads `/etc/hosts` and `/etc/resolv.conf`; no NSS or mDNS.
 
 Each distribution includes a [link kit](link-kit.md) for its target and engine.
 `thinpack pack hello.js -o hello` analyzes the app, links the runtime with the required
@@ -34,7 +31,7 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
 | `templates` | list cached linked runtimes |
 | `capabilities` | list the module names accepted by this CLI |
-| `--backend <quickjs\|jsc>` | require the installed kit to use this engine for `pack` or `run` |
+| `--backend <quickjs>` | require the installed kit to use the QuickJS engine for `pack` or `run` |
 | `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
 | `--include <path>` | pack extra files (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
@@ -314,14 +311,12 @@ crates/
   node/<name>/       Node built-ins with Rust code
 ```
 
-Thinpack pins the `deno_core`, `deno_v8` and `deno_ffi` crates from `thinpack-js/deno` and
-the `v8x` engine facade from `thinpack-js/v8x`. The facade provides QuickJS-ng and access to
-the macOS system JavaScriptCore framework. Each fork's `THINPACK.md` records its changes from
-upstream and its upgrade procedure.
-
-The engine appears only in `thinpack-core`; module crates declare their own
-`deno_core::Extension` and never depend on a backend; `capabilities.toml` is the single source
-of module metadata, and `cargo xtask gen` generates the module table and the feature blocks.
+The runtime uses `rquickjs` 0.15 with unmodified QuickJS-NG 0.18 sources. No
+QuickJS or WAMR C patches are carried. The engine seam lives in `thinpack-engine`
+with the `rquickjs` implementation in `thinpack-engine-rquickjs`; capability crates
+declare engine-neutral `thinpack_engine::Extension` values and never depend on a
+specific backend; `capabilities.toml` is the single source of module metadata, and
+`cargo xtask gen` generates the module table and the feature blocks.
 A capability that needs per-isolate state receives `thinpack_core::IsolateInputs` in its
 initializer; the packed FS mount and the FFI engine use that path.
 
@@ -348,17 +343,13 @@ for adding a module.
   QuickJS keeps legacy no-argument `Intl.DateTimeFormat()` output; explicit
   locales and options throw `ERR_NOT_IMPLEMENTED` rather than silently using
   the wrong format.
-- The `jsc` backend runs on the macOS system
-  `JavaScriptCore.framework`. Its ES module support is a source rewriter aimed at flattened
-  bundles; packed apps keep their file boundaries, so live bindings, cycles and namespace edge
-  cases may differ from QuickJS, and import attributes are unsupported.
 - `fetch`, `WebSocket` and their types are Node's own undici, vendored from
   `deps/undici/undici.js`, so they behave as Node does; `EventSource`, `MessageEvent`,
   `CloseEvent` and `ErrorEvent` are absent. `Blob`, `File` and `reportError` are present.
-  The bundle belongs to the `fetch` capability: an HTTP-only pack carries only the llhttp
-  wasm payload extracted into `node:http`. A `fetch` or `WebSocket` reference
-  selects the same capability and bundle. Omitting it omits both globals.
-  [Compatibility gaps](gaps.md)
+  The bundle belongs to the `fetch` capability: `node:http` and undici's client share a
+  pure-JavaScript HTTP/1.1 parser in `node:thinpack/internal/llhttp`; no WebAssembly runtime
+  is linked in this build. A `fetch` or `WebSocket` reference selects the same capability
+  and bundle. Omitting it omits both globals. [Compatibility gaps](gaps.md)
 - No N-API or native addon loading; code that needs native code goes through `node:ffi`.
   Jest 30.2.0's defaults (`jest-environment-node`, `jest-circus/runner`) are packed by the
   constant rule, but its `unrs-resolver` native addon still requires Node; run Jest under Node.
@@ -374,7 +365,7 @@ for adding a module.
   X25519, plus secret keys from `createSecretKey` for HMAC, ciphers and HKDF. DSA, DH,
   Ed448 and X448 keys are rejected; encrypted PKCS#1/SEC1 PEM is not supported (PKCS#8
   encryption is).
-- WebAssembly is always available and cannot be trimmed (WAMR on QuickJS, about 217 KB).
+- WebAssembly is not available in this build; the optional unmodified WAMR capability is deferred to a follow-up PR.
 - The analyzer does not run ESM loader hooks. It determines formats from the file extension,
   package scope and syntax on disk. A hook cannot make a module analyzable or add it to the
   payload. To include a hook file inside the project, use `pack --include`. At runtime,

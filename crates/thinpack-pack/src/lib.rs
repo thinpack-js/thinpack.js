@@ -76,7 +76,7 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub const ALL: [Self; 2] = [Self::QuickJs, Self::Jsc];
+    pub const ALL: [Self; 1] = [Self::QuickJs];
 
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
@@ -115,7 +115,7 @@ impl Backend {
     #[must_use]
     pub const fn engine(self) -> &'static str {
         match self {
-            Self::QuickJs => "QuickJS-ng via v8x",
+            Self::QuickJs => "QuickJS-NG via rquickjs",
             Self::Jsc => "JavaScriptCore (macOS system framework)",
         }
     }

@@ -218,7 +218,7 @@ impl OpState {
     #[must_use]
     #[allow(
         clippy::should_implement_trait,
-        reason = "mirrors the deno_core OpState API used by capability crates during migration"
+        reason = "hoisted capability accessors target the conventional borrow/borrow_mut names"
     )]
     pub fn borrow<T: Any + 'static>(&self) -> &T {
         self.get()
@@ -233,7 +233,7 @@ impl OpState {
     #[must_use]
     #[allow(
         clippy::should_implement_trait,
-        reason = "mirrors the deno_core OpState API used by capability crates during migration"
+        reason = "hoisted capability accessors target the conventional borrow/borrow_mut names"
     )]
     pub fn borrow_mut<T: Any + 'static>(&mut self) -> &mut T {
         self.get_mut()

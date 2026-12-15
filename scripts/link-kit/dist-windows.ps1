@@ -66,27 +66,13 @@ set(CMAKE_ASM_COMPILER "$ENV{CC}")
 set(CMAKE_AR "$ENV{AR}")
 set(CMAKE_RANLIB "$ENV{RANLIB}")
 set(CMAKE_RC_COMPILER "$ENV{LLVM_MINGW_BIN}/x86_64-w64-mingw32-windres.exe")
-set(CMAKE_PROJECT_wamrvm_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/wamr-asm.cmake")
 '@ | Set-Content -LiteralPath $env:CMAKE_TOOLCHAIN_FILE
-  @'
-if(MINGW)
-  macro(enable_language language)
-    if("${language}" STREQUAL "ASM_MASM")
-      _enable_language(ASM)
-    else()
-      _enable_language(${ARGV})
-    endif()
-  endmacro()
-endif()
-'@ | Set-Content -LiteralPath (Join-Path $root 'wamr-asm.cmake')
 
   $env:THINPACK_UPSTREAM_NOTICES = (New-Item -ItemType Directory -Path "$root/notices").FullName
   foreach ($component in @("lld", "libcxx", "libcxxabi", "libunwind", "compiler-rt")) {
     Invoke-WebRequest -Uri "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/$component/LICENSE.TXT" `
       -OutFile "$env:THINPACK_UPSTREAM_NOTICES/$component.txt"
   }
-  Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/simd-everywhere/simde/v0.8.2/COPYING' `
-    -OutFile "$env:THINPACK_UPSTREAM_NOTICES/SIMDe-COPYING"
 
   rustup run $toolchain cargo build --locked --jobs 4 --release --target $target --package xtask --package thinpack-cli
   $xtask = Join-Path $env:CARGO_TARGET_DIR "$target/release/xtask.exe"

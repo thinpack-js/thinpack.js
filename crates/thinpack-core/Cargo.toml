@@ -8,7 +8,6 @@ license.workspace = true
 [features]
 default = ["backend-quickjs"]
 backend-quickjs = []
-backend-jsc = []
 
 [dependencies]
 percent-encoding = "2"

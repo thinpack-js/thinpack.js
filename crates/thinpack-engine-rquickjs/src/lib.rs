@@ -94,7 +94,7 @@
 //!
 //! Alongside the minimal contract namespace, the runtime installs a hidden, frozen
 //! `__thinpack.core` object with non-enumerable, non-writable and non-configurable
-//! properties for production JavaScript migrated from `deno_core`:
+//! properties for Node-compatible runtime scripts:
 //!
 //! - `ops` aliases the same mutable object as hidden `__thinpack.ops`.
 //! - `refOpPromise`/`unrefOpPromise` accept JS promises carrying hidden core promise ids
@@ -125,7 +125,7 @@
 //!   `reportUnhandledException` throws its argument into the engine exception path.
 //! - `loadExtScript(specifier)` evaluates and caches a registered module source as a
 //!   classic script. Because the backend has no lazy extension-source registry it throws a
-//!   clear unsupported error for unknown specifiers such as `ext:deno_ffi/00_ffi.js`.
+//!   clear unsupported error for unknown specifiers.
 //! - `serialize(value, options)` and `deserialize(bytes, options)` implement structured
 //!   clone with a leading `TPSC` magic/version/length header around the `QuickJS` object
 //!   codec (reference graph, shared buffers and without bytecode). They support
@@ -177,10 +177,10 @@
 //!   continuation preserved embedder data, values are not propagated automatically across
 //!   promise continuations, async functions or timers; production callers save and restore
 //!   the context around scopes.
-//! - Promise rejection hooks fire synchronously from the engine rejection tracker, so an
-//!   immediately-handled rejection can still report an unhandled event. Handlers returning
-//!   `true` are treated as handling the rejection, while exceptions raised by handlers are
-//!   consumed so the runtime remains usable.
+//! - Unhandled rejections are reported after the current microtask turn drains; rejections
+//!   handled before then do not emit unhandled events. Handlers returning `true` are treated
+//!   as handling the rejection, while exceptions raised by handlers are consumed so the
+//!   runtime remains usable.
 //! - Lazy extension sources (`Extension::lazy_loaded_js_files`) are not exposed to backends
 //!   by `thinpack-engine` yet, so `loadExtScript` only covers registered module sources.
 
@@ -192,9 +192,13 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+use percent_encoding::percent_decode_str;
+use url::Url;
 
 mod core;
 mod host;
@@ -241,6 +245,54 @@ const BOOTSTRAP: &str = r#"
   const hidden = (target, name, value) => Object.defineProperty(target, name, {
     value, writable: false, configurable: false, enumerable: false,
   });
+  const errorStackHeader = (error) => {
+    const name = error.name === undefined ? "Error" : StringCtor(error.name);
+    const message = error.message === undefined ? "" : StringCtor(error.message);
+    if (message === "") return name;
+    if (name === "") return message;
+    return name + ": " + message;
+  };
+  const normalizeErrorStack = (error, stack) => {
+    if (typeof stack !== "string") return stack;
+    if (stack !== "" && !stack.startsWith("    at ")) return stack;
+    const frames = stack.endsWith("\n") ? stack.slice(0, -1) : stack;
+    const header = errorStackHeader(error);
+    return frames === "" ? header : header + "\n" + frames;
+  };
+  const nativeStackDescriptor = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+  if (nativeStackDescriptor !== undefined &&
+      typeof nativeStackDescriptor.get === "function") {
+    Object.defineProperty(Error.prototype, "stack", {
+      configurable: true,
+      enumerable: false,
+      get() {
+        return normalizeErrorStack(this, nativeStackDescriptor.get.call(this));
+      },
+      set: nativeStackDescriptor.set,
+    });
+  }
+  const nativeCaptureStackTrace = Error.captureStackTrace;
+  if (typeof nativeCaptureStackTrace === "function") {
+    Object.defineProperty(Error, "captureStackTrace", {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: function captureStackTrace(target, constructorOpt) {
+        const result = nativeCaptureStackTrace.call(this, target, constructorOpt);
+        if (target !== null &&
+            (typeof target === "object" || typeof target === "function")) {
+          const descriptor = Object.getOwnPropertyDescriptor(target, "stack");
+          if (descriptor !== undefined && "value" in descriptor) {
+            const normalized = normalizeErrorStack(target, descriptor.value);
+            if (normalized !== descriptor.value) {
+              Object.defineProperty(target, "stack", { ...descriptor, value: normalized });
+            }
+          }
+        }
+        return result;
+      },
+    });
+  }
   const applyErrorProperties = (error, properties) => {
     const keys = [];
     for (let index = 0; index + 1 < properties.length; index += 2) {
@@ -323,6 +375,10 @@ const BOOTSTRAP: &str = r#"
         }
         timerCallbacks.delete(id);
         throw error;
+      } finally {
+        if (!repeating && entry.handle !== null && typeof entry.handle === "object") {
+          entry.handle._destroyed = true;
+        }
       }
       return true;
     },
@@ -521,14 +577,21 @@ impl RejectionState {
 
 /// Registered and host-loaded module sources, evaluation status and `QuickJS`
 /// declaration cache.
+#[derive(Clone)]
+struct Dependency {
+    resolved: String,
+    specifier: String,
+}
+
 #[derive(Default)]
 pub(crate) struct ModuleStore {
     sources: HashMap<String, ModuleSource>,
     statuses: HashMap<String, ModuleStatus>,
     /// `QuickJS` module definitions compiled in this context, keyed by module name.
     declared: HashMap<String, NonNull<qjs::JSModuleDef>>,
-    /// Static import edges recorded by the resolver for active-cycle detection.
-    dependencies: HashMap<String, Vec<String>>,
+    /// Static import edges recorded by the resolver for active-cycle detection and
+    /// Node-style link diagnostics.
+    dependencies: HashMap<String, Vec<Dependency>>,
     /// Graphs currently being linked/evaluated synchronously by this backend.
     eval_graphs: Vec<HashSet<String>>,
 }
@@ -574,13 +637,21 @@ impl ModuleStore {
         self.statuses.insert(specifier.to_owned(), status);
     }
 
-    fn record_dependency(&mut self, referrer: &str, specifier: &str) {
+    fn record_dependency(&mut self, referrer: &str, resolved: &str, specifier: &str) {
         if referrer.is_empty() {
             return;
         }
         let dependencies = self.dependencies.entry(referrer.to_owned()).or_default();
-        if !dependencies.iter().any(|entry| entry == specifier) {
-            dependencies.push(specifier.to_owned());
+        if let Some(existing) = dependencies
+            .iter_mut()
+            .find(|entry| entry.resolved == resolved)
+        {
+            specifier.clone_into(&mut existing.specifier);
+        } else {
+            dependencies.push(Dependency {
+                resolved: resolved.to_owned(),
+                specifier: specifier.to_owned(),
+            });
         }
     }
 
@@ -592,10 +663,66 @@ impl ModuleStore {
                 continue;
             }
             if let Some(dependencies) = self.dependencies.get(&specifier) {
-                pending.extend(dependencies.iter().cloned());
+                pending.extend(
+                    dependencies
+                        .iter()
+                        .map(|dependency| dependency.resolved.clone()),
+                );
             }
         }
         graph
+    }
+
+    fn specifier_line(&self, importer: &str, specifier: &str) -> usize {
+        let Some(source) = self.sources.get(importer) else {
+            return 1;
+        };
+        let needle = specifier.trim_end_matches('\0');
+        source
+            .code
+            .lines()
+            .position(|line| !needle.is_empty() && line.contains(needle))
+            .map_or(1, |line| line + 1)
+    }
+
+    fn normalize_link_error(&self, message: &str) -> Option<(String, String)> {
+        let rest = message.strip_prefix("Could not find export '")?;
+        let (export, rest) = rest.split_once("' in module '")?;
+        let target = rest.strip_suffix('\'')?;
+        let mut candidates = Vec::new();
+        for (referrer, dependencies) in &self.dependencies {
+            let Some(dependency) = dependencies
+                .iter()
+                .rev()
+                .find(|dependency| dependency.resolved == target)
+            else {
+                continue;
+            };
+            let line = self.specifier_line(referrer, &dependency.specifier);
+            let source = self
+                .sources
+                .get(referrer)
+                .map_or("", |source| source.code.as_str());
+            let line_mentions = source
+                .lines()
+                .nth(line.saturating_sub(1))
+                .is_some_and(|text| contains_identifier(text, export));
+            let mentions = contains_identifier(source, export);
+            candidates.push((
+                !line_mentions,
+                !mentions,
+                referrer.as_str(),
+                dependency.specifier.as_str(),
+                line,
+            ));
+        }
+        candidates.sort_unstable();
+        let (_, _, referrer, specifier, line) = candidates.into_iter().next()?;
+        let message = format!(
+            "The requested module '{specifier}' does not provide an export named '{export}'"
+        );
+        let stack = format!("    at {referrer}:{line}:1\n");
+        Some((message, stack))
     }
 
     fn is_in_active_graph(&self, specifier: &str) -> bool {
@@ -852,6 +979,16 @@ impl Resolver for RegisteredModules {
         name: &str,
         attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
+        if name.contains('\0') {
+            let line = self.modules.borrow().specifier_line(base, name);
+            let error = ModuleError::new(
+                "Error",
+                format!(
+                    "Invalid ESM import specifier at {base}:{line}:1: specifier contains a null byte"
+                ),
+            );
+            return Err(throw_module_error(ctx, &error));
+        }
         let specifier = resolve_specifier(base, name).ok_or_else(|| {
             rquickjs::Error::new_resolving_message(
                 base,
@@ -862,7 +999,7 @@ impl Resolver for RegisteredModules {
         if self.modules.borrow().sources.contains_key(&specifier) {
             self.modules
                 .borrow_mut()
-                .record_dependency(base, &specifier);
+                .record_dependency(base, &specifier, name);
             return Ok(specifier);
         }
         let Some(loader) = self.host_loader() else {
@@ -887,7 +1024,7 @@ impl Resolver for RegisteredModules {
         }
         self.modules
             .borrow_mut()
-            .record_dependency(base, &resolved.specifier);
+            .record_dependency(base, &resolved.specifier, name);
         Ok(resolved.specifier)
     }
 }
@@ -955,11 +1092,36 @@ unsafe extern "C" fn take_pending_module_ptr(
 }
 
 /// Compiles a module source in `ctx` and registers it in `QuickJS`'s loaded module list.
+fn invalid_import_specifier_line(source: &str) -> Option<usize> {
+    for (index, line) in source.lines().enumerate() {
+        if !(line.contains("import") || line.contains("export")) {
+            continue;
+        }
+        if line.contains('\0')
+            || line.contains("\\u0000")
+            || line.contains("\\x00")
+            || line.contains("\\u{0}")
+        {
+            return Some(index + 1);
+        }
+    }
+    None
+}
+
 fn declare_module_ptr(
     ctx: &Ctx<'_>,
     name: &str,
     source: &str,
 ) -> rquickjs::Result<NonNull<qjs::JSModuleDef>> {
+    if let Some(line) = invalid_import_specifier_line(source) {
+        let error = ModuleError::new(
+            "SyntaxError",
+            format!(
+                "Invalid ESM import specifier at {name}:{line}:1: specifier contains a null byte"
+            ),
+        );
+        return Err(throw_module_error(ctx, &error));
+    }
     let filename = CString::new(name)?;
     let flags = i32::try_from(
         qjs::JS_EVAL_TYPE_MODULE | qjs::JS_EVAL_FLAG_STRICT | qjs::JS_EVAL_FLAG_COMPILE_ONLY,
@@ -996,7 +1158,66 @@ fn declare_module_ptr(
     // definition itself stays owned by the context's loaded module list.
     unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
     let ptr = ptr.ok_or(rquickjs::Error::Unknown)?;
-    NonNull::new(ptr).ok_or(rquickjs::Error::Unknown)
+    let ptr = NonNull::new(ptr).ok_or(rquickjs::Error::Unknown)?;
+    populate_import_meta(ctx, name, ptr)?;
+    Ok(ptr)
+}
+
+fn populate_import_meta(
+    ctx: &Ctx<'_>,
+    name: &str,
+    ptr: NonNull<qjs::JSModuleDef>,
+) -> rquickjs::Result<()> {
+    // SAFETY: `ctx` and `ptr` are live in the same context; `JS_GetImportMeta`
+    // returns the module's lazily-created import.meta object as an owned value.
+    let value = unsafe { qjs::JS_GetImportMeta(ctx.as_raw().as_ptr(), ptr.as_ptr()) };
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned value.
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) } == qjs::JS_TAG_EXCEPTION {
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: the returned value is owned and belongs to `ctx`.
+    let value = unsafe { Value::from_raw(ctx.clone(), value) };
+    let Some(meta) = value.into_object() else {
+        return Ok(());
+    };
+    meta.set("url", name)?;
+    if let Ok(url) = Url::parse(name)
+        && url.scheme() == "file"
+        && let Some(path) = file_url_path(&url)
+    {
+        if let Some(text) = path.to_str() {
+            meta.set("filename", text)?;
+        }
+        if let Some(parent) = path.parent().and_then(std::path::Path::to_str) {
+            meta.set("dirname", parent)?;
+        }
+    }
+    let base = name.to_owned();
+    let resolve = Function::new(ctx.clone(), move |specifier: String| -> String {
+        if let Ok(url) = Url::parse(&specifier) {
+            return url.to_string();
+        }
+        if (specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier.starts_with('/'))
+            && let Ok(base) = Url::parse(&base)
+            && let Ok(url) = base.join(&specifier)
+        {
+            return url.to_string();
+        }
+        specifier
+    })?;
+    meta.set("resolve", resolve)?;
+    Ok(())
+}
+
+fn file_url_path(url: &Url) -> Option<PathBuf> {
+    url.to_file_path().ok().or_else(|| {
+        (url.scheme() == "file").then(|| {
+            let decoded = percent_decode_str(url.path()).decode_utf8_lossy();
+            PathBuf::from(decoded.as_ref())
+        })
+    })
 }
 
 fn wrap_declared_module<'js>(
@@ -1167,6 +1388,20 @@ fn module_error_from_exception(info: ExceptionInfo) -> ModuleError {
     error
 }
 
+pub(crate) fn rewrite_link_error_value(modules: &Rc<RefCell<ModuleStore>>, error: &Value<'_>) {
+    let Some(object) = error.as_object() else {
+        return;
+    };
+    let Ok(message) = object.get::<_, String>("message") else {
+        return;
+    };
+    let Some((new_message, stack)) = modules.borrow().normalize_link_error(&message) else {
+        return;
+    };
+    let _ = object.set("message", new_message);
+    let _ = object.set("stack", stack);
+}
+
 fn throw_module_error(ctx: &Ctx<'_>, error: &ModuleError) -> rquickjs::Error {
     match module_error_to_js(ctx, error) {
         Ok(value) => ctx.throw(value),
@@ -1195,6 +1430,27 @@ fn module_error_to_js<'js>(ctx: &Ctx<'js>, error: &ModuleError) -> rquickjs::Res
         error.message.as_str(),
         error_property_arguments(&properties),
     ))
+}
+
+fn contains_identifier(text: &str, identifier: &str) -> bool {
+    if identifier.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let is_ident_byte =
+        |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80;
+    let mut offset = 0;
+    while let Some(index) = text[offset..].find(identifier) {
+        let start = offset + index;
+        let end = start + identifier.len();
+        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
 }
 
 fn is_relative_specifier(specifier: &str) -> bool {
@@ -1254,11 +1510,18 @@ fn normalize_specifier(path: &str) -> Option<String> {
     })
 }
 
+struct PendingRejection {
+    key: u64,
+    promise: rquickjs::Persistent<Value<'static>>,
+    reason: rquickjs::Persistent<Value<'static>>,
+}
+
 /// Engine state owned by [`thinpack_engine::RuntimeCore`].
 pub struct RQuickJsRuntime {
     runtime: Runtime,
     context: rquickjs::Context,
     unhandled_rejections: Rc<RefCell<RejectionState>>,
+    pending_rejections: Rc<RefCell<Vec<PendingRejection>>>,
     registered: RegisteredModules,
     timers: Rc<RefCell<TimerStore>>,
     dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
@@ -1270,6 +1533,7 @@ pub struct RQuickJsRuntime {
 
 impl Drop for RQuickJsRuntime {
     fn drop(&mut self) {
+        self.pending_rejections.borrow_mut().clear();
         self.callbacks.borrow_mut().clear();
         if let Ok(mut hooks) = self.promise_hooks.try_borrow_mut() {
             hooks.clear();
@@ -1310,20 +1574,40 @@ impl EngineBackend for RQuickJsBackend {
     fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error> {
         let runtime = Runtime::new().map_err(RQuickJsError::Engine)?;
         let unhandled_rejections = Rc::new(RefCell::new(RejectionState::default()));
+        let pending_rejections: Rc<RefCell<Vec<PendingRejection>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let tracked = Rc::clone(&unhandled_rejections);
+        let pending = Rc::clone(&pending_rejections);
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
             move |ctx, promise, reason, is_handled| {
                 let key = promise_key(&promise);
                 if is_handled {
                     let was_unhandled = tracked.borrow_mut().mark_handled(key);
                     if was_unhandled {
-                        core::notify_handled_rejection(&ctx, promise);
+                        let removed = {
+                            let mut entries = pending.borrow_mut();
+                            entries
+                                .iter()
+                                .position(|entry| entry.key == key)
+                                .map(|index| entries.remove(index))
+                        };
+                        // A rejection handled before the end of the current turn was
+                        // never reported as unhandled, so it does not emit a
+                        // `rejectionHandled` event.
+                        if removed.is_none() {
+                            core::notify_handled_rejection(&ctx, promise);
+                        }
                     }
                 } else {
                     let exception = exception_details(&reason);
                     tracked.borrow_mut().record_unhandled(key, exception);
-                    if core::notify_unhandled_rejection(&ctx, promise, reason) {
-                        tracked.borrow_mut().mark_handled(key);
+                    let mut entries = pending.borrow_mut();
+                    if !entries.iter().any(|entry| entry.key == key) {
+                        entries.push(PendingRejection {
+                            key,
+                            promise: rquickjs::Persistent::save(&ctx, promise),
+                            reason: rquickjs::Persistent::save(&ctx, reason),
+                        });
                     }
                 }
             },
@@ -1366,6 +1650,7 @@ impl EngineBackend for RQuickJsBackend {
             runtime,
             context,
             unhandled_rejections,
+            pending_rejections,
             registered,
             timers,
             dispatcher,
@@ -1410,12 +1695,14 @@ impl EngineBackend for RQuickJsBackend {
         runtime: &mut Self::Runtime,
         source: &str,
     ) -> Result<OpValue, Self::Error> {
-        runtime.context.with(|ctx| {
+        let value = runtime.context.with(|ctx| {
             let value = ctx
                 .eval::<Value<'_>, _>(source)
                 .map_err(|error| map_engine_error(&ctx, error))?;
             js_value_to_op_value(value).map_err(|error| map_conversion_error(&ctx, error))
-        })
+        })?;
+        flush_pending_rejections_when_idle(runtime)?;
+        Ok(value)
     }
 
     fn execute_script(
@@ -1427,7 +1714,8 @@ impl EngineBackend for RQuickJsBackend {
             ctx.eval::<Value<'_>, _>(source)
                 .map(|_| ())
                 .map_err(|error| map_engine_error(&ctx, error))
-        })
+        })?;
+        flush_pending_rejections_when_idle(runtime)
     }
 
     fn eval_script_named(
@@ -1436,11 +1724,13 @@ impl EngineBackend for RQuickJsBackend {
         name: &str,
         source: &str,
     ) -> Result<OpValue, Self::Error> {
-        runtime.context.with(|ctx| {
+        let value = runtime.context.with(|ctx| {
             let value = eval_script_with_name(&ctx, name, source)
                 .map_err(|error| map_engine_error(&ctx, error))?;
             js_value_to_op_value(value).map_err(|error| map_conversion_error(&ctx, error))
-        })
+        })?;
+        flush_pending_rejections_when_idle(runtime)?;
+        Ok(value)
     }
 
     fn execute_script_named(
@@ -1453,7 +1743,8 @@ impl EngineBackend for RQuickJsBackend {
             eval_script_with_name(&ctx, name, source)
                 .map(|_| ())
                 .map_err(|error| map_engine_error(&ctx, error))
-        })
+        })?;
+        flush_pending_rejections_when_idle(runtime)
     }
 
     fn precompile_module(
@@ -1550,7 +1841,9 @@ impl EngineBackend for RQuickJsBackend {
                     .map_err(|error| map_engine_error(&ctx, error))?;
                 Err(RQuickJsError::JsException(exception_details(&value)))
             }
-        })
+        })?;
+        flush_pending_rejections(runtime)?;
+        Ok(usize::from(had_jobs))
     }
 
     fn next_timer_deadline(
@@ -1703,6 +1996,35 @@ fn fire_timer(runtime: &RQuickJsRuntime, id: u32, repeating: bool) -> Result<boo
             other
         }
     }
+}
+
+fn flush_pending_rejections(runtime: &RQuickJsRuntime) -> Result<(), RQuickJsError> {
+    loop {
+        let entry = {
+            let mut pending = runtime.pending_rejections.borrow_mut();
+            if pending.is_empty() {
+                return Ok(());
+            }
+            pending.remove(0)
+        };
+        let key = entry.key;
+        let result: rquickjs::Result<()> = runtime.context.with(|ctx| {
+            let promise = entry.promise.restore(&ctx)?;
+            let reason = entry.reason.restore(&ctx)?;
+            if core::notify_unhandled_rejection(&ctx, promise, reason) {
+                runtime.unhandled_rejections.borrow_mut().mark_handled(key);
+            }
+            Ok(())
+        });
+        result.map_err(RQuickJsError::Engine)?;
+    }
+}
+
+fn flush_pending_rejections_when_idle(runtime: &RQuickJsRuntime) -> Result<(), RQuickJsError> {
+    if runtime.runtime.is_job_pending() {
+        return Ok(());
+    }
+    flush_pending_rejections(runtime)
 }
 
 fn eval_script_with_name<'js>(
@@ -2167,6 +2489,49 @@ fn mutable_view_bytes(value: &Value<'_>) -> Result<Vec<u8>, ConversionError> {
         .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer view".to_owned()))
 }
 
+fn wtf8_to_string(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                out.push_str(text);
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0
+                    && let Ok(text) = std::str::from_utf8(&rest[..valid])
+                {
+                    out.push_str(text);
+                }
+                let invalid = &rest[valid..];
+                if invalid.len() >= 3
+                    && invalid[0] == 0xED
+                    && (0xA0..=0xBF).contains(&invalid[1])
+                    && (0x80..=0xBF).contains(&invalid[2])
+                {
+                    out.push('\u{FFFD}');
+                    rest = &invalid[3..];
+                } else {
+                    let invalid_len = error.error_len().unwrap_or(invalid.len());
+                    out.push('\u{FFFD}');
+                    rest = &invalid[invalid_len..];
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn js_string_to_rust(value: &JsString<'_>) -> rquickjs::Result<String> {
+    let cstring = value.clone().to_cstring()?;
+    Ok(wtf8_to_string(cstring.as_bytes()))
+}
+
 pub(crate) fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
     if value.is_undefined() {
         return Ok(OpValue::Void);
@@ -2181,7 +2546,7 @@ pub(crate) fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, Conversi
         return Ok(OpValue::Number(value));
     }
     if let Some(value) = value.as_string() {
-        return Ok(OpValue::Text(value.to_string_lossy()?));
+        return Ok(OpValue::Text(js_string_to_rust(value)?));
     }
     if value.is_big_int() {
         let ctx = value.ctx().clone();

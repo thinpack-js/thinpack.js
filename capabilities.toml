@@ -21,12 +21,12 @@
 #                  it holds the runtime code several modules share, so linking one module does
 #                  not link a second copy of that code.
 #   per_isolate    The module's `init` takes `&thinpack_core::IsolateInputs` and returns every
-#                  extension it contributes. Without it, `init() -> deno_core::Extension`.
+#                  extension it contributes. Without it, `init() -> thinpack_engine::Extension`.
 #   ambient        Always-on module: present in every template, cannot be removed by --without.
 #   optional       Optional module: target packages probe for it; static analysis only warns
 #                  when it is absent instead of failing.
 #
-# Convention: a module crate exports `pub fn init() -> deno_core::Extension` and registers its
+# Convention: a module crate exports `pub fn init() -> thinpack_engine::Extension` and registers its
 # ops and embedded JS there (the shape of a Deno ext crate). A `per_isolate` module instead
 # exports `pub fn init(&IsolateInputs) -> Vec<Extension>`, so it can mount the packed payload or
 # contribute more than one extension. Generated code in `thinpack-rt` composes them in

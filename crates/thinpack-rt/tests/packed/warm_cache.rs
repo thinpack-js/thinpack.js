@@ -117,8 +117,8 @@ fn run_in(
     command
         .current_dir(&directory)
         .env("THINPACK_CACHE", root.join("cache"))
-        .env_remove("V82JSC_BC_CACHE_DIR")
-        .env_remove("V82JSC_NO_BC_CACHE")
+        .env_remove("THINPACK_BC_CACHE_DIR")
+        .env_remove("THINPACK_NO_BC_CACHE")
         .stdin(Stdio::null());
     match run_command(command, None, Some(expected_stdout), None) {
         Outcome::Passed => Ok(directory),

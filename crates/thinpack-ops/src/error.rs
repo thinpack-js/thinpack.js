@@ -9,8 +9,7 @@ use crate::convert::IntoOpError;
 
 /// Portable JavaScript error-class description for capability error types.
 ///
-/// This mirrors the subset of `deno_error::JsErrorClass` needed by Thinpack ops without
-/// depending on the V8-oriented crate: the default [`class`](Self::class) is `"Error"`,
+/// Portable JavaScript error-class description: the default [`class`](Self::class) is `"Error"`,
 /// the default [`message`](Self::message) is [`Display`](fmt::Display), and
 /// [`additional_properties`](Self::additional_properties) is empty. The methods are
 /// intentionally named without the `get_` prefix; implementors with an inherent
@@ -73,7 +72,7 @@ impl JsErrorBox {
     #[must_use]
     #[expect(
         clippy::needless_pass_by_value,
-        reason = "owned from_err matches map_err usability and deno_error's JsErrorBox::from_err"
+        reason = "owned from_err matches map_err usability at call sites"
     )]
     pub fn from_err<E: JsErrorClass>(error: E) -> Self {
         let name = error.class().into_owned();

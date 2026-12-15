@@ -286,7 +286,7 @@ function call(fn, context) {
 
 async function runFunction(fn, context, timeout, signal) {
   // Invoke synchronously: the runner calls this inside AsyncLocalStorage.run, and
-  // engines without promise hooks (JSC) lose the store across the microtask.
+  // engines without promise hooks lose the store across the microtask.
   const body = call(fn, context);
   const races = [body];
   let timeoutId;

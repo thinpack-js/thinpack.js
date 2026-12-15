@@ -1,8 +1,6 @@
 use std::env;
 use std::process::{Command, ExitCode};
 
-use crate::capabilities;
-
 const USAGE: &str = "Usage: cargo xtask lint";
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
@@ -31,47 +29,7 @@ fn check_all() -> Result<(), String> {
     )?;
     println!("clippy (quickjs): ok");
 
-    // JSC is the macOS system framework; no other host can compile it.
-    if cfg!(target_os = "macos") {
-        cargo(
-            "clippy (jsc, core)",
-            &[
-                "clippy",
-                "--package",
-                "thinpack-core",
-                "--all-targets",
-                "--no-default-features",
-                "--features",
-                "backend-jsc",
-            ],
-        )?;
-        let features = backend_features("backend-jsc")?;
-        cargo(
-            "clippy (jsc, template)",
-            &[
-                "clippy",
-                "--package",
-                "thinpack-rt",
-                "--all-targets",
-                "--no-default-features",
-                "--features",
-                &features,
-            ],
-        )?;
-        println!("clippy (jsc): ok");
-    } else {
-        println!("clippy (jsc): skipped (macOS-only backend)");
-    }
     Ok(())
-}
-
-/// The default feature set cannot cover a non-default backend (the backends are mutually
-/// exclusive), so list every release-template module feature and lint the same code again.
-fn backend_features(backend: &str) -> Result<String, String> {
-    let modules = capabilities::load()?;
-    let mut features = vec![backend.to_owned()];
-    features.extend(modules.iter().map(|module| module.feature.clone()));
-    Ok(features.join(","))
 }
 
 fn cargo(step: &str, args: &[&str]) -> Result<(), String> {

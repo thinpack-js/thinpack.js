@@ -3,8 +3,9 @@
 // with the `node:` builtins left external, and it is vendored byte for byte. Regenerating it
 // means taking `deps/undici/undici.js` from the Node tag this repo tracks, not rebuilding from
 // npm; the version therefore moves with `process.version`.
-// Patched: none. The module is registered as `node:thinpack/internal/undici` and requires only
-//   `node:` builtins, which is why it needs no seams.
+// Patched: when WebAssembly is unavailable, `lazyllhttp` uses the JavaScript parser from
+//   `node:thinpack/internal/llhttp`; the original WebAssembly path is preserved. The module is
+//   registered as `node:thinpack/internal/undici` and requires only `node:` builtins.
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -7314,8 +7315,90 @@ var require_client_h1 = __commonJS({
     var kTypeOfService = /* @__PURE__ */ Symbol("kTypeOfService");
     var extractBody;
     function lazyllhttp() {
+      const pieceOf = (at, len) => at < 0 ? env.extraPiece : new FastBuffer(currentBufferRef.buffer, at - currentBufferPtr + currentBufferRef.byteOffset, len);
+      const env = {
+        extraPiece: EMPTY_BUF,
+        /**
+         * @param {number} p
+         * @param {number} at
+         * @param {number} len
+         * @returns {number}
+         */
+        wasm_on_url: /* @__PURE__ */ __name((p, at, len) => {
+          return 0;
+        }, "wasm_on_url"),
+        /**
+         * @param {number} p
+         * @param {number} at
+         * @param {number} len
+         * @returns {number}
+         */
+        wasm_on_status: /* @__PURE__ */ __name((p, at, len) => {
+          assert(currentParser.ptr === p);
+          return currentParser.onStatus(pieceOf(at, len));
+        }, "wasm_on_status"),
+        /**
+         * @param {number} p
+         * @returns {number}
+         */
+        wasm_on_message_begin: /* @__PURE__ */ __name((p) => {
+          assert(currentParser.ptr === p);
+          return currentParser.onMessageBegin();
+        }, "wasm_on_message_begin"),
+        /**
+         * @param {number} p
+         * @param {number} at
+         * @param {number} len
+         * @returns {number}
+         */
+        wasm_on_header_field: /* @__PURE__ */ __name((p, at, len) => {
+          assert(currentParser.ptr === p);
+          return currentParser.onHeaderField(pieceOf(at, len));
+        }, "wasm_on_header_field"),
+        /**
+         * @param {number} p
+         * @param {number} at
+         * @param {number} len
+         * @returns {number}
+         */
+        wasm_on_header_value: /* @__PURE__ */ __name((p, at, len) => {
+          assert(currentParser.ptr === p);
+          return currentParser.onHeaderValue(pieceOf(at, len));
+        }, "wasm_on_header_value"),
+        /**
+         * @param {number} p
+         * @param {number} statusCode
+         * @param {0|1} upgrade
+         * @param {0|1} shouldKeepAlive
+         * @returns {number}
+         */
+        wasm_on_headers_complete: /* @__PURE__ */ __name((p, statusCode, upgrade, shouldKeepAlive) => {
+          assert(currentParser.ptr === p);
+          return currentParser.onHeadersComplete(statusCode, upgrade === 1, shouldKeepAlive === 1);
+        }, "wasm_on_headers_complete"),
+        /**
+         * @param {number} p
+         * @param {number} at
+         * @param {number} len
+         * @returns {number}
+         */
+        wasm_on_body: /* @__PURE__ */ __name((p, at, len) => {
+          assert(currentParser.ptr === p);
+          return currentParser.onBody(pieceOf(at, len));
+        }, "wasm_on_body"),
+        /**
+         * @param {number} p
+         * @returns {number}
+         */
+        wasm_on_message_complete: /* @__PURE__ */ __name((p) => {
+          assert(currentParser.ptr === p);
+          return currentParser.onMessageComplete();
+        }, "wasm_on_message_complete")
+      };
       if (typeof WebAssembly === "undefined") {
-        throw new WebAssemblyNotSupportedError();
+        return {
+          exports: require("node:thinpack/internal/llhttp").createLlhttp(env)
+        };
       }
       const llhttpWasmData = process.env.JEST_WORKER_ID ? require_llhttp_wasm() : void 0;
       let mod;
@@ -7342,90 +7425,7 @@ var require_client_h1 = __commonJS({
       if (!mod) {
         mod = new WebAssembly.Module(llhttpWasmData || require_llhttp_wasm());
       }
-      return new WebAssembly.Instance(mod, {
-        env: {
-          /**
-           * @param {number} p
-           * @param {number} at
-           * @param {number} len
-           * @returns {number}
-           */
-          wasm_on_url: /* @__PURE__ */ __name((p, at, len) => {
-            return 0;
-          }, "wasm_on_url"),
-          /**
-           * @param {number} p
-           * @param {number} at
-           * @param {number} len
-           * @returns {number}
-           */
-          wasm_on_status: /* @__PURE__ */ __name((p, at, len) => {
-            assert(currentParser.ptr === p);
-            const start = at - currentBufferPtr + currentBufferRef.byteOffset;
-            return currentParser.onStatus(new FastBuffer(currentBufferRef.buffer, start, len));
-          }, "wasm_on_status"),
-          /**
-           * @param {number} p
-           * @returns {number}
-           */
-          wasm_on_message_begin: /* @__PURE__ */ __name((p) => {
-            assert(currentParser.ptr === p);
-            return currentParser.onMessageBegin();
-          }, "wasm_on_message_begin"),
-          /**
-           * @param {number} p
-           * @param {number} at
-           * @param {number} len
-           * @returns {number}
-           */
-          wasm_on_header_field: /* @__PURE__ */ __name((p, at, len) => {
-            assert(currentParser.ptr === p);
-            const start = at - currentBufferPtr + currentBufferRef.byteOffset;
-            return currentParser.onHeaderField(new FastBuffer(currentBufferRef.buffer, start, len));
-          }, "wasm_on_header_field"),
-          /**
-           * @param {number} p
-           * @param {number} at
-           * @param {number} len
-           * @returns {number}
-           */
-          wasm_on_header_value: /* @__PURE__ */ __name((p, at, len) => {
-            assert(currentParser.ptr === p);
-            const start = at - currentBufferPtr + currentBufferRef.byteOffset;
-            return currentParser.onHeaderValue(new FastBuffer(currentBufferRef.buffer, start, len));
-          }, "wasm_on_header_value"),
-          /**
-           * @param {number} p
-           * @param {number} statusCode
-           * @param {0|1} upgrade
-           * @param {0|1} shouldKeepAlive
-           * @returns {number}
-           */
-          wasm_on_headers_complete: /* @__PURE__ */ __name((p, statusCode, upgrade, shouldKeepAlive) => {
-            assert(currentParser.ptr === p);
-            return currentParser.onHeadersComplete(statusCode, upgrade === 1, shouldKeepAlive === 1);
-          }, "wasm_on_headers_complete"),
-          /**
-           * @param {number} p
-           * @param {number} at
-           * @param {number} len
-           * @returns {number}
-           */
-          wasm_on_body: /* @__PURE__ */ __name((p, at, len) => {
-            assert(currentParser.ptr === p);
-            const start = at - currentBufferPtr + currentBufferRef.byteOffset;
-            return currentParser.onBody(new FastBuffer(currentBufferRef.buffer, start, len));
-          }, "wasm_on_body"),
-          /**
-           * @param {number} p
-           * @returns {number}
-           */
-          wasm_on_message_complete: /* @__PURE__ */ __name((p) => {
-            assert(currentParser.ptr === p);
-            return currentParser.onMessageComplete();
-          }, "wasm_on_message_complete")
-        }
-      });
+      return new WebAssembly.Instance(mod, { env });
     }
     __name(lazyllhttp, "lazyllhttp");
     var llhttpInstance = null;

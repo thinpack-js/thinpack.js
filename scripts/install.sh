@@ -10,7 +10,7 @@
 #   THINPACK_INSTALL_DIR  where the command goes (default: ~/.local/bin)
 #   THINPACK_BASE_URL     download location with the release assets (default: the GitHub release)
 #   THINPACK_STATIC       1 forces the static Linux build; ignored on other platforms
-#   THINPACK_BACKEND      quickjs (default) or jsc
+#   THINPACK_BACKEND      quickjs (only supported backend)
 set -eu
 
 REPOSITORY="thinpack-js/thinpack.js"
@@ -52,17 +52,10 @@ platform() {
 # Linux prefers a runnable glibc archive, then the static musl archive. The release manifest
 # records the available builds and the glibc floor. THINPACK_STATIC=1 selects musl directly.
 backend=${THINPACK_BACKEND:-quickjs}
-case "${backend}" in
-    quickjs | jsc) ;;
-    *) fail "unknown THINPACK_BACKEND '${backend}'; expected quickjs or jsc" ;;
-esac
-platform=$(platform)
-if [ "${backend}" = jsc ]; then
-    case "${platform}" in
-        *-apple-darwin) ;;
-        *) fail "the JSC distribution uses the macOS system JavaScriptCore framework; it is available on macOS only" ;;
-    esac
+if [ "${backend}" != quickjs ]; then
+    fail "unknown THINPACK_BACKEND '${backend}'; expected quickjs"
 fi
+platform=$(platform)
 
 # The host's glibc version, or nothing when it has none: Alpine's musl reports itself, and a
 # host without `ldd` reports nothing. A floor an archive needs is not this: it is release data.
@@ -147,14 +140,10 @@ select_assets() {
         return
     fi
 
-    # Releases published before the manifest existed: their archive names carry a backend
-    # suffix, and this script still knows their layout. Say which facts are being used, since
-    # the floor is a constant here rather than a measurement.
+    # Releases published before the manifest existed: this script still knows their layout.
+    # Say which facts are being used, since the floor is a constant here rather than a
+    # measurement.
     printf 'install: no thinpack-release.toml in this release; using the layout and glibc floor it implies\n' >&2
-    case "${backend}" in
-        quickjs) suffix="" ;;
-        jsc) suffix="-jsc" ;;
-    esac
     case "${platform}" in
         *-unknown-linux)
             if [ "${THINPACK_STATIC:-}" = "1" ]; then
@@ -166,7 +155,7 @@ select_assets() {
         *) candidates="${platform}" ;;
     esac
     for candidate in ${candidates}; do
-        archive="thinpack-${version}${suffix}-${candidate}.tar.gz"
+        archive="thinpack-${version}-${candidate}.tar.gz"
         case "${candidate}" in
             *-gnu)
                 needs_glibc_2_39 || {

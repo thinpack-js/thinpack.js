@@ -3,16 +3,14 @@
 ## Direction
 
 Thinpack targets Node.js and exposes no public `Deno` global or Deno compatibility
-layer. Production still runs on `deno_core`/`v8x` while the runtime, loader and capability
-crates are migrated to the engine-neutral seam and native `rquickjs` backend. The target
-state, WebAssembly capability and phased removal plan live in
+layer. Production runs on the engine-neutral seam and the native `rquickjs` backend;
+the WebAssembly capability and migration notes live in
 [native-engine-migration.md](native-engine-migration.md).
 
 Constraints:
 
-- Only `rquickjs` (unmodified QuickJS-NG 0.18) is the production JavaScript backend at
-  cutover. No `deno_core`, `v8x`, `deno_v8`, `deno_error`, V8 or JSC production
-  dependency remains.
+- Only `rquickjs` (unmodified QuickJS-NG 0.18) is the production JavaScript backend.
+  No `deno_core`, `v8x`, `deno_v8`, `deno_error`, V8 or JSC production dependency remains.
 - QuickJS and WAMR are used **unmodified**; missing behavior is solved in Rust/JS or
   documented as a limitation rather than carried as C patches.
 - WebAssembly is an optional link-time capability (unmodified upstream WAMR), not linked
@@ -105,54 +103,38 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 - `OpError` and exceptions preserve additional string properties via
   `Symbol.for("errorAdditionalPropertyKeys")` and a `code` fallback.
 
-## Known gaps to close during production migration
+## Current status and known gaps
 
-- `thinpack-core`, `thinpack-loader`, `thinpack-rt`, `thinpack-node-internals` and all
-  capability crates still use `deno_core`/`v8x` extensions and V8 handles; production
-  `thinpack-rt` still links the old runtime until the cutover.
-- Loader integration: production ESM/CJS/`ModuleMap` resolution, `require(esm)`,
-  top-level-await lifetime policy, transitive module status, import attributes, loader
-  hooks thread and Node error stacks/codes need wiring to `ModuleLoader`/runtime APIs.
-- Async module loading is not supported by the current synchronous loader seam; host
-  hooks that need I/O use the loader thread bridge or run synchronously.
-- Production `ffi` currently wraps `deno_ffi`; it must be replaced or dropped before
-  removing `deno_core`. `sqlite`, `vm`, loader hook functions and `node-internals` UTF-8
-  ops contain direct V8/scope code requiring engine-neutral or backend-native designs.
+- The runtime, loader, worker, VM, FFI, SQLite and builtin crates are migrated to
+  `thinpack-engine`/`rquickjs`; `thinpack-ffi` uses `libffi` and `libloading` directly.
+- `node:http` and undici's client use a pure-JavaScript HTTP/1.1 parser; no WebAssembly
+  runtime is linked yet. The optional `thinpack-wasm` capability over unmodified WAMR
+  2.4.6 is the follow-up PR.
+- Async-local context is propagated in the JS layer around timers, microtasks, promise
+  handlers and explicit scopes because unmodified QuickJS-NG 0.18 lacks per-reaction
+  before/after promise hooks and job context hooks.
 - Worker/SAB: in-process SAB sharing works; cross-process SAB, broadcast delivery,
   WebAssembly.Module transfer and full structured-clone host object semantics are not
   implemented. MessagePort transfer depends on caller `deserializers`.
-- Timer compatibility is intentionally partial: no full Node `Timeout`/`Immediate` class,
-  numeric handle coercion/warnings, abort-signal wiring, ideal-cadence interval drift or
-  `AsyncLocalStorage` propagation; event loop phases are a simplified Tokio model rather
-  than libuv's full phase snapshot.
-- `core.loadExtScript` cannot resolve lazy `ext:` extension sources until the runtime
-  exposes extension lazy-source metadata to the backend.
-- Performance/size: `OpValue` copies buffer arguments/results across the seam; hot
-  buffer ops should eventually avoid extra copies. QuickJS/WAMR source must stay
-  unmodified, and bootstrap/facade JS is currently embedded uncompressed.
+- `core.loadExtScript` cannot resolve lazy `ext:` extension sources because
+  `thinpack-engine` does not expose lazy extension-source metadata to backends.
+- Performance/size: `OpValue` copies buffer arguments/results across the seam; QuickJS
+  and WAMR sources must stay unmodified, and unmodified QuickJS parses large lexical
+  scopes quadratically (the packed 50k-declaration startup fixture documents this).
 - Error/property capture: `ExceptionInfo` carries `name`/`message`/`stack`/`code`/
   `properties`; rejections without a JS object still use best-effort string conversion.
-- WebAssembly binding is not implemented yet: the `thinpack-wasm` wrapper, rquickjs
-  `WebAssembly` JS API, capability selection (`wasm`/http/fetch dependencies) and link-kit
-  optional inclusion are follow-up work in a separate PR.
 
 ## Migration phases (summary)
 
 Track detailed phase gates in [native-engine-migration.md](native-engine-migration.md):
 
-1. Engine seam production features (mostly landed: extension sources, structured
-   values, shared state, serde/buffers, core facade, module loader hooks, structured
-   clone/SAB).
-2. Migrate capability ops to `thinpack-ops` and remove direct `deno_error`/`deno_core`
-   usage from capability crates; replace direct V8/Rust glue in sqlite/vm/loader hooks/
-   node-internals.
-3. Move `thinpack-core`, `thinpack-loader`, `thinpack-rt` and builtins to the rquickjs
-   seam, including node/timer globals, module loading and `__thinpack.core`.
-4. Wire optional WASM capability (follow-up `thinpack-wasm` + rquickjs `WebAssembly`
-   binding) and verify llhttp/undici and Node compatibility.
-5. Cut over default runtime to rquickjs, delete `deno_core`/`v8x`/`deno_ffi`/V8/JSC
-   paths, update xtask/link-kit/licenses/CI/docs and validate packed + Node suites plus
-   warning-deny Rust 1.99.1 lint.
-
-Each phase gates on existing packed/module/Node compatibility suites plus
-`cargo xtask gen --check`, `cargo xtask lint`, and `cargo test --workspace`.
+1. Engine seam production features are landed: extension sources, structured values,
+   shared state, serde/buffers, core facade, module loader hooks, structured clone/SAB.
+2. Capability ops and `thinpack-ops` migration is landed, including FFI, SQLite, VM and
+   loader hooks; no `deno_core`/`deno_error`/`v8x` dependency remains.
+3. `thinpack-core`, `thinpack-loader`, `thinpack-rt` and builtins run on rquickjs with
+   node/timer globals, module loading and hidden `__thinpack.core`.
+4. Follow-up PR: wire optional WASM capability (`thinpack-wasm` + rquickjs
+   `WebAssembly` binding), capability selection and link-kit optional inclusion.
+5. Cutover/deletion is landed; keep packed + Node suites and `cargo xtask lint`
+   (warning-deny Rust 1.99.1) green.

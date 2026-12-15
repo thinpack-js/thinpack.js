@@ -46,15 +46,9 @@ jobs:
           - runner: macos-latest
             target: aarch64-apple-darwin
             backend: quickjs
-          - runner: macos-latest
-            target: aarch64-apple-darwin
-            backend: jsc
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             backend: quickjs
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            backend: jsc
           - runner: windows-2025
             target: x86_64-pc-windows-gnullvm
             backend: quickjs
@@ -186,11 +180,11 @@ jobs:
               archive = asset["archive"]
               assert pathlib.Path(archive).is_file(), f"{archive} is listed but not published"
               assert pathlib.Path(archive + ".sha256").is_file(), f"{archive} has no checksum"
-              assert asset["backend"] in {"quickjs", "jsc"}, asset
+              assert asset["backend"] == "quickjs", asset
               assert asset["target"].endswith("-linux-gnu") == ("min_glibc" in asset), asset
               listed.add(archive)
               combinations.add((asset["target"], asset["backend"]))
-          assert len(assets) == len(listed) == len(combinations) == 9, assets
+          assert len(assets) == len(listed) == len(combinations) == 7, assets
           shipped = {path.name for path in pathlib.Path(".").glob("*.tar.gz")}
           assert listed == shipped, f"listed {sorted(listed)}, published {sorted(shipped)}"
           print(f"{len(listed)} archives, one metadata table each")

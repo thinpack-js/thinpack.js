@@ -10,10 +10,6 @@ pub fn init() -> Extension {
             "node:thinpack/internal/llhttp",
             thinpack_js::js!("http/llhttp.js"),
         ),
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/llhttp-wasm",
-            thinpack_js::js!("http/vendor/llhttp-wasm.js"),
-        ),
     ];
 
     Extension {

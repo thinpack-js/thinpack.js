@@ -10,8 +10,6 @@ mod kit;
 
 mod lint;
 
-mod llhttp;
-
 mod measure;
 
 mod size;
@@ -24,7 +22,7 @@ const USAGE: &str = "\
 Usage: cargo xtask gen [--check]
        cargo xtask lint
        cargo xtask size <executable>...
-       cargo xtask dist [--backend <quickjs|jsc>] [--target <triple>] [--out <dir>]
+       cargo xtask dist [--backend quickjs] [--target <triple>] [--out <dir>]
        cargo xtask apps [--only <name,...>] [--baseline <path>] [--write-baseline]
                         [--summary <path>] [--dist <unpacked-release-directory>]";
 

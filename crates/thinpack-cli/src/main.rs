@@ -12,13 +12,13 @@ mod templates;
 
 const USAGE: &str = "\
 Usage: thinpack pack <entry.js> [-o <output>]
-                      [--backend <quickjs|jsc>]
+                      [--backend quickjs]
                       [--asset <key>=<path>]... [--with <module[,module...]>]...
                       [--without <module[,module...]>]... [--allow-missing <package[,package...]>]...
                       [--conditions <name[,name...]>]... [--compression <fast|balanced|max>]
                       [--include <path>]... [--strict] [--list-capabilities]
        thinpack run <entry.js>
-                     [--backend <quickjs|jsc>]
+                     [--backend quickjs]
                      [--with <module[,module...]>]... [--without <module[,module...]>]...
                      [--conditions <name[,name...]>]... [--strict] [-- <args>...]
        thinpack warm-cache <packed-executable>
@@ -30,8 +30,7 @@ Packs the entry's module graph and the needed built-ins into a single executable
 `thinpack run` executes an entry directly. `thinpack warm-cache` pre-compiles a
 packed executable's modules without running its app code. Thinpack finds its
 link kit beside the installed executable.
-`jsc` is the macOS system JavaScriptCore framework and
-has no bundled engine. Assets are exposed through node:sea;
+Assets are exposed through node:sea;
 `--list-capabilities` prints the derived capability set and exits. `--include` packs
 additional files (data, declarations) and analyzes them when they are JavaScript;
 its paths are relative to the project root (the entry's nearest package.json).

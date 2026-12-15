@@ -3,21 +3,16 @@
 This file records observable differences from Node.js and points to the
 implementations that account for them.
 
-## Backends
+## Engine
 
-- The `jsc` backend uses the macOS system `JavaScriptCore.framework`.
-  Its ES module support is a source rewriter aimed at flattened bundles
-  (`crates/thinpack-jsc-rewrite` in the `thinpack-js/v8x` fork);
-  packed apps keep their file boundaries, so live bindings, cycles and namespace edge cases can
-  differ from QuickJS. A missing named export evaluates as `undefined`
-  instead of failing instantiation, and Apple's framework does not parse import attributes
-  (`import ... assert { ... }`).
-- That backend cannot create a `SharedArrayBuffer` over a transferred backing store through
-  JSC's public C API, and v8x's serializer copies shared bytes into an ordinary `ArrayBuffer`.
-  `SharedArrayBuffer` and `Atomics` work within one isolate, but a cross-isolate worker message
-  does not share the buffer: the receiver gets a copy, and `Atomics.wait` on it throws. This is
-  a v8x limitation; the shared-store tests are skipped there
-  (`crates/thinpack-core/tests/sab_store.rs`).
+- The runtime uses unmodified QuickJS-NG 0.18 through `rquickjs`. `WebAssembly` is not
+  available in this build; the optional unmodified WAMR capability is deferred to a
+  follow-up PR. `node:http` and undici's client therefore use the pure-JavaScript
+  HTTP/1.1 parser (`crates/node/builtins/src/http/llhttp.js`).
+- Upstream QuickJS resolves function-scope declarations quadratically during parsing;
+  a function with 50,000 `const` declarations takes about 5 seconds to compile in a
+  debug build (`crates/thinpack-rt/tests/packed.rs` keeps the fixture with a relaxed
+  startup limit).
 
 ## TypeScript
 
@@ -62,10 +57,6 @@ implementations that account for them.
   `AsyncResource.emitDestroy()` before it returns, and timers/immediates before
   their queued microtasks. Node defers them to a later tick; the runtime has no
   deferred destroy queue (`crates/thinpack-node-internals/src/async_hooks.js`).
-- The JSC backend exposes no promise hooks and does not preserve the async
-  context across promise continuations, so `AsyncLocalStorage` does not follow
-  promises there; the local async-local case is skipped on JSC
-  (`thinpack-js/v8x`, `src/jsc/isolate.rs`).
 
 ## HTTP
 
@@ -162,7 +153,7 @@ implementations that account for them.
   than Linux and macOS, `rss` is the high-water mark from `getrusage`
   (`crates/node/process/src/ops.rs`).
 - `v8.getHeapStatistics()` returns real usage where the engine reports it, but
-  `heap_size_limit` stays zero: neither engine backend exposes a limit
+  `heap_size_limit` stays zero: QuickJS does not expose a limit
   (`crates/node/builtins/src/v8/v8.js`).
 - `os.getPriority`/`os.setPriority` throw `ERR_NOT_IMPLEMENTED`; a real
   implementation needs the platform priority mapping plus
@@ -252,10 +243,3 @@ implementations that account for them.
   `produceCachedData` and `importModuleDynamically` are accepted and ignored: a
   dynamic `import()` inside the compiled function has no host callback
   (`crates/node/vm/src/ops.rs`).
-- On the JSC backend `vm.compileFunction` also accepts but ignores
-  `contextExtensions`, `lineOffset` and `columnOffset`: the pinned v8x port's
-  `ScriptCompiler::CompileFunction` drops the extension objects, and its
-  `ScriptOrigin` keeps no line or column offset (`src/jsc/module.rs` in the
-  `thinpack-js/v8x` fork). QuickJS implements them; the packed option
-  fixture is gated off on JSC until its port does
-  (`crates/thinpack-rt/tests/packed.rs`).

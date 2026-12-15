@@ -65,7 +65,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
 
       # The lint gate is platform-independent and runs once; this job covers the
-      # platform-specific build (WAMR/QuickJS on macOS) and unit tests.
+      # platform-specific build (QuickJS on macOS) and unit tests.
       # The npm-based acceptance fixtures under tests/ are not part of CI:
       # they download target packages and are run manually.
       #
@@ -79,8 +79,8 @@ jobs:
   # for a job that never starts. macOS runs on main, on dispatch, and on a PR
   # labelled `macos`; the Linux job covers the rest of the suite.
   #
-  # The default-feature suite, JSC suite and JSC release kit use distinct build
-  # configurations. Separate jobs keep their caches warm and run in parallel.
+  # The default-feature suite and release kit use distinct build configurations;
+  # separate jobs keep their caches warm and run in parallel.
   test-macos:
     name: Test (macos-latest)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
@@ -91,43 +91,6 @@ jobs:
       - uses: ./.github/actions/setup-rust
 
       - run: cargo test --workspace -- --test-threads 8
-
-  test-macos-jsc:
-    name: Test (macos-latest, jsc)
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-rust
-
-      # `cargo xtask lint` covers this locally on macOS; the job lints the two
-      # crates that carry backend-specific code so the whole gate need not run twice.
-      - run: cargo clippy -p thinpack-core --all-targets --no-default-features --features backend-jsc
-      - run: cargo clippy -p thinpack-rt --all-targets --no-default-features --features backend-jsc,node-all
-
-      - run: cargo test -p thinpack-core --no-default-features --features backend-jsc
-
-      - run: cargo test -p thinpack-rt --no-default-features --features backend-jsc,node-all -- --test-threads 8
-
-  dist-macos-jsc:
-    name: Dist (macos-latest, jsc)
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      # Cross-compiling the second Apple target can require crates absent from the host cache.
-      - uses: ./.github/actions/setup-rust
-        with:
-          registry-index: 'false'
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - run: cargo xtask dist --backend jsc
-      - run: python scripts/link-kit/verify-release.py dist/*.tar.gz
 
   windows-tools:
     name: Host tools (windows-latest)

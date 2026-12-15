@@ -618,6 +618,7 @@ ignore = "the buffer binding does not implement bindingStringLengthUtf8"
 
 [tests."parallel/test-buffer-swap-fast.js"]
 module = "buffer"
+ignore = "uses V8 natives syntax to query fast API optimization counters"
 
 [tests."parallel/test-buffer-swap.js"]
 module = "buffer"

@@ -36,7 +36,7 @@ python3 scripts/link-kit/verify-release.py dist/*.tar.gz
 ```
 
 On the matching macOS or musl build host, use
-`cargo xtask dist --target <triple> --backend <engine> --out dist`. The musl jobs use the
+`cargo xtask dist --target <triple> --backend quickjs --out dist`. The musl jobs use the
 checksum-pinned toolchain from Release. Link kit builds read the Rust channel
 from `rust-toolchain.toml`. The macOS kit builder derives dylib interfaces from
 the native seed and keeps Apple SDK files out of the archive.

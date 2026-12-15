@@ -185,7 +185,7 @@ def record(row, sample, measured):
 def run_suite(timer, node, cli, app, scratch, names, runs, warmups, pack_runs):
     binary = scratch / "packed"
     env = {"PATH": os.defpath, "HOME": str(scratch), "LANG": "C.UTF-8", "TZ": "UTC",
-           "THINPACK_CACHE": str(scratch / "runtime-cache"), "V82JSC_NO_BC_CACHE": "1",
+           "THINPACK_CACHE": str(scratch / "runtime-cache"), "THINPACK_NO_BC_CACHE": "1",
            "NODE_DISABLE_COMPILE_CACHE": "1"}
     cases = {}
     for index, name in enumerate(names):

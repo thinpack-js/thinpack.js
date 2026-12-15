@@ -311,11 +311,23 @@
       this.#enable();
       const previousContext = core.getAsyncContext();
       core.setAsyncContext(enterStore(previousContext, this.#id, store));
+      let result;
       try {
-        return Reflect.apply(callback, undefined, args);
-      } finally {
+        result = Reflect.apply(callback, undefined, args);
+      } catch (error) {
+        core.setAsyncContext(previousContext);
+        throw error;
+      }
+      const isThenable = result !== null &&
+        (typeof result === "object" || typeof result === "function") &&
+        typeof result.then === "function";
+      if (isThenable) {
+        const restore = () => core.setAsyncContext(previousContext);
+        core.rawPromiseThen(Promise.resolve(result), restore, restore);
+      } else {
         core.setAsyncContext(previousContext);
       }
+      return result;
     }
 
     exit(callback, ...args) {

@@ -442,7 +442,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
                 .next_timer_deadline(&mut self.runtime)
                 .map_err(CoreError::Backend)?;
             let wait = WaitForEvent {
-                next_op: active_promises.then(|| Rc::clone(&self.state)),
+                // Poll pending op futures even when their promises are unrefed: a refed
+                // timer may keep the loop alive while an unrefed watcher still delivers
+                // work. Liveness is decided by `active_promises`/`active_timers` above.
+                next_op: Some(Rc::clone(&self.state)),
                 timer: deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into()))),
             };
             match wait.await {

@@ -1225,7 +1225,7 @@ function rejectWithReason(signal, reject) {
 async function raceWithSignal(opPromise, signal) {
   if (!signal) return opPromise;
   const { promise: abortPromise, reject } = PromiseWithResolvers();
-  // `using` would be clearer, but the system JavaScriptCore framework does not
+  // `using` would be clearer, but the runtime does not
   // parse explicit resource management; dispose the listener explicitly.
   const abortListener = EventEmitter.addAbortListener(
     signal, rejectWithReason(signal, reject));

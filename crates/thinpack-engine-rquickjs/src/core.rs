@@ -645,6 +645,7 @@ const CORE_FACADE: &str = r#"
   hidden(core, "realmDestroy", engineCore.realmDestroy);
   hidden(core, "realmRun", engineCore.realmRun);
   hidden(core, "realmCompileFunction", engineCore.realmCompileFunction);
+  hidden(core, "normalizeModuleLinkError", engineCore.normalizeModuleLinkError);
   hidden(core, "registerErrorClass", engineCore.registerErrorClass);
   hidden(core, "reportUnhandledException", (error) =>
     engineCore.coreReportUnhandledException(error));
@@ -691,12 +692,17 @@ const CORE_FACADE: &str = r#"
   };
 
   const nativeQueueMicrotask = globalThis.queueMicrotask;
+  const rawPromiseThen = PromiseCtor.prototype.then;
   if (typeof nativeQueueMicrotask === "function") {
+    hidden(core, "rawQueueMicrotask", (callback) => nativeQueueMicrotask(callback));
     globalThis.queueMicrotask = (callback) => {
       if (typeof callback !== "function") {
         throw new TypeErrorCtor("expected a function");
       }
+      const context = asyncContext;
       return nativeQueueMicrotask(() => {
+        const previous = asyncContext;
+        asyncContext = context;
         try {
           callback();
         } catch (error) {
@@ -706,10 +712,43 @@ const CORE_FACADE: &str = r#"
             return;
           }
           throw error;
+        } finally {
+          asyncContext = previous;
         }
       });
     };
   }
+
+  const normalizePromiseError = (error) => {
+    if (error !== null && typeof error === "object" &&
+        typeof error.message === "string" &&
+        error.message.startsWith("Could not find export '")) {
+      engineCore.normalizeModuleLinkError(error);
+    }
+    return error;
+  };
+  const wrapPromiseHandler = (handler, context, rejection) => {
+    if (typeof handler !== "function") return handler;
+    return function (...args) {
+      if (rejection && args.length > 0) args[0] = normalizePromiseError(args[0]);
+      const previous = asyncContext;
+      asyncContext = context;
+      try {
+        return Reflect.apply(handler, this, args);
+      } finally {
+        asyncContext = previous;
+      }
+    };
+  };
+  hidden(core, "rawPromiseThen", (promise, onFulfilled, onRejected) =>
+    Reflect.apply(rawPromiseThen, promise, [onFulfilled, onRejected]));
+  PromiseCtor.prototype.then = function (onFulfilled, onRejected) {
+    const context = asyncContext;
+    return Reflect.apply(rawPromiseThen, this, [
+      wrapPromiseHandler(onFulfilled, context, false),
+      wrapPromiseHandler(onRejected, context, true),
+    ]);
+  };
 
   hidden(thinpack, "core", core);
   Object.freeze(core);
@@ -801,6 +840,15 @@ pub(crate) fn install_core_facade<'js>(
         "coreReportUnhandledException",
         report_unhandled_exception_function(ctx)?,
     )?;
+    {
+        let modules = Rc::clone(registered.modules());
+        helpers.set(
+            "normalizeModuleLinkError",
+            Function::new(ctx.clone(), move |error: Value<'js>| {
+                crate::rewrite_link_error_value(&modules, &error);
+            })?,
+        )?;
+    }
     helpers.set(
         "getOwnNonIndexProperties",
         get_own_non_index_properties_function(ctx)?,
@@ -1181,7 +1229,7 @@ fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
             let mut index = 0_usize;
             for key in object.own_keys::<rquickjs::String<'js>>(filter) {
                 let key = key?;
-                let text = key.to_string_lossy()?;
+                let text = crate::js_string_to_rust(&key)?;
                 if is_array_index(&text) {
                     continue;
                 }
@@ -1393,7 +1441,7 @@ fn realm_compile_function<'js>(
             let column_offset = offsets.get::<i32>(1).unwrap_or(0).max(0);
             let mut parameter_names = Vec::with_capacity(params.len());
             for parameter in params.iter::<rquickjs::String<'js>>() {
-                parameter_names.push(parameter?.to_string_lossy()?);
+                parameter_names.push(crate::js_string_to_rust(&parameter?)?);
             }
             let extension_values = extensions
                 .iter::<Value<'js>>()

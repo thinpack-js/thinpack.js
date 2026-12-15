@@ -145,9 +145,6 @@ fn generate(check: bool) -> Result<(), String> {
             stale.push((*name).to_owned());
         }
     }
-    if let Some(name) = crate::llhttp::sync(check)? {
-        stale.push(name);
-    }
 
     if stale.is_empty() {
         return Ok(());

@@ -1,5 +1,14 @@
 # Native engine migration: remove `deno_core`/`v8x` and add optional WebAssembly
 
+## Status
+
+The rquickjs cutover is landed in this branch: `deno_core`, `v8x`, `deno_ffi` and
+`deno_error` are gone from the workspace, production crates use `thinpack-engine`/
+`thinpack-engine-rquickjs`, and `node:http`/fetch use a pure-JavaScript HTTP parser until
+the optional WebAssembly follow-up crate lands. The sections below retain the migration
+scope, design constraints and WASM decision; the dependency inventory is the initial
+migration snapshot rather than a current tree count.
+
 ## Goal
 
 Make the rquickjs engine the only production JavaScript backend in this branch, with:
@@ -10,12 +19,12 @@ Make the rquickjs engine the only production JavaScript backend in this branch, 
   runtime;
 - AOT compilation is explicitly **out of scope for now**.
 
-This is a runtime replacement, not a dependency edit: the current production crates use
+This was a runtime replacement, not a dependency edit: the starting production crates used
 `deno_core`'s V8-shaped extension/op/module/worker APIs directly.
 
-## Current dependency inventory
+## Initial dependency inventory
 
-After removing `thinpack-engine-legacy`, the new engine crates
+The engine crates
 (`thinpack-engine`, `thinpack-engine-rquickjs`, `thinpack-engine-contract`,
 `thinpack-ops`, `thinpack-ops-macros`) have no `deno_core`/`v8x` dependency. The
 remaining production surface is:
