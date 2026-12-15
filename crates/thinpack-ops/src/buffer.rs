@@ -9,8 +9,14 @@ use thinpack_engine::{OpError, OpValue};
 use crate::convert::{FromOpValue, IntoOpValue};
 
 /// Owned byte buffer passed to `#[buffer] JsBuffer` arguments and returned as `Uint8Array`.
+///
+/// Serializing uses `serialize_bytes` and deserializing accepts byte payloads and byte
+/// sequences, so JavaScript observes a `Uint8Array` rather than an array of numbers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct JsBuffer(Vec<u8>);
+
+/// Alias for [`JsBuffer`] used by structured serde payloads.
+pub type ToJsBuffer = JsBuffer;
 
 impl JsBuffer {
     /// Returns a copy of the buffer contents.
@@ -46,6 +52,12 @@ impl From<Vec<u8>> for JsBuffer {
     }
 }
 
+impl From<&[u8]> for JsBuffer {
+    fn from(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+}
+
 impl From<JsBuffer> for Vec<u8> {
     fn from(buffer: JsBuffer) -> Self {
         buffer.0
@@ -67,60 +79,7 @@ impl IntoOpValue for JsBuffer {
     }
 }
 
-/// Byte buffer wrapper whose serde representation is binary `OpValue::Bytes`.
-///
-/// Serializing uses `serialize_bytes` (and deserializing accepts byte payloads), so
-/// JavaScript observes a `Uint8Array` rather than an array of numbers.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ToJsBuffer(Vec<u8>);
-
-impl ToJsBuffer {
-    /// Returns a copy of the buffer contents.
-    #[must_use]
-    pub fn to_vec(&self) -> Vec<u8> {
-        self.0.clone()
-    }
-
-    /// Consumes the wrapper and returns the underlying bytes.
-    #[must_use]
-    pub fn into_vec(self) -> Vec<u8> {
-        self.0
-    }
-}
-
-impl Deref for ToJsBuffer {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<[u8]> for ToJsBuffer {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl From<Vec<u8>> for ToJsBuffer {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-}
-
-impl From<&[u8]> for ToJsBuffer {
-    fn from(bytes: &[u8]) -> Self {
-        Self(bytes.to_vec())
-    }
-}
-
-impl From<ToJsBuffer> for Vec<u8> {
-    fn from(buffer: ToJsBuffer) -> Self {
-        buffer.0
-    }
-}
-
-impl Serialize for ToJsBuffer {
+impl Serialize for JsBuffer {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -129,19 +88,19 @@ impl Serialize for ToJsBuffer {
     }
 }
 
-impl<'de> Deserialize<'de> for ToJsBuffer {
+impl<'de> Deserialize<'de> for JsBuffer {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_byte_buf(ToJsBufferVisitor)
+        deserializer.deserialize_byte_buf(BufferVisitor)
     }
 }
 
-struct ToJsBufferVisitor;
+struct BufferVisitor;
 
-impl<'de> Visitor<'de> for ToJsBufferVisitor {
-    type Value = ToJsBuffer;
+impl<'de> Visitor<'de> for BufferVisitor {
+    type Value = JsBuffer;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a byte buffer")
@@ -151,14 +110,14 @@ impl<'de> Visitor<'de> for ToJsBufferVisitor {
     where
         E: de::Error,
     {
-        Ok(ToJsBuffer(value.to_vec()))
+        Ok(JsBuffer(value.to_vec()))
     }
 
     fn visit_byte_buf<E>(self, value: Vec<u8>) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(ToJsBuffer(value))
+        Ok(JsBuffer(value))
     }
 
     fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
@@ -169,6 +128,6 @@ impl<'de> Visitor<'de> for ToJsBufferVisitor {
         while let Some(byte) = sequence.next_element::<u8>()? {
             bytes.push(byte);
         }
-        Ok(ToJsBuffer(bytes))
+        Ok(JsBuffer(bytes))
     }
 }

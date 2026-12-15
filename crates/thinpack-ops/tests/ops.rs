@@ -1174,3 +1174,31 @@ fn serde_bridge_supports_tagged_flattened_maps_external_enums_and_large_ints() {
     );
     assert_eq!(from_serde::<()>(&OpValue::Void).expect("unit"), ());
 }
+
+#[test]
+fn serde_bridge_map_serializer_keeps_order_and_overwrites_duplicate_keys() {
+    struct DuplicateKeys;
+
+    impl Serialize for DuplicateKeys {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: thinpack_ops::serde::Serializer,
+        {
+            use thinpack_ops::serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(4))?;
+            map.serialize_entry("first", &1_u32)?;
+            map.serialize_entry("second", &2_u32)?;
+            map.serialize_entry("first", &3_u32)?;
+            map.serialize_entry("second", &4_u32)?;
+            map.end()
+        }
+    }
+
+    assert_eq!(
+        to_serde(&DuplicateKeys).expect("duplicate keys"),
+        OpValue::Object(vec![
+            ("first".into(), OpValue::Number(3.0)),
+            ("second".into(), OpValue::Number(4.0)),
+        ])
+    );
+}

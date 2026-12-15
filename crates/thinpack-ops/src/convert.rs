@@ -2,9 +2,41 @@
 use std::fmt;
 use thinpack_engine::{OpError, OpValue};
 const MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
-const MIN_SAFE_INTEGER: i128 = -9_007_199_254_740_991;
-const MAX_SAFE_F64: f64 = 9_007_199_254_740_991.0;
-const MIN_SAFE_F64: f64 = -9_007_199_254_740_991.0;
+const MIN_SAFE_INTEGER: i128 = -MAX_SAFE_INTEGER;
+pub(crate) const MAX_SAFE_F64: f64 = 9_007_199_254_740_991.0;
+pub(crate) const MIN_SAFE_F64: f64 = -MAX_SAFE_F64;
+
+/// Parses an exact JavaScript safe integer from an `f64`.
+pub(crate) fn parse_safe_integer(number: f64) -> Option<i64> {
+    if !number.is_finite()
+        || number.fract() != 0.0
+        || !(MIN_SAFE_F64..=MAX_SAFE_F64).contains(&number)
+    {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "value is within the safe integer range"
+    )]
+    Some(number as i64)
+}
+
+/// Converts an integer into an exact `f64` when it is within JavaScript's safe range.
+pub(crate) fn safe_i128_to_f64(value: i128) -> Option<f64> {
+    if !(MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "value is within the exact JavaScript safe integer range"
+    )]
+    Some(value as f64)
+}
+
+/// Converts an unsigned integer into an exact `f64` when it is within JavaScript's safe range.
+pub(crate) fn safe_u128_to_f64(value: u128) -> Option<f64> {
+    safe_i128_to_f64(i128::try_from(value).ok()?)
+}
 
 /// Converts an op error into an [`OpError`] for a fallible `Result` return.
 ///
@@ -69,12 +101,7 @@ fn number_to_i64(value: &OpValue) -> Result<i64, OpError> {
     if !number.is_finite() || number.fract() != 0.0 {
         return Err(type_error("integer"));
     }
-    if !(MIN_SAFE_F64..=MAX_SAFE_F64).contains(&number) {
-        return Err(range_error("number out of safe integer range"));
-    }
-    #[expect(clippy::cast_possible_truncation, reason = "safe range checked")]
-    let integer = number as i64;
-    Ok(integer)
+    parse_safe_integer(number).ok_or_else(|| range_error("number out of safe integer range"))
 }
 
 macro_rules! impl_ints {
@@ -90,14 +117,12 @@ macro_rules! impl_ints {
             fn into_op_value(self) -> Result<OpValue, OpError> {
                 let wide = i128::try_from(self)
                     .map_err(|_| range_error(concat!("integer out of range for ", $name)))?;
-                if !(MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&wide) {
-                    return Err(range_error(concat!(
+                let number = safe_i128_to_f64(wide).ok_or_else(|| {
+                    range_error(concat!(
                         $name,
                         " value is outside the JavaScript safe integer range"
-                    )));
-                }
-                #[expect(clippy::cast_precision_loss, reason = "safe range checked")]
-                let number = wide as f64;
+                    ))
+                })?;
                 Ok(OpValue::Number(number))
             }
         }
