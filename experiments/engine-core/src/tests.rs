@@ -1,22 +1,53 @@
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::{
-    CoreError, DispatchError, EngineBackend, Extension, InstalledOp, LoopExit, OpDecl, OpError,
-    OpFuture, OpId, OpMode, OpOutcome, OpValue, PromiseId, RuntimeCore, Turn,
+    CoreError, DispatchError, EngineBackend, EngineError, ExceptionInfo, Extension, InstalledOp,
+    LoopExit, OpDecl, OpError, OpFuture, OpId, OpMode, OpOutcome, OpValue, PromiseId, RuntimeCore,
+    Turn,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MockError(&'static str);
+struct MockError {
+    message: &'static str,
+    exception: Option<ExceptionInfo>,
+}
+
+impl MockError {
+    fn new(message: &'static str) -> Self {
+        Self {
+            message,
+            exception: None,
+        }
+    }
+
+    fn with_exception(exception: ExceptionInfo) -> Self {
+        Self {
+            message: "structured backend error",
+            exception: Some(exception),
+        }
+    }
+}
 
 impl fmt::Display for MockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        match &self.exception {
+            Some(exception) => write!(f, "{exception}"),
+            None => f.write_str(self.message),
+        }
     }
 }
 
 impl std::error::Error for MockError {}
+
+impl EngineError for MockError {
+    fn exception(&self) -> Option<&ExceptionInfo> {
+        self.exception.as_ref()
+    }
+}
 
 #[derive(Debug)]
 struct MockRuntime {
@@ -31,6 +62,7 @@ struct MockRuntime {
     callback_dispatch: VecDeque<(String, Vec<OpValue>)>,
     callback_outcomes: Vec<Result<OpOutcome, DispatchError>>,
     resolutions_seen_after_callback: Vec<usize>,
+    unhandled_rejections: Vec<ExceptionInfo>,
 }
 
 impl Default for MockRuntime {
@@ -47,6 +79,7 @@ impl Default for MockRuntime {
             callback_dispatch: VecDeque::new(),
             callback_outcomes: Vec::new(),
             resolutions_seen_after_callback: Vec::new(),
+            unhandled_rejections: Vec::new(),
         }
     }
 }
@@ -130,6 +163,13 @@ impl EngineBackend for MockBackend {
         }
         Ok(drained)
     }
+
+    fn unhandled_rejections(
+        &mut self,
+        runtime: &mut Self::Runtime,
+    ) -> Result<Vec<ExceptionInfo>, Self::Error> {
+        Ok(runtime.unhandled_rejections.clone())
+    }
 }
 
 fn test_core() -> RuntimeCore<MockBackend> {
@@ -174,6 +214,38 @@ fn delayed_value(_args: Vec<OpValue>) -> OpFuture {
 
 fn never_value(_args: Vec<OpValue>) -> OpFuture {
     Box::pin(async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        OpValue::Void
+    })
+}
+
+thread_local! {
+    static DROP_FLAG: RefCell<Option<Rc<Cell<bool>>>> = const { RefCell::new(None) };
+}
+
+struct DropGuard(Rc<Cell<bool>>);
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+
+fn install_drop_flag() -> Rc<Cell<bool>> {
+    let flag = Rc::new(Cell::new(false));
+    DROP_FLAG.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&flag)));
+    flag
+}
+
+fn guarded_never(_args: Vec<OpValue>) -> OpFuture {
+    let flag = DROP_FLAG.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .expect("drop flag must be installed before invoking guarded_never")
+    });
+    let guard = DropGuard(flag);
+    Box::pin(async move {
+        let _guard = guard;
         tokio::time::sleep(Duration::from_secs(60)).await;
         OpValue::Void
     })
@@ -228,13 +300,41 @@ fn evaluates_scripts_and_surfaces_backend_errors() {
         OpValue::Text("ok".into())
     );
 
-    core.runtime_mut().eval_error = Some(MockError("eval failed"));
+    core.runtime_mut().eval_error = Some(MockError::new("eval failed"));
     let error = core.evaluate("throw").unwrap_err();
     assert!(matches!(
         error,
-        CoreError::Backend(MockError("eval failed"))
+        CoreError::Backend(MockError {
+            message: "eval failed",
+            exception: None,
+        })
     ));
     assert_eq!(core.runtime().evaluated, ["1 + 1", "throw"]);
+}
+
+#[test]
+fn exposes_structured_backend_exceptions_and_unhandled_rejections() {
+    let mut core = test_core();
+    let exception = ExceptionInfo::new("RangeError", "out of range", Some("at demo:1:1".into()));
+    core.runtime_mut().eval_error = Some(MockError::with_exception(exception.clone()));
+
+    let error = core
+        .evaluate("throw new RangeError('out of range')")
+        .unwrap_err();
+    assert_eq!(error.exception(), Some(&exception));
+    assert_eq!(
+        error.to_string(),
+        format!("engine backend error: {exception}")
+    );
+
+    core.runtime_mut().eval_error = Some(MockError::new("plain"));
+    assert_eq!(core.evaluate("throw 1").unwrap_err().exception(), None);
+
+    core.runtime_mut().unhandled_rejections = vec![exception.clone()];
+    assert_eq!(
+        core.unhandled_rejections().expect("snapshot"),
+        vec![exception]
+    );
 }
 
 #[tokio::test]
@@ -448,4 +548,155 @@ async fn flushes_eager_dispatch_after_job_drain() {
         vec![(PromiseId(0), OpValue::Text("ready".to_owned()))]
     );
     assert_eq!(core.turn().await.expect("idle turn"), Turn::Idle);
+}
+
+#[tokio::test]
+async fn tracks_host_promise_results_without_leaking_js_results() {
+    let mut core = test_core();
+    let extension = Extension::new("ops")
+        .op(OpDecl::async_op("ready_value", ready_value))
+        .op(OpDecl::async_op("fail", failing_op));
+    core.register_extension(extension).expect("registration");
+
+    let ready_id = core.op_id("ready_value").expect("ready_value");
+    let OpOutcome::Promise(ready_promise) = core.invoke(ready_id, Vec::new()).expect("invoke")
+    else {
+        panic!("async op must return a promise");
+    };
+    assert_eq!(
+        core.take_promise_result(ready_promise),
+        Some(Ok(OpValue::Text("ready".into())))
+    );
+    assert_eq!(core.take_promise_result(ready_promise), None);
+    assert!(matches!(
+        core.cancel_promise(ready_promise),
+        Err(CoreError::UnknownPromise(id)) if id == ready_promise
+    ));
+
+    let fail_id = core.op_id("fail").expect("fail");
+    let OpOutcome::Promise(fail_promise) = core.invoke(fail_id, Vec::new()).expect("invoke") else {
+        panic!("async op must return a promise");
+    };
+    assert_eq!(core.take_promise_result(fail_promise), None);
+    assert_eq!(core.run_until_idle().await.expect("loop"), LoopExit::Idle);
+    assert_eq!(
+        core.take_promise_result(fail_promise),
+        Some(Err(OpError::named("TypeError", "boom")))
+    );
+    assert_eq!(
+        core.runtime().rejections,
+        vec![(fail_promise, OpError::named("TypeError", "boom"))]
+    );
+
+    core.runtime_mut()
+        .callback_dispatch
+        .push_back(("ready_value".to_owned(), Vec::new()));
+    assert_eq!(
+        core.evaluate("Deno.core.ops.ready_value()")
+            .expect("evaluation"),
+        OpValue::Void
+    );
+    let js_promise = match core.runtime().callback_outcomes.as_slice() {
+        [Ok(OpOutcome::Promise(id))] => *id,
+        other => panic!("unexpected callback outcomes: {other:?}"),
+    };
+    assert_eq!(core.take_promise_result(js_promise), None);
+    assert!(
+        core.runtime()
+            .resolutions
+            .contains(&(js_promise, OpValue::Text("ready".into())))
+    );
+}
+
+#[tokio::test]
+async fn cancels_pending_op_drops_future_and_keeps_siblings_alive() {
+    let mut core = test_core();
+    let extension = Extension::new("ops")
+        .op(OpDecl::async_op("guarded_never", guarded_never))
+        .op(OpDecl::async_op("delayed", delayed_value));
+    core.register_extension(extension).expect("registration");
+
+    let flag = install_drop_flag();
+    let guarded_id = core.op_id("guarded_never").expect("guarded_never");
+    let OpOutcome::Promise(canceled) = core.invoke(guarded_id, Vec::new()).expect("invoke") else {
+        panic!("async op must return a promise");
+    };
+    assert!(!flag.get());
+    assert_eq!(core.take_promise_result(canceled), None);
+
+    let delayed_id = core.op_id("delayed").expect("delayed");
+    let OpOutcome::Promise(sibling) = core.invoke(delayed_id, Vec::new()).expect("invoke") else {
+        panic!("async op must return a promise");
+    };
+
+    core.cancel_promise(canceled).expect("cancel");
+    assert!(
+        flag.get(),
+        "canceling must drop the driver future synchronously"
+    );
+    let abort = OpError::named("AbortError", "The operation was aborted");
+    assert_eq!(core.take_promise_result(canceled), Some(Err(abort.clone())));
+    assert_eq!(core.take_promise_result(canceled), None);
+    assert_eq!(core.runtime().rejections, vec![(canceled, abort)]);
+
+    assert!(matches!(
+        core.cancel_promise(canceled),
+        Err(CoreError::UnknownPromise(id)) if id == canceled
+    ));
+    assert!(matches!(
+        core.cancel_promise(PromiseId(99)),
+        Err(CoreError::UnknownPromise(id)) if id == PromiseId(99)
+    ));
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop must not wait for a canceled promise")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.take_promise_result(sibling),
+        Some(Ok(OpValue::Text("done".into())))
+    );
+    assert_eq!(core.take_promise_result(canceled), None);
+    assert_eq!(core.runtime().rejections.len(), 1);
+    assert_eq!(
+        core.runtime().resolutions,
+        vec![(sibling, OpValue::Text("done".into()))]
+    );
+}
+
+#[tokio::test]
+async fn cancels_js_promise_without_leaking_host_result() {
+    let mut core = test_core();
+    let extension = Extension::new("ops").op(OpDecl::async_op("never", never_value));
+    core.register_extension(extension).expect("registration");
+
+    core.runtime_mut()
+        .callback_dispatch
+        .push_back(("never".to_owned(), Vec::new()));
+    core.evaluate("Deno.core.ops.never()").expect("evaluation");
+    let js_promise = match core.runtime().callback_outcomes.as_slice() {
+        [Ok(OpOutcome::Promise(id))] => *id,
+        other => panic!("unexpected callback outcomes: {other:?}"),
+    };
+
+    core.cancel_promise(js_promise).expect("cancel");
+    assert_eq!(
+        core.runtime().rejections,
+        vec![(
+            js_promise,
+            OpError::named("AbortError", "The operation was aborted")
+        )]
+    );
+    assert_eq!(core.take_promise_result(js_promise), None);
+
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("canceled promise must not keep the loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert!(matches!(
+        core.cancel_promise(js_promise),
+        Err(CoreError::UnknownPromise(id)) if id == js_promise
+    ));
 }

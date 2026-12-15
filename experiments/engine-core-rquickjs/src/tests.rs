@@ -1,3 +1,5 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::Duration;
 
 use engine_core::{
@@ -93,6 +95,38 @@ fn delayed_value(_args: Vec<OpValue>) -> OpFuture {
 
 fn never_value(_args: Vec<OpValue>) -> OpFuture {
     Box::pin(async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        OpValue::Void
+    })
+}
+
+thread_local! {
+    static DROP_FLAG: RefCell<Option<Rc<Cell<bool>>>> = const { RefCell::new(None) };
+}
+
+struct DropGuard(Rc<Cell<bool>>);
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+
+fn install_drop_flag() -> Rc<Cell<bool>> {
+    let flag = Rc::new(Cell::new(false));
+    DROP_FLAG.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&flag)));
+    flag
+}
+
+fn guarded_never(_args: Vec<OpValue>) -> OpFuture {
+    let flag = DROP_FLAG.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .expect("drop flag must be installed before invoking guarded_never")
+    });
+    let guard = DropGuard(flag);
+    Box::pin(async move {
+        let _guard = guard;
         tokio::time::sleep(Duration::from_secs(60)).await;
         OpValue::Void
     })
@@ -299,16 +333,20 @@ async fn rejects_promises_and_surfaces_script_exceptions() {
         "true|RangeError|async boom"
     );
 
-    match core.evaluate("Deno.core.ops.fail_sync()").unwrap_err() {
+    let error = core.evaluate("Deno.core.ops.fail_sync()").unwrap_err();
+    let exception = error.exception().expect("structured exception");
+    assert_eq!(exception.name, "TypeError");
+    assert_eq!(exception.message, "bad sync");
+    assert!(
+        exception
+            .stack
+            .as_deref()
+            .is_some_and(|stack| !stack.is_empty())
+    );
+    match error {
         CoreError::Backend(RQuickJsError::JsException(exception)) => {
             assert_eq!(exception.name, "TypeError");
             assert_eq!(exception.message, "bad sync");
-            assert!(
-                exception
-                    .stack
-                    .as_deref()
-                    .is_some_and(|stack| !stack.is_empty())
-            );
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -444,4 +482,159 @@ async fn exit_request_terminates_loop_despite_refed_js_promise() {
         .expect("exit must not wait for a pending op")
         .expect("loop");
     assert_eq!(exit, LoopExit::Exit(7));
+}
+
+#[tokio::test]
+async fn observes_host_promise_settlements() {
+    let mut core = test_core(
+        Extension::new("async")
+            .op(OpDecl::async_op("delayed_add", delayed_add))
+            .op(OpDecl::async_op("failing", failing_async)),
+    );
+
+    let delayed = core.op_id("delayed_add").expect("delayed_add registered");
+    let OpOutcome::Promise(promise) = core
+        .invoke(delayed, vec![OpValue::Number(4.0), OpValue::Number(6.0)])
+        .expect("invoke")
+    else {
+        panic!("async op must return a promise");
+    };
+    assert_eq!(core.take_promise_result(promise), None);
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.take_promise_result(promise),
+        Some(Ok(OpValue::Number(10.0)))
+    );
+    assert_eq!(core.take_promise_result(promise), None);
+
+    let failing = core.op_id("failing").expect("failing registered");
+    let OpOutcome::Promise(fail_promise) = core.invoke(failing, Vec::new()).expect("invoke") else {
+        panic!("async op must return a promise");
+    };
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.take_promise_result(fail_promise),
+        Some(Err(OpError::named("RangeError", "async boom")))
+    );
+    assert!(matches!(
+        core.cancel_promise(fail_promise),
+        Err(CoreError::UnknownPromise(id)) if id == fail_promise
+    ));
+}
+
+#[tokio::test]
+async fn cancels_host_promise_drops_future_and_rejects_through_backend() {
+    let mut core =
+        test_core(Extension::new("slow").op(OpDecl::async_op("guarded_never", guarded_never)));
+    let guarded = core
+        .op_id("guarded_never")
+        .expect("guarded_never registered");
+    let flag = install_drop_flag();
+    let OpOutcome::Promise(promise) = core.invoke(guarded, Vec::new()).expect("invoke") else {
+        panic!("async op must return a promise");
+    };
+    assert!(!flag.get());
+
+    core.cancel_promise(promise).expect("cancel");
+    assert!(
+        flag.get(),
+        "canceling must drop the driver future synchronously"
+    );
+    let abort = OpError::named("AbortError", "The operation was aborted");
+    assert_eq!(core.take_promise_result(promise), Some(Err(abort)));
+    assert_eq!(core.take_promise_result(promise), None);
+    assert!(matches!(
+        core.cancel_promise(promise),
+        Err(CoreError::UnknownPromise(id)) if id == promise
+    ));
+    assert!(matches!(
+        core.cancel_promise(engine_core::PromiseId(99)),
+        Err(CoreError::UnknownPromise(id)) if id == engine_core::PromiseId(99)
+    ));
+
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("canceled promise must not keep the loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+}
+
+#[test]
+fn reports_unhandled_rejections() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate("Promise.reject(new TypeError('unhandled boom')); 0")
+        .expect("reject script");
+
+    let rejections = core.unhandled_rejections().expect("snapshot");
+    assert_eq!(rejections.len(), 1);
+    assert_eq!(rejections[0].name, "TypeError");
+    assert_eq!(rejections[0].message, "unhandled boom");
+    assert!(
+        rejections[0]
+            .stack
+            .as_deref()
+            .is_some_and(|stack| !stack.is_empty())
+    );
+    assert_eq!(
+        core.unhandled_rejections().expect("repeated snapshot"),
+        rejections
+    );
+}
+
+#[test]
+fn converts_non_error_rejection_reasons() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate("Promise.reject('plain reason'); 0")
+        .expect("reject script");
+
+    let rejections = core.unhandled_rejections().expect("snapshot");
+    assert_eq!(rejections.len(), 1);
+    assert_eq!(rejections[0].name, "Error");
+    assert_eq!(rejections[0].message, "plain reason");
+    assert_eq!(rejections[0].stack, None);
+}
+
+#[tokio::test]
+async fn handled_rejections_are_not_reported() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r#"
+        const handled = Promise.reject(new Error("handled"));
+        handled.catch(() => {});
+        0;
+        "#,
+    )
+    .expect("handled rejection script");
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert!(core.unhandled_rejections().expect("snapshot").is_empty());
+}
+
+#[test]
+fn later_handling_clears_unhandled_rejection() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate("globalThis.later = Promise.reject(new RangeError('later boom')); 0")
+        .expect("reject script");
+
+    let rejections = core.unhandled_rejections().expect("snapshot");
+    assert_eq!(rejections.len(), 1);
+    assert_eq!(rejections[0].name, "RangeError");
+    assert_eq!(rejections[0].message, "later boom");
+    assert!(rejections[0].stack.is_some());
+
+    core.evaluate("globalThis.later.catch(() => {}); 0")
+        .expect("handler script");
+    assert!(core.unhandled_rejections().expect("snapshot").is_empty());
 }

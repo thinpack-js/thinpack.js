@@ -4,9 +4,10 @@ use std::rc::Rc;
 
 use crate::backend::{CoreError, EngineBackend};
 use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher};
+use crate::error::ExceptionInfo;
 use crate::extension::{Extension, OpDecl};
 use crate::state::{CoreState, NextSettledOp, SettledOp};
-use crate::value::{OpId, OpValue, PromiseId};
+use crate::value::{OpError, OpId, OpValue, PromiseId};
 
 /// Result of invoking an op from the engine-facing binding.
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +123,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
     }
 
     /// Invokes a registered op with engine-neutral arguments.
+    ///
+    /// Promises created by this host invocation retain their settlement for
+    /// [`take_promise_result`](Self::take_promise_result); promises created while
+    /// JavaScript invokes an installed op do not.
     pub fn invoke(
         &mut self,
         op_id: OpId,
@@ -129,10 +134,44 @@ impl<B: EngineBackend> RuntimeCore<B> {
     ) -> Result<OpOutcome, CoreError<B::Error>> {
         let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
         let outcome = dispatcher
-            .invoke(op_id, args)
+            .invoke_from_host(op_id, args)
             .map_err(DispatchError::into_core)?;
         self.flush_settlements()?;
         Ok(outcome)
+    }
+
+    /// Takes the settled result of a host-invoked promise, if one is available.
+    ///
+    /// The result is one-shot: a successful call removes it from the core. `None` is
+    /// returned while the promise is still pending, when it was not created through
+    /// [`invoke`](Self::invoke), or after the result was already taken. Results for
+    /// host-invoked promises that are never taken remain stored until the core is
+    /// dropped.
+    pub fn take_promise_result(&mut self, promise: PromiseId) -> Option<Result<OpValue, OpError>> {
+        self.state.borrow_mut().host_results.remove(&promise)
+    }
+
+    /// Cancels a pending async or lazy op promise.
+    ///
+    /// The driver future is removed and dropped immediately, the pending ref state is
+    /// cleared, and `AbortError` is queued for delivery through the backend's
+    /// [`reject_promise`](EngineBackend::reject_promise) path before this call returns.
+    /// If the promise was created by [`invoke`](Self::invoke), its host-visible result
+    /// is `Err(AbortError)`; JavaScript-created promises reject through their stub.
+    /// Unknown or already-settled promise ids return [`CoreError::UnknownPromise`].
+    pub fn cancel_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
+        {
+            let mut state = self.state.borrow_mut();
+            if !state.pending_promises.contains_key(&promise) {
+                return Err(CoreError::UnknownPromise(promise));
+            }
+            state.remove_pending_op(promise);
+            state.queue_settlement(SettledOp {
+                promise_id: promise,
+                value: OpValue::Error(OpError::named("AbortError", "The operation was aborted")),
+            });
+        }
+        self.flush_settlements()
     }
 
     /// Evaluates a script through the backend.
@@ -157,6 +196,16 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// Requests that the event loop terminate with `code`.
     pub fn request_exit(&mut self, code: i32) {
         self.exit_code = Some(code);
+    }
+
+    /// Returns a snapshot of currently unhandled backend promise rejections.
+    ///
+    /// The snapshot does not clear the backend's rejection tracking; entries disappear
+    /// when the promise is later marked handled.
+    pub fn unhandled_rejections(&mut self) -> Result<Vec<ExceptionInfo>, CoreError<B::Error>> {
+        self.backend
+            .unhandled_rejections(&mut self.runtime)
+            .map_err(CoreError::Backend)
     }
 
     /// Runs one event-loop turn: drain backend jobs, then settle an op if one is

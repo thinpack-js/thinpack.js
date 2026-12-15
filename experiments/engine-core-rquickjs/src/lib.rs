@@ -18,16 +18,30 @@
 //! - `eval_script` uses the same JS-to-`OpValue` mapping; unsupported script results
 //!   surface as [`RQuickJsError::UnsupportedValue`]. JavaScript exceptions from script
 //!   evaluation, op callbacks and queued jobs surface as
-//!   [`RQuickJsError::JsException`] with name, message and stack when available.
+//!   [`RQuickJsError::JsException`] carrying engine-core [`ExceptionInfo`] with name,
+//!   message and stack when available; [`engine_core::CoreError::exception`] exposes the
+//!   same structured info through the core error.
 //! - Promises allocated by host `RuntimeCore::invoke` calls have no JS-side stub; their
-//!   later settlements are accepted and ignored by the resolver table.
+//!   settlements are still observable by the host through
+//!   `RuntimeCore::take_promise_result`, and `RuntimeCore::cancel_promise` drops the
+//!   driver future and rejects the promise with `AbortError`.
+//! - The backend installs rquickjs's host promise rejection tracker and reports the
+//!   current unhandled rejections as engine-neutral [`ExceptionInfo`] snapshots through
+//!   [`EngineBackend::unhandled_rejections`]. Rejections that are later handled are
+//!   removed from the snapshot.
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 #[cfg(test)]
 mod tests;
 
-use engine_core::{EngineBackend, InstalledOp, OpError, OpOutcome, OpValue, PromiseId};
+use engine_core::{
+    EngineBackend, EngineError, ExceptionInfo, InstalledOp, OpError, OpOutcome, OpValue, PromiseId,
+};
 use rquickjs::function::Rest;
 use rquickjs::{Ctx, Exception, Function, Object, Runtime, String as JsString, TypedArray, Value};
 
@@ -94,19 +108,11 @@ const BOOTSTRAP: &str = r#"
 })();
 "#;
 
-/// A JavaScript exception captured from script or job execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsException {
-    pub name: String,
-    pub message: String,
-    pub stack: Option<String>,
-}
-
 /// Backend failure surfaced through the core's backend error variant.
 #[derive(Debug)]
 pub enum RQuickJsError {
     Engine(rquickjs::Error),
-    JsException(JsException),
+    JsException(ExceptionInfo),
     UnsupportedValue(String),
 }
 
@@ -114,13 +120,7 @@ impl fmt::Display for RQuickJsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Engine(error) => write!(f, "quickjs error: {error}"),
-            Self::JsException(exception) => {
-                write!(f, "{}: {}", exception.name, exception.message)?;
-                if let Some(stack) = &exception.stack {
-                    write!(f, "\n{stack}")?;
-                }
-                Ok(())
-            }
+            Self::JsException(exception) => write!(f, "{exception}"),
             Self::UnsupportedValue(message) => {
                 write!(f, "unsupported JavaScript value: {message}")
             }
@@ -137,10 +137,47 @@ impl std::error::Error for RQuickJsError {
     }
 }
 
+impl EngineError for RQuickJsError {
+    fn exception(&self) -> Option<&ExceptionInfo> {
+        match self {
+            Self::JsException(exception) => Some(exception),
+            Self::Engine(_) | Self::UnsupportedValue(_) => None,
+        }
+    }
+}
+
+/// Currently unhandled promise rejections keyed by promise identity.
+#[derive(Default)]
+struct RejectionState {
+    entries: Vec<(u64, ExceptionInfo)>,
+}
+
+impl RejectionState {
+    fn record_unhandled(&mut self, key: u64, exception: ExceptionInfo) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(entry, _)| *entry == key) {
+            *existing = exception;
+        } else {
+            self.entries.push((key, exception));
+        }
+    }
+
+    fn mark_handled(&mut self, key: u64) {
+        self.entries.retain(|(entry, _)| *entry != key);
+    }
+
+    fn snapshot(&self) -> Vec<ExceptionInfo> {
+        self.entries
+            .iter()
+            .map(|(_, exception)| exception.clone())
+            .collect()
+    }
+}
+
 /// Engine state owned by [`engine_core::RuntimeCore`].
 pub struct RQuickJsRuntime {
     runtime: Runtime,
     context: rquickjs::Context,
+    unhandled_rejections: Rc<RefCell<RejectionState>>,
 }
 
 /// Native `rquickjs` implementation of [`EngineBackend`].
@@ -159,12 +196,31 @@ impl EngineBackend for RQuickJsBackend {
 
     fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error> {
         let runtime = Runtime::new().map_err(RQuickJsError::Engine)?;
+        let unhandled_rejections = Rc::new(RefCell::new(RejectionState::default()));
+        {
+            let tracked = Rc::clone(&unhandled_rejections);
+            runtime.set_host_promise_rejection_tracker(Some(Box::new(
+                move |_ctx, promise, reason, is_handled| {
+                    let key = promise_key(&promise);
+                    if is_handled {
+                        tracked.borrow_mut().mark_handled(key);
+                    } else {
+                        let exception = exception_details(&reason);
+                        tracked.borrow_mut().record_unhandled(key, exception);
+                    }
+                },
+            )));
+        }
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
         context.with(|ctx| {
             ctx.eval::<(), _>(BOOTSTRAP)
                 .map_err(|error| map_engine_error(&ctx, error))
         })?;
-        Ok(RQuickJsRuntime { runtime, context })
+        Ok(RQuickJsRuntime {
+            runtime,
+            context,
+            unhandled_rejections,
+        })
     }
 
     fn install_op(
@@ -231,6 +287,19 @@ impl EngineBackend for RQuickJsBackend {
             }
         })
     }
+
+    fn unhandled_rejections(
+        &mut self,
+        runtime: &mut Self::Runtime,
+    ) -> Result<Vec<ExceptionInfo>, Self::Error> {
+        Ok(runtime.unhandled_rejections.borrow().snapshot())
+    }
+}
+
+fn promise_key(promise: &Value<'_>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    promise.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn install_op_in_ctx<'js>(ctx: &Ctx<'js>, op: InstalledOp) -> rquickjs::Result<()> {
@@ -374,7 +443,7 @@ fn map_engine_error<'js>(ctx: &Ctx<'js>, error: rquickjs::Error) -> RQuickJsErro
     }
 }
 
-fn exception_details(value: &Value<'_>) -> JsException {
+fn exception_details(value: &Value<'_>) -> ExceptionInfo {
     if let Some(exception) = value.as_exception() {
         let name = exception
             .get::<_, Option<String>>("name")
@@ -383,17 +452,9 @@ fn exception_details(value: &Value<'_>) -> JsException {
             .unwrap_or_else(|| "Error".to_owned());
         let message = exception.message().unwrap_or_default();
         let stack = exception.stack();
-        JsException {
-            name,
-            message,
-            stack,
-        }
+        ExceptionInfo::new(name, message, stack)
     } else {
-        JsException {
-            name: "Error".to_owned(),
-            message: thrown_value_message(value),
-            stack: None,
-        }
+        ExceptionInfo::new("Error", thrown_value_message(value), None)
     }
 }
 

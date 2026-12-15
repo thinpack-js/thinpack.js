@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::dispatch::InstalledOp;
+use crate::error::{EngineError, ExceptionInfo};
 use crate::value::{OpError, OpId, OpValue, PromiseId};
 
 /// The operation-centric boundary between the runtime core and a JavaScript engine.
@@ -12,7 +13,7 @@ pub trait EngineBackend {
     type Runtime;
 
     /// Engine failure surfaced by the core.
-    type Error: std::error::Error + 'static;
+    type Error: EngineError;
 
     /// Creates the engine runtime state.
     fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error>;
@@ -55,6 +56,17 @@ pub trait EngineBackend {
 
     /// Runs all currently queued jobs/microtasks and returns how many ran.
     fn drain_jobs(&mut self, runtime: &mut Self::Runtime) -> Result<usize, Self::Error>;
+
+    /// Returns a snapshot of currently unhandled promise rejections in report order.
+    ///
+    /// Snapshot calls do not clear entries; backends remove entries when the promise is
+    /// later handled. Backends without rejection tracking use this default empty result.
+    fn unhandled_rejections(
+        &mut self,
+        _runtime: &mut Self::Runtime,
+    ) -> Result<Vec<ExceptionInfo>, Self::Error> {
+        Ok(Vec::new())
+    }
 }
 
 /// Runtime-core operation failure or backend error.
@@ -77,7 +89,17 @@ impl<E: fmt::Display> fmt::Display for CoreError<E> {
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for CoreError<E> {
+impl<E: EngineError> CoreError<E> {
+    /// Returns the structured JavaScript exception carried by a backend error, if any.
+    pub fn exception(&self) -> Option<&ExceptionInfo> {
+        match self {
+            Self::Backend(error) => error.exception(),
+            Self::DuplicateOp(_) | Self::UnknownOp(_) | Self::UnknownPromise(_) => None,
+        }
+    }
+}
+
+impl<E: EngineError> std::error::Error for CoreError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Backend(error) => Some(error),

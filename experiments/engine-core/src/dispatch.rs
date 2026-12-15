@@ -6,7 +6,7 @@ use std::task::{Context, Poll, Waker};
 use crate::backend::CoreError;
 use crate::extension::{OpDecl, OpHandler, OpMode};
 use crate::runtime::OpOutcome;
-use crate::state::{CoreState, PendingFuture, SettledOp};
+use crate::state::{CoreState, PendingFuture, PromiseOrigin, SettledOp};
 use crate::value::{OpId, OpValue};
 
 /// Failure while dispatching an op through an [`OpDispatcher`].
@@ -49,8 +49,26 @@ impl OpDispatcher {
         Self { state }
     }
 
-    /// Dispatches an op with engine-neutral arguments.
+    /// Dispatches an op with engine-neutral arguments from a JavaScript callback.
     pub fn invoke(&self, op_id: OpId, args: Vec<OpValue>) -> Result<OpOutcome, DispatchError> {
+        self.invoke_with_origin(op_id, args, PromiseOrigin::Js)
+    }
+
+    /// Dispatches an op from the host, marking any promise as host-owned.
+    pub(crate) fn invoke_from_host(
+        &self,
+        op_id: OpId,
+        args: Vec<OpValue>,
+    ) -> Result<OpOutcome, DispatchError> {
+        self.invoke_with_origin(op_id, args, PromiseOrigin::Host)
+    }
+
+    fn invoke_with_origin(
+        &self,
+        op_id: OpId,
+        args: Vec<OpValue>,
+        origin: PromiseOrigin,
+    ) -> Result<OpOutcome, DispatchError> {
         let handler = self
             .state
             .borrow()
@@ -59,7 +77,7 @@ impl OpDispatcher {
         match handler {
             OpHandler::Sync(handler) => Ok(OpOutcome::Value(handler(&args))),
             OpHandler::Async { call, lazy } => {
-                let promise_id = self.state.borrow_mut().allocate_promise();
+                let promise_id = self.state.borrow_mut().allocate_promise(origin);
                 let value_future = call(args);
                 let mut future: PendingFuture = Box::pin(async move {
                     SettledOp {
@@ -76,7 +94,9 @@ impl OpDispatcher {
                     }
                 }
 
-                self.state.borrow_mut().pending_ops.push(future);
+                self.state
+                    .borrow_mut()
+                    .register_pending_op(promise_id, future);
                 Ok(OpOutcome::Promise(promise_id))
             }
         }
