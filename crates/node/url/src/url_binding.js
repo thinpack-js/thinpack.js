@@ -1,5 +1,5 @@
 (() => {
-  const { URL } = globalThis.__thinpack_url;
+  const { URL } = globalThis.__thinpack_url ?? require("node:thinpack/internal/url_impl");
   const format = (href, fragment, unicode, search, auth) => {
     const url = new URL(href);
     let result = url.href;

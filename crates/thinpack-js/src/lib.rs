@@ -8,11 +8,15 @@ use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 
+use oxc_allocator::Allocator;
+use oxc_codegen::{Codegen, CodegenOptions};
+use oxc_minifier::{
+    CompressOptions, CompressOptionsKeepNames, MangleOptions, MangleOptionsKeepNames, Minifier,
+    MinifierOptions, TreeShakeOptions,
+};
+use oxc_parser::{ParseOptions, Parser};
+use oxc_span::SourceType;
 use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
-use swc_common::{FileName, SourceMap, sync::Lrc};
-use swc_ecma_ast::{EsVersion, Program};
-use swc_ecma_codegen::{Config, Emitter, text_writer::JsWriter};
-use swc_ecma_parser::{EsSyntax, Syntax, parse_file_as_module, parse_file_as_script};
 
 const RELEASE_QUALITY: u32 = 11;
 const DEV_QUALITY: u32 = 4;
@@ -75,38 +79,62 @@ fn macro_call(name: &str, arguments: impl IntoIterator<Item = TokenTree>) -> [To
 }
 
 fn minify(source: &str) -> Option<Vec<u8>> {
-    let map = Lrc::<SourceMap>::default();
-    let file = map.new_source_file(FileName::Anon.into(), source.to_owned());
-    let syntax = Syntax::Es(EsSyntax {
-        import_attributes: true,
+    let allocator = Allocator::default();
+    let options = ParseOptions {
         allow_return_outside_function: true,
-        ..EsSyntax::default()
-    });
-    let mut errors = Vec::new();
-    let module = parse_file_as_module(&file, syntax, EsVersion::EsNext, None, &mut errors);
-    let program = match module {
-        Ok(module) if errors.is_empty() => Program::Module(module),
-        _ => {
-            errors.clear();
-            let script =
-                parse_file_as_script(&file, syntax, EsVersion::EsNext, None, &mut errors).ok()?;
-            if !errors.is_empty() {
+        preserve_parens: false,
+        ..ParseOptions::default()
+    };
+    let parse = |source_type| {
+        Parser::new(&allocator, source, source_type)
+            .with_options(options)
+            .parse()
+    };
+    // Scripts are parsed first so sloppy-mode syntax (`with`, top-level `return`)
+    // keeps working; ESM syntax falls back to a module parse.
+    let mut program = {
+        let script = parse(SourceType::script());
+        if !script.fatal_error && script.diagnostics.is_empty() {
+            script.program
+        } else {
+            let module = parse(SourceType::mjs());
+            if module.fatal_error || !module.diagnostics.is_empty() {
                 return None;
             }
-            Program::Script(script)
+            module.program
         }
     };
 
-    let mut output = Vec::new();
-    Emitter {
-        cfg: Config::default().with_minify(true).with_ascii_only(false),
-        comments: None,
-        wr: JsWriter::new(map.clone(), "\n", &mut output, None),
-        cm: map,
-    }
-    .emit_program(&program)
-    .ok()?;
-    Some(output)
+    // Preserve function/class names (observable via `.name`, stack traces, and
+    // `util.inspect`), never rename top-level bindings (startup scripts share
+    // globals), and drop no calls based on comment annotations.
+    let minifier = Minifier::new(MinifierOptions {
+        compress: Some(CompressOptions {
+            keep_names: CompressOptionsKeepNames::all_true(),
+            treeshake: TreeShakeOptions {
+                annotations: false,
+                ..TreeShakeOptions::default()
+            },
+            ..CompressOptions::safest()
+        }),
+        mangle: Some(MangleOptions {
+            top_level: Some(false),
+            keep_names: MangleOptionsKeepNames::all_true(),
+            ..MangleOptions::default()
+        }),
+        mangle_properties: None,
+    });
+    let result = minifier.minify(&allocator, &mut program);
+    let code = Codegen::new()
+        .with_options(CodegenOptions {
+            ascii_only: false,
+            ..CodegenOptions::minify()
+        })
+        .with_scoping(result.scoping)
+        .with_private_member_mappings(result.class_private_mappings)
+        .build(&program)
+        .code;
+    Some(code.into_bytes())
 }
 
 /// The release build override disables debug assertions for proc macros, which
@@ -166,7 +194,8 @@ mod tests {
                 return /a b/.test(value) ? `${value} ${suffix}` : String.raw`a\nb`;
             }
         "#;
-        let expected = r#"export function format(value,suffix="é"){return/a b/.test(value)?`${value} ${suffix}`:String.raw`a\nb`;}"#;
+        let expected =
+            r"export function format(e,t=`é`){return/a b/.test(e)?`${e} ${t}`:String.raw`a\nb`}";
         assert_eq!(minify(source).as_deref(), Some(expected.as_bytes()));
     }
 
@@ -178,7 +207,46 @@ mod tests {
         ";
         assert_eq!(
             minify(source).as_deref(),
-            Some(&b"with(scope){return result;}"[..])
+            Some(&b"with(scope)return result;"[..])
+        );
+    }
+
+    #[test]
+    fn preserves_function_and_class_names() {
+        let source = r"
+            function outer() {
+                function innerHelper() {}
+                class InnerClass {}
+                const anonFunction = function () {};
+                const anonClass = class {};
+                return [innerHelper.name, InnerClass.name, anonFunction.name, anonClass.name];
+            }
+            export { outer };
+        ";
+        let output = String::from_utf8(minify(source).unwrap()).unwrap();
+        for name in [
+            "outer",
+            "innerHelper",
+            "InnerClass",
+            "anonFunction",
+            "anonClass",
+        ] {
+            assert!(output.contains(name), "{name} missing from {output}");
+        }
+    }
+
+    #[test]
+    fn ignores_pure_annotations() {
+        let source = r"
+            let calls = 0;
+            function sideEffect() { calls += 1; }
+            /* @__PURE__ */ sideEffect();
+            export { calls };
+        ";
+        let output = String::from_utf8(minify(source).unwrap()).unwrap();
+        assert!(
+            output.contains("sideEffect()"),
+            "call dropped from {output}"
         );
     }
 

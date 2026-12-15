@@ -7,17 +7,16 @@
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
 
   let dateSecond;
-  let dateHeader;
+  let dateLine;
   const date = () => {
     const now = Date.now();
     const second = Math.floor(now / 1000);
     if (second !== dateSecond) {
       dateSecond = second;
-      dateHeader = new Date(now).toUTCString();
+      dateLine = `Date: ${new Date(now).toUTCString()}\r\n`;
     }
-    return dateHeader;
+    return dateLine;
   };
-  const chunkEnd = Buffer.from("\r\n");
 
   const STATUS_CODES = {
     100: "Continue", 101: "Switching Protocols", 102: "Processing",
@@ -47,6 +46,11 @@
     510: "Not Extended", 511: "Network Authentication Required",
   };
 
+  const STATUS_LINES = {};
+  for (const code of Object.keys(STATUS_CODES)) {
+    STATUS_LINES[code] = `HTTP/1.1 ${code} ${STATUS_CODES[code]}\r\n`;
+  }
+
   const METHODS = [
     "ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD",
     "LINK", "LOCK", "M-SEARCH", "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL",
@@ -65,21 +69,34 @@
     #name = "";
     #value = null;
 
+    reset() {
+      this.url = "";
+      this.status = "";
+      this.headers = {};
+      this.rawHeaders = [];
+      this.#name = "";
+      this.#value = null;
+    }
+
     onUrl(piece) {
-      this.url += piece.toString("latin1");
+      const text = piece.toString("latin1");
+      this.url = this.url === "" ? text : this.url + text;
     }
 
     onStatus(piece) {
-      this.status += piece.toString("latin1");
+      const text = piece.toString("latin1");
+      this.status = this.status === "" ? text : this.status + text;
     }
 
     onField(piece) {
       if (this.#value !== null) this.#commit();
-      this.#name += piece.toString("latin1");
+      const text = piece.toString("latin1");
+      this.#name = this.#name === "" ? text : this.#name + text;
     }
 
     onValue(piece) {
-      this.#value = (this.#value ?? "") + piece.toString("latin1");
+      const text = piece.toString("latin1");
+      this.#value = this.#value === null ? text : this.#value + text;
     }
 
     // Flushes the pair that is still open when the head ends.
@@ -91,15 +108,15 @@
       const name = this.#name.toLowerCase();
       const value = this.#value ?? "";
       this.rawHeaders.push(name, value);
-      this.headers[name] =
-        this.headers[name] === undefined ? value : `${this.headers[name]}, ${value}`;
+      const existing = this.headers[name];
+      this.headers[name] = existing === undefined ? value : existing + ", " + value;
       this.#name = "";
       this.#value = null;
     }
   }
 
   class IncomingMessage extends Readable {
-    constructor(socket, method, url, httpVersion, headers) {
+    constructor(socket, method, url, httpVersion, headers, rawHeaders) {
       super();
       this.socket = socket;
       this.connection = socket;
@@ -107,7 +124,7 @@
       this.url = url;
       this.httpVersion = httpVersion;
       this.headers = headers;
-      this.rawHeaders = [];
+      this.rawHeaders = rawHeaders ?? [];
       this.complete = false;
       this.aborted = false;
       this.res = null;
@@ -213,13 +230,46 @@
   };
 
   ServerResponse.prototype._storeHeader = function _storeHeader(finalLength) {
-    if (String(this.getHeader("connection") ?? "").toLowerCase() === "close") {
+    const headers = this[kHeaders];
+    const statusCode = this.statusCode;
+    const statusMessage = this.statusMessage;
+    const defaultMessage = STATUS_CODES[statusCode] ?? "Unknown";
+    const message = statusMessage ?? defaultMessage;
+    let header = message === defaultMessage
+      ? (STATUS_LINES[statusCode] ??
+        `HTTP/1.1 ${statusCode} ${defaultMessage}\r\n`)
+      : `HTTP/1.1 ${statusCode} ${message}\r\n`;
+    let length;
+    let connection;
+    let transferEncoding;
+    let trailer;
+    let hasDate = false;
+    for (const [name, value] of headers) {
+      if (name === "content-length") {
+        length = value;
+        continue;
+      }
+      if (name === "transfer-encoding") {
+        transferEncoding = value;
+        continue;
+      }
+      if (name === "connection") {
+        connection = value;
+        continue;
+      }
+      if (name === "trailer") trailer = value;
+      else if (name === "date") hasDate = true;
+      if (Array.isArray(value)) {
+        for (const entry of value) header += `${name}: ${entry}\r\n`;
+      } else {
+        header += `${name}: ${value}\r\n`;
+      }
+    }
+    if (connection !== undefined && String(connection).toLowerCase() === "close") {
       this._keepAlive = false;
     }
-    const length = this.getHeader("content-length");
     // An implicit end() has a known body length. This framing is
     // serialization-only: getHeader never reports the inferred length.
-    const statusCode = this.statusCode;
     const expectsBody = this._hasBody && statusCode !== 204 && statusCode !== 304 &&
       !(statusCode >= 100 && statusCode < 200);
     const inferredLength = typeof finalLength === "number" &&
@@ -227,37 +277,23 @@
       this.req?.httpVersion === "1.1" &&
       length === undefined &&
       !this._removedContLen &&
-      this.getHeader("transfer-encoding") === undefined &&
-      this.getHeader("trailer") === undefined;
+      transferEncoding === undefined &&
+      trailer === undefined;
     this[kChunked] = length === undefined && this._hasBody &&
       this.req?.httpVersion === "1.1" && !inferredLength;
 
-    const lines = [];
-    for (const [name, value] of this[kHeaders]) {
-      if (name === "content-length" || name === "transfer-encoding" || name === "connection") {
-        continue;
-      }
-      if (Array.isArray(value)) {
-        for (const entry of value) lines.push(`${name}: ${entry}`);
-      } else {
-        lines.push(`${name}: ${value}`);
-      }
-    }
     if (length !== undefined) {
-      lines.push(`Content-Length: ${length}`);
+      header += `Content-Length: ${length}\r\n`;
     } else if (inferredLength) {
-      lines.push(`Content-Length: ${finalLength}`);
+      header += `Content-Length: ${finalLength}\r\n`;
     } else if (this[kChunked]) {
-      lines.push("Transfer-Encoding: chunked");
+      header += "Transfer-Encoding: chunked\r\n";
     }
-    if (this.sendDate && !this[kHeaders].has("date")) {
-      lines.push(`Date: ${date()}`);
-    }
-    lines.push(`Connection: ${this._keepAlive ? "keep-alive" : "close"}`);
-
-    const statusMessage = this.statusMessage ?? STATUS_CODES[this.statusCode] ?? "Unknown";
-    this._header = `HTTP/1.1 ${this.statusCode} ${statusMessage}\r\n` +
-      `${lines.join("\r\n")}\r\n\r\n`;
+    if (this.sendDate && !hasDate) header += date();
+    header += this._keepAlive
+      ? "Connection: keep-alive\r\n\r\n"
+      : "Connection: close\r\n\r\n";
+    this._header = header;
     this.headersSent = true;
   };
 
@@ -268,20 +304,97 @@
     this.socket.write(this._header);
   };
 
+  // Repeated responses usually carry the same serialized header (Date is cached per
+  // second). Remember its UTF-8 bytes so the header does not have to be encoded again
+  // for every response; the buffer is immutable and only copied from.
+  let cachedHeaderText = "";
+  let cachedHeaderBuffer = null;
+  const cachedHeaderBytes = (text) => {
+    if (text === cachedHeaderText) {
+      cachedHeaderBuffer ??= Buffer.from(text);
+      return cachedHeaderBuffer;
+    }
+    cachedHeaderText = text;
+    cachedHeaderBuffer = null;
+    return null;
+  };
+
+  const concatHeadAndChunk = (head, chunk) => {
+    const headBuffer = cachedHeaderBytes(head);
+    if (headBuffer !== null) {
+      const payload = Buffer.allocUnsafe(headBuffer.length + chunk.length);
+      payload.set(headBuffer, 0);
+      payload.set(chunk, headBuffer.length);
+      return payload;
+    }
+    const headLength = Buffer.byteLength(head);
+    const payload = Buffer.allocUnsafe(headLength + chunk.length);
+    const offset = payload.write(head, 0, headLength, "utf8");
+    payload.set(chunk, offset);
+    return payload;
+  };
+
+  const concatHeadAndChunked = (head, chunk) => {
+    const prefix = `${chunk.length.toString(16)}\r\n`;
+    const headBuffer = cachedHeaderBytes(head);
+    if (headBuffer !== null) {
+      const total = headBuffer.length + prefix.length + chunk.length + 2;
+      const payload = Buffer.allocUnsafe(total);
+      payload.set(headBuffer, 0);
+      let offset = headBuffer.length;
+      offset += payload.write(prefix, offset, prefix.length, "latin1");
+      payload.set(chunk, offset);
+      offset += chunk.length;
+      payload[offset] = 13;
+      payload[offset + 1] = 10;
+      return payload;
+    }
+    const headLength = Buffer.byteLength(head);
+    const total = headLength + prefix.length + chunk.length + 2;
+    const payload = Buffer.allocUnsafe(total);
+    let offset = payload.write(head, 0, headLength, "utf8");
+    offset += payload.write(prefix, offset, prefix.length, "latin1");
+    payload.set(chunk, offset);
+    offset += chunk.length;
+    payload[offset] = 13;
+    payload[offset + 1] = 10;
+    return payload;
+  };
+
   ServerResponse.prototype._writeChunk = function _writeChunk(chunk) {
     if (!this._hasBody || chunk.length === 0) return;
     if (this[kChunked]) {
-      const prefix = Buffer.from(`${chunk.length.toString(16)}\r\n`);
-      this.socket.write(Buffer.concat([prefix, chunk, chunkEnd]));
+      this.socket.write(concatHeadAndChunked("", chunk));
     } else {
       this.socket.write(chunk);
     }
   };
 
+  ServerResponse.prototype._writeHeadAndChunk = function _writeHeadAndChunk(chunk) {
+    const head = this._header;
+    if (!this._hasBody || chunk.length === 0) {
+      this.socket.write(head);
+    } else if (this[kChunked]) {
+      this.socket.write(concatHeadAndChunked(head, chunk));
+    } else {
+      this.socket.write(concatHeadAndChunk(head, chunk));
+    }
+  };
+
   ServerResponse.prototype._finish = function _finish() {
     // end() with no writes is the only path that reaches _finish before the head exists.
-    this._sendHead(0);
-    if (this[kChunked]) this.socket.write("0\r\n\r\n");
+    if (this._header === null) this._storeHeader(0);
+    if (this[kChunked]) {
+      if (this._headerSent) {
+        this.socket.write("0\r\n\r\n");
+      } else {
+        this._headerSent = true;
+        this.socket.write(`${this._header}0\r\n\r\n`);
+      }
+    } else if (!this._headerSent) {
+      this._headerSent = true;
+      this.socket.write(this._header);
+    }
     if (!this._keepAlive) this.socket.end();
   };
 
@@ -311,8 +424,9 @@
   };
 
   ServerResponse.prototype.end = function end(chunk, encoding, callback) {
+    const state = this._writableState;
     if (chunk == null || typeof chunk === "function" || this._header !== null ||
-      this.writableLength !== 0 || this.writableBuffer.length !== 0) {
+        state === undefined || state.length !== 0 || state.bufferedRequestCount !== 0) {
       return Writable.prototype.end.call(this, chunk, encoding, callback);
     }
     // Only the first write dispatched by end() is a complete body. Let Writable
@@ -327,8 +441,15 @@
 
   ServerResponse.prototype._write = function _write(chunk, encoding, callback) {
     try {
-      this._sendHead(this[kFinalChunk] ? chunk.byteLength : undefined);
-      this._writeChunk(chunk);
+      if (this._header === null) {
+        this._storeHeader(this[kFinalChunk] ? chunk.byteLength : undefined);
+      }
+      if (this._headerSent) {
+        this._writeChunk(chunk);
+      } else {
+        this._headerSent = true;
+        this._writeHeadAndChunk(chunk);
+      }
       callback();
     } catch (error) {
       callback(error);
@@ -388,15 +509,28 @@
       let upgraded = false;
       let activeRequests = 0;
       let idle = false;
+      let idleSince = 0;
+      let idleTimer = null;
+      let idleTimerAt = 0;
       let headersTimer = null;
       let requestTimer = null;
+      let headersDeadline = 0;
+      let requestDeadline = 0;
+      let headersPending = false;
+      let requestPending = false;
       const pending = [];
 
       const clearRequestTimers = () => {
-        if (headersTimer !== null) clearTimeout(headersTimer);
-        if (requestTimer !== null) clearTimeout(requestTimer);
-        headersTimer = null;
-        requestTimer = null;
+        if (headersTimer !== null) {
+          clearTimeout(headersTimer);
+          headersTimer = null;
+        }
+        if (requestTimer !== null) {
+          clearTimeout(requestTimer);
+          requestTimer = null;
+        }
+        headersPending = false;
+        requestPending = false;
       };
 
       const requestTimedOut = () => {
@@ -415,25 +549,85 @@
 
       const startRequestTimers = () => {
         clearRequestTimers();
-        if (server.headersTimeout > 0) {
-          headersTimer = setTimeout(requestTimedOut, server.headersTimeout);
+        headersDeadline = 0;
+        requestDeadline = 0;
+        headersPending = server.headersTimeout > 0;
+        requestPending = server.requestTimeout > 0;
+      };
+
+      // Fast requests are parsed completely inside one synchronous `parser.execute`
+      // call. Arm their timers only if a phase is still pending when that call returns,
+      // while keeping the deadline measured from the start of the request.
+      const syncRequestTimers = () => {
+        if (!headersPending && headersTimer !== null) {
+          clearTimeout(headersTimer);
+          headersTimer = null;
+        }
+        if (!requestPending && requestTimer !== null) {
+          clearTimeout(requestTimer);
+          requestTimer = null;
+        }
+        const armHeaders = headersPending && headersTimer === null;
+        const armRequest = requestPending && requestTimer === null;
+        if (!armHeaders && !armRequest) return;
+        const now = Date.now();
+        if (armHeaders) {
+          if (headersDeadline === 0) headersDeadline = now + server.headersTimeout;
+          const delay = headersDeadline - now;
+          headersTimer = setTimeout(requestTimedOut, delay > 0 ? delay : 0);
           headersTimer.unref?.();
         }
-        if (server.requestTimeout > 0) {
-          requestTimer = setTimeout(requestTimedOut, server.requestTimeout);
+        if (armRequest) {
+          if (requestDeadline === 0) requestDeadline = now + server.requestTimeout;
+          const delay = requestDeadline - now;
+          requestTimer = setTimeout(requestTimedOut, delay > 0 ? delay : 0);
           requestTimer.unref?.();
         }
       };
 
       // Keep the idle deadline for a connection with no request in progress and no
-      // response waiting to be written.
+      // response waiting to be written. The timer is reused across keep-alive
+      // requests: if it fires while the connection is busy or before the latest
+      // response has been idle long enough, it is rescheduled instead of churned
+      // through clear/set on every request.
+      const clearIdleTimer = () => {
+        if (idleTimer !== null) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
+
+      const onIdleTimeout = () => {
+        idleTimer = null;
+        if (!idle || socket.destroyed) return;
+        const timeout = server.keepAliveTimeout + server.keepAliveTimeoutBuffer;
+        if (!(timeout > 0)) return;
+        const now = Date.now();
+        const deadline = idleSince + timeout;
+        if (now < deadline) {
+          idleTimerAt = deadline;
+          idleTimer = setTimeout(onIdleTimeout, deadline - now);
+          idleTimer.unref?.();
+          return;
+        }
+        socket.emit("timeout");
+      };
+
       const armIdleTimeout = () => {
         if (idle || socket.destroyed || activeRequests !== 0 || pending.length !== 0 ||
             socket._httpMessage !== null || !(server.keepAliveTimeout > 0)) {
           return;
         }
-        socket.setTimeout(server.keepAliveTimeout + server.keepAliveTimeoutBuffer);
         idle = true;
+        idleSince = Date.now();
+        if (server.timeout > 0) socket.setTimeout(0);
+        const deadline = idleSince + server.keepAliveTimeout + server.keepAliveTimeoutBuffer;
+        if (idleTimer === null || deadline < idleTimerAt) {
+          clearIdleTimer();
+          idleTimerAt = deadline;
+          idleTimer = setTimeout(onIdleTimeout, deadline - idleSince);
+          idleTimer.unref?.();
+        }
       };
 
       // The first bytes of the next request end the idle phase. Do not leave the
@@ -441,8 +635,8 @@
       const startRequest = () => {
         activeRequests += 1;
         if (!idle) return;
-        socket.setTimeout(server.timeout);
         idle = false;
+        if (server.timeout > 0) socket.setTimeout(server.timeout);
       };
 
       socket.server = server;
@@ -450,21 +644,24 @@
       const onTimeout = () => socketOnTimeout(socket, request);
       socket.on("timeout", onTimeout);
 
+      const onResponseFinish = function onResponseFinish() {
+        this.removeListener("finish", onResponseFinish);
+        this.detachSocket(socket);
+        if (!this._keepAlive) return;
+        const next = pending.length !== 0 ? pending.shift() : undefined;
+        if (next !== undefined) next();
+        else armIdleTimeout();
+      };
+
       const startResponse = (request, response) => {
         response.assignSocket(socket);
-        response.once("finish", () => {
-          response.detachSocket(socket);
-          if (!response._keepAlive) return;
-          const next = pending.shift();
-          if (next !== undefined) next();
-          else armIdleTimeout();
-        });
+        response.on("finish", onResponseFinish);
         server.emit("request", request, response);
       };
 
       const parser = new Parser(REQUEST, {
         onMessageBegin() {
-          head = new Head();
+          head.reset();
           request = null;
           startRequest();
           startRequestTimers();
@@ -473,6 +670,7 @@
         onHeaderField: (piece) => head.onField(piece),
         onHeaderValue: (piece) => head.onValue(piece),
         onHeadersComplete() {
+          headersPending = false;
           if (headersTimer !== null) {
             clearTimeout(headersTimer);
             headersTimer = null;
@@ -484,20 +682,23 @@
             head.url,
             parser.version,
             head.headers,
+            head.rawHeaders,
           );
-          request.rawHeaders = head.rawHeaders;
-          if (/^100-continue$/i.test(head.headers.expect ?? "")) {
+          const expect = head.headers.expect;
+          if (expect !== undefined && /^100-continue$/i.test(expect)) {
             socket.write("HTTP/1.1 100 Continue\r\n\r\n");
           }
-          if (/^websocket$/i.test(head.headers.upgrade ?? "")) {
+          const upgradeHeader = head.headers.upgrade;
+          if (upgradeHeader !== undefined && /^websocket$/i.test(upgradeHeader)) {
             upgrade = true;
             clearRequestTimers();
             return 2;
           }
 
           const response = new ServerResponse(request);
-          response._keepAlive = parser.keepAlive;
-          request.shouldKeepAlive = parser.keepAlive;
+          const keepAlive = parser.keepAlive;
+          response._keepAlive = keepAlive;
+          request.shouldKeepAlive = keepAlive;
           request.res = response;
           if (socket._httpMessage) {
             pending.push(() => startResponse(request, response));
@@ -527,8 +728,10 @@
           socket.destroy();
           return;
         }
+        syncRequestTimers();
         if (rest === null) return;
         upgraded = true;
+        clearIdleTimer();
         parser.destroy();
         // The socket belongs to the upgrade handler now; Node removes its HTTP timeout
         // listener at this handoff.
@@ -558,6 +761,7 @@
       socket.on("close", () => {
         this.#connections.delete(socket);
         clearRequestTimers();
+        clearIdleTimer();
         parser.destroy();
       });
       socket.on("error", () => socket.destroy());
@@ -719,26 +923,40 @@
       socket.on("error", (error) => this.emit("error", error));
 
       const onConnect = () => {
-        const body = Buffer.concat(this.#chunks);
-        const headers = new Map(this.#headers);
-        if (!headers.has("host")) headers.set("host", `${host}:${port}`);
-        if (!headers.has("connection")) {
-          headers.set("connection", this.#keepAlive ? "keep-alive" : "close");
-        }
-        if (body.length > 0 && !headers.has("content-length") &&
-            !headers.has("transfer-encoding")) {
-          headers.set("content-length", String(body.length));
-        }
+        const chunks = this.#chunks;
+        const body = chunks.length === 0 ? null
+          : chunks.length === 1 ? chunks[0]
+          : Buffer.concat(chunks);
+        const bodyLength = body === null ? 0 : body.length;
+        let hasHost = false;
+        let hasConnection = false;
+        let hasContentLength = false;
+        let hasTransferEncoding = false;
         let head = `${this.method} ${this.path} HTTP/1.1\r\n`;
-        for (const [name, value] of headers) {
+        for (const [name, value] of this.#headers) {
+          if (name === "host") hasHost = true;
+          else if (name === "connection") hasConnection = true;
+          else if (name === "content-length") hasContentLength = true;
+          else if (name === "transfer-encoding") hasTransferEncoding = true;
           if (Array.isArray(value)) {
             for (const entry of value) head += `${name}: ${entry}\r\n`;
           } else {
             head += `${name}: ${value}\r\n`;
           }
         }
-        socket.write(head + "\r\n");
-        if (body.length > 0) socket.write(body);
+        if (!hasHost) head += `host: ${host}:${port}\r\n`;
+        if (!hasConnection) {
+          head += `connection: ${this.#keepAlive ? "keep-alive" : "close"}\r\n`;
+        }
+        if (bodyLength > 0 && !hasContentLength && !hasTransferEncoding) {
+          head += `content-length: ${bodyLength}\r\n`;
+        }
+        head += "\r\n";
+        if (bodyLength > 0) {
+          socket.write(concatHeadAndChunk(head, body));
+        } else {
+          socket.write(head);
+        }
         parseClientResponse(socket, this, this.path, {
           keepAlive: this.#keepAlive,
           release: (candidate) => this.#agent?.release(this.#origin, candidate),
@@ -779,7 +997,7 @@
 
     const parser = new Parser(RESPONSE, {
       onMessageBegin() {
-        head = new Head();
+        head.reset();
       },
       onStatus: (piece) => head.onStatus(piece),
       onHeaderField: (piece) => head.onField(piece),
@@ -787,10 +1005,16 @@
       onBody: (piece) => response?.push(piece),
       onHeadersComplete(statusCode, _, shouldKeepAlive) {
         head.end();
-        const message = new IncomingMessage(socket, null, path, parser.version, head.headers);
+        const message = new IncomingMessage(
+          socket,
+          null,
+          path,
+          parser.version,
+          head.headers,
+          head.rawHeaders,
+        );
         message.statusCode = statusCode;
         message.statusMessage = head.status;
-        message.rawHeaders = head.rawHeaders;
         if (statusCode === 101) {
           response = message;
           return 2;

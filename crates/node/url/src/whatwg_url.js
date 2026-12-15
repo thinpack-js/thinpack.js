@@ -648,9 +648,7 @@
     "wss:",
   ]);
 
-  globalThis.URL = URL;
-  globalThis.URLSearchParams = URLSearchParams;
-  globalThis.__thinpack_url = {
+  const urlImpl = {
     URL,
     URLPattern,
     URLSearchParams,
@@ -662,4 +660,6 @@
     unsafeProtocol,
     urlToHttpOptions,
   };
+  globalThis.__thinpack_url = urlImpl;
+  module.exports = urlImpl;
 })();

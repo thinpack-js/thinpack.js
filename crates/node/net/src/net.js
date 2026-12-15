@@ -62,6 +62,32 @@
     #attempt = 0;
     #localFamily = undefined;
     #pending = null;
+    #writeCallback = null;
+
+    #readSuccess = (chunk) => {
+      try {
+        this.#onReadChunk(chunk);
+      } catch (error) {
+        this.#readError(error);
+      }
+    };
+
+    #readFailure = (error) => {
+      this.#readError(error);
+    };
+
+    #writeSuccess = (written) => {
+      const callback = this.#writeCallback;
+      this.#writeCallback = null;
+      this.bytesWritten += written;
+      callback();
+    };
+
+    #writeFailure = (error) => {
+      const callback = this.#writeCallback;
+      this.#writeCallback = null;
+      callback(socketError(error, "write", this.remoteAddress));
+    };
 
     constructor(options = {}) {
       super({ ...options, allowHalfOpen: options.allowHalfOpen ?? false });
@@ -184,63 +210,66 @@
       pending.run();
     }
 
+    #pump() {
+      const pending = ops.op_net_read(this.#id);
+      this.#readPending = pending;
+      if (this.#unrefed) core.unrefOpPromise(pending);
+      pending.then(this.#readSuccess, this.#readFailure);
+    }
+
+    #readError(error) {
+      this.#readPending = null;
+      this.#reading = false;
+      if (this.#released) {
+        this.#settleRelease();
+        return;
+      }
+      if (!this.destroyed) this.destroy(socketError(error, "read", this.remoteAddress));
+    }
+
+    #onReadChunk(chunk) {
+      this.#readPending = null;
+      if (this.#released) {
+        this.#reading = false;
+        this.#settleRelease();
+        return;
+      }
+      if (this.destroyed) {
+        this.#reading = false;
+        return;
+      }
+      if (chunk.length === 0) {
+        this.#reading = false;
+        this.push(null);
+        // `net.Socket` closes its writable half on EOF unless allowHalfOpen is set,
+        // even while the readable side is paused. The stream's own end hook only runs
+        // once the readable side is consumed, which is too late for a paused socket.
+        if (this.allowHalfOpen === false && !this.writableEnded) this.end();
+        if (this.allowHalfOpen === false && this.readableFlowing === null) {
+          // A paused readable never emits 'end', so release the handle explicitly once
+          // the writable half has finished.
+          if (this.writableFinished) this.destroy();
+          else this.once("finish", () => this.destroy());
+        }
+        return;
+      }
+      this.bytesRead += chunk.length;
+      const wantsMore = this.push(chunk);
+      if (this.#timeoutDuration > 0) this.#refreshTimeout();
+      if (this.#released) {
+        this.#reading = false;
+        this.#settleRelease();
+      } else if (wantsMore && !this.destroyed) {
+        this.#pump();
+      } else {
+        this.#reading = false;
+      }
+    }
+
     _read() {
       if (!this.readable || this.#released || this.#reading || this.#id === 0) return;
       this.#reading = true;
-      const pump = () => {
-        const pending = ops.op_net_read(this.#id);
-        this.#readPending = pending;
-        if (this.#unrefed) core.unrefOpPromise(pending);
-        pending
-          .then((chunk) => {
-            this.#readPending = null;
-            if (this.#released) {
-              this.#reading = false;
-              this.#settleRelease();
-              return;
-            }
-            if (this.destroyed) {
-              this.#reading = false;
-              return;
-            }
-            if (chunk.length === 0) {
-              this.#reading = false;
-              this.push(null);
-              // `net.Socket` closes its writable half on EOF unless allowHalfOpen is set,
-              // even while the readable side is paused. The stream's own end hook only runs
-              // once the readable side is consumed, which is too late for a paused socket.
-              if (this.allowHalfOpen === false && !this.writableEnded) this.end();
-              if (this.allowHalfOpen === false && this.readableFlowing === null) {
-                // A paused readable never emits 'end', so release the handle explicitly once
-                // the writable half has finished.
-                if (this.writableFinished) this.destroy();
-                else this.once("finish", () => this.destroy());
-              }
-              return;
-            }
-            this.bytesRead += chunk.length;
-            const wantsMore = this.push(chunk);
-            this.#refreshTimeout();
-            if (this.#released) {
-              this.#reading = false;
-              this.#settleRelease();
-            } else if (wantsMore && !this.destroyed) {
-              pump();
-            } else {
-              this.#reading = false;
-            }
-          })
-          .catch((error) => {
-            this.#readPending = null;
-            this.#reading = false;
-            if (this.#released) {
-              this.#settleRelease();
-              return;
-            }
-            if (!this.destroyed) this.destroy(socketError(error, "read", this.remoteAddress));
-          });
-      };
-      pump();
+      this.#pump();
     }
 
     _write(chunk, encoding, callback) {
@@ -252,14 +281,9 @@
     }
 
     #writeNow(chunk, callback) {
-      this.#refreshTimeout();
-      ops
-        .op_net_write(this.#id, chunk)
-        .then((written) => {
-          this.bytesWritten += written;
-          callback();
-        })
-        .catch((error) => callback(socketError(error, "write", this.remoteAddress)));
+      if (this.#timeoutDuration > 0) this.#refreshTimeout();
+      this.#writeCallback = callback;
+      ops.op_net_write(this.#id, chunk).then(this.#writeSuccess, this.#writeFailure);
     }
 
     _final(callback) {

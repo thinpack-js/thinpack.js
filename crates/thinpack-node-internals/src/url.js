@@ -1,5 +1,15 @@
 (() => {
-  const url = globalThis.__thinpack_url;
+  // The url capability can be omitted from a packed runtime, in which case only
+  // the file-URL helpers below remain available.
+  const loadUrl = () => {
+    try {
+      return require("node:thinpack/internal/url_impl");
+    } catch (error) {
+      if (error?.code !== "ERR_UNKNOWN_BUILTIN_MODULE") throw error;
+      return {};
+    }
+  };
+  const url = globalThis.__thinpack_url ?? loadUrl();
   const {
     codes: {
       ERR_INVALID_ARG_TYPE,

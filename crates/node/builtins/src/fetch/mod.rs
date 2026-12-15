@@ -8,10 +8,24 @@ pub fn init() -> Extension {
         "thinpack:node/fetch-globals",
         thinpack_js::js!("fetch/fetch_globals.js"),
     )];
-    const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/undici",
-        thinpack_js::js!("fetch/vendor/undici.js"),
-    )];
+    const BUILTINS: &[ExtensionFileSource] = &[
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/undici",
+            thinpack_js::js!("fetch/vendor/undici.js"),
+        ),
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/undici/websocket",
+            thinpack_js::js!("fetch/vendor/undici_websocket.js"),
+        ),
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/undici/h1",
+            thinpack_js::js!("fetch/vendor/undici_h1.js"),
+        ),
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/undici/h2",
+            thinpack_js::js!("fetch/vendor/undici_h2.js"),
+        ),
+    ];
 
     Extension {
         name: "thinpack_node_fetch",
