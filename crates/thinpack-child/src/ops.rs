@@ -1,7 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use deno_core::{OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 
 use crate::ChildError;
 use crate::table::{self, Stream};

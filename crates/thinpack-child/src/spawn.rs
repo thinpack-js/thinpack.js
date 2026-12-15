@@ -262,7 +262,7 @@ const fn inherit_fd(_command: &mut std::process::Command, _fd: Option<InheritedF
 ///
 /// Returns the spawn failure as the OS reported it.
 pub fn spawn(
-    state: &deno_core::OpState,
+    state: &thinpack_engine::OpState,
     request: &Spawn,
     stdio: Stdio,
     inherit: Option<InheritedFd>,

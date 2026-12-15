@@ -1,6 +1,6 @@
 use std::fmt;
 
-use deno_core::uv_compat;
+use thinpack_core::uv::io_error_to_uv;
 
 /// A failed operation on a child process, in the shape both JavaScript surfaces need.
 ///
@@ -34,7 +34,7 @@ impl ChildError {
     pub fn io(code: &'static str, error: std::io::Error) -> Self {
         Self {
             code,
-            errno: Some(uv_compat::io_error_to_uv(&error)),
+            errno: Some(io_error_to_uv(&error)),
             detail: error.to_string(),
         }
     }

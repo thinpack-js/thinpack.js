@@ -1,5 +1,4 @@
-use deno_core::{OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 
 use thinpack_child::{ChildError, Spawn, Stdio, run_to_completion};
 

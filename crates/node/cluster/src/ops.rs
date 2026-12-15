@@ -6,9 +6,8 @@
 
 use std::io;
 
-use deno_core::{OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
 use thinpack_child::{ChildError, Spawn, Stdio};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 
 /// The descriptor the child side of the channel is moved to before `exec`.
 const CHANNEL_FD: i32 = 3;
@@ -24,10 +23,14 @@ pub(crate) const OPS: &[OpDecl] = &[
     reason = "`io::Error` is a `map_err` sink; taking a reference would force a closure at every call site"
 )]
 fn io_error(error: io::Error) -> JsErrorBox {
+    // On unix a raw OS error already carries the libuv errno; the portable mapper covers
+    // Windows and errors without a raw OS code.
     #[cfg(unix)]
-    let errno = -error.raw_os_error().unwrap_or(libc::EIO);
+    let errno = error
+        .raw_os_error()
+        .map_or_else(|| thinpack_core::uv::io_error_to_uv(&error), |code| -code);
     #[cfg(windows)]
-    let errno = deno_core::uv_compat::io_error_to_uv(&error);
+    let errno = thinpack_core::uv::io_error_to_uv(&error);
     JsErrorBox::new("Error", format!("{errno}\0{error}"))
 }
 

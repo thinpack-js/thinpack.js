@@ -8,11 +8,9 @@ license.workspace = true
 [dependencies]
 thinpack-js.workspace = true
 thinpack-child.workspace = true
-deno_core.workspace = true
-deno_error.workspace = true
+thinpack-core.workspace = true
+thinpack-engine.workspace = true
+thinpack-ops.workspace = true
 
 [lints]
 workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"

@@ -20,7 +20,7 @@ mod table;
 
 use std::{borrow::Cow, sync::Arc};
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 pub use error::ChildError;
 pub use spawn::{Completed, Exited, InheritedFd, Spawn, Spawned, Stdio, run_to_completion, spawn};
@@ -56,6 +56,5 @@ pub fn init() -> Extension {
             state.put(Arc::new(channel::Channels::default()));
         })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
-        ..Default::default()
     }
 }

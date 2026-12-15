@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use deno_error::JsErrorBox;
+use thinpack_ops::JsErrorBox;
 
 use crate::{ChildError, Spawned};
 
@@ -107,7 +107,6 @@ mod unix {
     //! and the other read and written by the parent-side ops.
     #![expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "`op2(async(lazy))` rejects a non-async op fn"
     )]
 
@@ -118,8 +117,7 @@ mod unix {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use deno_core::{OpDecl, OpState, op2};
-    use deno_error::JsErrorBox;
+    use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
     use tokio::net::UnixStream;
 
     use super::{
@@ -406,8 +404,7 @@ mod windows {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use deno_core::{OpDecl, OpState, op2};
-    use deno_error::JsErrorBox;
+    use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex as AsyncMutex;
 

@@ -8,9 +8,9 @@ license.workspace = true
 [dependencies]
 thinpack-js.workspace = true
 thinpack-core.workspace = true
-deno_core.workspace = true
-deno_error.workspace = true
-tokio.workspace = true
+thinpack-engine.workspace = true
+thinpack-ops.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "sync"] }
 
 [lints]
 workspace = true
