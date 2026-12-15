@@ -1,13 +1,21 @@
-use std::{borrow::Cow, cell::RefCell, future::poll_fn, rc::Rc, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    future::poll_fn,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use deno_error::JsErrorBox;
 use deno_ops::op2;
-use rquickjs::{Context, Ctx, Runtime, function::Func};
+use rquickjs::{Context, Ctx, Function, Object, Runtime, function::Func};
 use thinpack_vfs::Vfs;
 
 use crate::{
     Extension, FuturesUnorderedDriver, JsOpMapping, OpDriver, OpState, SharedState,
-    resolve_op_result,
+    install_op_cancellation, pending_op_count, resolve_op_result, submit_lazy,
+    submit_lazy_infallible,
 };
 
 #[op2]
@@ -188,6 +196,95 @@ async fn op_async_state(state: Rc<RefCell<OpState>>, value: u32) -> Result<u32, 
     let _files = state.borrow().files.clone();
     tokio::task::yield_now().await;
     Ok(value + 1)
+}
+
+struct HoldHook {
+    started: tokio::sync::oneshot::Sender<()>,
+    dropped: Rc<Cell<bool>>,
+}
+
+thread_local! {
+    static HOLD_HOOK: RefCell<Option<HoldHook>> = const { RefCell::new(None) };
+    static GATE_RECEIVER: RefCell<Option<tokio::sync::oneshot::Receiver<u32>>> = const { RefCell::new(None) };
+}
+
+struct DropFlag(Rc<Cell<bool>>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+
+fn register_hold_hook() -> (tokio::sync::oneshot::Receiver<()>, Rc<Cell<bool>>) {
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    let dropped = Rc::new(Cell::new(false));
+    HOLD_HOOK.with(|slot| {
+        let previous = slot.replace(Some(HoldHook {
+            started,
+            dropped: dropped.clone(),
+        }));
+        assert!(previous.is_none(), "hold hook already registered");
+    });
+    (started_rx, dropped)
+}
+
+fn start_hold_op() -> Option<DropFlag> {
+    HOLD_HOOK.with(|slot| slot.borrow_mut().take()).map(|hook| {
+        let _ = hook.started.send(());
+        DropFlag(hook.dropped)
+    })
+}
+
+fn install_gate_receiver() -> tokio::sync::oneshot::Sender<u32> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    GATE_RECEIVER.with(|slot| {
+        assert!(
+            slot.replace(Some(receiver)).is_none(),
+            "gate receiver already registered"
+        );
+    });
+    sender
+}
+
+#[op2(async(lazy))]
+async fn op_async_hold(ms: u32) -> u32 {
+    let _guard = start_hold_op();
+    tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+    ms
+}
+
+#[op2(async(lazy))]
+async fn op_async_hold_checked(ms: u32, ok: bool) -> Result<u32, JsErrorBox> {
+    let _guard = start_hold_op();
+    tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+    if ok {
+        Ok(ms)
+    } else {
+        Err(JsErrorBox::new("RangeError", "hold failed"))
+    }
+}
+
+#[op2(async(lazy))]
+async fn op_async_sleep(ms: u32) -> u32 {
+    tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+    ms
+}
+
+#[op2(async(lazy))]
+async fn op_async_sleep_checked(ms: u32, ok: bool) -> Result<u32, JsErrorBox> {
+    tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+    if ok {
+        Ok(ms)
+    } else {
+        Err(JsErrorBox::new("RangeError", "sleep failed"))
+    }
+}
+
+#[op2(async(lazy))]
+async fn op_async_wait_gate() -> u32 {
+    let receiver = GATE_RECEIVER.with(|slot| slot.borrow_mut().take());
+    receiver.expect("gate receiver").await.expect("gate sender")
 }
 
 #[op2]
@@ -565,7 +662,12 @@ extension!(
         op_async_option_bytes,
         op_async_option_arraybuffer,
         op_async_option_any_bytes,
-        op_async_u32_sum
+        op_async_u32_sum,
+        op_async_hold,
+        op_async_hold_checked,
+        op_async_sleep,
+        op_async_sleep_checked,
+        op_async_wait_gate
     ]
 );
 
@@ -593,7 +695,7 @@ struct TestEnv {
     _runtime: Runtime,
     context: Context,
     driver: Rc<FuturesUnorderedDriver<JsOpMapping>>,
-    _state: SharedState,
+    state: SharedState,
 }
 
 impl TestEnv {
@@ -605,6 +707,7 @@ impl TestEnv {
             files: empty_vfs(),
             children: Arc::default(),
             driver: driver.clone(),
+            pending_ops: Default::default(),
         }));
         context
             .with(|ctx| -> rquickjs::Result<()> {
@@ -623,9 +726,12 @@ impl TestEnv {
                 )?;
                 ctx.eval::<(), _>(include_str!("00_primordials.js"))?;
                 ctx.eval::<(), _>(include_str!("00_infra.js"))?;
-                let count = driver.clone();
-                ctx.globals()
-                    .set("pendingOps", Func::from(move || count.len()))?;
+                install_op_cancellation(&ctx, &state)?;
+                let count_state = state.clone();
+                ctx.globals().set(
+                    "pendingOps",
+                    Func::from(move || pending_op_count(&count_state)),
+                )?;
                 Extension::install(ctx.clone(), state.clone(), extensions)
             })
             .unwrap();
@@ -633,7 +739,7 @@ impl TestEnv {
             _runtime: runtime,
             context,
             driver,
-            _state: state,
+            state,
         }
     }
 
@@ -647,6 +753,28 @@ impl TestEnv {
                 panic!("JavaScript evaluation failed: {error:?}: {message:?}");
             }
         });
+    }
+
+    fn eval_value<T: for<'js> rquickjs::FromJs<'js>>(&self, source: &str) -> T {
+        self.context.with(|ctx| ctx.eval(source)).unwrap()
+    }
+
+    fn install_async_op(&self, name: &'static str, callback: impl Fn(i32) + 'static) {
+        self.context
+            .with(|ctx| -> rquickjs::Result<()> {
+                let core: Object = ctx.eval("Deno.core")?;
+                let ops: Object = core.get("ops")?;
+                let stub: Function = core.get("setUpAsyncStub")?;
+                let original = Function::new(ctx.clone(), move |promise_id: i32| {
+                    callback(promise_id);
+                    Ok::<_, rquickjs::Error>(())
+                })?
+                .with_length(1);
+                let wrapped: Function = stub.call((name, original))?;
+                ops.set(name, wrapped)?;
+                Ok(())
+            })
+            .unwrap();
     }
 }
 
@@ -665,7 +793,7 @@ async fn settle_ops(env: &TestEnv) {
         }
         let (promise_id, _, result) = poll_fn(|cx| env.driver.poll_ready(cx)).await;
         env.context
-            .with(|ctx| resolve_op_result(&ctx, promise_id, result))
+            .with(|ctx| resolve_op_result(&ctx, &env.state, promise_id, result))
             .unwrap();
     }
     env.context.with(|ctx| drain_jobs(&ctx)).unwrap();
@@ -1157,4 +1285,416 @@ async fn async_lazy_cow_buffers_bigint_and_options() {
       if (pendingOps() !== 0) throw new Error("driver not drained");
     "#,
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_lazy_cancel_before_poll_drops_futures() {
+    struct Guard(Rc<Cell<bool>>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let env = TestEnv::new(&[&test_ops::EXTENSION]);
+
+    let fallible_dropped = Rc::new(Cell::new(false));
+    let fallible_guard = Rc::new(RefCell::new(Some(Guard(fallible_dropped.clone()))));
+    let state = env.state.clone();
+    let guard = fallible_guard.clone();
+    env.install_async_op("op_async_capture_fallible", move |promise_id| {
+        let guard = guard
+            .borrow_mut()
+            .take()
+            .expect("fallible guard taken once");
+        let future = async move {
+            let _guard = guard;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok::<u32, JsErrorBox>(1)
+        };
+        submit_lazy(&state, 0, promise_id, future);
+    });
+
+    let infallible_dropped = Rc::new(Cell::new(false));
+    let infallible_guard = Rc::new(RefCell::new(Some(Guard(infallible_dropped.clone()))));
+    let state = env.state.clone();
+    let guard = infallible_guard.clone();
+    env.install_async_op("op_async_capture_infallible", move |promise_id| {
+        let guard = guard
+            .borrow_mut()
+            .take()
+            .expect("infallible guard taken once");
+        let future = async move {
+            let _guard = guard;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            2u32
+        };
+        submit_lazy_infallible(&state, 0, promise_id, future);
+    });
+
+    env.eval(
+        r#"
+      globalThis.beforePollErrors = [];
+      globalThis.beforePollArgError = undefined;
+      const ops = Deno.core.ops;
+      const fallible = ops.op_async_capture_fallible();
+      const infallible = ops.op_async_capture_infallible();
+      globalThis.beforePollFallibleId = fallible[Deno.core.promiseIdSymbol];
+      globalThis.beforePollInfallibleId = infallible[Deno.core.promiseIdSymbol];
+      fallible.then(
+        () => { throw new Error("cancelled fallible op resolved"); },
+        (error) => { beforePollErrors.push(["fallible", error.name, error.message]); },
+      );
+      infallible.then(
+        () => { throw new Error("cancelled infallible op resolved"); },
+        (error) => { beforePollErrors.push(["infallible", error.name, error.message]); },
+      );
+      if (pendingOps() !== 2) throw new Error(`expected two pending ops, got ${pendingOps()}`);
+      if (Deno.core.cancelOpPromise({}) !== false) throw new Error("unknown object cancel");
+      if (Deno.core.cancelOpPromise(Promise.resolve()) !== false) throw new Error("plain promise cancel");
+      if (Deno.core.cancelOpPromise(null) !== false) throw new Error("null cancel");
+      if (Deno.core.cancelOpPromise(fallible) !== true) throw new Error("fallible cancel");
+      if (Deno.core.cancelOpPromise(fallible) !== false) throw new Error("fallible double cancel");
+      if (Deno.core.cancelOpPromise(infallible) !== true) throw new Error("infallible cancel");
+      if (Deno.core.cancelOpPromise(infallible) !== false) throw new Error("infallible double cancel");
+      if (pendingOps() !== 0) throw new Error(`cancelled ops still pending: ${pendingOps()}`);
+      const argError = ops.op_async_greet(null);
+      globalThis.beforePollArgPromise = argError;
+      if (pendingOps() !== 0) throw new Error("argument error entered driver");
+      if (Deno.core.cancelOpPromise(argError) !== false) throw new Error("pre-submission cancel");
+      argError.then(
+        () => { throw new Error("argument error resolved"); },
+        (error) => { beforePollArgError = [error.name, error.message]; },
+      );
+    "#,
+    );
+
+    assert!(
+        fallible_dropped.get(),
+        "fallible future should drop synchronously on cancel"
+    );
+    assert!(
+        infallible_dropped.get(),
+        "infallible future should drop synchronously on cancel"
+    );
+
+    settle_ops(&env).await;
+
+    env.eval(
+        r#"
+      const check = (label, actual, expected) => {
+        if (!Object.is(actual, expected)) {
+          throw new Error(`${label}: ${actual} !== ${expected}`);
+        }
+      };
+      check("fallible id", beforePollFallibleId, 0);
+      check("infallible id", beforePollInfallibleId, 1);
+      check("error count", beforePollErrors.length, 2);
+      const byLabel = Object.fromEntries(beforePollErrors.map(([label, ...rest]) => [label, rest]));
+      check("fallible name", byLabel.fallible[0], "AbortError");
+      check("fallible message", byLabel.fallible[1], "The operation was aborted");
+      check("infallible name", byLabel.infallible[0], "AbortError");
+      check("infallible message", byLabel.infallible[1], "The operation was aborted");
+      check("arg error name", beforePollArgError[0], "TypeError");
+      check("pending after settle", pendingOps(), 0);
+      check("settled cancel", Deno.core.cancelOpPromise(beforePollArgPromise), false);
+    "#,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_lazy_cancel_after_poll_drops_future_and_settles_siblings() {
+    let env = TestEnv::new(&[&test_ops::EXTENSION]);
+    let (started_rx, dropped) = register_hold_hook();
+    env.eval(
+        r#"
+      globalThis.afterPollResults = {};
+      globalThis.afterPollErrors = {};
+      const ops = Deno.core.ops;
+      const hold = ops.op_async_hold(60000);
+      globalThis.afterPollHold = hold;
+      globalThis.afterPollHoldId = hold[Deno.core.promiseIdSymbol];
+      hold.then(
+        () => { afterPollErrors.hold = ["resolved", ""]; },
+        (error) => { afterPollErrors.hold = [error.name, error.message]; },
+      );
+      const quick = ops.op_async_sleep(1);
+      globalThis.afterPollQuick = quick;
+      globalThis.afterPollQuickId = quick[Deno.core.promiseIdSymbol];
+      quick.then(
+        (value) => { afterPollResults.quick = value; },
+        (error) => { afterPollErrors.quick = [error.name, error.message]; },
+      );
+      const failing = ops.op_async_sleep_checked(1, false);
+      globalThis.afterPollFailing = failing;
+      globalThis.afterPollFailingId = failing[Deno.core.promiseIdSymbol];
+      failing.then(
+        (value) => { afterPollResults.failing = value; },
+        (error) => { afterPollErrors.failing = [error.name, error.message]; },
+      );
+      if (pendingOps() !== 3) throw new Error(`expected three pending ops, got ${pendingOps()}`);
+    "#,
+    );
+
+    started_rx.await.unwrap();
+    assert!(!dropped.get(), "hold future must stay alive while pending");
+    env.eval(
+        r#"
+      if (Deno.core.cancelOpPromise(afterPollHold) !== true) throw new Error("cancel after poll");
+      if (Deno.core.cancelOpPromise(afterPollHold) !== false) throw new Error("double cancel after poll");
+      if (pendingOps() !== 2) throw new Error(`siblings should stay pending: ${pendingOps()}`);
+    "#,
+    );
+    assert!(
+        dropped.get(),
+        "polled hold future should drop synchronously on cancel"
+    );
+
+    settle_ops(&env).await;
+
+    env.eval(
+        r#"
+      const check = (label, actual, expected) => {
+        if (!Object.is(actual, expected)) {
+          throw new Error(`${label}: ${actual} !== ${expected}`);
+        }
+      };
+      check("hold id", afterPollHoldId, 0);
+      check("quick id", afterPollQuickId, 1);
+      check("failing id", afterPollFailingId, 2);
+      check("hold name", afterPollErrors.hold?.[0], "AbortError");
+      check("hold message", afterPollErrors.hold?.[1], "The operation was aborted");
+      check("hold did not resolve", afterPollResults.hold, undefined);
+      check("quick result", afterPollResults.quick, 1);
+      check("failing name", afterPollErrors.failing?.[0], "RangeError");
+      check("failing message", afterPollErrors.failing?.[1], "sleep failed");
+      check("pending", pendingOps(), 0);
+      check("settled quick cancel", Deno.core.cancelOpPromise(afterPollQuick), false);
+      check("settled failing cancel", Deno.core.cancelOpPromise(afterPollFailing), false);
+    "#,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_lazy_cancel_after_poll_fallible() {
+    let env = TestEnv::new(&[&test_ops::EXTENSION]);
+    let (started_rx, dropped) = register_hold_hook();
+    env.eval(
+        r#"
+      globalThis.fallibleHoldError = undefined;
+      const hold = Deno.core.ops.op_async_hold_checked(60000, false);
+      globalThis.fallibleHold = hold;
+      globalThis.fallibleHoldId = hold[Deno.core.promiseIdSymbol];
+      hold.then(
+        () => { fallibleHoldError = ["resolved", ""]; },
+        (error) => { fallibleHoldError = [error.name, error.message]; },
+      );
+      if (pendingOps() !== 1) throw new Error(`expected one pending op, got ${pendingOps()}`);
+    "#,
+    );
+
+    started_rx.await.unwrap();
+    assert!(
+        !dropped.get(),
+        "fallible hold future must stay alive while pending"
+    );
+    env.eval(
+        r#"
+      if (Deno.core.cancelOpPromise(fallibleHold) !== true) throw new Error("cancel fallible");
+      if (Deno.core.cancelOpPromise(fallibleHold) !== false) throw new Error("double cancel fallible");
+      if (pendingOps() !== 0) throw new Error(`cancelled fallible op still pending: ${pendingOps()}`);
+    "#,
+    );
+    assert!(
+        dropped.get(),
+        "polled fallible hold future should drop synchronously on cancel"
+    );
+
+    settle_ops(&env).await;
+
+    env.eval(
+        r#"
+      const check = (label, actual, expected) => {
+        if (!Object.is(actual, expected)) {
+          throw new Error(`${label}: ${actual} !== ${expected}`);
+        }
+      };
+      check("fallible id", fallibleHoldId, 0);
+      check("fallible name", fallibleHoldError?.[0], "AbortError");
+      check("fallible message", fallibleHoldError?.[1], "The operation was aborted");
+      check("pending", pendingOps(), 0);
+      check("settled fallible cancel", Deno.core.cancelOpPromise(fallibleHold), false);
+    "#,
+    );
+}
+
+#[derive(Debug)]
+struct CancelWorkerReport {
+    hold_id: i32,
+    quick_id: i32,
+    hold_error: (String, String),
+    quick_value: u32,
+    dropped: bool,
+}
+
+#[derive(Debug)]
+struct ResultWorkerReport {
+    gate_id: i32,
+    quick_id: i32,
+    gate_value: u32,
+    quick_value: u32,
+}
+
+#[test]
+fn isolated_workers_cancel_and_complete_concurrently() {
+    let (w1_started_tx, w1_started_rx) = std::sync::mpsc::channel::<i32>();
+    let (w1_cancel_tx, w1_cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let (w1_cancelled_tx, w1_cancelled_rx) = std::sync::mpsc::channel::<()>();
+    let (w2_ready_tx, w2_ready_rx) =
+        std::sync::mpsc::channel::<tokio::sync::oneshot::Sender<u32>>();
+
+    let cancel_worker = std::thread::spawn(move || -> CancelWorkerReport {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let env = TestEnv::new(&[&test_ops::EXTENSION]);
+            let (started_rx, dropped) = register_hold_hook();
+            env.eval(
+                r#"
+              globalThis.workerHoldError = undefined;
+              const hold = Deno.core.ops.op_async_hold(60000);
+              globalThis.workerHold = hold;
+              globalThis.workerHoldId = hold[Deno.core.promiseIdSymbol];
+              hold.then(
+                () => { workerHoldError = ["resolved", ""]; },
+                (error) => { workerHoldError = [error.name, error.message]; },
+              );
+              if (pendingOps() !== 1) throw new Error("worker hold not pending");
+            "#,
+            );
+            started_rx.await.unwrap();
+            let hold_id: i32 = env.eval_value("workerHoldId");
+            w1_started_tx.send(hold_id).unwrap();
+            w1_cancel_rx.await.unwrap();
+            env.eval(
+                r#"
+              globalThis.workerQuickValue = undefined;
+              if (Deno.core.cancelOpPromise(workerHold) !== true) throw new Error("worker cancel");
+              if (Deno.core.cancelOpPromise(workerHold) !== false) throw new Error("worker double cancel");
+              if (pendingOps() !== 0) throw new Error("worker hold still pending");
+              const quick = Deno.core.ops.op_async_sleep(2);
+              globalThis.workerQuick = quick;
+              globalThis.workerQuickId = quick[Deno.core.promiseIdSymbol];
+              quick.then(
+                (value) => { workerQuickValue = value; },
+                (error) => { throw new Error(`worker quick failed: ${error}`); },
+              );
+              if (pendingOps() !== 1) throw new Error("worker quick not pending");
+            "#,
+            );
+            assert!(dropped.get(), "worker hold future should drop on cancel");
+            w1_cancelled_tx.send(()).unwrap();
+            settle_ops(&env).await;
+            env.eval(
+                r#"
+              if (workerHoldError?.[0] !== "AbortError") throw new Error("worker error name");
+              if (workerHoldError?.[1] !== "The operation was aborted") throw new Error("worker error message");
+              if (workerQuickValue !== 2) throw new Error("worker quick result");
+              if (pendingOps() !== 0) throw new Error("worker driver not drained");
+              if (Deno.core.cancelOpPromise(workerHold) !== false) throw new Error("worker settled cancel");
+            "#,
+            );
+            let quick_id: i32 = env.eval_value("workerQuickId");
+            let quick_value: u32 = env.eval_value("workerQuickValue");
+            let hold_error_name: String = env.eval_value("workerHoldError[0]");
+            let hold_error_message: String = env.eval_value("workerHoldError[1]");
+            CancelWorkerReport {
+                hold_id,
+                quick_id,
+                hold_error: (hold_error_name, hold_error_message),
+                quick_value,
+                dropped: dropped.get(),
+            }
+        })
+    });
+
+    let result_worker = std::thread::spawn(move || -> ResultWorkerReport {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let gate_tx = install_gate_receiver();
+            let env = TestEnv::new(&[&test_ops::EXTENSION]);
+            env.eval(
+                r#"
+              globalThis.workerGateValue = undefined;
+              globalThis.workerResultQuickValue = undefined;
+              const gate = Deno.core.ops.op_async_wait_gate();
+              globalThis.workerGate = gate;
+              globalThis.workerGateId = gate[Deno.core.promiseIdSymbol];
+              gate.then(
+                (value) => { workerGateValue = value; },
+                (error) => { throw new Error(`worker gate failed: ${error}`); },
+              );
+              const quick = Deno.core.ops.op_async_sleep(2);
+              globalThis.workerResultQuick = quick;
+              globalThis.workerResultQuickId = quick[Deno.core.promiseIdSymbol];
+              quick.then(
+                (value) => { workerResultQuickValue = value; },
+                (error) => { throw new Error(`worker result quick failed: ${error}`); },
+              );
+              if (pendingOps() !== 2) throw new Error("worker result ops not pending");
+            "#,
+            );
+            w2_ready_tx.send(gate_tx).unwrap();
+            settle_ops(&env).await;
+            env.eval(
+                r#"
+              if (workerGateValue !== 77) throw new Error("worker gate result");
+              if (workerResultQuickValue !== 2) throw new Error("worker result quick");
+              if (pendingOps() !== 0) throw new Error("worker result driver not drained");
+            "#,
+            );
+            let gate_id: i32 = env.eval_value("workerGateId");
+            let quick_id: i32 = env.eval_value("workerResultQuickId");
+            let gate_value: u32 = env.eval_value("workerGateValue");
+            let quick_value: u32 = env.eval_value("workerResultQuickValue");
+            ResultWorkerReport {
+                gate_id,
+                quick_id,
+                gate_value,
+                quick_value,
+            }
+        })
+    });
+
+    let hold_id = w1_started_rx.recv().unwrap();
+    let gate_tx = w2_ready_rx.recv().unwrap();
+    assert_eq!(hold_id, 0, "first promise id in cancel worker");
+    w1_cancel_tx.send(()).unwrap();
+    w1_cancelled_rx.recv().unwrap();
+    gate_tx.send(77).unwrap();
+
+    let cancel_report = cancel_worker.join().unwrap();
+    let result_report = result_worker.join().unwrap();
+
+    assert_eq!(cancel_report.hold_id, 0);
+    assert_eq!(cancel_report.quick_id, 1);
+    assert_eq!(
+        cancel_report.hold_error,
+        (
+            String::from("AbortError"),
+            String::from("The operation was aborted"),
+        )
+    );
+    assert_eq!(cancel_report.quick_value, 2);
+    assert!(cancel_report.dropped);
+    assert_eq!(result_report.gate_id, 0);
+    assert_eq!(result_report.quick_id, 1);
+    assert_eq!(result_report.gate_value, 77);
+    assert_eq!(result_report.quick_value, 2);
 }

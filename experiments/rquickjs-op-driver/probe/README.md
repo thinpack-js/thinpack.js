@@ -17,8 +17,18 @@ The probe exercises the following seams together:
   that checks the custom compile-time diagnostics for rejected signatures.
 - Deno's `00_primordials.js`, `00_infra.js`, `02_timers.js`, async stub, promise ring and
   task queue code, with rquickjs job draining and promise-rejection tracking.
+  `Deno.core.cancelOpPromise(promise)` uses `Deno.core.promiseIdSymbol` and a
+  Rust-side pending-op registry to cancel pending `async(lazy)` ops.
 - `Extension`/op installation over `Deno.core.ops`, including per-runtime state and
-  extension composition.
+  extension composition. Pending `async(lazy)` ops submitted through the probe's
+  `submit_lazy`/`submit_lazy_infallible` path are cancellable: cancellation drops
+  the captured driver future synchronously (running its `Drop` resources) and
+  rejects the JS promise with an `AbortError` (`The operation was aborted`).
+- Isolated-runtime worker coverage: a test spawns two OS threads, each with its own
+  rquickjs `Runtime`/`Context`, `OpState`, promise IDs/op driver and current-thread
+  Tokio runtime, and exercises concurrent cancellation in one worker alongside
+  channel-gated normal completion in the other. Promise IDs/state are independent
+  and there is no cross-worker cancellation or result leakage.
 - Thinpack's pack format, VFS, resolver, CommonJS/ESM loading, `node:fs` JavaScript
   bindings and built-in source compression, using trimmed support copies of the
   `thinpack-*` crates that pull in no `deno_core`, `v8`, `v8x` or `serde_v8`.
@@ -37,16 +47,24 @@ From `experiments/rquickjs-op-driver`:
 cargo test --offline
 ```
 
-Expected: 118 tests pass — the probe's 72 harness tests (`arena`, `op_driver`, `os`,
+Expected: 122 tests pass — the probe's 76 harness tests (`arena`, `op_driver`, `os`,
 `web_timeout`, `builtin_sources`, `op2_tests`), the 45 support-crate tests, and the
 `op2-compile-fail-tests` target (1 test building 5 UI cases).
-The 7 `op2_tests` tests cover sync scalar/string/Cow/Option/`Result`/BigInt/buffer
+The 11 `op2_tests` tests cover sync scalar/string/Cow/Option/`Result`/BigInt/buffer
 behavior (including `ArrayBuffer`/`DataView`/offset views, `Option` buffers and
 non-u8 typed arrays) and `async(lazy)` scalar/string/Cow/Option/BigInt/buffer/`Result`/
 state/`fast` behavior through the extension installation, driver and promise-resolution
 path. They exercise JS-visible error classes, BigInt type/range checks, typed-array and
 ArrayBuffer return values, argument-copy and mutation behavior, view-offset preservation
-and pre-driver rejection. The probe's release/debug binary can be built
+and pre-driver rejection. The 4 cancellation/worker tests cover cancellation before
+polling (both fallible `submit_lazy` and infallible `submit_lazy_infallible` futures
+with synchronously dropped `Drop` sentinels), cancellation after polling for
+infallible and fallible ops with sibling completion, `AbortError` name/message checks,
+unknown/settled/double-cancel idempotency, argument-conversion rejection behavior,
+`pendingOps()` draining to zero, and two isolated runtime workers on separate OS
+threads cancelling and completing concurrently with independent promise IDs/state
+(using a `tokio::sync::oneshot` channel-gated op and long `tokio::time::sleep` ops).
+The probe's release/debug binary can be built
 with the same command using `cargo build --offline`.
 
 The sandbox verification logs also recorded Node-parity results for the integrated
@@ -115,8 +133,24 @@ binaries and npm application fixtures are external artifacts.
     object methods, and async(deferred)/fake variants are unsupported; rquickjs limits
     callbacks to 7 visible sync arguments and 6 visible async arguments; `None` option
     returns map to `undefined` and JS `null`/`undefined` option inputs map to `None`.
-- Cancellation, workers, complete Node event-loop phases and complete `node:fs` public
-  APIs are not implemented.
+- Cancellation is limited to pending `async(lazy)` ops submitted through the probe's
+  `submit_lazy`/`submit_lazy_infallible` path and addressed via
+  `Deno.core.cancelOpPromise(promise)` (PromiseId from `Deno.core.promiseIdSymbol`).
+  It drops the captured future synchronously and rejects with a minimal `AbortError`
+  (`name`/`message` only, not a full `DOMException`/`AbortSignal` integration). The
+  canceled driver wrapper itself is reaped on the driver's next poll and late results
+  are suppressed; `pendingOps()` counts active non-canceled registry entries so it
+  drops immediately, while `driver.len()` drains on the next poll. Sync ops,
+  eager/deferred scheduling, automatic cancellation on runtime teardown/promise GC,
+  and argument-conversion failures (rejected before submission) are not cancellable;
+  cancellation shares the existing caveat that a pending PromiseId reused after a
+  full 2^31 ID wrap would collide in the promise map/registry.
+- Worker coverage is test-only isolated-runtime coverage: separate rquickjs
+  `Runtime`/`Context`, `OpState`, promise IDs/op driver and current-thread Tokio
+  runtime per OS thread. There is no `node:worker_threads` implementation, worker
+  messaging/transferables, shared memory/Atomics, worker lifecycle management or
+  shared module/global state, and complete Node event-loop phases and complete
+  `node:fs` public APIs are still not implemented.
 - This directory is an isolated Cargo workspace and is excluded from the root
   workspace's lint and test gates.
 

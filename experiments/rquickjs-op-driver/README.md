@@ -13,6 +13,8 @@ runtime. The main Thinpack crates and runtime are unchanged.
 
 - `probe/` — the consolidated `unified-op-probe` crate:
   - `src/op_driver/`, `src/arena/` — adapted Deno op driver and arena code.
+  - `src/op_cancel.rs` — probe-level cancellable future wrapper and pending-op
+    registry for the async(lazy) op path.
   - `src/main.rs`, `src/public_fs.rs`, `src/crypto.rs`, `src/os.rs`,
   `src/child*.rs`, `src/package.rs`, `src/loader.js`, `src/*_*.js` — rquickjs host
     runtime and JavaScript compatibility slices.
@@ -44,13 +46,28 @@ The probe composes the slices built during the experiment:
    and Option forms, BigInt ranges, typed arrays and ArrayBuffer/DataView/offset
    views, Option buffers, argument-copy/mutation semantics and pre-driver
    rejection).
-5. Compile-fail UI tests (`probe/compile_fail`, using `trybuild`) covering the
+5. Async(lazy) cancellation through `Deno.core.cancelOpPromise(promise)` and the
+   `Deno.core.promiseIdSymbol` PromiseId machinery: pending fallible and
+   infallible lazy futures are wrapped by a probe-level registry so cancellation
+   synchronously drops the captured driver future and rejects the JS promise with
+   an `AbortError` (`The operation was aborted`). Tests cover cancellation before
+   and after polling, Drop sentinels, idempotency for settled/unknown/double
+   cancellation, non-cancelled sibling completion, pre-submission argument errors
+   and rejected result suppression.
+6. Isolated worker-runtime test coverage: two separate OS threads each own an
+   rquickjs `Runtime`/`Context`, `OpState`, promise-ID counter/op driver and
+   current-thread Tokio runtime. One worker cancels a long-running op while the
+   other completes a normal channel-gated op, verifying identical-but-independent
+   promise ID sequences, independent cancellation registries, and isolated
+   results/errors. This is isolated-runtime coverage, not a `node:worker_threads`
+   implementation.
+7. Compile-fail UI tests (`probe/compile_fail`, using `trybuild`) covering the
    custom lowering diagnostics for async without `(lazy)`, generic async ops,
    unsupported arguments, nested `Result` returns and too many visible arguments.
-6. CJS/ESM module loading over Thinpack's pack, resolver, VFS and CommonJS cache.
-7. Timers, immediates, `nextTick`/microtask ordering, top-level-await lifetime,
+8. CJS/ESM module loading over Thinpack's pack, resolver, VFS and CommonJS cache.
+9. Timers, immediates, `nextTick`/microtask ordering, top-level-await lifetime,
    `beforeExit`/`exit`, unref/reref and unhandled-rejection behavior.
-8. Public Node-compatible slices: `node:fs` script bindings and VFS, `stat`/`lstat`,
+10. Public Node-compatible slices: `node:fs` script bindings and VFS, `stat`/`lstat`,
    file writes, `crypto` hashes, `os`, child processes, `url`, Buffer helpers and
    compressed built-in sources.
 
@@ -66,8 +83,8 @@ cd experiments/rquickjs-op-driver
 cargo test --offline
 ```
 
-The isolated workspace tests pass: 118 tests in total — 72 probe harness tests
-(including 7 runtime `op2` tests), 45 tests in the trimmed support crates, and 1
+The isolated workspace tests pass: 122 tests in total — 76 probe harness tests
+(including 11 runtime `op2` tests), 45 tests in the trimmed support crates, and 1
 compile-fail harness test in `probe/compile_fail` that builds 5 UI failure cases
 (`trybuild` also runs in the isolated workspace). Node 26.13.1 acceptance comparisons for the integrated
 slices were run in the original sandbox on Linux x64; their release binaries and npm fixtures are external
@@ -81,7 +98,10 @@ known limits.
   non-u8 buffer returns, borrowed async buffers, `bytes`/`JsBuffer`/`V8Slice` and raw
   pointer buffers, `#[string(onebyte)] Cow<[u8]>`, serde/webidl/v8 types, object
   methods and async(deferred)/fake variants.
-- Add cancellation and Worker coverage for the async op path.
+- Extend cancellation beyond the probe-level `async(lazy)` PromiseId hook (for
+  example `AbortSignal` integration and cleanup on runtime teardown) and grow the
+  worker prototype from isolated-runtime test coverage toward real
+  `node:worker_threads` APIs/message passing.
 - Separate the engine bridge into a small explicit backend seam so the borrowed op
   driver and Tokio event-loop state can host other engines without V8-shaped types.
 - Decide which pieces can be admitted into production `thinpack-core` without growing

@@ -98,6 +98,14 @@
   registerErrorClass("TypeError", TypeError);
   registerErrorClass("URIError", URIError);
 
+  class AbortError extends Error {
+    constructor(message = "The operation was aborted") {
+      super(message);
+      this.name = "AbortError";
+    }
+  }
+  registerErrorClass("AbortError", AbortError);
+
   function buildCustomError(className, message, additionalProperties) {
     let error;
     try {
@@ -206,6 +214,33 @@
       return true;
     }
     return MapPrototypeHas(promiseMap, promiseId);
+  }
+
+  // Cancels a pending async op by its promise. Returns true when a pending op
+  // was canceled and false for already-settled, unknown, or double-canceled
+  // promises. The driver future's resources are dropped synchronously by the
+  // Rust cancellation registry, and the JS promise is rejected with AbortError.
+  function cancelOpPromise(promise) {
+    if (
+      promise === null ||
+      (typeof promise !== "object" && typeof promise !== "function")
+    ) {
+      return false;
+    }
+    const promiseId = promise[promiseIdSymbol];
+    if (typeof promiseId !== "number" || !hasPromise(promiseId)) {
+      return false;
+    }
+    const cancel = globalThis.Deno.core.__cancelOpPromiseById;
+    if (typeof cancel !== "function" || !cancel(promiseId)) {
+      return false;
+    }
+    __resolvePromise(
+      promiseId,
+      buildCustomError("AbortError", "The operation was aborted"),
+      false,
+    );
+    return true;
   }
 
   function setUpAsyncStub(opName, originalOp, maybeProto) {
@@ -534,6 +569,7 @@
     setUpAsyncStub,
     hasPromise,
     promiseIdSymbol,
+    cancelOpPromise,
     __setNextPromiseId,
   });
 

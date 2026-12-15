@@ -19,6 +19,7 @@ use web_timeout::UserTimer;
 use std::{task::Poll, time::Duration};
 mod op_driver;
 mod op2_support;
+mod op_cancel;
 
 use deno_error::{JsErrorBox, JsErrorClass};
 use op_driver::op_results::{OpMappingContextLifetime, UnmappedResult};
@@ -35,6 +36,7 @@ struct OpState {
     files: Arc<Vfs>,
     children: Arc<child::ChildTable>,
     driver: Rc<FuturesUnorderedDriver<JsOpMapping>>,
+    pending_ops: op_cancel::PendingLazyOps,
 }
 
 struct OpDecl {
@@ -79,24 +81,65 @@ mod op2_tests;
 
 mod child;
 
-fn submit_lazy<T: Into<OpValue> + 'static>(
-    state: &SharedState, op: OpId, id: PromiseId,
-    future: impl Future<Output = Result<T, JsErrorBox>> + 'static,
-) {
+fn submit_cancellable_lazy<T, F>(
+    state: &SharedState,
+    op: OpId,
+    id: PromiseId,
+    future: F,
+    finish: impl FnOnce(Option<F::Output>) -> Result<T, JsErrorBox> + 'static,
+) where
+    T: Into<OpValue> + 'static,
+    F: Future + 'static,
+{
+    let (future, handle) = op_cancel::cancellable(future);
+    state.borrow_mut().pending_ops.register(id, handle);
+    let future = async move {
+        let output = future.await;
+        finish(output)
+    };
     let immediate = state.borrow().driver.submit_op_fallible_scheduling(
         OpScheduling::Lazy, op, id, future, |value| Ok(value.into()),
     );
     debug_assert!(immediate.is_none());
 }
 
+fn submit_lazy<T: Into<OpValue> + 'static>(
+    state: &SharedState, op: OpId, id: PromiseId,
+    future: impl Future<Output = Result<T, JsErrorBox>> + 'static,
+) {
+    submit_cancellable_lazy(state, op, id, future, |output| match output {
+        Some(result) => result,
+        None => Err(op_cancel::abort_error()),
+    });
+}
+
 fn submit_lazy_infallible<T: Into<OpValue> + 'static>(
     state: &SharedState, op: OpId, id: PromiseId,
     future: impl Future<Output = T> + 'static,
 ) {
-    let immediate = state.borrow().driver.submit_op_infallible_scheduling(
-        OpScheduling::Lazy, op, id, future, |value| Ok(value.into()),
-    );
-    debug_assert!(immediate.is_none());
+    submit_cancellable_lazy(state, op, id, future, |output| match output {
+        Some(value) => Ok(value),
+        None => Err(op_cancel::abort_error()),
+    });
+}
+
+fn cancel_pending_op(state: &SharedState, promise_id: PromiseId) -> bool {
+    let handle = state.borrow().pending_ops.get(promise_id);
+    handle.is_some_and(|handle| handle.cancel())
+}
+
+fn pending_op_count(state: &SharedState) -> usize {
+    state.borrow().pending_ops.active_len()
+}
+
+fn install_op_cancellation(ctx: &Ctx<'_>, state: &SharedState) -> rquickjs::Result<()> {
+    let core: Object = ctx.eval("Deno.core")?;
+    let cancel_state = state.clone();
+    core.set(
+        "__cancelOpPromiseById",
+        Func::from(move |promise_id: i32| cancel_pending_op(&cancel_state, promise_id)),
+    )?;
+    Ok(())
 }
 
 #[op2(async(lazy))]
@@ -207,9 +250,16 @@ fn throw_js_error(ctx: &Ctx<'_>, err: &impl JsErrorClass) -> rquickjs::Error {
 
 fn resolve_op_result<'js>(
     ctx: &Ctx<'js>,
+    state: &SharedState,
     promise_id: PromiseId,
     result: OpResult<JsOpMapping>,
 ) -> rquickjs::Result<()> {
+    let pending = state.borrow_mut().pending_ops.remove(promise_id);
+    if pending.is_some_and(|op| op.is_canceled()) {
+        // The JS promise was already rejected with AbortError when cancellation
+        // was requested; discard the driver's late cancellation result.
+        return Ok(());
+    }
     let (value, ok) = match result.unwrap(&mut std::marker::PhantomData) {
         Ok(OpValue::Bytes(bytes)) => (TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(), true),
         Ok(OpValue::ArrayBuffer(bytes)) => (rquickjs::ArrayBuffer::new(ctx.clone(), bytes)?.into_value(), true),
@@ -301,11 +351,13 @@ async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<
     let context = Context::full(&runtime)?;
     let driver = Rc::new(FuturesUnorderedDriver::<JsOpMapping>::default());
     let timer = Rc::new(UserTimer::<TokioReactor>::default());
+    let state = Rc::new(RefCell::new(OpState {
+        files: files.clone(), driver: driver.clone(), children: Arc::default(),
+        pending_ops: op_cancel::PendingLazyOps::default(),
+    }));
     context.with(|ctx| {
         let ops: Object = ctx.eval("globalThis.Deno = { core: {ops:{}} }; Deno.core.ops")?;
         ops.set("op_run_microtasks", Func::from(|ctx: Ctx<'_>| ctx.drain_jobs().map_err(|_| Exception::throw_message(&ctx, "job failed"))))?;
-        let count = driver.clone();
-        ctx.globals().set("pendingOps", Func::from(move || count.len()))?;
         ctx.globals().set("host", host)?;
         ctx.eval::<(), _>(r#"
             globalThis.global = globalThis;
@@ -326,9 +378,9 @@ async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<
             Deno.core.ops.op_binding_errnos = () => "ENOENT=2\nEIO=5\nEBADF=9\nEACCES=13\nEEXIST=17\nENOTDIR=20\nEISDIR=21\nEINVAL=22\nEROFS=30";
             Deno.core.ops.op_binding_signals = () => "";
         "#)?;
-        let state = Rc::new(RefCell::new(OpState {
-            files: files.clone(), driver: driver.clone(), children: Arc::default(),
-        }));
+        install_op_cancellation(&ctx, &state)?;
+        let count_state = state.clone();
+        ctx.globals().set("pendingOps", Func::from(move || pending_op_count(&count_state)))?;
         let extensions: &[&Extension] = if fixture == Some("package") {
             &[&fs::EXTENSION, child::ASYNC_OPS]
         } else {
@@ -377,7 +429,7 @@ async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<
             crypto::install(&ctx)?;
             ctx.eval::<(), _>(include_str!("perf_globals.js"))?;
             ctx.eval::<(), _>("globalThis.Buffer = __thinpack_require__('node:buffer').Buffer;")?;
-            child::install(&ctx, state)?;
+            child::install(&ctx, state.clone())?;
             ctx.globals().set("packageEntry", package_entry.as_str())?;
             public_fs::install_cli(&ctx, &package_entry, cli_args)?;
             if matches!(
@@ -462,7 +514,7 @@ async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<
         }
         Turn::Check => {}
         Turn::Op((promise, _, result)) => {
-            context.with(|ctx| resolve_op_result(&ctx, promise, result))?;
+            context.with(|ctx| resolve_op_result(&ctx, &state, promise, result))?;
         }
         }
         context.with(|ctx| ctx.eval::<(), _>(
