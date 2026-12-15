@@ -10,6 +10,26 @@ use thinpack_engine::{
 
 use crate::{RQuickJsBackend, RQuickJsError};
 
+static CLONE_MAILBOX: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+fn clone_mailbox_send(args: &[OpValue]) -> OpValue {
+    match args {
+        [OpValue::Bytes(bytes)] => {
+            *CLONE_MAILBOX.lock().expect("clone mailbox mutex poisoned") = bytes.clone();
+            OpValue::Void
+        }
+        _ => OpValue::Error(OpError::named(
+            "TypeError",
+            "mailbox_send expects a Uint8Array",
+        )),
+    }
+}
+
+fn clone_mailbox_take(_args: &[OpValue]) -> OpValue {
+    let bytes = std::mem::take(&mut *CLONE_MAILBOX.lock().expect("clone mailbox mutex poisoned"));
+    OpValue::Bytes(bytes)
+}
+
 #[tokio::test]
 async fn passes_shared_engine_contract_suite() {
     let result = thinpack_engine_contract::run_suite(RQuickJsBackend::new).await;
@@ -882,13 +902,8 @@ fn core_facade_is_hidden_aliases_ops_and_evaluates_context() {
         try { facade.loadExtScript("ext:missing/00_missing.js"); }
         catch (error) { missingExt = error.message; }
         globalThis.missingExt = missingExt;
-        let serializeError = "";
-        try { facade.serialize({ a: 1 }); } catch (error) { serializeError = error.message; }
-        globalThis.serializeError = serializeError;
-        let deserializeError = "";
-        try { facade.deserialize(new Uint8Array()); }
-        catch (error) { deserializeError = error.message; }
-        globalThis.deserializeError = deserializeError;
+        const roundTrip = facade.deserialize(facade.serialize({ a: 1 }));
+        globalThis.roundTripValue = roundTrip.a;
         0;
         "#,
     )
@@ -909,15 +924,10 @@ fn core_facade_is_hidden_aliases_ops_and_evaluates_context() {
         missing_ext.contains("no extension source registered"),
         "{missing_ext}"
     );
-    let serialize_error = eval_text(&mut core, "globalThis.serializeError");
-    assert!(
-        serialize_error.contains("serialize is not supported"),
-        "{serialize_error}"
-    );
-    let deserialize_error = eval_text(&mut core, "globalThis.deserializeError");
-    assert!(
-        deserialize_error.contains("deserialize is not supported"),
-        "{deserialize_error}"
+    assert_eq!(
+        core.evaluate("globalThis.roundTripValue")
+            .expect("round trip value"),
+        OpValue::Number(1.0)
     );
 }
 
@@ -1263,4 +1273,681 @@ async fn core_rejection_and_exception_reporting_hooks() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
+}
+
+fn bytes_literal(bytes: &[u8]) -> String {
+    let values = bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("new Uint8Array([{values}])")
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the test keeps one cohesive structured-clone scenario and its JS assertions together"
+)]
+fn core_structured_clone_roundtrips_and_rejects_unsupported_values() {
+    let mut core = test_core(Extension::new("clone-roundtrip"));
+    core.evaluate(
+        r#"
+        (() => {
+          const core = __thinpack.core;
+          const shared = { marker: "shared" };
+          const map = new Map();
+          map.set(shared, "mapped");
+          map.set("primitive", 3);
+          const set = new Set();
+          set.add(shared);
+          set.add(7);
+          const raw = new ArrayBuffer(8);
+          new Uint8Array(raw).set([0, 1, 2, 3, 4, 5, 6, 7]);
+          const view = new Uint8Array(raw, 1, 4);
+          const dataView = new DataView(raw, 2, 3);
+          const int32 = new Int32Array([7, -8]);
+          const root = {
+            primitiveSummary: [
+              true,
+              null,
+              true,
+              false,
+              123.5,
+              "text",
+              Number.isNaN(NaN),
+            ],
+            missing: undefined,
+            bigint: 123456789012345678901234567890n,
+            date: new Date(1700000000000),
+            regexp: /a+b/gi,
+            map,
+            set,
+            left: shared,
+            right: shared,
+            array: [1, "two", { three: [3] }],
+            ab: raw,
+            view,
+            dataView,
+            int32,
+          };
+          root.self = root;
+          const bytes = core.serialize(root);
+          const out = core.deserialize(bytes);
+          const checks = [
+            bytes instanceof Uint8Array,
+            out !== null && typeof out === "object",
+            out.missing === undefined && "missing" in out,
+            out.bigint === 123456789012345678901234567890n,
+            out.primitiveSummary.join(",") === "true,,true,false,123.5,text,true",
+            out.date instanceof Date && out.date.getTime() === 1700000000000,
+            out.regexp instanceof RegExp && out.regexp.source === "a+b" &&
+              out.regexp.flags === "gi",
+            out.map instanceof Map && out.map.get(out.left) === "mapped" &&
+              out.map.get("primitive") === 3,
+            out.set instanceof Set && out.set.has(out.left) && out.set.has(7),
+            out.left === out.right,
+            out.self === out,
+            Array.isArray(out.array) && out.array[2].three[0] === 3,
+            out.ab instanceof ArrayBuffer && out.ab.byteLength === 8 &&
+              Array.from(new Uint8Array(out.ab)).join(",") === "0,1,2,3,4,5,6,7",
+            out.view instanceof Uint8Array && out.view.byteOffset === 1 &&
+              out.view.length === 4 && out.view.buffer === out.ab &&
+              Array.from(out.view).join(",") === "1,2,3,4",
+            out.dataView instanceof DataView && out.dataView.byteOffset === 2 &&
+              out.dataView.byteLength === 3 && out.dataView.buffer === out.ab &&
+              out.dataView.getUint8(0) === 2,
+            out.int32 instanceof Int32Array && Array.from(out.int32).join(",") === "7,-8",
+          ];
+          globalThis.cloneSummary = checks.join("|");
+
+          const rejectName = (value) => {
+            try { core.serialize(value); return "ok"; }
+            catch (error) { return error.name; }
+          };
+          globalThis.cloneRejectSummary = [
+            rejectName(() => {}),
+            rejectName(Symbol("x")),
+            rejectName(Symbol.for("registry")),
+            rejectName(new WeakMap()),
+            rejectName(new WeakSet()),
+            rejectName(Promise.resolve(1)),
+            rejectName(new Error("boom")),
+          ].join("|");
+
+          const uncloneable = new WeakSet();
+          globalThis.__thinpack_uncloneable = uncloneable;
+          const marked = {};
+          uncloneable.add(marked);
+          let uncloneableNested = "";
+          try { core.serialize({ nested: [marked] }); }
+          catch (error) { uncloneableNested = error.name; }
+          let uncloneableDirect = "";
+          try { core.serialize(marked); }
+          catch (error) { uncloneableDirect = error.name; }
+          globalThis.uncloneableSummary = `${uncloneableNested}|${uncloneableDirect}`;
+          delete globalThis.__thinpack_uncloneable;
+          globalThis.cloneAfterFailure = core.deserialize(core.serialize({ ok: 1 })).ok;
+        })();
+        0;
+        "#,
+    )
+    .expect("clone roundtrip script");
+
+    assert_eq!(
+        eval_text(&mut core, "globalThis.cloneSummary"),
+        "true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.cloneRejectSummary"),
+        "DataCloneError|DataCloneError|DataCloneError|DataCloneError|DataCloneError|\
+         DataCloneError|DataCloneError"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.uncloneableSummary"),
+        "DataCloneError|DataCloneError"
+    );
+    assert_eq!(
+        core.evaluate("globalThis.cloneAfterFailure")
+            .expect("clone after failure"),
+        OpValue::Number(1.0)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the test keeps host-object and transferable-clone assertions in one JS fixture"
+)]
+fn core_structured_clone_host_objects_and_transferables() {
+    let mut core = test_core(Extension::new("clone-host-transfer"));
+    core.evaluate(
+        r#"
+        (() => {
+          const core = __thinpack.core;
+          const brand = core.hostObjectBrand;
+          let brandCalls = 0;
+          class Port {
+            constructor(value) { this.value = value; }
+            [brand]() {
+              brandCalls++;
+              return { type: "Port", value: this.value };
+            }
+          }
+          const port = new Port(42);
+          const topBytes = core.serialize(port);
+          const deserializers = {
+            Port(payload) {
+              if (payload.value !== 42 && payload.value !== 7) {
+                throw new Error("unexpected payload");
+              }
+              return { restored: payload.value, type: payload.type };
+            },
+          };
+          const topOut = core.deserialize(topBytes, { deserializers });
+          const graph = { first: port, second: port, list: [port, { nested: port }] };
+          graph.self = graph;
+          const graphBytes = core.serialize(graph);
+          const graphOut = core.deserialize(graphBytes, { deserializers });
+          let missingError = "";
+          try { core.deserialize(graphBytes); }
+          catch (error) { missingError = error.message; }
+          let wrongTypeError = "";
+          try { core.deserialize(graphBytes, { deserializers: {} }); }
+          catch (error) { wrongTypeError = error.message; }
+          let badDeserializers = "";
+          try { core.deserialize(graphBytes, { deserializers: 7 }); }
+          catch (error) { badDeserializers = error instanceof TypeError ? "TypeError" : error.name; }
+
+          class Inner {
+            constructor(value) { this.value = value; }
+            [brand]() { return { type: "Port", value: this.value }; }
+          }
+          const inner = new Inner(7);
+          class Wrapper {
+            [brand]() { return { type: "Wrapper", inner }; }
+          }
+          const wrapperBytes = core.serialize(new Wrapper());
+          const wrapperOut = core.deserialize(wrapperBytes, {
+            deserializers: {
+              Wrapper: (payload) => ({ inner: payload.inner }),
+              Port: (payload) => ({ restored: payload.value }),
+            },
+          });
+
+          class BadPayload {
+            [brand]() { return 123; }
+          }
+          const badPayloadBytes = core.serialize(new BadPayload());
+          let badPayloadError = "";
+          try { core.deserialize(badPayloadBytes, { deserializers: {} }); }
+          catch (error) { badPayloadError = error.message; }
+
+          const listed = { listed: true };
+          const listedBytes = core.serialize({ value: listed }, { hostObjects: [listed] });
+          const substitute = { replaced: true };
+          const listedOut = core.deserialize(listedBytes, { hostObjects: [substitute] });
+          let missingHostObject = "";
+          try { core.deserialize(listedBytes); }
+          catch (error) { missingHostObject = error.message; }
+
+          const transferBuf = new ArrayBuffer(4);
+          new Uint8Array(transferBuf).set([1, 2, 3, 4]);
+          const transferView = new Uint8Array(transferBuf, 1, 2);
+          const transferBytes = core.serialize(
+            { buf: transferBuf, view: transferView },
+            { transferredArrayBuffers: [transferBuf] },
+          );
+          const senderDetached = transferBuf.detached === true &&
+            transferBuf.byteLength === 0 && transferView.length === 0;
+          const restored = core.deserialize(transferBytes);
+          const restoredSummary = [
+            senderDetached,
+            restored.buf instanceof ArrayBuffer,
+            !restored.buf.detached,
+            Array.from(new Uint8Array(restored.buf)).join(",") === "1,2,3,4",
+            restored.view instanceof Uint8Array,
+            restored.view.byteOffset === 1,
+            restored.view.length === 2,
+            restored.view.buffer === restored.buf,
+            Array.from(restored.view).join(",") === "2,3",
+            restored.buf !== transferBuf,
+          ].join("|");
+
+          const unused = new ArrayBuffer(2);
+          core.serialize(1, { transferredArrayBuffers: [unused] });
+          const unusedDetached = unused.detached === true;
+          let nonArrayBuffer = "";
+          try {
+            core.serialize(1, { transferredArrayBuffers: [new SharedArrayBuffer(4)] });
+          } catch (error) {
+            nonArrayBuffer = error instanceof TypeError ? "TypeError" : error.name;
+          }
+          const dupBuf = new ArrayBuffer(1);
+          let duplicateError = "";
+          try { core.serialize(1, { transferredArrayBuffers: [dupBuf, dupBuf] }); }
+          catch (error) { duplicateError = error.name; }
+          let alreadyDetached = "";
+          try { core.serialize(1, { transferredArrayBuffers: [unused] }); }
+          catch (error) { alreadyDetached = error.name; }
+          let notArray = "";
+          try { core.serialize(1, { transferredArrayBuffers: 3 }); }
+          catch (error) { notArray = error instanceof TypeError ? "TypeError" : error.name; }
+          let storageSab = "";
+          try { core.serialize({ sab: new SharedArrayBuffer(4) }, { forStorage: true }); }
+          catch (error) { storageSab = error.name; }
+          const transferOptions = core.deserialize(core.serialize({ x: 1 }), {
+            transferredArrayBuffers: [7],
+          });
+          let badTransferOption = "";
+          try {
+            core.deserialize(core.serialize({ x: 1 }), {
+              transferredArrayBuffers: ["bad"],
+            });
+          } catch (error) {
+            badTransferOption = error instanceof TypeError ? "TypeError" : error.name;
+          }
+
+          globalThis.hostSummary = [
+            brandCalls === 2,
+            topOut.restored === 42 && topOut.type === "Port",
+            graphOut.first === graphOut.second,
+            graphOut.first === graphOut.list[0],
+            graphOut.list[1].nested === graphOut.first,
+            graphOut.self === graphOut,
+            graphOut.first.restored === 42,
+            missingError.includes("Failed to deserialize host object"),
+            wrongTypeError.includes("Failed to deserialize host object"),
+            badDeserializers,
+            wrapperOut.inner.restored === 7,
+            badPayloadError.includes("Failed to deserialize host object"),
+            listedOut.value === substitute,
+            missingHostObject.includes("Failed to deserialize host object"),
+          ].join("|");
+          globalThis.transferSummary = [
+            restoredSummary,
+            unusedDetached,
+            nonArrayBuffer,
+            duplicateError,
+            alreadyDetached,
+            notArray,
+            storageSab,
+            transferOptions.x === 1,
+            badTransferOption,
+          ].join("|");
+        })();
+        0;
+        "#,
+    )
+    .expect("host and transfer script");
+
+    assert_eq!(
+        eval_text(&mut core, "globalThis.hostSummary"),
+        "true|true|true|true|true|true|true|true|true|TypeError|true|true|true|true"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.transferSummary"),
+        "true|true|true|true|true|true|true|true|true|true|true|TypeError|TypeError|\
+         DataCloneError|TypeError|DataCloneError|true|TypeError"
+    );
+}
+
+#[test]
+fn core_structured_clone_rejects_invalid_bytes_without_crashing() {
+    let mut core = test_core(Extension::new("clone-invalid"));
+    core.evaluate(
+        r#"
+        (() => {
+          const core = __thinpack.core;
+          const good = core.serialize({ a: [1, 2, 3], b: "text" });
+          const capture = (fn) => {
+            try { fn(); return "none"; }
+            catch (error) { return `${error.name}:${error.message}`; }
+          };
+          const empty = capture(() => core.deserialize(new Uint8Array()));
+          const notBytes = capture(() => core.deserialize("nope"));
+          const badVersion = good.slice();
+          badVersion[4] = 99;
+          const versionResult = capture(() => core.deserialize(badVersion));
+          const truncated = capture(() => core.deserialize(good.slice(0, good.length - 3)));
+          const trailingBytes = new Uint8Array(good.length + 1);
+          trailingBytes.set(good);
+          trailingBytes[good.length] = 7;
+          const trailing = capture(() => core.deserialize(trailingBytes));
+          const corrupt = good.slice();
+          corrupt[corrupt.length - 1] ^= 0xff;
+          const corruptResult = capture(() => core.deserialize(corrupt));
+          const garbage = capture(
+            () => core.deserialize(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])),
+          );
+          const padded = new Uint8Array(good.length + 4);
+          padded.set(good, 2);
+          const viaView = core.deserialize(new DataView(padded.buffer, 2, good.length));
+          globalThis.invalidSummary = [
+            empty,
+            notBytes,
+            versionResult,
+            truncated,
+            trailing,
+            corruptResult,
+            garbage,
+          ].join("|");
+          globalThis.invalidAfter = `${viaView.b}|${core.deserialize(core.serialize([1, 2])).join(",")}`;
+        })();
+        0;
+        "#,
+    )
+    .expect("invalid bytes script");
+
+    let summary = eval_text(&mut core, "globalThis.invalidSummary");
+    for part in summary.split('|') {
+        assert!(part.starts_with("TypeError:"), "{part}");
+    }
+    assert!(summary.contains("truncated header"), "{summary}");
+    assert!(summary.contains("unsupported format version"), "{summary}");
+    assert!(summary.contains("truncated payload"), "{summary}");
+    assert!(summary.contains("trailing data"), "{summary}");
+    assert!(summary.contains("invalid header"), "{summary}");
+    assert!(summary.contains("checksum"), "{summary}");
+    assert!(
+        summary.contains("deserialize expects an ArrayBuffer or ArrayBuffer view"),
+        "{summary}"
+    );
+    assert_eq!(eval_text(&mut core, "globalThis.invalidAfter"), "text|1,2");
+}
+
+#[test]
+fn core_structured_clone_shared_array_buffer_shares_within_process() {
+    let mut core = test_core(Extension::new("sab-shared"));
+    core.evaluate(
+        r#"
+        (() => {
+          const core = __thinpack.core;
+          const sab = new SharedArrayBuffer(8);
+          const view = new Int32Array(sab);
+          Atomics.store(view, 0, 7);
+          const bytes = core.serialize({ sab });
+          const out = core.deserialize(bytes);
+          const isSab = out.sab instanceof SharedArrayBuffer;
+          const tag = Object.prototype.toString.call(out.sab);
+          const observed = Atomics.load(new Int32Array(out.sab), 0);
+          Atomics.store(view, 0, 8);
+          const afterSenderWrite = Atomics.load(new Int32Array(out.sab), 0);
+          Atomics.store(new Int32Array(out.sab), 0, 9);
+          const afterReceiverWrite = Atomics.load(view, 0);
+          const dropBytes = (() => {
+            const temporary = new SharedArrayBuffer(8);
+            Atomics.store(new Int32Array(temporary), 0, 11);
+            return core.serialize({ sab: temporary });
+          })();
+          const dropped = core.deserialize(dropBytes);
+          const droppedValue = Atomics.load(new Int32Array(dropped.sab), 0);
+          globalThis.sabSummary = [
+            isSab,
+            tag === "[object SharedArrayBuffer]",
+            observed,
+            afterSenderWrite,
+            afterReceiverWrite,
+            droppedValue,
+          ].join("|");
+        })();
+        0;
+        "#,
+    )
+    .expect("shared array buffer script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.sabSummary"),
+        "true|true|7|8|9|11"
+    );
+
+    let mut main = test_core(Extension::new("sab-main"));
+    let wire = match main
+        .evaluate(
+            r"
+            (() => {
+              const core = __thinpack.core;
+              const sab = new SharedArrayBuffer(8);
+              globalThis.sharedSab = sab;
+              Atomics.store(new Int32Array(sab), 0, 7);
+              return core.serialize({ sab });
+            })()
+            ",
+        )
+        .expect("serialize sab from main core")
+    {
+        OpValue::Bytes(bytes) => bytes,
+        other => panic!("expected bytes, got {other:?}"),
+    };
+    let mut worker = test_core(Extension::new("sab-worker"));
+    let worker_script = format!(
+        r"
+        (() => {{
+          const core = __thinpack.core;
+          const bytes = {};
+          const out = core.deserialize(bytes);
+          const view = new Int32Array(out.sab);
+          const observed = Atomics.load(view, 0);
+          Atomics.store(view, 0, 9);
+          return `${{out.sab instanceof SharedArrayBuffer}}:${{observed}}`;
+        }})()
+        ",
+        bytes_literal(&wire)
+    );
+    assert_eq!(
+        worker
+            .evaluate(&worker_script)
+            .expect("deserialize sab in worker core"),
+        OpValue::Text("true:7".to_owned())
+    );
+    assert_eq!(
+        main.evaluate("Atomics.load(new Int32Array(globalThis.sharedSab), 0)")
+            .expect("observe worker write"),
+        OpValue::Number(9.0)
+    );
+}
+
+#[test]
+fn core_structured_clone_shared_array_buffer_atomics_across_threads() {
+    let mut main = test_core(Extension::new("sab-wait-main"));
+    let wire = match main
+        .evaluate(
+            r"
+            (() => {
+              const core = __thinpack.core;
+              const sab = new SharedArrayBuffer(8);
+              globalThis.waitSab = sab;
+              const view = new Int32Array(sab);
+              Atomics.store(view, 0, 0);
+              Atomics.store(view, 1, 0);
+              return core.serialize({ sab });
+            })()
+            ",
+        )
+        .expect("serialize wait sab")
+    {
+        OpValue::Bytes(bytes) => bytes,
+        other => panic!("expected bytes, got {other:?}"),
+    };
+    let literal = bytes_literal(&wire);
+    let status = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let mut worker_core = test_core(Extension::new("sab-wait-worker"));
+            let script = format!(
+                r#"
+                (() => {{
+                  const core = __thinpack.core;
+                  const bytes = {literal};
+                  const out = core.deserialize(bytes);
+                  const view = new Int32Array(out.sab);
+                  const deadline = Date.now() + 5000;
+                  for (;;) {{
+                    Atomics.notify(view, 0, 1);
+                    if (Atomics.load(view, 1) === 1 || Date.now() > deadline) break;
+                  }}
+                  return Atomics.load(view, 1) === 1 ? "ok" : "timeout";
+                }})()
+                "#
+            );
+            let result = worker_core.evaluate(&script).expect("worker notify script");
+            match result {
+                OpValue::Text(text) => text,
+                other => panic!("expected text, got {other:?}"),
+            }
+        });
+        let wait_result = main
+            .evaluate(
+                r"
+                (() => {
+                  const view = new Int32Array(globalThis.waitSab);
+                  const status = Atomics.wait(view, 0, 0, 5000);
+                  Atomics.store(view, 1, 1);
+                  return status;
+                })()
+                ",
+            )
+            .expect("main wait script");
+        let worker_result = worker.join().expect("worker thread joined");
+        assert_eq!(worker_result, "ok");
+        wait_result
+    });
+    assert_eq!(status, OpValue::Text("ok".to_owned()));
+}
+
+#[test]
+fn core_structured_clone_travels_through_ops_like_worker_threads() {
+    let mailbox = || {
+        Extension::new("clone-mailbox")
+            .op(OpDecl::sync("mailbox_send", clone_mailbox_send))
+            .op(OpDecl::sync("mailbox_take", clone_mailbox_take))
+    };
+    let mut main = test_core(mailbox());
+    assert_eq!(
+        main.evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              const brand = core.hostObjectBrand;
+              const transferred = new ArrayBuffer(4);
+              new Uint8Array(transferred).set([5, 6, 7, 8]);
+              globalThis.workerTransferred = transferred;
+              const sab = new SharedArrayBuffer(8);
+              globalThis.workerSab = sab;
+              Atomics.store(new Int32Array(sab), 0, 13);
+              const port = {
+                [brand]() { return { type: "MessagePort", port: 1, peer: 2 }; },
+              };
+              const bytes = core.serialize(
+                { port, transferred, sab, message: "hello" },
+                { transferredArrayBuffers: [transferred] },
+              );
+              core.ops.mailbox_send(bytes);
+              return transferred.detached;
+            })()
+            "#,
+        )
+        .expect("main send script"),
+        OpValue::Bool(true)
+    );
+    let mut worker = test_core(mailbox());
+    let worker_result = worker
+        .evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              const data = core.deserialize(core.ops.mailbox_take(), {
+                deserializers: {
+                  MessagePort: (payload) => ({ port: payload.port, peer: payload.peer }),
+                },
+              });
+              const view = new Int32Array(data.sab);
+              Atomics.store(view, 0, 21);
+              return [
+                `${data.port.port}:${data.port.peer}`,
+                data.message,
+                data.transferred instanceof ArrayBuffer,
+                Array.from(new Uint8Array(data.transferred)).join(","),
+                data.sab instanceof SharedArrayBuffer,
+                Atomics.load(view, 0),
+              ].join("|");
+            })()
+            "#,
+        )
+        .expect("worker receive script");
+    assert_eq!(
+        worker_result,
+        OpValue::Text("1:2|hello|true|5,6,7,8|true|21".to_owned())
+    );
+    assert_eq!(
+        main.evaluate(
+            r#"
+            [
+              globalThis.workerTransferred.detached,
+              Atomics.load(new Int32Array(globalThis.workerSab), 0),
+            ].join("|")
+            "#,
+        )
+        .expect("main observe script"),
+        OpValue::Text("true|21".to_owned())
+    );
+}
+
+#[test]
+fn core_shared_array_buffer_from_source_shared_interoperates() {
+    let mut main = test_core(Extension::new("external-sab"));
+    main.runtime().context.with(|ctx| {
+        let sab = rquickjs::ArrayBuffer::from_source_shared(ctx.clone(), vec![1_u8, 2, 3, 4])
+            .expect("create external shared buffer");
+        ctx.globals()
+            .set("externalSab", sab)
+            .expect("publish external shared buffer");
+    });
+    let wire = match main
+        .evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              const sab = globalThis.externalSab;
+              if (!(sab instanceof SharedArrayBuffer) || sab.byteLength !== 4) {
+                return null;
+              }
+              if (Array.from(new Uint8Array(sab)).join(",") !== "1,2,3,4") {
+                return null;
+              }
+              return core.serialize({ sab });
+            })()
+            "#,
+        )
+        .expect("serialize external shared buffer")
+    {
+        OpValue::Bytes(bytes) => bytes,
+        other => panic!("expected bytes, got {other:?}"),
+    };
+    let mut worker = test_core(Extension::new("external-sab-worker"));
+    let script = format!(
+        r"
+        (() => {{
+          const core = __thinpack.core;
+          const bytes = {};
+          const out = core.deserialize(bytes);
+          const sab = out.sab;
+          if (!(sab instanceof SharedArrayBuffer)) return 'not-shared';
+          const view = new Uint8Array(sab);
+          const before = Array.from(view).join(',');
+          view[0] = 9;
+          return `${{before}}:${{sab.byteLength}}`;
+        }})()
+        ",
+        bytes_literal(&wire)
+    );
+    assert_eq!(
+        worker
+            .evaluate(&script)
+            .expect("deserialize external shared buffer in worker"),
+        OpValue::Text("1,2,3,4:4".to_owned())
+    );
+    assert_eq!(
+        main.evaluate("new Uint8Array(globalThis.externalSab)[0]")
+            .expect("observe external shared buffer write"),
+        OpValue::Number(9.0)
+    );
 }

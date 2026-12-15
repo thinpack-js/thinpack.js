@@ -22,8 +22,18 @@ const CORE_FACADE: &str = r#"
     value, writable: false, configurable: false, enumerable: false,
   });
   const ErrorCtor = Error, TypeErrorCtor = TypeError;
-  const MapCtor = Map, WeakMapCtor = WeakMap;
+  const MapCtor = Map, WeakMapCtor = WeakMap, WeakSetCtor = WeakSet;
+  const SetCtor = Set, PromiseCtor = Promise;
+  const ArrayCtor = Array, arrayIsArray = Array.isArray;
+  const ArrayBufferCtor = ArrayBuffer, SharedArrayBufferCtor = globalThis.SharedArrayBuffer;
+  const ArrayBufferIsView = ArrayBuffer.isView;
+  const DataViewCtor = DataView, DateCtor = Date, RegExpCtor = RegExp;
+  const Uint8ArrayCtor = Uint8Array;
   const NumberCtor = Number, numberIsFinite = Number.isFinite, mathFloor = Math.floor;
+  const numberIsInteger = Number.isInteger;
+  const objectKeys = Object.keys, objectDefineProperty = Object.defineProperty;
+  const objectToString = Object.prototype.toString;
+  const hostObjectBrand = Symbol.for("Deno.core.hostObject");
   const TIMEOUT = 0, INTERVAL = 1, IMMEDIATE = 2;
   const TIMEOUT_MAX = 2147483647;
   const kRefed = Symbol("thinpack.kRefed");
@@ -151,6 +161,383 @@ const CORE_FACADE: &str = r#"
     return handler;
   };
 
+  const ENVELOPE_KIND = "thinpack.structured-clone";
+  const ENVELOPE_VERSION = 1;
+  const dataCloneError = (message) => {
+    const error = new ErrorCtor(message);
+    error.name = "DataCloneError";
+    return error;
+  };
+  const optionsObject = (options) =>
+    (options === undefined || options === null ? {} : options);
+  const defineOwn = (target, key, value) => {
+    objectDefineProperty(target, key, {
+      value, writable: true, enumerable: true, configurable: true,
+    });
+  };
+  const parseSerializeOptions = (options) => {
+    const opts = optionsObject(options);
+    const transferList = [];
+    const transferred = opts.transferredArrayBuffers;
+    if (transferred !== undefined) {
+      if (!arrayIsArray(transferred)) {
+        throw new TypeErrorCtor("transferredArrayBuffers not an array");
+      }
+      const seenBuffers = new SetCtor();
+      for (let index = 0; index < transferred.length; index++) {
+        const buffer = transferred[index];
+        if (!(buffer instanceof ArrayBufferCtor)) {
+          throw new TypeErrorCtor("item in transferredArrayBuffers not an ArrayBuffer");
+        }
+        if (seenBuffers.has(buffer)) {
+          throw new TypeErrorCtor(
+            `ArrayBuffer at index ${index} is present in transferredArrayBuffers more than once`,
+          );
+        }
+        seenBuffers.add(buffer);
+        if (buffer.detached) {
+          throw dataCloneError(`ArrayBuffer at index ${index} is already detached`);
+        }
+        if (buffer.immutable === true) {
+          throw new TypeErrorCtor("item in transferredArrayBuffers is not transferable");
+        }
+        transferList.push(buffer);
+      }
+    }
+    let hostIndices = null;
+    const hostObjects = opts.hostObjects;
+    if (hostObjects !== undefined) {
+      if (!arrayIsArray(hostObjects)) throw new TypeErrorCtor("hostObjects not an array");
+      hostIndices = new MapCtor();
+      for (let index = 0; index < hostObjects.length; index++) {
+        const item = hostObjects[index];
+        if (!hostIndices.has(item)) hostIndices.set(item, index);
+      }
+    }
+    const rawUncloneable = globalThis.__thinpack_uncloneable;
+    const uncloneable =
+      rawUncloneable !== undefined && rawUncloneable !== null ? rawUncloneable : null;
+    return {
+      transferList,
+      hostIndices,
+      uncloneable,
+      forStorage: Boolean(opts.forStorage ?? false),
+    };
+  };
+  const parseDeserializeOptions = (options) => {
+    const opts = optionsObject(options);
+    let hostObjects = null;
+    const rawHostObjects = opts.hostObjects;
+    if (rawHostObjects !== undefined) {
+      if (!arrayIsArray(rawHostObjects)) throw new TypeErrorCtor("hostObjects not an array");
+      hostObjects = rawHostObjects;
+    }
+    const transferred = opts.transferredArrayBuffers;
+    if (transferred !== undefined) {
+      if (!arrayIsArray(transferred)) {
+        throw new TypeErrorCtor("transferredArrayBuffers not an array");
+      }
+      for (let index = 0; index < transferred.length; index++) {
+        if (typeof transferred[index] !== "number") {
+          throw new TypeErrorCtor("item in transferredArrayBuffers not number");
+        }
+      }
+    }
+    let deserializers = null;
+    const rawDeserializers = opts.deserializers;
+    if (rawDeserializers !== undefined) {
+      if (rawDeserializers === null ||
+          (typeof rawDeserializers !== "object" &&
+           typeof rawDeserializers !== "function")) {
+        throw new TypeErrorCtor("deserializers not an object");
+      }
+      deserializers = rawDeserializers;
+    }
+    return {
+      hostObjects,
+      deserializers,
+      forStorage: Boolean(opts.forStorage ?? false),
+    };
+  };
+  const cloneForSerialize = (value, state) => {
+    if (value === null) return null;
+    const type = typeof value;
+    if (type === "undefined" || type === "boolean" || type === "number" ||
+        type === "string" || type === "bigint") {
+      return value;
+    }
+    if (type === "symbol") throw dataCloneError("Symbol could not be cloned");
+    if (type === "function") throw dataCloneError("Function could not be cloned");
+    if (state.uncloneable !== null && state.uncloneable.has(value)) {
+      throw dataCloneError("Value could not be cloned");
+    }
+    if (state.seen.has(value)) return state.seen.get(value);
+
+    if (hostObjectBrand in value) {
+      const method = value[hostObjectBrand];
+      if (typeof method === "function") {
+        const placeholder = {};
+        state.seen.set(value, placeholder);
+        const payload = method.call(value);
+        const serializedPayload = cloneForSerialize(payload, state);
+        state.entries.push({ kind: "host", payload: serializedPayload });
+        state.placeholders.push(placeholder);
+        return placeholder;
+      }
+      if (state.hostIndices === null || !state.hostIndices.has(value)) {
+        throw dataCloneError("Unsupported object type");
+      }
+    }
+    if (state.hostIndices !== null && state.hostIndices.has(value)) {
+      const placeholder = {};
+      state.seen.set(value, placeholder);
+      state.entries.push({ kind: "hostObject", index: state.hostIndices.get(value) });
+      state.placeholders.push(placeholder);
+      return placeholder;
+    }
+    if (SharedArrayBufferCtor !== undefined && value instanceof SharedArrayBufferCtor) {
+      if (state.forStorage) {
+        throw dataCloneError("SharedArrayBuffer could not be cloned for storage");
+      }
+      return value;
+    }
+    if (value instanceof ArrayBufferCtor) return value;
+    if (ArrayBufferIsView(value)) {
+      if (value instanceof DataViewCtor) {
+        const placeholder = {};
+        state.seen.set(value, placeholder);
+        const buffer = cloneForSerialize(value.buffer, state);
+        state.entries.push({
+          kind: "dataView",
+          buffer,
+          byteOffset: value.byteOffset,
+          byteLength: value.byteLength,
+        });
+        state.placeholders.push(placeholder);
+        return placeholder;
+      }
+      cloneForSerialize(value.buffer, state);
+      return value;
+    }
+    if (value instanceof ErrorCtor) {
+      throw dataCloneError("Error objects could not be cloned");
+    }
+    if (value instanceof DateCtor || value instanceof RegExpCtor) return value;
+    if (value instanceof MapCtor) {
+      const copy = new MapCtor();
+      state.seen.set(value, copy);
+      for (const entry of value) {
+        const key = cloneForSerialize(entry[0], state);
+        const item = cloneForSerialize(entry[1], state);
+        copy.set(key, item);
+      }
+      return copy;
+    }
+    if (value instanceof SetCtor) {
+      const copy = new SetCtor();
+      state.seen.set(value, copy);
+      for (const item of value) copy.add(cloneForSerialize(item, state));
+      return copy;
+    }
+    if (value instanceof WeakMapCtor) throw dataCloneError("WeakMap could not be cloned");
+    if (value instanceof WeakSetCtor) throw dataCloneError("WeakSet could not be cloned");
+    if (value instanceof PromiseCtor) throw dataCloneError("Promise could not be cloned");
+    if (arrayIsArray(value)) {
+      const copy = new ArrayCtor(value.length);
+      state.seen.set(value, copy);
+      for (let index = 0; index < value.length; index++) {
+        if (index in value) copy[index] = cloneForSerialize(value[index], state);
+      }
+      return copy;
+    }
+    const tag = objectToString.call(value);
+    if (tag === "[object Symbol]") throw dataCloneError("Symbol could not be cloned");
+    if (tag === "[object Number]" || tag === "[object String]" ||
+        tag === "[object Boolean]" || tag === "[object BigInt]") {
+      return value;
+    }
+    const copy = {};
+    state.seen.set(value, copy);
+    for (const key of objectKeys(value)) {
+      defineOwn(copy, key, cloneForSerialize(value[key], state));
+    }
+    return copy;
+  };
+  const validateDecoded = (value, seen, pinId, forStorage) => {
+    if (value === null || typeof value !== "object") return;
+    if (seen.has(value)) return;
+    seen.add(value);
+    if (SharedArrayBufferCtor !== undefined && value instanceof SharedArrayBufferCtor) {
+      if (forStorage) {
+        throw dataCloneError("SharedArrayBuffer could not be cloned for storage");
+      }
+      if (!engineCore.coreValidateSharedArrayBuffer(value, pinId)) {
+        throw new TypeErrorCtor(
+          "could not deserialize value: invalid SharedArrayBuffer backing store",
+        );
+      }
+      return;
+    }
+    if (value instanceof ArrayBufferCtor) return;
+    if (ArrayBufferIsView(value)) {
+      const buffer = value.buffer;
+      if (SharedArrayBufferCtor !== undefined && buffer instanceof SharedArrayBufferCtor) {
+        if (forStorage) {
+          throw dataCloneError("SharedArrayBuffer could not be cloned for storage");
+        }
+        if (!engineCore.coreValidateSharedArrayBuffer(buffer, pinId)) {
+          throw new TypeErrorCtor(
+            "could not deserialize value: invalid SharedArrayBuffer backing store",
+          );
+        }
+      }
+      return;
+    }
+    if (value instanceof DateCtor || value instanceof RegExpCtor) return;
+    if (value instanceof MapCtor) {
+      for (const entry of value) {
+        validateDecoded(entry[0], seen, pinId, forStorage);
+        validateDecoded(entry[1], seen, pinId, forStorage);
+      }
+      return;
+    }
+    if (value instanceof SetCtor) {
+      for (const item of value) validateDecoded(item, seen, pinId, forStorage);
+      return;
+    }
+    if (arrayIsArray(value)) {
+      for (let index = 0; index < value.length; index++) {
+        if (index in value) validateDecoded(value[index], seen, pinId, forStorage);
+      }
+      return;
+    }
+    for (const key of objectKeys(value)) {
+      validateDecoded(value[key], seen, pinId, forStorage);
+    }
+  };
+  const resolveDeserialized = (value, state) => {
+    if (value === null || typeof value !== "object") return value;
+    if (state.memo.has(value)) return state.memo.get(value);
+    const entry = state.placeholderEntries.get(value);
+    if (entry !== undefined) {
+      if (entry === null || typeof entry !== "object") {
+        throw new TypeErrorCtor(
+          "could not deserialize value: invalid structured clone entry",
+        );
+      }
+      if (entry.kind === "dataView") {
+        if (!numberIsInteger(entry.byteOffset) || !numberIsInteger(entry.byteLength)) {
+          throw new TypeErrorCtor("could not deserialize value: invalid DataView payload");
+        }
+        const buffer = resolveDeserialized(entry.buffer, state);
+        const isArrayBuffer = buffer instanceof ArrayBufferCtor;
+        const isShared = SharedArrayBufferCtor !== undefined &&
+          buffer instanceof SharedArrayBufferCtor;
+        if (!isArrayBuffer && !isShared) {
+          throw new TypeErrorCtor("could not deserialize value: invalid DataView buffer");
+        }
+        const view = new DataViewCtor(buffer, entry.byteOffset, entry.byteLength);
+        state.memo.set(value, view);
+        return view;
+      }
+      if (entry.kind === "hostObject") {
+        const hostObjects = state.hostObjects;
+        const index = entry.index;
+        if (hostObjects === null || !numberIsInteger(index) ||
+            index < 0 || index >= hostObjects.length) {
+          throw new ErrorCtor("Failed to deserialize host object");
+        }
+        const resolved = hostObjects[index];
+        if (resolved === null ||
+            (typeof resolved !== "object" && typeof resolved !== "function")) {
+          throw new ErrorCtor("Failed to deserialize host object");
+        }
+        state.memo.set(value, resolved);
+        return resolved;
+      }
+      if (entry.kind === "host") {
+        if (state.resolving.has(value)) {
+          throw new ErrorCtor("Failed to deserialize host object");
+        }
+        state.resolving.add(value);
+        try {
+          const payload = resolveDeserialized(entry.payload, state);
+          if (payload === null || typeof payload !== "object") {
+            throw new ErrorCtor("Failed to deserialize host object");
+          }
+          const deserializers = state.deserializers;
+          if (deserializers === null) {
+            throw new ErrorCtor("Failed to deserialize host object");
+          }
+          const type = payload.type;
+          const deserializer =
+            typeof type === "string" ? deserializers[type] : undefined;
+          if (typeof deserializer !== "function") {
+            throw new ErrorCtor("Failed to deserialize host object");
+          }
+          const result = deserializer.call(deserializers, payload);
+          state.memo.set(value, result);
+          return result;
+        } finally {
+          state.resolving.delete(value);
+        }
+      }
+      throw new TypeErrorCtor(
+        "could not deserialize value: unknown structured clone entry",
+      );
+    }
+    if (SharedArrayBufferCtor !== undefined && value instanceof SharedArrayBufferCtor) {
+      return value;
+    }
+    if (value instanceof ArrayBufferCtor) return value;
+    if (ArrayBufferIsView(value)) return value;
+    if (value instanceof DateCtor || value instanceof RegExpCtor) return value;
+    if (value instanceof MapCtor) {
+      const copy = new MapCtor();
+      state.memo.set(value, copy);
+      for (const item of value) {
+        const key = resolveDeserialized(item[0], state);
+        const entry = resolveDeserialized(item[1], state);
+        copy.set(key, entry);
+      }
+      return copy;
+    }
+    if (value instanceof SetCtor) {
+      const copy = new SetCtor();
+      state.memo.set(value, copy);
+      for (const item of value) copy.add(resolveDeserialized(item, state));
+      return copy;
+    }
+    if (arrayIsArray(value)) {
+      const copy = new ArrayCtor(value.length);
+      state.memo.set(value, copy);
+      for (let index = 0; index < value.length; index++) {
+        if (index in value) copy[index] = resolveDeserialized(value[index], state);
+      }
+      return copy;
+    }
+    const tag = objectToString.call(value);
+    if (tag === "[object Number]" || tag === "[object String]" ||
+        tag === "[object Boolean]" || tag === "[object BigInt]") {
+      return value;
+    }
+    const copy = {};
+    state.memo.set(value, copy);
+    for (const key of objectKeys(value)) {
+      defineOwn(copy, key, resolveDeserialized(value[key], state));
+    }
+    return copy;
+  };
+  const bytesView = (bytes) => {
+    if (ArrayBufferIsView(bytes)) {
+      return new Uint8ArrayCtor(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    }
+    if (bytes instanceof ArrayBufferCtor) return new Uint8ArrayCtor(bytes);
+    throw new TypeErrorCtor(
+      "deserialize expects an ArrayBuffer or ArrayBuffer view",
+    );
+  };
+
   const core = {};
   hidden(core, "ops", thinpack.ops);
   hidden(core, "refOpPromise", (promise) => {
@@ -170,22 +557,79 @@ const CORE_FACADE: &str = r#"
     loadedScripts.set(key, result);
     return result;
   });
-  hidden(core, "serialize", () => {
-    throw new ErrorCtor(
-      "__thinpack.core.serialize is not supported by the rquickjs backend: " +
-      "structured clone serialization is not implemented",
-    );
+  hidden(core, "serialize", (value, options) => {
+    const parsed = parseSerializeOptions(options);
+    const state = {
+      seen: new MapCtor(),
+      entries: [],
+      placeholders: [],
+      hostIndices: parsed.hostIndices,
+      uncloneable: parsed.uncloneable,
+      forStorage: parsed.forStorage,
+    };
+    const root = cloneForSerialize(value, state);
+    const envelope = {
+      kind: ENVELOPE_KIND,
+      version: ENVELOPE_VERSION,
+      root,
+      placeholders: state.placeholders,
+      entries: state.entries,
+    };
+    const bytes = engineCore.coreEncodeStructuredClone(envelope);
+    for (const buffer of parsed.transferList) {
+      engineCore.coreDetachArrayBuffer(buffer);
+    }
+    return bytes;
   });
-  hidden(core, "deserialize", () => {
-    throw new ErrorCtor(
-      "__thinpack.core.deserialize is not supported by the rquickjs backend: " +
-      "structured clone deserialization is not implemented",
-    );
+  hidden(core, "deserialize", (bytes, options) => {
+    const parsed = parseDeserializeOptions(options);
+    const view = bytesView(bytes);
+    const decodedResult = engineCore.coreDecodeStructuredClone(view);
+    const decoded = decodedResult[0];
+    const pinId = decodedResult[1];
+    try {
+      if (decoded === null || typeof decoded !== "object" ||
+          arrayIsArray(decoded) || decoded.kind !== ENVELOPE_KIND ||
+          decoded.version !== ENVELOPE_VERSION ||
+          !arrayIsArray(decoded.placeholders) ||
+          !arrayIsArray(decoded.entries) ||
+          decoded.placeholders.length !== decoded.entries.length) {
+        throw new TypeErrorCtor(
+          "could not deserialize value: invalid structured clone payload",
+        );
+      }
+      validateDecoded(
+        decoded,
+        new SetCtor(),
+        pinId,
+        parsed.forStorage,
+      );
+      const placeholderEntries = new MapCtor();
+      for (let index = 0; index < decoded.placeholders.length; index++) {
+        const placeholder = decoded.placeholders[index];
+        if (placeholder === null || typeof placeholder !== "object") {
+          throw new TypeErrorCtor(
+            "could not deserialize value: invalid structured clone placeholder",
+          );
+        }
+        placeholderEntries.set(placeholder, decoded.entries[index]);
+      }
+      const state = {
+        placeholderEntries,
+        memo: new MapCtor(),
+        resolving: new SetCtor(),
+        hostObjects: parsed.hostObjects,
+        deserializers: parsed.deserializers,
+      };
+      return resolveDeserialized(decoded.root, state);
+    } finally {
+      if (pinId !== 0) engineCore.coreFinishStructuredCloneDecode(pinId);
+    }
   });
   hidden(core, "getPromiseDetails", (promise) =>
     engineCore.coreGetPromiseDetails(promise));
   hidden(core, "memoryUsage", () => engineCore.coreMemoryUsage());
-  hidden(core, "hostObjectBrand", Symbol.for("Deno.core.hostObject"));
+  hidden(core, "hostObjectBrand", hostObjectBrand);
   hidden(core, "getAsyncContext", () => asyncContext);
   hidden(core, "setAsyncContext", (value) => {
     asyncContext = value;
@@ -275,6 +719,7 @@ pub(crate) fn install_core_facade<'js>(
         "coreReportUnhandledException",
         report_unhandled_exception_function(ctx)?,
     )?;
+    crate::structured_clone::install_helpers(ctx, &helpers)?;
     ctx.eval::<(), _>(CORE_FACADE)?;
     Ok(())
 }

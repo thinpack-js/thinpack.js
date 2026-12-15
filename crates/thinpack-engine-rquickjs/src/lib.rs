@@ -108,11 +108,53 @@
 //! - `loadExtScript(specifier)` evaluates and caches a registered module source as a
 //!   classic script. Because the backend has no lazy extension-source registry it throws a
 //!   clear unsupported error for unknown specifiers such as `ext:deno_ffi/00_ffi.js`.
+//! - `serialize(value, options)` and `deserialize(bytes, options)` implement structured
+//!   clone with a leading `TPSC` magic/version/length header around the `QuickJS` object
+//!   codec (reference graph, shared buffers and without bytecode). They support
+//!   primitives, plain objects, arrays, `Map`, `Set`, `Date`, `RegExp`, `BigInt`,
+//!   `ArrayBuffer`, typed arrays, `DataView`, circular/shared identities and
+//!   `SharedArrayBuffer`. Sender `ArrayBuffer`s listed in
+//!   `options.transferredArrayBuffers` are copied into the encoded payload at
+//!   serialization time and detached afterwards; the receiver gets fresh
+//!   `ArrayBuffer`/view objects with the same bytes. `options.hostObjects` lists
+//!   explicit host objects by array index, while objects carrying the
+//!   `[Symbol.for("Deno.core.hostObject")]` method are serialized through that
+//!   method's payload and reconstructed by `options.deserializers[payload.type]`
+//!   (host objects in host payloads and shared host identities work; cyclic host
+//!   payloads throw `Failed to deserialize host object`). Objects marked through
+//!   `globalThis.__thinpack_uncloneable` (`markAsUncloneable`) and unsupported values
+//!   (functions, symbols, weak collections, promises, errors) throw `DataCloneError`;
+//!   malformed, truncated or trailing bytes throw `TypeError` without terminating the
+//!   process.
 //!
-//! Facade limitations:
+//! Structured clone and `SharedArrayBuffer` limitations:
 //!
-//! - `serialize`/`deserialize` are explicit throwing stubs: structured clone,
-//!   transferables and `SharedArrayBuffer` ownership are not implemented here.
+//! - The wire format is `QuickJS`-specific and versioned only for this backend; it is not
+//!   compatible with V8/deno wire bytes. Decoding never enables bytecode/function
+//!   deserialization.
+//! - `SharedArrayBuffer` backing stores live in a process-global registry shared by all
+//!   `rquickjs` runtimes in the same process, so in-process worker isolates share writes
+//!   and cross-thread `Atomics.wait`/`notify` works. Cross-process shared memory is not
+//!   supported, `BroadcastChannel` out-of-band SAB delivery is not implemented, and a
+//!   serialized message containing SABs is single-use (the receiver holds its own backing
+//!   store references after decode; a message that is never deserialized keeps its pinned
+//!   backing-store reference alive for the process lifetime).
+//!   `ArrayBuffer::from_source_shared`/`JS_NewArrayBuffer` shared buffers work at the
+//!   pointer level across isolates in the process but their
+//!   external drop callback is never invoked while the shared-buffer hooks are installed,
+//!   so the source's backing allocation is not reclaimed by `QuickJS`; avoid relying on
+//!   its finalization.
+//! - `options.forStorage: true` rejects `SharedArrayBuffer` values; transferred buffers
+//!   are still copied and detached. `options.transferredArrayBuffers` on `deserialize`
+//!   validates numeric ids but is a no-op because transferred `ArrayBuffer` bytes travel
+//!   inside the payload. Duplicate or already-detached transfer entries throw (duplicate
+//!   entries throw `TypeError`, already-detached entries throw `DataCloneError`).
+//! - `WebAssembly.Module` transfer, `MessagePort` transfer without caller-supplied
+//!   deserializers, host `Deserializer` classes and `v8.Serializer`/`Deserializer` are not
+//!   implemented. Host objects are only reconstructed through `options.deserializers`.
+//!
+//! Other facade limitations:
+//!
 //! - `getAsyncContext`/`setAsyncContext` only store one explicit slot. Unlike V8's
 //!   continuation preserved embedder data, values are not propagated automatically across
 //!   promise continuations, async functions or timers; production callers save and restore
@@ -135,6 +177,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod core;
+mod sab;
+mod structured_clone;
 #[cfg(test)]
 mod tests;
 
@@ -986,6 +1030,7 @@ impl EngineBackend for RQuickJsBackend {
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
         context.with(|ctx| {
             let install = || -> rquickjs::Result<()> {
+                sab::install_shared_array_buffer_hooks(&ctx);
                 ctx.eval::<(), _>(BOOTSTRAP)?;
                 install_promise_bridge(&ctx, &dispatcher)?;
                 install_module_hooks(&ctx, &modules)?;
