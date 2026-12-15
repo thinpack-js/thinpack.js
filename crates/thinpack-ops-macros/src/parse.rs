@@ -19,6 +19,7 @@ pub(crate) enum ValueKind {
     Number { name: String, bigint: bool },
     Str { borrowed: bool },
     Slice,
+    MutSlice,
     Vec,
     Boxed,
     JsBuffer,
@@ -62,6 +63,7 @@ pub(crate) struct ParsedOp {
     pub(crate) inputs: Vec<OpInput>,
     pub(crate) return_value: ReturnValue,
     pub(crate) async_kind: Option<AsyncKind>,
+    pub(crate) required: Option<usize>,
     pub(crate) passthrough_attrs: Vec<Attribute>,
     pub(crate) function: ItemFn,
 }
@@ -81,12 +83,17 @@ fn ensure(ok: bool, span: Span, message: impl Into<String>) -> syn::Result<()> {
 }
 
 type Flag = Option<(AsyncKind, Span)>;
-type Flags = (Option<Span>, Flag);
+
+struct Flags {
+    reentrant: Option<Span>,
+    async_flag: Flag,
+    required: Option<(usize, Span)>,
+}
 
 fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
     (|input: ParseStream<'_>| -> syn::Result<Flags> {
         let (mut fast, mut nofast) = (false, false);
-        let (mut reentrant, mut async_flag) = (None, None);
+        let (mut reentrant, mut async_flag, mut required) = (None, None, None);
         while !input.is_empty() {
             let (name, span) = if input.peek(Token![async]) {
                 let token: Token![async] = input.parse()?;
@@ -117,15 +124,52 @@ fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
                     return fail(span, "duplicate `async` attribute");
                 }
                 "async" => async_flag = Some((parse_async_modifier(input)?, span)),
+                "required" if required.is_some() => {
+                    return fail(span, "duplicate `required` attribute");
+                }
+                "required" if !input.peek(syn::token::Paren) => {
+                    return fail(
+                        span,
+                        "`required` expects a parenthesized non-negative integer, e.g. `required(2)`",
+                    );
+                }
+                "required" => required = Some((parse_required(input)?, span)),
                 other => return fail(span, format!("unsupported `#[op2]` attribute `{other}`")),
             }
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
             }
         }
-        Ok((reentrant, async_flag))
+        Ok(Flags {
+            reentrant,
+            async_flag,
+            required,
+        })
     })
     .parse2(tokens)
+}
+
+fn parse_required(input: ParseStream<'_>) -> syn::Result<usize> {
+    let content;
+    syn::parenthesized!(content in input);
+    if content.is_empty() || content.peek(Token![-]) {
+        return fail(content.span(), "`required` expects a non-negative integer");
+    }
+    let literal: syn::LitInt = content
+        .parse()
+        .map_err(|error| Error::new(error.span(), "`required` expects a non-negative integer"))?;
+    if !content.is_empty() {
+        return fail(content.span(), "unexpected tokens in `required(...)`");
+    }
+    if !literal.suffix().is_empty() {
+        return fail(
+            literal.span(),
+            "`required` count must be an unsuffixed integer literal",
+        );
+    }
+    literal
+        .base10_parse::<usize>()
+        .map_err(|_| Error::new(literal.span(), "`required` count is out of range"))
 }
 fn parse_async_modifier(input: ParseStream<'_>) -> syn::Result<AsyncKind> {
     if input.peek(Token![=]) {
@@ -154,15 +198,30 @@ struct ValueAttr {
 }
 
 pub(crate) fn parse_op(attr: TokenStream, item: TokenStream) -> syn::Result<ParsedOp> {
-    let (reentrant, async_flag) = parse_flags(attr)?;
+    let flags = parse_flags(attr)?;
     let mut func: ItemFn = syn::parse2(item)
         .map_err(|error| Error::new(error.span(), "`#[op2]` requires a free function"))?;
     validate_qualifiers(&func)?;
     let (return_attr, passthrough_attrs) = parse_attrs(&func.attrs, true)?;
     let is_async = func.sig.asyncness.is_some();
     let inputs = parse_inputs(&func, is_async)?;
+    let value_count = inputs
+        .iter()
+        .filter(|input| matches!(input, OpInput::Value(_)))
+        .count();
+    if let Some((required, span)) = flags.required
+        && required > value_count
+    {
+        return fail(
+            span,
+            format!(
+                "`required({required})` exceeds the {value_count} value arguments of `{}`",
+                func.sig.ident
+            ),
+        );
+    }
     let return_value = parse_output(&func, return_attr)?;
-    let async_kind = match (is_async, async_flag, reentrant) {
+    let async_kind = match (is_async, flags.async_flag, flags.reentrant) {
         (true, _, Some(span)) => return fail(span, "`reentrant` only valid for sync ops"),
         (true, flag, None) => Some(flag.map_or(AsyncKind::Eager, |(kind, _)| kind)),
         (false, Some((_, span)), _) => return fail(span, "`async` requires an `async fn`"),
@@ -177,17 +236,17 @@ pub(crate) fn parse_op(attr: TokenStream, item: TokenStream) -> syn::Result<Pars
         inputs,
         return_value,
         async_kind,
+        required: flags.required.map(|(required, _)| required),
         passthrough_attrs,
         function: func,
     })
 }
 fn validate_qualifiers(func: &ItemFn) -> syn::Result<()> {
     let sig = &func.sig;
-    match (&sig.constness, &sig.unsafety, &sig.abi, &sig.variadic) {
-        (Some(token), ..) => return fail(token.span, "`const fn` ops unsupported"),
-        (_, Some(token), ..) => return fail(token.span, "`unsafe fn` ops unsupported"),
-        (_, _, Some(abi), _) => return fail(abi.span(), "extern ops unsupported"),
-        (_, _, _, Some(variadic)) => return fail(variadic.span(), "variadic ops unsupported"),
+    match (&sig.unsafety, &sig.abi, &sig.variadic) {
+        (Some(token), ..) => return fail(token.span, "`unsafe fn` ops unsupported"),
+        (_, Some(abi), _) => return fail(abi.span(), "extern ops unsupported"),
+        (_, _, Some(variadic)) => return fail(variadic.span(), "variadic ops unsupported"),
         _ => {}
     }
     let generic = !sig.generics.params.is_empty()
@@ -201,6 +260,7 @@ fn validate_qualifiers(func: &ItemFn) -> syn::Result<()> {
 fn parse_inputs(func: &ItemFn, is_async: bool) -> syn::Result<Vec<OpInput>> {
     let mut inputs = Vec::with_capacity(func.sig.inputs.len());
     let mut has_state = false;
+    let mut value_index = 0_usize;
     for argument in &func.sig.inputs {
         let FnArg::Typed(typed) = argument else {
             return fail(argument.span(), "op receivers unsupported");
@@ -219,7 +279,23 @@ fn parse_inputs(func: &ItemFn, is_async: bool) -> syn::Result<Vec<OpInput>> {
             has_state = true;
             inputs.push(OpInput::State { kind });
         } else {
-            inputs.push(OpInput::Value(classify_value(&typed.ty, attr, false)?));
+            let value = classify_value(&typed.ty, attr, false)?;
+            if value.kind == ValueKind::MutSlice {
+                if value.optional {
+                    return fail(typed.ty.span(), "optional mutable buffers unsupported");
+                }
+                if is_async {
+                    return fail(typed.ty.span(), "mutable buffers unsupported in async ops");
+                }
+                if value_index >= 64 {
+                    return fail(
+                        typed.ty.span(),
+                        "mutable buffers must be within the first 64 value arguments",
+                    );
+                }
+            }
+            inputs.push(OpInput::Value(value));
+            value_index += 1;
         }
     }
     Ok(inputs)
@@ -584,7 +660,14 @@ fn classify_reference(
     match &*reference.elem {
         Type::Slice(slice) => {
             if reference.mutability.is_some() {
-                return fail(span, "mutable buffers unsupported");
+                if is_return {
+                    return fail(span, "mutable buffer returns unsupported");
+                }
+                if !is_u8(&slice.elem) {
+                    return fail(slice.elem.span(), "only `&mut [u8]` buffers supported");
+                }
+                validate_mutable_buffer_attr(attr, span)?;
+                return Ok(required(ValueKind::MutSlice));
             }
             if !is_u8(&slice.elem) {
                 return fail(slice.elem.span(), "only `&[u8]` buffers supported");
@@ -644,6 +727,18 @@ fn validate_buffer_attr(
         (false, false, true) => fail(attr.span, "`#[buffer(copy)]` invalid on borrowed slice"),
         _ => Ok(()),
     }
+}
+fn validate_mutable_buffer_attr(attr: Option<ValueAttr>, span: Span) -> syn::Result<()> {
+    let Some(attr) = attr else {
+        return fail(span, "mutable buffers need `#[buffer]`");
+    };
+    if attr.name != "buffer" {
+        return Err(invalid_attr(attr, "&mut [u8]"));
+    }
+    if attr.copy {
+        return fail(attr.span, "`#[buffer(copy)]` invalid on mutable buffer");
+    }
+    Ok(())
 }
 fn validate_js_buffer_attr(attr: Option<ValueAttr>, span: Span) -> syn::Result<()> {
     match attr {
@@ -725,6 +820,25 @@ mod tests {
             mode("async(lazy)", "async fn op() {}"),
             Some(AsyncKind::Lazy)
         );
+        for attrs in [
+            "",
+            "fast",
+            "nofast",
+            "nofast, reentrant",
+            "reentrant",
+            "required(0)",
+        ] {
+            parse_with(attrs, "fn op(a: u32) {}").expect("sync attribute combination");
+        }
+        for attrs in [
+            "async",
+            "async(lazy)",
+            "async(lazy), fast",
+            "fast, async(lazy)",
+            "async(lazy), fast, required(1)",
+        ] {
+            parse_with(attrs, "async fn op(a: u32) {}").expect("async attribute combination");
+        }
         for (attrs, source, needle) in [
             ("fast, nofast", "fn op() {}", "conflict"),
             ("fast, reentrant", "fn op() {}", "reentrant"),
@@ -736,12 +850,31 @@ mod tests {
             ("", "fn op(a: &OpState, b: &mut OpState) {}", "at most one"),
             ("", "fn op(v: v8::Local<'_, v8::Value>) {}", "V8 handle"),
             ("", "fn op(#[serde] v: &str) {}", "reference"),
-            ("", "fn op(#[buffer] v: &mut [u8]) {}", "mutable buffers"),
+            ("", "fn op(v: &mut [u8]) {}", "mutable buffers need"),
+            (
+                "",
+                "fn op(#[buffer(copy)] v: &mut [u8]) {}",
+                "mutable buffer",
+            ),
+            (
+                "",
+                "async fn op(#[buffer] v: &mut [u8]) {}",
+                "unsupported in async",
+            ),
+            (
+                "",
+                "#[buffer] fn op()->&mut [u8]{todo!()}",
+                "mutable buffer returns",
+            ),
+            (
+                "",
+                "fn op(#[buffer] v: Option<&mut [u8]>) {}",
+                "optional mutable",
+            ),
             ("", "fn op(v: SharedArrayBuffer) {}", "ArrayBuffer"),
             ("", "fn op(v: Promise) {}", "promise"),
             ("", "fn op(#[arraybuffer] v: &[u8]) {}", "arraybuffer"),
             ("", "fn op()->impl Future<Output=u32>{todo!()}", "async fn"),
-            ("", "const fn op() {}", "const fn"),
             ("", "unsafe fn op() {}", "unsafe fn"),
             ("", "extern \"C\" fn op() {}", "extern"),
             ("", "fn op<T>(v: T) {}", "generic"),
@@ -756,9 +889,62 @@ mod tests {
             ("", "fn op(v: Result<u32, OpError>) {}", "return type"),
             ("", "#[serde] fn op() {}", "unit return"),
             ("", "fn op(v: JsBuffer) {}", "#[buffer]"),
+            ("required", "fn op(a: u32) {}", "parenthesized"),
+            ("required = 1", "fn op(a: u32) {}", "parenthesized"),
+            ("required()", "fn op(a: u32) {}", "non-negative integer"),
+            ("required(-1)", "fn op(a: u32) {}", "non-negative integer"),
+            (
+                "required(\"1\")",
+                "fn op(a: u32) {}",
+                "non-negative integer",
+            ),
+            ("required(1), required(1)", "fn op(a: u32) {}", "duplicate"),
+            (
+                "required(2)",
+                "fn op(a: u32) {}",
+                "exceeds the 1 value argument",
+            ),
+            (
+                "required(1)",
+                "fn op(state: &OpState) {}",
+                "exceeds the 0 value arguments",
+            ),
         ] {
             let message = parse_with(attrs, source).expect_err("error").to_string();
-            assert!(message.contains(needle), "`{source}`: {message}");
+            assert!(message.contains(needle), "`{attrs}` `{source}`: {message}");
         }
+    }
+
+    #[test]
+    fn parses_const_required_and_mutable_buffer_arguments() {
+        let parsed = parse_with("fast", "const fn op(a: u32) -> u32 { a + 1 }").expect("const op");
+        assert!(
+            parsed.function.sig.constness.is_some(),
+            "const qualifier must be preserved on the inner function"
+        );
+        assert_eq!(parsed.required, None);
+
+        let parsed = parse_with(
+            "async(lazy), fast, required(2)",
+            "async fn op(state: Rc<RefCell<OpState>>, a: u32, b: u32) {}",
+        )
+        .expect("required async op");
+        assert_eq!(parsed.required, Some(2));
+        assert_eq!(parsed.async_kind, Some(AsyncKind::Lazy));
+
+        let parsed = parse_with(
+            "required(1)",
+            "fn op(state: &OpState, #[buffer] target: &mut [u8], #[number] offset: usize) {}",
+        )
+        .expect("state does not consume a JS value index");
+        assert_eq!(parsed.required, Some(1));
+        assert!(
+            matches!(&parsed.inputs[1], OpInput::Value(value) if value.kind == ValueKind::MutSlice)
+        );
+        assert!(matches!(
+            &parsed.inputs[2],
+            OpInput::Value(value)
+                if matches!(value.kind, ValueKind::Number { bigint: false, .. })
+        ));
     }
 }

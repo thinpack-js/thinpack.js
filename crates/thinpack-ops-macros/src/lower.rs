@@ -34,7 +34,9 @@ fn state_kind(parsed: &ParsedOp) -> Option<StateKind> {
 
 fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
     let state = state_kind(parsed);
-    let (conversions, call_args) = arguments(parsed, &quote!(__args));
+    let args = quote!(__args);
+    let (conversions, call_args) = arguments(parsed, &args);
+    let required = required_check(parsed, &args);
     let call = call_inner(parsed, &call_args);
     let output = output_tokens(parsed, call, false);
     let params = match state {
@@ -55,9 +57,11 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
         }
         None => quote!(::thinpack_ops::OpDecl::sync(#name, #handler)),
     };
+    let constructor = with_mutable_mask(parsed, constructor);
     quote! {
         fn #handler(#params) -> ::thinpack_ops::OpValue {
             let __result: __ThinpackResult = (move || -> __ThinpackResult {
+                #required
                 #(#conversions)*
                 #output
             })();
@@ -69,7 +73,9 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
 fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) -> TokenStream {
     let run = format_ident!("__thinpack_run");
     let shared = state_kind(parsed).is_some();
-    let (conversions, call_args) = arguments(parsed, &quote!(&__args));
+    let args = quote!(&__args);
+    let (conversions, call_args) = arguments(parsed, &args);
+    let required = required_check(parsed, &args);
     let call = call_inner(parsed, &call_args);
     let output = output_tokens(parsed, call, true);
     let constructor = match (kind, shared) {
@@ -82,6 +88,7 @@ fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) 
         (AsyncKind::Eager, false) => quote!(::thinpack_ops::OpDecl::async_op(#name, #handler)),
         (AsyncKind::Lazy, false) => quote!(::thinpack_ops::OpDecl::lazy_async(#name, #handler)),
     };
+    let constructor = with_mutable_mask(parsed, constructor);
     let params = if shared {
         quote!(__state: ::thinpack_ops::SharedOpState, __args: ::std::vec::Vec<::thinpack_ops::OpValue>)
     } else {
@@ -104,10 +111,48 @@ fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) 
             })
         }
         async fn #run(#run_params) -> __ThinpackResult {
+            #required
             #(#conversions)*
             #output
         }
         #constructor
+    }
+}
+fn mutable_buffer_mask(parsed: &ParsedOp) -> u64 {
+    let (mut mask, mut index) = (0_u64, 0_usize);
+    for input in &parsed.inputs {
+        if let OpInput::Value(value) = input {
+            if value.kind == ValueKind::MutSlice {
+                mask |= 1_u64 << index;
+            }
+            index += 1;
+        }
+    }
+    mask
+}
+fn with_mutable_mask(parsed: &ParsedOp, constructor: TokenStream) -> TokenStream {
+    let mask = mutable_buffer_mask(parsed);
+    if mask == 0 {
+        constructor
+    } else {
+        quote!(#constructor.with_mutable_buffer_mask(#mask))
+    }
+}
+fn required_check(parsed: &ParsedOp, args: &TokenStream) -> TokenStream {
+    let Some(required) = parsed.required.filter(|required| *required > 0) else {
+        return TokenStream::new();
+    };
+    quote! {
+        if (#args).len() < #required {
+            return ::std::result::Result::Err(::thinpack_ops::OpError::named(
+                "TypeError",
+                ::std::format!(
+                    "expected at least {} arguments, got {}",
+                    #required,
+                    (#args).len()
+                ),
+            ));
+        }
     }
 }
 fn arguments(parsed: &ParsedOp, args: &TokenStream) -> (Vec<TokenStream>, Vec<TokenStream>) {
@@ -136,6 +181,23 @@ fn convert_argument(
     args: &TokenStream,
 ) -> TokenStream {
     let raw = quote!(::thinpack_ops::arg_value(#args, #index));
+    if matches!(value.kind, ValueKind::MutSlice) {
+        let cell = format_ident!("__mutable_cell{index}");
+        let guard = format_ident!("__mutable_guard{index}");
+        return quote! {
+            let #cell = match #raw {
+                ::thinpack_ops::OpValue::MutableBytes(__cell) => ::std::rc::Rc::clone(__cell),
+                _ => {
+                    return ::std::result::Result::Err(::thinpack_ops::OpError::named(
+                        "TypeError",
+                        "expected Uint8Array",
+                    ));
+                }
+            };
+            let mut #guard = #cell.borrow_mut();
+            let #local: &mut [u8] = &mut #guard[..];
+        };
+    }
     if matches!(value.kind, ValueKind::Serde) {
         let target = type_tokens(value);
         return quote!(let #local: #target = ::thinpack_ops::from_serde::<#target>(#raw)?;);
@@ -170,6 +232,7 @@ fn type_tokens(value: &ParsedValue) -> TokenStream {
         ValueKind::Str { borrowed: true } => quote!(&str),
         ValueKind::Str { borrowed: false } => quote!(::std::string::String),
         ValueKind::Slice => quote!(&[u8]),
+        ValueKind::MutSlice => quote!(&mut [u8]),
         ValueKind::Vec => quote!(::std::vec::Vec<u8>),
         ValueKind::Boxed => quote!(::std::boxed::Box<[u8]>),
         ValueKind::JsBuffer => quote!(::thinpack_ops::JsBuffer),

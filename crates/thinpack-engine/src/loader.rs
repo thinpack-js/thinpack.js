@@ -146,9 +146,11 @@ impl std::error::Error for ModuleError {}
 
 impl From<ModuleError> for ExceptionInfo {
     fn from(error: ModuleError) -> Self {
-        let mut info = Self::new(error.name, error.message, error.stack);
-        info.code = error.code;
-        info
+        let info = Self::new(error.name, error.message, error.stack);
+        match error.code {
+            Some(code) => info.with_code(code),
+            None => info,
+        }
     }
 }
 

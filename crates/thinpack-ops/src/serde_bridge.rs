@@ -130,6 +130,7 @@ const fn describe_value(value: &OpValue) -> &'static str {
         OpValue::BigInt(_) => "bigint",
         OpValue::Text(_) => "string",
         OpValue::Bytes(_) => "Uint8Array",
+        OpValue::MutableBytes(_) => "mutable Uint8Array",
         OpValue::ArrayBuffer(_) => "ArrayBuffer",
         OpValue::Array(_) => "array",
         OpValue::Object(_) => "object",
@@ -690,6 +691,10 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
             OpValue::Bytes(bytes) | OpValue::ArrayBuffer(bytes) => {
                 visitor.visit_borrowed_bytes(bytes)
             }
+            OpValue::MutableBytes(bytes) => {
+                let bytes = bytes.borrow();
+                visitor.visit_bytes(&bytes)
+            }
             OpValue::Array(items) => visitor.visit_seq(ArraySeqAccess { iter: items.iter() }),
             OpValue::Object(entries) => visitor.visit_map(ObjectMapAccess::new(entries)),
             OpValue::Error(error) => Err(BridgeError::type_error(format!(
@@ -797,6 +802,10 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
             OpValue::Bytes(bytes) | OpValue::ArrayBuffer(bytes) => {
                 visitor.visit_borrowed_bytes(bytes)
             }
+            OpValue::MutableBytes(bytes) => {
+                let bytes = bytes.borrow();
+                visitor.visit_bytes(&bytes)
+            }
             OpValue::Array(items) => visitor.visit_byte_buf(bytes_from_array(items)?),
             other => Err(invalid_type(other, "bytes")),
         }
@@ -810,6 +819,7 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
             OpValue::Bytes(bytes) | OpValue::ArrayBuffer(bytes) => {
                 visitor.visit_byte_buf(bytes.clone())
             }
+            OpValue::MutableBytes(bytes) => visitor.visit_byte_buf(bytes.borrow().clone()),
             OpValue::Array(items) => visitor.visit_byte_buf(bytes_from_array(items)?),
             other => Err(invalid_type(other, "bytes")),
         }
@@ -865,6 +875,12 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
             OpValue::Array(items) => visitor.visit_seq(ArraySeqAccess { iter: items.iter() }),
             OpValue::Bytes(bytes) | OpValue::ArrayBuffer(bytes) => {
                 visitor.visit_seq(ByteSeqAccess { iter: bytes.iter() })
+            }
+            OpValue::MutableBytes(bytes) => {
+                let bytes = bytes.borrow().clone();
+                visitor.visit_seq(OwnedByteSeqAccess {
+                    iter: bytes.into_iter(),
+                })
             }
             other => Err(invalid_type(other, "sequence")),
         }
@@ -998,6 +1014,29 @@ impl<'de> SeqAccess<'de> for ByteSeqAccess<'de> {
         self.iter
             .next()
             .map(|byte| seed.deserialize(ByteDeserializer(*byte)))
+            .transpose()
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.iter.len())
+    }
+}
+
+#[derive(Debug)]
+struct OwnedByteSeqAccess {
+    iter: std::vec::IntoIter<u8>,
+}
+
+impl<'de> SeqAccess<'de> for OwnedByteSeqAccess {
+    type Error = BridgeError;
+
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, BridgeError> {
+        self.iter
+            .next()
+            .map(|byte| seed.deserialize(ByteDeserializer(byte)))
             .transpose()
     }
 

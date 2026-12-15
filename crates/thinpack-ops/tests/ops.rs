@@ -10,15 +10,18 @@
     clippy::too_many_lines,
     reason = "op fixtures exercise the ABI shapes capability crates pass through #[op2]"
 )]
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::fmt;
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
-use thinpack_engine::{Extension, LoopExit, OpMode, OpOutcome, ResourceId, RuntimeCore};
+use thinpack_engine::{Extension, LoopExit, OpDecl, OpMode, OpOutcome, ResourceId, RuntimeCore};
 use thinpack_engine_rquickjs::RQuickJsBackend;
 use thinpack_ops::serde::{Deserialize, Serialize};
 use thinpack_ops::{
-    JsBuffer, JsErrorBox, OpError, OpState, OpValue, ToJsBuffer, from_serde, op2, to_serde,
+    JsBuffer, JsErrorBox, JsErrorClass, OpError, OpState, OpValue, ToJsBuffer, from_serde, op2,
+    to_serde,
 };
 #[derive(Debug)]
 struct Counter {
@@ -161,6 +164,135 @@ async fn op_async_text(#[string] name: &str, #[buffer] data: &[u8]) -> String {
 async fn op_async_bigint(#[bigint] value: Option<i64>) -> Option<i64> {
     tokio::task::yield_now().await;
     value.map(|value| value + 1)
+}
+#[op2(fast)]
+const fn op_const_len(#[buffer] data: &[u8]) -> usize {
+    data.len()
+}
+#[op2(required(2))]
+fn op_required_sum(a: u32, b: u32) -> u32 {
+    a + b
+}
+#[op2(required(1))]
+fn op_required_len(#[string] name: &str) -> usize {
+    name.len()
+}
+#[op2(reentrant)]
+fn op_reentrant(value: u32) -> u32 {
+    value + 1
+}
+#[op2(nofast)]
+fn op_nofast(value: u32) -> u32 {
+    value * 2
+}
+#[op2(async(lazy), fast, required(2))]
+async fn op_async_required_sum(a: u32, b: u32) -> u32 {
+    tokio::task::yield_now().await;
+    a + b
+}
+#[op2]
+fn op_mut_fill(#[buffer] target: &mut [u8], value: u8) -> usize {
+    target.fill(value);
+    target.len()
+}
+#[op2]
+fn op_mut_swap(#[buffer] left: &mut [u8], #[buffer] right: &mut [u8]) -> usize {
+    let mut swapped = 0;
+    for (left, right) in left.iter_mut().zip(right.iter_mut()) {
+        std::mem::swap(left, right);
+        swapped += 1;
+    }
+    swapped
+}
+#[op2]
+fn op_mut_with_state(state: &OpState, #[buffer] target: &mut [u8]) -> usize {
+    let seed = state.get::<u8>().copied().unwrap_or(0);
+    target.fill(seed);
+    target.len()
+}
+#[op2]
+fn op_mut_fill_then_error(#[buffer] target: &mut [u8], fail: bool) -> Result<usize, JsErrorBox> {
+    if let Some(first) = target.first_mut() {
+        *first = 42;
+    }
+    if fail {
+        Err(JsErrorBox::new("RangeError", "ERR_MUT\0failed"))
+    } else {
+        Ok(target.len())
+    }
+}
+#[op2]
+fn op_coded_error(fail: bool) -> Result<u32, JsErrorBox> {
+    if fail {
+        Err(JsErrorBox::new("RangeError", "ERR_TEST\0coded detail")
+            .with_property("code", "ERR_TEST")
+            .with_property("url", "file:///tmp/demo.js")
+            .with_property("stack", "custom stack\n    at demo.js:1:1"))
+    } else {
+        Ok(7)
+    }
+}
+#[op2(async(lazy))]
+async fn op_coded_async_error() -> Result<u32, JsErrorBox> {
+    tokio::task::yield_now().await;
+    Err(JsErrorBox::type_error("ERR_ASYNC\0async detail")
+        .with_property("code", "ERR_ASYNC")
+        .with_property("url", "file:///tmp/async.js"))
+}
+#[derive(Debug)]
+struct ClassifiedError {
+    class: &'static str,
+    message: &'static str,
+    properties: Vec<(String, String)>,
+}
+impl fmt::Display for ClassifiedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+impl std::error::Error for ClassifiedError {}
+impl JsErrorClass for ClassifiedError {
+    fn class(&self) -> Cow<'static, str> {
+        Cow::Borrowed(self.class)
+    }
+
+    fn message(&self) -> Cow<'static, str> {
+        Cow::Borrowed(self.message)
+    }
+
+    fn additional_properties(&self) -> Vec<(String, String)> {
+        self.properties.clone()
+    }
+}
+#[derive(Debug)]
+struct DefaultClassError;
+impl fmt::Display for DefaultClassError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("default class failure")
+    }
+}
+impl std::error::Error for DefaultClassError {}
+impl JsErrorClass for DefaultClassError {}
+#[op2]
+fn op_custom_error(classified: bool) -> Result<u32, JsErrorBox> {
+    if classified {
+        Err(JsErrorBox::from_err(ClassifiedError {
+            class: "TypeError",
+            message: "classified failure",
+            properties: vec![
+                ("code".to_owned(), "ERR_CLASS".to_owned()),
+                ("url".to_owned(), "file:///class".to_owned()),
+            ],
+        }))
+    } else {
+        Err(JsErrorBox::from_err(DefaultClassError))
+    }
+}
+fn op_grow_mutable_buffer(args: &[OpValue]) -> OpValue {
+    if let Some(OpValue::MutableBytes(cell)) = args.first() {
+        cell.borrow_mut().push(99);
+    }
+    OpValue::Number(1.0)
 }
 
 fn test_core(extension: Extension) -> RuntimeCore<RQuickJsBackend> {
@@ -595,6 +727,361 @@ enum External {
     Newtype(ToJsBuffer),
     Tuple(u32, String),
     Struct { value: Option<i64> },
+}
+
+#[test]
+fn op_decl_mutable_buffer_mask_round_trips() {
+    fn handler(_args: &[OpValue]) -> OpValue {
+        OpValue::Void
+    }
+    let masked = OpDecl::sync("masked", handler).with_mutable_buffer_mask(0b101);
+    assert_eq!(masked.mutable_buffer_mask(), 0b101);
+    assert_eq!(OpDecl::sync("plain", handler).mutable_buffer_mask(), 0);
+}
+
+#[test]
+fn mutable_buffer_ops_mutate_views_in_place_and_reject_invalid_arguments() {
+    let mut core = test_core(
+        Extension::new("mutable")
+            .op(op_mut_fill())
+            .op(op_mut_swap())
+            .op(op_mut_with_state())
+            .op(op_mut_fill_then_error())
+            .op(
+                OpDecl::sync("op_grow_mutable_buffer", op_grow_mutable_buffer)
+                    .with_mutable_buffer_mask(1),
+            )
+            .init_state(|state| {
+                state.put(10_u8);
+            }),
+    );
+    let fill = core.op_id("op_mut_fill").expect("fill id");
+    assert_eq!(
+        core.op_decl(fill).expect("fill decl").mutable_buffer_mask(),
+        1
+    );
+    let swap = core.op_id("op_mut_swap").expect("swap id");
+    assert_eq!(
+        core.op_decl(swap).expect("swap decl").mutable_buffer_mask(),
+        0b11
+    );
+    let state = core.op_id("op_mut_with_state").expect("state id");
+    assert_eq!(
+        core.op_decl(state)
+            .expect("state decl")
+            .mutable_buffer_mask(),
+        1
+    );
+    let script = r#"
+        const ops = __thinpack.ops;
+        const eq = (actual, expected, name) => {
+          if (actual !== expected) {
+            throw new Error(`${name}: ${actual} !== ${expected}`);
+          }
+        };
+        const bytes = (value) => Array.from(value).join(",");
+        const err = (fn, name) => {
+          try { fn(); } catch (error) {
+            eq(error.name, name, "error name");
+            return error;
+          }
+          throw new Error(`missing ${name}`);
+        };
+
+        const whole = new Uint8Array([1, 2, 3, 4]);
+        eq(ops.op_mut_fill(whole, 7), 4, "fill count");
+        eq(bytes(whole), "7,7,7,7", "whole mutation");
+
+        const backing = new Uint8Array([1, 2, 3, 4, 5]);
+        const view = backing.subarray(1, 4);
+        eq(ops.op_mut_fill(view, 9), 3, "subarray count");
+        eq(bytes(backing), "1,9,9,9,5", "subarray only");
+        eq(bytes(view), "9,9,9", "subarray view");
+
+        const dataviewBacking = new Uint8Array([5, 4, 3, 2, 1]);
+        const dataview = new DataView(dataviewBacking.buffer, 2, 2);
+        eq(ops.op_mut_fill(dataview, 6), 2, "dataview count");
+        eq(bytes(dataviewBacking), "5,4,6,6,1", "dataview range");
+
+        const clampedBacking = new Uint8Array([1, 1, 1, 1]);
+        const clamped = new Uint8ClampedArray(clampedBacking.buffer, 1, 2);
+        eq(ops.op_mut_fill(clamped, 8), 2, "clamped count");
+        eq(bytes(clampedBacking), "1,8,8,1", "clamped range");
+
+        const left = new Uint8Array([1, 2, 3]);
+        const right = new Uint8Array([4, 5, 6, 7]);
+        eq(ops.op_mut_swap(left, right), 3, "swap count");
+        eq(bytes(left), "4,5,6", "swap left");
+        eq(bytes(right), "1,2,3,7", "swap right");
+
+        const stateBytes = new Uint8Array([0, 0, 0]);
+        eq(ops.op_mut_with_state(stateBytes), 3, "state fill count");
+        eq(bytes(stateBytes), "10,10,10", "state fill");
+
+        const failBacking = new Uint8Array([1, 2, 3]);
+        const failure = err(
+          () => ops.op_mut_fill_then_error(failBacking, true),
+          "RangeError",
+        );
+        eq(failure.message, "ERR_MUT\0failed", "partial failure message");
+        eq(bytes(failBacking), "42,2,3", "partial mutation survives error");
+
+        const okBacking = new Uint8Array([1]);
+        eq(ops.op_mut_fill_then_error(okBacking, false), 1, "partial ok result");
+        eq(bytes(okBacking), "42", "partial ok mutation");
+
+        err(() => ops.op_mut_fill("bad", 1), "TypeError");
+        err(() => ops.op_mut_fill(new ArrayBuffer(4), 1), "TypeError");
+        err(() => ops.op_mut_fill({ length: 4 }, 1), "TypeError");
+        err(() => ops.op_mut_fill(null, 1), "TypeError");
+
+        const grownBacking = new Uint8Array([3, 4]);
+        const growthError = err(
+          () => ops.op_grow_mutable_buffer(grownBacking),
+          "Error",
+        );
+        eq(
+          String(growthError.message).includes("length changed"),
+          true,
+          "mutable length mismatch",
+        );
+        eq(bytes(grownBacking), "3,4", "length mismatch leaves view untouched");
+        "ok";
+    "#;
+    assert_eq!(
+        core.evaluate(script).expect("mutable buffer script"),
+        OpValue::Text("ok".to_owned())
+    );
+}
+
+#[test]
+fn required_ops_and_const_and_attribute_combinations_work() {
+    let mut core = test_core(
+        Extension::new("required")
+            .op(op_const_len())
+            .op(op_required_sum())
+            .op(op_required_len())
+            .op(op_reentrant())
+            .op(op_nofast()),
+    );
+    let script = r#"
+        const ops = __thinpack.ops;
+        const err = (fn, name, fragment) => {
+          try { fn(); } catch (error) {
+            if (error.name !== name) throw new Error(`name ${error.name}`);
+            if (!String(error.message).includes(fragment)) {
+              throw new Error(`message ${error.message}`);
+            }
+            return;
+          }
+          throw new Error(`missing ${name}`);
+        };
+        if (ops.op_const_len(new Uint8Array([1, 2, 3])) !== 3) {
+          throw new Error("const fn");
+        }
+        if (ops.op_required_sum(2, 3) !== 5) throw new Error("required sum");
+        err(() => ops.op_required_sum(2), "TypeError", "expected at least 2 arguments");
+        err(() => ops.op_required_sum(), "TypeError", "expected at least 2 arguments");
+        if (ops.op_required_len("abcd") !== 4) throw new Error("required len");
+        err(() => ops.op_required_len(), "TypeError", "expected at least 1 arguments");
+        if (ops.op_reentrant(4) !== 5) throw new Error("reentrant");
+        if (ops.op_nofast(4) !== 8) throw new Error("nofast");
+        "ok";
+    "#;
+    assert_eq!(
+        core.evaluate(script).expect("required script"),
+        OpValue::Text("ok".to_owned())
+    );
+}
+
+#[test]
+fn sync_errors_carry_structured_properties_and_snapshots() {
+    let mut core = test_core(
+        Extension::new("errors")
+            .op(op_coded_error())
+            .op(op_custom_error()),
+    );
+    let script = r#"
+        const ops = __thinpack.ops;
+        const capture = (fn) => {
+          try { fn(); } catch (error) { return error; }
+          return null;
+        };
+        const coded = capture(() => ops.op_coded_error(true));
+        const keys = coded[Symbol.for("errorAdditionalPropertyKeys")];
+        const classified = capture(() => ops.op_custom_error(true));
+        const defaulted = capture(() => ops.op_custom_error(false));
+        globalThis.syncErrorSummary = [
+          coded !== null &&
+            coded.name === "RangeError" &&
+            coded.message === "ERR_TEST\0coded detail" &&
+            coded.code === "ERR_TEST" &&
+            coded.url === "file:///tmp/demo.js" &&
+            coded.stack === "custom stack\n    at demo.js:1:1" &&
+            Object.prototype.hasOwnProperty.call(coded, "code") &&
+            Object.prototype.hasOwnProperty.call(coded, "url") &&
+            Array.isArray(keys) && keys.join(",") === "code,url,stack",
+          classified !== null &&
+            classified instanceof TypeError &&
+            classified.name === "TypeError" &&
+            classified.message === "classified failure" &&
+            classified.code === "ERR_CLASS" &&
+            classified.url === "file:///class",
+          defaulted !== null &&
+            defaulted.name === "Error" &&
+            defaulted.message === "default class failure" &&
+            defaulted.code === undefined,
+          ops.op_coded_error(false) === 7,
+        ].join("|");
+        "ok";
+    "#;
+    assert_eq!(
+        core.evaluate(script).expect("sync error script"),
+        OpValue::Text("ok".to_owned())
+    );
+    assert_eq!(
+        core.evaluate("globalThis.syncErrorSummary")
+            .expect("sync error summary"),
+        OpValue::Text("true|true|true|true".to_owned())
+    );
+
+    let sync_error = core
+        .evaluate("__thinpack.ops.op_coded_error(true)")
+        .expect_err("uncaught op error");
+    let exception = sync_error.exception().expect("structured exception");
+    assert_eq!(exception.name, "RangeError");
+    assert_eq!(exception.message, "ERR_TEST\0coded detail");
+    assert_eq!(exception.property("code"), Some("ERR_TEST"));
+    assert_eq!(exception.property("url"), Some("file:///tmp/demo.js"));
+    assert_eq!(
+        exception.property("stack"),
+        Some("custom stack\n    at demo.js:1:1")
+    );
+
+    let js_error = core
+        .evaluate(
+            "(() => { const error = new Error('js boom'); error.code = 'E_JS'; throw error; })()",
+        )
+        .expect_err("uncaught JS error");
+    let exception = js_error.exception().expect("JS exception snapshot");
+    assert_eq!(exception.name, "Error");
+    assert_eq!(exception.message, "js boom");
+    assert_eq!(exception.property("code"), Some("E_JS"));
+
+    let keyed_error = core
+        .evaluate(
+            r#"
+            (() => {
+              const error = new Error("keyed boom");
+              error.code = "E_KEYED";
+              error.url = "file:///keyed.js";
+              error[Symbol.for("errorAdditionalPropertyKeys")] = ["code", "url"];
+              throw error;
+            })()
+            "#,
+        )
+        .expect_err("uncaught keyed JS error");
+    let exception = keyed_error
+        .exception()
+        .expect("keyed JS exception snapshot");
+    assert_eq!(exception.property("code"), Some("E_KEYED"));
+    assert_eq!(exception.property("url"), Some("file:///keyed.js"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_rejections_carry_structured_properties_and_required_arity() {
+    let mut core = test_core(
+        Extension::new("async-errors")
+            .op(op_async_required_sum())
+            .op(op_coded_async_error()),
+    );
+    core.evaluate(
+        r#"
+        const ops = __thinpack.ops;
+        const capture = async (fn) => {
+          try { await fn(); } catch (error) { return error; }
+          return null;
+        };
+        globalThis.asyncErrorResults = null;
+        (async () => {
+          const sum = await ops.op_async_required_sum(4, 5);
+          const missing = await capture(() => ops.op_async_required_sum(4));
+          const coded = await capture(() => ops.op_coded_async_error());
+          globalThis.asyncErrorResults = [
+            sum === 9,
+            missing !== null &&
+              missing.name === "TypeError" &&
+              String(missing.message).includes("expected at least 2 arguments"),
+            coded !== null &&
+              coded.name === "TypeError" &&
+              coded.message === "ERR_ASYNC\0async detail" &&
+              coded.code === "ERR_ASYNC" &&
+              coded.url === "file:///tmp/async.js" &&
+              Object.prototype.hasOwnProperty.call(coded, "code"),
+          ].join("|");
+        })();
+        "started";
+        "#,
+    )
+    .expect("async error script");
+    assert_eq!(
+        core.evaluate("globalThis.asyncErrorResults")
+            .expect("before loop"),
+        OpValue::Null
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(2), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("globalThis.asyncErrorResults")
+            .expect("async error results"),
+        OpValue::Text("true|true|true".to_owned())
+    );
+
+    core.evaluate("globalThis.unhandledCoded = __thinpack.ops.op_coded_async_error(); 0;")
+        .expect("unhandled async error start");
+    let exit = tokio::time::timeout(Duration::from_secs(2), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    let rejections = core.unhandled_rejections().expect("rejection snapshot");
+    assert!(
+        rejections.iter().any(|exception| {
+            exception.name == "TypeError"
+                && exception.message == "ERR_ASYNC\0async detail"
+                && exception.property("code") == Some("ERR_ASYNC")
+                && exception.property("url") == Some("file:///tmp/async.js")
+        }),
+        "async rejection snapshot lost structured properties: {rejections:?}"
+    );
+}
+
+#[test]
+fn serde_bridge_reads_mutable_buffer_cells() {
+    let cell = Rc::new(RefCell::new(vec![1_u8, 2, 3]));
+    let value = OpValue::MutableBytes(Rc::clone(&cell));
+    assert_eq!(
+        from_serde::<Vec<u8>>(&value).expect("vector"),
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        from_serde::<(u8, u8, u8)>(&value).expect("tuple"),
+        (1, 2, 3)
+    );
+    assert_eq!(
+        from_serde::<ToJsBuffer>(&value)
+            .expect("byte buffer")
+            .to_vec(),
+        vec![1, 2, 3]
+    );
+    cell.borrow_mut()[1] = 9;
+    assert_eq!(
+        from_serde::<Vec<u8>>(&value).expect("mutated vector"),
+        vec![1, 9, 3]
+    );
 }
 
 #[test]

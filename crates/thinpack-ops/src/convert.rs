@@ -9,7 +9,7 @@ const MIN_SAFE_F64: f64 = -9_007_199_254_740_991.0;
 /// Converts an op error into an [`OpError`] for a fallible `Result` return.
 ///
 /// Implemented for [`OpError`], [`std::io::Error`] (generic `Error`), and
-/// [`crate::JsErrorBox`].
+/// [`crate::JsErrorBox`] (which carries class, message, and additional properties).
 pub trait IntoOpError {
     /// Converts this error into the engine-neutral exception shape.
     fn into_op_error(self) -> OpError;

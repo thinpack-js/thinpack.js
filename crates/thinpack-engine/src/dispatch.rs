@@ -121,6 +121,7 @@ pub struct InstalledOp {
     id: OpId,
     name: &'static str,
     mode: OpMode,
+    mutable_buffer_mask: u64,
     dispatcher: OpDispatcher,
 }
 
@@ -130,6 +131,7 @@ impl InstalledOp {
             id,
             name: decl.name(),
             mode: decl.mode(),
+            mutable_buffer_mask: decl.mutable_buffer_mask(),
             dispatcher,
         }
     }
@@ -150,6 +152,12 @@ impl InstalledOp {
     #[must_use]
     pub const fn mode(&self) -> OpMode {
         self.mode
+    }
+
+    /// Returns the bitmask of value-argument indices that expect mutable buffers.
+    #[must_use]
+    pub const fn mutable_buffer_mask(&self) -> u64 {
+        self.mutable_buffer_mask
     }
 
     /// Returns the shared dispatcher handle.

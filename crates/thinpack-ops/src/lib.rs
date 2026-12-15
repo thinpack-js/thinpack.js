@@ -19,9 +19,12 @@
 //!
 //! # Supported syntax
 //!
-//! `#[op2(...)]` accepts `fast`, `nofast`, `async`, `async(lazy)`, and `reentrant`.
-//! `fast` conflicts with `nofast`/`reentrant`; `reentrant` is sync-only; `async`
-//! requires an `async fn` (defaulting to eager).
+//! `#[op2(...)]` accepts `fast`, `nofast`, `async`, `async(lazy)`, `reentrant`, and
+//! `required(N)`. `fast` conflicts with `nofast`/`reentrant`; `reentrant` is sync-only;
+//! `async` requires an `async fn` (defaulting to eager). `required(N)` requires a
+//! parenthesized non-negative integer no larger than the op's value-argument count and
+//! enforces that minimum at call time with a `TypeError` before argument conversions.
+//! Both `fn` and `const fn` ops are accepted.
 //!
 //! Arguments and returns support:
 //!
@@ -32,22 +35,33 @@
 //! - `#[string] String`/`&str` via [`OpValue::Text`]; `Cow<'_, str>` is unsupported.
 //! - `#[buffer] &[u8]`, `#[buffer(copy)] Vec<u8>`/`Box<[u8]>` arguments, and owned
 //!   `#[buffer] Vec<u8>`/`Box<[u8]>` returns via [`OpValue::Bytes`] (`Uint8Array`).
+//! - `#[buffer] &mut [u8]` arguments on synchronous ops via [`OpValue::MutableBytes`]:
+//!   the backend accepts any `ArrayBuffer` view (`Uint8Array`, typed arrays, `DataView`),
+//!   copies it into an ephemeral mutable cell, and copies the mutated bytes back into
+//!   the original JS view's `byteOffset..byteLength` range after the call (including when
+//!   the op returns an error). Multiple mutable arguments are supported as distinct cells;
+//!   optional mutable buffers, mutable returns, and mutable buffers in async ops are
+//!   rejected at compile time.
 //! - `#[buffer] JsBuffer`/`Option<JsBuffer>` arguments and returns through [`JsBuffer`].
 //! - `#[serde] T` on an argument or the return type (including `#[serde] Result<T, E>`)
 //!   converts structured objects, arrays, sequences, maps, enums, and bytes through
 //!   [`from_serde`]/[`to_serde`]; `#[serde]` references are rejected.
-//! - [`std::io::Error`] and [`JsErrorBox`] with `E: IntoOpError` inside
-//!   `Result<T, E>` mapping to [`OpValue::Error`] (thrown or rejected). Messages keep
-//!   embedded NUL separators such as `code\0detail`.
+//! - [`std::io::Error`], [`JsErrorBox`], and any `E: IntoOpError` inside
+//!   `Result<T, E>` map to [`OpValue::Error`] (thrown or rejected). Messages keep
+//!   embedded NUL separators such as `code\0detail`; [`JsErrorBox`] and
+//!   [`JsErrorClass`] also carry additional string properties such as `code`, `url`, and
+//!   custom `stack` values.
 //! - One `&mut OpState`/`&OpState` sync argument, or `Rc<RefCell<OpState>>` for sync and
 //!   async ops.
 //!
 //! Missing arguments read as `undefined` (required ones raise `TypeError`, optional
-//! ones become `None`); extra arguments are ignored. `None` returns map to
-//! [`OpValue::Null`]. Unsupported shapes (`v8::*`, objects/promises, mutable/shared
-//! buffers, `#[arraybuffer]`, borrowed buffer returns, borrowed state in async ops,
-//! `impl Future`, const/unsafe/extern/generic/receiver forms, and other `OpState`
-//! shapes) fail at compile time. Async futures are `'static`, not `Send`.
+//! ones become `None`, and `required(N)` raises `TypeError` before conversions when
+//! fewer than `N` value arguments are supplied); extra arguments are ignored. `None`
+//! returns map to [`OpValue::Null`]. Unsupported shapes (`v8::*`, objects/promises,
+//! shared buffers, optional/async/returned mutable buffers, `#[arraybuffer]`, borrowed
+//! buffer returns, borrowed state in async ops, `impl Future`, unsafe/extern/generic/
+//! receiver forms, and other `OpState` shapes) fail at compile time. Async futures are
+//! `'static`, not `Send`.
 //!
 //! # Lowering seam
 //!
@@ -69,7 +83,7 @@ pub use buffer::{JsBuffer, ToJsBuffer};
 pub use convert::{
     FromOpValue, IntoOpError, IntoOpValue, arg_value, bigint_to_op_value, from_op_bigint,
 };
-pub use error::JsErrorBox;
+pub use error::{JsErrorBox, JsErrorClass};
 pub use serde;
 pub use serde_bridge::{from_serde, to_serde};
 pub use thinpack_engine::{OpDecl, OpError, OpFuture, OpState, OpValue, SharedOpState};

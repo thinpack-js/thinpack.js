@@ -45,49 +45,61 @@ pub(crate) enum OpHandler {
 
 /// Metadata and engine-neutral handler for one registered op.
 #[derive(Debug, Clone, Copy)]
-pub struct OpDecl(&'static str, pub(crate) OpHandler);
+pub struct OpDecl {
+    name: &'static str,
+    mutable_buffer_mask: u64,
+    handler: OpHandler,
+}
 
 impl OpDecl {
+    const fn new(name: &'static str, handler: OpHandler) -> Self {
+        Self {
+            name,
+            mutable_buffer_mask: 0,
+            handler,
+        }
+    }
+
     /// Declares a synchronous op.
     #[must_use]
     pub fn sync(name: &'static str, handler: fn(&[OpValue]) -> OpValue) -> Self {
-        Self(name, OpHandler::Sync(handler))
+        Self::new(name, OpHandler::Sync(handler))
     }
 
     /// Declares a synchronous op that receives the runtime's [`OpState`].
     #[must_use]
     pub fn sync_with_state(name: &'static str, handler: SyncStateHandler) -> Self {
-        Self(name, OpHandler::SyncWithState(handler))
+        Self::new(name, OpHandler::SyncWithState(handler))
     }
 
     /// Declares an async op that is polled eagerly on invocation.
     #[must_use]
     pub fn async_op(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
-        Self(name, OpHandler::Async(handler, false))
+        Self::new(name, OpHandler::Async(handler, false))
     }
 
     /// Declares an async op receiving [`OpState`], which may move resources into its future.
     #[must_use]
     pub fn async_op_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
-        Self(name, OpHandler::AsyncWithState(handler, false))
+        Self::new(name, OpHandler::AsyncWithState(handler, false))
     }
 
     /// Declares an async op whose first poll happens on a driver turn.
     #[must_use]
     pub fn lazy_async(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
-        Self(name, OpHandler::Async(handler, true))
+        Self::new(name, OpHandler::Async(handler, true))
     }
 
     /// Declares a lazy async op receiving [`OpState`], which may move resources into its future.
     #[must_use]
     pub fn lazy_async_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
-        Self(name, OpHandler::AsyncWithState(handler, true))
+        Self::new(name, OpHandler::AsyncWithState(handler, true))
     }
 
     /// Declares a sync op receiving a shared [`OpState`] handle.
     #[must_use]
     pub fn sync_with_shared_state(name: &'static str, handler: SyncSharedStateHandler) -> Self {
-        Self(name, OpHandler::SyncWithSharedState(handler))
+        Self::new(name, OpHandler::SyncWithSharedState(handler))
     }
 
     /// Declares an eager async op receiving a shared [`OpState`] handle.
@@ -96,7 +108,7 @@ impl OpDecl {
         name: &'static str,
         handler: AsyncSharedStateHandler,
     ) -> Self {
-        Self(name, OpHandler::AsyncWithSharedState(handler, false))
+        Self::new(name, OpHandler::AsyncWithSharedState(handler, false))
     }
 
     /// Declares a lazy async op receiving a shared [`OpState`] handle.
@@ -105,19 +117,37 @@ impl OpDecl {
         name: &'static str,
         handler: AsyncSharedStateHandler,
     ) -> Self {
-        Self(name, OpHandler::AsyncWithSharedState(handler, true))
+        Self::new(name, OpHandler::AsyncWithSharedState(handler, true))
+    }
+
+    /// Marks value-argument indices whose arguments cross as [`OpValue::MutableBytes`].
+    ///
+    /// Bit `i` corresponds to the `i`-th JavaScript value argument in declaration order;
+    /// state arguments do not consume a JS argument index. Backends copy the mutated
+    /// cell bytes back to the original JavaScript view after a synchronous call. Mutable
+    /// buffers are only supported for synchronous ops.
+    #[must_use]
+    pub const fn with_mutable_buffer_mask(mut self, mask: u64) -> Self {
+        self.mutable_buffer_mask = mask;
+        self
+    }
+
+    /// Returns the bitmask of value-argument indices that expect mutable buffers.
+    #[must_use]
+    pub const fn mutable_buffer_mask(&self) -> u64 {
+        self.mutable_buffer_mask
     }
 
     /// Returns the op's JavaScript-visible name.
     #[must_use]
     pub const fn name(&self) -> &'static str {
-        self.0
+        self.name
     }
 
     /// Returns the op's dispatch mode.
     #[must_use]
     pub const fn mode(&self) -> OpMode {
-        match self.1 {
+        match self.handler {
             OpHandler::Sync(_)
             | OpHandler::SyncWithState(_)
             | OpHandler::SyncWithSharedState(_) => OpMode::Sync,
@@ -131,7 +161,7 @@ impl OpDecl {
     }
 
     pub(crate) const fn handler(&self) -> OpHandler {
-        self.1
+        self.handler
     }
 }
 

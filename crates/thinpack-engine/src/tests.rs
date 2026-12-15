@@ -15,7 +15,7 @@ use crate::{
 type MockCore = RuntimeCore<MockBackend>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MockError(&'static str, Option<ExceptionInfo>);
+struct MockError(&'static str, Option<Box<ExceptionInfo>>);
 
 impl fmt::Display for MockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -30,7 +30,7 @@ impl std::error::Error for MockError {}
 
 impl EngineError for MockError {
     fn exception(&self) -> Option<&ExceptionInfo> {
-        self.1.as_ref()
+        self.1.as_deref()
     }
 }
 
@@ -374,7 +374,10 @@ fn evaluates_scripts_exceptions_and_unhandled_rejections() {
     core.runtime_mut().eval_result = Some(Text("ok".into()));
     assert_eq!(core.evaluate("1+1").expect("eval"), Text("ok".into()));
     let ex = ExceptionInfo::new("RangeError", "out of range", Some("at demo:1:1".into()));
-    core.runtime_mut().eval_error = Some(MockError("structured backend error", Some(ex.clone())));
+    core.runtime_mut().eval_error = Some(MockError(
+        "structured backend error",
+        Some(Box::new(ex.clone())),
+    ));
     let error = core.evaluate("throw").unwrap_err();
     assert_eq!(error.exception(), Some(&ex));
     let rendered = format!("engine backend error: {ex}");

@@ -18,11 +18,25 @@
 //!   [`RQuickJsError::UnsupportedValue`].
 //! - [`OpValue`] converts back to `undefined`, `null`, booleans, numbers, bigints parsed
 //!   by JS `BigInt` (malformed strings surface as `SyntaxError`), strings, `Uint8Array`,
-//!   `ArrayBuffer`, arrays, plain objects and JS errors preserving name/message. Values
-//!   are copied across.
+//!   `ArrayBuffer`, arrays, plain objects and JS errors preserving name/message and
+//!   additional string properties. Values are copied across; [`OpValue::MutableBytes`]
+//!   is converted to a copied `Uint8Array` if an op returns it.
+//! - Ops marked with a mutable-buffer mask accept any `ArrayBuffer` view
+//!   (`Uint8Array`, typed arrays, `DataView`) for those argument positions, copy the
+//!   view into an ephemeral [`OpValue::MutableBytes`] cell, and after the synchronous
+//!   call copy the mutated bytes back into the original view's `byteOffset..byteLength`
+//!   range (even when the handler returned an error). Non-view arguments and detached
+//!   views throw `TypeError`; length changes during the handler throw an `Error` before
+//!   any out-of-bounds write.
 //! - Script, op and job exceptions surface as [`RQuickJsError::JsException`] carrying
-//!   [`ExceptionInfo`] (name, message, stack when available); later-handled promise
-//!   rejections are removed from [`EngineBackend::unhandled_rejections`] snapshots.
+//!   [`ExceptionInfo`] (name, message, stack, and structured own properties captured via
+//!   `Symbol.for("errorAdditionalPropertyKeys")` plus a fallback `code` property);
+//!   later-handled promise rejections are removed from
+//!   [`EngineBackend::unhandled_rejections`] snapshots.
+//! - Errors built from [`OpError`] assign additional string properties as own properties
+//!   on the JS error (preserving custom `stack` values) and record their keys under
+//!   `Symbol.for("errorAdditionalPropertyKeys")` for both synchronous throws and promise
+//!   rejections.
 //! - JS promise lifecycle controls `__thinpack.cancelPromise`/`refPromise`/`unrefPromise`
 //!   bridge to the dispatcher: cancellation drops the future, queues `AbortError` and
 //!   rejects the JS promise; ref/unref control loop liveness. Unknown, settled or
@@ -130,8 +144,8 @@ use rquickjs::module::Declared;
 use rquickjs::object::Property;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    Array, ArrayBuffer, Ctx, Exception, Filter, Function, Module, Object, Promise, Runtime,
-    String as JsString, TypedArray, Value,
+    Array, ArrayBuffer, Coerced, Ctx, Exception, Filter, FromJs, Function, Module, Object, Promise,
+    Runtime, String as JsString, Symbol, TypedArray, Value,
 };
 use thinpack_engine::{
     EngineBackend, EngineError, ExceptionInfo, InstalledOp, ModuleError, ModuleFormat, ModuleHost,
@@ -150,6 +164,8 @@ const BOOTSTRAP: &str = r#"
   const TypeErrorCtor = TypeError, Uint8ArrayCtor = Uint8Array;
   const arrayBufferIsView = ArrayBuffer.isView;
   const numberIsFinite = Number.isFinite, mathFloor = Math.floor;
+  const errorAdditionalPropertyKeysSymbol =
+    Symbol.for("errorAdditionalPropertyKeys");
   const errorClasses = new Map([
     ["Error", Error], ["EvalError", EvalError], ["RangeError", RangeError],
     ["ReferenceError", ReferenceError], ["SyntaxError", SyntaxError],
@@ -158,11 +174,35 @@ const BOOTSTRAP: &str = r#"
   const hidden = (target, name, value) => Object.defineProperty(target, name, {
     value, writable: false, configurable: false, enumerable: false,
   });
-  const makeError = (name, message) => {
+  const applyErrorProperties = (error, properties) => {
+    const keys = [];
+    for (let index = 0; index + 1 < properties.length; index += 2) {
+      const key = properties[index];
+      const value = properties[index + 1];
+      if (key !== "stack" && key in error) continue;
+      Object.defineProperty(error, key, {
+        value, writable: true, enumerable: true, configurable: true,
+      });
+      keys.push(key);
+    }
+    if (keys.length > 0) {
+      Object.defineProperty(error, errorAdditionalPropertyKeysSymbol, {
+        value: keys, writable: false, enumerable: false, configurable: false,
+      });
+    }
+  };
+  const makeError = (name, message, properties) => {
     const Ctor = errorClasses.get(name);
-    if (Ctor !== undefined) return new Ctor(message);
-    const error = new Error(message);
-    error.name = name;
+    let error;
+    if (Ctor !== undefined) {
+      error = new Ctor(message);
+    } else {
+      error = new Error(message);
+      error.name = name;
+    }
+    if (properties !== undefined && properties !== null) {
+      applyErrorProperties(error, properties);
+    }
     return error;
   };
   const core = {
@@ -184,11 +224,11 @@ const BOOTSTRAP: &str = r#"
       stub.resolve(value);
       return true;
     },
-    rejectPromise(id, name, message) {
+    rejectPromise(id, name, message, properties) {
       const stub = stubs.get(id);
       if (stub === undefined) return false;
       stubs.delete(id);
-      stub.reject(makeError(name, message));
+      stub.reject(makeError(name, message, properties));
       return true;
     },
     moduleEvaluated() {},
@@ -226,6 +266,23 @@ const BOOTSTRAP: &str = r#"
       arrayBufferIsView(value)
         ? new Uint8ArrayCtor(value.buffer, value.byteOffset, value.byteLength)
         : null,
+    writeArrayBufferViewBytes: (target, source) => {
+      if (!arrayBufferIsView(target)) {
+        return "mutable buffer argument is not an ArrayBuffer view";
+      }
+      let view;
+      try {
+        view = new Uint8ArrayCtor(target.buffer, target.byteOffset, target.byteLength);
+      } catch (error) {
+        const detail = error instanceof Error ? `: ${error.message}` : "";
+        return `mutable buffer argument is detached${detail}`;
+      }
+      if (view.length !== source.length) {
+        return `mutable buffer length changed from ${source.length} to ${view.length}`;
+      }
+      view.set(source);
+      return "";
+    },
   };
   hidden(globalThis, "__engineCore", core);
 
@@ -1324,12 +1381,15 @@ fn prepare_op_functions<'js>(
     let mut prepared = Vec::with_capacity(bindings.len());
     for op in bindings {
         let binding = op.clone();
+        let mutable_buffer_mask = binding.mutable_buffer_mask();
         let function = Function::new(
             ctx.clone(),
             move |call_ctx: Ctx<'js>, raw_args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-                let args = convert_args(raw_args.0)
+                let (args, mutable_views) = convert_args(raw_args.0, mutable_buffer_mask)
                     .map_err(|error| argument_error_to_js(&call_ctx, error))?;
-                match binding.invoke(args) {
+                let outcome = binding.invoke(args);
+                write_mutable_views(&call_ctx, &mutable_views)?;
+                match outcome {
                     Ok(OpOutcome::Value(OpValue::Error(error))) => {
                         throw_op_error(&call_ctx, &error)
                     }
@@ -1346,6 +1406,28 @@ fn prepare_op_functions<'js>(
         prepared.push((op.name(), function));
     }
     Ok(prepared)
+}
+
+struct MutableView<'js> {
+    value: Value<'js>,
+    bytes: Rc<RefCell<Vec<u8>>>,
+}
+
+fn write_mutable_views<'js>(ctx: &Ctx<'js>, views: &[MutableView<'js>]) -> rquickjs::Result<()> {
+    if views.is_empty() {
+        return Ok(());
+    }
+    let write_back: Function<'js> = engine_helpers(ctx)?.get("writeArrayBufferViewBytes")?;
+    for view in views {
+        let bytes = view.bytes.borrow().clone();
+        let source = TypedArray::<u8>::new_copy(ctx.clone(), bytes)?;
+        let error: String = write_back.call((view.value.clone(), source))?;
+        if !error.is_empty() {
+            let value = make_js_error(ctx, &OpError::new(error))?;
+            return Err(ctx.throw(value));
+        }
+    }
+    Ok(())
 }
 
 fn commit_op_functions<'js>(
@@ -1432,8 +1514,43 @@ fn map_conversion_error(ctx: &Ctx<'_>, error: ConversionError) -> RQuickJsError 
     }
 }
 
-fn convert_args(values: Vec<Value<'_>>) -> Result<Vec<OpValue>, ConversionError> {
-    values.into_iter().map(js_value_to_op_value).collect()
+fn convert_args(
+    values: Vec<Value<'_>>,
+    mutable_buffer_mask: u64,
+) -> Result<(Vec<OpValue>, Vec<MutableView<'_>>), ConversionError> {
+    let mut args = Vec::with_capacity(values.len());
+    let mut mutable_views = Vec::new();
+    for (index, value) in values.into_iter().enumerate() {
+        let marked = index < 64 && ((mutable_buffer_mask >> index) & 1) != 0;
+        if marked {
+            let bytes = mutable_view_bytes(&value)?;
+            let cell = Rc::new(RefCell::new(bytes));
+            mutable_views.push(MutableView {
+                value: value.clone(),
+                bytes: Rc::clone(&cell),
+            });
+            args.push(OpValue::MutableBytes(cell));
+        } else {
+            args.push(js_value_to_op_value(value)?);
+        }
+    }
+    Ok((args, mutable_views))
+}
+
+fn mutable_view_bytes(value: &Value<'_>) -> Result<Vec<u8>, ConversionError> {
+    let ctx = value.ctx().clone();
+    let to_view: Function<'_> = engine_helpers(&ctx)?.get("arrayBufferViewBytes")?;
+    let view: Value<'_> = to_view.call((value.clone(),))?;
+    if view.is_null() || view.is_undefined() {
+        return Err(ConversionError::Unsupported(
+            "expected Uint8Array".to_owned(),
+        ));
+    }
+    let typed = TypedArray::<u8>::from_value(view)?;
+    // SAFETY: the bytes are copied into an owned Vec before any further JavaScript runs.
+    unsafe { typed.as_bytes() }
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer view".to_owned()))
 }
 
 fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
@@ -1541,6 +1658,10 @@ fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<Value
         OpValue::BigInt(text) => big_int_from_string(ctx, &text),
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), &text)?.into_value()),
         OpValue::Bytes(bytes) => Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes)?.into_value()),
+        OpValue::MutableBytes(bytes) => {
+            let bytes = bytes.borrow().clone();
+            Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes)?.into_value())
+        }
         OpValue::ArrayBuffer(bytes) => Ok(ArrayBuffer::new_copy(ctx.clone(), bytes)?.into_value()),
         OpValue::Array(items) => {
             let array = Array::new(ctx.clone())?;
@@ -1579,9 +1700,20 @@ fn big_int_from_string<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Valu
     from_string.call((text,))
 }
 
+fn error_property_arguments(properties: &[(String, String)]) -> Vec<String> {
+    properties
+        .iter()
+        .flat_map(|(key, value)| [key.clone(), value.clone()])
+        .collect()
+}
+
 fn make_js_error<'js>(ctx: &Ctx<'js>, error: &OpError) -> rquickjs::Result<Value<'js>> {
     let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
-    make_error.call((error.name.as_str(), error.message.as_str()))
+    make_error.call((
+        error.name.as_str(),
+        error.message.as_str(),
+        error_property_arguments(&error.properties),
+    ))
 }
 
 fn throw_op_error<'js>(ctx: &Ctx<'js>, error: &OpError) -> rquickjs::Result<Value<'js>> {
@@ -1610,7 +1742,12 @@ fn reject_promise_in_ctx<'js>(
     error: &OpError,
 ) -> rquickjs::Result<()> {
     let reject: Function<'js> = engine_helpers(ctx)?.get("rejectPromise")?;
-    let _: bool = reject.call((promise.0, error.name.as_str(), error.message.as_str()))?;
+    let _: bool = reject.call((
+        promise.0,
+        error.name.as_str(),
+        error.message.as_str(),
+        error_property_arguments(&error.properties),
+    ))?;
     Ok(())
 }
 
@@ -1631,16 +1768,92 @@ fn exception_details(value: &Value<'_>) -> ExceptionInfo {
         .ok()
         .flatten()
         .unwrap_or_else(|| "Error".to_owned());
-    let code = exception.get::<_, Option<String>>("code").ok().flatten();
-    let mut info = ExceptionInfo::new(
+    let properties = exception_properties(exception);
+    ExceptionInfo::new(
         name,
         exception.message().unwrap_or_default(),
         exception.stack(),
-    );
-    if let Some(code) = code {
-        info = info.with_code(code);
+    )
+    .with_properties(properties)
+}
+
+fn exception_properties<'js>(exception: &Exception<'js>) -> Vec<(String, String)> {
+    let object = exception.as_object();
+    let ctx = object.ctx().clone();
+    let mut properties = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(symbol) = Symbol::new_global(ctx.clone(), "errorAdditionalPropertyKeys") {
+        match object.get::<_, Value<'js>>(symbol.as_atom()) {
+            Ok(keys_value) => {
+                if let Some(keys) = keys_value.as_array() {
+                    for index in 0..keys.len() {
+                        let Ok(entry) = keys.get::<Value<'js>>(index) else {
+                            let _ = ctx.catch();
+                            continue;
+                        };
+                        let Some(key) = entry.as_string().and_then(|key| key.to_string().ok())
+                        else {
+                            continue;
+                        };
+                        if seen.contains(&key) {
+                            continue;
+                        }
+                        if let Some(property_value) = own_property_string(&ctx, object, &key) {
+                            seen.insert(key.clone());
+                            properties.push((key, property_value));
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = ctx.catch();
+            }
+        }
     }
-    info
+    if !seen.contains("code")
+        && let Some(code) = string_property(&ctx, object, "code")
+    {
+        properties.push(("code".to_owned(), code));
+    }
+    properties
+}
+
+fn owns_string_property(object: &Object<'_>, name: &str) -> bool {
+    object
+        .own_keys::<String>(Filter::new().string())
+        .filter_map(Result::ok)
+        .any(|key| key == name)
+}
+
+fn own_property_value<'js>(ctx: &Ctx<'js>, object: &Object<'js>, name: &str) -> Option<Value<'js>> {
+    if !owns_string_property(object, name) {
+        return None;
+    }
+    let Ok(value) = object.get::<_, Value<'js>>(name) else {
+        let _ = ctx.catch();
+        return None;
+    };
+    Some(value)
+}
+
+fn own_property_string<'js>(ctx: &Ctx<'js>, object: &Object<'js>, name: &str) -> Option<String> {
+    let value = own_property_value(ctx, object, name)?;
+    if value.is_undefined() || value.is_null() {
+        return None;
+    }
+    let Ok(value) = Coerced::<std::string::String>::from_js(ctx, value) else {
+        let _ = ctx.catch();
+        return None;
+    };
+    Some(value.0)
+}
+
+fn string_property<'js>(ctx: &Ctx<'js>, object: &Object<'js>, name: &str) -> Option<String> {
+    let Ok(value) = object.get::<_, Value<'js>>(name) else {
+        let _ = ctx.catch();
+        return None;
+    };
+    value.as_string().and_then(|value| value.to_string().ok())
 }
 
 fn thrown_value_message(value: &Value<'_>) -> String {
