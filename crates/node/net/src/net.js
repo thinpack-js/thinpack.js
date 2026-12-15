@@ -88,7 +88,7 @@
       }
       let id;
       try {
-        id = Deno.core.ops.op_net_from_fd(fd);
+        id = globalThis.__thinpack.core.ops.op_net_from_fd(fd);
       } catch (error) {
         throw socketError(error, "open");
       }
@@ -100,7 +100,7 @@
       activeSockets.add(this);
       this.once("close", () => activeSockets.delete(this));
       this._thinpackConnectionId = id;
-      const [kind, localRaw, remoteRaw] = Deno.core.ops.op_net_info(id).split("\0");
+      const [kind, localRaw, remoteRaw] = globalThis.__thinpack.core.ops.op_net_info(id).split("\0");
       this.connecting = false;
       this.#connecting = false;
       if (kind !== "tcp") {
@@ -137,15 +137,15 @@
       }
 
       const connecting = path === undefined
-        ? Deno.core.ops.op_net_connect(String(host), port, this.#attempt)
-        : Deno.core.ops.op_net_connect_unix(path, this.#attempt);
+        ? globalThis.__thinpack.core.ops.op_net_connect(String(host), port, this.#attempt)
+        : globalThis.__thinpack.core.ops.op_net_connect_unix(path, this.#attempt);
       this.#connectPending = connecting;
-      if (this.#unrefed) Deno.core.unrefOpPromise(connecting);
+      if (this.#unrefed) globalThis.__thinpack.core.unrefOpPromise(connecting);
       connecting
         .then((id) => {
           this.#connectPending = null;
           if (this.destroyed) {
-            Deno.core.ops.op_net_close(id);
+            globalThis.__thinpack.core.ops.op_net_close(id);
             return;
           }
           this.#adopt(id);
@@ -186,9 +186,9 @@
       if (!this.readable || this.#released || this.#reading || this.#id === 0) return;
       this.#reading = true;
       const pump = () => {
-        const pending = Deno.core.ops.op_net_read(this.#id);
+        const pending = globalThis.__thinpack.core.ops.op_net_read(this.#id);
         this.#readPending = pending;
-        if (this.#unrefed) Deno.core.unrefOpPromise(pending);
+        if (this.#unrefed) globalThis.__thinpack.core.unrefOpPromise(pending);
         pending
           .then((chunk) => {
             this.#readPending = null;
@@ -251,7 +251,7 @@
 
     #writeNow(chunk, callback) {
       this.#refreshTimeout();
-      Deno.core.ops
+      globalThis.__thinpack.core.ops
         .op_net_write(this.#id, chunk)
         .then((written) => {
           this.bytesWritten += written;
@@ -272,7 +272,7 @@
     }
 
     #shutdownNow(callback) {
-      Deno.core.ops.op_net_shutdown(this.#id).then(
+      globalThis.__thinpack.core.ops.op_net_shutdown(this.#id).then(
         () => callback(),
         (error) => callback(socketError(error, "shutdown", this.remoteAddress)),
       );
@@ -294,13 +294,13 @@
         // `op_net_close` only shuts the fd down (a no-op on a pipe-backed fd),
         // so a blocked read would keep the transport alive and the event loop
         // could never drain.
-        if (this.#readPending !== null) Deno.core.ops.op_net_cancel_read(this.#id);
-        Deno.core.ops.op_net_close(this.#id);
+        if (this.#readPending !== null) globalThis.__thinpack.core.ops.op_net_cancel_read(this.#id);
+        globalThis.__thinpack.core.ops.op_net_close(this.#id);
         this.#id = 0;
       } else {
         this.#pending = null;
         if (this.#attempt !== 0) {
-          Deno.core.ops.op_net_cancel_connect(this.#attempt);
+          globalThis.__thinpack.core.ops.op_net_cancel_connect(this.#attempt);
         }
       }
       this.connecting = false;
@@ -318,7 +318,7 @@
     }
     _thinpackReleaseSocket() {
       this.#released = true;
-      if (this.#readPending !== null) Deno.core.ops.op_net_cancel_read(this.#id);
+      if (this.#readPending !== null) globalThis.__thinpack.core.ops.op_net_cancel_read(this.#id);
       if (!this.#reading) return Promise.resolve();
       return new Promise((resolve) => this.#releaseWaiters.push(resolve));
     }
@@ -360,13 +360,13 @@
     }
     setNoDelay(noDelay = true) {
       if (this.#isStream || this.#id === 0) return this;
-      Deno.core.ops.op_net_set_no_delay(this.#id, Boolean(noDelay));
+      globalThis.__thinpack.core.ops.op_net_set_no_delay(this.#id, Boolean(noDelay));
       return this;
     }
 
     setKeepAlive(enable = false, initialDelay = 0) {
       if (this.#isStream || this.#id === 0) return this;
-      Deno.core.ops.op_net_set_keep_alive(this.#id, Boolean(enable), ~~(Number(initialDelay) / 1000));
+      globalThis.__thinpack.core.ops.op_net_set_keep_alive(this.#id, Boolean(enable), ~~(Number(initialDelay) / 1000));
       return this;
     }
 
@@ -378,15 +378,15 @@
 
     ref() {
       this.#unrefed = false;
-      if (this.#readPending !== null) Deno.core.refOpPromise(this.#readPending);
-      if (this.#connectPending !== null) Deno.core.refOpPromise(this.#connectPending);
+      if (this.#readPending !== null) globalThis.__thinpack.core.refOpPromise(this.#readPending);
+      if (this.#connectPending !== null) globalThis.__thinpack.core.refOpPromise(this.#connectPending);
       return this;
     }
 
     unref() {
       this.#unrefed = true;
-      if (this.#readPending !== null) Deno.core.unrefOpPromise(this.#readPending);
-      if (this.#connectPending !== null) Deno.core.unrefOpPromise(this.#connectPending);
+      if (this.#readPending !== null) globalThis.__thinpack.core.unrefOpPromise(this.#readPending);
+      if (this.#connectPending !== null) globalThis.__thinpack.core.unrefOpPromise(this.#connectPending);
       return this;
     }
   }
@@ -500,7 +500,7 @@
     }
 
     #bindTcp(host, port, reusePort, callback) {
-      Deno.core.ops
+      globalThis.__thinpack.core.ops
         .op_net_listen(String(host), port, reusePort === true)
         .then((id) => this.#listening(id, callback))
         .catch((error) => this.emit("error", socketError(error, "listen", `${host}:${port}`)));
@@ -511,7 +511,7 @@
       }
       let id;
       try {
-        id = Deno.core.ops.op_net_listen_fd(fd);
+        id = globalThis.__thinpack.core.ops.op_net_listen_fd(fd);
       } catch (error) {
         const failure = socketError(error, "listen");
         process.nextTick(() => this.emit("error", failure));
@@ -521,7 +521,7 @@
     }
 
     #listenUnix(path, callback) {
-      Deno.core.ops
+      globalThis.__thinpack.core.ops
         .op_net_listen_unix(path)
         .then((id) => {
           this.#path = path;
@@ -532,7 +532,7 @@
 
     #listening(id, callback) {
       this.#listenerId = id;
-      const [kind, local] = Deno.core.ops.op_net_listen_info(id).split("\0");
+      const [kind, local] = globalThis.__thinpack.core.ops.op_net_listen_info(id).split("\0");
       this.#local = local;
       this.#tcp = kind === "tcp";
       this.listening = true;
@@ -545,14 +545,14 @@
     #accept() {
       const listenerId = this.#listenerId;
       if (listenerId === 0 || this.#accepting !== null) return;
-      const pending = Deno.core.ops.op_net_accept(listenerId);
+      const pending = globalThis.__thinpack.core.ops.op_net_accept(listenerId);
       this.#accepting = pending;
-      if (this.#unrefed) Deno.core.unrefOpPromise(pending);
+      if (this.#unrefed) globalThis.__thinpack.core.unrefOpPromise(pending);
       pending
         .then((id) => {
           this.#accepting = null;
           if (this.#listenerId === 0) {
-            if (id) Deno.core.ops.op_net_close(id);
+            if (id) globalThis.__thinpack.core.ops.op_net_close(id);
             return;
           }
           const max = this.maxConnections;
@@ -616,7 +616,7 @@
       const id = this.#listenerId;
       this.#listenerId = 0;
       this.listening = false;
-      if (id) Deno.core.ops.op_net_close_listener(id);
+      if (id) globalThis.__thinpack.core.ops.op_net_close_listener(id);
       if (this.#abort !== undefined) {
         this.#options.signal.removeEventListener("abort", this.#abort);
         this.#abort = undefined;
@@ -646,13 +646,13 @@
 
     ref() {
       this.#unrefed = false;
-      if (this.#accepting !== null) Deno.core.refOpPromise(this.#accepting);
+      if (this.#accepting !== null) globalThis.__thinpack.core.refOpPromise(this.#accepting);
       return this;
     }
 
     unref() {
       this.#unrefed = true;
-      if (this.#accepting !== null) Deno.core.unrefOpPromise(this.#accepting);
+      if (this.#accepting !== null) globalThis.__thinpack.core.unrefOpPromise(this.#accepting);
       return this;
     }
   }

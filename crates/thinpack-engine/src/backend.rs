@@ -10,6 +10,37 @@ use crate::value::{OpError, OpId, OpValue, PromiseId};
 ///
 /// Implementations own the engine-side runtime state and translate these operations
 /// into engine-specific calls. No engine handle or value hierarchy appears here.
+///
+/// # JavaScript-visible composition contract
+///
+/// Backends must provide this minimal JavaScript-visible surface in addition to the
+/// Rust-side operations below so the shared conformance suite in
+/// `crates/thinpack-engine-contract` can run unchanged across backends. Thinpack
+/// targets Node.js and must not expose a public `Deno` global or Deno compatibility
+/// API.
+///
+/// - Installed ops are callable as `globalThis.__thinpack.ops.<name>`. The
+///   `globalThis.__thinpack` namespace is a hidden non-enumerable property of
+///   `globalThis`; ops are registered under its `ops` object.
+/// - Async and lazy ops return real JS Promises linked internally to their core
+///   [`PromiseId`]. The hidden non-enumerable helpers
+///   `__thinpack.cancelPromise(promise)`, `__thinpack.refPromise(promise)` and
+///   `__thinpack.unrefPromise(promise)` control pending promises: cancellation drops
+///   the pending driver future synchronously, returns `true` when the promise was
+///   pending, and queues an `AbortError` rejection delivered by the core; ref/unref
+///   update loop liveness and return whether the promise was pending. Unknown,
+///   non-promise or already-settled arguments return `false`.
+/// - Node-style `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval` and
+///   `setImmediate`/`clearImmediate` globals are available. Timer callbacks receive
+///   extra arguments after the delay and immediate callbacks after the callback;
+///   handles expose `ref()`, `unref()`, `hasRef()` and, for timers, `refresh()`, with
+///   `ref`/`unref`/`refresh` returning the handle. Unrefed handles do not keep the
+///   core loop alive, and callback exceptions surface through the backend error path
+///   while the failed handle is removed.
+///
+/// The shared suite asserts only this contract and the engine-neutral
+/// [`crate::RuntimeCore`] behavior; engine-specific stack text, unsupported-value
+/// conversion details and backend failure injection stay in backend-specific tests.
 pub trait EngineBackend {
     /// Engine-side runtime state owned by [`crate::RuntimeCore`].
     type Runtime;
@@ -26,8 +57,10 @@ pub trait EngineBackend {
 
     /// Atomically installs a batch of registered ops into the engine runtime.
     ///
-    /// The backend is expected to expose each `binding.name()` to scripts and call
-    /// `binding.invoke(args)` when JS invokes it. Dispatching through a binding only
+    /// The backend is expected to expose each `binding.name()` under the hidden
+    /// non-enumerable `globalThis.__thinpack.ops` namespace described by the trait-level
+    /// JavaScript-visible contract, and call `binding.invoke(args)` when JS invokes it.
+    /// Dispatching through a binding only
     /// touches shared core state; eager async settlements are queued and delivered by
     /// the core through [`resolve_promise`](Self::resolve_promise) /
     /// [`reject_promise`](Self::reject_promise) after the current backend call returns.
@@ -82,6 +115,9 @@ pub trait EngineBackend {
     /// engine can represent them as exceptions. Backend errors are reserved for
     /// engine failures outside module evaluation. Evaluation may complete
     /// asynchronously after jobs are drained or op settlements are delivered.
+    /// Backends that track unhandled rejections must mark module evaluation rejection
+    /// promises handled so rejected modules are reported through
+    /// [`ModuleStatus::Rejected`] instead of surfacing as unhandled rejections.
     ///
     /// # Errors
     ///

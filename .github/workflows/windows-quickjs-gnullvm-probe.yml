@@ -161,7 +161,7 @@ jobs:
           ]);
           const wasm = new WebAssembly.Instance(new WebAssembly.Module(bytes));
           if (wasm.exports.f() !== 42) throw new Error('WASM returned the wrong value');
-          Deno.core.print('quickjs-wasm-ok', false);
+          globalThis.__thinpack.core.print('quickjs-wasm-ok', false);
           '@
           function Test-Runtime($exe, $name) {
             $smoke = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/thinpack-smoke-$name"

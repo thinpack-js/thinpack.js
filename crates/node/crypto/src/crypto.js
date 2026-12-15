@@ -242,7 +242,7 @@
 
     #computeDigest() {
       if (this.#digest === null) {
-        const bytes = Deno.core.ops.op_crypto_hash(this.#algorithm, hashChunks(this.#chunks));
+        const bytes = globalThis.__thinpack.core.ops.op_crypto_hash(this.#algorithm, hashChunks(this.#chunks));
         this.#digest = wrapBytes(bytes);
         this.#chunks = [];
       }
@@ -315,7 +315,7 @@
     }
 
     #computeDigest() {
-      const bytes = Deno.core.ops.op_crypto_hmac(
+      const bytes = globalThis.__thinpack.core.ops.op_crypto_hmac(
         this.#algorithm,
         this.#key,
         hashChunks(this.#chunks),
@@ -337,13 +337,13 @@
 
   const randomBytes = (size, callback) => {
     if (typeof callback === "function") {
-      Deno.core.ops.op_crypto_random_async(size).then(
+      globalThis.__thinpack.core.ops.op_crypto_random_async(size).then(
         (bytes) => callback(null, wrapBytes(bytes)),
         (error) => callback(opError(error)),
       );
       return undefined;
     }
-    return wrapBytes(Deno.core.ops.op_crypto_random(size));
+    return wrapBytes(globalThis.__thinpack.core.ops.op_crypto_random(size));
   };
 
   const randomTarget = (buffer, offset = 0, size) => {
@@ -358,12 +358,12 @@
   };
 
   const randomFillSync = (buffer, offset, size) => {
-    Deno.core.ops.op_crypto_random_fill(randomTarget(buffer, offset, size));
+    globalThis.__thinpack.core.ops.op_crypto_random_fill(randomTarget(buffer, offset, size));
     return buffer;
   };
 
   const randomUUID = () => {
-    const bytes = Deno.core.ops.op_crypto_random(16);
+    const bytes = globalThis.__thinpack.core.ops.op_crypto_random(16);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     const hex = wrapBytes(bytes).toString("hex");
@@ -374,7 +374,7 @@
     if (left.byteLength !== right.byteLength) {
       throw new codes.ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH();
     }
-    return Deno.core.ops.op_crypto_timing_safe_equal(left, right);
+    return globalThis.__thinpack.core.ops.op_crypto_timing_safe_equal(left, right);
   };
 
   const cipherSpec = (algorithm) => {
@@ -466,7 +466,7 @@
     final(outputEncoding) {
       if (this.#finalized) throw new Error("Cipher already finalized");
       this.#finalized = true;
-      const result = wrapBytes(Deno.core.ops.op_crypto_cipher(
+      const result = wrapBytes(globalThis.__thinpack.core.ops.op_crypto_cipher(
         `aes-${this.#spec.bits}-${this.#spec.mode}`,
         this.#key,
         this.#iv,
@@ -553,7 +553,7 @@
         }
         data = Buffer.concat([data, this.#tag]);
       }
-      const result = wrapBytes(Deno.core.ops.op_crypto_cipher(
+      const result = wrapBytes(globalThis.__thinpack.core.ops.op_crypto_cipher(
         `aes-${this.#spec.bits}-${this.#spec.mode}`,
         this.#key,
         this.#iv,
@@ -649,7 +649,7 @@
       let failure;
       for (const algorithm of this.#algorithms) {
         try {
-          let signature = wrapBytes(Deno.core.ops.op_crypto_sign(algorithm, der, data));
+          let signature = wrapBytes(globalThis.__thinpack.core.ops.op_crypto_sign(algorithm, der, data));
           if (algorithm.startsWith("ecdsa")) signature = ecdsaRawToDer(signature);
           return output(signature, outputEncoding);
         } catch (error) {
@@ -689,7 +689,7 @@
           if (raw !== null) candidates.push(raw);
         }
         for (const candidate of candidates) {
-          if (Deno.core.ops.op_crypto_verify(algorithm, der, candidate, data)) return true;
+          if (globalThis.__thinpack.core.ops.op_crypto_verify(algorithm, der, candidate, data)) return true;
         }
       }
       return false;
@@ -697,7 +697,7 @@
   }
 
   const pbkdf2Sync = (password, salt, iterations, keylen, digest) => {
-    const bytes = Deno.core.ops.op_crypto_pbkdf2(
+    const bytes = globalThis.__thinpack.core.ops.op_crypto_pbkdf2(
       String(digest),
       decode(password),
       decode(salt),
@@ -731,7 +731,7 @@
       callback = digest;
       digest = "sha1";
     }
-    kdfAsync(() => Deno.core.ops.op_crypto_pbkdf2_async(
+    kdfAsync(() => globalThis.__thinpack.core.ops.op_crypto_pbkdf2_async(
       String(digest), decode(password), decode(salt), iterations, keylen,
     ), callback);
   };
@@ -749,7 +749,7 @@
 
   const scryptSync = (password, salt, keylen, options = {}) => {
     const [logN, r, p] = scryptParams(options);
-    const bytes = Deno.core.ops.op_crypto_scrypt(
+    const bytes = globalThis.__thinpack.core.ops.op_crypto_scrypt(
       decode(password),
       decode(salt),
       logN,
@@ -767,14 +767,14 @@
     }
     kdfAsync(() => {
       const [logN, r, p] = scryptParams(options);
-      return Deno.core.ops.op_crypto_scrypt_async(
+      return globalThis.__thinpack.core.ops.op_crypto_scrypt_async(
         decode(password), decode(salt), logN, r, p, keylen,
       );
     }, callback);
   };
 
   const hkdfSync = (digest, ikm, salt, info, keylen) => {
-    const bytes = Deno.core.ops.op_crypto_hkdf(
+    const bytes = globalThis.__thinpack.core.ops.op_crypto_hkdf(
       String(digest),
       prepareSecretKey(ikm),
       decode(salt),
@@ -785,7 +785,7 @@
   };
 
   const hkdf = (digest, ikm, salt, info, keylen, callback) => {
-    kdfAsync(() => Deno.core.ops.op_crypto_hkdf_async(
+    kdfAsync(() => globalThis.__thinpack.core.ops.op_crypto_hkdf_async(
       String(digest), prepareSecretKey(ikm), decode(salt), decode(info), keylen,
     ), callback);
   };
@@ -801,7 +801,7 @@
     }
     const fill = async () => {
       const target = randomTarget(buffer, offset, size);
-      target.set(await Deno.core.ops.op_crypto_random_async(target.byteLength));
+      target.set(await globalThis.__thinpack.core.ops.op_crypto_random_async(target.byteLength));
       return buffer;
     };
     fill().then((result) => callback(null, result), (error) => callback(opError(error)));
@@ -930,7 +930,7 @@
       subtle: {
         async digest(algorithm, data) {
           const name = typeof algorithm === "string" ? algorithm : algorithm?.name;
-          const bytes = await Deno.core.ops.op_crypto_hash_async(normalizeAlgorithm(name), toBytes(data));
+          const bytes = await globalThis.__thinpack.core.ops.op_crypto_hash_async(normalizeAlgorithm(name), toBytes(data));
           return asArrayBuffer(bytes);
         },
 
@@ -941,7 +941,7 @@
             const isAes = normalized === "aesgcm" || normalized === "aescbc";
             let key;
             try {
-              key = await Deno.core.ops.op_crypto_import_raw_async(toBytes(keyData), isAes);
+              key = await globalThis.__thinpack.core.ops.op_crypto_import_raw_async(toBytes(keyData), isAes);
             } catch (error) {
               throw opFailure(error);
             }
@@ -963,7 +963,7 @@
           const hashName = hashNameOf(algorithm);
           if (format === "spki") {
             const spki = toBytes(keyData).slice();
-            const parsed = await Deno.core.ops.op_crypto_import_key_async("public", "spki", spki);
+            const parsed = await globalThis.__thinpack.core.ops.op_crypto_import_key_async("public", "spki", spki);
             const ringKey = spkiToRing(spki);
             const isEc = name === "ECDSA" || name === "ECDSA_P384";
             const curve = isEc && (algorithm?.namedCurve === "P-384" || name === "ECDSA_P384")
@@ -985,7 +985,7 @@
             });
           }
           if (format === "pkcs8") {
-            const { der } = await Deno.core.ops.op_crypto_import_key_async("private", "pkcs8", toBytes(keyData));
+            const { der } = await globalThis.__thinpack.core.ops.op_crypto_import_key_async("private", "pkcs8", toBytes(keyData));
             const isEc = name === "ECDSA" || name === "ECDSA_P384";
             const curve = isEc && (algorithm?.namedCurve === "P-384" || name === "ECDSA_P384")
               ? "P-384"
@@ -1009,7 +1009,7 @@
             if (jwk.kty !== "RSA" && !isEc) {
               throw notImplemented(`crypto.subtle.importKey(${jwk.kty ?? "JWK"})`);
             }
-            const { der, modulusLength } = await Deno.core.ops.op_crypto_import_jwk_async(jwk);
+            const { der, modulusLength } = await globalThis.__thinpack.core.ops.op_crypto_import_jwk_async(jwk);
             const kind = isEc ? (jwk.crv === "P-384" ? "ec384" : "ec") : "rsa";
             const key = spkiToRing(der);
             const algorithm_ = {
@@ -1045,14 +1045,14 @@
               algorithm: { name, length },
               usages: Array.from(usages ?? []),
               _kind: "aes",
-              _key: wrapBytes(await Deno.core.ops.op_crypto_random_async(length / 8)),
+              _key: wrapBytes(await globalThis.__thinpack.core.ops.op_crypto_random_async(length / 8)),
             });
           }
           if (normalized !== "hmac") {
             throw notImplemented(`crypto.subtle.generateKey(${name})`);
           }
           const length = algorithm?.length ?? 256;
-          const key = wrapBytes(await Deno.core.ops.op_crypto_random_async(Math.ceil(length / 8)));
+          const key = wrapBytes(await globalThis.__thinpack.core.ops.op_crypto_random_async(Math.ceil(length / 8)));
           return new CryptoKey({
             type: "secret",
             extractable: Boolean(extractable),
@@ -1090,7 +1090,7 @@
               : key._kind === "ec384"
                 ? `ecdsa-p384-${digest}`
                 : `ecdsa-p256-${digest}`;
-            const signature = await Deno.core.ops.op_crypto_sign_async(op, key._pkcs8, toBytes(data));
+            const signature = await globalThis.__thinpack.core.ops.op_crypto_sign_async(op, key._pkcs8, toBytes(data));
             return asArrayBuffer(signature);
           }
           if (key.type === "public") {
@@ -1099,7 +1099,7 @@
           if (normalizeAlgorithm(name) !== "hmac") {
             throw notImplemented(`crypto.subtle.sign(${name})`);
           }
-          const signature = await Deno.core.ops.op_crypto_hmac_async(
+          const signature = await globalThis.__thinpack.core.ops.op_crypto_hmac_async(
             hmacHash(key, algorithm),
             key._key,
             toBytes(data),
@@ -1114,7 +1114,7 @@
             if (op === undefined) {
               throw notImplemented(`crypto.subtle.verify(${name})`);
             }
-            return Deno.core.ops.op_crypto_verify_async(
+            return globalThis.__thinpack.core.ops.op_crypto_verify_async(
               op,
               key._key,
               toBytes(signature),
@@ -1125,7 +1125,7 @@
             throw notImplemented(`crypto.subtle.verify(${name})`);
           }
           const candidate = toBytes(signature).slice();
-          const expected = await Deno.core.ops.op_crypto_hmac_async(
+          const expected = await globalThis.__thinpack.core.ops.op_crypto_hmac_async(
             hmacHash(key, algorithm),
             key._key,
             toBytes(data),
@@ -1147,13 +1147,13 @@
               throw notImplemented("crypto.subtle.encrypt(AES-GCM tagLength != 128)");
             }
             const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : new Uint8Array();
-            const out = await Deno.core.ops.op_crypto_cipher_async(
+            const out = await globalThis.__thinpack.core.ops.op_crypto_cipher_async(
               `aes-${bits}-gcm`, key._key, iv, aad, toBytes(data), 1, 0,
             );
             return asArrayBuffer(out);
           }
           if (name === "aescbc") {
-            const out = await Deno.core.ops.op_crypto_cipher_async(
+            const out = await globalThis.__thinpack.core.ops.op_crypto_cipher_async(
               `aes-${bits}-cbc`, key._key, iv, new Uint8Array(), toBytes(data), 1, 1,
             );
             return asArrayBuffer(out);
@@ -1176,13 +1176,13 @@
                 throw notImplemented("crypto.subtle.decrypt(AES-GCM tagLength != 128)");
               }
               const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : new Uint8Array();
-              const out = await Deno.core.ops.op_crypto_cipher_async(
+              const out = await globalThis.__thinpack.core.ops.op_crypto_cipher_async(
                 `aes-${bits}-gcm`, key._key, iv, aad, toBytes(data), 0, 0,
               );
               return asArrayBuffer(out);
             }
             if (name === "aescbc") {
-              const out = await Deno.core.ops.op_crypto_cipher_async(
+              const out = await globalThis.__thinpack.core.ops.op_crypto_cipher_async(
                 `aes-${bits}-cbc`, key._key, iv, new Uint8Array(), toBytes(data), 0, 1,
               );
               return asArrayBuffer(out);

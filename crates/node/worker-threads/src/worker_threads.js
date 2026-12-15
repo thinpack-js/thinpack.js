@@ -5,7 +5,7 @@
   const { codes } = require("node:thinpack/internal/errors");
   const { toPathIfFileURL } = require("node:thinpack/internal/url");
 
-  const core = Deno.core;
+  const core = globalThis.__thinpack.core;
   const { ops } = core;
   const brand = core.hostObjectBrand;
   const notImplemented = (name) => new codes.ERR_NOT_IMPLEMENTED(`worker_threads.${name}`);

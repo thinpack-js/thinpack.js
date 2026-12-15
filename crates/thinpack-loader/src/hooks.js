@@ -2,7 +2,7 @@
 // may await the event loop like Node's loader thread. `thinpack_loader::hook` loads the
 // hooks module, calls `add`, and turns each request into one of these calls.
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
   const layers = [];
   const defaultConditions = Object.freeze(["node", "import"]);
 
@@ -132,7 +132,7 @@
 
   const add = async (namespace, bytes) => {
     try {
-      const data = Deno.core.deserialize(bytes);
+      const data = globalThis.__thinpack.core.deserialize(bytes);
       const exported = namespace ?? {};
       const fallback = exported.default ?? {};
       const layer = {

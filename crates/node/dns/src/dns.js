@@ -5,7 +5,7 @@
 
   // Node re-exports the platform's getaddrinfo flags. `lookup` does not
   // forward `options.hints` yet (docs/gaps.md).
-  const [V4MAPPED, ADDRCONFIG, ALL] = Deno.core.ops
+  const [V4MAPPED, ADDRCONFIG, ALL] = globalThis.__thinpack.core.ops
     .op_dns_flags()
     .split("\0")
     .map(Number);
@@ -64,7 +64,7 @@
       throw new codes.ERR_INVALID_ARG_TYPE("callback", "Function", callback);
     }
     const { family = 0, all = false } = normalizeOptions(options);
-    Deno.core.ops
+    globalThis.__thinpack.core.ops
       .op_dns_lookup(String(hostname), Number(family))
       .then((result) => {
         const addresses = parseAddresses(result);
@@ -89,12 +89,12 @@
   };
 
   const query = (servers, hostname, rrtype) =>
-    Deno.core.ops
+    globalThis.__thinpack.core.ops
       .op_dns_resolve(servers, String(hostname), rrtype)
       .then((json) => JSON.parse(json), (error) => Promise.reject(queryError(error, hostname, rrtype)));
 
   const reverse = (servers, address) =>
-    Deno.core.ops
+    globalThis.__thinpack.core.ops
       .op_dns_reverse(servers, String(address))
       .then((json) => JSON.parse(json), (error) => {
         const [code, detail] = opErrorParts(error);
@@ -186,7 +186,7 @@
     reverse: (address) => reverse("", address),
     lookup: (hostname, options) => {
       const { family = 0, all = false } = normalizeOptions(options);
-      return Deno.core.ops
+      return globalThis.__thinpack.core.ops
         .op_dns_lookup(String(hostname), Number(family))
         .then((result) => {
           const addresses = parseAddresses(result);

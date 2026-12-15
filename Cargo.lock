@@ -4263,6 +4263,7 @@ dependencies = [
  "deno_core",
  "deno_error",
  "percent-encoding",
+ "thinpack-js",
  "thinpack-pack",
  "tokio",
 ]
@@ -4283,11 +4284,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "thinpack-engine-legacy"
+version = "0.5.0"
+dependencies = [
+ "deno_core",
+ "deno_error",
+ "thinpack-engine",
+ "thinpack-engine-contract",
+ "tokio",
+]
+
+[[package]]
 name = "thinpack-engine-rquickjs"
 version = "0.5.0"
 dependencies = [
  "rquickjs",
  "thinpack-engine",
+ "thinpack-engine-contract",
  "tokio",
 ]
 
@@ -4607,7 +4620,9 @@ name = "thinpack-ops"
 version = "0.5.0"
 dependencies = [
  "thinpack-engine",
+ "thinpack-engine-rquickjs",
  "thinpack-ops-macros",
+ "tokio",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 (() => {
-  const core = Deno.core;
+  const core = globalThis.__thinpack.core;
   const ROOT_ASYNC_ID = 1;
   const ROOT_TRIGGER_ASYNC_ID = 0;
   const ROOT_ASYNC_RESOURCE = {};
@@ -119,7 +119,8 @@
   }
 
   function uninstallPromiseHooks() {
-    // Deno.core.setPromiseHooks accumulates callbacks. Its op replaces them.
+    // The hidden core binding's setPromiseHooks accumulates callbacks. Its op
+    // replaces them.
     core.ops.op_set_promise_hooks(undefined, undefined, undefined, undefined);
   }
   function promiseInit(promise, parent) {

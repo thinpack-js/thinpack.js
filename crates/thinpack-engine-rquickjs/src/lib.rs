@@ -5,6 +5,11 @@
 //! batch installation, promise stubs keyed by core-allocated [`PromiseId`]s, hidden JS
 //! promise lifecycle helpers, job draining, and exception reporting. Thinpack targets
 //! Node.js; the bootstrap adds no public `Deno` global or Deno compatibility layer.
+//! The backend implements the shared JavaScript-visible composition contract documented
+//! on [`thinpack_engine::EngineBackend`] (hidden non-enumerable
+//! `globalThis.__thinpack.ops` namespace, hidden promise lifecycle controls and
+//! Node-style timer/immediate globals) and runs the `thinpack-engine-contract` suite in
+//! its tests.
 //!
 //! Module state is held in an in-memory registry shared with `rquickjs`'s loader, and the
 //! bootstrap installs Node-style timer/immediate globals backed by a backend-owned timer

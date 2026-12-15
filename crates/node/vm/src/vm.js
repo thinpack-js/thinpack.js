@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
   const { codes } = require("node:thinpack/internal/errors");
   const {
     validateArray,
@@ -29,7 +29,7 @@
   const evaluate = (code, options) => {
     const filename = filenameOf(options);
     const specifier = specifierOf(filename);
-    const [value, error] = Deno.core.evalContext(String(code), specifier);
+    const [value, error] = globalThis.__thinpack.core.evalContext(String(code), specifier);
     if (error) throw error.thrown;
     return value;
   };

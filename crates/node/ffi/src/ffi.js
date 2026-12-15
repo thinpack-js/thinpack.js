@@ -1,6 +1,6 @@
 (() => {
-  const deno = Deno.core.loadExtScript("ext:deno_ffi/00_ffi.js");
-  const { UnsafeCallback, UnsafePointer, UnsafePointerView } = deno;
+  const ffi = globalThis.__thinpack.core.loadExtScript("ext:deno_ffi/00_ffi.js");
+  const { UnsafeCallback, UnsafePointer, UnsafePointerView } = ffi;
 
   const types = Object.freeze({
     VOID: "void",
@@ -45,7 +45,7 @@
     }
   };
 
-  const denoDefinition = (definition) => ({
+  const ffiDefinition = (definition) => ({
     parameters: (definition.arguments ?? definition.args ?? []).map(typeName),
     result: typeName(definition.return ?? definition.returns ?? "void"),
   });
@@ -56,7 +56,7 @@
       name === "arraybuffer";
   };
 
-  const toDenoArg = (value, type) => {
+  const toFfiArg = (value, type) => {
     if (!isPointerType(type)) return value;
     if (value === null || value === undefined) return null;
     if (typeof value === "bigint" || typeof value === "number") {
@@ -69,7 +69,7 @@
     return value;
   };
 
-  const fromDenoValue = (value, type) => {
+  const fromFfiValue = (value, type) => {
     if (typeName(type) === "pointer" || typeName(type) === "function") {
       if (value === null || value === undefined) return 0n;
       return BigInt(UnsafePointer.value(value));
@@ -81,18 +81,18 @@
     const args = definition.arguments ?? definition.args ?? [];
     return (...parameters) => {
       const converted = parameters.map((value, index) =>
-        toDenoArg(value, args[index] ?? "pointer")
+        toFfiArg(value, args[index] ?? "pointer")
       );
-      return fromDenoValue(fn(...converted), definition.return ?? definition.returns ?? "void");
+      return fromFfiValue(fn(...converted), definition.return ?? definition.returns ?? "void");
     };
   };
 
   const dlopen = (path, definitions) => {
-    const denoDefinitions = {};
+    const ffiDefinitions = {};
     for (const [name, definition] of Object.entries(definitions)) {
-      denoDefinitions[name] = denoDefinition(definition);
+      ffiDefinitions[name] = ffiDefinition(definition);
     }
-    const library = deno.dlopen(path, denoDefinitions);
+    const library = ffi.dlopen(path, ffiDefinitions);
     const functions = {};
     for (const [name, definition] of Object.entries(definitions)) {
       functions[name] = wrapSymbol(library.symbols[name], definition);
@@ -100,7 +100,7 @@
     const callbacks = new Map();
     const lib = {
       registerCallback(definition, callback) {
-        const normalized = denoDefinition(definition);
+        const normalized = ffiDefinition(definition);
         const args = definition.arguments ?? definition.args ?? [];
         const wrapped = (...parameters) => {
           const converted = parameters.map((value, index) => {

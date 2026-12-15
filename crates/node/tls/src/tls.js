@@ -196,7 +196,7 @@
 
     #adopt(id) {
       this.#id = id;
-      const [alpn, authorized] = Deno.core.ops.op_tls_info(id).split("\0");
+      const [alpn, authorized] = globalThis.__thinpack.core.ops.op_tls_info(id).split("\0");
       this.alpnProtocol = alpn || false;
       this.authorized = authorized === "1";
       this.connecting = false;
@@ -221,14 +221,14 @@
     }
 
     #writeNow(chunk, callback) {
-      Deno.core.ops
+      globalThis.__thinpack.core.ops
         .op_tls_write(this.#id, chunk)
         .then(() => callback())
         .catch((error) => callback(tlsError(error, "write", this.servername)));
     }
 
     #shutdownNow(callback) {
-      Deno.core.ops.op_tls_shutdown(this.#id).then(
+      globalThis.__thinpack.core.ops.op_tls_shutdown(this.#id).then(
         () => callback(),
         (error) => callback(tlsError(error, "shutdown", this.servername)),
       );
@@ -265,7 +265,7 @@
       this.connecting = true;
       this.secureConnecting = true;
       try {
-        this.#streamId = Deno.core.ops.op_tls_stream_client(
+        this.#streamId = globalThis.__thinpack.core.ops.op_tls_stream_client(
           String(servername),
           pem(options.ca ?? context.ca),
           pem(options.cert ?? context.cert),
@@ -291,7 +291,7 @@
     #onStreamData(chunk) {
       if (this.destroyed || this.#streamId === 0) return;
       try {
-        Deno.core.ops.op_tls_stream_feed(this.#streamId, chunk);
+        globalThis.__thinpack.core.ops.op_tls_stream_feed(this.#streamId, chunk);
       } catch (error) {
         this.destroy(tlsError(error, "read", this.servername));
         return;
@@ -313,7 +313,7 @@
         return;
       }
       try {
-        Deno.core.ops.op_tls_stream_eof(this.#streamId);
+        globalThis.__thinpack.core.ops.op_tls_stream_eof(this.#streamId);
       } catch (error) {
         this.destroy(tlsError(error, "read", this.servername));
         return;
@@ -345,7 +345,7 @@
         for (;;) {
           let chunk;
           try {
-            chunk = Deno.core.ops.op_tls_stream_read(this.#streamId);
+            chunk = globalThis.__thinpack.core.ops.op_tls_stream_read(this.#streamId);
           } catch (error) {
             this.destroy(tlsError(error, "read", this.servername));
             return false;
@@ -380,7 +380,7 @@
 
     #updateStreamState() {
       if (this.#streamId === 0 || this.destroyed) return;
-      const [alpn, authorized, handshaking, peerClosed] = Deno.core.ops
+      const [alpn, authorized, handshaking, peerClosed] = globalThis.__thinpack.core.ops
         .op_tls_stream_info(this.#streamId)
         .split("\0");
       this.alpnProtocol = alpn || false;
@@ -422,7 +422,7 @@
     #pumpOnce() {
       let chunk;
       try {
-        chunk = Deno.core.ops.op_tls_stream_output(this.#streamId);
+        chunk = globalThis.__thinpack.core.ops.op_tls_stream_output(this.#streamId);
       } catch (error) {
         const failure = tlsError(error, "write", this.servername);
         this.#finishPump(failure);
@@ -469,7 +469,7 @@
         }
         const end = Math.min(offset + STREAM_WRITE, chunk.length);
         try {
-          Deno.core.ops.op_tls_stream_write(
+          globalThis.__thinpack.core.ops.op_tls_stream_write(
             this.#streamId,
             chunk.subarray(offset, end),
           );
@@ -497,7 +497,7 @@
         return;
       }
       try {
-        Deno.core.ops.op_tls_stream_shutdown(this.#streamId);
+        globalThis.__thinpack.core.ops.op_tls_stream_shutdown(this.#streamId);
       } catch (error) {
         callback(tlsError(error, "shutdown", this.servername));
         return;
@@ -550,7 +550,7 @@
       const failure = error ?? new Error("Connection closed");
       this.#pumping = false;
       if (this.#streamId !== 0) {
-        Deno.core.ops.op_tls_stream_close(this.#streamId);
+        globalThis.__thinpack.core.ops.op_tls_stream_close(this.#streamId);
         this.#streamId = 0;
       }
       if (this.#activeDone !== null) {
@@ -619,11 +619,11 @@
       const key = pem(options.key ?? context.key);
       const track = (promise) => {
         this.#connectPending = promise;
-        if (this.#unrefed) Deno.core.unrefOpPromise(promise);
+        if (this.#unrefed) globalThis.__thinpack.core.unrefOpPromise(promise);
         return promise;
       };
       const operation = upgrade === undefined
-        ? track(Deno.core.ops.op_tls_connect(
+        ? track(globalThis.__thinpack.core.ops.op_tls_connect(
             String(host),
             port,
             String(servername),
@@ -638,7 +638,7 @@
             const tcpId = upgrade._thinpackConnectionId;
             upgrade._thinpackUpgraded = true;
             await upgrade._thinpackReleaseSocket?.();
-            return track(Deno.core.ops.op_tls_connect_over(
+            return track(globalThis.__thinpack.core.ops.op_tls_connect_over(
               tcpId,
               String(servername),
               ca,
@@ -653,7 +653,7 @@
         .then((id) => {
           this.#connectPending = null;
           if (this.destroyed) {
-            Deno.core.ops.op_tls_close(id);
+            globalThis.__thinpack.core.ops.op_tls_close(id);
             return;
           }
           this.#adopt(id);
@@ -667,7 +667,7 @@
     }
     _acceptServer(id) {
       this.#id = id;
-      const [alpn, authorized] = Deno.core.ops.op_tls_info(id).split("\0");
+      const [alpn, authorized] = globalThis.__thinpack.core.ops.op_tls_info(id).split("\0");
       this.alpnProtocol = alpn || false;
       this.authorized = authorized === "1";
       this.encrypted = true;
@@ -689,9 +689,9 @@
       if (this.#released || this.#reading || this.#id === 0) return;
       this.#reading = true;
       const pump = () => {
-        const pending = Deno.core.ops.op_tls_read(this.#id);
+        const pending = globalThis.__thinpack.core.ops.op_tls_read(this.#id);
         this.#readPending = pending;
-        if (this.#unrefed) Deno.core.unrefOpPromise(pending);
+        if (this.#unrefed) globalThis.__thinpack.core.unrefOpPromise(pending);
         pending
           .then((chunk) => {
             this.#readPending = null;
@@ -735,7 +735,7 @@
     }
     _thinpackReleaseTls() {
       this.#released = true;
-      if (this.#readPending !== null) Deno.core.ops.op_tls_cancel_read(this.#id);
+      if (this.#readPending !== null) globalThis.__thinpack.core.ops.op_tls_cancel_read(this.#id);
       if (!this.#reading) return Promise.resolve();
       return new Promise((resolve) => this.#releaseWaiters.push(resolve));
     }
@@ -811,10 +811,10 @@
         return;
       }
       if (this.#id !== 0) {
-        Deno.core.ops.op_tls_close(this.#id);
+        globalThis.__thinpack.core.ops.op_tls_close(this.#id);
         this.#id = 0;
       } else if (this.#attempt !== 0) {
-        Deno.core.ops.op_tls_cancel_connect(this.#attempt);
+        globalThis.__thinpack.core.ops.op_tls_cancel_connect(this.#attempt);
       }
       this.connecting = false;
       callback(error);
@@ -856,16 +856,16 @@
 
     ref() {
       this.#unrefed = false;
-      if (this.#readPending !== null) Deno.core.refOpPromise(this.#readPending);
-      if (this.#connectPending !== null) Deno.core.refOpPromise(this.#connectPending);
+      if (this.#readPending !== null) globalThis.__thinpack.core.refOpPromise(this.#readPending);
+      if (this.#connectPending !== null) globalThis.__thinpack.core.refOpPromise(this.#connectPending);
       this.#transport?.ref?.();
       return this;
     }
 
     unref() {
       this.#unrefed = true;
-      if (this.#readPending !== null) Deno.core.unrefOpPromise(this.#readPending);
-      if (this.#connectPending !== null) Deno.core.unrefOpPromise(this.#connectPending);
+      if (this.#readPending !== null) globalThis.__thinpack.core.unrefOpPromise(this.#readPending);
+      if (this.#connectPending !== null) globalThis.__thinpack.core.unrefOpPromise(this.#connectPending);
       this.#transport?.unref?.();
       return this;
     }
@@ -929,7 +929,7 @@
       const source = this.#options;
       const alpn = alpnOf(source);
 
-      Deno.core.ops
+      globalThis.__thinpack.core.ops
         .op_tls_listen(
           String(host),
           port,
@@ -957,13 +957,13 @@
     async #accept() {
       while (!this.#closed && this.#listenerId !== 0) {
         try {
-          const pending = Deno.core.ops.op_tls_accept(this.#listenerId);
+          const pending = globalThis.__thinpack.core.ops.op_tls_accept(this.#listenerId);
           this.#accepting = pending;
-          if (this.#unrefed) Deno.core.unrefOpPromise(pending);
+          if (this.#unrefed) globalThis.__thinpack.core.unrefOpPromise(pending);
           const id = await pending;
           this.#accepting = null;
           if (this.#closed) {
-            Deno.core.ops.op_tls_close(id);
+            globalThis.__thinpack.core.ops.op_tls_close(id);
             break;
           }
           const socket = new TLSSocket({ isServer: true });
@@ -989,7 +989,7 @@
       next.ca = options.ca;
       this.#options = next;
       if (this.#listenerId !== 0) {
-        Deno.core.ops.op_tls_set_secure_context(
+        globalThis.__thinpack.core.ops.op_tls_set_secure_context(
           this.#listenerId,
           pem(next.cert),
           pem(next.key),
@@ -1007,7 +1007,7 @@
       }
       this.#closed = true;
       if (this.#listenerId !== 0) {
-        Deno.core.ops.op_tls_listener_close(this.#listenerId);
+        globalThis.__thinpack.core.ops.op_tls_listener_close(this.#listenerId);
         this.#listenerId = 0;
       }
       queueMicrotask(() => {
@@ -1019,13 +1019,13 @@
 
     ref() {
       this.#unrefed = false;
-      if (this.#accepting !== null) Deno.core.refOpPromise(this.#accepting);
+      if (this.#accepting !== null) globalThis.__thinpack.core.refOpPromise(this.#accepting);
       return this;
     }
 
     unref() {
       this.#unrefed = true;
-      if (this.#accepting !== null) Deno.core.unrefOpPromise(this.#accepting);
+      if (this.#accepting !== null) globalThis.__thinpack.core.unrefOpPromise(this.#accepting);
       return this;
     }
   }

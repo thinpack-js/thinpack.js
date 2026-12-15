@@ -1,5 +1,5 @@
 (() => {
   module.exports = {
-    current: () => Deno.core.getAsyncContext(),
+    current: () => globalThis.__thinpack.core.getAsyncContext(),
   };
 })();

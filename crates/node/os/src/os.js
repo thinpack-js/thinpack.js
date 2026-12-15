@@ -4,13 +4,13 @@
     const environment = process.platform === "win32"
       ? process.env.USERPROFILE
       : process.env.HOME;
-    return environment || Deno.core.ops.op_os_homedir();
+    return environment || globalThis.__thinpack.core.ops.op_os_homedir();
   };
   const constants = require("node:thinpack/internal/constants").os;
 
   let system;
-  const systemInfo = () => system ??= Deno.core.ops.op_os_system_info().split("\0");
-  const live = () => Deno.core.ops.op_os_live_info().split("\0");
+  const systemInfo = () => system ??= globalThis.__thinpack.core.ops.op_os_system_info().split("\0");
+  const live = () => globalThis.__thinpack.core.ops.op_os_live_info().split("\0");
 
   const os = {
     arch: () => process.arch,
@@ -32,12 +32,12 @@
       if (path && path.length > 1) {
         while (path.endsWith("/")) path = path.slice(0, -1);
       }
-      return path || Deno.core.ops.op_os_tmpdir();
+      return path || globalThis.__thinpack.core.ops.op_os_tmpdir();
     },
     endianness: () =>
       new Uint8Array(new Uint16Array([1]).buffer)[0] === 1 ? "LE" : "BE",
     cpus: () => {
-      const fields = Deno.core.ops.op_os_cpus().split("\0");
+      const fields = globalThis.__thinpack.core.ops.op_os_cpus().split("\0");
       const cpus = [];
       for (let index = 0; index + 6 < fields.length; index += 7) {
         cpus.push({
@@ -76,7 +76,7 @@
     networkInterfaces: () => {
       let raw;
       try {
-        raw = Deno.core.ops.op_os_network_interfaces();
+        raw = globalThis.__thinpack.core.ops.op_os_network_interfaces();
       } catch (error) {
         // The op sends negative errno. Node's Linux binding reports the raw
         // positive errno from getifaddrs for this syscall.
@@ -112,7 +112,7 @@
       return result;
     },
     machine: () => ({ x64: "x86_64", arm64: "aarch64", ia32: "i386" })[process.arch] ?? process.arch,
-    availableParallelism: () => Deno.core.ops.op_os_available_parallelism(),
+    availableParallelism: () => globalThis.__thinpack.core.ops.op_os_available_parallelism(),
     constants,
     // `os.constants.priority` is not implemented; the priority accessors are
     // loud instead of reporting fabricated values.

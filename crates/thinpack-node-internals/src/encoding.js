@@ -27,7 +27,7 @@
     op_binding_utf8_slice,
     op_binding_utf8_write,
     op_binding_utf8_write_into,
-  } = Deno.core.ops;
+  } = globalThis.__thinpack.core.ops;
 
   // Limit the temporary buffer for the single-pass UTF-8 write to 3 MiB.
   const MAX_UTF8_ENCODE_UNITS = 1024 * 1024;

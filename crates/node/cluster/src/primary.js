@@ -128,7 +128,7 @@
 
     let payload;
     try {
-      payload = Deno.core.ops.op_cluster_spawn(
+      payload = globalThis.__thinpack.core.ops.op_cluster_spawn(
         [process.execPath, ...args].join("\0"),
         environment.join("\0"),
         settings.cwd ? String(settings.cwd) : "",
@@ -199,7 +199,7 @@
       port = sharedPorts.get(key);
       if (port === undefined) {
         try {
-          port = Deno.core.ops.op_cluster_allocate_port(host);
+          port = globalThis.__thinpack.core.ops.op_cluster_allocate_port(host);
         } catch (error) {
           const [code] = opErrorParts(error);
           const errno = Number(code);

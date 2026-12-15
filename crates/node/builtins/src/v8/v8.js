@@ -2,12 +2,12 @@
   const { Buffer } = require("node:buffer");
   const { codes } = require("node:thinpack/internal/errors");
 
-  const serialize = (value) => Buffer.from(Deno.core.serialize(value));
+  const serialize = (value) => Buffer.from(globalThis.__thinpack.core.serialize(value));
   const deserialize = (buffer) => {
     const bytes = ArrayBuffer.isView(buffer)
       ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
       : new Uint8Array(buffer);
-    return Deno.core.deserialize(bytes);
+    return globalThis.__thinpack.core.deserialize(bytes);
   };
 
   module.exports = {
@@ -22,7 +22,7 @@
     getHeapStatistics: () => {
       // QuickJS reports heap usage via `JS_ComputeMemoryUsage`.
       // The engine binding exposes no heap limit.
-      const { heapTotal, heapUsed, external } = Deno.core.memoryUsage();
+      const { heapTotal, heapUsed, external } = globalThis.__thinpack.core.memoryUsage();
       return {
         total_heap_size: heapTotal,
         used_heap_size: heapUsed,

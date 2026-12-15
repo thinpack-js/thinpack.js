@@ -14,7 +14,7 @@
       // Reads and writes wait on it, while `cluster.fork` keeps its synchronous return
       // because construction never blocks.
       channel.attach(this, channelId, {
-        connect: Deno.core.ops.op_child_channel_accept(channelId, id),
+        connect: globalThis.__thinpack.core.ops.op_child_channel_accept(channelId, id),
       });
     }
   }

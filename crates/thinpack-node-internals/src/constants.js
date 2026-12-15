@@ -77,8 +77,8 @@ module.exports = {
     Z_VERSION_ERROR: -6,
   },
   os: {
-    errno: parseConstants(Deno.core.ops.op_binding_errnos()),
-    signals: parseConstants(Deno.core.ops.op_binding_signals()),
+    errno: parseConstants(globalThis.__thinpack.core.ops.op_binding_errnos()),
+    signals: parseConstants(globalThis.__thinpack.core.ops.op_binding_signals()),
 
   },
   fs: {

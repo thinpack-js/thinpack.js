@@ -287,7 +287,7 @@
 
     async wait(promise) {
       this.#pending.add(promise);
-      if (this.#unrefed) Deno.core.unrefOpPromise(promise);
+      if (this.#unrefed) globalThis.__thinpack.core.unrefOpPromise(promise);
       try {
         return await promise;
       } finally {
@@ -297,12 +297,12 @@
 
     ref() {
       this.#unrefed = false;
-      for (const promise of this.#pending) Deno.core.refOpPromise(promise);
+      for (const promise of this.#pending) globalThis.__thinpack.core.refOpPromise(promise);
     }
 
     unref() {
       this.#unrefed = true;
-      for (const promise of this.#pending) Deno.core.unrefOpPromise(promise);
+      for (const promise of this.#pending) globalThis.__thinpack.core.unrefOpPromise(promise);
     }
   }
 
@@ -332,7 +332,7 @@
     thinpackOpen(sessionId) {
       if (this.destroyed || this.#id !== 0) return;
       try {
-        this.#id = Deno.core.ops.op_http2_request(
+        this.#id = globalThis.__thinpack.core.ops.op_http2_request(
           sessionId,
           headerEntries(this.#headers),
           this.#endStreamInHeaders,
@@ -368,7 +368,7 @@
     }
 
     #writeNow(chunk, callback) {
-      Deno.core.ops.op_http2_write(this.#id, chunk, false).then(
+      globalThis.__thinpack.core.ops.op_http2_write(this.#id, chunk, false).then(
         () => callback(),
         (error) => callback(opError(error)),
       );
@@ -387,7 +387,7 @@
     }
 
     #finalNow(callback) {
-      Deno.core.ops.op_http2_write(this.#id, new Uint8Array(0), true).then(
+      globalThis.__thinpack.core.ops.op_http2_write(this.#id, new Uint8Array(0), true).then(
         () => callback(),
         (error) => callback(opError(error)),
       );
@@ -411,7 +411,7 @@
       if (this.#id === 0) return;
       const id = this.#id;
       this.#id = 0;
-      Deno.core.ops.op_http2_reset_stream(id, reason);
+      globalThis.__thinpack.core.ops.op_http2_reset_stream(id, reason);
     }
     close(code, callback) {
       if (typeof code === "function") {
@@ -512,7 +512,7 @@
     if (closed) {
       throw http2Error("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");
     }
-    Deno.core.ops.op_http2_goaway(sessionId, code, last, opaque);
+    globalThis.__thinpack.core.ops.op_http2_goaway(sessionId, code, last, opaque);
   };
 
   class ClientHttp2Session extends EventEmitter {
@@ -584,14 +584,14 @@
           let id;
           if (tls) {
             await socket._thinpackReleaseTls();
-            id = await this.#opRefs.wait(Deno.core.ops.op_http2_connect_tls(socket._thinpackTlsId));
+            id = await this.#opRefs.wait(globalThis.__thinpack.core.ops.op_http2_connect_tls(socket._thinpackTlsId));
           } else {
             socket._thinpackUpgraded = true;
             await socket._thinpackReleaseSocket();
-            id = await this.#opRefs.wait(Deno.core.ops.op_http2_connect(socket._thinpackConnectionId));
+            id = await this.#opRefs.wait(globalThis.__thinpack.core.ops.op_http2_connect(socket._thinpackConnectionId));
           }
           if (this.#destroyed) {
-            Deno.core.ops.op_http2_close_session(id);
+            globalThis.__thinpack.core.ops.op_http2_close_session(id);
             return;
           }
           this.#id = id;
@@ -647,7 +647,7 @@
       this.closed = true;
       this.destroyed = true;
       if (this.#id !== 0) {
-        Deno.core.ops.op_http2_close_session(this.#id);
+        globalThis.__thinpack.core.ops.op_http2_close_session(this.#id);
         this.#id = 0;
       }
       for (const stream of this.#queued) stream.destroy();
@@ -667,7 +667,7 @@
         return;
       }
       const start = Date.now();
-      Deno.core.ops
+      globalThis.__thinpack.core.ops
         .op_http2_ping(this.#id)
         .then(() => {
           if (typeof callback === "function") {
@@ -701,7 +701,7 @@
     }
 
     _waitForStreamEvent(id) {
-      return this.#opRefs.wait(Deno.core.ops.op_http2_next_event(id));
+      return this.#opRefs.wait(globalThis.__thinpack.core.ops.op_http2_next_event(id));
     }
 
     ref() {
@@ -734,7 +734,7 @@
       while (!this.#closed) {
         let event;
         try {
-          event = await this.#opRefs.wait(Deno.core.ops.op_http2_session_event(this.#id));
+          event = await this.#opRefs.wait(globalThis.__thinpack.core.ops.op_http2_session_event(this.#id));
         } catch (error) {
           this.destroy(opError(error));
           return;
@@ -808,7 +808,7 @@
       this.#waitForTrailers = options.waitForTrailers === true;
       const endStream = options.endStream === true;
       if (endStream) this.#endSent = true;
-      Deno.core.ops.op_http2_respond(this.#id, headerEntries(headers), endStream).then(
+      globalThis.__thinpack.core.ops.op_http2_respond(this.#id, headerEntries(headers), endStream).then(
         () => {
           if (endStream) this.end();
         },
@@ -817,7 +817,7 @@
       return true;
     }
     sendTrailers(trailers) {
-      Deno.core.ops.op_http2_send_trailers(this.#id, headerEntries(trailers)).then(
+      globalThis.__thinpack.core.ops.op_http2_send_trailers(this.#id, headerEntries(trailers)).then(
         () => {
           this.#endSent = true;
           const final = this.#pendingFinal;
@@ -837,7 +837,7 @@
         callback(http2Error("ERR_HTTP2_INVALID_STREAM", "respond() must be called before writing"));
         return;
       }
-      Deno.core.ops.op_http2_write(this.#id, chunk, false).then(
+      globalThis.__thinpack.core.ops.op_http2_write(this.#id, chunk, false).then(
         () => callback(),
         (error) => callback(opError(error)),
       );
@@ -854,7 +854,7 @@
         return;
       }
       this.#endSent = true;
-      Deno.core.ops.op_http2_write(this.#id, new Uint8Array(0), true).then(
+      globalThis.__thinpack.core.ops.op_http2_write(this.#id, new Uint8Array(0), true).then(
         () => callback(),
         (error) => callback(opError(error)),
       );
@@ -872,7 +872,7 @@
     #release(reason) {
       if (this.#localClosed) return;
       this.#localClosed = true;
-      Deno.core.ops.op_http2_reset_stream(this.#id, reason);
+      globalThis.__thinpack.core.ops.op_http2_reset_stream(this.#id, reason);
     }
 
     close(code, callback) {
@@ -960,7 +960,7 @@
       this.destroyed = false;
       this.pendingSettingsAck = false;
       // Only server sessions record the accepted socket's addresses.
-      const info = Deno.core.ops.op_http2_session_info(id);
+      const info = globalThis.__thinpack.core.ops.op_http2_session_info(id);
       const local = parseAddress(info.local);
       const remote = parseAddress(info.remote);
       this.socket = {
@@ -988,7 +988,7 @@
 
     ping(callback) {
       const start = Date.now();
-      Deno.core.ops
+      globalThis.__thinpack.core.ops
         .op_http2_ping(this.#id)
         .then(() => {
           if (typeof callback === "function") {
@@ -1018,7 +1018,7 @@
     }
 
     _waitForStreamEvent(id) {
-      return this.#opRefs.wait(Deno.core.ops.op_http2_next_event(id));
+      return this.#opRefs.wait(globalThis.__thinpack.core.ops.op_http2_next_event(id));
     }
 
     ref() {
@@ -1044,7 +1044,7 @@
       this.closed = true;
       this.destroyed = true;
       if (this.#id !== 0) {
-        Deno.core.ops.op_http2_close_session(this.#id);
+        globalThis.__thinpack.core.ops.op_http2_close_session(this.#id);
         this.#id = 0;
       }
       process.nextTick(() => this.emit("close"));
@@ -1060,7 +1060,7 @@
       while (!this.#closed) {
         let event;
         try {
-          event = await this.#opRefs.wait(Deno.core.ops.op_http2_session_event(this.#id));
+          event = await this.#opRefs.wait(globalThis.__thinpack.core.ops.op_http2_session_event(this.#id));
         } catch (error) {
           this.destroy(opError(error));
           return;
@@ -1118,11 +1118,11 @@
     }
 
     _thinpackListen(host, port) {
-      return Deno.core.ops.op_http2_listen(host, port);
+      return globalThis.__thinpack.core.ops.op_http2_listen(host, port);
     }
     _thinpackSetSecureContext(cert, key, ca, requestCert) {
       if (this.#listenerId === 0) return;
-      Deno.core.ops.op_http2_set_secure_context(this.#listenerId, cert, key, ca, requestCert);
+      globalThis.__thinpack.core.ops.op_http2_set_secure_context(this.#listenerId, cert, key, ca, requestCert);
     }
 
     listen(...args) {
@@ -1158,7 +1158,7 @@
       while (!this.#closed && this.#listenerId !== 0) {
         let id;
         try {
-          id = await this.#opRefs.wait(Deno.core.ops.op_http2_accept_session(this.#listenerId));
+          id = await this.#opRefs.wait(globalThis.__thinpack.core.ops.op_http2_accept_session(this.#listenerId));
         } catch (error) {
           const failure = opError(error);
           if (this.#closed || failure.code === "ECANCELED" || failure.code === "EBADF") break;
@@ -1167,7 +1167,7 @@
           continue;
         }
         if (this.#closed) {
-          Deno.core.ops.op_http2_close_session(id);
+          globalThis.__thinpack.core.ops.op_http2_close_session(id);
           break;
         }
         const session = new ServerHttp2Session(this, id);
@@ -1189,7 +1189,7 @@
       this.#closed = true;
       this.listening = false;
       if (this.#listenerId !== 0) {
-        Deno.core.ops.op_http2_listener_close(this.#listenerId);
+        globalThis.__thinpack.core.ops.op_http2_listener_close(this.#listenerId);
         this.#listenerId = 0;
       }
       queueMicrotask(() => {
@@ -1225,7 +1225,7 @@
 
     _thinpackListen(host, port) {
       const options = this.#secureOptions;
-      return Deno.core.ops.op_http2_listen_secure(
+      return globalThis.__thinpack.core.ops.op_http2_listen_secure(
         host,
         port,
         pem(options.cert),

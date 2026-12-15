@@ -3,7 +3,7 @@
   const marks = new Map();
   const observers = new Set();
 
-  const now = () => Deno.core.ops.op_perf_now();
+  const now = () => globalThis.__thinpack.core.ops.op_perf_now();
 
   const entries = [];
 

@@ -4,7 +4,7 @@
   const { opError } = require("node:thinpack/internal/errors");
   const { zlib: constants } = require("node:thinpack/internal/constants");
 
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
   const wrap = (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
   const levelOf = (options) => {

@@ -18,8 +18,8 @@
   const setRefed = (state, refed) => {
     state.refed = refed;
     if (state.read === null) return;
-    if (refed) Deno.core.refOpPromise(state.read);
-    else Deno.core.unrefOpPromise(state.read);
+    if (refed) globalThis.__thinpack.core.refOpPromise(state.read);
+    else globalThis.__thinpack.core.unrefOpPromise(state.read);
   };
 
   const flushMessages = (state) => {
@@ -45,7 +45,7 @@
     state.target.channel = null;
     state.pendingMessages.length = 0;
     try {
-      Deno.core.ops.op_child_channel_close(state.id);
+      globalThis.__thinpack.core.ops.op_child_channel_close(state.id);
     } catch {
       // The peer may already have closed the channel; the disconnect event still fires.
     }
@@ -59,7 +59,7 @@
   const write = (state, frame, callback) => {
     state.pending += 1;
     return state.connect
-      .then(() => Deno.core.ops.op_child_channel_write(state.id, frame))
+      .then(() => globalThis.__thinpack.core.ops.op_child_channel_write(state.id, frame))
       .then(
         () => {
           state.pending -= 1;
@@ -185,8 +185,8 @@
     while (!state.finished) {
       let frame;
       try {
-        state.read = Deno.core.ops.op_child_channel_read(state.id);
-        if (!state.refed) Deno.core.unrefOpPromise(state.read);
+        state.read = globalThis.__thinpack.core.ops.op_child_channel_read(state.id);
+        if (!state.refed) globalThis.__thinpack.core.unrefOpPromise(state.read);
         frame = await state.read;
       } catch {
         // A read error means the peer closed or reset the channel. That is the normal
@@ -266,10 +266,10 @@
     // Windows uses a loopback port because the runtime does not pass handles; unix uses
     // the inherited descriptor, as Node does on every platform.
     if (process.platform === "win32" && Number.isInteger(port) && port > 0) {
-      id = Deno.core.ops.op_child_channel_adopt_port(port);
+      id = globalThis.__thinpack.core.ops.op_child_channel_adopt_port(port);
     } else if (Number.isInteger(fd) && fd >= 0) {
       channelFd = fd;
-      id = Deno.core.ops.op_child_channel_adopt(fd);
+      id = globalThis.__thinpack.core.ops.op_child_channel_adopt(fd);
     } else {
       throw ipcError("ERR_IPC_DISCONNECTED", "no IPC channel for this process");
     }
@@ -329,7 +329,7 @@
     const state = setup();
     const seq = state.seq++;
     const frame = JSON.stringify({ cmd: "NODE_CLUSTER", ...message, seq });
-    Deno.core.ops.op_child_channel_write_sync(state.id, frame);
+    globalThis.__thinpack.core.ops.op_child_channel_write_sync(state.id, frame);
   };
 
   module.exports = {

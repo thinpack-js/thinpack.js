@@ -2,7 +2,7 @@
 // resolve/load bridges the loader calls). The node:module extension registers
 // it in the app's isolate when that capability is selected.
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
   const importConditions = Object.freeze(["node", "import"]);
   const esmHookSets = [];
   const esmHookLoads = new Set();
@@ -233,7 +233,7 @@
       parent = String(opts.parentURL);
     }
     const url = defaultResolve(String(specifier), parent);
-    const data = Deno.core.serialize(
+    const data = globalThis.__thinpack.core.serialize(
       opts === undefined || opts === null ? undefined : opts.data,
       { transferredArrayBuffers: opts?.transferList },
     );

@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
   const cache = Object.create(null);
   const builtinCache = new Map();
   const packedTargetCache = ops.op_loader_is_packed() ? new Map() : null;
@@ -61,7 +61,7 @@
   const execute = (module, id, url, source, stack) => {
     const code =
       "(function (exports, require, module, __filename, __dirname) {" + source + "\n})";
-    const [factory, error] = Deno.core.evalContext(code, url);
+    const [factory, error] = globalThis.__thinpack.core.evalContext(code, url);
     if (error) {
       throw error.isCompileError ? compileFailure(error.thrown, id) : error.thrown;
     }

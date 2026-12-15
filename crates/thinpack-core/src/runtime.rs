@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -5,10 +6,16 @@ use std::rc::Rc;
 use percent_encoding::percent_decode_str;
 
 use deno_core::{
-    Extension, JsRuntime, ModuleLoader, OpState, PollEventLoopOptions, RuntimeOptions, url::Url,
+    Extension, ExtensionFileSource, JsRuntime, ModuleLoader, OpState, PollEventLoopOptions,
+    RuntimeOptions, url::Url,
 };
 
 use crate::{BuiltinSources, Error, js_string_literal};
+
+const RUNTIME_BOOTSTRAP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
+    "thinpack:runtime-bootstrap",
+    thinpack_js::js!("bootstrap.js"),
+)];
 
 pub struct Runtime {
     inner: JsRuntime,
@@ -43,10 +50,14 @@ impl Runtime {
         module_loader: Rc<dyn ModuleLoader>,
         init_state: impl FnOnce(&mut OpState) + 'static,
     ) -> Result<Self, Error> {
+        // Insert at index 0 so the bootstrap script runs after deno_core's
+        // own setup and before every other extension script. It hides `core`
+        // under `__thinpack` and removes the public `Deno` global.
         extensions.insert(
             0,
             Extension {
                 name: "thinpack_state_seed",
+                js_files: Cow::Borrowed(RUNTIME_BOOTSTRAP),
                 op_state_fn: Some(Box::new(move |state| {
                     state.put(builtins);
                     init_state(state);
@@ -103,7 +114,7 @@ impl Runtime {
                 "import({}).then(undefined, (error) => {{\n  \
                  const fatal = globalThis.process?._fatalException;\n  \
                  if (fatal === undefined || !fatal(error, true)) {{\n    \
-                 Deno.core.reportUnhandledException(error);\n  }}\n}});\n",
+                 globalThis.__thinpack.core.reportUnhandledException(error);\n  }}\n}});\n",
                 js_string_literal(specifier.as_str())
             ),
         )?;
@@ -187,13 +198,74 @@ pub fn path_from_url(url: &Url) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_url, path_from_url};
+    use std::borrow::Cow;
     use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use deno_core::{Extension, ExtensionFileSource, NoopModuleLoader};
+
+    use super::{Runtime, file_url, path_from_url};
+    use crate::BuiltinSources;
 
     #[test]
     fn file_url_round_trips_through_path_from_url() {
         let path = Path::new("/app/lib/main.js");
         let url = file_url(path).expect("the path becomes a file URL");
         assert_eq!(path_from_url(&url).as_deref(), Some(path));
+    }
+
+    #[test]
+    fn hidden_core_namespace_replaces_public_deno_global_before_extension_scripts() {
+        let probe = Extension {
+            name: "thinpack_bootstrap_probe",
+            js_files: Cow::Owned(vec![ExtensionFileSource::new_computed(
+                "thinpack:bootstrap-probe",
+                Arc::from(
+                    r#"
+if ("Deno" in globalThis || globalThis.Deno !== undefined) {
+  throw new Error("public Deno global is visible to extension startup");
+}
+const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__thinpack");
+if (
+  descriptor === undefined ||
+  descriptor.enumerable ||
+  descriptor.writable ||
+  descriptor.configurable ||
+  typeof descriptor.value?.core?.ops !== "object"
+) {
+  throw new Error("hidden __thinpack.core binding is not installed first");
+}
+globalThis.__thinpack_probe_ok = true;
+"#,
+                ),
+            )]),
+            ..Default::default()
+        };
+        let mut extensions = vec![probe];
+        let builtins = BuiltinSources::collect(&mut extensions).expect("collect builtin sources");
+        let mut runtime =
+            Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).expect("start engine");
+        runtime
+            .execute_script(
+                "<assert-hidden-core>",
+                r#"
+if ("Deno" in globalThis || globalThis.Deno !== undefined) {
+  throw new Error("public Deno global leaked into user code");
+}
+if (globalThis.__thinpack_probe_ok !== true) {
+  throw new Error("extension startup did not observe the seed bootstrap");
+}
+if (Object.keys(globalThis).includes("__thinpack")) {
+  throw new Error("__thinpack must be non-enumerable");
+}
+const [result, error] = globalThis.__thinpack.core.evalContext("21 * 2", "inline:hidden-core");
+if (error !== null || result !== 42) {
+  throw new Error("__thinpack.core.evalContext failed");
+}
+"#
+                .to_owned(),
+            )
+            .expect("hidden core binding works");
     }
 }

@@ -1,5 +1,5 @@
 (() => {
-  const core = Deno.core;
+  const core = globalThis.__thinpack.core;
   let asyncHooks;
   const hooks = () =>
     asyncHooks ?? (asyncHooks = globalThis.__thinpack_require__(

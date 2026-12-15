@@ -11,7 +11,7 @@
     validateUint32,
   } = require("node:thinpack/internal/validators");
 
-  const ops = Deno.core.ops;
+  const ops = globalThis.__thinpack.core.ops;
   const keyData = new WeakMap();
   const keyToken = Symbol();
   const empty = Buffer.alloc(0);

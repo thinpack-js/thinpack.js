@@ -1,5 +1,5 @@
 (() => {
-  const write = (text, isError) => Deno.core.ops.op_thinpack_io_write(text, isError);
+  const write = (text, isError) => globalThis.__thinpack.core.ops.op_thinpack_io_write(text, isError);
 
   let util;
   const format = (values) => {

@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
   const { TypedArrayPrototypeGetBuffer } = primordials;
 
   const keys = () => {

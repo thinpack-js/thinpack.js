@@ -36,7 +36,7 @@
     op_binding_utf8_length,
     op_binding_utf8_slice,
     op_binding_utf8_write,
-  } = Deno.core.ops;
+  } = globalThis.__thinpack.core.ops;
   const utf8Length = (string) => op_binding_utf8_length(string);
   const utf8WriteInto = (target, offset, maxBytes, string) =>
     op_binding_utf8_write(toBytes(target), offset, maxBytes, string);

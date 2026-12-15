@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
 
   const invalidFd = (fd) => {
     const error = new RangeError('"fd" must be a positive integer: ' + fd);

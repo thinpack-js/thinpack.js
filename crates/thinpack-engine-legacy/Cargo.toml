@@ -1,0 +1,23 @@
+[package]
+name = "thinpack-engine-legacy"
+description = "Legacy deno_core/v8x compatibility adapter for the thinpack engine contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["backend-quickjs"]
+backend-quickjs = ["deno_core/quickjs"]
+backend-jsc = ["deno_core/jsc"]
+
+[dependencies]
+deno_core.workspace = true
+deno_error.workspace = true
+thinpack-engine.workspace = true
+
+[dev-dependencies]
+thinpack-engine-contract.workspace = true
+tokio = { workspace = true, features = ["macros", "time"] }
+
+[lints]
+workspace = true

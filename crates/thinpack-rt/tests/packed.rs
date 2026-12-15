@@ -23,7 +23,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_LIMIT: Duration = Duration::from_secs(1);
 const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
-const DENO_ARGS_TEST_NAME: &str = "packed::deno-args";
+const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
 
 struct PackedTest {
     name: &'static str,
@@ -2071,22 +2071,33 @@ console.log('module compile ok');
         error: None,
     },
     PackedTest {
-        name: DENO_ARGS_TEST_NAME,
-        directory: "deno-args",
+        name: PROCESS_ARGV_TEST_NAME,
+        directory: "process-argv",
         entry: "/app/main.js",
         files: &[(
             "/app/main.js",
             r"
 const assert = require('node:assert/strict');
 
-assert.notEqual(globalThis.Deno, undefined);
-assert.ok(Array.isArray(Deno.args));
-assert.deepEqual(Deno.args, process.argv.slice(2));
+assert.equal('Deno' in globalThis, false);
+assert.equal(globalThis.Deno, undefined);
+assert.equal(Object.getOwnPropertyDescriptor(globalThis, 'Deno'), undefined);
+const thinpack = Object.getOwnPropertyDescriptor(globalThis, '__thinpack');
+assert.ok(thinpack);
+assert.equal(thinpack.enumerable, false);
+assert.equal(thinpack.writable, false);
+assert.equal(thinpack.configurable, false);
+assert.equal(Object.keys(globalThis).includes('__thinpack'), false);
+assert.equal(typeof __thinpack.core, 'object');
+assert.equal(typeof __thinpack.core.ops, 'object');
+assert.equal(__thinpack.core.ops.op_loader_is_packed(), true);
+assert.ok(Array.isArray(process.argv));
 if (process.argv.length === 2) {
-  assert.deepEqual(Deno.args, []);
+  assert.deepEqual(process.argv.slice(2), []);
 } else {
-  assert.deepEqual(Deno.args, ['--flag', 'value']);
-  assert.equal(Deno.args.indexOf('--flag'), 0);
+  assert.equal(process.argv.length, 4);
+  assert.deepEqual(process.argv.slice(2), ['--flag', 'value']);
+  assert.equal(process.argv.indexOf('--flag'), 2);
 }
 ",
         )],
@@ -3446,13 +3457,13 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     if test.name == BYTECODE_CACHE_TEST_NAME {
         return run_bytecode_cache_test(&binary, directory.path());
     }
-    if test.name == DENO_ARGS_TEST_NAME {
-        return run_deno_args_test(&binary, directory.path());
+    if test.name == PROCESS_ARGV_TEST_NAME {
+        return run_process_argv_test(&binary, directory.path());
     }
     run_binary(&binary, directory.path(), test.error, None)
 }
 
-fn run_deno_args_test(binary: &Path, directory: &Path) -> super::Outcome {
+fn run_process_argv_test(binary: &Path, directory: &Path) -> super::Outcome {
     let runs: [(&str, &[&str]); 2] = [
         ("zero-argument", &[]),
         ("CLI-argument", &["--flag", "value"]),

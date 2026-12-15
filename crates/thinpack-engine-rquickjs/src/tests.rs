@@ -9,6 +9,12 @@ use thinpack_engine::{
 
 use crate::{RQuickJsBackend, RQuickJsError};
 
+#[tokio::test]
+async fn passes_shared_engine_contract_suite() {
+    let result = thinpack_engine_contract::run_suite(RQuickJsBackend::new).await;
+    assert!(result.is_ok(), "shared contract suite failed: {result:?}");
+}
+
 fn test_core(extension: Extension) -> RuntimeCore<RQuickJsBackend> {
     let mut core = RuntimeCore::new(RQuickJsBackend::new()).expect("runtime creation");
     core.register_extension(extension)

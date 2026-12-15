@@ -128,7 +128,7 @@
       const argv = [this.spawnfile, ...this.spawnargs.slice(1)].join("\0");
       let spawned;
       try {
-        spawned = Deno.core.ops.op_child_spawn(
+        spawned = globalThis.__thinpack.core.ops.op_child_spawn(
           argv,
           envString(this.#options.env),
           this.#options.cwd ? String(this.#options.cwd) : "",
@@ -148,7 +148,7 @@
       if (channel >= 0) {
         ipc.attach(this, channel, {
           fd,
-          connect: Deno.core.ops.op_child_channel_accept(channel, id),
+          connect: globalThis.__thinpack.core.ops.op_child_channel_accept(channel, id),
         });
       }
       queueMicrotask(() => this.emit("spawn"));
@@ -219,7 +219,7 @@
     const argv = [String(file), ...args.map(String)].join("\0");
     let payload;
     try {
-      payload = Deno.core.ops.op_child_spawn_sync(
+      payload = globalThis.__thinpack.core.ops.op_child_spawn_sync(
         argv,
         envString(options.env),
         options.cwd ? String(options.cwd) : "",

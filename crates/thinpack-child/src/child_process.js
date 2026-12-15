@@ -63,7 +63,7 @@
       // signal itself failing to reach the process becomes an `error` event.
       const number = signalNumber(signal);
       try {
-        Deno.core.ops.op_child_kill(this._id, number);
+        globalThis.__thinpack.core.ops.op_child_kill(this._id, number);
       } catch (error) {
         // `ESRCH` means the process is already gone, which `kill()` reports as false
         // rather than as an event, the same as Node.
@@ -77,12 +77,12 @@
     }
 
     ref() {
-      if (this.#waiting !== null) Deno.core.refOpPromise(this.#waiting);
+      if (this.#waiting !== null) globalThis.__thinpack.core.refOpPromise(this.#waiting);
       return this;
     }
 
     unref() {
-      if (this.#waiting !== null) Deno.core.unrefOpPromise(this.#waiting);
+      if (this.#waiting !== null) globalThis.__thinpack.core.unrefOpPromise(this.#waiting);
       return this;
     }
 
@@ -95,7 +95,7 @@
       const pump = () => {
         if (reading || ended) return;
         reading = true;
-        Deno.core.ops.op_child_read(this._id, which).then(
+        globalThis.__thinpack.core.ops.op_child_read(this._id, which).then(
           (chunk) => {
             if (chunk.length === 0) {
               ended = true;
@@ -123,13 +123,13 @@
     #writable() {
       return new Writable({
         write: (chunk, encoding, callback) => {
-          Deno.core.ops.op_child_write(this._id, chunk).then(
+          globalThis.__thinpack.core.ops.op_child_write(this._id, chunk).then(
             () => callback(),
             (error) => callback(opError(error)),
           );
         },
         final: (callback) => {
-          Deno.core.ops.op_child_close_stdin(this._id).then(
+          globalThis.__thinpack.core.ops.op_child_close_stdin(this._id).then(
             () => callback(),
             (error) => callback(opError(error)),
           );
@@ -139,7 +139,7 @@
 
     async #wait() {
       let payload;
-      this.#waiting = Deno.core.ops.op_child_wait(this._id);
+      this.#waiting = globalThis.__thinpack.core.ops.op_child_wait(this._id);
       try {
         payload = await this.#waiting;
       } catch (error) {

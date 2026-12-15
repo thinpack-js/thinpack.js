@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
 
   const toASCII = (domain) => ops.op_url_domain_to_ascii(`${domain}`);
 

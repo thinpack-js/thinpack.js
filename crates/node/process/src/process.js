@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
 
   const fields = (raw) => (raw === "" ? [] : raw.split("\0"));
 
@@ -533,7 +533,7 @@
         reading = true;
         const read = ops.op_thinpack_io_read_stdin();
         pending = read;
-        if (paused) Deno.core.unrefOpPromise(read);
+        if (paused) globalThis.__thinpack.core.unrefOpPromise(read);
         read.then(
           (bytes) => {
             reading = false;
@@ -576,13 +576,13 @@
           if (event === "data") {
             flowing = true;
             paused = false;
-            if (pending !== null) Deno.core.refOpPromise(pending);
+            if (pending !== null) globalThis.__thinpack.core.refOpPromise(pending);
             drain();
             more();
           } else if (event === "readable") {
             demand = true;
             paused = false;
-            if (pending !== null) Deno.core.refOpPromise(pending);
+            if (pending !== null) globalThis.__thinpack.core.refOpPromise(pending);
             if (queuedLength > 0) emit("readable");
             else more();
           }
@@ -618,7 +618,7 @@
           if (!all) demandFor(wanted);
           // Node's read() starts the stream even before a listener is attached.
           demand = true;
-          if (!paused && pending !== null) Deno.core.refOpPromise(pending);
+          if (!paused && pending !== null) globalThis.__thinpack.core.refOpPromise(pending);
           // Node returns null until the requested size is buffered, except
           // at EOF, where it returns what is left.
           if (!all && wanted > queuedLength && !ended) {
@@ -665,19 +665,19 @@
             }
           } finally {
             paused = true;
-            if (pending !== null) Deno.core.unrefOpPromise(pending);
+            if (pending !== null) globalThis.__thinpack.core.unrefOpPromise(pending);
           }
         },
         pause() {
           paused = true;
           flowing = false;
-          if (pending !== null) Deno.core.unrefOpPromise(pending);
+          if (pending !== null) globalThis.__thinpack.core.unrefOpPromise(pending);
           return this;
         },
         resume() {
           paused = false;
           flowing = true;
-          if (pending !== null) Deno.core.refOpPromise(pending);
+          if (pending !== null) globalThis.__thinpack.core.refOpPromise(pending);
           drain();
           more();
           return this;
@@ -760,14 +760,14 @@
   // reason (an own `stack`) reaches `uncaughtException`. Node wraps any other reason in
   // `UnhandledPromiseRejection` with an engine-side rendering that runs no user code.
   // That wrapper is out of reach here, so such a reason keeps the runtime's report.
-  Deno.core.setUnhandledPromiseRejectionHandler((promise, reason) => {
+  globalThis.__thinpack.core.setUnhandledPromiseRejectionHandler((promise, reason) => {
     let handled;
     try {
       handled = process.emit("unhandledRejection", reason, promise);
     } catch (error) {
       // Node reports a throwing rejection listener as an uncaught exception.
       if (!process._fatalException(error, false)) {
-        Deno.core.reportUnhandledException(error);
+        globalThis.__thinpack.core.reportUnhandledException(error);
       }
       return true;
     }
@@ -778,14 +778,14 @@
     }
     return process._fatalException(reason, true);
   });
-  Deno.core.setHandledPromiseRejectionHandler((promise) => {
+  globalThis.__thinpack.core.setHandledPromiseRejectionHandler((promise) => {
     process.emit("rejectionHandled", promise);
   });
   // A throwing timer, immediate, tick or microtask callback reaches the same
   // listeners before the core's fatal report.
-  Deno.core.setReportExceptionCallback((error) => {
+  globalThis.__thinpack.core.setReportExceptionCallback((error) => {
     if (!process._fatalException(error, false)) {
-      Deno.core.reportUnhandledException(error);
+      globalThis.__thinpack.core.reportUnhandledException(error);
     }
   });
   // Compat marker, only present when the build includes `node:crypto`: the value
@@ -816,10 +816,5 @@
     if (exitCode !== undefined) {
       ops.op_process_exit(exitCode | 0);
     }
-  });
-  Object.defineProperty(Deno, "args", {
-    value: process.argv.slice(2),
-    configurable: true,
-    writable: true,
   });
 })();

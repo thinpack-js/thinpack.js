@@ -8,10 +8,12 @@
 #![cfg(not(feature = "backend-jsc"))]
 
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use deno_core::{Extension, JsRuntime, OpDecl, RuntimeOptions, op2};
+use deno_core::{Extension, NoopModuleLoader, OpDecl, op2};
+use thinpack_core::{BuiltinSources, Runtime};
 
 // Both tests below drive the same process-global mailbox and counters, so they
 // must not overlap; cargo runs tests in one binary on parallel threads.
@@ -56,13 +58,10 @@ fn mailbox_extension() -> Extension {
     }
 }
 
-fn runtime() -> JsRuntime {
-    JsRuntime::try_new(RuntimeOptions {
-        extensions: vec![mailbox_extension()],
-        shared_array_buffer_store: Some(thinpack_core::worker::shared_array_buffer_store()),
-        ..Default::default()
-    })
-    .unwrap()
+fn runtime() -> Runtime {
+    let mut extensions = vec![mailbox_extension()];
+    let builtins = BuiltinSources::collect(&mut extensions).unwrap();
+    Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).unwrap()
 }
 
 #[test]
@@ -75,7 +74,7 @@ fn shared_array_buffer_travels_through_serialize() {
         "send",
         "const sab = new SharedArrayBuffer(8);
          Atomics.store(new Int32Array(sab), 0, 7);
-         Deno.core.ops.op_mailbox_send(Deno.core.serialize({ sab }));"
+         globalThis.__thinpack.core.ops.op_mailbox_send(globalThis.__thinpack.core.serialize({ sab }));"
             .to_owned(),
     )
     .unwrap();
@@ -83,9 +82,9 @@ fn shared_array_buffer_travels_through_serialize() {
     worker
         .execute_script(
             "receive",
-            "const { sab } = Deno.core.deserialize(Deno.core.ops.op_mailbox_take());
+            "const { sab } = globalThis.__thinpack.core.deserialize(globalThis.__thinpack.core.ops.op_mailbox_take());
              const view = new Int32Array(sab);
-             Deno.core.ops.op_record(Atomics.load(view, 0));
+             globalThis.__thinpack.core.ops.op_record(Atomics.load(view, 0));
              Atomics.store(view, 0, 9);"
                 .to_owned(),
         )
@@ -99,7 +98,8 @@ fn shared_array_buffer_travels_through_serialize() {
 
     main.execute_script(
         "observe",
-        "Deno.core.ops.op_record(Atomics.load(new Int32Array(sab), 0));".to_owned(),
+        "globalThis.__thinpack.core.ops.op_record(Atomics.load(new Int32Array(sab), 0));"
+            .to_owned(),
     )
     .unwrap();
     assert_eq!(
@@ -119,15 +119,15 @@ fn atomics_wait_is_woken_across_isolates() {
                 .execute_script(
                     "receive",
                     "(function() {
-                       const received = Deno.core.ops.op_mailbox_take();
+                       const received = globalThis.__thinpack.core.ops.op_mailbox_take();
                        if (received.length === 0) {
-                         Deno.core.ops.op_record(0);
+                         globalThis.__thinpack.core.ops.op_record(0);
                        } else {
-                         const { sab } = Deno.core.deserialize(received);
+                         const { sab } = globalThis.__thinpack.core.deserialize(received);
                          const view = new Int32Array(sab);
                          Atomics.store(view, 0, 1);
                          Atomics.notify(view, 0, 1);
-                         Deno.core.ops.op_deliver(1);
+                         globalThis.__thinpack.core.ops.op_deliver(1);
                        }
                      })();"
                         .to_owned(),
@@ -144,10 +144,10 @@ fn atomics_wait_is_woken_across_isolates() {
     main.execute_script(
         "wait",
         "const sab = new SharedArrayBuffer(8);
-         Deno.core.ops.op_mailbox_send(Deno.core.serialize({ sab }));
+         globalThis.__thinpack.core.ops.op_mailbox_send(globalThis.__thinpack.core.serialize({ sab }));
          const view = new Int32Array(sab);
          const status = Atomics.wait(view, 0, 0, 5000);
-         Deno.core.ops.op_record(
+         globalThis.__thinpack.core.ops.op_record(
            Atomics.load(view, 0) === 1 && (status === 'ok' || status === 'not-equal') ? 42 : 0
          );"
         .to_owned(),
