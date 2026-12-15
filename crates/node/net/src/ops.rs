@@ -2,7 +2,6 @@
 // still have to be async.
 #![expect(
     clippy::unused_async,
-    clippy::unused_async_trait_impl,
     reason = "`op2(async(lazy))` rejects a non-async op fn"
 )]
 
@@ -17,8 +16,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use deno_core::{OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 #[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 #[cfg(windows)]
@@ -379,7 +377,7 @@ fn insert_connection(state: &NetState, stream: Transport) -> u32 {
     reason = "`io::Error` is a `map_err` sink: taking a reference would only force a closure at every call site"
 )]
 fn io_error(error: io::Error) -> JsErrorBox {
-    let errno = deno_core::uv_compat::io_error_to_uv(&error);
+    let errno = thinpack_core::uv::io_error_to_uv(&error);
     JsErrorBox::new("Error", errno.to_string())
 }
 

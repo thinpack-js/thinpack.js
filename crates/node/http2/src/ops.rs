@@ -6,19 +6,18 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
-use deno_core::convert::ByteString;
-use deno_core::{OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
 use h2::client::{self, SendRequest};
 use h2::server::{Connection as ServerConnection, SendResponse};
 use h2::{PingPong, Reason, RecvStream, SendStream};
 use http::{HeaderMap, Request, Response, Version};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::events::{
-    Headers, ListenerInfo, SessionEvent, SessionInfo, StreamEvent, header_entries, request_entries,
+    ByteString, Headers, ListenerInfo, SessionEvent, SessionInfo, StreamEvent, header_entries,
+    request_entries,
 };
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -413,7 +412,7 @@ fn observe_frames(
             let event = SessionEvent::Goaway {
                 code,
                 last_stream_id: last,
-                opaque: (!debug.is_empty()).then(|| debug.to_vec().into()).into(),
+                opaque: (!debug.is_empty()).then(|| debug.to_vec().into()),
             };
             if let Some(sender) = observer.lock().expect("http2 goaway observer").as_ref() {
                 let _ = sender.send(event);
@@ -465,7 +464,7 @@ where
 fn op_http2_request(
     state: &OpState,
     session_id: u32,
-    #[scoped] headers: Headers,
+    #[serde] headers: Headers,
     end_stream: bool,
 ) -> Result<u32, JsErrorBox> {
     let state = state.borrow::<Arc<Http2State>>();
@@ -612,7 +611,7 @@ async fn op_http2_write(
 async fn op_http2_respond(
     state: Rc<RefCell<OpState>>,
     stream_id: u32,
-    #[scoped] headers: Headers,
+    #[serde] headers: Headers,
     end_stream: bool,
 ) -> Result<(), JsErrorBox> {
     let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
@@ -640,7 +639,7 @@ async fn op_http2_respond(
 async fn op_http2_send_trailers(
     state: Rc<RefCell<OpState>>,
     stream_id: u32,
-    #[scoped] headers: Headers,
+    #[serde] headers: Headers,
 ) -> Result<(), JsErrorBox> {
     let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
     let stream = stream_of(&state, stream_id)?;
@@ -657,6 +656,7 @@ async fn op_http2_send_trailers(
 }
 
 #[op2(async(lazy), fast)]
+#[serde]
 async fn op_http2_next_event(
     state: Rc<RefCell<OpState>>,
     stream_id: u32,
@@ -707,6 +707,7 @@ fn op_http2_close_session(state: &OpState, session_id: u32) {
 }
 
 #[op2]
+#[serde]
 fn op_http2_session_info(
     state: &OpState,
     session_id: u32,
@@ -790,6 +791,7 @@ fn register_listener(
 }
 
 #[op2(async(lazy), fast)]
+#[serde]
 async fn op_http2_listen(
     state: Rc<RefCell<OpState>>,
     #[string] host: String,
@@ -803,6 +805,7 @@ async fn op_http2_listen(
 }
 
 #[op2(async(lazy), fast)]
+#[serde]
 async fn op_http2_listen_secure(
     state: Rc<RefCell<OpState>>,
     #[string] host: String,
@@ -1017,6 +1020,7 @@ async fn accept_requests<S>(
 }
 
 #[op2(async(lazy), fast)]
+#[serde]
 async fn op_http2_session_event(
     state: Rc<RefCell<OpState>>,
     session_id: u32,

@@ -7,10 +7,10 @@ license.workspace = true
 
 [dependencies]
 thinpack-js.workspace = true
-deno_core.workspace = true
+thinpack-engine.workspace = true
+thinpack-ops.workspace = true
 thinpack-core = { workspace = true }
-deno_error.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "sync"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "2"

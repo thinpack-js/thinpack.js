@@ -7,10 +7,10 @@ license.workspace = true
 
 [dependencies]
 thinpack-js.workspace = true
-deno_core.workspace = true
+thinpack-engine.workspace = true
+thinpack-ops.workspace = true
 thinpack-core = { workspace = true }
-deno_error.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "sync"] }
 socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
