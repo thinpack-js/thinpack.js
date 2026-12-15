@@ -14,7 +14,7 @@ use rquickjs::function::Opt;
 use rquickjs::promise::PromiseHookType;
 use rquickjs::{Array, Ctx, Exception, Filter, Function, Object, Persistent, Runtime, Value, qjs};
 
-use crate::ModuleStore;
+use crate::{ModuleStore, RegisteredModules};
 
 const CORE_FACADE: &str = r#"
 (() => {
@@ -551,6 +551,8 @@ const CORE_FACADE: &str = r#"
   });
   hidden(core, "evalContext", (source, specifier) =>
     engineCore.coreEvalContext(source, specifier));
+  hidden(core, "requireEsm", (specifier) =>
+    engineCore.coreRequireEsm(String(specifier)));
   hidden(core, "loadExtScript", (specifier) => {
     const key = String(specifier);
     if (loadedScripts.has(key)) return loadedScripts.get(key);
@@ -780,7 +782,7 @@ pub(crate) fn install_promise_hook(runtime: &Runtime, state: Rc<RefCell<PromiseH
 
 pub(crate) fn install_core_facade<'js>(
     ctx: &Ctx<'js>,
-    modules: &Rc<RefCell<ModuleStore>>,
+    registered: &RegisteredModules,
     callbacks: &Rc<RefCell<crate::host::CallbackTable>>,
     realms: &Rc<RefCell<RealmTable>>,
     runtime: &Runtime,
@@ -788,9 +790,13 @@ pub(crate) fn install_core_facade<'js>(
 ) -> rquickjs::Result<()> {
     let helpers: Object<'js> = ctx.globals().get("__engineCore")?;
     helpers.set("coreEvalContext", eval_context_function(ctx)?)?;
+    helpers.set("coreRequireEsm", require_esm_function(ctx, registered)?)?;
     helpers.set("coreGetPromiseDetails", promise_details_function(ctx)?)?;
     helpers.set("coreMemoryUsage", memory_usage_function(ctx)?)?;
-    helpers.set("coreLoadExtScript", load_ext_script_function(ctx, modules)?)?;
+    helpers.set(
+        "coreLoadExtScript",
+        load_ext_script_function(ctx, registered.modules())?,
+    )?;
     helpers.set(
         "coreReportUnhandledException",
         report_unhandled_exception_function(ctx)?,
@@ -820,6 +826,26 @@ pub(crate) fn install_core_facade<'js>(
     crate::structured_clone::install_helpers(ctx, &helpers)?;
     ctx.eval::<(), _>(CORE_FACADE)?;
     Ok(())
+}
+
+fn require_esm_function<'js>(
+    ctx: &Ctx<'js>,
+    registered: &RegisteredModules,
+) -> rquickjs::Result<Function<'js>> {
+    let registered = registered.clone();
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>, specifier: Value<'js>| -> rquickjs::Result<Value<'js>> {
+            let Some(specifier) = specifier.as_string() else {
+                return Err(Exception::throw_type(
+                    &call_ctx,
+                    "requireEsm expects a string specifier",
+                ));
+            };
+            let specifier = specifier.to_string()?;
+            registered.require_esm(&call_ctx, &specifier)
+        },
+    )
 }
 
 fn eval_context_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {

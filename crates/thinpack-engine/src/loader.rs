@@ -82,8 +82,9 @@ impl ResolvedModule {
 ///
 /// Loader failures become thrown JavaScript exceptions during module resolution or
 /// loading, and module evaluation records them as [`crate::ModuleStatus::Rejected`].
-/// `name`, `message`, `code` and `stack` are preserved on the JavaScript exception
-/// when the backend can construct one.
+/// `name`, `message`, `code`, `stack` and additional string properties such as
+/// `url` are preserved on the JavaScript exception when the backend can construct
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleError {
     /// Exception class or constructor name, such as `TypeError`.
@@ -94,6 +95,8 @@ pub struct ModuleError {
     pub code: Option<String>,
     /// Optional pre-formatted stack trace.
     pub stack: Option<String>,
+    /// Additional string-valued properties carried by the exception, such as `url`.
+    pub properties: Vec<(String, String)>,
 }
 
 impl ModuleError {
@@ -105,6 +108,7 @@ impl ModuleError {
             message: message.into(),
             code: None,
             stack: None,
+            properties: Vec::new(),
         }
     }
 
@@ -127,6 +131,33 @@ impl ModuleError {
         self.stack = Some(stack.into());
         self
     }
+
+    /// Attaches an additional string-valued exception property.
+    #[must_use]
+    pub fn with_property(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.properties.push((name.into(), value.into()));
+        self
+    }
+
+    /// Attaches additional string-valued exception properties.
+    #[must_use]
+    pub fn with_properties(
+        mut self,
+        properties: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.properties.extend(properties);
+        self
+    }
+
+    /// Looks up the last value assigned to `name`, if present.
+    #[must_use]
+    pub fn property(&self, name: &str) -> Option<&str> {
+        self.properties
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 impl fmt::Display for ModuleError {
@@ -147,10 +178,11 @@ impl std::error::Error for ModuleError {}
 impl From<ModuleError> for ExceptionInfo {
     fn from(error: ModuleError) -> Self {
         let info = Self::new(error.name, error.message, error.stack);
-        match error.code {
+        let info = match error.code {
             Some(code) => info.with_code(code),
             None => info,
-        }
+        };
+        info.with_properties(error.properties)
     }
 }
 
@@ -188,10 +220,39 @@ pub trait ModuleLoader {
         host: &dyn ModuleHost,
     ) -> Result<ResolvedModule, ModuleError>;
 
+    /// Resolves `specifier` with import attributes such as `with { type: "json" }`.
+    ///
+    /// Loaders that do not inspect import attributes can keep implementing only
+    /// [`resolve`](Self::resolve); this default forwards to it with the attributes
+    /// ignored.
+    ///
+    /// # Errors
+    /// Returns a [`ModuleError`] when resolution fails; it is thrown as a
+    /// JavaScript exception during resolution.
+    fn resolve_with_attributes(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        _attributes: &[(String, String)],
+        host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        self.resolve(specifier, referrer, host)
+    }
+
     /// Loads the module source for an already resolved `specifier`.
     ///
     /// # Errors
     /// Returns a [`ModuleError`] when loading fails; it is thrown as a
     /// JavaScript exception during loading.
     fn load(&self, specifier: &str, host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError>;
+
+    /// Notifies the loader that synchronous `require(esm)` evaluation is starting.
+    ///
+    /// Backends call this before resolving, loading and evaluating a module for
+    /// `require(esm)` so loaders can bypass asynchronous loader hooks. Calls nest;
+    /// each call is paired with [`end_sync_require`](Self::end_sync_require).
+    fn begin_sync_require(&self) {}
+
+    /// Notifies the loader that synchronous `require(esm)` evaluation ended.
+    fn end_sync_require(&self) {}
 }

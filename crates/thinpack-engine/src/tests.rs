@@ -850,3 +850,20 @@ fn carries_value_and_error_variants() {
     let result = core.invoke(echo, vec![]).expect("error");
     assert_eq!(result, OpOutcome::Value(error));
 }
+
+#[test]
+fn module_error_properties_convert_to_exception_info() {
+    use crate::ExceptionInfo;
+    let error = crate::ModuleError::new("RangeError", "module boom")
+        .with_code("ERR_MODULE_BOOM")
+        .with_stack("at module.js:1:1")
+        .with_property("url", "file:///module.js");
+    let info = ExceptionInfo::from(error.clone());
+    assert_eq!(info.name, "RangeError");
+    assert_eq!(info.message, "module boom");
+    assert_eq!(info.code.as_deref(), Some("ERR_MODULE_BOOM"));
+    assert_eq!(info.stack.as_deref(), Some("at module.js:1:1"));
+    assert_eq!(info.property("code"), Some("ERR_MODULE_BOOM"));
+    assert_eq!(info.property("url"), Some("file:///module.js"));
+    assert_eq!(error.property("url"), Some("file:///module.js"));
+}

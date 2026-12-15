@@ -9,21 +9,20 @@
 //! `module.registerHooks` deliberately does not come here. Those hooks are synchronous
 //! and share the app's isolate, as in Node.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use deno_core::error::{CoreError, CoreErrorKind};
-use deno_core::{Extension, JsRuntime, ModuleSpecifier, PollEventLoopOptions, v8};
-use deno_error::JsErrorClass;
-use thinpack_core::{Assets, BuiltinSources, IsMainIsolate, Runtime};
+use thinpack_core::{Assets, BuiltinSources, IsMainIsolate, Runtime, js_string_literal};
+use thinpack_engine::{CoreError, EngineError, Extension, OpValue, Turn};
+use thinpack_ops::OpState;
 
 use crate::EsmLoader;
 use crate::error::HookError;
 
 /// The pieces a hook isolate needs. The runtime is built on the hook thread because a
-/// `JsRuntime` belongs to the thread that created it.
+/// runtime belongs to the thread that created it.
 pub struct HookRuntimeParts {
     pub extensions: Vec<Extension>,
     pub builtins: BuiltinSources,
@@ -241,10 +240,7 @@ fn ensure_runtime<'a>(
 }
 
 struct HookRuntime {
-    add: v8::Global<v8::Function>,
-    resolve: v8::Global<v8::Function>,
-    load: v8::Global<v8::Function>,
-    js: JsRuntime,
+    runtime: Runtime,
     tokio: tokio::runtime::Runtime,
 }
 
@@ -259,59 +255,62 @@ impl HookRuntime {
                     format!("cannot start the ESM loader hook event loop: {error}"),
                 )
             })?;
-        let mut js = tokio
-            .block_on(async {
-                let HookRuntimeParts {
-                    extensions,
-                    builtins,
-                    assets,
-                    loader,
-                } = parts;
-                Runtime::with_state_init(extensions, builtins, loader.clone(), move |state| {
-                    state.put(assets);
-                    state.put(IsMainIsolate(false));
-                    state.put(loader);
-                })
-            })
-            .map_err(|error| HookError::new("Error", error.to_string()))?
-            .into_inner();
-        let add = global_function(&mut js, "add")?;
-        let resolve = global_function(&mut js, "resolve")?;
-        let load = global_function(&mut js, "load")?;
-        Ok(Self {
-            add,
-            resolve,
-            load,
-            js,
-            tokio,
-        })
+        let HookRuntimeParts {
+            extensions,
+            builtins,
+            assets,
+            loader,
+        } = parts;
+        let mut runtime = Runtime::with_state_init(
+            extensions,
+            builtins,
+            loader.clone(),
+            move |state: &mut OpState| {
+                state.put(assets);
+                state.put(IsMainIsolate(false));
+                state.put(loader);
+            },
+        )
+        .map_err(|error| HookError::new("Error", error.to_string()))?;
+        runtime
+            .core_mut()
+            .execute_script(
+                "<thinpack:esm-hooks-check>",
+                r#"
+(() => {
+  const bridge = globalThis.__thinpack_hook_runtime__;
+  for (const name of ["add", "resolve", "load", "describe", "fromHex"]) {
+    if (bridge === undefined || typeof bridge[name] !== "function") {
+      throw new Error(`the ESM loader hook bridge has no ${name} function`);
+    }
+  }
+})();
+"#,
+            )
+            .map_err(|error| core_hook_error(&error))?;
+        Ok(Self { runtime, tokio })
     }
 
     fn register(&mut self, url: &str, data: &[u8]) -> Result<(), HookError> {
-        let specifier = ModuleSpecifier::parse(url)
-            .map_err(|error| HookError::new("Error", error.to_string()))?;
-        let Self { js, tokio, add, .. } = self;
-        let reply = tokio
-            .block_on(async {
-                let module = js.load_side_es_module(&specifier).await?;
-                let evaluation = js.mod_evaluate(module);
-                js.run_event_loop(PollEventLoopOptions::default()).await?;
-                evaluation.await?;
-                let namespace = js.get_module_namespace(module)?;
-                let (namespace, data) = {
-                    deno_core::scope!(scope, js);
-                    let namespace: v8::Local<'_, v8::Value> =
-                        v8::Local::<v8::Object>::new(scope, namespace).into();
-                    let namespace = v8::Global::new(scope, namespace);
-                    (namespace, blob(scope, data))
-                };
-                let args = vec![namespace, data];
-                let call = js.call_with_args(add, &args);
-                js.with_event_loop_promise(call, PollEventLoopOptions::default())
-                    .await
-            })
-            .map_err(|error| core_error(&error))?;
-        let reply = take_string(js, reply);
+        let _ = url::Url::parse(url).map_err(|error| HookError::new("Error", error.to_string()))?;
+        let url = js_string_literal(url);
+        let data = js_string_literal(&hex_encode(data));
+        let script = format!(
+            r"(async () => {{
+  let reply;
+  try {{
+    const namespace = await import({url});
+    reply = await globalThis.__thinpack_hook_runtime__.add(
+      namespace,
+      globalThis.__thinpack_hook_runtime__.fromHex({data}),
+    );
+  }} catch (error) {{
+    reply = globalThis.__thinpack_hook_runtime__.describe(error);
+  }}
+  globalThis.__thinpack_hook_reply__ = reply;
+}})();"
+        );
+        let reply = self.run_script("<thinpack:esm-hooks-register>", &script)?;
         if reply == "ok" {
             Ok(())
         } else {
@@ -326,8 +325,7 @@ impl HookRuntime {
         attributes: &str,
         conditions: &str,
     ) -> Result<String, HookError> {
-        let function = self.resolve.clone();
-        let reply = self.request(&function, &[specifier, parent, attributes, conditions])?;
+        let reply = self.request("resolve", &[specifier, parent, attributes, conditions])?;
         decode_reply(&reply)
     }
 
@@ -338,78 +336,97 @@ impl HookRuntime {
         attributes: &str,
         conditions: &str,
     ) -> Result<(String, String), HookError> {
-        let function = self.load.clone();
-        let reply = self.request(&function, &[url, format, attributes, conditions])?;
+        let reply = self.request("load", &[url, format, attributes, conditions])?;
         decode_load(&reply)
     }
 
-    fn request(
-        &mut self,
-        function: &v8::Global<v8::Function>,
-        args: &[&str],
-    ) -> Result<String, HookError> {
-        let Self { js, tokio, .. } = self;
-        let args = {
-            deno_core::scope!(scope, js);
-            args.iter()
-                .map(|argument| {
-                    let argument: v8::Local<'_, v8::Value> = v8::String::new(scope, argument)
-                        .expect("a Rust string is valid UTF-16")
-                        .into();
-                    v8::Global::new(scope, argument)
-                })
-                .collect::<Vec<_>>()
-        };
-        let reply = tokio
-            .block_on(async {
-                let call = js.call_with_args(function, &args);
-                js.with_event_loop_promise(call, PollEventLoopOptions::default())
-                    .await
-            })
-            .map_err(|error| core_error(&error))?;
-        Ok(take_string(js, reply))
+    fn request(&mut self, method: &str, args: &[&str]) -> Result<String, HookError> {
+        let method = js_string_literal(method);
+        let arguments = args
+            .iter()
+            .map(|argument| js_string_literal(argument))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let script = format!(
+            r"(async () => {{
+  let reply;
+  try {{
+    reply = await globalThis.__thinpack_hook_runtime__[{method}]({arguments});
+  }} catch (error) {{
+    reply = globalThis.__thinpack_hook_runtime__.describe(error);
+  }}
+  globalThis.__thinpack_hook_reply__ = reply;
+}})();"
+        );
+        self.run_script("<thinpack:esm-hooks-request>", &script)
     }
-}
 
-fn global_function(js: &mut JsRuntime, name: &str) -> Result<v8::Global<v8::Function>, HookError> {
-    let value = js
-        .execute_script(
-            "<thinpack:esm-hooks>",
-            format!("__thinpack_hook_runtime__.{name}"),
-        )
-        .map_err(|error| js_error(&error))?;
-    deno_core::scope!(scope, js);
-    let value = v8::Local::new(scope, value);
-    let function = v8::Local::<v8::Function>::try_from(value).map_err(|_| {
-        HookError::new(
-            "Error",
-            format!("the ESM loader hook bridge has no {name} function"),
-        )
-    })?;
-    Ok(v8::Global::new(scope, function))
-}
+    fn run_script(&mut self, name: &str, script: &str) -> Result<String, HookError> {
+        self.runtime
+            .core_mut()
+            .execute_script(name, script)
+            .map_err(|error| core_hook_error(&error))?;
+        self.drive()?;
+        self.read_reply()
+    }
 
-fn take_string(js: &mut JsRuntime, value: v8::Global<v8::Value>) -> String {
-    deno_core::scope!(scope, js);
-    v8::Local::new(scope, value).to_rust_string_lossy(scope)
-}
+    fn drive(&mut self) -> Result<(), HookError> {
+        let Self { runtime, tokio } = self;
+        tokio.block_on(async {
+            loop {
+                match runtime.core_mut().turn().await {
+                    Ok(Turn::Work) => tokio::task::yield_now().await,
+                    Ok(Turn::Idle) => {
+                        let rejections = runtime
+                            .core_mut()
+                            .unhandled_rejections()
+                            .map_err(|error| core_hook_error(&error))?;
+                        if let Some(exception) = rejections.into_iter().next() {
+                            return Err(HookError::from_exception(&exception));
+                        }
+                        return Ok(());
+                    }
+                    Ok(Turn::Exit(code)) => {
+                        return Err(HookError::new(
+                            "Error",
+                            format!("the ESM loader hook event loop exited with code {code}"),
+                        ));
+                    }
+                    Err(error) => return Err(core_hook_error(&error)),
+                }
+            }
+        })
+    }
 
-fn blob(scope: &v8::PinScope<'_, '_>, bytes: &[u8]) -> v8::Global<v8::Value> {
-    let buffer = v8::ArrayBuffer::new(scope, bytes.len());
-    if !bytes.is_empty() {
-        let data = buffer
-            .data()
-            .expect("a fresh ArrayBuffer has a backing store");
-        // SAFETY: the buffer was just allocated with `bytes.len()` bytes and no other
-        // handle aliases its backing store yet.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.as_ptr().cast::<u8>(), bytes.len());
+    fn read_reply(&mut self) -> Result<String, HookError> {
+        let value = self
+            .runtime
+            .core_mut()
+            .evaluate_named(
+                "<thinpack:esm-hooks-reply>",
+                "globalThis.__thinpack_hook_reply__",
+            )
+            .map_err(|error| core_hook_error(&error))?;
+        match value {
+            OpValue::Text(text) => Ok(text),
+            _ => Err(bridge_failure()),
         }
     }
-    let view = v8::Uint8Array::new(scope, buffer, 0, bytes.len())
-        .expect("the view is in bounds of the buffer");
-    let view: v8::Local<'_, v8::Value> = view.into();
-    v8::Global::new(scope, view)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+fn core_hook_error<E: EngineError>(error: &CoreError<E>) -> HookError {
+    error.exception().map_or_else(
+        || HookError::new("Error", error.to_string()),
+        HookError::from_exception,
+    )
 }
 
 fn decode_reply(reply: &str) -> Result<String, HookError> {
@@ -450,33 +467,5 @@ fn describe_reply(reply: &str) -> HookError {
         message: message.to_owned(),
         code: (!code.is_empty()).then(|| code.to_owned()),
         stack: (!stack.is_empty()).then(|| stack.to_owned()),
-    }
-}
-
-fn core_error(error: &CoreError) -> HookError {
-    match error.0.as_ref() {
-        CoreErrorKind::Js(error) => js_error(error),
-        _ => HookError::new("Error", error.to_string()),
-    }
-}
-
-fn js_error(error: &deno_core::error::JsError) -> HookError {
-    let code = error
-        .additional_properties
-        .iter()
-        .find(|(key, _)| key == "code")
-        .map(|(_, value)| value.clone());
-    HookError {
-        class: error
-            .name
-            .clone()
-            .unwrap_or_else(|| JsErrorClass::get_class(error).into_owned()),
-        message: error
-            .message
-            .clone()
-            .filter(|message| !message.is_empty())
-            .unwrap_or_else(|| error.exception_message.clone()),
-        code,
-        stack: error.stack.clone(),
     }
 }

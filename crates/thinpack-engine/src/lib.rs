@@ -18,12 +18,14 @@
 //!   resolution or loading during that call fails with a [`ModuleError`].
 //! - [`ModuleFormat::JavaScript`] compiles ECMAScript module source;
 //!   [`ModuleFormat::Json`] exposes a JSON document as a default export and reports
-//!   parse failures during evaluation. Import attributes are accepted but not validated
-//!   or forwarded to the loader.
+//!   parse failures during evaluation. Import attributes are forwarded to
+//!   [`ModuleLoader::resolve_with_attributes`] (whose default ignores them), and
+//!   backends notify loaders around synchronous `require(esm)` evaluation through
+//!   [`ModuleLoader::begin_sync_require`]/[`ModuleLoader::end_sync_require`].
 //! - Loader failures become thrown JavaScript exceptions preserving the
-//!   [`ModuleError`] name, message, `code` and `stack`. Install the loader before
-//!   evaluating modules; replacing it affects later resolutions/loads and leaves
-//!   already registered or loaded sources untouched.
+//!   [`ModuleError`] name, message, `code`, `stack` and additional string properties.
+//!   Install the loader before evaluating modules; replacing it affects later
+//!   resolutions/loads and leaves already registered or loaded sources untouched.
 //! - [`RuntimeCore::evaluate_host_module`] evaluates an entry specifier resolved by the
 //!   installed loader, while [`RuntimeCore::evaluate_module`] continues to require a
 //!   specifier present in the core registry.

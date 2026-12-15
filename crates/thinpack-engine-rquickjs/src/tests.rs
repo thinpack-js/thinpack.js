@@ -1975,3 +1975,193 @@ fn core_shared_array_buffer_from_source_shared_interoperates() {
         OpValue::Number(9.0)
     );
 }
+
+struct SingleModuleLoader(&'static str, &'static str);
+
+impl ModuleLoader for SingleModuleLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        Ok(ResolvedModule::new(specifier))
+    }
+
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        if specifier == self.0 {
+            Ok(ModuleSource::javascript(self.1))
+        } else {
+            Err(ModuleError::generic(format!(
+                "unknown module `{specifier}`"
+            )))
+        }
+    }
+}
+
+#[tokio::test]
+async fn converting_object_results_does_not_leave_a_pending_exception() {
+    let mut core = test_core(Extension::new("conversion"));
+    assert_eq!(
+        core.evaluate("new Uint8Array([1, 2, 3])")
+            .expect("typed array result"),
+        OpValue::Bytes(vec![1, 2, 3])
+    );
+    assert_eq!(
+        core.evaluate("({ value: 7 })").expect("object result"),
+        OpValue::Object(vec![("value".to_owned(), OpValue::Number(7.0))])
+    );
+    core.set_module_loader(Rc::new(SingleModuleLoader(
+        "file:///virtual/imported.js",
+        "export default 42;",
+    )))
+    .expect("install loader");
+    core.evaluate(
+        r"
+        globalThis.__pendingImport = undefined;
+        import('file:///virtual/imported.js').then((module) => {
+          globalThis.__pendingImport = module.default;
+        });
+        0;
+        ",
+    )
+    .expect("start dynamic import");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("globalThis.__pendingImport")
+            .expect("observe import result"),
+        OpValue::Number(42.0)
+    );
+}
+
+struct AttributeLoader {
+    attributes: Rc<RefCell<Vec<(String, String)>>>,
+}
+
+impl ModuleLoader for AttributeLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        Ok(ResolvedModule::new(specifier))
+    }
+
+    fn resolve_with_attributes(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        attributes: &[(String, String)],
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        self.attributes
+            .borrow_mut()
+            .extend(attributes.iter().cloned());
+        Ok(ResolvedModule::new(specifier))
+    }
+
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        if specifier == "file:///attrs/data.json" {
+            Ok(ModuleSource::json("{\"value\":7}"))
+        } else {
+            Err(ModuleError::generic(format!(
+                "unknown module `{specifier}`"
+            )))
+        }
+    }
+}
+
+#[test]
+fn forwards_import_attributes_to_the_host_loader() {
+    let attributes = Rc::new(RefCell::new(Vec::new()));
+    let mut core = test_core(Extension::new("attrs"));
+    core.set_module_loader(Rc::new(AttributeLoader {
+        attributes: Rc::clone(&attributes),
+    }))
+    .expect("install loader");
+    let main = core
+        .register_module(
+            "file:///attrs/main.js",
+            r#"
+            import data from "file:///attrs/data.json" with { type: "json" };
+            globalThis.attrValue = data.value;
+            export default data.value;
+            "#,
+        )
+        .expect("register main");
+    core.evaluate_module("file:///attrs/main.js")
+        .expect("evaluate main");
+    assert_eq!(
+        core.module_status(main).expect("main status"),
+        ModuleStatus::Evaluated
+    );
+    assert_eq!(
+        core.evaluate("globalThis.attrValue")
+            .expect("observe attribute module"),
+        OpValue::Number(7.0)
+    );
+    assert_eq!(
+        *attributes.borrow(),
+        vec![("type".to_owned(), "json".to_owned())]
+    );
+}
+
+struct PropertyErrorLoader;
+
+impl ModuleLoader for PropertyErrorLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        Err(
+            ModuleError::new("TypeError", format!("cannot resolve `{specifier}`"))
+                .with_code("ERR_MODULE_NOT_FOUND")
+                .with_property("url", "file:///missing.js")
+                .with_property("detail", "extra"),
+        )
+    }
+
+    fn load(&self, _specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        Ok(ModuleSource::javascript(""))
+    }
+}
+
+#[tokio::test]
+async fn module_error_properties_reach_exceptions_and_rejections() {
+    let mut core = test_core(Extension::new("module-errors"));
+    core.set_module_loader(Rc::new(PropertyErrorLoader))
+        .expect("install loader");
+    let id = core
+        .evaluate_host_module("missing.js")
+        .expect("host evaluation");
+    match core.module_status(id).expect("status") {
+        ModuleStatus::Rejected(exception) => {
+            assert_eq!(exception.name, "TypeError");
+            assert_eq!(exception.message, "cannot resolve `missing.js`");
+            assert_eq!(exception.code.as_deref(), Some("ERR_MODULE_NOT_FOUND"));
+            assert_eq!(exception.property("url"), Some("file:///missing.js"));
+            assert_eq!(exception.property("detail"), Some("extra"));
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
+    core.evaluate(
+        r"
+        globalThis.__moduleError = undefined;
+        import('dynamic-missing.js').catch((error) => {
+          globalThis.__moduleError = [
+            error.name, error.message, error.code, error.url, error.detail,
+          ].join('|');
+        });
+        0;
+        ",
+    )
+    .expect("start dynamic import failure");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__moduleError"),
+        "TypeError|cannot resolve `dynamic-missing.js`|ERR_MODULE_NOT_FOUND|file:///missing.js|extra"
+    );
+}

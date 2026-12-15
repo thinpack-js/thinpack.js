@@ -1,0 +1,269 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::{Main, ModuleFs, esm_loader, init, run};
+use thinpack_core::{BuiltinSources, Runtime, file_url, js_string_literal};
+
+struct FixtureDir(PathBuf);
+
+impl Drop for FixtureDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture(name: &str) -> FixtureDir {
+    let directory = std::env::temp_dir().join(format!(
+        "thinpack-require-esm-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).expect("create a fixture directory");
+    FixtureDir(directory)
+}
+
+fn write(directory: &FixtureDir, name: &str, source: &str) -> PathBuf {
+    let path = directory.0.join(name);
+    fs::write(&path, source).expect("write fixture module");
+    path
+}
+
+fn runtime() -> Runtime {
+    let module_fs = ModuleFs::Host;
+    let main = Main::Eval(String::new());
+    let mut extensions = vec![init(main, module_fs.clone())];
+    let builtins = BuiltinSources::collect(&mut extensions).expect("collect builtin sources");
+    let loader = esm_loader(module_fs, builtins.clone());
+    let mut runtime = Runtime::new(extensions, builtins, loader).expect("start QuickJS");
+    run(&mut runtime).expect("install the eval entry's require");
+    runtime
+}
+
+fn path_literal(path: &Path) -> String {
+    js_string_literal(path.to_str().expect("UTF-8 fixture path"))
+}
+
+#[test]
+fn require_esm_returns_namespace_and_shares_cache_with_dynamic_import() {
+    let directory = fixture("cache");
+    let dependency = write(
+        &directory,
+        "dependency.mjs",
+        "globalThis.__esmEvals = (globalThis.__esmEvals || 0) + 1;\n\
+         export const value = 7;\n",
+    );
+    let path = path_literal(&dependency);
+    let url = js_string_literal(file_url(&dependency).expect("file URL").as_str());
+    let mut runtime = runtime();
+    runtime
+        .execute_script(
+            "<require-esm>",
+            format!(
+                r"
+const first = require({path});
+const second = require({path});
+if (first.value !== 7 || first !== second) throw new Error('namespace mismatch');
+if (globalThis.__esmEvals !== 1) throw new Error('require evaluated twice');
+if (require.cache[{path}].exports !== first) throw new Error('require cache mismatch');
+globalThis.__requiredNamespace = first;
+Promise.resolve(import({url})).then((namespace) => {{
+  globalThis.__importedNamespace = namespace;
+}});
+"
+            ),
+        )
+        .expect("require the ES module");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime")
+        .block_on(runtime.run_event_loop())
+        .expect("run module event loop");
+    runtime
+        .execute_script(
+            "<check-import-cache>",
+            r"
+if (globalThis.__importedNamespace !== globalThis.__requiredNamespace) {
+  throw new Error('import did not reuse the required module namespace');
+}
+if (globalThis.__esmEvals !== 1) throw new Error('import evaluated the module twice');
+"
+            .to_owned(),
+        )
+        .expect("dynamic import shared module cache");
+}
+
+#[test]
+fn require_esm_reports_tla_and_caches_evaluation_failures() {
+    let directory = fixture("errors");
+    let tla = write(
+        &directory,
+        "tla.mjs",
+        "await Promise.resolve();\nexport const value = 1;\n",
+    );
+    let throwing = write(
+        &directory,
+        "throw.mjs",
+        "const error = new TypeError('esm boom');\nerror.code = 'ERR_ESM_BOOM';\nthrow error;\n",
+    );
+    let tla_path = path_literal(&tla);
+    let throw_path = path_literal(&throwing);
+    let mut runtime = runtime();
+    runtime
+        .execute_script(
+            "<require-esm-errors>",
+            format!(
+                r"
+let tlaFailure;
+try {{ require({tla_path}); }} catch (error) {{ tlaFailure = error; }}
+if (tlaFailure?.code !== 'ERR_REQUIRE_ASYNC_MODULE') {{
+  throw new Error('expected ERR_REQUIRE_ASYNC_MODULE', {{ cause: tlaFailure }});
+}}
+if (!String(tlaFailure.message).startsWith(
+  'require() cannot be used on an ES module with top-level await: ',
+)) {{
+  throw new Error('unexpected TLA message: ' + tlaFailure.message);
+}}
+if (require.cache[{tla_path}] !== undefined) throw new Error('TLA failure poisoned require.cache');
+
+let throwFailure;
+try {{ require({throw_path}); }} catch (error) {{ throwFailure = error; }}
+if (!(throwFailure instanceof TypeError) || throwFailure.code !== 'ERR_ESM_BOOM' ||
+    throwFailure.message !== 'esm boom') {{
+  throw new Error('require did not preserve the module exception', {{ cause: throwFailure }});
+}}
+if (require.cache[{throw_path}] !== undefined) throw new Error('eval failure poisoned require.cache');
+let repeated;
+try {{ require({throw_path}); }} catch (error) {{ repeated = error; }}
+if (!(repeated instanceof TypeError) || repeated.code !== 'ERR_ESM_BOOM') {{
+  throw new Error('repeated require did not preserve failure', {{ cause: repeated }});
+}}
+"
+            ),
+        )
+        .expect("report TLA and evaluation failures");
+}
+
+#[test]
+fn require_esm_cleans_up_after_a_compile_failure() {
+    let directory = fixture("compile");
+    let module = write(&directory, "module.mjs", "export const = ;\n");
+    let path = path_literal(&module);
+    let mut runtime = runtime();
+    runtime
+        .execute_script(
+            "<require-invalid>",
+            format!(
+                r"
+let failure;
+try {{ require({path}); }} catch (error) {{ failure = error; }}
+if (!(failure instanceof SyntaxError)) {{
+  throw new Error('expected SyntaxError', {{ cause: failure }});
+}}
+"
+            ),
+        )
+        .expect("report the compile failure");
+    fs::write(&module, "export const value = 5;\n").expect("repair fixture module");
+    runtime
+        .execute_script(
+            "<require-repaired>",
+            format!(
+                r"
+const namespace = require({path});
+if (namespace.value !== 5) throw new Error('repaired module was not loaded');
+"
+            ),
+        )
+        .expect("retry the repaired module");
+}
+
+#[test]
+fn require_esm_handles_a_cycle_through_commonjs() {
+    let directory = fixture("cycle");
+    let entry = write(
+        &directory,
+        "a.mjs",
+        "import common from './b.cjs';\n\
+         export const value = 'a';\n\
+         export const seen = common.namespace;\n",
+    );
+    let _b = write(
+        &directory,
+        "b.cjs",
+        "module.exports = { namespace: require('./a.mjs') };\n",
+    );
+    let path = path_literal(&entry);
+    let mut runtime = runtime();
+    runtime
+        .execute_script(
+            "<require-esm-cycle>",
+            format!(
+                r"
+const namespace = require({path});
+if (namespace.value !== 'a') throw new Error('cycle namespace missing export');
+if (namespace.seen !== namespace) throw new Error('cycle did not reuse the module namespace');
+"
+            ),
+        )
+        .expect("require the cyclic module graph");
+}
+
+#[test]
+fn dynamic_import_then_require_shares_cache_and_reports_loader_error_fields() {
+    let directory = fixture("import-first");
+    let dependency = write(
+        &directory,
+        "dependency.mjs",
+        "globalThis.__importFirstEvals = (globalThis.__importFirstEvals || 0) + 1;\n\
+         export const value = 11;\n",
+    );
+    let missing = directory.0.join("missing.mjs");
+    let url = js_string_literal(file_url(&dependency).expect("file URL").as_str());
+    let missing_url = js_string_literal(file_url(&missing).expect("missing URL").as_str());
+    let path = path_literal(&dependency);
+    let mut runtime = runtime();
+    runtime
+        .execute_script(
+            "<import-before-require>",
+            format!(
+                r"
+globalThis.__imported = undefined;
+globalThis.__missingFailure = undefined;
+Promise.all([
+  import({url}).then((namespace) => {{
+    globalThis.__imported = namespace;
+  }}),
+  import({missing_url}).then(undefined, (error) => {{
+    globalThis.__missingFailure = [error.name, error.code, error.url].join('|');
+  }}),
+]);
+"
+            ),
+        )
+        .expect("start dynamic imports");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime")
+        .block_on(runtime.run_event_loop())
+        .expect("run event loop");
+    runtime
+        .execute_script(
+            "<require-after-import>",
+            format!(
+                r"
+const namespace = require({path});
+if (namespace !== globalThis.__imported) throw new Error('require did not reuse imported namespace');
+if (namespace.value !== 11 || globalThis.__importFirstEvals !== 1) {{
+  throw new Error('module evaluated twice');
+}}
+const expectedUrl = {missing_url};
+if (globalThis.__missingFailure !== 'Error|ERR_MODULE_NOT_FOUND|' + expectedUrl) {{
+  throw new Error('unexpected loader error fields: ' + String(globalThis.__missingFailure));
+}}
+"
+            ),
+        )
+        .expect("require the imported module and check loader error fields");
+}

@@ -28,8 +28,8 @@
   const fail = (code, message) => {
     const error = new Error(message);
     error.code = code;
-    // Mark the property for deno_core's exception conversion, which carries only
-    // the additional properties named by this symbol across a worker boundary.
+    // Mark the property so the engine preserves `code` when the error crosses
+    // an execution boundary.
     Object.defineProperty(error, Symbol.for("errorAdditionalPropertyKeys"), {
       value: ["code"],
     });
@@ -244,11 +244,11 @@
   const requireEsm = (filename, url, parent) => {
     let namespace;
     try {
-      namespace = ops.op_require_esm(url);
+      namespace = globalThis.__thinpack.core.requireEsm(url);
     } catch (error) {
-      // The op tags top-level await with the standard `code\0detail` prefix
-      // (the engine exposes no error code of its own for it).
-      const code = String(error.message).split("\0")[0];
+      // The engine tags top-level await with the standard `code\0detail`
+      // message prefix and/or a `code` property.
+      const code = error?.code ?? String(error?.message ?? "").split("\0")[0];
       if (code === "ERR_REQUIRE_ASYNC_MODULE") {
         throw fail(
           code,

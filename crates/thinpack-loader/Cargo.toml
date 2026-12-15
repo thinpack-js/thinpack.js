@@ -12,11 +12,11 @@ esm-hooks = ["dep:tokio"]
 [dependencies]
 thinpack-js.workspace = true
 thinpack-cjs-lexer.workspace = true
-deno_core.workspace = true
 thinpack-core.workspace = true
+thinpack-engine.workspace = true
+thinpack-ops.workspace = true
 thinpack-resolve.workspace = true
 thinpack-caps.workspace = true
-deno_error.workspace = true
 thinpack-vfs.workspace = true
 url = "2"
 tokio = { workspace = true, optional = true }
@@ -24,6 +24,7 @@ tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 thinpack-core = { workspace = true, features = ["backend-quickjs"] }
+tokio = { workspace = true, features = ["macros", "time"] }
 
 [lints]
 workspace = true

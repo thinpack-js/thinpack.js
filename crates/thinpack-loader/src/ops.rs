@@ -9,17 +9,14 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use deno_core::error::CoreErrorKind;
-use deno_core::v8;
-use deno_core::{ModuleSpecifier, OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
 use thinpack_core::{BuiltinSources, Invocation, IsMainIsolate, file_url, path_from_url};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 use thinpack_resolve::{FileSystem, Format, Resolved};
 use url::Url;
 
 #[cfg(feature = "esm-hooks")]
 use crate::error::HookError;
-use crate::error::LoaderError;
+use crate::error::{LoaderError, module_error_to_js_error};
 use crate::{EsmLoader, Main, ModuleFs, missing_builtin_message, posix_separators};
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -28,7 +25,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_loader_is_packed(),
     op_require_target(),
     op_require_source(),
-    op_require_esm(),
     op_entry(),
     op_module_file_url(),
     op_builtin_modules(),
@@ -311,7 +307,7 @@ fn op_esm_resolve_default(
     } else {
         parent.to_owned()
     };
-    op_state.try_borrow::<Rc<EsmLoader>>().map_or_else(
+    let result = op_state.try_borrow::<Rc<EsmLoader>>().map_or_else(
         || {
             let builtins = op_state.borrow::<BuiltinSources>();
             crate::esm::resolve(fs, builtins, specifier, &referrer).map(|(url, _)| url.to_string())
@@ -321,7 +317,8 @@ fn op_esm_resolve_default(
                 .resolve_default(specifier, &referrer)
                 .map(|url| url.to_string())
         },
-    )
+    );
+    result.map_err(module_error_to_js_error)
 }
 
 #[op2]
@@ -330,22 +327,22 @@ fn op_esm_load_default(
     state: Rc<RefCell<OpState>>,
     #[string] url: &str,
 ) -> Result<String, JsErrorBox> {
-    let specifier =
-        ModuleSpecifier::parse(url).map_err(|error| JsErrorBox::generic(error.to_string()))?;
+    let specifier = Url::parse(url).map_err(|error| JsErrorBox::generic(error.to_string()))?;
     let op_state = state.borrow();
     let fs = op_state.borrow::<ModuleFs>();
     let builtins = op_state.borrow::<BuiltinSources>();
     let format = op_state
         .try_borrow::<Rc<EsmLoader>>()
         .and_then(|loader| loader.resolved_format(&specifier));
-    let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None, format)?;
+    let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None, format)
+        .map_err(module_error_to_js_error)?;
     Ok(format!("{format}\0{source}"))
 }
 
 #[op2]
 #[string]
 fn op_esm_format(state: Rc<RefCell<OpState>>, #[string] url: &str) -> String {
-    let Ok(specifier) = ModuleSpecifier::parse(url) else {
+    let Ok(specifier) = Url::parse(url) else {
         return String::new();
     };
     let op_state = state.borrow();
@@ -468,29 +465,6 @@ fn loader(state: &Rc<RefCell<OpState>>) -> Result<Rc<EsmLoader>, HookError> {
         .try_borrow::<Rc<EsmLoader>>()
         .cloned()
         .ok_or_else(|| HookError::new("Error", "the ESM loader hook host is not installed"))
-}
-
-#[op2(reentrant)]
-fn op_require_esm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    state: Rc<RefCell<OpState>>,
-    #[string] specifier: &str,
-) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
-    let loader = state.borrow().try_borrow::<Rc<EsmLoader>>().cloned();
-    let _require = loader.as_deref().map(EsmLoader::enter_require);
-    deno_core::require_esm(scope, specifier)
-        .map(|namespace| v8::Local::<v8::Object>::new(scope, namespace).into())
-        .map_err(|error| {
-            // The engine reports top-level await as a plain generic error with
-            // no code; tag it with the standard `code\0detail` prefix so the
-            // loader can recognise it without matching the message prose.
-            match error.0.as_ref() {
-                CoreErrorKind::TLA => {
-                    JsErrorBox::new("Error", format!("ERR_REQUIRE_ASYNC_MODULE\0{error}"))
-                }
-                _ => JsErrorBox::generic(error.to_string()),
-            }
-        })
 }
 
 #[op2]

@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use deno_core::{Extension, ExtensionFileSource};
 use thinpack_core::{BuiltinSources, file_url};
+use thinpack_engine::{Extension, ExtensionFileSource};
 use thinpack_resolve::{FileSystem, HostFs};
 use thinpack_vfs::Vfs;
 
@@ -218,7 +218,10 @@ pub fn run(runtime: &mut thinpack_core::Runtime) -> Result<(), thinpack_core::Er
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "esm-hooks")]
+    mod hooks;
     mod require_cache;
+    mod require_esm;
 
     use super::commonjs_script;
     use std::path::Path;
