@@ -29,9 +29,6 @@ impl Runtime {
         let cache = thinpack_pack::cache_root()?;
         #[cfg(unix)]
         if selected.packs_macho() {
-            if selected.info.backend != thinpack_pack::Backend::QuickJs {
-                selected.resolve(&cache)?;
-            }
             return Ok(Self::MachO(selected));
         }
         selected.resolve(&cache).map(Self::Template)

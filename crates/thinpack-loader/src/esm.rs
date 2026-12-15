@@ -260,16 +260,17 @@ impl EsmLoader {
         // A template that omits a builtin must fail the import with the loader's own
         // `ERR_UNKNOWN_BUILTIN_MODULE`, so only a builtin this runtime carries is asked for
         // its exports.
-        let url = Url::parse(&resolved.specifier)
-            .map_err(|error| ModuleError::generic(error.to_string()))?;
-        if url.scheme() == "node"
-            && self.builtins.contains(url.as_str())
-            && !self.builtin_exports.borrow().contains_key(url.as_str())
+        if resolved.specifier.starts_with("node:")
+            && self.builtins.contains(&resolved.specifier)
+            && !self
+                .builtin_exports
+                .borrow()
+                .contains_key(&resolved.specifier)
         {
-            let names = call_builtin_exports(host, url.as_str())?;
+            let names = call_builtin_exports(host, &resolved.specifier)?;
             self.builtin_exports
                 .borrow_mut()
-                .insert(url.as_str().to_owned(), names);
+                .insert(resolved.specifier.clone(), names);
         }
         Ok(resolved)
     }

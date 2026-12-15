@@ -74,23 +74,28 @@ impl OpDispatcher {
             .borrow()
             .handler(op_id)
             .ok_or(DispatchError::UnknownOp(op_id))?;
-        let op_state = self.state.borrow().op_state.clone();
         let outcome = match handler {
             OpHandler::Sync(handler) => OpOutcome::Value(handler(&args)),
             OpHandler::SyncWithState(handler) => {
+                let op_state = self.state.borrow().op_state.clone();
                 OpOutcome::Value(handler(&mut op_state.borrow_mut(), &args))
             }
-            OpHandler::SyncWithSharedState(handler) => OpOutcome::Value(handler(op_state, &args)),
+            OpHandler::SyncWithSharedState(handler) => {
+                let op_state = self.state.borrow().op_state.clone();
+                OpOutcome::Value(handler(op_state, &args))
+            }
             OpHandler::Async(call, lazy) => {
                 let id = self.state.borrow_mut().allocate_promise(host);
                 self.finish_async(id, call(args), lazy)
             }
             OpHandler::AsyncWithState(call, lazy) => {
+                let op_state = self.state.borrow().op_state.clone();
                 let id = self.state.borrow_mut().allocate_promise(host);
                 let future = call(&mut op_state.borrow_mut(), args);
                 self.finish_async(id, future, lazy)
             }
             OpHandler::AsyncWithSharedState(call, lazy) => {
+                let op_state = self.state.borrow().op_state.clone();
                 let id = self.state.borrow_mut().allocate_promise(host);
                 self.finish_async(id, call(op_state, args), lazy)
             }

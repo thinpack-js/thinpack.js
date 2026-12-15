@@ -52,7 +52,7 @@ reject() {
 
 reject thinpack 'unknown option `--rebuild`' --rebuild
 reject thinpack 'unknown option `--source`' --source checkout
-reject thinpack 'link kit uses quickjs' --backend jsc
+reject thinpack 'unknown backend `jsc`' --backend jsc
 reject thinpack 'unknown backend `v8`' --backend v8
 reject thinpack 'unknown option `--template`' --template unused
 reject thinpack 'unknown option `--link-kit`' --link-kit unused

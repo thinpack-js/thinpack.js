@@ -2884,10 +2884,10 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert!(!result.status.success());
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(
-            error.contains("link kit uses quickjs, but --backend jsc was requested"),
+            error.contains("unknown backend `jsc`; expected quickjs"),
             "{error}"
         );
-        assert!(!output.exists(), "wrote a pack from a mismatched link kit");
+        assert!(!output.exists(), "wrote a pack for an unknown backend");
     }
 
     #[test]

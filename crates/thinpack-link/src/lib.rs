@@ -110,7 +110,6 @@ impl Target {
     pub const fn supports(&self, backend: Backend) -> bool {
         match backend {
             Backend::QuickJs => true,
-            Backend::Jsc => matches!(self.platform, Platform::Darwin),
         }
     }
 

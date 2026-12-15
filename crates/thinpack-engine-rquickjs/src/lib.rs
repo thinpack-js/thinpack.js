@@ -2052,33 +2052,63 @@ fn promise_key(promise: &Value<'_>) -> u64 {
     hasher.finish()
 }
 
+struct OpHelpers<'js> {
+    create_promise: Function<'js>,
+    make_error: Function<'js>,
+    big_int_to_string: Function<'js>,
+    big_int_from_string: Function<'js>,
+    array_buffer_view_bytes: Function<'js>,
+    write_array_buffer_view_bytes: Function<'js>,
+}
+
+impl<'js> OpHelpers<'js> {
+    fn load(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
+        let helpers = engine_helpers(ctx)?;
+        Ok(Self {
+            create_promise: helpers.get("createPromise")?,
+            make_error: helpers.get("makeError")?,
+            big_int_to_string: helpers.get("bigIntToString")?,
+            big_int_from_string: helpers.get("bigIntFromString")?,
+            array_buffer_view_bytes: helpers.get("arrayBufferViewBytes")?,
+            write_array_buffer_view_bytes: helpers.get("writeArrayBufferViewBytes")?,
+        })
+    }
+}
+
 fn prepare_op_functions<'js>(
     ctx: &Ctx<'js>,
     bindings: &[InstalledOp],
 ) -> rquickjs::Result<Vec<(&'static str, Function<'js>)>> {
+    if bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let helpers = Rc::new(OpHelpers::load(ctx)?);
     let mut prepared = Vec::with_capacity(bindings.len());
     for op in bindings {
         let binding = op.clone();
         let mutable_buffer_mask = binding.mutable_buffer_mask();
+        let helpers = Rc::clone(&helpers);
         let function = Function::new(
             ctx.clone(),
             move |call_ctx: Ctx<'js>, raw_args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-                let (args, mutable_views) = convert_args(raw_args.0, mutable_buffer_mask)
+                let (args, mutable_views) = convert_args(raw_args.0, mutable_buffer_mask, &helpers)
                     .map_err(|error| argument_error_to_js(&call_ctx, error))?;
                 let _active = crate::host::ActiveContextGuard::enter(&call_ctx);
                 let outcome = binding.invoke(args);
-                write_mutable_views(&call_ctx, &mutable_views)?;
+                write_mutable_views(&call_ctx, mutable_views, &helpers)?;
                 match outcome {
                     Ok(OpOutcome::Value(OpValue::Error(error))) => {
-                        throw_op_error(&call_ctx, &error)
+                        throw_op_error(&call_ctx, &error, &helpers.make_error)
                     }
-                    Ok(OpOutcome::Value(value)) => op_value_to_js(&call_ctx, value),
-                    Ok(OpOutcome::Promise(promise)) => {
-                        let create: Function<'js> =
-                            engine_helpers(&call_ctx)?.get("createPromise")?;
-                        create.call((promise.0,))
+                    Ok(OpOutcome::Value(value)) => {
+                        op_value_to_js_with(&call_ctx, value, Some(helpers.as_ref()))
                     }
-                    Err(error) => throw_op_error(&call_ctx, &OpError::new(error.to_string())),
+                    Ok(OpOutcome::Promise(promise)) => helpers.create_promise.call((promise.0,)),
+                    Err(error) => throw_op_error(
+                        &call_ctx,
+                        &OpError::new(error.to_string()),
+                        &helpers.make_error,
+                    ),
                 }
             },
         )?;
@@ -2092,17 +2122,22 @@ struct MutableView<'js> {
     bytes: Rc<RefCell<Vec<u8>>>,
 }
 
-fn write_mutable_views<'js>(ctx: &Ctx<'js>, views: &[MutableView<'js>]) -> rquickjs::Result<()> {
-    if views.is_empty() {
-        return Ok(());
-    }
-    let write_back: Function<'js> = engine_helpers(ctx)?.get("writeArrayBufferViewBytes")?;
+fn write_mutable_views<'js>(
+    ctx: &Ctx<'js>,
+    views: Vec<MutableView<'js>>,
+    helpers: &OpHelpers<'js>,
+) -> rquickjs::Result<()> {
     for view in views {
-        let bytes = view.bytes.borrow().clone();
-        let source = TypedArray::<u8>::new_copy(ctx.clone(), bytes)?;
-        let error: String = write_back.call((view.value.clone(), source))?;
+        let MutableView { value, bytes } = view;
+        let source = {
+            let bytes = bytes.borrow();
+            TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?
+        };
+        let error: String = helpers
+            .write_array_buffer_view_bytes
+            .call((value, source))?;
         if !error.is_empty() {
-            let value = make_js_error(ctx, &OpError::new(error))?;
+            let value = make_js_error_with(&helpers.make_error, &OpError::new(error))?;
             return Err(ctx.throw(value));
         }
     }
@@ -2193,33 +2228,35 @@ fn map_conversion_error(ctx: &Ctx<'_>, error: ConversionError) -> RQuickJsError 
     }
 }
 
-fn convert_args(
-    values: Vec<Value<'_>>,
+fn convert_args<'js>(
+    values: Vec<Value<'js>>,
     mutable_buffer_mask: u64,
-) -> Result<(Vec<OpValue>, Vec<MutableView<'_>>), ConversionError> {
+    helpers: &OpHelpers<'js>,
+) -> Result<(Vec<OpValue>, Vec<MutableView<'js>>), ConversionError> {
     let mut args = Vec::with_capacity(values.len());
     let mut mutable_views = Vec::new();
     for (index, value) in values.into_iter().enumerate() {
         let marked = index < 64 && ((mutable_buffer_mask >> index) & 1) != 0;
         if marked {
-            let bytes = mutable_view_bytes(&value)?;
+            let bytes = mutable_view_bytes(&value, helpers)?;
             let cell = Rc::new(RefCell::new(bytes));
             mutable_views.push(MutableView {
-                value: value.clone(),
+                value,
                 bytes: Rc::clone(&cell),
             });
             args.push(OpValue::MutableBytes(cell));
         } else {
-            args.push(js_value_to_op_value(value)?);
+            args.push(js_value_to_op_value_with(value, Some(helpers))?);
         }
     }
     Ok((args, mutable_views))
 }
 
-fn mutable_view_bytes(value: &Value<'_>) -> Result<Vec<u8>, ConversionError> {
-    let ctx = value.ctx().clone();
-    let to_view: Function<'_> = engine_helpers(&ctx)?.get("arrayBufferViewBytes")?;
-    let view: Value<'_> = to_view.call((value.clone(),))?;
+fn mutable_view_bytes<'js>(
+    value: &Value<'js>,
+    helpers: &OpHelpers<'js>,
+) -> Result<Vec<u8>, ConversionError> {
+    let view: Value<'js> = helpers.array_buffer_view_bytes.call((value,))?;
     if view.is_null() || view.is_undefined() {
         return Err(ConversionError::Unsupported(
             "expected Uint8Array".to_owned(),
@@ -2271,11 +2308,22 @@ fn wtf8_to_string(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn js_string_to_rust(value: &JsString<'_>) -> rquickjs::Result<String> {
-    let cstring = value.clone().to_cstring()?;
+    js_string_into_rust(value.clone())
+}
+
+fn js_string_into_rust(value: JsString<'_>) -> rquickjs::Result<String> {
+    let cstring = value.to_cstring()?;
     Ok(wtf8_to_string(cstring.as_bytes()))
 }
 
 pub(crate) fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
+    js_value_to_op_value_with(value, None)
+}
+
+fn js_value_to_op_value_with<'js>(
+    value: Value<'js>,
+    helpers: Option<&OpHelpers<'js>>,
+) -> Result<OpValue, ConversionError> {
     if value.is_undefined() {
         return Ok(OpValue::Void);
     }
@@ -2288,12 +2336,19 @@ pub(crate) fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, Conversi
     if let Some(value) = value.as_number() {
         return Ok(OpValue::Number(value));
     }
-    if let Some(value) = value.as_string() {
-        return Ok(OpValue::Text(js_string_to_rust(value)?));
-    }
+    let value = match value.try_into_string() {
+        Ok(string) => return Ok(OpValue::Text(js_string_into_rust(string)?)),
+        Err(value) => value,
+    };
     if value.is_big_int() {
-        let ctx = value.ctx().clone();
-        return Ok(OpValue::BigInt(big_int_to_string(&ctx, value)?));
+        let text = if let Some(helpers) = helpers {
+            big_int_to_string(value, &helpers.big_int_to_string)?
+        } else {
+            let ctx = value.ctx().clone();
+            let to_string: Function<'js> = engine_helpers(&ctx)?.get("bigIntToString")?;
+            big_int_to_string(value, &to_string)?
+        };
+        return Ok(OpValue::BigInt(text));
     }
     if value.is_function() || value.is_constructor() {
         return Err(unsupported_value(&value));
@@ -2320,7 +2375,7 @@ pub(crate) fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, Conversi
         if let Some(array) = value.as_array() {
             let mut items = Vec::with_capacity(array.len());
             for item in array.iter::<Value<'_>>() {
-                items.push(js_value_to_op_value(item?)?);
+                items.push(js_value_to_op_value_with(item?, helpers)?);
             }
             return Ok(OpValue::Array(items));
         }
@@ -2328,13 +2383,17 @@ pub(crate) fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, Conversi
             let mut entries = Vec::new();
             for property in object.own_props::<String, Value<'_>>(Filter::default()) {
                 let (key, item) = property?;
-                entries.push((key, js_value_to_op_value(item)?));
+                entries.push((key, js_value_to_op_value_with(item, helpers)?));
             }
             return Ok(OpValue::Object(entries));
         }
-        let ctx = value.ctx().clone();
-        let to_bytes: Function<'_> = engine_helpers(&ctx)?.get("arrayBufferViewBytes")?;
-        let view: Value<'_> = to_bytes.call((value.clone(),))?;
+        let view: Value<'js> = if let Some(helpers) = helpers {
+            helpers.array_buffer_view_bytes.call((&value,))?
+        } else {
+            let ctx = value.ctx().clone();
+            let to_bytes: Function<'js> = engine_helpers(&ctx)?.get("arrayBufferViewBytes")?;
+            to_bytes.call((&value,))?
+        };
         if !view.is_null() && !view.is_undefined() {
             let typed = TypedArray::<u8>::from_value(view)?;
             // SAFETY: the bytes are copied before any further JavaScript runs.
@@ -2373,30 +2432,38 @@ fn argument_error_to_js(ctx: &Ctx<'_>, error: ConversionError) -> rquickjs::Erro
 }
 
 pub(crate) fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<Value<'js>> {
+    op_value_to_js_with(ctx, value, None)
+}
+
+fn op_value_to_js_with<'js>(
+    ctx: &Ctx<'js>,
+    value: OpValue,
+    helpers: Option<&OpHelpers<'js>>,
+) -> rquickjs::Result<Value<'js>> {
     match value {
         OpValue::Void => Ok(Value::new_undefined(ctx.clone())),
         OpValue::Null => Ok(Value::new_null(ctx.clone())),
         OpValue::Bool(value) => Ok(Value::new_bool(ctx.clone(), value)),
         OpValue::Number(value) => Ok(Value::new_number(ctx.clone(), value)),
-        OpValue::BigInt(text) => big_int_from_string(ctx, &text),
+        OpValue::BigInt(text) => big_int_from_string(ctx, &text, helpers),
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), &text)?.into_value()),
         OpValue::Bytes(bytes) => Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes)?.into_value()),
         OpValue::MutableBytes(bytes) => {
-            let bytes = bytes.borrow().clone();
-            Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes)?.into_value())
+            let bytes = bytes.borrow();
+            Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?.into_value())
         }
         OpValue::ArrayBuffer(bytes) => Ok(ArrayBuffer::new_copy(ctx.clone(), bytes)?.into_value()),
         OpValue::Array(items) => {
             let array = Array::new(ctx.clone())?;
             for (index, item) in items.into_iter().enumerate() {
-                array.set(index, op_value_to_js(ctx, item)?)?;
+                array.set(index, op_value_to_js_with(ctx, item, helpers)?)?;
             }
             Ok(array.into_value())
         }
         OpValue::Object(entries) => {
             let object = Object::new(ctx.clone())?;
             for (key, item) in entries {
-                let item = op_value_to_js(ctx, item)?;
+                let item = op_value_to_js_with(ctx, item, helpers)?;
                 object.prop(
                     key.as_str(),
                     Property::from(item).writable().enumerable().configurable(),
@@ -2404,7 +2471,10 @@ pub(crate) fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::R
             }
             Ok(object.into_value())
         }
-        OpValue::Error(error) => make_js_error(ctx, &error),
+        OpValue::Error(error) => helpers.map_or_else(
+            || make_js_error(ctx, &error),
+            |helpers| make_js_error_with(&helpers.make_error, &error),
+        ),
     }
 }
 
@@ -2412,13 +2482,22 @@ fn engine_helpers<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     ctx.globals().get("__engineCore")
 }
 
-fn big_int_to_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String, ConversionError> {
-    let to_string: Function<'js> = engine_helpers(ctx)?.get("bigIntToString")?;
+fn big_int_to_string<'js>(
+    value: Value<'js>,
+    to_string: &Function<'js>,
+) -> Result<String, ConversionError> {
     let text: JsString<'_> = to_string.call((value,))?;
     Ok(text.to_string()?)
 }
 
-fn big_int_from_string<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>> {
+fn big_int_from_string<'js>(
+    ctx: &Ctx<'js>,
+    text: &str,
+    helpers: Option<&OpHelpers<'js>>,
+) -> rquickjs::Result<Value<'js>> {
+    if let Some(helpers) = helpers {
+        return helpers.big_int_from_string.call((text,));
+    }
     let from_string: Function<'js> = engine_helpers(ctx)?.get("bigIntFromString")?;
     from_string.call((text,))
 }
@@ -2430,8 +2509,10 @@ fn error_property_arguments(properties: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-fn make_js_error<'js>(ctx: &Ctx<'js>, error: &OpError) -> rquickjs::Result<Value<'js>> {
-    let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
+fn make_js_error_with<'js>(
+    make_error: &Function<'js>,
+    error: &OpError,
+) -> rquickjs::Result<Value<'js>> {
     make_error.call((
         error.name.as_str(),
         error.message.as_str(),
@@ -2439,8 +2520,17 @@ fn make_js_error<'js>(ctx: &Ctx<'js>, error: &OpError) -> rquickjs::Result<Value
     ))
 }
 
-fn throw_op_error<'js>(ctx: &Ctx<'js>, error: &OpError) -> rquickjs::Result<Value<'js>> {
-    let value = make_js_error(ctx, error)?;
+fn make_js_error<'js>(ctx: &Ctx<'js>, error: &OpError) -> rquickjs::Result<Value<'js>> {
+    let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
+    make_js_error_with(&make_error, error)
+}
+
+fn throw_op_error<'js>(
+    ctx: &Ctx<'js>,
+    error: &OpError,
+    make_error: &Function<'js>,
+) -> rquickjs::Result<Value<'js>> {
+    let value = make_js_error_with(make_error, error)?;
     Err(ctx.throw(value))
 }
 
