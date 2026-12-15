@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 #[must_use]
 pub fn init() -> Extension {
@@ -8,11 +8,11 @@ pub fn init() -> Extension {
         ExtensionFileSource::new_compressed("node:path", thinpack_js::js!("path/node-path.js")),
         ExtensionFileSource::new(
             "node:path/posix",
-            deno_core::ascii_str!("module.exports = require('node:path').posix;\n"),
+            "module.exports = require('node:path').posix;\n",
         ),
         ExtensionFileSource::new(
             "node:path/win32",
-            deno_core::ascii_str!("module.exports = require('node:path').win32;\n"),
+            "module.exports = require('node:path').win32;\n",
         ),
         ExtensionFileSource::new_compressed(
             "node:thinpack/internal/path/glob",

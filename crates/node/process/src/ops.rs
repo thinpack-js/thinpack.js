@@ -1,6 +1,4 @@
-use deno_core::uv_compat;
-use deno_core::{OpDecl, op2};
-use deno_error::JsErrorBox;
+use thinpack_ops::{JsErrorBox, OpDecl, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_process_argv(),
@@ -79,8 +77,9 @@ pub(crate) fn op_process_info() -> String {
 
 #[op2(fast)]
 pub(crate) fn op_process_exit(code: i32) {
-    // Node restores the terminal from its exit path; `uv_compat` owns the saved mode.
-    uv_compat::uv_tty_reset_mode();
+    // Node restores the terminal from its exit path; the local terminal registry
+    // owns the saved mode.
+    tty::reset_mode();
     std::process::exit(code);
 }
 
@@ -150,7 +149,7 @@ fn umask(mask: i32) -> i32 {
 
 #[cfg(windows)]
 fn umask(mask: i32) -> i32 {
-    // The Windows CRT keeps the same file mode mask, as Deno's std_fs uses.
+    // The Windows CRT keeps the same file mode mask.
     unsafe extern "C" {
         fn _umask(mask: std::ffi::c_int) -> std::ffi::c_int;
     }
@@ -351,93 +350,340 @@ pub(crate) fn op_process_resource_usage() -> Result<String, JsErrorBox> {
 
 /// The process's terminals, initialized on first use.
 ///
-/// `uv_compat` owns the saved terminal state, so raw mode, the window size and
-/// `uv_tty_reset_mode` on the exit path all agree. The handles live for the
-/// process lifetime, like Node's stdio `TTYWrap`s; libuv's reset is the
-/// teardown, not a close. Their loop is private to the registry so it cannot be
-/// freed before the handles that point at it when a runtime is dropped.
+/// The registry owns the saved terminal state so raw mode, the window size and
+/// reset on the exit path all agree. Its entries live for the process lifetime,
+/// like Node's stdio `TTYWrap`s; reset restores the terminal instead of closing
+/// a handle.
 mod tty {
-    use std::collections::HashMap;
     use std::ffi::c_int;
-    use std::sync::{LazyLock, Mutex};
 
-    use deno_core::uv_compat::{
-        self, uv_guess_handle, uv_handle_type, uv_loop_t, uv_tty_init, uv_tty_mode_t, uv_tty_t,
-    };
-
-    struct Terminals {
-        // Boxed so the address the handles store stays put.
-        loop_: Box<uv_loop_t>,
-        handles: HashMap<c_int, Box<uv_tty_t>>,
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Mode {
+        Normal,
+        Raw,
+        RawVt,
+        Io,
     }
 
-    #[expect(
-        clippy::non_send_fields_in_send_ty,
-        reason = "the mutex serializes access; the raw pointers are never shared"
-    )]
-    // SAFETY: `TERMINALS` serializes every use of the loop and its handles, so
-    // they are never used from two threads at once. They are only `!Send`
-    // because libuv's types hold raw pointers and `Cell`s.
-    unsafe impl Send for Terminals {}
+    #[cfg(unix)]
+    mod unix {
+        use std::collections::HashMap;
+        use std::ffi::c_int;
+        use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
-    static TERMINALS: LazyLock<Mutex<Terminals>> = LazyLock::new(|| {
-        // SAFETY: zeroed memory is the uninitialized state `uv_loop_init` expects.
-        let mut loop_ = Box::new(unsafe { std::mem::zeroed::<uv_loop_t>() });
-        // SAFETY: `loop_` is valid, writable memory and outlives the handles.
-        assert_eq!(unsafe { uv_compat::uv_loop_init(&raw mut *loop_) }, 0);
-        Mutex::new(Terminals {
-            loop_,
-            handles: HashMap::new(),
-        })
-    });
+        use super::Mode;
 
-    fn with_handle<R>(fd: c_int, use_handle: impl FnOnce(&mut uv_tty_t) -> R) -> Option<R> {
-        if uv_guess_handle(fd) != uv_handle_type::UV_TTY {
-            return None;
+        const UV_EINVAL: c_int = -libc::EINVAL;
+
+        struct Terminal {
+            mode: Mode,
+            original: Option<libc::termios>,
         }
-        let mut terminals = TERMINALS.lock().unwrap();
-        let terminals = &mut *terminals;
-        if !terminals.handles.contains_key(&fd) {
-            let mut handle = Box::new(uv_compat::new_tty());
-            let loop_ = std::ptr::from_mut(&mut *terminals.loop_);
-            // SAFETY: both pointers are valid and `fd` is a terminal, which is what
-            // `uv_tty_init` requires.
-            if unsafe { uv_tty_init(loop_, &raw mut *handle, fd, 0) } != 0 {
-                return None;
+
+        struct Registry {
+            terminals: HashMap<c_int, Terminal>,
+            reset: Option<(c_int, libc::termios)>,
+        }
+
+        static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
+            Mutex::new(Registry {
+                terminals: HashMap::new(),
+                reset: None,
+            })
+        });
+
+        fn lock() -> MutexGuard<'static, Registry> {
+            REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn is_tty(fd: c_int) -> bool {
+            if fd < 0 {
+                return false;
             }
-            terminals.handles.insert(fd, handle);
+            // SAFETY: `isatty` only inspects the descriptor and reports a bad one
+            // through its return value instead of being undefined behaviour.
+            unsafe { libc::isatty(fd) == 1 }
         }
-        Some(use_handle(terminals.handles.get_mut(&fd)?))
+
+        fn get_termios(fd: c_int) -> Result<libc::termios, c_int> {
+            // SAFETY: all-zero is a valid `termios` value for `tcgetattr` to overwrite.
+            let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+            loop {
+                // SAFETY: `fd` is a terminal and `settings` is writable memory.
+                if unsafe { libc::tcgetattr(fd, &raw mut settings) } == 0 {
+                    return Ok(settings);
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(-error.raw_os_error().unwrap_or(libc::EINVAL));
+                }
+            }
+        }
+
+        fn set_termios(fd: c_int, action: c_int, settings: &libc::termios) -> c_int {
+            loop {
+                // SAFETY: `fd` is a terminal and `settings` is a valid `termios` pointer.
+                if unsafe { libc::tcsetattr(fd, action, settings) } == 0 {
+                    return 0;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return -error.raw_os_error().unwrap_or(libc::EINVAL);
+                }
+            }
+        }
+
+        fn apply_mode(settings: &mut libc::termios, mode: Mode) {
+            match mode {
+                Mode::Normal => {}
+                Mode::Raw | Mode::RawVt => {
+                    settings.c_iflag &=
+                        !(libc::BRKINT | libc::ICRNL | libc::INPCK | libc::ISTRIP | libc::IXON);
+                    settings.c_oflag |= libc::ONLCR;
+                    settings.c_cflag |= libc::CS8;
+                    settings.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
+                    settings.c_cc[libc::VMIN] = 1;
+                    settings.c_cc[libc::VTIME] = 0;
+                }
+                Mode::Io => {
+                    // SAFETY: `cfmakeraw` only updates the initialized `termios` in place.
+                    unsafe { libc::cfmakeraw(settings) };
+                }
+            }
+        }
+
+        pub(super) fn size(fd: c_int) -> (c_int, c_int) {
+            if !is_tty(fd) {
+                return (0, 0);
+            }
+            // SAFETY: all-zero is a valid `winsize` value for `ioctl` to overwrite.
+            let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+            loop {
+                // SAFETY: `fd` is a terminal and `size` is writable `winsize` memory.
+                if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut size) } == 0 {
+                    return (i32::from(size.ws_col), i32::from(size.ws_row));
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return (0, 0);
+                }
+            }
+        }
+
+        pub(super) fn set_mode(fd: c_int, mode: Mode) -> c_int {
+            if !is_tty(fd) {
+                return UV_EINVAL;
+            }
+            let effective = match mode {
+                // On Unix the two raw modes are the same.
+                Mode::Raw | Mode::RawVt => Mode::Raw,
+                other => other,
+            };
+            let mut registry = lock();
+            let Registry { terminals, reset } = &mut *registry;
+            let terminal = terminals.entry(fd).or_insert(Terminal {
+                mode: Mode::Normal,
+                original: None,
+            });
+            if terminal.mode == effective {
+                return 0;
+            }
+            if terminal.mode == Mode::Normal && effective != Mode::Normal {
+                let original = match get_termios(fd) {
+                    Ok(settings) => settings,
+                    Err(status) => return status,
+                };
+                terminal.original = Some(original);
+                if reset.is_none() {
+                    *reset = Some((fd, original));
+                }
+            }
+            let original = match terminal.original {
+                Some(original) => original,
+                None => match get_termios(fd) {
+                    Ok(settings) => settings,
+                    Err(status) => return status,
+                },
+            };
+            let mut settings = original;
+            apply_mode(&mut settings, effective);
+            let status = set_termios(fd, libc::TCSADRAIN, &settings);
+            if status == 0 {
+                terminal.mode = effective;
+            }
+            status
+        }
+
+        pub(super) fn reset_mode() -> c_int {
+            let mut registry = lock();
+            let Some((fd, original)) = registry.reset.take() else {
+                return 0;
+            };
+            drop(registry);
+            set_termios(fd, libc::TCSANOW, &original)
+        }
     }
+
+    #[cfg(windows)]
+    mod windows {
+        use std::collections::HashMap;
+        use std::ffi::c_int;
+        use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+        use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Console::{
+            CONSOLE_SCREEN_BUFFER_INFO, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_WINDOW_INPUT,
+            GetConsoleMode, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+        };
+
+        use super::Mode;
+
+        const UV_EINVAL: c_int = -4071;
+        const UV_ENOTSUP: c_int = -4049;
+
+        struct Terminal {
+            mode: Mode,
+            saved_mode: u32,
+        }
+
+        struct Registry {
+            terminals: HashMap<c_int, Terminal>,
+            reset: Option<(c_int, u32)>,
+        }
+
+        static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
+            Mutex::new(Registry {
+                terminals: HashMap::new(),
+                reset: None,
+            })
+        });
+
+        fn lock() -> MutexGuard<'static, Registry> {
+            REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn handle(fd: c_int) -> Option<HANDLE> {
+            let id = match fd {
+                0 => STD_INPUT_HANDLE,
+                1 => STD_OUTPUT_HANDLE,
+                2 => STD_ERROR_HANDLE,
+                _ => return None,
+            };
+            // SAFETY: `GetStdHandle` only retrieves a standard handle value.
+            let handle = unsafe { GetStdHandle(id) };
+            (handle != INVALID_HANDLE_VALUE && !handle.is_null()).then_some(handle)
+        }
+
+        pub(super) fn size(fd: c_int) -> (c_int, c_int) {
+            let Some(handle) = handle(fd) else {
+                return (0, 0);
+            };
+            let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+            // SAFETY: `handle` is a standard handle and `info` is a writable output buffer.
+            if unsafe { GetConsoleScreenBufferInfo(handle, &raw mut info) } == 0 {
+                return (0, 0);
+            }
+            let columns = i32::from(info.dwSize.X);
+            let rows = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
+            (columns, rows)
+        }
+
+        pub(super) fn set_mode(fd: c_int, mode: Mode) -> c_int {
+            let Some(handle) = handle(fd) else {
+                return UV_EINVAL;
+            };
+            let mut current = 0_u32;
+            // SAFETY: `handle` is a standard handle and `current` is writable memory.
+            if unsafe { GetConsoleMode(handle, &raw mut current) } == 0 {
+                return UV_EINVAL;
+            }
+            let mut events = 0_u32;
+            // SAFETY: `handle` is a console handle and `events` is writable memory.
+            let readable = unsafe { GetNumberOfConsoleInputEvents(handle, &raw mut events) } != 0;
+            if !readable {
+                return UV_EINVAL;
+            }
+            if mode == Mode::Io {
+                return UV_ENOTSUP;
+            }
+            let mut registry = lock();
+            let Registry { terminals, reset } = &mut *registry;
+            let terminal = terminals.entry(fd).or_insert(Terminal {
+                mode: Mode::Normal,
+                saved_mode: current,
+            });
+            if terminal.mode == mode {
+                return 0;
+            }
+            let (flags, optional): (u32, u32) = match mode {
+                Mode::Normal => (terminal.saved_mode, 0),
+                Mode::Raw => (ENABLE_WINDOW_INPUT, 0),
+                Mode::RawVt => (ENABLE_WINDOW_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT),
+                Mode::Io => return UV_ENOTSUP,
+            };
+            // SAFETY: `handle` is a console input handle and `flags` is a valid mode bitmask.
+            let applied = unsafe {
+                if SetConsoleMode(handle, flags | optional) != 0 {
+                    true
+                } else {
+                    optional == 0 || SetConsoleMode(handle, flags) != 0
+                }
+            };
+            if !applied {
+                return UV_EINVAL;
+            }
+            if mode != Mode::Normal && reset.is_none() {
+                *reset = Some((fd, terminal.saved_mode));
+            }
+            terminal.mode = mode;
+            0
+        }
+
+        pub(super) fn reset_mode() -> c_int {
+            let mut registry = lock();
+            let Some((fd, mode)) = registry.reset.take() else {
+                return 0;
+            };
+            drop(registry);
+            let Some(handle) = handle(fd) else {
+                return 0;
+            };
+            // SAFETY: `handle` is a standard console handle and `mode` was read from it.
+            if unsafe { SetConsoleMode(handle, mode) } == 0 {
+                UV_EINVAL
+            } else {
+                0
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    use unix as platform;
+    #[cfg(windows)]
+    use windows as platform;
 
     pub(super) fn size(fd: c_int) -> (c_int, c_int) {
-        let mut columns = 0;
-        let mut rows = 0;
-        with_handle(fd, |tty| {
-            // SAFETY: the registry lock guards the initialized handle, and both outputs are valid.
-            unsafe { uv_compat::uv_tty_get_winsize(tty, &raw mut columns, &raw mut rows) }
-        });
-        (columns, rows)
+        platform::size(fd)
     }
 
-    pub(super) fn set_mode(fd: c_int, mode: uv_tty_mode_t) -> c_int {
-        with_handle(fd, |tty| {
-            // SAFETY: the registry lock guards the initialized handle.
-            unsafe { uv_compat::uv_tty_set_mode(tty, mode) }
-        })
-        .unwrap_or(uv_compat::UV_EINVAL)
+    pub(super) fn set_mode(fd: c_int, mode: Mode) -> c_int {
+        platform::set_mode(fd, mode)
+    }
+
+    pub(super) fn reset_mode() -> c_int {
+        platform::reset_mode()
     }
 }
 
-/// Map Node's `setRawMode` argument to the libuv mode it selects.
-fn tty_mode(mode: &str) -> uv_compat::uv_tty_mode_t {
+/// Map Node's `setRawMode` argument to the terminal mode it selects.
+fn tty_mode(mode: &str) -> tty::Mode {
     match mode {
-        "io" => uv_compat::uv_tty_mode_t::UV_TTY_MODE_IO,
-        // Node's raw mode is libuv's `RAW_VT`: on Windows it asks the console for
-        // VT input, so key presses arrive as escape sequences; on Unix the two
-        // raw modes are the same.
-        "raw" => uv_compat::uv_tty_mode_t::UV_TTY_MODE_RAW_VT,
-        _ => uv_compat::uv_tty_mode_t::UV_TTY_MODE_NORMAL,
+        "io" => tty::Mode::Io,
+        // Node's raw mode asks the Windows console for VT input, so key presses
+        // arrive as escape sequences; on Unix the two raw modes are the same.
+        "raw" => tty::Mode::RawVt,
+        _ => tty::Mode::Normal,
     }
 }
 
@@ -459,13 +705,12 @@ pub(crate) fn op_process_set_raw_mode(
     }
 }
 
-/// Deno's Windows process layer: process times and memory counters through the
-/// same `windows-sys` APIs `ext/node/ops/process.rs` uses.
+/// Windows process layer: process times and memory counters through `windows-sys`.
 #[cfg(windows)]
 mod win32 {
     use std::mem::{MaybeUninit, size_of};
 
-    use deno_error::JsErrorBox;
+    use thinpack_ops::JsErrorBox;
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -572,5 +817,87 @@ mod win32 {
         values[7] = u64::from(major_faults);
         let text: Vec<String> = values.iter().map(u64::to_string).collect();
         Ok(text.join("\0"))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::CStr;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use super::tty::{self, Mode};
+
+    fn open_terminal() -> (OwnedFd, OwnedFd) {
+        // SAFETY: `posix_openpt` only reads its flags.
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(master >= 0, "posix_openpt: {}", io::Error::last_os_error());
+        // SAFETY: `master` is the descriptor just opened, which nothing else owns.
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: the master descriptor is valid for both calls.
+        let prepared = unsafe {
+            libc::grantpt(master.as_raw_fd()) == 0 && libc::unlockpt(master.as_raw_fd()) == 0
+        };
+        assert!(prepared, "prepare pty: {}", io::Error::last_os_error());
+        // SAFETY: `ptsname` returns a pointer to a static buffer owned by libc.
+        let path = unsafe { libc::ptsname(master.as_raw_fd()) };
+        assert!(!path.is_null(), "ptsname failed");
+        // SAFETY: the pointer above is NUL-terminated.
+        let path = unsafe { CStr::from_ptr(path) }.to_owned();
+        // SAFETY: `path` is NUL-terminated.
+        let slave = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(slave >= 0, "open pty slave: {}", io::Error::last_os_error());
+        // SAFETY: `slave` is the descriptor just opened, which nothing else owns.
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        (master, slave)
+    }
+
+    fn termios(fd: i32) -> libc::termios {
+        // SAFETY: all-zero is a valid `termios` value for `tcgetattr` to overwrite.
+        let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is a terminal and `settings` is writable memory.
+        assert_eq!(unsafe { libc::tcgetattr(fd, &raw mut settings) }, 0);
+        settings
+    }
+
+    #[test]
+    fn unix_terminal_size_modes_and_reset() {
+        let (_master, slave) = open_terminal();
+        let fd = slave.as_raw_fd();
+        let size = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `TIOCSWINSZ` only reads `size` and `fd` is a valid terminal.
+        assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }, 0);
+        assert_eq!(tty::size(fd), (100, 30));
+        assert_eq!(tty::size(-1), (0, 0));
+
+        let original = termios(fd);
+        assert_ne!(original.c_lflag & libc::ECHO, 0);
+        assert_eq!(tty::set_mode(-1, Mode::Raw), -libc::EINVAL);
+
+        assert_eq!(tty::set_mode(fd, Mode::RawVt), 0);
+        let raw = termios(fd);
+        assert_eq!(raw.c_lflag & libc::ECHO, 0);
+        assert_eq!(raw.c_lflag & libc::ICANON, 0);
+        assert_eq!(raw.c_cc[libc::VMIN], 1);
+        assert_eq!(raw.c_cc[libc::VTIME], 0);
+        assert_eq!(tty::set_mode(fd, Mode::RawVt), 0);
+
+        assert_eq!(tty::set_mode(fd, Mode::Normal), 0);
+        let normal = termios(fd);
+        assert_ne!(normal.c_lflag & libc::ECHO, 0);
+        assert_ne!(normal.c_lflag & libc::ICANON, 0);
+
+        assert_eq!(tty::set_mode(fd, Mode::Io), 0);
+        assert_eq!(termios(fd).c_lflag & libc::ECHO, 0);
+        assert_eq!(tty::reset_mode(), 0);
+        let restored = termios(fd);
+        assert_ne!(restored.c_lflag & libc::ECHO, 0);
+        assert_ne!(restored.c_lflag & libc::ICANON, 0);
+        assert_eq!(tty::reset_mode(), 0);
     }
 }

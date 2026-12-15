@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use deno_core::{OpDecl, OpState, op2};
 use thinpack_core::Assets;
+use thinpack_ops::{OpDecl, OpState, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[op_sea_is_sea(), op_sea_asset_keys(), op_sea_asset()];
 

@@ -1,4 +1,4 @@
-use deno_core::{OpDecl, op2};
+use thinpack_ops::{OpDecl, op2};
 use url::{Host, Url};
 
 pub(crate) const OPS: &[OpDecl] = &[

@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use deno_core::{OpDecl, op2};
+use thinpack_ops::{OpDecl, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[op_perf_now()];
 

@@ -1,7 +1,6 @@
 use std::net::IpAddr;
 
-use deno_core::{OpDecl, op2};
-use deno_error::JsErrorBox;
+use thinpack_ops::{JsErrorBox, OpDecl, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_os_system_info(),

@@ -7,7 +7,8 @@ license.workspace = true
 
 [dependencies]
 thinpack-js.workspace = true
-deno_core.workspace = true
+thinpack-engine.workspace = true
+thinpack-ops.workspace = true
 
 [lints]
 workspace = true

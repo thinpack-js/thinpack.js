@@ -7,8 +7,9 @@ license.workspace = true
 
 [dependencies]
 thinpack-js.workspace = true
-deno_core.workspace = true
-deno_error.workspace = true
+thinpack-engine.workspace = true
+thinpack-ops.workspace = true
+
 dirs = "7"
 netif = "0.1.6"
 
