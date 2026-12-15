@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 rquickjs = { workspace = true }
 thinpack-engine = { workspace = true }
+thinpack-js.workspace = true
 percent-encoding = "2"
 url = "2"
 

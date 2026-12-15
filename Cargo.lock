@@ -3428,6 +3428,7 @@ dependencies = [
  "rquickjs",
  "thinpack-engine",
  "thinpack-engine-contract",
+ "thinpack-js",
  "tokio",
  "url",
 ]
