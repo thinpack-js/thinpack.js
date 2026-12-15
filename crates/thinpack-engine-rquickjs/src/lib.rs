@@ -37,8 +37,57 @@
 //!   lives in a Rust timer store while callbacks stay in a JS Map; each callback returns
 //!   to the core so microtasks drain after it. Delays below 1 clamp to 1 ms; repeating
 //!   intervals reschedule relative to callback time; callback exceptions surface and
-//!   remove the failed timer. Node coercion warnings, `process.nextTick`,
-//!   `AsyncLocalStorage` and numeric `Timeout` coercion are not implemented.
+//!   remove the failed timer. Node coercion warnings, `process.nextTick`, automatic
+//!   `AsyncLocalStorage` propagation and numeric `Timeout` coercion are not implemented.
+//!
+//! Production `__thinpack.core` facade:
+//!
+//! Alongside the minimal contract namespace, the runtime installs a hidden, frozen
+//! `__thinpack.core` object with non-enumerable, non-writable and non-configurable
+//! properties for production JavaScript migrated from `deno_core`:
+//!
+//! - `ops` aliases the same mutable object as hidden `__thinpack.ops`.
+//! - `refOpPromise`/`unrefOpPromise` accept JS promises carrying hidden core promise ids
+//!   and return boolean dispatcher results; hidden `__thinpack.cancelPromise`/
+//!   `refPromise`/`unrefPromise` keep working.
+//! - `createTimer`/`cancelTimer`/`refTimer`/`unrefTimer`/`refreshTimer` and
+//!   `queueImmediate`/`clearImmediate`/`immediateRefCount`/`kRefed` expose production
+//!   timer and immediate handle semantics over the same `TimerStore` as the Node-style
+//!   globals.
+//! - `evalContext(source, specifier)` evaluates classic global script source (non-strict,
+//!   with `specifier` as the script filename) in the current context and returns
+//!   `[value, null]` or `[null, { thrown, isNativeError, isCompileError }]` using real JS
+//!   values without `OpValue` conversion.
+//! - `getPromiseDetails` returns `[0, null]`/`[1, value]`/`[2, reason]` for real promises
+//!   without marking rejections handled. `registerErrorClass` extends the op and promise
+//!   rejection error factory; built-in error names are pre-registered and duplicate
+//!   registration throws `TypeError`.
+//! - `hostObjectBrand` is the legacy `Symbol.for("Deno.core.hostObject")` property key;
+//!   `getAsyncContext`/`setAsyncContext` provide explicit runtime context storage;
+//!   `memoryUsage` reports `QuickJS` heap totals, used bytes and binary object bytes.
+//! - `setUnhandledPromiseRejectionHandler`/`setHandledPromiseRejectionHandler` are invoked
+//!   from the host rejection tracker. `setReportExceptionCallback` receives callback
+//!   exceptions from timers, immediates and `queueMicrotask` (when unset, those exceptions
+//!   propagate to the host as before). `reportUnhandledException` throws its argument into
+//!   the engine exception path.
+//! - `loadExtScript(specifier)` evaluates and caches a registered module source as a
+//!   classic script. Because the backend has no lazy extension-source registry it throws a
+//!   clear unsupported error for unknown specifiers such as `ext:deno_ffi/00_ffi.js`.
+//!
+//! Facade limitations:
+//!
+//! - `serialize`/`deserialize` are explicit throwing stubs: structured clone,
+//!   transferables and `SharedArrayBuffer` ownership are not implemented here.
+//! - `getAsyncContext`/`setAsyncContext` only store one explicit slot. Unlike V8's
+//!   continuation preserved embedder data, values are not propagated automatically across
+//!   promise continuations, async functions or timers; production callers save and restore
+//!   the context around scopes.
+//! - Promise rejection hooks fire synchronously from the engine rejection tracker, so an
+//!   immediately-handled rejection can still report an unhandled event. Handler return
+//!   values do not replace the host rejection snapshot, and exceptions raised by handlers
+//!   are consumed so the runtime remains usable.
+//! - Lazy extension sources (`Extension::lazy_loaded_js_files`) are not exposed to backends
+//!   by `thinpack-engine` yet, so `loadExtScript` only covers registered module sources.
 
 #![deny(missing_docs)]
 
@@ -50,6 +99,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod core;
 #[cfg(test)]
 mod tests;
 
@@ -79,7 +129,7 @@ const BOOTSTRAP: &str = r#"
   const TypeErrorCtor = TypeError, Uint8ArrayCtor = Uint8Array;
   const arrayBufferIsView = ArrayBuffer.isView;
   const numberIsFinite = Number.isFinite, mathFloor = Math.floor;
-  const builtinErrors = new Map([
+  const errorClasses = new Map([
     ["Error", Error], ["EvalError", EvalError], ["RangeError", RangeError],
     ["ReferenceError", ReferenceError], ["SyntaxError", SyntaxError],
     ["TypeError", TypeError], ["URIError", URIError],
@@ -88,7 +138,7 @@ const BOOTSTRAP: &str = r#"
     value, writable: false, configurable: false, enumerable: false,
   });
   const makeError = (name, message) => {
-    const Ctor = builtinErrors.get(name);
+    const Ctor = errorClasses.get(name);
     if (Ctor !== undefined) return new Ctor(message);
     const error = new Error(message);
     error.name = name;
@@ -130,8 +180,22 @@ const BOOTSTRAP: &str = r#"
       const entry = timerCallbacks.get(id);
       if (entry === undefined) return false;
       if (!repeating) timerCallbacks.delete(id);
-      try { entry.callback.apply(entry.handle, entry.args); }
-      catch (error) { timerCallbacks.delete(id); throw error; }
+      try {
+        entry.callback.apply(entry.handle, entry.args);
+      } catch (error) {
+        const reporter = core.reportExceptionCallback;
+        if (typeof reporter === "function") {
+          try {
+            reporter(error);
+          } catch (fatal) {
+            timerCallbacks.delete(id);
+            throw fatal;
+          }
+          return true;
+        }
+        timerCallbacks.delete(id);
+        throw error;
+      }
       return true;
     },
     makeError,
@@ -150,7 +214,29 @@ const BOOTSTRAP: &str = r#"
     const id = promise[promiseIdSymbol];
     return typeof id === "number" ? id : null;
   };
-  const thinpack = { ops: {} };
+  hidden(core, "promiseIdOf", promiseIdOf);
+  hidden(core, "timerIdSymbol", timerIdSymbol);
+  hidden(core, "timerKindSymbol", timerKindSymbol);
+  hidden(core, "registerTimerCallback", (id, callback, args, handle) => {
+    timerCallbacks.set(id, { callback, args, handle });
+  });
+  hidden(core, "unregisterTimerCallback", (id) => {
+    timerCallbacks.delete(id);
+  });
+  hidden(core, "registerErrorClass", (name, errorClass) => {
+    if (typeof name !== "string") {
+      throw new TypeErrorCtor("Error class name must be a string");
+    }
+    if (typeof errorClass !== "function") {
+      throw new TypeErrorCtor("Error class must be a constructor");
+    }
+    if (errorClasses.has(name)) {
+      throw new TypeErrorCtor(`Error class for "${name}" already registered`);
+    }
+    errorClasses.set(name, errorClass);
+  });
+  const thinpack = {};
+  hidden(thinpack, "ops", {});
   for (const name of ["cancelPromise", "refPromise", "unrefPromise"]) {
     hidden(thinpack, name, (promise) => {
       const id = promiseIdOf(promise);
@@ -274,8 +360,10 @@ impl RejectionState {
         }
     }
 
-    fn mark_handled(&mut self, key: u64) {
+    fn mark_handled(&mut self, key: u64) -> bool {
+        let before = self.entries.len();
         self.entries.retain(|(entry, _)| *entry != key);
+        self.entries.len() != before
     }
 
     fn snapshot(&self) -> Vec<ExceptionInfo> {
@@ -288,7 +376,7 @@ impl RejectionState {
 
 /// Registered module sources, evaluation status and `QuickJS` declaration cache.
 #[derive(Default)]
-struct ModuleStore {
+pub(crate) struct ModuleStore {
     sources: HashMap<String, String>,
     statuses: HashMap<String, ModuleStatus>,
     declared: HashSet<String>,
@@ -299,6 +387,10 @@ impl ModuleStore {
         self.sources.insert(specifier.to_owned(), source.to_owned());
         self.statuses
             .insert(specifier.to_owned(), ModuleStatus::Pending);
+    }
+
+    pub(crate) fn source(&self, specifier: &str) -> Option<String> {
+        self.sources.get(specifier).cloned()
     }
 
     fn set_status(&mut self, specifier: &str, status: ModuleStatus) {
@@ -571,13 +663,17 @@ impl EngineBackend for RQuickJsBackend {
         let unhandled_rejections = Rc::new(RefCell::new(RejectionState::default()));
         let tracked = Rc::clone(&unhandled_rejections);
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
-            move |_ctx, promise, reason, is_handled| {
+            move |ctx, promise, reason, is_handled| {
                 let key = promise_key(&promise);
                 if is_handled {
-                    tracked.borrow_mut().mark_handled(key);
+                    let was_unhandled = tracked.borrow_mut().mark_handled(key);
+                    if was_unhandled {
+                        core::notify_handled_rejection(&ctx, promise);
+                    }
                 } else {
                     let exception = exception_details(&reason);
                     tracked.borrow_mut().record_unhandled(key, exception);
+                    core::notify_unhandled_rejection(&ctx, promise, reason);
                 }
             },
         )));
@@ -594,7 +690,8 @@ impl EngineBackend for RQuickJsBackend {
                 ctx.eval::<(), _>(BOOTSTRAP)?;
                 install_promise_bridge(&ctx, &dispatcher)?;
                 install_module_hooks(&ctx, &modules)?;
-                install_timer_bridge(&ctx, &timers)
+                install_timer_bridge(&ctx, &timers)?;
+                core::install_core_facade(&ctx, &modules)
             };
             install().map_err(|error| map_engine_error(&ctx, error))
         })?;

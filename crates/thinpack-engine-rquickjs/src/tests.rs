@@ -636,3 +636,445 @@ async fn timer_callbacks_drive_async_ops() {
         "timer|op:10"
     );
 }
+
+#[test]
+fn core_facade_is_hidden_aliases_ops_and_evaluates_context() {
+    let mut core = test_core(Extension::new("facade").op(OpDecl::sync("add", add_args)));
+    core.register_module(
+        "ext:test/00_test.js",
+        "(function () { return { value: 17 }; })()",
+    )
+    .expect("extension script registration");
+
+    core.evaluate(
+        r#"
+        const hiddenFlags = (target, name) => {
+          const d = Object.getOwnPropertyDescriptor(target, name);
+          return d !== undefined && !d.enumerable && !d.writable && !d.configurable;
+        };
+        const facade = __thinpack.core;
+        globalThis.facadeSummary = [
+          hiddenFlags(globalThis, "__thinpack"),
+          hiddenFlags(globalThis, "__engineCore"),
+          hiddenFlags(__thinpack, "ops"),
+          hiddenFlags(__thinpack, "core"),
+          hiddenFlags(facade, "ops"),
+          hiddenFlags(facade, "evalContext"),
+          hiddenFlags(facade, "refOpPromise"),
+          hiddenFlags(facade, "createTimer"),
+          Object.keys(globalThis).includes("__thinpack") ? "visible" : "hidden",
+          typeof Deno === "undefined",
+          __thinpack.ops === facade.ops,
+          facade.ops.add(2, 5) === 7,
+        ].join("|");
+        const [value, error] = facade.evalContext("21 * 2", "inline:core-eval");
+        const [sideValue, sideError] = facade.evalContext(
+          "globalThis.evalContextMarker = 9; 3", "inline:core-side");
+        const [fn, fnError] = facade.evalContext(
+          "(function (x) { return x + 1; })", "inline:core-fn");
+        const [compileValue, compileError] = facade.evalContext(
+          "const = ;", "inline:compile");
+        const [runtimeValue, runtimeError] = facade.evalContext(
+          "throw new RangeError('runtime boom')", "inline:runtime");
+        const [rawValue, rawError] = facade.evalContext("throw 'raw boom'", "inline:raw");
+        globalThis.evalSummary = [
+          value === 42, error === null,
+          sideValue === 3, sideError === null, globalThis.evalContextMarker === 9,
+          typeof fn, fnError === null, fn(41) === 42,
+          compileValue === null,
+          compileError.thrown instanceof SyntaxError,
+          compileError.isNativeError, compileError.isCompileError,
+          runtimeValue === null,
+          runtimeError.thrown instanceof RangeError,
+          runtimeError.thrown.message, runtimeError.isNativeError, runtimeError.isCompileError,
+          rawValue === null, rawError.thrown, rawError.isNativeError, rawError.isCompileError,
+        ].join("|");
+        const first = facade.loadExtScript("ext:test/00_test.js");
+        const second = facade.loadExtScript("ext:test/00_test.js");
+        globalThis.extSummary = [first.value, first === second].join("|");
+        let missingExt = "";
+        try { facade.loadExtScript("ext:missing/00_missing.js"); }
+        catch (error) { missingExt = error.message; }
+        globalThis.missingExt = missingExt;
+        let serializeError = "";
+        try { facade.serialize({ a: 1 }); } catch (error) { serializeError = error.message; }
+        globalThis.serializeError = serializeError;
+        let deserializeError = "";
+        try { facade.deserialize(new Uint8Array()); }
+        catch (error) { deserializeError = error.message; }
+        globalThis.deserializeError = deserializeError;
+        0;
+        "#,
+    )
+    .expect("core facade script");
+
+    assert_eq!(
+        eval_text(&mut core, "globalThis.facadeSummary"),
+        "true|true|true|true|true|true|true|true|hidden|true|true|true"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.evalSummary"),
+        "true|true|true|true|true|function|true|true|true|true|true|true|true|true|\
+         runtime boom|true|false|true|raw boom|false|false"
+    );
+    assert_eq!(eval_text(&mut core, "globalThis.extSummary"), "17|true");
+    let missing_ext = eval_text(&mut core, "globalThis.missingExt");
+    assert!(
+        missing_ext.contains("no extension source registered"),
+        "{missing_ext}"
+    );
+    let serialize_error = eval_text(&mut core, "globalThis.serializeError");
+    assert!(
+        serialize_error.contains("serialize is not supported"),
+        "{serialize_error}"
+    );
+    let deserialize_error = eval_text(&mut core, "globalThis.deserializeError");
+    assert!(
+        deserialize_error.contains("deserialize is not supported"),
+        "{deserialize_error}"
+    );
+}
+
+#[tokio::test]
+async fn core_timer_controls_bridge_to_backend_store() {
+    let mut core = test_core(Extension::new("core-timers"));
+    core.evaluate(
+        r#"
+        (() => {
+          const core = __thinpack.core;
+          globalThis.coreTimerEvents = [];
+          globalThis.coreTimer = core.createTimer(
+            (a, b) => coreTimerEvents.push(`timer:${a}:${b}`),
+            5,
+            ["x", 2],
+            false,
+            true,
+          );
+          const timer = globalThis.coreTimer;
+          globalThis.coreTimerShape =
+            `${typeof timer._timerId}|${timer._destroyed}|${timer._repeat}|` +
+            `${core.unrefTimer(timer)}|${core.refreshTimer(timer)}`;
+          const canceled = core.createTimer(
+            () => coreTimerEvents.push("canceled"), 1, [], false, true);
+          core.cancelTimer(canceled);
+          globalThis.coreCanceledDestroyed = canceled._destroyed;
+        })();
+        0;
+        "#,
+    )
+    .expect("core timer script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.coreTimerShape"),
+        "number|false|null|undefined|undefined"
+    );
+    assert_eq!(
+        core.evaluate("globalThis.coreCanceledDestroyed")
+            .expect("canceled timer flag"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.coreTimerEvents.join('|')"),
+        ""
+    );
+
+    core.evaluate("__thinpack.core.refTimer(globalThis.coreTimer); 0")
+        .expect("ref timer");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.coreTimerEvents.join('|')"),
+        "timer:x:2"
+    );
+}
+
+#[tokio::test]
+async fn core_immediate_controls_bridge_to_backend_store() {
+    let mut core = test_core(Extension::new("core-immediates"));
+    core.evaluate(
+        r#"
+        (() => {
+          const core = __thinpack.core;
+          globalThis.coreImmediateEvents = [];
+          const immediate = {
+            _destroyed: false,
+            _argv: ["i", 3],
+            _onImmediate(a, b) { coreImmediateEvents.push(`immediate:${a}:${b}`); },
+          };
+          immediate[core.kRefed] = true;
+          core.immediateRefCount(true);
+          core.queueImmediate(immediate);
+          globalThis.coreImmediate = immediate;
+          const cleared = {
+            _destroyed: false,
+            _argv: null,
+            _onImmediate() { coreImmediateEvents.push("cleared"); },
+          };
+          cleared[core.kRefed] = true;
+          core.queueImmediate(cleared);
+          core.clearImmediate(cleared);
+          globalThis.coreClearedImmediate = cleared;
+          const unrefed = {
+            _destroyed: false,
+            _argv: null,
+            _onImmediate() { coreImmediateEvents.push("unrefed"); },
+          };
+          unrefed[core.kRefed] = false;
+          core.immediateRefCount(false);
+          core.queueImmediate(unrefed);
+          globalThis.coreUnrefedImmediate = unrefed;
+        })();
+        0;
+        "#,
+    )
+    .expect("core immediate script");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.coreImmediateEvents.join('|')"),
+        "immediate:i:3"
+    );
+    assert_eq!(
+        core.evaluate(
+            "(() => {
+              const immediate = globalThis.coreImmediate;
+              const cleared = globalThis.coreClearedImmediate;
+              return [immediate._destroyed, immediate._onImmediate === null,
+                      cleared._destroyed, cleared._onImmediate === null].join('|');
+            })()",
+        )
+        .expect("immediate state"),
+        OpValue::Text("true|true|true|true".to_owned())
+    );
+    core.evaluate("globalThis.coreImmediateEvents = []; 0")
+        .expect("reset immediate events");
+    core.evaluate("__thinpack.core.clearImmediate(globalThis.coreUnrefedImmediate); 0")
+        .expect("clear unrefed immediate");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.coreImmediateEvents.join('|')"),
+        ""
+    );
+}
+
+#[tokio::test]
+async fn core_promise_controls_and_details_match_lifecycle() {
+    let mut core =
+        test_core(Extension::new("core-promises").op(OpDecl::async_op("delayed_add", delayed_add)));
+    core.evaluate(
+        r#"
+        const core = __thinpack.core;
+        globalThis.corePromiseEvents = [];
+        const pending = __thinpack.ops.delayed_add(3, 4);
+        globalThis.corePending = pending;
+        globalThis.corePromiseSummary = [
+          core.refOpPromise(pending),
+          core.unrefOpPromise(pending),
+          core.unrefOpPromise(pending),
+          core.refOpPromise(Promise.resolve()),
+          core.unrefOpPromise(Promise.resolve()),
+          core.refOpPromise({}),
+          core.unrefOpPromise(null),
+          core.refOpPromise(undefined),
+        ].join("|");
+        pending.then((value) => corePromiseEvents.push(`done:${value}`));
+        const pendingDetails = core.getPromiseDetails(pending);
+        const rejected = Promise.reject("rejected reason");
+        rejected.catch(() => {});
+        const rejectedDetails = core.getPromiseDetails(rejected);
+        const resolvedDetails = core.getPromiseDetails(Promise.resolve(11));
+        let nonPromiseError = "";
+        try { core.getPromiseDetails({}); } catch (error) { nonPromiseError = error.name; }
+        globalThis.promiseDetailsSummary = [
+          pendingDetails[0], pendingDetails[1] === null,
+          rejectedDetails[0], rejectedDetails[1],
+          resolvedDetails[0], resolvedDetails[1],
+          nonPromiseError,
+        ].join("|");
+        0;
+        "#,
+    )
+    .expect("core promise script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.corePromiseSummary"),
+        "true|true|true|false|false|false|false|false"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.promiseDetailsSummary"),
+        "0|true|2|rejected reason|1|11|TypeError"
+    );
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.corePromiseEvents.join('|')"),
+        ""
+    );
+    assert_eq!(
+        core.evaluate("__thinpack.core.refOpPromise(globalThis.corePending)")
+            .expect("ref pending promise"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.corePromiseEvents.join('|')"),
+        "done:7"
+    );
+    assert_eq!(
+        core.evaluate("__thinpack.core.refOpPromise(globalThis.corePending)")
+            .expect("ref settled promise"),
+        OpValue::Bool(false)
+    );
+}
+
+#[tokio::test]
+async fn core_async_context_error_classes_and_memory() {
+    let mut core = test_core(
+        Extension::new("core-hooks").op(OpDecl::sync("fs_fail", |_args: &[OpValue]| {
+            OpValue::Error(OpError::named("FsError", "forced fs failure"))
+        })),
+    );
+    core.evaluate(
+        r#"
+        (() => {
+        const core = __thinpack.core;
+        const initialContext = core.getAsyncContext();
+        core.setAsyncContext({ id: 7 });
+        const contextValue = core.getAsyncContext().id;
+        core.setAsyncContext(initialContext);
+        class FsError extends Error {
+          constructor(message) {
+            super(message);
+            this.name = "FsError";
+          }
+        }
+        core.registerErrorClass("FsError", FsError);
+        let duplicateErrorClass = "";
+        try { core.registerErrorClass("FsError", FsError); }
+        catch (error) { duplicateErrorClass = error.message; }
+        globalThis.asyncContextSummary = [
+          initialContext === undefined,
+          contextValue,
+          core.getAsyncContext() === undefined,
+          typeof core.hostObjectBrand === "symbol",
+          duplicateErrorClass.includes("already registered"),
+        ].join("|");
+        const brand = core.hostObjectBrand;
+        const branded = { [brand]() { return "branded"; } };
+        globalThis.brandResult = branded[core.hostObjectBrand]();
+        try { __thinpack.ops.fs_fail(); }
+        catch (error) {
+          globalThis.customErrorSummary =
+            `${error instanceof FsError}|${error.name}|${error.message}`;
+        }
+        const usage = core.memoryUsage();
+        globalThis.memorySummary = [
+          typeof usage.heapTotal,
+          typeof usage.heapUsed,
+          typeof usage.external,
+          usage.heapTotal >= 0,
+          usage.heapUsed >= 0,
+          usage.external >= 0,
+        ].join("|");
+        })();
+        0;
+        "#,
+    )
+    .expect("core hooks sync script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.asyncContextSummary"),
+        "true|7|true|true|true"
+    );
+    assert_eq!(eval_text(&mut core, "globalThis.brandResult"), "branded");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.customErrorSummary"),
+        "true|FsError|forced fs failure"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.memorySummary"),
+        "number|number|number|true|true|true"
+    );
+}
+
+#[tokio::test]
+async fn core_rejection_and_exception_reporting_hooks() {
+    let mut core = test_core(Extension::new("core-reporting"));
+    core.evaluate(
+        r#"
+        (() => {
+        const core = __thinpack.core;
+        globalThis.rejectionEvents = [];
+        core.setUnhandledPromiseRejectionHandler((promise, reason) => {
+          globalThis.rejectionEvents.push(
+            `unhandled:${reason.name}:${reason.message}:${promise instanceof Promise}`,
+          );
+          return false;
+        });
+        core.setHandledPromiseRejectionHandler((promise) => {
+          globalThis.rejectionEvents.push(`handled:${promise instanceof Promise}`);
+        });
+        globalThis.hookedRejection = Promise.reject(new RangeError("hook boom"));
+        })();
+        0;
+        "#,
+    )
+    .expect("rejection handler setup");
+    core.evaluate("globalThis.hookedRejection.catch(() => {}); 0")
+        .expect("handle rejection");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    let rejection_events = eval_text(&mut core, "globalThis.rejectionEvents.join('|')");
+    assert!(
+        rejection_events.contains("unhandled:RangeError:hook boom:true"),
+        "{rejection_events}"
+    );
+    assert!(
+        rejection_events.contains("handled:true"),
+        "{rejection_events}"
+    );
+
+    core.evaluate(
+        r#"
+        (() => {
+          const core = __thinpack.core;
+          globalThis.reportedErrors = [];
+          core.setReportExceptionCallback((error) => {
+            globalThis.reportedErrors.push(`${error.name}:${error.message}`);
+          });
+          setTimeout(() => { throw new TypeError("timer handled"); }, 0);
+        })();
+        0;
+        "#,
+    )
+    .expect("report exception callback setup");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.reportedErrors.join('|')"),
+        "TypeError:timer handled"
+    );
+
+    core.evaluate("globalThis.reportedErrors = []; queueMicrotask(() => { throw new Error('micro handled'); }); 0")
+        .expect("microtask error setup");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.reportedErrors.join('|')"),
+        "Error:micro handled"
+    );
+
+    assert_eq!(
+        core.evaluate(
+            "(() => {
+              try { __thinpack.core.reportUnhandledException(new RangeError('fatal report')); }
+              catch (error) { return `${error.name}:${error.message}`; }
+              return 'returned';
+            })()",
+        )
+        .expect("report unhandled exception caught"),
+        OpValue::Text("RangeError:fatal report".to_owned())
+    );
+    match core
+        .evaluate("__thinpack.core.reportUnhandledException(new TypeError('uncaught report'))")
+        .unwrap_err()
+    {
+        CoreError::Backend(RQuickJsError::JsException(exception)) => {
+            assert_eq!(exception.name, "TypeError");
+            assert_eq!(exception.message, "uncaught report");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
