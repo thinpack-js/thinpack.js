@@ -19,6 +19,8 @@ mod js;
 
 mod runtime;
 
+pub mod uv;
+
 mod virtual_files;
 
 pub mod worker;
