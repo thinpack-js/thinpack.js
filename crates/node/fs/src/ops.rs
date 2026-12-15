@@ -8,7 +8,7 @@ use std::fs::{DirBuilder, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::ManuallyDrop;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(unix)]
 use std::os::unix::fs::{
     DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
@@ -22,13 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(windows)]
-type RawFd = i32;
-
 use crate::virtual_mount::{self, VirtualMount};
 
-use deno_core::{JsBuffer, OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
+use thinpack_ops::JsErrorBox;
+use thinpack_ops::{JsBuffer, OpDecl, OpState, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_fs_open(),
@@ -129,9 +126,9 @@ const MAX_UTF8_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024 - 1;
     reason = "fs_error is used directly as the adapter for Result::map_err at every fallible call site; taking a reference would force a closure at each of them"
 )]
 fn fs_error(error: io::Error) -> JsErrorBox {
-    // Deno's uv_compat translates both POSIX errno and Win32 error codes to the
-    // negative libuv codes Node's fs binding reports.
-    let errno = deno_core::uv_compat::io_error_to_uv(&error);
+    // The shared mapping translates both POSIX errno and Win32 error codes to
+    // the negative libuv codes Node's fs binding reports.
+    let errno = thinpack_core::uv::io_error_to_uv(&error);
     JsErrorBox::new("FsError", errno.to_string())
 }
 
@@ -144,14 +141,14 @@ fn mount(state: &OpState) -> Option<&VirtualMount> {
 }
 
 #[cfg(unix)]
-fn borrowed(fd: RawFd) -> ManuallyDrop<File> {
+fn borrowed(fd: i32) -> ManuallyDrop<File> {
     // SAFETY: `fd` is an open descriptor owned by the caller. `ManuallyDrop` keeps this
     // wrapper from closing it, so ownership stays with the caller.
     ManuallyDrop::new(unsafe { File::from_raw_fd(fd) })
 }
 
 #[cfg(windows)]
-fn borrowed(fd: RawFd) -> ManuallyDrop<File> {
+fn borrowed(fd: i32) -> ManuallyDrop<File> {
     // SAFETY: `fd` is an open CRT descriptor owned by the caller. `_get_osfhandle` maps it
     // to the underlying handle; `ManuallyDrop` keeps the handle open.
     let handle = unsafe { libc::get_osfhandle(fd) };
@@ -416,7 +413,7 @@ fn op_fs_open(
     into_fd(open(path, flags, mode).map_err(fs_error)?)
 }
 
-fn open_virtual(state: &OpState, path: &str, flags: i32) -> Option<Result<RawFd, JsErrorBox>> {
+fn open_virtual(state: &OpState, path: &str, flags: i32) -> Option<Result<i32, JsErrorBox>> {
     let mount = mount(state)?;
     mount.stat(path)?;
     let readonly = flags & O_ACCMODE == 0 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0;
@@ -433,7 +430,7 @@ async fn op_fs_open_async(
     #[string] path: String,
     flags: i32,
     mode: u32,
-) -> Result<RawFd, JsErrorBox> {
+) -> Result<i32, JsErrorBox> {
     if let Some(fd) = open_virtual(&state.borrow(), &path, flags) {
         return fd;
     }
@@ -448,7 +445,7 @@ async fn op_fs_open_async(
         reason = "converting a Windows handle to a CRT descriptor can fail"
     )
 )]
-fn into_fd(file: File) -> Result<RawFd, JsErrorBox> {
+fn into_fd(file: File) -> Result<i32, JsErrorBox> {
     #[cfg(unix)]
     {
         Ok(ManuallyDrop::new(file).as_raw_fd())
@@ -468,7 +465,7 @@ fn into_fd(file: File) -> Result<RawFd, JsErrorBox> {
 }
 
 #[op2]
-fn op_fs_close(state: &OpState, fd: RawFd) {
+fn op_fs_close(state: &OpState, fd: i32) {
     if VirtualMount::is_virtual_fd(fd) {
         if let Some(mount) = mount(state) {
             mount.close(fd);
@@ -492,7 +489,7 @@ fn op_fs_close(state: &OpState, fd: RawFd) {
 #[op2]
 fn op_fs_read(
     state: &OpState,
-    fd: RawFd,
+    fd: i32,
     #[buffer] buffer: &mut [u8],
     position: f64,
 ) -> Result<u32, JsErrorBox> {
@@ -504,7 +501,7 @@ fn op_fs_read(
 
 fn read_virtual(
     state: &OpState,
-    fd: RawFd,
+    fd: i32,
     buffer: &mut [u8],
     position: f64,
 ) -> Result<u32, JsErrorBox> {
@@ -527,7 +524,7 @@ fn read_fd(mut file: &File, buffer: &mut [u8], position: f64) -> Result<u32, JsE
 #[buffer]
 async fn op_fs_read_async(
     state: Rc<RefCell<OpState>>,
-    fd: RawFd,
+    fd: i32,
     length: u32,
     position: f64,
 ) -> Result<Box<[u8]>, JsErrorBox> {
@@ -549,7 +546,7 @@ async fn op_fs_read_async(
 
 #[op2]
 #[string]
-fn op_fs_read_all_utf8(state: &OpState, fd: RawFd) -> Result<String, JsErrorBox> {
+fn op_fs_read_all_utf8(state: &OpState, fd: i32) -> Result<String, JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         let bytes = mount(state)
             .and_then(|mount| mount.read_to_end(fd))
@@ -590,7 +587,7 @@ async fn op_fs_read_file_async(
 #[buffer]
 async fn op_fs_read_fd_async(
     state: Rc<RefCell<OpState>>,
-    fd: RawFd,
+    fd: i32,
 ) -> Result<Box<[u8]>, JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return mount(&state.borrow())
@@ -633,7 +630,7 @@ async fn op_fs_write_file_async(
 }
 
 #[op2]
-fn op_fs_write(fd: RawFd, #[buffer] buffer: &[u8], position: f64) -> Result<u32, JsErrorBox> {
+fn op_fs_write(fd: i32, #[buffer] buffer: &[u8], position: f64) -> Result<u32, JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(EROFS));
     }
@@ -642,7 +639,7 @@ fn op_fs_write(fd: RawFd, #[buffer] buffer: &[u8], position: f64) -> Result<u32,
 
 #[op2(async(lazy))]
 async fn op_fs_write_async(
-    fd: RawFd,
+    fd: i32,
     #[buffer(copy)] buffer: Vec<u8>,
     position: f64,
 ) -> Result<u32, JsErrorBox> {
@@ -663,7 +660,7 @@ fn write_fd(mut file: &File, buffer: &[u8], position: f64) -> Result<u32, JsErro
 }
 
 #[op2]
-fn op_fs_write_all_utf8(fd: RawFd, #[string] data: &str) -> Result<(), JsErrorBox> {
+fn op_fs_write_all_utf8(fd: i32, #[string] data: &str) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(EROFS));
     }
@@ -672,7 +669,7 @@ fn op_fs_write_all_utf8(fd: RawFd, #[string] data: &str) -> Result<(), JsErrorBo
 }
 
 #[op2]
-fn op_fs_fsync(fd: RawFd) -> Result<(), JsErrorBox> {
+fn op_fs_fsync(fd: i32) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Ok(());
     }
@@ -680,7 +677,7 @@ fn op_fs_fsync(fd: RawFd) -> Result<(), JsErrorBox> {
 }
 
 #[op2]
-fn op_fs_fdatasync(fd: RawFd) -> Result<(), JsErrorBox> {
+fn op_fs_fdatasync(fd: i32) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Ok(());
     }
@@ -688,7 +685,7 @@ fn op_fs_fdatasync(fd: RawFd) -> Result<(), JsErrorBox> {
 }
 
 #[op2(async(lazy))]
-async fn op_fs_fsync_async(fd: RawFd) -> Result<(), JsErrorBox> {
+async fn op_fs_fsync_async(fd: i32) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Ok(());
     }
@@ -697,7 +694,7 @@ async fn op_fs_fsync_async(fd: RawFd) -> Result<(), JsErrorBox> {
 }
 
 #[op2(async(lazy))]
-async fn op_fs_fdatasync_async(fd: RawFd) -> Result<(), JsErrorBox> {
+async fn op_fs_fdatasync_async(fd: i32) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Ok(());
     }
@@ -706,7 +703,7 @@ async fn op_fs_fdatasync_async(fd: RawFd) -> Result<(), JsErrorBox> {
 }
 
 #[op2]
-fn op_fs_ftruncate(fd: RawFd, length: f64) -> Result<(), JsErrorBox> {
+fn op_fs_ftruncate(fd: i32, length: f64) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(EROFS));
     }
@@ -717,14 +714,14 @@ fn op_fs_ftruncate(fd: RawFd, length: f64) -> Result<(), JsErrorBox> {
 
 #[op2]
 #[string]
-fn op_fs_fstat(state: &OpState, fd: RawFd) -> Result<String, JsErrorBox> {
+fn op_fs_fstat(state: &OpState, fd: i32) -> Result<String, JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return stat_virtual_fd(state, fd);
     }
     file_stats(&borrowed(fd))
 }
 
-fn stat_virtual_fd(state: &OpState, fd: RawFd) -> Result<String, JsErrorBox> {
+fn stat_virtual_fd(state: &OpState, fd: i32) -> Result<String, JsErrorBox> {
     let len = mount(state)
         .and_then(|mount| mount.len(fd))
         .ok_or_else(|| errno_error(EIO))?;
@@ -743,7 +740,7 @@ fn file_stats(file: &File) -> Result<String, JsErrorBox> {
 
 #[op2(async(lazy))]
 #[string]
-async fn op_fs_fstat_async(state: Rc<RefCell<OpState>>, fd: RawFd) -> Result<String, JsErrorBox> {
+async fn op_fs_fstat_async(state: Rc<RefCell<OpState>>, fd: i32) -> Result<String, JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return stat_virtual_fd(&state.borrow(), fd);
     }
@@ -1015,7 +1012,7 @@ fn chmod(path: &str, mode: u32) -> io::Result<()> {
 fn chmod(path: &str, mode: u32) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
 
-    // Windows chmod does not follow symlinks; resolve first, like Deno's std_fs.
+    // Windows chmod does not follow symlinks; resolve the target first.
     let resolved = host_path(std::fs::canonicalize(path)?);
     let wide: Vec<u16> = resolved.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is NUL-terminated.
@@ -1293,8 +1290,8 @@ fn op_fs_statfs(#[string] path: &str) -> Result<String, JsErrorBox> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
 
-    // Deno's std_fs uses the filesystem root and GetDiskFreeSpaceW, and retries
-    // once because filters can transiently fail (libuv does the same).
+    // Query the filesystem root with GetDiskFreeSpaceW and retry once because
+    // filters can transiently fail (libuv does the same).
     let root = Path::new(path)
         .canonicalize()
         .map_err(fs_error)?

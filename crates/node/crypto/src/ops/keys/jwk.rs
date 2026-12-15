@@ -1,14 +1,14 @@
 //! JSON Web Key import and export for the key types this module supports.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use deno_core::serde::{Deserialize, Serialize};
-use deno_error::JsErrorBox;
+use thinpack_ops::JsErrorBox;
+use thinpack_ops::serde::{Deserialize, Serialize};
 
 use super::ec;
 use super::{KeyData, PrivateKey, PublicKey, coded_error};
 
 #[derive(Deserialize, Serialize)]
-#[serde(crate = "deno_core::serde", tag = "kty")]
+#[serde(crate = "thinpack_ops::serde", tag = "kty")]
 pub(super) enum Jwk {
     #[serde(rename = "RSA")]
     Rsa {
@@ -35,7 +35,7 @@ pub(super) enum Jwk {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(crate = "deno_core::serde")]
+#[serde(crate = "thinpack_ops::serde")]
 pub(super) struct RsaPrivate {
     d: String,
     p: String,

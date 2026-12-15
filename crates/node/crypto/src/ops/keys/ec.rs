@@ -3,7 +3,6 @@
 //! Only the key formats live here: signatures stay with ring, which already parses the PKCS#8
 //! documents this module emits.
 
-use deno_error::JsErrorBox;
 use der::Decode as _;
 use der::Encode as _;
 use der::asn1::ObjectIdentifier;
@@ -12,6 +11,7 @@ use p256::elliptic_curve::Generate as _;
 use p256::elliptic_curve::sec1::ToSec1Point as _;
 use pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use spki::{DecodePublicKey as _, EncodePublicKey as _};
+use thinpack_ops::JsErrorBox;
 
 use super::{coded_error, invalid_key};
 

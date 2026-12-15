@@ -6,8 +6,8 @@ pub use virtual_mount::VirtualMount;
 
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
 use thinpack_core::IsolateInputs;
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 use crate::ops::OPS;
 

@@ -2,7 +2,6 @@
 
 use std::fmt::Display;
 
-use deno_error::JsErrorBox;
 use der::asn1::ObjectIdentifier;
 use getrandom::SysRng;
 use pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey, RsaPublicKeyRef};
@@ -10,6 +9,7 @@ use rsa::pkcs8::{EncodePrivateKey as _, der::Decode as _, spki::EncodePublicKey 
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{BoxedUint, PrivateKey, PublicKey};
 use spki::SubjectPublicKeyInfoRef;
+use thinpack_ops::JsErrorBox;
 
 use super::{coded_error, crypto_error, invalid_key};
 

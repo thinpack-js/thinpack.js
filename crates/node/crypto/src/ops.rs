@@ -3,12 +3,11 @@ use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, StreamCipher};
 use aes_gcm::aead::AeadInOut;
 use aes_gcm::aead::consts::U12;
 use aes_gcm::{AesGcm, KeyInit as GcmKeyInit, Nonce};
-use deno_core::{JsBuffer, OpDecl, op2};
-use deno_error::JsErrorBox;
 use md5::{Digest as _, Md5};
 use ring::digest;
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
+use thinpack_ops::{JsBuffer, JsErrorBox, OpDecl, op2};
 
 mod keys;
 

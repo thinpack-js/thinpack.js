@@ -4,13 +4,13 @@
 //! X25519 has no PKCS#8 implementation in `x25519-dalek`, and the Ed25519 crate writes the
 //! public key into the PKCS#8 document while Node writes the seed only.
 
-use deno_error::JsErrorBox;
 use der::asn1::{BitString, ObjectIdentifier, OctetString, OctetStringRef};
 use der::{Decode as _, Encode as _};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use pkcs8::PrivateKeyInfoOwned;
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+use thinpack_ops::JsErrorBox;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::invalid_key;

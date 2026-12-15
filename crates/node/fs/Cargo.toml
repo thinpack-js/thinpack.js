@@ -7,9 +7,9 @@ license.workspace = true
 
 [dependencies]
 thinpack-js.workspace = true
-deno_core.workspace = true
-deno_error.workspace = true
 thinpack-core = { workspace = true }
+thinpack-engine.workspace = true
+thinpack-ops.workspace = true
 getrandom = "0.4"
 libc = "0.2"
 notify = "9.0"

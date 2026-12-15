@@ -2,9 +2,8 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use deno_core::{OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
 use thinpack_core::worker::{self, WorkerContext, WorkerSpec};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_worker_channel(),
@@ -51,8 +50,8 @@ fn op_worker_terminate(id: u32) {
     worker::terminate(id);
 }
 
-#[derive(deno_core::serde::Serialize)]
-#[serde(crate = "deno_core::serde")]
+#[derive(thinpack_ops::serde::Serialize)]
+#[serde(crate = "thinpack_ops::serde")]
 struct WorkerExit {
     code: u32,
     error: Option<worker::WorkerError>,

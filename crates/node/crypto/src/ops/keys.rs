@@ -10,12 +10,11 @@
 
 use std::fmt::Display;
 
-use deno_core::serde::{Deserialize, Serialize};
-use deno_core::{JsBuffer, ToJsBuffer, op2};
-use deno_error::JsErrorBox;
 use der::Decode as _;
 use der::Encode as _;
 use rand_core::RngCore as _;
+use thinpack_ops::serde::{Deserialize, Serialize};
+use thinpack_ops::{JsBuffer, JsErrorBox, ToJsBuffer, op2};
 
 use super::blocking;
 
@@ -25,7 +24,7 @@ mod okp;
 mod rsa;
 
 #[derive(Deserialize)]
-#[serde(crate = "deno_core::serde", tag = "type", rename_all = "kebab-case")]
+#[serde(crate = "thinpack_ops::serde", tag = "type", rename_all = "kebab-case")]
 enum KeyGeneration {
     Rsa {
         bits: u32,
@@ -163,7 +162,7 @@ impl PublicKey {
 }
 
 #[derive(Serialize)]
-#[serde(crate = "deno_core::serde", rename_all = "camelCase")]
+#[serde(crate = "thinpack_ops::serde", rename_all = "camelCase")]
 struct KeyData {
     der: ToJsBuffer,
     kind: &'static str,
@@ -172,7 +171,7 @@ struct KeyData {
 }
 
 #[derive(Serialize, Default)]
-#[serde(crate = "deno_core::serde", rename_all = "camelCase")]
+#[serde(crate = "thinpack_ops::serde", rename_all = "camelCase")]
 struct KeyDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     named_curve: Option<&'static str>,
@@ -223,7 +222,7 @@ impl KeyData {
 }
 
 #[derive(Serialize)]
-#[serde(crate = "deno_core::serde", rename_all = "camelCase")]
+#[serde(crate = "thinpack_ops::serde", rename_all = "camelCase")]
 struct KeyPair {
     public_key: KeyData,
     private_key: KeyData,
