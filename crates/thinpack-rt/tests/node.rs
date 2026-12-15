@@ -26,6 +26,7 @@
 )]
 
 mod packed;
+mod wait;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -564,6 +565,7 @@ fn run_test(root: &Path, test: &Test, serial: usize) -> Outcome {
         ));
     };
     let mut timed_out = false;
+    let mut poll = wait::PollDelay::new();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -585,7 +587,7 @@ fn run_test(root: &Path, test: &Test, serial: usize) -> Outcome {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(25));
+        poll.sleep();
     };
 
     // A successful primary can leave workers behind. They inherit the pipes,

@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -3578,7 +3579,7 @@ fn build_packed_payload(
     directory: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let runtime = Path::new(env!("CARGO_BIN_EXE_thinpack-rt"));
-    let template = inspect_template(runtime)?;
+    let template = runtime_template(runtime)?;
     let mut blob = Vec::new();
     let mut files = Vec::with_capacity(source_files.len());
     for &(path, source) in source_files {
@@ -3603,17 +3604,34 @@ fn build_packed_payload(
         formats: Vec::new(),
         assets: Vec::new(),
     };
-    let payload = thinpack_pack::assemble(&manifest, &blob, Compression::None)?;
-    let runtime_bytes = fs::read(runtime)?;
-    let executable = thinpack_pack::append_to_binary(&runtime_bytes, &payload)?;
     #[cfg(windows)]
     let name = "packed-test.exe";
     #[cfg(not(windows))]
     let name = "packed-test";
     let path = directory.join(name);
-    fs::write(&path, executable)?;
+    // Stream the template directly into the artifact instead of reading the
+    // whole runtime and allocating another full-size buffer per test.
+    thinpack_pack::write_artifact(runtime, &manifest, &blob, Compression::None, &path)?;
     fs::set_permissions(&path, fs::metadata(runtime)?.permissions())?;
     Ok(path)
+}
+
+struct TemplateCache {
+    runtime: PathBuf,
+    template: Result<Template, String>,
+}
+
+static TEMPLATE_CACHE: OnceLock<TemplateCache> = OnceLock::new();
+
+fn runtime_template(runtime: &Path) -> Result<Template, Box<dyn std::error::Error>> {
+    let cache = TEMPLATE_CACHE.get_or_init(|| TemplateCache {
+        runtime: runtime.to_owned(),
+        template: inspect_template(runtime).map_err(|error| error.to_string()),
+    });
+    if cache.runtime != runtime {
+        return inspect_template(runtime);
+    }
+    cache.template.clone().map_err(Into::into)
 }
 
 fn inspect_template(runtime: &Path) -> Result<Template, Box<dyn std::error::Error>> {
@@ -3721,6 +3739,7 @@ fn run_command(
 
     let deadline = Instant::now() + TEST_TIMEOUT;
     let mut timed_out = false;
+    let mut poll = super::wait::PollDelay::new();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -3748,7 +3767,7 @@ fn run_command(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(25));
+        poll.sleep();
     };
 
     super::kill_process_group(pid);

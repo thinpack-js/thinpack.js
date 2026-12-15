@@ -5,18 +5,23 @@
 
 #[cfg(unix)]
 mod unix {
+    use std::collections::HashMap;
+    use std::collections::hash_map::DefaultHasher;
     use std::fmt::Write as _;
     use std::fs;
+    use std::hash::{Hash, Hasher};
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+    const POLL_START: Duration = Duration::from_millis(1);
+    const POLL_LIMIT: Duration = Duration::from_millis(25);
 
     // A concurrent fork can keep a fixture executable's writer open until exec,
     // causing ETXTBSY when another test tries to run that executable.
@@ -3562,10 +3567,23 @@ fi
             .args(["pack"])
             .arg(entry)
             .args(args);
-        run_with_timeout(&mut command)
+        let output = run_with_timeout(&mut command);
+        if output.status.success() {
+            remember_capabilities(cli, directory, entry, args, &output.stdout);
+        }
+        output
     }
 
     fn preseed_selected_runtime(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) {
+        let Some(invocation) = analysis_invocation(args) else {
+            return;
+        };
+        // `--list-capabilities` exits before runtime selection, so it never
+        // reads the seeded runtime.
+        if invocation.lists_capabilities {
+            return;
+        }
+
         let kit = cli.with_file_name("link-kit");
         let Ok(manifest_bytes) = fs::read(kit.join("kit.json")) else {
             return;
@@ -3589,24 +3607,32 @@ fi
             return;
         };
 
-        let mut listing_args = args.to_vec();
-        listing_args.push("--list-capabilities");
-        let listed = run_pack_raw(cli, directory, entry, &listing_args);
-        if !listed.status.success() {
-            return;
-        }
-        let mut capabilities: Vec<_> = String::from_utf8_lossy(&listed.stdout)
-            .lines()
-            .skip(1)
-            .filter_map(|line| line.split_whitespace().next())
-            .filter_map(|name| thinpack_caps::module(name).map(|module| module.name))
-            .map(str::to_owned)
-            .collect();
-        capabilities.sort_unstable_by_key(|name| {
-            thinpack_caps::module(name)
-                .expect("listed module exists in the capability table")
-                .registration_order
+        let key = preseed_key(cli, directory, entry, &invocation);
+        let cached = key.as_ref().and_then(|key| {
+            PRESEED_CACHE
+                .lock()
+                .expect("preseed cache lock")
+                .get(key)
+                .cloned()
         });
+        let capabilities = if let Some(capabilities) = cached {
+            capabilities
+        } else {
+            let mut listing_args = args.to_vec();
+            listing_args.push("--list-capabilities");
+            let listed = run_pack_raw(cli, directory, entry, &listing_args);
+            if !listed.status.success() {
+                return;
+            }
+            let capabilities = listed_capabilities(&listed.stdout);
+            if let Some(key) = key {
+                PRESEED_CACHE
+                    .lock()
+                    .expect("preseed cache lock")
+                    .insert(key, capabilities.clone());
+            }
+            capabilities
+        };
         let names: Vec<_> = capabilities.iter().map(String::as_str).collect();
         let hash = thinpack_caps::capabilities_hash(&names);
         let runtime = directory
@@ -3623,6 +3649,184 @@ fi
             hash,
             template_api,
         );
+    }
+
+    // `--list-capabilities` analyzes the fixture's source graph, so cache the
+    // result per fixture and capability-affecting invocation. Each test owns a
+    // unique temporary directory; the project content fingerprint also prevents
+    // reuse after a test edits its sources between commands.
+    static PRESEED_CACHE: LazyLock<Mutex<HashMap<PreseedKey, Vec<String>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct PreseedKey {
+        cli: PathBuf,
+        directory: PathBuf,
+        entry: PathBuf,
+        arguments: Vec<String>,
+        project: u64,
+    }
+
+    struct AnalysisInvocation {
+        arguments: Vec<String>,
+        output: Option<PathBuf>,
+        lists_capabilities: bool,
+    }
+
+    fn analysis_invocation(args: &[&str]) -> Option<AnalysisInvocation> {
+        let mut arguments = Vec::new();
+        let mut output = None;
+        let mut lists_capabilities = false;
+        let mut args = args.iter();
+        while let Some(&arg) = args.next() {
+            match arg {
+                "--list-capabilities" => lists_capabilities = true,
+                "-o" | "--output" => output = Some(PathBuf::from(args.next()?)),
+                "--compression" => {
+                    let value = *args.next()?;
+                    if !matches!(value, "fast" | "balanced" | "max") {
+                        return None;
+                    }
+                }
+                "--asset" | "--with" | "--without" | "--allow-missing" | "--conditions"
+                | "--include" | "--backend" => {
+                    arguments.push(arg.to_owned());
+                    arguments.push((*args.next()?).to_owned());
+                }
+                "-h" | "--help" => return None,
+                other => arguments.push(other.to_owned()),
+            }
+        }
+        Some(AnalysisInvocation {
+            arguments,
+            output,
+            lists_capabilities,
+        })
+    }
+
+    fn listed_capabilities(output: &[u8]) -> Vec<String> {
+        let mut capabilities: Vec<_> = String::from_utf8_lossy(output)
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next())
+            .filter_map(|name| thinpack_caps::module(name).map(|module| module.name))
+            .map(str::to_owned)
+            .collect();
+        capabilities.sort_unstable_by_key(|name| {
+            thinpack_caps::module(name)
+                .expect("listed module exists in the capability table")
+                .registration_order
+        });
+        capabilities
+    }
+
+    fn remember_capabilities(
+        cli: &Path,
+        directory: &Path,
+        entry: &Path,
+        args: &[&str],
+        stdout: &[u8],
+    ) {
+        if !args.contains(&"--list-capabilities") {
+            return;
+        }
+        let Some(invocation) = analysis_invocation(args) else {
+            return;
+        };
+        if !invocation.lists_capabilities {
+            return;
+        }
+        let Some(key) = preseed_key(cli, directory, entry, &invocation) else {
+            return;
+        };
+        PRESEED_CACHE
+            .lock()
+            .expect("preseed cache lock")
+            .insert(key, listed_capabilities(stdout));
+    }
+
+    fn preseed_key(
+        cli: &Path,
+        directory: &Path,
+        entry: &Path,
+        invocation: &AnalysisInvocation,
+    ) -> Option<PreseedKey> {
+        let skipped = skipped_fixture_paths(cli, directory, entry, invocation);
+        let project = project_fingerprint(directory, &skipped)?;
+        Some(PreseedKey {
+            cli: cli.to_owned(),
+            directory: directory.to_owned(),
+            entry: entry.to_owned(),
+            arguments: invocation.arguments.clone(),
+            project,
+        })
+    }
+
+    fn skipped_fixture_paths(
+        cli: &Path,
+        directory: &Path,
+        entry: &Path,
+        invocation: &AnalysisInvocation,
+    ) -> Vec<PathBuf> {
+        let mut skipped = vec![
+            cli.to_owned(),
+            directory.join("cache"),
+            directory.join("link-kit"),
+        ];
+        let output = invocation.output.clone().unwrap_or_else(|| {
+            let name = entry.file_stem().map_or_else(
+                || "app".to_owned(),
+                |stem| stem.to_string_lossy().into_owned(),
+            );
+            PathBuf::from(name)
+        });
+        skipped.push(if output.is_absolute() {
+            output
+        } else {
+            directory.join(output)
+        });
+        skipped
+    }
+
+    fn project_fingerprint(directory: &Path, skipped: &[PathBuf]) -> Option<u64> {
+        fn visit(
+            root: &Path,
+            directory: &Path,
+            skipped: &[PathBuf],
+            hasher: &mut DefaultHasher,
+        ) -> Option<()> {
+            let mut entries: Vec<_> = fs::read_dir(directory)
+                .ok()?
+                .filter_map(Result::ok)
+                .collect();
+            entries.sort_by_key(fs::DirEntry::file_name);
+            for entry in entries {
+                let path = entry.path();
+                if skipped
+                    .iter()
+                    .any(|skipped| path == *skipped || path.starts_with(skipped))
+                {
+                    continue;
+                }
+                path.strip_prefix(root).ok()?.hash(hasher);
+                let metadata = fs::symlink_metadata(&path).ok()?;
+                let file_type = metadata.file_type();
+                if file_type.is_symlink() {
+                    fs::read_link(&path).ok()?.hash(hasher);
+                } else if file_type.is_dir() {
+                    visit(root, &path, skipped, hasher)?;
+                } else if file_type.is_file() {
+                    fs::read(&path).ok()?.hash(hasher);
+                } else {
+                    metadata.len().hash(hasher);
+                }
+            }
+            Some(())
+        }
+
+        let mut hasher = DefaultHasher::new();
+        visit(directory, directory, skipped, &mut hasher)?;
+        Some(hasher.finish())
     }
 
     fn run_cli(cli: &Path, directory: &Path, args: &[&str]) -> Output {
@@ -3690,6 +3894,7 @@ fi
         });
 
         let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let mut poll_delay = POLL_START;
         let status = loop {
             if let Some(status) = child.try_wait().expect("wait for thinpack CLI") {
                 break status;
@@ -3706,7 +3911,8 @@ fi
                     String::from_utf8_lossy(&stderr),
                 );
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(poll_delay);
+            poll_delay = (poll_delay * 2).min(POLL_LIMIT);
         };
 
         Output {
