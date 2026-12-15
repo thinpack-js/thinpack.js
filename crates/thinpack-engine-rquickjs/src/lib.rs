@@ -1619,12 +1619,7 @@ fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
         return Ok(OpValue::BigInt(big_int_to_string(&ctx, value)?));
     }
     if value.is_function() || value.is_constructor() {
-        return Err(ConversionError::Unsupported(format!(
-            "unsupported JavaScript value of type `{}`; expected undefined, null, \
-             boolean, number, bigint, string, Uint8Array, ArrayBuffer, ArrayBuffer view, \
-             array or plain object",
-            describe_value_type(&value)
-        )));
+        return Err(unsupported_value(&value));
     }
     if let Some(object) = value.as_object() {
         if object.is_array_buffer() {
@@ -1673,12 +1668,16 @@ fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
         }
     }
 
-    Err(ConversionError::Unsupported(format!(
+    Err(unsupported_value(&value))
+}
+
+fn unsupported_value(value: &Value<'_>) -> ConversionError {
+    ConversionError::Unsupported(format!(
         "unsupported JavaScript value of type `{}`; expected undefined, null, \
          boolean, number, bigint, string, Uint8Array, ArrayBuffer, ArrayBuffer view, \
          array or plain object",
-        describe_value_type(&value)
-    )))
+        describe_value_type(value)
+    ))
 }
 
 fn is_plain_object(object: &Object<'_>) -> bool {

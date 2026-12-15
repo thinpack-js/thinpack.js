@@ -39,7 +39,6 @@ const CORE_FACADE: &str = r#"
   const kRefed = Symbol("thinpack.kRefed");
   const timerIdSymbol = engineCore.timerIdSymbol;
   const timerKindSymbol = engineCore.timerKindSymbol;
-  const timerIds = new WeakMapCtor();
   const activeImmediates = new MapCtor();
   const loadedScripts = new MapCtor();
   let asyncContext;
@@ -50,10 +49,8 @@ const CORE_FACADE: &str = r#"
     if (timer === null || (typeof timer !== "object" && typeof timer !== "function")) {
       return null;
     }
-    const id = timerIds.get(timer);
-    if (typeof id === "number") return id;
-    const hiddenId = timer[timerIdSymbol];
-    return typeof hiddenId === "number" ? hiddenId : null;
+    const id = timer[timerIdSymbol];
+    return typeof id === "number" ? id : null;
   };
   const timerKindOf = (timer) => timer[timerKindSymbol];
   const normalizeTimerDelay = (value) => {
@@ -99,7 +96,6 @@ const CORE_FACADE: &str = r#"
       _destroyed: false,
       _timerId: id,
     };
-    timerIds.set(timer, id);
     hidden(timer, timerIdSymbol, id);
     hidden(timer, timerKindSymbol, kind);
     engineCore.registerTimerCallback(
@@ -116,7 +112,6 @@ const CORE_FACADE: &str = r#"
       return;
     }
     const id = engineCore.scheduleTimer(IMMEDIATE, 0, immediate[kRefed] === true);
-    timerIds.set(immediate, id);
     if (!Object.prototype.hasOwnProperty.call(immediate, timerIdSymbol)) {
       hidden(immediate, timerIdSymbol, id);
       hidden(immediate, timerKindSymbol, IMMEDIATE);
