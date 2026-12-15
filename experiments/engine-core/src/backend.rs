@@ -19,17 +19,25 @@ pub trait EngineBackend {
     /// Creates the engine runtime state.
     fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error>;
 
-    /// Installs one registered op into the engine runtime so JS can invoke it.
+    /// Atomically installs a batch of registered ops into the engine runtime.
     ///
-    /// The backend is expected to expose `binding.name()` to scripts and call
-    /// `binding.invoke(args)` when JS invokes it. Dispatching through the binding only
+    /// The backend is expected to expose each `binding.name()` to scripts and call
+    /// `binding.invoke(args)` when JS invokes it. Dispatching through a binding only
     /// touches shared core state; eager async settlements are queued and delivered by
     /// the core through [`resolve_promise`](Self::resolve_promise) /
     /// [`reject_promise`](Self::reject_promise) after the current backend call returns.
-    fn install_op(
+    ///
+    /// Installation is all-or-nothing: if this method returns `Err`, none of the
+    /// bindings in the batch may become callable and every previously installed op
+    /// must remain intact. Backends must prepare callbacks before mutating their JS
+    /// bindings and roll back or avoid partial mutation on failure. The core commits
+    /// op metadata and registry entries only after this call succeeds, so op ids from
+    /// a failed batch are not consumed. Backends must not invoke bindings during
+    /// installation.
+    fn install_ops(
         &mut self,
         runtime: &mut Self::Runtime,
-        binding: InstalledOp,
+        bindings: &[InstalledOp],
     ) -> Result<(), Self::Error>;
 
     /// Compiles and evaluates a script, returning its engine-neutral result.

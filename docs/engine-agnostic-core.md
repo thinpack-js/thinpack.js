@@ -127,7 +127,11 @@ prototype.
 that turns the first seam into compile-tested Rust without touching production crates:
 
 - engine-neutral `OpId`/`PromiseId`, `OpValue`/`OpError`, `Extension`/`OpDecl` metadata
-  (`Sync`, `Async`, `Lazy`) and atomic extension op registration. `OpValue` covers
+  (`Sync`, `Async`, `Lazy`) and transactional extension op registration: duplicate
+  names are rejected before backend calls, the whole extension is handed to the backend
+  as one batch, and op metadata/registry entries are committed only after the backend
+  install succeeds, so failed batches leave previous ops intact, consume no ids and do
+  not register any failed op name for lookup or dispatch. `OpValue` covers
   `Void` and `Null` (distinct `undefined`/`null`), `Bool`, `Number`, exact decimal-string
   `BigInt`, `Text`, `Bytes` (`Uint8Array` copy semantics), `ArrayBuffer` (distinct
   copied `ArrayBuffer` bytes) and `Error`;
@@ -157,16 +161,22 @@ that turns the first seam into compile-tested Rust without touching production c
   `CoreError::UnknownModule` (unknown specifiers fail `evaluate_module` with
   `CoreError::UnknownModuleSpecifier`);
 - an operation-centric `EngineBackend` trait with associated `Runtime`/`Error` types,
-  `install_op`, `create_runtime`, `eval_script`, `register_module`, `evaluate_module`,
-  `module_status`, `resolve_promise`, `reject_promise`, `drain_jobs` and a default
-  `unhandled_rejections` snapshot hook. Module compile/link/evaluation failures are
-  reported through `ModuleStatus::Rejected`; backend errors remain for engine failures
-  outside module evaluation;
+  atomic batch `install_ops`, `create_runtime`, `eval_script`, `register_module`,
+  `evaluate_module`, `module_status`, `resolve_promise`, `reject_promise`, `drain_jobs`
+  and a default `unhandled_rejections` snapshot hook. `install_ops` is all-or-nothing:
+  on error none of the batch may become callable and previously installed ops remain
+  intact, and backends must avoid or roll back partial binding mutation. Module
+  compile/link/evaluation failures are reported through `ModuleStatus::Rejected`;
+  backend errors remain for engine failures outside module evaluation;
 - a cloneable `OpDispatcher` and `InstalledOp` binding (`id`, `name`, `mode`,
   dispatcher) shared through core state. Dispatch from a JS callback never re-enters the
   backend: sync results return directly, eager async settlements are queued in the core
   and flushed through `resolve_promise`/`reject_promise` after `invoke`, `evaluate`,
-  `turn`/drain and settlement calls return;
+  `turn`/drain and settlement calls return. The dispatcher also exposes shared
+  `cancel_promise`/`ref_promise`/`unref_promise` lifecycle methods returning `bool`
+  (`false` for unknown or already-settled ids); cancellation drops the driver future
+  synchronously and queues `AbortError` without calling the backend, letting the core
+  flush settlement after the backend call returns;
 - a `RuntimeCore<B>` that owns the backend state, registered ops, module source cache,
   pending op futures and promise ref/unref state, and provides Tokio-driven `turn` /
   `run_until_idle`, exit requests and `unhandled_rejections` snapshots. Promises created
@@ -186,7 +196,11 @@ the seam with native `rquickjs = "=0.15.0"`:
   internal `globalThis.__thinpack = { ops: {} }` binding plus hidden promise-stub
   helpers keyed by `PromiseId`, and exposes installed ops under `__thinpack.ops.<name>`.
   Thinpack targets Node.js; there is no public `Deno` global or Deno compatibility
-  layer. Module support adds only hidden internal helpers.
+  layer. Module support adds only hidden internal helpers. `install_ops` prepares all
+  op functions before touching `__thinpack.ops`, captures prior properties and rolls
+  back on a commit error, and stores the shared `OpDispatcher` in the runtime only
+  after a successful batch commit, so an install failure leaves previous ops callable
+  and none of the failed extension's names visible.
 - Sync JS calls convert `undefined`, `null`, boolean, number, bigint, string,
   `Uint8Array`, `ArrayBuffer` and `DataView`/other ArrayBuffer views to `OpValue`
   (`Void`, `Null`, `Bool`, `Number`, decimal-string `BigInt`, `Text`, `Bytes`,
@@ -226,6 +240,17 @@ the seam with native `rquickjs = "=0.15.0"`:
   drains. Rejection reasons convert to engine-core `ExceptionInfo` preserving
   name/message/stack where available, and rejected module evaluation promises are
   marked handled so they do not surface as unhandled rejections.
+- JS promises created for async/lazy ops carry their core `PromiseId` on a hidden
+  non-enumerable `Symbol("thinpack.promiseId")` accessible only to the bootstrap/helpers.
+  Hidden `__thinpack.cancelPromise`, `refPromise` and `unrefPromise` helpers validate
+  that symbol and call Rust bridge functions bound to the runtime's shared dispatcher
+  handle. Cancellation drops the pending future synchronously (including lazy futures
+  before first poll) and queues `AbortError`; the core flushes rejection after
+  `evaluate`/backend calls return, rejecting the real JS promise with
+  `AbortError: The operation was aborted` while sibling promises continue to settle.
+  Double/unknown/settled cancellation returns `false`. Ref/unref update core pending ref
+  state so an unrefed promise lets `run_until_idle` terminate while remaining pending
+  until refed; unknown/settled ids return `false` without throwing.
 - host `RuntimeCore::invoke` settlements are observable via `take_promise_result` and
   cancellable via `cancel_promise`; cancellation drops the pending Rust future and
   rejects with `AbortError`. For host-invoked promises the rquickjs resolver table has no
@@ -238,45 +263,53 @@ the seam with native `rquickjs = "=0.15.0"`:
 
 Validation: `cargo fmt --all`, `cargo test` and
 `cargo clippy --all-targets -- -D warnings` pass in both experiment crates on Linux with
-rquickjs 0.15.0. `experiments/engine-core/` passes 25 tests covering resource table and
+rquickjs 0.15.0. `experiments/engine-core/` passes 27 tests covering resource table and
 op state round-trips/wrong-type/stale-id behavior, host op-state access and typed
 extension data, state-aware sync/async/lazy dispatch, resource movement into futures,
-cancellation cleanup and richer `OpValue` host/promise forms, plus the existing op
-registration, evaluation/errors, structured exception inspection, sync/async/lazy
-dispatch, eager settlement flushing after `evaluate` and job drains, ref/unref behavior,
-exit requests, host promise result observation without JS leakage, cancellation
+cancellation cleanup and richer `OpValue` host/promise forms, transactional extension
+registration rollback on mid-batch backend failure (metadata, duplicates and dispatch
+consistency), dispatcher lifecycle methods, plus the existing op registration,
+evaluation/errors, structured exception inspection, sync/async/lazy dispatch, eager
+settlement flushing after `evaluate` and job drains, ref/unref behavior, exit requests,
+host promise result observation without JS leakage, cancellation
 drop/cleanup/sibling settlement/idempotence, JS-promise cancellation isolation, module
 registration idempotence/conflict detection, cached one-time evaluation, backend status
 querying and registration rollback after backend errors.
-`experiments/engine-core-rquickjs/` passes 19 tests covering state-aware ops using
+`experiments/engine-core-rquickjs/` passes 24 tests covering state-aware ops using
 resources from JavaScript (sync, async/lazy, resource removal and missing-resource
 errors), `null`/`BigInt`/`ArrayBuffer`/`DataView`/typed-array-view conversions across
 host ops, scripts and Promises with wrong-type TypeErrors, error propagation and
-malformed-BigInt errors, plus the existing scalar/buffer conversions and thrown errors,
-structured exception surfacing, async/lazy Promise settlement with `.then` chaining,
-rejection name/message preservation, script/sync/job exception reporting, microtask and
-Promise ordering with idle termination, promise ref/unref behavior, exit requests, host
-promise settlement observation, cancellation rejection/drop behavior, unhandled
-rejection reporting (unhandled, non-Error reason, handled, and later-handled), static ES
-module import/export and shared one-time execution cache, top-level await waiting on
-async and lazy ops through `run_until_idle`, synchronous and TLA module rejection
-surfaced as `ModuleStatus::Rejected(ExceptionInfo)` with name/message/stack, repeated
-evaluation id reuse without re-execution, unknown static import failure, and dynamic
-`import()` resolution/caching including caught dynamic import failures. Timers/immediates,
+malformed-BigInt errors, atomic rquickjs op-install rollback after injected mid-batch
+failure, JS promise cancellation before/after polling with drop guards, `AbortError`
+rejection with sibling settlement, false returns for unknown/double/settled
+cancellation, JS ref/unref loop liveness and eventual settlement, plus the existing
+scalar/buffer conversions and thrown errors, structured exception surfacing, async/lazy
+Promise settlement with `.then` chaining, rejection name/message preservation,
+script/sync/job exception reporting, microtask and Promise ordering with idle
+termination, promise ref/unref behavior, exit requests, host promise settlement
+observation, cancellation rejection/drop behavior, unhandled rejection reporting
+(unhandled, non-Error reason, handled, and later-handled), static ES module
+import/export and shared one-time execution cache, top-level await waiting on async and
+lazy ops through `run_until_idle`, synchronous and TLA module rejection surfaced as
+`ModuleStatus::Rejected(ExceptionInfo)` with name/message/stack, repeated evaluation id
+reuse without re-execution, unknown static import failure, and dynamic `import()`
+resolution/caching including caught dynamic import failures. Timers/immediates,
 host-resolved/async module loading, CJS interop and the shared fixture suite are not
 covered yet.
 
 Follow-ups discovered while building the slice:
 
-- Cancellation drops pending Rust futures and rejects the promise stub, but interrupting
-  or terminating currently executing JS (op driver interrupts, timeouts, `AbortSignal`
+- Cancellation drops pending Rust futures and rejects the promise stub (including via
+  hidden JS `cancelPromise`/`refPromise`/`unrefPromise` controls), but interrupting or
+  terminating currently executing JS (op driver interrupts, timeouts, `AbortSignal`
   propagation into extension APIs) is not implemented yet. The prototype polls pending
   ops directly so removal drops a future synchronously; production should use the
   future-arena/slab from the op driver for indexed cancellation and waker efficiency.
 - Host-visible settlement results are one-shot and retained until taken or the core is
   dropped; promise id/lifetime reuse, eviction for uncollected results and explicit host
   promise ownership rules remain to be designed. Host-invoked promises still have no
-  JS-side stub in the rquickjs backend.
+  JS-side stub in the rquickjs backend, so the hidden JS lifecycle helpers are only
+  directly usable for JS-created op promises.
 - Unhandled rejections are exposed as snapshots and keyed by hashed rquickjs promise
   identity. A host reporting/event policy (fatal vs. report at turn boundaries,
   `rejectionhandled` events), stable promise identities without hashing and GC cleanup
@@ -305,9 +338,9 @@ Follow-ups discovered while building the slice:
   TLA module awaiting a non-op promise that never settles, or unhandled module
   rejection policy at loop boundaries) remain to be designed with production
   `ModuleMap` integration.
-- Extension installation metadata is committed before each `backend.install_op` call;
-  a mid-batch backend failure leaves earlier ops installed. Transactional rollback or
-  an uninstall hook is needed when extension installation failures become observable.
+- Extension installation is transactional for backend failures, but there is no
+  uninstall or hot-reload path for committed extensions; installed ops live for the
+  lifetime of the runtime and re-registering a committed name remains a duplicate error.
 - A shared fixture contract for the `v8x` and native `rquickjs` adapters still needs to
   be defined now that a real backend implements the trait.
 
@@ -366,6 +399,9 @@ overhead to the default build is not acceptable without measured justification.
 - [x] Add the engine-neutral `OpState`/resource table, state-aware sync/async/lazy op
   handlers and richer `OpValue` forms (`Null`, decimal-string `BigInt`, `ArrayBuffer`)
   with native `rquickjs` conversions and tests.
+- [x] Make extension op installation transactional across the backend seam and add
+  hidden JS promise cancellation/ref/unref controls backed by shared core state in the
+  native `rquickjs` backend.
 - [ ] Extract op-driver/extension/resource/event-loop state from V8-specific types.
 - [ ] Add a production second backend adapter and make the shared fixture suite run on
   both engines.

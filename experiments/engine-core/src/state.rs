@@ -151,6 +151,36 @@ impl CoreState {
     pub(crate) fn has_refed_promise(&self) -> bool {
         self.pending_promises.values().any(|state| state.refed)
     }
+
+    /// Cancels a pending promise, dropping its driver future and queuing an
+    /// `AbortError` settlement.
+    ///
+    /// Returns `false` when the promise id is unknown or already settled, leaving
+    /// all other pending ops untouched.
+    pub(crate) fn cancel_promise(&mut self, promise: PromiseId) -> bool {
+        if !self.pending_promises.contains_key(&promise) {
+            return false;
+        }
+        self.remove_pending_op(promise);
+        self.queue_settlement(SettledOp {
+            promise_id: promise,
+            value: OpValue::Error(OpError::named("AbortError", "The operation was aborted")),
+        });
+        true
+    }
+
+    /// Updates the loop-keeping ref state of a pending promise.
+    ///
+    /// Returns `false` when the promise id is unknown or already settled.
+    pub(crate) fn set_promise_refed(&mut self, promise: PromiseId, refed: bool) -> bool {
+        match self.pending_promises.get_mut(&promise) {
+            Some(promise_state) => {
+                promise_state.refed = refed;
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// Awaits the next completed op future without holding the shared state borrow across

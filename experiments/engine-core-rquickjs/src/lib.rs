@@ -2,8 +2,9 @@
 //!
 //! This crate is an isolated experiment. It implements [`EngineBackend`] on top of
 //! `rquickjs` 0.15 with a single runtime/context, an explicit internal `__thinpack.ops` op
-//! installation path, promise stubs keyed by core-allocated [`PromiseId`]s, job
-//! draining, and exception reporting.
+//! installation path with atomic batch installation, promise stubs keyed by
+//! core-allocated [`PromiseId`]s, hidden JS promise lifecycle helpers, job draining, and
+//! exception reporting.
 //!
 //! Value mapping at the op boundary:
 //!
@@ -27,6 +28,13 @@
 //!   [`RQuickJsError::JsException`] carrying engine-core [`ExceptionInfo`] with name,
 //!   message and stack when available; [`engine_core::CoreError::exception`] exposes the
 //!   same structured info through the core error.
+//! - Each JS promise created for an async/lazy op carries its core [`PromiseId`] on a
+//!   hidden non-enumerable symbol. Hidden `__thinpack.cancelPromise(promise)`,
+//!   `__thinpack.refPromise(promise)` and `__thinpack.unrefPromise(promise)` helpers
+//!   bridge to the shared dispatcher: cancellation drops the pending future, queues
+//!   `AbortError` for the core flush after the backend call returns, and rejects the real
+//!   JS promise; ref/unref update core loop liveness. Operations on unknown, settled or
+//!   already-canceled promises return `false`.
 //! - Promises allocated by host `RuntimeCore::invoke` calls have no JS-side stub; their
 //!   settlements are still observable by the host through
 //!   `RuntimeCore::take_promise_result`, and `RuntimeCore::cancel_promise` drops the
@@ -57,8 +65,8 @@ use std::rc::Rc;
 mod tests;
 
 use engine_core::{
-    EngineBackend, EngineError, ExceptionInfo, InstalledOp, ModuleStatus, OpError, OpOutcome,
-    OpValue, PromiseId,
+    EngineBackend, EngineError, ExceptionInfo, InstalledOp, ModuleStatus, OpDispatcher, OpError,
+    OpOutcome, OpValue, PromiseId,
 };
 use rquickjs::function::Rest;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -72,6 +80,7 @@ use rquickjs::{
 const BOOTSTRAP: &str = r#"
 (() => {
   const stubs = new Map();
+  const promiseIdSymbol = Symbol("thinpack.promiseId");
   const BigIntCtor = BigInt;
   const StringCtor = String;
   const Uint8ArrayCtor = Uint8Array;
@@ -95,13 +104,6 @@ const BOOTSTRAP: &str = r#"
     return error;
   };
 
-  Object.defineProperty(globalThis, "__thinpack", {
-    value: { ops: {} },
-    writable: false,
-    configurable: false,
-    enumerable: false,
-  });
-
   const core = {
     createPromise(id) {
       let resolve;
@@ -109,6 +111,12 @@ const BOOTSTRAP: &str = r#"
       const promise = new Promise((res, rej) => {
         resolve = res;
         reject = rej;
+      });
+      Object.defineProperty(promise, promiseIdSymbol, {
+        value: id,
+        writable: false,
+        configurable: false,
+        enumerable: false,
       });
       stubs.set(id, { resolve, reject });
       return promise;
@@ -168,6 +176,46 @@ const BOOTSTRAP: &str = r#"
     configurable: false,
     enumerable: false,
   });
+
+  const promiseIdOf = (promise) => {
+    if (
+      promise === null ||
+      (typeof promise !== "object" && typeof promise !== "function")
+    ) {
+      return null;
+    }
+    const id = promise[promiseIdSymbol];
+    return typeof id === "number" ? id : null;
+  };
+
+  const thinpack = { ops: {} };
+  const defineHidden = (name, value) => {
+    Object.defineProperty(thinpack, name, {
+      value,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  };
+  defineHidden("cancelPromise", (promise) => {
+    const id = promiseIdOf(promise);
+    return id === null ? false : core.cancelPromise(id);
+  });
+  defineHidden("refPromise", (promise) => {
+    const id = promiseIdOf(promise);
+    return id === null ? false : core.refPromise(id);
+  });
+  defineHidden("unrefPromise", (promise) => {
+    const id = promiseIdOf(promise);
+    return id === null ? false : core.unrefPromise(id);
+  });
+
+  Object.defineProperty(globalThis, "__thinpack", {
+    value: thinpack,
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
 })();
 "#;
 
@@ -178,6 +226,8 @@ pub enum RQuickJsError {
     JsException(ExceptionInfo),
     UnsupportedValue(String),
     UnknownModule(String),
+    #[cfg(test)]
+    InstallFailure(usize),
 }
 
 impl fmt::Display for RQuickJsError {
@@ -190,6 +240,10 @@ impl fmt::Display for RQuickJsError {
             }
             Self::UnknownModule(specifier) => {
                 write!(f, "module `{specifier}` is not registered")
+            }
+            #[cfg(test)]
+            Self::InstallFailure(index) => {
+                write!(f, "injected op installation failure at index {index}")
             }
         }
     }
@@ -209,6 +263,8 @@ impl EngineError for RQuickJsError {
         match self {
             Self::JsException(exception) => Some(exception),
             Self::Engine(_) | Self::UnsupportedValue(_) | Self::UnknownModule(_) => None,
+            #[cfg(test)]
+            Self::InstallFailure(_) => None,
         }
     }
 }
@@ -384,15 +440,19 @@ pub struct RQuickJsRuntime {
     context: rquickjs::Context,
     unhandled_rejections: Rc<RefCell<RejectionState>>,
     modules: Rc<RefCell<ModuleStore>>,
+    dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
 }
 
 /// Native `rquickjs` implementation of [`EngineBackend`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct RQuickJsBackend;
+pub struct RQuickJsBackend {
+    #[cfg(test)]
+    fail_install_after: Option<usize>,
+}
 
 impl RQuickJsBackend {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -418,6 +478,7 @@ impl EngineBackend for RQuickJsBackend {
             )));
         }
         let modules = Rc::new(RefCell::new(ModuleStore::default()));
+        let dispatcher = Rc::new(RefCell::new(None));
         runtime.set_loader(
             RegisteredResolver {
                 modules: Rc::clone(&modules),
@@ -430,6 +491,8 @@ impl EngineBackend for RQuickJsBackend {
         context.with(|ctx| {
             ctx.eval::<(), _>(BOOTSTRAP)
                 .map_err(|error| map_engine_error(&ctx, error))?;
+            install_promise_bridge(&ctx, Rc::clone(&dispatcher))
+                .map_err(|error| map_engine_error(&ctx, error))?;
             install_module_hooks(&ctx, Rc::clone(&modules))
                 .map_err(|error| map_engine_error(&ctx, error))
         })?;
@@ -438,17 +501,31 @@ impl EngineBackend for RQuickJsBackend {
             context,
             unhandled_rejections,
             modules,
+            dispatcher,
         })
     }
 
-    fn install_op(
+    fn install_ops(
         &mut self,
         runtime: &mut Self::Runtime,
-        binding: InstalledOp,
+        bindings: &[InstalledOp],
     ) -> Result<(), Self::Error> {
         runtime.context.with(|ctx| {
-            install_op_in_ctx(&ctx, binding).map_err(|error| map_engine_error(&ctx, error))
-        })
+            let prepared = prepare_op_functions(&ctx, bindings)
+                .map_err(|error| map_engine_error(&ctx, error))?;
+            #[cfg(test)]
+            if let Some(index) = self.fail_install_after
+                && index < prepared.len()
+            {
+                self.fail_install_after = None;
+                return Err(RQuickJsError::InstallFailure(index));
+            }
+            commit_op_functions(&ctx, prepared).map_err(|error| map_engine_error(&ctx, error))
+        })?;
+        if let Some(binding) = bindings.first() {
+            *runtime.dispatcher.borrow_mut() = Some(binding.dispatcher().clone());
+        }
+        Ok(())
     }
 
     fn eval_script(
@@ -664,30 +741,117 @@ fn promise_key(promise: &Value<'_>) -> u64 {
     hasher.finish()
 }
 
-fn install_op_in_ctx<'js>(ctx: &Ctx<'js>, op: InstalledOp) -> rquickjs::Result<()> {
+fn prepare_op_functions<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &[InstalledOp],
+) -> rquickjs::Result<Vec<(&'static str, Function<'js>)>> {
+    let mut prepared = Vec::with_capacity(bindings.len());
+    for op in bindings {
+        let binding = op.clone();
+        let function = Function::new(
+            ctx.clone(),
+            move |call_ctx: Ctx<'js>, raw_args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let args = convert_args(raw_args.0)
+                    .map_err(|error| argument_error_to_js(&call_ctx, error))?;
+                match binding.invoke(args) {
+                    Ok(OpOutcome::Value(OpValue::Error(error))) => {
+                        throw_op_error(&call_ctx, &error)
+                    }
+                    Ok(OpOutcome::Value(value)) => op_value_to_js(&call_ctx, value),
+                    Ok(OpOutcome::Promise(promise)) => {
+                        let helpers = engine_helpers(&call_ctx)?;
+                        let create_promise: Function<'js> = helpers.get("createPromise")?;
+                        create_promise.call((promise.0,))
+                    }
+                    Err(error) => throw_op_error(&call_ctx, &OpError::new(error.to_string())),
+                }
+            },
+        )?;
+        prepared.push((op.name(), function));
+    }
+    Ok(prepared)
+}
+
+fn commit_op_functions<'js>(
+    ctx: &Ctx<'js>,
+    prepared: Vec<(&'static str, Function<'js>)>,
+) -> rquickjs::Result<()> {
+    if prepared.is_empty() {
+        return Ok(());
+    }
     let runtime: Object<'js> = ctx.globals().get("__thinpack")?;
     let ops: Object<'js> = runtime.get("ops")?;
 
-    let binding = op.clone();
-    let function = Function::new(
-        ctx.clone(),
-        move |call_ctx: Ctx<'js>, raw_args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-            let args =
-                convert_args(raw_args.0).map_err(|error| argument_error_to_js(&call_ctx, error))?;
-            match binding.invoke(args) {
-                Ok(OpOutcome::Value(OpValue::Error(error))) => throw_op_error(&call_ctx, &error),
-                Ok(OpOutcome::Value(value)) => op_value_to_js(&call_ctx, value),
-                Ok(OpOutcome::Promise(promise)) => {
-                    let helpers = engine_helpers(&call_ctx)?;
-                    let create_promise: Function<'js> = helpers.get("createPromise")?;
-                    create_promise.call((promise.0,))
-                }
-                Err(error) => throw_op_error(&call_ctx, &OpError::new(error.to_string())),
-            }
-        },
-    )?;
+    let mut previous = Vec::with_capacity(prepared.len());
+    for (name, _) in &prepared {
+        let existed = ops.contains_key(*name)?;
+        let value = if existed {
+            Some(ops.get::<_, Value<'js>>(*name)?)
+        } else {
+            None
+        };
+        previous.push((*name, existed, value));
+    }
 
-    ops.set(op.name(), function)
+    for (applied, (name, function)) in prepared.into_iter().enumerate() {
+        if let Err(error) = ops.set(name, function) {
+            for (name, existed, value) in previous.into_iter().take(applied).rev() {
+                let _ = if existed {
+                    ops.set(name, value.expect("captured existing property"))
+                } else {
+                    ops.remove(name)
+                };
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn install_promise_bridge<'js>(
+    ctx: &Ctx<'js>,
+    dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
+) -> rquickjs::Result<()> {
+    let helpers = engine_helpers(ctx)?;
+
+    let cancel_dispatcher = Rc::clone(&dispatcher);
+    let cancel = Function::new(ctx.clone(), move |promise_id: f64| -> bool {
+        let dispatcher = cancel_dispatcher.borrow().clone();
+        let Some(dispatcher) = dispatcher else {
+            return false;
+        };
+        promise_id_from_js(promise_id).is_some_and(|id| dispatcher.cancel_promise(id))
+    })?;
+
+    let ref_dispatcher = Rc::clone(&dispatcher);
+    let ref_promise = Function::new(ctx.clone(), move |promise_id: f64| -> bool {
+        let dispatcher = ref_dispatcher.borrow().clone();
+        let Some(dispatcher) = dispatcher else {
+            return false;
+        };
+        promise_id_from_js(promise_id).is_some_and(|id| dispatcher.ref_promise(id))
+    })?;
+
+    let unref_dispatcher = dispatcher;
+    let unref_promise = Function::new(ctx.clone(), move |promise_id: f64| -> bool {
+        let dispatcher = unref_dispatcher.borrow().clone();
+        let Some(dispatcher) = dispatcher else {
+            return false;
+        };
+        promise_id_from_js(promise_id).is_some_and(|id| dispatcher.unref_promise(id))
+    })?;
+
+    helpers.set("cancelPromise", cancel)?;
+    helpers.set("refPromise", ref_promise)?;
+    helpers.set("unrefPromise", unref_promise)?;
+    Ok(())
+}
+
+fn promise_id_from_js(value: f64) -> Option<PromiseId> {
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(PromiseId(value as u32))
 }
 
 enum ConversionError {

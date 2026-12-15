@@ -6,10 +6,12 @@
 //! exceptions through [`ExceptionInfo`]/[`EngineError`], an operation-centric
 //! [`EngineBackend`] seam, an engine-neutral module source cache with
 //! [`ModuleId`]/[`ModuleStatus`], and a small [`RuntimeCore`] driven asynchronously by
-//! the host's Tokio runtime. Host-invoked promises expose one-shot settlement results
-//! and cancellation, and backends can report unhandled rejection snapshots through
-//! [`EngineBackend::unhandled_rejections`]. It has no dependency on `deno_core`, V8 or
-//! `v8x`.
+//! the host's Tokio runtime. Extension registration installs ops in backends
+//! transactionally, host-invoked promises expose one-shot settlement results and
+//! cancellation, and backends can report unhandled rejection snapshots through
+//! [`EngineBackend::unhandled_rejections`]. [`OpDispatcher`] also exposes the shared
+//! cancel/ref/unref lifecycle methods used by backend-side JS promise controls. It has
+//! no dependency on `deno_core`, V8 or `v8x`.
 
 mod backend;
 mod dispatch;

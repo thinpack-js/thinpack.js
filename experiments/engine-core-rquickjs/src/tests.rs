@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use engine_core::{
-    CoreError, Extension, LoopExit, ModuleStatus, OpDecl, OpError, OpFuture, OpOutcome, OpState,
-    OpValue, ResourceId, RuntimeCore, Turn,
+    CoreError, Extension, LoopExit, ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpOutcome,
+    OpState, OpValue, ResourceId, RuntimeCore, Turn,
 };
 
 use crate::{RQuickJsBackend, RQuickJsError};
@@ -1359,4 +1359,347 @@ async fn converts_null_bigint_and_array_buffers_across_ops_and_scripts() {
         core.evaluate("({ answer: 42 })").unwrap_err(),
         CoreError::Backend(RQuickJsError::UnsupportedValue(_))
     ));
+}
+
+#[test]
+fn rolls_back_rquickjs_extension_installation_on_failure() {
+    let mut core = RuntimeCore::new(RQuickJsBackend {
+        fail_install_after: Some(1),
+    })
+    .expect("runtime creation");
+    core.register_extension(Extension::new("base").op(OpDecl::sync("base_add", add_args)))
+        .expect("base registration");
+
+    let failing = Extension::new("failing")
+        .op(OpDecl::sync("first", add_args))
+        .op(OpDecl::sync("second", add_args))
+        .op(OpDecl::sync("third", add_args));
+    let error = core.register_extension(failing.clone()).unwrap_err();
+    assert!(matches!(
+        error,
+        CoreError::Backend(RQuickJsError::InstallFailure(1))
+    ));
+    assert!(matches!(
+        core.invoke(OpId(1), vec![OpValue::Number(1.0), OpValue::Number(2.0)]),
+        Err(CoreError::UnknownOp(OpId(1)))
+    ));
+    assert_eq!(core.op_id("base_add"), Some(OpId(0)));
+    for name in ["first", "second", "third"] {
+        assert_eq!(core.op_id(name), None, "{name} must not be registered");
+    }
+    for id in [OpId(1), OpId(2), OpId(3)] {
+        assert_eq!(core.op_decl(id).map(|decl| decl.name()), None);
+    }
+    assert_eq!(
+        core.evaluate("__thinpack.ops.base_add(2, 5)")
+            .expect("base op call"),
+        OpValue::Number(7.0)
+    );
+    assert_eq!(
+        eval_text(
+            &mut core,
+            r#"
+            [
+              typeof __thinpack.ops.first,
+              typeof __thinpack.ops.second,
+              typeof __thinpack.ops.third,
+            ].join("|")
+            "#,
+        ),
+        "undefined|undefined|undefined"
+    );
+
+    let duplicate = Extension::new("duplicate")
+        .op(OpDecl::sync("first", add_args))
+        .op(OpDecl::sync("base_add", add_args));
+    assert!(matches!(
+        core.register_extension(duplicate),
+        Err(CoreError::DuplicateOp("base_add"))
+    ));
+    assert_eq!(core.op_id("first"), None);
+    assert_eq!(
+        core.evaluate("typeof __thinpack.ops.first")
+            .expect("failed op lookup"),
+        OpValue::Text("undefined".to_owned())
+    );
+
+    core.register_extension(failing)
+        .expect("retry after rollback");
+    assert_eq!(core.op_id("first"), Some(OpId(1)));
+    assert_eq!(core.op_id("second"), Some(OpId(2)));
+    assert_eq!(core.op_id("third"), Some(OpId(3)));
+    assert_eq!(
+        core.evaluate("__thinpack.ops.second(4, 6)")
+            .expect("retried op call"),
+        OpValue::Number(10.0)
+    );
+}
+
+#[tokio::test]
+async fn js_cancels_lazy_promise_before_poll_and_keeps_sibling() {
+    let mut core = test_core(
+        Extension::new("ops")
+            .op(OpDecl::lazy_async("guarded_never", guarded_never))
+            .op(OpDecl::async_op("delayed", delayed_value)),
+    );
+    let flag = install_drop_flag();
+
+    core.evaluate(
+        r#"
+        globalThis.cancelEvents = [];
+        const canceled = __thinpack.ops.guarded_never();
+        globalThis.cancelFirst = __thinpack.cancelPromise(canceled);
+        globalThis.cancelSecond = __thinpack.cancelPromise(canceled);
+        canceled.then(
+          () => {
+            globalThis.cancelEvents.push("resolved");
+          },
+          (error) => {
+            globalThis.cancelEvents.push(
+              `${error instanceof Error}|${error.name}|${error.message}`
+            );
+          }
+        );
+        const sibling = __thinpack.ops.delayed();
+        sibling.then((value) => {
+          globalThis.cancelEvents.push(`sibling:${value}`);
+        });
+        globalThis.cancelUnknown = [
+          __thinpack.cancelPromise(Promise.resolve()),
+          __thinpack.cancelPromise({}),
+          __thinpack.cancelPromise(null),
+          __thinpack.cancelPromise(undefined),
+        ].join("|");
+        0;
+        "#,
+    )
+    .expect("cancel script");
+    assert!(
+        flag.get(),
+        "canceling an unpolled lazy future must drop it synchronously"
+    );
+    assert_eq!(
+        core.evaluate("globalThis.cancelFirst")
+            .expect("first cancel"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(
+        core.evaluate("globalThis.cancelSecond")
+            .expect("second cancel"),
+        OpValue::Bool(false)
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.cancelUnknown"),
+        "false|false|false|false"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    let events = eval_text(&mut core, "globalThis.cancelEvents.join('|')");
+    assert!(
+        events.contains("true|AbortError|The operation was aborted"),
+        "{events}"
+    );
+    assert!(events.contains("sibling:done"), "{events}");
+    assert!(core.unhandled_rejections().expect("rejections").is_empty());
+}
+
+#[tokio::test]
+async fn js_cancels_eager_promise_after_poll_and_rejects_abort_error() {
+    let mut core =
+        test_core(Extension::new("ops").op(OpDecl::async_op("guarded_never", guarded_never)));
+    let flag = install_drop_flag();
+
+    core.evaluate(
+        r#"
+        globalThis.polledEvents = [];
+        globalThis.polledTarget = __thinpack.ops.guarded_never();
+        globalThis.polledTarget.then(
+          () => {
+            globalThis.polledEvents.push("resolved");
+          },
+          (error) => {
+            globalThis.polledEvents.push(
+              `${error instanceof Error}|${error.name}|${error.message}`
+            );
+          }
+        );
+        0;
+        "#,
+    )
+    .expect("start script");
+    assert!(
+        !flag.get(),
+        "eagerly polled future must remain pending until canceled"
+    );
+    assert_eq!(
+        core.evaluate(
+            "globalThis.afterPollCancel = __thinpack.cancelPromise(globalThis.polledTarget); 0"
+        )
+        .expect("cancel script"),
+        OpValue::Number(0.0)
+    );
+    assert!(
+        flag.get(),
+        "canceling a polled pending future must drop it synchronously"
+    );
+    assert_eq!(
+        core.evaluate("globalThis.afterPollCancel")
+            .expect("cancel result"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(
+        core.evaluate("__thinpack.cancelPromise(globalThis.polledTarget)")
+            .expect("double cancel"),
+        OpValue::Bool(false)
+    );
+
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("canceled promise must not keep loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.polledEvents.join('|')"),
+        "true|AbortError|The operation was aborted"
+    );
+}
+
+#[tokio::test]
+async fn js_cancel_returns_false_for_settled_double_and_unknown_promises() {
+    let mut core = test_core(
+        Extension::new("ops")
+            .op(OpDecl::async_op("ready_value", ready_value))
+            .op(OpDecl::async_op("never", never_value)),
+    );
+
+    core.evaluate(
+        r#"
+        globalThis.readyPromise = __thinpack.ops.ready_value();
+        globalThis.readyCancel = __thinpack.cancelPromise(globalThis.readyPromise);
+        const pending = __thinpack.ops.never();
+        globalThis.pendingFirstCancel = __thinpack.cancelPromise(pending);
+        globalThis.pendingSecondCancel = __thinpack.cancelPromise(pending);
+        pending.catch(() => {});
+        globalThis.unknownCancel = [
+          __thinpack.cancelPromise(Promise.resolve()),
+          __thinpack.cancelPromise({}),
+          __thinpack.cancelPromise(null),
+          __thinpack.cancelPromise(123),
+        ].join("|");
+        0;
+        "#,
+    )
+    .expect("cancel status script");
+    assert_eq!(
+        core.evaluate("globalThis.readyCancel")
+            .expect("ready cancel"),
+        OpValue::Bool(false)
+    );
+    assert_eq!(
+        core.evaluate("globalThis.pendingFirstCancel")
+            .expect("first pending cancel"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(
+        core.evaluate("globalThis.pendingSecondCancel")
+            .expect("second pending cancel"),
+        OpValue::Bool(false)
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.unknownCancel"),
+        "false|false|false|false"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("__thinpack.cancelPromise(globalThis.readyPromise)")
+            .expect("settled cancel"),
+        OpValue::Bool(false)
+    );
+}
+
+#[tokio::test]
+async fn js_unref_and_ref_control_loop_liveness_until_settlement() {
+    let mut core =
+        test_core(Extension::new("delay").op(OpDecl::async_op("delayed", delayed_value)));
+
+    core.evaluate(
+        r#"
+        globalThis.refTrace = [];
+        const pending = __thinpack.ops.delayed();
+        globalThis.pendingPromise = pending;
+        pending.then((value) => {
+          globalThis.refTrace.push(`done:${value}`);
+        });
+        globalThis.unrefFirst = __thinpack.unrefPromise(pending);
+        globalThis.unrefSecond = __thinpack.unrefPromise(pending);
+        globalThis.unknownRefs = [
+          __thinpack.unrefPromise(Promise.resolve()),
+          __thinpack.refPromise({}),
+          __thinpack.refPromise(undefined),
+        ].join("|");
+        0;
+        "#,
+    )
+    .expect("unref script");
+    assert_eq!(
+        core.evaluate("globalThis.unrefFirst").expect("unref first"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(
+        core.evaluate("globalThis.unrefSecond")
+            .expect("unref second"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.unknownRefs"),
+        "false|false|false"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("unrefed promise must not keep loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.refTrace.join('|')"),
+        "",
+        "unrefed promise must remain pending until refed"
+    );
+
+    assert_eq!(
+        core.evaluate("__thinpack.refPromise(globalThis.pendingPromise)")
+            .expect("ref promise"),
+        OpValue::Bool(true)
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("refed promise must settle")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.refTrace.join('|')"),
+        "done:done"
+    );
+    assert_eq!(
+        core.evaluate(
+            r#"
+            [
+              __thinpack.refPromise(globalThis.pendingPromise),
+              __thinpack.unrefPromise(globalThis.pendingPromise),
+              __thinpack.cancelPromise(globalThis.pendingPromise),
+            ].join("|")
+            "#,
+        )
+        .expect("settled lifecycle controls"),
+        OpValue::Text("false|false|false".to_owned())
+    );
 }

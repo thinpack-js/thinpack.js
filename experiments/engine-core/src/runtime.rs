@@ -91,15 +91,21 @@ impl<B: EngineBackend> RuntimeCore<B> {
         RefMut::map(self.state.borrow_mut(), |state| &mut state.op_state)
     }
 
-    /// Registers all ops from an extension.
+    /// Registers all ops from an extension atomically.
     ///
     /// Duplicate names against existing registrations or within the extension are
-    /// rejected before any state changes. Metadata is then recorded and each op is
-    /// installed into the backend; a backend installation failure stops the batch and
-    /// leaves earlier entries registered.
+    /// rejected before any state changes. The backend receives the whole batch through
+    /// [`EngineBackend::install_ops`] and must install all ops or none of them.
+    /// Metadata and registry entries are committed only after backend installation
+    /// succeeds, so a backend failure leaves previous ops intact and makes the failed
+    /// extension's names and ids unavailable for lookup or dispatch. Ids from a failed
+    /// batch are not consumed.
     pub fn register_extension(&mut self, extension: Extension) -> Result<(), CoreError<B::Error>> {
         let ops = extension.into_ops();
-        {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let first_id = {
             let state = self.state.borrow();
             let mut seen = HashSet::with_capacity(ops.len());
             for op in &ops {
@@ -107,26 +113,28 @@ impl<B: EngineBackend> RuntimeCore<B> {
                     return Err(CoreError::DuplicateOp(op.name()));
                 }
             }
-        }
-
-        let mut installed = Vec::with_capacity(ops.len());
-        {
-            let mut state = self.state.borrow_mut();
-            for op in ops {
-                let raw_id = u32::try_from(state.ops.len()).expect("op registry exceeded u32 ids");
-                let id = OpId(raw_id);
-                state.op_ids.insert(op.name(), id);
-                state.ops.push(op);
-                installed.push((id, op));
-            }
-        }
+            u32::try_from(state.ops.len()).expect("op registry exceeded u32 ids")
+        };
 
         let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
-        for (id, decl) in installed {
-            let binding = InstalledOp::new(id, &decl, dispatcher.clone());
-            self.backend
-                .install_op(&mut self.runtime, binding)
-                .map_err(CoreError::Backend)?;
+        let mut bindings = Vec::with_capacity(ops.len());
+        for (offset, decl) in ops.iter().enumerate() {
+            let offset = u32::try_from(offset).expect("extension contains too many ops");
+            let raw_id = first_id
+                .checked_add(offset)
+                .expect("op registry exceeded u32 ids");
+            bindings.push(InstalledOp::new(OpId(raw_id), decl, dispatcher.clone()));
+        }
+
+        self.backend
+            .install_ops(&mut self.runtime, &bindings)
+            .map_err(CoreError::Backend)?;
+
+        let mut state = self.state.borrow_mut();
+        for (offset, decl) in ops.into_iter().enumerate() {
+            let raw_id = first_id + u32::try_from(offset).expect("extension contains too many ops");
+            state.op_ids.insert(decl.name(), OpId(raw_id));
+            state.ops.push(decl);
         }
         Ok(())
     }
@@ -180,16 +188,9 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// is `Err(AbortError)`; JavaScript-created promises reject through their stub.
     /// Unknown or already-settled promise ids return [`CoreError::UnknownPromise`].
     pub fn cancel_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
-        {
-            let mut state = self.state.borrow_mut();
-            if !state.pending_promises.contains_key(&promise) {
-                return Err(CoreError::UnknownPromise(promise));
-            }
-            state.remove_pending_op(promise);
-            state.queue_settlement(SettledOp {
-                promise_id: promise,
-                value: OpValue::Error(OpError::named("AbortError", "The operation was aborted")),
-            });
+        let canceled = self.state.borrow_mut().cancel_promise(promise);
+        if !canceled {
+            return Err(CoreError::UnknownPromise(promise));
         }
         self.flush_settlements()
     }
@@ -382,12 +383,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
         promise: PromiseId,
         refed: bool,
     ) -> Result<(), CoreError<B::Error>> {
-        let mut state = self.state.borrow_mut();
-        let promise_state = state
-            .pending_promises
-            .get_mut(&promise)
-            .ok_or(CoreError::UnknownPromise(promise))?;
-        promise_state.refed = refed;
-        Ok(())
+        if self.state.borrow_mut().set_promise_refed(promise, refed) {
+            Ok(())
+        } else {
+            Err(CoreError::UnknownPromise(promise))
+        }
     }
 }

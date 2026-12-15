@@ -67,6 +67,7 @@ struct MockRuntime {
     module_evaluations: Vec<String>,
     module_statuses: HashMap<String, ModuleStatus>,
     module_error: Option<MockError>,
+    install_failure: Option<(usize, MockError)>,
 }
 
 impl Default for MockRuntime {
@@ -88,6 +89,7 @@ impl Default for MockRuntime {
             module_evaluations: Vec::new(),
             module_statuses: HashMap::new(),
             module_error: None,
+            install_failure: None,
         }
     }
 }
@@ -120,12 +122,18 @@ impl EngineBackend for MockBackend {
         Ok(MockRuntime::default())
     }
 
-    fn install_op(
+    fn install_ops(
         &mut self,
         runtime: &mut Self::Runtime,
-        binding: InstalledOp,
+        bindings: &[InstalledOp],
     ) -> Result<(), Self::Error> {
-        runtime.installed.push(binding);
+        if let Some((index, _)) = &runtime.install_failure
+            && *index < bindings.len()
+        {
+            let (_, error) = runtime.install_failure.take().expect("failure configured");
+            return Err(error);
+        }
+        runtime.installed.extend_from_slice(bindings);
         Ok(())
     }
 
@@ -345,6 +353,145 @@ fn registers_extension_ops_atomically() {
     assert!(core.op_id("add") == Some(add_id));
     assert!(core.op_id("extra").is_none());
     assert_eq!(core.op_decl(OpId(99)).map(|decl| decl.name()), None);
+}
+
+#[test]
+fn rolls_back_extension_metadata_when_backend_install_fails_mid_batch() {
+    let mut core = test_core();
+    core.register_extension(Extension::new("base").op(OpDecl::sync("base_add", sync_add)))
+        .expect("base registration");
+
+    core.runtime_mut().install_failure = Some((1, MockError::new("install failed mid-batch")));
+    let failing = Extension::new("failing")
+        .op(OpDecl::sync("first", sync_add))
+        .op(OpDecl::sync("second", sync_add))
+        .op(OpDecl::sync("third", sync_add));
+    let error = core.register_extension(failing.clone()).unwrap_err();
+    assert!(matches!(
+        &error,
+        CoreError::Backend(MockError {
+            message: "install failed mid-batch",
+            exception: None,
+        })
+    ));
+    assert_eq!(error.exception(), None);
+
+    assert_eq!(core.op_id("base_add"), Some(OpId(0)));
+    for name in ["first", "second", "third"] {
+        assert_eq!(core.op_id(name), None, "{name} must not be registered");
+    }
+    assert_eq!(core.op_decl(OpId(1)).map(|decl| decl.name()), None);
+    assert_eq!(core.op_decl(OpId(2)).map(|decl| decl.name()), None);
+    assert_eq!(core.op_decl(OpId(3)).map(|decl| decl.name()), None);
+    assert!(matches!(
+        core.invoke(OpId(1), vec![OpValue::Number(1.0), OpValue::Number(2.0)]),
+        Err(CoreError::UnknownOp(OpId(1)))
+    ));
+    assert!(matches!(
+        core.invoke(OpId(0), vec![OpValue::Number(2.0), OpValue::Number(3.0)])
+            .expect("base op still dispatchable"),
+        OpOutcome::Value(OpValue::Number(5.0))
+    ));
+    assert_eq!(
+        core.runtime()
+            .installed
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["base_add"]
+    );
+
+    let duplicate = Extension::new("duplicate")
+        .op(OpDecl::sync("first", sync_add))
+        .op(OpDecl::sync("base_add", sync_add));
+    let error = core.register_extension(duplicate).unwrap_err();
+    assert!(matches!(error, CoreError::DuplicateOp("base_add")));
+    assert_eq!(core.op_id("first"), None);
+    assert_eq!(core.runtime().installed.len(), 1);
+
+    core.register_extension(failing)
+        .expect("retry registration");
+    assert_eq!(core.op_id("first"), Some(OpId(1)));
+    assert_eq!(core.op_id("second"), Some(OpId(2)));
+    assert_eq!(core.op_id("third"), Some(OpId(3)));
+    assert_eq!(
+        core.invoke(OpId(2), vec![OpValue::Number(4.0), OpValue::Number(6.0)])
+            .expect("retried op dispatch"),
+        OpOutcome::Value(OpValue::Number(10.0))
+    );
+    assert_eq!(
+        core.runtime()
+            .installed
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["base_add", "first", "second", "third"]
+    );
+}
+
+#[tokio::test]
+async fn dispatcher_lifecycle_methods_update_shared_core_state() {
+    let mut core = test_core();
+    core.register_extension(
+        Extension::new("ops")
+            .op(OpDecl::async_op("delayed", delayed_value))
+            .op(OpDecl::async_op("guarded_never", guarded_never)),
+    )
+    .expect("registration");
+    let dispatcher = core
+        .runtime()
+        .installed
+        .first()
+        .expect("installed op")
+        .dispatcher()
+        .clone();
+
+    assert!(!dispatcher.cancel_promise(PromiseId(99)));
+    assert!(!dispatcher.ref_promise(PromiseId(99)));
+    assert!(!dispatcher.unref_promise(PromiseId(99)));
+
+    let delayed_id = core.op_id("delayed").expect("delayed");
+    let OpOutcome::Promise(delayed) = core.invoke(delayed_id, Vec::new()).expect("invoke") else {
+        panic!("async op must return a promise");
+    };
+    assert!(dispatcher.unref_promise(delayed));
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("an unrefed promise must not keep the loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(core.take_promise_result(delayed), None);
+    assert!(dispatcher.ref_promise(delayed));
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("a refed promise must settle")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.take_promise_result(delayed),
+        Some(Ok(OpValue::Text("done".into())))
+    );
+    assert!(!dispatcher.ref_promise(delayed));
+    assert!(!dispatcher.unref_promise(delayed));
+
+    let flag = install_drop_flag();
+    let guarded_id = core.op_id("guarded_never").expect("guarded_never");
+    let OpOutcome::Promise(canceled) = core.invoke(guarded_id, Vec::new()).expect("invoke") else {
+        panic!("async op must return a promise");
+    };
+    assert!(dispatcher.cancel_promise(canceled));
+    assert!(flag.get(), "dispatcher cancellation must drop the future");
+    assert!(!dispatcher.cancel_promise(canceled));
+    assert!(
+        core.runtime().rejections.is_empty(),
+        "dispatcher cancellation queues settlement until the core flushes backend calls"
+    );
+
+    core.runtime_mut().eval_result = OpValue::Void;
+    core.evaluate("0").expect("backend call flush");
+    let abort = OpError::named("AbortError", "The operation was aborted");
+    assert_eq!(core.take_promise_result(canceled), Some(Err(abort.clone())));
+    assert_eq!(core.runtime().rejections, vec![(canceled, abort)]);
 }
 
 #[test]

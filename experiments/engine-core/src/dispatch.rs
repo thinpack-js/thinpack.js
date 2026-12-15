@@ -54,6 +54,31 @@ impl OpDispatcher {
         self.invoke_with_origin(op_id, args, PromiseOrigin::Js)
     }
 
+    /// Cancels a pending op promise from backend-shared state.
+    ///
+    /// Drops the driver future synchronously, clears the promise's pending/ref state
+    /// and queues an `AbortError` settlement for delivery through the normal
+    /// `RuntimeCore` flush after the current backend call returns. This method never
+    /// calls back into the backend. Returns `false` when the promise id is unknown or
+    /// already settled.
+    pub fn cancel_promise(&self, promise: PromiseId) -> bool {
+        self.state.borrow_mut().cancel_promise(promise)
+    }
+
+    /// Keeps a pending op promise refed from backend-shared state.
+    ///
+    /// Returns `false` when the promise id is unknown or already settled.
+    pub fn ref_promise(&self, promise: PromiseId) -> bool {
+        self.state.borrow_mut().set_promise_refed(promise, true)
+    }
+
+    /// Drops the loop-keeping ref on a pending op promise from backend-shared state.
+    ///
+    /// Returns `false` when the promise id is unknown or already settled.
+    pub fn unref_promise(&self, promise: PromiseId) -> bool {
+        self.state.borrow_mut().set_promise_refed(promise, false)
+    }
+
     /// Dispatches an op from the host, marking any promise as host-owned.
     pub(crate) fn invoke_from_host(
         &self,
