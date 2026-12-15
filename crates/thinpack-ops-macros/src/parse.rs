@@ -16,8 +16,8 @@ pub(crate) enum AsyncKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ValueKind {
     Bool,
-    Number { name: String, bigint: bool },
-    Str { borrowed: bool },
+    Number { bigint: bool },
+    Str,
     Slice,
     MutSlice,
     Vec,
@@ -42,7 +42,16 @@ pub(crate) struct ReturnValue {
 pub(crate) struct ParsedValue {
     pub(crate) kind: ValueKind,
     pub(crate) optional: bool,
-    pub(crate) serde_type: Option<Box<Type>>,
+    pub(crate) ty: Box<Type>,
+}
+impl ParsedValue {
+    fn new(kind: ValueKind, ty: &Type) -> Self {
+        Self {
+            kind,
+            optional: false,
+            ty: Box::new(ty.clone()),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StateKind {
@@ -82,18 +91,43 @@ fn ensure(ok: bool, span: Span, message: impl Into<String>) -> syn::Result<()> {
         .ok_or_else(|| Error::new(span, message.into()))
 }
 
-type Flag = Option<(AsyncKind, Span)>;
-
 struct Flags {
     reentrant: Option<Span>,
-    async_flag: Flag,
+    async_flag: Option<(AsyncKind, Span)>,
     required: Option<(usize, Span)>,
 }
 
+const REQUIRED_HINT: &str =
+    "`required` expects a parenthesized non-negative integer, e.g. `required(2)`";
+const REQUIRED_INT: &str = "`required` expects a non-negative integer";
+const REQUIRED_TOKENS: &str = "unexpected tokens in `required(...)`";
+const REQUIRED_SUFFIX: &str = "`required` count must be an unsuffixed integer literal";
+const REQUIRED_RANGE: &str = "`required` count is out of range";
+const MUTABLE_INDEX: &str = "mutable buffers must be within the first 64 value arguments";
+const ASYNC_STATE: &str = "`async fn` requires `Rc<RefCell<OpState>>` for state";
+const OPTIONAL_MUTABLE: &str = "optional mutable buffers unsupported";
+const ASYNC_MODIFIER: &str = "expected `async`/`async(lazy)`";
+const ASYNC_TOKENS: &str = "unexpected async modifier tokens";
+const VALUE_ATTR_NO_ARGS: &str = "value attribute takes no arguments";
+const BUFFER_NEEDS: &str = "buffers need `#[buffer]` (with `(copy)` for owned args)";
+const BUFFER_RETURN_COPY: &str = "return buffers need `#[buffer]` without `(copy)`";
+const BORROWED_BUFFER_COPY: &str = "`#[buffer(copy)]` invalid on borrowed slice";
+const MUTABLE_BUFFER_NEEDS: &str = "mutable buffers need `#[buffer]`";
+const MUTABLE_BUFFER_COPY: &str = "`#[buffer(copy)]` invalid on mutable buffer";
+const JSBUFFER_NEEDS: &str = "`JsBuffer` needs `#[buffer]`";
+const VEC_U8: &str = "only `Vec<u8>` buffers supported";
+const BOX_U8: &str = "only `Box<[u8]>` buffers supported";
+const MUT_SLICE: &str = "only `&mut [u8]` buffers supported";
+const SLICE: &str = "only `&[u8]` buffers supported";
+const MUTABLE_STR: &str = "mutable string refs unsupported";
+const BIGINT_64: &str = "`#[bigint]` needs 64-bit integer";
+const INTEGER_NEEDED: &str = "needs an integer type";
+const RESULT_RETURN: &str = "`Result` only valid as return type";
+
 fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
-    (|input: ParseStream<'_>| -> syn::Result<Flags> {
-        let (mut fast, mut nofast) = (false, false);
-        let (mut reentrant, mut async_flag, mut required) = (None, None, None);
+    (|input: ParseStream<'_>| {
+        let (mut fast, mut nofast, mut reentrant) = (None, None, None);
+        let (mut async_flag, mut required) = (None, None);
         while !input.is_empty() {
             let (name, span) = if input.peek(Token![async]) {
                 let token: Token![async] = input.parse()?;
@@ -102,23 +136,15 @@ fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
                 let ident: Ident = input.parse()?;
                 (ident.to_string(), ident.span())
             };
+            if matches!(name.as_str(), "fast" | "nofast") && input.peek(syn::token::Paren) {
+                return fail(span, format!("`{name}` takes no arguments"));
+            }
             match name.as_str() {
-                "fast" if input.peek(syn::token::Paren) => {
-                    return fail(span, "`fast` takes no arguments");
-                }
-                "fast" if fast => return fail(span, "duplicate `fast`"),
-                "fast" if nofast => return fail(span, "`fast` conflicts with `nofast`"),
-                "fast" if reentrant.is_some() => {
-                    return fail(span, "`reentrant` conflicts with `fast`");
-                }
-                "fast" => fast = true,
-                "nofast" if nofast => return fail(span, "duplicate `nofast`"),
-                "nofast" if fast => return fail(span, "`fast` conflicts with `nofast`"),
-                "nofast" => nofast = true,
-                "reentrant" if reentrant.is_some() => {
-                    return fail(span, "duplicate `reentrant`");
-                }
-                "reentrant" if fast => return fail(span, "`reentrant` conflicts with `fast`"),
+                "fast" if fast.is_some() => return fail(span, "duplicate `fast`"),
+                "fast" => fast = Some(span),
+                "nofast" if nofast.is_some() => return fail(span, "duplicate `nofast`"),
+                "nofast" => nofast = Some(span),
+                "reentrant" if reentrant.is_some() => return fail(span, "duplicate `reentrant`"),
                 "reentrant" => reentrant = Some(span),
                 "async" if async_flag.is_some() => {
                     return fail(span, "duplicate `async` attribute");
@@ -127,18 +153,19 @@ fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
                 "required" if required.is_some() => {
                     return fail(span, "duplicate `required` attribute");
                 }
-                "required" if !input.peek(syn::token::Paren) => {
-                    return fail(
-                        span,
-                        "`required` expects a parenthesized non-negative integer, e.g. `required(2)`",
-                    );
-                }
+                "required" if !input.peek(syn::token::Paren) => return fail(span, REQUIRED_HINT),
                 "required" => required = Some((parse_required(input)?, span)),
                 other => return fail(span, format!("unsupported `#[op2]` attribute `{other}`")),
             }
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
             }
+        }
+        if let (Some(_), Some(nofast)) = (fast, nofast) {
+            return fail(nofast, "`fast` conflicts with `nofast`");
+        }
+        if let (Some(_), Some(reentrant)) = (fast, reentrant) {
+            return fail(reentrant, "`reentrant` conflicts with `fast`");
         }
         Ok(Flags {
             reentrant,
@@ -153,27 +180,20 @@ fn parse_required(input: ParseStream<'_>) -> syn::Result<usize> {
     let content;
     syn::parenthesized!(content in input);
     if content.is_empty() || content.peek(Token![-]) {
-        return fail(content.span(), "`required` expects a non-negative integer");
+        return fail(content.span(), REQUIRED_INT);
     }
-    let literal: syn::LitInt = content
-        .parse()
-        .map_err(|error| Error::new(error.span(), "`required` expects a non-negative integer"))?;
-    if !content.is_empty() {
-        return fail(content.span(), "unexpected tokens in `required(...)`");
-    }
-    if !literal.suffix().is_empty() {
-        return fail(
-            literal.span(),
-            "`required` count must be an unsuffixed integer literal",
-        );
-    }
+    let literal = content
+        .parse::<syn::LitInt>()
+        .map_err(|error| Error::new(error.span(), REQUIRED_INT))?;
+    ensure(content.is_empty(), content.span(), REQUIRED_TOKENS)?;
+    ensure(literal.suffix().is_empty(), literal.span(), REQUIRED_SUFFIX)?;
     literal
         .base10_parse::<usize>()
-        .map_err(|_| Error::new(literal.span(), "`required` count is out of range"))
+        .map_err(|_| Error::new(literal.span(), REQUIRED_RANGE))
 }
 fn parse_async_modifier(input: ParseStream<'_>) -> syn::Result<AsyncKind> {
     if input.peek(Token![=]) {
-        return fail(input.span(), "expected `async`/`async(lazy)`");
+        return fail(input.span(), ASYNC_MODIFIER);
     }
     if !input.peek(syn::token::Paren) {
         return Ok(AsyncKind::Eager);
@@ -181,14 +201,9 @@ fn parse_async_modifier(input: ParseStream<'_>) -> syn::Result<AsyncKind> {
     let content;
     syn::parenthesized!(content in input);
     let modifier: Ident = content.parse()?;
-    if !content.is_empty() {
-        return fail(content.span(), "unexpected async modifier tokens");
-    }
-    if modifier == "lazy" {
-        Ok(AsyncKind::Lazy)
-    } else {
-        fail(modifier.span(), "expected `async`/`async(lazy)`")
-    }
+    ensure(content.is_empty(), content.span(), ASYNC_TOKENS)?;
+    ensure(modifier == "lazy", modifier.span(), ASYNC_MODIFIER)?;
+    Ok(AsyncKind::Lazy)
 }
 #[derive(Debug, Clone, Copy)]
 struct ValueAttr {
@@ -204,21 +219,14 @@ pub(crate) fn parse_op(attr: TokenStream, item: TokenStream) -> syn::Result<Pars
     validate_qualifiers(&func)?;
     let (return_attr, passthrough_attrs) = parse_attrs(&func.attrs, true)?;
     let is_async = func.sig.asyncness.is_some();
-    let inputs = parse_inputs(&func, is_async)?;
-    let value_count = inputs
-        .iter()
-        .filter(|input| matches!(input, OpInput::Value(_)))
-        .count();
+    let (inputs, value_count) = parse_inputs(&func, is_async)?;
     if let Some((required, span)) = flags.required
         && required > value_count
     {
-        return fail(
-            span,
-            format!(
-                "`required({required})` exceeds the {value_count} value arguments of `{}`",
-                func.sig.ident
-            ),
-        );
+        let name = &func.sig.ident;
+        let message =
+            format!("`required({required})` exceeds the {value_count} value arguments of `{name}`");
+        return fail(span, message);
     }
     let return_value = parse_output(&func, return_attr)?;
     let async_kind = match (is_async, flags.async_flag, flags.reentrant) {
@@ -249,15 +257,15 @@ fn validate_qualifiers(func: &ItemFn) -> syn::Result<()> {
         (_, _, Some(variadic)) => return fail(variadic.span(), "variadic ops unsupported"),
         _ => {}
     }
-    let generic = !sig.generics.params.is_empty()
-        || sig
-            .generics
+    let generics = &sig.generics;
+    let generic = !generics.params.is_empty()
+        || generics
             .where_clause
             .as_ref()
             .is_some_and(|clause| !clause.predicates.is_empty());
-    ensure(!generic, sig.generics.span(), "generic ops unsupported")
+    ensure(!generic, generics.span(), "generic ops unsupported")
 }
-fn parse_inputs(func: &ItemFn, is_async: bool) -> syn::Result<Vec<OpInput>> {
+fn parse_inputs(func: &ItemFn, is_async: bool) -> syn::Result<(Vec<OpInput>, usize)> {
     let mut inputs = Vec::with_capacity(func.sig.inputs.len());
     let mut has_state = false;
     let mut value_index = 0_usize;
@@ -266,47 +274,30 @@ fn parse_inputs(func: &ItemFn, is_async: bool) -> syn::Result<Vec<OpInput>> {
             return fail(argument.span(), "op receivers unsupported");
         };
         let (attr, _) = parse_attrs(&typed.attrs, false)?;
-        if let Some(kind) = parse_state_arg(&typed.ty, attr)? {
-            if has_state {
-                return fail(typed.ty.span(), "at most one `OpState` argument");
-            }
-            if is_async && kind != StateKind::Shared {
-                return fail(
-                    typed.ty.span(),
-                    "`async fn` requires `Rc<RefCell<OpState>>` for state",
-                );
-            }
-            has_state = true;
-            inputs.push(OpInput::State { kind });
-        } else {
-            let value = classify_value(&typed.ty, attr, false)?;
+        let ty = typed.ty.as_ref();
+        let span = ty.span();
+        let Some(kind) = parse_state_arg(ty, attr)? else {
+            let value = classify_value(ty, attr, false)?;
             if value.kind == ValueKind::MutSlice {
-                if value.optional {
-                    return fail(typed.ty.span(), "optional mutable buffers unsupported");
-                }
-                if is_async {
-                    return fail(typed.ty.span(), "mutable buffers unsupported in async ops");
-                }
-                if value_index >= 64 {
-                    return fail(
-                        typed.ty.span(),
-                        "mutable buffers must be within the first 64 value arguments",
-                    );
-                }
+                ensure(!value.optional, span, OPTIONAL_MUTABLE)?;
+                ensure(!is_async, span, "mutable buffers unsupported in async ops")?;
+                ensure(value_index < 64, span, MUTABLE_INDEX)?;
             }
             inputs.push(OpInput::Value(value));
             value_index += 1;
-        }
+            continue;
+        };
+        ensure(!has_state, span, "at most one `OpState` argument")?;
+        ensure(!is_async || kind == StateKind::Shared, span, ASYNC_STATE)?;
+        has_state = true;
+        inputs.push(OpInput::State { kind });
     }
-    Ok(inputs)
+    Ok((inputs, value_index))
 }
 fn parse_output(func: &ItemFn, return_attr: Option<ValueAttr>) -> syn::Result<ReturnValue> {
     let output = match &func.sig.output {
-        ReturnType::Default => None,
-        ReturnType::Type(_, ty) => Some(ty.as_ref()),
-    };
-    let Some(output) = output else {
-        return unit_return(return_attr, false);
+        ReturnType::Default => return unit_return(return_attr, false),
+        ReturnType::Type(_, ty) => ty.as_ref(),
     };
     if matches!(output, Type::ImplTrait(_)) {
         let message = if func.sig.asyncness.is_some() {
@@ -327,8 +318,8 @@ fn parse_output(func: &ItemFn, return_attr: Option<ValueAttr>) -> syn::Result<Re
         return unit_return(return_attr, fallible);
     }
     let parsed = classify_base(current, return_attr, true)?;
-    let kind = match &parsed.kind {
-        ValueKind::Number { bigint: true, .. } => ReturnKind::BigInt,
+    let kind = match parsed.kind {
+        ValueKind::Number { bigint: true } => ReturnKind::BigInt,
         ValueKind::Serde => ReturnKind::Serde,
         _ => ReturnKind::Value,
     };
@@ -340,10 +331,8 @@ fn parse_output(func: &ItemFn, return_attr: Option<ValueAttr>) -> syn::Result<Re
 }
 fn unit_return(return_attr: Option<ValueAttr>, fallible: bool) -> syn::Result<ReturnValue> {
     if let Some(attr) = return_attr {
-        return fail(
-            attr.span,
-            format!("`#[{}]` invalid on unit return", attr.name),
-        );
+        let message = format!("`#[{}]` invalid on unit return", attr.name);
+        return fail(attr.span, message);
     }
     Ok(ReturnValue {
         fallible,
@@ -363,20 +352,19 @@ fn parse_attrs(
     attrs: &[Attribute],
     on_item: bool,
 ) -> syn::Result<(Option<ValueAttr>, Vec<Attribute>)> {
-    let (mut value, mut passthrough) = (None, Vec::new());
+    let (mut value, mut passthrough) = (Option::<ValueAttr>::None, Vec::new());
     for attr in attrs {
         if let Some(next) = parse_value_attr(attr)? {
-            let position = if on_item { "return" } else { "argument" };
-            set_value_attr(&mut value, next, position)?;
+            if let Some(previous) = value {
+                let position = if on_item { "return" } else { "argument" };
+                let pair = format!("`#[{}]`/`#[{}]`", previous.name, next.name);
+                return fail(next.span, format!("conflicting {position} attrs {pair}"));
+            }
+            value = Some(next);
             continue;
         }
-        match attr
-            .path()
-            .segments
-            .last()
-            .map(|s| s.ident.to_string())
-            .as_deref()
-        {
+        let name = attr.path().segments.last().map(|s| s.ident.to_string());
+        match name.as_deref() {
             Some("op2") => return Err(Error::new(attr.span(), "duplicate `#[op2]`")),
             _ if on_item => passthrough.push(attr.clone()),
             Some("allow" | "expect" | "warn" | "deny" | "forbid" | "doc") => {}
@@ -384,23 +372,6 @@ fn parse_attrs(
         }
     }
     Ok((value, passthrough))
-}
-fn set_value_attr(
-    slot: &mut Option<ValueAttr>,
-    next: ValueAttr,
-    position: &str,
-) -> syn::Result<()> {
-    let Some(previous) = *slot else {
-        *slot = Some(next);
-        return Ok(());
-    };
-    fail(
-        next.span,
-        format!(
-            "conflicting {position} attrs `#[{}]`/`#[{}]`",
-            previous.name, next.name
-        ),
-    )
 }
 fn parse_value_attr(attr: &Attribute) -> syn::Result<Option<ValueAttr>> {
     let Some(ident) = attr.path().get_ident() else {
@@ -416,20 +387,16 @@ fn parse_value_attr(attr: &Attribute) -> syn::Result<Option<ValueAttr>> {
         "arraybuffer" => return fail(attr.span(), "`arraybuffer` unsupported; use `#[buffer]`"),
         _ => return Ok(None),
     };
-    if name == "buffer" {
-        let copy = parse_buffer_copy(attr)?;
-        return Ok(Some(ValueAttr {
-            name,
-            copy,
-            span: attr.span(),
-        }));
-    }
-    if !matches!(attr.meta, Meta::Path(_)) {
-        return fail(attr.span(), "value attribute takes no arguments");
-    }
+    let copy = if name == "buffer" {
+        parse_buffer_copy(attr)?
+    } else {
+        let is_path = matches!(attr.meta, Meta::Path(_));
+        ensure(is_path, attr.span(), VALUE_ATTR_NO_ARGS)?;
+        false
+    };
     Ok(Some(ValueAttr {
         name,
-        copy: false,
+        copy,
         span: attr.span(),
     }))
 }
@@ -437,62 +404,49 @@ fn parse_buffer_copy(attr: &Attribute) -> syn::Result<bool> {
     match &attr.meta {
         Meta::Path(_) => Ok(false),
         Meta::List(list) => {
-            match Punctuated::<Ident, Token![,]>::parse_terminated.parse2(list.tokens.clone()) {
-                Ok(modifiers) if modifiers.len() == 1 && modifiers[0] == "copy" => Ok(true),
-                _ => fail(list.span(), "expected `#[buffer(copy)]`"),
-            }
+            let modifiers =
+                Punctuated::<Ident, Token![,]>::parse_terminated.parse2(list.tokens.clone());
+            let valid =
+                modifiers.is_ok_and(|modifiers| modifiers.len() == 1 && modifiers[0] == "copy");
+            ensure(valid, list.span(), "expected `#[buffer(copy)]`")?;
+            Ok(true)
         }
         Meta::NameValue(_) => fail(attr.span(), "expected `#[buffer]`"),
     }
 }
 fn is_op_state(ty: &Type) -> bool {
-    last_segment(ty).is_some_and(|segment| {
-        segment.ident == "OpState" && matches!(segment.arguments, PathArguments::None)
-    })
-}
-
-fn is_shared_state(ty: &Type) -> bool {
-    let Some(rc) = last_segment(ty) else {
-        return false;
-    };
-    if rc.ident != "Rc" {
-        return false;
-    }
-    let Ok(Type::Path(cell_path)) = type_arg(ty, rc, 1) else {
-        return false;
-    };
-    let Some(cell) = cell_path.path.segments.last() else {
-        return false;
-    };
-    if cell.ident != "RefCell" {
-        return false;
-    }
-    type_arg(ty, cell, 1).is_ok_and(is_op_state)
+    last_segment(ty)
+        .is_some_and(|s| s.ident == "OpState" && matches!(s.arguments, PathArguments::None))
 }
 
 fn parse_state_arg(ty: &Type, attr: Option<ValueAttr>) -> syn::Result<Option<StateKind>> {
-    if let Type::Reference(reference) = ty
-        && is_op_state(&reference.elem)
+    let kind = match ty {
+        Type::Reference(reference) if is_op_state(&reference.elem) => Some(
+            reference
+                .mutability
+                .map_or(StateKind::Ref, |_| StateKind::Mut),
+        ),
+        _ if last_segment(ty)
+            .filter(|s| s.ident == "Rc")
+            .is_some_and(|rc| {
+                matches!(type_arg(ty, rc, 1), Ok(Type::Path(cell))
+                if cell.path.segments.last().is_some_and(|cell|
+                    cell.ident == "RefCell" && type_arg(ty, cell, 1).is_ok_and(is_op_state)))
+            }) =>
+        {
+            Some(StateKind::Shared)
+        }
+        _ if type_text(ty).contains("OpState") => {
+            return fail(ty.span(), "unsupported `OpState` shape");
+        }
+        _ => None,
+    };
+    if kind.is_some()
+        && let Some(attr) = attr
     {
-        if let Some(attr) = attr {
-            return fail(attr.span, "`OpState` takes no attributes");
-        }
-        return Ok(Some(if reference.mutability.is_some() {
-            StateKind::Mut
-        } else {
-            StateKind::Ref
-        }));
+        return fail(attr.span, "`OpState` takes no attributes");
     }
-    if is_shared_state(ty) {
-        if let Some(attr) = attr {
-            return fail(attr.span, "`OpState` takes no attributes");
-        }
-        return Ok(Some(StateKind::Shared));
-    }
-    if type_text(ty).contains("OpState") {
-        return fail(ty.span(), "unsupported `OpState` shape");
-    }
-    Ok(None)
+    Ok(kind)
 }
 fn last_segment(ty: &Type) -> Option<&PathSegment> {
     match ty {
@@ -525,38 +479,19 @@ fn is_unit_type(ty: &Type) -> bool {
         _ => false,
     }
 }
-const fn required(kind: ValueKind) -> ParsedValue {
-    ParsedValue {
-        kind,
-        optional: false,
-        serde_type: None,
-    }
-}
-
 fn classify_value(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Result<ParsedValue> {
-    ensure(
-        outer_type(ty, "Result", 2)?.is_none(),
-        ty.span(),
-        "`Result` only valid as return type",
-    )?;
-    match outer_type(ty, "Option", 1)? {
-        Some(inner) => {
-            let mut value = classify_base(inner, attr, is_return)?;
-            value.optional = true;
-            if value.kind == ValueKind::Serde {
-                value.serde_type = Some(Box::new(ty.clone()));
-            }
-            Ok(value)
-        }
-        None => classify_base(ty, attr, is_return),
-    }
+    let is_return_ok = outer_type(ty, "Result", 2)?.is_none();
+    ensure(is_return_ok, ty.span(), RESULT_RETURN)?;
+    let (inner, optional) = outer_type(ty, "Option", 1)?.map_or((ty, false), |inner| (inner, true));
+    let mut value = classify_base(inner, attr, is_return)?;
+    value.optional = optional;
+    Ok(value)
 }
 
 fn classify_base(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Result<ParsedValue> {
-    let ty = match ty {
-        Type::Paren(paren) => return classify_base(&paren.elem, attr, is_return),
-        ty => ty,
-    };
+    if let Type::Paren(paren) = ty {
+        return classify_base(&paren.elem, attr, is_return);
+    }
     let span = ty.span();
     if type_text(ty).contains("v8::") {
         return fail(span, "V8 handle types unsupported");
@@ -564,17 +499,11 @@ fn classify_base(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Re
     if is_unit_type(ty) {
         return fail(span, format!("unit `()` invalid as {}", role(is_return)));
     }
-    if let Some(value_attr) = attr
-        && value_attr.name == "serde"
-    {
+    if attr.is_some_and(|attr| attr.name == "serde") {
         if matches!(ty, Type::Reference(_)) {
             return fail(span, "`#[serde]` does not support reference types");
         }
-        return Ok(ParsedValue {
-            kind: ValueKind::Serde,
-            optional: false,
-            serde_type: Some(Box::new(ty.clone())),
-        });
+        return Ok(ParsedValue::new(ValueKind::Serde, ty));
     }
     if let Type::Reference(reference) = ty {
         return classify_reference(reference, ty, attr, is_return);
@@ -584,62 +513,39 @@ fn classify_base(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Re
     };
     let name = segment.ident.to_string();
     let kind = match name.as_str() {
-        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
+        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "f32"
+        | "f64" => {
+            let integer = !matches!(name.as_str(), "f32" | "f64");
             let wide = matches!(name.as_str(), "i64" | "isize" | "u64" | "usize");
             let bigint = match attr.map(|attr| attr.name) {
-                None | Some("smi" | "number") => false,
-                Some("bigint") if wide => true,
-                Some("bigint") => {
-                    return fail(attr.unwrap().span, "`#[bigint]` needs 64-bit integer");
-                }
+                None | Some("number") => false,
+                Some("smi") if integer => false,
+                Some("bigint") if integer && wide => true,
+                Some("bigint") if integer => return fail(attr.unwrap().span, BIGINT_64),
+                Some("smi" | "bigint") => return fail(attr.unwrap().span, INTEGER_NEEDED),
                 Some(_) => return Err(invalid_attr(attr.unwrap(), &name)),
             };
-            ValueKind::Number { name, bigint }
-        }
-        "f32" | "f64" => {
-            match attr.map(|attr| attr.name) {
-                None | Some("number") => {}
-                Some("smi" | "bigint") => {
-                    return fail(attr.unwrap().span, "needs an integer type");
-                }
-                Some(_) => return Err(invalid_attr(attr.unwrap(), &name)),
-            }
-            ValueKind::Number {
-                name,
-                bigint: false,
-            }
+            ValueKind::Number { bigint }
         }
         "bool" => match attr {
             Some(attr) => return Err(invalid_attr(attr, "bool")),
             None => ValueKind::Bool,
         },
-        "String" => {
-            require_string_attr(attr, span, is_return)?;
-            ValueKind::Str { borrowed: false }
-        }
+        "String" => ValueKind::Str,
         "Vec" => {
             let inner = type_arg(ty, segment, 1)?;
-            if !is_u8(inner) {
-                return fail(inner.span(), "only `Vec<u8>` buffers supported");
-            }
-            validate_buffer_attr(attr, true, is_return, span)?;
+            ensure(is_u8(inner), inner.span(), VEC_U8)?;
             ValueKind::Vec
         }
         "Box" => {
             let inner = type_arg(ty, segment, 1)?;
             let Type::Slice(slice) = inner else {
-                return fail(inner.span(), "only `Box<[u8]>` buffers supported");
+                return fail(inner.span(), BOX_U8);
             };
-            if !is_u8(&slice.elem) {
-                return fail(slice.elem.span(), "only `Box<[u8]>` buffers supported");
-            }
-            validate_buffer_attr(attr, true, is_return, span)?;
+            ensure(is_u8(&slice.elem), slice.elem.span(), BOX_U8)?;
             ValueKind::Boxed
         }
-        "JsBuffer" => {
-            validate_js_buffer_attr(attr, span)?;
-            ValueKind::JsBuffer
-        }
+        "JsBuffer" => ValueKind::JsBuffer,
         "ArrayBuffer" | "SharedArrayBuffer" => {
             return fail(span, "shared/raw ArrayBuffer unsupported; use `#[buffer]`");
         }
@@ -648,7 +554,8 @@ fn classify_base(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Re
         }
         _ => return Err(unsupported_type(ty, is_return)),
     };
-    Ok(required(kind))
+    validate_value_attr(&kind, attr, is_return, span)?;
+    Ok(ParsedValue::new(kind, ty))
 }
 fn classify_reference(
     reference: &TypeReference,
@@ -657,95 +564,72 @@ fn classify_reference(
     is_return: bool,
 ) -> syn::Result<ParsedValue> {
     let span = ty.span();
-    match &*reference.elem {
+    let kind = match &*reference.elem {
+        Type::Slice(slice) if reference.mutability.is_some() => {
+            ensure(!is_return, span, "mutable buffer returns unsupported")?;
+            ensure(is_u8(&slice.elem), slice.elem.span(), MUT_SLICE)?;
+            ValueKind::MutSlice
+        }
         Type::Slice(slice) => {
-            if reference.mutability.is_some() {
-                if is_return {
-                    return fail(span, "mutable buffer returns unsupported");
-                }
-                if !is_u8(&slice.elem) {
-                    return fail(slice.elem.span(), "only `&mut [u8]` buffers supported");
-                }
-                validate_mutable_buffer_attr(attr, span)?;
-                return Ok(required(ValueKind::MutSlice));
-            }
-            if !is_u8(&slice.elem) {
-                return fail(slice.elem.span(), "only `&[u8]` buffers supported");
-            }
-            validate_buffer_attr(attr, false, is_return, span)?;
-            Ok(required(ValueKind::Slice))
+            ensure(is_u8(&slice.elem), slice.elem.span(), SLICE)?;
+            ValueKind::Slice
         }
-        Type::Path(path)
-            if path.qself.is_none()
-                && path
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|segment| segment.ident == "str") =>
-        {
-            if reference.mutability.is_some() {
-                return fail(span, "mutable string refs unsupported");
-            }
-            require_string_attr(attr, span, is_return)?;
-            Ok(required(ValueKind::Str { borrowed: true }))
+        Type::Path(_) if last_segment(&reference.elem).is_some_and(|s| s.ident == "str") => {
+            ensure(reference.mutability.is_none(), span, MUTABLE_STR)?;
+            ValueKind::Str
         }
-        _ => Err(unsupported_type(ty, is_return)),
-    }
+        _ => return Err(unsupported_type(ty, is_return)),
+    };
+    validate_value_attr(&kind, attr, is_return, span)?;
+    Ok(ParsedValue::new(kind, ty))
 }
-fn require_string_attr(attr: Option<ValueAttr>, span: Span, is_return: bool) -> syn::Result<()> {
-    match attr.map(|attr| attr.name) {
-        Some("string") => Ok(()),
-        Some(_) => Err(invalid_attr(attr.unwrap(), "string")),
-        None => fail(
-            span,
-            format!("string {} needs `#[string]`", role(is_return)),
-        ),
-    }
-}
-fn validate_buffer_attr(
+fn require_attr(
     attr: Option<ValueAttr>,
-    owned: bool,
+    expected: &str,
+    type_name: &str,
+    span: Span,
+    missing: &str,
+) -> syn::Result<ValueAttr> {
+    let Some(attr) = attr else {
+        return fail(span, missing);
+    };
+    if attr.name != expected {
+        return Err(invalid_attr(attr, type_name));
+    }
+    Ok(attr)
+}
+fn validate_value_attr(
+    kind: &ValueKind,
+    attr: Option<ValueAttr>,
     is_return: bool,
     span: Span,
 ) -> syn::Result<()> {
-    let Some(attr) = attr else {
-        return fail(
-            span,
-            "buffers need `#[buffer]` (with `(copy)` for owned args)",
-        );
-    };
-    if attr.name != "buffer" {
-        return Err(invalid_attr(attr, "buffer"));
-    }
-    match (owned, is_return, attr.copy) {
-        (false, true, _) => fail(span, "borrowed buffer returns unsupported"),
-        (true, false, false) => fail(attr.span, "owned buffer args need `#[buffer(copy)]`"),
-        (true, true, true) => fail(
-            attr.span,
-            "return buffers need `#[buffer]` without `(copy)`",
-        ),
-        (false, false, true) => fail(attr.span, "`#[buffer(copy)]` invalid on borrowed slice"),
-        _ => Ok(()),
-    }
-}
-fn validate_mutable_buffer_attr(attr: Option<ValueAttr>, span: Span) -> syn::Result<()> {
-    let Some(attr) = attr else {
-        return fail(span, "mutable buffers need `#[buffer]`");
-    };
-    if attr.name != "buffer" {
-        return Err(invalid_attr(attr, "&mut [u8]"));
-    }
-    if attr.copy {
-        return fail(attr.span, "`#[buffer(copy)]` invalid on mutable buffer");
+    match kind {
+        ValueKind::Str => {
+            let missing = format!("string {} needs `#[string]`", role(is_return));
+            require_attr(attr, "string", "string", span, &missing)?;
+        }
+        ValueKind::Slice | ValueKind::Vec | ValueKind::Boxed => {
+            let attr = require_attr(attr, "buffer", "buffer", span, BUFFER_NEEDS)?;
+            let owned = matches!(kind, ValueKind::Vec | ValueKind::Boxed);
+            match (owned, is_return, attr.copy) {
+                (false, true, _) => fail(span, "borrowed buffer returns unsupported"),
+                (true, false, false) => fail(attr.span, "owned buffer args need `#[buffer(copy)]`"),
+                (true, true, true) => fail(attr.span, BUFFER_RETURN_COPY),
+                (false, false, true) => fail(attr.span, BORROWED_BUFFER_COPY),
+                _ => Ok(()),
+            }?;
+        }
+        ValueKind::MutSlice => {
+            let attr = require_attr(attr, "buffer", "&mut [u8]", span, MUTABLE_BUFFER_NEEDS)?;
+            ensure(!attr.copy, attr.span, MUTABLE_BUFFER_COPY)?;
+        }
+        ValueKind::JsBuffer => {
+            require_attr(attr, "buffer", "JsBuffer", span, JSBUFFER_NEEDS)?;
+        }
+        ValueKind::Bool | ValueKind::Number { .. } | ValueKind::Serde => {}
     }
     Ok(())
-}
-fn validate_js_buffer_attr(attr: Option<ValueAttr>, span: Span) -> syn::Result<()> {
-    match attr {
-        None => fail(span, "`JsBuffer` needs `#[buffer]`"),
-        Some(attr) if attr.name == "buffer" => Ok(()),
-        Some(attr) => Err(invalid_attr(attr, "JsBuffer")),
-    }
 }
 fn is_u8(ty: &Type) -> bool {
     last_segment(ty).is_some_and(|segment| {
@@ -753,20 +637,16 @@ fn is_u8(ty: &Type) -> bool {
     })
 }
 fn invalid_attr(attr: ValueAttr, type_name: &str) -> Error {
-    Error::new(
-        attr.span,
-        format!("`#[{}]` is not valid on `{type_name}`", attr.name),
-    )
+    let message = format!("`#[{}]` is not valid on `{type_name}`", attr.name);
+    Error::new(attr.span, message)
 }
 fn unsupported_type(ty: &Type, is_return: bool) -> Error {
-    Error::new(
-        ty.span(),
-        format!(
-            "unsupported op {} type `{}`; use scalars, `#[string]`, `#[bigint]`, `#[buffer]`, or `#[serde]`",
-            role(is_return),
-            ty.to_token_stream()
-        ),
-    )
+    let message = format!(
+        "unsupported op {} type `{}`; use scalars, `#[string]`, `#[bigint]`, `#[buffer]`, or `#[serde]`",
+        role(is_return),
+        ty.to_token_stream()
+    );
+    Error::new(ty.span(), message)
 }
 
 #[cfg(test)]
@@ -786,7 +666,7 @@ mod tests {
         )
         .expect("serde/JsBuffer args");
         assert!(
-            matches!(&parsed.inputs[0], OpInput::Value(value) if value.kind == ValueKind::Serde && value.serde_type.is_some())
+            matches!(&parsed.inputs[0], OpInput::Value(value) if value.kind == ValueKind::Serde)
         );
         assert!(
             matches!(&parsed.inputs[1], OpInput::Value(value) if value.kind == ValueKind::JsBuffer && value.optional)
@@ -944,7 +824,7 @@ mod tests {
         assert!(matches!(
             &parsed.inputs[2],
             OpInput::Value(value)
-                if matches!(value.kind, ValueKind::Number { bigint: false, .. })
+                if matches!(value.kind, ValueKind::Number { bigint: false })
         ));
     }
 }

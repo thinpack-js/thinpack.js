@@ -1,6 +1,6 @@
 //! Lowering of backend-neutral op metadata to engine-neutral `OpDecl` declarations.
 
-use proc_macro2::{Ident, Span, TokenStream};
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::parse::{AsyncKind, OpInput, ParsedOp, ParsedValue, ReturnKind, StateKind, ValueKind};
@@ -37,8 +37,7 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
     let args = quote!(__args);
     let (conversions, call_args) = arguments(parsed, &args);
     let required = required_check(parsed, &args);
-    let call = call_inner(parsed, &call_args);
-    let output = output_tokens(parsed, call, false);
+    let output = output_tokens(parsed, &call_args, false);
     let params = match state {
         Some(StateKind::Shared) => {
             quote!(__state: ::thinpack_ops::SharedOpState, __args: &[::thinpack_ops::OpValue])
@@ -49,15 +48,11 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
         None => quote!(__args: &[::thinpack_ops::OpValue]),
     };
     let constructor = match state {
-        Some(StateKind::Shared) => {
-            quote!(::thinpack_ops::OpDecl::sync_with_shared_state(#name, #handler))
-        }
-        Some(StateKind::Ref | StateKind::Mut) => {
-            quote!(::thinpack_ops::OpDecl::sync_with_state(#name, #handler))
-        }
-        None => quote!(::thinpack_ops::OpDecl::sync(#name, #handler)),
+        Some(StateKind::Shared) => quote!(::thinpack_ops::OpDecl::sync_with_shared_state),
+        Some(StateKind::Ref | StateKind::Mut) => quote!(::thinpack_ops::OpDecl::sync_with_state),
+        None => quote!(::thinpack_ops::OpDecl::sync),
     };
-    let constructor = with_mutable_mask(parsed, constructor);
+    let constructor = with_mutable_mask(parsed, quote!(#constructor(#name, #handler)));
     quote! {
         fn #handler(#params) -> ::thinpack_ops::OpValue {
             let __result: __ThinpackResult = (move || -> __ThinpackResult {
@@ -76,19 +71,14 @@ fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) 
     let args = quote!(&__args);
     let (conversions, call_args) = arguments(parsed, &args);
     let required = required_check(parsed, &args);
-    let call = call_inner(parsed, &call_args);
-    let output = output_tokens(parsed, call, true);
+    let output = output_tokens(parsed, &call_args, true);
     let constructor = match (kind, shared) {
-        (AsyncKind::Eager, true) => {
-            quote!(::thinpack_ops::OpDecl::async_op_with_shared_state(#name, #handler))
-        }
-        (AsyncKind::Lazy, true) => {
-            quote!(::thinpack_ops::OpDecl::lazy_async_with_shared_state(#name, #handler))
-        }
-        (AsyncKind::Eager, false) => quote!(::thinpack_ops::OpDecl::async_op(#name, #handler)),
-        (AsyncKind::Lazy, false) => quote!(::thinpack_ops::OpDecl::lazy_async(#name, #handler)),
+        (AsyncKind::Eager, false) => quote!(::thinpack_ops::OpDecl::async_op),
+        (AsyncKind::Lazy, false) => quote!(::thinpack_ops::OpDecl::lazy_async),
+        (AsyncKind::Eager, true) => quote!(::thinpack_ops::OpDecl::async_op_with_shared_state),
+        (AsyncKind::Lazy, true) => quote!(::thinpack_ops::OpDecl::lazy_async_with_shared_state),
     };
-    let constructor = with_mutable_mask(parsed, constructor);
+    let constructor = with_mutable_mask(parsed, quote!(#constructor(#name, #handler)));
     let params = if shared {
         quote!(__state: ::thinpack_ops::SharedOpState, __args: ::std::vec::Vec<::thinpack_ops::OpValue>)
     } else {
@@ -99,18 +89,13 @@ fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) 
     } else {
         quote!(#run(__args))
     };
-    let run_params = if shared {
-        quote!(__state: ::thinpack_ops::SharedOpState, __args: ::std::vec::Vec<::thinpack_ops::OpValue>)
-    } else {
-        quote!(__args: ::std::vec::Vec<::thinpack_ops::OpValue>)
-    };
     quote! {
         fn #handler(#params) -> ::thinpack_ops::OpFuture {
             ::std::boxed::Box::pin(async move {
                 #call.await.unwrap_or_else(::thinpack_ops::OpValue::Error)
             })
         }
-        async fn #run(#run_params) -> __ThinpackResult {
+        async fn #run(#params) -> __ThinpackResult {
             #required
             #(#conversions)*
             #output
@@ -118,20 +103,14 @@ fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) 
         #constructor
     }
 }
-fn mutable_buffer_mask(parsed: &ParsedOp) -> u64 {
+fn with_mutable_mask(parsed: &ParsedOp, constructor: TokenStream) -> TokenStream {
     let (mut mask, mut index) = (0_u64, 0_usize);
     for input in &parsed.inputs {
         if let OpInput::Value(value) = input {
-            if value.kind == ValueKind::MutSlice {
-                mask |= 1_u64 << index;
-            }
+            mask |= u64::from(value.kind == ValueKind::MutSlice) << index;
             index += 1;
         }
     }
-    mask
-}
-fn with_mutable_mask(parsed: &ParsedOp, constructor: TokenStream) -> TokenStream {
-    let mask = mutable_buffer_mask(parsed);
     if mask == 0 {
         constructor
     } else {
@@ -146,11 +125,7 @@ fn required_check(parsed: &ParsedOp, args: &TokenStream) -> TokenStream {
         if (#args).len() < #required {
             return ::std::result::Result::Err(::thinpack_ops::OpError::named(
                 "TypeError",
-                ::std::format!(
-                    "expected at least {} arguments, got {}",
-                    #required,
-                    (#args).len()
-                ),
+                ::std::format!("expected at least {} arguments, got {}", #required, (#args).len()),
             ));
         }
     }
@@ -181,74 +156,56 @@ fn convert_argument(
     args: &TokenStream,
 ) -> TokenStream {
     let raw = quote!(::thinpack_ops::arg_value(#args, #index));
-    if matches!(value.kind, ValueKind::MutSlice) {
-        let cell = format_ident!("__mutable_cell{index}");
-        let guard = format_ident!("__mutable_guard{index}");
-        return quote! {
-            let #cell = match #raw {
-                ::thinpack_ops::OpValue::MutableBytes(__cell) => ::std::rc::Rc::clone(__cell),
-                _ => {
-                    return ::std::result::Result::Err(::thinpack_ops::OpError::named(
-                        "TypeError",
-                        "expected Uint8Array",
-                    ));
-                }
-            };
-            let mut #guard = #cell.borrow_mut();
-            let #local: &mut [u8] = &mut #guard[..];
-        };
-    }
-    if matches!(value.kind, ValueKind::Serde) {
-        let target = type_tokens(value);
-        return quote!(let #local: #target = ::thinpack_ops::from_serde::<#target>(#raw)?;);
-    }
-    if let ValueKind::Number { name, bigint: true } = &value.kind {
-        let ty = Ident::new(name, Span::call_site());
-        return if value.optional {
+    match &value.kind {
+        ValueKind::MutSlice => {
+            let cell = format_ident!("__mutable_cell{index}");
+            let guard = format_ident!("__mutable_guard{index}");
             quote! {
-                let #local: ::std::option::Option<#ty> = match #raw {
-                    ::thinpack_ops::OpValue::Void | ::thinpack_ops::OpValue::Null => ::std::option::Option::None,
-                    __value => ::std::option::Option::Some(::thinpack_ops::from_op_bigint::<#ty>(__value)?),
+                let #cell = match #raw {
+                    ::thinpack_ops::OpValue::MutableBytes(__cell) => ::std::rc::Rc::clone(__cell),
+                    _ => return ::std::result::Result::Err(::thinpack_ops::OpError::named(
+                        "TypeError", "expected Uint8Array",
+                    )),
                 };
+                let mut #guard = #cell.borrow_mut();
+                let #local: &mut [u8] = &mut #guard[..];
             }
-        } else {
-            quote!(let #local: #ty = ::thinpack_ops::from_op_bigint::<#ty>(#raw)?;)
-        };
-    }
-    let target = type_tokens(value);
-    quote!(let #local: #target = ::thinpack_ops::FromOpValue::from_op_value(#raw)?;)
-}
-fn type_tokens(value: &ParsedValue) -> TokenStream {
-    if matches!(value.kind, ValueKind::Serde) {
-        let ty = value.serde_type.as_deref().expect("serde type captured");
-        return quote!(#ty);
-    }
-    let inner = match &value.kind {
-        ValueKind::Bool => quote!(bool),
-        ValueKind::Number { name, .. } => {
-            let ty = Ident::new(name, Span::call_site());
-            quote!(#ty)
         }
-        ValueKind::Str { borrowed: true } => quote!(&str),
-        ValueKind::Str { borrowed: false } => quote!(::std::string::String),
-        ValueKind::Slice => quote!(&[u8]),
-        ValueKind::MutSlice => quote!(&mut [u8]),
-        ValueKind::Vec => quote!(::std::vec::Vec<u8>),
-        ValueKind::Boxed => quote!(::std::boxed::Box<[u8]>),
-        ValueKind::JsBuffer => quote!(::thinpack_ops::JsBuffer),
-        ValueKind::Serde => unreachable!("serde handled above"),
-    };
-    if value.optional {
-        quote!(::std::option::Option<#inner>)
-    } else {
-        inner
+        ValueKind::Number { bigint: true } => {
+            let ty = &value.ty;
+            if value.optional {
+                quote! {
+                    let #local: ::std::option::Option<#ty> = match #raw {
+                        ::thinpack_ops::OpValue::Void | ::thinpack_ops::OpValue::Null => ::std::option::Option::None,
+                        __value => ::std::option::Option::Some(::thinpack_ops::from_op_bigint::<#ty>(__value)?),
+                    };
+                }
+            } else {
+                quote!(let #local: #ty = ::thinpack_ops::from_op_bigint::<#ty>(#raw)?;)
+            }
+        }
+        _ => {
+            let target = target_type(value);
+            let convert = if matches!(value.kind, ValueKind::Serde) {
+                quote!(::thinpack_ops::from_serde::<#target>(#raw))
+            } else {
+                quote!(::thinpack_ops::FromOpValue::from_op_value(#raw))
+            };
+            quote!(let #local: #target = #convert?;)
+        }
     }
 }
-fn call_inner(parsed: &ParsedOp, call_args: &[TokenStream]) -> TokenStream {
-    let name = &parsed.name;
-    quote!(#name(#(#call_args),*))
+fn target_type(value: &ParsedValue) -> TokenStream {
+    let ty = &value.ty;
+    if value.optional {
+        quote!(::std::option::Option<#ty>)
+    } else {
+        quote!(#ty)
+    }
 }
-fn output_tokens(parsed: &ParsedOp, call: TokenStream, awaited: bool) -> TokenStream {
+fn output_tokens(parsed: &ParsedOp, call_args: &[TokenStream], awaited: bool) -> TokenStream {
+    let name = &parsed.name;
+    let call = quote!(#name(#(#call_args),*));
     let call = if awaited { quote!(#call.await) } else { call };
     let return_value = parsed.return_value;
     let bind = if return_value.fallible {
@@ -256,16 +213,16 @@ fn output_tokens(parsed: &ParsedOp, call: TokenStream, awaited: bool) -> TokenSt
     } else {
         quote!(let __value = #call;)
     };
-    let convert = match return_value.kind {
-        ReturnKind::Serde => quote!(::thinpack_ops::to_serde(&__value)),
-        ReturnKind::Value => quote!(::thinpack_ops::IntoOpValue::into_op_value(__value)),
-        ReturnKind::BigInt if return_value.optional => quote! {
+    let convert = match (return_value.kind, return_value.optional) {
+        (ReturnKind::Serde, _) => quote!(::thinpack_ops::to_serde(&__value)),
+        (ReturnKind::Value, _) => quote!(::thinpack_ops::IntoOpValue::into_op_value(__value)),
+        (ReturnKind::BigInt, true) => quote! {
             match __value {
                 ::std::option::Option::None => ::std::result::Result::Ok(::thinpack_ops::OpValue::Null),
                 ::std::option::Option::Some(__value) => ::std::result::Result::Ok(::thinpack_ops::bigint_to_op_value(__value)),
             }
         },
-        ReturnKind::BigInt => quote!(::std::result::Result::Ok(
+        (ReturnKind::BigInt, false) => quote!(::std::result::Result::Ok(
             ::thinpack_ops::bigint_to_op_value(__value)
         )),
     };
