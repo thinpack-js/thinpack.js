@@ -1,0 +1,50 @@
+[package]
+name = "thinpack-async-stub-probe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ring = "0.17"
+md-5 = "0.10"
+dirs = "6"
+netif = "0.1.6"
+deno_ops = { path = "deno_ops" }
+thinpack-pack = { path = "../support/crates/thinpack-pack" }
+thinpack-vfs = { path = "../support/crates/thinpack-vfs" }
+thinpack-core = { path = "../support/crates/thinpack-core" }
+bit-set = "0.8"
+bit-vec = "0.8"
+deno_error = "=0.7.1"
+deno_unsync = "0.4.4"
+futures = "0.3"
+parking_lot = "0.12"
+pin-project = "1"
+rquickjs = { version = "=0.15.0", features = ["loader"] }
+brotli-decompressor = "=6.4.0"
+url = "2"
+libc = "0.2"
+thinpack-resolve = { path = "../support/crates/thinpack-resolve" }
+thinpack-cjs-lexer = { path = "../support/crates/thinpack-cjs-lexer" }
+static_assertions = "1"
+tokio = { version = "1", features = ["fs", "rt", "macros", "time", "net", "process", "io-util", "sync"] }
+
+[dev-dependencies]
+serde_json = "1"
+rstest = "0"
+anyhow = "1"
+
+
+[features]
+default = ["reactor-tokio"]
+reactor-tokio = []
+
+[build-dependencies]
+serde_json = "1"
+brotli = "=9.1.3"
+
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { version = "0.35", default-features = false, features = ["system"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,467 @@
+#![allow(dead_code, unused_imports)]
+mod os;
+mod crypto;
+mod arena;
+
+mod builtin_sources;
+mod package;
+mod public_fs;
+mod fs_host;
+mod url_ops;
+mod virtual_mount;
+mod js_literal;
+mod named_exports;
+mod reactor;
+mod reactor_tokio;
+mod web_timeout;
+use reactor_tokio::TokioReactor;
+use web_timeout::UserTimer;
+use std::{task::Poll, time::Duration};
+mod op_driver;
+
+use deno_error::{JsErrorBox, JsErrorClass};
+use op_driver::op_results::{OpMappingContextLifetime, UnmappedResult};
+use op_driver::{FuturesUnorderedDriver, OpDriver, OpMappingContext, OpScheduling};
+use rquickjs::{Context, Ctx, Function, Module, Runtime, TypedArray, function::Func};
+use deno_ops::op2;
+use std::{cell::RefCell, convert::Infallible, future::{Future, poll_fn}, rc::Rc};
+
+type OpId = u16;
+type PromiseId = i32;
+type SharedState = Rc<RefCell<OpState>>;
+
+struct OpState {
+    files: Arc<Vfs>,
+    children: Arc<child::ChildTable>,
+    driver: Rc<FuturesUnorderedDriver<JsOpMapping>>,
+}
+
+struct OpDecl {
+    name: &'static str,
+    is_async: bool,
+    install: for<'js> fn(Ctx<'js>, SharedState, OpId) -> rquickjs::Result<Function<'js>>,
+}
+
+struct Extension {
+    ops: &'static [OpDecl],
+}
+
+impl Extension {
+    fn install(ctx: Ctx<'_>, state: SharedState, extensions: &[&Extension]) -> rquickjs::Result<()> {
+        let core: Object = ctx.eval("Deno.core")?;
+        let ops: Object = core.get("ops")?;
+        let stub: Function = core.get("setUpAsyncStub")?;
+        for (id, op) in extensions.iter().flat_map(|extension| extension.ops).enumerate() {
+            let callback = (op.install)(ctx.clone(), state.clone(), id as OpId)?;
+            let callback = if op.is_async {
+                stub.call::<_, Function>((op.name, callback))?
+            } else {
+                callback
+            };
+            ops.set(op.name, callback)?;
+        }
+        Ok(())
+    }
+}
+
+macro_rules! extension {
+    ($name:ident, ops = [$($op:ident),+]) => {
+        mod $name {
+            use super::*;
+            pub(super) const EXTENSION: Extension = Extension { ops: &[$($op()),+] };
+        }
+    };
+}
+
+mod child;
+
+fn submit_lazy<T: Into<OpValue> + 'static>(
+    state: &SharedState, op: OpId, id: PromiseId,
+    future: impl Future<Output = Result<T, JsErrorBox>> + 'static,
+) {
+    let immediate = state.borrow().driver.submit_op_fallible_scheduling(
+        OpScheduling::Lazy, op, id, future, |value| Ok(value.into()),
+    );
+    debug_assert!(immediate.is_none());
+}
+
+#[op2(async(lazy))]
+#[buffer]
+async fn op_fs_read_file_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    _flags: i32,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let files = state.borrow().files.clone();
+    if Path::new(&path).starts_with(thinpack_vfs::ROOT) {
+        return files.read(&path).ok_or_else(|| JsErrorBox::new("FsError", "-2"));
+    }
+    tokio::fs::read(path).await.map_err(|err| {
+        JsErrorBox::new("FsError", err.raw_os_error().map_or_else(|| err.to_string(), |n| (-n).to_string()))
+    })
+}
+
+async fn stat_async(state: &SharedState, path: String, follow: bool) -> Result<String, JsErrorBox> {
+    if let Some(stat) = public_fs::virtual_stats(&state.borrow().files, &path) {
+        return Ok(stat);
+    }
+    let meta = if follow { tokio::fs::metadata(path).await } else { tokio::fs::symlink_metadata(path).await };
+    meta.map(|metadata| public_fs::encode_stats(&metadata))
+        .map_err(|err| JsErrorBox::new("FsError", (-err.raw_os_error().unwrap_or(5)).to_string()))
+}
+
+#[op2(async(lazy), fast)]
+#[string]
+async fn op_fs_stat_async(state: Rc<RefCell<OpState>>, #[string] path: String) -> Result<String, JsErrorBox> {
+    stat_async(&state, path, true).await
+}
+
+#[op2(async(lazy), fast)]
+#[string]
+async fn op_fs_lstat_async(state: Rc<RefCell<OpState>>, #[string] path: String) -> Result<String, JsErrorBox> {
+    stat_async(&state, path, false).await
+}
+
+extension!(fs, ops = [op_fs_read_file_async, op_fs_stat_async, op_fs_lstat_async]);
+
+enum Turn<T> {
+    Timer,
+    Op(T),
+    Check,
+}
+
+enum OpValue {
+    Bytes(Vec<u8>),
+    Text(String),
+    Number(u32),
+    Void,
+    Error(JsErrorBox),
+}
+impl From<Vec<u8>> for OpValue {
+    fn from(value: Vec<u8>) -> Self { Self::Bytes(value) }
+}
+impl From<Box<[u8]>> for OpValue {
+    fn from(value: Box<[u8]>) -> Self { Self::Bytes(value.into_vec()) }
+}
+impl From<String> for OpValue {
+    fn from(value: String) -> Self { Self::Text(value) }
+}
+impl From<u32> for OpValue {
+    fn from(value: u32) -> Self { Self::Number(value) }
+}
+impl From<()> for OpValue {
+    fn from((): ()) -> Self { Self::Void }
+}
+
+struct JsOpMapping;
+
+impl<'s, 'i> OpMappingContextLifetime<'s, 'i> for JsOpMapping {
+    type Context
+        = std::marker::PhantomData<&'s mut &'i mut ()>
+    where
+        'i: 's;
+    type Result = OpValue;
+    type MappingError = Infallible;
+
+    fn map_error(_: &mut Self::Context, err: JsErrorBox) -> OpValue {
+        OpValue::Error(err)
+    }
+
+    fn map_mapping_error(_: &mut Self::Context, err: Infallible) -> OpValue {
+        match err {}
+    }
+}
+
+impl OpMappingContext for JsOpMapping {
+    type MappingFn<R: 'static> = fn(R) -> Result<OpValue, Infallible>;
+
+    fn erase_mapping_fn<R: 'static>(f: Self::MappingFn<R>) -> *const fn() {
+        f as _
+    }
+
+    fn unerase_mapping_fn<'s, 'i, R: 'static>(
+        f: *const fn(),
+        _: &mut <Self as OpMappingContextLifetime<'s, 'i>>::Context,
+        result: R,
+    ) -> UnmappedResult<'s, 'i, Self> {
+        let map: Self::MappingFn<R> = unsafe { std::mem::transmute(f) };
+        map(result)
+    }
+}
+
+use rquickjs::{Exception, Object, Promise, Value};
+use std::{path::Path, sync::Arc};
+use thinpack_core::VirtualFiles;
+use thinpack_vfs::Vfs;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let executable = std::env::current_exe().unwrap();
+    let standalone = thinpack_pack::read_from_executable(&executable).unwrap();
+    let local = tokio::task::LocalSet::new();
+    let code = if let Some(pack) = standalone {
+        local.run_until(run(pack, "", "", Some("package"), &args)).await
+    } else {
+        let (inputs, cli_args) = args.split_at(args.len().min(4));
+        let pack = thinpack_pack::read_from_executable(Path::new(&inputs[0])).unwrap().unwrap();
+        local.run_until(run(pack, &inputs[1], &inputs[2], inputs.get(3).map(String::as_str), cli_args)).await
+    }.unwrap();
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<&str>, cli_args: &[String]) -> rquickjs::Result<i32> {
+    let package_entry = pack.manifest.entry.clone();
+    let files = Arc::new(Vfs::from_shared(Arc::new(pack)).unwrap());
+    let runtime = Runtime::new()?;
+    if fixture == Some("package") {
+        let modules = package::PackageModules(files.clone());
+        runtime.set_loader(modules.clone(), modules);
+    }
+    runtime.set_host_promise_rejection_tracker(Some(Box::new(|ctx, promise, reason, handled| {
+        let track: Function = ctx.globals().get("trackRejection").expect("task queue initialized");
+        track.call::<_, ()>((promise, reason, handled)).expect("record promise rejection");
+    })));
+    let context = Context::full(&runtime)?;
+    let driver = Rc::new(FuturesUnorderedDriver::<JsOpMapping>::default());
+    let timer = Rc::new(UserTimer::<TokioReactor>::default());
+    context.with(|ctx| {
+        let ops: Object = ctx.eval("globalThis.Deno = { core: {ops:{}} }; Deno.core.ops")?;
+        ops.set("op_run_microtasks", Func::from(|ctx: Ctx<'_>| ctx.drain_jobs().map_err(|_| Exception::throw_message(&ctx, "job failed"))))?;
+        let count = driver.clone();
+        ctx.globals().set("pendingOps", Func::from(move || count.len()))?;
+        ctx.globals().set("host", host)?;
+        ctx.eval::<(), _>(r#"
+            globalThis.global = globalThis;
+            globalThis.process = {platform:"linux", version:"v26.13.1", versions:{node:"26.13.1"}, env:{}, emitWarning() { throw new Error("unexpected process warning"); }};
+            Error.captureStackTrace ??= () => {};
+        "#)?;
+        let process: Object = ctx.globals().get("process")?;
+        let arch = match std::env::consts::ARCH { "x86_64" => "x64", "aarch64" => "arm64", "x86" => "ia32", arch => arch };
+        process.set("arch", arch)?;
+        #[cfg(unix)]
+        {
+            process.set("getuid", Func::from(|| unsafe { libc::getuid() }))?;
+            process.set("getgid", Func::from(|| unsafe { libc::getgid() }))?;
+        }
+        ctx.eval::<(), _>(include_str!("00_primordials.js"))?;
+        ctx.eval::<(), _>(include_str!("00_infra.js"))?;
+        ctx.eval::<(), _>(r#"
+            Deno.core.ops.op_binding_errnos = () => "ENOENT=2\nEIO=5\nEBADF=9\nEACCES=13\nEEXIST=17\nENOTDIR=20\nEISDIR=21\nEINVAL=22\nEROFS=30";
+            Deno.core.ops.op_binding_signals = () => "";
+        "#)?;
+        let state = Rc::new(RefCell::new(OpState {
+            files: files.clone(), driver: driver.clone(), children: Arc::default(),
+        }));
+        let extensions: &[&Extension] = if fixture == Some("package") {
+            &[&fs::EXTENSION, child::ASYNC_OPS]
+        } else {
+            &[&fs::EXTENSION]
+        };
+        Extension::install(ctx.clone(), state.clone(), extensions)?;
+        ctx.globals().set("sources", include_str!("modules.json"))?;
+        ctx.eval::<(), _>(include_str!("primordials.js"))?;
+        ctx.eval::<(), _>(include_str!("loader.js"))?;
+        ctx.globals().set("mode", mode)?;
+        ctx.globals().set("report", Func::from(|line: String| println!("{line}")))?;
+        ctx.eval::<(), _>(include_str!("task_queues.js"))?;
+        let clock = timer.clone();
+        ops.set("op_timer_schedule", Func::from(move |delay: f64| match delay {
+            -1.0 => clock.ref_timer(),
+            -2.0 => clock.unref_timer(),
+            _ => clock.schedule(Duration::from_millis(delay as u64)),
+        }))?;
+        let clock = timer.clone();
+        let now = Function::new(ctx.clone(), move || clock.now())?;
+        ops.set("op_timer_now", now.clone())?;
+        ops.set("op_perf_now", now)?;
+        ops.set("op_timer_track", Func::from(|_: i32, _: bool, _: bool| ()))?;
+        ops.set("op_timer_untrack", Func::from(|_: i32| ()))?;
+        ctx.eval::<(), _>(include_str!("02_timers.js"))?;
+        ctx.eval::<(), _>(r#"
+          __timers.__setTimerInfo(new Uint32Array(1));
+          __timers.setRunNextTicks(checkpoint);
+          Object.assign(Deno.core, __timers);
+          globalThis.__thinpack_require__ = () => ({
+            createResourceScope() {},
+            attachResource() {},
+            destroyScope() {},
+            runInScope(_scope, callback, receiver, args) {
+              return Reflect.apply(callback, receiver, args);
+            },
+          });
+        "#)?;
+        ctx.eval::<(), _>(include_str!("immediates.js"))?;
+        ctx.eval::<(), _>(include_str!("timers.js"))?;
+        ctx.eval::<(), _>(include_str!("process_events.js"))?;
+        if fixture == Some("package") {
+            package::PackageModules(files.clone()).install(&ctx)?;
+            public_fs::install(&ctx, files.clone())?;
+            os::install(&ctx)?;
+            crypto::install(&ctx)?;
+            ctx.eval::<(), _>(include_str!("perf_globals.js"))?;
+            ctx.eval::<(), _>("globalThis.Buffer = __thinpack_require__('node:buffer').Buffer;")?;
+            child::install(&ctx, state)?;
+            ctx.globals().set("packageEntry", package_entry.as_str())?;
+            public_fs::install_cli(&ctx, &package_entry, cli_args)?;
+            if matches!(
+                thinpack_resolve::format_of(Path::new(&package_entry), files.as_ref()),
+                Ok(thinpack_resolve::Format::CommonJs)
+            ) {
+                let ops: Object = ctx.eval("Deno.core.ops")?;
+                let entry = format!("f\0{package_entry}\0\0");
+                ops.set("op_entry", Func::from(move || entry.clone()))?;
+                ctx.eval::<(), _>(r#"
+                    try { __thinpack_run_main(); globalThis.entryCompletion = Promise.resolve(); }
+                    catch (error) { globalThis.entryCompletion = Promise.reject(error); }
+                    entryCompletion.catch(() => {});
+                "#)?;
+            } else {
+                ctx.eval::<(), _>("globalThis.entryCompletion = import(packageEntry); entryCompletion.catch(() => {});")?;
+            }
+            return Ok(());
+        }
+        let source = match fixture {
+            Some("timers") => include_str!("timers.mjs"),
+            Some("immediate") => include_str!("immediate.mjs"),
+            Some("async-op2") => include_str!("async_op2.mjs"),
+            Some("lifecycle") => include_str!("lifecycle.mjs"),
+            _ => include_str!("entry.mjs"),
+        };
+        let _ = Module::declare(ctx.clone(), "entry.mjs", source)?;
+        ctx.eval::<(), _>("globalThis.entryCompletion = import('entry.mjs'); entryCompletion.catch(() => {});")?;
+        Ok::<_, rquickjs::Error>(())
+    }).map_err(|e| {
+        context.with(|ctx| { let err=ctx.catch(); eprintln!("{:?}",err.as_object().and_then(|obj| obj.get::<_,String>("stack").ok())); eprintln!("{:?}",err.as_object().and_then(|obj| obj.get::<_,String>("message").ok())); });
+        e
+    })?;
+    let immediate_status = || context.with(|ctx| {
+        let state: TypedArray<'_, u32> = ctx.globals().get("immediateInfo")?;
+        let state = state.as_object();
+        Ok::<_, rquickjs::Error>((state.get::<_, u32>("0")?, state.get::<_, u32>("1")?))
+    });
+    loop {
+        if context.with(|ctx| ctx.eval::<bool, _>("checkpoint(); !!globalThis.fatalRejection"))? {
+            break;
+        }
+        if driver.len() == 0 && !timer.is_refed() && immediate_status()?.1 == 0 {
+            let fatal = context.with(|ctx| ctx.eval::<bool, _>(
+                "process.emit('beforeExit', process.exitCode ?? 0); checkpoint(); !!globalThis.fatalRejection",
+            ))?;
+            if fatal || (driver.len() == 0 && !timer.is_refed() && immediate_status()?.1 == 0) {
+                break;
+            }
+        }
+        let queued = immediate_status()?.0 != 0;
+        if queued {
+            tokio::task::yield_now().await;
+        }
+        let turn = poll_fn(|cx| {
+            if timer.poll_ready(cx).is_ready() {
+                return Poll::Ready(Turn::Timer);
+            }
+            if driver.len() != 0 && let Poll::Ready(result) = driver.poll_ready(cx) {
+                return Poll::Ready(Turn::Op(result));
+            }
+            if queued { Poll::Ready(Turn::Check) } else { Poll::Pending }
+        }).await;
+        match turn {
+        Turn::Timer => {
+            let expiry: f64 = context.with(|ctx| {
+                let timers: Object = ctx.globals().get("__timers")?;
+                let process: Function = timers.get("processTimers")?;
+                process.call((timer.now(),))
+            })?;
+            if expiry == 0.0 {
+                timer.clear();
+                timer.unref_timer();
+            } else {
+                timer.schedule(Duration::from_millis(((expiry.abs() - timer.now()) as u64).max(1)));
+                if expiry > 0.0 {
+                    timer.ref_timer();
+                } else {
+                    timer.unref_timer();
+                }
+            }
+        }
+        Turn::Check => {}
+        Turn::Op((promise, _, result)) => {
+        context.with(|ctx| {
+            let infra: Object = ctx.globals().get("__infra")?;
+            let resolve: Function = infra.get("__resolvePromise")?;
+            let (value, ok) = match result.unwrap(&mut std::marker::PhantomData) {
+                Ok(OpValue::Bytes(bytes)) => (TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(), true),
+                Ok(OpValue::Text(text)) => (rquickjs::String::from_str(ctx.clone(), &text)?.into_value(), true),
+                Ok(OpValue::Number(n)) => (Value::new_number(ctx.clone(), f64::from(n)), true),
+                Ok(OpValue::Void) => (Value::new_undefined(ctx.clone()), true),
+                Err(OpValue::Error(err)) => {
+                    let core: Object = ctx.eval("Deno.core.errorConstructors")?;
+                    let error: Option<rquickjs::function::Constructor> = core.get(err.get_class().as_ref())?;
+                    let error = error.unwrap_or(ctx.globals().get("Error")?);
+                    let instance: Object = error.construct((err.get_message().as_ref(),))?;
+                    (instance.into_value(), false)
+                }
+                _ => unreachable!(),
+            };
+            resolve.call::<_, ()>((promise, value, ok))
+
+        })?;
+        }
+        }
+        context.with(|ctx| ctx.eval::<(), _>(
+            "checkpoint(); if (!globalThis.fatalRejection && immediateInfo[0]) runImmediateBatch();",
+        ))?;
+    }
+    context.with(|ctx| {
+        let entry: Promise = ctx.globals().get("entryCompletion")?;
+        let process: Object = ctx.globals().get("process")?;
+        let configured: Option<i32> = process.get("exitCode")?;
+        let fatal: Option<Object> = ctx.globals().get("fatalRejection")?;
+        let code = if let Some(fatal) = fatal {
+            let reason: Value = fatal.get("reason")?;
+            let detail: rquickjs::Coerced<String> = rquickjs::FromJs::from_js(&ctx, reason)?;
+            eprintln!("{}", detail.0);
+            Ok(1)
+        } else {
+            match entry.result::<Value>() {
+                Some(Ok(_)) => Ok(configured.unwrap_or(0)),
+                Some(Err(rquickjs::Error::Exception)) => {
+                    let failure = ctx.catch();
+                    let message: String = failure.as_object().unwrap().get("message")?;
+                    eprintln!("{message}");
+                    if fixture == Some("package") && let Ok(stack) = failure.as_object().unwrap().get::<_, String>("stack") {
+                        eprintln!("{stack}");
+                    }
+                    Ok(1)
+                }
+                Some(Err(err)) => Err(err),
+                None => match configured {
+                    Some(code) => Ok(code),
+                    None => {
+                        eprintln!("Unsettled top-level await");
+                        Ok(13)
+                    }
+                },
+            }
+        }?;
+        process.set("exitCode", code)?;
+        let emit: Function = process.get("emit")?;
+        emit.call::<_, ()>(("exit", code))?;
+        process.get("exitCode")
+    })
+}
+
+#[test]
+fn owned_result_keeps_the_allocation() {
+    let runtime = Runtime::new().unwrap();
+    let context = Context::full(&runtime).unwrap();
+    context.with(|ctx| {
+        let data = vec![12u8, 42, 244];
+        let pointer = data.as_ptr();
+        let array = TypedArray::new(ctx, data).unwrap();
+        assert_eq!(array.as_raw().unwrap().as_ptr() as *const u8, pointer);
+        assert_eq!(array.as_object().get::<_, u8>("2").unwrap(), 244);
+    });
+}
