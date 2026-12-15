@@ -744,34 +744,18 @@ fn eval_context_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
                 }
                 _ => "<evalContext>".to_owned(),
             };
-            if let Some(thrown) = compile_probe(&call_ctx, &source_text, &specifier)? {
-                return eval_error_result(&call_ctx, &thrown, true);
-            }
-            let mut options = EvalOptions::default();
-            options.global = true;
-            options.strict = false;
-            options.filename = Some(specifier);
-            match call_ctx.eval_with_options::<Value<'js>, _>(source_text, options) {
-                Ok(value) => eval_ok_result(&call_ctx, value),
-                Err(rquickjs::Error::Exception) => {
-                    let thrown = call_ctx.catch();
-                    eval_error_result(&call_ctx, &thrown, false)
-                }
-                Err(error) => Err(error),
-            }
+            eval_context_source(&call_ctx, &source_text, &specifier)
         },
     )
 }
 
-fn compile_probe<'js>(
+fn eval_context_source<'js>(
     ctx: &Ctx<'js>,
     source: &str,
     specifier: &str,
-) -> rquickjs::Result<Option<Value<'js>>> {
+) -> rquickjs::Result<Value<'js>> {
     let filename = CString::new(specifier)
         .map_err(|_| Exception::throw_type(ctx, "Invalid script specifier"))?;
-    let mut bytes = source.as_bytes().to_vec();
-    bytes.push(0);
     let ctx_ptr = ctx.as_raw().as_ptr();
     let flags = c_int::try_from(qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY)
         .expect("QuickJS eval flags fit in c_int");
@@ -779,9 +763,11 @@ fn compile_probe<'js>(
         .len()
         .try_into()
         .expect("source length fits QuickJS size_t");
-    // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` and `filename` are
-    // NUL-terminated buffers that stay alive for the call, and QuickJS does not retain
-    // pointers passed to `JS_Eval`.
+    let mut bytes = source.as_bytes().to_vec();
+    bytes.push(0);
+    // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
+    // and stays alive for the call, `filename` is NUL-terminated, and compile-only
+    // `JS_Eval` copies the source into bytecode before returning.
     let compiled = unsafe {
         qjs::JS_Eval(
             ctx_ptr,
@@ -793,12 +779,22 @@ fn compile_probe<'js>(
     };
     // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned `JSValue`.
     if unsafe { qjs::JS_VALUE_GET_NORM_TAG(compiled) } == qjs::JS_TAG_EXCEPTION {
-        return Ok(Some(ctx.catch()));
+        let thrown = ctx.catch();
+        return eval_error_result(ctx, &thrown, true);
     }
-    // SAFETY: `compiled` is a non-exception, owned `JSValue` returned by `JS_Eval`
-    // that is discarded without being exposed; freeing it releases the bytecode.
-    unsafe { qjs::JS_FreeValue(ctx_ptr, compiled) };
-    Ok(None)
+    // SAFETY: the compiled value is a valid, owned function value in `ctx`;
+    // `JS_EvalFunction` consumes that ownership and returns an owned result or
+    // `JS_EXCEPTION` after setting the context exception.
+    let result = unsafe { qjs::JS_EvalFunction(ctx_ptr, compiled) };
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned `JSValue`.
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(result) } == qjs::JS_TAG_EXCEPTION {
+        let thrown = ctx.catch();
+        return eval_error_result(ctx, &thrown, false);
+    }
+    // SAFETY: `result` is a non-exception owned `JSValue` returned by
+    // `JS_EvalFunction`; transferring it into `Value::from_raw` ties it to `ctx`.
+    let value = unsafe { Value::from_raw(ctx.clone(), result) };
+    eval_ok_result(ctx, value)
 }
 
 fn eval_ok_result<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Value<'js>> {
