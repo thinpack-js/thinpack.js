@@ -2,7 +2,7 @@ mod ops;
 
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 use crate::ops::OPS;
 

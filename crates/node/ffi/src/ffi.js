@@ -1,6 +1,6 @@
 (() => {
-  const ffi = globalThis.__thinpack.core.loadExtScript("ext:deno_ffi/00_ffi.js");
-  const { UnsafeCallback, UnsafePointer, UnsafePointerView } = ffi;
+  const core = globalThis.__thinpack.core;
+  const { ops } = core;
 
   const types = Object.freeze({
     VOID: "void",
@@ -50,77 +50,126 @@
     result: typeName(definition.return ?? definition.returns ?? "void"),
   });
 
-  const isPointerType = (type) => {
-    const name = typeName(type);
-    return name === "pointer" || name === "function" || name === "buffer" ||
-      name === "arraybuffer";
+  const isPointerType = (name) =>
+    name === "pointer" || name === "function" || name === "buffer" ||
+    name === "arraybuffer" || name === "string" || name === "cstring";
+
+  const bytesOf = (value) => {
+    if (ArrayBuffer.isView(value)) {
+      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    return new Uint8Array(value);
   };
 
-  const toFfiArg = (value, type) => {
-    if (!isPointerType(type)) return value;
-    if (value === null || value === undefined) return null;
-    if (typeof value === "bigint" || typeof value === "number") {
-      return UnsafePointer.create(BigInt(value));
+  const encodeValue = (value, type) => {
+    if (isPointerType(type)) {
+      if (value === null || value === undefined) return { k: "null" };
+      if (typeof value === "bigint") return { k: "bigint", v: value.toString() };
+      if (typeof value === "number") return { k: "bigint", v: BigInt(value).toString() };
+      if (typeof value === "string") return { k: "string", v: value };
+      if (value instanceof CallbackHandle) {
+        return { k: "bigint", v: value.pointer.toString() };
+      }
+      if (typeof value === "object" && value.pointer !== undefined) {
+        return { k: "bigint", v: BigInt(value.pointer).toString() };
+      }
+      if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+        return { k: "bytes", v: bytesOf(value) };
+      }
+      throw new TypeError("Unsupported FFI pointer argument");
     }
-    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-      return UnsafePointer.of(value);
-    }
-    if (value instanceof UnsafeCallback) return value.pointer;
-    return value;
+    if (type === "bool") return { k: "bool", v: Boolean(value) };
+    if (typeof value === "bigint") return { k: "bigint", v: value.toString() };
+    if (typeof value === "number") return { k: "number", v: value };
+    if (typeof value === "boolean") return { k: "number", v: value ? 1 : 0 };
+    if (typeof value === "string") return { k: "string", v: value };
+    if (value === null || value === undefined) return { k: "null" };
+    throw new TypeError("Unsupported FFI argument");
   };
 
-  const fromFfiValue = (value, type) => {
-    if (typeName(type) === "pointer" || typeName(type) === "function") {
-      if (value === null || value === undefined) return 0n;
-      return BigInt(UnsafePointer.value(value));
+  const decodeValue = (value, type) => {
+    let decoded;
+    switch (value.k) {
+      case "null": decoded = null; break;
+      case "bool": decoded = Boolean(value.v); break;
+      case "number": decoded = value.v; break;
+      case "bigint": decoded = BigInt(value.v); break;
+      case "string": decoded = value.v; break;
+      case "bytes": decoded = value.v; break;
+      default: decoded = value.v; break;
     }
-    return value;
+    if (type === "void") return undefined;
+    if (type === "pointer" || type === "function") {
+      return decoded === null || decoded === undefined ? 0n : BigInt(decoded);
+    }
+    return decoded;
   };
 
-  const wrapSymbol = (fn, definition) => {
-    const args = definition.arguments ?? definition.args ?? [];
-    return (...parameters) => {
-      const converted = parameters.map((value, index) =>
-        toFfiArg(value, args[index] ?? "pointer")
-      );
-      return fromFfiValue(fn(...converted), definition.return ?? definition.returns ?? "void");
-    };
+  const makeCall = (library, name, definition) => (...parameters) => {
+    const args = definition.parameters.map((type, index) =>
+      encodeValue(parameters[index], type)
+    );
+    const result = ops.op_ffi_call(library, name, args);
+    return decodeValue(result, definition.result);
   };
+
+  class CallbackHandle {
+    #callbackId;
+    #closed = false;
+
+    constructor(definition, callback) {
+      const normalized = ffiDefinition(definition);
+      const callbackId = core.registerCallback((...parameters) => {
+        const converted = parameters.map((value, index) => {
+          const type = normalized.parameters[index];
+          if ((type === "pointer" || type === "function") && value !== 0n) {
+            return BigInt(value);
+          }
+          return value;
+        });
+        const result = callback(...converted);
+        if (normalized.result === "pointer" || normalized.result === "function") {
+          return BigInt(result ?? 0);
+        }
+        return result;
+      });
+      try {
+        this.pointer = BigInt(ops.op_ffi_create_callback(callbackId, normalized));
+      } catch (error) {
+        core.unregisterCallback(callbackId);
+        throw error;
+      }
+      this.#callbackId = callbackId;
+    }
+
+    close() {
+      if (this.#closed) return;
+      this.#closed = true;
+      ops.op_ffi_close_callback(this.pointer);
+      core.unregisterCallback(this.#callbackId);
+    }
+  }
 
   const dlopen = (path, definitions) => {
-    const ffiDefinitions = {};
+    const normalized = {};
+    const entries = [];
     for (const [name, definition] of Object.entries(definitions)) {
-      ffiDefinitions[name] = ffiDefinition(definition);
+      const value = ffiDefinition(definition);
+      normalized[name] = value;
+      entries.push([name, value]);
     }
-    const library = ffi.dlopen(path, ffiDefinitions);
+    const library = ops.op_ffi_dlopen(path, entries);
     const functions = {};
-    for (const [name, definition] of Object.entries(definitions)) {
-      functions[name] = wrapSymbol(library.symbols[name], definition);
+    for (const [name, definition] of Object.entries(normalized)) {
+      functions[name] = makeCall(library, name, definition);
     }
     const callbacks = new Map();
     const lib = {
       registerCallback(definition, callback) {
-        const normalized = ffiDefinition(definition);
-        const args = definition.arguments ?? definition.args ?? [];
-        const wrapped = (...parameters) => {
-          const converted = parameters.map((value, index) => {
-            const type = args[index];
-            if (type !== undefined && isPointerType(type)) {
-              return value === null ? 0n : BigInt(UnsafePointer.value(value));
-            }
-            return value;
-          });
-          const result = callback(...converted);
-          const returnType = definition.return ?? definition.returns ?? "void";
-          if (returnType === "pointer" || returnType === "function") {
-            return UnsafePointer.create(BigInt(result ?? 0));
-          }
-          return result;
-        };
-        const callbackHandle = new UnsafeCallback(normalized, wrapped);
-        const pointerValue = BigInt(UnsafePointer.value(callbackHandle.pointer));
-        callbacks.set(pointerValue, callbackHandle);
-        return pointerValue;
+        const handle = new CallbackHandle(definition, callback);
+        const pointer = handle.pointer;
+        callbacks.set(pointer, handle);
+        return pointer;
       },
       unregisterCallback(pointer) {
         const value = BigInt(pointer);
@@ -131,7 +180,7 @@
         }
       },
       close() {
-        library.close();
+        ops.op_ffi_close(library);
         for (const callback of callbacks.values()) callback.close();
         callbacks.clear();
       },
@@ -139,10 +188,25 @@
     return { lib, functions };
   };
 
-  const getRawPointer = (value) => BigInt(UnsafePointer.value(UnsafePointer.of(value)));
-  const ptr = (value) => BigInt(UnsafePointer.value(UnsafePointer.of(value)));
-  const toArrayBuffer = (pointer, length, _copy = true) =>
-    UnsafePointerView.getArrayBuffer(UnsafePointer.create(BigInt(pointer)), length);
+  const rawPointer = (value) => {
+    if (typeof value === "bigint") return value;
+    if (typeof value === "number") return BigInt(value);
+    if (value instanceof CallbackHandle) return value.pointer;
+    if (value !== null && typeof value === "object" && value.pointer !== undefined) {
+      return BigInt(value.pointer);
+    }
+    throw new TypeError("Unsupported FFI pointer value");
+  };
+  const getRawPointer = rawPointer;
+  const ptr = rawPointer;
+
+  const toArrayBuffer = (pointer, length, _copy = true) => {
+    const bytes = ops.op_ffi_read_memory(BigInt(pointer), length);
+    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+      return bytes.buffer;
+    }
+    return bytes.slice().buffer;
+  };
 
   const suffix = process.platform === "win32" ? ".dll" :
     process.platform === "darwin" ? ".dylib" : ".so";

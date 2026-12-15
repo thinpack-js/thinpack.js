@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use deno_core::{OpState, op2};
-use deno_error::JsErrorBox;
+use thinpack_engine::OpState;
+use thinpack_ops::{JsErrorBox, op2};
 
 use crate::resources::Resources;
 

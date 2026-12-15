@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use deno_core::{OpState, op2, v8};
-use deno_error::JsErrorBox;
+use thinpack_engine::OpState;
+use thinpack_ops::{JsErrorBox, op2};
 
 use crate::resources::Resources;
 
@@ -34,14 +34,13 @@ pub(crate) fn op_sqlite_session_close(
     Resources::close_session(&state, id)
 }
 
-#[op2(nofast, reentrant)]
-pub(crate) fn op_sqlite_apply_changeset<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+#[op2(nofast)]
+pub(crate) fn op_sqlite_apply_changeset(
     state: Rc<RefCell<OpState>>,
     #[smi] database: u32,
     #[buffer(copy)] changeset: Vec<u8>,
-    filter: Option<v8::Local<'s, v8::Value>>,
-    conflict: Option<v8::Local<'s, v8::Value>>,
+    filter: Option<u32>,
+    conflict: Option<u32>,
 ) -> Result<bool, JsErrorBox> {
-    Resources::apply_changeset(scope, &state, database, changeset, filter, conflict)
+    Resources::apply_changeset(&state, database, changeset, filter, conflict)
 }

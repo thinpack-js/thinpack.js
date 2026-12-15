@@ -1,5 +1,6 @@
 (() => {
-  const { ops } = globalThis.__thinpack.core;
+  const core = globalThis.__thinpack.core;
+  const { ops } = core;
   const { codes } = require("node:thinpack/internal/errors");
   const { toPathIfFileURL } = require("node:thinpack/internal/url");
   const { TextDecoder, TextEncoder } = require("node:thinpack/internal/encoding");
@@ -353,7 +354,11 @@
 
     all(...parameters) {
       this.#execute(parameters);
-      return runOp(() => ops.op_sqlite_all(this.#handle, this.#rowOptions));
+      return runOp(() => ops.op_sqlite_all(
+        this.#handle,
+        this.#rowOptions[READ_BIG_INTS],
+        this.#rowOptions[RETURN_ARRAYS],
+      ));
     }
 
     get(...parameters) {
@@ -480,7 +485,11 @@
     }
 
     #advance() {
-      return runOp(() => ops.op_sqlite_step(this.#handle, this.#rowOptions));
+      return runOp(() => ops.op_sqlite_step(
+        this.#handle,
+        this.#rowOptions[READ_BIG_INTS],
+        this.#rowOptions[RETURN_ARRAYS],
+      ));
     }
 
     #parameterNames() {
@@ -657,20 +666,66 @@
     };
   };
 
+  const encodeStart = (start) => {
+    if (typeof start === "function") {
+      return { k: "callback", v: core.registerCallback(start) };
+    }
+    if (start === undefined || start === null) return { k: "null" };
+    if (typeof start === "number") return { k: "number", v: start };
+    if (typeof start === "bigint") return { k: "bigint", v: start.toString() };
+    if (typeof start === "string") return { k: "string", v: start };
+    if (typeof start === "boolean") return { k: "bool", v: start };
+    if (ArrayBuffer.isView(start) || start instanceof ArrayBuffer ||
+        (typeof SharedArrayBuffer === "function" && start instanceof SharedArrayBuffer)) {
+      return { k: "bytes", v: blobBytes(start) };
+    }
+    throw new codes.ERR_INVALID_ARG_TYPE(
+      "options.start",
+      "a function or a primitive value",
+      start,
+    );
+  };
+
   const registerFunction = (database, name, options, values) => {
     if (typeof name !== "string") {
       throw new codes.ERR_INVALID_ARG_TYPE("name", "string", name);
     }
     const handle = database[kDatabase]();
+    const argumentsCount = options.varargs ? -1 : values.arguments;
+    if (values.kind === 0) {
+      const callback = core.registerCallback(values.callbacks[0]);
+      runOp(() => ops.op_sqlite_create_function(
+        handle,
+        name,
+        argumentsCount,
+        0,
+        options.deterministic,
+        options.directOnly,
+        options.useBigIntArguments,
+        callback,
+        0,
+        0,
+        { k: "null" },
+      ));
+      return;
+    }
+    const [start, step, result, inverse] = values.callbacks;
+    const startValue = encodeStart(start);
+    const stepId = core.registerCallback(step);
+    const resultId = result === null || result === undefined ? 0 : core.registerCallback(result);
+    const inverseId = inverse === null || inverse === undefined ? 0 : core.registerCallback(inverse);
     runOp(() => ops.op_sqlite_create_function(
       handle,
       name,
-      options.varargs ? -1 : values.arguments,
-      values.kind,
+      argumentsCount,
+      1,
       options.deterministic,
       options.directOnly,
       options.useBigIntArguments,
-      values.callbacks,
+      stepId,
+      resultId,
+      inverseId,
+      startValue,
     ));
   };
 
@@ -745,14 +800,19 @@
     if (onConflict !== undefined && typeof onConflict !== "function") {
       throw new codes.ERR_INVALID_ARG_TYPE("options.onConflict", "function", onConflict);
     }
-    return runOp(() =>
-      ops.op_sqlite_apply_changeset(
+    const filterId = filter === undefined ? null : core.registerCallback(filter);
+    const conflictId = onConflict === undefined ? null : core.registerCallback(onConflict);
+    try {
+      return runOp(() => ops.op_sqlite_apply_changeset(
         this[kDatabase](),
         changeset,
-        filter ?? null,
-        onConflict ?? null,
-      )
-    );
+        filterId,
+        conflictId,
+      ));
+    } finally {
+      if (filterId !== null) core.unregisterCallback(filterId);
+      if (conflictId !== null) core.unregisterCallback(conflictId);
+    }
   };
   const LIMITS = {
     length: 0,
@@ -823,7 +883,13 @@
     if (callback !== null && typeof callback !== "function") {
       throw new codes.ERR_INVALID_ARG_TYPE("callback", "function or null", callback);
     }
-    runOp(() => ops.op_sqlite_set_authorizer(this[kDatabase](), callback));
+    const callbackId = callback === null ? null : core.registerCallback(callback);
+    try {
+      runOp(() => ops.op_sqlite_set_authorizer(this[kDatabase](), callbackId));
+    } catch (error) {
+      if (callbackId !== null) core.unregisterCallback(callbackId);
+      throw error;
+    }
   };
 
   Database.prototype.enableLoadExtension = function (enable) {
@@ -1028,7 +1094,13 @@
         return names.map((column) => row[column]);
       });
     };
-    runOp(() => ops.op_sqlite_create_module(this[kDatabase](), name, declaration, rows));
+    const rowsId = core.registerCallback(rows);
+    runOp(() => ops.op_sqlite_create_module(
+      this[kDatabase](),
+      name,
+      declaration,
+      rowsId,
+    ));
   };
 
   const backup = async (sourceDb, path, options = {}) => {
@@ -1047,16 +1119,21 @@
     if (progress !== undefined && typeof progress !== "function") {
       throw new codes.ERR_INVALID_ARG_TYPE("options.progress", "function", progress);
     }
-    runOp(() =>
-      ops.op_sqlite_backup(
-        sourceDb[kDatabase](),
-        databasePath(path),
-        "main",
-        "main",
-        rate,
-        progress ?? null,
-      )
-    );
+    const progressId = progress === undefined ? null : core.registerCallback(progress);
+    try {
+      runOp(() =>
+        ops.op_sqlite_backup(
+          sourceDb[kDatabase](),
+          databasePath(path),
+          "main",
+          "main",
+          rate,
+          progressId,
+        )
+      );
+    } finally {
+      if (progressId !== null) core.unregisterCallback(progressId);
+    }
   };
   module.exports = {
     Database,

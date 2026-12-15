@@ -1,9 +1,18 @@
+#![expect(
+    clippy::needless_pass_by_value,
+    reason = "op2 op arguments are owned by the op ABI"
+)]
+
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
 use thinpack_core::IsolateInputs;
+use thinpack_engine::{Extension, ExtensionFileSource};
 
-/// Builds the `node:ffi` bindings and the Deno FFI engine they call.
+use crate::ops::OPS;
+
+mod ops;
+
+/// Builds the `node:ffi` bindings.
 #[must_use]
 pub fn init(_isolate: &IsolateInputs) -> Vec<Extension> {
     const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
@@ -11,11 +20,14 @@ pub fn init(_isolate: &IsolateInputs) -> Vec<Extension> {
         thinpack_js::js!("ffi.js"),
     )];
 
-    let bindings = Extension {
+    vec![Extension {
         name: "thinpack_node_ffi",
         deps: &["thinpack_node_internals"],
+        ops: Cow::Borrowed(OPS),
+        op_state_fn: Some(Box::new(|state| {
+            state.put(ops::FfiState::default());
+        })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         ..Default::default()
-    };
-    vec![bindings, deno_ffi::init_embedded()]
+    }]
 }

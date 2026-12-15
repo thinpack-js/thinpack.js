@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = globalThis.__thinpack.core;
+  const core = globalThis.__thinpack.core;
   const { codes } = require("node:thinpack/internal/errors");
   const {
     validateArray,
@@ -10,7 +10,7 @@
   } = require("node:thinpack/internal/validators");
 
   const contexts = new WeakMap();
-  const contextFinalizer = new FinalizationRegistry((id) => ops.op_vm_destroy_context(id));
+  const contextFinalizer = new FinalizationRegistry((id) => core.realmDestroy(id));
   const DEFAULT_FILENAME = "evalmachine.<anonymous>";
 
   const optionsOf = (options) => {
@@ -29,7 +29,7 @@
   const evaluate = (code, options) => {
     const filename = filenameOf(options);
     const specifier = specifierOf(filename);
-    const [value, error] = globalThis.__thinpack.core.evalContext(String(code), specifier);
+    const [value, error] = core.evalContext(String(code), specifier);
     if (error) throw error.thrown;
     return value;
   };
@@ -50,7 +50,7 @@
       lineOffset = 0,
       columnOffset = 0,
     } = optionsOf(options);
-    const [threw, result] = ops.op_vm_run_in_context(
+    const [threw, result] = core.realmRun(
       id,
       String(code),
       String(filename),
@@ -69,7 +69,7 @@
       throw new codes.ERR_NOT_IMPLEMENTED("vm.createContext with a sandbox object");
     }
     const codeGeneration = options?.codeGeneration;
-    const [id, global] = ops.op_vm_create_context(codeGeneration?.strings !== false);
+    const [id, global] = core.realmCreate(codeGeneration?.strings !== false);
     // The native realm keeps its global alive. Use the proxy handler as the
     // lifetime token so the registry entry follows the caller's context object.
     const token = Object.create(null);
@@ -176,14 +176,13 @@
         );
       }
     }
-    const [threw, result] = ops.op_vm_compile_function(
+    const [threw, result] = core.realmCompileFunction(
       id,
       code,
-      filename,
-      lineOffset,
-      columnOffset,
       params,
       contextExtensions,
+      filename,
+      [lineOffset | 0, columnOffset | 0],
     );
     if (threw) throw result;
     return result;

@@ -3,9 +3,9 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::rc::Rc;
 
-use deno_core::{OpState, v8};
-use deno_error::JsErrorBox;
 use rusqlite::ffi;
+use thinpack_engine::{CallbackId, OpState, OpValue};
+use thinpack_ops::JsErrorBox;
 
 use super::{Resources, Session};
 use crate::callbacks;
@@ -107,22 +107,17 @@ impl Resources {
     }
 
     pub(crate) fn apply_changeset(
-        scope: &mut v8::PinScope<'_, '_>,
         state: &Rc<RefCell<OpState>>,
         database: u32,
         changeset: Vec<u8>,
-        filter: Option<v8::Local<'_, v8::Value>>,
-        conflict: Option<v8::Local<'_, v8::Value>>,
+        filter: Option<u32>,
+        conflict: Option<u32>,
     ) -> Result<bool, JsErrorBox> {
         let connection = { state.borrow().borrow::<Self>().connection(database)? };
         let length = c_int::try_from(changeset.len())
             .map_err(|_| error("ERR_INVALID_ARG_VALUE", "The changeset is too large."))?;
-        let filter = filter
-            .and_then(|value| value.try_cast::<v8::Function>().ok())
-            .map(|function| v8::Global::new(scope, function));
-        let on_conflict = conflict
-            .and_then(|value| value.try_cast::<v8::Function>().ok())
-            .map(|function| v8::Global::new(scope, function));
+        let filter = filter.map(CallbackId);
+        let on_conflict = conflict.map(CallbackId);
         let context = ApplyContext {
             filter,
             conflict: on_conflict,
@@ -132,7 +127,7 @@ impl Resources {
         let mut bytes = changeset;
 
         let rc = {
-            let _installed = callbacks::install(scope, state);
+            let _installed = callbacks::install(state);
             // SAFETY: `context` points at the `ApplyContext` local, which outlives the
             // synchronous apply call that is the only consumer of the pointer.
             unsafe {
@@ -157,31 +152,24 @@ impl Resources {
 }
 
 struct ApplyContext {
-    filter: Option<v8::Global<v8::Function>>,
-    conflict: Option<v8::Global<v8::Function>>,
+    filter: Option<CallbackId>,
+    conflict: Option<CallbackId>,
 }
 
 unsafe extern "C" fn filter_table(context: *mut c_void, table: *const c_char) -> c_int {
     // SAFETY: `context` is the `ApplyContext` of the in-flight
     // `sqlite3changeset_apply` call, which outlives this callback.
     let context = unsafe { &*context.cast::<ApplyContext>() };
-    let Some(filter) = context.filter.as_ref() else {
+    let Some(filter) = context.filter else {
         return 1;
     };
     // SAFETY: SQLite passes a NUL-terminated table name valid for this call.
     let table = unsafe { CStr::from_ptr(table) }
         .to_string_lossy()
         .into_owned();
-    let applied = callbacks::with_frame(|scope, state| -> Option<bool> {
-        let name = v8::String::new(scope, &table)?;
-        let returned = callbacks::invoke(
-            scope,
-            state,
-            v8::Local::new(scope, filter),
-            v8::undefined(scope).into(),
-            &[name.into()],
-        )?;
-        Some(returned.boolean_value(scope))
+    let applied = callbacks::with_frame(|state| -> Option<bool> {
+        let returned = callbacks::invoke(state, filter, &[OpValue::Text(table)])?;
+        Some(callbacks::is_truthy(&returned))
     });
     i32::from(matches!(applied, Some(Some(true))))
 }
@@ -194,18 +182,16 @@ unsafe extern "C" fn conflict_handler(
     // SAFETY: `context` is the `ApplyContext` of the in-flight
     // `sqlite3changeset_apply` call, which outlives this callback.
     let context = unsafe { &*context.cast::<ApplyContext>() };
-    let Some(function) = context.conflict.as_ref() else {
+    let Some(function) = context.conflict else {
         return ffi::SQLITE_CHANGESET_ABORT;
     };
-    let outcome = callbacks::with_frame(|scope, state| {
+    let outcome = callbacks::with_frame(|state| {
         callbacks::invoke(
-            scope,
             state,
-            v8::Local::new(scope, function),
-            v8::undefined(scope).into(),
-            &[v8::Integer::new(scope, conflict_type).into()],
+            function,
+            &[OpValue::Number(f64::from(conflict_type))],
         )
-        .and_then(|value| value.int32_value(scope))
+        .and_then(|value| callbacks::int32_value(&value))
     });
     outcome.flatten().unwrap_or(ffi::SQLITE_CHANGESET_ABORT)
 }

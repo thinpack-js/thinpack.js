@@ -6,17 +6,10 @@
 //! slower than the same loop in Rust: encoding a 200 `KiB` buffer to hex took
 //! 50 ms against Node's 0.1 ms, and `Buffer.compare` took 14 ms against 0.05 ms.
 //!
-//! What stays in JS is whatever needs the raw `UTF-16` code units of a string:
-//! `latin1`/`ascii` writes mask each code unit with `& 0xff`, `ucs2` reads and
-//! writes code units verbatim, and a JS string may hold unpaired surrogates that
-//! a Rust `String` cannot. The `QuickJS` `UTF-16` entry points normalise those to
-//! `U+FFFD`, which is not the same thing.
-//!
-//! The UTF-8 string writers take a `v8::Local<v8::String>` rather than `#[string]`: the
-//! argument conversion decodes the `QuickJS` `WTF-8` bytes as UTF-8, which turns
-//! one unpaired surrogate into three `U+FFFD`. `write_utf8_v2` replaces it once,
-//! and a replacement is three bytes, so the length `utf8_length` reports still
-//! matches what the encode writes.
+//! Strings crossing the op boundary are already lossily decoded from WTF-8:
+//! unpaired UTF-16 surrogates become U+FFFD, matching Node's UTF-8 encoder. The
+//! `ucs2` reads and writes stay in JS because they consume raw UTF-16 code units
+//! verbatim.
 
 // `op2` parses every attribute on an op fn as an op attribute: unknown ones are a
 // compile error and `allow` is dropped, so a lint attribute has to sit at module
@@ -26,15 +19,10 @@
     clippy::cast_possible_wrap,
     reason = "a buffer index fits in an `i32`: a larger buffer cannot be allocated, and Node reports these as JS numbers"
 )]
-#![expect(
-    clippy::needless_pass_by_ref_mut,
-    reason = "`&mut v8::PinScope` is the argument shape op2 hands the op; these conversions only read it"
-)]
 
 use std::cmp::Ordering;
 
-use deno_core::v8;
-use deno_core::{OpDecl, op2};
+use thinpack_ops::{OpDecl, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_binding_ascii_slice(),
@@ -42,7 +30,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_base64_slice(),
     op_binding_compare(),
     op_binding_errnos(),
-    op_binding_get_own_non_index_properties(),
     op_binding_hex_decode(),
     op_binding_hex_slice(),
     op_binding_index_of(),
@@ -62,62 +49,28 @@ pub(crate) const OPS: &[OpDecl] = &[
 ];
 
 /// `Buffer#write` with `latin1` or `ascii`: Node writes the low byte of every
-/// UTF-16 code unit, so `\u20ac` becomes `0xac`. The op only sees strings the JS
-/// side checked with `String#isWellFormed`: on `QuickJS` the units are recovered
-/// from the string's UTF-8 bytes, which round-trip exactly for those, while an
-/// unpaired surrogate would come back as U+FFFD.
+/// UTF-16 code unit, so `\u20ac` becomes `0xac`. The JS side sends only
+/// well-formed strings here; other inputs take its fallback loop.
 #[op2(nofast)]
 #[number]
-pub(crate) fn op_binding_latin1_write<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+pub(crate) fn op_binding_latin1_write(
     #[buffer] target: &mut [u8],
     #[number] offset: usize,
     #[number] max_bytes: usize,
-    value: v8::Local<'s, v8::String>,
+    #[string] value: &str,
 ) -> usize {
     let start = offset.min(target.len());
-    let written = max_bytes.min(target.len() - start).min(value.length());
-    value.write_one_byte_v2(
-        scope,
-        0,
-        &mut target[start..start + written],
-        v8::WriteFlags::empty(),
-    );
+    let room = max_bytes.min(target.len() - start);
+    let mut written = 0;
+    for unit in value.encode_utf16() {
+        if written == room {
+            break;
+        }
+        target[start + written] = unit as u8;
+        written += 1;
+    }
     written
 }
-
-/// `util.getOwnNonIndexProperties`: own property keys with the array indices
-/// dropped. The engine skips them while collecting, so a typed-array view costs
-/// what an empty object costs; the JS version enumerated every index as a string
-/// and then called `Number()`/`String()` on it to drop it again.
-#[op2]
-pub(crate) fn op_binding_get_own_non_index_properties<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    object: v8::Local<'s, v8::Object>,
-    #[smi] filter: u32,
-) -> v8::Local<'s, v8::Value> {
-    let mut property_filter = v8::PropertyFilter::ALL_PROPERTIES;
-    if filter & ENUMERABLE_ONLY != 0 {
-        property_filter = property_filter | v8::PropertyFilter::ONLY_ENUMERABLE;
-    }
-    if filter & SYMBOLS_SKIPPED != 0 {
-        property_filter = property_filter | v8::PropertyFilter::SKIP_SYMBOLS;
-    }
-    let args = v8::GetPropertyNamesArgs {
-        mode: v8::KeyCollectionMode::OwnOnly,
-        property_filter,
-        index_filter: v8::IndexFilter::SkipIndices,
-        key_conversion: v8::KeyConversionMode::ConvertToString,
-    };
-    object
-        .get_property_names(scope, args)
-        .map_or_else(|| v8::undefined(scope).into(), v8::Local::into)
-}
-
-/// The `util` binding's own filter bits (`node-internal-util.js` exports them as
-/// `constants`); they are not the engine's `PropertyFilter` values.
-const ENUMERABLE_ONLY: u32 = 2;
-const SYMBOLS_SKIPPED: u32 = 8;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -131,70 +84,66 @@ fn clamp_range(len: usize, start: usize, end: usize) -> (usize, usize) {
 /// Bytes `value` occupies once encoded, counting unpaired surrogates as U+FFFD.
 #[op2(nofast)]
 #[number]
-pub(crate) fn op_binding_utf8_length<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::String>,
-) -> usize {
-    value.utf8_length(scope)
+pub(crate) const fn op_binding_utf8_length(#[string] value: &str) -> usize {
+    value.len()
 }
 
 /// Encodes `value` into `target[offset..]`, never past `length` bytes, and
 /// returns the bytes written. A character that does not fit is not split.
 #[op2(nofast)]
 #[number]
-pub(crate) fn op_binding_utf8_write<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+pub(crate) fn op_binding_utf8_write(
     #[buffer] target: &mut [u8],
     #[number] offset: usize,
     #[number] length: usize,
-    value: v8::Local<'s, v8::String>,
+    #[string] value: &str,
 ) -> usize {
     let start = offset.min(target.len());
     let room = length.min(target.len() - start);
-    value.write_utf8_v2(
-        scope,
-        &mut target[start..start + room],
-        v8::WriteFlags::kReplaceInvalidUtf8,
-        None,
-    )
+    let bytes = value.as_bytes();
+    let mut written = 0;
+    for (index, character) in value.char_indices() {
+        let end = index + character.len_utf8();
+        if end > room {
+            break;
+        }
+        written = end;
+    }
+    target[start..start + written].copy_from_slice(&bytes[..written]);
+    written
 }
 
 /// Encodes into the destination and returns the UTF-16 units read and bytes written.
 #[op2]
-pub(crate) fn op_binding_utf8_write_into<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+#[serde]
+pub(crate) fn op_binding_utf8_write_into(
     #[buffer] target: &mut [u8],
-    value: v8::Local<'s, v8::String>,
-) -> v8::Local<'s, v8::Array> {
-    let mut read = 0;
-    let written = value.write_utf8_v2(
-        scope,
-        target,
-        v8::WriteFlags::kReplaceInvalidUtf8,
-        Some(&mut read),
-    );
-    let read = v8::Integer::new_from_unsigned(scope, read as u32);
-    let written = v8::Integer::new_from_unsigned(scope, written as u32);
-    v8::Array::new_with_elements(scope, &[read.into(), written.into()])
+    #[string] value: &str,
+) -> (u32, u32) {
+    let bytes = value.as_bytes();
+    let written = bytes.len().min(target.len());
+    let end = value
+        .char_indices()
+        .take_while(|(index, character)| index + character.len_utf8() <= written)
+        .map(|(index, character)| index + character.len_utf8())
+        .last()
+        .unwrap_or(0);
+    target[..end].copy_from_slice(&bytes[..end]);
+    let read = value[..end].encode_utf16().count();
+    (read as u32, end as u32)
 }
 
 /// Decodes `bytes[start..end]` as UTF-8, replacing malformed sequences with
 /// U+FFFD the way `Buffer#toString` does.
 #[op2]
-pub(crate) fn op_binding_utf8_slice<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+#[string]
+pub(crate) fn op_binding_utf8_slice(
     #[buffer] bytes: &[u8],
     #[number] start: usize,
     #[number] end: usize,
-) -> v8::Local<'s, v8::Value> {
+) -> String {
     let (start, end) = clamp_range(bytes.len(), start, end);
-    let decoded = String::from_utf8_lossy(&bytes[start..end]);
-    if let Some(decoded) = v8::String::new(scope, &decoded) {
-        return decoded.into();
-    }
-    let message = v8::String::new(scope, "Invalid string length").expect("short string");
-    let error = v8::Exception::range_error(scope, message);
-    scope.throw_exception(error)
+    String::from_utf8_lossy(&bytes[start..end]).into_owned()
 }
 
 /// `Buffer.compare` ordering: the first differing byte decides, then the length.

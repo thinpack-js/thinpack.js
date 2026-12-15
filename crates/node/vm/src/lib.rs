@@ -1,9 +1,8 @@
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
-mod ops;
-
+/// Builds the `node:vm` extension.
 #[must_use]
 pub fn init() -> Extension {
     const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
@@ -14,10 +13,6 @@ pub fn init() -> Extension {
     Extension {
         name: "thinpack_node_vm",
         deps: &["thinpack_node_internals"],
-        ops: Cow::Borrowed(ops::OPS),
-        op_state_fn: Some(Box::new(|state| {
-            state.put(ops::Contexts::default());
-        })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         ..Default::default()
     }

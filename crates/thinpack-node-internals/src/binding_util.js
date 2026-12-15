@@ -2,7 +2,6 @@
   const core = globalThis.__thinpack.core;
   const types = require("node:thinpack/internal/binding/types");
   const { codes } = require("node:thinpack/internal/errors");
-  const { op_binding_get_own_non_index_properties } = core.ops;
   const ALL_PROPERTIES = 0;
   const ONLY_ENUMERABLE = 2;
   const SKIP_SYMBOLS = 8;
@@ -11,7 +10,7 @@
   const kRejected = 2;
 
   const getOwnNonIndexProperties = (object, filter) =>
-    op_binding_get_own_non_index_properties(object, filter);
+    core.getOwnNonIndexProperties(object, filter);
   const getConstructorName = (object) => {
     let current = object;
     while (current !== null) {

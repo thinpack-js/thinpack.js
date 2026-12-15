@@ -1,15 +1,15 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use deno_core::{OpState, op2, v8};
-use deno_error::JsErrorBox;
+use thinpack_engine::OpState;
+use thinpack_ops::{JsErrorBox, op2};
 
 use crate::callbacks;
 use crate::resources::Resources;
+use crate::values::SqlArgument;
 
-#[op2(nofast, reentrant)]
-pub(crate) fn op_sqlite_create_function<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+#[op2(nofast)]
+pub(crate) fn op_sqlite_create_function(
     state: Rc<RefCell<OpState>>,
     #[smi] database: u32,
     #[string] name: &str,
@@ -18,10 +18,12 @@ pub(crate) fn op_sqlite_create_function<'s>(
     deterministic: bool,
     direct_only: bool,
     big_int: bool,
-    values: v8::Local<'s, v8::Array>,
+    #[smi] callback: u32,
+    #[smi] result: u32,
+    #[smi] inverse: u32,
+    #[serde] start: SqlArgument,
 ) -> Result<(), JsErrorBox> {
     Resources::create_function(
-        scope,
         &state,
         database,
         name,
@@ -30,14 +32,14 @@ pub(crate) fn op_sqlite_create_function<'s>(
         deterministic,
         direct_only,
         big_int,
-        values,
+        callback,
+        result,
+        inverse,
+        start,
     )
 }
 
-#[op2(reentrant)]
-pub(crate) fn op_sqlite_take_callback_error<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    state: Rc<RefCell<OpState>>,
-) -> v8::Local<'s, v8::Value> {
-    callbacks::take_pending(scope, &state).unwrap_or_else(|| v8::undefined(scope).into())
+#[op2]
+pub(crate) fn op_sqlite_take_callback_error(state: Rc<RefCell<OpState>>) -> Result<(), JsErrorBox> {
+    callbacks::take_pending(&state).map_or(Ok(()), Err)
 }

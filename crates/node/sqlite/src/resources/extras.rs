@@ -3,9 +3,9 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::rc::Rc;
 
-use deno_core::OpState;
-use deno_error::JsErrorBox;
 use rusqlite::ffi;
+use thinpack_engine::OpState;
+use thinpack_ops::JsErrorBox;
 
 use super::Resources;
 use crate::errors::{check, connection_error, error};

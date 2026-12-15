@@ -97,7 +97,7 @@
         enabled = true;
         for (const entry of entries) hookLists[entry.name].push(entry);
         if (entries.length !== 0 && activeHookCount++ === 0 && promiseDepth === 0) {
-          core.ops.op_set_promise_hooks(promiseInit, promiseBefore, promiseAfter, promiseResolve);
+          core.setPromiseHooks(promiseInit, promiseBefore, promiseAfter, promiseResolve);
         }
         return hook;
       },
@@ -121,7 +121,7 @@
   function uninstallPromiseHooks() {
     // The hidden core binding's setPromiseHooks accumulates callbacks. Its op
     // replaces them.
-    core.ops.op_set_promise_hooks(undefined, undefined, undefined, undefined);
+    core.setPromiseHooks(undefined, undefined, undefined, undefined);
   }
   function promiseInit(promise, parent) {
     const parentScope = promiseScopes.get(parent);

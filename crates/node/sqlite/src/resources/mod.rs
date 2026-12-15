@@ -5,11 +5,11 @@ use std::ptr;
 use std::rc::Rc;
 use std::time::Duration;
 
-use deno_core::{OpState, v8};
-use deno_error::JsErrorBox;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
 use rusqlite::ffi;
+use thinpack_engine::{CallbackId, OpState};
+use thinpack_ops::JsErrorBox;
 
 use crate::callbacks;
 use crate::errors::{connection_error, error, errstr, rusqlite_error, sqlite_error};
@@ -70,7 +70,7 @@ impl Drop for Session {
 }
 
 struct Authorizer {
-    function: v8::Global<v8::Function>,
+    function: CallbackId,
 }
 
 impl Resources {
@@ -210,12 +210,7 @@ impl Resources {
         op_state.borrow_mut::<Self>().close_connection(id)
     }
 
-    pub(crate) fn exec(
-        scope: &mut v8::PinScope<'_, '_>,
-        state: &Rc<RefCell<OpState>>,
-        id: u32,
-        sql: &str,
-    ) -> Result<(), JsErrorBox> {
+    pub(crate) fn exec(state: &Rc<RefCell<OpState>>, id: u32, sql: &str) -> Result<(), JsErrorBox> {
         let sql = CString::new(sql).map_err(|_| {
             error(
                 "ERR_INVALID_ARG_VALUE",
@@ -225,7 +220,7 @@ impl Resources {
         let connection = { state.borrow().borrow::<Self>().connection(id)? };
         let mut message: *mut c_char = ptr::null_mut();
         let rc = {
-            let _installed = callbacks::install(scope, state);
+            let _installed = callbacks::install(state);
             // SAFETY: the connection and `sql` are alive for the whole call, and
             // `message` is only written by SQLite.
             unsafe {

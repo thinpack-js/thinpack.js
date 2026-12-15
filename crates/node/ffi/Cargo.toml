@@ -1,6 +1,6 @@
 [package]
 name = "thinpack-node-ffi"
-description = "node:ffi over the vendored Deno FFI engine"
+description = "node:ffi dynamic library bindings for thinpack"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,8 +8,10 @@ license.workspace = true
 [dependencies]
 thinpack-js.workspace = true
 thinpack-core.workspace = true
-deno_core.workspace = true
-deno_ffi.workspace = true
+thinpack-engine.workspace = true
+thinpack-ops.workspace = true
+libffi.workspace = true
+libloading.workspace = true
 
 [lints]
 workspace = true

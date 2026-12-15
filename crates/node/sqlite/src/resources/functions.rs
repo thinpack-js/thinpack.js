@@ -3,13 +3,14 @@ use std::ffi::{CString, c_int, c_void};
 use std::ptr;
 use std::rc::Rc;
 
-use deno_core::{OpState, v8};
-use deno_error::JsErrorBox;
 use rusqlite::ffi;
+use thinpack_engine::{CallbackId, OpState, OpValue};
+use thinpack_ops::JsErrorBox;
 
 use super::Resources;
 use crate::callbacks;
 use crate::errors::{connection_error, error};
+use crate::values::SqlArgument;
 
 const SCALAR: u32 = 0;
 
@@ -23,21 +24,21 @@ const SCALAR: u32 = 0;
 const GROUP_SLOT: c_int = std::mem::size_of::<*mut Group>() as c_int;
 
 struct Scalar {
-    function: v8::Global<v8::Function>,
+    function: CallbackId,
     big_int: bool,
 }
 
 struct Aggregate {
-    start: v8::Global<v8::Value>,
-    step: v8::Global<v8::Function>,
-    result: Option<v8::Global<v8::Function>>,
-    inverse: Option<v8::Global<v8::Function>>,
+    start: SqlArgument,
+    step: CallbackId,
+    result: Option<CallbackId>,
+    inverse: Option<CallbackId>,
     big_int: bool,
 }
 
 #[derive(Default)]
 struct Group {
-    accumulator: Option<v8::Global<v8::Value>>,
+    accumulator: Option<OpValue>,
     failed: bool,
 }
 
@@ -61,23 +62,15 @@ unsafe extern "C" fn scalar_call(
         reason = "SQLite never passes a negative argument count"
     )]
     let count = count as usize;
-    let outcome = callbacks::with_frame(|scope, state| -> Result<(), ()> {
+    let outcome = callbacks::with_frame(|state| -> Result<(), ()> {
         let mut arguments = Vec::with_capacity(count);
         for index in 0..count {
             // SAFETY: SQLite passes exactly `count` argument pointers.
             let value = unsafe { *args.add(index) };
-            arguments.push(callbacks::to_js(scope, state, value, scalar.big_int).ok_or(())?);
+            arguments.push(callbacks::to_op_value(state, value, scalar.big_int).ok_or(())?);
         }
-        let function = v8::Local::new(scope, &scalar.function);
-        let returned = callbacks::invoke(
-            scope,
-            state,
-            function,
-            v8::undefined(scope).into(),
-            &arguments,
-        )
-        .ok_or(())?;
-        callbacks::to_sqlite(scope, context, returned);
+        let returned = callbacks::invoke(state, scalar.function, &arguments).ok_or(())?;
+        callbacks::to_sqlite(context, &returned);
         Ok(())
     });
     match outcome {
@@ -147,17 +140,11 @@ unsafe fn take_group(context: *mut ffi::sqlite3_context) -> Option<Box<Group>> {
     Some(group)
 }
 
-fn start_accumulator(
-    scope: &mut v8::PinScope<'_, '_>,
-    state: &Rc<RefCell<OpState>>,
-    start: &v8::Global<v8::Value>,
-) -> Option<v8::Global<v8::Value>> {
-    let value = v8::Local::new(scope, start);
-    if let Ok(function) = value.try_cast::<v8::Function>() {
-        let returned = callbacks::invoke(scope, state, function, v8::undefined(scope).into(), &[])?;
-        return Some(v8::Global::new(scope, returned));
+fn start_accumulator(state: &Rc<RefCell<OpState>>, start: &SqlArgument) -> Option<OpValue> {
+    if let SqlArgument::Callback(callback) = start {
+        return callbacks::invoke(state, CallbackId(*callback), &[]);
     }
-    Some(v8::Global::new(scope, value))
+    start.to_op_value()
 }
 
 unsafe fn accumulate(
@@ -176,37 +163,30 @@ unsafe fn accumulate(
         return Ok(());
     }
     let function = match (inverse, &aggregate.inverse) {
-        (true, Some(inverse)) => inverse,
+        (true, Some(inverse)) => *inverse,
         (true, None) => return Ok(()),
-        (false, _) => &aggregate.step,
+        (false, _) => aggregate.step,
     };
     #[expect(
         clippy::cast_sign_loss,
         reason = "SQLite never passes a negative argument count"
     )]
     let count = count as usize;
-    let outcome = callbacks::with_frame(|scope, state| -> Result<(), ()> {
-        if group.accumulator.is_none() {
-            group.accumulator = Some(start_accumulator(scope, state, &aggregate.start).ok_or(())?);
-        }
-        let accumulator = v8::Local::new(scope, group.accumulator.as_ref().unwrap());
+    let outcome = callbacks::with_frame(|state| -> Result<(), ()> {
+        let accumulator = if let Some(accumulator) = &group.accumulator {
+            accumulator.clone()
+        } else {
+            start_accumulator(state, &aggregate.start).ok_or(())?
+        };
         let mut arguments = Vec::with_capacity(count + 1);
         arguments.push(accumulator);
         for index in 0..count {
             // SAFETY: SQLite passes exactly `count` argument pointers.
             let value = unsafe { *args.add(index) };
-            arguments.push(callbacks::to_js(scope, state, value, aggregate.big_int).ok_or(())?);
+            arguments.push(callbacks::to_op_value(state, value, aggregate.big_int).ok_or(())?);
         }
-        let function = v8::Local::new(scope, function);
-        let returned = callbacks::invoke(
-            scope,
-            state,
-            function,
-            v8::undefined(scope).into(),
-            &arguments,
-        )
-        .ok_or(())?;
-        group.accumulator = Some(v8::Global::new(scope, returned));
+        let returned = callbacks::invoke(state, function, &arguments).ok_or(())?;
+        group.accumulator = Some(returned);
         Ok(())
     });
     if outcome != Some(Ok(())) {
@@ -223,30 +203,19 @@ fn emit(
     group: Option<&mut Group>,
     consume: bool,
 ) {
-    let outcome = callbacks::with_frame(|scope, state| -> Result<(), ()> {
+    let outcome = callbacks::with_frame(|state| -> Result<(), ()> {
         let accumulator = if let Some(accumulator) =
             group.as_ref().and_then(|group| group.accumulator.as_ref())
         {
-            v8::Local::new(scope, accumulator)
+            accumulator.clone()
         } else {
-            let initial = start_accumulator(scope, state, &aggregate.start).ok_or(())?;
-            v8::Local::new(scope, initial)
+            start_accumulator(state, &aggregate.start).ok_or(())?
         };
-        let value = match &aggregate.result {
-            Some(result) => {
-                let result = v8::Local::new(scope, result);
-                callbacks::invoke(
-                    scope,
-                    state,
-                    result,
-                    v8::undefined(scope).into(),
-                    &[accumulator],
-                )
-                .ok_or(())?
-            }
+        let value = match aggregate.result {
+            Some(result) => callbacks::invoke(state, result, &[accumulator]).ok_or(())?,
             None => accumulator,
         };
-        callbacks::to_sqlite(scope, context, value);
+        callbacks::to_sqlite(context, &value);
         Ok(())
     });
     if outcome != Some(Ok(())) {
@@ -282,8 +251,7 @@ unsafe extern "C" fn aggregate_final(context: *mut ffi::sqlite3_context) {
     // once per group before SQLite destroys the registration.
     let aggregate = unsafe { &*(ffi::sqlite3_user_data(context) as *const Aggregate) };
     // SAFETY: the final callback owns the group state and takes it exactly once.
-    let group = unsafe { take_group(context) };
-    let mut group = group;
+    let mut group = unsafe { take_group(context) };
     let failed = group.as_ref().is_some_and(|group| group.failed);
     if !failed {
         emit(context, aggregate, group.as_deref_mut(), true);
@@ -314,27 +282,8 @@ const fn flags_of(deterministic: bool, direct_only: bool) -> c_int {
     flags
 }
 
-#[expect(
-    clippy::needless_pass_by_ref_mut,
-    reason = "narrowing the scope here would move the lint onto the `#[op2]` signature that calls it"
-)]
-fn function_of<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    values: v8::Local<'s, v8::Array>,
-    index: u32,
-) -> Option<v8::Global<v8::Function>> {
-    let value = values.get_index(scope, index)?;
-    let function = value.try_cast::<v8::Function>().ok()?;
-    Some(v8::Global::new(scope, function))
-}
-
 impl Resources {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the `node:sqlite` function registration arguments are positional"
-    )]
-    pub(crate) fn create_function<'s>(
-        scope: &mut v8::PinScope<'s, '_>,
+    pub(crate) fn create_function(
         state: &Rc<RefCell<OpState>>,
         database: u32,
         name: &str,
@@ -343,7 +292,10 @@ impl Resources {
         deterministic: bool,
         direct_only: bool,
         big_int: bool,
-        values: v8::Local<'s, v8::Array>,
+        callback: u32,
+        result: u32,
+        inverse: u32,
+        start: SqlArgument,
     ) -> Result<(), JsErrorBox> {
         let name = CString::new(name).map_err(|_| {
             error(
@@ -357,13 +309,10 @@ impl Resources {
         let flags = flags_of(deterministic, direct_only);
 
         let registered = if kind == SCALAR {
-            let Some(function) = function_of(scope, values, 0) else {
-                return Err(error(
-                    "ERR_INVALID_ARG_TYPE",
-                    "The function must be callable.",
-                ));
-            };
-            let state = Box::new(Scalar { function, big_int });
+            let state = Box::new(Scalar {
+                function: CallbackId(callback),
+                big_int,
+            });
             let pointer = Box::into_raw(state).cast::<c_void>();
             // SAFETY: `pointer` is a fresh box owned by the registration on success
             // and by the failure branch below otherwise; `destroy::<Scalar>` runs
@@ -388,27 +337,12 @@ impl Resources {
             }
             rc
         } else {
-            let Some(start) = values.get_index(scope, 0) else {
-                return Err(error(
-                    "ERR_INVALID_ARG_TYPE",
-                    "The aggregate has no start value.",
-                ));
-            };
-            let Some(step) = function_of(scope, values, 1) else {
-                return Err(error(
-                    "ERR_INVALID_ARG_TYPE",
-                    "The aggregate step must be callable.",
-                ));
-            };
-            let result = function_of(scope, values, 2);
-            let inverse = function_of(scope, values, 3);
-            let start = v8::Global::new(scope, start);
-            let window = inverse.is_some();
+            let window = inverse != 0;
             let state = Box::new(Aggregate {
                 start,
-                step,
-                result,
-                inverse,
+                step: CallbackId(callback),
+                result: (result != 0).then_some(CallbackId(result)),
+                inverse: window.then_some(CallbackId(inverse)),
                 big_int,
             });
             let pointer = Box::into_raw(state).cast::<c_void>();

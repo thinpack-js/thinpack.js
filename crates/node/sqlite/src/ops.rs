@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use deno_core::{OpDecl, OpState, op2, v8};
-use deno_error::JsErrorBox;
+use thinpack_engine::{OpState, OpValue};
+use thinpack_ops::{JsErrorBox, OpDecl, op2};
 
 use crate::backup;
 use crate::functions;
@@ -79,25 +79,23 @@ fn op_sqlite_close(state: Rc<RefCell<OpState>>, #[smi] id: u32) -> Result<(), Js
     Resources::close(&state, id)
 }
 
-#[op2(nofast, reentrant)]
+#[op2(nofast)]
 fn op_sqlite_exec(
-    scope: &mut v8::PinScope<'_, '_>,
     state: Rc<RefCell<OpState>>,
     #[smi] id: u32,
     #[string] sql: &str,
 ) -> Result<(), JsErrorBox> {
-    Resources::exec(scope, &state, id, sql)
+    Resources::exec(&state, id, sql)
 }
 
-#[op2(nofast, reentrant)]
+#[op2(nofast)]
 fn op_sqlite_prepare(
-    scope: &mut v8::PinScope<'_, '_>,
     state: Rc<RefCell<OpState>>,
     #[smi] connection_id: u32,
     #[string] sql: &str,
     persistent: bool,
 ) -> Result<u32, JsErrorBox> {
-    Resources::prepare(scope, &state, connection_id, sql, persistent)
+    Resources::prepare(&state, connection_id, sql, persistent)
 }
 
 #[op2(fast)]
@@ -168,29 +166,29 @@ fn op_sqlite_bind_blob(
     Resources::bind_blob(&state, id, index, value)
 }
 
-#[op2(reentrant)]
-fn op_sqlite_step<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+#[op2]
+fn op_sqlite_step(
     state: Rc<RefCell<OpState>>,
     #[smi] id: u32,
-    options: v8::Local<'s, v8::Array>,
-) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
-    Ok(Resources::step(scope, &state, id, options)?.unwrap_or_else(|| v8::undefined(scope).into()))
+    read_big_ints: bool,
+    as_arrays: bool,
+) -> Result<OpValue, JsErrorBox> {
+    Ok(Resources::step(&state, id, read_big_ints, as_arrays)?.unwrap_or(OpValue::Void))
 }
 
-#[op2(reentrant)]
-fn op_sqlite_all<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+#[op2]
+fn op_sqlite_all(
     state: Rc<RefCell<OpState>>,
     #[smi] id: u32,
-    options: v8::Local<'s, v8::Array>,
-) -> Result<v8::Local<'s, v8::Array>, JsErrorBox> {
+    read_big_ints: bool,
+    as_arrays: bool,
+) -> Result<OpValue, JsErrorBox> {
     let mut rows = Vec::new();
-    while let Some(row) = Resources::step(scope, &state, id, options)? {
+    while let Some(row) = Resources::step(&state, id, read_big_ints, as_arrays)? {
         rows.push(row);
     }
     Resources::reset(&state, id)?;
-    Ok(v8::Array::new_with_elements(scope, &rows))
+    Ok(OpValue::Array(rows))
 }
 
 #[op2(fast)]

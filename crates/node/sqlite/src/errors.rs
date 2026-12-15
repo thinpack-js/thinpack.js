@@ -1,8 +1,8 @@
 use std::ffi::{CStr, c_int};
 
-use deno_error::JsErrorBox;
 use rusqlite::Connection;
 use rusqlite::ffi;
+use thinpack_ops::JsErrorBox;
 
 pub(crate) fn error(code: &str, message: &str) -> JsErrorBox {
     JsErrorBox::new("Error", format!("{code}\0{message}"))

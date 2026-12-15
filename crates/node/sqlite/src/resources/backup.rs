@@ -2,30 +2,25 @@ use std::cell::RefCell;
 use std::ffi::CString;
 use std::rc::Rc;
 
-use deno_core::{OpState, v8};
-use deno_error::JsErrorBox;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
 use rusqlite::ffi;
+use thinpack_engine::{CallbackId, OpState, OpValue};
+use thinpack_ops::JsErrorBox;
 
 use super::Resources;
 use crate::callbacks;
 use crate::errors::{connection_error, error, rusqlite_error};
 
 impl Resources {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the `node:sqlite` backup arguments are positional"
-    )]
-    pub(crate) fn backup<'s>(
-        scope: &mut v8::PinScope<'s, '_>,
+    pub(crate) fn backup(
         state: &Rc<RefCell<OpState>>,
         source: u32,
         path: &str,
         source_name: &str,
         target_name: &str,
         rate: u32,
-        progress: Option<v8::Local<'s, v8::Value>>,
+        progress: Option<u32>,
     ) -> Result<(), JsErrorBox> {
         let source_name = CString::new(source_name).map_err(|_| {
             error(
@@ -61,7 +56,7 @@ impl Resources {
             return Err(connection_error(&destination));
         }
 
-        let progress = progress.and_then(|value| value.try_cast::<v8::Function>().ok());
+        let progress = progress.map(CallbackId);
         let mut failure = None;
         loop {
             // SAFETY: `backup` was returned by `sqlite3_backup_init` on these
@@ -75,7 +70,7 @@ impl Resources {
                 break;
             }
             if let Some(progress) = progress
-                && !report(scope, state, progress, backup)
+                && !report(state, progress, backup)
             {
                 failure = Some(error(
                     "ERR_SQLITE_ERROR",
@@ -93,35 +88,19 @@ impl Resources {
     }
 }
 
-fn report<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+fn report(
     state: &Rc<RefCell<OpState>>,
-    progress: v8::Local<'s, v8::Function>,
+    progress: CallbackId,
     backup: *mut ffi::sqlite3_backup,
 ) -> bool {
-    let info = v8::Object::new(scope);
     // SAFETY: `backup` is still live; the op only finishes it after the progress
     // callback returns.
     let total = f64::from(unsafe { ffi::sqlite3_backup_pagecount(backup) });
     // SAFETY: same live handle.
     let remaining = f64::from(unsafe { ffi::sqlite3_backup_remaining(backup) });
-    for (key, value) in [("totalPages", total), ("remainingPages", remaining)] {
-        let Some(key) = v8::String::new(scope, key) else {
-            return false;
-        };
-        if info
-            .create_data_property(scope, key.into(), v8::Number::new(scope, value).into())
-            .is_none()
-        {
-            return false;
-        }
-    }
-    callbacks::invoke(
-        scope,
-        state,
-        progress,
-        v8::undefined(scope).into(),
-        &[info.into()],
-    )
-    .is_some()
+    let info = OpValue::Object(vec![
+        ("totalPages".to_owned(), OpValue::Number(total)),
+        ("remainingPages".to_owned(), OpValue::Number(remaining)),
+    ]);
+    callbacks::invoke(state, progress, &[info]).is_some()
 }

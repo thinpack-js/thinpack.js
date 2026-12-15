@@ -2,9 +2,9 @@ use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::rc::Rc;
 
-use deno_core::{OpState, v8};
-use deno_error::JsErrorBox;
 use rusqlite::ffi;
+use thinpack_engine::{CallbackId, OpState, OpValue};
+use thinpack_ops::JsErrorBox;
 
 use super::Resources;
 use crate::callbacks;
@@ -12,7 +12,7 @@ use crate::errors::{connection_error, error};
 
 struct Registration {
     module: Box<ffi::sqlite3_module>,
-    rows: v8::Global<v8::Function>,
+    rows: CallbackId,
     declaration: CString,
 }
 
@@ -25,7 +25,7 @@ struct VTab {
 #[repr(C)]
 struct Cursor {
     base: ffi::sqlite3_vtab_cursor,
-    rows: Option<v8::Global<v8::Array>>,
+    rows: Option<Vec<OpValue>>,
     index: i64,
     count: i64,
 }
@@ -131,13 +131,14 @@ unsafe extern "C" fn x_filter(
     // SAFETY: `cursor.base.pVtab` points at the `VTab` whose `registration` field
     // owns the `rows` callback for as long as the table exists.
     let registration = unsafe { &*(*cursor.base.pVtab.cast::<VTab>()).registration };
-    let outcome = callbacks::with_frame(|scope, state| {
-        let function = v8::Local::new(scope, &registration.rows);
-        let returned = callbacks::invoke(scope, state, function, v8::undefined(scope).into(), &[])?;
-        let array = returned.try_cast::<v8::Array>().ok()?;
-        cursor.count = i64::from(array.length());
+    let outcome = callbacks::with_frame(|state| {
+        let returned = callbacks::invoke(state, registration.rows, &[])?;
+        let OpValue::Array(rows) = returned else {
+            return None;
+        };
+        cursor.count = i64::try_from(rows.len()).ok()?;
         cursor.index = 0;
-        cursor.rows = Some(v8::Global::new(scope, array));
+        cursor.rows = Some(rows);
         Some(())
     });
     if outcome == Some(Some(())) {
@@ -166,14 +167,17 @@ unsafe extern "C" fn x_column(
 ) -> c_int {
     // SAFETY: `pointer` is the live cursor SQLite is reading from.
     let cursor = unsafe { &*pointer.cast::<Cursor>() };
-    let outcome = callbacks::with_frame(|scope, _state| {
-        let rows = v8::Local::new(scope, cursor.rows.as_ref()?);
-        let row = rows.get_index(scope, u32::try_from(cursor.index).ok()?)?;
-        let row = row.try_cast::<v8::Array>().ok()?;
-        let value = row
-            .get_index(scope, u32::try_from(column).ok()?)
-            .unwrap_or_else(|| v8::null(scope).into());
-        callbacks::to_sqlite(scope, context, value);
+    let outcome = callbacks::with_frame(|_state| {
+        let rows = cursor.rows.as_ref()?;
+        let row = rows.get(usize::try_from(cursor.index).ok()?)?;
+        let OpValue::Array(values) = row else {
+            return None;
+        };
+        let value = values
+            .get(usize::try_from(column).ok()?)
+            .cloned()
+            .unwrap_or(OpValue::Null);
+        callbacks::to_sqlite(context, &value);
         Some(())
     });
     if outcome == Some(Some(())) {
@@ -237,19 +241,12 @@ unsafe extern "C" fn destroy_registration(data: *mut c_void) {
 
 impl Resources {
     pub(crate) fn create_module(
-        scope: &mut v8::PinScope<'_, '_>,
         state: &Rc<RefCell<OpState>>,
         id: u32,
         name: &str,
         declaration: &str,
-        rows: v8::Local<'_, v8::Value>,
+        rows: u32,
     ) -> Result<(), JsErrorBox> {
-        let rows = rows.try_cast::<v8::Function>().map_err(|_| {
-            error(
-                "ERR_INVALID_ARG_TYPE",
-                "The \"options.rows\" argument must be a function.",
-            )
-        })?;
         let connection = { state.borrow().borrow::<Self>().connection(id)? };
         let name = CString::new(name).map_err(|_| {
             error(
@@ -265,7 +262,7 @@ impl Resources {
         })?;
         let registration = Box::new(Registration {
             module: Box::new(module_definition()),
-            rows: v8::Global::new(scope, rows),
+            rows: CallbackId(rows),
             declaration,
         });
         let pointer = Box::into_raw(registration);
