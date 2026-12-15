@@ -28,7 +28,6 @@
 // Use of primordials have sometimes a dramatic impact on performance, please
 // benchmark all changes made in performance-sensitive areas of the codebase.
 // See: https://github.com/nodejs/node/pull/38248
-
 // deno-lint-ignore-file deno-internal/prefer-primordials
 
 "use strict";
@@ -87,37 +86,18 @@
   } = Reflect;
 
   // `uncurryThis` is equivalent to `func => Function.prototype.call.bind(func)`.
-  // It is using `bind.bind(call)` to avoid using `Function.prototype.bind`
-  // and `Function.prototype.call` after it may have been mutated by users.
+  // Using `bind.bind(call)` avoids using `Function.prototype.bind`/`call` after
+  // they may have been mutated by users.
   const { apply, bind, call } = Function.prototype;
   const uncurryThis = bind.bind(call);
   primordials.uncurryThis = uncurryThis;
 
   // `applyBind` is equivalent to `func => Function.prototype.apply.bind(func)`.
-  // It is using `bind.bind(apply)` to avoid using `Function.prototype.bind`
-  // and `Function.prototype.apply` after it may have been mutated by users.
   const applyBind = bind.bind(apply);
   primordials.applyBind = applyBind;
 
-  // Methods that accept a variable number of arguments, and thus it's useful to
-  // also create `${prefix}${key}Apply`, which uses `Function.prototype.apply`,
-  // instead of `Function.prototype.call`, and thus doesn't require iterator
-  // destructuring.
-  const varargsMethods = [
-    // 'ArrayPrototypeConcat' is omitted, because it performs the spread
-    // on its own for arrays and array-likes with a truthy
-    // @@isConcatSpreadable symbol property.
-    "ArrayOf",
-    "ArrayPrototypePush",
-    "ArrayPrototypeUnshift",
-    // 'FunctionPrototypeCall' is omitted, since there's 'ReflectApply'
-    // and 'FunctionPrototypeApply'.
-    "MathHypot",
-    "MathMax",
-    "MathMin",
-    "StringPrototypeConcat",
-    "TypedArrayOf",
-  ];
+  // Only the varargs methods referenced by Node builtins need `${name}Apply`.
+  const varargsMethods = ["ArrayPrototypePush", "ArrayPrototypeUnshift"];
 
   function getNewKey(key) {
     return typeof key === "symbol"
@@ -140,68 +120,43 @@
     }
   }
 
-  function copyPropsRenamed(src, dest, prefix) {
-    for (const key of ReflectOwnKeys(src)) {
-      const newKey = getNewKey(key);
+  function copyStatics(src, prefix, keys, bound) {
+    if (typeof keys === "string") keys = keys.split(" ");
+    for (const key of keys) {
       const desc = ReflectGetOwnPropertyDescriptor(src, key);
+      if (desc === undefined) continue;
+      const newKey = getNewKey(key);
       if ("get" in desc) {
-        copyAccessor(dest, prefix, newKey, desc);
+        copyAccessor(primordials, prefix, newKey, desc);
       } else {
-        const name = `${prefix}${newKey}`;
-        ReflectDefineProperty(dest, name, { __proto__: null, ...desc });
-        if (varargsMethods.includes(name)) {
-          ReflectDefineProperty(dest, `${name}Apply`, {
-            __proto__: null,
-            // `src` is bound as the `this` so that the static `this` points
-            // to the object it was defined on,
-            // e.g.: `ArrayOfApply` gets a `this` of `Array`:
-            value: applyBind(desc.value, src),
-          });
-        }
+        const value = desc.value;
+        ReflectDefineProperty(primordials, `${prefix}${newKey}`, {
+          __proto__: null,
+          ...desc,
+          value: bound && typeof value === "function" ? value.bind(src) : value,
+        });
       }
     }
   }
 
-  function copyPropsRenamedBound(src, dest, prefix) {
-    for (const key of ReflectOwnKeys(src)) {
-      const newKey = getNewKey(key);
+  function copyPrototype(src, prefix, keys) {
+    if (typeof keys === "string") keys = keys.split(" ");
+    for (const key of keys) {
       const desc = ReflectGetOwnPropertyDescriptor(src, key);
-      if ("get" in desc) {
-        copyAccessor(dest, prefix, newKey, desc);
-      } else {
-        const { value } = desc;
-        if (typeof value === "function") {
-          desc.value = value.bind(src);
-        }
-
-        const name = `${prefix}${newKey}`;
-        ReflectDefineProperty(dest, name, { __proto__: null, ...desc });
-        if (varargsMethods.includes(name)) {
-          ReflectDefineProperty(dest, `${name}Apply`, {
-            __proto__: null,
-            value: applyBind(value, src),
-          });
-        }
-      }
-    }
-  }
-
-  function copyPrototype(src, dest, prefix) {
-    for (const key of ReflectOwnKeys(src)) {
+      if (desc === undefined) continue;
       const newKey = getNewKey(key);
-      const desc = ReflectGetOwnPropertyDescriptor(src, key);
       if ("get" in desc) {
-        copyAccessor(dest, prefix, newKey, desc);
+        copyAccessor(primordials, prefix, newKey, desc);
       } else {
-        const { value } = desc;
-        if (typeof value === "function") {
-          desc.value = uncurryThis(value);
-        }
-
+        const value = desc.value;
         const name = `${prefix}${newKey}`;
-        ReflectDefineProperty(dest, name, { __proto__: null, ...desc });
+        ReflectDefineProperty(primordials, name, {
+          __proto__: null,
+          ...desc,
+          value: typeof value === "function" ? uncurryThis(value) : value,
+        });
         if (varargsMethods.includes(name)) {
-          ReflectDefineProperty(dest, `${name}Apply`, {
+          ReflectDefineProperty(primordials, `${name}Apply`, {
             __proto__: null,
             value: applyBind(value),
           });
@@ -210,140 +165,62 @@
     }
   }
 
-  // Create copies of configurable value properties of the global object
-  [
-    "Proxy",
-    "globalThis",
-  ].forEach((name) => {
+  for (const name of "AggregateError Array ArrayBuffer BigInt BigInt64Array BigUint64Array Boolean DataView Date Error Float32Array Float64Array Function Int16Array Int32Array Int8Array Map Number Object Promise RangeError RegExp Set String Symbol TypeError Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakSet decodeURIComponent globalThis".split(" ")) {
     primordials[name] = globalThis[name];
-  });
+  }
 
-  // Create copy of isNaN
-  primordials[isNaN.name] = isNaN;
+  const TypedArray = Reflect.getPrototypeOf(Uint8Array);
+  primordials.TypedArray = TypedArray;
 
-  // Create copies of URI handling functions
-  [
-    decodeURI,
-    decodeURIComponent,
-    encodeURI,
-    encodeURIComponent,
-  ].forEach((fn) => {
-    primordials[fn.name] = fn;
-  });
+  const stringIteratorPrototype = Reflect.getPrototypeOf(
+    String.prototype[Symbol.iterator](),
+  );
 
-  // Create copies of the namespace objects
-  [
-    "JSON",
-    "Math",
-    "Proxy",
-    "Reflect",
-  ].forEach((name) => {
-    copyPropsRenamed(globalThis[name], primordials, name);
-  });
+  copyStatics(AggregateError, "AggregateError", "prototype");
+  copyStatics(ArrayBuffer, "ArrayBuffer", "isView prototype");
+  copyStatics(Array, "Array", "from fromAsync isArray prototype");
+  copyStatics(Boolean, "Boolean", "prototype");
+  copyStatics(DataView, "DataView", "prototype");
+  copyStatics(Date, "Date", "now prototype");
+  copyStatics(Error, "Error", "captureStackTrace prototype");
+  copyStatics(Function, "Function", "prototype");
+  copyStatics(JSON, "JSON", "stringify");
+  copyStatics(Map, "Map", "prototype");
+  copyStatics(Math, "Math", "abs ceil floor max min pow round sign sqrt trunc");
+  copyStatics(Number, "Number", "isFinite isInteger isNaN isSafeInteger MAX_SAFE_INTEGER MIN_SAFE_INTEGER parseFloat parseInt prototype");
+  copyStatics(Object, "Object", "assign defineProperties defineProperty entries freeze getOwnPropertyDescriptor getOwnPropertyDescriptors getOwnPropertyNames getOwnPropertySymbols getPrototypeOf is keys prototype seal setPrototypeOf values");
+  copyStatics(globalThis.Promise, "Promise", "prototype reject resolve withResolvers", true);
+  copyStatics(RangeError, "RangeError", "prototype");
+  copyStatics(Reflect, "Reflect", "apply ownKeys");
+  copyStatics(RegExp, "RegExp", "prototype");
+  copyStatics(Set, "Set", "prototype");
+  copyStatics(String, "String", "prototype");
+  copyStatics(Symbol, "Symbol", "asyncDispose asyncIterator dispose for hasInstance iterator species toPrimitive toStringTag");
+  copyStatics(TypeError, "TypeError", "prototype");
+  copyStatics(WeakMap, "WeakMap", "prototype");
+  copyStatics(WeakSet, "WeakSet", "prototype");
+  copyStatics(TypedArray, "TypedArray", "prototype");
 
-  // Create copies of intrinsic objects
-  [
-    "AggregateError",
-    "Array",
-    "ArrayBuffer",
-    "BigInt",
-    "BigInt64Array",
-    "BigUint64Array",
-    "Boolean",
-    "DataView",
-    "Date",
-    "Error",
-    "EvalError",
-    "FinalizationRegistry",
-    "Float32Array",
-    "Float64Array",
-    "Function",
-    "Int16Array",
-    "Int32Array",
-    "Int8Array",
-    "Map",
-    "Number",
-    "Object",
-    "RangeError",
-    "ReferenceError",
-    "RegExp",
-    "Set",
-    "String",
-    "Symbol",
-    "SyntaxError",
-    "TypeError",
-    "URIError",
-    "Uint16Array",
-    "Uint32Array",
-    "Uint8Array",
-    "Uint8ClampedArray",
-    "WeakMap",
-    "WeakRef",
-    "WeakSet",
-  ].forEach((name) => {
-    const original = globalThis[name];
-    primordials[name] = original;
-    copyPropsRenamed(original, primordials, name);
-    copyPrototype(original.prototype, primordials, `${name}Prototype`);
-  });
-
-  // Create copies of intrinsic objects that require a valid `this` to call
-  // static methods.
-  // Refs: https://www.ecma-international.org/ecma-262/#sec-promise.all
-  [
-    "Promise",
-  ].forEach((name) => {
-    const original = globalThis[name];
-    primordials[name] = original;
-    copyPropsRenamedBound(original, primordials, name);
-    copyPrototype(original.prototype, primordials, `${name}Prototype`);
-  });
-
-  // Create copies of abstract intrinsic objects that are not directly exposed
-  // on the global object.
-  // Refs: https://tc39.es/ecma262/#sec-%typedarray%-intrinsic-object
-  [
-    { name: "TypedArray", original: Reflect.getPrototypeOf(Uint8Array) },
-    {
-      name: "ArrayIterator",
-      original: {
-        prototype: Reflect.getPrototypeOf(Array.prototype[Symbol.iterator]()),
-      },
-    },
-    {
-      name: "SetIterator",
-      original: {
-        prototype: Reflect.getPrototypeOf(new Set()[Symbol.iterator]()),
-      },
-    },
-    {
-      name: "MapIterator",
-      original: {
-        prototype: Reflect.getPrototypeOf(new Map()[Symbol.iterator]()),
-      },
-    },
-    {
-      name: "StringIterator",
-      original: {
-        prototype: Reflect.getPrototypeOf(String.prototype[Symbol.iterator]()),
-      },
-    },
-    { name: "Generator", original: Reflect.getPrototypeOf(function* () {}) },
-    {
-      name: "AsyncGenerator",
-      original: Reflect.getPrototypeOf(async function* () {}),
-    },
-  ].forEach(({ name, original }) => {
-    primordials[name] = original;
-    // The static %TypedArray% methods require a valid `this`, but can't be bound,
-    // as they need a subclass constructor as the receiver:
-    copyPrototype(original, primordials, name);
-    copyPrototype(original.prototype, primordials, `${name}Prototype`);
-  });
+  copyPrototype(ArrayBuffer.prototype, "ArrayBufferPrototype", "byteLength detached resizable slice transfer");
+  copyPrototype(Array.prototype, "ArrayPrototype", "at every fill filter find flatMap forEach includes indexOf join map pop push reverse shift slice some sort splice toSorted unshift");
+  copyPrototype(BigInt.prototype, "BigIntPrototype", "toString valueOf");
+  copyPrototype(Boolean.prototype, "BooleanPrototype", "valueOf");
+  copyPrototype(DataView.prototype, "DataViewPrototype", "buffer byteLength byteOffset");
+  copyPrototype(Date.prototype, "DatePrototype", "getTime toISOString toString");
+  copyPrototype(Error.prototype, "ErrorPrototype", "toString");
+  copyPrototype(Function.prototype, "FunctionPrototype", ["bind", "call", Symbol.hasInstance, "toString"]);
+  copyPrototype(Map.prototype, "MapPrototype", "entries size");
+  copyPrototype(Number.prototype, "NumberPrototype", "toString valueOf");
+  copyPrototype(Object.prototype, "ObjectPrototype", "hasOwnProperty isPrototypeOf propertyIsEnumerable toString");
+  copyPrototype(globalThis.Promise.prototype, "PromisePrototype", "then");
+  copyPrototype(RegExp.prototype, "RegExpPrototype", ["exec", Symbol.replace, Symbol.split, "toString"]);
+  copyPrototype(Set.prototype, "SetPrototype", "size values");
+  copyPrototype(stringIteratorPrototype, "StringIteratorPrototype", "next");
+  copyPrototype(String.prototype, "StringPrototype", ["at", "charAt", "charCodeAt", "codePointAt", "endsWith", "includes", "indexOf", "lastIndexOf", "normalize", "padEnd", "padStart", "repeat", "replace", "replaceAll", "slice", "split", "startsWith", Symbol.iterator, "toLowerCase", "toUpperCase", "toWellFormed", "trim", "valueOf"]);
+  copyPrototype(Symbol.prototype, "SymbolPrototype", "toString valueOf");
+  copyPrototype(TypedArray.prototype, "TypedArrayPrototype", ["at", "fill", "includes", "set", "subarray", "buffer", "byteLength", "byteOffset", "length", Symbol.toStringTag]);
 
   const {
-    ArrayPrototypeForEach,
-    ArrayPrototypeJoin,
     ArrayPrototypeMap,
     FunctionPrototypeCall,
     ObjectDefineProperty,
@@ -355,12 +232,9 @@
     PromisePrototype,
     PromisePrototypeThen,
     SymbolIterator,
-    TypedArrayPrototypeJoin,
   } = primordials;
 
-  // Because these functions are used by `makeSafe`, which is exposed
-  // on the `primordials` object, it's important to use const references
-  // to the primordials that they use:
+  // `makeSafe` is exposed on primordials, so it uses only captured consts.
   const createSafeIterator = (factory, next) => {
     class SafeIterator {
       constructor(iterable) {
@@ -408,43 +282,31 @@
   ObjectFreeze(SafeArrayIterator);
   primordials.SafeArrayIterator = SafeArrayIterator;
 
-  primordials.SafeSetIterator = createSafeIterator(
-    primordials.SetPrototypeSymbolIterator,
-    primordials.SetIteratorPrototypeNext,
-  );
-  primordials.SafeMapIterator = createSafeIterator(
-    primordials.MapPrototypeSymbolIterator,
-    primordials.MapIteratorPrototypeNext,
-  );
   primordials.SafeStringIterator = createSafeIterator(
     primordials.StringPrototypeSymbolIterator,
     primordials.StringIteratorPrototypeNext,
   );
 
   const copyProps = (src, dest) => {
-    ArrayPrototypeForEach(ReflectOwnKeys(src), (key) => {
+    const srcKeys = ReflectOwnKeys(src);
+    for (let i = 0; i < srcKeys.length; i++) {
+      const key = srcKeys[i];
       if (!ReflectGetOwnPropertyDescriptor(dest, key)) {
-        ReflectDefineProperty(
-          dest,
-          key,
-          {
-            __proto__: null,
-            ...ReflectGetOwnPropertyDescriptor(src, key),
-          },
-        );
+        ReflectDefineProperty(dest, key, {
+          __proto__: null,
+          ...ReflectGetOwnPropertyDescriptor(src, key),
+        });
       }
-    });
+    }
   };
 
-  /**
-   * @type {typeof primordials.makeSafe}
-   */
   const makeSafe = (unsafe, safe) => {
     if (SymbolIterator in unsafe.prototype) {
       const dummy = new unsafe();
-      let next; // We can reuse the same `next` method.
-
-      ArrayPrototypeForEach(ReflectOwnKeys(unsafe.prototype), (key) => {
+      let next;
+      const keys = ReflectOwnKeys(unsafe.prototype);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
         if (!ReflectGetOwnPropertyDescriptor(safe.prototype, key)) {
           const desc = ReflectGetOwnPropertyDescriptor(unsafe.prototype, key);
           if (
@@ -464,7 +326,7 @@
             ...desc,
           });
         }
-      });
+      }
     } else {
       copyProps(unsafe.prototype, safe.prototype);
     }
@@ -477,25 +339,11 @@
   };
   primordials.makeSafe = makeSafe;
 
-  // Subclass the constructors because we need to use their prototype
-  // methods later.
-  // Defining the `constructor` is necessary here to avoid the default
-  // constructor which uses the user-mutable `%ArrayIteratorPrototype%.next`.
+  // Subclass constructors because we need their prototype methods later, and
+  // define constructors explicitly to avoid the user-mutable default iterator.
   primordials.SafeMap = makeSafe(
     Map,
     class SafeMap extends Map {
-      constructor(i) {
-        if (i == null) {
-          super();
-          return;
-        }
-        super(new SafeArrayIterator(i));
-      }
-    },
-  );
-  primordials.SafeWeakMap = makeSafe(
-    WeakMap,
-    class SafeWeakMap extends WeakMap {
       constructor(i) {
         if (i == null) {
           super();
@@ -518,42 +366,12 @@
       }
     },
   );
-  primordials.SafeWeakSet = makeSafe(
-    WeakSet,
-    class SafeWeakSet extends WeakSet {
-      constructor(i) {
-        if (i == null) {
-          super();
-          return;
-        }
-        super(new SafeArrayIterator(i));
-      }
-    },
-  );
-
-  primordials.SafeRegExp = makeSafe(
-    RegExp,
-    class SafeRegExp extends RegExp {
-      constructor(pattern, flags) {
-        super(pattern, flags);
-      }
-    },
-  );
 
   primordials.SafeFinalizationRegistry = makeSafe(
     FinalizationRegistry,
     class SafeFinalizationRegistry extends FinalizationRegistry {
       constructor(cleanupCallback) {
         super(cleanupCallback);
-      }
-    },
-  );
-
-  primordials.SafeWeakRef = makeSafe(
-    WeakRef,
-    class SafeWeakRef extends WeakRef {
-      constructor(target) {
-        super(target);
       }
     },
   );
@@ -566,15 +384,6 @@
       }
     },
   );
-
-  primordials.ArrayPrototypeToString = (thisArray) =>
-    ArrayPrototypeJoin(thisArray);
-
-  primordials.TypedArrayPrototypeToString = (thisArray) =>
-    TypedArrayPrototypeJoin(thisArray);
-
-  primordials.PromisePrototypeCatch = (thisPromise, onRejected) =>
-    PromisePrototypeThen(thisPromise, undefined, onRejected);
 
   primordials.PromiseResolve = (value) => Promise.resolve(value);
 
@@ -591,84 +400,24 @@
       ),
     );
 
-  /**
-   * Creates a Promise that is resolved with an array of results when all of the
-   * provided Promises resolve, or rejected when any Promise is rejected.
-   * @template T
-   * @param {Array<T | PromiseLike<T>>} values
-   * @returns {Promise<Awaited<T>[]>}
-   */
+  // Wrapping in a new Promise keeps the SafePromise prototype internal.
   primordials.SafePromiseAll = (values) =>
-    // Wrapping on a new Promise is necessary to not expose the SafePromise
-    // prototype to user-land.
     new Promise((a, b) =>
       SafePromise.all(arrayToSafePromiseIterable(values)).then(a, b)
     );
 
-  // /**
-  //  * Creates a Promise that is resolved with an array of results when all
-  //  * of the provided Promises resolve or reject.
-  //  * @template T
-  //  * @param {Array<T | PromiseLike<T>>} values
-  //  * @returns {Promise<PromiseSettledResult<T>[]>}
-  //  */
-  primordials.SafePromiseAllSettled = (values) =>
-    // Wrapping on a new Promise is necessary to not expose the SafePromise
-    // prototype to user-land.
-    new Promise((a, b) =>
-      SafePromise.allSettled(arrayToSafePromiseIterable(values)).then(a, b)
-    );
-
-  // /**
-  //  * The any function returns a promise that is fulfilled by the first given
-  //  * promise to be fulfilled, or rejected with an AggregateError containing
-  //  * an array of rejection reasons if all of the given promises are rejected.
-  //  * It resolves all elements of the passed iterable to promises as it runs
-  //  * this algorithm.
-  //  * @template T
-  //  * @param {T} values
-  //  * @returns {Promise<Awaited<T[number]>>}
-  //  */
-  primordials.SafePromiseAny = (values) =>
-    // Wrapping on a new Promise is necessary to not expose the SafePromise
-    // prototype to user-land.
-    new Promise((a, b) =>
-      SafePromise.any(arrayToSafePromiseIterable(values)).then(a, b)
-    );
-
-  // /**
-  //  * Creates a Promise that is resolved or rejected when any of the provided
-  //  * Promises are resolved or rejected.
-  //  * @template T
-  //  * @param {T} values
-  //  * @returns {Promise<Awaited<T[number]>>}
-  //  */
   primordials.SafePromiseRace = (values) =>
-    // Wrapping on a new Promise is necessary to not expose the SafePromise
-    // prototype to user-land.
     new Promise((a, b) =>
       SafePromise.race(arrayToSafePromiseIterable(values)).then(a, b)
     );
 
-  /**
-   * Attaches a callback that is invoked when the Promise is settled (fulfilled or
-   * rejected). The resolved value cannot be modified from the callback.
-   * Prefer using async functions when possible.
-   * @param {Promise<any>} thisPromise
-   * @param {() => void) | undefined | null} onFinally The callback to execute
-   *        when the Promise is settled (fulfilled or rejected).
-   * @returns A Promise for the completion of the callback.
-   */
   primordials.SafePromisePrototypeFinally = (thisPromise, onFinally) =>
-    // Wrapping on a new Promise is necessary to not expose the SafePromise
-    // prototype to user-land.
     new Promise((a, b) =>
       new SafePromise((a, b) => PromisePrototypeThen(thisPromise, a, b))
         .finally(onFinally)
         .then(a, b)
     );
 
-  // Create getter and setter for `queueMicrotask`, it hasn't been bound yet.
   let queueMicrotask = undefined;
   ObjectDefineProperty(primordials, "queueMicrotask", {
     __proto__: null,
@@ -683,9 +432,7 @@
     queueMicrotask = value;
   };
 
-  // Renaming from `eval` is necessary because otherwise it would perform direct
-  // evaluation, allowing user-land access to local variables.
-  // This is because the identifier `eval` is somewhat treated as a keyword
+  // Renaming from `eval` avoids direct evaluation accessing local variables.
   primordials.indirectEval = eval;
 
   if (primordials.AsyncIteratorPrototype === undefined) {
@@ -713,7 +460,7 @@
       configurable: false,
     });
   }
-  for (const name of ["SafeSet", "SafeMap", "SafeWeakSet", "SafeWeakMap"]) {
+  for (const name of ["SafeSet", "SafeMap"]) {
     const Original = primordials[name];
     primordials[name] = class extends Original {
       constructor(iterable) {

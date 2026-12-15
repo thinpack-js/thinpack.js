@@ -95,14 +95,15 @@ fn require_resolve(
 ) -> Result<String, JsErrorBox> {
     let op_state = state.borrow();
     let builtins = op_state.borrow::<BuiltinSources>();
-    if builtin_name(specifier).is_some_and(|name| builtins.contains(&name)) {
-        return Ok(specifier.to_owned());
-    }
-    if specifier.starts_with("node:") || is_node_builtin(builtins, specifier) {
-        return Err(JsErrorBox::from_err(LoaderError::new(
-            "ERR_UNKNOWN_BUILTIN_MODULE",
-            missing_builtin_message(specifier),
-        )));
+    match classify_builtin(builtins, specifier) {
+        Builtin::Present(_) => return Ok(specifier.to_owned()),
+        Builtin::Missing(_) | Builtin::UnknownNode => {
+            return Err(JsErrorBox::from_err(LoaderError::new(
+                "ERR_UNKNOWN_BUILTIN_MODULE",
+                missing_builtin_message(specifier),
+            )));
+        }
+        Builtin::Absent => {}
     }
     let fs = op_state.borrow::<ModuleFs>();
     match resolve_required_file(fs, specifier, parent, search) {
@@ -138,23 +139,56 @@ fn resolve_required_file(
     )
 }
 
-// These builtins require the `node:` prefix.
-const NODE_SCHEME_ONLY: &[&str] = &["ffi", "sea", "sqlite", "test"];
+enum Builtin<'a> {
+    /// A builtin compiled into this template, with its canonical `node:` specifier.
+    Present(Cow<'a, str>),
+    /// A catalog builtin the template omitted.
+    Missing(Cow<'a, str>),
+    /// A `node:` specifier that names no catalog builtin.
+    UnknownNode,
+    /// Not a builtin specifier.
+    Absent,
+}
 
+// These builtins require the `node:` prefix.
 fn builtin_name(specifier: &str) -> Option<Cow<'_, str>> {
     if specifier.starts_with("node:") {
         return Some(Cow::Borrowed(specifier));
     }
-    if specifier.starts_with("thinpack/") || NODE_SCHEME_ONLY.contains(&specifier) {
+    if specifier.starts_with("thinpack/") || matches!(specifier, "ffi" | "sea" | "sqlite" | "test")
+    {
         return None;
     }
     Some(Cow::Owned(format!("node:{specifier}")))
 }
 
+fn classify_builtin<'a>(builtins: &BuiltinSources, specifier: &'a str) -> Builtin<'a> {
+    let Some(name) = builtin_name(specifier) else {
+        return Builtin::Absent;
+    };
+    if builtins.contains(&name) {
+        Builtin::Present(name)
+    } else if thinpack_caps::module_of_builtin(&name).is_some() {
+        Builtin::Missing(name)
+    } else if specifier.starts_with("node:") {
+        Builtin::UnknownNode
+    } else {
+        Builtin::Absent
+    }
+}
+
+pub(crate) fn node_builtin_name<'a>(
+    builtins: &BuiltinSources,
+    specifier: &'a str,
+) -> Option<Cow<'a, str>> {
+    match classify_builtin(builtins, specifier) {
+        Builtin::Present(name) | Builtin::Missing(name) => Some(name),
+        Builtin::UnknownNode | Builtin::Absent => None,
+    }
+}
+
 pub(crate) fn is_node_builtin(builtins: &BuiltinSources, specifier: &str) -> bool {
-    builtin_name(specifier).is_some_and(|name| {
-        builtins.contains(&name) || thinpack_caps::module_of_builtin(&name).is_some()
-    })
+    node_builtin_name(builtins, specifier).is_some()
 }
 
 #[op2]
@@ -171,40 +205,31 @@ fn op_module_lookup_paths(
         return "n".to_owned();
     }
     let fs = op_state.borrow::<ModuleFs>();
-    let paths = if is_relative_specifier(specifier) {
-        vec![fs.js_path(parent_directory(parent))]
-    } else {
-        let mut paths = if parent.is_empty() {
-            Vec::new()
-        } else {
-            let directory = parent_directory(parent);
-            let packed = fs.is_packed(directory);
-            thinpack_resolve::node_module_paths(directory)
-                .into_iter()
-                .map(|path| {
-                    let path = path.display().to_string();
-                    // The lookup includes /node_modules above the /app mount.
-                    if packed { posix_separators(path) } else { path }
-                })
-                .collect()
-        };
-        paths.extend(
-            global_paths
-                .split('\0')
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned),
-        );
-        paths
-    };
-    if paths.is_empty() {
-        return "n".to_owned();
+    if is_relative_specifier(specifier) {
+        let path = fs.js_path(parent_directory(parent));
+        return format!("p\0{path}");
     }
     let mut reply = String::from("p");
-    for path in paths {
-        reply.push('\0');
-        reply.push_str(&path);
+    if !parent.is_empty() {
+        let directory = parent_directory(parent);
+        let packed = fs.is_packed(directory);
+        for path in thinpack_resolve::node_module_paths(directory) {
+            let path = path.display().to_string();
+            // The lookup includes /node_modules above the /app mount.
+            let path = if packed { posix_separators(path) } else { path };
+            reply.push('\0');
+            reply.push_str(&path);
+        }
     }
-    reply
+    for path in global_paths.split('\0').filter(|path| !path.is_empty()) {
+        reply.push('\0');
+        reply.push_str(path);
+    }
+    if reply.len() == 1 {
+        "n".to_owned()
+    } else {
+        reply
+    }
 }
 
 fn is_relative_specifier(specifier: &str) -> bool {
@@ -301,21 +326,24 @@ fn op_esm_resolve_default(
     let referrer = if parent.is_empty() {
         let cwd =
             std::env::current_dir().map_err(|error| JsErrorBox::generic(error.to_string()))?;
-        Url::from_file_path(cwd.join("[cwd]"))
-            .map_err(|()| JsErrorBox::generic("the cwd cannot be represented as a URL"))?
-            .to_string()
+        Cow::Owned(
+            Url::from_file_path(cwd.join("[cwd]"))
+                .map(String::from)
+                .map_err(|()| JsErrorBox::generic("the cwd cannot be represented as a URL"))?,
+        )
     } else {
-        parent.to_owned()
+        Cow::Borrowed(parent)
     };
     let result = op_state.try_borrow::<Rc<EsmLoader>>().map_or_else(
         || {
             let builtins = op_state.borrow::<BuiltinSources>();
-            crate::esm::resolve(fs, builtins, specifier, &referrer).map(|(url, _)| url.to_string())
+            crate::esm::resolve(fs, builtins, specifier, &referrer)
+                .map(|(url, _)| String::from(url))
         },
         |loader| {
             loader
                 .resolve_default(specifier, &referrer)
-                .map(|url| url.to_string())
+                .map(String::from)
         },
     );
     result.map_err(module_error_to_js_error)
@@ -331,10 +359,18 @@ fn op_esm_load_default(
     let op_state = state.borrow();
     let fs = op_state.borrow::<ModuleFs>();
     let builtins = op_state.borrow::<BuiltinSources>();
+    if specifier.scheme() == "node"
+        && let Some(source) = builtins.get(specifier.as_str())
+    {
+        let mut reply = String::with_capacity("builtin\0".len() + source.len());
+        reply.push_str("builtin\0");
+        reply.push_str(source);
+        return Ok(reply);
+    }
     let format = op_state
         .try_borrow::<Rc<EsmLoader>>()
         .and_then(|loader| loader.resolved_format(&specifier));
-    let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None, format)
+    let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None, format, None)
         .map_err(module_error_to_js_error)?;
     Ok(format!("{format}\0{source}"))
 }
@@ -373,19 +409,17 @@ fn op_require_target(
 ) -> String {
     let op_state = state.borrow();
     let builtins = op_state.borrow::<BuiltinSources>();
+    match classify_builtin(builtins, specifier) {
+        Builtin::Present(name) => return format!("b\0{name}\0{name}\0"),
+        Builtin::Missing(_) | Builtin::UnknownNode => {
+            return format!(
+                "e\0ERR_UNKNOWN_BUILTIN_MODULE\0{}\0",
+                missing_builtin_message(specifier)
+            );
+        }
+        Builtin::Absent => {}
+    }
     let fs = op_state.borrow::<ModuleFs>();
-
-    if let Some(name) = builtin_name(specifier)
-        && builtins.contains(&name)
-    {
-        return format!("b\0{name}\0{name}\0");
-    }
-    if specifier.starts_with("node:") || is_node_builtin(builtins, specifier) {
-        return format!(
-            "e\0ERR_UNKNOWN_BUILTIN_MODULE\0{}\0",
-            missing_builtin_message(specifier)
-        );
-    }
 
     match resolve_required_file(fs, specifier, parent, None) {
         Ok(resolved) => require_target(&resolved, fs),

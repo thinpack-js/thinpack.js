@@ -134,24 +134,6 @@ var require_errors = __commonJS({
         return true;
       }
     };
-    var kInvalidReturnValueError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_INVALID_RETURN_VALUE");
-    var InvalidReturnValueError = class extends UndiciError {
-      static {
-        __name(this, "InvalidReturnValueError");
-      }
-      constructor(message) {
-        super(message);
-        this.name = "InvalidReturnValueError";
-        this.message = message || "Invalid Return Value Error";
-        this.code = "UND_ERR_INVALID_RETURN_VALUE";
-      }
-      static [Symbol.hasInstance](instance) {
-        return instance && instance[kInvalidReturnValueError] === true;
-      }
-      get [kInvalidReturnValueError]() {
-        return true;
-      }
-    };
     var kAbortError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_ABORT");
     var AbortError = class extends UndiciError {
       static {
@@ -315,40 +297,6 @@ var require_errors = __commonJS({
         return true;
       }
     };
-    var kBalancedPoolMissingUpstreamError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_BPL_MISSING_UPSTREAM");
-    var BalancedPoolMissingUpstreamError = class extends UndiciError {
-      static {
-        __name(this, "BalancedPoolMissingUpstreamError");
-      }
-      constructor(message) {
-        super(message);
-        this.name = "MissingUpstreamError";
-        this.message = message || "No upstream has been added to the BalancedPool";
-        this.code = "UND_ERR_BPL_MISSING_UPSTREAM";
-      }
-      static [Symbol.hasInstance](instance) {
-        return instance && instance[kBalancedPoolMissingUpstreamError] === true;
-      }
-      get [kBalancedPoolMissingUpstreamError]() {
-        return true;
-      }
-    };
-    var kWebAssemblyNotSupportedError = /* @__PURE__ */ Symbol.for("undici.error.ERR_WEBASSEMBLY_NOT_SUPPORTED");
-    var WebAssemblyNotSupportedError = class extends Error {
-      static {
-        __name(this, "WebAssemblyNotSupportedError");
-      }
-      constructor(message) {
-        super(message || "WebAssembly is not supported in this environment, but is required for HTTP/1 parsing");
-        this.code = "ERR_WEBASSEMBLY_NOT_SUPPORTED";
-      }
-      static [Symbol.hasInstance](instance) {
-        return instance && instance[kWebAssemblyNotSupportedError] === true;
-      }
-      get [kWebAssemblyNotSupportedError]() {
-        return true;
-      }
-    };
     var kHTTPParserError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_HTTP_PARSER");
     var HTTPParserError = class extends Error {
       static {
@@ -385,105 +333,6 @@ var require_errors = __commonJS({
         return true;
       }
     };
-    var kRequestRetryError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_REQ_RETRY");
-    var RequestRetryError = class extends UndiciError {
-      static {
-        __name(this, "RequestRetryError");
-      }
-      constructor(message, code, { headers, data }) {
-        super(message);
-        this.name = "RequestRetryError";
-        this.message = message || "Request retry error";
-        this.code = "UND_ERR_REQ_RETRY";
-        this.statusCode = code;
-        this.data = data;
-        this.headers = headers;
-      }
-      static [Symbol.hasInstance](instance) {
-        return instance && instance[kRequestRetryError] === true;
-      }
-      get [kRequestRetryError]() {
-        return true;
-      }
-    };
-    var kResponseError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_RESPONSE");
-    var ResponseError = class extends UndiciError {
-      static {
-        __name(this, "ResponseError");
-      }
-      constructor(message, code, { headers, body, bodyTruncated = false }) {
-        super(message);
-        this.name = "ResponseError";
-        this.message = message || "Response error";
-        this.code = "UND_ERR_RESPONSE";
-        this.statusCode = code;
-        this.body = body;
-        this.bodyTruncated = bodyTruncated;
-        this.headers = headers;
-      }
-      static [Symbol.hasInstance](instance) {
-        return instance && instance[kResponseError] === true;
-      }
-      get [kResponseError]() {
-        return true;
-      }
-    };
-    var kSecureProxyConnectionError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_PRX_TLS");
-    var SecureProxyConnectionError = class extends UndiciError {
-      static {
-        __name(this, "SecureProxyConnectionError");
-      }
-      constructor(cause, message, options = {}) {
-        super(message, { cause, ...options });
-        this.name = "SecureProxyConnectionError";
-        this.message = message || "Secure Proxy Connection failed";
-        this.code = "UND_ERR_PRX_TLS";
-        this.cause = cause;
-      }
-      static [Symbol.hasInstance](instance) {
-        return instance && instance[kSecureProxyConnectionError] === true;
-      }
-      get [kSecureProxyConnectionError]() {
-        return true;
-      }
-    };
-    var kProxyConnectionError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_PRX_CONN");
-    var ProxyConnectionError = class extends UndiciError {
-      static {
-        __name(this, "ProxyConnectionError");
-      }
-      constructor(cause, message, options = {}) {
-        super(message, { cause, ...options });
-        this.name = "ProxyConnectionError";
-        this.message = message || "Proxy Connection failed";
-        this.code = "UND_ERR_PRX_CONN";
-        this.cause = cause;
-      }
-      static [Symbol.hasInstance](instance) {
-        return instance && instance[kProxyConnectionError] === true;
-      }
-      get [kProxyConnectionError]() {
-        return true;
-      }
-    };
-    var kMaxRedirectsError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_REDIRECT_MAX");
-    var MaxRedirectsError = class extends UndiciError {
-      static {
-        __name(this, "MaxRedirectsError");
-      }
-      constructor(message) {
-        super(message);
-        this.name = "MaxRedirectsError";
-        this.message = message || "max redirects";
-        this.code = "UND_ERR_REDIRECT_MAX";
-      }
-      static [Symbol.hasInstance](instance) {
-        return instance && instance[kMaxRedirectsError] === true;
-      }
-      get [kMaxRedirectsError]() {
-        return true;
-      }
-    };
     var kMaxOriginsReachedError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_MAX_ORIGINS_REACHED");
     var MaxOriginsReachedError = class extends UndiciError {
       static {
@@ -500,17 +349,6 @@ var require_errors = __commonJS({
       }
       get [kMaxOriginsReachedError]() {
         return true;
-      }
-    };
-    var Socks5ProxyError = class extends UndiciError {
-      static {
-        __name(this, "Socks5ProxyError");
-      }
-      constructor(message, code) {
-        super(message);
-        this.name = "Socks5ProxyError";
-        this.message = message || "SOCKS5 proxy error";
-        this.code = code || "UND_ERR_SOCKS5";
       }
     };
     var kMessageSizeExceededError = /* @__PURE__ */ Symbol.for("undici.error.UND_ERR_WS_MESSAGE_SIZE_EXCEEDED");
@@ -532,17 +370,13 @@ var require_errors = __commonJS({
       }
     };
     module2.exports = {
-      AbortError,
-      WebAssemblyNotSupportedError,
       HTTPParserError,
-      UndiciError,
       HeadersTimeoutError,
       HeadersOverflowError,
       BodyTimeoutError,
       RequestContentLengthMismatchError,
       ConnectTimeoutError,
       InvalidArgumentError,
-      InvalidReturnValueError,
       RequestAbortedError,
       ClientDestroyedError,
       ClientClosedError,
@@ -550,15 +384,8 @@ var require_errors = __commonJS({
       SocketError,
       NotSupportedError,
       ResponseContentLengthMismatchError,
-      BalancedPoolMissingUpstreamError,
       ResponseExceededMaxSizeError,
-      RequestRetryError,
-      ResponseError,
-      SecureProxyConnectionError,
-      ProxyConnectionError,
       MaxOriginsReachedError,
-      MaxRedirectsError,
-      Socks5ProxyError,
       MessageSizeExceededError
     };
   }
@@ -573,8 +400,6 @@ var require_symbols = __commonJS({
       kDestroy: /* @__PURE__ */ Symbol("destroy"),
       kDispatch: /* @__PURE__ */ Symbol("dispatch"),
       kUrl: /* @__PURE__ */ Symbol("url"),
-      kRequestOrigin: /* @__PURE__ */ Symbol("request origin"),
-      kRedirectCacheControl: /* @__PURE__ */ Symbol("redirect cache control"),
       kOriginless: /* @__PURE__ */ Symbol("originless"),
       kWriting: /* @__PURE__ */ Symbol("writing"),
       kResuming: /* @__PURE__ */ Symbol("resuming"),
@@ -585,15 +410,12 @@ var require_symbols = __commonJS({
       kKeepAliveMaxTimeout: /* @__PURE__ */ Symbol("max keep alive timeout"),
       kKeepAliveTimeoutThreshold: /* @__PURE__ */ Symbol("keep alive timeout threshold"),
       kKeepAliveTimeoutValue: /* @__PURE__ */ Symbol("keep alive timeout"),
-      kKeepAlive: /* @__PURE__ */ Symbol("keep alive"),
       kHeadersTimeout: /* @__PURE__ */ Symbol("headers timeout"),
       kBodyTimeout: /* @__PURE__ */ Symbol("body timeout"),
       kServerName: /* @__PURE__ */ Symbol("server name"),
       kLocalAddress: /* @__PURE__ */ Symbol("local address"),
-      kHost: /* @__PURE__ */ Symbol("host"),
       kNoRef: /* @__PURE__ */ Symbol("no ref"),
       kBodyUsed: /* @__PURE__ */ Symbol("used"),
-      kBody: /* @__PURE__ */ Symbol("abstracted request body"),
       kRunning: /* @__PURE__ */ Symbol("running"),
       kBlocking: /* @__PURE__ */ Symbol("blocking"),
       kPending: /* @__PURE__ */ Symbol("pending"),
@@ -621,31 +443,20 @@ var require_symbols = __commonJS({
       kHostHeader: /* @__PURE__ */ Symbol("host header"),
       kConnector: /* @__PURE__ */ Symbol("connector"),
       kStrictContentLength: /* @__PURE__ */ Symbol("strict content length"),
-      kMaxRedirections: /* @__PURE__ */ Symbol("maxRedirections"),
       kMaxRequests: /* @__PURE__ */ Symbol("maxRequestsPerClient"),
-      kProxy: /* @__PURE__ */ Symbol("proxy agent options"),
       kCounter: /* @__PURE__ */ Symbol("socket request counter"),
       kMaxResponseSize: /* @__PURE__ */ Symbol("max response size"),
       kHTTP2Session: /* @__PURE__ */ Symbol("http2Session"),
       kHTTP2Options: /* @__PURE__ */ Symbol("http2 options"),
       kHTTP2SessionState: /* @__PURE__ */ Symbol("http2Session state"),
-      kRetryHandlerDefaultRetry: /* @__PURE__ */ Symbol("retry agent default retry"),
       kConstruct: /* @__PURE__ */ Symbol("constructable"),
       kListeners: /* @__PURE__ */ Symbol("listeners"),
       kHTTPContext: /* @__PURE__ */ Symbol("http context"),
       kMaxConcurrentStreams: /* @__PURE__ */ Symbol("max concurrent streams"),
       kHostAuthority: /* @__PURE__ */ Symbol("host authority"),
-      kHTTP2InitialWindowSize: /* @__PURE__ */ Symbol("http2 initial window size"),
-      kHTTP2ConnectionWindowSize: /* @__PURE__ */ Symbol("http2 connection window size"),
       kEnableConnectProtocol: /* @__PURE__ */ Symbol("http2session connect protocol"),
       kRemoteSettings: /* @__PURE__ */ Symbol("http2session remote settings"),
       kHTTP2Stream: /* @__PURE__ */ Symbol("http2session client stream"),
-      kPingInterval: /* @__PURE__ */ Symbol("ping interval"),
-      kUseMilo: /* @__PURE__ */ Symbol("use milo"),
-      kNoProxyAgent: /* @__PURE__ */ Symbol("no proxy agent"),
-      kHttpProxyAgent: /* @__PURE__ */ Symbol("http proxy agent"),
-      kHttpsProxyAgent: /* @__PURE__ */ Symbol("https proxy agent"),
-      kSocks5ProxyAgent: /* @__PURE__ */ Symbol("socks5 proxy agent")
     };
   }
 });
@@ -828,7 +639,6 @@ var require_constants = __commonJS({
 var require_dispatcher_base = __commonJS({
   "lib/dispatcher/dispatcher-base.js"(exports2, module2) {
     "use strict";
-    var buffer = require("node:buffer");
     var Dispatcher2 = require_dispatcher();
     var {
       ClientDestroyedError,
@@ -840,7 +650,6 @@ var require_dispatcher_base = __commonJS({
     var kOnDestroyed = /* @__PURE__ */ Symbol("onDestroyed");
     var kOnClosed = /* @__PURE__ */ Symbol("onClosed");
     var kWebSocketOptions = /* @__PURE__ */ Symbol("webSocketOptions");
-    var kEventSourceOptions = /* @__PURE__ */ Symbol("eventSourceOptions");
     var DispatcherBase = class extends Dispatcher2 {
       static {
         __name(this, "DispatcherBase");
@@ -859,7 +668,6 @@ var require_dispatcher_base = __commonJS({
       constructor(opts) {
         super();
         this[kWebSocketOptions] = opts?.webSocket ?? {};
-        this[kEventSourceOptions] = opts?.eventSource ?? {};
       }
       /**
        * @returns {import('../../types/client').Client.WebSocketOptions}
@@ -868,14 +676,6 @@ var require_dispatcher_base = __commonJS({
         return {
           maxFragments: this[kWebSocketOptions].maxFragments ?? defaultWebSocketMaxFragments,
           maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? defaultWebSocketMaxPayloadSize
-        };
-      }
-      /**
-       * @returns {import('../../types/client').Client.EventSourceOptions}
-       */
-      get eventSourceOptions() {
-        return {
-          maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
         };
       }
       /** @returns {boolean} */
@@ -1534,20 +1334,6 @@ var require_timers = __commonJS({
     };
     module2.exports = {
       /**
-       * The setTimeout() method sets a timer which executes a function once the
-       * timer expires.
-       * @param {Function} callback A function to be executed after the timer
-       * expires.
-       * @param {number} delay The time, in milliseconds that the timer should
-       * wait before the specified function or code is executed.
-       * @param {*} [arg] An optional argument to be passed to the callback function
-       * when the timer expires.
-       * @returns {NodeJS.Timeout|FastTimer}
-       */
-      setTimeout(callback, delay, arg) {
-        return delay <= RESOLUTION_MS ? setTimeout(callback, delay, arg) : new FastTimer(callback, delay, arg);
-      },
-      /**
        * The clearTimeout method cancels an instantiated Timer previously created
        * by calling setTimeout.
        *
@@ -1584,43 +1370,10 @@ var require_timers = __commonJS({
         timeout.clear();
       },
       /**
-       * The now method returns the value of the internal fast timer clock.
-       *
-       * @returns {number}
-       */
-      now() {
-        return fastNow;
-      },
-      /**
-       * Trigger the onTick function to process the fastTimers array.
-       * Exported for testing purposes only.
-       * Marking as deprecated to discourage any use outside of testing.
-       * @deprecated
-       * @param {number} [delay=0] The delay in milliseconds to add to the now value.
-       */
-      tick(delay = 0) {
-        fastNow += delay - RESOLUTION_MS + 1;
-        onTick();
-        onTick();
-      },
-      /**
-       * Reset FastTimers.
-       * Exported for testing purposes only.
-       * Marking as deprecated to discourage any use outside of testing.
-       * @deprecated
-       */
-      reset() {
-        fastNow = 0;
-        fastTimers.length = 0;
-        clearTimeout(fastNowTimeout);
-        fastNowTimeout = null;
-      },
-      /**
        * Exporting for testing purposes only.
        * Marking as deprecated to discourage any use outside of testing.
        * @deprecated
        */
-      kFastTimer
     };
   }
 });
@@ -1767,7 +1520,6 @@ var require_tree = __commonJS({
       tree.insert(key, key);
     }
     module2.exports = {
-      TernarySearchTree,
       tree
     };
   }
@@ -1778,7 +1530,7 @@ var require_util = __commonJS({
   "lib/core/util.js"(exports2, module2) {
     "use strict";
     var assert = require("node:assert");
-    var { kDestroyed, kBodyUsed, kListeners, kBody } = require_symbols();
+    var { kDestroyed, kBodyUsed, kListeners } = require_symbols();
     var { IncomingMessage } = require("node:http");
     var stream = require("node:stream");
     var net = require("node:net");
@@ -1788,48 +1540,9 @@ var require_util = __commonJS({
     var { InvalidArgumentError, ConnectTimeoutError } = require_errors();
     var { headerNameLowerCasedRecord } = require_constants();
     var { tree } = require_tree();
-    var BodyAsyncIterable = class {
-      static {
-        __name(this, "BodyAsyncIterable");
-      }
-      constructor(body) {
-        this[kBody] = body;
-        this[kBodyUsed] = false;
-      }
-      async *[Symbol.asyncIterator]() {
-        assert(!this[kBodyUsed], "disturbed");
-        this[kBodyUsed] = true;
-        yield* this[kBody];
-      }
-    };
     function noop() {
     }
     __name(noop, "noop");
-    function wrapRequestBody(body) {
-      if (isStream(body)) {
-        if (bodyLength(body) === 0) {
-          body.on("data", function() {
-            assert(false);
-          });
-        }
-        if (typeof body.readableDidRead !== "boolean") {
-          body[kBodyUsed] = false;
-          EE.prototype.on.call(body, "data", function() {
-            this[kBodyUsed] = true;
-          });
-        }
-        return body;
-      } else if (body && typeof body.pipeTo === "function") {
-        return new BodyAsyncIterable(body);
-      } else if (body && isFormDataLike(body)) {
-        return body;
-      } else if (body && typeof body !== "string" && !ArrayBuffer.isView(body) && isIterable(body)) {
-        return new BodyAsyncIterable(body);
-      } else {
-        return body;
-      }
-    }
-    __name(wrapRequestBody, "wrapRequestBody");
     function isStream(obj) {
       return obj && typeof obj === "object" && typeof obj.pipe === "function" && typeof obj.on === "function";
     }
@@ -2058,59 +1771,6 @@ var require_util = __commonJS({
       return obj;
     }
     __name(parseHeaders, "parseHeaders");
-    function parseRawHeaders(headers) {
-      if (headers == null) {
-        return [];
-      }
-      if (!Array.isArray(headers)) {
-        const rawHeaders = [];
-        for (const [name, value] of Object.entries(headers)) {
-          if (Array.isArray(value)) {
-            for (const entry of value) {
-              rawHeaders.push(name, `${entry}`);
-            }
-          } else {
-            rawHeaders.push(name, `${value}`);
-          }
-        }
-        return rawHeaders;
-      }
-      const headersLength = headers.length;
-      const ret = new Array(headersLength);
-      let key;
-      let val;
-      for (let n = 0; n < headersLength; n += 2) {
-        key = headers[n];
-        val = headers[n + 1];
-        typeof key !== "string" && (key = key.toString());
-        typeof val !== "string" && (val = val.toString("latin1"));
-        ret[n] = key;
-        ret[n + 1] = val;
-      }
-      return ret;
-    }
-    __name(parseRawHeaders, "parseRawHeaders");
-    function toRawHeaders(headers) {
-      const rawHeaders = [];
-      for (const [name, value] of Object.entries(headers)) {
-        if (Array.isArray(value)) {
-          for (const entry of value) {
-            rawHeaders.push(Buffer.from(name, "latin1"), Buffer.from(`${entry}`, "latin1"));
-          }
-        } else {
-          rawHeaders.push(Buffer.from(name, "latin1"), Buffer.from(`${value}`, "latin1"));
-        }
-      }
-      return rawHeaders;
-    }
-    __name(toRawHeaders, "toRawHeaders");
-    function encodeRawHeaders(headers) {
-      if (!Array.isArray(headers)) {
-        throw new TypeError("expected headers to be an array");
-      }
-      return headers.map((x) => Buffer.from(x));
-    }
-    __name(encodeRawHeaders, "encodeRawHeaders");
     function isBuffer(buffer) {
       return buffer instanceof Uint8Array || Buffer.isBuffer(buffer);
     }
@@ -2181,294 +1841,9 @@ var require_util = __commonJS({
       return () => signal.removeListener("abort", listener);
     }
     __name(addAbortListener, "addAbortListener");
-    var validTokenChars = new Uint8Array([
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 0-15
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 16-31
-      0,
-      1,
-      0,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      0,
-      1,
-      1,
-      0,
-      1,
-      1,
-      0,
-      // 32-47 (!"#$%&'()*+,-./)
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 48-63 (0-9:;<=>?)
-      0,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      // 64-79 (@A-O)
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      0,
-      0,
-      1,
-      1,
-      // 80-95 (P-Z[\]^_)
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      // 96-111 (`a-o)
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      1,
-      0,
-      1,
-      0,
-      // 112-127 (p-z{|}~)
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 128-143
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 144-159
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 160-175
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 176-191
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 192-207
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 208-223
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 224-239
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0
-      // 240-255
-    ]);
-    function isTokenCharCode(c) {
-      return validTokenChars[c] === 1;
-    }
-    __name(isTokenCharCode, "isTokenCharCode");
     var tokenRegExp = /^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/;
     function isValidHTTPToken(characters) {
-      if (characters.length >= 12) return tokenRegExp.test(characters);
-      if (characters.length === 0) return false;
-      for (let i = 0; i < characters.length; i++) {
-        if (validTokenChars[characters.charCodeAt(i)] !== 1) {
-          return false;
-        }
-      }
-      return true;
+      return tokenRegExp.test(characters);
     }
     __name(isValidHTTPToken, "isValidHTTPToken");
     var headerCharRegex = /[^\t\x20-\x7e\x80-\xff]/;
@@ -2476,18 +1851,6 @@ var require_util = __commonJS({
       return !headerCharRegex.test(characters);
     }
     __name(isValidHeaderValue, "isValidHeaderValue");
-    var rangeHeaderRegex = /^bytes (\d+)-(\d+)\/(\d+|\*)?$/;
-    function parseRangeHeader(range) {
-      if (range == null || range === "") return { start: 0, end: null, size: null };
-      if (!range) return null;
-      const m = rangeHeaderRegex.exec(range);
-      return m ? {
-        start: parseInt(m[1]),
-        end: m[2] ? parseInt(m[2]) : null,
-        size: m[3] && m[3] !== "*" ? parseInt(m[3]) : null
-      } : null;
-    }
-    __name(parseRangeHeader, "parseRangeHeader");
     function addListener(obj, name, listener) {
       const listeners = obj[kListeners] ??= [];
       listeners.push([name, listener]);
@@ -2617,21 +1980,15 @@ var require_util = __commonJS({
       isDisturbed,
       isBlobLike,
       parseOrigin,
-      parseURL,
       getServerName,
       isStream,
       isIterable,
       hasSafeIterator,
       isAsyncIterable,
-      isDestroyed,
-      headerNameToString,
       bufferToLowerCasedHeaderName,
       addListener,
       removeAllListeners,
       errorRequest,
-      parseRawHeaders,
-      toRawHeaders,
-      encodeRawHeaders,
       parseHeaders,
       setHeader,
       parseKeepAliveTimeout,
@@ -2642,19 +1999,12 @@ var require_util = __commonJS({
       assertRequestHandler,
       getSocketInfo,
       isFormDataLike,
-      pathHasQueryOrFragment,
       serializePathWithQuery,
       addAbortListener,
       isValidHTTPToken,
       isValidHeaderValue,
-      isTokenCharCode,
-      parseRangeHeader,
       normalizedMethodRecordsBase,
       normalizedMethodRecords,
-      isValidPort,
-      isHttpOrHttpsPrefixed,
-      safeHTTPMethods: Object.freeze(["GET", "HEAD", "OPTIONS", "TRACE"]),
-      wrapRequestBody,
       setupConnectTimeout,
       getProtocolFromUrlString
     };
@@ -2691,7 +2041,6 @@ var require_diagnostics = __commonJS({
       ping: diagnosticsChannel.channel("undici:websocket:ping"),
       pong: diagnosticsChannel.channel("undici:websocket:pong"),
       // ProxyAgent
-      proxyConnected: diagnosticsChannel.channel("undici:proxy:connected")
     };
     var isTrackingClientEvents = false;
     function trackClientEvents(debugLog = undiciDebugLog) {
@@ -3012,11 +2361,6 @@ var require_constants2 = __commonJS({
       /** @type {const} */
       ["follow", "manual", "error"]
     );
-    var safeMethods = (
-      /** @type {const} */
-      ["GET", "HEAD", "OPTIONS", "TRACE", "QUERY"]
-    );
-    var safeMethodsSet = new Set(safeMethods);
     var requestMode = (
       /** @type {const} */
       ["navigate", "same-origin", "no-cors", "cors"]
@@ -3061,84 +2405,20 @@ var require_constants2 = __commonJS({
       ["CONNECT", "TRACE", "TRACK"]
     );
     var forbiddenMethodsSet = new Set(forbiddenMethods);
-    var subresource = (
-      /** @type {const} */
-      [
-        "audio",
-        "audioworklet",
-        "font",
-        "image",
-        "manifest",
-        "paintworklet",
-        "script",
-        "style",
-        "track",
-        "video",
-        "xslt",
-        ""
-      ]
-    );
-    var subresourceSet = new Set(subresource);
     module2.exports = {
-      subresource,
-      forbiddenMethods,
       requestBodyHeader,
       referrerPolicy,
       requestRedirect,
       requestMode,
       requestCredentials,
       requestCache,
-      redirectStatus,
-      corsSafeListedMethods,
       nullBodyStatus,
-      safeMethods,
-      badPorts,
       requestDuplex,
-      subresourceSet,
       badPortsSet,
       redirectStatusSet,
       corsSafeListedMethodsSet,
-      safeMethodsSet,
       forbiddenMethodsSet,
       referrerPolicyTokens: referrerPolicyTokensSet
-    };
-  }
-});
-
-// lib/web/fetch/global.js
-var require_global = __commonJS({
-  "lib/web/fetch/global.js"(exports2, module2) {
-    "use strict";
-    var globalOrigin = /* @__PURE__ */ Symbol.for("undici.globalOrigin.1");
-    function getGlobalOrigin() {
-      return globalThis[globalOrigin];
-    }
-    __name(getGlobalOrigin, "getGlobalOrigin");
-    function setGlobalOrigin(newOrigin) {
-      if (newOrigin === void 0) {
-        Object.defineProperty(globalThis, globalOrigin, {
-          value: void 0,
-          writable: true,
-          enumerable: false,
-          configurable: false
-        });
-        return;
-      }
-      const parsedURL = new URL(newOrigin);
-      if (parsedURL.protocol !== "http:" && parsedURL.protocol !== "https:") {
-        throw new TypeError(`Only http & https urls are allowed, received ${parsedURL.protocol}`);
-      }
-      Object.defineProperty(globalThis, globalOrigin, {
-        value: parsedURL,
-        writable: true,
-        enumerable: false,
-        configurable: false
-      });
-    }
-    __name(setGlobalOrigin, "setGlobalOrigin");
-    module2.exports = {
-      getGlobalOrigin,
-      setGlobalOrigin
     };
   }
 });
@@ -3283,7 +2563,6 @@ var require_infra = __commonJS({
       collectASequenceOfCodePoints,
       collectASequenceOfCodePointsFast,
       forgivingBase64,
-      isASCIIWhitespace,
       isomorphicDecode,
       isomorphicEncode,
       parseJSONFromBytes,
@@ -3534,52 +2813,13 @@ var require_data_url = __commonJS({
       return removeChars(str, leading, trailing, isHTTPWhiteSpace);
     }
     __name(removeHTTPWhitespace, "removeHTTPWhitespace");
-    function minimizeSupportedMimeType(mimeType) {
-      switch (mimeType.essence) {
-        case "application/ecmascript":
-        case "application/javascript":
-        case "application/x-ecmascript":
-        case "application/x-javascript":
-        case "text/ecmascript":
-        case "text/javascript":
-        case "text/javascript1.0":
-        case "text/javascript1.1":
-        case "text/javascript1.2":
-        case "text/javascript1.3":
-        case "text/javascript1.4":
-        case "text/javascript1.5":
-        case "text/jscript":
-        case "text/livescript":
-        case "text/x-ecmascript":
-        case "text/x-javascript":
-          return "text/javascript";
-        case "application/json":
-        case "text/json":
-          return "application/json";
-        case "image/svg+xml":
-          return "image/svg+xml";
-        case "text/xml":
-        case "application/xml":
-          return "application/xml";
-      }
-      if (mimeType.subtype.endsWith("+json")) {
-        return "application/json";
-      }
-      if (mimeType.subtype.endsWith("+xml")) {
-        return "application/xml";
-      }
-      return "";
-    }
-    __name(minimizeSupportedMimeType, "minimizeSupportedMimeType");
     module2.exports = {
       dataURLProcessor,
       URLSerializer,
-      stringPercentDecode,
       parseMIMEType,
       collectAnHTTPQuotedString,
       serializeAMimeType,
       removeHTTPWhitespace,
-      minimizeSupportedMimeType,
       HTTP_TOKEN_CODEPOINTS
     };
   }
@@ -3639,12 +2879,6 @@ var require_webidl = __commonJS({
         });
       }
     };
-    webidl.illegalConstructor = function() {
-      throw webidl.errors.exception({
-        header: "TypeError",
-        message: "Illegal constructor"
-      });
-    };
     webidl.util.MakeTypeAssertion = function(I) {
       return (O) => FunctionPrototypeSymbolHasInstance(I, O);
     };
@@ -3703,44 +2937,13 @@ var require_webidl = __commonJS({
     };
     webidl.util.markAsUncloneable = markAsUncloneable;
     webidl.util.ConvertToInt = function(V, bitLength, signedness, flags) {
-      let upperBound;
-      let lowerBound;
-      if (bitLength === 64) {
-        upperBound = Math.pow(2, 53) - 1;
-        if (signedness === "unsigned") {
-          lowerBound = 0;
-        } else {
-          lowerBound = Math.pow(-2, 53) + 1;
-        }
-      } else if (signedness === "unsigned") {
-        lowerBound = 0;
-        upperBound = Math.pow(2, bitLength) - 1;
-      } else {
-        lowerBound = -Math.pow(2, bitLength - 1);
-        upperBound = Math.pow(2, bitLength - 1) - 1;
-      }
+      let upperBound = Math.pow(2, bitLength) - 1;
       let x = Number(V);
       if (x === 0) {
         x = 0;
       }
-      if (webidl.util.HasFlag(flags, webidl.attributes.EnforceRange)) {
-        if (Number.isNaN(x) || x === Number.POSITIVE_INFINITY || x === Number.NEGATIVE_INFINITY) {
-          throw webidl.errors.exception({
-            header: "Integer conversion",
-            message: `Could not convert ${webidl.util.Stringify(V)} to an integer.`
-          });
-        }
-        x = webidl.util.IntegerPart(x);
-        if (x < lowerBound || x > upperBound) {
-          throw webidl.errors.exception({
-            header: "Integer conversion",
-            message: `Value must be between ${lowerBound}-${upperBound}, got ${x}.`
-          });
-        }
-        return x;
-      }
       if (!Number.isNaN(x) && webidl.util.HasFlag(flags, webidl.attributes.Clamp)) {
-        x = Math.min(Math.max(x, lowerBound), upperBound);
+        x = Math.min(Math.max(x, 0), upperBound);
         if (Math.floor(x) % 2 === 0) {
           x = Math.floor(x);
         } else {
@@ -3752,11 +2955,7 @@ var require_webidl = __commonJS({
         return 0;
       }
       x = webidl.util.IntegerPart(x);
-      x = x % Math.pow(2, bitLength);
-      if (signedness === "signed" && x >= Math.pow(2, bitLength - 1)) {
-        return x - Math.pow(2, bitLength);
-      }
-      return x;
+      return x % Math.pow(2, bitLength);
     };
     webidl.util.IntegerPart = function(n) {
       const r = Math.floor(Math.abs(n));
@@ -3779,18 +2978,6 @@ var require_webidl = __commonJS({
         default:
           return `${V}`;
       }
-    };
-    webidl.util.IsResizableArrayBuffer = function(V) {
-      if (types.isArrayBuffer(V)) {
-        return V.resizable;
-      }
-      if (types.isSharedArrayBuffer(V)) {
-        return V.growable;
-      }
-      throw webidl.errors.exception({
-        header: "IsResizableArrayBuffer",
-        message: `"${webidl.util.Stringify(V)}" is not an array buffer.`
-      });
     };
     webidl.util.HasFlag = function(flags, attributes) {
       return typeof flags === "number" && (flags & attributes) === attributes;
@@ -3945,10 +3132,7 @@ var require_webidl = __commonJS({
       bytes.set(view);
       return bytes;
     };
-    webidl.converters.DOMString = function(V, prefix, argument, flags) {
-      if (V === null && webidl.util.HasFlag(flags, webidl.attributes.LegacyNullToEmptyString)) {
-        return "";
-      }
+    webidl.converters.DOMString = function(V, prefix, argument) {
       if (typeof V === "symbol") {
         throw webidl.errors.exception({
           header: prefix,
@@ -3987,14 +3171,6 @@ var require_webidl = __commonJS({
     webidl.converters.any = function(V) {
       return V;
     };
-    webidl.converters["long long"] = function(V, prefix, argument) {
-      const x = webidl.util.ConvertToInt(V, 64, "signed", 0, prefix, argument);
-      return x;
-    };
-    webidl.converters["unsigned long long"] = function(V, prefix, argument) {
-      const x = webidl.util.ConvertToInt(V, 64, "unsigned", 0, prefix, argument);
-      return x;
-    };
     webidl.converters["unsigned long"] = function(V, prefix, argument) {
       const x = webidl.util.ConvertToInt(V, 32, "unsigned", 0, prefix, argument);
       return x;
@@ -4002,141 +3178,6 @@ var require_webidl = __commonJS({
     webidl.converters["unsigned short"] = function(V, prefix, argument, flags) {
       const x = webidl.util.ConvertToInt(V, 16, "unsigned", flags, prefix, argument);
       return x;
-    };
-    webidl.converters.ArrayBuffer = function(V, prefix, argument, flags) {
-      if (webidl.util.Type(V) !== OBJECT || !types.isArrayBuffer(V)) {
-        throw webidl.errors.conversionFailed({
-          prefix,
-          argument: `${argument} ("${webidl.util.Stringify(V)}")`,
-          types: ["ArrayBuffer"]
-        });
-      }
-      if (!webidl.util.HasFlag(flags, webidl.attributes.AllowResizable) && webidl.util.IsResizableArrayBuffer(V)) {
-        throw webidl.errors.exception({
-          header: prefix,
-          message: `${argument} cannot be a resizable ArrayBuffer.`
-        });
-      }
-      return V;
-    };
-    webidl.converters.SharedArrayBuffer = function(V, prefix, argument, flags) {
-      if (webidl.util.Type(V) !== OBJECT || !types.isSharedArrayBuffer(V)) {
-        throw webidl.errors.conversionFailed({
-          prefix,
-          argument: `${argument} ("${webidl.util.Stringify(V)}")`,
-          types: ["SharedArrayBuffer"]
-        });
-      }
-      if (!webidl.util.HasFlag(flags, webidl.attributes.AllowResizable) && webidl.util.IsResizableArrayBuffer(V)) {
-        throw webidl.errors.exception({
-          header: prefix,
-          message: `${argument} cannot be a resizable SharedArrayBuffer.`
-        });
-      }
-      return V;
-    };
-    webidl.converters.TypedArray = function(V, T, prefix, argument, flags) {
-      if (webidl.util.Type(V) !== OBJECT || !types.isTypedArray(V) || V.constructor.name !== T.name) {
-        throw webidl.errors.conversionFailed({
-          prefix,
-          argument: `${argument} ("${webidl.util.Stringify(V)}")`,
-          types: [T.name]
-        });
-      }
-      if (!webidl.util.HasFlag(flags, webidl.attributes.AllowShared) && types.isSharedArrayBuffer(V.buffer)) {
-        throw webidl.errors.exception({
-          header: prefix,
-          message: `${argument} cannot be a view on a shared array buffer.`
-        });
-      }
-      if (!webidl.util.HasFlag(flags, webidl.attributes.AllowResizable) && webidl.util.IsResizableArrayBuffer(V.buffer)) {
-        throw webidl.errors.exception({
-          header: prefix,
-          message: `${argument} cannot be a view on a resizable array buffer.`
-        });
-      }
-      return V;
-    };
-    webidl.converters.DataView = function(V, prefix, argument, flags) {
-      if (webidl.util.Type(V) !== OBJECT || !types.isDataView(V)) {
-        throw webidl.errors.conversionFailed({
-          prefix,
-          argument: `${argument} ("${webidl.util.Stringify(V)}")`,
-          types: ["DataView"]
-        });
-      }
-      if (!webidl.util.HasFlag(flags, webidl.attributes.AllowShared) && types.isSharedArrayBuffer(V.buffer)) {
-        throw webidl.errors.exception({
-          header: prefix,
-          message: `${argument} cannot be a view on a shared array buffer.`
-        });
-      }
-      if (!webidl.util.HasFlag(flags, webidl.attributes.AllowResizable) && webidl.util.IsResizableArrayBuffer(V.buffer)) {
-        throw webidl.errors.exception({
-          header: prefix,
-          message: `${argument} cannot be a view on a resizable array buffer.`
-        });
-      }
-      return V;
-    };
-    webidl.converters.ArrayBufferView = function(V, prefix, argument, flags) {
-      if (webidl.util.Type(V) !== OBJECT || !types.isArrayBufferView(V)) {
-        throw webidl.errors.conversionFailed({
-          prefix,
-          argument: `${argument} ("${webidl.util.Stringify(V)}")`,
-          types: ["ArrayBufferView"]
-        });
-      }
-      if (!webidl.util.HasFlag(flags, webidl.attributes.AllowShared) && types.isSharedArrayBuffer(V.buffer)) {
-        throw webidl.errors.exception({
-          header: prefix,
-          message: `${argument} cannot be a view on a shared array buffer.`
-        });
-      }
-      if (!webidl.util.HasFlag(flags, webidl.attributes.AllowResizable) && webidl.util.IsResizableArrayBuffer(V.buffer)) {
-        throw webidl.errors.exception({
-          header: prefix,
-          message: `${argument} cannot be a view on a resizable array buffer.`
-        });
-      }
-      return V;
-    };
-    webidl.converters.BufferSource = function(V, prefix, argument, flags) {
-      if (types.isArrayBuffer(V)) {
-        return webidl.converters.ArrayBuffer(V, prefix, argument, flags);
-      }
-      if (types.isArrayBufferView(V)) {
-        flags &= ~webidl.attributes.AllowShared;
-        return webidl.converters.ArrayBufferView(V, prefix, argument, flags);
-      }
-      if (types.isSharedArrayBuffer(V)) {
-        throw webidl.errors.exception({
-          header: prefix,
-          message: `${argument} cannot be a SharedArrayBuffer.`
-        });
-      }
-      throw webidl.errors.conversionFailed({
-        prefix,
-        argument: `${argument} ("${webidl.util.Stringify(V)}")`,
-        types: ["ArrayBuffer", "ArrayBufferView"]
-      });
-    };
-    webidl.converters.AllowSharedBufferSource = function(V, prefix, argument, flags) {
-      if (types.isArrayBuffer(V)) {
-        return webidl.converters.ArrayBuffer(V, prefix, argument, flags);
-      }
-      if (types.isSharedArrayBuffer(V)) {
-        return webidl.converters.SharedArrayBuffer(V, prefix, argument, flags);
-      }
-      if (types.isArrayBufferView(V)) {
-        flags |= webidl.attributes.AllowShared;
-        return webidl.converters.ArrayBufferView(V, prefix, argument, flags);
-      }
-      throw webidl.errors.conversionFailed({
-        prefix,
-        argument: `${argument} ("${webidl.util.Stringify(V)}")`,
-        types: ["ArrayBuffer", "SharedArrayBuffer", "ArrayBufferView"]
-      });
     };
     webidl.converters["sequence<ByteString>"] = webidl.sequenceConverter(
       webidl.converters.ByteString
@@ -4164,11 +3205,7 @@ var require_webidl = __commonJS({
       };
     };
     webidl.attributes = {
-      Clamp: 1 << 0,
-      EnforceRange: 1 << 1,
-      AllowShared: 1 << 2,
-      AllowResizable: 1 << 3,
-      LegacyNullToEmptyString: 1 << 4
+      Clamp: 1
     };
     module2.exports = {
       webidl
@@ -4183,10 +3220,9 @@ var require_util2 = __commonJS({
     var { Transform } = require("node:stream");
     var zlib = require("node:zlib");
     var { redirectStatusSet, referrerPolicyTokens, badPortsSet } = require_constants2();
-    var { getGlobalOrigin } = require_global();
     var { collectAnHTTPQuotedString, parseMIMEType } = require_data_url();
     var { performance: performance2 } = require("node:perf_hooks");
-    var { isValidHTTPToken, normalizedMethodRecordsBase } = require_util();
+    var { isValidHTTPToken } = require_util();
     var assert = require("node:assert");
     var { isUint8Array } = require("node:util/types");
     var { webidl } = require_webidl();
@@ -4284,18 +3320,6 @@ var require_util2 = __commonJS({
       }
     }
     __name(setRequestReferrerPolicyOnRedirect, "setRequestReferrerPolicyOnRedirect");
-    function crossOriginResourcePolicyCheck() {
-      return "allowed";
-    }
-    __name(crossOriginResourcePolicyCheck, "crossOriginResourcePolicyCheck");
-    function corsCheck() {
-      return "success";
-    }
-    __name(corsCheck, "corsCheck");
-    function TAOCheck() {
-      return "success";
-    }
-    __name(TAOCheck, "TAOCheck");
     function appendFetchMetadata(httpRequest) {
       if (!isURLPotentiallyTrustworthy(requestCurrentURL(httpRequest))) {
         return;
@@ -4305,36 +3329,6 @@ var require_util2 = __commonJS({
       httpRequest.headersList.set("sec-fetch-mode", header, true);
     }
     __name(appendFetchMetadata, "appendFetchMetadata");
-    function appendRequestOriginHeader(request) {
-      let serializedOrigin = request.origin;
-      if (serializedOrigin === "client" || serializedOrigin === void 0) {
-        return;
-      }
-      if (request.responseTainting === "cors" || request.mode === "websocket") {
-        request.headersList.append("origin", serializedOrigin, true);
-      } else if (request.method !== "GET" && request.method !== "HEAD") {
-        switch (request.referrerPolicy) {
-          case "no-referrer":
-            serializedOrigin = null;
-            break;
-          case "no-referrer-when-downgrade":
-          case "strict-origin":
-          case "strict-origin-when-cross-origin":
-            if (request.origin && urlHasHttpsScheme(request.origin) && !urlHasHttpsScheme(requestCurrentURL(request))) {
-              serializedOrigin = null;
-            }
-            break;
-          case "same-origin":
-            if (!sameOrigin(request, requestCurrentURL(request))) {
-              serializedOrigin = null;
-            }
-            break;
-          default:
-        }
-        request.headersList.append("origin", serializedOrigin, true);
-      }
-    }
-    __name(appendRequestOriginHeader, "appendRequestOriginHeader");
     function coarsenTime(timestamp, crossOriginIsolatedCapability) {
       return timestamp;
     }
@@ -4386,22 +3380,12 @@ var require_util2 = __commonJS({
       };
     }
     __name(makePolicyContainer, "makePolicyContainer");
-    function clonePolicyContainer(policyContainer) {
-      return {
-        referrerPolicy: policyContainer.referrerPolicy
-      };
-    }
-    __name(clonePolicyContainer, "clonePolicyContainer");
     function determineRequestsReferrer(request) {
       const policy = request.referrerPolicy;
       assert(policy);
       let referrerSource = null;
       if (request.referrer === "client") {
-        const globalOrigin = getGlobalOrigin();
-        if (!globalOrigin || globalOrigin.origin === "null") {
-          return "no-referrer";
-        }
-        referrerSource = new URL(globalOrigin);
+        return "no-referrer";
       } else if (webidl.is.URL(request.referrer)) {
         referrerSource = request.referrer;
       }
@@ -4520,9 +3504,6 @@ var require_util2 = __commonJS({
       return isOriginPotentiallyTrustworthy(url.origin);
     }
     __name(isURLPotentiallyTrustworthy, "isURLPotentiallyTrustworthy");
-    function tryUpgradeRequestToAPotentiallyTrustworthyURL(request) {
-    }
-    __name(tryUpgradeRequestToAPotentiallyTrustworthyURL, "tryUpgradeRequestToAPotentiallyTrustworthyURL");
     function sameOrigin(A, B) {
       if (A.origin === B.origin && A.origin === "null") {
         return true;
@@ -4541,10 +3522,6 @@ var require_util2 = __commonJS({
       return fetchParams.controller.state === "aborted" || fetchParams.controller.state === "terminated";
     }
     __name(isCancelled, "isCancelled");
-    function normalizeMethod(method) {
-      return normalizedMethodRecordsBase[method.toLowerCase()] ?? method;
-    }
-    __name(normalizeMethod, "normalizeMethod");
     var esIteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
     function createIterator(name, kInternalIterator, keyIndex = 0, valueIndex = 1) {
       class FastIterableIterator {
@@ -4924,29 +3901,17 @@ var require_util2 = __commonJS({
       return gettingDecodingSplitting(value);
     }
     __name(getDecodeSplit, "getDecodeSplit");
-    function hasAuthenticationEntry(request) {
-      return false;
-    }
-    __name(hasAuthenticationEntry, "hasAuthenticationEntry");
     function includesCredentials(url) {
       return !!(url.username || url.password);
     }
     __name(includesCredentials, "includesCredentials");
-    function isTraversableNavigable(navigable) {
-      return navigable != null && navigable !== "client" && navigable !== "no-traversable";
-    }
-    __name(isTraversableNavigable, "isTraversableNavigable");
     var EnvironmentSettingsObjectBase = class {
       static {
         __name(this, "EnvironmentSettingsObjectBase");
       }
       get baseUrl() {
-        return getGlobalOrigin();
+        return void 0;
       }
-      get origin() {
-        return this.baseUrl?.origin;
-      }
-      policyContainer = makePolicyContainer();
     };
     var EnvironmentSettingsObject = class {
       static {
@@ -4958,131 +3923,35 @@ var require_util2 = __commonJS({
     module2.exports = {
       isAborted,
       isCancelled,
-      isValidEncodedURL,
-      tryUpgradeRequestToAPotentiallyTrustworthyURL,
       clampAndCoarsenConnectionTimingInfo,
       coarsenedSharedCurrentTime,
       determineRequestsReferrer,
       makePolicyContainer,
-      clonePolicyContainer,
       appendFetchMetadata,
-      appendRequestOriginHeader,
-      TAOCheck,
-      corsCheck,
-      crossOriginResourcePolicyCheck,
       createOpaqueTimingInfo,
       setRequestReferrerPolicyOnRedirect,
       isValidHTTPToken,
       requestBadPort,
       requestCurrentURL,
-      responseURL,
       responseLocationURL,
-      isURLPotentiallyTrustworthy,
       isValidReasonPhrase,
       sameOrigin,
-      normalizeMethod,
       iteratorMixin,
-      createIterator,
       isValidHeaderName,
       isValidHeaderValue,
       isErrorLike,
       fullyReadBody,
       readableStreamClose,
-      urlIsLocal,
       urlHasHttpsScheme,
       urlIsHttpHttpsScheme,
-      readAllBytes,
       simpleRangeHeaderValue,
       buildContentRange,
       createInflate,
       extractMimeType,
       getDecodeSplit,
       environmentSettingsObject,
-      isOriginIPPotentiallyTrustworthy,
-      hasAuthenticationEntry,
       includesCredentials,
-      isTraversableNavigable
     };
-  }
-});
-
-// lib/util/runtime-features.js
-var require_runtime_features = __commonJS({
-  "lib/util/runtime-features.js"(exports2, module2) {
-    "use strict";
-    var lazyLoaders = {
-      __proto__: null,
-      "node:crypto": /* @__PURE__ */ __name(() => require("node:crypto"), "node:crypto"),
-      "node:sqlite": /* @__PURE__ */ __name(() => require("node:sqlite"), "node:sqlite")
-    };
-    function detectRuntimeFeatureByNodeModule(moduleName) {
-      try {
-        lazyLoaders[moduleName]();
-        return true;
-      } catch (err) {
-        if (err.code !== "ERR_UNKNOWN_BUILTIN_MODULE" && err.code !== "ERR_NO_CRYPTO") {
-          throw err;
-        }
-        return false;
-      }
-    }
-    __name(detectRuntimeFeatureByNodeModule, "detectRuntimeFeatureByNodeModule");
-    var runtimeFeaturesAsNodeModule = (
-      /** @type {const} */
-      ["crypto", "sqlite"]
-    );
-    function detectRuntimeFeature(feature) {
-      if (runtimeFeaturesAsNodeModule.includes(
-        /** @type {RuntimeFeatureByNodeModule} */
-        feature
-      )) {
-        return detectRuntimeFeatureByNodeModule(`node:${feature}`);
-      }
-      throw new TypeError(`unknown feature: ${feature}`);
-    }
-    __name(detectRuntimeFeature, "detectRuntimeFeature");
-    var RuntimeFeatures = class {
-      static {
-        __name(this, "RuntimeFeatures");
-      }
-      /** @type {Map<Feature, boolean>} */
-      #map = /* @__PURE__ */ new Map();
-      /**
-       * Clears all cached feature detections.
-       */
-      clear() {
-        this.#map.clear();
-      }
-      /**
-       * @param {Feature} feature
-       * @returns {boolean}
-       */
-      has(feature) {
-        return this.#map.get(feature) ?? this.#detectRuntimeFeature(feature);
-      }
-      /**
-       * @param {Feature} feature
-       * @param {boolean} value
-       */
-      set(feature, value) {
-        if (runtimeFeaturesAsNodeModule.includes(feature) === false) {
-          throw new TypeError(`unknown feature: ${feature}`);
-        }
-        this.#map.set(feature, value);
-      }
-      /**
-       * @param {Feature} feature
-       * @returns {boolean}
-       */
-      #detectRuntimeFeature(feature) {
-        const result = detectRuntimeFeature(feature);
-        this.#map.set(feature, result);
-        return result;
-      }
-    };
-    var instance = new RuntimeFeatures();
-    module2.exports.runtimeFeatures = instance;
-    module2.exports.default = instance;
   }
 });
 
@@ -5094,8 +3963,7 @@ var require_formdata = __commonJS({
     var { kEnumerableProperty } = require_util();
     var { webidl } = require_webidl();
     var nodeUtil = require("node:util");
-    var { runtimeFeatures } = require_runtime_features();
-    var random = runtimeFeatures.has("crypto") ? require("node:crypto").randomInt : (max) => Math.floor(Math.random() * max);
+    var random = require("node:crypto").randomInt;
     var getFormDataState;
     var setFormDataState;
     var getFormDataBoundary;
@@ -5895,30 +4763,10 @@ var require_connect = __commonJS({
   }
 });
 
-// lib/llhttp/utils.js
-var require_utils = __commonJS({
-  "lib/llhttp/utils.js"(exports2) {
-    "use strict";
-    Object.defineProperty(exports2, "__esModule", { value: true });
-    exports2.enumToMap = enumToMap;
-    function enumToMap(obj, filter = [], exceptions = []) {
-      const emptyFilter = (filter?.length ?? 0) === 0;
-      const emptyExceptions = (exceptions?.length ?? 0) === 0;
-      return Object.fromEntries(Object.entries(obj).filter(([, value]) => {
-        return typeof value === "number" && (emptyFilter || filter.includes(value)) && (emptyExceptions || !exceptions.includes(value));
-      }));
-    }
-    __name(enumToMap, "enumToMap");
-  }
-});
-
 // lib/llhttp/constants.js
 var require_constants3 = __commonJS({
   "lib/llhttp/constants.js"(exports2) {
     "use strict";
-    Object.defineProperty(exports2, "__esModule", { value: true });
-    exports2.SPECIAL_HEADERS = exports2.MINOR = exports2.MAJOR = exports2.HTAB_SP_VCHAR_OBS_TEXT = exports2.QUOTED_STRING = exports2.CONNECTION_TOKEN_CHARS = exports2.HEADER_CHARS = exports2.TOKEN = exports2.HEX = exports2.URL_CHAR = exports2.USERINFO_CHARS = exports2.MARK = exports2.ALPHANUM = exports2.NUM = exports2.HEX_MAP = exports2.NUM_MAP = exports2.ALPHA = exports2.STATUSES_HTTP = exports2.H_METHOD_MAP = exports2.METHOD_MAP = exports2.METHODS_RTSP = exports2.METHODS_ICE = exports2.METHODS_HTTP = exports2.HEADER_STATE = exports2.FINISH = exports2.STATUSES = exports2.METHODS = exports2.LENIENT_FLAGS = exports2.FLAGS = exports2.TYPE = exports2.ERROR = void 0;
-    var utils_1 = require_utils();
     exports2.ERROR = {
       OK: 0,
       INTERNAL: 1,
@@ -5960,577 +4808,8 @@ var require_constants3 = __commonJS({
     };
     exports2.TYPE = {
       BOTH: 0,
-      // default
       REQUEST: 1,
       RESPONSE: 2
-    };
-    exports2.FLAGS = {
-      CONNECTION_KEEP_ALIVE: 1 << 0,
-      CONNECTION_CLOSE: 1 << 1,
-      CONNECTION_UPGRADE: 1 << 2,
-      CHUNKED: 1 << 3,
-      UPGRADE: 1 << 4,
-      CONTENT_LENGTH: 1 << 5,
-      SKIPBODY: 1 << 6,
-      TRAILING: 1 << 7,
-      // 1 << 8 is unused
-      TRANSFER_ENCODING: 1 << 9
-    };
-    exports2.LENIENT_FLAGS = {
-      HEADERS: 1 << 0,
-      CHUNKED_LENGTH: 1 << 1,
-      KEEP_ALIVE: 1 << 2,
-      TRANSFER_ENCODING: 1 << 3,
-      VERSION: 1 << 4,
-      DATA_AFTER_CLOSE: 1 << 5,
-      OPTIONAL_LF_AFTER_CR: 1 << 6,
-      OPTIONAL_CRLF_AFTER_CHUNK: 1 << 7,
-      OPTIONAL_CR_BEFORE_LF: 1 << 8,
-      SPACES_AFTER_CHUNK_SIZE: 1 << 9
-    };
-    exports2.METHODS = {
-      "DELETE": 0,
-      "GET": 1,
-      "HEAD": 2,
-      "POST": 3,
-      "PUT": 4,
-      /* pathological */
-      "CONNECT": 5,
-      "OPTIONS": 6,
-      "TRACE": 7,
-      /* WebDAV */
-      "COPY": 8,
-      "LOCK": 9,
-      "MKCOL": 10,
-      "MOVE": 11,
-      "PROPFIND": 12,
-      "PROPPATCH": 13,
-      "SEARCH": 14,
-      "UNLOCK": 15,
-      "BIND": 16,
-      "REBIND": 17,
-      "UNBIND": 18,
-      "ACL": 19,
-      /* subversion */
-      "REPORT": 20,
-      "MKACTIVITY": 21,
-      "CHECKOUT": 22,
-      "MERGE": 23,
-      /* upnp */
-      "M-SEARCH": 24,
-      "NOTIFY": 25,
-      "SUBSCRIBE": 26,
-      "UNSUBSCRIBE": 27,
-      /* RFC-5789 */
-      "PATCH": 28,
-      "PURGE": 29,
-      /* CalDAV */
-      "MKCALENDAR": 30,
-      /* RFC-2068, section 19.6.1.2 */
-      "LINK": 31,
-      "UNLINK": 32,
-      /* icecast */
-      "SOURCE": 33,
-      /* RFC-7540, section 11.6 */
-      "PRI": 34,
-      /* RFC-2326 RTSP */
-      "DESCRIBE": 35,
-      "ANNOUNCE": 36,
-      "SETUP": 37,
-      "PLAY": 38,
-      "PAUSE": 39,
-      "TEARDOWN": 40,
-      "GET_PARAMETER": 41,
-      "SET_PARAMETER": 42,
-      "REDIRECT": 43,
-      "RECORD": 44,
-      /* RAOP */
-      "FLUSH": 45,
-      /* DRAFT https://www.ietf.org/archive/id/draft-ietf-httpbis-safe-method-w-body-02.html */
-      "QUERY": 46
-    };
-    exports2.STATUSES = {
-      CONTINUE: 100,
-      SWITCHING_PROTOCOLS: 101,
-      PROCESSING: 102,
-      EARLY_HINTS: 103,
-      RESPONSE_IS_STALE: 110,
-      // Unofficial
-      REVALIDATION_FAILED: 111,
-      // Unofficial
-      DISCONNECTED_OPERATION: 112,
-      // Unofficial
-      HEURISTIC_EXPIRATION: 113,
-      // Unofficial
-      MISCELLANEOUS_WARNING: 199,
-      // Unofficial
-      OK: 200,
-      CREATED: 201,
-      ACCEPTED: 202,
-      NON_AUTHORITATIVE_INFORMATION: 203,
-      NO_CONTENT: 204,
-      RESET_CONTENT: 205,
-      PARTIAL_CONTENT: 206,
-      MULTI_STATUS: 207,
-      ALREADY_REPORTED: 208,
-      TRANSFORMATION_APPLIED: 214,
-      // Unofficial
-      IM_USED: 226,
-      MISCELLANEOUS_PERSISTENT_WARNING: 299,
-      // Unofficial
-      MULTIPLE_CHOICES: 300,
-      MOVED_PERMANENTLY: 301,
-      FOUND: 302,
-      SEE_OTHER: 303,
-      NOT_MODIFIED: 304,
-      USE_PROXY: 305,
-      SWITCH_PROXY: 306,
-      // No longer used
-      TEMPORARY_REDIRECT: 307,
-      PERMANENT_REDIRECT: 308,
-      BAD_REQUEST: 400,
-      UNAUTHORIZED: 401,
-      PAYMENT_REQUIRED: 402,
-      FORBIDDEN: 403,
-      NOT_FOUND: 404,
-      METHOD_NOT_ALLOWED: 405,
-      NOT_ACCEPTABLE: 406,
-      PROXY_AUTHENTICATION_REQUIRED: 407,
-      REQUEST_TIMEOUT: 408,
-      CONFLICT: 409,
-      GONE: 410,
-      LENGTH_REQUIRED: 411,
-      PRECONDITION_FAILED: 412,
-      PAYLOAD_TOO_LARGE: 413,
-      URI_TOO_LONG: 414,
-      UNSUPPORTED_MEDIA_TYPE: 415,
-      RANGE_NOT_SATISFIABLE: 416,
-      EXPECTATION_FAILED: 417,
-      IM_A_TEAPOT: 418,
-      PAGE_EXPIRED: 419,
-      // Unofficial
-      ENHANCE_YOUR_CALM: 420,
-      // Unofficial
-      MISDIRECTED_REQUEST: 421,
-      UNPROCESSABLE_ENTITY: 422,
-      LOCKED: 423,
-      FAILED_DEPENDENCY: 424,
-      TOO_EARLY: 425,
-      UPGRADE_REQUIRED: 426,
-      PRECONDITION_REQUIRED: 428,
-      TOO_MANY_REQUESTS: 429,
-      REQUEST_HEADER_FIELDS_TOO_LARGE_UNOFFICIAL: 430,
-      // Unofficial
-      REQUEST_HEADER_FIELDS_TOO_LARGE: 431,
-      LOGIN_TIMEOUT: 440,
-      // Unofficial
-      NO_RESPONSE: 444,
-      // Unofficial
-      RETRY_WITH: 449,
-      // Unofficial
-      BLOCKED_BY_PARENTAL_CONTROL: 450,
-      // Unofficial
-      UNAVAILABLE_FOR_LEGAL_REASONS: 451,
-      CLIENT_CLOSED_LOAD_BALANCED_REQUEST: 460,
-      // Unofficial
-      INVALID_X_FORWARDED_FOR: 463,
-      // Unofficial
-      REQUEST_HEADER_TOO_LARGE: 494,
-      // Unofficial
-      SSL_CERTIFICATE_ERROR: 495,
-      // Unofficial
-      SSL_CERTIFICATE_REQUIRED: 496,
-      // Unofficial
-      HTTP_REQUEST_SENT_TO_HTTPS_PORT: 497,
-      // Unofficial
-      INVALID_TOKEN: 498,
-      // Unofficial
-      CLIENT_CLOSED_REQUEST: 499,
-      // Unofficial
-      INTERNAL_SERVER_ERROR: 500,
-      NOT_IMPLEMENTED: 501,
-      BAD_GATEWAY: 502,
-      SERVICE_UNAVAILABLE: 503,
-      GATEWAY_TIMEOUT: 504,
-      HTTP_VERSION_NOT_SUPPORTED: 505,
-      VARIANT_ALSO_NEGOTIATES: 506,
-      INSUFFICIENT_STORAGE: 507,
-      LOOP_DETECTED: 508,
-      BANDWIDTH_LIMIT_EXCEEDED: 509,
-      NOT_EXTENDED: 510,
-      NETWORK_AUTHENTICATION_REQUIRED: 511,
-      WEB_SERVER_UNKNOWN_ERROR: 520,
-      // Unofficial
-      WEB_SERVER_IS_DOWN: 521,
-      // Unofficial
-      CONNECTION_TIMEOUT: 522,
-      // Unofficial
-      ORIGIN_IS_UNREACHABLE: 523,
-      // Unofficial
-      TIMEOUT_OCCURED: 524,
-      // Unofficial
-      SSL_HANDSHAKE_FAILED: 525,
-      // Unofficial
-      INVALID_SSL_CERTIFICATE: 526,
-      // Unofficial
-      RAILGUN_ERROR: 527,
-      // Unofficial
-      SITE_IS_OVERLOADED: 529,
-      // Unofficial
-      SITE_IS_FROZEN: 530,
-      // Unofficial
-      IDENTITY_PROVIDER_AUTHENTICATION_ERROR: 561,
-      // Unofficial
-      NETWORK_READ_TIMEOUT: 598,
-      // Unofficial
-      NETWORK_CONNECT_TIMEOUT: 599
-      // Unofficial
-    };
-    exports2.FINISH = {
-      SAFE: 0,
-      SAFE_WITH_CB: 1,
-      UNSAFE: 2
-    };
-    exports2.HEADER_STATE = {
-      GENERAL: 0,
-      CONNECTION: 1,
-      CONTENT_LENGTH: 2,
-      TRANSFER_ENCODING: 3,
-      UPGRADE: 4,
-      CONNECTION_KEEP_ALIVE: 5,
-      CONNECTION_CLOSE: 6,
-      CONNECTION_UPGRADE: 7,
-      TRANSFER_ENCODING_CHUNKED: 8
-    };
-    exports2.METHODS_HTTP = [
-      exports2.METHODS.DELETE,
-      exports2.METHODS.GET,
-      exports2.METHODS.HEAD,
-      exports2.METHODS.POST,
-      exports2.METHODS.PUT,
-      exports2.METHODS.CONNECT,
-      exports2.METHODS.OPTIONS,
-      exports2.METHODS.TRACE,
-      exports2.METHODS.COPY,
-      exports2.METHODS.LOCK,
-      exports2.METHODS.MKCOL,
-      exports2.METHODS.MOVE,
-      exports2.METHODS.PROPFIND,
-      exports2.METHODS.PROPPATCH,
-      exports2.METHODS.SEARCH,
-      exports2.METHODS.UNLOCK,
-      exports2.METHODS.BIND,
-      exports2.METHODS.REBIND,
-      exports2.METHODS.UNBIND,
-      exports2.METHODS.ACL,
-      exports2.METHODS.REPORT,
-      exports2.METHODS.MKACTIVITY,
-      exports2.METHODS.CHECKOUT,
-      exports2.METHODS.MERGE,
-      exports2.METHODS["M-SEARCH"],
-      exports2.METHODS.NOTIFY,
-      exports2.METHODS.SUBSCRIBE,
-      exports2.METHODS.UNSUBSCRIBE,
-      exports2.METHODS.PATCH,
-      exports2.METHODS.PURGE,
-      exports2.METHODS.MKCALENDAR,
-      exports2.METHODS.LINK,
-      exports2.METHODS.UNLINK,
-      exports2.METHODS.PRI,
-      // TODO(indutny): should we allow it with HTTP?
-      exports2.METHODS.SOURCE,
-      exports2.METHODS.QUERY
-    ];
-    exports2.METHODS_ICE = [
-      exports2.METHODS.SOURCE
-    ];
-    exports2.METHODS_RTSP = [
-      exports2.METHODS.OPTIONS,
-      exports2.METHODS.DESCRIBE,
-      exports2.METHODS.ANNOUNCE,
-      exports2.METHODS.SETUP,
-      exports2.METHODS.PLAY,
-      exports2.METHODS.PAUSE,
-      exports2.METHODS.TEARDOWN,
-      exports2.METHODS.GET_PARAMETER,
-      exports2.METHODS.SET_PARAMETER,
-      exports2.METHODS.REDIRECT,
-      exports2.METHODS.RECORD,
-      exports2.METHODS.FLUSH,
-      // For AirPlay
-      exports2.METHODS.GET,
-      exports2.METHODS.POST
-    ];
-    exports2.METHOD_MAP = (0, utils_1.enumToMap)(exports2.METHODS);
-    exports2.H_METHOD_MAP = Object.fromEntries(Object.entries(exports2.METHODS).filter(([k]) => k.startsWith("H")));
-    exports2.STATUSES_HTTP = [
-      exports2.STATUSES.CONTINUE,
-      exports2.STATUSES.SWITCHING_PROTOCOLS,
-      exports2.STATUSES.PROCESSING,
-      exports2.STATUSES.EARLY_HINTS,
-      exports2.STATUSES.RESPONSE_IS_STALE,
-      exports2.STATUSES.REVALIDATION_FAILED,
-      exports2.STATUSES.DISCONNECTED_OPERATION,
-      exports2.STATUSES.HEURISTIC_EXPIRATION,
-      exports2.STATUSES.MISCELLANEOUS_WARNING,
-      exports2.STATUSES.OK,
-      exports2.STATUSES.CREATED,
-      exports2.STATUSES.ACCEPTED,
-      exports2.STATUSES.NON_AUTHORITATIVE_INFORMATION,
-      exports2.STATUSES.NO_CONTENT,
-      exports2.STATUSES.RESET_CONTENT,
-      exports2.STATUSES.PARTIAL_CONTENT,
-      exports2.STATUSES.MULTI_STATUS,
-      exports2.STATUSES.ALREADY_REPORTED,
-      exports2.STATUSES.TRANSFORMATION_APPLIED,
-      exports2.STATUSES.IM_USED,
-      exports2.STATUSES.MISCELLANEOUS_PERSISTENT_WARNING,
-      exports2.STATUSES.MULTIPLE_CHOICES,
-      exports2.STATUSES.MOVED_PERMANENTLY,
-      exports2.STATUSES.FOUND,
-      exports2.STATUSES.SEE_OTHER,
-      exports2.STATUSES.NOT_MODIFIED,
-      exports2.STATUSES.USE_PROXY,
-      exports2.STATUSES.SWITCH_PROXY,
-      exports2.STATUSES.TEMPORARY_REDIRECT,
-      exports2.STATUSES.PERMANENT_REDIRECT,
-      exports2.STATUSES.BAD_REQUEST,
-      exports2.STATUSES.UNAUTHORIZED,
-      exports2.STATUSES.PAYMENT_REQUIRED,
-      exports2.STATUSES.FORBIDDEN,
-      exports2.STATUSES.NOT_FOUND,
-      exports2.STATUSES.METHOD_NOT_ALLOWED,
-      exports2.STATUSES.NOT_ACCEPTABLE,
-      exports2.STATUSES.PROXY_AUTHENTICATION_REQUIRED,
-      exports2.STATUSES.REQUEST_TIMEOUT,
-      exports2.STATUSES.CONFLICT,
-      exports2.STATUSES.GONE,
-      exports2.STATUSES.LENGTH_REQUIRED,
-      exports2.STATUSES.PRECONDITION_FAILED,
-      exports2.STATUSES.PAYLOAD_TOO_LARGE,
-      exports2.STATUSES.URI_TOO_LONG,
-      exports2.STATUSES.UNSUPPORTED_MEDIA_TYPE,
-      exports2.STATUSES.RANGE_NOT_SATISFIABLE,
-      exports2.STATUSES.EXPECTATION_FAILED,
-      exports2.STATUSES.IM_A_TEAPOT,
-      exports2.STATUSES.PAGE_EXPIRED,
-      exports2.STATUSES.ENHANCE_YOUR_CALM,
-      exports2.STATUSES.MISDIRECTED_REQUEST,
-      exports2.STATUSES.UNPROCESSABLE_ENTITY,
-      exports2.STATUSES.LOCKED,
-      exports2.STATUSES.FAILED_DEPENDENCY,
-      exports2.STATUSES.TOO_EARLY,
-      exports2.STATUSES.UPGRADE_REQUIRED,
-      exports2.STATUSES.PRECONDITION_REQUIRED,
-      exports2.STATUSES.TOO_MANY_REQUESTS,
-      exports2.STATUSES.REQUEST_HEADER_FIELDS_TOO_LARGE_UNOFFICIAL,
-      exports2.STATUSES.REQUEST_HEADER_FIELDS_TOO_LARGE,
-      exports2.STATUSES.LOGIN_TIMEOUT,
-      exports2.STATUSES.NO_RESPONSE,
-      exports2.STATUSES.RETRY_WITH,
-      exports2.STATUSES.BLOCKED_BY_PARENTAL_CONTROL,
-      exports2.STATUSES.UNAVAILABLE_FOR_LEGAL_REASONS,
-      exports2.STATUSES.CLIENT_CLOSED_LOAD_BALANCED_REQUEST,
-      exports2.STATUSES.INVALID_X_FORWARDED_FOR,
-      exports2.STATUSES.REQUEST_HEADER_TOO_LARGE,
-      exports2.STATUSES.SSL_CERTIFICATE_ERROR,
-      exports2.STATUSES.SSL_CERTIFICATE_REQUIRED,
-      exports2.STATUSES.HTTP_REQUEST_SENT_TO_HTTPS_PORT,
-      exports2.STATUSES.INVALID_TOKEN,
-      exports2.STATUSES.CLIENT_CLOSED_REQUEST,
-      exports2.STATUSES.INTERNAL_SERVER_ERROR,
-      exports2.STATUSES.NOT_IMPLEMENTED,
-      exports2.STATUSES.BAD_GATEWAY,
-      exports2.STATUSES.SERVICE_UNAVAILABLE,
-      exports2.STATUSES.GATEWAY_TIMEOUT,
-      exports2.STATUSES.HTTP_VERSION_NOT_SUPPORTED,
-      exports2.STATUSES.VARIANT_ALSO_NEGOTIATES,
-      exports2.STATUSES.INSUFFICIENT_STORAGE,
-      exports2.STATUSES.LOOP_DETECTED,
-      exports2.STATUSES.BANDWIDTH_LIMIT_EXCEEDED,
-      exports2.STATUSES.NOT_EXTENDED,
-      exports2.STATUSES.NETWORK_AUTHENTICATION_REQUIRED,
-      exports2.STATUSES.WEB_SERVER_UNKNOWN_ERROR,
-      exports2.STATUSES.WEB_SERVER_IS_DOWN,
-      exports2.STATUSES.CONNECTION_TIMEOUT,
-      exports2.STATUSES.ORIGIN_IS_UNREACHABLE,
-      exports2.STATUSES.TIMEOUT_OCCURED,
-      exports2.STATUSES.SSL_HANDSHAKE_FAILED,
-      exports2.STATUSES.INVALID_SSL_CERTIFICATE,
-      exports2.STATUSES.RAILGUN_ERROR,
-      exports2.STATUSES.SITE_IS_OVERLOADED,
-      exports2.STATUSES.SITE_IS_FROZEN,
-      exports2.STATUSES.IDENTITY_PROVIDER_AUTHENTICATION_ERROR,
-      exports2.STATUSES.NETWORK_READ_TIMEOUT,
-      exports2.STATUSES.NETWORK_CONNECT_TIMEOUT
-    ];
-    exports2.ALPHA = [];
-    for (let i = "A".charCodeAt(0); i <= "Z".charCodeAt(0); i++) {
-      exports2.ALPHA.push(String.fromCharCode(i));
-      exports2.ALPHA.push(String.fromCharCode(i + 32));
-    }
-    exports2.NUM_MAP = {
-      0: 0,
-      1: 1,
-      2: 2,
-      3: 3,
-      4: 4,
-      5: 5,
-      6: 6,
-      7: 7,
-      8: 8,
-      9: 9
-    };
-    exports2.HEX_MAP = {
-      0: 0,
-      1: 1,
-      2: 2,
-      3: 3,
-      4: 4,
-      5: 5,
-      6: 6,
-      7: 7,
-      8: 8,
-      9: 9,
-      A: 10,
-      B: 11,
-      C: 12,
-      D: 13,
-      E: 14,
-      F: 15,
-      a: 10,
-      b: 11,
-      c: 12,
-      d: 13,
-      e: 14,
-      f: 15
-    };
-    exports2.NUM = [
-      "0",
-      "1",
-      "2",
-      "3",
-      "4",
-      "5",
-      "6",
-      "7",
-      "8",
-      "9"
-    ];
-    exports2.ALPHANUM = exports2.ALPHA.concat(exports2.NUM);
-    exports2.MARK = ["-", "_", ".", "!", "~", "*", "'", "(", ")"];
-    exports2.USERINFO_CHARS = exports2.ALPHANUM.concat(exports2.MARK).concat(["%", ";", ":", "&", "=", "+", "$", ","]);
-    exports2.URL_CHAR = [
-      "!",
-      '"',
-      "$",
-      "%",
-      "&",
-      "'",
-      "(",
-      ")",
-      "*",
-      "+",
-      ",",
-      "-",
-      ".",
-      "/",
-      ":",
-      ";",
-      "<",
-      "=",
-      ">",
-      "@",
-      "[",
-      "\\",
-      "]",
-      "^",
-      "_",
-      "`",
-      "{",
-      "|",
-      "}",
-      "~"
-    ].concat(exports2.ALPHANUM);
-    exports2.HEX = exports2.NUM.concat(["a", "b", "c", "d", "e", "f", "A", "B", "C", "D", "E", "F"]);
-    exports2.TOKEN = [
-      "!",
-      "#",
-      "$",
-      "%",
-      "&",
-      "'",
-      "*",
-      "+",
-      "-",
-      ".",
-      "^",
-      "_",
-      "`",
-      "|",
-      "~"
-    ].concat(exports2.ALPHANUM);
-    exports2.HEADER_CHARS = ["	"];
-    for (let i = 32; i <= 255; i++) {
-      if (i !== 127) {
-        exports2.HEADER_CHARS.push(i);
-      }
-    }
-    exports2.CONNECTION_TOKEN_CHARS = exports2.HEADER_CHARS.filter((c) => c !== 44);
-    exports2.QUOTED_STRING = ["	", " "];
-    for (let i = 33; i <= 255; i++) {
-      if (i !== 34 && i !== 92) {
-        exports2.QUOTED_STRING.push(i);
-      }
-    }
-    exports2.HTAB_SP_VCHAR_OBS_TEXT = ["	", " "];
-    for (let i = 33; i <= 126; i++) {
-      exports2.HTAB_SP_VCHAR_OBS_TEXT.push(i);
-    }
-    for (let i = 128; i <= 255; i++) {
-      exports2.HTAB_SP_VCHAR_OBS_TEXT.push(i);
-    }
-    exports2.MAJOR = exports2.NUM_MAP;
-    exports2.MINOR = exports2.MAJOR;
-    exports2.SPECIAL_HEADERS = {
-      "connection": exports2.HEADER_STATE.CONNECTION,
-      "content-length": exports2.HEADER_STATE.CONTENT_LENGTH,
-      "proxy-connection": exports2.HEADER_STATE.CONNECTION,
-      "transfer-encoding": exports2.HEADER_STATE.TRANSFER_ENCODING,
-      "upgrade": exports2.HEADER_STATE.UPGRADE
-    };
-    exports2.default = {
-      ERROR: exports2.ERROR,
-      TYPE: exports2.TYPE,
-      FLAGS: exports2.FLAGS,
-      LENIENT_FLAGS: exports2.LENIENT_FLAGS,
-      METHODS: exports2.METHODS,
-      STATUSES: exports2.STATUSES,
-      FINISH: exports2.FINISH,
-      HEADER_STATE: exports2.HEADER_STATE,
-      ALPHA: exports2.ALPHA,
-      NUM_MAP: exports2.NUM_MAP,
-      HEX_MAP: exports2.HEX_MAP,
-      NUM: exports2.NUM,
-      ALPHANUM: exports2.ALPHANUM,
-      MARK: exports2.MARK,
-      USERINFO_CHARS: exports2.USERINFO_CHARS,
-      URL_CHAR: exports2.URL_CHAR,
-      HEX: exports2.HEX,
-      TOKEN: exports2.TOKEN,
-      HEADER_CHARS: exports2.HEADER_CHARS,
-      CONNECTION_TOKEN_CHARS: exports2.CONNECTION_TOKEN_CHARS,
-      QUOTED_STRING: exports2.QUOTED_STRING,
-      HTAB_SP_VCHAR_OBS_TEXT: exports2.HTAB_SP_VCHAR_OBS_TEXT,
-      MAJOR: exports2.MAJOR,
-      MINOR: exports2.MINOR,
-      SPECIAL_HEADERS: exports2.SPECIAL_HEADERS,
-      METHODS_HTTP: exports2.METHODS_HTTP,
-      METHODS_ICE: exports2.METHODS_ICE,
-      METHODS_RTSP: exports2.METHODS_RTSP,
-      METHOD_MAP: exports2.METHOD_MAP,
-      H_METHOD_MAP: exports2.H_METHOD_MAP,
-      STATUSES_HTTP: exports2.STATUSES_HTTP
     };
   }
 });
@@ -6557,20 +4836,6 @@ var require_formdata_parser = __commonJS({
       return true;
     }
     __name(isAsciiString, "isAsciiString");
-    function validateBoundary(boundary) {
-      const length = boundary.length;
-      if (length < 27 || length > 70) {
-        return false;
-      }
-      for (let i = 0; i < length; ++i) {
-        const cp = boundary.charCodeAt(i);
-        if (!(cp >= 48 && cp <= 57 || cp >= 65 && cp <= 90 || cp >= 97 && cp <= 122 || cp === 39 || cp === 45 || cp === 95)) {
-          return false;
-        }
-      }
-      return true;
-    }
-    __name(validateBoundary, "validateBoundary");
     function multipartFormDataParser(input, mimeType) {
       assert(mimeType !== "failure" && mimeType.essence === "multipart/form-data");
       const boundaryString = mimeType.parameters.get("boundary");
@@ -6876,8 +5141,7 @@ var require_formdata_parser = __commonJS({
     }
     __name(isToken, "isToken");
     module2.exports = {
-      multipartFormDataParser,
-      validateBoundary
+      multipartFormDataParser
     };
   }
 });
@@ -7241,7 +5505,6 @@ var require_client_h1 = __commonJS({
       InformationalError,
       BodyTimeoutError,
       HTTPParserError,
-      WebAssemblyNotSupportedError,
       ResponseExceededMaxSizeError
     } = require_errors();
     var {
@@ -7276,11 +5539,9 @@ var require_client_h1 = __commonJS({
       kOnError,
       kResume,
       kHTTPContext,
-      kClosed,
-      kUseMilo
+      kClosed
     } = require_symbols();
     var constants = require_constants3();
-    var { H1Parser, getMiloEnabled } = false ? null : {};
     var EMPTY_BUF = Buffer.alloc(0);
     var FastBuffer = Buffer[Symbol.species];
     var removeAllListeners = util.removeAllListeners;
@@ -7899,7 +6160,7 @@ var require_client_h1 = __commonJS({
       socket[kIdleSocketValidation] = 0;
       socket[kIdleSocketValidationTimeout] = null;
       socket[kSocketUsed] = false;
-      socket[kParser] = false ? new H1Parser(client, socket) : new Parser(client, socket, llhttpInstance);
+      socket[kParser] = new Parser(client, socket, llhttpInstance);
       util.addListener(socket, "error", onHttpSocketError);
       util.addListener(socket, "readable", onHttpSocketReadable);
       util.addListener(socket, "end", onHttpSocketEnd);
@@ -10075,8 +8336,7 @@ var require_client = __commonJS({
       kMaxConcurrentStreams,
       kHostAuthority,
       kResume,
-      kHTTP2Options,
-      kUseMilo
+      kHTTP2Options
     } = require_symbols();
     var connectH1 = require_client_h1();
     var connectH2 = require_client_h2();
@@ -10146,7 +8406,6 @@ var require_client = __commonJS({
         initialWindowSize,
         connectionWindowSize,
         pingInterval,
-        useMilo,
         webSocket,
         h2Options,
         eventSource
@@ -10309,7 +8568,6 @@ var require_client = __commonJS({
             initialWindowSize: h2Options?.initialWindowSize ?? initialWindowSize ?? 262144
           }
         };
-        this[kUseMilo] = useMilo;
         this[kQueue] = [];
         this[kRunningIdx] = 0;
         this[kPendingIdx] = 0;
@@ -10955,118 +9213,13 @@ var require_agent = __commonJS({
   }
 });
 
-// lib/dispatcher/dispatcher1-wrapper.js
-var require_dispatcher1_wrapper = __commonJS({
-  "lib/dispatcher/dispatcher1-wrapper.js"(exports2, module2) {
-    "use strict";
-    var Dispatcher2 = require_dispatcher();
-    var { InvalidArgumentError } = require_errors();
-    var { toRawHeaders } = require_util();
-    var { kOriginless, kUrl } = require_symbols();
-    var LegacyHandlerWrapper = class {
-      static {
-        __name(this, "LegacyHandlerWrapper");
-      }
-      #handler;
-      constructor(handler) {
-        this.#handler = handler;
-      }
-      onRequestStart(controller, context) {
-        this.#handler.onConnect?.((reason) => controller.abort(reason), context);
-      }
-      onRequestUpgrade(controller, statusCode, headers, socket) {
-        const rawHeaders = Array.isArray(controller?.rawHeaders) ? controller.rawHeaders : toRawHeaders(controller?.rawHeaders ?? headers ?? {});
-        this.#handler.onUpgrade?.(statusCode, rawHeaders, socket);
-      }
-      onResponseStart(controller, statusCode, headers, statusMessage) {
-        const rawHeaders = Array.isArray(controller?.rawHeaders) ? controller.rawHeaders : toRawHeaders(controller?.rawHeaders ?? headers ?? {});
-        if (this.#handler.onHeaders?.(statusCode, rawHeaders, () => controller.resume(), statusMessage) === false) {
-          controller.pause();
-        }
-      }
-      onResponseData(controller, chunk) {
-        if (this.#handler.onData?.(chunk) === false) {
-          controller.pause();
-        }
-      }
-      onResponseEnd(controller, trailers) {
-        const rawTrailers = Array.isArray(controller?.rawTrailers) ? controller.rawTrailers : toRawHeaders(controller?.rawTrailers ?? trailers ?? {});
-        this.#handler.onComplete?.(rawTrailers);
-      }
-      onResponseError(_controller, err) {
-        if (!this.#handler.onError) {
-          throw err;
-        }
-        this.#handler.onError(err);
-      }
-      onBodySent(chunk) {
-        this.#handler.onBodySent?.(chunk);
-      }
-      onRequestSent() {
-        this.#handler.onRequestSent?.();
-      }
-      onResponseStarted() {
-        this.#handler.onResponseStarted?.();
-      }
-    };
-    var Dispatcher1Wrapper = class _Dispatcher1Wrapper extends Dispatcher2 {
-      static {
-        __name(this, "Dispatcher1Wrapper");
-      }
-      #dispatcher;
-      constructor(dispatcher) {
-        super();
-        if (!dispatcher || typeof dispatcher.dispatch !== "function") {
-          throw new InvalidArgumentError("Argument dispatcher must implement dispatch");
-        }
-        this.#dispatcher = dispatcher;
-        this[kUrl] = dispatcher[kUrl];
-        this[kOriginless] = dispatcher[kOriginless];
-      }
-      static wrapHandler(handler) {
-        if (!handler || typeof handler !== "object") {
-          throw new InvalidArgumentError("handler must be an object");
-        }
-        if (typeof handler.onRequestStart === "function") {
-          return handler;
-        }
-        return new LegacyHandlerWrapper(handler);
-      }
-      dispatch(opts, handler) {
-        if (opts.allowH2 !== false) {
-          opts = { ...opts, allowH2: false };
-        }
-        return this.#dispatcher.dispatch(opts, _Dispatcher1Wrapper.wrapHandler(handler));
-      }
-      // Older undici versions read WebSocket and EventSource receive limits from
-      // the (legacy) global dispatcher, which is this wrapper, so report the
-      // wrapped dispatcher's settings.
-      get webSocketOptions() {
-        return this.#dispatcher.webSocketOptions;
-      }
-      get eventSourceOptions() {
-        return this.#dispatcher.eventSourceOptions;
-      }
-      close(...args) {
-        return this.#dispatcher.close(...args);
-      }
-      destroy(...args) {
-        return this.#dispatcher.destroy(...args);
-      }
-    };
-    module2.exports = Dispatcher1Wrapper;
-  }
-});
-
 // lib/global.js
 var require_global2 = __commonJS({
   "lib/global.js"(exports2, module2) {
     "use strict";
     var globalDispatcher = /* @__PURE__ */ Symbol.for("undici.globalDispatcher.2");
-    var legacyGlobalDispatcher = /* @__PURE__ */ Symbol.for("undici.globalDispatcher.1");
     var { InvalidArgumentError } = require_errors();
     var Agent = require_agent();
-    var Dispatcher1Wrapper = require_dispatcher1_wrapper();
     var fallbackDispatcher;
     if (getGlobalDispatcher2() === void 0) {
       setGlobalDispatcher2(new Agent());
@@ -11089,44 +9242,14 @@ var require_global2 = __commonJS({
         }
         throw err;
       }
-      try {
-        const legacyAgent = agent instanceof Dispatcher1Wrapper ? agent : new Dispatcher1Wrapper(agent);
-        Object.defineProperty(globalThis, legacyGlobalDispatcher, {
-          value: legacyAgent,
-          writable: true,
-          enumerable: false,
-          configurable: false
-        });
-      } catch (err) {
-        if (!(err instanceof TypeError)) {
-          throw err;
-        }
-      }
     }
     __name(setGlobalDispatcher2, "setGlobalDispatcher");
     function getGlobalDispatcher2() {
       return globalThis[globalDispatcher] ?? fallbackDispatcher;
     }
     __name(getGlobalDispatcher2, "getGlobalDispatcher");
-    var installedExports = (
-      /** @type {const} */
-      [
-        "fetch",
-        "Headers",
-        "Response",
-        "Request",
-        "FormData",
-        "WebSocket",
-        "CloseEvent",
-        "ErrorEvent",
-        "MessageEvent",
-        "EventSource"
-      ]
-    );
     module2.exports = {
-      setGlobalDispatcher: setGlobalDispatcher2,
       getGlobalDispatcher: getGlobalDispatcher2,
-      installedExports
     };
   }
 });
@@ -11586,7 +9709,6 @@ var require_headers = __commonJS({
     module2.exports = {
       fill,
       // for test.
-      compareHeaderName,
       Headers,
       HeadersList,
       getHeadersGuard,
@@ -11854,14 +9976,6 @@ var require_response = __commonJS({
       });
     }
     __name(makeNetworkError, "makeNetworkError");
-    function isNetworkError(response) {
-      return (
-        // A network error is a response whose type is "error",
-        response.type === "error" && // status is 0
-        response.status === 0
-      );
-    }
-    __name(isNetworkError, "isNetworkError");
     function makeFilteredResponse(response, state) {
       state = {
         internalResponse: response,
@@ -12005,13 +10119,11 @@ var require_response = __commonJS({
       }
     ]);
     module2.exports = {
-      isNetworkError,
       makeNetworkError,
       makeResponse,
       makeAppropriateNetworkError,
       filterResponse,
       Response,
-      cloneResponse,
       fromInnerResponse,
       getResponseState
     };
@@ -12163,16 +10275,8 @@ var require_request2 = __commonJS({
           signal = input.#signal;
           this.#dispatcher = init.dispatcher || input.#dispatcher;
         }
-        const origin = environmentSettingsObject.settingsObject.origin;
-        let window = "client";
-        if (request.window?.constructor?.name === "EnvironmentSettingsObject" && sameOrigin(request.window, origin)) {
-          window = request.window;
-        }
         if (init.window != null) {
-          throw new TypeError(`'window' option '${window}' must be null`);
-        }
-        if ("window" in init) {
-          window = "no-window";
+          throw new TypeError(`'window' option 'client' must be null`);
         }
         request = makeRequest({
           // URL request?s URL.
@@ -12182,18 +10286,6 @@ var require_request2 = __commonJS({
           // header list A copy of request?s header list.
           // undici implementation note: headersList is cloned in makeRequest
           headersList: request.headersList,
-          // unsafe-request flag Set.
-          unsafeRequest: request.unsafeRequest,
-          // client This?s relevant settings object.
-          client: environmentSettingsObject.settingsObject,
-          // window window.
-          window,
-          // priority request?s priority.
-          priority: request.priority,
-          // origin request?s origin. The propagation of the origin is only significant for navigation requests
-          // being handled by a service worker. In this scenario a request can have an origin that is different
-          // from the current client.
-          origin: request.origin,
           // referrer request?s referrer.
           referrer: request.referrer,
           // referrer policy request?s referrer policy.
@@ -12224,7 +10316,6 @@ var require_request2 = __commonJS({
           }
           request.reloadNavigation = false;
           request.historyNavigation = false;
-          request.origin = "client";
           request.referrer = "client";
           request.referrerPolicy = "";
           request.url = request.urlList[request.urlList.length - 1];
@@ -12241,7 +10332,7 @@ var require_request2 = __commonJS({
             } catch (err) {
               throw new TypeError(`Referrer "${referrer}" is not a valid URL.`, { cause: err });
             }
-            if (parsedReferrer.protocol === "about:" && parsedReferrer.hostname === "client" || origin && !sameOrigin(parsedReferrer, environmentSettingsObject.settingsObject.baseUrl)) {
+            if (parsedReferrer.protocol === "about:" && parsedReferrer.hostname === "client") {
               request.referrer = "client";
             } else {
               request.referrer = parsedReferrer;
@@ -12363,7 +10454,6 @@ var require_request2 = __commonJS({
               'If request is made from ReadableStream, mode should be "same-origin" or "cors"'
             );
           }
-          request.useCORSPreflightFlag = true;
         }
         let finalBody = inputOrInitBody;
         if (initBody == null && inputBody != null) {
@@ -12570,43 +10660,23 @@ var require_request2 = __commonJS({
     function makeRequest(init) {
       return {
         method: init.method ?? "GET",
-        localURLsOnly: init.localURLsOnly ?? false,
-        unsafeRequest: init.unsafeRequest ?? false,
         body: init.body ?? null,
-        client: init.client ?? null,
-        reservedClient: init.reservedClient ?? null,
-        replacesClientId: init.replacesClientId ?? "",
-        window: init.window ?? "client",
         keepalive: init.keepalive ?? false,
-        serviceWorkers: init.serviceWorkers ?? "all",
-        initiator: init.initiator ?? "",
         destination: init.destination ?? "",
-        priority: init.priority ?? "auto",
-        origin: init.origin ?? "client",
         policyContainer: init.policyContainer ?? "client",
         referrer: init.referrer ?? "client",
         referrerPolicy: init.referrerPolicy ?? "",
         mode: init.mode ?? "no-cors",
-        useCORSPreflightFlag: init.useCORSPreflightFlag ?? false,
         // TODO: is this credentials mode? https://fetch.spec.whatwg.org/#concept-request-credentials-mode
         credentials: init.credentials ?? "same-origin",
-        useCredentials: init.useCredentials ?? false,
         cache: init.cache ?? "default",
         redirect: init.redirect ?? "follow",
         integrity: init.integrity ?? "",
-        cryptoGraphicsNonceMetadata: init.cryptoGraphicsNonceMetadata ?? "",
-        parserMetadata: init.parserMetadata ?? "",
         reloadNavigation: init.reloadNavigation ?? false,
         historyNavigation: init.historyNavigation ?? false,
-        userActivation: init.userActivation ?? false,
-        taintedOrigin: init.taintedOrigin ?? false,
         redirectCount: init.redirectCount ?? 0,
         responseTainting: init.responseTainting ?? "basic",
-        preventNoCacheCacheControlHeaderModification: init.preventNoCacheCacheControlHeaderModification ?? false,
-        done: init.done ?? false,
-        timingAllowFailed: init.timingAllowFailed ?? false,
         useURLCredentials: init.useURLCredentials ?? void 0,
-        traversableForUserPrompts: init.traversableForUserPrompts ?? "client",
         urlList: init.urlList,
         url: init.urlList[0],
         headersList: init.headersList ? new HeadersList(init.headersList) : new HeadersList()
@@ -12758,7 +10828,6 @@ var require_request2 = __commonJS({
     module2.exports = {
       Request,
       makeRequest,
-      fromInnerRequest,
       cloneRequest,
       getRequestDispatcher,
       getRequestState,
@@ -12772,12 +10841,10 @@ var require_subresource_integrity = __commonJS({
   "lib/web/subresource-integrity/subresource-integrity.js"(exports2, module2) {
     "use strict";
     var assert = require("node:assert");
-    var { runtimeFeatures } = require_runtime_features();
     var { asciiLowercase } = require_infra();
+    var crypto = require("node:crypto");
     var validSRIHashAlgorithmTokenSet = /* @__PURE__ */ new Map([["sha256", 0], ["sha384", 1], ["sha512", 2]]);
-    var crypto;
-    if (runtimeFeatures.has("crypto")) {
-      crypto = require("node:crypto");
+    {
       const cryptoHashes = crypto.getHashes();
       if (cryptoHashes.length === 0) {
         validSRIHashAlgorithmTokenSet.clear();
@@ -12787,8 +10854,6 @@ var require_subresource_integrity = __commonJS({
           validSRIHashAlgorithmTokenSet.delete(algorithm);
         }
       }
-    } else {
-      validSRIHashAlgorithmTokenSet.clear();
     }
     var getSRIHashAlgorithmIndex = (
       /** @type {GetSRIHashAlgorithmIndex} */
@@ -12797,7 +10862,7 @@ var require_subresource_integrity = __commonJS({
       )
     );
     var isValidSRIHashAlgorithm = /* @__PURE__ */ __name((algorithm) => validSRIHashAlgorithmTokenSet.has(asciiLowercase(algorithm)), "isValidSRIHashAlgorithm");
-    var bytesMatch = runtimeFeatures.has("crypto") === false || validSRIHashAlgorithmTokenSet.size === 0 ? () => true : (bytes, metadataList) => {
+    var bytesMatch = validSRIHashAlgorithmTokenSet.size === 0 ? () => true : (bytes, metadataList) => {
       const parsedMetadata = parseMetadata(metadataList);
       if (parsedMetadata.length === 0) {
         return true;
@@ -12898,12 +10963,7 @@ var require_subresource_integrity = __commonJS({
     }
     __name(caseSensitiveMatch, "caseSensitiveMatch");
     module2.exports = {
-      applyAlgorithmToBytes,
       bytesMatch,
-      caseSensitiveMatch,
-      isValidSRIHashAlgorithm,
-      getStrongestMetadata,
-      parseMetadata
     };
   }
 });
@@ -12925,18 +10985,12 @@ var require_fetch = __commonJS({
     var zlib = require("node:zlib");
     var {
       makePolicyContainer,
-      clonePolicyContainer,
       requestBadPort,
-      TAOCheck,
-      appendRequestOriginHeader,
       responseLocationURL,
       requestCurrentURL,
       setRequestReferrerPolicyOnRedirect,
-      tryUpgradeRequestToAPotentiallyTrustworthyURL,
       createOpaqueTimingInfo,
       appendFetchMetadata,
-      corsCheck,
-      crossOriginResourcePolicyCheck,
       determineRequestsReferrer,
       coarsenedSharedCurrentTime,
       sameOrigin,
@@ -12945,32 +10999,26 @@ var require_fetch = __commonJS({
       isErrorLike,
       fullyReadBody,
       readableStreamClose,
-      urlIsLocal,
       urlIsHttpHttpsScheme,
       urlHasHttpsScheme,
       clampAndCoarsenConnectionTimingInfo,
       simpleRangeHeaderValue,
       buildContentRange,
       createInflate,
-      extractMimeType,
-      hasAuthenticationEntry,
-      includesCredentials,
-      isTraversableNavigable
+      includesCredentials
     } = require_util2();
     var assert = require("node:assert");
     var { safelyExtractBody, extractBody } = require_body();
     var {
       redirectStatusSet,
       nullBodyStatus,
-      safeMethodsSet,
-      requestBodyHeader,
-      subresourceSet
+      requestBodyHeader
     } = require_constants2();
     var EE = require("node:events");
     var { Readable, pipeline, finished, isErrored, isReadable } = require("node:stream");
     var { addAbortListener, bufferToLowerCasedHeaderName } = require_util();
     var { SocketError } = require_errors();
-    var { dataURLProcessor, serializeAMimeType, minimizeSupportedMimeType } = require_data_url();
+    var { dataURLProcessor, serializeAMimeType } = require_data_url();
     var { getGlobalDispatcher: getGlobalDispatcher2 } = require_global2();
     var { webidl } = require_webidl();
     var { STATUS_CODES } = require("node:http");
@@ -13056,10 +11104,6 @@ var require_fetch = __commonJS({
       if (requestObject.signal.aborted) {
         abortFetch(p, request, null, requestObject.signal.reason, null);
         return p.promise;
-      }
-      const globalObject = request.client.globalObject;
-      if (globalObject?.constructor?.name === "ServiceWorkerGlobalScope") {
-        request.serviceWorkers = "none";
       }
       let responseObject = null;
       let locallyAborted = false;
@@ -13169,22 +11213,13 @@ var require_fetch = __commonJS({
     __name(abortFetch, "abortFetch");
     function fetching({
       request,
-      processRequestBodyChunkLength,
-      processRequestEndOfBody,
       processResponse,
       processResponseEndOfBody,
-      processResponseConsumeBody,
-      useParallelQueue = false,
       dispatcher = getGlobalDispatcher2()
       // undici
     }) {
       assert(dispatcher);
-      let taskDestination = null;
       let crossOriginIsolatedCapability = false;
-      if (request.client != null) {
-        taskDestination = request.client.globalObject;
-        crossOriginIsolatedCapability = request.client.crossOriginIsolatedCapability;
-      }
       const currentTime = coarsenedSharedCurrentTime(crossOriginIsolatedCapability);
       const timingInfo = createOpaqueTimingInfo({
         startTime: currentTime
@@ -13193,29 +11228,13 @@ var require_fetch = __commonJS({
         controller: new Fetch(dispatcher),
         request,
         timingInfo,
-        processRequestBodyChunkLength,
-        processRequestEndOfBody,
         processResponse,
-        processResponseConsumeBody,
         processResponseEndOfBody,
-        taskDestination,
         crossOriginIsolatedCapability
       };
       assert(!request.body || request.body.stream);
-      if (request.window === "client") {
-        request.window = request.client?.globalObject?.constructor?.name === "Window" ? request.client : "no-window";
-      }
-      if (request.origin === "client") {
-        request.origin = request.client.origin;
-      }
       if (request.policyContainer === "client") {
-        if (request.client != null) {
-          request.policyContainer = clonePolicyContainer(
-            request.client.policyContainer
-          );
-        } else {
-          request.policyContainer = makePolicyContainer();
-        }
+        request.policyContainer = makePolicyContainer();
       }
       if (!request.headersList.contains("accept", true)) {
         const value = "*/*";
@@ -13223,10 +11242,6 @@ var require_fetch = __commonJS({
       }
       if (!request.headersList.contains("accept-language", true)) {
         request.headersList.append("accept-language", "*", true);
-      }
-      if (request.priority === null) {
-      }
-      if (subresourceSet.has(request.destination)) {
       }
       mainFetch(fetchParams, false);
       return fetchParams.controller;
@@ -13236,10 +11251,6 @@ var require_fetch = __commonJS({
       try {
         const request = fetchParams.request;
         let response = null;
-        if (request.localURLsOnly && !urlIsLocal(requestCurrentURL(request))) {
-          response = makeNetworkError("local URLs only");
-        }
-        tryUpgradeRequestToAPotentiallyTrustworthyURL(request);
         if (requestBadPort(request) === "blocked") {
           response = makeNetworkError("bad port");
         }
@@ -13256,7 +11267,7 @@ var require_fetch = __commonJS({
             //   and request?s response tainting is "basic"
             sameOrigin(currentURL, request.url) && request.responseTainting === "basic" || // request?s current URL?s scheme is "data"
             currentURL.protocol === "data:" || // - request?s mode is "navigate" or "websocket"
-            (request.mode === "navigate" || request.mode === "websocket")
+            request.mode === "websocket"
           ) {
             request.responseTainting = "basic";
             response = await schemeFetch(fetchParams);
@@ -13282,8 +11293,6 @@ var require_fetch = __commonJS({
           return response;
         }
         if (response.status !== 0 && !response.internalResponse) {
-          if (request.responseTainting === "cors") {
-          }
           if (request.responseTainting === "basic") {
             response = filterResponse(response, "basic");
           } else if (request.responseTainting === "cors") {
@@ -13298,9 +11307,7 @@ var require_fetch = __commonJS({
         if (internalResponse.urlList.length === 0) {
           internalResponse.urlList.push(...request.urlList);
         }
-        if (!request.timingAllowFailed) {
-          response.timingAllowPassed = true;
-        }
+        response.timingAllowPassed = true;
         if (response.type === "opaque" && internalResponse.status === 206 && internalResponse.rangeRequested && !request.headers.contains("range", true)) {
           response = internalResponse = makeNetworkError();
         }
@@ -13423,50 +11430,11 @@ var require_fetch = __commonJS({
       }
     }
     __name(schemeFetch, "schemeFetch");
-    function finalizeResponse(fetchParams, response) {
-      fetchParams.request.done = true;
-      if (fetchParams.processResponseDone != null) {
-        queueMicrotask(() => fetchParams.processResponseDone(response));
-      }
-    }
-    __name(finalizeResponse, "finalizeResponse");
     function fetchFinale(fetchParams, response) {
-      let timingInfo = fetchParams.timingInfo;
-      if (fetchParams.request.destination === "document") {
-        fetchParams.controller.fullTimingInfo = timingInfo;
-      }
       const processResponseEndOfBody = /* @__PURE__ */ __name(() => {
-        const unsafeEndTime = Date.now();
-        fetchParams.controller.reportTimingSteps = () => {
-          if (!urlIsHttpHttpsScheme(fetchParams.request.url)) {
-            return;
-          }
-          timingInfo.endTime = unsafeEndTime;
-          let cacheState = response.cacheState;
-          const bodyInfo = response.bodyInfo;
-          if (!response.timingAllowPassed) {
-            timingInfo = createOpaqueTimingInfo(timingInfo);
-            cacheState = "";
-          }
-          let responseStatus = 0;
-          if (fetchParams.request.mode !== "navigate" || !response.hasCrossOriginRedirects) {
-            responseStatus = response.status;
-            const mimeType = extractMimeType(response.headersList);
-            if (mimeType !== "failure") {
-              bodyInfo.contentType = minimizeSupportedMimeType(mimeType);
-            }
-          }
-          if (fetchParams.request.initiatorType != null) {
-            markResourceTiming(timingInfo, fetchParams.request.url.href, fetchParams.request.initiatorType, globalThis, cacheState, bodyInfo, responseStatus);
-          }
-        };
         const processResponseEndOfBodyTask = /* @__PURE__ */ __name(() => {
-          fetchParams.request.done = true;
           if (fetchParams.processResponseEndOfBody != null) {
             queueMicrotask(() => fetchParams.processResponseEndOfBody(response));
-          }
-          if (fetchParams.request.initiatorType != null) {
-            fetchParams.controller.reportTimingSteps();
           }
         }, "processResponseEndOfBodyTask");
         queueMicrotask(() => processResponseEndOfBodyTask());
@@ -13485,15 +11453,6 @@ var require_fetch = __commonJS({
           processResponseEndOfBody();
         });
       }
-      if (fetchParams.processResponseConsumeBody != null) {
-        const processBody = /* @__PURE__ */ __name((nullOrBytes) => fetchParams.processResponseConsumeBody(response, nullOrBytes), "processBody");
-        const processBodyError = /* @__PURE__ */ __name(() => fetchParams.processResponseConsumeBody(response, "failure"), "processBodyError");
-        if (internalResponse.body == null) {
-          queueMicrotask(() => processBody(null));
-        } else {
-          fullyReadBody(internalResponse.body, processBody, processBodyError);
-        }
-      }
     }
     __name(fetchFinale, "fetchFinale");
     async function httpFetch(fetchParams) {
@@ -13501,27 +11460,8 @@ var require_fetch = __commonJS({
       let response = null;
       let actualResponse = null;
       const timingInfo = fetchParams.timingInfo;
-      if (request.serviceWorkers === "all") {
-      }
       if (response === null) {
-        if (request.redirect === "follow") {
-          request.serviceWorkers = "none";
-        }
         actualResponse = response = await httpNetworkOrCacheFetch(fetchParams);
-        if (request.responseTainting === "cors" && corsCheck(request, response) === "failure") {
-          return makeNetworkError("cors failure");
-        }
-        if (TAOCheck(request, response) === "failure") {
-          request.timingAllowFailed = true;
-        }
-      }
-      if ((request.responseTainting === "opaque" || response.type === "opaque") && crossOriginResourcePolicyCheck(
-        request.origin,
-        request.client,
-        request.destination,
-        actualResponse
-      ) === "blocked") {
-        return makeNetworkError("blocked");
       }
       if (redirectStatusSet.has(actualResponse.status)) {
         if (request.redirect !== "manual") {
@@ -13606,9 +11546,7 @@ var require_fetch = __commonJS({
       let httpFetchParams = null;
       let httpRequest = null;
       let response = null;
-      const httpCache = null;
-      const revalidatingFlag = false;
-      if (request.window === "no-window" && request.redirect === "error") {
+      if (request.redirect === "error") {
         httpFetchParams = fetchParams;
         httpRequest = request;
       } else {
@@ -13633,12 +11571,9 @@ var require_fetch = __commonJS({
       if (contentLengthHeaderValue != null && !httpRequest.headersList.contains("content-length", true)) {
         httpRequest.headersList.append("content-length", contentLengthHeaderValue, true);
       }
-      if (contentLength != null && httpRequest.keepalive) {
-      }
       if (webidl.is.URL(httpRequest.referrer)) {
         httpRequest.headersList.append("referer", isomorphicEncode(httpRequest.referrer.href), true);
       }
-      appendRequestOriginHeader(httpRequest);
       appendFetchMetadata(httpRequest);
       if (!httpRequest.headersList.contains("user-agent", true)) {
         httpRequest.headersList.append("user-agent", defaultUserAgent, true);
@@ -13646,7 +11581,7 @@ var require_fetch = __commonJS({
       if (httpRequest.cache === "default" && (httpRequest.headersList.contains("if-modified-since", true) || httpRequest.headersList.contains("if-none-match", true) || httpRequest.headersList.contains("if-unmodified-since", true) || httpRequest.headersList.contains("if-match", true) || httpRequest.headersList.contains("if-range", true))) {
         httpRequest.cache = "no-store";
       }
-      if (httpRequest.cache === "no-cache" && !httpRequest.preventNoCacheCacheControlHeaderModification && !httpRequest.headersList.contains("cache-control", true)) {
+      if (httpRequest.cache === "no-cache" && !httpRequest.headersList.contains("cache-control", true)) {
         httpRequest.headersList.append("cache-control", "max-age=0", true);
       }
       if (httpRequest.cache === "no-store" || httpRequest.cache === "reload") {
@@ -13671,8 +11606,7 @@ var require_fetch = __commonJS({
       if (includeCredentials) {
         if (!httpRequest.headersList.contains("authorization", true)) {
           let authorizationValue = null;
-          if (hasAuthenticationEntry(httpRequest) && (httpRequest.useURLCredentials === void 0 || !includesCredentials(requestCurrentURL(httpRequest)))) {
-          } else if (includesCredentials(requestCurrentURL(httpRequest)) && isAuthenticationFetch) {
+          if (includesCredentials(requestCurrentURL(httpRequest)) && isAuthenticationFetch) {
             const { username, password } = requestCurrentURL(httpRequest);
             authorizationValue = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
           }
@@ -13681,24 +11615,13 @@ var require_fetch = __commonJS({
           }
         }
       }
-      if (httpCache == null) {
-        httpRequest.cache = "no-store";
-      }
-      if (httpRequest.cache !== "no-store" && httpRequest.cache !== "reload") {
-      }
+      httpRequest.cache = "no-store";
       if (response == null) {
-        if (httpRequest.cache === "only-if-cached") {
-          return makeNetworkError("only if cached");
-        }
         const forwardResponse = await httpNetworkFetch(
           httpFetchParams,
           includeCredentials,
           isNewConnectionFetch
         );
-        if (!safeMethodsSet.has(httpRequest.method) && forwardResponse.status >= 200 && forwardResponse.status <= 399) {
-        }
-        if (revalidatingFlag && forwardResponse.status === 304) {
-        }
         if (response == null) {
           response = forwardResponse;
         }
@@ -13708,7 +11631,7 @@ var require_fetch = __commonJS({
         response.rangeRequested = true;
       }
       response.requestIncludesCredentials = includeCredentials;
-      if (response.status === 401 && httpRequest.responseTainting !== "cors" && includeCredentials && (request.useURLCredentials !== void 0 || isTraversableNavigable(request.traversableForUserPrompts))) {
+      if (response.status === 401 && httpRequest.responseTainting !== "cors" && includeCredentials && request.useURLCredentials !== void 0) {
         if (request.body != null) {
           if (request.body.source == null) {
             return response;
@@ -13725,13 +11648,7 @@ var require_fetch = __commonJS({
         response = await httpNetworkOrCacheFetch(fetchParams, true);
       }
       if (response.status === 407) {
-        if (request.window === "no-window") {
-          return makeNetworkError();
-        }
-        if (isCancelled(fetchParams)) {
-          return makeAppropriateNetworkError(fetchParams);
-        }
-        return makeNetworkError("proxy authentication required");
+        return makeNetworkError();
       }
       if (
         // response?s status is 421
@@ -13748,8 +11665,6 @@ var require_fetch = __commonJS({
           isAuthenticationFetch,
           true
         );
-      }
-      if (isAuthenticationFetch) {
       }
       return response;
     }
@@ -13769,51 +11684,26 @@ var require_fetch = __commonJS({
       const request = fetchParams.request;
       let response = null;
       const timingInfo = fetchParams.timingInfo;
-      const httpCache = null;
-      if (httpCache == null) {
-        request.cache = "no-store";
-      }
-      const newConnection = forceNewConnection ? "yes" : "no";
-      if (request.mode === "websocket") {
-      } else {
-      }
+      request.cache = "no-store";
       let requestBody = null;
-      if (request.body == null && fetchParams.processRequestEndOfBody) {
-        queueMicrotask(() => fetchParams.processRequestEndOfBody());
-      } else if (request.body != null) {
-        const processBodyChunk = /* @__PURE__ */ __name(async function* (bytes) {
-          if (isCancelled(fetchParams)) {
-            return;
-          }
-          yield bytes;
-          fetchParams.processRequestBodyChunkLength?.(bytes.byteLength);
-        }, "processBodyChunk");
-        const processEndOfBody = /* @__PURE__ */ __name(() => {
-          if (isCancelled(fetchParams)) {
-            return;
-          }
-          if (fetchParams.processRequestEndOfBody) {
-            fetchParams.processRequestEndOfBody();
-          }
-        }, "processEndOfBody");
-        const processBodyError = /* @__PURE__ */ __name((e) => {
-          if (isCancelled(fetchParams)) {
-            return;
-          }
-          if (e.name === "AbortError") {
-            fetchParams.controller.abort();
-          } else {
-            fetchParams.controller.terminate(e);
-          }
-        }, "processBodyError");
+      if (request.body != null) {
         requestBody = (async function* () {
           try {
             for await (const bytes of request.body.stream) {
-              yield* processBodyChunk(bytes);
+              if (isCancelled(fetchParams)) {
+                return;
+              }
+              yield bytes;
             }
-            processEndOfBody();
           } catch (err) {
-            processBodyError(err);
+            if (isCancelled(fetchParams)) {
+              return;
+            }
+            if (err.name === "AbortError") {
+              fetchParams.controller.abort();
+            } else {
+              fetchParams.controller.terminate(err);
+            }
           }
         })();
       }
@@ -13875,7 +11765,6 @@ var require_fetch = __commonJS({
           }
           if (bytes === void 0) {
             readableStreamClose(fetchParams.controller.controller);
-            finalizeResponse(fetchParams, response);
             return;
           }
           timingInfo.decodedBodySize += bytes?.byteLength ?? 0;
@@ -14079,9 +11968,7 @@ var require_fetch = __commonJS({
     __name(httpNetworkFetch, "httpNetworkFetch");
     module2.exports = {
       fetch: fetch2,
-      Fetch,
       fetching,
-      finalizeAndReportTiming
     };
   }
 });
@@ -14369,7 +12256,6 @@ var require_events = __commonJS({
       }
     ]);
     module2.exports = {
-      MessageEvent: MessageEvent2,
       CloseEvent: CloseEvent2,
       ErrorEvent: ErrorEvent2,
       createFastMessageEvent: createFastMessageEvent2
@@ -14631,12 +12517,11 @@ var require_util3 = __commonJS({
 var require_frame = __commonJS({
   "lib/web/websocket/frame.js"(exports2, module2) {
     "use strict";
-    var { runtimeFeatures } = require_runtime_features();
     var { maxUnsigned16Bit, opcodes } = require_constants4();
     var BUFFER_SIZE = 8 * 1024;
     var buffer = null;
     var bufIdx = BUFFER_SIZE;
-    var randomFillSync = runtimeFeatures.has("crypto") ? require("node:crypto").randomFillSync : null;
+    var randomFillSync = require("node:crypto").randomFillSync;
     function generateMask() {
       if (bufIdx === BUFFER_SIZE) {
         bufIdx = 0;
@@ -14725,7 +12610,6 @@ var require_frame = __commonJS({
     };
     module2.exports = {
       WebsocketFrameSend,
-      generateMask
       // for benchmark
     };
   }
@@ -14743,16 +12627,13 @@ var require_connection = __commonJS({
     var { getDecodeSplit } = require_util2();
     var { WebsocketFrameSend } = require_frame();
     var assert = require("node:assert");
-    var { runtimeFeatures } = require_runtime_features();
-    var crypto = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
+    var crypto = require("node:crypto");
     var warningEmitted = false;
-    function establishWebSocketConnection(url, protocols, client, handler, options) {
+    function establishWebSocketConnection(url, protocols, handler, options) {
       const requestURL = url;
       requestURL.protocol = url.protocol === "ws:" ? "http:" : "https:";
       const request = makeRequest({
         urlList: [requestURL],
-        client,
-        serviceWorkers: "none",
         referrer: "no-referrer",
         mode: "websocket",
         credentials: "include",
@@ -14774,7 +12655,6 @@ var require_connection = __commonJS({
       request.headersList.append("sec-websocket-extensions", permessageDeflate, true);
       const controller = fetching({
         request,
-        useParallelQueue: true,
         dispatcher: options.dispatcher,
         processResponse(response) {
           if (response.type === "error" || response.status !== 101) {
@@ -15468,7 +13348,6 @@ var require_websocket = __commonJS({
       isConnecting,
       isEstablished,
       isClosing,
-      isClosed,
       isValidSubprotocol,
       fireEvent,
       utf8Decode,
@@ -15481,11 +13360,9 @@ var require_websocket = __commonJS({
     var { getGlobalDispatcher: getGlobalDispatcher2 } = require_global2();
     var { ErrorEvent: ErrorEvent2, CloseEvent: CloseEvent2, createFastMessageEvent: createFastMessageEvent2 } = require_events();
     var { SendQueue } = require_sender();
-    var { WebsocketFrameSend } = require_frame();
     var { channels } = require_diagnostics();
     var kRef = /* @__PURE__ */ Symbol.for("nodejs.ref");
     var kUnref = /* @__PURE__ */ Symbol.for("nodejs.unref");
-    var ping;
     function getSocketAddress(socket) {
       if (typeof socket?.address === "function") {
         return socket.address();
@@ -15581,11 +13458,9 @@ var require_websocket = __commonJS({
           throw new DOMException("Invalid Sec-WebSocket-Protocol value", "SyntaxError");
         }
         this.#url = new URL(urlRecord.href);
-        const client = environmentSettingsObject.settingsObject;
         this.#handler.controller = establishWebSocketConnection(
           urlRecord,
           protocols,
-          client,
           this.#handler,
           options
         );
@@ -15862,20 +13737,6 @@ var require_websocket = __commonJS({
         }
       }
       static {
-        ping = /* @__PURE__ */ __name((ws, buffer) => {
-          if (Buffer.isBuffer(buffer)) {
-            if (buffer.length > 125) {
-              throw new TypeError("A PING frame cannot have a body larger than 125 bytes.");
-            }
-          } else if (buffer !== void 0) {
-            throw new TypeError("Expected buffer payload");
-          }
-          const readyState = ws.#handler.readyState;
-          if (isEstablished(readyState) && !isClosing(readyState) && !isClosed(readyState)) {
-            const frame = new WebsocketFrameSend(buffer);
-            ws.#handler.socket.write(frame.createFrame(opcodes.PING));
-          }
-        }, "ping");
         webidl.is.WebSocket = (arg) => {
           return arg != null && typeof arg === "object" && #handler in arg;
         };
@@ -15958,8 +13819,7 @@ var require_websocket = __commonJS({
       return webidl.converters.USVString(V);
     };
     module2.exports = {
-      WebSocket,
-      ping
+      WebSocket
     };
   }
 });

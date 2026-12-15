@@ -355,6 +355,8 @@
   };
 
   class Server extends net.Server {
+    #connections = new Map();
+
     constructor(options, requestListener) {
       if (typeof options === "function") {
         requestListener = options;
@@ -546,11 +548,29 @@
           socket.destroy();
         }
       });
+      this.#connections.set(socket, () => {
+        if (activeRequests === 0 && pending.length === 0 &&
+            socket._httpMessage === null && !upgrade && !socket.destroyed &&
+            socket.readableLength === 0 && socket.writableLength === 0) {
+          socket.destroy();
+        }
+      });
       socket.on("close", () => {
+        this.#connections.delete(socket);
         clearRequestTimers();
         parser.destroy();
       });
       socket.on("error", () => socket.destroy());
+    }
+
+    closeIdleConnections() {
+      for (const closeIfIdle of this.#connections.values()) closeIfIdle();
+    }
+
+    close(callback) {
+      const result = super.close(callback);
+      this.closeIdleConnections();
+      return result;
     }
   }
 
