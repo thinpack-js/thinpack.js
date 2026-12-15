@@ -21,7 +21,6 @@ members = [
     "crates/thinpack-engine-contract",
     "crates/thinpack-ops",
     "crates/thinpack-ops-macros",
-    "crates/thinpack-wasm",
     "crates/node/builtins",
     "crates/node/*",
     "xtask",
@@ -91,7 +90,6 @@ thinpack-pack = { path = "crates/thinpack-pack" }
 thinpack-engine = { path = "crates/thinpack-engine" }
 thinpack-engine-rquickjs = { path = "crates/thinpack-engine-rquickjs" }
 thinpack-engine-contract = { path = "crates/thinpack-engine-contract" }
-thinpack-wasm = { path = "crates/thinpack-wasm" }
 thinpack-ops-macros = { path = "crates/thinpack-ops-macros" }
 thinpack-analyze = { path = "crates/thinpack-analyze" }
 thinpack-vfs = { path = "crates/thinpack-vfs" }

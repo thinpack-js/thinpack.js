@@ -42,15 +42,15 @@ accepted as documented compatibility gaps, or evaluated against upstream APIs.
 `v8x`'s QuickJS backend uses **WAMR (WebAssembly Micro Runtime)** in interpreter-only
 mode (`WAMR_BUILD_INTERP=1`, `WAMR_BUILD_FAST_INTERP=1`, `AOT=0`, `JIT=0`) with
 `SIMD`, `REF_TYPES`, `BULK_MEMORY`, `DUMP_CALL_STACK`, and a handful of v8x WAMR
-patches. Thinpack uses **unmodified upstream WAMR 2.4.6** (`WAMR-2.4.6`, commit
-`0fa421193212b3fb45c7f59ec53662cc2851fcc7`) in a Thinpack-owned `thinpack-wasm` crate;
-we do not carry v8x's WAMR patches. The crate vendors upstream WAMR and SIMDe for
-offline builds with zero local WAMR edits (verified by file comparison against the
-tag), documents provenance/NOTICE files, and drives the build from a CMakeLists outside
-the vendor tree.
+patches. Thinpack targets **unmodified upstream WAMR 2.4.6** (`WAMR-2.4.6`, commit
+`0fa421193212b3fb45c7f59ec53662cc2851fcc7`) and does not carry v8x's WAMR patches.
+The `thinpack-wasm` crate and its source acquisition are deferred to a follow-up PR
+rather than vendoring the ~325k-line upstream WAMR/SIMDe C tree into this migration
+change; when added, the pinned upstream source must stay unmodified and be supplied via
+a Cargo/CMake dependency or submodule without patch files.
 
-Known gaps of unpatched upstream WAMR 2.4.6 to handle at the Rust/JS binding layer or
-document as limitations:
+Known gaps observed when evaluating unpatched upstream WAMR 2.4.6 (to handle at the
+Rust/JS binding layer or document as limitations when the crate lands):
 
 - host `wasm_memory_grow`/`wasm_table_grow` C API stubs always return `false` (wasm
   `memory.grow`/`table.grow` opcodes still work);
@@ -72,11 +72,11 @@ Alternatives checked:
 - `wasm3`/`wasm3x`: smaller but weaker Wasm proposal coverage and less suitable for
   browser/Node `WebAssembly` semantics.
 
-Decision: use **unmodified upstream WAMR interpreter-only**, isolated in `thinpack-wasm`
-with an engine-neutral host/FFI surface and a rquickjs JS `WebAssembly` binding. The JS
-binding owns memory-view invalidation/refresh behavior and host-call semantics without
-patching WAMR. Keep the WAMR build independent of any JS engine so a future engine
-backend or host path can use the same wasm implementation.
+Decision: use **unmodified upstream WAMR interpreter-only**, isolated in a future
+`thinpack-wasm` crate with an engine-neutral host/FFI surface and a rquickjs JS
+`WebAssembly` binding. The JS binding owns memory-view invalidation/refresh behavior and
+host-call semantics without patching WAMR. Keep the WAMR build independent of any JS
+engine so a future engine backend or host path can use the same wasm implementation.
 
 WAMR must be **optional at link time**, not linked into every template: most JS apps do
 not use WebAssembly. In the current v8x runtime WAMR is compiled into the static engine
@@ -94,8 +94,9 @@ library, so every binary carries it (~217 KB). For the rquickjs/template design,
 Do not use an OS shared library (`dlopen`/`.so`/`.dll`) as the default: packed Thinpack
 executables are single-file, offline artifacts and must not require a separate WAMR
 library at runtime (and static/musl targets, Windows signing and macOS hardened runtime
-make that fragile). Optional static link-time selection is the right trade-off. The
-vendored WAMR source is unmodified upstream (plus unmodified SIMDe for offline builds).
+make that fragile). Optional static link-time selection is the right trade-off. Source
+packaging for the follow-up crate must avoid vendoring the full upstream tree in the
+repository and must keep WAMR/SIMDe unmodified.
 
 ## AOT is deferred
 
@@ -118,8 +119,9 @@ cleanup.
 3. **Core/loader migration:** move `thinpack-core`, `thinpack-loader` (ESM/CJS/hooks),
    `thinpack-rt` and builtins to rquickjs. This is the critical path because the loader
    and Node compatibility behavior are currently built on V8 APIs.
-4. **WASM:** land `thinpack-wasm` (WAMR) and register `WebAssembly` in the rquickjs
-   runtime; verify llhttp wasm and Node compatibility tests.
+4. **WASM (follow-up):** land the vendoring-free `thinpack-wasm` wrapper over unmodified
+   WAMR and register `WebAssembly` in the rquickjs runtime; verify llhttp wasm and Node
+   compatibility tests.
 5. **Cutover/deletion:** switch the default runtime to rquickjs, delete `deno_core`,
    `v8x`, `deno_ffi`/`v8x` patches, JSC/V8 features and old `#[op2]` glue; update
    xtask/CI/link-kit docs and third-party notices.

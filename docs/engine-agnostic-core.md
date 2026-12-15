@@ -37,7 +37,7 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
   Runtime/Context, hidden __thinpack.core/ops/timers, values & serde ops,
   async promises, structured clone/SAB, module resolver/loader hooks
                          │
-              optional thinpack-wasm (unmodified WAMR)
+        (future) optional thinpack-wasm capability
 ```
 
 - **`thinpack-engine`**: engine-neutral runtime core.
@@ -82,10 +82,10 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 - **`thinpack-engine-contract`**: shared behavioral cases exercised by the rquickjs
   backend tests (hidden namespace, ops/state/resources, values/errors, promises/timers,
   modules/TLA, core facade and module host loader).
-- **`thinpack-wasm`**: standalone safe wrapper over unmodified upstream WAMR 2.4.6
-  (interpreter-only, no AOT/JIT/WASI/multi-module). Upstream wasm-c-api gaps are
-  documented in that crate (host memory/table grow stubs, relocating memory base, call
-  stack details, imported memories/tables, `v128`/`funcref` call gaps).
+- **WASM (follow-up PR)**: optional `WebAssembly` capability backed by a standalone
+  safe wrapper over unmodified upstream WAMR 2.4.6 (interpreter-only, no
+  AOT/JIT/WASI/multi-module). The wrapper and source acquisition (no vendored C tree, no
+  patches) are deferred to a separate PR after the core/loader cutover.
 
 ## Runtime behavior contract
 
@@ -132,9 +132,9 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
   unmodified, and bootstrap/facade JS is currently embedded uncompressed.
 - Error/property capture: `ExceptionInfo` carries `name`/`message`/`stack`/`code`/
   `properties`; rejections without a JS object still use best-effort string conversion.
-- WebAssembly binding is not wired yet: `thinpack-wasm` is standalone; the rquickjs
+- WebAssembly binding is not implemented yet: the `thinpack-wasm` wrapper, rquickjs
   `WebAssembly` JS API, capability selection (`wasm`/http/fetch dependencies) and link-kit
-  optional inclusion remain to be implemented.
+  optional inclusion are follow-up work in a separate PR.
 
 ## Migration phases (summary)
 
@@ -142,14 +142,14 @@ Track detailed phase gates in [native-engine-migration.md](native-engine-migrati
 
 1. Engine seam production features (mostly landed: extension sources, structured
    values, shared state, serde/buffers, core facade, module loader hooks, structured
-   clone/SAB, unmodified WAMR crate).
+   clone/SAB).
 2. Migrate capability ops to `thinpack-ops` and remove direct `deno_error`/`deno_core`
    usage from capability crates; replace direct V8/Rust glue in sqlite/vm/loader hooks/
    node-internals.
 3. Move `thinpack-core`, `thinpack-loader`, `thinpack-rt` and builtins to the rquickjs
    seam, including node/timer globals, module loading and `__thinpack.core`.
-4. Wire optional WASM capability (`thinpack-wasm` + rquickjs `WebAssembly` binding)
-   and verify llhttp/undici and Node compatibility.
+4. Wire optional WASM capability (follow-up `thinpack-wasm` + rquickjs `WebAssembly`
+   binding) and verify llhttp/undici and Node compatibility.
 5. Cut over default runtime to rquickjs, delete `deno_core`/`v8x`/`deno_ffi`/V8/JSC
    paths, update xtask/link-kit/licenses/CI/docs and validate packed + Node suites plus
    warning-deny Rust 1.99.1 lint.

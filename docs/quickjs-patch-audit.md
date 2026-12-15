@@ -329,9 +329,9 @@ none should be copied into QuickJS-NG or used as a reason to patch QuickJS.
   - `src/quickjs/wasm.rs` — WAMR wasm-c-api integration and V8 WebAssembly
     facade (`v82jsc_wasm_*` symbols are Rust-side exports/callbacks, while WAMR
     has separate `patches/wamr-*.patch` files outside this QuickJS audit).
-    `docs/native-engine-migration.md` already decides to land a Thinpack-owned
-    `thinpack-wasm` crate with WAMR interpreter-only; no QuickJS C patch is
-    needed for wasm.
+    `docs/native-engine-migration.md` plans a future Thinpack-owned `thinpack-wasm`
+    crate with unmodified WAMR interpreter-only; no QuickJS C patch is needed for wasm
+    and the wrapper/source-acquisition lands in a separate PR.
   - `src/quickjs/temporal.rs` — Rust `temporal_rs` + bundled zoneinfo polyfill
     host function and bytecode cache, not a QuickJS patch. Keep Temporal
     behavior in Thinpack JS/Rust if required by workload; no QuickJS patch.
