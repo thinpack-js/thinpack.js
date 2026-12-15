@@ -32,25 +32,39 @@ remaining production surface is:
 
 `v8x` also carries 93 QuickJS patches (`patches/quickjs-*.patch`) used for Node
 compatibility, module introspection, error stacks, async stacks, promise/TLA behavior,
-Temporal data, and parser/scope performance. Moving to rquickjs's QuickJS-NG 0.18
-requires auditing these patches against upstream 0.18 and porting the ones still needed.
+Temporal data, and parser/scope performance. Thinpack will use unmodified upstream
+QuickJS-NG 0.18 as vendored by `rquickjs` and unmodified upstream WAMR; we do not
+maintain C patches to either engine. Missing behaviors are handled in the Rust/JS layer,
+accepted as documented compatibility gaps, or evaluated against upstream APIs.
 
 ## WebAssembly decision
 
 `v8x`'s QuickJS backend uses **WAMR (WebAssembly Micro Runtime)** in interpreter-only
 mode (`WAMR_BUILD_INTERP=1`, `WAMR_BUILD_FAST_INTERP=1`, `AOT=0`, `JIT=0`) with
-`SIMD`, `REF_TYPES`, `BULK_MEMORY`, `DUMP_CALL_STACK`, and a handful of patches:
+`SIMD`, `REF_TYPES`, `BULK_MEMORY`, `DUMP_CALL_STACK`, and a handful of v8x WAMR
+patches. Thinpack uses **unmodified upstream WAMR 2.4.6** (`WAMR-2.4.6`, commit
+`0fa421193212b3fb45c7f59ec53662cc2851fcc7`) in a Thinpack-owned `thinpack-wasm` crate;
+we do not carry v8x's WAMR patches. The crate vendors upstream WAMR and SIMDe for
+offline builds with zero local WAMR edits (verified by file comparison against the
+tag), documents provenance/NOTICE files, and drives the build from a CMakeLists outside
+the vendor tree.
 
-- reserve the full 4 GiB virtual address space for wasm32 linear memory so
-  `memory.grow` never relocates views held by JS;
-- host-side `memory.grow` and `table.grow` callbacks/APIs;
-- async termination and call-stack capture for traps/stack traces;
-- null funcref globals and live imported globals;
-- exported function index introspection and module error reporting;
-- portable `INVOKE_NATIVE_GENERAL` on Windows ARM64.
+Known gaps of unpatched upstream WAMR 2.4.6 to handle at the Rust/JS binding layer or
+document as limitations:
 
-The built runtime cost is about **217 KB** and is proven against Thinpack's undici
-`llhttp` wasm payload and Node compatibility tests. Alternatives checked:
+- host `wasm_memory_grow`/`wasm_table_grow` C API stubs always return `false` (wasm
+  `memory.grow`/`table.grow` opcodes still work);
+- no full 4 GiB address-space reserve: linear-memory base pointers can move on
+  `memory.grow`, so the JS binding must re-query/refresh views rather than hold raw
+  pointers across growth;
+- no exported function index introspection, live imported globals, async termination,
+  or detailed module compile error messages through wasm-c-api;
+- `v128` and `funcref` call argument marshaling gaps, imported memories/tables are not
+  supported by WAMR's wasm-c-api, and null `externref` table semantics differ;
+- with single-module support WAMR can collapse linear memory to one page when a module
+  has no `memory.grow`; built with `WAMR_BUILD_SHRUNK_MEMORY=0` to avoid shrinking.
+
+Alternatives checked:
 
 - `wasmi` 2.0.6 (pure Rust, full proposal coverage, SIMD): a minimal validate-and-load
   release probe built to **1.6 MB**, too large for the size-sensitive QuickJS runtime,
@@ -58,10 +72,11 @@ The built runtime cost is about **217 KB** and is proven against Thinpack's undi
 - `wasm3`/`wasm3x`: smaller but weaker Wasm proposal coverage and less suitable for
   browser/Node `WebAssembly` semantics.
 
-Decision: use **WAMR interpreter-only with the v8x patch set**, isolated in a
-Thinpack-owned `thinpack-wasm` crate with an engine-neutral host/FFI surface and a
-rquickjs JS `WebAssembly` binding. Keep the WAMR build independent of any JS engine so a
-future engine backend or host path can use the same wasm implementation.
+Decision: use **unmodified upstream WAMR interpreter-only**, isolated in `thinpack-wasm`
+with an engine-neutral host/FFI surface and a rquickjs JS `WebAssembly` binding. The JS
+binding owns memory-view invalidation/refresh behavior and host-call semantics without
+patching WAMR. Keep the WAMR build independent of any JS engine so a future engine
+backend or host path can use the same wasm implementation.
 
 WAMR must be **optional at link time**, not linked into every template: most JS apps do
 not use WebAssembly. In the current v8x runtime WAMR is compiled into the static engine
@@ -80,8 +95,7 @@ Do not use an OS shared library (`dlopen`/`.so`/`.dll`) as the default: packed T
 executables are single-file, offline artifacts and must not require a separate WAMR
 library at runtime (and static/musl targets, Windows signing and macOS hardened runtime
 make that fragile). Optional static link-time selection is the right trade-off. The
-vendored/source packaging for WAMR (pruned vendor directory vs. a maintained fork) is the
-first implementation decision to settle.
+vendored WAMR source is unmodified upstream (plus unmodified SIMDe for offline builds).
 
 ## AOT is deferred
 
