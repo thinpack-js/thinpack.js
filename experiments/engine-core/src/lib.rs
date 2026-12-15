@@ -3,7 +3,8 @@
 //!
 //! The crate is an isolated experiment. It defines engine-neutral op metadata and
 //! values, structured exceptions through [`ExceptionInfo`]/[`EngineError`], an
-//! operation-centric [`EngineBackend`] seam, and a small [`RuntimeCore`] driven
+//! operation-centric [`EngineBackend`] seam, an engine-neutral module source cache
+//! with [`ModuleId`]/[`ModuleStatus`], and a small [`RuntimeCore`] driven
 //! asynchronously by the host's Tokio runtime. Host-invoked promises expose one-shot
 //! settlement results and cancellation, and backends can report unhandled rejection
 //! snapshots through [`EngineBackend::unhandled_rejections`]. It has no dependency on
@@ -13,6 +14,7 @@ mod backend;
 mod dispatch;
 mod error;
 mod extension;
+mod module;
 mod runtime;
 mod state;
 mod value;
@@ -24,5 +26,6 @@ pub use backend::{CoreError, EngineBackend};
 pub use dispatch::{DispatchError, InstalledOp, OpDispatcher};
 pub use error::{EngineError, ExceptionInfo};
 pub use extension::{Extension, OpDecl, OpFuture, OpMode};
+pub use module::{ModuleId, ModuleStatus};
 pub use runtime::{LoopExit, OpOutcome, RuntimeCore, Turn};
 pub use value::{OpError, OpId, OpValue, PromiseId};

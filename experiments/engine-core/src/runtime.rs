@@ -6,6 +6,7 @@ use crate::backend::{CoreError, EngineBackend};
 use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher};
 use crate::error::ExceptionInfo;
 use crate::extension::{Extension, OpDecl};
+use crate::module::{ModuleId, ModuleRegistry, ModuleStatus, Registration};
 use crate::state::{CoreState, NextSettledOp, SettledOp};
 use crate::value::{OpError, OpId, OpValue, PromiseId};
 
@@ -45,6 +46,7 @@ pub struct RuntimeCore<B: EngineBackend> {
     backend: B,
     runtime: B::Runtime,
     state: Rc<RefCell<CoreState>>,
+    modules: ModuleRegistry,
     exit_code: Option<i32>,
 }
 
@@ -57,6 +59,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
             backend,
             runtime,
             state,
+            modules: ModuleRegistry::new(),
             exit_code: None,
         })
     }
@@ -181,6 +184,70 @@ impl<B: EngineBackend> RuntimeCore<B> {
             .eval_script(&mut self.runtime, source)
             .map_err(CoreError::Backend);
         self.finish_backend_call(result)
+    }
+
+    /// Registers an ES module source under `specifier`.
+    ///
+    /// Registration is idempotent for identical source and returns the existing
+    /// [`ModuleId`]. Registering a different source under an already-used specifier
+    /// fails with [`CoreError::ConflictingModuleSource`] and leaves the original
+    /// registration intact. The module is not compiled or evaluated until
+    /// [`evaluate_module`](Self::evaluate_module) is called.
+    pub fn register_module(
+        &mut self,
+        specifier: &str,
+        source: &str,
+    ) -> Result<ModuleId, CoreError<B::Error>> {
+        let id = match self.modules.check_registration(specifier, source) {
+            Registration::Existing(id) => return Ok(id),
+            Registration::Conflicting => {
+                return Err(CoreError::ConflictingModuleSource(specifier.to_owned()));
+            }
+            Registration::New(id) => id,
+        };
+        self.backend
+            .register_module(&mut self.runtime, specifier, source)
+            .map_err(CoreError::Backend)?;
+        self.modules
+            .insert(id, specifier.to_owned(), source.to_owned());
+        Ok(id)
+    }
+
+    /// Starts evaluating a registered module and returns its cached [`ModuleId`].
+    ///
+    /// The first call asks the backend to evaluate the module. Repeated calls for the
+    /// same specifier return the cached id without invoking the backend again, so
+    /// module side effects execute at most once. Module compilation, linking and
+    /// evaluation failures are surfaced through [`module_status`](Self::module_status)
+    /// rather than as core errors; asynchronous evaluation, including top-level await,
+    /// settles as the event loop delivers op results and drains jobs.
+    pub fn evaluate_module(&mut self, specifier: &str) -> Result<ModuleId, CoreError<B::Error>> {
+        let (id, started) = self
+            .modules
+            .evaluation(specifier)
+            .ok_or_else(|| CoreError::UnknownModuleSpecifier(specifier.to_owned()))?;
+        if started {
+            return Ok(id);
+        }
+        let result = self
+            .backend
+            .evaluate_module(&mut self.runtime, specifier)
+            .map_err(CoreError::Backend);
+        self.finish_backend_call(result)?;
+        self.modules.mark_evaluation_started(id);
+        Ok(id)
+    }
+
+    /// Returns the backend's current evaluation status for a registered module.
+    pub fn module_status(&mut self, id: ModuleId) -> Result<ModuleStatus, CoreError<B::Error>> {
+        let specifier = self
+            .modules
+            .specifier(id)
+            .ok_or(CoreError::UnknownModule(id))?
+            .to_owned();
+        self.backend
+            .module_status(&mut self.runtime, &specifier)
+            .map_err(CoreError::Backend)
     }
 
     /// Keeps a pending op promise refed, so it holds the loop open.

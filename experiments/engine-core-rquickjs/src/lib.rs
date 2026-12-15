@@ -29,9 +29,20 @@
 //!   current unhandled rejections as engine-neutral [`ExceptionInfo`] snapshots through
 //!   [`EngineBackend::unhandled_rejections`]. Rejections that are later handled are
 //!   removed from the snapshot.
+//! - Registered modules live in an in-memory source map shared with a minimal
+//!   `rquickjs::loader` resolver/loader. Relative specifiers resolve against the
+//!   importing module's directory, absolute specifiers stay rooted and bare specifiers
+//!   are treated as root specifiers; path normalization rejects escapes above the root.
+//!   No filesystem or host module callbacks are involved. Root modules are declared and
+//!   evaluated with `Module::declare`/`Module::eval`, while modules already loaded as
+//!   static dependencies are retrieved through `Module::import` so QuickJS's module
+//!   cache executes each module once. Evaluation promises are observed through
+//!   `__engineCore.trackModule` callbacks, updating `ModuleStatus` to `Evaluated` or
+//!   `Rejected(ExceptionInfo)`; static and dynamic imports both go through the loader.
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -40,10 +51,17 @@ use std::rc::Rc;
 mod tests;
 
 use engine_core::{
-    EngineBackend, EngineError, ExceptionInfo, InstalledOp, OpError, OpOutcome, OpValue, PromiseId,
+    EngineBackend, EngineError, ExceptionInfo, InstalledOp, ModuleStatus, OpError, OpOutcome,
+    OpValue, PromiseId,
 };
 use rquickjs::function::Rest;
-use rquickjs::{Ctx, Exception, Function, Object, Runtime, String as JsString, TypedArray, Value};
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::module::Declared;
+use rquickjs::promise::PromiseState;
+use rquickjs::{
+    Ctx, Exception, Function, Module, Object, Promise, Runtime, String as JsString, TypedArray,
+    Value,
+};
 
 const BOOTSTRAP: &str = r#"
 (() => {
@@ -69,38 +87,52 @@ const BOOTSTRAP: &str = r#"
 
   globalThis.Deno = { core: { ops: {} } };
 
-  Object.defineProperty(globalThis, "__engineCore", {
-    value: {
-      createPromise(id) {
-        let resolve;
-        let reject;
-        const promise = new Promise((res, rej) => {
-          resolve = res;
-          reject = rej;
-        });
-        stubs.set(id, { resolve, reject });
-        return promise;
-      },
-      resolvePromise(id, value) {
-        const stub = stubs.get(id);
-        if (stub === undefined) {
-          return false;
-        }
-        stubs.delete(id);
-        stub.resolve(value);
-        return true;
-      },
-      rejectPromise(id, name, message) {
-        const stub = stubs.get(id);
-        if (stub === undefined) {
-          return false;
-        }
-        stubs.delete(id);
-        stub.reject(makeError(name, message));
-        return true;
-      },
-      makeError,
+  const core = {
+    createPromise(id) {
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      stubs.set(id, { resolve, reject });
+      return promise;
     },
+    resolvePromise(id, value) {
+      const stub = stubs.get(id);
+      if (stub === undefined) {
+        return false;
+      }
+      stubs.delete(id);
+      stub.resolve(value);
+      return true;
+    },
+    rejectPromise(id, name, message) {
+      const stub = stubs.get(id);
+      if (stub === undefined) {
+        return false;
+      }
+      stubs.delete(id);
+      stub.reject(makeError(name, message));
+      return true;
+    },
+    moduleEvaluated() {},
+    moduleRejected() {},
+    trackModule(specifier, promise) {
+      promise.then(
+        () => {
+          core.moduleEvaluated(specifier);
+        },
+        (reason) => {
+          core.moduleRejected(specifier, reason);
+        },
+      );
+    },
+    makeError,
+  };
+
+  Object.defineProperty(globalThis, "__engineCore", {
+    value: core,
     writable: false,
     configurable: false,
     enumerable: false,
@@ -114,6 +146,7 @@ pub enum RQuickJsError {
     Engine(rquickjs::Error),
     JsException(ExceptionInfo),
     UnsupportedValue(String),
+    UnknownModule(String),
 }
 
 impl fmt::Display for RQuickJsError {
@@ -123,6 +156,9 @@ impl fmt::Display for RQuickJsError {
             Self::JsException(exception) => write!(f, "{exception}"),
             Self::UnsupportedValue(message) => {
                 write!(f, "unsupported JavaScript value: {message}")
+            }
+            Self::UnknownModule(specifier) => {
+                write!(f, "module `{specifier}` is not registered")
             }
         }
     }
@@ -141,7 +177,7 @@ impl EngineError for RQuickJsError {
     fn exception(&self) -> Option<&ExceptionInfo> {
         match self {
             Self::JsException(exception) => Some(exception),
-            Self::Engine(_) | Self::UnsupportedValue(_) => None,
+            Self::Engine(_) | Self::UnsupportedValue(_) | Self::UnknownModule(_) => None,
         }
     }
 }
@@ -173,11 +209,150 @@ impl RejectionState {
     }
 }
 
+/// Registered module sources, evaluation status and QuickJS declaration cache.
+#[derive(Default)]
+struct ModuleStore {
+    sources: HashMap<String, String>,
+    statuses: HashMap<String, ModuleStatus>,
+    declared: HashSet<String>,
+}
+
+impl ModuleStore {
+    fn register_source(&mut self, specifier: &str, source: &str) {
+        self.sources.insert(specifier.to_owned(), source.to_owned());
+        self.statuses
+            .insert(specifier.to_owned(), ModuleStatus::Pending);
+    }
+
+    fn source(&self, specifier: &str) -> Option<String> {
+        self.sources.get(specifier).cloned()
+    }
+
+    fn contains_source(&self, specifier: &str) -> bool {
+        self.sources.contains_key(specifier)
+    }
+
+    fn is_declared(&self, specifier: &str) -> bool {
+        self.declared.contains(specifier)
+    }
+
+    fn mark_declared(&mut self, specifier: &str) {
+        self.declared.insert(specifier.to_owned());
+    }
+
+    fn set_status(&mut self, specifier: &str, status: ModuleStatus) {
+        self.statuses.insert(specifier.to_owned(), status);
+    }
+
+    fn status(&self, specifier: &str) -> ModuleStatus {
+        self.statuses
+            .get(specifier)
+            .cloned()
+            .unwrap_or(ModuleStatus::Pending)
+    }
+}
+
+/// Resolves static and dynamic import specifiers against the registered module map.
+struct RegisteredResolver {
+    modules: Rc<RefCell<ModuleStore>>,
+}
+
+impl Resolver for RegisteredResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        let specifier = resolve_specifier(base, name).ok_or_else(|| {
+            rquickjs::Error::new_resolving_message(
+                base,
+                name,
+                "module specifier escapes the module root",
+            )
+        })?;
+        if self.modules.borrow().contains_source(&specifier) {
+            Ok(specifier)
+        } else {
+            Err(rquickjs::Error::new_resolving_message(
+                base,
+                name,
+                format!("module `{specifier}` is not registered"),
+            ))
+        }
+    }
+}
+
+/// Loads registered module sources into QuickJS as declared modules.
+struct RegisteredLoader {
+    modules: Rc<RefCell<ModuleStore>>,
+}
+
+impl Loader for RegisteredLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        let source = self.modules.borrow().source(name).ok_or_else(|| {
+            rquickjs::Error::new_loading_message(name, "module is not registered")
+        })?;
+        let module = Module::declare(ctx.clone(), name, source)?;
+        self.modules.borrow_mut().mark_declared(name);
+        Ok(module)
+    }
+}
+
+fn is_relative_specifier(specifier: &str) -> bool {
+    specifier == "."
+        || specifier == ".."
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+}
+
+fn resolve_specifier(base: &str, name: &str) -> Option<String> {
+    let joined = if is_relative_specifier(name) {
+        match base.rsplit_once('/') {
+            Some((directory, _)) if !directory.is_empty() => format!("{directory}/{name}"),
+            _ => name.to_owned(),
+        }
+    } else {
+        name.to_owned()
+    };
+    normalize_specifier(&joined)
+}
+
+fn normalize_specifier(path: &str) -> Option<String> {
+    let absolute = path.starts_with('/');
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            segment => segments.push(segment),
+        }
+    }
+    let mut normalized = String::new();
+    if absolute {
+        normalized.push('/');
+    }
+    normalized.push_str(&segments.join("/"));
+    if normalized.is_empty() {
+        normalized.push('.');
+    }
+    Some(normalized)
+}
+
 /// Engine state owned by [`engine_core::RuntimeCore`].
 pub struct RQuickJsRuntime {
     runtime: Runtime,
     context: rquickjs::Context,
     unhandled_rejections: Rc<RefCell<RejectionState>>,
+    modules: Rc<RefCell<ModuleStore>>,
 }
 
 /// Native `rquickjs` implementation of [`EngineBackend`].
@@ -211,15 +386,27 @@ impl EngineBackend for RQuickJsBackend {
                 },
             )));
         }
+        let modules = Rc::new(RefCell::new(ModuleStore::default()));
+        runtime.set_loader(
+            RegisteredResolver {
+                modules: Rc::clone(&modules),
+            },
+            RegisteredLoader {
+                modules: Rc::clone(&modules),
+            },
+        );
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
         context.with(|ctx| {
             ctx.eval::<(), _>(BOOTSTRAP)
+                .map_err(|error| map_engine_error(&ctx, error))?;
+            install_module_hooks(&ctx, Rc::clone(&modules))
                 .map_err(|error| map_engine_error(&ctx, error))
         })?;
         Ok(RQuickJsRuntime {
             runtime,
             context,
             unhandled_rejections,
+            modules,
         })
     }
 
@@ -249,6 +436,38 @@ impl EngineBackend for RQuickJsBackend {
                 }),
                 Err(error) => Err(map_engine_error(&ctx, error)),
             })
+    }
+
+    fn register_module(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+        source: &str,
+    ) -> Result<(), Self::Error> {
+        runtime
+            .modules
+            .borrow_mut()
+            .register_source(specifier, source);
+        Ok(())
+    }
+
+    fn evaluate_module(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+    ) -> Result<(), Self::Error> {
+        let modules = Rc::clone(&runtime.modules);
+        runtime
+            .context
+            .with(|ctx| evaluate_module_in_ctx(&ctx, &modules, specifier))
+    }
+
+    fn module_status(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+    ) -> Result<ModuleStatus, Self::Error> {
+        Ok(runtime.modules.borrow().status(specifier))
     }
 
     fn resolve_promise(
@@ -293,6 +512,118 @@ impl EngineBackend for RQuickJsBackend {
         runtime: &mut Self::Runtime,
     ) -> Result<Vec<ExceptionInfo>, Self::Error> {
         Ok(runtime.unhandled_rejections.borrow().snapshot())
+    }
+}
+
+fn install_module_hooks<'js>(
+    ctx: &Ctx<'js>,
+    modules: Rc<RefCell<ModuleStore>>,
+) -> rquickjs::Result<()> {
+    let helpers = engine_helpers(ctx)?;
+
+    let evaluated_modules = Rc::clone(&modules);
+    let on_evaluated = Function::new(ctx.clone(), move |specifier: String| {
+        evaluated_modules
+            .borrow_mut()
+            .set_status(&specifier, ModuleStatus::Evaluated);
+    })?;
+
+    let rejected_modules = modules;
+    let on_rejected = Function::new(ctx.clone(), move |specifier: String, reason: Value<'js>| {
+        let exception = exception_details(&reason);
+        rejected_modules
+            .borrow_mut()
+            .set_status(&specifier, ModuleStatus::Rejected(exception));
+    })?;
+
+    helpers.set("moduleEvaluated", on_evaluated)?;
+    helpers.set("moduleRejected", on_rejected)?;
+    Ok(())
+}
+
+fn evaluate_module_in_ctx<'js>(
+    ctx: &Ctx<'js>,
+    modules: &Rc<RefCell<ModuleStore>>,
+    specifier: &str,
+) -> Result<(), RQuickJsError> {
+    let (source, declared) = {
+        let store = modules.borrow();
+        (store.source(specifier), store.is_declared(specifier))
+    };
+    let source = source.ok_or_else(|| RQuickJsError::UnknownModule(specifier.to_owned()))?;
+    modules
+        .borrow_mut()
+        .set_status(specifier, ModuleStatus::Pending);
+
+    let promise = if declared {
+        match Module::import(ctx, specifier) {
+            Ok(promise) => promise,
+            Err(error) => return record_module_exception(ctx, modules, specifier, error),
+        }
+    } else {
+        let module = match Module::declare(ctx.clone(), specifier, source) {
+            Ok(module) => module,
+            Err(error) => return record_module_exception(ctx, modules, specifier, error),
+        };
+        modules.borrow_mut().mark_declared(specifier);
+        let (_evaluated, promise) = match module.eval() {
+            Ok(evaluated) => evaluated,
+            Err(error) => return record_module_exception(ctx, modules, specifier, error),
+        };
+        promise
+    };
+
+    track_module_promise(ctx, modules, specifier, &promise)
+}
+
+fn record_module_exception(
+    ctx: &Ctx<'_>,
+    modules: &Rc<RefCell<ModuleStore>>,
+    specifier: &str,
+    error: rquickjs::Error,
+) -> Result<(), RQuickJsError> {
+    match map_engine_error(ctx, error) {
+        RQuickJsError::JsException(exception) => {
+            modules
+                .borrow_mut()
+                .set_status(specifier, ModuleStatus::Rejected(exception));
+            Ok(())
+        }
+        other => Err(other),
+    }
+}
+
+fn track_module_promise<'js>(
+    ctx: &Ctx<'js>,
+    modules: &Rc<RefCell<ModuleStore>>,
+    specifier: &str,
+    promise: &Promise<'js>,
+) -> Result<(), RQuickJsError> {
+    match promise.state() {
+        PromiseState::Resolved => {
+            modules
+                .borrow_mut()
+                .set_status(specifier, ModuleStatus::Evaluated);
+            Ok(())
+        }
+        PromiseState::Rejected => {
+            let _ = promise.result::<Value<'js>>();
+            let reason = ctx.catch();
+            let exception = exception_details(&reason);
+            modules
+                .borrow_mut()
+                .set_status(specifier, ModuleStatus::Rejected(exception));
+            Ok(())
+        }
+        PromiseState::Pending => {
+            let track: Function<'js> = engine_helpers(ctx)
+                .and_then(|helpers| helpers.get("trackModule"))
+                .map_err(|error| map_engine_error(ctx, error))?;
+            track
+                .call::<_, ()>((specifier, promise.clone()))
+                .map_err(|error| map_engine_error(ctx, error))?;
+            Ok(())
+        }
     }
 }
 

@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::dispatch::InstalledOp;
 use crate::error::{EngineError, ExceptionInfo};
+use crate::module::{ModuleId, ModuleStatus};
 use crate::value::{OpError, OpId, OpValue, PromiseId};
 
 /// The operation-centric boundary between the runtime core and a JavaScript engine.
@@ -37,6 +38,37 @@ pub trait EngineBackend {
         runtime: &mut Self::Runtime,
         source: &str,
     ) -> Result<OpValue, Self::Error>;
+
+    /// Registers a module source under `specifier` without evaluating it.
+    ///
+    /// The core calls this at most once per specifier and before
+    /// [`evaluate_module`](Self::evaluate_module).
+    fn register_module(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+        source: &str,
+    ) -> Result<(), Self::Error>;
+
+    /// Starts evaluating a registered module.
+    ///
+    /// Module compilation, linking and evaluation failures are reported through
+    /// [`module_status`](Self::module_status) as [`ModuleStatus::Rejected`] when the
+    /// engine can represent them as exceptions. Backend errors are reserved for
+    /// engine failures outside module evaluation. Evaluation may complete
+    /// asynchronously after jobs are drained or op settlements are delivered.
+    fn evaluate_module(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+    ) -> Result<(), Self::Error>;
+
+    /// Returns the current evaluation status of a registered module.
+    fn module_status(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+    ) -> Result<ModuleStatus, Self::Error>;
 
     /// Delivers a settled value to a pending promise resolver.
     fn resolve_promise(
@@ -75,6 +107,9 @@ pub enum CoreError<E> {
     DuplicateOp(&'static str),
     UnknownOp(OpId),
     UnknownPromise(PromiseId),
+    UnknownModule(ModuleId),
+    UnknownModuleSpecifier(String),
+    ConflictingModuleSource(String),
     Backend(E),
 }
 
@@ -84,6 +119,16 @@ impl<E: fmt::Display> fmt::Display for CoreError<E> {
             Self::DuplicateOp(name) => write!(f, "op `{name}` is already registered"),
             Self::UnknownOp(id) => write!(f, "op {} is not registered", id.0),
             Self::UnknownPromise(id) => write!(f, "promise {} is not pending", id.0),
+            Self::UnknownModule(id) => write!(f, "module {} is not registered", id.0),
+            Self::UnknownModuleSpecifier(specifier) => {
+                write!(f, "module `{specifier}` is not registered")
+            }
+            Self::ConflictingModuleSource(specifier) => {
+                write!(
+                    f,
+                    "module `{specifier}` is already registered with a different source"
+                )
+            }
             Self::Backend(error) => write!(f, "engine backend error: {error}"),
         }
     }
@@ -94,7 +139,12 @@ impl<E: EngineError> CoreError<E> {
     pub fn exception(&self) -> Option<&ExceptionInfo> {
         match self {
             Self::Backend(error) => error.exception(),
-            Self::DuplicateOp(_) | Self::UnknownOp(_) | Self::UnknownPromise(_) => None,
+            Self::DuplicateOp(_)
+            | Self::UnknownOp(_)
+            | Self::UnknownPromise(_)
+            | Self::UnknownModule(_)
+            | Self::UnknownModuleSpecifier(_)
+            | Self::ConflictingModuleSource(_) => None,
         }
     }
 }

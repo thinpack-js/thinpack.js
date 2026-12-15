@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use engine_core::{
-    CoreError, Extension, LoopExit, OpDecl, OpError, OpFuture, OpOutcome, OpValue, RuntimeCore,
-    Turn,
+    CoreError, Extension, LoopExit, ModuleStatus, OpDecl, OpError, OpFuture, OpOutcome, OpValue,
+    RuntimeCore, Turn,
 };
 
 use crate::{RQuickJsBackend, RQuickJsError};
@@ -637,4 +637,342 @@ fn later_handling_clears_unhandled_rejection() {
     core.evaluate("globalThis.later.catch(() => {}); 0")
         .expect("handler script");
     assert!(core.unhandled_rejections().expect("snapshot").is_empty());
+}
+
+#[tokio::test]
+async fn evaluates_static_es_modules_and_caches_execution() {
+    let mut core = test_core(Extension::new("empty"));
+    let counter = core
+        .register_module(
+            "app/counter.js",
+            r#"
+            globalThis.counterEvals = (globalThis.counterEvals || 0) + 1;
+            globalThis.order = globalThis.order || [];
+            globalThis.order.push("counter");
+            export const count = globalThis.counterEvals;
+            export function increment() {
+              return count + 1;
+            }
+            "#,
+        )
+        .expect("counter registration");
+    let first = core
+        .register_module(
+            "app/first.js",
+            r#"
+            import { count, increment } from "./counter.js";
+            globalThis.order.push("first");
+            globalThis.firstResult = `${count}:${increment()}`;
+            export const value = globalThis.firstResult;
+            "#,
+        )
+        .expect("first registration");
+    let second = core
+        .register_module(
+            "app/second.js",
+            r#"
+            import { count } from "./counter.js";
+            globalThis.order.push("second");
+            globalThis.secondResult = count;
+            export const value = globalThis.secondResult;
+            "#,
+        )
+        .expect("second registration");
+
+    assert_eq!(counter, engine_core::ModuleId(0));
+    assert_eq!(first, engine_core::ModuleId(1));
+    assert_eq!(
+        core.evaluate_module("app/first.js")
+            .expect("first evaluation"),
+        first
+    );
+    assert_eq!(
+        core.module_status(first).expect("first status"),
+        ModuleStatus::Evaluated
+    );
+    assert_eq!(
+        core.evaluate_module("app/second.js")
+            .expect("second evaluation"),
+        second
+    );
+    assert_eq!(
+        core.module_status(second).expect("second status"),
+        ModuleStatus::Evaluated
+    );
+    assert_eq!(
+        core.evaluate_module("app/first.js")
+            .expect("repeated first evaluation"),
+        first
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+
+    assert_eq!(
+        core.evaluate_module("app/counter.js")
+            .expect("counter evaluation"),
+        counter
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.module_status(counter).expect("counter status"),
+        ModuleStatus::Evaluated
+    );
+
+    assert_eq!(eval_text(&mut core, "String(globalThis.counterEvals)"), "1");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.order.join(',')"),
+        "counter,first,second"
+    );
+    assert_eq!(eval_text(&mut core, "globalThis.firstResult"), "1:2");
+    assert_eq!(
+        core.evaluate("globalThis.secondResult")
+            .expect("second result"),
+        OpValue::Number(1.0)
+    );
+}
+
+#[tokio::test]
+async fn awaits_top_level_await_on_async_ops() {
+    let mut core = test_core(
+        Extension::new("async")
+            .op(OpDecl::async_op("delayed_value", delayed_value))
+            .op(OpDecl::lazy_async("lazy_ready", lazy_ready)),
+    );
+    core.register_module("tla/dep.js", "export const suffix = '!';")
+        .expect("dependency registration");
+    let main = core
+        .register_module(
+            "tla/main.js",
+            r#"
+            import { suffix } from "./dep.js";
+            globalThis.tlaDone = false;
+            const value = await Deno.core.ops.delayed_value();
+            const flag = await Deno.core.ops.lazy_ready();
+            globalThis.tlaValue = `${value}${suffix}|${flag}`;
+            globalThis.tlaDone = true;
+            export const finalValue = globalThis.tlaValue;
+            "#,
+        )
+        .expect("main registration");
+
+    assert_eq!(
+        core.evaluate_module("tla/main.js")
+            .expect("tla evaluation start"),
+        main
+    );
+    assert_eq!(
+        core.module_status(main).expect("pending status"),
+        ModuleStatus::Pending
+    );
+    assert_eq!(
+        core.evaluate("globalThis.tlaDone").expect("before await"),
+        OpValue::Bool(false)
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.module_status(main).expect("evaluated status"),
+        ModuleStatus::Evaluated
+    );
+    assert_eq!(eval_text(&mut core, "globalThis.tlaValue"), "done!|true");
+    assert_eq!(
+        core.evaluate("globalThis.tlaDone").expect("after await"),
+        OpValue::Bool(true)
+    );
+}
+
+#[tokio::test]
+async fn reports_module_rejections_and_top_level_await_failures() {
+    let mut core =
+        test_core(Extension::new("errors").op(OpDecl::async_op("failing_async", failing_async)));
+
+    let sync = core
+        .register_module("errors/sync.js", "throw new TypeError('module boom');")
+        .expect("sync module registration");
+    assert_eq!(
+        core.evaluate_module("errors/sync.js")
+            .expect("sync evaluation"),
+        sync
+    );
+    match core.module_status(sync).expect("sync status") {
+        ModuleStatus::Rejected(exception) => {
+            assert_eq!(exception.name, "TypeError");
+            assert_eq!(exception.message, "module boom");
+            assert!(
+                exception
+                    .stack
+                    .as_deref()
+                    .is_some_and(|stack| !stack.is_empty())
+            );
+        }
+        other => panic!("expected rejected sync module, got {other:?}"),
+    }
+
+    let tla = core
+        .register_module(
+            "errors/tla.js",
+            r#"
+            const value = await Deno.core.ops.failing_async();
+            globalThis.unreachable = value;
+            "#,
+        )
+        .expect("tla module registration");
+    assert_eq!(
+        core.evaluate_module("errors/tla.js")
+            .expect("tla evaluation start"),
+        tla
+    );
+    assert_eq!(
+        core.module_status(tla).expect("pending status"),
+        ModuleStatus::Pending
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    match core.module_status(tla).expect("tla status") {
+        ModuleStatus::Rejected(exception) => {
+            assert_eq!(exception.name, "RangeError");
+            assert_eq!(exception.message, "async boom");
+            assert!(
+                exception
+                    .stack
+                    .as_deref()
+                    .is_some_and(|stack| !stack.is_empty())
+            );
+        }
+        other => panic!("expected rejected tla module, got {other:?}"),
+    }
+    assert_eq!(
+        core.evaluate("typeof globalThis.unreachable")
+            .expect("unreachable check"),
+        OpValue::Text("undefined".to_owned())
+    );
+    assert!(core.unhandled_rejections().expect("rejections").is_empty());
+}
+
+#[tokio::test]
+async fn resolves_dynamic_imports_and_reports_unknown_imports() {
+    let mut core = test_core(Extension::new("empty"));
+
+    let unknown = core
+        .register_module(
+            "unknown/main.js",
+            r#"
+            import { value } from "./missing.js";
+            export { value };
+            "#,
+        )
+        .expect("unknown import module registration");
+    assert_eq!(
+        core.evaluate_module("unknown/main.js")
+            .expect("unknown import evaluation"),
+        unknown
+    );
+    match core.module_status(unknown).expect("unknown import status") {
+        ModuleStatus::Rejected(exception) => {
+            assert_eq!(exception.name, "ReferenceError");
+            assert!(
+                exception.message.contains("missing.js"),
+                "{}",
+                exception.message
+            );
+            assert!(
+                exception.message.contains("not registered"),
+                "{}",
+                exception.message
+            );
+        }
+        other => panic!("expected rejected unknown import, got {other:?}"),
+    }
+
+    core.register_module(
+        "dyn/dep.js",
+        r#"
+        globalThis.dynamicEvals = (globalThis.dynamicEvals || 0) + 1;
+        export const value = 7;
+        "#,
+    )
+    .expect("dynamic dependency registration");
+    let main = core
+        .register_module(
+            "dyn/main.js",
+            r#"
+            export const ns = await import("./dep.js");
+            globalThis.dynamicValue = ns.value;
+            "#,
+        )
+        .expect("dynamic main registration");
+    let caught = core
+        .register_module(
+            "dyn/caught.js",
+            r#"
+            try {
+              await import("./nope.js");
+              globalThis.dynamicUnknown = "resolved";
+            } catch (error) {
+              globalThis.dynamicUnknown = `${error.name}:${error.message}`;
+            }
+            "#,
+        )
+        .expect("caught dynamic import registration");
+
+    assert_eq!(
+        core.evaluate_module("dyn/main.js")
+            .expect("dynamic main evaluation"),
+        main
+    );
+    assert_eq!(
+        core.module_status(main).expect("pending dynamic status"),
+        ModuleStatus::Pending
+    );
+    assert_eq!(
+        core.evaluate_module("dyn/caught.js")
+            .expect("caught dynamic evaluation"),
+        caught
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+
+    assert_eq!(
+        core.module_status(main).expect("dynamic main status"),
+        ModuleStatus::Evaluated
+    );
+    assert_eq!(
+        core.module_status(caught).expect("caught status"),
+        ModuleStatus::Evaluated
+    );
+    assert_eq!(
+        core.evaluate("globalThis.dynamicValue")
+            .expect("dynamic value"),
+        OpValue::Number(7.0)
+    );
+    assert_eq!(
+        core.evaluate("globalThis.dynamicEvals")
+            .expect("dynamic eval count"),
+        OpValue::Number(1.0)
+    );
+    let dynamic_error = eval_text(&mut core, "globalThis.dynamicUnknown");
+    assert!(
+        dynamic_error.starts_with("ReferenceError:"),
+        "{dynamic_error}"
+    );
+    assert!(dynamic_error.contains("nope.js"), "{dynamic_error}");
 }

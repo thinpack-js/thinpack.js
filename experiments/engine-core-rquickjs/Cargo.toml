@@ -9,7 +9,7 @@ resolver = "3"
 
 [dependencies]
 engine-core = { path = "../engine-core" }
-rquickjs = "=0.15.0"
+rquickjs = { version = "=0.15.0", features = ["loader"] }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }

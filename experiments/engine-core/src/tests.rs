@@ -1,13 +1,13 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::{
     CoreError, DispatchError, EngineBackend, EngineError, ExceptionInfo, Extension, InstalledOp,
-    LoopExit, OpDecl, OpError, OpFuture, OpId, OpMode, OpOutcome, OpValue, PromiseId, RuntimeCore,
-    Turn,
+    LoopExit, ModuleId, ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpMode, OpOutcome, OpValue,
+    PromiseId, RuntimeCore, Turn,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +63,10 @@ struct MockRuntime {
     callback_outcomes: Vec<Result<OpOutcome, DispatchError>>,
     resolutions_seen_after_callback: Vec<usize>,
     unhandled_rejections: Vec<ExceptionInfo>,
+    module_registrations: Vec<(String, String)>,
+    module_evaluations: Vec<String>,
+    module_statuses: HashMap<String, ModuleStatus>,
+    module_error: Option<MockError>,
 }
 
 impl Default for MockRuntime {
@@ -80,6 +84,10 @@ impl Default for MockRuntime {
             callback_outcomes: Vec::new(),
             resolutions_seen_after_callback: Vec::new(),
             unhandled_rejections: Vec::new(),
+            module_registrations: Vec::new(),
+            module_evaluations: Vec::new(),
+            module_statuses: HashMap::new(),
+            module_error: None,
         }
     }
 }
@@ -132,6 +140,54 @@ impl EngineBackend for MockBackend {
             Some(error) => Err(error),
             None => Ok(runtime.eval_result.clone()),
         }
+    }
+
+    fn register_module(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+        source: &str,
+    ) -> Result<(), Self::Error> {
+        if let Some(error) = runtime.module_error.take() {
+            return Err(error);
+        }
+        runtime
+            .module_registrations
+            .push((specifier.to_owned(), source.to_owned()));
+        runtime
+            .module_statuses
+            .insert(specifier.to_owned(), ModuleStatus::Pending);
+        Ok(())
+    }
+
+    fn evaluate_module(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+    ) -> Result<(), Self::Error> {
+        if let Some(error) = runtime.module_error.take() {
+            return Err(error);
+        }
+        runtime.module_evaluations.push(specifier.to_owned());
+        runtime
+            .module_statuses
+            .insert(specifier.to_owned(), ModuleStatus::Evaluated);
+        Ok(())
+    }
+
+    fn module_status(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+    ) -> Result<ModuleStatus, Self::Error> {
+        if let Some(error) = runtime.module_error.take() {
+            return Err(error);
+        }
+        Ok(runtime
+            .module_statuses
+            .get(specifier)
+            .cloned()
+            .unwrap_or(ModuleStatus::Pending))
     }
 
     fn resolve_promise(
@@ -699,4 +755,149 @@ async fn cancels_js_promise_without_leaking_host_result() {
         core.cancel_promise(js_promise),
         Err(CoreError::UnknownPromise(id)) if id == js_promise
     ));
+}
+
+#[test]
+fn registers_modules_idempotently_and_rejects_conflicting_sources() {
+    let mut core = test_core();
+
+    let main = core
+        .register_module("app/main.js", "export const value = 1;")
+        .expect("module registration");
+    assert_eq!(main, ModuleId(0));
+    assert_eq!(
+        core.module_status(main).expect("pending status"),
+        ModuleStatus::Pending
+    );
+    assert_eq!(
+        core.runtime().module_registrations,
+        vec![(
+            "app/main.js".to_owned(),
+            "export const value = 1;".to_owned()
+        )]
+    );
+
+    let repeated = core
+        .register_module("app/main.js", "export const value = 1;")
+        .expect("idempotent registration");
+    assert_eq!(repeated, main);
+    assert_eq!(core.runtime().module_registrations.len(), 1);
+
+    let error = core
+        .register_module("app/main.js", "export const value = 2;")
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        CoreError::ConflictingModuleSource(specifier) if specifier == "app/main.js"
+    ));
+    assert_eq!(error.exception(), None);
+    assert_eq!(
+        error.to_string(),
+        "module `app/main.js` is already registered with a different source"
+    );
+    assert_eq!(core.runtime().module_registrations.len(), 1);
+    assert_eq!(
+        core.module_status(main).expect("status"),
+        ModuleStatus::Pending
+    );
+
+    let dependency = core
+        .register_module("app/dep.js", "export const dependency = true;")
+        .expect("dependency registration");
+    assert_eq!(dependency, ModuleId(1));
+
+    assert!(matches!(
+        core.module_status(ModuleId(99)),
+        Err(CoreError::UnknownModule(id)) if id == ModuleId(99)
+    ));
+}
+
+#[test]
+fn evaluates_modules_once_and_tracks_backend_status() {
+    let mut core = test_core();
+    let main = core
+        .register_module("app/main.js", "export const value = 1;")
+        .expect("registration");
+
+    assert!(matches!(
+        core.evaluate_module("missing.js"),
+        Err(CoreError::UnknownModuleSpecifier(specifier)) if specifier == "missing.js"
+    ));
+
+    assert_eq!(
+        core.evaluate_module("app/main.js")
+            .expect("first evaluation"),
+        main
+    );
+    assert_eq!(core.runtime().module_evaluations, ["app/main.js"]);
+    assert_eq!(
+        core.module_status(main).expect("evaluated status"),
+        ModuleStatus::Evaluated
+    );
+
+    assert_eq!(
+        core.evaluate_module("app/main.js")
+            .expect("cached evaluation"),
+        main
+    );
+    assert_eq!(
+        core.runtime().module_evaluations,
+        ["app/main.js"],
+        "repeated evaluation must not re-enter the backend"
+    );
+
+    let exception = ExceptionInfo::new("TypeError", "module rejected", Some("at main:1:1".into()));
+    core.runtime_mut().module_statuses.insert(
+        "app/main.js".to_owned(),
+        ModuleStatus::Rejected(exception.clone()),
+    );
+    assert_eq!(
+        core.module_status(main).expect("rejected status"),
+        ModuleStatus::Rejected(exception)
+    );
+}
+
+#[test]
+fn surfaces_module_backend_errors_without_committing_registration() {
+    let mut core = test_core();
+    core.runtime_mut().module_error = Some(MockError::new("module backend failed"));
+
+    let error = core
+        .register_module("app/fail.js", "export const value = 1;")
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        CoreError::Backend(MockError {
+            message: "module backend failed",
+            exception: None,
+        })
+    ));
+    assert_eq!(error.exception(), None);
+    assert!(core.runtime().module_registrations.is_empty());
+
+    let id = core
+        .register_module("app/fail.js", "export const value = 1;")
+        .expect("registration after backend error");
+    assert_eq!(id, ModuleId(0));
+
+    core.runtime_mut().module_error = Some(MockError::new("evaluation failed"));
+    assert!(matches!(
+        core.evaluate_module("app/fail.js"),
+        Err(CoreError::Backend(MockError {
+            message: "evaluation failed",
+            exception: None,
+        }))
+    ));
+    assert!(core.runtime().module_evaluations.is_empty());
+    assert_eq!(
+        core.module_status(id).expect("still pending"),
+        ModuleStatus::Pending
+    );
+
+    assert_eq!(
+        core.evaluate_module("app/fail.js")
+            .expect("retry evaluation"),
+        id
+    );
+    assert_eq!(core.runtime().module_evaluations, ["app/fail.js"]);
 }
