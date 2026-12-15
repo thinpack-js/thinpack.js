@@ -1,6 +1,6 @@
 //! Production-compatible hidden `__thinpack.core` facade for the rquickjs backend.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int};
 use std::fmt::Write as _;
@@ -20,7 +20,7 @@ use crate::{ModuleStore, RegisteredModules};
 
 const CORE_FACADE: ExtensionFileSource = ExtensionFileSource::new_compressed(
     "thinpack:engine/core-facade",
-    thinpack_js::js!("core_facade.js"),
+    thinpack_js::js_script!("core_facade.js"),
 );
 
 fn core_facade_source() -> &'static str {
@@ -61,8 +61,15 @@ impl PromiseHooksState {
     }
 }
 
-pub(crate) fn install_promise_hook(runtime: &Runtime, state: Rc<RefCell<PromiseHooksState>>) {
+pub(crate) fn install_promise_hook(
+    runtime: &Runtime,
+    state: Rc<RefCell<PromiseHooksState>>,
+    active: Rc<Cell<bool>>,
+) {
     runtime.set_promise_hook(Some(Box::new(move |ctx, kind, promise, parent| {
+        if !active.get() {
+            return;
+        }
         let persistent = {
             let Ok(hooks) = state.try_borrow() else {
                 return;
@@ -102,6 +109,7 @@ pub(crate) fn install_core_facade<'js>(
     realms: &Rc<RefCell<RealmTable>>,
     runtime: &Runtime,
     promise_hooks: &Rc<RefCell<PromiseHooksState>>,
+    promise_hooks_active: &Rc<Cell<bool>>,
 ) -> rquickjs::Result<()> {
     let helpers: Object<'js> = ctx.globals().get("__engineCore")?;
     helpers.set("coreEvalContext", eval_context_function(ctx)?)?;
@@ -131,7 +139,11 @@ pub(crate) fn install_core_facade<'js>(
     )?;
     helpers.set(
         "setPromiseHooks",
-        set_promise_hooks_function(ctx, Rc::clone(promise_hooks))?,
+        set_promise_hooks_function(
+            ctx,
+            Rc::clone(promise_hooks),
+            Rc::clone(promise_hooks_active),
+        )?,
     )?;
     crate::host::install_callback_helpers(ctx, &helpers, Rc::clone(callbacks))?;
     helpers.set(
@@ -530,6 +542,7 @@ fn is_array_index(key: &str) -> bool {
 fn set_promise_hooks_function<'js>(
     ctx: &Ctx<'js>,
     state: Rc<RefCell<PromiseHooksState>>,
+    active: Rc<Cell<bool>>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -548,6 +561,12 @@ fn set_promise_hooks_function<'js>(
             hooks.before = before;
             hooks.after = after;
             hooks.resolve = resolve;
+            active.set(
+                hooks.init.is_some()
+                    || hooks.before.is_some()
+                    || hooks.after.is_some()
+                    || hooks.resolve.is_some(),
+            );
             Ok(())
         },
     )

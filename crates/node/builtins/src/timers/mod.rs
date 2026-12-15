@@ -6,7 +6,7 @@ use thinpack_engine::{Extension, ExtensionFileSource};
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node/timers",
-        thinpack_js::js!("timers/timers.js"),
+        thinpack_js::js_script!("timers/timers.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[
         ExtensionFileSource::new(

@@ -11,7 +11,8 @@
     kWeakHandler,
     kResistStopPropagation,
     kMaxEventTargetListeners,
-  } = globalThis.__thinpack_event;
+  } = globalThis.__thinpack_event ??
+    require("node:thinpack/internal/event_impl");
 
   const kAborted = Symbol("kAborted");
   const kReason = Symbol("kReason");
@@ -157,22 +158,14 @@
     value: "AbortController",
   });
 
-  Object.defineProperty(globalThis, "AbortController", {
-    value: AbortController,
-    writable: true,
-    configurable: true,
-    enumerable: false,
-  });
-  Object.defineProperty(globalThis, "AbortSignal", {
-    value: AbortSignal,
-    writable: true,
-    configurable: true,
-    enumerable: false,
-  });
+  // The globals are installed by the lazy startup getter
+  // (event_abort_globals.js); this module owns the classes and internal table.
+  const internal = { AbortController, AbortSignal };
   Object.defineProperty(globalThis, "__thinpack_abort", {
-    value: { AbortController, AbortSignal },
+    value: internal,
     writable: false,
     configurable: false,
     enumerable: false,
   });
+  module.exports = internal;
 })();

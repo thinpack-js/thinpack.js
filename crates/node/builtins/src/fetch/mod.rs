@@ -6,7 +6,7 @@ use thinpack_engine::{Extension, ExtensionFileSource};
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node/fetch-globals",
-        thinpack_js::js!("fetch/fetch_globals.js"),
+        thinpack_js::js_script!("fetch/fetch_globals.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[
         ExtensionFileSource::new_compressed(

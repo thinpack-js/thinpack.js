@@ -1,5 +1,6 @@
 (() => {
-  const event = globalThis.__thinpack_event;
+  const event = globalThis.__thinpack_event ??
+    require("node:thinpack/internal/event_impl");
 
   module.exports = {
     Event: event.Event,

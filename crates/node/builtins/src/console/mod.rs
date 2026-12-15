@@ -6,7 +6,7 @@ use thinpack_engine::{Extension, ExtensionFileSource};
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node/console",
-        thinpack_js::js!("console/console.js"),
+        thinpack_js::js_script!("console/console.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new(
         "node:console",

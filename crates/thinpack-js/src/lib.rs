@@ -1,7 +1,9 @@
 //! Compile-time minification and Brotli compression for embedded JavaScript.
 //!
-//! [`js!`] embeds compressed sources in the runtime binary. The runtime
-//! decompresses each module the first time it loads it.
+//! [`js!`] embeds compressed module/builtin sources in the runtime binary and
+//! permits top-level identifier mangling; [`js_script!`] embeds global startup
+//! scripts, whose top-level bindings are observable. The runtime decompresses
+//! each source the first time it loads it.
 
 use std::env;
 use std::fs;
@@ -22,7 +24,7 @@ const RELEASE_QUALITY: u32 = 11;
 const DEV_QUALITY: u32 = 4;
 const WINDOW: u32 = 22;
 
-/// Expands to the Brotli-compressed bytes of `src/$file` in the calling crate.
+/// Expands to the Brotli-compressed bytes of a module/builtin `src/$file`.
 ///
 /// Paths are relative to the crate's `src/` directory, including in nested modules.
 /// The expansion uses `include_str!` to track changes to the JavaScript source.
@@ -33,6 +35,24 @@ const WINDOW: u32 = 22;
 /// is anything other than a single plain string literal path.
 #[proc_macro]
 pub fn js(input: TokenStream) -> TokenStream {
+    js_expanded(input, true)
+}
+
+/// Expands to the Brotli-compressed bytes of a global startup script `src/$file`.
+///
+/// Top-level declarations in a global script are observable by later scripts,
+/// so unlike [`js!`] this leaves them un-mangled.
+///
+/// # Panics
+///
+/// Panics if the file cannot be read, contains invalid UTF-8, or the argument
+/// is anything other than a single plain string literal path.
+#[proc_macro]
+pub fn js_script(input: TokenStream) -> TokenStream {
+    js_expanded(input, false)
+}
+
+fn js_expanded(input: TokenStream, mangle_top_level: bool) -> TokenStream {
     let path = string_literal(input);
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     let source = fs::read(manifest.join("src").join(&path))
@@ -64,7 +84,7 @@ pub fn js(input: TokenStream) -> TokenStream {
     .chain(tracking)
     .chain([
         Punct::new(';', Spacing::Alone).into(),
-        Literal::byte_string(&compress(source)).into(),
+        Literal::byte_string(&compress(source, mangle_top_level)).into(),
     ])
     .collect();
     TokenTree::from(Group::new(Delimiter::Brace, body)).into()
@@ -78,7 +98,7 @@ fn macro_call(name: &str, arguments: impl IntoIterator<Item = TokenTree>) -> [To
     ]
 }
 
-fn minify(source: &str) -> Option<Vec<u8>> {
+fn minify(source: &str, mangle_top_level: bool) -> Option<Vec<u8>> {
     let allocator = Allocator::default();
     let options = ParseOptions {
         allow_return_outside_function: true,
@@ -106,8 +126,8 @@ fn minify(source: &str) -> Option<Vec<u8>> {
     };
 
     // Preserve function/class names (observable via `.name`, stack traces, and
-    // `util.inspect`), never rename top-level bindings (startup scripts share
-    // globals), and drop no calls based on comment annotations.
+    // `util.inspect`), mangle top-level bindings only for module/builtin sources,
+    // and drop no calls based on comment annotations.
     let minifier = Minifier::new(MinifierOptions {
         compress: Some(CompressOptions {
             keep_names: CompressOptionsKeepNames::all_true(),
@@ -118,7 +138,7 @@ fn minify(source: &str) -> Option<Vec<u8>> {
             ..CompressOptions::safest()
         }),
         mangle: Some(MangleOptions {
-            top_level: Some(false),
+            top_level: Some(mangle_top_level),
             keep_names: MangleOptionsKeepNames::all_true(),
             ..MangleOptions::default()
         }),
@@ -139,7 +159,7 @@ fn minify(source: &str) -> Option<Vec<u8>> {
 
 /// The release build override disables debug assertions for proc macros, which
 /// selects release quality when rustc expands this macro without `PROFILE`.
-fn compress(source: &str) -> Vec<u8> {
+fn compress(source: &str, mangle_top_level: bool) -> Vec<u8> {
     let release =
         env::var("PROFILE").map_or(!cfg!(debug_assertions), |profile| profile == "release");
     let quality = if release {
@@ -147,7 +167,7 @@ fn compress(source: &str) -> Vec<u8> {
     } else {
         DEV_QUALITY
     };
-    let minified = minify(source);
+    let minified = minify(source, mangle_top_level);
     let source = minified.as_deref().unwrap_or(source.as_bytes());
     let mut compressed = Vec::with_capacity(source.len() / 4);
     {
@@ -196,7 +216,7 @@ mod tests {
         "#;
         let expected =
             r"export function format(e,t=`é`){return/a b/.test(e)?`${e} ${t}`:String.raw`a\nb`}";
-        assert_eq!(minify(source).as_deref(), Some(expected.as_bytes()));
+        assert_eq!(minify(source, true).as_deref(), Some(expected.as_bytes()));
     }
 
     #[test]
@@ -206,9 +226,17 @@ mod tests {
             with (scope) { return result; }
         ";
         assert_eq!(
-            minify(source).as_deref(),
+            minify(source, true).as_deref(),
             Some(&b"with(scope)return result;"[..])
         );
+    }
+
+    #[test]
+    fn preserves_script_top_level_bindings() {
+        let source = "var globalValue = 1; function helper() { return globalValue; }";
+        let output = String::from_utf8(minify(source, false).unwrap()).unwrap();
+        assert!(output.contains("globalValue"), "{output}");
+        assert!(output.contains("helper"), "{output}");
     }
 
     #[test]
@@ -223,7 +251,7 @@ mod tests {
             }
             export { outer };
         ";
-        let output = String::from_utf8(minify(source).unwrap()).unwrap();
+        let output = String::from_utf8(minify(source, true).unwrap()).unwrap();
         for name in [
             "outer",
             "innerHelper",
@@ -243,7 +271,7 @@ mod tests {
             /* @__PURE__ */ sideEffect();
             export { calls };
         ";
-        let output = String::from_utf8(minify(source).unwrap()).unwrap();
+        let output = String::from_utf8(minify(source, true).unwrap()).unwrap();
         assert!(
             output.contains("sideEffect()"),
             "call dropped from {output}"
@@ -254,7 +282,7 @@ mod tests {
     fn preserves_strict_mode_directives() {
         let source = "/* directive */ 'use strict';\n\n run();";
         assert_eq!(
-            minify(source).as_deref(),
+            minify(source, true).as_deref(),
             Some(&b"\"use strict\";run();"[..])
         );
     }
@@ -262,9 +290,9 @@ mod tests {
     #[test]
     fn compresses_original_source_if_parsing_fails() {
         for source in ["// incomplete\nconst x =", "// recovered error\nconst x;"] {
-            assert!(minify(source).is_none());
+            assert!(minify(source, true).is_none());
 
-            let compressed = compress(source);
+            let compressed = compress(source, true);
             let mut decoded = Vec::new();
             brotli::Decompressor::new(compressed.as_slice(), 4096)
                 .read_to_end(&mut decoded)

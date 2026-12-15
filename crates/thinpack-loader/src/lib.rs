@@ -181,9 +181,12 @@ pub const fn hooks_js() -> &'static [ExtensionFileSource] {
     const JS: &[ExtensionFileSource] = &[
         ExtensionFileSource::new_compressed(
             "thinpack:loader-hook-bridge",
-            thinpack_js::js!("module-hooks.js"),
+            thinpack_js::js_script!("module-hooks.js"),
         ),
-        ExtensionFileSource::new_compressed("thinpack:loader-hooks", thinpack_js::js!("hooks.js")),
+        ExtensionFileSource::new_compressed(
+            "thinpack:loader-hooks",
+            thinpack_js::js_script!("hooks.js"),
+        ),
     ];
     JS
 }
@@ -192,7 +195,7 @@ pub const fn hooks_js() -> &'static [ExtensionFileSource] {
 pub fn init(main: Main, fs: ModuleFs) -> Extension {
     const JS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:loader",
-        thinpack_js::js!("module.js"),
+        thinpack_js::js_script!("module.js"),
     )];
 
     Extension {

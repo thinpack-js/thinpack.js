@@ -23,19 +23,80 @@ const ERROR_INVALID_VERSION = 9;
 const ERROR_INVALID_METHOD = 6;
 const ERROR_USER = 24;
 
+const PHASE_START = 0;
+const PHASE_START_LINE = 1;
+const PHASE_HEADERS = 2;
+const PHASE_BODY = 3;
+const PHASE_EOF_BODY = 4;
+const PHASE_CHUNK_SIZE = 5;
+const PHASE_CHUNK_DATA = 6;
+const PHASE_CHUNK_CRLF = 7;
+const PHASE_CHUNK_TRAILERS = 8;
+const PHASE_UPGRADED = 9;
+const PHASE_DONE = 10;
+
+const BODY_NONE = 0;
+const BODY_LENGTH = 1;
+const BODY_CHUNKED = 2;
+const BODY_EOF = 3;
+const BODY_ERROR = -1;
+
 class ParseError extends Error {}
 
 const EMPTY = Buffer.alloc(0);
+const TypedArraySubarray = Uint8Array.prototype.subarray;
+
+// Buffer.prototype.toString validates its arguments on every call, which dominates
+// parsing of the short tokens and header fields in an HTTP head. Slices from the
+// parser are already in bounds, so short latin1 strings are assembled directly.
+const decodeLatin1 = (bytes, start, end) => {
+  const length = end - start;
+  if (length <= 10) {
+    let text = '';
+    for (let i = start; i < end; i += 1) text += String.fromCharCode(bytes[i]);
+    return text;
+  }
+  return bytes.toString('latin1', start, end);
+};
 
 const TOKEN_CHARS =
   "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const TOKEN = new Uint8Array(128);
 for (let i = 0; i < TOKEN_CHARS.length; i += 1) TOKEN[TOKEN_CHARS.charCodeAt(i)] = 1;
 
-const isToken = (bytes) => {
-  if (bytes.length === 0) return false;
-  for (let i = 0; i < bytes.length; i += 1) {
-    if (!TOKEN[bytes[i]]) return false;
+// Header field scanning also stops at the separating colon.
+const HEADER_NAME = new Uint8Array(128);
+HEADER_NAME.set(TOKEN);
+HEADER_NAME[58] = 2;
+
+// A header value byte is printable US-ASCII or horizontal tab.
+const VALUE_BYTE = new Uint8Array(256);
+for (let i = 32; i < 256; i += 1) VALUE_BYTE[i] = i === 127 ? 0 : 1;
+VALUE_BYTE[9] = 1;
+
+const headerSizeError = (maxHeaderSize) =>
+  new ParseError(`Parse Error: header size exceeds ${maxHeaderSize} bytes`);
+
+const asciiBytes = (text) => {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+  return bytes;
+};
+
+const CONNECTION = asciiBytes('connection');
+const CONTENT_LENGTH = asciiBytes('content-length');
+const TRANSFER_ENCODING = asciiBytes('transfer-encoding');
+const UPGRADE = asciiBytes('upgrade');
+
+const headerNameIs = (bytes, expected) => {
+  const length = bytes.length;
+  if (length !== expected.length) return false;
+  const first = bytes[0] | 32;
+  if (first !== expected[0]) return false;
+  for (let i = 1; i < length; i += 1) {
+    let code = bytes[i];
+    if (code >= 65 && code <= 90) code += 32;
+    if (code !== expected[i]) return false;
   }
   return true;
 };
@@ -54,22 +115,39 @@ const isDigits = (text) => {
 const isTrimByte = (byte) => (byte >= 9 && byte <= 13) || byte === 32 || byte === 160;
 
 const trimHeaderValue = (bytes) => {
+  const length = bytes.length;
   let start = 0;
-  let end = bytes.length;
-  while (start < end && (bytes[start] === 32 || bytes[start] === 9)) start += 1;
-  while (end > start && (bytes[end - 1] === 32 || bytes[end - 1] === 9)) end -= 1;
-  for (let i = start; i < end; i += 1) {
-    const byte = bytes[i];
-    if (byte !== 9 && (byte < 32 || byte === 127)) return null;
+  let end = length;
+  if (length > 0) {
+    const first = bytes[0];
+    if (first === 32 || first === 9) {
+      start = 1;
+      while (start < end && (bytes[start] === 32 || bytes[start] === 9)) start += 1;
+    }
+    if (end > start) {
+      const last = bytes[end - 1];
+      if (last === 32 || last === 9) {
+        end -= 1;
+        while (end > start && (bytes[end - 1] === 32 || bytes[end - 1] === 9)) end -= 1;
+      }
+    }
   }
-  return bytes.subarray(start, end);
+  for (let i = start; i < end; i += 1) {
+    if (!VALUE_BYTE[bytes[i]]) return null;
+  }
+  return start === 0 && end === length
+    ? bytes
+    : TypedArraySubarray.call(bytes, start, end);
 };
 
-const parseHttpVersion = (bytes) => {
-  if (bytes.length !== 8 || bytes[0] !== 72 || bytes[1] !== 84 || bytes[2] !== 84 ||
-      bytes[3] !== 80 || bytes[4] !== 47 || bytes[6] !== 46) return -1;
-  const major = bytes[5] - 48;
-  const minor = bytes[7] - 48;
+const parseHttpVersion = (bytes, start, end) => {
+  if (end - start !== 8 ||
+      bytes[start] !== 72 || bytes[start + 1] !== 84 || bytes[start + 2] !== 84 ||
+      bytes[start + 3] !== 80 || bytes[start + 4] !== 47 || bytes[start + 6] !== 46) {
+    return -1;
+  }
+  const major = bytes[start + 5] - 48;
+  const minor = bytes[start + 7] - 48;
   if (major < 0 || major > 9 || minor < 0 || minor > 9) return -1;
   return (major << 4) | minor;
 };
@@ -77,10 +155,39 @@ const parseHttpVersion = (bytes) => {
 const headerHasToken = (value, token) => {
   if (value === token) return true;
   if (value.length === 0) return false;
+  const tokenLength = token.length;
   for (let start = 0; ;) {
     const comma = value.indexOf(',', start);
     const end = comma === -1 ? value.length : comma;
-    if (value.slice(start, end).trim().toLowerCase() === token) return true;
+    let first = start;
+    let last = end;
+    while (first < last) {
+      const code = value.charCodeAt(first);
+      if (code !== 32 && code !== 9) break;
+      first += 1;
+    }
+    while (last > first) {
+      const code = value.charCodeAt(last - 1);
+      if (code !== 32 && code !== 9) break;
+      last -= 1;
+    }
+    if (last - first === tokenLength) {
+      let match = true;
+      for (let i = 0; i < tokenLength; i += 1) {
+        let code = value.charCodeAt(first + i);
+        if (code >= 65 && code <= 90) code += 32;
+        if (code !== token.charCodeAt(i)) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return true;
+    } else if (last - first > tokenLength &&
+               first < last &&
+               (value.charCodeAt(first) > 127 || value.charCodeAt(last - 1) > 127) &&
+               value.slice(start, end).trim().toLowerCase() === token) {
+      return true;
+    }
     if (comma === -1) return false;
     start = comma + 1;
   }
@@ -112,10 +219,19 @@ const parseChunkSize = (line) => {
  * pause the body, or `-1` on a handler error.
  */
 class HttpParser {
-  constructor(type, callbacks) {
+  constructor(type, callbacks, maxHeaderSize) {
     this.type = type;
-    this.callbacks = callbacks;
-    this.phase = 'start';
+    this.onMessageBegin = callbacks.onMessageBegin;
+    this.onUrl = callbacks.onUrl;
+    this.onStatus = callbacks.onStatus;
+    this.onHeaderField = callbacks.onHeaderField;
+    this.onHeaderValue = callbacks.onHeaderValue;
+    this.onHeadersComplete = callbacks.onHeadersComplete;
+    this.onBody = callbacks.onBody;
+    this.onMessageComplete = callbacks.onMessageComplete;
+    this.maxHeaderSize = maxHeaderSize;
+    this.headerSize = 0;
+    this.phase = PHASE_START;
     this.line = EMPTY;
     this.method = '';
     this.url = '';
@@ -123,7 +239,10 @@ class HttpParser {
     this.statusText = '';
     this.httpMajor = 1;
     this.httpMinor = 1;
-    this.headers = Object.create(null);
+    this.connection = undefined;
+    this.transferEncoding = undefined;
+    this.contentLength = undefined;
+    this.hasUpgrade = false;
     this.keepAlive = false;
     this.consumed = 0;
     this.errorCode = 0;
@@ -135,13 +254,23 @@ class HttpParser {
   }
 
   get version() {
-    return `${this.httpMajor}.${this.httpMinor}`;
+    return this.httpMajor === 1 && this.httpMinor === 1
+      ? '1.1'
+      : `${this.httpMajor}.${this.httpMinor}`;
   }
 
   takeLine(chunk, pos) {
-    const newline = chunk.indexOf(10, pos);
+    const length = chunk.length;
+    let newline = pos;
+    const scanEnd = pos + 64 < length ? pos + 64 : length;
+    while (newline < scanEnd && chunk[newline] !== 10) newline += 1;
+    if (newline === scanEnd) {
+      newline = scanEnd === length ? -1 : chunk.indexOf(10, scanEnd);
+    }
     if (newline === -1) {
-      const rest = chunk.subarray(pos);
+      const rest = pos === 0 && length === 0
+        ? EMPTY
+        : TypedArraySubarray.call(chunk, pos);
       this.line = this.line.length === 0
         ? Buffer.from(rest)
         : Buffer.concat([this.line, rest]);
@@ -150,13 +279,16 @@ class HttpParser {
     this.lineNext = newline + 1;
     if (this.line.length === 0) {
       const end = newline > pos && chunk[newline - 1] === 13 ? newline - 1 : newline;
-      return chunk.subarray(pos, end);
+      return TypedArraySubarray.call(chunk, pos, end);
     }
-    const full = Buffer.concat([this.line, chunk.subarray(pos, newline)]);
+    const full = Buffer.concat([
+      this.line,
+      TypedArraySubarray.call(chunk, pos, newline),
+    ]);
     this.line = EMPTY;
     let end = full.length;
     if (end > 0 && full[end - 1] === 13) end -= 1;
-    return full.subarray(0, end);
+    return TypedArraySubarray.call(full, 0, end);
   }
 
   beginMessage() {
@@ -166,12 +298,18 @@ class HttpParser {
     this.statusText = '';
     this.httpMajor = 1;
     this.httpMinor = 1;
-    this.headers = Object.create(null);
+    this.connection = undefined;
+    this.transferEncoding = undefined;
+    this.contentLength = undefined;
+    this.hasUpgrade = false;
     this.keepAlive = false;
     this.upgrade = false;
     this.chunked = false;
     this.remaining = 0;
-    const result = this.callbacks.onMessageBegin?.();
+    this.headerSize = 0;
+    const callback = this.onMessageBegin;
+    if (callback === undefined) return 0;
+    const result = callback();
     return typeof result === 'number' ? result : 0;
   }
 
@@ -183,89 +321,159 @@ class HttpParser {
   }
 
   startLine(line, pos) {
-    if (line.length === 0) {
+    const lineLength = line.length;
+    if (lineLength === 0) {
       return this.fail(ERROR_INVALID_HEADER_TOKEN, 'invalid empty request line', pos);
     }
+    const maxHeaderSize = this.maxHeaderSize;
     if (this.type === REQUEST) {
-      const first = line.indexOf(32);
-      const last = line.lastIndexOf(32);
-      if (first <= 0 || last <= first + 1 || last === line.length - 1) {
+      let first = 0;
+      let methodToken = true;
+      while (first < lineLength && line[first] !== 32) {
+        if (!TOKEN[line[first]]) methodToken = false;
+        first += 1;
+      }
+      if (!methodToken || first === 0 || first === lineLength) {
         return this.fail(ERROR_INVALID_METHOD, 'invalid request line', pos);
       }
-      const method = line.subarray(0, first);
-      if (!isToken(method)) {
+      let last = lineLength - 1;
+      while (last > first && line[last] !== 32) last -= 1;
+      if (last <= first + 1 || last === lineLength - 1) {
         return this.fail(ERROR_INVALID_METHOD, 'invalid request line', pos);
       }
-      const url = line.subarray(first + 1, last);
-      const version = parseHttpVersion(line.subarray(last + 1));
+      const version = parseHttpVersion(line, last + 1, lineLength);
       if (version < 0) {
         return this.fail(ERROR_INVALID_VERSION, 'invalid HTTP version', pos);
       }
-      this.method = method.toString('latin1');
-      this.url = url.toString('latin1');
+      this.method = decodeLatin1(line, 0, first);
+      this.url = decodeLatin1(line, first + 1, last);
       this.httpMajor = version >> 4;
       this.httpMinor = version & 15;
-      const result = this.callbacks.onUrl?.(url);
-      if (typeof result === 'number' && result < 0) {
-        return this.fail(ERROR_USER, 'url callback failed', pos);
+      const urlLength = last - first - 1;
+      if (maxHeaderSize !== undefined) {
+        this.headerSize += urlLength;
+        if (this.headerSize > maxHeaderSize) {
+          throw headerSizeError(maxHeaderSize);
+        }
+      }
+      const callback = this.onUrl;
+      if (callback !== undefined) {
+        const result = callback(TypedArraySubarray.call(line, first + 1, last));
+        if (typeof result === 'number' && result < 0) {
+          return this.fail(ERROR_USER, 'url callback failed', pos);
+        }
       }
       return OK;
     }
-    const first = line.indexOf(32);
-    const second = first === -1 ? -1 : line.indexOf(32, first + 1);
-    const versionBytes = first === -1 ? line : line.subarray(0, first);
-    const statusEnd = second === -1 ? line.length : second;
-    const status = first === -1 ? EMPTY : line.subarray(first + 1, statusEnd);
-    const reason = second === -1 ? EMPTY : line.subarray(second + 1);
-    const version = parseHttpVersion(versionBytes);
+    let first = 0;
+    while (first < lineLength && line[first] !== 32) first += 1;
+    let second = -1;
+    if (first === lineLength) {
+      first = -1;
+    } else {
+      second = first + 1;
+      while (second < lineLength && line[second] !== 32) second += 1;
+      if (second === lineLength) second = -1;
+    }
+    const versionEnd = first === -1 ? lineLength : first;
+    const version = parseHttpVersion(line, 0, versionEnd);
     if (version < 0) {
       return this.fail(ERROR_INVALID_VERSION, 'invalid HTTP version', pos);
     }
-    if (status.length !== 3 ||
-        !isDigit(status[0]) || !isDigit(status[1]) || !isDigit(status[2])) {
+    const statusStart = first + 1;
+    const statusEnd = second === -1 ? lineLength : second;
+    if (first === -1 || statusEnd - statusStart !== 3 ||
+        !isDigit(line[statusStart]) || !isDigit(line[statusStart + 1]) ||
+        !isDigit(line[statusStart + 2])) {
       return this.fail(ERROR_INVALID_STATUS, 'invalid status code', pos);
     }
     this.httpMajor = version >> 4;
     this.httpMinor = version & 15;
-    this.statusCode = (status[0] - 48) * 100 + (status[1] - 48) * 10 + (status[2] - 48);
-    this.statusText = reason.length === 0 ? '' : reason.toString('latin1');
-    if (reason.length > 0) {
-      const result = this.callbacks.onStatus?.(reason);
-      if (typeof result === 'number' && result < 0) {
-        return this.fail(ERROR_USER, 'status callback failed', pos);
+    this.statusCode =
+      (line[statusStart] - 48) * 100 +
+      (line[statusStart + 1] - 48) * 10 +
+      (line[statusStart + 2] - 48);
+    const reasonStart = second === -1 ? lineLength : second + 1;
+    const reasonLength = lineLength - reasonStart;
+    if (reasonLength > 0) {
+      this.statusText = decodeLatin1(line, reasonStart, lineLength);
+      if (maxHeaderSize !== undefined) {
+        this.headerSize += reasonLength;
+        if (this.headerSize > maxHeaderSize) {
+          throw headerSizeError(maxHeaderSize);
+        }
       }
+      const callback = this.onStatus;
+      if (callback !== undefined) {
+        const result = callback(TypedArraySubarray.call(line, reasonStart));
+        if (typeof result === 'number' && result < 0) {
+          return this.fail(ERROR_USER, 'status callback failed', pos);
+        }
+      }
+    } else {
+      this.statusText = '';
     }
     return OK;
   }
 
   storeHeader(nameBytes, valueBytes, pos) {
-    if (!isToken(nameBytes)) {
-      return this.fail(ERROR_INVALID_HEADER_TOKEN, 'invalid header token', pos);
-    }
     const value = trimHeaderValue(valueBytes);
     if (value === null) {
       return this.fail(ERROR_INVALID_HEADER_TOKEN, 'invalid header value', pos);
     }
-    const fieldResult = this.callbacks.onHeaderField?.(nameBytes);
-    if (typeof fieldResult === 'number' && fieldResult < 0) {
-      return this.fail(ERROR_USER, 'header field callback failed', pos);
+    const maxHeaderSize = this.maxHeaderSize;
+    const nameLength = nameBytes.length;
+    if (maxHeaderSize !== undefined) {
+      this.headerSize += nameLength;
+      if (this.headerSize > maxHeaderSize) {
+        throw headerSizeError(maxHeaderSize);
+      }
     }
-    const valueResult = this.callbacks.onHeaderValue?.(value);
-    if (typeof valueResult === 'number' && valueResult < 0) {
-      return this.fail(ERROR_USER, 'header value callback failed', pos);
+    let callback = this.onHeaderField;
+    if (callback !== undefined) {
+      const result = callback(nameBytes);
+      if (typeof result === 'number' && result < 0) {
+        return this.fail(ERROR_USER, 'header field callback failed', pos);
+      }
     }
-    const name = nameBytes.toString('latin1').toLowerCase();
-    const valueText = value.toString('latin1');
-    const existing = this.headers[name];
-    this.headers[name] = existing === undefined ? valueText : `${existing}, ${valueText}`;
+    if (maxHeaderSize !== undefined) {
+      this.headerSize += value.length;
+      if (this.headerSize > maxHeaderSize) {
+        throw headerSizeError(maxHeaderSize);
+      }
+    }
+    callback = this.onHeaderValue;
+    if (callback !== undefined) {
+      const result = callback(value);
+      if (typeof result === 'number' && result < 0) {
+        return this.fail(ERROR_USER, 'header value callback failed', pos);
+      }
+    }
+    if (nameLength === 10 && headerNameIs(nameBytes, CONNECTION)) {
+      const text = decodeLatin1(value, 0, value.length);
+      const existing = this.connection;
+      this.connection = existing === undefined ? text : `${existing}, ${text}`;
+    } else if (nameLength === 14 && headerNameIs(nameBytes, CONTENT_LENGTH)) {
+      const text = decodeLatin1(value, 0, value.length);
+      const existing = this.contentLength;
+      this.contentLength = existing === undefined ? text : `${existing}, ${text}`;
+    } else if (nameLength === 17 && headerNameIs(nameBytes, TRANSFER_ENCODING)) {
+      const text = decodeLatin1(value, 0, value.length);
+      const existing = this.transferEncoding;
+      this.transferEncoding = existing === undefined ? text : `${existing}, ${text}`;
+    } else if (nameLength === 7 && headerNameIs(nameBytes, UPGRADE)) {
+      this.hasUpgrade = true;
+    }
     return OK;
   }
 
   parseContentLength() {
-    const raw = this.headers['content-length'];
+    const raw = this.contentLength;
     if (raw === undefined) return null;
     let first;
-    if (raw.indexOf(',') === -1) {
+    if (isDigits(raw)) {
+      first = raw;
+    } else if (raw.indexOf(',') === -1) {
       first = raw.trim();
       if (!isDigits(first)) return undefined;
     } else {
@@ -282,15 +490,14 @@ class HttpParser {
   }
 
   bodyPlan(pos) {
-    const connection = this.headers.connection ?? '';
-    const upgradeHeader = this.headers.upgrade !== undefined;
-    const upgraded = upgradeHeader && headerHasToken(connection, 'upgrade');
+    const connection = this.connection ?? '';
+    const upgraded = this.hasUpgrade && headerHasToken(connection, 'upgrade');
     if (this.type === RESPONSE) {
       this.upgrade = this.statusCode === 101 || upgraded;
     } else {
       this.upgrade = upgraded;
     }
-    const transferEncoding = this.headers['transfer-encoding'];
+    const transferEncoding = this.transferEncoding;
     this.chunked = transferEncoding !== undefined &&
       headerHasToken(transferEncoding, 'chunked');
     const http11 = this.httpMajor > 1 || (this.httpMajor === 1 && this.httpMinor >= 1);
@@ -298,56 +505,61 @@ class HttpParser {
       ? !headerHasToken(connection, 'close')
       : headerHasToken(connection, 'keep-alive');
     if (this.chunked) {
-      return { kind: 'chunked', ret: 0 };
+      return BODY_CHUNKED;
     }
     const contentLength = this.parseContentLength();
     if (contentLength === undefined) {
-      const code = this.fail(ERROR_INVALID_CONTENT_LENGTH, 'invalid content-length', pos);
-      return { ret: code };
+      this.fail(ERROR_INVALID_CONTENT_LENGTH, 'invalid content-length', pos);
+      return BODY_ERROR;
     }
     if (contentLength !== null) {
-      return { kind: contentLength === 0 ? 'none' : 'length', length: contentLength, ret: 0 };
+      if (contentLength === 0) return BODY_NONE;
+      this.remaining = contentLength;
+      return BODY_LENGTH;
     }
     if (this.type === REQUEST) {
-      return { kind: 'none', ret: 0 };
+      return BODY_NONE;
     }
     if (
       (this.statusCode >= 100 && this.statusCode < 200) ||
       this.statusCode === 204 ||
       this.statusCode === 304
     ) {
-      return { kind: 'none', ret: 0 };
+      return BODY_NONE;
     }
-    return { kind: 'eof', ret: 0 };
+    return BODY_EOF;
   }
 
   completeMessage(pos) {
-    const result = this.callbacks.onMessageComplete?.();
-    if (typeof result === 'number' && result < 0) {
-      return this.fail(ERROR_USER, 'message complete callback failed', pos);
+    const callback = this.onMessageComplete;
+    if (callback !== undefined) {
+      const result = callback();
+      if (typeof result === 'number' && result < 0) {
+        return this.fail(ERROR_USER, 'message complete callback failed', pos);
+      }
     }
-    this.phase = 'start';
+    this.phase = PHASE_START;
     return OK;
   }
 
   finishHeaders(pos) {
     const plan = this.bodyPlan(pos);
-    if (plan.ret !== 0) {
-      this.phase = 'done';
-      return plan.ret;
+    if (plan === BODY_ERROR) {
+      this.phase = PHASE_DONE;
+      return this.errorCode;
     }
-    const result = this.callbacks.onHeadersComplete?.(
-      this.statusCode,
-      this.upgrade,
-      this.keepAlive,
-    );
-    const action = typeof result === 'number' ? result : 0;
+    const callback = this.onHeadersComplete;
+    let action = 0;
+    if (callback !== undefined) {
+      const result = callback(this.statusCode, this.upgrade, this.keepAlive);
+      if (typeof result === 'number') action = result;
+    }
     if (action < 0) {
-      this.phase = 'done';
+      this.phase = PHASE_DONE;
       return this.fail(ERROR_INVALID_HEADER_TOKEN, 'headers callback failed', pos);
     }
     if (action === 2) {
-      this.phase = 'upgraded';
+      this.phase = PHASE_UPGRADED;
       this.consumed = pos;
       return PAUSED_UPGRADE;
     }
@@ -355,17 +567,16 @@ class HttpParser {
       const complete = this.completeMessage(pos);
       return complete === OK ? undefined : complete;
     }
-    if (plan.kind === 'none') {
+    if (plan === BODY_NONE) {
       const complete = this.completeMessage(pos);
       return complete === OK ? undefined : complete;
     }
-    if (plan.kind === 'length') {
-      this.phase = 'body';
-      this.remaining = plan.length;
-    } else if (plan.kind === 'chunked') {
-      this.phase = 'chunk-size';
+    if (plan === BODY_LENGTH) {
+      this.phase = PHASE_BODY;
+    } else if (plan === BODY_CHUNKED) {
+      this.phase = PHASE_CHUNK_SIZE;
     } else {
-      this.phase = 'eof-body';
+      this.phase = PHASE_EOF_BODY;
     }
     if (action === PAUSED) {
       this.consumed = pos;
@@ -380,7 +591,7 @@ class HttpParser {
     try {
       for (;;) {
         switch (this.phase) {
-          case 'start': {
+          case PHASE_START: {
             if (pos >= len) {
               this.consumed = len;
               return OK;
@@ -391,10 +602,10 @@ class HttpParser {
             }
             const result = this.beginMessage();
             if (result < 0) return this.fail(ERROR_USER, 'message begin callback failed', pos);
-            this.phase = 'start-line';
+            this.phase = PHASE_START_LINE;
             break;
           }
-          case 'start-line': {
+          case PHASE_START_LINE: {
             const line = this.takeLine(chunk, pos);
             if (line === null) {
               pos = len;
@@ -403,10 +614,10 @@ class HttpParser {
             pos = this.lineNext;
             const result = this.startLine(line, pos);
             if (result !== OK) return result;
-            this.phase = 'headers';
+            this.phase = PHASE_HEADERS;
             break;
           }
-          case 'headers': {
+          case PHASE_HEADERS: {
             const line = this.takeLine(chunk, pos);
             if (line === null) {
               pos = len;
@@ -418,28 +629,42 @@ class HttpParser {
               if (outcome !== undefined) return outcome;
               break;
             }
-            const colon = line.indexOf(58);
+            const lineLength = line.length;
+            let colon = -1;
+            let nameToken = true;
+            for (let i = 0; i < lineLength; i += 1) {
+              const kind = HEADER_NAME[line[i]];
+              if (kind === 2) {
+                colon = i;
+                break;
+              }
+              if (kind !== 1) nameToken = false;
+            }
             if (colon <= 0) {
               return this.fail(ERROR_INVALID_HEADER_TOKEN, 'invalid header line', pos);
             }
+            if (!nameToken) {
+              return this.fail(ERROR_INVALID_HEADER_TOKEN, 'invalid header token', pos);
+            }
             const result = this.storeHeader(
-              line.subarray(0, colon),
-              line.subarray(colon + 1),
+              TypedArraySubarray.call(line, 0, colon),
+              TypedArraySubarray.call(line, colon + 1),
               pos,
             );
             if (result !== OK) return result;
             break;
           }
-          case 'body':
-          case 'chunk-data': {
+          case PHASE_BODY:
+          case PHASE_CHUNK_DATA: {
             if (pos >= len) {
               this.consumed = len;
               return OK;
             }
-            const isBody = this.phase === 'body';
+            const isBody = this.phase === PHASE_BODY;
             const take = Math.min(len - pos, this.remaining);
-            const piece = chunk.subarray(pos, pos + take);
-            const result = this.callbacks.onBody?.(piece);
+            const piece = TypedArraySubarray.call(chunk, pos, pos + take);
+            const callback = this.onBody;
+            const result = callback === undefined ? 0 : callback(piece);
             if (typeof result === 'number' && result < 0) {
               return this.fail(ERROR_USER, 'body callback failed', pos + take);
             }
@@ -454,18 +679,19 @@ class HttpParser {
                 const complete = this.completeMessage(pos);
                 if (complete !== OK) return complete;
               } else {
-                this.phase = 'chunk-crlf';
+                this.phase = PHASE_CHUNK_CRLF;
               }
             }
             break;
           }
-          case 'eof-body': {
+          case PHASE_EOF_BODY: {
             if (pos >= len) {
               this.consumed = len;
               return OK;
             }
-            const piece = chunk.subarray(pos);
-            const result = this.callbacks.onBody?.(piece);
+            const piece = TypedArraySubarray.call(chunk, pos);
+            const callback = this.onBody;
+            const result = callback === undefined ? 0 : callback(piece);
             if (typeof result === 'number' && result < 0) {
               return this.fail(ERROR_USER, 'body callback failed', len);
             }
@@ -476,7 +702,7 @@ class HttpParser {
             }
             break;
           }
-          case 'chunk-size': {
+          case PHASE_CHUNK_SIZE: {
             const line = this.takeLine(chunk, pos);
             if (line === null) {
               pos = len;
@@ -488,14 +714,14 @@ class HttpParser {
               return this.fail(ERROR_INVALID_CHUNK_SIZE, 'invalid chunk size', pos);
             }
             if (size === 0) {
-              this.phase = 'chunk-trailers';
+              this.phase = PHASE_CHUNK_TRAILERS;
               break;
             }
             this.remaining = size;
-            this.phase = 'chunk-data';
+            this.phase = PHASE_CHUNK_DATA;
             break;
           }
-          case 'chunk-crlf': {
+          case PHASE_CHUNK_CRLF: {
             const line = this.takeLine(chunk, pos);
             if (line === null) {
               pos = len;
@@ -505,10 +731,10 @@ class HttpParser {
             if (line.length !== 0) {
               return this.fail(ERROR_INVALID_CHUNK_SIZE, 'invalid chunk terminator', pos);
             }
-            this.phase = 'chunk-size';
+            this.phase = PHASE_CHUNK_SIZE;
             break;
           }
-          case 'chunk-trailers': {
+          case PHASE_CHUNK_TRAILERS: {
             const line = this.takeLine(chunk, pos);
             if (line === null) {
               pos = len;
@@ -521,9 +747,6 @@ class HttpParser {
             }
             break;
           }
-          case 'headers-done':
-          case 'upgraded':
-          case 'done':
           default: {
             this.consumed = pos;
             return OK;
@@ -543,10 +766,11 @@ class HttpParser {
   }
 
   finish() {
-    if (this.phase === 'start' || this.phase === 'upgraded' || this.phase === 'done') {
+    if (this.phase === PHASE_START || this.phase === PHASE_UPGRADED ||
+        this.phase === PHASE_DONE) {
       return OK;
     }
-    if (this.phase === 'eof-body') {
+    if (this.phase === PHASE_EOF_BODY) {
       const result = this.completeMessage(0);
       this.consumed = 0;
       return result;
@@ -557,33 +781,21 @@ class HttpParser {
 
 class Parser {
   #parser;
-  #maxHeaderSize;
-  #headerSize = 0;
-  #failure = null;
 
   constructor(type, handlers, maxHeaderSize) {
-    this.#maxHeaderSize = maxHeaderSize;
-    const callbacks = {
-      onMessageBegin: () => {
-        this.#headerSize = 0;
-        return this.#dispatch0(handlers.onMessageBegin);
-      },
-      onUrl: (piece) => (this.#count(piece) ? this.#dispatch1(handlers.onUrl, piece) : -1),
-      onStatus: (piece) => (this.#count(piece) ? this.#dispatch1(handlers.onStatus, piece) : -1),
-      onHeaderField: (piece) =>
-        (this.#count(piece) ? this.#dispatch1(handlers.onHeaderField, piece) : -1),
-      onHeaderValue: (piece) =>
-        (this.#count(piece) ? this.#dispatch1(handlers.onHeaderValue, piece) : -1),
-      onHeadersComplete: (status, upgrade, keepAlive) =>
-        this.#dispatch3(handlers.onHeadersComplete, status, upgrade, keepAlive),
-      onBody: (piece) => this.#dispatch1(handlers.onBody, piece),
-      onMessageComplete: () => this.#dispatch0(handlers.onMessageComplete),
-    };
-    this.#parser = new HttpParser(type, callbacks);
+    this.#parser = new HttpParser(type, handlers, maxHeaderSize);
   }
 
   get method() {
     return this.#parser.method;
+  }
+
+  get url() {
+    return this.#parser.url;
+  }
+
+  get statusText() {
+    return this.#parser.statusText;
   }
 
   get version() {
@@ -595,75 +807,24 @@ class Parser {
   }
 
   execute(data) {
-    this.#failure = null;
-    const result = this.#parser.execute(data);
-    if (this.#failure !== null) {
-      const failure = this.#failure;
-      this.#failure = null;
-      throw failure;
-    }
+    const parser = this.#parser;
+    const result = parser.execute(data);
     if (result === OK) return null;
     if (result === PAUSED_UPGRADE) {
-      return data.subarray(this.#parser.consumed);
+      return TypedArraySubarray.call(data, parser.consumed);
     }
     if (result === PAUSED) return null;
-    throw new ParseError(`Parse Error: ${this.#parser.errorReason}`);
+    throw new ParseError(`Parse Error: ${parser.errorReason}`);
   }
 
   finish() {
-    this.#failure = null;
-    const result = this.#parser.finish();
-    if (this.#failure !== null) {
-      const failure = this.#failure;
-      this.#failure = null;
-      throw failure;
-    }
+    const parser = this.#parser;
+    const result = parser.finish();
     if (result === OK || result === PAUSED || result === PAUSED_UPGRADE) return null;
-    throw new ParseError(`Parse Error: ${this.#parser.errorReason}`);
+    throw new ParseError(`Parse Error: ${parser.errorReason}`);
   }
 
   destroy() {}
-
-  #dispatch0(fn) {
-    try {
-      const result = fn?.();
-      return typeof result === 'number' ? result : 0;
-    } catch (error) {
-      this.#failure = error;
-      return -1;
-    }
-  }
-
-  #dispatch1(fn, value) {
-    try {
-      const result = fn?.(value);
-      return typeof result === 'number' ? result : 0;
-    } catch (error) {
-      this.#failure = error;
-      return -1;
-    }
-  }
-
-  #dispatch3(fn, a, b, c) {
-    try {
-      const result = fn?.(a, b, c);
-      return typeof result === 'number' ? result : 0;
-    } catch (error) {
-      this.#failure = error;
-      return -1;
-    }
-  }
-
-  #count(piece) {
-    this.#headerSize += piece.length;
-    if (this.#headerSize > this.#maxHeaderSize) {
-      this.#failure = new ParseError(
-        `Parse Error: header size exceeds ${this.#maxHeaderSize} bytes`,
-      );
-      return false;
-    }
-    return true;
-  }
 }
 
 // WP: llhttp C-ABI compatible facade for undici's client parser. Undici imports the

@@ -577,32 +577,26 @@
     });
   }
 
-  Object.defineProperty(globalThis, "Event", {
-    value: Event, writable: true, configurable: true, enumerable: false,
-  });
-  Object.defineProperty(globalThis, "CustomEvent", {
-    value: CustomEvent, writable: true, configurable: true, enumerable: false,
-  });
-  Object.defineProperty(globalThis, "EventTarget", {
-    value: EventTarget, writable: true, configurable: true, enumerable: false,
-  });
-
+  // The globals are installed by the lazy startup getter
+  // (event_abort_globals.js); this module owns the classes and internal table.
+  const internal = {
+    Event,
+    CustomEvent,
+    EventTarget,
+    defineEventHandler,
+    isEventTarget,
+    kEvents,
+    kIsBeingDispatched,
+    kTarget,
+    kTrustEvent,
+    kWeakHandler,
+    kResistStopPropagation,
+    kMaxEventTargetListeners,
+    kMaxEventTargetListenersWarned,
+  };
   Object.defineProperty(globalThis, "__thinpack_event", {
-    value: {
-      Event,
-      CustomEvent,
-      EventTarget,
-      defineEventHandler,
-      isEventTarget,
-      kEvents,
-      kIsBeingDispatched,
-      kTarget,
-      kTrustEvent,
-      kWeakHandler,
-      kResistStopPropagation,
-      kMaxEventTargetListeners,
-      kMaxEventTargetListenersWarned,
-    },
+    value: internal,
     writable: false, configurable: false, enumerable: false,
   });
+  module.exports = internal;
 })();

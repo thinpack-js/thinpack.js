@@ -226,7 +226,7 @@ use thinpack_engine::{
 
 const BOOTSTRAP: ExtensionFileSource = ExtensionFileSource::new_compressed(
     "thinpack:engine/bootstrap",
-    thinpack_js::js!("bootstrap.js"),
+    thinpack_js::js_script!("bootstrap.js"),
 );
 
 fn bootstrap_source() -> &'static str {
@@ -623,18 +623,16 @@ impl TimerStore {
 
     fn take_immediate(&mut self) -> Option<u32> {
         while let Some(id) = self.immediates.pop_front() {
-            if self
-                .timers
-                .get(&id)
-                .is_some_and(|entry| entry.kind == TimerKind::Immediate)
-            {
-                if let Some(entry) = self.timers.remove(&id)
-                    && entry.refed
-                {
+            let Some(entry) = self.timers.remove(&id) else {
+                continue;
+            };
+            if entry.kind == TimerKind::Immediate {
+                if entry.refed {
                     self.refed_count -= 1;
                 }
                 return Some(id);
             }
+            self.timers.insert(id, entry);
         }
         None
     }
@@ -1259,6 +1257,53 @@ struct PendingRejection {
     reason: rquickjs::Persistent<Value<'static>>,
 }
 
+struct BridgeHelpers {
+    resolve_promise: Option<rquickjs::Persistent<Function<'static>>>,
+    reject_promise: Option<rquickjs::Persistent<Function<'static>>>,
+    invoke_timer: Option<rquickjs::Persistent<Function<'static>>>,
+}
+
+impl BridgeHelpers {
+    fn load<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
+        let helpers: Object<'js> = engine_helpers(ctx)?;
+        let resolve_promise: Function<'js> = helpers.get("resolvePromise")?;
+        let reject_promise: Function<'js> = helpers.get("rejectPromise")?;
+        let invoke_timer: Function<'js> = helpers.get("invokeTimer")?;
+        Ok(Self {
+            resolve_promise: Some(rquickjs::Persistent::save(ctx, resolve_promise)),
+            reject_promise: Some(rquickjs::Persistent::save(ctx, reject_promise)),
+            invoke_timer: Some(rquickjs::Persistent::save(ctx, invoke_timer)),
+        })
+    }
+
+    fn clear(&mut self) {
+        self.resolve_promise = None;
+        self.reject_promise = None;
+        self.invoke_timer = None;
+    }
+
+    fn resolve_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        self.resolve_promise
+            .clone()
+            .expect("resolvePromise helper is installed")
+            .restore(ctx)
+    }
+
+    fn reject_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        self.reject_promise
+            .clone()
+            .expect("rejectPromise helper is installed")
+            .restore(ctx)
+    }
+
+    fn invoke_timer<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        self.invoke_timer
+            .clone()
+            .expect("invokeTimer helper is installed")
+            .restore(ctx)
+    }
+}
+
 /// Engine state owned by [`thinpack_engine::RuntimeCore`].
 pub struct RQuickJsRuntime {
     runtime: Runtime,
@@ -1272,10 +1317,12 @@ pub struct RQuickJsRuntime {
     host: Rc<host::RQuickJsHost>,
     realms: Rc<RefCell<core::RealmTable>>,
     promise_hooks: Rc<RefCell<core::PromiseHooksState>>,
+    bridge: BridgeHelpers,
 }
 
 impl Drop for RQuickJsRuntime {
     fn drop(&mut self) {
+        self.bridge.clear();
         self.pending_rejections.borrow_mut().clear();
         self.callbacks.borrow_mut().clear();
         if let Ok(mut hooks) = self.promise_hooks.try_borrow_mut() {
@@ -1369,10 +1416,15 @@ impl EngineBackend for RQuickJsBackend {
             in_host_call: Rc::new(Cell::new(false)),
         };
         runtime.set_loader(registered.clone(), registered.clone());
-        core::install_promise_hook(&runtime, Rc::clone(&promise_hooks));
+        let promise_hooks_active = Rc::new(Cell::new(false));
+        core::install_promise_hook(
+            &runtime,
+            Rc::clone(&promise_hooks),
+            Rc::clone(&promise_hooks_active),
+        );
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
-        context.with(|ctx| {
-            let install = || -> rquickjs::Result<()> {
+        let bridge = context.with(|ctx| {
+            let install = || -> rquickjs::Result<BridgeHelpers> {
                 sab::install_shared_array_buffer_hooks(&ctx);
                 ctx.eval::<(), _>(bootstrap_source())?;
                 install_promise_bridge(&ctx, &dispatcher)?;
@@ -1385,7 +1437,9 @@ impl EngineBackend for RQuickJsBackend {
                     &realms,
                     &runtime,
                     &promise_hooks,
-                )
+                    &promise_hooks_active,
+                )?;
+                BridgeHelpers::load(&ctx)
             };
             install().map_err(|error| map_engine_error(&ctx, error))
         })?;
@@ -1401,6 +1455,7 @@ impl EngineBackend for RQuickJsBackend {
             host: host_handle,
             realms,
             promise_hooks,
+            bridge,
         })
     }
 
@@ -1557,7 +1612,7 @@ impl EngineBackend for RQuickJsBackend {
         value: OpValue,
     ) -> Result<(), Self::Error> {
         runtime.context.with(|ctx| {
-            resolve_promise_in_ctx(&ctx, promise, value)
+            resolve_promise_in_ctx(&ctx, &runtime.bridge, promise, value)
                 .map_err(|error| map_engine_error(&ctx, error))
         })
     }
@@ -1569,7 +1624,7 @@ impl EngineBackend for RQuickJsBackend {
         error: OpError,
     ) -> Result<(), Self::Error> {
         runtime.context.with(|ctx| {
-            reject_promise_in_ctx(&ctx, promise, &error)
+            reject_promise_in_ctx(&ctx, &runtime.bridge, promise, &error)
                 .map_err(|error| map_engine_error(&ctx, error))
         })
     }
@@ -1715,13 +1770,14 @@ fn js_u32_from_f64(value: f64) -> Option<u32> {
     Some(value as u32)
 }
 
-fn invoke_timer_in_ctx<'js>(
-    ctx: &Ctx<'js>,
+fn invoke_timer_in_ctx(
+    ctx: &Ctx<'_>,
+    bridge: &BridgeHelpers,
     id: u32,
     repeating: bool,
 ) -> Result<bool, RQuickJsError> {
-    let invoke: Function<'js> = engine_helpers(ctx)
-        .and_then(|helpers| helpers.get("invokeTimer"))
+    let invoke = bridge
+        .invoke_timer(ctx)
         .map_err(|error| map_engine_error(ctx, error))?;
     invoke
         .call::<_, bool>((id, repeating))
@@ -1731,7 +1787,7 @@ fn invoke_timer_in_ctx<'js>(
 fn fire_timer(runtime: &RQuickJsRuntime, id: u32, repeating: bool) -> Result<bool, RQuickJsError> {
     match runtime
         .context
-        .with(|ctx| invoke_timer_in_ctx(&ctx, id, repeating))
+        .with(|ctx| invoke_timer_in_ctx(&ctx, &runtime.bridge, id, repeating))
     {
         Ok(true) => Ok(true),
         other => {
@@ -2129,10 +2185,28 @@ fn write_mutable_views<'js>(
 ) -> rquickjs::Result<()> {
     for view in views {
         let MutableView { value, bytes } = view;
-        let source = {
-            let bytes = bytes.borrow();
-            TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?
-        };
+        let bytes = bytes.borrow();
+        if let Some(object) = value_as_object(&value)
+            && let Some(typed) = object.as_typed_array::<u8>()
+        {
+            if let Some(raw) = typed.as_raw() {
+                if raw.len() == bytes.len() {
+                    // SAFETY: `raw` points to the live Uint8Array backing store in `ctx`,
+                    // and the copy does not run JavaScript or retain the pointer.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            raw.cast::<u8>().as_ptr(),
+                            bytes.len(),
+                        );
+                    }
+                    continue;
+                }
+            } else if ctx.has_exception() {
+                let _ = ctx.catch();
+            }
+        }
+        let source = TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?;
         let error: String = helpers
             .write_array_buffer_view_bytes
             .call((value, source))?;
@@ -2252,10 +2326,31 @@ fn convert_args<'js>(
     Ok((args, mutable_views))
 }
 
+fn value_as_object<'a, 'js>(value: &'a Value<'js>) -> Option<&'a Object<'js>> {
+    if !value.is_object() {
+        return None;
+    }
+    // SAFETY: `is_object` verifies the value tag is `JS_TAG_OBJECT`; `ref_object`
+    // only reinterprets the same value representation as an `Object`.
+    Some(unsafe { value.ref_object() })
+}
+
 fn mutable_view_bytes<'js>(
     value: &Value<'js>,
     helpers: &OpHelpers<'js>,
 ) -> Result<Vec<u8>, ConversionError> {
+    if let Some(object) = value_as_object(value)
+        && let Some(typed) = object.as_typed_array::<u8>()
+    {
+        // SAFETY: the bytes are copied into an owned Vec before any further JavaScript runs.
+        if let Some(bytes) = unsafe { typed.as_bytes() } {
+            return Ok(bytes.to_vec());
+        }
+        let ctx = value.ctx();
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+    }
     let view: Value<'js> = helpers.array_buffer_view_bytes.call((value,))?;
     if view.is_null() || view.is_undefined() {
         return Err(ConversionError::Unsupported(
@@ -2336,10 +2431,12 @@ fn js_value_to_op_value_with<'js>(
     if let Some(value) = value.as_number() {
         return Ok(OpValue::Number(value));
     }
-    let value = match value.try_into_string() {
-        Ok(string) => return Ok(OpValue::Text(js_string_into_rust(string)?)),
-        Err(value) => value,
-    };
+    if value.is_string() {
+        let string = value
+            .try_into_string()
+            .expect("string value converts to a JS string");
+        return Ok(OpValue::Text(js_string_into_rust(string)?));
+    }
     if value.is_big_int() {
         let text = if let Some(helpers) = helpers {
             big_int_to_string(value, &helpers.big_int_to_string)?
@@ -2350,10 +2447,17 @@ fn js_value_to_op_value_with<'js>(
         };
         return Ok(OpValue::BigInt(text));
     }
-    if value.is_function() || value.is_constructor() {
-        return Err(unsupported_value(&value));
+    if value.is_array() {
+        let array = value
+            .try_into_array()
+            .expect("array value converts to a JS array");
+        let mut items = Vec::with_capacity(array.len());
+        for item in array.iter::<Value<'_>>() {
+            items.push(js_value_to_op_value_with(item?, helpers)?);
+        }
+        return Ok(OpValue::Array(items));
     }
-    if let Some(object) = value.as_object() {
+    if let Some(object) = value_as_object(&value) {
         // SAFETY: `JS_IsArrayBuffer` only inspects the value's class without
         // throwing for non-ArrayBuffer objects.
         if unsafe { qjs::JS_IsArrayBuffer(value.as_raw()) } {
@@ -2364,20 +2468,12 @@ fn js_value_to_op_value_with<'js>(
                 .map(OpValue::ArrayBuffer)
                 .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer".to_owned()));
         }
-        if object.is_typed_array::<u8>() {
-            let typed = TypedArray::<u8>::from_value(value)?;
+        if let Some(typed) = object.as_typed_array::<u8>() {
             // SAFETY: the bytes are copied before any further JavaScript runs.
             return unsafe { typed.as_bytes() }
                 .map(<[u8]>::to_vec)
                 .map(OpValue::Bytes)
                 .ok_or_else(|| ConversionError::Unsupported("detached Uint8Array".to_owned()));
-        }
-        if let Some(array) = value.as_array() {
-            let mut items = Vec::with_capacity(array.len());
-            for item in array.iter::<Value<'_>>() {
-                items.push(js_value_to_op_value_with(item?, helpers)?);
-            }
-            return Ok(OpValue::Array(items));
         }
         if is_plain_object(object) {
             let mut entries = Vec::new();
@@ -2444,15 +2540,29 @@ fn op_value_to_js_with<'js>(
         OpValue::Void => Ok(Value::new_undefined(ctx.clone())),
         OpValue::Null => Ok(Value::new_null(ctx.clone())),
         OpValue::Bool(value) => Ok(Value::new_bool(ctx.clone(), value)),
-        OpValue::Number(value) => Ok(Value::new_number(ctx.clone(), value)),
+        OpValue::Number(value) => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the value is checked to be an exact i32 before the cast"
+            )]
+            if value.fract() == 0.0
+                && value >= f64::from(i32::MIN)
+                && value <= f64::from(i32::MAX)
+                && !(value == 0.0 && value.is_sign_negative())
+            {
+                Ok(Value::new_int(ctx.clone(), value as i32))
+            } else {
+                Ok(Value::new_number(ctx.clone(), value))
+            }
+        }
         OpValue::BigInt(text) => big_int_from_string(ctx, &text, helpers),
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), &text)?.into_value()),
-        OpValue::Bytes(bytes) => Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes)?.into_value()),
+        OpValue::Bytes(bytes) => Ok(TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value()),
         OpValue::MutableBytes(bytes) => {
             let bytes = bytes.borrow();
             Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?.into_value())
         }
-        OpValue::ArrayBuffer(bytes) => Ok(ArrayBuffer::new_copy(ctx.clone(), bytes)?.into_value()),
+        OpValue::ArrayBuffer(bytes) => Ok(ArrayBuffer::new(ctx.clone(), bytes)?.into_value()),
         OpValue::Array(items) => {
             let array = Array::new(ctx.clone())?;
             for (index, item) in items.into_iter().enumerate() {
@@ -2534,27 +2644,29 @@ fn throw_op_error<'js>(
     Err(ctx.throw(value))
 }
 
-fn resolve_promise_in_ctx<'js>(
-    ctx: &Ctx<'js>,
+fn resolve_promise_in_ctx(
+    ctx: &Ctx<'_>,
+    bridge: &BridgeHelpers,
     promise: PromiseId,
     value: OpValue,
 ) -> rquickjs::Result<()> {
     if let OpValue::Error(error) = value {
-        return reject_promise_in_ctx(ctx, promise, &error);
+        return reject_promise_in_ctx(ctx, bridge, promise, &error);
     }
-    let resolve: Function<'js> = engine_helpers(ctx)?.get("resolvePromise")?;
+    let resolve = bridge.resolve_promise(ctx)?;
     // Host-invoked ops have core promise ids but no JS promise stub; settlement
     // returns false for those and is intentionally ignored.
     let _: bool = resolve.call((promise.0, op_value_to_js(ctx, value)?))?;
     Ok(())
 }
 
-fn reject_promise_in_ctx<'js>(
-    ctx: &Ctx<'js>,
+fn reject_promise_in_ctx(
+    ctx: &Ctx<'_>,
+    bridge: &BridgeHelpers,
     promise: PromiseId,
     error: &OpError,
 ) -> rquickjs::Result<()> {
-    let reject: Function<'js> = engine_helpers(ctx)?.get("rejectPromise")?;
+    let reject = bridge.reject_promise(ctx)?;
     let _: bool = reject.call((
         promise.0,
         error.name.as_str(),

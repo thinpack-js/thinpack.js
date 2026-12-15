@@ -1,6 +1,26 @@
 (() => {
   const core = globalThis.__thinpack.core;
-  const { ops } = core;
+  const {
+    op_net_accept,
+    op_net_cancel_connect,
+    op_net_cancel_read,
+    op_net_close,
+    op_net_close_listener,
+    op_net_connect,
+    op_net_connect_unix,
+    op_net_from_fd,
+    op_net_info,
+    op_net_listen,
+    op_net_listen_fd,
+    op_net_listen_info,
+    op_net_listen_unix,
+    op_net_read,
+    op_net_set_keep_alive,
+    op_net_set_no_delay,
+    op_net_shutdown,
+    op_net_write,
+  } = core.ops;
+  const { refOpPromise, unrefOpPromise } = core;
   const { Duplex } = require("node:stream");
   const { codes, opErrorParts } = require("node:thinpack/internal/errors");
   const { UVException } = require("node:thinpack/internal/errors");
@@ -116,7 +136,7 @@
       }
       let id;
       try {
-        id = ops.op_net_from_fd(fd);
+        id = op_net_from_fd(fd);
       } catch (error) {
         throw socketError(error, "open");
       }
@@ -128,7 +148,7 @@
       activeSockets.add(this);
       this.once("close", () => activeSockets.delete(this));
       this._thinpackConnectionId = id;
-      const [kind, localRaw, remoteRaw] = ops.op_net_info(id).split("\0");
+      const [kind, localRaw, remoteRaw] = op_net_info(id).split("\0");
       this.connecting = false;
       this.#connecting = false;
       if (kind !== "tcp") {
@@ -165,15 +185,15 @@
       }
 
       const connecting = path === undefined
-        ? ops.op_net_connect(String(host), port, this.#attempt)
-        : ops.op_net_connect_unix(path, this.#attempt);
+        ? op_net_connect(String(host), port, this.#attempt)
+        : op_net_connect_unix(path, this.#attempt);
       this.#connectPending = connecting;
-      if (this.#unrefed) core.unrefOpPromise(connecting);
+      if (this.#unrefed) unrefOpPromise(connecting);
       connecting
         .then((id) => {
           this.#connectPending = null;
           if (this.destroyed) {
-            ops.op_net_close(id);
+            op_net_close(id);
             return;
           }
           this.#adopt(id);
@@ -211,9 +231,9 @@
     }
 
     #pump() {
-      const pending = ops.op_net_read(this.#id);
+      const pending = op_net_read(this.#id);
       this.#readPending = pending;
-      if (this.#unrefed) core.unrefOpPromise(pending);
+      if (this.#unrefed) unrefOpPromise(pending);
       pending.then(this.#readSuccess, this.#readFailure);
     }
 
@@ -283,7 +303,7 @@
     #writeNow(chunk, callback) {
       if (this.#timeoutDuration > 0) this.#refreshTimeout();
       this.#writeCallback = callback;
-      ops.op_net_write(this.#id, chunk).then(this.#writeSuccess, this.#writeFailure);
+      op_net_write(this.#id, chunk).then(this.#writeSuccess, this.#writeFailure);
     }
 
     _final(callback) {
@@ -298,7 +318,7 @@
     }
 
     #shutdownNow(callback) {
-      ops.op_net_shutdown(this.#id).then(
+      op_net_shutdown(this.#id).then(
         () => callback(),
         (error) => callback(socketError(error, "shutdown", this.remoteAddress)),
       );
@@ -320,13 +340,13 @@
         // `op_net_close` only shuts the fd down (a no-op on a pipe-backed fd),
         // so a blocked read would keep the transport alive and the event loop
         // could never drain.
-        if (this.#readPending !== null) ops.op_net_cancel_read(this.#id);
-        ops.op_net_close(this.#id);
+        if (this.#readPending !== null) op_net_cancel_read(this.#id);
+        op_net_close(this.#id);
         this.#id = 0;
       } else {
         this.#pending = null;
         if (this.#attempt !== 0) {
-          ops.op_net_cancel_connect(this.#attempt);
+          op_net_cancel_connect(this.#attempt);
         }
       }
       this.connecting = false;
@@ -344,7 +364,7 @@
     }
     _thinpackReleaseSocket() {
       this.#released = true;
-      if (this.#readPending !== null) ops.op_net_cancel_read(this.#id);
+      if (this.#readPending !== null) op_net_cancel_read(this.#id);
       if (!this.#reading) return Promise.resolve();
       return new Promise((resolve) => this.#releaseWaiters.push(resolve));
     }
@@ -386,13 +406,13 @@
     }
     setNoDelay(noDelay = true) {
       if (this.#isStream || this.#id === 0) return this;
-      ops.op_net_set_no_delay(this.#id, Boolean(noDelay));
+      op_net_set_no_delay(this.#id, Boolean(noDelay));
       return this;
     }
 
     setKeepAlive(enable = false, initialDelay = 0) {
       if (this.#isStream || this.#id === 0) return this;
-      ops.op_net_set_keep_alive(this.#id, Boolean(enable), ~~(Number(initialDelay) / 1000));
+      op_net_set_keep_alive(this.#id, Boolean(enable), ~~(Number(initialDelay) / 1000));
       return this;
     }
 
@@ -404,15 +424,15 @@
 
     ref() {
       this.#unrefed = false;
-      if (this.#readPending !== null) core.refOpPromise(this.#readPending);
-      if (this.#connectPending !== null) core.refOpPromise(this.#connectPending);
+      if (this.#readPending !== null) refOpPromise(this.#readPending);
+      if (this.#connectPending !== null) refOpPromise(this.#connectPending);
       return this;
     }
 
     unref() {
       this.#unrefed = true;
-      if (this.#readPending !== null) core.unrefOpPromise(this.#readPending);
-      if (this.#connectPending !== null) core.unrefOpPromise(this.#connectPending);
+      if (this.#readPending !== null) unrefOpPromise(this.#readPending);
+      if (this.#connectPending !== null) unrefOpPromise(this.#connectPending);
       return this;
     }
   }
@@ -526,8 +546,7 @@
     }
 
     #bindTcp(host, port, reusePort, callback) {
-      ops
-        .op_net_listen(String(host), port, reusePort === true)
+      op_net_listen(String(host), port, reusePort === true)
         .then((id) => this.#listening(id, callback))
         .catch((error) => this.emit("error", socketError(error, "listen", `${host}:${port}`)));
     }
@@ -537,7 +556,7 @@
       }
       let id;
       try {
-        id = ops.op_net_listen_fd(fd);
+        id = op_net_listen_fd(fd);
       } catch (error) {
         const failure = socketError(error, "listen");
         process.nextTick(() => this.emit("error", failure));
@@ -547,8 +566,7 @@
     }
 
     #listenUnix(path, callback) {
-      ops
-        .op_net_listen_unix(path)
+      op_net_listen_unix(path)
         .then((id) => {
           this.#path = path;
           this.#listening(id, callback);
@@ -558,7 +576,7 @@
 
     #listening(id, callback) {
       this.#listenerId = id;
-      const [kind, local] = ops.op_net_listen_info(id).split("\0");
+      const [kind, local] = op_net_listen_info(id).split("\0");
       this.#local = local;
       this.#tcp = kind === "tcp";
       this.listening = true;
@@ -571,14 +589,14 @@
     #accept() {
       const listenerId = this.#listenerId;
       if (listenerId === 0 || this.#accepting !== null) return;
-      const pending = ops.op_net_accept(listenerId);
+      const pending = op_net_accept(listenerId);
       this.#accepting = pending;
-      if (this.#unrefed) core.unrefOpPromise(pending);
+      if (this.#unrefed) unrefOpPromise(pending);
       pending
         .then((id) => {
           this.#accepting = null;
           if (this.#listenerId === 0) {
-            if (id) ops.op_net_close(id);
+            if (id) op_net_close(id);
             return;
           }
           const max = this.maxConnections;
@@ -642,7 +660,7 @@
       const id = this.#listenerId;
       this.#listenerId = 0;
       this.listening = false;
-      if (id) ops.op_net_close_listener(id);
+      if (id) op_net_close_listener(id);
       if (this.#abort !== undefined) {
         this.#options.signal.removeEventListener("abort", this.#abort);
         this.#abort = undefined;
@@ -672,13 +690,13 @@
 
     ref() {
       this.#unrefed = false;
-      if (this.#accepting !== null) core.refOpPromise(this.#accepting);
+      if (this.#accepting !== null) refOpPromise(this.#accepting);
       return this;
     }
 
     unref() {
       this.#unrefed = true;
-      if (this.#accepting !== null) core.unrefOpPromise(this.#accepting);
+      if (this.#accepting !== null) unrefOpPromise(this.#accepting);
       return this;
     }
   }

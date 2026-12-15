@@ -12,7 +12,7 @@ pub fn init() -> Extension {
     // and `process.send` here, exactly where Node sets up the child side of the channel.
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node/cluster-bootstrap",
-        thinpack_js::js!("cluster_bootstrap.js"),
+        thinpack_js::js_script!("cluster_bootstrap.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[
         ExtensionFileSource::new_compressed("node:cluster", thinpack_js::js!("cluster.js")),

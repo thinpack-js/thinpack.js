@@ -30,7 +30,7 @@ pub use table::{kill, pid};
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node/child-ipc-bootstrap",
-        thinpack_js::js!("ipc_bootstrap.js"),
+        thinpack_js::js_script!("ipc_bootstrap.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[
         ExtensionFileSource::new_compressed(

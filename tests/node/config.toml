@@ -1414,6 +1414,10 @@ module = "sqlite"
 module = "module"
 timeout_ms = 5000
 
+[tests."parallel/test-thinpack-function-import.js"]
+module = "module"
+timeout_ms = 5000
+
 [tests."parallel/test-thinpack-fetch-get-json.js"]
 module = "http"
 timeout_ms = 10000

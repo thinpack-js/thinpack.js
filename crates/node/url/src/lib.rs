@@ -10,7 +10,7 @@ use crate::ops::OPS;
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node/url-globals",
-        thinpack_js::js!("url_globals.js"),
+        thinpack_js::js_script!("url_globals.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[
         ExtensionFileSource::new_compressed(

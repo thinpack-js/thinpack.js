@@ -5,9 +5,12 @@
   if (engineCore === undefined || thinpack === undefined) {
     throw new Error("thinpack runtime bootstrap did not install hidden internals");
   }
-  const hidden = (target, name, value) => Object.defineProperty(target, name, {
+  const objectDefineProperty = Object.defineProperty;
+  const hiddenDescriptor = (value) => ({
     value, writable: false, configurable: false, enumerable: false,
   });
+  const hidden = (target, name, value) =>
+    objectDefineProperty(target, name, hiddenDescriptor(value));
   const ErrorCtor = Error, TypeErrorCtor = TypeError;
   const MapCtor = Map, WeakMapCtor = WeakMap, WeakSetCtor = WeakSet;
   const SetCtor = Set, PromiseCtor = Promise;
@@ -18,16 +21,36 @@
   const Uint8ArrayCtor = Uint8Array;
   const NumberCtor = Number, numberIsFinite = Number.isFinite, mathFloor = Math.floor;
   const numberIsInteger = Number.isInteger;
-  const objectKeys = Object.keys, objectDefineProperty = Object.defineProperty;
+  const objectKeys = Object.keys;
   const objectToString = Object.prototype.toString;
+  const reflectApply = Reflect.apply;
   const hostObjectBrand = Symbol.for("Deno.core.hostObject");
   const TIMEOUT = 0, INTERVAL = 1, IMMEDIATE = 2;
   const TIMEOUT_MAX = 2147483647;
   const kRefed = Symbol("thinpack.kRefed");
   const timerIdSymbol = engineCore.timerIdSymbol;
   const timerKindSymbol = engineCore.timerKindSymbol;
+  const scheduleTimerCore = engineCore.scheduleTimer;
+  const clearTimerCore = engineCore.clearTimer;
+  const setTimerRefCore = engineCore.setTimerRef;
+  const refreshTimerCore = engineCore.refreshTimer;
+  const registerTimerCallbackCore = engineCore.registerTimerCallback;
+  const unregisterTimerCallbackCore = engineCore.unregisterTimerCallback;
+  const promiseIdOfCore = engineCore.promiseIdOf;
+  const refPromiseCore = engineCore.refPromise;
+  const unrefPromiseCore = engineCore.unrefPromise;
+  const timeoutKindDescriptor = {
+    value: TIMEOUT, writable: false, configurable: false, enumerable: false,
+  };
+  const intervalKindDescriptor = {
+    value: INTERVAL, writable: false, configurable: false, enumerable: false,
+  };
+  const immediateKindDescriptor = {
+    value: IMMEDIATE, writable: false, configurable: false, enumerable: false,
+  };
   const activeImmediates = new MapCtor();
   const loadedScripts = new MapCtor();
+  const emptyTimerArgs = [];
   let asyncContext;
   let unhandledPromiseRejectionHandler = null;
   let handledPromiseRejectionHandler = null;
@@ -41,20 +64,20 @@
   };
   const timerKindOf = (timer) => timer[timerKindSymbol];
   const normalizeTimerDelay = (value) => {
-    const number = NumberCtor(value);
+    const number = typeof value === "number" ? value : NumberCtor(value);
     if (!numberIsFinite(number) || number < 1) return 1;
     return number > TIMEOUT_MAX ? TIMEOUT_MAX : mathFloor(number);
   };
   const setTimerRef = (timer, refed) => {
     const id = timerIdOf(timer);
     if (id === null) return;
-    engineCore.setTimerRef(id, refed);
+    setTimerRefCore(id, refed);
     timer[kRefed] = refed;
   };
   const refreshTimer = (timer) => {
     const id = timerIdOf(timer);
     if (id === null) return;
-    engineCore.refreshTimer(id);
+    refreshTimerCore(id);
   };
   const cancelTimer = (timer) => {
     const id = timerIdOf(timer);
@@ -62,8 +85,8 @@
     if (timer._destroyed === true) return;
     timer._destroyed = true;
     timer._onTimeout = null;
-    engineCore.unregisterTimerCallback(id);
-    engineCore.clearTimer(id);
+    unregisterTimerCallbackCore(id);
+    clearTimerCore(id);
   };
   const createTimer = (callback, after, args, isRepeat, isRefed) => {
     if (typeof callback !== "function") {
@@ -71,7 +94,7 @@
     }
     const delay = normalizeTimerDelay(after === undefined ? 1 : after);
     const kind = isRepeat ? INTERVAL : TIMEOUT;
-    const id = engineCore.scheduleTimer(kind, delay, Boolean(isRefed));
+    const id = scheduleTimerCore(kind, delay, !!isRefed);
     const timer = {
       _idleTimeout: delay,
       _idlePrev: null,
@@ -83,42 +106,48 @@
       _destroyed: false,
       _timerId: id,
     };
-    hidden(timer, timerIdSymbol, id);
-    hidden(timer, timerKindSymbol, kind);
-    engineCore.registerTimerCallback(
+    objectDefineProperty(timer, timerIdSymbol, hiddenDescriptor(id));
+    objectDefineProperty(
+      timer,
+      timerKindSymbol,
+      isRepeat ? intervalKindDescriptor : timeoutKindDescriptor,
+    );
+    registerTimerCallbackCore(
       id,
       callback,
-      args === undefined ? [] : args,
+      args === undefined ? emptyTimerArgs : args,
       timer,
     );
     return timer;
+  };
+  const runImmediate = function (id) {
+    activeImmediates.delete(id);
+    const immediate = this;
+    if (immediate._destroyed) return;
+    immediate._destroyed = true;
+    const onImmediate = immediate._onImmediate;
+    const argv = immediate._argv;
+    try {
+      if (typeof onImmediate === "function") {
+        if (argv) onImmediate.apply(immediate, argv);
+        else onImmediate.call(immediate);
+      }
+    } finally {
+      immediate._onImmediate = null;
+    }
   };
   const queueImmediate = (immediate) => {
     if (immediate === null ||
         (typeof immediate !== "object" && typeof immediate !== "function")) {
       return;
     }
-    const id = engineCore.scheduleTimer(IMMEDIATE, 0, immediate[kRefed] === true);
+    const id = scheduleTimerCore(IMMEDIATE, 0, immediate[kRefed] === true);
     if (!Object.prototype.hasOwnProperty.call(immediate, timerIdSymbol)) {
-      hidden(immediate, timerIdSymbol, id);
-      hidden(immediate, timerKindSymbol, IMMEDIATE);
+      objectDefineProperty(immediate, timerIdSymbol, hiddenDescriptor(id));
+      objectDefineProperty(immediate, timerKindSymbol, immediateKindDescriptor);
     }
     activeImmediates.set(id, immediate);
-    engineCore.registerTimerCallback(id, () => {
-      activeImmediates.delete(id);
-      if (immediate._destroyed) return;
-      immediate._destroyed = true;
-      const onImmediate = immediate._onImmediate;
-      const argv = immediate._argv;
-      try {
-        if (typeof onImmediate === "function") {
-          if (argv) onImmediate.apply(immediate, argv);
-          else onImmediate.call(immediate);
-        }
-      } finally {
-        immediate._onImmediate = null;
-      }
-    }, [], immediate);
+    registerTimerCallbackCore(id, runImmediate, [id], immediate);
   };
   const clearImmediate = (immediate) => {
     const id = timerIdOf(immediate);
@@ -127,14 +156,14 @@
     immediate._onImmediate = null;
     immediate[kRefed] = null;
     activeImmediates.delete(id);
-    engineCore.unregisterTimerCallback(id);
-    engineCore.clearTimer(id);
+    unregisterTimerCallbackCore(id);
+    clearTimerCore(id);
   };
   const immediateRefCount = (_increase, immediate) => {
     if (immediate === null || immediate === undefined) return;
     const id = timerIdOf(immediate);
     if (id === null || !activeImmediates.has(id)) return;
-    engineCore.setTimerRef(id, immediate[kRefed] === true);
+    setTimerRefCore(id, immediate[kRefed] === true);
   };
   const setRejectionHandler = (name, handler) => {
     if (handler === null || handler === undefined) return null;
@@ -524,12 +553,12 @@
   const core = {};
   hidden(core, "ops", thinpack.ops);
   hidden(core, "refOpPromise", (promise) => {
-    const id = engineCore.promiseIdOf(promise);
-    return id === null ? false : engineCore.refPromise(id);
+    const id = promiseIdOfCore(promise);
+    return id === null ? false : refPromiseCore(id);
   });
   hidden(core, "unrefOpPromise", (promise) => {
-    const id = engineCore.promiseIdOf(promise);
-    return id === null ? false : engineCore.unrefPromise(id);
+    const id = promiseIdOfCore(promise);
+    return id === null ? false : unrefPromiseCore(id);
   });
   hidden(core, "evalContext", (source, specifier) =>
     engineCore.coreEvalContext(source, specifier));
@@ -677,27 +706,41 @@
   const rawPromiseThen = PromiseCtor.prototype.then;
   if (typeof nativeQueueMicrotask === "function") {
     hidden(core, "rawQueueMicrotask", (callback) => nativeQueueMicrotask(callback));
+    // One native job per queued microtask preserves exact ordering relative to
+    // promise jobs while avoiding a JS closure allocation on every call.
+    const microtaskQueue = [];
+    let microtaskHead = 0;
+    const runQueuedMicrotask = () => {
+      const callback = microtaskQueue[microtaskHead];
+      const context = microtaskQueue[microtaskHead + 1];
+      microtaskQueue[microtaskHead] = undefined;
+      microtaskQueue[microtaskHead + 1] = undefined;
+      microtaskHead += 2;
+      if (microtaskHead === microtaskQueue.length) {
+        microtaskQueue.length = 0;
+        microtaskHead = 0;
+      }
+      const previous = asyncContext;
+      asyncContext = context;
+      try {
+        callback();
+      } catch (error) {
+        const reporter = engineCore.reportExceptionCallback;
+        if (typeof reporter === "function") {
+          reporter(error);
+          return;
+        }
+        throw error;
+      } finally {
+        asyncContext = previous;
+      }
+    };
     globalThis.queueMicrotask = (callback) => {
       if (typeof callback !== "function") {
         throw new TypeErrorCtor("expected a function");
       }
-      const context = asyncContext;
-      return nativeQueueMicrotask(() => {
-        const previous = asyncContext;
-        asyncContext = context;
-        try {
-          callback();
-        } catch (error) {
-          const reporter = engineCore.reportExceptionCallback;
-          if (typeof reporter === "function") {
-            reporter(error);
-            return;
-          }
-          throw error;
-        } finally {
-          asyncContext = previous;
-        }
-      });
+      microtaskQueue.push(callback, asyncContext);
+      return nativeQueueMicrotask(runQueuedMicrotask);
     };
   }
 
@@ -711,28 +754,43 @@
   };
   const wrapPromiseHandler = (handler, context, rejection) => {
     if (typeof handler !== "function") return handler;
-    if (context === undefined && !rejection) return handler;
-    if (context === undefined) {
-      return function (...args) {
-        if (args.length > 0) args[0] = normalizePromiseError(args[0]);
-        return Reflect.apply(handler, this, args);
-      };
-    }
-    return function (...args) {
-      if (rejection && args.length > 0) args[0] = normalizePromiseError(args[0]);
+    return function () {
+      if (rejection && arguments.length > 0) {
+        arguments[0] = normalizePromiseError(arguments[0]);
+      }
       const previous = asyncContext;
       asyncContext = context;
       try {
-        return Reflect.apply(handler, this, args);
+        return reflectApply(handler, this, arguments);
       } finally {
         asyncContext = previous;
       }
     };
   };
+  const rejectionWrappers = new WeakMapCtor();
+  const wrapRejectionHandler = (handler) => {
+    let wrapped = rejectionWrappers.get(handler);
+    if (wrapped === undefined) {
+      wrapped = function () {
+        if (arguments.length > 0) {
+          arguments[0] = normalizePromiseError(arguments[0]);
+        }
+        return reflectApply(handler, this, arguments);
+      };
+      rejectionWrappers.set(handler, wrapped);
+    }
+    return wrapped;
+  };
   hidden(core, "rawPromiseThen", (promise, onFulfilled, onRejected) =>
-    Reflect.apply(rawPromiseThen, promise, [onFulfilled, onRejected]));
+    rawPromiseThen.call(promise, onFulfilled, onRejected));
   PromiseCtor.prototype.then = function (onFulfilled, onRejected) {
     const context = asyncContext;
+    if (context === undefined) {
+      if (typeof onRejected === "function") {
+        onRejected = wrapRejectionHandler(onRejected);
+      }
+      return rawPromiseThen.call(this, onFulfilled, onRejected);
+    }
     return rawPromiseThen.call(
       this,
       wrapPromiseHandler(onFulfilled, context, false),

@@ -267,4 +267,106 @@
     (handle) => clearTimerHandle(handle, false);
   globalThis.clearImmediate = (handle) => clearTimerHandle(handle, true);
   hidden(globalThis, "__thinpack", thinpack);
+
+
+  // QuickJS CallSite objects only expose the base V8 fields. Node packages such as
+  // depd and Express read the remaining accessors (`isEval`, `getEvalOrigin`,
+  // `getThis`, ...), so extend the prototype with the values derivable from the
+  // native frame data and conservative placeholders for details QuickJS does not
+  // retain.
+  const previousPrepareStackTrace = Error.prepareStackTrace;
+  let callSitePrototype = null;
+  try {
+    Error.prepareStackTrace = (_, frames) => frames;
+    const probe = new Error();
+    const frames = probe.stack;
+    if (Array.isArray(frames) && frames.length > 0 &&
+        (typeof frames[0] === "object" || typeof frames[0] === "function")) {
+      callSitePrototype = Object.getPrototypeOf(frames[0]);
+    }
+  } finally {
+    Error.prepareStackTrace = previousPrepareStackTrace;
+  }
+  if (callSitePrototype !== null) {
+    const defineCallSite = (name, value) => {
+      if (typeof callSitePrototype[name] !== "function") {
+        Object.defineProperty(callSitePrototype, name, {
+          value, writable: true, enumerable: false, configurable: true,
+        });
+      }
+    };
+    defineCallSite("getScriptNameOrSourceURL", function() { return this.getFileName(); });
+    defineCallSite("getEvalOrigin", function() {
+      const file = this.getFileName();
+      return file === null || file === undefined ? undefined : `eval at unknown (${file})`;
+    });
+    defineCallSite("getPromiseIndex", function() { return null; });
+    defineCallSite("getPosition", function() { return this.getLineNumber() ?? 0; });
+    defineCallSite("getThis", function() { return undefined; });
+    defineCallSite("getTypeName", function() { return undefined; });
+    defineCallSite("getMethodName", function() { return null; });
+    defineCallSite("isToplevel", function() { return false; });
+    defineCallSite("isEval", function() {
+      const file = this.getFileName();
+      return file === "<input>" || file === "<eval>";
+    });
+    defineCallSite("isAsync", function() { return false; });
+    defineCallSite("isPromiseAll", function() { return false; });
+  }
+
+  // QuickJS compiles `new Function` bodies under the synthetic filename
+  // `<input>`, so a dynamic `import()` inside them cannot be resolved relative
+  // to the calling file. Compile import-bearing bodies with the caller's file
+  // URL through the engine's eval-context hook, matching V8/Node capture of the
+  // creating script while leaving ordinary `Function` calls on the native path.
+  const NativeFunction = Function;
+  const importCall = /\bimport\s*\(/;
+  const callerFile = () => {
+    const stack = new Error().stack;
+    if (typeof stack !== "string") return null;
+    for (const line of stack.split("\n")) {
+      let match = /\((.*):\d+:\d+\)\s*$/.exec(line);
+      if (match === null) match = /^\s*at\s+(.*):\d+:\d+\s*$/.exec(line);
+      if (match === null) continue;
+      if (match[1].startsWith("file:")) return match[1];
+    }
+    return null;
+  };
+  const compileDynamicFunction = (args, newTarget) => {
+    if (args.length === 0) return null;
+    const body = args[args.length - 1];
+    if (typeof body !== "string" || !importCall.test(body)) return null;
+    const filename = callerFile();
+    if (filename === null) return null;
+    const params = [];
+    for (let index = 0; index < args.length - 1; index++) {
+      const arg = args[index];
+      if (typeof arg === "symbol") return null;
+      params.push(String(arg));
+    }
+    const source = "(function anonymous(" + params.join(",") + "\n) {\n" + body + "\n})";
+    const [fn, error] = core.coreEvalContext(source, filename);
+    if (error !== null && error !== undefined) throw error.thrown;
+    if (newTarget !== null) {
+      const proto = newTarget.prototype;
+      if (proto !== null && (typeof proto === "object" || typeof proto === "function")) {
+        Object.setPrototypeOf(fn, proto);
+      }
+    }
+    return fn;
+  };
+  const ThinpackFunction = new Proxy(NativeFunction, {
+    apply(target, thisArg, args) {
+      return compileDynamicFunction(args, null) ?? Reflect.apply(target, thisArg, args);
+    },
+    construct(target, args, newTarget) {
+      return compileDynamicFunction(args, newTarget) ?? Reflect.construct(target, args, newTarget);
+    },
+  });
+  Object.defineProperty(NativeFunction.prototype, "constructor", {
+    value: ThinpackFunction, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperty(globalThis, "Function", {
+    value: ThinpackFunction, writable: true, enumerable: false, configurable: true,
+  });
 })();
