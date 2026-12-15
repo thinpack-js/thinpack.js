@@ -564,7 +564,7 @@ fn installs_ops_and_flushes_eager_dispatch_after_backend_call() {
     core.runtime_mut().eval_result = OpValue::Number(42.0);
 
     let value = core
-        .evaluate("Deno.core.ops.ready_value()")
+        .evaluate("__thinpack.ops.ready_value()")
         .expect("evaluation");
     assert_eq!(value, OpValue::Number(42.0));
     assert_eq!(
@@ -648,7 +648,7 @@ async fn tracks_host_promise_results_without_leaking_js_results() {
         .callback_dispatch
         .push_back(("ready_value".to_owned(), Vec::new()));
     assert_eq!(
-        core.evaluate("Deno.core.ops.ready_value()")
+        core.evaluate("__thinpack.ops.ready_value()")
             .expect("evaluation"),
         OpValue::Void
     );
@@ -730,7 +730,7 @@ async fn cancels_js_promise_without_leaking_host_result() {
     core.runtime_mut()
         .callback_dispatch
         .push_back(("never".to_owned(), Vec::new()));
-    core.evaluate("Deno.core.ops.never()").expect("evaluation");
+    core.evaluate("__thinpack.ops.never()").expect("evaluation");
     let js_promise = match core.runtime().callback_outcomes.as_slice() {
         [Ok(OpOutcome::Promise(id))] => *id,
         other => panic!("unexpected callback outcomes: {other:?}"),

@@ -168,11 +168,11 @@ that turns the first seam into compile-tested Rust without touching production c
 [`experiments/engine-core-rquickjs/`](../experiments/engine-core-rquickjs/) implements
 the seam with native `rquickjs = "=0.15.0"`:
 
-- `RQuickJsBackend` owns an `rquickjs::Runtime` and `Context`, bootstraps the
-  prototype's current internal `globalThis.Deno = { core: { ops: {} } }` binding plus
-  hidden promise-stub helpers keyed by `PromiseId`, and exposes installed ops under the
-  prototype-internal `Deno.core.ops.<name>` path. This is an existing experiment
-  namespace, not a compatibility layer; module work adds only hidden internal helpers.
+- `RQuickJsBackend` owns an `rquickjs::Runtime` and `Context`, bootstraps a hidden
+  internal `globalThis.__thinpack = { ops: {} }` binding plus hidden promise-stub
+  helpers keyed by `PromiseId`, and exposes installed ops under `__thinpack.ops.<name>`.
+  Thinpack targets Node.js; there is no public `Deno` global or Deno compatibility
+  layer. Module support adds only hidden internal helpers.
 - Sync JS calls convert `undefined`/boolean/number/string/`Uint8Array` arguments to
   `OpValue` and convert `Void`/`Bool`/`Number`/`Text`/`Bytes` results back (`Bytes` is a
   `Uint8Array`). Other argument shapes (including `null`, objects and other typed

@@ -1,7 +1,7 @@
 //! Native `rquickjs` backend for the engine-agnostic core seam.
 //!
 //! This crate is an isolated experiment. It implements [`EngineBackend`] on top of
-//! `rquickjs` 0.15 with a single runtime/context, an explicit `Deno.core.ops` op
+//! `rquickjs` 0.15 with a single runtime/context, an explicit internal `__thinpack.ops` op
 //! installation path, promise stubs keyed by core-allocated [`PromiseId`]s, job
 //! draining, and exception reporting.
 //!
@@ -85,7 +85,12 @@ const BOOTSTRAP: &str = r#"
     return error;
   };
 
-  globalThis.Deno = { core: { ops: {} } };
+  Object.defineProperty(globalThis, "__thinpack", {
+    value: { ops: {} },
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
 
   const core = {
     createPromise(id) {
@@ -634,9 +639,8 @@ fn promise_key(promise: &Value<'_>) -> u64 {
 }
 
 fn install_op_in_ctx<'js>(ctx: &Ctx<'js>, op: InstalledOp) -> rquickjs::Result<()> {
-    let deno: Object<'js> = ctx.globals().get("Deno")?;
-    let core: Object<'js> = deno.get("core")?;
-    let ops: Object<'js> = core.get("ops")?;
+    let runtime: Object<'js> = ctx.globals().get("__thinpack")?;
+    let ops: Object<'js> = runtime.get("ops")?;
 
     let binding = op.clone();
     let function = Function::new(

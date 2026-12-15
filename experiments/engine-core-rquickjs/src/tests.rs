@@ -144,7 +144,7 @@ fn installs_sync_ops_and_converts_arguments_and_results() {
     );
 
     assert_eq!(
-        core.evaluate("typeof Deno.core.ops")
+        core.evaluate("typeof __thinpack.ops")
             .expect("bootstrap check"),
         OpValue::Text("object".to_owned())
     );
@@ -160,14 +160,14 @@ fn installs_sync_ops_and_converts_arguments_and_results() {
         .evaluate(
             r#"
             globalThis.syncChecks = [];
-            globalThis.syncChecks.push(Deno.core.ops.add(2, 5) === 7);
+            globalThis.syncChecks.push(__thinpack.ops.add(2, 5) === 7);
             globalThis.syncChecks.push(
-              Deno.core.ops.describe(undefined, true, 42.5, "hi") ===
+              __thinpack.ops.describe(undefined, true, 42.5, "hi") ===
                 "undefined|true|42.5|hi"
             );
-            globalThis.syncChecks.push(Deno.core.ops.return_void() === undefined);
+            globalThis.syncChecks.push(__thinpack.ops.return_void() === undefined);
 
-            const reversed = Deno.core.ops.reverse_bytes(new Uint8Array([1, 2, 3]));
+            const reversed = __thinpack.ops.reverse_bytes(new Uint8Array([1, 2, 3]));
             globalThis.syncChecks.push(
               reversed instanceof Uint8Array &&
                 Array.from(reversed).join(",") === "3,2,1"
@@ -175,7 +175,7 @@ fn installs_sync_ops_and_converts_arguments_and_results() {
 
             let caught = null;
             try {
-              Deno.core.ops.fail_sync();
+              __thinpack.ops.fail_sync();
             } catch (error) {
               caught = [error instanceof TypeError, error.name, error.message];
             }
@@ -206,8 +206,8 @@ fn installs_sync_ops_and_converts_arguments_and_results() {
           }
         };
         globalThis.argErrors = [
-          messageOf(() => Deno.core.ops.add({}, 1)),
-          messageOf(() => Deno.core.ops.add(null, 1)),
+          messageOf(() => __thinpack.ops.add({}, 1)),
+          messageOf(() => __thinpack.ops.add(null, 1)),
         ].join("|");
         0;
         "#,
@@ -256,16 +256,16 @@ async fn settles_async_and_lazy_promises_and_chains_then() {
         core.evaluate(
             r#"
             globalThis.trace = [];
-            const first = Deno.core.ops.delayed_add(4, 6);
+            const first = __thinpack.ops.delayed_add(4, 6);
             globalThis.firstIsPromise = first instanceof Promise;
             first
               .then((value) => {
                 globalThis.trace.push("a:" + value);
-                return Deno.core.ops.lazy_ready();
+                return __thinpack.ops.lazy_ready();
               })
               .then((value) => {
                 globalThis.trace.push("b:" + value);
-                return Deno.core.ops.ready_value();
+                return __thinpack.ops.ready_value();
               })
               .then((value) => {
                 globalThis.trace.push("c:" + value);
@@ -309,7 +309,7 @@ async fn rejects_promises_and_surfaces_script_exceptions() {
     core.evaluate(
         r#"
         globalThis.rejection = "";
-        Deno.core.ops.fail().then(
+        __thinpack.ops.fail().then(
           () => {
             globalThis.rejection = "resolved";
           },
@@ -333,7 +333,7 @@ async fn rejects_promises_and_surfaces_script_exceptions() {
         "true|RangeError|async boom"
     );
 
-    let error = core.evaluate("Deno.core.ops.fail_sync()").unwrap_err();
+    let error = core.evaluate("__thinpack.ops.fail_sync()").unwrap_err();
     let exception = error.exception().expect("structured exception");
     assert_eq!(exception.name, "TypeError");
     assert_eq!(exception.message, "bad sync");
@@ -473,7 +473,7 @@ async fn unrefed_promises_do_not_keep_loop_alive() {
 #[tokio::test]
 async fn exit_request_terminates_loop_despite_refed_js_promise() {
     let mut core = test_core(Extension::new("slow").op(OpDecl::async_op("never", never_value)));
-    core.evaluate("void Deno.core.ops.never(); 0")
+    core.evaluate("void __thinpack.ops.never(); 0")
         .expect("start op");
 
     core.request_exit(7);
@@ -754,8 +754,8 @@ async fn awaits_top_level_await_on_async_ops() {
             r#"
             import { suffix } from "./dep.js";
             globalThis.tlaDone = false;
-            const value = await Deno.core.ops.delayed_value();
-            const flag = await Deno.core.ops.lazy_ready();
+            const value = await __thinpack.ops.delayed_value();
+            const flag = await __thinpack.ops.lazy_ready();
             globalThis.tlaValue = `${value}${suffix}|${flag}`;
             globalThis.tlaDone = true;
             export const finalValue = globalThis.tlaValue;
@@ -824,7 +824,7 @@ async fn reports_module_rejections_and_top_level_await_failures() {
         .register_module(
             "errors/tla.js",
             r#"
-            const value = await Deno.core.ops.failing_async();
+            const value = await __thinpack.ops.failing_async();
             globalThis.unreachable = value;
             "#,
         )
