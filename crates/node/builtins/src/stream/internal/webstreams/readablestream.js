@@ -131,22 +131,21 @@ const {
   thenAlgorithmResult,
 } = require('node:thinpack/internal/webstreams/util');
 
-const {
-  WritableStreamDefaultWriter,
+let writableStreamModule;
+function lazyWritableStream() {
+  return writableStreamModule ??=
+    require('node:thinpack/internal/webstreams/writablestream');
+}
 
-  isWritableStream,
-  isWritableStreamLocked,
-  isWritableStreamDefaultController,
-  isWritableStreamDefaultWriter,
+function isWritableStreamDefaultWriter(value) {
+  return lazyWritableStream().isWritableStreamDefaultWriter(value);
+}
 
-  writableStreamAbort,
-  writableStreamCloseQueuedOrInFlight,
-  writableStreamDefaultWriterCloseWithErrorPropagation,
-  writableStreamDefaultWriterRelease,
-  writableStreamDefaultWriterWriteWithRequest,
-} = require('node:thinpack/internal/webstreams/writablestream');
+function isWritableStreamDefaultController(value) {
+  return lazyWritableStream().isWritableStreamDefaultController(value);
+}
 
-const { Buffer } = require('buffer');
+let Buffer;
 
 const assert = require('node:thinpack/internal/assert');
 
@@ -395,6 +394,7 @@ class ReadableStream {
   pipeThrough(transform, options = kEmptyObject) {
     if (!isReadableStream(this))
       throw new ERR_INVALID_THIS('ReadableStream');
+    const { isWritableStream, isWritableStreamLocked } = lazyWritableStream();
     const readable = transform?.readable;
     if (!isReadableStream(readable)) {
       throw new ERR_INVALID_ARG_TYPE(
@@ -448,6 +448,7 @@ class ReadableStream {
     try {
       if (!isReadableStream(this))
         throw new ERR_INVALID_THIS('ReadableStream');
+      const { isWritableStream, isWritableStreamLocked } = lazyWritableStream();
       if (!isWritableStream(destination)) {
         throw new ERR_INVALID_ARG_TYPE(
           'transform.writable',
@@ -1583,6 +1584,15 @@ function readableStreamPipeTo(
   preventCancel,
   signal) {
 
+  const {
+    WritableStreamDefaultWriter,
+    writableStreamAbort,
+    writableStreamCloseQueuedOrInFlight,
+    writableStreamDefaultWriterCloseWithErrorPropagation,
+    writableStreamDefaultWriterRelease,
+    writableStreamDefaultWriterWriteWithRequest,
+  } = lazyWritableStream();
+
   let reader;
   let writer;
   let disposable;
@@ -2387,8 +2397,11 @@ function readableByteStreamControllerConvertPullIntoDescriptor(desc) {
   assert(!(bytesFilled % elementSize));
   const transferredBuffer = ArrayBufferPrototypeTransfer(buffer);
 
-  if (ctor === Buffer) {
-    return Buffer.from(transferredBuffer, byteOffset, bytesFilled / elementSize);
+  if (ctor !== Uint8Array && ctor !== DataView) {
+    Buffer ??= require('buffer').Buffer;
+    if (ctor === Buffer) {
+      return Buffer.from(transferredBuffer, byteOffset, bytesFilled / elementSize);
+    }
   }
 
   return new ctor(transferredBuffer, byteOffset, bytesFilled / elementSize);

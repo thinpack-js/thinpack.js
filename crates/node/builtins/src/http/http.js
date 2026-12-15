@@ -5,18 +5,54 @@
   const { Parser, ParseError, REQUEST, RESPONSE } = require("node:thinpack/internal/llhttp");
 
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
+  const latin1Slice = Buffer.prototype.latin1Slice;
 
-  // Header names and values are usually short latin1 tokens. Assembling them
-  // directly avoids Buffer.prototype.toString's argument validation on every
-  // field in a head.
+  // Header names and values are usually short latin1 tokens. Building those with
+  // String.fromCharCode avoids Buffer.prototype.toString argument validation;
+  // longer values use the buffer binding's latin1Slice.
+  const fromCharCode = String.fromCharCode;
   const decodeLatin1 = (bytes, start, end) => {
     const length = end - start;
-    if (length <= 10) {
-      let text = "";
-      for (let i = start; i < end; i += 1) text += String.fromCharCode(bytes[i]);
-      return text;
+    switch (length) {
+      case 0: return "";
+      case 1: return fromCharCode(bytes[start]);
+      case 2: return fromCharCode(
+        bytes[start], bytes[start + 1],
+      );
+      case 3: return fromCharCode(
+        bytes[start], bytes[start + 1], bytes[start + 2],
+      );
+      case 4: return fromCharCode(
+        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
+      );
+      case 5: return fromCharCode(
+        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
+        bytes[start + 4],
+      );
+      case 6: return fromCharCode(
+        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
+        bytes[start + 4], bytes[start + 5],
+      );
+      case 7: return fromCharCode(
+        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
+        bytes[start + 4], bytes[start + 5], bytes[start + 6],
+      );
+      case 8: return fromCharCode(
+        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
+        bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7],
+      );
+      case 9: return fromCharCode(
+        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
+        bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7],
+        bytes[start + 8],
+      );
+      case 10: return fromCharCode(
+        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
+        bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7],
+        bytes[start + 8], bytes[start + 9],
+      );
+      default: return latin1Slice.call(bytes, start, end);
     }
-    return bytes.toString("latin1", start, end);
   };
 
   let dateSecond;
@@ -151,6 +187,28 @@
     return error;
   };
 
+  // Response bodies are commonly short ASCII strings. Encoding those directly into
+  // a Buffer avoids the generic Buffer.from string path (encoding lookup, size probe,
+  // and write op) on every single end()/write() call. Longer or non-ASCII strings
+  // keep the stream's normal conversion.
+  const FastBuffer = Buffer[Symbol.species];
+  const encodeAscii = (text, encoding) => {
+    if (typeof encoding === "function") encoding = undefined;
+    if (encoding !== undefined && encoding !== null && encoding !== "" &&
+        encoding !== "utf8" && encoding !== "utf-8" &&
+        encoding !== "latin1" && encoding !== "binary" && encoding !== "ascii") {
+      return null;
+    }
+    const length = text.length;
+    const bytes = new FastBuffer(length);
+    for (let index = 0; index < length; index += 1) {
+      const code = text.charCodeAt(index);
+      if (code > 127) return null;
+      bytes[index] = code;
+    }
+    return bytes;
+  };
+
   // Node's ServerResponse is a function constructor: injectors inherit from it with
   // util.inherits() and call `http.ServerResponse.call(this, req)`.
   function ServerResponse(req) {
@@ -168,7 +226,7 @@
     this._header = null;
     this._headerSent = false;
     this._removedContLen = false;
-    this[kHeaders] = new Map();
+    this[kHeaders] = null;
     this[kChunked] = false;
   }
 
@@ -188,27 +246,34 @@
     if (this._header !== null) throw headersSent("set");
     const key = String(name).toLowerCase();
     if (key === "content-length") this._removedContLen = false;
-    this[kHeaders].set(key, value);
+    let headers = this[kHeaders];
+    if (headers === null) {
+      headers = new Map();
+      this[kHeaders] = headers;
+    }
+    headers.set(key, value);
     return this;
   };
 
   ServerResponse.prototype.getHeader = function getHeader(name) {
-    return this[kHeaders].get(String(name).toLowerCase());
+    return this[kHeaders]?.get(String(name).toLowerCase());
   };
 
   ServerResponse.prototype.getHeaders = function getHeaders() {
-    return Object.fromEntries(this[kHeaders]);
+    const headers = this[kHeaders];
+    return headers === null ? {} : Object.fromEntries(headers);
   };
 
   ServerResponse.prototype.hasHeader = function hasHeader(name) {
-    return this[kHeaders].has(String(name).toLowerCase());
+    const headers = this[kHeaders];
+    return headers !== null && headers.has(String(name).toLowerCase());
   };
 
   ServerResponse.prototype.removeHeader = function removeHeader(name) {
     if (this._header !== null) throw headersSent("remove");
     const key = String(name).toLowerCase();
     if (key === "content-length") this._removedContLen = true;
-    this[kHeaders].delete(key);
+    this[kHeaders]?.delete(key);
   };
 
   ServerResponse.prototype.writeHead = function writeHead(statusCode, statusMessage, headers) {
@@ -255,8 +320,10 @@
     let transferEncoding;
     let trailer;
     let hasDate = false;
-    if (headers.size !== 0) {
-      for (const [name, value] of headers) {
+    if (headers !== null && headers.size !== 0) {
+      for (const entry of headers) {
+        const name = entry[0];
+        const value = entry[1];
         if (name === "content-length") {
           length = value;
           continue;
@@ -272,9 +339,9 @@
         if (name === "trailer") trailer = value;
         else if (name === "date") hasDate = true;
         if (Array.isArray(value)) {
-          for (const entry of value) header += `${name}: ${entry}\r\n`;
+          for (const item of value) header += name + ": " + item + "\r\n";
         } else {
-          header += `${name}: ${value}\r\n`;
+          header += name + ": " + value + "\r\n";
         }
       }
     }
@@ -296,9 +363,9 @@
       this.req?.httpVersion === "1.1" && !inferredLength;
 
     if (length !== undefined) {
-      header += `Content-Length: ${length}\r\n`;
+      header += "Content-Length: " + length + "\r\n";
     } else if (inferredLength) {
-      header += `Content-Length: ${finalLength}\r\n`;
+      header += "Content-Length: " + finalLength + "\r\n";
     } else if (this[kChunked]) {
       header += "Transfer-Encoding: chunked\r\n";
     }
@@ -436,7 +503,25 @@
     this._sendHead();
   };
 
+  ServerResponse.prototype.write = function write(chunk, encoding, callback) {
+    if (typeof chunk === "string" && chunk.length <= 48) {
+      const bytes = encodeAscii(chunk, encoding);
+      if (bytes !== null) {
+        chunk = bytes;
+        if (typeof encoding !== "function") encoding = undefined;
+      }
+    }
+    return Writable.prototype.write.call(this, chunk, encoding, callback);
+  };
+
   ServerResponse.prototype.end = function end(chunk, encoding, callback) {
+    if (typeof chunk === "string" && chunk.length <= 48) {
+      const bytes = encodeAscii(chunk, encoding);
+      if (bytes !== null) {
+        chunk = bytes;
+        if (typeof encoding !== "function") encoding = undefined;
+      }
+    }
     const state = this._writableState;
     if (chunk == null || typeof chunk === "function" || this._header !== null ||
         state === undefined || state.length !== 0 || state.bufferedRequestCount !== 0) {
@@ -948,24 +1033,26 @@
         let hasConnection = false;
         let hasContentLength = false;
         let hasTransferEncoding = false;
-        let head = `${this.method} ${this.path} HTTP/1.1\r\n`;
-        for (const [name, value] of this.#headers) {
+        let head = this.method + " " + this.path + " HTTP/1.1\r\n";
+        for (const header of this.#headers) {
+          const name = header[0];
+          const value = header[1];
           if (name === "host") hasHost = true;
           else if (name === "connection") hasConnection = true;
           else if (name === "content-length") hasContentLength = true;
           else if (name === "transfer-encoding") hasTransferEncoding = true;
           if (Array.isArray(value)) {
-            for (const entry of value) head += `${name}: ${entry}\r\n`;
+            for (const item of value) head += name + ": " + item + "\r\n";
           } else {
-            head += `${name}: ${value}\r\n`;
+            head += name + ": " + value + "\r\n";
           }
         }
-        if (!hasHost) head += `host: ${host}:${port}\r\n`;
+        if (!hasHost) head += "host: " + host + ":" + port + "\r\n";
         if (!hasConnection) {
-          head += `connection: ${this.#keepAlive ? "keep-alive" : "close"}\r\n`;
+          head += "connection: " + (this.#keepAlive ? "keep-alive" : "close") + "\r\n";
         }
         if (bodyLength > 0 && !hasContentLength && !hasTransferEncoding) {
-          head += `content-length: ${bodyLength}\r\n`;
+          head += "content-length: " + bodyLength + "\r\n";
         }
         head += "\r\n";
         if (bodyLength > 0) {

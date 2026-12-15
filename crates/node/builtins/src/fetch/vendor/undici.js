@@ -18,6 +18,19 @@
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+function __assert(...args) {
+  if (!args[0]) {
+    require("node:assert")(...args);
+  }
+}
+var __inspectImpl;
+var __customInspect = Symbol.for("nodejs.util.inspect.custom");
+function __inspectValue(value) {
+  return (__inspectImpl ??= require("node:thinpack/internal/util/inspect")).inspect(value);
+}
+function __formatWithOptions(options, value) {
+  return (__inspectImpl ??= require("node:thinpack/internal/util/inspect")).formatWithOptions(options, value);
+}
 var __commonJS = (cb, mod) => function __require() {
   try {
     return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
@@ -1532,13 +1545,8 @@ var require_tree = __commonJS({
 var require_util = __commonJS({
   "lib/core/util.js"(exports2, module2) {
     "use strict";
-    var assert = require("node:assert");
+    var assert = __assert;
     var { kDestroyed, kBodyUsed, kListeners } = require_symbols();
-    var { IncomingMessage } = require("node:http");
-    var stream = require("node:stream");
-    var net = require("node:net");
-    var { stringify } = require("node:querystring");
-    var { EventEmitter: EE, addAbortListener: addAbortListenerNative } = require("node:events");
     var timers = require_timers();
     var { InvalidArgumentError, ConnectTimeoutError } = require_errors();
     var { headerNameLowerCasedRecord } = require_constants();
@@ -1562,7 +1570,7 @@ var require_util = __commonJS({
       if (pathHasQueryOrFragment(url)) {
         throw new Error('Query params cannot be passed when url already contains "?" or "#".');
       }
-      const stringified = stringify(queryParams);
+      const stringified = require("node:querystring").stringify(queryParams);
       if (stringified) {
         url += "?" + stringified;
       }
@@ -1650,7 +1658,7 @@ var require_util = __commonJS({
       }
       assert(typeof host === "string");
       const servername = getHostname(host);
-      if (net.isIP(servername)) {
+      if (require("node:net").isIP(servername)) {
         return "";
       }
       return servername;
@@ -1689,7 +1697,8 @@ var require_util = __commonJS({
     }
     __name(bodyLength, "bodyLength");
     function isDestroyed(body) {
-      return body && !!(body.destroyed || body[kDestroyed] || stream.isDestroyed?.(body));
+      return body && !!(body.destroyed || body[kDestroyed] ||
+        require("node:thinpack/internal/streams/utils").isDestroyed(body));
     }
     __name(isDestroyed, "isDestroyed");
     function destroy(stream2, err) {
@@ -1697,6 +1706,7 @@ var require_util = __commonJS({
         return;
       }
       if (typeof stream2.destroy === "function") {
+        const { IncomingMessage } = require("node:http");
         if (Object.getPrototypeOf(stream2).constructor === IncomingMessage) {
           stream2.socket = null;
         }
@@ -1812,7 +1822,7 @@ var require_util = __commonJS({
     }
     __name(assertRequestHandler, "assertRequestHandler");
     function isDisturbed(body) {
-      return !!(body && (stream.isDisturbed(body) || body[kBodyUsed]));
+      return !!(body && (require("node:thinpack/internal/streams/utils").isDisturbed(body) || body[kBodyUsed]));
     }
     __name(isDisturbed, "isDisturbed");
     function getSocketInfo(socket) {
@@ -1834,7 +1844,8 @@ var require_util = __commonJS({
     __name(isFormDataLike, "isFormDataLike");
     function addAbortListener(signal, listener) {
       if (!signal || "aborted" in signal) {
-        return addAbortListenerNative(signal, listener)[Symbol.dispose];
+        return require("node:thinpack/internal/events/abort_listener")
+          .addAbortListener(signal, listener)[Symbol.dispose];
       }
       if (typeof signal.addEventListener === "function") {
         signal.addEventListener("abort", listener, { once: true });
@@ -2019,10 +2030,10 @@ var require_diagnostics = __commonJS({
   "lib/core/diagnostics.js"(exports2, module2) {
     "use strict";
     var diagnosticsChannel = require("node:diagnostics_channel");
-    var util = require("node:util");
-    var undiciDebugLog = util.debuglog("undici");
-    var fetchDebuglog = util.debuglog("fetch");
-    var websocketDebuglog = util.debuglog("websocket");
+    var { debuglog } = require("node:thinpack/internal/util/debuglog");
+    var undiciDebugLog = debuglog("undici");
+    var fetchDebuglog = debuglog("fetch");
+    var websocketDebuglog = debuglog("websocket");
     var channels = {
       // Client
       beforeConnect: diagnosticsChannel.channel("undici:client:beforeConnect"),
@@ -2430,7 +2441,7 @@ var require_constants2 = __commonJS({
 var require_encoding = __commonJS({
   "lib/encoding/index.js"(exports2, module2) {
     "use strict";
-    var textDecoder = new TextDecoder();
+    var textDecoder;
     function utf8DecodeBytes(buffer) {
       if (buffer.length === 0) {
         return "";
@@ -2438,6 +2449,7 @@ var require_encoding = __commonJS({
       if (buffer[0] === 239 && buffer[1] === 187 && buffer[2] === 191) {
         buffer = buffer.subarray(3);
       }
+      textDecoder ??= new TextDecoder();
       const output = textDecoder.decode(buffer);
       return output;
     }
@@ -2452,7 +2464,7 @@ var require_encoding = __commonJS({
 var require_infra = __commonJS({
   "lib/web/infra/index.js"(exports2, module2) {
     "use strict";
-    var assert = require("node:assert");
+    var assert = __assert;
     var { utf8DecodeBytes } = require_encoding();
     function collectASequenceOfCodePoints(condition, input, position) {
       let result = "";
@@ -2580,9 +2592,9 @@ var require_infra = __commonJS({
 var require_data_url = __commonJS({
   "lib/web/fetch/data-url.js"(exports2, module2) {
     "use strict";
-    var assert = require("node:assert");
+    var assert = __assert;
     var { asciiLowercase, forgivingBase64, collectASequenceOfCodePoints, collectASequenceOfCodePointsFast, isomorphicDecode, removeASCIIWhitespace, removeChars } = require_infra();
-    var encoder = new TextEncoder();
+    var encoder;
     var HTTP_TOKEN_CODEPOINTS = /^[-!#$%&'*+.^_`|~A-Za-z0-9]+$/u;
     var HTTP_WHITESPACE_REGEX = /[\u000A\u000D\u0009\u0020]/u;
     var HTTP_QUOTED_STRING_TOKENS = /^[\u0009\u0020-\u007E\u0080-\u00FF]+$/u;
@@ -2638,6 +2650,7 @@ var require_data_url = __commonJS({
     }
     __name(URLSerializer, "URLSerializer");
     function stringPercentDecode(input) {
+      encoder ??= new TextEncoder();
       const bytes = encoder.encode(input);
       return percentDecode(bytes);
     }
@@ -2832,9 +2845,8 @@ var require_data_url = __commonJS({
 var require_webidl = __commonJS({
   "lib/web/webidl/index.js"(exports2, module2) {
     "use strict";
-    var assert = require("node:assert");
-    var { types, inspect } = require("node:util");
-    var { markAsUncloneable } = require("node:worker_threads");
+    var assert = __assert;
+    var types = require("node:thinpack/internal/util/types");
     var UNDEFINED = 1;
     var BOOLEAN = 2;
     var STRING = 3;
@@ -2881,9 +2893,6 @@ var require_webidl = __commonJS({
           header: ctx
         });
       }
-    };
-    webidl.util.MakeTypeAssertion = function(I) {
-      return (O) => FunctionPrototypeSymbolHasInstance(I, O);
     };
     webidl.util.Type = function(V) {
       switch (typeof V) {
@@ -2938,7 +2947,13 @@ var require_webidl = __commonJS({
           return "Object";
       }
     };
-    webidl.util.markAsUncloneable = markAsUncloneable;
+    // Inlined from node:worker_threads so creating webidl objects does not load it.
+    webidl.util.markAsUncloneable = function markAsUncloneable(value) {
+      if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+        throw new TypeError("The argument 'value' must be an object");
+      }
+      globalThis.__thinpack_uncloneable.add(value);
+    };
     webidl.util.ConvertToInt = function(V, bitLength, signedness, flags) {
       let upperBound = Math.pow(2, bitLength) - 1;
       let x = Number(V);
@@ -2973,7 +2988,7 @@ var require_webidl = __commonJS({
         case SYMBOL:
           return `Symbol(${V.description})`;
         case OBJECT:
-          return inspect(V);
+          return __inspectValue(V);
         case STRING:
           return `"${V}"`;
         case BIGINT:
@@ -3104,13 +3119,22 @@ var require_webidl = __commonJS({
     webidl.is.USVString = function(value) {
       return typeof value === "string" && value.isWellFormed();
     };
-    webidl.is.ReadableStream = webidl.util.MakeTypeAssertion(ReadableStream);
-    webidl.is.Blob = webidl.util.MakeTypeAssertion(Blob);
-    webidl.is.URLSearchParams = webidl.util.MakeTypeAssertion(URLSearchParams);
-    webidl.is.File = webidl.util.MakeTypeAssertion(File);
-    webidl.is.URL = webidl.util.MakeTypeAssertion(URL);
-    webidl.is.AbortSignal = webidl.util.MakeTypeAssertion(AbortSignal);
-    webidl.is.MessagePort = webidl.util.MakeTypeAssertion(MessagePort);
+    function lazyGlobalAssertion(name) {
+      let ctor;
+      return (O) => {
+        if (O === null || (typeof O !== "object" && typeof O !== "function")) {
+          return false;
+        }
+        return FunctionPrototypeSymbolHasInstance(ctor ??= globalThis[name], O);
+      };
+    }
+    webidl.is.ReadableStream = lazyGlobalAssertion("ReadableStream");
+    webidl.is.Blob = lazyGlobalAssertion("Blob");
+    webidl.is.URLSearchParams = lazyGlobalAssertion("URLSearchParams");
+    webidl.is.File = lazyGlobalAssertion("File");
+    webidl.is.URL = lazyGlobalAssertion("URL");
+    webidl.is.AbortSignal = lazyGlobalAssertion("AbortSignal");
+    webidl.is.MessagePort = lazyGlobalAssertion("MessagePort");
     webidl.is.BufferSource = function(V) {
       return types.isArrayBuffer(V) || ArrayBuffer.isView(V) && types.isArrayBuffer(V.buffer);
     };
@@ -3220,14 +3244,16 @@ var require_webidl = __commonJS({
 var require_util2 = __commonJS({
   "lib/web/fetch/util.js"(exports2, module2) {
     "use strict";
-    var { Transform } = require("node:stream");
-    var zlib = require("node:zlib");
     var { redirectStatusSet, referrerPolicyTokens, badPortsSet } = require_constants2();
     var { collectAnHTTPQuotedString, parseMIMEType } = require_data_url();
-    var { performance: performance2 } = require("node:perf_hooks");
+    var performance2;
+    function lazyPerformance() {
+      performance2 ??= require("node:perf_hooks").performance;
+      return performance2;
+    }
     var { isValidHTTPToken } = require_util();
-    var assert = require("node:assert");
-    var { isUint8Array } = require("node:util/types");
+    var assert = __assert;
+    var { isUint8Array } = require("node:thinpack/internal/util/types");
     var { webidl } = require_webidl();
     var { isomorphicEncode, collectASequenceOfCodePoints, removeChars } = require_infra();
     function responseURL(response) {
@@ -3358,7 +3384,7 @@ var require_util2 = __commonJS({
     }
     __name(clampAndCoarsenConnectionTimingInfo, "clampAndCoarsenConnectionTimingInfo");
     function coarsenedSharedCurrentTime(crossOriginIsolatedCapability) {
-      return coarsenTime(performance2.now(), crossOriginIsolatedCapability);
+      return coarsenTime(lazyPerformance().now(), crossOriginIsolatedCapability);
     }
     __name(coarsenedSharedCurrentTime, "coarsenedSharedCurrentTime");
     function createOpaqueTimingInfo(timingInfo) {
@@ -3799,38 +3825,43 @@ var require_util2 = __commonJS({
       return contentRange;
     }
     __name(buildContentRange, "buildContentRange");
-    var InflateStream = class extends Transform {
-      static {
-        __name(this, "InflateStream");
-      }
-      #zlibOptions;
-      /** @param {zlib.ZlibOptions} [zlibOptions] */
-      constructor(zlibOptions) {
-        super();
-        this.#zlibOptions = zlibOptions;
-      }
-      _transform(chunk, encoding, callback) {
-        if (!this._inflateStream) {
-          if (chunk.length === 0) {
-            callback();
-            return;
-          }
-          this._inflateStream = (chunk[0] & 15) === 8 ? zlib.createInflate(this.#zlibOptions) : zlib.createInflateRaw(this.#zlibOptions);
-          this._inflateStream.on("data", this.push.bind(this));
-          this._inflateStream.on("end", () => this.push(null));
-          this._inflateStream.on("error", (err) => this.destroy(err));
-        }
-        this._inflateStream.write(chunk, encoding, callback);
-      }
-      _final(callback) {
-        if (this._inflateStream) {
-          this._inflateStream.end();
-          this._inflateStream = null;
-        }
-        callback();
-      }
-    };
+    var InflateStream;
     function createInflate(zlibOptions) {
+      if (InflateStream === void 0) {
+        var { Transform } = require("node:stream");
+        var zlib = require("node:zlib");
+        InflateStream = class extends Transform {
+          static {
+            __name(this, "InflateStream");
+          }
+          #zlibOptions;
+          /** @param {zlib.ZlibOptions} [zlibOptions] */
+          constructor(zlibOptions) {
+            super();
+            this.#zlibOptions = zlibOptions;
+          }
+          _transform(chunk, encoding, callback) {
+            if (!this._inflateStream) {
+              if (chunk.length === 0) {
+                callback();
+                return;
+              }
+              this._inflateStream = (chunk[0] & 15) === 8 ? zlib.createInflate(this.#zlibOptions) : zlib.createInflateRaw(this.#zlibOptions);
+              this._inflateStream.on("data", this.push.bind(this));
+              this._inflateStream.on("end", () => this.push(null));
+              this._inflateStream.on("error", (err) => this.destroy(err));
+            }
+            this._inflateStream.write(chunk, encoding, callback);
+          }
+          _final(callback) {
+            if (this._inflateStream) {
+              this._inflateStream.end();
+              this._inflateStream = null;
+            }
+            callback();
+          }
+        };
+      }
       return new InflateStream(zlibOptions);
     }
     __name(createInflate, "createInflate");
@@ -3965,8 +3996,6 @@ var require_formdata = __commonJS({
     var { iteratorMixin } = require_util2();
     var { kEnumerableProperty } = require_util();
     var { webidl } = require_webidl();
-    var nodeUtil = require("node:util");
-    var random = require("node:crypto").randomInt;
     var getFormDataState;
     var setFormDataState;
     var getFormDataBoundary;
@@ -4059,7 +4088,7 @@ var require_formdata = __commonJS({
           this.#state.push(entry);
         }
       }
-      [nodeUtil.inspect.custom](depth, options) {
+      [__customInspect](depth, options) {
         const state = this.#state.reduce((a, b) => {
           if (a[b.name]) {
             if (Array.isArray(a[b.name])) {
@@ -4074,7 +4103,7 @@ var require_formdata = __commonJS({
         }, { __proto__: null });
         options.depth ??= depth;
         options.colors ??= true;
-        const output = nodeUtil.formatWithOptions(options, state);
+        const output = __formatWithOptions(options, state);
         return `FormData ${output.slice(output.indexOf("]") + 2)}`;
       }
       static {
@@ -4083,7 +4112,8 @@ var require_formdata = __commonJS({
           formData.#state = newState;
         }, "setFormDataState");
         getFormDataBoundary = /* @__PURE__ */ __name((formData) => {
-          return formData.#boundary ??= `----formdata-undici-0${`${random(1e11)}`.padStart(11, "0")}`;
+          const randomInt = require("node:crypto").randomInt;
+          return formData.#boundary ??= `----formdata-undici-0${`${randomInt(1e11)}`.padStart(11, "0")}`;
         }, "getFormDataBoundary");
         webidl.is.FormData = (arg) => {
           return arg != null && typeof arg === "object" && #state in arg;
@@ -4132,7 +4162,7 @@ var require_request = __commonJS({
       InvalidArgumentError,
       NotSupportedError
     } = require_errors();
-    var assert = require("node:assert");
+    var assert = __assert;
     var {
       isValidHTTPToken,
       isValidHeaderValue,
@@ -4609,7 +4639,7 @@ var require_connect = __commonJS({
   "lib/core/connect.js"(exports2, module2) {
     "use strict";
     var net = require("node:net");
-    var assert = require("node:assert");
+    var assert = __assert;
     var util = require_util();
     var { InvalidArgumentError, ConnectTimeoutError } = require_errors();
     var tls;
@@ -4774,11 +4804,11 @@ var require_formdata_parser = __commonJS({
     var { HTTP_TOKEN_CODEPOINTS } = require_data_url();
     var { makeEntry } = require_formdata();
     var { webidl } = require_webidl();
-    var assert = require("node:assert");
+    var assert = __assert;
     var { isomorphicDecode } = require_infra();
-    var dd = Buffer.from("--");
-    var decoder = new TextDecoder();
-    var decoderIgnoreBOM = new TextDecoder("utf-8", { ignoreBOM: true });
+    var dd;
+    var decoder;
+    var decoderIgnoreBOM;
     function isAsciiString(chars) {
       for (let i = 0; i < chars.length; ++i) {
         if ((chars.charCodeAt(i) & ~127) !== 0) {
@@ -4789,6 +4819,9 @@ var require_formdata_parser = __commonJS({
     }
     __name(isAsciiString, "isAsciiString");
     function multipartFormDataParser(input, mimeType) {
+      dd ??= Buffer.from("--");
+      decoder ??= new TextDecoder();
+      decoderIgnoreBOM ??= new TextDecoder("utf-8", { ignoreBOM: true });
       assert(mimeType !== "failure" && mimeType.essence === "multipart/form-data");
       const boundaryString = mimeType.parameters.get("boundary");
       if (boundaryString === void 0) {
@@ -5110,15 +5143,17 @@ var require_body = __commonJS({
     } = require_util2();
     var { FormData, setFormDataState, getFormDataBoundary } = require_formdata();
     var { webidl } = require_webidl();
-    var assert = require("node:assert");
-    var { isErrored, isDisturbed } = require("node:stream");
-    var { isUint8Array } = require("node:util/types");
+    var assert = __assert;
+    var { isErrored, isDisturbed } = require("node:thinpack/internal/streams/utils");
+    var { isUint8Array } = require("node:thinpack/internal/util/types");
     var { serializeAMimeType } = require_data_url();
     var { multipartFormDataParser } = require_formdata_parser();
     var { parseJSONFromBytes } = require_infra();
     var { utf8DecodeBytes } = require_encoding();
-    var { ReadableStreamTee } = require("node:stream/web");
-    var textEncoder = new TextEncoder();
+    var textEncoder;
+    function utf8Encoder() {
+      return textEncoder ??= new TextEncoder();
+    }
     function noop() {
     }
     __name(noop, "noop");
@@ -5143,7 +5178,7 @@ var require_body = __commonJS({
             const iterator = result?.[Symbol.asyncIterator]?.();
             if (iterator == null) {
               if (result?.length && !isErrored(stream)) {
-                controller.enqueue(typeof result === "string" ? textEncoder.encode(result) : new Uint8Array(result));
+                controller.enqueue(typeof result === "string" ? utf8Encoder().encode(result) : new Uint8Array(result));
               }
               queueMicrotask(() => readableStreamClose(controller));
               return;
@@ -5191,14 +5226,14 @@ Content-Disposition: form-data`;
         let hasUnknownSizeValue = false;
         for (const [name, value] of object) {
           if (typeof value === "string") {
-            const chunk2 = textEncoder.encode(prefix + `; name="${formdataEscape(normalizeLinefeeds(name))}"\r
+            const chunk2 = utf8Encoder().encode(prefix + `; name="${formdataEscape(normalizeLinefeeds(name))}"\r
 \r
 ${normalizeLinefeeds(value)}\r
 `);
             blobParts.push(chunk2);
             length += chunk2.byteLength;
           } else {
-            const chunk2 = textEncoder.encode(`${prefix}; name="${formdataEscape(normalizeLinefeeds(name))}"` + (value.name ? `; filename="${formdataEscape(value.name)}"` : "") + `\r
+            const chunk2 = utf8Encoder().encode(`${prefix}; name="${formdataEscape(normalizeLinefeeds(name))}"` + (value.name ? `; filename="${formdataEscape(value.name)}"` : "") + `\r
 Content-Type: ${value.type || "application/octet-stream"}\r
 \r
 `);
@@ -5210,7 +5245,7 @@ Content-Type: ${value.type || "application/octet-stream"}\r
             }
           }
         }
-        const chunk = textEncoder.encode(`--${boundary}--\r
+        const chunk = utf8Encoder().encode(`--${boundary}--\r
 `);
         blobParts.push(chunk);
         length += chunk.byteLength;
@@ -5276,7 +5311,7 @@ Content-Type: ${value.type || "application/octet-stream"}\r
       }
       if (typeof source === "string" || isUint8Array(source)) {
         action = /* @__PURE__ */ __name(() => source, "action");
-        length = typeof source === "string" ? Buffer.byteLength(source) : source.length;
+        length = typeof source === "string" ? utf8Encoder().encode(source).byteLength : source.length;
       }
       const body = { stream, source, length };
       return [body, type];
@@ -5291,6 +5326,7 @@ Content-Type: ${value.type || "application/octet-stream"}\r
     }
     __name(safelyExtractBody, "safelyExtractBody");
     function cloneBody(body) {
+      const { ReadableStreamTee } = require("node:stream/web");
       const { 0: out1, 1: out2 } = ReadableStreamTee?.(body.stream, true) ?? body.stream.tee();
       body.stream = out1;
       return {
@@ -5442,7 +5478,7 @@ Content-Type: ${value.type || "application/octet-stream"}\r
 var require_client = __commonJS({
   "lib/dispatcher/client.js"(exports2, module2) {
     "use strict";
-    var assert = require("node:assert");
+    var assert = __assert;
     var net = require("node:net");
     var http = require("node:http");
     var util = require_util();
@@ -6434,8 +6470,7 @@ var require_headers = __commonJS({
       isValidHeaderValue
     } = require_util2();
     var { webidl } = require_webidl();
-    var assert = require("node:assert");
-    var util = require("node:util");
+    var assert = __assert;
     function isHTTPWhiteSpaceCharCode(code) {
       return code === 10 || code === 13 || code === 9 || code === 32;
     }
@@ -6820,9 +6855,9 @@ var require_headers = __commonJS({
         }
         return [];
       }
-      [util.inspect.custom](depth, options) {
+      [__customInspect](depth, options) {
         options.depth ??= depth;
-        return `Headers ${util.formatWithOptions(options, this.#headersList.entries)}`;
+        return `Headers ${__formatWithOptions(options, this.#headersList.entries)}`;
       }
       static {
         getHeadersGuard = /* @__PURE__ */ __name((headers) => headers.#guard, "getHeadersGuard");
@@ -6850,14 +6885,14 @@ var require_headers = __commonJS({
         value: "Headers",
         configurable: true
       },
-      [util.inspect.custom]: {
+      [__customInspect]: {
         enumerable: false
       }
     });
     webidl.converters.HeadersInit = function(V, prefix, argument) {
       if (webidl.util.Type(V) === webidl.util.Types.OBJECT) {
         const iterator = Reflect.get(V, Symbol.iterator);
-        if (!util.types.isProxy(V) && iterator === Headers.prototype.entries) {
+        if (!require("node:thinpack/internal/util/types").isProxy(V) && iterator === Headers.prototype.entries) {
           try {
             return getHeadersList(V).entriesList;
           } catch {
@@ -6894,7 +6929,6 @@ var require_response = __commonJS({
     var { Headers, HeadersList, fill, getHeadersGuard, setHeadersGuard, setHeadersList } = require_headers();
     var { extractBody, cloneBody, mixinBody, streamRegistry, bodyUnusable } = require_body();
     var util = require_util();
-    var nodeUtil = require("node:util");
     var { kEnumerableProperty } = util;
     var {
       isValidReasonPhrase,
@@ -6910,9 +6944,8 @@ var require_response = __commonJS({
     var { webidl } = require_webidl();
     var { URLSerializer } = require_data_url();
     var { kConstruct } = require_symbols();
-    var assert = require("node:assert");
+    var assert = __assert;
     var { isomorphicEncode, serializeJavascriptValueToJSONString } = require_infra();
-    var textEncoder = new TextEncoder("utf-8");
     var getResponseHeaders;
     var setResponseHeaders;
     var getResponseState;
@@ -6933,7 +6966,7 @@ var require_response = __commonJS({
       static json(data, init = void 0) {
         webidl.argumentLengthCheck(arguments, 1, "Response.json");
         init = webidl.converters.ResponseInit(init);
-        const bytes = textEncoder.encode(
+        const bytes = new TextEncoder("utf-8").encode(
           serializeJavascriptValueToJSONString(data)
         );
         const body = extractBody(bytes);
@@ -7045,7 +7078,7 @@ var require_response = __commonJS({
         }
         return fromInnerResponse(clonedResponse, getHeadersGuard(this.#headers));
       }
-      [nodeUtil.inspect.custom](depth, options) {
+      [__customInspect](depth, options) {
         if (options.depth === null) {
           options.depth = 2;
         }
@@ -7061,7 +7094,7 @@ var require_response = __commonJS({
           type: this.type,
           url: this.url
         };
-        return `Response ${nodeUtil.formatWithOptions(options, properties)}`;
+        return `Response ${__formatWithOptions(options, properties)}`;
       }
       static {
         getResponseHeaders = /* @__PURE__ */ __name((response) => {
@@ -7305,7 +7338,6 @@ var require_request2 = __commonJS({
     var { extractBody, mixinBody, cloneBody, bodyUnusable } = require_body();
     var { Headers, fill: fillHeaders, HeadersList, setHeadersGuard, getHeadersGuard, setHeadersList, getHeadersList } = require_headers();
     var util = require_util();
-    var nodeUtil = require("node:util");
     var {
       isValidHTTPToken,
       sameOrigin,
@@ -7325,7 +7357,7 @@ var require_request2 = __commonJS({
     var { webidl } = require_webidl();
     var { URLSerializer } = require_data_url();
     var { kConstruct } = require_symbols();
-    var assert = require("node:assert");
+    var assert = __assert;
     var requestFinalizer = new FinalizationRegistry(({ signal, reference }) => {
       removeSignalFollower(signal, reference);
     });
@@ -7768,7 +7800,7 @@ var require_request2 = __commonJS({
         const signal = createDependentSignal(this.#signal);
         return fromInnerRequest(clonedRequest, this.#dispatcher, signal, getHeadersGuard(this.#headers));
       }
-      [nodeUtil.inspect.custom](depth, options) {
+      [__customInspect](depth, options) {
         if (options.depth === null) {
           options.depth = 2;
         }
@@ -7790,7 +7822,7 @@ var require_request2 = __commonJS({
           isHistoryNavigation: this.isHistoryNavigation,
           signal: this.signal
         };
-        return `Request ${nodeUtil.formatWithOptions(options, properties)}`;
+        return `Request ${__formatWithOptions(options, properties)}`;
       }
       static {
         setRequestSignal = /* @__PURE__ */ __name((request, newSignal) => {
@@ -8008,7 +8040,7 @@ var require_request2 = __commonJS({
 var require_subresource_integrity = __commonJS({
   "lib/web/subresource-integrity/subresource-integrity.js"(exports2, module2) {
     "use strict";
-    var assert = require("node:assert");
+    var assert = __assert;
     var { asciiLowercase } = require_infra();
     var crypto = require("node:crypto");
     var validSRIHashAlgorithmTokenSet = /* @__PURE__ */ new Map([["sha256", 0], ["sha384", 1], ["sha512", 2]]);
@@ -8175,7 +8207,7 @@ var require_fetch = __commonJS({
       createInflate,
       includesCredentials
     } = require_util2();
-    var assert = require("node:assert");
+    var assert = __assert;
     var { safelyExtractBody, extractBody } = require_body();
     var {
       redirectStatusSet,
@@ -9142,7 +9174,10 @@ var require_fetch = __commonJS({
 });
 
 // index-fetch.js
-var fetchImpl = require_fetch().fetch;
+var fetchImpl;
+function lazyFetchImpl() {
+  return fetchImpl ??= require_fetch().fetch;
+}
 var currentFilename = typeof __filename !== "undefined" ? __filename : void 0;
 function appendFetchStackTrace(err, filename) {
   if (!err || typeof err !== "object") {
@@ -9164,7 +9199,7 @@ ${captureLines}` : capture.stack;
 }
 __name(appendFetchStackTrace, "appendFetchStackTrace");
 module.exports.fetch = /* @__PURE__ */ __name(function fetch(init, options = void 0) {
-  return fetchImpl(init, options).catch((err) => {
+  return lazyFetchImpl()(init, options).catch((err) => {
     if (currentFilename) {
       appendFetchStackTrace(err, currentFilename);
     } else if (err && typeof err === "object") {
@@ -9173,10 +9208,35 @@ module.exports.fetch = /* @__PURE__ */ __name(function fetch(init, options = voi
     throw err;
   });
 }, "fetch");
-module.exports.FormData = require_formdata().FormData;
-module.exports.Headers = require_headers().Headers;
-module.exports.Response = require_response().Response;
-module.exports.Request = require_request2().Request;
+for (const [name, load] of [
+  ["FormData", require_formdata],
+  ["Headers", require_headers],
+  ["Response", require_response],
+  ["Request", require_request2]
+]) {
+  Object.defineProperty(module.exports, name, {
+    configurable: true,
+    enumerable: true,
+    get() {
+      const value = load()[name];
+      Object.defineProperty(module.exports, name, {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true
+      });
+      return value;
+    },
+    set(value) {
+      Object.defineProperty(module.exports, name, {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true
+      });
+    }
+  });
+}
 
 // Internal bridge for the lazy WebSocket and HTTP client chunks. Keeping the factories behind
 // a symbol shares this bundle's module instances (errors, symbols, webidl converters and the

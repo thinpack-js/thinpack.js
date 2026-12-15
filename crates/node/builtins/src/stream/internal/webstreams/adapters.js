@@ -21,8 +21,6 @@ const {
   Uint8Array,
 } = primordials;
 
-const { TextEncoder } = require('node:thinpack/internal/encoding');
-
 const {
   ReadableStream,
   isReadableStream,
@@ -71,11 +69,9 @@ const {
 
 const {
   AbortError,
-  ErrnoException,
   codes: {
     ERR_INVALID_ARG_TYPE,
     ERR_INVALID_ARG_VALUE,
-    ERR_INVALID_STATE,
     ERR_STREAM_PREMATURE_CLOSE,
   },
 } = require('node:thinpack/internal/errors');
@@ -95,23 +91,16 @@ const {
 } = require('node:thinpack/internal/validators');
 
 const {
-  WriteWrap,
-  ShutdownWrap,
-  kArrayBufferOffset,
-  kReadBytesOrError,
-  kLastWriteWasAsync,
-  streamBaseState,
-} = require('node:thinpack/internal/binding/stream_wrap');
-
-const {
   eos,
   kEosNodeSynchronousCallback,
 } = require('node:thinpack/internal/streams/end-of-stream');
 
 const { zlib } = require('node:thinpack/internal/binding/constants');
-const { UV_EOF } = require('node:thinpack/internal/binding/uv');
 
-const encoder = new TextEncoder();
+let encoder;
+function utf8Encode(value) {
+  return (encoder ??= new TextEncoder()).encode(value);
+}
 
 const kValidateChunk = Symbol('kValidateChunk');
 const kDestroyOnSyncError = Symbol('kDestroyOnSyncError');
@@ -434,7 +423,7 @@ function newStreamWritableFromWritableStream(writableStream, options = kEmptyObj
         const enc = normalizeEncoding(encoding);
 
         if (enc === 'utf8') {
-          chunk = encoder.encode(chunk);
+          chunk = utf8Encode(chunk);
         } else {
           chunk = Buffer.from(chunk, encoding);
           chunk = new Uint8Array(
@@ -889,7 +878,7 @@ function newStreamDuplexFromReadableWritablePair(pair = kEmptyObject, options = 
         const enc = normalizeEncoding(encoding);
 
         if (enc === 'utf8') {
-          chunk = encoder.encode(chunk);
+          chunk = utf8Encode(chunk);
         } else {
           chunk = Buffer.from(chunk, encoding);
           chunk = new Uint8Array(
@@ -1010,158 +999,6 @@ function newStreamDuplexFromReadableWritablePair(pair = kEmptyObject, options = 
   return duplex;
 }
 
-/**
- * @typedef {import('./queuingstrategies').QueuingStrategy} QueuingStrategy
- * @param {object} streamBase
- * @param {QueuingStrategy} strategy
- * @returns {WritableStream}
- */
-function newWritableStreamFromStreamBase(streamBase, strategy) {
-  validateObject(streamBase, 'streamBase');
-
-  let current;
-
-  function createWriteWrap(controller, promise) {
-    const req = new WriteWrap();
-    req.handle = streamBase;
-    req.oncomplete = onWriteComplete;
-    req.async = false;
-    req.bytes = 0;
-    req.buffer = null;
-    req.controller = controller;
-    req.promise = promise;
-    return req;
-  }
-
-  function onWriteComplete(status) {
-    if (status < 0) {
-      const error = new ErrnoException(status, 'write', this.error);
-      this.promise.reject(error);
-      this.controller.error(error);
-      return;
-    }
-    this.promise.resolve();
-  }
-
-  function doWrite(chunk, controller) {
-    const promise = PromiseWithResolvers();
-    let ret;
-    let req;
-    try {
-      req = createWriteWrap(controller, promise);
-      ret = streamBase.writeBuffer(req, chunk);
-      if (streamBaseState[kLastWriteWasAsync])
-        req.buffer = chunk;
-      req.async = !!streamBaseState[kLastWriteWasAsync];
-    } catch (error) {
-      promise.reject(error);
-    }
-
-    if (ret !== 0)
-      promise.reject(new ErrnoException(ret, 'write', req));
-    else if (!req.async)
-      promise.resolve();
-
-    return promise.promise;
-  }
-
-  return new WritableStream({
-    write(chunk, controller) {
-      current = current !== undefined ?
-        PromisePrototypeThen(
-          current,
-          () => doWrite(chunk, controller),
-          (error) => controller.error(error)) :
-        doWrite(chunk, controller);
-      return current;
-    },
-
-    close() {
-      const promise = PromiseWithResolvers();
-      const req = new ShutdownWrap();
-      req.oncomplete = () => promise.resolve();
-      const err = streamBase.shutdown(req);
-      if (err === 1)
-        promise.resolve();
-      return promise.promise;
-    },
-  }, strategy);
-}
-
-/**
- * @param {StreamBase} streamBase
- * @param {QueuingStrategy} strategy
- * @returns {ReadableStream}
- */
-function newReadableStreamFromStreamBase(streamBase, strategy, options = kEmptyObject) {
-  validateObject(streamBase, 'streamBase');
-  validateObject(options, 'options');
-
-  const {
-    ondone = () => {},
-  } = options;
-
-  if (typeof streamBase.onread === 'function')
-    throw new ERR_INVALID_STATE('StreamBase already has a consumer');
-
-  validateFunction(ondone, 'options.ondone');
-
-  let controller;
-
-  streamBase.onread = (arrayBuffer) => {
-    const nread = streamBaseState[kReadBytesOrError];
-
-    if (nread === 0)
-      return;
-
-    try {
-      if (nread === UV_EOF) {
-        controller.close();
-        streamBase.readStop();
-        try {
-          ondone();
-        } catch (error) {
-          controller.error(error);
-        }
-        return;
-      }
-
-      const offset = streamBaseState[kArrayBufferOffset];
-      controller.enqueue(new Uint8Array(arrayBuffer, offset, nread));
-
-      if (controller.desiredSize <= 0)
-        streamBase.readStop();
-    } catch (error) {
-      controller.error(error);
-      streamBase.readStop();
-    }
-  };
-
-  return new ReadableStream({
-    start(c) { controller = c; },
-
-    pull() {
-      streamBase.readStart();
-    },
-
-    cancel() {
-      const promise = PromiseWithResolvers();
-      try {
-        ondone();
-      } catch (error) {
-        promise.reject(error);
-        return promise.promise;
-      }
-      const req = new ShutdownWrap();
-      req.oncomplete = () => promise.resolve();
-      const err = streamBase.shutdown(req);
-      if (err === 1)
-        promise.resolve();
-      return promise.promise;
-    },
-  }, strategy);
-}
-
 module.exports = {
   newWritableStreamFromStreamWritable,
   newReadableStreamFromStreamReadable,
@@ -1169,8 +1006,6 @@ module.exports = {
   newStreamReadableFromReadableStream,
   newReadableWritablePairFromDuplex,
   newStreamDuplexFromReadableWritablePair,
-  newWritableStreamFromStreamBase,
-  newReadableStreamFromStreamBase,
   kValidateChunk,
   kDestroyOnSyncError,
 };

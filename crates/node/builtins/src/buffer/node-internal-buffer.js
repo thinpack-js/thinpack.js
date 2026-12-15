@@ -1099,15 +1099,6 @@ function markAsUntransferable(obj) {
   }
 }
 
-// This simply checks if the object is marked as untransferable and doesn't
-// check whether we are able to transfer it.
-function isMarkedAsUntransferable(obj) {
-  if (obj == null)
-    return false;
-  // Private symbols are not inherited.
-  return obj[untransferable_object_private_symbol] !== undefined;
-}
-
 function createUnsafeBuffer(size) {
   if (size <= 64) {
     // Allocated in heap, doesn't call backing store anyway
@@ -1146,11 +1137,8 @@ module.exports = {
   addBufferPrototypeMethods,
   alignmentPadding,
   markAsUntransferable,
-  isMarkedAsUntransferable,
   createUnsafeBuffer,
   createUnsafeAlignedBuffer,
-  readUInt16BE,
-  readUInt32BE,
   asciiWrite,
   latin1Write,
   utf8Write,

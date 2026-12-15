@@ -1480,6 +1480,9 @@ module = "dgram"
 [tests."parallel/test-thinpack-dgram-connect-callback-once.js"]
 module = "dgram"
 
+[tests."parallel/test-thinpack-intl-fallback.js"]
+module = "intl"
+
 [tests."parallel/test-thinpack-dgram-reconnect-payload.js"]
 module = "dgram"
 

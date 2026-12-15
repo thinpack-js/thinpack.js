@@ -1,15 +1,19 @@
 (() => {
   // The url capability can be omitted from a packed runtime, in which case only
   // the file-URL helpers below remain available.
+  let url;
   const loadUrl = () => {
+    if (url !== undefined) return url;
+    if (globalThis.__thinpack_url !== undefined) {
+      return url = globalThis.__thinpack_url;
+    }
     try {
-      return require("node:thinpack/internal/url_impl");
+      return url = require("node:thinpack/internal/url_impl");
     } catch (error) {
       if (error?.code !== "ERR_UNKNOWN_BUILTIN_MODULE") throw error;
-      return {};
+      return url = {};
     }
   };
-  const url = globalThis.__thinpack_url ?? loadUrl();
   const {
     codes: {
       ERR_INVALID_ARG_TYPE,
@@ -110,5 +114,45 @@
   const toPathIfFileURL = (fileURLOrPath) =>
     isURL(fileURLOrPath) ? fileURLToPath(fileURLOrPath) : fileURLOrPath;
 
-  module.exports = { ...url, fileURLToPath, pathToFileURL, toPathIfFileURL };
+  module.exports = { fileURLToPath, pathToFileURL, toPathIfFileURL };
+  // Keep the WHATWG URL implementation lazy: fs and other modules only use the
+  // file-URL helpers above on ordinary paths. These names mirror whatwg_url.js.
+  for (const key of [
+    "URL",
+    "URLPattern",
+    "URLSearchParams",
+    "domainToASCII",
+    "domainToUnicode",
+    "fileURLToPathBuffer",
+    "hostlessProtocol",
+    "slashedProtocol",
+    "unsafeProtocol",
+    "urlToHttpOptions",
+  ]) {
+    Object.defineProperty(module.exports, key, {
+      __proto__: null,
+      enumerable: true,
+      configurable: true,
+      get() {
+        const value = loadUrl()[key];
+        Object.defineProperty(module.exports, key, {
+          __proto__: null,
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+        return value;
+      },
+      set(value) {
+        Object.defineProperty(module.exports, key, {
+          __proto__: null,
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      },
+    });
+  }
 })();

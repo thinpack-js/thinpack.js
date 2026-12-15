@@ -90,9 +90,11 @@ const {
   kControllerErrorFunction,
 } = require('node:thinpack/internal/streams/utils');
 
-const {
-  AbortController,
-} = require('node:thinpack/internal/abort_controller');
+let AbortController;
+
+function lazyAbortController() {
+  return AbortController ??= require('node:thinpack/internal/abort_controller').AbortController;
+}
 
 const {
   queueMicrotask,
@@ -1369,7 +1371,7 @@ function setupWritableStreamDefaultController(
     highWaterMark,
     queue: kEmptyQueue,
     queueTotalSize: 0,
-    abortController: new AbortController(),
+    abortController: new (lazyAbortController())(),
     sizeAlgorithm,
     started: false,
     stream,

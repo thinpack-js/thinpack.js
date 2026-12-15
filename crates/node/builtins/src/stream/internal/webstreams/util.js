@@ -36,9 +36,11 @@ const {
   copyArrayBuffer,
 } = require('node:thinpack/internal/binding/buffer');
 
-const {
-  inspect,
-} = require('util');
+let inspect;
+
+function lazyInspect() {
+  return inspect ??= require('node:thinpack/internal/util/inspect').inspect;
+}
 
 const {
   constants: {
@@ -96,7 +98,7 @@ function customInspect(depth, options, name, data) {
     depth: options.depth == null ? null : options.depth - 1,
   };
 
-  return `${name} ${inspect(data, opts)}`;
+  return `${name} ${lazyInspect()(data, opts)}`;
 }
 
 // These use the original prototype getters so that user tampering with
@@ -384,11 +386,6 @@ function createPromiseCallback1Param(name, fn, thisArg) {
   return async (arg) => FunctionPrototypeCall(fn, thisArg, arg);
 }
 
-function createPromiseCallback2Params(name, fn, thisArg) {
-  validateFunction(fn, name);
-  return async (arg1, arg2) => FunctionPrototypeCall(fn, thisArg, arg1, arg2);
-}
-
 function isPromisePending(promise) {
   if (promise === undefined) return false;
   const details = getPromiseDetails(promise);
@@ -459,7 +456,6 @@ module.exports = {
   copyArrayBuffer,
   createPromiseCallbackNoParams,
   createPromiseCallback1Param,
-  createPromiseCallback2Params,
   createRawCallback1Param,
   createRawCallback2Params,
   customInspect,

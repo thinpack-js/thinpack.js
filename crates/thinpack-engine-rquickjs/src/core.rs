@@ -46,10 +46,10 @@ impl RealmTable {
 
 #[derive(Default)]
 pub(crate) struct PromiseHooksState {
-    init: Option<Persistent<Value<'static>>>,
-    before: Option<Persistent<Value<'static>>>,
-    after: Option<Persistent<Value<'static>>>,
-    resolve: Option<Persistent<Value<'static>>>,
+    init: Option<Persistent<Function<'static>>>,
+    before: Option<Persistent<Function<'static>>>,
+    after: Option<Persistent<Function<'static>>>,
+    resolve: Option<Persistent<Function<'static>>>,
 }
 
 impl PromiseHooksState {
@@ -84,10 +84,7 @@ pub(crate) fn install_promise_hook(
         let Some(persistent) = persistent else {
             return;
         };
-        let Ok(value) = persistent.restore(&ctx) else {
-            return;
-        };
-        let Some(function) = value.into_function() else {
+        let Ok(function) = persistent.restore(&ctx) else {
             return;
         };
         let result: rquickjs::Result<Value<'_>> = match kind {
@@ -295,8 +292,7 @@ fn eval_context_source<'js>(
         .as_ref()
         .and_then(|path| read_cached_bytecode(ctx, path));
     let compiled = cached.unwrap_or_else(|| {
-        let mut bytes = source.as_bytes().to_vec();
-        bytes.push(0);
+        let bytes = crate::nul_terminated_source(source);
         // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
         // and stays alive for the call, `filename` is NUL-terminated, and compile-only
         // `JS_Eval` copies the source into bytecode before returning.
@@ -517,11 +513,15 @@ fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
             let mut index = 0_usize;
             for key in object.own_keys::<rquickjs::String<'js>>(filter) {
                 let key = key?;
-                let text = crate::js_string_to_rust(&key)?;
-                if is_array_index(&text) {
+                let cstring = key.clone().to_cstring()?;
+                if is_array_index(cstring.as_bytes()) {
                     continue;
                 }
-                keys.set(index, text)?;
+                if std::str::from_utf8(cstring.as_bytes()).is_ok() {
+                    keys.set(index, key)?;
+                } else {
+                    keys.set(index, crate::wtf8_to_string(cstring.as_bytes()))?;
+                }
                 index += 1;
             }
             Ok(keys.into_value())
@@ -529,14 +529,24 @@ fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
     )
 }
 
-fn is_array_index(key: &str) -> bool {
-    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_digit()) {
+fn is_array_index(key: &[u8]) -> bool {
+    if key.is_empty() || !key.iter().all(u8::is_ascii_digit) {
         return false;
     }
-    if key.len() > 1 && key.starts_with('0') {
+    if key.len() > 1 && key[0] == b'0' {
         return false;
     }
-    key.parse::<u32>().is_ok_and(|value| value != u32::MAX)
+    let mut value = 0_u32;
+    for &digit in key {
+        let Some(next) = value
+            .checked_mul(10)
+            .and_then(|current| current.checked_add(u32::from(digit - b'0')))
+        else {
+            return false;
+        };
+        value = next;
+    }
+    value != u32::MAX
 }
 
 fn set_promise_hooks_function<'js>(
@@ -575,17 +585,17 @@ fn set_promise_hooks_function<'js>(
 fn save_hook<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
-) -> rquickjs::Result<Option<Persistent<Value<'static>>>> {
+) -> rquickjs::Result<Option<Persistent<Function<'static>>>> {
     if value.is_undefined() || value.is_null() {
         return Ok(None);
     }
-    if !value.is_function() {
+    let Some(function) = value.as_function() else {
         return Err(Exception::throw_type(
             ctx,
             "promise hook must be a function",
         ));
-    }
-    Ok(Some(Persistent::save(ctx, value.clone())))
+    };
+    Ok(Some(Persistent::save(ctx, function.clone())))
 }
 
 fn realm_create_function<'js>(

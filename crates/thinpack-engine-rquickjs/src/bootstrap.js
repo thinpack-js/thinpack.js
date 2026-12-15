@@ -8,6 +8,8 @@
   const TIMEOUT = 0, INTERVAL = 1, IMMEDIATE = 2;
   const BigIntCtor = BigInt, NumberCtor = Number, StringCtor = String;
   const TypeErrorCtor = TypeError, Uint8ArrayCtor = Uint8Array;
+  const PromiseCtor = Promise;
+  const objectDefineProperty = Object.defineProperty;
   const arrayBufferIsView = ArrayBuffer.isView;
   const numberIsFinite = Number.isFinite, mathFloor = Math.floor;
   const errorAdditionalPropertyKeysSymbol =
@@ -17,12 +19,24 @@
     ["ReferenceError", ReferenceError], ["SyntaxError", SyntaxError],
     ["TypeError", TypeError], ["URIError", URIError],
   ]);
-  const hidden = (target, name, value) => Object.defineProperty(target, name, {
-    value, writable: false, configurable: false, enumerable: false,
-  });
+  const hiddenDescriptor = {
+    value: undefined, writable: false, configurable: false, enumerable: false,
+  };
+  const hidden = (target, name, value) => {
+    hiddenDescriptor.value = value;
+    const result = objectDefineProperty(target, name, hiddenDescriptor);
+    hiddenDescriptor.value = undefined;
+    return result;
+  };
   const errorStackHeader = (error) => {
-    const name = error.name === undefined ? "Error" : StringCtor(error.name);
-    const message = error.message === undefined ? "" : StringCtor(error.message);
+    const rawName = error.name;
+    const name = rawName === undefined
+      ? "Error"
+      : typeof rawName === "string" ? rawName : StringCtor(rawName);
+    const rawMessage = error.message;
+    const message = rawMessage === undefined
+      ? ""
+      : typeof rawMessage === "string" ? rawMessage : StringCtor(rawMessage);
     if (message === "") return name;
     if (name === "") return message;
     return name + ": " + message;
@@ -69,18 +83,19 @@
     });
   }
   const applyErrorProperties = (error, properties) => {
-    const keys = [];
+    let keys;
     for (let index = 0; index + 1 < properties.length; index += 2) {
       const key = properties[index];
       const value = properties[index + 1];
       if (key !== "stack" && key in error) continue;
-      Object.defineProperty(error, key, {
+      objectDefineProperty(error, key, {
         value, writable: true, enumerable: true, configurable: true,
       });
+      if (keys === undefined) keys = [];
       keys.push(key);
     }
-    if (keys.length > 0) {
-      Object.defineProperty(error, errorAdditionalPropertyKeysSymbol, {
+    if (keys !== undefined) {
+      objectDefineProperty(error, errorAdditionalPropertyKeysSymbol, {
         value: keys, writable: false, enumerable: false, configurable: false,
       });
     }
@@ -103,7 +118,7 @@
     createPromise(id) {
       let resolve;
       let reject;
-      const promise = new Promise((res, rej) => {
+      const promise = new PromiseCtor((res, rej) => {
         resolve = res;
         reject = rej;
       });
@@ -135,8 +150,12 @@
       const entry = timerCallbacks.get(id);
       if (entry === undefined) return false;
       if (!repeating) timerCallbacks.delete(id);
+      const callback = entry.callback;
+      const args = entry.args;
+      const handle = entry.handle;
       try {
-        entry.callback.apply(entry.handle, entry.args);
+        if (args.length === 0) callback.call(handle);
+        else callback.apply(handle, args);
       } catch (error) {
         const reporter = core.reportExceptionCallback;
         if (typeof reporter === "function") {
@@ -151,8 +170,8 @@
         timerCallbacks.delete(id);
         throw error;
       } finally {
-        if (!repeating && entry.handle !== null && typeof entry.handle === "object") {
-          entry.handle._destroyed = true;
+        if (!repeating && handle !== null && typeof handle === "object") {
+          handle._destroyed = true;
         }
       }
       return true;
@@ -221,7 +240,7 @@
   }
 
   const normalizeTimerDelay = (value) => {
-    const number = NumberCtor(value);
+    const number = typeof value === "number" ? value : NumberCtor(value);
     if (!numberIsFinite(number) || number < 1) return 1;
     return number > 2147483647 ? 2147483647 : mathFloor(number);
   };
@@ -233,12 +252,17 @@
   };
   const immediateHandlePrototype = { ...timerHandlePrototype };
   delete immediateHandlePrototype.refresh;
+  const timerKindDescriptors = [
+    { value: TIMEOUT, writable: false, configurable: false, enumerable: false },
+    { value: INTERVAL, writable: false, configurable: false, enumerable: false },
+    { value: IMMEDIATE, writable: false, configurable: false, enumerable: false },
+  ];
   const makeTimerHandle = (id, kind) => {
     const handle = Object.create(
       kind === IMMEDIATE ? immediateHandlePrototype : timerHandlePrototype,
     );
     hidden(handle, timerIdSymbol, id);
-    hidden(handle, timerKindSymbol, kind);
+    objectDefineProperty(handle, timerKindSymbol, timerKindDescriptors[kind]);
     return handle;
   };
   const scheduleTimer = (kind, callback, delay, args) => {

@@ -22,6 +22,7 @@
   } = core.ops;
   const { refOpPromise, unrefOpPromise } = core;
   const { Duplex } = require("node:stream");
+  const { EventEmitter } = require("node:events");
   const { codes, opErrorParts } = require("node:thinpack/internal/errors");
   const { UVException } = require("node:thinpack/internal/errors");
   const { parseAddress } = require("node:thinpack/internal/net/address");
@@ -64,6 +65,29 @@
       if (typeof args[index] === "function") return args[index];
     }
     return undefined;
+  };
+
+  // Streams encode string writes through the generic Buffer.from path, which is
+  // comparatively expensive for the short ASCII headers and payloads network code
+  // sends (callers only use this path for short strings; longer strings encode
+  // through the stream's native write op). Non-ASCII and other encodings keep the
+  // stream's normal conversion.
+  const FastBuffer = Buffer[Symbol.species];
+  const asciiBuffer = (chunk, encoding) => {
+    if (typeof encoding === "function") encoding = undefined;
+    if (encoding !== undefined && encoding !== null && encoding !== "" &&
+        encoding !== "utf8" && encoding !== "utf-8" &&
+        encoding !== "latin1" && encoding !== "binary" && encoding !== "ascii") {
+      return null;
+    }
+    const length = chunk.length;
+    const bytes = new FastBuffer(length);
+    for (let index = 0; index < length; index += 1) {
+      const code = chunk.charCodeAt(index);
+      if (code > 127) return null;
+      bytes[index] = code;
+    }
+    return bytes;
   };
 
   class Socket extends Duplex {
@@ -125,6 +149,30 @@
       } else if (options.fd !== undefined) {
         this.#adoptFd(options.fd);
       }
+    }
+
+    write(chunk, encoding, callback) {
+      if (typeof chunk === "string" && chunk.length <= 48 &&
+          this._writableState?.decodeStrings !== false) {
+        const bytes = asciiBuffer(chunk, encoding);
+        if (bytes !== null) {
+          chunk = bytes;
+          if (typeof encoding !== "function") encoding = undefined;
+        }
+      }
+      return Duplex.prototype.write.call(this, chunk, encoding, callback);
+    }
+
+    end(chunk, encoding, callback) {
+      if (typeof chunk === "string" && chunk.length <= 48 &&
+          this._writableState?.decodeStrings !== false) {
+        const bytes = asciiBuffer(chunk, encoding);
+        if (bytes !== null) {
+          chunk = bytes;
+          if (typeof encoding !== "function") encoding = undefined;
+        }
+      }
+      return Duplex.prototype.end.call(this, chunk, encoding, callback);
     }
 
     get pending() {
@@ -480,7 +528,7 @@
     return isIPv6(value) ? 6 : 0;
   };
 
-  class Server extends require("node:events").EventEmitter {
+  class Server extends EventEmitter {
     #listenerId = 0;
     #accepting = null;
     #unrefed = false;

@@ -49,7 +49,11 @@ const EE = require('events');
 const Stream = require('node:thinpack/internal/streams/legacy').Stream;
 const { Buffer } = require('buffer');
 const destroyImpl = require('node:thinpack/internal/streams/destroy');
-const { eos } = require('node:thinpack/internal/streams/end-of-stream');
+
+let eos;
+function lazyEos() {
+  return eos ??= require('node:thinpack/internal/streams/end-of-stream').eos;
+}
 const {
   addAbortSignal,
 } = require('node:thinpack/internal/streams/add-abort-signal');
@@ -1200,6 +1204,6 @@ Writable.prototype[SymbolAsyncDispose] = async function() {
     this.destroy(error);
   }
   await new Promise((resolve, reject) =>
-    eos(this, (err) => (err && err.name !== 'AbortError' ? reject(err) : resolve(null))),
+    lazyEos()(this, (err) => (err && err.name !== 'AbortError' ? reject(err) : resolve(null))),
   );
 };

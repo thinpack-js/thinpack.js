@@ -1999,6 +1999,48 @@ impl ModuleLoader for SingleModuleLoader {
     }
 }
 
+#[test]
+fn typed_array_views_round_trip_empty_generic_and_detached_cases() {
+    fn mirror(args: &[OpValue]) -> OpValue {
+        match args {
+            [value] => value.clone(),
+            _ => OpValue::Error(OpError::named("TypeError", "mirror expects one value")),
+        }
+    }
+
+    let mut core = test_core(Extension::new("typed-arrays").op(OpDecl::sync("mirror", mirror)));
+    assert_eq!(
+        core.evaluate(
+            r#"
+            (() => {
+              const ops = __thinpack.ops;
+              const emptyU8 = ops.mirror(new Uint8Array(0));
+              const emptyI16 = ops.mirror(new Int16Array(0));
+              const int16 = ops.mirror(new Int16Array([0x0102, 0x0304]));
+              const detached = new Uint8Array([1, 2]);
+              __thinpack.core.serialize(detached.buffer, {
+                transferredArrayBuffers: [detached.buffer],
+              });
+              let detachedError = "none";
+              try {
+                ops.mirror(detached);
+              } catch (error) {
+                detachedError = `${error.name}:${error.message}`;
+              }
+              return [
+                emptyU8 instanceof Uint8Array && emptyU8.length === 0,
+                emptyI16 instanceof ArrayBuffer && emptyI16.byteLength === 0,
+                int16 instanceof ArrayBuffer && new Uint8Array(int16).length === 4,
+                detachedError,
+              ].join("|");
+            })()
+            "#,
+        )
+        .expect("typed array conversions"),
+        OpValue::Text("true|true|true|TypeError:detached Uint8Array".to_owned())
+    );
+}
+
 #[tokio::test]
 async fn converting_object_results_does_not_leave_a_pending_exception() {
     let mut core = test_core(Extension::new("conversion"));

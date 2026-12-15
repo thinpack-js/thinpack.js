@@ -6,11 +6,15 @@
     throw new Error("thinpack runtime bootstrap did not install hidden internals");
   }
   const objectDefineProperty = Object.defineProperty;
-  const hiddenDescriptor = (value) => ({
-    value, writable: false, configurable: false, enumerable: false,
-  });
-  const hidden = (target, name, value) =>
-    objectDefineProperty(target, name, hiddenDescriptor(value));
+  const hiddenDescriptor = {
+    value: undefined, writable: false, configurable: false, enumerable: false,
+  };
+  const hidden = (target, name, value) => {
+    hiddenDescriptor.value = value;
+    const result = objectDefineProperty(target, name, hiddenDescriptor);
+    hiddenDescriptor.value = undefined;
+    return result;
+  };
   const ErrorCtor = Error, TypeErrorCtor = TypeError;
   const MapCtor = Map, WeakMapCtor = WeakMap, WeakSetCtor = WeakSet;
   const SetCtor = Set, PromiseCtor = Promise;
@@ -23,6 +27,7 @@
   const numberIsInteger = Number.isInteger;
   const objectKeys = Object.keys;
   const objectToString = Object.prototype.toString;
+  const objectHasOwn = Object.prototype.hasOwnProperty;
   const reflectApply = Reflect.apply;
   const hostObjectBrand = Symbol.for("Deno.core.hostObject");
   const TIMEOUT = 0, INTERVAL = 1, IMMEDIATE = 2;
@@ -106,7 +111,7 @@
       _destroyed: false,
       _timerId: id,
     };
-    objectDefineProperty(timer, timerIdSymbol, hiddenDescriptor(id));
+    hidden(timer, timerIdSymbol, id);
     objectDefineProperty(
       timer,
       timerKindSymbol,
@@ -142,8 +147,8 @@
       return;
     }
     const id = scheduleTimerCore(IMMEDIATE, 0, immediate[kRefed] === true);
-    if (!Object.prototype.hasOwnProperty.call(immediate, timerIdSymbol)) {
-      objectDefineProperty(immediate, timerIdSymbol, hiddenDescriptor(id));
+    if (!objectHasOwn.call(immediate, timerIdSymbol)) {
+      hidden(immediate, timerIdSymbol, id);
       objectDefineProperty(immediate, timerKindSymbol, immediateKindDescriptor);
     }
     activeImmediates.set(id, immediate);
@@ -705,7 +710,7 @@
   const nativeQueueMicrotask = globalThis.queueMicrotask;
   const rawPromiseThen = PromiseCtor.prototype.then;
   if (typeof nativeQueueMicrotask === "function") {
-    hidden(core, "rawQueueMicrotask", (callback) => nativeQueueMicrotask(callback));
+    hidden(core, "rawQueueMicrotask", nativeQueueMicrotask);
     // One native job per queued microtask preserves exact ordering relative to
     // promise jobs while avoiding a JS closure allocation on every call.
     const microtaskQueue = [];
@@ -745,10 +750,12 @@
   }
 
   const normalizePromiseError = (error) => {
-    if (error !== null && typeof error === "object" &&
-        typeof error.message === "string" &&
-        error.message.startsWith("Could not find export '")) {
-      engineCore.normalizeModuleLinkError(error);
+    if (error !== null && typeof error === "object") {
+      const message = error.message;
+      if (typeof message === "string" &&
+          message.startsWith("Could not find export '")) {
+        engineCore.normalizeModuleLinkError(error);
+      }
     }
     return error;
   };

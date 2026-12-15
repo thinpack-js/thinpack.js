@@ -32,6 +32,9 @@ def build(output, target, backend, xtask):
     sysroot = Path(sp.check_output(
         ["rustup", "run", TOOLCHAIN, "rustc", "--print", "sysroot"], text=True,
     ).strip())
+    cflags = "-g0 -fno-asynchronous-unwind-tables -fno-unwind-tables"
+    existing_cflags = os.environ.get("CFLAGS", "").strip()
+    existing_cxxflags = os.environ.get("CXXFLAGS", "").strip()
     env = {
         **os.environ,
         "THINPACK_KIT_TARGET": target,
@@ -42,6 +45,8 @@ def build(output, target, backend, xtask):
         "THINPACK_KIT_CAPTURE": str(Path(__file__).resolve()),
         "CARGO_TARGET_DIR": str(target_root / "link-kit"),
         "RUSTFLAGS": "-C force-unwind-tables=no",
+        "CFLAGS": f"{existing_cflags} {cflags}".strip(),
+        "CXXFLAGS": f"{existing_cxxflags} {cflags} -fno-exceptions".strip(),
         "SDKROOT": sp.check_output(
             ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True,
         ).strip(),

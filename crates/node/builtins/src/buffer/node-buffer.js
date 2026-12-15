@@ -128,7 +128,6 @@ const {
     ERR_OUT_OF_RANGE,
     ERR_UNKNOWN_ENCODING,
   },
-  genericNodeError,
 } = require('node:thinpack/internal/errors');
 const {
   validateArray,
@@ -1419,36 +1418,8 @@ Buffer.prototype.swap64 = function swap64() {
 
 Buffer.prototype.toLocaleString = Buffer.prototype.toString;
 
+// ICU is not available in this build, so Buffer.transcode stays undefined.
 let transcode;
-if (require('node:thinpack/internal/binding/config').hasIntl) {
-  const {
-    icuErrName,
-    transcode: _transcode,
-  } = require('node:thinpack/internal/binding/icu');
-
-  // Transcodes the Buffer from one encoding to another, returning a new
-  // Buffer instance.
-  transcode = function transcode(source, fromEncoding, toEncoding) {
-    if (!isUint8Array(source)) {
-      throw new ERR_INVALID_ARG_TYPE('source',
-                                     ['Buffer', 'Uint8Array'], source);
-    }
-    if (source.length === 0) return new FastBuffer();
-
-    fromEncoding = normalizeEncoding(fromEncoding) || fromEncoding;
-    toEncoding = normalizeEncoding(toEncoding) || toEncoding;
-    const result = _transcode(source, fromEncoding, toEncoding);
-    if (typeof result !== 'number')
-      return result;
-
-    const code = icuErrName(result);
-    const err = genericNodeError(
-      `Unable to transcode Buffer [${code}]`,
-      { code: code, errno: result },
-    );
-    throw err;
-  };
-}
 
 function btoa(input) {
   // The implementation here has not been performance optimized in any way and

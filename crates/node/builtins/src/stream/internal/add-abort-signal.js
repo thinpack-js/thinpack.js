@@ -20,7 +20,7 @@ const {
   kControllerErrorFunction,
 } = require('node:thinpack/internal/streams/utils');
 
-const { eos } = require('node:thinpack/internal/streams/end-of-stream');
+let eos;
 let addAbortListener;
 
 // This method is inlined here for readable-stream
@@ -57,6 +57,7 @@ module.exports.addAbortSignalNoValidate = function(signal, stream) {
   } else {
     addAbortListener ??= require('node:thinpack/internal/events/abort_listener').addAbortListener;
     const disposable = addAbortListener(signal, onAbort);
+    eos ??= require('node:thinpack/internal/streams/end-of-stream').eos;
     eos(stream, disposable[SymbolDispose]);
   }
   return stream;

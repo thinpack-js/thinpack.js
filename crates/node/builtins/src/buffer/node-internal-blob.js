@@ -4,7 +4,6 @@
 'use strict';
 
 const {
-  ArrayPrototypePush,
   MathMax,
   MathMin,
   ObjectDefineProperties,
@@ -462,43 +461,6 @@ function arrayBuffer(blob) {
   return promise;
 }
 
-/**
- * Read a blob's data synchronously. This is only possible when every part
- * of the blob is memory-resident, in which case the reader's pull callbacks
- * are invoked synchronously; otherwise (e.g. for file-backed blobs)
- * undefined is returned.
- * @param {Blob} blob
- * @returns {ArrayBuffer|undefined}
- */
-function getBlobDataSync(blob) {
-  const reader = blob[kHandle].getReader();
-  const buffers = [];
-  let result;
-  let ended = false;
-  while (!ended) {
-    let sync = false;
-    reader.pull((status, buffer) => {
-      sync = true;
-      if (status === 0) {
-        // EOS; buffer should be undefined here.
-        result = concat(buffers);
-        ended = true;
-        return;
-      } else if (status < 0) {
-        ended = true;
-        return;
-      }
-      if (buffer !== undefined)
-        ArrayPrototypePush(buffers, buffer);
-    });
-    if (!sync) {
-      // The data is not available synchronously.
-      break;
-    }
-  }
-  return result;
-}
-
 function createBlobReaderStream(reader) {
   return new lazyReadableStream({
     type: 'bytes',
@@ -607,102 +569,11 @@ function createBlobReaderStream(reader) {
   }, { highWaterMark: 0 });
 }
 
-// Upper bound on the number of chunks collected in a single batch. This is
-// only a cap on the length of the yielded array -- the primary limit is the
-// byte budget below, since under a byte-budget backpressure model the size of
-// a batch is what matters, not how many pieces it arrives in.
-const kMaxBatchChunks = 16;
-
-// Default number of bytes to collect in a single batch. Entries in the
-// DataQueue can each be as large as the peer's flow control window, so a
-// purely count-based limit could produce enormous batches (16 entries of
-// 1 MB each).
-//
-// This matters for more than just the size of the yielded array. Consumers
-// like QUIC return flow control credit from the reader's pull path -- once
-// per pull, not once per batch -- so every pull this loop performs invites
-// the peer to send that many more bytes. Pulling greedily therefore grants
-// credit for data the consumer has not looked at yet. Bounding the loop by
-// bytes limits how far ahead of actual consumption that credit can run,
-// which is what keeps the amount of data buffered in JS bounded.
-const kDefaultMaxBatchBytes = 65536;
-
-async function* createBlobReaderIterable(reader, options = kEmptyObject) {
-  const { maxBatchBytes = kDefaultMaxBatchBytes } = options;
-  let wakeup = PromiseWithResolvers();
-  let immediate;
-  reader.setWakeup(() => {
-    immediate ??= setImmediate(() => {
-      immediate = undefined;
-      wakeup.resolve?.();
-    });
-  });
-
-  try {
-    while (true) {
-      const batch = [];
-      let batchBytes = 0;
-      let blocked = false;
-      let eos = false;
-      let error = null;
-
-      // Pull as many chunks as available synchronously.
-      // reader.pull(callback) calls the callback synchronously via
-      // MakeCallback, so we can collect multiple chunks per iteration
-      // step without any async overhead.
-      while (true) {
-        let pullResult;
-        reader.pull((status, buffer) => {
-          pullResult = { status, buffer };
-        });
-
-        if (pullResult.status === 0) {
-          eos = true;
-          break;
-        }
-        if (pullResult.status < 0) {
-          error = new ERR_INVALID_STATE('The reader is not readable');
-          break;
-        }
-        if (pullResult.status === 2) {
-          blocked = true;
-          break;
-        }
-        const chunk = new Uint8Array(pullResult.buffer);
-        ArrayPrototypePush(batch, chunk);
-        // Stop collecting once the batch is large enough. The byte budget is
-        // the primary limit; the chunk count is a secondary bound so that a
-        // long run of tiny chunks cannot produce an unwieldy array.
-        batchBytes += chunk.byteLength;
-        if (batchBytes >= maxBatchBytes || batch.length >= kMaxBatchChunks) {
-          break;
-        }
-      }
-
-      if (batch.length > 0) {
-        yield batch;
-      }
-
-      if (eos) return;
-      if (error) throw error;
-
-      if (blocked) {
-        await wakeup.promise;
-        wakeup = PromiseWithResolvers();
-      }
-    }
-  } finally {
-    reader.setWakeup(undefined);
-  }
-}
-
 module.exports = {
   Blob,
   createBlob,
   createBlobFromFilePath,
-  createBlobReaderIterable,
   createBlobReaderStream,
-  getBlobDataSync,
   isBlob,
   kHandle,
   kType,

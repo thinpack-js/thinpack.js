@@ -44,8 +44,10 @@ esac
 export THINPACK_KIT_SYSROOT
 THINPACK_KIT_SYSROOT=$(rustc +"$toolchain" --print sysroot)
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/link-kit"
-export CFLAGS="-Os -fno-asynchronous-unwind-tables -fno-unwind-tables"
-export CXXFLAGS="$CFLAGS"
+# -g0 overrides ring's -g3: debug info in the merged LTO module forces LLVM to
+# emit CFI for every function. The C++ lexer does not use exceptions.
+export CFLAGS="-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables"
+export CXXFLAGS="$CFLAGS -fno-exceptions"
 if [[ $target == x86_64-unknown-linux-gnu ]]; then
     # CFLAGS already supplies -Os. Suppress the Cargo config default for this build.
     export CFLAGS_x86_64_unknown_linux_gnu=""

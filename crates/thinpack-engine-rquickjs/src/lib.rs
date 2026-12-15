@@ -192,6 +192,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -384,7 +385,16 @@ impl ModuleStore {
         if referrer.is_empty() {
             return;
         }
-        let dependencies = self.dependencies.entry(referrer.to_owned()).or_default();
+        let Some(dependencies) = self.dependencies.get_mut(referrer) else {
+            self.dependencies.insert(
+                referrer.to_owned(),
+                vec![Dependency {
+                    resolved: resolved.to_owned(),
+                    specifier: specifier.to_owned(),
+                }],
+            );
+            return;
+        };
         if let Some(existing) = dependencies
             .iter_mut()
             .find(|entry| entry.resolved == resolved)
@@ -601,20 +611,16 @@ impl TimerStore {
             return None;
         }
         self.due_order.remove(&(due, id));
-        let (kind, refed) = {
-            let entry = self.timers.get(&id)?;
-            (entry.kind, entry.refed)
-        };
+        let kind = self.timers.get(&id)?.kind;
         if kind == TimerKind::Interval {
-            let delay = self.timers.get(&id)?.delay;
-            let next_due = Instant::now().max(now) + delay;
             let entry = self.timers.get_mut(&id)?;
+            let next_due = Instant::now().max(now) + entry.delay;
             entry.due = Some(next_due);
             self.due_order.insert((next_due, id));
             Some((id, true))
         } else {
-            self.timers.remove(&id)?;
-            if refed {
+            let entry = self.timers.remove(&id)?;
+            if entry.refed {
                 self.refed_count -= 1;
             }
             Some((id, false))
@@ -737,11 +743,12 @@ impl Resolver for RegisteredModules {
                 "module specifier escapes the module root",
             )
         })?;
-        if self.modules.borrow().sources.contains_key(&specifier) {
-            self.modules
-                .borrow_mut()
-                .record_dependency(base, &specifier, name);
-            return Ok(specifier);
+        {
+            let mut modules = self.modules.borrow_mut();
+            if modules.sources.contains_key(&specifier) {
+                modules.record_dependency(base, &specifier, name);
+                return Ok(specifier);
+            }
         }
         let Some(loader) = self.host_loader() else {
             return Err(rquickjs::Error::new_resolving_message(
@@ -802,8 +809,7 @@ impl Loader for RegisteredModules {
                 .store_loaded_source(name, module_source.clone());
             (module_source, true)
         };
-        let declaration = declaration_source(&source);
-        match declare_module_ptr(ctx, name, &declaration) {
+        match declare_module_source(ctx, name, &source) {
             Ok(ptr) => {
                 self.modules
                     .borrow_mut()
@@ -834,6 +840,14 @@ unsafe extern "C" fn take_pending_module_ptr(
 
 /// Compiles a module source in `ctx` and registers it in `QuickJS`'s loaded module list.
 fn invalid_import_specifier_line(source: &str) -> Option<usize> {
+    // Most sources contain none of the null-byte spellings; avoid scanning every line.
+    if !(source.contains('\0')
+        || source.contains("\\u0000")
+        || source.contains("\\x00")
+        || source.contains("\\u{0}"))
+    {
+        return None;
+    }
     for (index, line) in source.lines().enumerate() {
         if !(line.contains("import") || line.contains("export")) {
             continue;
@@ -847,6 +861,28 @@ fn invalid_import_specifier_line(source: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Returns `source` with a trailing NUL as required by `QuickJS`'s `JS_Eval` input contract.
+pub(crate) fn nul_terminated_source(source: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(source.len() + 1);
+    bytes.extend_from_slice(source.as_bytes());
+    bytes.push(0);
+    bytes
+}
+
+fn declare_module_source(
+    ctx: &Ctx<'_>,
+    name: &str,
+    source: &ModuleSource,
+) -> rquickjs::Result<NonNull<qjs::JSModuleDef>> {
+    match source.format {
+        ModuleFormat::JavaScript => declare_module_ptr(ctx, name, &source.code),
+        ModuleFormat::Json => {
+            let declaration = json_module_source(&source.code);
+            declare_module_ptr(ctx, name, &declaration)
+        }
+    }
 }
 
 fn declare_module_ptr(
@@ -872,8 +908,7 @@ fn declare_module_ptr(
         .len()
         .try_into()
         .expect("module source length fits QuickJS size_t");
-    let mut bytes = source.as_bytes().to_vec();
-    bytes.push(0);
+    let bytes = nul_terminated_source(source);
     let ctx_ptr = ctx.as_raw().as_ptr();
     // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
     // and stays alive for the call, `filename` is NUL-terminated, and compile-only
@@ -1015,13 +1050,6 @@ fn module_namespace<'js>(
     Ok(unsafe { Value::from_raw(ctx.clone(), value) })
 }
 
-fn declaration_source(source: &ModuleSource) -> String {
-    match source.format {
-        ModuleFormat::JavaScript => source.code.clone(),
-        ModuleFormat::Json => json_module_source(&source.code),
-    }
-}
-
 fn json_module_source(json: &str) -> String {
     use std::fmt::Write as _;
 
@@ -1118,13 +1146,14 @@ fn module_error_from_exception(info: ExceptionInfo) -> ModuleError {
     if let Some(code) = code {
         error = error.with_code(code);
     }
-    if let Some(stack) = stack.clone() {
+    let has_stack = stack.is_some();
+    if let Some(stack) = stack {
         error = error.with_stack(stack);
     }
     error = error.with_properties(
         properties
             .into_iter()
-            .filter(|(key, _)| key != "code" && (key != "stack" || stack.is_none())),
+            .filter(|(key, _)| key != "code" && (key != "stack" || !has_stack)),
     );
     error
 }
@@ -1152,25 +1181,22 @@ fn throw_module_error(ctx: &Ctx<'_>, error: &ModuleError) -> rquickjs::Error {
 
 fn module_error_to_js<'js>(ctx: &Ctx<'js>, error: &ModuleError) -> rquickjs::Result<Value<'js>> {
     let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
-    let mut properties = Vec::new();
+    let mut arguments = Vec::new();
     if let Some(code) = &error.code {
-        properties.push(("code".to_owned(), code.clone()));
+        arguments.push("code".to_owned());
+        arguments.push(code.clone());
     }
     if let Some(stack) = &error.stack {
-        properties.push(("stack".to_owned(), stack.clone()));
+        arguments.push("stack".to_owned());
+        arguments.push(stack.clone());
     }
-    properties.extend(
-        error
-            .properties
-            .iter()
-            .filter(|(key, _)| key != "code" && key != "stack")
-            .cloned(),
-    );
-    make_error.call((
-        error.name.as_str(),
-        error.message.as_str(),
-        error_property_arguments(&properties),
-    ))
+    for (key, value) in &error.properties {
+        if key != "code" && key != "stack" {
+            arguments.push(key.clone());
+            arguments.push(value.clone());
+        }
+    }
+    make_error.call((error.name.as_str(), error.message.as_str(), arguments))
 }
 
 fn contains_identifier(text: &str, identifier: &str) -> bool {
@@ -1309,7 +1335,7 @@ pub struct RQuickJsRuntime {
     runtime: Runtime,
     context: rquickjs::Context,
     unhandled_rejections: Rc<RefCell<RejectionState>>,
-    pending_rejections: Rc<RefCell<Vec<PendingRejection>>>,
+    pending_rejections: Rc<RefCell<VecDeque<PendingRejection>>>,
     registered: RegisteredModules,
     timers: Rc<RefCell<TimerStore>>,
     dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
@@ -1364,8 +1390,8 @@ impl EngineBackend for RQuickJsBackend {
     fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error> {
         let runtime = Runtime::new().map_err(RQuickJsError::Engine)?;
         let unhandled_rejections = Rc::new(RefCell::new(RejectionState::default()));
-        let pending_rejections: Rc<RefCell<Vec<PendingRejection>>> =
-            Rc::new(RefCell::new(Vec::new()));
+        let pending_rejections: Rc<RefCell<VecDeque<PendingRejection>>> =
+            Rc::new(RefCell::new(VecDeque::new()));
         let tracked = Rc::clone(&unhandled_rejections);
         let pending = Rc::clone(&pending_rejections);
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
@@ -1379,7 +1405,7 @@ impl EngineBackend for RQuickJsBackend {
                             entries
                                 .iter()
                                 .position(|entry| entry.key == key)
-                                .map(|index| entries.remove(index))
+                                .and_then(|index| entries.remove(index))
                         };
                         // A rejection handled before the end of the current turn was
                         // never reported as unhandled, so it does not emit a
@@ -1393,7 +1419,7 @@ impl EngineBackend for RQuickJsBackend {
                     tracked.borrow_mut().record_unhandled(key, exception);
                     let mut entries = pending.borrow_mut();
                     if !entries.iter().any(|entry| entry.key == key) {
-                        entries.push(PendingRejection {
+                        entries.push_back(PendingRejection {
                             key,
                             promise: rquickjs::Persistent::save(&ctx, promise),
                             reason: rquickjs::Persistent::save(&ctx, reason),
@@ -1801,10 +1827,10 @@ fn flush_pending_rejections(runtime: &RQuickJsRuntime) -> Result<(), RQuickJsErr
     loop {
         let entry = {
             let mut pending = runtime.pending_rejections.borrow_mut();
-            if pending.is_empty() {
+            let Some(entry) = pending.pop_front() else {
                 return Ok(());
-            }
-            pending.remove(0)
+            };
+            entry
         };
         let key = entry.key;
         let result: rquickjs::Result<()> = runtime.context.with(|ctx| {
@@ -1903,6 +1929,9 @@ fn ensure_entry_declared(
     registered: &RegisteredModules,
     specifier: &str,
 ) -> Result<(String, NonNull<qjs::JSModuleDef>), EnsureModuleError> {
+    if let Some(ptr) = registered.modules.borrow().declared.get(specifier).copied() {
+        return Ok((specifier.to_owned(), ptr));
+    }
     let (canonical, source, inserted_source) = resolve_entry_source(ctx, registered, specifier)?;
     if let Some(ptr) = registered
         .modules
@@ -1913,8 +1942,7 @@ fn ensure_entry_declared(
     {
         return Ok((canonical, ptr));
     }
-    let declaration = declaration_source(&source);
-    match declare_module_ptr(ctx, &canonical, &declaration) {
+    match declare_module_source(ctx, &canonical, &source) {
         Ok(ptr) => {
             let mut store = registered.modules.borrow_mut();
             store.declared.insert(canonical.clone(), ptr);
@@ -2186,25 +2214,19 @@ fn write_mutable_views<'js>(
     for view in views {
         let MutableView { value, bytes } = view;
         let bytes = bytes.borrow();
-        if let Some(object) = value_as_object(&value)
-            && let Some(typed) = object.as_typed_array::<u8>()
+        if let Some(raw) = uint8_array_raw(&value)
+            && raw.len() == bytes.len()
         {
-            if let Some(raw) = typed.as_raw() {
-                if raw.len() == bytes.len() {
-                    // SAFETY: `raw` points to the live Uint8Array backing store in `ctx`,
-                    // and the copy does not run JavaScript or retain the pointer.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            raw.cast::<u8>().as_ptr(),
-                            bytes.len(),
-                        );
-                    }
-                    continue;
-                }
-            } else if ctx.has_exception() {
-                let _ = ctx.catch();
+            // SAFETY: `raw` points to the live Uint8Array backing store in `ctx`,
+            // and the copy does not run JavaScript or retain the pointer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    raw.cast::<u8>().as_ptr(),
+                    bytes.len(),
+                );
             }
+            continue;
         }
         let source = TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?;
         let error: String = helpers
@@ -2309,9 +2331,9 @@ fn convert_args<'js>(
 ) -> Result<(Vec<OpValue>, Vec<MutableView<'js>>), ConversionError> {
     let mut args = Vec::with_capacity(values.len());
     let mut mutable_views = Vec::new();
-    for (index, value) in values.into_iter().enumerate() {
-        let marked = index < 64 && ((mutable_buffer_mask >> index) & 1) != 0;
-        if marked {
+    let mut mask = mutable_buffer_mask;
+    for value in values {
+        if mask & 1 != 0 {
             let bytes = mutable_view_bytes(&value, helpers)?;
             let cell = Rc::new(RefCell::new(bytes));
             mutable_views.push(MutableView {
@@ -2322,6 +2344,7 @@ fn convert_args<'js>(
         } else {
             args.push(js_value_to_op_value_with(value, Some(helpers))?);
         }
+        mask >>= 1;
     }
     Ok((args, mutable_views))
 }
@@ -2335,21 +2358,167 @@ fn value_as_object<'a, 'js>(value: &'a Value<'js>) -> Option<&'a Object<'js>> {
     Some(unsafe { value.ref_object() })
 }
 
+/// Returns a raw pointer to an `ArrayBuffer`'s bytes without copying.
+///
+/// Returns `None` for detached buffers, clearing any `QuickJS` exception raised
+/// while checking the buffer.
+fn array_buffer_raw(value: &Value<'_>) -> Option<NonNull<[u8]>> {
+    let ctx = value.ctx();
+    let mut len = MaybeUninit::<qjs::size_t>::uninit();
+    // SAFETY: `JS_GetArrayBuffer` returns the backing store pointer and length for
+    // an ArrayBuffer value, or throws for a detached buffer; it never runs JavaScript.
+    let ptr =
+        unsafe { qjs::JS_GetArrayBuffer(ctx.as_raw().as_ptr(), len.as_mut_ptr(), value.as_raw()) };
+    // SAFETY: `JS_GetArrayBuffer` writes `len` on both success and failure.
+    let len = usize::try_from(unsafe { len.assume_init() }).ok()?;
+    if ptr.is_null() {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+            return None;
+        }
+        return (len == 0).then(|| NonNull::slice_from_raw_parts(NonNull::dangling(), 0));
+    }
+    Some(NonNull::slice_from_raw_parts(NonNull::new(ptr)?, len))
+}
+
+const fn is_uint8_array_type(array_type: i32) -> bool {
+    array_type == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8.cast_signed()
+}
+
+/// Returns a raw pointer to a typed array's bytes without copying.
+///
+/// `array_type` must be the non-negative class value `JS_GetTypedArrayType`
+/// returned for `value`. Returns `None` for detached or out-of-bounds views,
+/// clearing any `QuickJS` exception raised while checking the view.
+fn typed_array_raw_with_type(value: &Value<'_>, array_type: i32) -> Option<NonNull<[u8]>> {
+    let ctx = value.ctx();
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    if is_uint8_array_type(array_type)
+        || array_type == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8C.cast_signed()
+    {
+        let mut len = MaybeUninit::<qjs::size_t>::uninit();
+        // SAFETY: `value` is a typed array in `ctx`; `JS_GetUint8Array` either
+        // throws for a detached/out-of-bounds view or returns a pointer into the
+        // live backing store and writes its byte length to `len`.
+        let ptr = unsafe { qjs::JS_GetUint8Array(ctx_ptr, len.as_mut_ptr(), value.as_raw()) };
+        // SAFETY: `JS_GetUint8Array` writes `len` on both success and failure.
+        let len = usize::try_from(unsafe { len.assume_init() }).ok()?;
+        if ptr.is_null() {
+            if ctx.has_exception() {
+                let _ = ctx.catch();
+                return None;
+            }
+            return (len == 0).then(|| NonNull::slice_from_raw_parts(NonNull::dangling(), 0));
+        }
+        return Some(NonNull::slice_from_raw_parts(NonNull::new(ptr)?, len));
+    }
+
+    let mut offset = MaybeUninit::<qjs::size_t>::uninit();
+    let mut len = MaybeUninit::<qjs::size_t>::uninit();
+    // SAFETY: `value` is a typed array in `ctx`; `JS_GetTypedArrayBuffer` returns
+    // an owned ArrayBuffer value or throws for a detached/out-of-bounds view.
+    let buffer = unsafe {
+        qjs::JS_GetTypedArrayBuffer(
+            ctx_ptr,
+            value.as_raw(),
+            offset.as_mut_ptr(),
+            len.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of `buffer`.
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(buffer) } == qjs::JS_TAG_EXCEPTION {
+        let _ = ctx.catch();
+        return None;
+    }
+    let mut buffer_len = MaybeUninit::<qjs::size_t>::uninit();
+    // SAFETY: `buffer` is an owned ArrayBuffer value in `ctx`; fetching its current
+    // backing store does not run JavaScript.
+    let data = unsafe { qjs::JS_GetArrayBuffer(ctx_ptr, buffer_len.as_mut_ptr(), buffer) };
+    // SAFETY: the offsets are initialized by the successful `JS_GetTypedArrayBuffer`
+    // call and the buffer length is initialized by `JS_GetArrayBuffer`.
+    let (offset, len, buffer_len) = unsafe {
+        (
+            offset.assume_init(),
+            len.assume_init(),
+            buffer_len.assume_init(),
+        )
+    };
+    let result = if data.is_null() {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+            None
+        } else if len == 0 && buffer_len == 0 && offset == 0 {
+            Some(NonNull::slice_from_raw_parts(NonNull::dangling(), 0))
+        } else {
+            None
+        }
+    } else {
+        match (
+            usize::try_from(offset).ok(),
+            usize::try_from(len).ok(),
+            usize::try_from(buffer_len).ok(),
+        ) {
+            (Some(offset), Some(len), Some(buffer_len))
+                if offset.checked_add(len).is_some_and(|end| end <= buffer_len) =>
+            {
+                // SAFETY: `data` is non-null and the checked range lies within the buffer.
+                NonNull::new(unsafe { data.add(offset) })
+                    .map(|ptr| NonNull::slice_from_raw_parts(ptr, len))
+            }
+            _ => None,
+        }
+    };
+    // SAFETY: `buffer` is an owned JSValue returned by `JS_GetTypedArrayBuffer`.
+    unsafe { qjs::JS_FreeValue(ctx_ptr, buffer) };
+    result
+}
+
+/// Returns a raw pointer to a `Uint8Array`'s bytes without copying.
+///
+/// Returns `None` for other values and for detached or out-of-bounds views,
+/// clearing any `QuickJS` exception raised while checking the view.
+fn uint8_array_raw(value: &Value<'_>) -> Option<NonNull<[u8]>> {
+    if !value.is_object() {
+        return None;
+    }
+    // SAFETY: `JS_GetTypedArrayType` only inspects the class of an object value.
+    let array_type = unsafe { qjs::JS_GetTypedArrayType(value.as_raw()) };
+    if !is_uint8_array_type(array_type) {
+        return None;
+    }
+    typed_array_raw_with_type(value, array_type)
+}
+
+/// Returns a raw pointer to any typed array's bytes without copying.
+///
+/// Returns `None` for non-typed-array values and for detached or out-of-bounds
+/// views, clearing any `QuickJS` exception raised while checking the view.
+fn typed_array_raw(value: &Value<'_>) -> Option<NonNull<[u8]>> {
+    if !value.is_object() {
+        return None;
+    }
+    // SAFETY: `JS_GetTypedArrayType` only inspects the class of an object value.
+    let array_type = unsafe { qjs::JS_GetTypedArrayType(value.as_raw()) };
+    if array_type < 0 {
+        return None;
+    }
+    typed_array_raw_with_type(value, array_type)
+}
+
+fn typed_array_bytes<'a>(value: &'a Value<'_>) -> Option<&'a [u8]> {
+    let raw = typed_array_raw(value)?;
+    // SAFETY: the backing store remains alive while `value` is borrowed; callers
+    // copy from the slice before running any JavaScript.
+    Some(unsafe { raw.as_ref() })
+}
+
 fn mutable_view_bytes<'js>(
     value: &Value<'js>,
     helpers: &OpHelpers<'js>,
 ) -> Result<Vec<u8>, ConversionError> {
-    if let Some(object) = value_as_object(value)
-        && let Some(typed) = object.as_typed_array::<u8>()
-    {
-        // SAFETY: the bytes are copied into an owned Vec before any further JavaScript runs.
-        if let Some(bytes) = unsafe { typed.as_bytes() } {
-            return Ok(bytes.to_vec());
-        }
-        let ctx = value.ctx();
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
+    if let Some(bytes) = typed_array_bytes(value) {
+        return Ok(bytes.to_vec());
     }
     let view: Value<'js> = helpers.array_buffer_view_bytes.call((value,))?;
     if view.is_null() || view.is_undefined() {
@@ -2364,7 +2533,7 @@ fn mutable_view_bytes<'js>(
         .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer view".to_owned()))
 }
 
-fn wtf8_to_string(bytes: &[u8]) -> String {
+pub(crate) fn wtf8_to_string(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
@@ -2461,19 +2630,30 @@ fn js_value_to_op_value_with<'js>(
         // SAFETY: `JS_IsArrayBuffer` only inspects the value's class without
         // throwing for non-ArrayBuffer objects.
         if unsafe { qjs::JS_IsArrayBuffer(value.as_raw()) } {
-            let buffer = object.as_array_buffer().expect("array buffer checked");
+            let raw = array_buffer_raw(&value)
+                .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer".to_owned()))?;
             // SAFETY: the bytes are copied before any further JavaScript runs.
-            return unsafe { buffer.as_bytes() }
-                .map(<[u8]>::to_vec)
-                .map(OpValue::ArrayBuffer)
-                .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer".to_owned()));
+            let bytes = unsafe { raw.as_ref() }.to_vec();
+            return Ok(OpValue::ArrayBuffer(bytes));
         }
-        if let Some(typed) = object.as_typed_array::<u8>() {
+        // SAFETY: `JS_GetTypedArrayType` only inspects the class of `value`.
+        let array_type = unsafe { qjs::JS_GetTypedArrayType(value.as_raw()) };
+        if array_type >= 0 {
+            let is_u8 = is_uint8_array_type(array_type);
+            let raw = typed_array_raw_with_type(&value, array_type).ok_or_else(|| {
+                ConversionError::Unsupported(if is_u8 {
+                    "detached Uint8Array".to_owned()
+                } else {
+                    "detached ArrayBuffer view".to_owned()
+                })
+            })?;
             // SAFETY: the bytes are copied before any further JavaScript runs.
-            return unsafe { typed.as_bytes() }
-                .map(<[u8]>::to_vec)
-                .map(OpValue::Bytes)
-                .ok_or_else(|| ConversionError::Unsupported("detached Uint8Array".to_owned()));
+            let bytes = unsafe { raw.as_ref() }.to_vec();
+            return Ok(if is_u8 {
+                OpValue::Bytes(bytes)
+            } else {
+                OpValue::ArrayBuffer(bytes)
+            });
         }
         if is_plain_object(object) {
             let mut entries = Vec::new();
@@ -2612,11 +2792,15 @@ fn big_int_from_string<'js>(
     from_string.call((text,))
 }
 
-fn error_property_arguments(properties: &[(String, String)]) -> Vec<String> {
-    properties
-        .iter()
-        .flat_map(|(key, value)| [key.clone(), value.clone()])
-        .collect()
+fn error_property_arguments<'a>(
+    properties: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    let mut arguments = Vec::new();
+    for (key, value) in properties {
+        arguments.push(key.to_owned());
+        arguments.push(value.to_owned());
+    }
+    arguments
 }
 
 fn make_js_error_with<'js>(
@@ -2626,7 +2810,12 @@ fn make_js_error_with<'js>(
     make_error.call((
         error.name.as_str(),
         error.message.as_str(),
-        error_property_arguments(&error.properties),
+        error_property_arguments(
+            error
+                .properties
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        ),
     ))
 }
 
@@ -2671,7 +2860,12 @@ fn reject_promise_in_ctx(
         promise.0,
         error.name.as_str(),
         error.message.as_str(),
-        error_property_arguments(&error.properties),
+        error_property_arguments(
+            error
+                .properties
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        ),
     ))?;
     Ok(())
 }

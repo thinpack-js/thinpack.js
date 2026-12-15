@@ -339,10 +339,12 @@ for adding a module.
 ## Known limits
 
 - No full Intl data, no Temporal, no inspector protocol, no native backtraces;
-  `Intl.Segmenter` on QuickJS is a lazy fallback implementation.
-  QuickJS keeps legacy no-argument `Intl.DateTimeFormat()` output; explicit
-  locales and options throw `ERR_NOT_IMPLEMENTED` rather than silently using
-  the wrong format.
+  `Intl.Segmenter` and the core `Intl` constructors (`Collator`, `DateTimeFormat`,
+  `NumberFormat`, `ListFormat`, `PluralRules`, `RelativeTimeFormat`, `Locale`,
+  `DurationFormat`) are lazy deterministic fallbacks on QuickJS. They preserve
+  Node's call/`new` rules and basic APIs, but formatting and collation use
+  generic English/UTC approximations rather than locale data; `DateTimeFormat`
+  always emits the legacy numeric UTC format.
 - `fetch`, `WebSocket` and their types are Node's own undici, vendored from
   `deps/undici/undici.js`, so they behave as Node does; `EventSource`, `MessageEvent`,
   `CloseEvent` and `ErrorEvent` are absent. `Blob`, `File` and `reportError` are present.

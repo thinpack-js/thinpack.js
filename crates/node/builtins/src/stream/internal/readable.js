@@ -59,9 +59,6 @@ const {
   addAbortSignal,
   addAbortSignalNoValidate,
 } = require('node:thinpack/internal/streams/add-abort-signal');
-const { eos } = require('node:thinpack/internal/streams/end-of-stream');
-
-const { getOptionValue } = require('node:thinpack/internal/options');
 
 let debug = require('node:thinpack/internal/util/debuglog').debuglog('stream', (fn) => {
   debug = fn;
@@ -106,9 +103,26 @@ const {
 
 const FastBuffer = Buffer[SymbolSpecies];
 
-const { StringDecoder } = require('string_decoder');
-const from = require('node:thinpack/internal/streams/from');
-const FixedQueue = require('node:thinpack/internal/fixed_queue');
+let eos;
+let StringDecoder;
+let FixedQueue;
+let streamFrom;
+
+function lazyEos() {
+  return eos ??= require('node:thinpack/internal/streams/end-of-stream').eos;
+}
+
+function lazyStringDecoder() {
+  return StringDecoder ??= require('string_decoder').StringDecoder;
+}
+
+function lazyFixedQueue() {
+  return FixedQueue ??= require('node:thinpack/internal/fixed_queue');
+}
+
+function lazyStreamFrom() {
+  return streamFrom ??= require('node:thinpack/internal/streams/from');
+}
 
 ObjectSetPrototypeOf(Readable.prototype, Stream.prototype);
 ObjectSetPrototypeOf(Readable, Stream);
@@ -333,7 +347,7 @@ function ReadableState(options, stream, isDuplex) {
   this.awaitDrainWriters = null;
 
   if (options?.encoding) {
-    this.decoder = new StringDecoder(options.encoding);
+    this.decoder = new (lazyStringDecoder())(options.encoding);
     this.encoding = options.encoding;
   }
 }
@@ -404,7 +418,7 @@ Readable.prototype[SymbolAsyncDispose] = async function() {
     error = this.readableEnded ? null : new AbortError();
     this.destroy(error);
   }
-  await new Promise((resolve, reject) => eos(this, (err) => (err && err !== error ? reject(err) : resolve(null))));
+  await new Promise((resolve, reject) => lazyEos()(this, (err) => (err && err !== error ? reject(err) : resolve(null))));
 };
 
 // Manually shove something into the read() buffer.
@@ -636,7 +650,7 @@ Readable.prototype.setEncoding = function(enc) {
   if (state.fastChunk != null)
     materializeFastChunk(state);
 
-  const decoder = new StringDecoder(enc);
+  const decoder = new (lazyStringDecoder())(enc);
   state.decoder = decoder;
   // If setEncoding(null), decoder.encoding equals utf8.
   state.encoding = state.decoder.encoding;
@@ -1602,7 +1616,7 @@ function createAsyncIterator(stream, options) {
 
     stream.on('readable', wakeup);
 
-    cleanup = eos(stream, { writable: false }, (err) => {
+    cleanup = lazyEos()(stream, { writable: false }, (err) => {
       error = err ? aggregateTwoErrors(error, err) : null;
       callback();
       callback = nop;
@@ -1776,7 +1790,7 @@ function createAsyncIterator(stream, options) {
       }
       return new Promise((resolve, reject) => {
         if (inFlight) {
-          queue ??= new FixedQueue();
+          queue ??= new (lazyFixedQueue())();
           queue.push({ __proto__: null, type: 'next', value: undefined, resolve, reject });
         } else {
           resolve({ done: true, value: undefined });
@@ -1786,7 +1800,7 @@ function createAsyncIterator(stream, options) {
     return(value) {
       return new Promise((resolve, reject) => {
         if (inFlight) {
-          queue ??= new FixedQueue();
+          queue ??= new (lazyFixedQueue())();
           queue.push({ __proto__: null, type: 'return', value, resolve, reject });
         } else {
           processReturn(value, resolve);
@@ -1796,7 +1810,7 @@ function createAsyncIterator(stream, options) {
     throw(err) {
       return new Promise((resolve, reject) => {
         if (inFlight) {
-          queue ??= new FixedQueue();
+          queue ??= new (lazyFixedQueue())();
           queue.push({ __proto__: null, type: 'throw', value: err, resolve, reject });
         } else {
           processThrow(err, reject);
@@ -2178,7 +2192,7 @@ function endWritableNT(stream) {
 }
 
 Readable.from = function(iterable, opts) {
-  return from(Readable, iterable, opts);
+  return lazyStreamFrom()(Readable, iterable, opts);
 };
 
 let webStreamsAdapters;
@@ -2214,40 +2228,11 @@ Readable.wrap = function(src, options) {
 };
 
 // Interop with the stream/iter API via the toAsyncStreamable protocol.
-//
-// The batched iterator logic lives in classic.js (shared with the
-// fromReadable() utility for duck-typed streams). This prototype method
-// calls createBatchedAsyncIterator directly -- it must NOT call
-// fromReadable() since fromReadable() checks for toAsyncStreamable,
-// which would create infinite recursion.
-//
-// The flag cannot be checked at module load time (readable.js loads during
-// bootstrap before options are available). Instead, toAsyncStreamable is
-// always defined but lazily initializes on first call -- throwing if the
-// flag is not set.
+// The experimental stream iter modules are not implemented in this runtime,
+// so the protocol always reports the missing feature flag.
 {
   const toAsyncStreamable = SymbolFor('Stream.toAsyncStreamable');
-  let createBatchedAsyncIterator;
-  let normalizeBatch;
-  let kValidatedSource;
-
   Readable.prototype[toAsyncStreamable] = function() {
-    if (createBatchedAsyncIterator === undefined) {
-      if (!getOptionValue('--experimental-stream-iter')) {
-        throw new ERR_STREAM_ITER_MISSING_FLAG();
-      }
-      ({
-        createBatchedAsyncIterator,
-        normalizeBatch,
-      } = require('node:thinpack/internal/streams/iter/classic'));
-      ({ kValidatedSource } = require('node:thinpack/internal/streams/iter/types'));
-    }
-    const state = this._readableState;
-    const normalize = (state.objectMode || state.encoding) ?
-      normalizeBatch : null;
-    const iter = createBatchedAsyncIterator(this, normalize);
-    iter[kValidatedSource] = true;
-    iter.stream = this;
-    return iter;
+    throw new ERR_STREAM_ITER_MISSING_FLAG();
   };
 }

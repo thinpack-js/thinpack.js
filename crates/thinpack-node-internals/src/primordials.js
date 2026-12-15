@@ -374,20 +374,6 @@
         .then(a, b)
     );
 
-  let queueMicrotask = undefined;
-  ObjectDefineProperty(primordials, "queueMicrotask", {
-    __proto__: null,
-    get() {
-      return queueMicrotask;
-    },
-  });
-  primordials.setQueueMicrotask = (value) => {
-    if (queueMicrotask !== undefined) {
-      throw new Error("queueMicrotask is already defined");
-    }
-    queueMicrotask = value;
-  };
-
   // Renaming from `eval` avoids direct evaluation accessing local variables.
   primordials.indirectEval = eval;
 

@@ -128,6 +128,41 @@ def premerge(llvm_path, bitcode, ir, output):
     ):
         raise ValueError(f"could not reparse LLVM IR: {message.value.decode()}")
     dispose(buf)
+    # Debug info makes LLVM emit CFI for every function in this whole-program
+    # LTO module; release binaries are stripped anyway. Rust's panic=abort code
+    # still tags functions with a personality, which likewise forces FDEs even
+    # when the function cannot unwind.
+    api("LLVMStripModuleDebugInfo", int_, ptr)(module)
+    rust_eh = api("LLVMGetNamedFunction", ptr, ptr, text)(module, b"rust_eh_personality")
+    if rust_eh:
+        nounwind = api("LLVMGetEnumAttributeKindForName", c.c_uint, text, c.c_size_t)(
+            b"nounwind", len(b"nounwind"))
+        first_fn = api("LLVMGetFirstFunction", ptr, ptr)
+        next_fn = api("LLVMGetNextFunction", ptr, ptr)
+        has_personality = api("LLVMHasPersonalityFn", int_, ptr)
+        personality = api("LLVMGetPersonalityFn", ptr, ptr)
+        enum_attribute = api("LLVMGetEnumAttributeAtIndex", ptr, ptr, c.c_uint, c.c_uint)
+        set_personality = api("LLVMSetPersonalityFn", None, ptr, ptr)
+        first_bb = api("LLVMGetFirstBasicBlock", ptr, ptr)
+        next_bb = api("LLVMGetNextBasicBlock", ptr, ptr)
+        terminator = api("LLVMGetBasicBlockTerminator", ptr, ptr)
+        is_invoke = api("LLVMIsAInvokeInst", ptr, ptr)
+
+        def has_invoke(fn):
+            bb = first_bb(fn)
+            while bb:
+                if is_invoke(terminator(bb)):
+                    return True
+                bb = next_bb(bb)
+            return False
+
+        fn = first_fn(module)
+        while fn:
+            if (has_personality(fn) and personality(fn) == rust_eh
+                    and enum_attribute(fn, 0xFFFFFFFF, nounwind)
+                    and not has_invoke(fn)):
+                set_personality(fn, None)
+            fn = next_fn(fn)
     if api("LLVMWriteBitcodeToFile", int_, ptr, text)(module, os.fsencode(output)):
         raise ValueError(f"could not write {output}")
 
@@ -135,6 +170,16 @@ def premerge(llvm_path, bitcode, ir, output):
 def is_elf(path):
     with path.open("rb") as stream:
         return stream.read(4) == b"\x7fELF"
+
+
+def strip_eh_frame(path):
+    with path.open("rb") as stream:
+        magic = stream.read(8)
+    if not (magic.startswith(b"\x7fELF") or magic == b"!<arch>\n"):
+        return
+    # Rust panic=abort and the exception-free C++ lexer need no unwind metadata.
+    # Dropping std's FDEs also lets --gc-sections discard their LSDA tables.
+    sp.run(["objcopy", "--remove-section=.eh_frame", path], check=True)
 
 
 def collect_native(inputs, stage, kit):
@@ -149,9 +194,11 @@ def collect_native(inputs, stage, kit):
                     # per-app selection's relocations at the final link.
                     sp.run(["objcopy", "--wildcard",
                             "--strip-symbol=THINPACK_LINK_MODULE_*",
-                            "--strip-symbol=THINPACK_LINK_LAYER_*", path, kit / name], check=True)
+                            "--strip-symbol=THINPACK_LINK_LAYER_*",
+                            "--remove-section=.eh_frame", path, kit / name], check=True)
                 else:
                     shutil.copyfile(path, kit / name)
+                    strip_eh_frame(kit / name)
                 explicit_objects.append(name)
         else:
             directory = stage / f"archive-{index}"
@@ -162,7 +209,9 @@ def collect_native(inputs, stage, kit):
                     unique = obj.with_name(f"{index}-{obj.name}")
                     obj.rename(unique)
                     archive_members.append(unique)
-    sp.run(["ar", "crsD", kit / "inputs/native.a", *archive_members], check=True)
+    archive = kit / "inputs/native.a"
+    sp.run(["ar", "crsD", archive, *archive_members], check=True)
+    strip_eh_frame(archive)
     return explicit_objects
 
 
@@ -180,8 +229,11 @@ def build_musl(args, stage, kit, seed, modules):
     inputs = {}
     def store(path):
         if path not in inputs:
-            inputs[path] = f"inputs/{len(inputs):03}-{path.name}"
-            shutil.copyfile(path, kit / inputs[path])
+            name = f"inputs/{len(inputs):03}-{path.name}"
+            inputs[path] = name
+            shutil.copyfile(path, kit / name)
+            if Path(name).suffix in {".a", ".o", ".rlib"}:
+                strip_eh_frame(kit / name)
         return inputs[path]
 
     remaining = iter(args)

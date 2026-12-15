@@ -7,6 +7,11 @@
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+function __assert(...args) {
+  if (!args[0]) {
+    require("node:assert")(...args);
+  }
+}
 var __commonJS = (cb, mod) => function __require() {
   try {
     return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
@@ -382,7 +387,6 @@ var require_util3 = __commonJS({
   "lib/web/websocket/util.js"(exports2, module2) {
     "use strict";
     var { states, opcodes } = require_constants4();
-    var { isUtf8 } = require("node:buffer");
     var { removeHTTPWhitespace } = require_data_url();
     var { collectASequenceOfCodePointsFast } = require_infra();
     function isConnecting(readyState) {
@@ -542,7 +546,7 @@ var require_util3 = __commonJS({
         return fatalDecoder.decode.bind(fatalDecoder);
       }
       return function(buffer) {
-        if (isUtf8(buffer)) {
+        if (require("node:thinpack/internal/binding/buffer").isUtf8(buffer)) {
           return buffer.toString("utf-8");
         }
         throw new TypeError("Invalid utf-8 received.");
@@ -579,10 +583,10 @@ var require_frame = __commonJS({
     var BUFFER_SIZE = 8 * 1024;
     var buffer = null;
     var bufIdx = BUFFER_SIZE;
-    var randomFillSync = require("node:crypto").randomFillSync;
     function generateMask() {
       if (bufIdx === BUFFER_SIZE) {
         bufIdx = 0;
+        const { randomFillSync } = require("node:crypto");
         randomFillSync(buffer ??= Buffer.allocUnsafeSlow(BUFFER_SIZE), 0, BUFFER_SIZE);
       }
       return [buffer[bufIdx++], buffer[bufIdx++], buffer[bufIdx++], buffer[bufIdx++]];
@@ -680,14 +684,20 @@ var require_connection = __commonJS({
     var { uid, states, sentCloseFrameState, emptyBuffer, opcodes } = require_constants4();
     var { parseExtensions, isClosed, isClosing, isEstablished, isConnecting, validateCloseCodeAndReason } = require_util3();
     var { makeRequest } = require_request2();
-    var { fetching } = require_fetch();
+    var fetching;
+    function lazyFetching() {
+      if (fetching === undefined) {
+        fetching = require_fetch().fetching;
+      }
+      return fetching;
+    }
     var { Headers, getHeadersList } = require_headers();
     var { getDecodeSplit } = require_util2();
     var { WebsocketFrameSend } = require_frame();
-    var assert = require("node:assert");
-    var crypto = require("node:crypto");
+    var assert = __assert;
     var warningEmitted = false;
     function establishWebSocketConnection(url, protocols, handler, options) {
+      const crypto = require("node:crypto");
       const requestURL = url;
       requestURL.protocol = url.protocol === "ws:" ? "http:" : "https:";
       const request = makeRequest({
@@ -711,7 +721,7 @@ var require_connection = __commonJS({
       }
       const permessageDeflate = "permessage-deflate; client_max_window_bits";
       request.headersList.append("sec-websocket-extensions", permessageDeflate, true);
-      const controller = fetching({
+      const controller = lazyFetching()({
         request,
         dispatcher: options.dispatcher,
         processResponse(response) {
@@ -844,7 +854,8 @@ var require_connection = __commonJS({
 var require_permessage_deflate = __commonJS({
   "lib/web/websocket/permessage-deflate.js"(exports2, module2) {
     "use strict";
-    var { createInflateRaw, Z_DEFAULT_WINDOWBITS } = require("node:zlib");
+    var createInflateRaw;
+    var Z_DEFAULT_WINDOWBITS;
     var { isValidClientWindowBits } = require_util3();
     var { MessageSizeExceededError } = require_errors();
     var tail = Buffer.from([0, 0, 255, 255]);
@@ -874,6 +885,9 @@ var require_permessage_deflate = __commonJS({
        */
       decompress(chunk, fin, callback) {
         if (!this.#inflate) {
+          if (createInflateRaw === undefined) {
+            ({ createInflateRaw, Z_DEFAULT_WINDOWBITS } = require("node:zlib"));
+          }
           let windowBits = Z_DEFAULT_WINDOWBITS;
           if (this.#options.serverMaxWindowBits) {
             if (!isValidClientWindowBits(this.#options.serverMaxWindowBits)) {
@@ -930,7 +944,7 @@ var require_receiver = __commonJS({
   "lib/web/websocket/receiver.js"(exports2, module2) {
     "use strict";
     var { Writable } = require("node:stream");
-    var assert = require("node:assert");
+    var assert = __assert;
     var { parserStates, opcodes, states, emptyBuffer, sentCloseFrameState } = require_constants4();
     var {
       isValidStatusCode,
@@ -1397,7 +1411,7 @@ var require_sender = __commonJS({
 var require_websocket = __commonJS({
   "lib/web/websocket/websocket.js"(exports2, module2) {
     "use strict";
-    var { isArrayBuffer } = require("node:util/types");
+    var { isArrayBuffer } = require("node:thinpack/internal/util/types");
     var { webidl } = require_webidl();
     var { URLSerializer } = require_data_url();
     var { environmentSettingsObject } = require_util2();
@@ -1413,12 +1427,20 @@ var require_websocket = __commonJS({
       getURLRecord
     } = require_util3();
     var { establishWebSocketConnection, closeWebSocketConnection, failWebsocketConnection } = require_connection();
-    var { ByteParser } = require_receiver();
     var { kEnumerableProperty } = require_util();
-    var { getGlobalDispatcher: getGlobalDispatcher2 } = require_global2();
+    var getGlobalDispatcher2;
+    function lazyGetGlobalDispatcher() {
+      if (getGlobalDispatcher2 === undefined) {
+        getGlobalDispatcher2 = require_global2().getGlobalDispatcher;
+      }
+      return getGlobalDispatcher2();
+    }
     var { ErrorEvent: ErrorEvent2, CloseEvent: CloseEvent2, createFastMessageEvent: createFastMessageEvent2 } = require_events();
     var { SendQueue } = require_sender();
-    var { channels } = require_diagnostics();
+    var channels;
+    function getChannels() {
+      return channels ??= require_diagnostics().channels;
+    }
     var kRef = /* @__PURE__ */ Symbol.for("nodejs.ref");
     var kUnref = /* @__PURE__ */ Symbol.for("nodejs.unref");
     function getSocketAddress(socket) {
@@ -1460,23 +1482,23 @@ var require_websocket = __commonJS({
         }, "onSocketData"),
         onSocketError: /* @__PURE__ */ __name((err) => {
           this.#handler.readyState = states.CLOSING;
-          if (channels.socketError.hasSubscribers) {
-            channels.socketError.publish(err);
+          if (getChannels().socketError.hasSubscribers) {
+            getChannels().socketError.publish(err);
           }
           this.#handler.socket.destroy();
         }, "onSocketError"),
         onSocketClose: /* @__PURE__ */ __name(() => this.#onSocketClose(), "onSocketClose"),
         onPing: /* @__PURE__ */ __name((body) => {
-          if (channels.ping.hasSubscribers) {
-            channels.ping.publish({
+          if (getChannels().ping.hasSubscribers) {
+            getChannels().ping.publish({
               payload: body,
               websocket: this
             });
           }
         }, "onPing"),
         onPong: /* @__PURE__ */ __name((body) => {
-          if (channels.pong.hasSubscribers) {
-            channels.pong.publish({
+          if (getChannels().pong.hasSubscribers) {
+            getChannels().pong.publish({
               payload: body,
               websocket: this
             });
@@ -1701,6 +1723,7 @@ var require_websocket = __commonJS({
         }
         const maxFragments = this.#handler.controller.dispatcher?.webSocketOptions?.maxFragments;
         const maxPayloadSize = this.#handler.controller.dispatcher?.webSocketOptions?.maxPayloadSize;
+        const { ByteParser } = require_receiver();
         const parser = new ByteParser(this.#handler, parsedExtensions, {
           maxFragments,
           maxPayloadSize
@@ -1719,9 +1742,9 @@ var require_websocket = __commonJS({
           this.#protocol = protocol;
         }
         fireEvent("open", this);
-        if (channels.open.hasSubscribers) {
+        if (getChannels().open.hasSubscribers) {
           const headers = response.headersList.entries;
-          channels.open.publish({
+          getChannels().open.publish({
             address: getSocketAddress(response.socket),
             protocol: this.#protocol,
             extensions: this.#extensions,
@@ -1786,8 +1809,8 @@ var require_websocket = __commonJS({
           code,
           reason
         });
-        if (channels.close.hasSubscribers) {
-          channels.close.publish({
+        if (getChannels().close.hasSubscribers) {
+          getChannels().close.publish({
             websocket: this,
             code,
             reason
@@ -1852,7 +1875,7 @@ var require_websocket = __commonJS({
       {
         key: "dispatcher",
         converter: webidl.converters.any,
-        defaultValue: /* @__PURE__ */ __name(() => getGlobalDispatcher2(), "defaultValue")
+        defaultValue: /* @__PURE__ */ __name(() => lazyGetGlobalDispatcher(), "defaultValue")
       },
       {
         key: "headers",

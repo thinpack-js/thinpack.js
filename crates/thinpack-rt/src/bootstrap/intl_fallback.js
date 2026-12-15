@@ -146,7 +146,9 @@
     });
     return Constructor;
   };
-  const install = (name, Impl, callWithoutNew = true) => {
+  // Only Collator, DateTimeFormat and NumberFormat may be called without `new`;
+  // the other constructors require it, matching ECMA-402/Node.
+  const install = (name, Impl, callWithoutNew = false) => {
     if (typeof intl[name] === "function") return;
     const value = callWithoutNew ? callable(name, Impl) : Impl;
     Object.defineProperty(intl, name, {
@@ -194,14 +196,14 @@
   if (!nativeDateTimeFormat) {
     function DateTimeFormat(locales, options) {
       if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locales, options);
-      if (locales !== undefined || options !== undefined) {
-        const error = new Error(
-          "Locale-aware Intl.DateTimeFormat is not supported by this Thinpack backend.",
-        );
-        error.code = "ERR_NOT_IMPLEMENTED";
-        throw error;
-      }
+      this._locale = typeof locales === "string"
+        ? locales
+        : Array.isArray(locales) && locales.length > 0
+          ? String(locales[0])
+          : (locales != null ? String(locales) : "en-US");
+      this._options = options && typeof options === "object" ? options : {};
     }
+    DateTimeFormat.supportedLocalesOf = supportedLocalesOf;
     DateTimeFormat.prototype.format = function format(value) { return formatDate(value); };
     DateTimeFormat.prototype.formatToParts = function formatToParts(value) {
       const part = dateParts(value);
@@ -222,13 +224,14 @@
       ];
     };
     DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
+      const options = this._options || {};
       return {
-        locale: "en-US",
-        calendar: "iso8601",
-        numberingSystem: "latn",
-        timeZone: "UTC",
-        hourCycle: "h23",
-        hour12: false,
+        locale: this._locale || "en-US",
+        calendar: options.calendar || "iso8601",
+        numberingSystem: options.numberingSystem || "latn",
+        timeZone: options.timeZone || "UTC",
+        hourCycle: options.hourCycle || "h23",
+        hour12: options.hour12 !== undefined ? Boolean(options.hour12) : false,
       };
     };
     Object.defineProperty(intl, "DateTimeFormat", {
@@ -251,7 +254,7 @@
     }
     formatToParts(value) { return [{ type: "integer", value: String(value) }]; }
     resolvedOptions() { return { locale: this._locale || "en-US" }; }
-  });
+  }, true);
 
   const naturalCompare = (left, right, numeric) => {
     if (!numeric) return left < right ? -1 : left > right ? 1 : 0;
@@ -291,7 +294,7 @@
         caseFirst: this._options.caseFirst || "false",
       };
     }
-  });
+  }, true);
 
   install("PluralRules", class PluralRules {
     constructor(locales) { this._locale = locales; }
@@ -368,7 +371,7 @@
     }
     toString() { return this.baseName; }
     get [Symbol.toStringTag]() { return "Intl.Locale"; }
-  }, false);
+  });
 
   install("RelativeTimeFormat", class RelativeTimeFormat {
     constructor(locales) { this._locale = locales; }

@@ -68,7 +68,6 @@ const {
   validateObject,
   validateUint32,
 } = require('node:thinpack/internal/validators');
-const pathModule = require('path');
 const binding = require('node:thinpack/internal/binding/fs');
 const {
   CHAR_BACKWARD_SLASH,
@@ -167,6 +166,13 @@ function lazyLoadFs() {
   return fs ??= require('fs');
 }
 
+let pathModule;
+function lazyLoadPath() {
+  return pathModule ??= require('path');
+}
+
+const kPathSep = isWindows ? '\\' : '/';
+
 function assertEncoding(encoding) {
   if (encoding && !Buffer.isEncoding(encoding)) {
     const reason = 'is invalid encoding';
@@ -233,7 +239,7 @@ function copyObject(source) {
   return target;
 }
 
-const bufferSep = Buffer.from(pathModule.sep);
+const bufferSep = Buffer.from(kPathSep);
 
 function join(path, name) {
   if ((typeof path === 'string' || isUint8Array(path)) &&
@@ -242,12 +248,12 @@ function join(path, name) {
   }
 
   if (typeof path === 'string' && isUint8Array(name)) {
-    const pathBuffer = Buffer.from(pathModule.join(path, pathModule.sep));
+    const pathBuffer = Buffer.from(lazyLoadPath().join(path, kPathSep));
     return Buffer.concat([pathBuffer, name]);
   }
 
   if (typeof path === 'string' && typeof name === 'string') {
-    return pathModule.join(path, name);
+    return lazyLoadPath().join(path, name);
   }
 
   if (isUint8Array(path) && isUint8Array(name)) {
@@ -361,13 +367,13 @@ function getRecursiveDirents(basePath, { 0: names, 1: types, 2: counts, 3: dirs 
  */
 function joinParentPath(basePath, relative) {
   if (typeof basePath === 'string' && typeof relative === 'string') {
-    return pathModule.join(basePath, relative);
+    return lazyLoadPath().join(basePath, relative);
   }
   const base = typeof basePath === 'string' ? Buffer.from(basePath) : basePath;
   const parts = [base];
   const last = base.length === 0 ? -1 : base[base.length - 1];
   if (last !== CHAR_FORWARD_SLASH && (!isWindows || last !== CHAR_BACKWARD_SLASH)) {
-    ArrayPrototypePush(parts, Buffer.from(pathModule.sep));
+    ArrayPrototypePush(parts, Buffer.from(kPathSep));
   }
   ArrayPrototypePush(parts, typeof relative === 'string' ? Buffer.from(relative) : relative);
   return Buffer.concat(parts);
@@ -385,23 +391,23 @@ function collectRecursiveReaddirResult(dir, prefix, { 0: names, 1: types }, cont
   const { length } = names;
   for (let i = 0; i < length; i++) {
     const name = names[i];
-    const relative = prefix === '' ? name : `${prefix}${pathModule.sep}${name}`;
+    const relative = prefix === '' ? name : `${prefix}${kPathSep}${name}`;
     let isDirectory;
     if (context.withFileTypes) {
       const dirent = getDirent(dir, name, types[i]);
       ArrayPrototypePush(context.results, dirent);
       // https://github.com/nodejs/node/issues/52663
       isDirectory = dirent.isDirectory() ||
-        (dirent.isSymbolicLink() && binding.internalModuleStat(pathModule.join(dir, name)) === 1);
+        (dirent.isSymbolicLink() && binding.internalModuleStat(lazyLoadPath().join(dir, name)) === 1);
     } else {
       ArrayPrototypePush(context.results, relative);
       const type = types[i];
       isDirectory = type === UV_DIRENT_DIR ||
         ((type === UV_DIRENT_LINK || type === UV_DIRENT_UNKNOWN) &&
-         binding.internalModuleStat(pathModule.join(dir, name)) === 1);
+         binding.internalModuleStat(lazyLoadPath().join(dir, name)) === 1);
     }
     if (isDirectory) {
-      ArrayPrototypePush(context.dirs, pathModule.join(dir, name));
+      ArrayPrototypePush(context.dirs, lazyLoadPath().join(dir, name));
       ArrayPrototypePush(context.prefixes, relative);
     }
   }
@@ -457,12 +463,12 @@ function preprocessSymlinkDestination(path, type, linkPath) {
   if (type === 'junction') {
     // Junctions paths need to be absolute and \\?\-prefixed.
     // A relative target is relative to the link's parent directory.
-    path = pathModule.resolve(linkPath, '..', path);
-    return pathModule.toNamespacedPath(path);
+    path = lazyLoadPath().resolve(linkPath, '..', path);
+    return lazyLoadPath().toNamespacedPath(path);
   }
-  if (pathModule.isAbsolute(path)) {
+  if (lazyLoadPath().isAbsolute(path)) {
     // If the path is absolute, use the \\?\-prefix to enable long filenames
-    return pathModule.toNamespacedPath(path);
+    return lazyLoadPath().toNamespacedPath(path);
   }
   // Windows symlinks don't tolerate forward slashes.
   return RegExpPrototypeSymbolReplace(/\//g, path, '\\');
@@ -1204,6 +1210,7 @@ module.exports = {
     kWriteFileMaxChunkSize,
   },
   assertEncoding,
+  lazyLoadPath,
   setVfsHandlers,
   vfsState,
   BigIntStats,  // for testing

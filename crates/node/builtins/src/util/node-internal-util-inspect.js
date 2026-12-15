@@ -145,7 +145,6 @@ const {
   },
   getOwnNonIndexProperties,
   getPromiseDetails,
-  getProxyDetails,
   previewEntries,
   getConstructorName: internalGetConstructorName,
   getExternalValue,
@@ -1083,21 +1082,6 @@ function getCtxStyle(value, constructor, tag) {
   return getPrefix(constructor, tag, fallback);
 }
 
-function formatProxy(ctx, proxy, recurseTimes) {
-  if (recurseTimes > ctx.depth && ctx.depth !== null) {
-    return ctx.stylize('Proxy [Array]', 'special');
-  }
-  recurseTimes += 1;
-  ctx.indentationLvl += 2;
-  const res = [
-    formatValue(ctx, proxy[0], recurseTimes),
-    formatValue(ctx, proxy[1], recurseTimes),
-  ];
-  ctx.indentationLvl -= 2;
-  return reduceToSingleString(
-    ctx, res, '', ['Proxy [', ']'], kArrayExtrasType, recurseTimes);
-}
-
 // Note: using `formatValue` directly requires the indentation level to be
 // corrected by setting `ctx.indentationLvL += diff` and then to decrease the
 // value afterwards again.
@@ -1112,32 +1096,7 @@ function formatValue(ctx, value, recurseTimes, typedArray) {
     return ctx.stylize('null', 'null');
   }
 
-  // Memorize the context for custom inspection on proxies.
   const context = value;
-  let proxies = 0;
-  // Always check for proxies to prevent side effects and to prevent triggering
-  // any proxy handlers.
-  let proxy = getProxyDetails(value, !!ctx.showProxy);
-  if (proxy !== undefined) {
-    if (ctx.showProxy) {
-      if (proxy[0] === null) {
-        return ctx.stylize('<Revoked Proxy>', 'special');
-      }
-      return formatProxy(ctx, proxy, recurseTimes);
-    }
-    do {
-      if (proxy === null) {
-        let formatted = ctx.stylize('<Revoked Proxy>', 'special');
-        for (let i = 0; i < proxies; i++) {
-          formatted = `${ctx.stylize('Proxy(', 'special')}${formatted}${ctx.stylize(')', 'special')}`;
-        }
-        return formatted;
-      }
-      value = proxy;
-      proxy = getProxyDetails(value, false);
-      proxies += 1;
-    } while (proxy !== undefined);
-  }
 
   // Provide a hook for user-specified inspect functions.
   // Check that value is an object with an inspect function on it.
@@ -1152,7 +1111,7 @@ function formatValue(ctx, value, recurseTimes, typedArray) {
       // a counter internally.
       const depth = ctx.depth === null ? null : ctx.depth - recurseTimes;
       const isCrossContext =
-        proxies !== 0 || !FunctionPrototypeSymbolHasInstance(Object, context);
+        !FunctionPrototypeSymbolHasInstance(Object, context);
       const ret = FunctionPrototypeCall(
         maybeCustom,
         context,
@@ -1188,15 +1147,7 @@ function formatValue(ctx, value, recurseTimes, typedArray) {
     return ctx.stylize(`[Circular *${index}]`, 'special');
   }
 
-  let formatted = formatRaw(ctx, value, recurseTimes, typedArray);
-
-  if (proxies !== 0) {
-    for (let i = 0; i < proxies; i++) {
-      formatted = `${ctx.stylize('Proxy(', 'special')}${formatted}${ctx.stylize(')', 'special')}`;
-    }
-  }
-
-  return formatted;
+  return formatRaw(ctx, value, recurseTimes, typedArray);
 }
 
 function formatRaw(ctx, value, recurseTimes, typedArray) {
@@ -2722,16 +2673,6 @@ function reduceToSingleString(
 }
 
 function hasBuiltInToString(value) {
-  // Prevent triggering proxy traps.
-  const getFullProxy = false;
-  const proxyTarget = getProxyDetails(value, getFullProxy);
-  if (proxyTarget !== undefined) {
-    if (proxyTarget === null) {
-      return true;
-    }
-    return hasBuiltInToString(proxyTarget);
-  }
-
   let hasOwnToString = ObjectPrototypeHasOwnProperty;
   let hasOwnToPrimitive = ObjectPrototypeHasOwnProperty;
 
@@ -2957,100 +2898,72 @@ function isZeroWidthCodePoint(code) {
     (code >= 0xE0100 && code <= 0xE01EF); // Variation Selectors
 }
 
-if (require('node:thinpack/internal/binding/config').hasIntl) {
-  const icu = require('node:thinpack/internal/binding/icu');
-  // icu.getStringWidth(string, ambiguousAsFullWidth, expandEmojiSequence)
-  // Defaults: ambiguousAsFullWidth = false; expandEmojiSequence = true;
-  // TODO(BridgeAR): Expose the options to the user. That is probably the
-  // best thing possible at the moment, since it's difficult to know what
-  // the receiving end supports.
-  getStringWidth = function getStringWidth(str, removeControlChars = true) {
-    let width = 0;
+/**
+ * @param {string} str
+ * @param {boolean} [removeControlChars]
+ * @returns {number} number of columns required to display the given string.
+ */
+getStringWidth = function getStringWidth(str, removeControlChars = true) {
+  let width = 0;
 
-    if (removeControlChars) {
-      str = stripVTControlCharacters(str);
+  if (removeControlChars)
+    str = stripVTControlCharacters(str);
+  str = StringPrototypeNormalize(str, 'NFC');
+  for (const char of new SafeStringIterator(str)) {
+    const code = StringPrototypeCodePointAt(char, 0);
+    if (isFullWidthCodePoint(code)) {
+      width += 2;
+    } else if (!isZeroWidthCodePoint(code)) {
+      width++;
     }
-    for (let i = 0; i < str.length; i++) {
-      // Try to avoid calling into C++ by first handling the ASCII portion of
-      // the string. If it is fully ASCII, we skip the C++ part.
-      const code = str.charCodeAt(i);
-      if (code >= 127) {
-        width += icu.getStringWidth(StringPrototypeNormalize(StringPrototypeSlice(str, i), 'NFC'));
-        break;
-      }
-      width += code >= 32 ? 1 : 0;
-    }
-    return width;
-  };
-} else {
-  /**
-   * @param {string} str
-   * @param {boolean} [removeControlChars]
-   * @returns {number} number of columns required to display the given string.
-   */
-  getStringWidth = function getStringWidth(str, removeControlChars = true) {
-    let width = 0;
+  }
 
-    if (removeControlChars)
-      str = stripVTControlCharacters(str);
-    str = StringPrototypeNormalize(str, 'NFC');
-    for (const char of new SafeStringIterator(str)) {
-      const code = StringPrototypeCodePointAt(char, 0);
-      if (isFullWidthCodePoint(code)) {
-        width += 2;
-      } else if (!isZeroWidthCodePoint(code)) {
-        width++;
-      }
-    }
+  return width;
+};
 
-    return width;
-  };
-
-  /**
-   * Returns true if the character represented by a given
-   * Unicode code point is full-width. Otherwise returns false.
-   * @param {string} code
-   * @returns {boolean}
-   */
-  const isFullWidthCodePoint = (code) => {
-    // Code points are partially derived from:
-    // https://www.unicode.org/Public/UNIDATA/EastAsianWidth.txt
-    return code >= 0x1100 && (
-      code <= 0x115f ||  // Hangul Jamo
-      code === 0x2329 || // LEFT-POINTING ANGLE BRACKET
-      code === 0x232a || // RIGHT-POINTING ANGLE BRACKET
-      // CJK Radicals Supplement .. Enclosed CJK Letters and Months
-      (code >= 0x2e80 && code <= 0x3247 && code !== 0x303f) ||
-      // Enclosed CJK Letters and Months .. CJK Unified Ideographs Extension A
-      (code >= 0x3250 && code <= 0x4dbf) ||
-      // CJK Unified Ideographs .. Yi Radicals
-      (code >= 0x4e00 && code <= 0xa4c6) ||
-      // Hangul Jamo Extended-A
-      (code >= 0xa960 && code <= 0xa97c) ||
-      // Hangul Syllables
-      (code >= 0xac00 && code <= 0xd7a3) ||
-      // CJK Compatibility Ideographs
-      (code >= 0xf900 && code <= 0xfaff) ||
-      // Vertical Forms
-      (code >= 0xfe10 && code <= 0xfe19) ||
-      // CJK Compatibility Forms .. Small Form Variants
-      (code >= 0xfe30 && code <= 0xfe6b) ||
-      // Halfwidth and Fullwidth Forms
-      (code >= 0xff01 && code <= 0xff60) ||
-      (code >= 0xffe0 && code <= 0xffe6) ||
-      // Kana Supplement
-      (code >= 0x1b000 && code <= 0x1b001) ||
-      // Enclosed Ideographic Supplement
-      (code >= 0x1f200 && code <= 0x1f251) ||
-      // Miscellaneous Symbols and Pictographs 0x1f300 - 0x1f5ff
-      // Emoticons 0x1f600 - 0x1f64f
-      (code >= 0x1f300 && code <= 0x1f64f) ||
-      // CJK Unified Ideographs Extension B .. Tertiary Ideographic Plane
-      (code >= 0x20000 && code <= 0x3fffd)
-    );
-  };
-
-}
+/**
+ * Returns true if the character represented by a given
+ * Unicode code point is full-width. Otherwise returns false.
+ * @param {string} code
+ * @returns {boolean}
+ */
+const isFullWidthCodePoint = (code) => {
+  // Code points are partially derived from:
+  // https://www.unicode.org/Public/UNIDATA/EastAsianWidth.txt
+  return code >= 0x1100 && (
+    code <= 0x115f ||  // Hangul Jamo
+    code === 0x2329 || // LEFT-POINTING ANGLE BRACKET
+    code === 0x232a || // RIGHT-POINTING ANGLE BRACKET
+    // CJK Radicals Supplement .. Enclosed CJK Letters and Months
+    (code >= 0x2e80 && code <= 0x3247 && code !== 0x303f) ||
+    // Enclosed CJK Letters and Months .. CJK Unified Ideographs Extension A
+    (code >= 0x3250 && code <= 0x4dbf) ||
+    // CJK Unified Ideographs .. Yi Radicals
+    (code >= 0x4e00 && code <= 0xa4c6) ||
+    // Hangul Jamo Extended-A
+    (code >= 0xa960 && code <= 0xa97c) ||
+    // Hangul Syllables
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    // CJK Compatibility Ideographs
+    (code >= 0xf900 && code <= 0xfaff) ||
+    // Vertical Forms
+    (code >= 0xfe10 && code <= 0xfe19) ||
+    // CJK Compatibility Forms .. Small Form Variants
+    (code >= 0xfe30 && code <= 0xfe6b) ||
+    // Halfwidth and Fullwidth Forms
+    (code >= 0xff01 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    // Kana Supplement
+    (code >= 0x1b000 && code <= 0x1b001) ||
+    // Enclosed Ideographic Supplement
+    (code >= 0x1f200 && code <= 0x1f251) ||
+    // Miscellaneous Symbols and Pictographs 0x1f300 - 0x1f5ff
+    // Emoticons 0x1f600 - 0x1f64f
+    (code >= 0x1f300 && code <= 0x1f64f) ||
+    // CJK Unified Ideographs Extension B .. Tertiary Ideographic Plane
+    (code >= 0x20000 && code <= 0x3fffd)
+  );
+};
 
 /**
  * Remove all VT control characters. Use to estimate displayed string width.

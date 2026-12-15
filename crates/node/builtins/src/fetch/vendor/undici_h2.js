@@ -6,6 +6,11 @@
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+function __assert(...args) {
+  if (!args[0]) {
+    require("node:assert")(...args);
+  }
+}
 var __commonJS = (cb, mod) => function __require() {
   try {
     return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
@@ -25,7 +30,7 @@ var {
 var require_client_h2 = __commonJS({
   "lib/dispatcher/client-h2.js"(exports2, module2) {
     "use strict";
-    var assert = require("node:assert");
+    var assert = __assert;
     var { pipeline } = require("node:stream");
     var util = require_util();
     var {

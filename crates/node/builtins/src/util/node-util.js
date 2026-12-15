@@ -72,12 +72,12 @@ const {
   validateObject,
   validateInteger,
 } = require('node:thinpack/internal/validators');
-const {
-  isReadableStream,
-  isWritableStream,
-  isNodeStream,
-} = require('node:thinpack/internal/streams/utils');
 const types = require('node:thinpack/internal/util/types');
+
+let streamsUtils;
+function lazyStreamsUtils() {
+  return streamsUtils ??= require('node:thinpack/internal/streams/utils');
+}
 
 let utilColors;
 function lazyUtilColors() {
@@ -280,6 +280,7 @@ function styleText(format, text, options) {
   let skipColorize;
   if (validateStream) {
     const stream = options?.stream ?? process.stdout;
+    const { isReadableStream, isWritableStream, isNodeStream } = lazyStreamsUtils();
     if (
       !isReadableStream(stream) &&
       !isWritableStream(stream) &&

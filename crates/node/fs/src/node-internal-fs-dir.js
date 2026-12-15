@@ -14,7 +14,6 @@ const {
   SymbolDispose,
 } = primordials;
 
-const pathModule = require('path');
 const binding = require('node:thinpack/internal/binding/fs');
 const dirBinding = require('node:thinpack/internal/binding/fs_dir');
 const {
@@ -34,6 +33,7 @@ const {
   getDirent,
   getOptions,
   getValidatedPath,
+  lazyLoadPath,
   vfsState,
 } = require('node:thinpack/internal/fs/utils');
 const {
@@ -196,7 +196,7 @@ class Dir {
   }
 
   #readSyncRecursive(dirent) {
-    const path = pathModule.join(dirent.parentPath, dirent.name);
+    const path = lazyLoadPath().join(dirent.parentPath, dirent.name);
     const handle = dirBinding.opendir(
       path,
       this.#options.encoding,

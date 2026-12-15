@@ -19,12 +19,9 @@ const {
   SafeArrayIterator,
   SafePromisePrototypeFinally,
   SafePromiseRace,
-  SafeSet,
   Symbol,
   SymbolAsyncDispose,
-  SymbolAsyncIterator,
   SymbolDispose,
-  SymbolIterator,
   Uint8Array,
   uncurryThis,
 } = primordials;
@@ -52,8 +49,6 @@ const {
     ERR_INVALID_ARG_VALUE,
     ERR_INVALID_STATE,
     ERR_METHOD_NOT_IMPLEMENTED,
-    ERR_OPERATION_FAILED,
-    ERR_OUT_OF_RANGE,
   },
 } = require('node:thinpack/internal/errors');
 const { isArrayBufferView } = require('node:thinpack/internal/util/types');
@@ -81,6 +76,7 @@ const {
   stringToSymlinkType,
   toUnixTimestamp,
   handleErrorFromBinding: handleSyncErrorFromBinding,
+  lazyLoadPath,
   validateBufferArray,
   validateCpOptions,
   validateOffsetLengthRead,
@@ -105,7 +101,6 @@ const {
   validateOneOf,
   kValidateObjectAllowNullable,
 } = require('node:thinpack/internal/validators');
-const pathModule = require('path');
 const {
   getLazy,
   kEmptyObject,
@@ -114,12 +109,7 @@ const {
   isWindows,
   isMacOS,
 } = require('node:thinpack/internal/util');
-const { getOptionValue } = require('node:thinpack/internal/options');
 const EventEmitter = require('events');
-const { StringDecoder } = require('string_decoder');
-const { kFSWatchStart, watch } = require('node:thinpack/internal/fs/watchers');
-const nonNativeWatcher = require('node:thinpack/internal/fs/recursive_watch');
-const { isIterable } = require('node:thinpack/internal/streams/utils');
 const assert = require('node:thinpack/internal/assert');
 
 const permission = require('node:thinpack/internal/process/permission');
@@ -137,7 +127,6 @@ const kLocked = Symbol('kLocked');
 const kCloseSync = Symbol('kCloseSync');
 
 const { kUsePromises } = binding;
-const { Interface } = require('node:thinpack/internal/readline/interface');
 const {
   kDeserialize, kTransfer, kTransferList, markTransferMode,
 } = require('node:thinpack/internal/worker/js_transferable');
@@ -148,6 +137,21 @@ const validateRmOptionsPromise = promisify(validateRmOptions);
 let cpPromises;
 function lazyLoadCpPromises() {
   return cpPromises ??= require('node:thinpack/internal/fs/cp/cp').cpFn;
+}
+
+let StringDecoder;
+function lazyLoadStringDecoder() {
+  return StringDecoder ??= require('string_decoder').StringDecoder;
+}
+
+let fsWatchers;
+function lazyLoadWatchers() {
+  return fsWatchers ??= require('node:thinpack/internal/fs/watchers');
+}
+
+let nonNativeWatcher;
+function lazyLoadNonNativeWatcher() {
+  return nonNativeWatcher ??= require('node:thinpack/internal/fs/recursive_watch');
 }
 
 // Lazy loaded to avoid circular dependency.
@@ -161,26 +165,6 @@ const lazyRimRaf = getLazy(() => require('node:thinpack/internal/fs/rimraf').rim
 const lazyReadableStream = getLazy(() =>
   require('node:thinpack/internal/webstreams/readablestream').ReadableStream,
 );
-
-// Lazy loaded to avoid circular dependency with new streams.
-let newStreamsPull;
-let newStreamsPullSync;
-let newStreamsParsePullArgs;
-let newStreamsToWriterUint8Array;
-let newStreamsConvertChunks;
-let newStreamsGetWriterSignal;
-function lazyNewStreams() {
-  if (newStreamsPull === undefined) {
-    const pullModule = require('node:thinpack/internal/streams/iter/pull');
-    newStreamsPull = pullModule.pull;
-    newStreamsPullSync = pullModule.pullSync;
-    const utils = require('node:thinpack/internal/streams/iter/utils');
-    newStreamsParsePullArgs = utils.parsePullArgs;
-    newStreamsToWriterUint8Array = utils.toWriterUint8Array;
-    newStreamsConvertChunks = utils.convertChunks;
-    newStreamsGetWriterSignal = utils.getWriterSignal;
-  }
-}
 
 // By the time the C++ land creates an error for a promise rejection (likely from a
 // libuv callback), there is already no JS frames on the stack. So we need to
@@ -252,6 +236,7 @@ class FileHandle extends EventEmitter {
   }
 
   readLines(options = undefined) {
+    const { Interface } = require('node:thinpack/internal/readline/interface');
     return new Interface({
       input: this.createReadStream(options),
       crlfDelay: Infinity,
@@ -480,691 +465,6 @@ class FileHandle extends EventEmitter {
   }
 }
 
-if (getOptionValue('--experimental-stream-iter')) {
-  const kNullPrototo = { __proto__: null };
-  const kDefaultChunkSize = 131072;
-  const kNone = -1;
-
-  // Called when iteration of a pull()/pullSync() iterable actually starts.
-  function lockForIteration(handle, fd) {
-    if (handle[kFd] === kNone || handle[kFd] !== fd)
-      throw new ERR_INVALID_STATE('The FileHandle is closed');
-    if (handle[kClosePromise])
-      throw new ERR_INVALID_STATE('The FileHandle is closing');
-    if (handle[kLocked])
-      throw new ERR_INVALID_STATE('The FileHandle is locked');
-    handle[kLocked] = true;
-  }
-
-  /**
-   * Return the file contents as an AsyncIterable<Uint8Array[]> using the
-   * new streams pull model. Optional transforms and options (including
-   * AbortSignal) may be provided as trailing arguments, mirroring the
-   * Stream.pull() signature.
-   * @param {...(Function|object)} args - Optional transforms and/or options
-   * @returns {AsyncIterable<Uint8Array[]>}
-   */
-  FileHandle.prototype.pull = function pull(...args) {
-    if (this[kFd] === kNone)
-      throw new ERR_INVALID_STATE('The FileHandle is closed');
-    if (this[kClosePromise])
-      throw new ERR_INVALID_STATE('The FileHandle is closing');
-    if (this[kLocked])
-      throw new ERR_INVALID_STATE('The FileHandle is locked');
-
-    lazyNewStreams();
-    const { transforms, options = kNullPrototo } = newStreamsParsePullArgs(args);
-
-    const {
-      autoClose = false,
-      chunkSize: readSize = kDefaultChunkSize,
-      signal,
-    } = options;
-    let {
-      start: pos = kNone,
-      limit: remaining = kNone,
-    } = options;
-
-    const handle = this;
-    const fd = this[kFd];
-
-    validateBoolean(autoClose, 'options.autoClose');
-
-    if (pos !== kNone) {
-      validateInteger(pos, 'options.start', 0);
-    }
-    if (remaining !== kNone) {
-      validateInteger(remaining, 'options.limit', 1);
-    }
-    if (readSize !== undefined) {
-      validateInteger(readSize, 'options.chunkSize', 1);
-    }
-    if (signal !== undefined) {
-      validateAbortSignal(signal, 'options.signal');
-    }
-
-    const source = {
-      __proto__: null,
-      async *[SymbolAsyncIterator]() {
-        // The handle is locked only while the iterable is actually being
-        // consumed. Locking eagerly in pull() would leave the handle locked
-        // forever if the returned iterable were never iterated.
-        lockForIteration(handle, fd);
-        handle[kRef]();
-        try {
-          if (signal) {
-            // Signal-aware path
-            while (remaining !== 0) {
-              if (signal.aborted) {
-                throw signal.reason;
-              }
-              const toRead = remaining > 0 ?
-                MathMin(readSize, remaining) : readSize;
-              const buf = Buffer.allocUnsafe(toRead);
-              let bytesRead;
-              try {
-                bytesRead =
-                  (await binding.read(fd, buf, 0,
-                                      toRead, pos, kUsePromises)) || 0;
-              } catch (err) {
-                ErrorCaptureStackTrace(err, handleErrorFromBinding);
-                throw err;
-              }
-              if (bytesRead === 0) break;
-              if (pos >= 0) pos += bytesRead;
-              if (remaining > 0) remaining -= bytesRead;
-              yield [bytesRead < toRead ? buf.subarray(0, bytesRead) : buf];
-            }
-          } else {
-            // Fast path - no signal check per iteration
-            while (remaining !== 0) {
-              const toRead = remaining > 0 ?
-                MathMin(readSize, remaining) : readSize;
-              const buf = Buffer.allocUnsafe(toRead);
-              let bytesRead;
-              try {
-                bytesRead =
-                  (await binding.read(fd, buf, 0,
-                                      toRead, pos, kUsePromises)) || 0;
-              } catch (err) {
-                ErrorCaptureStackTrace(err, handleErrorFromBinding);
-                throw err;
-              }
-              if (bytesRead === 0) break;
-              if (pos >= 0) pos += bytesRead;
-              if (remaining > 0) remaining -= bytesRead;
-              yield [bytesRead < toRead ? buf.subarray(0, bytesRead) : buf];
-            }
-          }
-        } finally {
-          handle[kLocked] = false;
-          handle[kUnref]();
-          if (autoClose) {
-            await handle.close();
-          }
-        }
-      },
-    };
-
-    // If transforms provided, wrap with pull pipeline
-    if (transforms.length > 0) {
-      const pullArgs = [...transforms];
-      if (options) {
-        ArrayPrototypePush(pullArgs, options);
-      }
-      return newStreamsPull(source, ...pullArgs);
-    }
-    return source;
-  };
-
-  /**
-   * Return the file contents as an Iterable<Uint8Array[]> using synchronous
-   * reads. Optional transforms and options may be provided as trailing
-   * arguments, mirroring the Stream.pullSync() signature.
-   * @param {...(Function|object)} args - Optional transforms and/or options
-   * @returns {Iterable<Uint8Array[]>}
-   */
-  FileHandle.prototype.pullSync = function pullSync(...args) {
-    if (this[kFd] === kNone)
-      throw new ERR_INVALID_STATE('The FileHandle is closed');
-    if (this[kClosePromise])
-      throw new ERR_INVALID_STATE('The FileHandle is closing');
-    if (this[kLocked])
-      throw new ERR_INVALID_STATE('The FileHandle is locked');
-
-    lazyNewStreams();
-    const { transforms, options = kNullPrototo } = newStreamsParsePullArgs(args);
-
-    const {
-      autoClose = false,
-      chunkSize: readSize = kDefaultChunkSize,
-    } = options;
-    let {
-      start: pos = kNone,
-      limit: remaining = kNone,
-    } = options;
-
-    const handle = this;
-    const fd = this[kFd];
-
-    validateBoolean(autoClose, 'options.autoClose');
-
-    if (pos !== kNone) {
-      validateInteger(pos, 'options.start', 0);
-    }
-    if (remaining !== kNone) {
-      validateInteger(remaining, 'options.limit', 1);
-    }
-    if (readSize !== undefined) {
-      validateInteger(readSize, 'options.chunkSize', 1);
-    }
-
-    function cleanup() {
-      handle[kLocked] = false;
-      handle[kUnref]();
-      if (autoClose) {
-        handle[kCloseSync]();
-      }
-    }
-
-    const source = {
-      __proto__: null,
-      [SymbolIterator]() {
-        let started = false;
-        let done = false;
-        return {
-          __proto__: null,
-          next() {
-            if (done) {
-              return { done: true, value: undefined };
-            }
-            if (!started) {
-              // Lock lazily, on the first read, so that an iterable that is
-              // never consumed does not leave the handle locked forever.
-              lockForIteration(handle, fd);
-              handle[kRef]();
-              started = true;
-            }
-            if (remaining === 0) {
-              done = true;
-              cleanup();
-              return { done: true, value: undefined };
-            }
-            const toRead = remaining > 0 ?
-              MathMin(readSize, remaining) : readSize;
-            const buf = Buffer.allocUnsafe(toRead);
-            let bytesRead;
-            try {
-              bytesRead = binding.read(fd, buf, 0, toRead, pos) || 0;
-            } catch (err) {
-              done = true;
-              cleanup();
-              throw err;
-            }
-            if (bytesRead === 0) {
-              done = true;
-              cleanup();
-              return { done: true, value: undefined };
-            }
-            if (pos >= 0) pos += bytesRead;
-            if (remaining > 0) remaining -= bytesRead;
-            const chunk = bytesRead < toRead ?
-              buf.subarray(0, bytesRead) : buf;
-            return { done: false, value: [chunk] };
-          },
-          return() {
-            if (!done) {
-              done = true;
-              if (started) cleanup();
-            }
-            return { done: true, value: undefined };
-          },
-        };
-      },
-    };
-
-    if (transforms.length > 0) {
-      return newStreamsPullSync(source, ...transforms);
-    }
-    return source;
-  };
-
-  /**
-   * Return a new-streams Writer backed by this file handle.
-   * The writer uses direct binding.writeBuffer / binding.writeBuffers
-   * calls, bypassing the FileHandle.write() validation chain.
-   *
-   * Supports writev() for batch writes (single syscall per batch).
-   * Handles EAGAIN with retry (up to 5 attempts), matching WriteStream.
-   * @param {{
-   *   autoClose?: boolean;
-   *   start?: number;
-   * }} [options]
-   * @returns {{ write, writev, end, fail }}
-   */
-  FileHandle.prototype.writer = function writer(options = kNullPrototo) {
-    if (this[kFd] === kNone)
-      throw new ERR_INVALID_STATE('The FileHandle is closed');
-    if (this[kClosePromise])
-      throw new ERR_INVALID_STATE('The FileHandle is closing');
-    if (this[kLocked])
-      throw new ERR_INVALID_STATE('The FileHandle is locked');
-
-    lazyNewStreams();
-
-    validateObject(options, 'options');
-    const {
-      autoClose = false,
-      chunkSize: syncWriteThreshold = kDefaultChunkSize,
-    } = options;
-    let {
-      start: pos = kNone,
-      limit: bytesRemaining = kNone,
-    } = options;
-
-    const handle = this;
-    const fd = this[kFd];
-    let totalBytesWritten = 0;
-    let closed = false;
-    let closing = false;
-    let pendingEnd = null;
-    let endingCleanup = false;
-    let errored = false;
-    let error;
-    let asyncPending = 0;
-    let released = false;
-    const pendingWrites = new SafeSet();
-    // Async writes are issued one at a time, in call order. Without this,
-    // overlapping write() calls would race on the file position: when no
-    // `start` is given every write targets the fd's current (shared)
-    // position, and partial writes are completed in follow-up syscalls.
-    let writeQueue = PromiseResolve();
-
-    validateBoolean(autoClose, 'options.autoClose');
-
-    if (pos !== kNone) {
-      validateInteger(pos, 'options.start', 0);
-    }
-    if (bytesRemaining !== kNone) {
-      validateInteger(bytesRemaining, 'options.limit', 1);
-    }
-    if (syncWriteThreshold !== undefined) {
-      validateInteger(syncWriteThreshold, 'options.chunkSize', 1);
-    }
-
-    this[kLocked] = true;
-    handle[kRef]();
-
-    // Write a single buffer with EAGAIN retry (up to 5 retries).
-    async function writeAll(buf, offset, length, position, signal) {
-      let retries = 0;
-      while (length > 0) {
-        const bytesWritten = (await PromisePrototypeThen(
-          binding.writeBuffer(fd, buf, offset, length, position,
-                              kUsePromises),
-          undefined,
-          handleErrorFromBinding,
-        )) || 0;
-
-        signal?.throwIfAborted();
-
-        if (bytesWritten === 0) {
-          if (++retries > 5) {
-            throw new ERR_OPERATION_FAILED('write failed after retries');
-          }
-        } else {
-          retries = 0;
-        }
-
-        totalBytesWritten += bytesWritten;
-        offset += bytesWritten;
-        length -= bytesWritten;
-        if (position >= 0) position += bytesWritten;
-      }
-    }
-
-    // Writev with EAGAIN retry. On partial write, concatenates remaining
-    // buffers and falls back to writeAll (same approach as WriteStream).
-    async function writevAll(buffers, position, signal) {
-      let totalSize = 0;
-      for (let i = 0; i < buffers.length; i++) {
-        totalSize += buffers[i].byteLength;
-      }
-
-      let retries = 0;
-      while (totalSize > 0) {
-        const bytesWritten = (await PromisePrototypeThen(
-          binding.writeBuffers(fd, buffers, position, kUsePromises),
-          undefined,
-          handleErrorFromBinding,
-        )) || 0;
-
-        signal?.throwIfAborted();
-
-        if (bytesWritten === 0) {
-          if (++retries > 5) {
-            throw new ERR_OPERATION_FAILED('writev failed after retries');
-          }
-        } else {
-          retries = 0;
-        }
-
-        totalBytesWritten += bytesWritten;
-        totalSize -= bytesWritten;
-        if (position >= 0) position += bytesWritten;
-
-        if (totalSize > 0) {
-          // Partial write - concatenate remaining and use writeAll.
-          const remaining = Buffer.concat(buffers);
-          const wrote = bytesWritten;
-          await writeAll(remaining, wrote, remaining.length - wrote,
-                         position, signal);
-          return;
-        }
-      }
-    }
-
-    function releaseAfterFailure() {
-      if (!errored || asyncPending !== 0 || released) return;
-      released = true;
-      handle[kLocked] = false;
-      handle[kUnref]();
-      if (autoClose) {
-        handle[kCloseSync]();
-      }
-    }
-
-    function finishEnd() {
-      if (!closing || errored || asyncPending !== 0 || endingCleanup) return;
-      endingCleanup = true;
-      PromisePrototypeThen(cleanup(), () => {
-        endingCleanup = false;
-        if (errored) return;
-        closing = false;
-        closed = true;
-        pendingEnd.resolve(totalBytesWritten);
-        pendingEnd = null;
-      }, (error) => {
-        endingCleanup = false;
-        if (errored) return;
-        closing = false;
-        closed = true;
-        pendingEnd.reject(error);
-        pendingEnd = null;
-      });
-    }
-
-    function ignoreWriteQueueResult() {}
-
-    // Run `start` once every previously queued write has settled.
-    function enqueueWrite(start, signal) {
-      const operation = PromisePrototypeThen(writeQueue, () => {
-        // A failed writer must not touch the file again, and a write whose
-        // signal aborted while it was queued must not be started.
-        if (errored) throw error;
-        signal?.throwIfAborted();
-        return start();
-      });
-      writeQueue = PromisePrototypeThen(operation, ignoreWriteQueueResult,
-                                        ignoreWriteQueueResult);
-      return operation;
-    }
-
-    function trackOperation(operation) {
-      const { promise, resolve, reject } = PromiseWithResolvers();
-      const pending = { __proto__: null, reject };
-      pendingWrites.add(pending);
-      asyncPending++;
-      PromisePrototypeThen(operation, (value) => {
-        const active = pendingWrites.delete(pending);
-        asyncPending--;
-        releaseAfterFailure();
-        if (active) resolve(value);
-        finishEnd();
-      }, (error) => {
-        const active = pendingWrites.delete(pending);
-        asyncPending--;
-        releaseAfterFailure();
-        if (active) reject(error);
-        finishEnd();
-      });
-      return promise;
-    }
-
-    // Synchronous write with EAGAIN retry. Throws on I/O error.
-    // Used by writeSync for the full write, and by writevSync for
-    // completing a partial writev.
-    function writeSyncAll(buf, offset, length, position) {
-      let retries = 0;
-      while (length > 0) {
-        const ctx = {};
-        const bytesWritten = binding.writeBuffer(
-          fd, buf, offset, length, position, undefined, ctx) || 0;
-        if (ctx.errno !== undefined) {
-          handleSyncErrorFromBinding(ctx);
-        }
-        if (bytesWritten === 0) {
-          if (++retries > 5) {
-            throw new ERR_OPERATION_FAILED('write failed after retries');
-          }
-        } else {
-          retries = 0;
-        }
-        totalBytesWritten += bytesWritten;
-        offset += bytesWritten;
-        length -= bytesWritten;
-        if (position >= 0) position += bytesWritten;
-      }
-    }
-
-    async function cleanup() {
-      if (released) return;
-      released = true;
-      handle[kLocked] = false;
-      handle[kUnref]();
-      if (autoClose) {
-        await handle.close();
-      }
-    }
-
-    return {
-      __proto__: null,
-      write(chunk, options = kNullPrototo) {
-        chunk = newStreamsToWriterUint8Array(chunk);
-        const signal = newStreamsGetWriterSignal(options);
-        if (errored) {
-          return PromiseReject(error);
-        }
-        if (closed) {
-          return PromiseReject(
-            new ERR_INVALID_STATE.TypeError('The writer is closed'));
-        }
-        if (closing) {
-          return PromiseReject(
-            new ERR_INVALID_STATE.TypeError('The writer is closing'));
-        }
-        if (signal?.aborted) {
-          return PromiseReject(signal.reason);
-        }
-        if (bytesRemaining >= 0 && chunk.byteLength > bytesRemaining) {
-          return PromiseReject(
-            new ERR_OUT_OF_RANGE('write', `<= ${bytesRemaining} bytes`,
-                                 chunk.byteLength));
-        }
-        if (bytesRemaining > 0) bytesRemaining -= chunk.byteLength;
-        const position = pos;
-        if (pos >= 0) pos += chunk.byteLength;
-        return trackOperation(enqueueWrite(
-          () => writeAll(chunk, 0, chunk.byteLength, position, signal),
-          signal));
-      },
-
-      writev(chunks, options = kNullPrototo) {
-        chunks = newStreamsConvertChunks(chunks);
-        const signal = newStreamsGetWriterSignal(options);
-        if (errored) {
-          return PromiseReject(error);
-        }
-        if (closed) {
-          return PromiseReject(
-            new ERR_INVALID_STATE.TypeError('The writer is closed'));
-        }
-        if (closing) {
-          return PromiseReject(
-            new ERR_INVALID_STATE.TypeError('The writer is closing'));
-        }
-        if (signal?.aborted) {
-          return PromiseReject(signal.reason);
-        }
-        let totalSize = 0;
-        for (let i = 0; i < chunks.length; i++) {
-          totalSize += chunks[i].byteLength;
-        }
-        if (bytesRemaining >= 0 && totalSize > bytesRemaining) {
-          return PromiseReject(
-            new ERR_OUT_OF_RANGE('writev', `<= ${bytesRemaining} bytes`,
-                                 totalSize));
-        }
-        if (bytesRemaining > 0) bytesRemaining -= totalSize;
-        const position = pos;
-        if (pos >= 0) pos += totalSize;
-        return trackOperation(enqueueWrite(
-          () => writevAll(chunks, position, signal), signal));
-      },
-
-      writeSync(chunk) {
-        chunk = newStreamsToWriterUint8Array(chunk);
-        if (errored || closed || closing || asyncPending) return false;
-        const length = chunk.byteLength;
-        if (length > syncWriteThreshold) return false;
-        if (length === 0) return true;
-        if (bytesRemaining >= 0 && length > bytesRemaining) return false;
-        const position = pos;
-        // First attempt - if this fails with zero bytes written,
-        // return false so pipeTo can fall back to async write().
-        const ctx = {};
-        const bytesWritten = binding.writeBuffer(
-          fd, chunk, 0, length, position, undefined, ctx) || 0;
-        if (ctx.errno !== undefined) return false;
-        totalBytesWritten += bytesWritten;
-        if (position >= 0) {
-          pos = position + bytesWritten;
-        }
-        if (bytesWritten === length) {
-          if (bytesRemaining > 0) bytesRemaining -= length;
-          return true;
-        }
-        // Partial write - bytes are on disk. Must complete or throw.
-        // Cannot return false here because pipeTo would re-send the
-        // full chunk, causing duplicate data on disk.
-        writeSyncAll(chunk, bytesWritten, length - bytesWritten,
-                     position >= 0 ? position + bytesWritten : -1);
-        if (bytesRemaining > 0) bytesRemaining -= length;
-        return true;
-      },
-
-      writevSync(chunks) {
-        chunks = newStreamsConvertChunks(chunks);
-        if (errored || closed || closing || asyncPending) return false;
-        let totalSize = 0;
-        for (let i = 0; i < chunks.length; i++) {
-          totalSize += chunks[i].byteLength;
-        }
-        if (totalSize > syncWriteThreshold) return false;
-        if (totalSize === 0) return true;
-        if (bytesRemaining >= 0 && totalSize > bytesRemaining) return false;
-        const position = pos;
-        // writeBuffers throws on error (zero bytes written) - safe
-        // to catch and return false for async fallback.
-        let bytesWritten;
-        try {
-          bytesWritten = binding.writeBuffers(fd, chunks, position) || 0;
-        } catch {
-          return false;
-        }
-        totalBytesWritten += bytesWritten;
-        if (position >= 0) {
-          pos = position + bytesWritten;
-        }
-        if (bytesWritten === totalSize) {
-          if (bytesRemaining > 0) bytesRemaining -= totalSize;
-          return true;
-        }
-        // Partial writev - bytes are on disk. Must complete or throw.
-        const rest = Buffer.concat(chunks);
-        writeSyncAll(rest, bytesWritten,
-                     rest.byteLength - bytesWritten,
-                     position >= 0 ? position + bytesWritten : -1);
-        if (bytesRemaining > 0) bytesRemaining -= totalSize;
-        return true;
-      },
-
-      end(options = kNullPrototo) {
-        const signal = newStreamsGetWriterSignal(options);
-        if (errored) {
-          return PromiseReject(error);
-        }
-        if (closed) {
-          return PromiseResolve(totalBytesWritten);
-        }
-        if (closing) {
-          return pendingEnd.promise;
-        }
-        if (signal?.aborted) {
-          return PromiseReject(signal.reason);
-        }
-        closing = true;
-        pendingEnd = PromiseWithResolvers();
-        finishEnd();
-        return pendingEnd.promise;
-      },
-
-      endSync() {
-        if (errored) return -1;
-        if (closed) return totalBytesWritten;
-        if (closing) return -1;
-        if (asyncPending) return -1;
-        closed = true;
-        released = true;
-        handle[kLocked] = false;
-        handle[kUnref]();
-        if (autoClose) {
-          handle[kCloseSync]();
-        }
-        return totalBytesWritten;
-      },
-
-      fail(reason) {
-        if (closed || errored) return;
-        errored = true;
-        error = reason;
-        closing = false;
-        closed = true;
-        pendingEnd?.reject(reason);
-        pendingEnd = null;
-        for (const pending of pendingWrites) {
-          pending.reject(reason);
-        }
-        pendingWrites.clear();
-        releaseAfterFailure();
-      },
-
-      [SymbolAsyncDispose]() {
-        if (closing) {
-          return pendingEnd?.promise ?? PromiseResolve();
-        }
-        if (!closed && !errored) {
-          this.fail();
-        }
-        return PromiseResolve();
-      },
-
-      [SymbolDispose]() {
-        this.fail();
-      },
-    };
-  };
-}
 
 async function handleFdClose(fileOpPromise, closeFunc) {
   return PromisePrototypeThen(
@@ -1324,7 +624,7 @@ async function readFileHandleWithUserBuffer(filehandle, options, size) {
 async function readFileHandle(filehandle, options, knownRegularFileSize) {
   const signal = options?.signal;
   const encoding = options?.encoding;
-  const decoder = encoding && new StringDecoder(encoding);
+  const decoder = encoding && new (lazyLoadStringDecoder())(encoding);
 
   checkAborted(signal);
 
@@ -1831,7 +1131,7 @@ async function symlink(target, path, type) {
   validateOneOf(type, 'type', ['dir', 'file', 'junction', null, undefined]);
   if (isWindows && type == null) {
     try {
-      const absoluteTarget = pathModule.resolve(`${path}`, '..', `${target}`);
+      const absoluteTarget = lazyLoadPath().resolve(`${path}`, '..', `${target}`);
       type = (await stat(absoluteTarget)).isDirectory() ? 'dir' : 'file';
     } catch {
       // Default to 'file' if path is invalid or file does not exist
@@ -1890,7 +1190,7 @@ async function lstat(path, options = { __proto__: null, bigint: false }) {
   path = getValidatedPath(path);
   if (permission.isEnabled() && !permission.has('fs.read', path) &&
       !permission.isAuditMode()) {
-    const resource = pathModule.toNamespacedPath(BufferIsBuffer(path) ? BufferToString(path) : path);
+    const resource = lazyLoadPath().toNamespacedPath(BufferIsBuffer(path) ? BufferToString(path) : path);
     throw new ERR_ACCESS_DENIED('Access to this API has been restricted', 'FileSystemRead', resource);
   }
   const result = await raceWithSignal(
@@ -2157,7 +1457,7 @@ async function mkdtempDisposable(prefix, options) {
     handleErrorFromBinding,
   );
   // Stash the full path in case of process.chdir()
-  const fullPath = pathModule.resolve(cwd, path);
+  const fullPath = lazyLoadPath().resolve(cwd, path);
 
   const remove = async () => {
     const rmrf = lazyRimRaf();
@@ -2254,6 +1554,7 @@ function writeFileInOneRoundTrip(path, flagsNumber, mode, data) {
 }
 
 function isCustomIterable(obj) {
+  const { isIterable } = require('node:thinpack/internal/streams/utils');
   return isIterable(obj) && !isArrayBufferView(obj) && typeof obj !== 'string';
 }
 
@@ -2349,14 +1650,14 @@ async function* _watch(filename, options = kEmptyObject) {
     // As of November 2022, libuv does not support recursive file watch on all platforms,
     // e.g. Linux due to the limitations of inotify.
     if (options.recursive && !isMacOS && !isWindows) {
-      const watcher = new nonNativeWatcher.FSWatcher(options);
-      watcher[kFSWatchStart](filename);
+      const watcher = new (lazyLoadNonNativeWatcher().FSWatcher)(options);
+      watcher[lazyLoadWatchers().kFSWatchStart](filename);
       yield* watcher;
       return;
     }
   }
 
-  yield* watch(filename, options);
+  yield* lazyLoadWatchers().watch(filename, options);
 }
 
 const lazyGlob = getLazy(() => require('node:thinpack/internal/fs/glob').Glob);

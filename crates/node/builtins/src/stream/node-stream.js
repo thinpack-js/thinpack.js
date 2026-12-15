@@ -35,23 +35,11 @@ const {
 } = require('node:thinpack/internal/util');
 
 const {
-  streamReturningOperators,
-  promiseReturningOperators,
-} = require('node:thinpack/internal/streams/operators');
-
-const {
   codes: {
     ERR_ILLEGAL_CONSTRUCTOR,
   },
 } = require('node:thinpack/internal/errors');
-const compose = require('node:thinpack/internal/streams/compose');
 const { setDefaultHighWaterMark, getDefaultHighWaterMark } = require('node:thinpack/internal/streams/state');
-const { pipeline } = require('node:thinpack/internal/streams/pipeline');
-const { destroyer } = require('node:thinpack/internal/streams/destroy');
-const { eos } = require('node:thinpack/internal/streams/end-of-stream');
-const internalBuffer = require('node:thinpack/internal/buffer');
-
-const promises = require('stream/promises');
 const utils = require('node:thinpack/internal/streams/utils');
 const { isArrayBufferView, isUint8Array } = require('node:thinpack/internal/util/types');
 
@@ -63,58 +51,148 @@ Stream.isErrored = utils.isErrored;
 Stream.isReadable = utils.isReadable;
 Stream.isWritable = utils.isWritable;
 
-Stream.Readable = require('node:thinpack/internal/streams/readable');
-const streamKeys = ObjectKeys(streamReturningOperators);
-for (let i = 0; i < streamKeys.length; i++) {
-  const key = streamKeys[i];
-  const op = streamReturningOperators[key];
-  function fn(...args) {
-    if (new.target) {
-      throw new ERR_ILLEGAL_CONSTRUCTOR();
-    }
-    return Stream.Readable.from(ReflectApply(op, this, args));
-  }
-  ObjectDefineProperty(fn, 'name', { __proto__: null, value: op.name });
-  ObjectDefineProperty(fn, 'length', { __proto__: null, value: op.length });
-  ObjectDefineProperty(Stream.Readable.prototype, key, {
-    __proto__: null,
-    value: fn,
-    enumerable: false,
-    configurable: true,
-    writable: true,
-  });
+let promises;
+function lazyLoadPromises() {
+  return promises ??= require('stream/promises');
 }
-const promiseKeys = ObjectKeys(promiseReturningOperators);
-for (let i = 0; i < promiseKeys.length; i++) {
-  const key = promiseKeys[i];
-  const op = promiseReturningOperators[key];
-  function fn(...args) {
-    if (new.target) {
-      throw new ERR_ILLEGAL_CONSTRUCTOR();
-    }
-    return ReflectApply(op, this, args);
-  }
-  ObjectDefineProperty(fn, 'name', { __proto__: null, value: op.name });
-  ObjectDefineProperty(fn, 'length', { __proto__: null, value: op.length });
-  ObjectDefineProperty(Stream.Readable.prototype, key, {
+
+const defineLazyStreamValue = (name, load) => {
+  ObjectDefineProperty(Stream, name, {
     __proto__: null,
-    value: fn,
-    enumerable: false,
     configurable: true,
-    writable: true,
+    enumerable: true,
+    get() {
+      const value = load();
+      ObjectDefineProperty(Stream, name, {
+        __proto__: null,
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+      return value;
+    },
+    set(value) {
+      ObjectDefineProperty(Stream, name, {
+        __proto__: null,
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    },
   });
+};
+
+const defineLazyCustomPromisified = (fn, property) => {
+  ObjectDefineProperty(fn, customPromisify, {
+    __proto__: null,
+    enumerable: true,
+    get() {
+      return lazyLoadPromises()[property];
+    },
+  });
+};
+
+const operatorNames = [
+  'drop', 'filter', 'flatMap', 'map', 'take',
+  'every', 'forEach', 'reduce', 'toArray', 'some', 'find',
+];
+let operatorsInstalled = false;
+function installOperators(Readable) {
+  if (operatorsInstalled) return;
+  operatorsInstalled = true;
+  const {
+    streamReturningOperators,
+    promiseReturningOperators,
+  } = require('node:thinpack/internal/streams/operators');
+  const streamKeys = ObjectKeys(streamReturningOperators);
+  for (let i = 0; i < streamKeys.length; i++) {
+    const key = streamKeys[i];
+    const op = streamReturningOperators[key];
+    function fn(...args) {
+      if (new.target) {
+        throw new ERR_ILLEGAL_CONSTRUCTOR();
+      }
+      return Readable.from(ReflectApply(op, this, args));
+    }
+    ObjectDefineProperty(fn, 'name', { __proto__: null, value: op.name });
+    ObjectDefineProperty(fn, 'length', { __proto__: null, value: op.length });
+    ObjectDefineProperty(Readable.prototype, key, {
+      __proto__: null,
+      value: fn,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  const promiseKeys = ObjectKeys(promiseReturningOperators);
+  for (let i = 0; i < promiseKeys.length; i++) {
+    const key = promiseKeys[i];
+    const op = promiseReturningOperators[key];
+    function fn(...args) {
+      if (new.target) {
+        throw new ERR_ILLEGAL_CONSTRUCTOR();
+      }
+      return ReflectApply(op, this, args);
+    }
+    ObjectDefineProperty(fn, 'name', { __proto__: null, value: op.name });
+    ObjectDefineProperty(fn, 'length', { __proto__: null, value: op.length });
+    ObjectDefineProperty(Readable.prototype, key, {
+      __proto__: null,
+      value: fn,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
 }
-Stream.Writable = require('node:thinpack/internal/streams/writable');
-Stream.Duplex = require('node:thinpack/internal/streams/duplex');
-Stream.Transform = require('node:thinpack/internal/streams/transform');
-Stream.PassThrough = require('node:thinpack/internal/streams/passthrough');
-Stream.duplexPair = require('node:thinpack/internal/streams/duplexpair');
-Stream.pipeline = pipeline;
-const { addAbortSignal } = require('node:thinpack/internal/streams/add-abort-signal');
-Stream.addAbortSignal = addAbortSignal;
-Stream.finished = eos;
-Stream.destroy = destroyer;
-Stream.compose = compose;
+function installOperatorGetters(Readable) {
+  for (let i = 0; i < operatorNames.length; i++) {
+    const key = operatorNames[i];
+    ObjectDefineProperty(Readable.prototype, key, {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      get() {
+        installOperators(Readable);
+        return Readable.prototype[key];
+      },
+      set(value) {
+        ObjectDefineProperty(Readable.prototype, key, {
+          __proto__: null,
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      },
+    });
+  }
+}
+defineLazyStreamValue('Readable', () => {
+  const Readable = require('node:thinpack/internal/streams/readable');
+  installOperatorGetters(Readable);
+  return Readable;
+});
+defineLazyStreamValue('Writable', () => require('node:thinpack/internal/streams/writable'));
+defineLazyStreamValue('Duplex', () => require('node:thinpack/internal/streams/duplex'));
+defineLazyStreamValue('Transform', () => require('node:thinpack/internal/streams/transform'));
+defineLazyStreamValue('PassThrough', () => require('node:thinpack/internal/streams/passthrough'));
+defineLazyStreamValue('duplexPair', () => require('node:thinpack/internal/streams/duplexpair'));
+defineLazyStreamValue('pipeline', () => {
+  const { pipeline } = require('node:thinpack/internal/streams/pipeline');
+  defineLazyCustomPromisified(pipeline, 'pipeline');
+  return pipeline;
+});
+defineLazyStreamValue('addAbortSignal', () => require('node:thinpack/internal/streams/add-abort-signal').addAbortSignal);
+defineLazyStreamValue('finished', () => {
+  const { eos } = require('node:thinpack/internal/streams/end-of-stream');
+  defineLazyCustomPromisified(eos, 'finished');
+  return eos;
+});
+defineLazyStreamValue('destroy', () => require('node:thinpack/internal/streams/destroy').destroyer);
+defineLazyStreamValue('compose', () => require('node:thinpack/internal/streams/compose'));
 Stream.setDefaultHighWaterMark = setDefaultHighWaterMark;
 Stream.getDefaultHighWaterMark = getDefaultHighWaterMark;
 
@@ -123,23 +201,7 @@ ObjectDefineProperty(Stream, 'promises', {
   configurable: true,
   enumerable: true,
   get() {
-    return promises;
-  },
-});
-
-ObjectDefineProperty(pipeline, customPromisify, {
-  __proto__: null,
-  enumerable: true,
-  get() {
-    return promises.pipeline;
-  },
-});
-
-ObjectDefineProperty(eos, customPromisify, {
-  __proto__: null,
-  enumerable: true,
-  get() {
-    return promises.finished;
+    return lazyLoadPromises();
   },
 });
 
@@ -149,7 +211,22 @@ Stream.Stream = Stream;
 Stream._isArrayBufferView = isArrayBufferView;
 Stream._isUint8Array = isUint8Array;
 Stream._uint8ArrayToBuffer = function _uint8ArrayToBuffer(chunk) {
-  return new internalBuffer.FastBuffer(chunk.buffer,
-                                       chunk.byteOffset,
-                                       chunk.byteLength);
+  const { FastBuffer } = require('node:thinpack/internal/buffer');
+  return new FastBuffer(chunk.buffer,
+                        chunk.byteOffset,
+                        chunk.byteLength);
 };
+
+globalThis.__thinpack_declare_builtin_exports__('node:stream', [
+  'Readable',
+  'Writable',
+  'Duplex',
+  'Transform',
+  'PassThrough',
+  'duplexPair',
+  'pipeline',
+  'addAbortSignal',
+  'finished',
+  'destroy',
+  'compose',
+]);

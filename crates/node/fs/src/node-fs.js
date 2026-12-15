@@ -67,7 +67,6 @@ const {
   O_SYMLINK,
 } = constants;
 
-const pathModule = require('path');
 const { isArrayBufferView } = require('node:thinpack/internal/util/types');
 
 const binding = require('node:thinpack/internal/binding/fs');
@@ -118,6 +117,7 @@ const {
   getValidatedFd,
   getValidatedPath,
   handleErrorFromBinding,
+  lazyLoadPath,
   preprocessSymlinkDestination,
   Stats,
   getReadFileBuffer,
@@ -2304,7 +2304,7 @@ function symlink(target, path, type, callback) {
       // if it is a directory. Ignore resolve error to keep symlink
       // errors consistent between platforms if invalid path is
       // provided.
-      absoluteTarget = pathModule.resolve(path, '..', target);
+      absoluteTarget = lazyLoadPath().resolve(path, '..', target);
     } catch {
       // Continue regardless of error.
     }
@@ -2353,7 +2353,7 @@ function symlinkSync(target, path, type) {
   }
   validateOneOf(type, 'type', ['dir', 'file', 'junction', null, undefined]);
   if (isWindows && type == null) {
-    const absoluteTarget = pathModule.resolve(`${path}`, '..', `${target}`);
+    const absoluteTarget = lazyLoadPath().resolve(`${path}`, '..', `${target}`);
     if (statSync(absoluteTarget, { throwIfNoEntry: false })?.isDirectory()) {
       type = 'dir';
     }
@@ -3238,7 +3238,7 @@ function watchFile(filename, options, listener) {
     if (result !== undefined) return result;
   }
   filename = getValidatedPath(filename);
-  filename = pathModule.resolve(filename);
+  filename = lazyLoadPath().resolve(filename);
   let stat;
 
   if (options === null || typeof options !== 'object') {
@@ -3284,7 +3284,7 @@ function unwatchFile(filename, listener) {
     if (h.unwatchFile(filename, listener)) return;
   }
   filename = getValidatedPath(filename);
-  filename = pathModule.resolve(filename);
+  filename = lazyLoadPath().resolve(filename);
   const stat = statWatchers.get(filename);
 
   if (stat === undefined) return;
@@ -3381,7 +3381,7 @@ function realpathSync(p, options) {
     p += '';
   }
   validatePath(p);
-  p = pathModule.resolve(p);
+  p = lazyLoadPath().resolve(p);
 
   // Check the resolved input path up front so that the lstat walk below cannot
   // be used to probe the existence of paths outside the granted set.
@@ -3495,14 +3495,14 @@ function realpathSync(p, options) {
           isFileType(targetStats, S_IFSOCK);
         linkTarget = binding.readlink(base, undefined);
       }
-      resolvedLink = pathModule.resolve(previous, linkTarget);
+      resolvedLink = lazyLoadPath().resolve(previous, linkTarget);
 
       cache?.set(base, resolvedLink);
       if (!isWindows) seenLinks.set(id, linkTarget);
     }
 
     // Resolve the link, then start over
-    p = pathModule.resolve(resolvedLink, StringPrototypeSlice(p, pos));
+    p = lazyLoadPath().resolve(resolvedLink, StringPrototypeSlice(p, pos));
 
     // Skip over roots
     current = base = splitRoot(p);
@@ -3571,7 +3571,7 @@ function realpath(p, options, callback) {
     p += '';
   }
   validatePath(p);
-  p = pathModule.resolve(p);
+  p = lazyLoadPath().resolve(p);
 
   const seenLinks = new SafeMap();
   const knownHard = new SafeSet();
@@ -3673,12 +3673,12 @@ function realpath(p, options, callback) {
   function gotTarget(err, target) {
     if (err) return callback(err);
 
-    gotResolvedLink(pathModule.resolve(previous, target));
+    gotResolvedLink(lazyLoadPath().resolve(previous, target));
   }
 
   function gotResolvedLink(resolvedLink) {
     // Resolve the link, then start over
-    p = pathModule.resolve(resolvedLink, StringPrototypeSlice(p, pos));
+    p = lazyLoadPath().resolve(resolvedLink, StringPrototypeSlice(p, pos));
     current = base = splitRoot(p);
     pos = current.length;
 
@@ -3779,7 +3779,7 @@ function mkdtempDisposableSync(prefix, options) {
 
   const path = binding.mkdtemp(prefix, options.encoding);
   // Stash the full path in case of process.chdir()
-  const fullPath = pathModule.resolve(process.cwd(), path);
+  const fullPath = lazyLoadPath().resolve(process.cwd(), path);
 
   const remove = () => {
     binding.rmSync(fullPath, 0 /* maxRetries */, true /* recursive */, 100 /* retryDelay */);
