@@ -37,8 +37,27 @@ The probe exercises the following seams together:
 - Thinpack's pack format, VFS, resolver, CommonJS/ESM loading, `node:fs` JavaScript
   bindings and built-in source compression, using trimmed support copies of the
   `thinpack-*` crates that pull in no `deno_core`, `v8`, `v8x` or `serde_v8`.
+  In-repo integration tests build in-memory pack/VFS fixtures and load them through
+  `PackageModules` in a real rquickjs `Runtime`/`Context`, covering ESM static
+  imports/exports, `import.meta.url`, CJS facades, top-level await completion and
+  rejection, CommonJS require cache/cycles/built-ins/missing-module errors, dynamic
+  import, synchronous `require(esm)` and `require.resolve` (including
+  `ERR_REQUIRE_ASYNC_MODULE` for still-pending top-level await). `PackageModules`
+  now installs the `op_require_esm`, `op_require_resolve` and `op_module_file_url`
+  hooks that `commonjs.js` already called.
+- Timers, immediates, `nextTick`/microtask ordering, lifecycle and process events,
+  tested against the existing primordials/infra/task-queue/timer/immediate/process
+  bootstrap with the Tokio reactor and the probe event loop: `nextTick` before
+  microtasks, timer args/clear/interval/ref/reref, immediate batches/clear/unref,
+  `lifecycle.mjs` `beforeExit`/timer/`nextTick`/unref/`exitCode`/`exit` flows, process
+  listener management, and unhandled-rejection fatal vs listener-handled paths.
+  Clearing an interval from its own callback no longer reinserts the destroyed timer.
 - `fs.stat`/`lstat` sync and async ops, host file writes, `crypto` hashes, `os`
-  interfaces, child processes, WHATWG URL and UTF-8/hex binding helpers.
+  interfaces, child processes, WHATWG URL and UTF-8/hex binding helpers. A compact
+  integration test exercises virtual `node:fs` sync/async reads, stats, missing and
+  read-only errors, UTF-8/hex Buffer helpers, `node:crypto` sha256/sha1/md5 hashes,
+  `node:os`, and `node:url` (WHATWG URL/URLSearchParams, `pathToFileURL`,
+  `fileURLToPath`, `domainToASCII`).
 - Node 26.13.1 acceptance checks for timers, immediates, lifecycle/top-level await,
   event ordering, rejections, stat, prettier, terser, semver and js-yaml CLI behavior.
   Those checks used release fixtures and a bwrap sandbox; they are recorded in the
@@ -52,8 +71,9 @@ From `experiments/rquickjs-op-driver`:
 cargo test --offline
 ```
 
-Expected: 128 tests pass — the probe's 82 harness tests (`arena`, `op_driver`, `os`,
-`web_timeout`, `builtin_sources`, `op2_tests`), the 45 support-crate tests, and the
+Expected: 143 tests pass — the probe's 97 harness tests (`arena`, `op_driver`, `os`,
+`web_timeout`, `builtin_sources`, `op2_tests`, plus 15 integration tests in
+`module_tests`, `timer_tests` and `node_api_tests`), the 45 support-crate tests, and the
 `op2-compile-fail-tests` target (1 test building 5 UI cases).
 The 17 `op2_tests` tests cover sync scalar/string/Cow/Option/`Result`/BigInt/buffer
 behavior (including optional BigInt forms, `bytes::Bytes`/`BytesMut`, `ArrayBuffer`/
@@ -171,6 +191,19 @@ binaries and npm application fixtures are external artifacts.
   messaging/transferables, shared memory/Atomics, worker lifecycle management or
   shared module/global state, and complete Node event-loop phases and complete
   `node:fs` public APIs are still not implemented.
+- Module-loading limits: JSON imports are intentionally rejected by the probe loader;
+  `require.resolve` with `options.paths` and `require.resolve.paths` are not wired
+  because `op_module_lookup_paths`/`op_require_resolve_paths` are not installed, and
+  custom `require.extensions` hooks/`Module._compile` are not covered. Synchronous
+  `require(esm)` runs QuickJS jobs to settle the module: an ESM whose top-level await
+  settles within microtasks can resolve, while a still-pending evaluation throws
+  `ERR_REQUIRE_ASYNC_MODULE`.
+- Node-like API limits: `public_fs` installs the UTF-8/hex binding helpers
+  (`op_binding_utf8_length`/`write`/`slice`, `op_binding_hex_slice`) used by the
+  covered paths, but the ASCII, base64, latin1/ucs2, hex-decode, compare, indexOf and
+  swap ops expected by `node:thinpack/internal/binding/buffer` are not installed, so
+  Buffer coverage is limited to UTF-8/hex/byteLength/subarray/concat paths; packed
+  virtual files are read-only and virtual directory writes/mutations return `EROFS`.
 - This directory is an isolated Cargo workspace and is excluded from the root
   workspace's lint and test gates.
 

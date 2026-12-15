@@ -312,7 +312,7 @@
         reportException(e);
       } finally {
         if (
-          timer._repeat && timer._idleTimeout !== -1 &&
+          timer._repeat && timer._idleTimeout !== -1 && !timer._destroyed &&
           !timer._idlePrev && !timer._idleNext
         ) {
           timer._idleTimeout = timer._repeat;

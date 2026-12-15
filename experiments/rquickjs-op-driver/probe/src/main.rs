@@ -90,7 +90,15 @@ macro_rules! extension {
 }
 
 #[cfg(test)]
+mod module_tests;
+#[cfg(test)]
+mod node_api_tests;
+#[cfg(test)]
 mod op2_tests;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod timer_tests;
 
 mod child;
 

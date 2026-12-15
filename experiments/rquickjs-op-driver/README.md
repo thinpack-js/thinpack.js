@@ -73,12 +73,21 @@ The probe composes the slices built during the experiment:
 7. Compile-fail UI tests (`probe/compile_fail`, using `trybuild`) covering the
    custom lowering diagnostics for fake async, generic async ops, unsupported
    arguments, nested `Result` returns and too many visible arguments.
-8. CJS/ESM module loading over Thinpack's pack, resolver, VFS and CommonJS cache.
+8. CJS/ESM module loading over Thinpack's pack, resolver, VFS and CommonJS cache,
+   including in-memory pack/VFS integration tests through `PackageModules` in a real
+   rquickjs `Runtime`/`Context`: ESM static imports/exports, `import.meta.url` and
+   CJS facades, top-level await completion through a timer and rejection propagation,
+   CommonJS `require` cache/cycles/built-ins/missing-module errors, dynamic import,
+   synchronous `require(esm)` with async-module rejection, and `require.resolve`.
 9. Timers, immediates, `nextTick`/microtask ordering, top-level-await lifetime,
-   `beforeExit`/`exit`, unref/reref and unhandled-rejection behavior.
+   `beforeExit`/`exit`, unref/reref and unhandled-rejection behavior, with integration
+   tests driving the existing primordials/infra/task-queue/timer/immediate/process
+   bootstrap and the Tokio reactor through the probe event loop.
 10. Public Node-compatible slices: `node:fs` script bindings and VFS, `stat`/`lstat`,
     file writes, `crypto` hashes, `os`, child processes, `url`, Buffer helpers and
-    compressed built-in sources.
+    compressed built-in sources, with an integration test covering virtual `node:fs`
+    sync/async reads, stats and read-only errors, UTF-8/hex Buffer helpers, `node:crypto`
+    hashes, `node:os`, and WHATWG `node:url` over packed VFS fixtures.
 
 The earlier standalone probes that led to this crate remain historical sandbox work;
 this PR tracks the consolidated current state and its next steps.
@@ -92,12 +101,14 @@ cd experiments/rquickjs-op-driver
 cargo test --offline
 ```
 
-The isolated workspace tests pass: 128 tests in total — 82 probe harness tests
-(including 17 runtime `op2` tests), 45 tests in the trimmed support crates, and 1
-compile-fail harness test in `probe/compile_fail` that builds 5 UI failure cases
-(`trybuild` also runs in the isolated workspace). Node 26.13.1 acceptance comparisons
-for the integrated slices were run in the original sandbox on Linux x64; their
-release binaries and npm fixtures are external artifacts and are not committed here.
+The isolated workspace tests pass: 143 tests in total — 97 probe harness tests
+(including 17 runtime `op2` tests and 15 integration tests: 6 module-loading, 8
+timers/task-queue/lifecycle/process-event, and 1 Node-like API slice test), 45 tests in
+the trimmed support crates, and 1 compile-fail harness test in `probe/compile_fail` that
+builds 5 UI failure cases (`trybuild` also runs in the isolated workspace). Node 26.13.1
+acceptance comparisons for the integrated slices were run in the original sandbox on
+Linux x64; their release binaries and npm fixtures are external artifacts and are not
+committed here.
 See `probe/README.md` for the recorded scope and known limits.
 
 ## Next work
