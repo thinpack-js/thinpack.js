@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use object::Object;
 use object::read::macho::MachOFile64;
 use object::read::pe::PeFile64;
+use object::{Object, ObjectSymbol, SymbolFlags};
 
 pub(crate) fn capture() -> Option<ExitCode> {
     let driver = env::var_os("THINPACK_KIT_CAPTURE")?;
@@ -31,30 +32,17 @@ pub(crate) fn capture() -> Option<ExitCode> {
 pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
     let executable = MachOFile64::<object::LittleEndian, _>::parse(bytes.as_slice())?;
-    let imports = executable
-        .imports()?
-        .map(|import| {
-            let import = import?;
-            Ok::<_, Box<dyn std::error::Error>>((
-                std::str::from_utf8(import.library())?.to_owned(),
-                std::str::from_utf8(
-                    import
-                        .name()
-                        .name()
-                        .ok_or("Mach-O imports identified only by ordinal are unsupported")?,
-                )?
-                .to_owned(),
-            ))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let endian = executable.endian();
     let mut libraries = Vec::new();
+    // Library ordinals are 1-based, and index 0 means no library.
+    let mut library_names: Vec<&[u8]> = vec![&[]];
     let mut commands = executable.macho_load_commands()?;
     while let Some(command) = commands.next()? {
         let Some(dylib) = command.dylib()? else {
             continue;
         };
-        let name = std::str::from_utf8(command.string(endian, dylib.dylib.name)?)?;
+        let name_bytes = command.string(endian, dylib.dylib.name)?;
+        let name = std::str::from_utf8(name_bytes)?;
         let flags = command.dylib_use_flags(endian, dylib)?.unwrap_or_default();
         if flags.without(object::macho::DYLIB_USE_WEAK_LINK)
             != object::macho::DylibUseFlags::default()
@@ -71,12 +59,54 @@ pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error
             }
         };
         libraries.push((
-            name,
+            name.to_owned(),
             dylib.dylib.current_version.get(endian).0,
             dylib.dylib.compatibility_version.get(endian).0,
             weak,
         ));
+        library_names.push(name_bytes);
     }
+    // object 0.41 reads imports from dyld bind info, where weak lookup bindings have no
+    // dylib ordinal. Recover their library from the symbol table's n_desc ordinal.
+    let mut symbol_libraries: HashMap<Vec<u8>, &[u8]> = HashMap::new();
+    for symbol in executable.symbols().filter(ObjectSymbol::is_undefined) {
+        let SymbolFlags::MachO { n_desc, .. } = symbol.flags() else {
+            continue;
+        };
+        let Some(index) = n_desc.library().index() else {
+            continue;
+        };
+        let Some(library) = library_names.get(usize::from(index)).copied() else {
+            continue;
+        };
+        if !library.is_empty() {
+            symbol_libraries.insert(symbol.name_bytes()?.to_vec(), library);
+        }
+    }
+    let imports = executable
+        .imports()?
+        .map(|import| {
+            let import = import?;
+            let import_name = import.name();
+            let name = import_name
+                .name()
+                .ok_or("Mach-O imports identified only by ordinal are unsupported")?;
+            let library = if import.library().is_empty() {
+                *symbol_libraries.get(name).ok_or_else(|| {
+                    format!(
+                        "Mach-O import {} has no library ordinal",
+                        String::from_utf8_lossy(name)
+                    )
+                })?
+            } else {
+                import.library()
+            };
+            Ok::<_, Box<dyn std::error::Error>>((
+                std::str::from_utf8(library)?.to_owned(),
+                std::str::from_utf8(name)?.to_owned(),
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     println!("{}", serde_json::to_string(&(libraries, imports))?);
     Ok(())
 }
