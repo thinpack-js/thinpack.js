@@ -7,14 +7,17 @@
 //! `deno_core`, V8 or `v8x`.
 
 mod backend;
+mod dispatch;
 mod extension;
 mod runtime;
+mod state;
 mod value;
 
 #[cfg(test)]
 mod tests;
 
 pub use backend::{CoreError, EngineBackend};
+pub use dispatch::{DispatchError, InstalledOp, OpDispatcher};
 pub use extension::{Extension, OpDecl, OpFuture, OpMode};
 pub use runtime::{LoopExit, OpOutcome, RuntimeCore, Turn};
 pub use value::{OpError, OpId, OpValue, PromiseId};

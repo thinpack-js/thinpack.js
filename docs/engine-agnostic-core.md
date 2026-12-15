@@ -128,38 +128,68 @@ that turns the first seam into compile-tested Rust without touching production c
 
 - engine-neutral `OpId`/`PromiseId`, `OpValue`/`OpError`, `Extension`/`OpDecl` metadata
   (`Sync`, `Async`, `Lazy`) and atomic extension op registration;
-- an operation-centric `EngineBackend` trait with associated `Runtime`/`Error` types
-  and `create_runtime`, `eval_script`, `resolve_promise`, `reject_promise` and
-  `drain_jobs` operations;
+- an operation-centric `EngineBackend` trait with associated `Runtime`/`Error` types,
+  `install_op`, `create_runtime`, `eval_script`, `resolve_promise`, `reject_promise` and
+  `drain_jobs`;
+- a cloneable `OpDispatcher` and `InstalledOp` binding (`id`, `name`, `mode`,
+  dispatcher) shared through core state. Dispatch from a JS callback never re-enters the
+  backend: sync results return directly, eager async settlements are queued in the core
+  and flushed through `resolve_promise`/`reject_promise` after `invoke`, `evaluate`,
+  `turn`/drain and settlement calls return;
 - a `RuntimeCore<B>` that owns the backend state, registered ops and pending op
   futures, tracks promise ref/unref state, and provides Tokio-driven `turn` /
   `run_until_idle` plus exit requests;
-- a `#[cfg(test)]` `MockBackend` recording evaluations, promise resolutions,
-  rejections and job drains.
+- a `#[cfg(test)]` `MockBackend` recording installations, evaluations, callback
+  dispatches, promise resolutions, rejections and job drains.
 
-Running `cargo test` in `experiments/engine-core/` compiles the crate and passes seven
-unit tests covering extension registration (including duplicate rejection), sync ops,
-eager versus lazy async dispatch, real Tokio sleep/yield futures, promise resolution and
-error rejection, backend error propagation, draining idle jobs, promise ref/unref
-termination and exit requests.
+[`experiments/engine-core-rquickjs/`](../experiments/engine-core-rquickjs/) implements
+the seam with native `rquickjs = "=0.15.0"`:
+
+- `RQuickJsBackend` owns an `rquickjs::Runtime` and `Context`, bootstraps
+  `globalThis.Deno = { core: { ops: {} } }` plus hidden promise-stub helpers keyed by
+  `PromiseId`, and exposes installed ops under `Deno.core.ops.<name>`.
+- Sync JS calls convert `undefined`/boolean/number/string/`Uint8Array` arguments to
+  `OpValue` and convert `Void`/`Bool`/`Number`/`Text`/`Bytes` results back (`Bytes` is a
+  `Uint8Array`). Other argument shapes (including `null`, objects and other typed
+  arrays) throw a `TypeError`; `OpValue::Error` throws a JS error preserving the
+  class/name and message. Async and lazy calls return real JS Promises whose stubs are
+  resolved or rejected when the core flushes later settlements.
+- `eval_script` converts script results to `OpValue` and reports script, op and queued
+  job exceptions as structured `JsException` values with name/message/stack through
+  `RQuickJsError`. `drain_jobs` drains rquickjs jobs and reports `1` when jobs were
+  pending before draining (`0` otherwise) so `Turn::Work` remains accurate. Stored JS
+  callbacks take `Ctx` as a parameter instead of capturing it, avoiding a
+  context/function reference cycle at runtime teardown.
+
+Validation: `cargo test` in `experiments/engine-core/` passes 9 tests (the 7 original
+core tests plus op installation, JS-style callback dispatch and queued eager settlement
+flushes after `evaluate` and job drain). `cargo test` in
+`experiments/engine-core-rquickjs/` passes 7 tests covering sync conversions and thrown
+errors, async/lazy Promise settlement through Tokio futures with `.then` chaining,
+rejection name/message preservation, script/sync/job exception reporting, microtask and
+Promise ordering with idle termination, promise ref/unref behavior and exit requests.
+Both passed on Linux with rquickjs 0.15.0; modules, timers/immediates and the shared
+fixture suite are not covered yet.
 
 Follow-ups discovered while building the slice:
 
-- Backend-triggered callbacks are still missing: `eval_script` and `drain_jobs` cannot
-  invoke registered ops or call back into the core, so the mock event loop only settles
-  Rust op futures. Real engines need an explicit op-dispatch/reentrancy hook and
-  job-created work reporting.
-- `EngineBackend` needs a backend-owned way to surface JS exceptions and stack frames
-  from script/job execution instead of only `CoreError::Backend` carrying an opaque
-  backend error.
-- Promise IDs are monotonically allocated `u32`s and promise refs are a single boolean;
-  ring/map reuse, promise lifetime ownership and unhandled rejection reporting from the
-  prototype are not modeled yet.
-- Op handlers are function pointers over `OpValue` slices; `OpState`, resource tables,
-  `#[op2]` lowering and backend-specific object/typed-array conversion remain outside
-  the prototype.
+- `CoreError::Backend(E)` still carries backend errors opaquely. The rquickjs backend
+  has a structured `JsException`/`RQuickJsError`, but a shared engine-neutral exception
+  and stack contract (and unhandled Promise rejection reporting; QuickJS's rejection
+  tracker is not wired yet) still needs to be defined for the `v8x` adapter and core.
+- Promises allocated by host `RuntimeCore::invoke` calls have no JS stub in the rquickjs
+  backend, so their settlements are currently ignored by the JS-side resolver table.
+  Host-visible promise results, explicit host promise ownership and promise id/lifetime
+  reuse remain to be designed.
+- Op handlers are still function pointers over `OpValue` slices; `OpState`, resource
+  tables, `#[op2]` lowering, module/ESM evaluation, top-level await, timers/immediates,
+  cancellation/interrupts, richer typed-array/object conversion and snapshots stay
+  outside the prototype.
+- Extension installation metadata is committed before each `backend.install_op` call;
+  a mid-batch backend failure leaves earlier ops installed. Transactional rollback or
+  an uninstall hook is needed when extension installation failures become observable.
 - A shared fixture contract for the `v8x` and native `rquickjs` adapters still needs to
-  be defined once a real backend implements the trait.
+  be defined now that a real backend implements the trait.
 
 ## Migration phases
 
@@ -204,8 +234,12 @@ overhead to the default build is not acceptable without measured justification.
 
 - [x] Define the minimal `EngineBackend` surface from PR #392's requirements
   (initial surface in `experiments/engine-core/`).
+- [x] Add the op-install/dispatch/reentrancy seam and validate a native `rquickjs`
+  backend against the minimal core in `experiments/engine-core-rquickjs/` (scripts,
+  ops, Promise settling and job draining; modules, timers and shared fixtures remain).
 - [ ] Extract op-driver/extension/resource/event-loop state from V8-specific types.
-- [ ] Add a second backend adapter and make the shared fixture suite run on both.
+- [ ] Add a production second backend adapter and make the shared fixture suite run on
+  both engines.
 - [ ] Port QuickJS module/promise/fs slices with differential checks.
 - [ ] Decide whether `deno_core` remains the host crate (with backend selection) or the
   engine-neutral core lives in a new crate consumed by Thinpack extensions.

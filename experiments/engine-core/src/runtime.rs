@@ -1,24 +1,12 @@
-use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-use futures::stream::{FuturesUnordered, StreamExt};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::backend::{CoreError, EngineBackend};
-use crate::extension::{Extension, OpDecl, OpHandler};
+use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher};
+use crate::extension::{Extension, OpDecl};
+use crate::state::{CoreState, NextSettledOp, SettledOp};
 use crate::value::{OpId, OpValue, PromiseId};
-
-type PendingFuture = Pin<Box<dyn Future<Output = SettledOp> + 'static>>;
-
-struct SettledOp {
-    promise_id: PromiseId,
-    value: OpValue,
-}
-
-struct PromiseState {
-    refed: bool,
-}
 
 /// Result of invoking an op from the engine-facing binding.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,26 +43,19 @@ pub enum LoopExit {
 pub struct RuntimeCore<B: EngineBackend> {
     backend: B,
     runtime: B::Runtime,
-    ops: Vec<OpDecl>,
-    op_ids: HashMap<&'static str, OpId>,
-    next_promise_id: u32,
-    pending_promises: HashMap<PromiseId, PromiseState>,
-    pending_ops: FuturesUnordered<PendingFuture>,
+    state: Rc<RefCell<CoreState>>,
     exit_code: Option<i32>,
 }
 
 impl<B: EngineBackend> RuntimeCore<B> {
     /// Creates the backend runtime state and an empty core.
     pub fn new(mut backend: B) -> Result<Self, CoreError<B::Error>> {
+        let state = Rc::new(RefCell::new(CoreState::new()));
         let runtime = backend.create_runtime().map_err(CoreError::Backend)?;
         Ok(Self {
             backend,
             runtime,
-            ops: Vec::new(),
-            op_ids: HashMap::new(),
-            next_promise_id: 0,
-            pending_promises: HashMap::new(),
-            pending_ops: FuturesUnordered::new(),
+            state,
             exit_code: None,
         })
     }
@@ -89,36 +70,55 @@ impl<B: EngineBackend> RuntimeCore<B> {
         &mut self.runtime
     }
 
-    /// Registers all ops from an extension atomically.
-    pub fn register_extension(
-        &mut self,
-        extension: Extension,
-    ) -> Result<(), CoreError<B::Error>> {
+    /// Registers all ops from an extension.
+    ///
+    /// Duplicate names against existing registrations or within the extension are
+    /// rejected before any state changes. Metadata is then recorded and each op is
+    /// installed into the backend; a backend installation failure stops the batch and
+    /// leaves earlier entries registered.
+    pub fn register_extension(&mut self, extension: Extension) -> Result<(), CoreError<B::Error>> {
         let ops = extension.into_ops();
-        for op in &ops {
-            if self.op_ids.contains_key(op.name()) {
-                return Err(CoreError::DuplicateOp(op.name()));
+        {
+            let state = self.state.borrow();
+            let mut seen = HashSet::with_capacity(ops.len());
+            for op in &ops {
+                if state.op_ids.contains_key(op.name()) || !seen.insert(op.name()) {
+                    return Err(CoreError::DuplicateOp(op.name()));
+                }
             }
         }
-        for op in ops {
-            let raw_id = u32::try_from(self.ops.len()).expect("op registry exceeded u32 ids");
-            let id = OpId(raw_id);
-            self.op_ids.insert(op.name(), id);
-            self.ops.push(op);
+
+        let mut installed = Vec::with_capacity(ops.len());
+        {
+            let mut state = self.state.borrow_mut();
+            for op in ops {
+                let raw_id = u32::try_from(state.ops.len()).expect("op registry exceeded u32 ids");
+                let id = OpId(raw_id);
+                state.op_ids.insert(op.name(), id);
+                state.ops.push(op);
+                installed.push((id, op));
+            }
+        }
+
+        let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
+        for (id, decl) in installed {
+            let binding = InstalledOp::new(id, &decl, dispatcher.clone());
+            self.backend
+                .install_op(&mut self.runtime, binding)
+                .map_err(CoreError::Backend)?;
         }
         Ok(())
     }
 
     /// Looks up a registered op by name.
     pub fn op_id(&self, name: &str) -> Option<OpId> {
-        self.op_ids.get(name).copied()
+        self.state.borrow().op_ids.get(name).copied()
     }
 
     /// Looks up registered op metadata by id.
-    pub fn op_decl(&self, id: OpId) -> Option<&OpDecl> {
-        usize::try_from(id.0)
-            .ok()
-            .and_then(|index| self.ops.get(index))
+    pub fn op_decl(&self, id: OpId) -> Option<OpDecl> {
+        let index = usize::try_from(id.0).ok()?;
+        self.state.borrow().ops.get(index).copied()
     }
 
     /// Invokes a registered op with engine-neutral arguments.
@@ -127,51 +127,31 @@ impl<B: EngineBackend> RuntimeCore<B> {
         op_id: OpId,
         args: Vec<OpValue>,
     ) -> Result<OpOutcome, CoreError<B::Error>> {
-        let handler = self
-            .op_decl(op_id)
-            .ok_or(CoreError::UnknownOp(op_id))?
-            .handler();
-        match handler {
-            OpHandler::Sync(handler) => Ok(OpOutcome::Value(handler(&args))),
-            OpHandler::Async { call, lazy } => {
-                let promise_id = self.allocate_promise();
-                let value_future = call(args);
-                let mut future: PendingFuture = Box::pin(async move {
-                    SettledOp {
-                        promise_id,
-                        value: value_future.await,
-                    }
-                });
-
-                if !lazy
-                    && let Poll::Ready(settled) =
-                        future.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-                {
-                    self.settle_promise(settled)?;
-                    return Ok(OpOutcome::Promise(promise_id));
-                }
-
-                self.pending_ops.push(future);
-                Ok(OpOutcome::Promise(promise_id))
-            }
-        }
+        let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
+        let outcome = dispatcher
+            .invoke(op_id, args)
+            .map_err(DispatchError::into_core)?;
+        self.flush_settlements()?;
+        Ok(outcome)
     }
 
     /// Evaluates a script through the backend.
     pub fn evaluate(&mut self, source: &str) -> Result<OpValue, CoreError<B::Error>> {
-        self.backend
+        let result = self
+            .backend
             .eval_script(&mut self.runtime, source)
-            .map_err(CoreError::Backend)
+            .map_err(CoreError::Backend);
+        self.finish_backend_call(result)
     }
 
     /// Keeps a pending op promise refed, so it holds the loop open.
     pub fn ref_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
-        self.pending_promise_mut(promise).map(|state| state.refed = true)
+        self.set_promise_refed(promise, true)
     }
 
     /// Drops the loop-keeping ref on a pending op promise.
     pub fn unref_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
-        self.pending_promise_mut(promise).map(|state| state.refed = false)
+        self.set_promise_refed(promise, false)
     }
 
     /// Requests that the event loop terminate with `code`.
@@ -196,12 +176,13 @@ impl<B: EngineBackend> RuntimeCore<B> {
             });
         }
 
-        let settled = self
-            .pending_ops
-            .next()
-            .await
-            .expect("a pending promise must have a driver future");
-        self.settle_promise(settled)?;
+        let settled = NextSettledOp {
+            state: Rc::clone(&self.state),
+        }
+        .await
+        .expect("a pending promise must have a driver future");
+        self.state.borrow_mut().queue_settlement(settled);
+        self.flush_settlements()?;
         self.drain_jobs()?;
         Ok(Turn::Work)
     }
@@ -217,43 +198,63 @@ impl<B: EngineBackend> RuntimeCore<B> {
         }
     }
 
-    fn allocate_promise(&mut self) -> PromiseId {
-        let id = PromiseId(self.next_promise_id);
-        self.next_promise_id += 1;
-        self.pending_promises.insert(id, PromiseState { refed: true });
-        id
+    fn flush_settlements(&mut self) -> Result<(), CoreError<B::Error>> {
+        loop {
+            let next = self.state.borrow_mut().take_queued_settlement();
+            let Some(SettledOp { promise_id, value }) = next else {
+                break;
+            };
+            let delivery = match value {
+                OpValue::Error(error) => {
+                    self.backend
+                        .reject_promise(&mut self.runtime, promise_id, error)
+                }
+                value => self
+                    .backend
+                    .resolve_promise(&mut self.runtime, promise_id, value),
+            };
+            delivery.map_err(CoreError::Backend)?;
+        }
+        Ok(())
     }
 
-    fn settle_promise(&mut self, settled: SettledOp) -> Result<(), CoreError<B::Error>> {
-        let SettledOp { promise_id, value } = settled;
-        let delivery = match value {
-            OpValue::Error(error) => self
-                .backend
-                .reject_promise(&mut self.runtime, promise_id, error),
-            value => self
-                .backend
-                .resolve_promise(&mut self.runtime, promise_id, value),
-        };
-        self.pending_promises.remove(&promise_id);
-        delivery.map_err(CoreError::Backend)
+    fn finish_backend_call<T>(
+        &mut self,
+        result: Result<T, CoreError<B::Error>>,
+    ) -> Result<T, CoreError<B::Error>> {
+        let flushed = self.flush_settlements();
+        match result {
+            Ok(value) => {
+                flushed?;
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn drain_jobs(&mut self) -> Result<usize, CoreError<B::Error>> {
-        self.backend
+        let result = self
+            .backend
             .drain_jobs(&mut self.runtime)
-            .map_err(CoreError::Backend)
+            .map_err(CoreError::Backend);
+        self.finish_backend_call(result)
     }
 
     fn has_refed_promise(&self) -> bool {
-        self.pending_promises.values().any(|state| state.refed)
+        self.state.borrow().has_refed_promise()
     }
 
-    fn pending_promise_mut(
+    fn set_promise_refed(
         &mut self,
         promise: PromiseId,
-    ) -> Result<&mut PromiseState, CoreError<B::Error>> {
-        self.pending_promises
+        refed: bool,
+    ) -> Result<(), CoreError<B::Error>> {
+        let mut state = self.state.borrow_mut();
+        let promise_state = state
+            .pending_promises
             .get_mut(&promise)
-            .ok_or(CoreError::UnknownPromise(promise))
+            .ok_or(CoreError::UnknownPromise(promise))?;
+        promise_state.refed = refed;
+        Ok(())
     }
 }

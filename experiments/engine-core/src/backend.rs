@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::dispatch::InstalledOp;
 use crate::value::{OpError, OpId, OpValue, PromiseId};
 
 /// The operation-centric boundary between the runtime core and a JavaScript engine.
@@ -15,6 +16,19 @@ pub trait EngineBackend {
 
     /// Creates the engine runtime state.
     fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error>;
+
+    /// Installs one registered op into the engine runtime so JS can invoke it.
+    ///
+    /// The backend is expected to expose `binding.name()` to scripts and call
+    /// `binding.invoke(args)` when JS invokes it. Dispatching through the binding only
+    /// touches shared core state; eager async settlements are queued and delivered by
+    /// the core through [`resolve_promise`](Self::resolve_promise) /
+    /// [`reject_promise`](Self::reject_promise) after the current backend call returns.
+    fn install_op(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        binding: InstalledOp,
+    ) -> Result<(), Self::Error>;
 
     /// Compiles and evaluates a script, returning its engine-neutral result.
     fn eval_script(
