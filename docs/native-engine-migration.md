@@ -61,9 +61,27 @@ The built runtime cost is about **217 KB** and is proven against Thinpack's undi
 Decision: use **WAMR interpreter-only with the v8x patch set**, isolated in a
 Thinpack-owned `thinpack-wasm` crate with an engine-neutral host/FFI surface and a
 rquickjs JS `WebAssembly` binding. Keep the WAMR build independent of any JS engine so
-the AOT host path can use the same wasm implementation later. The vendored/source
-packaging for WAMR (pruned vendor directory vs. a maintained fork) is the first
-implementation decision to settle.
+the AOT host path can use the same wasm implementation later.
+
+WAMR must be **optional at link time**, not linked into every template: most JS apps do
+not use WebAssembly. In the current v8x runtime WAMR is compiled into the static engine
+library, so every binary carries it (~217 KB). For the rquickjs/template design, make
+`WebAssembly` a capability selected by the link kit like the Node builtins:
+
+- add a `wasm` capability/module with `globals = ["WebAssembly"]` (or equivalent engine
+  descriptor); its link-kit object is only pulled in when selected;
+- `node:http` and `fetch` depend on `wasm` because the undici/llhttp parser is a wasm
+  payload; apps that never use them do not link WAMR;
+- `--with wasm` covers dynamic references not visible to static analysis;
+- when the capability is absent, the runtime omits `WebAssembly` (or reports the normal
+  omitted-capability error), keeping templates without wasm small.
+
+Do not use an OS shared library (`dlopen`/`.so`/`.dll`) as the default: packed Thinpack
+executables are single-file, offline artifacts and must not require a separate WAMR
+library at runtime (and static/musl targets, Windows signing and macOS hardened runtime
+make that fragile). Optional static link-time selection is the right trade-off. The
+vendored/source packaging for WAMR (pruned vendor directory vs. a maintained fork) is the
+first implementation decision to settle.
 
 ## AOT architecture
 
