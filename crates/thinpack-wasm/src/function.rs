@@ -1,0 +1,353 @@
+//! WebAssembly function handles and host callbacks.
+
+use std::ffi::c_void;
+use std::fmt;
+use std::ptr;
+use std::rc::Rc;
+use std::slice;
+
+use crate::engine::StoreInner;
+use crate::error::Error;
+use crate::ffi::{self, RawFunc, RawFuncType, RawStore, RawTrap, RawVal, RawVec};
+use crate::types::{FuncType, ValType};
+use crate::value::{FuncRef, Value};
+
+type HostCallback = dyn Fn(&[Value]) -> Result<Vec<Value>, Error>;
+
+struct HostFnEnv {
+    callback: Box<HostCallback>,
+    store: *mut RawStore,
+    result_types: Vec<ValType>,
+}
+
+/// An owned WebAssembly function handle.
+///
+/// Exported functions own a copied `wasm_func_t` wrapper; host functions own
+/// their callback environment. Dropping the handle calls `wasm_func_delete`.
+pub struct Function {
+    raw: *mut RawFunc,
+    ty: FuncType,
+    store: Rc<StoreInner>,
+    _env: Option<Rc<HostFnEnv>>,
+    _imports: Option<Rc<Vec<crate::imports::Extern>>>,
+}
+
+impl fmt::Debug for Function {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Function")
+            .field("ty", &self.ty)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Function {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` is owned by this handle and non-null.
+        unsafe { ffi::wasm_func_delete(self.raw) };
+    }
+}
+
+impl Function {
+    pub(crate) const fn from_export(
+        raw: *mut RawFunc,
+        ty: FuncType,
+        store: Rc<StoreInner>,
+        imports: Rc<Vec<crate::imports::Extern>>,
+    ) -> Self {
+        Self {
+            raw,
+            ty,
+            store,
+            _env: None,
+            _imports: Some(imports),
+        }
+    }
+
+    /// Returns the function signature.
+    #[must_use]
+    pub const fn ty(&self) -> &FuncType {
+        &self.ty
+    }
+
+    pub(crate) fn as_extern_ptr(&self) -> *mut ffi::RawExtern {
+        // SAFETY: `self.raw` is a live function handle; the C helper only
+        // reinterprets the pointer as its common extern header.
+        unsafe { ffi::wasm_func_as_extern(self.raw) }
+    }
+
+    /// Calls this function with `args` and returns its results.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ArgumentCountMismatch`] or [`Error::TypeMismatch`] if
+    /// the arguments do not match the function signature, and
+    /// [`Error::Trap`] if execution traps or a host callback fails.
+    pub fn call(&self, args: &[Value]) -> Result<Vec<Value>, Error> {
+        if let Some(ty) = self
+            .ty
+            .params()
+            .iter()
+            .chain(self.ty.results())
+            .find(|ty| matches!(ty, ValType::V128 | ValType::FuncRef))
+        {
+            return Err(Error::UnsupportedValue(*ty));
+        }
+        if args.len() != self.ty.params().len() {
+            return Err(Error::ArgumentCountMismatch {
+                expected: self.ty.params().len(),
+                actual: args.len(),
+            });
+        }
+
+        let mut raw_args = Vec::with_capacity(args.len());
+        for (value, expected) in args.iter().zip(self.ty.params()) {
+            if value.ty() != *expected {
+                return Err(Error::TypeMismatch {
+                    expected: *expected,
+                    found: value.ty(),
+                });
+            }
+            raw_args.push(value.to_raw()?);
+        }
+
+        let args_vec = if raw_args.is_empty() {
+            RawVec::empty()
+        } else {
+            ffi::val_vec(&mut raw_args)
+        };
+        let mut raw_results = vec![RawVal::zeroed(); self.ty.results().len()];
+        let mut results_vec = if raw_results.is_empty() {
+            RawVec::empty()
+        } else {
+            ffi::val_vec(&mut raw_results)
+        };
+
+        // SAFETY: `self.raw` is a live function handle; the argument/result
+        // vectors point to live initialized `RawVal` storage of matching length.
+        let trap = unsafe {
+            ffi::wasm_func_call(
+                self.raw,
+                ptr::from_ref(&args_vec),
+                ptr::from_mut(&mut results_vec),
+            )
+        };
+        if !trap.is_null() {
+            return Err(Error::Trap(ffi::take_trap_message(trap)));
+        }
+
+        let mut results = Vec::with_capacity(raw_results.len());
+        for (raw, expected) in raw_results.iter().zip(self.ty.results()) {
+            let value = Value::from_raw(raw)?;
+            if value.ty() != *expected {
+                return Err(Error::TypeMismatch {
+                    expected: *expected,
+                    found: value.ty(),
+                });
+            }
+            results.push(value);
+        }
+        Ok(results)
+    }
+
+    /// Creates a function reference pointing at this function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if WAMR cannot allocate the
+    /// reference wrapper.
+    pub fn as_func_ref(&self) -> Result<FuncRef, Error> {
+        // SAFETY: `self.raw` is a live function handle; `wasm_func_as_ref`
+        // allocates a new owned reference.
+        let raw = unsafe { ffi::wasm_func_as_ref(self.raw) };
+        FuncRef::from_raw_owned(raw, Rc::clone(&self.store)).ok_or(Error::AllocationFailed)
+    }
+}
+
+/// # Safety
+///
+/// `env` must point to a live `HostFnEnv`, and `args`/`results` must be the
+/// callback vectors supplied by WAMR.
+unsafe extern "C" fn host_trampoline(
+    env: *mut c_void,
+    args: *const RawVec,
+    results: *mut RawVec,
+) -> *mut RawTrap {
+    // SAFETY: `env` points to the `HostFnEnv` kept alive by the owning
+    // `Function` and by every instance importing it.
+    let host = unsafe { &*env.cast::<HostFnEnv>() };
+    let values = match read_host_args(args) {
+        Ok(values) => values,
+        Err(error) => return ffi::new_trap(host.store, &error.to_string()),
+    };
+    let returned = match (host.callback)(&values) {
+        Ok(values) => values,
+        Err(error) => return ffi::new_trap(host.store, &error.to_string()),
+    };
+    if let Err(error) = write_host_results(host, results, &returned) {
+        return ffi::new_trap(host.store, &error.to_string());
+    }
+    ptr::null_mut()
+}
+
+fn read_host_args(args: *const RawVec) -> Result<Vec<Value>, Error> {
+    if args.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: WAMR passes a valid params vector to the host callback.
+    let raw = unsafe { &*args };
+    if raw.num_elems == 0 {
+        return Ok(Vec::new());
+    }
+    if raw.data.is_null() {
+        return Err(Error::InvalidMetadata);
+    }
+    let data = raw.data.cast::<RawVal>();
+    // SAFETY: WAMR initialized `raw.num_elems` `wasm_val_t` entries at `data`.
+    let values = unsafe { slice::from_raw_parts(data, raw.num_elems) };
+    values.iter().map(Value::from_raw).collect()
+}
+
+fn write_host_results(
+    host: &HostFnEnv,
+    results: *mut RawVec,
+    returned: &[Value],
+) -> Result<(), Error> {
+    if returned.len() != host.result_types.len() {
+        return Err(Error::ResultCountMismatch {
+            expected: host.result_types.len(),
+            actual: returned.len(),
+        });
+    }
+    for (value, expected) in returned.iter().zip(&host.result_types) {
+        if value.ty() != *expected {
+            return Err(Error::TypeMismatch {
+                expected: *expected,
+                found: value.ty(),
+            });
+        }
+    }
+    if results.is_null() {
+        return Err(Error::InvalidMetadata);
+    }
+    // SAFETY: WAMR passes a valid results vector to the host callback.
+    let raw = unsafe { &mut *results };
+    if returned.is_empty() {
+        raw.num_elems = 0;
+        return Ok(());
+    }
+    if raw.data.is_null() {
+        return Err(Error::InvalidMetadata);
+    }
+    let data = raw.data.cast::<RawVal>();
+    for (index, value) in returned.iter().enumerate() {
+        // SAFETY: `data` points to WAMR's results buffer with capacity
+        // `result_types.len()`; `index` is within that range.
+        unsafe { data.add(index).write(value.to_raw()?) };
+    }
+    raw.num_elems = returned.len();
+    Ok(())
+}
+
+pub(crate) fn create_host_function(
+    store: Rc<StoreInner>,
+    ty: FuncType,
+    callback: impl Fn(&[Value]) -> Result<Vec<Value>, Error> + 'static,
+) -> Result<Function, Error> {
+    if let Some(ty) = ty
+        .params()
+        .iter()
+        .chain(ty.results())
+        .find(|ty| matches!(ty, ValType::V128 | ValType::FuncRef))
+    {
+        return Err(Error::UnsupportedValue(*ty));
+    }
+
+    // SAFETY: `ty` is a valid function type and the returned wrapper owns its
+    // valtype vectors.
+    let raw_type = unsafe { build_functype(&ty)? };
+    let env = Rc::new(HostFnEnv {
+        callback: Box::new(callback),
+        store: store.raw(),
+        result_types: ty.results().to_vec(),
+    });
+    let env_pointer = Rc::as_ptr(&env).cast_mut().cast::<c_void>();
+    // SAFETY: `store.raw()` is a live store, `raw_type` is valid for the call,
+    // and `env_pointer` stays valid while `env` is stored in the function.
+    let raw_func = unsafe {
+        ffi::wasm_func_new_with_env(store.raw(), raw_type, host_trampoline, env_pointer, None)
+    };
+    // SAFETY: `wasm_func_new_with_env` copied the function type, so our
+    // temporary type can be released.
+    unsafe { ffi::wasm_functype_delete(raw_type) };
+    if raw_func.is_null() {
+        return Err(Error::AllocationFailed);
+    }
+    Ok(Function {
+        raw: raw_func,
+        ty,
+        store,
+        _env: Some(env),
+        _imports: None,
+    })
+}
+
+unsafe fn build_functype(ty: &FuncType) -> Result<*mut RawFuncType, Error> {
+    // SAFETY: both helpers allocate owned C vectors.
+    let mut params = unsafe { build_valtype_vec(ty.params())? };
+    // SAFETY: same as above.
+    let mut results = match unsafe { build_valtype_vec(ty.results()) } {
+        Ok(results) => results,
+        Err(error) => {
+            // SAFETY: `params` is an initialized C vector owned here.
+            unsafe { ffi::wasm_valtype_vec_delete(ptr::from_mut(&mut params)) };
+            return Err(error);
+        }
+    };
+    // SAFETY: both vectors are initialized and ownership transfers to the
+    // function type on success.
+    let raw =
+        unsafe { ffi::wasm_functype_new(ptr::from_mut(&mut params), ptr::from_mut(&mut results)) };
+    if raw.is_null() {
+        return Err(Error::AllocationFailed);
+    }
+    Ok(raw)
+}
+
+unsafe fn build_valtype_vec(types: &[ValType]) -> Result<RawVec, Error> {
+    let mut pointers = Vec::with_capacity(types.len());
+    for ty in types {
+        // SAFETY: `wasm_valtype_new` allocates an owned value type for a valid
+        // kind.
+        let raw = unsafe { ffi::wasm_valtype_new(ty.as_raw()) };
+        if raw.is_null() {
+            for pointer in pointers {
+                // SAFETY: each pointer was allocated by `wasm_valtype_new`.
+                unsafe { ffi::wasm_valtype_delete(pointer) };
+            }
+            return Err(Error::AllocationFailed);
+        }
+        pointers.push(raw);
+    }
+    let mut vector = RawVec::empty();
+    if !pointers.is_empty() {
+        // SAFETY: `pointers` holds `types.len()` valid value type pointers;
+        // the C vector copies the pointer array and owns the elements.
+        unsafe {
+            ffi::wasm_valtype_vec_new(
+                ptr::from_mut(&mut vector),
+                pointers.len(),
+                pointers.as_ptr(),
+            );
+        }
+        if vector.data.is_null() {
+            for pointer in pointers {
+                // SAFETY: each pointer is still owned here because the C vector
+                // initialization failed.
+                unsafe { ffi::wasm_valtype_delete(pointer) };
+            }
+            return Err(Error::AllocationFailed);
+        }
+    }
+    Ok(vector)
+}

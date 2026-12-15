@@ -1,0 +1,9 @@
+[package]
+name = "thinpack-wasm"
+description = "Standalone WebAssembly runtime wrapping WAMR's wasm-c-api interpreter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
