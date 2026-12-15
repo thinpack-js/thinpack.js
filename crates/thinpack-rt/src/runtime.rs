@@ -201,7 +201,7 @@ async fn execute(
 }
 
 type RuntimeParts = (
-    Vec<deno_core::Extension>,
+    Vec<thinpack_engine::Extension>,
     BuiltinSources,
     Rc<thinpack_loader::EsmLoader>,
 );
@@ -229,7 +229,7 @@ fn isolate_parts(
     Ok((extensions, builtins, loader))
 }
 
-fn capability_extensions(isolate: &IsolateInputs) -> Vec<deno_core::Extension> {
+fn capability_extensions(isolate: &IsolateInputs) -> Vec<thinpack_engine::Extension> {
     let mut extensions = registry::extensions(isolate);
     // The registry lists the shared child layer before module extensions.
     // Its IPC startup script needs the process global.

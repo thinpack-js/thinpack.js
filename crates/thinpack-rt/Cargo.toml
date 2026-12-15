@@ -19,8 +19,8 @@ harness = false
 
 [dependencies]
 thinpack-js.workspace = true
-deno_core.workspace = true
 thinpack-core.workspace = true
+thinpack-engine.workspace = true
 thinpack-caps.workspace = true
 thinpack-loader.workspace = true
 thinpack-resolve.workspace = true

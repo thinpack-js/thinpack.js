@@ -1,5 +1,5 @@
-use deno_core::Extension;
 use thinpack_core::IsolateInputs;
+use thinpack_engine::Extension;
 
 macro_rules! register {
     (push $krate:path, $extensions:ident, $isolate:ident) => {{
