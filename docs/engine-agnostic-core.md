@@ -536,6 +536,13 @@ runtime wiring or cutover:
 - Extension installation is transactional for backend failures, but there is no uninstall
   or hot-reload path for committed extensions; installed ops live for the lifetime of the
   runtime and re-registering a committed name remains a duplicate error.
+- `thinpack-engine-rquickjs` does not yet expose WebAssembly: `rquickjs` vendors
+  QuickJS-NG without a Wasm runtime. The current production QuickJS path gets
+  `WebAssembly` from the `v8x` facade's WAMR integration (about 217 KB, always linked),
+  while V8/JSC use their engines' built-in WebAssembly implementations; the packed
+  `node:http` llhttp parser also runs as a wasm payload through this API. Production
+  cutover to rquickjs therefore requires linking WAMR (or another Wasm runtime) into the
+  rquickjs backend and validating `WebAssembly.*` plus the packed tests.
 - The shared contract suite exists in `crates/thinpack-engine-contract` and runs against
   the native rquickjs backend. Backend-failure injection such as rquickjs's private
   install rollback hook, dynamic `import()` details and unsupported-value conversion
