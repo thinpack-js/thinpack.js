@@ -1,4 +1,4 @@
-# Native engine migration: remove `deno_core`/`v8x`, add WebAssembly and AOT
+# Native engine migration: remove `deno_core`/`v8x` and add optional WebAssembly
 
 ## Goal
 
@@ -6,9 +6,9 @@ Make the rquickjs engine the only production JavaScript backend in this branch, 
 
 - no `deno_core`, `v8x`, `deno_v8`, `deno_error`, or V8/JSC backend dependency in the
   workspace;
-- WebAssembly available on the rquickjs backend through a small, embeddable runtime;
-- a separate AOT compilation path for static programs, while dynamic JavaScript keeps
-  using rquickjs.
+- optional WebAssembly support on the rquickjs backend through a small, embeddable
+  runtime;
+- AOT compilation is explicitly **out of scope for now**.
 
 This is a runtime replacement, not a dependency edit: the current production crates use
 `deno_core`'s V8-shaped extension/op/module/worker APIs directly.
@@ -60,8 +60,8 @@ The built runtime cost is about **217 KB** and is proven against Thinpack's undi
 
 Decision: use **WAMR interpreter-only with the v8x patch set**, isolated in a
 Thinpack-owned `thinpack-wasm` crate with an engine-neutral host/FFI surface and a
-rquickjs JS `WebAssembly` binding. Keep the WAMR build independent of any JS engine so
-the AOT host path can use the same wasm implementation later.
+rquickjs JS `WebAssembly` binding. Keep the WAMR build independent of any JS engine so a
+future engine backend or host path can use the same wasm implementation.
 
 WAMR must be **optional at link time**, not linked into every template: most JS apps do
 not use WebAssembly. In the current v8x runtime WAMR is compiled into the static engine
@@ -83,23 +83,15 @@ make that fragile). Optional static link-time selection is the right trade-off. 
 vendored/source packaging for WAMR (pruned vendor directory vs. a maintained fork) is the
 first implementation decision to settle.
 
-## AOT architecture
+## AOT is deferred
 
-AOT compilers such as `tsn` and `scriptc` are compile-time whole-program compilers, not
-embeddable JavaScript runtimes: they cannot implement `EngineBackend` (runtime
-`eval_script`, dynamic module loading, promise/job loop, host op callbacks, `vm`, etc.).
-AOT therefore lives as a **separate compile-time path**, not as a third runtime backend:
-
-1. Pack-time analysis classifies program modules/code as static, closed-world, and
-   type-checked versus dynamic (`eval`, unknown dynamic `import`/`require`, `vm`,
-   unsupported Node APIs).
-2. The static part can be lowered by an AOT compiler (tsn/scriptc) to native code with
-   a C ABI/FFI bridge to Thinpack host capabilities.
-3. Dynamic paths stay on the rquickjs runtime; fallback boundaries are explicit and
-   coarse-grained so object identity, prototypes, promises and module cache semantics
-   do not silently diverge.
-4. A restricted "fully static native pack" mode with no rquickjs fallback can be added
-   first as a separate product mode once the runtime cutover is stable.
+`EngineBackend` is intentionally a runtime-engine host seam: script/module evaluation,
+promises, timers, op dispatch and host values. AOT compilers (`tsn`/`scriptc`) are
+compile-time whole-program tools, so they do not belong behind `EngineBackend`; forcing
+them into it would only bloat the runtime trait. If AOT is revisited later it needs a
+separate build-time pipeline (analysis + native codegen + explicit host FFI), not a third
+runtime backend. It is deferred from this branch so it does not block the runtime
+cleanup.
 
 ## Phased removal plan
 
@@ -117,8 +109,6 @@ AOT therefore lives as a **separate compile-time path**, not as a third runtime 
 5. **Cutover/deletion:** switch the default runtime to rquickjs, delete `deno_core`,
    `v8x`, `deno_ffi`/`v8x` patches, JSC/V8 features and old `#[op2]` glue; update
    xtask/CI/link-kit docs and third-party notices.
-6. **AOT slice:** add the compile-time AOT backend interface and prototype static
-   program compilation with an rquickjs fallback.
 
 ## Risks and gates
 
@@ -128,7 +118,5 @@ AOT therefore lives as a **separate compile-time path**, not as a third runtime 
 - **Loader/worker complexity:** ESM/CJS interop, loader hooks, `require(esm)`, TLA,
   shared array buffers and worker isolates must be redesigned over rquickjs rather than
   mechanically converted.
-- **AOT boundary:** tsn/scriptc cannot preserve arbitrary dynamic JS semantics; static
-  compilation must be opt-in and verified with differential tests against rquickjs.
 - **Artifact size:** the WAMR choice keeps the wasm cost near the existing ~217 KB;
   wasm runtime size and packed runtime size remain release gates.
