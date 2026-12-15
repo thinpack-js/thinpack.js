@@ -15,7 +15,7 @@ percent-encoding = "2"
 serde.workspace = true
 thinpack-engine.workspace = true
 thinpack-engine-rquickjs.workspace = true
-thinpack-ops = { path = "../thinpack-ops" }
+thinpack-ops.workspace = true
 thinpack-pack.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "sync"] }
 url = "2"
