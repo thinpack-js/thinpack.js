@@ -1,11 +1,10 @@
 use std::io::{Read, Write};
 
-use deno_core::{OpDecl, op2};
-use deno_error::JsErrorBox;
 use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+use thinpack_ops::{JsErrorBox, OpDecl, op2};
 
 use brotli::BrotliDecompress;
 use brotli::enc::backward_references::BrotliEncoderMode;
@@ -61,7 +60,7 @@ async fn op_zlib_transform_async(
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, JsErrorBox> + Send + 'static,
 ) -> Result<T, JsErrorBox> {
-    deno_core::unsync::spawn_blocking(work)
+    tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| zlib_error(std::io::Error::other(error)))?
 }

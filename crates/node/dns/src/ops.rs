@@ -5,8 +5,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use deno_core::{OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
 use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig};
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::runtime::{RuntimeProvider, TokioRuntimeProvider};
@@ -14,6 +12,7 @@ use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::{Resolver, ResolverBuilder, TokioResolver};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 #[cfg(windows)]
 use tokio::net::lookup_host;
 

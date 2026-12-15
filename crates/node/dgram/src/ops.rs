@@ -12,12 +12,14 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use deno_core::convert::Uint8Array;
-use deno_core::{CancelFuture, CancelHandle, OpDecl, OpState, ToV8, op2};
-use deno_error::JsErrorBox;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use thinpack_core::uv::io_error_to_uv;
+use thinpack_ops::serde::{Deserialize, Serialize};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, ToJsBuffer, op2};
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 
 const EBADF: i32 = 9;
 const EINVAL: i32 = 22;
@@ -72,8 +74,53 @@ pub(crate) struct DgramSockets {
 #[derive(Debug)]
 struct DgramSocket {
     socket: UdpSocket,
-    cancel: Rc<CancelHandle>,
+    cancel: Rc<CancelFlag>,
     recv_buffer: tokio::sync::Mutex<Vec<u8>>,
+}
+
+/// Cancellation flag for a pending receive. The flag makes cancellation observable
+/// even when it races with registering the `Notify` waiter.
+#[derive(Debug)]
+struct CancelFlag {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelFlag {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+impl DgramSocket {
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), JsErrorBox> {
+        if self.cancel.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let notified = self.cancel.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.cancel.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        tokio::select! {
+            biased;
+            () = &mut notified => Err(cancelled_error()),
+            result = self.socket.recv_from(buffer) => result.map_err(io_error),
+        }
+    }
 }
 
 impl Default for DgramSockets {
@@ -93,7 +140,7 @@ impl DgramSockets {
             id,
             Rc::new(DgramSocket {
                 socket,
-                cancel: CancelHandle::new_rc(),
+                cancel: Rc::new(CancelFlag::new()),
                 recv_buffer: tokio::sync::Mutex::new(vec![0; MAX_DATAGRAM]),
             }),
         );
@@ -142,7 +189,9 @@ fn io_error(error: io::Error) -> JsErrorBox {
     // tests expect (for example `send EMSGSIZE` instead of the collapsed EINVAL
     // that `ErrorKind::InvalidInput` would produce).
     #[cfg(unix)]
-    let errno = error.raw_os_error().map_or(-EINVAL, |code| -code);
+    let errno = error
+        .raw_os_error()
+        .map_or_else(|| io_error_to_uv(&error), |code| -code);
     #[cfg(windows)]
     let errno =
         if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) {
@@ -150,7 +199,7 @@ fn io_error(error: io::Error) -> JsErrorBox {
         } else {
             // The shared mapping collapses `ErrorKind::InvalidInput` to `UV_EINVAL`,
             // which would turn an oversized datagram into the wrong Node error.
-            deno_core::uv_compat::io_error_to_uv(&error)
+            io_error_to_uv(&error)
         };
     JsErrorBox::new("Error", errno.to_string())
 }
@@ -171,16 +220,18 @@ fn family_name(address: &IpAddr) -> String {
     }
 }
 
-#[derive(ToV8)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(crate = "thinpack_ops::serde")]
 struct SocketInfo {
     address: String,
     family: String,
     port: u16,
 }
 
-#[derive(ToV8)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(crate = "thinpack_ops::serde")]
 struct Datagram {
-    data: Uint8Array,
+    data: ToJsBuffer,
     address: String,
     port: u16,
 }
@@ -420,20 +471,13 @@ async fn op_dgram_send(
 }
 
 #[op2(async(lazy), fast)]
+#[serde]
 async fn op_dgram_recv(state: Rc<RefCell<OpState>>, id: u32) -> Result<Datagram, JsErrorBox> {
     let socket = socket_in(&state, id)?;
     let mut buffer = socket.recv_buffer.lock().await;
-    let (read, remote) = match socket
-        .socket
-        .recv_from(&mut buffer)
-        .or_cancel(&socket.cancel)
-        .await
-    {
-        Ok(result) => result.map_err(io_error)?,
-        Err(_) => return Err(cancelled_error()),
-    };
+    let (read, remote) = socket.recv(&mut buffer[..]).await?;
     Ok(Datagram {
-        data: Uint8Array::from(buffer[..read].to_vec()),
+        data: buffer[..read].to_vec().into(),
         address: remote.ip().to_string(),
         port: remote.port(),
     })
@@ -447,6 +491,7 @@ fn op_dgram_close(state: &mut OpState, id: u32) {
 }
 
 #[op2]
+#[serde]
 fn op_dgram_local_info(state: &OpState, id: u32) -> Result<SocketInfo, JsErrorBox> {
     let socket = socket_of(state, id)?;
     let local = socket.socket.local_addr().map_err(io_error)?;
@@ -458,6 +503,7 @@ fn op_dgram_local_info(state: &OpState, id: u32) -> Result<SocketInfo, JsErrorBo
 }
 
 #[op2]
+#[serde]
 fn op_dgram_remote_info(state: &OpState, id: u32) -> Result<SocketInfo, JsErrorBox> {
     let socket = socket_of(state, id)?;
     let remote = socket.socket.peer_addr().map_err(io_error)?;

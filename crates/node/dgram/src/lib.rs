@@ -2,7 +2,7 @@ mod ops;
 
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 #[must_use]
 pub fn init() -> Extension {
@@ -15,7 +15,9 @@ pub fn init() -> Extension {
         name: "thinpack_node_dgram",
         deps: &["thinpack_node_internals", "thinpack_node_events"],
         ops: Cow::Borrowed(ops::OPS),
-        op_state_fn: Some(Box::new(|state| state.put(ops::DgramSockets::default()))),
+        op_state_fn: Some(Box::new(|state| {
+            state.put(ops::DgramSockets::default());
+        })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         ..Default::default()
     }

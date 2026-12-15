@@ -6,10 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+thinpack-engine.workspace = true
 thinpack-js.workspace = true
-deno_core.workspace = true
-deno_error.workspace = true
-tokio.workspace = true
+thinpack-ops.workspace = true
+tokio = { workspace = true, features = ["net"] }
 hickory-resolver = "0.26"
 
 # The unix lookup path and the exported AI_* constants read the host headers.
