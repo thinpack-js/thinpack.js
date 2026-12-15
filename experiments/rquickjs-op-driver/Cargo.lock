@@ -1103,6 +1103,7 @@ dependencies = [
  "bit-vec",
  "brotli",
  "brotli-decompressor",
+ "bytes",
  "deno_error",
  "deno_ops",
  "deno_unsync",

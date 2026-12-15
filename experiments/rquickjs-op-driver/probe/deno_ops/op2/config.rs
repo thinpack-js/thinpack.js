@@ -26,6 +26,8 @@ pub struct MacroConfig {
   /// Use other ops for the fast alternatives, rather than generating one for this op.
   pub fast_alternative: Option<String>,
   pub fake_async: bool,
+  /// Marks an explicitly eager async function (async must also be true).
+  pub async_eager: bool,
   /// Marks a lazy async function (async must also be true).
   pub async_lazy: bool,
   /// Marks a deferred async function (async must also be true).
@@ -117,6 +119,7 @@ impl MacroConfig {
         }
         Flags::NoFast => config.nofast = true,
         Flags::Async(async_mode) => match async_mode {
+          AsyncMode::Eager => config.async_eager = true,
           AsyncMode::Fake => config.fake_async = true,
           AsyncMode::Lazy => config.async_lazy = true,
           AsyncMode::Deferred => config.async_deferred = true,
@@ -181,6 +184,7 @@ impl MacroConfig {
 #[derive(Debug, Ord, PartialOrd, Eq, PartialEq)]
 enum AsyncMode {
   Deferred,
+  Eager,
   Fake,
   Lazy,
 }
@@ -264,23 +268,26 @@ impl Parse for Flags {
       Flags::NoFast
     } else if lookahead.peek(Token![async]) || lookahead.peek(kw::async_method)
     {
-      let list = input.parse::<CustomMeta>()?.require_list()?;
-      let async_mode = list.parse_args_with(|input: ParseStream| {
-        let lookahead = input.lookahead1();
+      let meta = input.parse::<CustomMeta>()?;
+      let async_mode = match meta.as_meta_list() {
+        None => AsyncMode::Eager,
+        Some(list) => list.parse_args_with(|input: ParseStream| {
+          let lookahead = input.lookahead1();
 
-        if lookahead.peek(kw::fake) {
-          input.parse::<kw::fake>()?;
-          Ok(AsyncMode::Fake)
-        } else if lookahead.peek(kw::lazy) {
-          input.parse::<kw::lazy>()?;
-          Ok(AsyncMode::Lazy)
-        } else if lookahead.peek(kw::deferred) {
-          input.parse::<kw::deferred>()?;
-          Ok(AsyncMode::Deferred)
-        } else {
-          Err(lookahead.error())
-        }
-      })?;
+          if lookahead.peek(kw::fake) {
+            input.parse::<kw::fake>()?;
+            Ok(AsyncMode::Fake)
+          } else if lookahead.peek(kw::lazy) {
+            input.parse::<kw::lazy>()?;
+            Ok(AsyncMode::Lazy)
+          } else if lookahead.peek(kw::deferred) {
+            input.parse::<kw::deferred>()?;
+            Ok(AsyncMode::Deferred)
+          } else {
+            Err(lookahead.error())
+          }
+        })?,
+      };
 
       Flags::Async(async_mode)
     } else if lookahead.peek(kw::reentrant) {
@@ -486,9 +493,23 @@ mod tests {
       },
     );
     test_parse(
+      "(async)",
+      MacroConfig {
+        async_eager: true,
+        ..Default::default()
+      },
+    );
+    test_parse(
       "(async(lazy))",
       MacroConfig {
         async_lazy: true,
+        ..Default::default()
+      },
+    );
+    test_parse(
+      "(async(deferred))",
+      MacroConfig {
+        async_deferred: true,
         ..Default::default()
       },
     );

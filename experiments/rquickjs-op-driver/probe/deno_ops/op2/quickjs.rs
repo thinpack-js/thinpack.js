@@ -24,15 +24,51 @@ fn sync_config_supported(config: &MacroConfig) -> bool {
         })
 }
 
-fn async_config_supported(config: &MacroConfig) -> bool {
-    config.async_lazy
-        && *config
-            == (MacroConfig {
-                async_lazy: true,
-                fast: config.fast,
-                nofast: config.nofast,
-                ..Default::default()
-            })
+#[derive(Copy, Clone)]
+enum AsyncScheduling {
+    Eager,
+    Lazy,
+    Deferred,
+}
+
+fn async_scheduling(config: &MacroConfig, span: Span) -> Result<AsyncScheduling, Op2Error> {
+    if config.fake_async {
+        return Err(unsupported(
+            span,
+            "config: async(fake) ops are not supported",
+        ));
+    }
+    let scheduling_flags = usize::from(config.async_eager)
+        + usize::from(config.async_lazy)
+        + usize::from(config.async_deferred);
+    if scheduling_flags > 1 {
+        return Err(unsupported(
+            span,
+            "config: conflicting async scheduling flags",
+        ));
+    }
+    let scheduling = if config.async_lazy {
+        AsyncScheduling::Lazy
+    } else if config.async_deferred {
+        AsyncScheduling::Deferred
+    } else {
+        AsyncScheduling::Eager
+    };
+    let expected = MacroConfig {
+        async_eager: config.async_eager,
+        async_lazy: config.async_lazy,
+        async_deferred: config.async_deferred,
+        fast: config.fast,
+        nofast: config.nofast,
+        ..Default::default()
+    };
+    if *config != expected {
+        return Err(unsupported(
+            span,
+            "config: async ops only support the async scheduling flags and fast/nofast",
+        ));
+    }
+    Ok(scheduling)
 }
 
 fn numeric_type_tokens(numeric: NumericArg) -> TokenStream {
@@ -86,7 +122,7 @@ fn validate_numeric(
 
 fn validate_option_numeric(
     numeric: NumericArg,
-    flag: NumericFlag,
+    _flag: NumericFlag,
     span: Span,
     role: &str,
 ) -> Result<(), Op2Error> {
@@ -98,10 +134,6 @@ fn validate_option_numeric(
         NumericArg::__SMI__ => Err(unsupported(
             span,
             format!("{role}: #[smi] numeric types are not supported"),
-        )),
-        _ if is_bigint_numeric(numeric, flag) => Err(unsupported(
-            span,
-            format!("{role}: optional #[bigint] values are not supported"),
         )),
         _ => Ok(()),
     }
@@ -122,6 +154,8 @@ enum BufferShape {
     Slice(RefType),
     Vec,
     BoxSlice,
+    Bytes,
+    BytesMut,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -143,6 +177,8 @@ fn validate_buffer(
         BufferType::Slice(mutability, element) => (BufferShape::Slice(mutability), element),
         BufferType::Vec(element) => (BufferShape::Vec, element),
         BufferType::BoxSlice(element) => (BufferShape::BoxSlice, element),
+        BufferType::Bytes => (BufferShape::Bytes, NumericArg::u8),
+        BufferType::BytesMut => (BufferShape::BytesMut, NumericArg::u8),
         BufferType::Ptr(..) => {
             return Err(unsupported(
                 span,
@@ -204,7 +240,7 @@ fn validate_buffer_arg(buffer: ValidatedBuffer, span: Span, role: &str) -> Resul
                 ));
             }
         }
-        BufferShape::Vec | BufferShape::BoxSlice => {
+        BufferShape::Vec | BufferShape::BoxSlice | BufferShape::Bytes | BufferShape::BytesMut => {
             if buffer.mode != BufferMode::Copy {
                 return Err(unsupported(
                     span,
@@ -222,7 +258,7 @@ fn validate_buffer_return(buffer: ValidatedBuffer, span: Span) -> Result<(), Op2
             span,
             "return value: borrowed #[buffer] slice returns are not supported",
         )),
-        BufferShape::Vec | BufferShape::BoxSlice => {
+        BufferShape::Vec | BufferShape::BoxSlice | BufferShape::Bytes | BufferShape::BytesMut => {
             if buffer.mode != BufferMode::Default {
                 return Err(unsupported(
                     span,
@@ -237,6 +273,7 @@ fn validate_buffer_return(buffer: ValidatedBuffer, span: Span) -> Result<(), Op2
 enum ReturnKind {
     Void,
     Number {
+        optional: bool,
         bigint: bool,
         unsigned: bool,
         is_bool: bool,
@@ -247,6 +284,7 @@ enum ReturnKind {
     },
     Buffer {
         optional: bool,
+        shape: BufferShape,
         element: NumericArg,
         source: BufferSource,
     },
@@ -259,6 +297,7 @@ fn classify_sync_return(arg: &Arg, span: Span) -> Result<ReturnKind, Op2Error> {
             validate_numeric(*numeric, *flag, span, "return value")?;
             let bigint = is_bigint_numeric(*numeric, *flag);
             Ok(ReturnKind::Number {
+                optional: false,
                 bigint,
                 unsigned: bigint && is_unsigned_bigint(*numeric),
                 is_bool: *numeric == NumericArg::bool,
@@ -268,6 +307,7 @@ fn classify_sync_return(arg: &Arg, span: Span) -> Result<ReturnKind, Op2Error> {
             validate_option_numeric(*numeric, *flag, span, "return value")?;
             let bigint = is_bigint_numeric(*numeric, *flag);
             Ok(ReturnKind::Number {
+                optional: true,
                 bigint,
                 unsigned: bigint && is_unsigned_bigint(*numeric),
                 is_bool: *numeric == NumericArg::bool,
@@ -292,6 +332,7 @@ fn classify_sync_return(arg: &Arg, span: Span) -> Result<ReturnKind, Op2Error> {
             validate_buffer_return(buffer, span)?;
             Ok(ReturnKind::Buffer {
                 optional: false,
+                shape: buffer.shape,
                 element: buffer.element,
                 source: buffer.source,
             })
@@ -301,6 +342,7 @@ fn classify_sync_return(arg: &Arg, span: Span) -> Result<ReturnKind, Op2Error> {
             validate_buffer_return(buffer, span)?;
             Ok(ReturnKind::Buffer {
                 optional: true,
+                shape: buffer.shape,
                 element: buffer.element,
                 source: buffer.source,
             })
@@ -321,6 +363,17 @@ fn classify_async_return(arg: &Arg, span: Span) -> Result<ReturnKind, Op2Error> 
             validate_numeric(*numeric, *flag, span, "return value")?;
             let bigint = is_bigint_numeric(*numeric, *flag);
             Ok(ReturnKind::Number {
+                optional: false,
+                bigint,
+                unsigned: bigint && is_unsigned_bigint(*numeric),
+                is_bool: *numeric == NumericArg::bool,
+            })
+        }
+        Arg::OptionNumeric(numeric, flag) => {
+            validate_option_numeric(*numeric, *flag, span, "async return value")?;
+            let bigint = is_bigint_numeric(*numeric, *flag);
+            Ok(ReturnKind::Number {
+                optional: true,
                 bigint,
                 unsigned: bigint && is_unsigned_bigint(*numeric),
                 is_bool: *numeric == NumericArg::bool,
@@ -343,16 +396,9 @@ fn classify_async_return(arg: &Arg, span: Span) -> Result<ReturnKind, Op2Error> 
         Arg::Buffer(buffer_type, mode, source) => {
             let buffer = validate_buffer(*buffer_type, *mode, *source, span, "async return value")?;
             validate_buffer_return(buffer, span)?;
-            if buffer.element != NumericArg::u8 {
-                return Err(unsupported(
-                    span,
-                    format!(
-                        "async return value: non-u8 buffer elements are not supported (got {arg:?})"
-                    ),
-                ));
-            }
             Ok(ReturnKind::Buffer {
                 optional: false,
+                shape: buffer.shape,
                 element: buffer.element,
                 source: buffer.source,
             })
@@ -360,16 +406,9 @@ fn classify_async_return(arg: &Arg, span: Span) -> Result<ReturnKind, Op2Error> 
         Arg::OptionBuffer(buffer_type, mode, source) => {
             let buffer = validate_buffer(*buffer_type, *mode, *source, span, "async return value")?;
             validate_buffer_return(buffer, span)?;
-            if buffer.element != NumericArg::u8 {
-                return Err(unsupported(
-                    span,
-                    format!(
-                        "async return value: non-u8 buffer elements are not supported (got {arg:?})"
-                    ),
-                ));
-            }
             Ok(ReturnKind::Buffer {
                 optional: true,
+                shape: buffer.shape,
                 element: buffer.element,
                 source: buffer.source,
             })
@@ -377,9 +416,22 @@ fn classify_async_return(arg: &Arg, span: Span) -> Result<ReturnKind, Op2Error> 
         _ => Err(unsupported(
             span,
             format!(
-                "async return value: only (), bool/numeric scalars, #[bigint] integers, String/&str/Cow<str> (optionally Option), and owned u8 #[buffer] values are supported (got {arg:?})"
+                "async return value: only (), bool/numeric scalars, #[bigint] integers, String/&str/Cow<str> (optionally Option), and owned #[buffer] values are supported (got {arg:?})"
             ),
         )),
+    }
+}
+
+fn buffer_into_vec_tokens(
+    shape: BufferShape,
+    element: NumericArg,
+    value: TokenStream,
+) -> TokenStream {
+    let elem = numeric_type_tokens(element);
+    match shape {
+        BufferShape::Bytes | BufferShape::BytesMut => quote!(#value.to_vec()),
+        BufferShape::Vec | BufferShape::BoxSlice => quote!(Vec::<#elem>::from(#value)),
+        BufferShape::Slice(_) => unreachable!("borrowed buffer returns are rejected by validation"),
     }
 }
 
@@ -541,11 +593,11 @@ fn push_owned_buffer_arg(
 ) {
     let holder = format_ident!("arg{index}_holder");
     let elem = numeric_type_tokens(buffer.element);
-    let boxed = matches!(buffer.shape, BufferShape::BoxSlice);
-    let owned_slice = if boxed {
-        quote!(slice.to_vec().into_boxed_slice())
-    } else {
-        quote!(slice.to_vec())
+    let owned_slice = match buffer.shape {
+        BufferShape::BoxSlice => quote!(slice.to_vec().into_boxed_slice()),
+        BufferShape::Bytes => quote!(::bytes::Bytes::copy_from_slice(slice)),
+        BufferShape::BytesMut => quote!(::bytes::BytesMut::from(slice)),
+        BufferShape::Vec | BufferShape::Slice(_) => quote!(slice.to_vec()),
     };
     match buffer.source {
         BufferSource::TypedArray => {
@@ -663,6 +715,7 @@ fn sync_return_outcome(kind: ReturnKind, fallible: bool, call_expr: TokenStream)
             }
         }
         ReturnKind::Number {
+            optional,
             bigint: true,
             unsigned,
             ..
@@ -672,20 +725,30 @@ fn sync_return_outcome(kind: ReturnKind, fallible: bool, call_expr: TokenStream)
             } else {
                 quote!(rquickjs::BigInt::from_i64(call_ctx.clone(), value as i64))
             };
+            let convert = if optional {
+                quote! {
+                    match value {
+                        Some(value) => #ctor.map(Some),
+                        None => Ok(None),
+                    }
+                }
+            } else {
+                quote!(#ctor)
+            };
             if fallible {
                 quote! {
                     {
                         let value = #call_expr;
                         value
                             .map_err(|err| crate::throw_js_error(&call_ctx, &err))
-                            .and_then(|value| #ctor)
+                            .and_then(|value| #convert)
                     }
                 }
             } else {
                 quote! {
                     {
                         let value = #call_expr;
-                        #ctor
+                        #convert
                     }
                 }
             }
@@ -720,19 +783,21 @@ fn sync_return_outcome(kind: ReturnKind, fallible: bool, call_expr: TokenStream)
         }
         ReturnKind::Buffer {
             optional,
+            shape,
             element,
             source,
         } => {
             let elem = numeric_type_tokens(element);
+            let into_vec = buffer_into_vec_tokens(shape, element, quote!(value));
             let ctor = if matches!(source, BufferSource::ArrayBuffer) {
                 quote!(rquickjs::ArrayBuffer::new(
                     call_ctx.clone(),
-                    Vec::<#elem>::from(value)
+                    #into_vec
                 ))
             } else {
                 quote!(rquickjs::TypedArray::<#elem>::new(
                     call_ctx.clone(),
-                    Vec::<#elem>::from(value)
+                    #into_vec
                 ))
             };
             let try_expr = if optional {
@@ -773,17 +838,36 @@ fn async_op_value(kind: ReturnKind, value: &Ident) -> TokenStream {
             crate::OpValue::Void
         }),
         ReturnKind::Number {
-            bigint: true,
-            unsigned: true,
-            ..
-        } => quote!(crate::OpValue::BigIntUnsigned(#value as u64)),
-        ReturnKind::Number {
-            bigint: true,
-            unsigned: false,
-            ..
-        } => quote!(crate::OpValue::BigIntSigned(#value as i64)),
-        ReturnKind::Number { is_bool: true, .. } => quote!(crate::OpValue::Bool(#value)),
-        ReturnKind::Number { bigint: false, .. } => quote!(crate::OpValue::Number(#value as f64)),
+            optional,
+            bigint,
+            unsigned,
+            is_bool,
+        } => {
+            let convert = |value: TokenStream| {
+                if bigint {
+                    if unsigned {
+                        quote!(crate::OpValue::BigIntUnsigned(#value as u64))
+                    } else {
+                        quote!(crate::OpValue::BigIntSigned(#value as i64))
+                    }
+                } else if is_bool {
+                    quote!(crate::OpValue::Bool(#value))
+                } else {
+                    quote!(crate::OpValue::Number(#value as f64))
+                }
+            };
+            if optional {
+                let inner = convert(quote!(value));
+                quote! {
+                    match #value {
+                        Some(value) => #inner,
+                        None => crate::OpValue::Void,
+                    }
+                }
+            } else {
+                convert(quote!(#value))
+            }
+        }
         ReturnKind::String {
             optional: false,
             source: Strings::String,
@@ -824,29 +908,31 @@ fn async_op_value(kind: ReturnKind, value: &Ident) -> TokenStream {
             }
         },
         ReturnKind::Buffer {
-            optional: false,
-            source: BufferSource::ArrayBuffer,
-            ..
-        } => quote!(crate::OpValue::ArrayBuffer(Vec::<u8>::from(#value))),
-        ReturnKind::Buffer {
-            optional: false, ..
-        } => quote!(crate::OpValue::Bytes(Vec::<u8>::from(#value))),
-        ReturnKind::Buffer {
-            optional: true,
-            source: BufferSource::ArrayBuffer,
-            ..
-        } => quote! {
-            match #value {
-                Some(bytes) => crate::OpValue::ArrayBuffer(Vec::<u8>::from(bytes)),
-                None => crate::OpValue::Void,
+            optional,
+            shape,
+            element,
+            source,
+        } => {
+            let convert = |value: TokenStream| {
+                let into_vec = buffer_into_vec_tokens(shape, element, value);
+                if matches!(source, BufferSource::ArrayBuffer) {
+                    quote!(crate::OpValue::ArrayBuffer(#into_vec))
+                } else {
+                    quote!(crate::OpValue::typed_array(#into_vec))
+                }
+            };
+            if optional {
+                let inner = convert(quote!(value));
+                quote! {
+                    match #value {
+                        Some(value) => #inner,
+                        None => crate::OpValue::Void,
+                    }
+                }
+            } else {
+                convert(quote!(#value))
             }
-        },
-        ReturnKind::Buffer { optional: true, .. } => quote! {
-            match #value {
-                Some(bytes) => crate::OpValue::Bytes(Vec::<u8>::from(bytes)),
-                None => crate::OpValue::Void,
-            }
-        },
+        }
         ReturnKind::String {
             source: Strings::CowByte,
             ..
@@ -917,9 +1003,19 @@ pub fn lower(
             }
             Arg::OptionNumeric(numeric, flag) => {
                 validate_option_numeric(*numeric, *flag, span, "argument")?;
-                let ty = rust_arg_type(&body, index, span)?;
-                params.push(quote!(#id: #ty));
-                args.push(quote!(#id));
+                if is_bigint_numeric(*numeric, *flag) {
+                    let ty = numeric_type_tokens(*numeric);
+                    params.push(quote!(#id: rquickjs::Value<'js>));
+                    conversions.push(quote! {
+                        let #id =
+                            crate::op2_support::bigint_option_from_value::<#ty>(&call_ctx, #id)?;
+                    });
+                    args.push(quote!(#id));
+                } else {
+                    let ty = rust_arg_type(&body, index, span)?;
+                    params.push(quote!(#id: #ty));
+                    args.push(quote!(#id));
+                }
             }
             Arg::String(source) => {
                 validate_string_kind(*source, span, "argument")?;
@@ -999,7 +1095,7 @@ pub fn lower(
                 return Err(unsupported(
                     span,
                     format!(
-                        "argument: only &OpState/&mut OpState/Rc<RefCell<OpState>>, bool/numeric scalars, #[bigint] integers, String/&str/Cow<str> (optionally Option), and #[buffer]/#[arraybuffer]/#[anybuffer] values are supported (got {arg:?})"
+                        "argument: only &OpState/&mut OpState/Rc<RefCell<OpState>>, bool/numeric scalars (optionally Option), #[bigint] integers (optionally Option), String/&str/Cow<str> (optionally Option), and #[buffer]/#[arraybuffer]/#[anybuffer] values are supported (got {arg:?})"
                     ),
                 ));
             }
@@ -1041,12 +1137,12 @@ fn lower_async(
     body: ItemFn,
     sig: ParsedSignature,
 ) -> Result<TokenStream, Op2Error> {
-    if !async_config_supported(&config) {
-        return Err(unsupported(
-            name.span(),
-            "config: async ops require the async(lazy) flag (only fast/nofast are additionally accepted)",
-        ));
-    }
+    let scheduling = async_scheduling(&config, name.span())?;
+    let scheduling_tokens = match scheduling {
+        AsyncScheduling::Eager => quote!(crate::OpScheduling::Eager),
+        AsyncScheduling::Lazy => quote!(crate::OpScheduling::Lazy),
+        AsyncScheduling::Deferred => quote!(crate::OpScheduling::Deferred),
+    };
     if !sig.generic_bounds.is_empty() || !sig.lifetimes.is_empty() {
         return Err(unsupported(
             name.span(),
@@ -1106,6 +1202,22 @@ fn lower_async(
                     conversions.push(quote! {
                         let #id =
                             crate::op2_support::bigint_from_value::<#ty>(&call_ctx, #id)?;
+                    });
+                    call_args.push(quote!(#id));
+                } else {
+                    let ty = rust_arg_type(&body, index, span)?;
+                    params.push(quote!(#id: #ty));
+                    call_args.push(quote!(#id));
+                }
+            }
+            Arg::OptionNumeric(numeric, flag) => {
+                validate_option_numeric(*numeric, *flag, span, "argument")?;
+                if is_bigint_numeric(*numeric, *flag) {
+                    let ty = numeric_type_tokens(*numeric);
+                    params.push(quote!(#id: rquickjs::Value<'js>));
+                    conversions.push(quote! {
+                        let #id =
+                            crate::op2_support::bigint_option_from_value::<#ty>(&call_ctx, #id)?;
                     });
                     call_args.push(quote!(#id));
                 } else {
@@ -1204,7 +1316,7 @@ fn lower_async(
                 return Err(unsupported(
                     span,
                     format!(
-                        "async argument: only Rc<RefCell<OpState>>, bool/numeric scalars, #[bigint] integers, String/&str/Cow<str> (optionally Option), and copied #[buffer] values are supported (got {arg:?})"
+                        "async argument: only Rc<RefCell<OpState>>, bool/numeric scalars (optionally Option), #[bigint] integers (optionally Option), String/&str/Cow<str> (optionally Option), and copied #[buffer] values are supported (got {arg:?})"
                     ),
                 ));
             }
@@ -1239,9 +1351,19 @@ fn lower_async(
         }
     };
     let submit = if fallible {
-        quote!(crate::submit_lazy(&state, op_id, promise_id, future);)
+        quote! {
+            match crate::submit_op(&state, #scheduling_tokens, op_id, promise_id, future) {
+                Some(result) => crate::resolve_immediate_result(&call_ctx, result),
+                None => Ok(rquickjs::Value::new_undefined(call_ctx.clone())),
+            }
+        }
     } else {
-        quote!(crate::submit_lazy_infallible(&state, op_id, promise_id, future);)
+        quote! {
+            match crate::submit_op_infallible(&state, #scheduling_tokens, op_id, promise_id, future) {
+                Some(result) => crate::resolve_immediate_result(&call_ctx, result),
+                None => Ok(rquickjs::Value::new_undefined(call_ctx.clone())),
+            }
+        }
     };
     let arity = params.len() + 1;
     let name_str = name.to_string();
@@ -1251,12 +1373,14 @@ fn lower_async(
             fn install<'js>(ctx: rquickjs::Ctx<'js>, state: crate::SharedState, op_id: crate::OpId)
                 -> rquickjs::Result<rquickjs::Function<'js>>
             {
-                rquickjs::Function::new(ctx, move |call_ctx: rquickjs::Ctx<'js>, promise_id: i32, #(#params),*| {
-                    #(#conversions)*
-                    #future
-                    #submit
-                    Ok::<_, rquickjs::Error>(())
-                })?.with_length(#arity)
+                rquickjs::Function::new(
+                    ctx,
+                    move |call_ctx: rquickjs::Ctx<'js>, promise_id: i32, #(#params),*| -> rquickjs::Result<rquickjs::Value<'js>> {
+                        #(#conversions)*
+                        #future
+                        #submit
+                    },
+                )?.with_length(#arity)
             }
             crate::OpDecl { name: #name_str, is_async: true, install }
         }

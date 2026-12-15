@@ -70,13 +70,13 @@ impl PendingLazyOps {
         self.ops.remove(&promise_id)
     }
 
-    /// Number of pending lazy ops that have not been canceled.
+    /// Number of pending async ops that have not been canceled.
     pub(crate) fn active_len(&self) -> usize {
         self.ops.values().filter(|op| !op.is_canceled()).count()
     }
 }
 
-/// Wrap a lazy op future so it can be canceled and dropped synchronously.
+/// Wrap an async op future so it can be canceled and dropped synchronously.
 pub(crate) fn cancellable<F: Future + 'static>(
     future: F,
 ) -> (

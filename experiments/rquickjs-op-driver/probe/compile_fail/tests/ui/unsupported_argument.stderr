@@ -1,4 +1,4 @@
-error: unsupported QuickJS op: argument: only &OpState/&mut OpState/Rc<RefCell<OpState>>, bool/numeric scalars, #[bigint] integers, String/&str/Cow<str> (optionally Option), and #[buffer]/#[arraybuffer]/#[anybuffer] values are supported (got FromV8("Unsupported", false))
+error: unsupported QuickJS op: argument: only &OpState/&mut OpState/Rc<RefCell<OpState>>, bool/numeric scalars (optionally Option), #[bigint] integers (optionally Option), String/&str/Cow<str> (optionally Option), and #[buffer]/#[arraybuffer]/#[anybuffer] values are supported (got FromV8("Unsupported", false))
  --> tests/ui/unsupported_argument.rs:6:35
   |
 6 | fn op_unsupported_argument(value: Unsupported) -> u32 {

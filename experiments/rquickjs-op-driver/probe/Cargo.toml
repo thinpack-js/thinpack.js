@@ -14,6 +14,7 @@ thinpack-vfs = { path = "../support/crates/thinpack-vfs" }
 thinpack-core = { path = "../support/crates/thinpack-core" }
 bit-set = "0.8"
 bit-vec = "0.8"
+bytes = "1"
 deno_error = "=0.7.1"
 deno_unsync = "0.4.4"
 futures = "0.3"

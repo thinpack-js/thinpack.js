@@ -60,6 +60,18 @@ pub(crate) fn bigint_from_value<'js, T: OpBigInt>(
     })
 }
 
+/// Extract an optional `#[bigint]` argument, mapping JS `null`/`undefined` to `None`.
+pub(crate) fn bigint_option_from_value<'js, T: OpBigInt>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+) -> rquickjs::Result<Option<T>> {
+    if value.is_null() || value.is_undefined() {
+        Ok(None)
+    } else {
+        bigint_from_value(ctx, value).map(Some)
+    }
+}
+
 /// Borrowed byte view over any JavaScript `ArrayBuffer`, `TypedArray` or `DataView`.
 ///
 /// The view keeps the JavaScript owner alive and preserves typed-array/DataView offsets

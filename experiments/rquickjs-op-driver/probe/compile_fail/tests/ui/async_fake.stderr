@@ -1,0 +1,5 @@
+error: unsupported QuickJS op: config: async(fake) ops are not supported
+ --> tests/ui/async_fake.rs:4:10
+  |
+4 | async fn op_async_fake() -> i32 {
+  |          ^^^^^^^^^^^^^

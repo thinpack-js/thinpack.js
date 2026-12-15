@@ -1,32 +1,37 @@
 #![allow(dead_code, unused_imports)]
-mod os;
-mod crypto;
 mod arena;
+mod crypto;
+mod os;
 
 mod builtin_sources;
-mod package;
-mod public_fs;
 mod fs_host;
-mod url_ops;
-mod virtual_mount;
 mod js_literal;
 mod named_exports;
+mod package;
+mod public_fs;
 mod reactor;
 mod reactor_tokio;
+mod url_ops;
+mod virtual_mount;
 mod web_timeout;
 use reactor_tokio::TokioReactor;
-use web_timeout::UserTimer;
 use std::{task::Poll, time::Duration};
-mod op_driver;
+use web_timeout::UserTimer;
 mod op2_support;
 mod op_cancel;
+mod op_driver;
 
 use deno_error::{JsErrorBox, JsErrorClass};
+use deno_ops::op2;
 use op_driver::op_results::{OpMappingContextLifetime, UnmappedResult};
 use op_driver::{FuturesUnorderedDriver, OpDriver, OpMappingContext, OpResult, OpScheduling};
 use rquickjs::{Context, Ctx, Function, Module, Runtime, TypedArray, function::Func};
-use deno_ops::op2;
-use std::{cell::RefCell, convert::Infallible, future::{Future, poll_fn}, rc::Rc};
+use std::{
+    cell::RefCell,
+    convert::Infallible,
+    future::{Future, poll_fn},
+    rc::Rc,
+};
 
 type OpId = u16;
 type PromiseId = i32;
@@ -50,11 +55,19 @@ struct Extension {
 }
 
 impl Extension {
-    fn install(ctx: Ctx<'_>, state: SharedState, extensions: &[&Extension]) -> rquickjs::Result<()> {
+    fn install(
+        ctx: Ctx<'_>,
+        state: SharedState,
+        extensions: &[&Extension],
+    ) -> rquickjs::Result<()> {
         let core: Object = ctx.eval("Deno.core")?;
         let ops: Object = core.get("ops")?;
         let stub: Function = core.get("setUpAsyncStub")?;
-        for (id, op) in extensions.iter().flat_map(|extension| extension.ops).enumerate() {
+        for (id, op) in extensions
+            .iter()
+            .flat_map(|extension| extension.ops)
+            .enumerate()
+        {
             let callback = (op.install)(ctx.clone(), state.clone(), id as OpId)?;
             let callback = if op.is_async {
                 stub.call::<_, Function>((op.name, callback))?
@@ -81,46 +94,78 @@ mod op2_tests;
 
 mod child;
 
-fn submit_cancellable_lazy<T, F>(
+fn submit_cancellable_async<T, F>(
     state: &SharedState,
+    scheduling: OpScheduling,
     op: OpId,
     id: PromiseId,
     future: F,
     finish: impl FnOnce(Option<F::Output>) -> Result<T, JsErrorBox> + 'static,
-) where
+) -> Option<Result<OpValue, JsErrorBox>>
+where
     T: Into<OpValue> + 'static,
     F: Future + 'static,
 {
     let (future, handle) = op_cancel::cancellable(future);
-    state.borrow_mut().pending_ops.register(id, handle);
     let future = async move {
         let output = future.await;
         finish(output)
     };
-    let immediate = state.borrow().driver.submit_op_fallible_scheduling(
-        OpScheduling::Lazy, op, id, future, |value| Ok(value.into()),
-    );
-    debug_assert!(immediate.is_none());
+    let immediate =
+        state
+            .borrow()
+            .driver
+            .submit_op_fallible_scheduling(scheduling, op, id, future, |value| Ok(value.into()));
+    if immediate.is_none() {
+        state.borrow_mut().pending_ops.register(id, handle);
+    }
+    immediate.map(|result| result.map(Into::into))
+}
+
+fn submit_op<T: Into<OpValue> + 'static>(
+    state: &SharedState,
+    scheduling: OpScheduling,
+    op: OpId,
+    id: PromiseId,
+    future: impl Future<Output = Result<T, JsErrorBox>> + 'static,
+) -> Option<Result<OpValue, JsErrorBox>> {
+    submit_cancellable_async(state, scheduling, op, id, future, |output| match output {
+        Some(result) => result,
+        None => Err(op_cancel::abort_error()),
+    })
+}
+
+fn submit_op_infallible<T: Into<OpValue> + 'static>(
+    state: &SharedState,
+    scheduling: OpScheduling,
+    op: OpId,
+    id: PromiseId,
+    future: impl Future<Output = T> + 'static,
+) -> Option<Result<OpValue, JsErrorBox>> {
+    submit_cancellable_async(state, scheduling, op, id, future, |output| match output {
+        Some(value) => Ok(value),
+        None => Err(op_cancel::abort_error()),
+    })
 }
 
 fn submit_lazy<T: Into<OpValue> + 'static>(
-    state: &SharedState, op: OpId, id: PromiseId,
+    state: &SharedState,
+    op: OpId,
+    id: PromiseId,
     future: impl Future<Output = Result<T, JsErrorBox>> + 'static,
 ) {
-    submit_cancellable_lazy(state, op, id, future, |output| match output {
-        Some(result) => result,
-        None => Err(op_cancel::abort_error()),
-    });
+    let immediate = submit_op(state, OpScheduling::Lazy, op, id, future);
+    debug_assert!(immediate.is_none());
 }
 
 fn submit_lazy_infallible<T: Into<OpValue> + 'static>(
-    state: &SharedState, op: OpId, id: PromiseId,
+    state: &SharedState,
+    op: OpId,
+    id: PromiseId,
     future: impl Future<Output = T> + 'static,
 ) {
-    submit_cancellable_lazy(state, op, id, future, |output| match output {
-        Some(value) => Ok(value),
-        None => Err(op_cancel::abort_error()),
-    });
+    let immediate = submit_op_infallible(state, OpScheduling::Lazy, op, id, future);
+    debug_assert!(immediate.is_none());
 }
 
 fn cancel_pending_op(state: &SharedState, promise_id: PromiseId) -> bool {
@@ -151,10 +196,16 @@ async fn op_fs_read_file_async(
 ) -> Result<Vec<u8>, JsErrorBox> {
     let files = state.borrow().files.clone();
     if Path::new(&path).starts_with(thinpack_vfs::ROOT) {
-        return files.read(&path).ok_or_else(|| JsErrorBox::new("FsError", "-2"));
+        return files
+            .read(&path)
+            .ok_or_else(|| JsErrorBox::new("FsError", "-2"));
     }
     tokio::fs::read(path).await.map_err(|err| {
-        JsErrorBox::new("FsError", err.raw_os_error().map_or_else(|| err.to_string(), |n| (-n).to_string()))
+        JsErrorBox::new(
+            "FsError",
+            err.raw_os_error()
+                .map_or_else(|| err.to_string(), |n| (-n).to_string()),
+        )
     })
 }
 
@@ -162,24 +213,37 @@ async fn stat_async(state: &SharedState, path: String, follow: bool) -> Result<S
     if let Some(stat) = public_fs::virtual_stats(&state.borrow().files, &path) {
         return Ok(stat);
     }
-    let meta = if follow { tokio::fs::metadata(path).await } else { tokio::fs::symlink_metadata(path).await };
+    let meta = if follow {
+        tokio::fs::metadata(path).await
+    } else {
+        tokio::fs::symlink_metadata(path).await
+    };
     meta.map(|metadata| public_fs::encode_stats(&metadata))
         .map_err(|err| JsErrorBox::new("FsError", (-err.raw_os_error().unwrap_or(5)).to_string()))
 }
 
 #[op2(async(lazy), fast)]
 #[string]
-async fn op_fs_stat_async(state: Rc<RefCell<OpState>>, #[string] path: String) -> Result<String, JsErrorBox> {
+async fn op_fs_stat_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<String, JsErrorBox> {
     stat_async(&state, path, true).await
 }
 
 #[op2(async(lazy), fast)]
 #[string]
-async fn op_fs_lstat_async(state: Rc<RefCell<OpState>>, #[string] path: String) -> Result<String, JsErrorBox> {
+async fn op_fs_lstat_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<String, JsErrorBox> {
     stat_async(&state, path, false).await
 }
 
-extension!(fs, ops = [op_fs_read_file_async, op_fs_stat_async, op_fs_lstat_async]);
+extension!(
+    fs,
+    ops = [op_fs_read_file_async, op_fs_stat_async, op_fs_lstat_async]
+);
 
 enum Turn<T> {
     Timer,
@@ -187,8 +251,59 @@ enum Turn<T> {
     Check,
 }
 
+trait OpTypedArrayElement: Sized + 'static {
+    fn into_op_typed_array(values: Vec<Self>) -> OpTypedArray;
+    fn into_js<'js>(ctx: &Ctx<'js>, values: Vec<Self>) -> rquickjs::Result<Value<'js>>;
+}
+
+macro_rules! define_op_typed_arrays {
+    ($($variant:ident($ty:ty)),+ $(,)?) => {
+        enum OpTypedArray {
+            $($variant(Vec<$ty>),)+
+        }
+
+        impl OpTypedArray {
+            fn from_values<T: OpTypedArrayElement>(values: Vec<T>) -> Self {
+                T::into_op_typed_array(values)
+            }
+
+            fn into_js<'js>(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+                match self {
+                    $(Self::$variant(values) => <$ty as OpTypedArrayElement>::into_js(ctx, values),)+
+                }
+            }
+        }
+
+        $(
+            impl OpTypedArrayElement for $ty {
+                fn into_op_typed_array(values: Vec<Self>) -> OpTypedArray {
+                    OpTypedArray::$variant(values)
+                }
+
+                fn into_js<'js>(ctx: &Ctx<'js>, values: Vec<Self>) -> rquickjs::Result<Value<'js>> {
+                    TypedArray::<$ty>::new(ctx.clone(), values)
+                        .map(|array| array.into_value())
+                }
+            }
+        )+
+    };
+}
+
+define_op_typed_arrays!(
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+);
+
 enum OpValue {
-    Bytes(Vec<u8>),
+    TypedArray(OpTypedArray),
     ArrayBuffer(Vec<u8>),
     Text(String),
     Bool(bool),
@@ -198,20 +313,35 @@ enum OpValue {
     Void,
     Error(JsErrorBox),
 }
+impl OpValue {
+    fn typed_array<T: OpTypedArrayElement>(values: Vec<T>) -> Self {
+        Self::TypedArray(OpTypedArray::from_values(values))
+    }
+}
 impl From<Vec<u8>> for OpValue {
-    fn from(value: Vec<u8>) -> Self { Self::Bytes(value) }
+    fn from(value: Vec<u8>) -> Self {
+        Self::typed_array(value)
+    }
 }
 impl From<Box<[u8]>> for OpValue {
-    fn from(value: Box<[u8]>) -> Self { Self::Bytes(value.into_vec()) }
+    fn from(value: Box<[u8]>) -> Self {
+        Self::typed_array(value.into_vec())
+    }
 }
 impl From<String> for OpValue {
-    fn from(value: String) -> Self { Self::Text(value) }
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
 }
 impl From<bool> for OpValue {
-    fn from(value: bool) -> Self { Self::Bool(value) }
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
 }
 impl From<()> for OpValue {
-    fn from((): ()) -> Self { Self::Void }
+    fn from((): ()) -> Self {
+        Self::Void
+    }
 }
 macro_rules! op_value_from_number {
     ($($ty:ty),+ $(,)?) => {
@@ -248,6 +378,46 @@ fn throw_js_error(ctx: &Ctx<'_>, err: &impl JsErrorClass) -> rquickjs::Error {
     }
 }
 
+fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<Value<'js>> {
+    match value {
+        OpValue::TypedArray(values) => values.into_js(ctx),
+        OpValue::ArrayBuffer(bytes) => {
+            rquickjs::ArrayBuffer::new(ctx.clone(), bytes).map(|buffer| buffer.into_value())
+        }
+        OpValue::Text(text) => {
+            rquickjs::String::from_str(ctx.clone(), &text).map(|text| text.into_value())
+        }
+        OpValue::Bool(value) => Ok(Value::new_bool(ctx.clone(), value)),
+        OpValue::Number(value) => Ok(Value::new_number(ctx.clone(), value)),
+        OpValue::BigIntSigned(value) => {
+            rquickjs::BigInt::from_i64(ctx.clone(), value).map(|value| value.into_value())
+        }
+        OpValue::BigIntUnsigned(value) => {
+            rquickjs::BigInt::from_u64(ctx.clone(), value).map(|value| value.into_value())
+        }
+        OpValue::Void => Ok(Value::new_undefined(ctx.clone())),
+        OpValue::Error(err) => js_error_value(ctx, &err),
+    }
+}
+
+fn resolve_immediate_result<'js>(
+    ctx: &Ctx<'js>,
+    result: Result<OpValue, JsErrorBox>,
+) -> rquickjs::Result<Value<'js>> {
+    let (promise, resolve, reject) = Promise::new(ctx)?;
+    match result {
+        Ok(value) => {
+            let value = op_value_to_js(ctx, value)?;
+            resolve.call::<_, ()>((value,))?;
+        }
+        Err(err) => {
+            let value = js_error_value(ctx, &err)?;
+            reject.call::<_, ()>((value,))?;
+        }
+    }
+    Ok(promise.into_value())
+}
+
 fn resolve_op_result<'js>(
     ctx: &Ctx<'js>,
     state: &SharedState,
@@ -261,16 +431,9 @@ fn resolve_op_result<'js>(
         return Ok(());
     }
     let (value, ok) = match result.unwrap(&mut std::marker::PhantomData) {
-        Ok(OpValue::Bytes(bytes)) => (TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(), true),
-        Ok(OpValue::ArrayBuffer(bytes)) => (rquickjs::ArrayBuffer::new(ctx.clone(), bytes)?.into_value(), true),
-        Ok(OpValue::Text(text)) => (rquickjs::String::from_str(ctx.clone(), &text)?.into_value(), true),
-        Ok(OpValue::Bool(value)) => (Value::new_bool(ctx.clone(), value), true),
-        Ok(OpValue::Number(value)) => (Value::new_number(ctx.clone(), value), true),
-        Ok(OpValue::BigIntSigned(value)) => (rquickjs::BigInt::from_i64(ctx.clone(), value)?.into_value(), true),
-        Ok(OpValue::BigIntUnsigned(value)) => (rquickjs::BigInt::from_u64(ctx.clone(), value)?.into_value(), true),
-        Ok(OpValue::Void) => (Value::new_undefined(ctx.clone()), true),
+        Ok(value) => (op_value_to_js(ctx, value)?, true),
         Err(OpValue::Error(err)) => (js_error_value(ctx, &err)?, false),
-        _ => unreachable!(),
+        Err(_) => unreachable!(),
     };
     let infra: Object = ctx.globals().get("__infra")?;
     let resolve: Function = infra.get("__resolvePromise")?;
@@ -325,18 +488,37 @@ async fn main() {
     let standalone = thinpack_pack::read_from_executable(&executable).unwrap();
     let local = tokio::task::LocalSet::new();
     let code = if let Some(pack) = standalone {
-        local.run_until(run(pack, "", "", Some("package"), &args)).await
+        local
+            .run_until(run(pack, "", "", Some("package"), &args))
+            .await
     } else {
         let (inputs, cli_args) = args.split_at(args.len().min(4));
-        let pack = thinpack_pack::read_from_executable(Path::new(&inputs[0])).unwrap().unwrap();
-        local.run_until(run(pack, &inputs[1], &inputs[2], inputs.get(3).map(String::as_str), cli_args)).await
-    }.unwrap();
+        let pack = thinpack_pack::read_from_executable(Path::new(&inputs[0]))
+            .unwrap()
+            .unwrap();
+        local
+            .run_until(run(
+                pack,
+                &inputs[1],
+                &inputs[2],
+                inputs.get(3).map(String::as_str),
+                cli_args,
+            ))
+            .await
+    }
+    .unwrap();
     if code != 0 {
         std::process::exit(code);
     }
 }
 
-async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<&str>, cli_args: &[String]) -> rquickjs::Result<i32> {
+async fn run(
+    pack: thinpack_pack::Pack,
+    host: &str,
+    mode: &str,
+    fixture: Option<&str>,
+    cli_args: &[String],
+) -> rquickjs::Result<i32> {
     let package_entry = pack.manifest.entry.clone();
     let files = Arc::new(Vfs::from_shared(Arc::new(pack)).unwrap());
     let runtime = Runtime::new()?;
@@ -345,14 +527,21 @@ async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<
         runtime.set_loader(modules.clone(), modules);
     }
     runtime.set_host_promise_rejection_tracker(Some(Box::new(|ctx, promise, reason, handled| {
-        let track: Function = ctx.globals().get("trackRejection").expect("task queue initialized");
-        track.call::<_, ()>((promise, reason, handled)).expect("record promise rejection");
+        let track: Function = ctx
+            .globals()
+            .get("trackRejection")
+            .expect("task queue initialized");
+        track
+            .call::<_, ()>((promise, reason, handled))
+            .expect("record promise rejection");
     })));
     let context = Context::full(&runtime)?;
     let driver = Rc::new(FuturesUnorderedDriver::<JsOpMapping>::default());
     let timer = Rc::new(UserTimer::<TokioReactor>::default());
     let state = Rc::new(RefCell::new(OpState {
-        files: files.clone(), driver: driver.clone(), children: Arc::default(),
+        files: files.clone(),
+        driver: driver.clone(),
+        children: Arc::default(),
         pending_ops: op_cancel::PendingLazyOps::default(),
     }));
     context.with(|ctx| {
@@ -463,11 +652,13 @@ async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<
         context.with(|ctx| { let err=ctx.catch(); eprintln!("{:?}",err.as_object().and_then(|obj| obj.get::<_,String>("stack").ok())); eprintln!("{:?}",err.as_object().and_then(|obj| obj.get::<_,String>("message").ok())); });
         e
     })?;
-    let immediate_status = || context.with(|ctx| {
-        let state: TypedArray<'_, u32> = ctx.globals().get("immediateInfo")?;
-        let state = state.as_object();
-        Ok::<_, rquickjs::Error>((state.get::<_, u32>("0")?, state.get::<_, u32>("1")?))
-    });
+    let immediate_status = || {
+        context.with(|ctx| {
+            let state: TypedArray<'_, u32> = ctx.globals().get("immediateInfo")?;
+            let state = state.as_object();
+            Ok::<_, rquickjs::Error>((state.get::<_, u32>("0")?, state.get::<_, u32>("1")?))
+        })
+    };
     loop {
         if context.with(|ctx| ctx.eval::<bool, _>("checkpoint(); !!globalThis.fatalRejection"))? {
             break;
@@ -488,34 +679,43 @@ async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<
             if timer.poll_ready(cx).is_ready() {
                 return Poll::Ready(Turn::Timer);
             }
-            if driver.len() != 0 && let Poll::Ready(result) = driver.poll_ready(cx) {
+            if driver.len() != 0
+                && let Poll::Ready(result) = driver.poll_ready(cx)
+            {
                 return Poll::Ready(Turn::Op(result));
             }
-            if queued { Poll::Ready(Turn::Check) } else { Poll::Pending }
-        }).await;
-        match turn {
-        Turn::Timer => {
-            let expiry: f64 = context.with(|ctx| {
-                let timers: Object = ctx.globals().get("__timers")?;
-                let process: Function = timers.get("processTimers")?;
-                process.call((timer.now(),))
-            })?;
-            if expiry == 0.0 {
-                timer.clear();
-                timer.unref_timer();
+            if queued {
+                Poll::Ready(Turn::Check)
             } else {
-                timer.schedule(Duration::from_millis(((expiry.abs() - timer.now()) as u64).max(1)));
-                if expiry > 0.0 {
-                    timer.ref_timer();
-                } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        match turn {
+            Turn::Timer => {
+                let expiry: f64 = context.with(|ctx| {
+                    let timers: Object = ctx.globals().get("__timers")?;
+                    let process: Function = timers.get("processTimers")?;
+                    process.call((timer.now(),))
+                })?;
+                if expiry == 0.0 {
+                    timer.clear();
                     timer.unref_timer();
+                } else {
+                    timer.schedule(Duration::from_millis(
+                        ((expiry.abs() - timer.now()) as u64).max(1),
+                    ));
+                    if expiry > 0.0 {
+                        timer.ref_timer();
+                    } else {
+                        timer.unref_timer();
+                    }
                 }
             }
-        }
-        Turn::Check => {}
-        Turn::Op((promise, _, result)) => {
-            context.with(|ctx| resolve_op_result(&ctx, &state, promise, result))?;
-        }
+            Turn::Check => {}
+            Turn::Op((promise, _, result)) => {
+                context.with(|ctx| resolve_op_result(&ctx, &state, promise, result))?;
+            }
         }
         context.with(|ctx| ctx.eval::<(), _>(
             "checkpoint(); if (!globalThis.fatalRejection && immediateInfo[0]) runImmediateBatch();",
@@ -538,7 +738,9 @@ async fn run(pack: thinpack_pack::Pack, host: &str, mode: &str, fixture: Option<
                     let failure = ctx.catch();
                     let message: String = failure.as_object().unwrap().get("message")?;
                     eprintln!("{message}");
-                    if fixture == Some("package") && let Ok(stack) = failure.as_object().unwrap().get::<_, String>("stack") {
+                    if fixture == Some("package")
+                        && let Ok(stack) = failure.as_object().unwrap().get::<_, String>("stack")
+                    {
                         eprintln!("{stack}");
                     }
                     Ok(1)

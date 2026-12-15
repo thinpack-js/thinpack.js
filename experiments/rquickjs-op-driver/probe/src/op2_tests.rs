@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::{Bytes, BytesMut};
 use deno_error::JsErrorBox;
 use deno_ops::op2;
 use rquickjs::{Context, Ctx, Function, Object, Runtime, function::Func};
@@ -332,6 +333,40 @@ fn op_bigint_checked_neg(#[bigint] value: i64) -> Result<i64, JsErrorBox> {
 }
 
 #[op2]
+#[bigint]
+fn op_option_bigint_i64(#[bigint] value: Option<i64>) -> Option<i64> {
+    value.map(|value| value + 1)
+}
+
+#[op2]
+#[bigint]
+fn op_option_bigint_u64(#[bigint] value: Option<u64>) -> Option<u64> {
+    value.map(|value| value + 1)
+}
+
+#[op2]
+#[bigint]
+fn op_option_bigint_isize(#[bigint] value: Option<isize>) -> Option<isize> {
+    value.map(|value| -value)
+}
+
+#[op2]
+#[bigint]
+fn op_option_bigint_usize(#[bigint] value: Option<usize>) -> Option<usize> {
+    value
+}
+
+#[op2]
+#[bigint]
+fn op_option_bigint_result(#[bigint] value: Option<i64>) -> Result<Option<i64>, JsErrorBox> {
+    match value {
+        Some(value) if value < 0 => Err(JsErrorBox::new("RangeError", "negative option")),
+        Some(value) => Ok(Some(value * 2)),
+        None => Ok(None),
+    }
+}
+
+#[op2]
 fn op_arraybuffer_checksum(#[arraybuffer] data: &[u8]) -> u32 {
     data.iter()
         .fold(0u32, |sum, &byte| sum.wrapping_add(u32::from(byte)))
@@ -471,6 +506,67 @@ fn op_u32_box(#[buffer(copy)] data: Box<[u32]>) -> Box<[u32]> {
         .into_boxed_slice()
 }
 
+#[op2]
+#[buffer]
+fn op_bytes_reverse(#[buffer(copy)] data: Bytes) -> Bytes {
+    let mut values = data.to_vec();
+    values.reverse();
+    Bytes::from(values)
+}
+
+#[op2]
+#[buffer]
+fn op_bytes_mut_increment(#[buffer(copy)] data: BytesMut) -> BytesMut {
+    let values = data
+        .iter()
+        .map(|byte| byte.wrapping_add(1))
+        .collect::<Vec<_>>();
+    BytesMut::from(values.as_slice())
+}
+
+#[op2]
+#[arraybuffer]
+fn op_arraybuffer_bytes_reverse(#[arraybuffer(copy)] data: Bytes) -> Bytes {
+    let mut values = data.to_vec();
+    values.reverse();
+    Bytes::from(values)
+}
+
+#[op2]
+#[anybuffer]
+fn op_option_bytes_mut(#[anybuffer(copy)] data: Option<BytesMut>) -> Option<BytesMut> {
+    data.map(|data| {
+        let values = data.iter().rev().copied().collect::<Vec<_>>();
+        BytesMut::from(values.as_slice())
+    })
+}
+
+#[op2]
+#[arraybuffer]
+fn op_arraybuffer_bytes_mut_increment(#[arraybuffer(copy)] data: BytesMut) -> BytesMut {
+    let values = data
+        .iter()
+        .map(|byte| byte.wrapping_add(1))
+        .collect::<Vec<_>>();
+    BytesMut::from(values.as_slice())
+}
+
+#[op2]
+#[buffer]
+fn op_option_bytes_result(
+    #[buffer(copy)] data: Option<Bytes>,
+) -> Result<Option<Bytes>, JsErrorBox> {
+    match data {
+        Some(data) if data.is_empty() => Err(JsErrorBox::new("RangeError", "empty bytes")),
+        Some(data) => {
+            let mut values = data.to_vec();
+            values.reverse();
+            Ok(Some(Bytes::from(values)))
+        }
+        None => Ok(None),
+    }
+}
+
 #[op2(async(lazy))]
 #[string]
 async fn op_async_cow_wrap(#[string] value: Cow<'_, str>) -> Result<Cow<'_, str>, JsErrorBox> {
@@ -597,6 +693,214 @@ async fn op_async_u32_sum(#[buffer(copy)] data: Vec<u32>) -> u32 {
         .fold(0u32, |sum, &value| sum.wrapping_add(value))
 }
 
+#[op2]
+async fn op_default_eager_double(value: u32) -> u32 {
+    value * 2
+}
+
+#[op2(async)]
+async fn op_eager_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[op2(async, fast)]
+async fn op_eager_flip(value: bool) -> bool {
+    !value
+}
+
+#[op2(async)]
+async fn op_eager_void() {}
+
+#[op2(async)]
+async fn op_eager_maybe(value: bool) -> Option<i32> {
+    value.then_some(7)
+}
+
+#[op2(async)]
+async fn op_eager_div(a: i32, b: i32) -> Result<i32, JsErrorBox> {
+    if b == 0 {
+        Err(JsErrorBox::new("RangeError", "eager division by zero"))
+    } else {
+        Ok(a / b)
+    }
+}
+
+#[op2(async)]
+#[string]
+async fn op_eager_greet(#[string] name: String) -> Result<String, JsErrorBox> {
+    Ok(format!("eager {name}"))
+}
+
+#[op2(async)]
+async fn op_eager_hold(ms: u32) -> u32 {
+    let _guard = start_hold_op();
+    tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+    ms
+}
+
+#[op2(async(deferred), fast)]
+async fn op_deferred_ready(value: i32) -> i32 {
+    value + 1
+}
+
+#[op2(async(deferred))]
+async fn op_deferred_div(a: i32, b: i32) -> Result<i32, JsErrorBox> {
+    if b == 0 {
+        Err(JsErrorBox::new("RangeError", "deferred division by zero"))
+    } else {
+        Ok(a / b)
+    }
+}
+
+#[op2(async(deferred))]
+#[string]
+async fn op_deferred_greet(#[string] name: String) -> Result<String, JsErrorBox> {
+    Ok(format!("deferred {name}"))
+}
+
+#[op2(async(deferred))]
+async fn op_deferred_hold(ms: u32) -> u32 {
+    let _guard = start_hold_op();
+    tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+    ms
+}
+
+#[op2(async(lazy))]
+async fn op_async_option_numeric(value: Option<i32>) -> Option<u32> {
+    tokio::task::yield_now().await;
+    value.map(|value| (value + 1) as u32)
+}
+
+#[op2(async(lazy))]
+async fn op_async_option_bool(value: Option<bool>) -> Option<bool> {
+    tokio::task::yield_now().await;
+    value.map(|value| !value)
+}
+
+#[op2(async(lazy))]
+async fn op_async_option_float(value: Option<f64>) -> Option<f64> {
+    tokio::task::yield_now().await;
+    value.map(|value| value / 2.0)
+}
+
+#[op2(async)]
+async fn op_eager_option_numeric(value: Option<i32>) -> Option<i32> {
+    value.map(|value| value * 2)
+}
+
+#[op2(async(deferred))]
+async fn op_deferred_option_numeric(value: Option<i32>) -> Option<i32> {
+    value
+}
+
+#[op2(async(lazy))]
+#[bigint]
+async fn op_async_option_bigint_i64(
+    #[bigint] value: Option<i64>,
+) -> Result<Option<i64>, JsErrorBox> {
+    tokio::task::yield_now().await;
+    match value {
+        Some(value) if value < 0 => Err(JsErrorBox::new("RangeError", "negative option bigint")),
+        Some(value) => Ok(Some(value + 1)),
+        None => Ok(None),
+    }
+}
+
+#[op2(async)]
+#[bigint]
+async fn op_eager_option_bigint_u64(#[bigint] value: Option<u64>) -> Option<u64> {
+    value
+}
+
+#[op2(async(deferred))]
+#[bigint]
+async fn op_deferred_option_bigint_isize(#[bigint] value: Option<isize>) -> Option<isize> {
+    value.map(|value| -value)
+}
+
+#[op2(async(lazy))]
+#[buffer]
+async fn op_async_u32_buffer_return(
+    #[buffer(copy)] data: Vec<u32>,
+) -> Result<Vec<u32>, JsErrorBox> {
+    tokio::task::yield_now().await;
+    if data.is_empty() {
+        return Err(JsErrorBox::new("RangeError", "empty u32"));
+    }
+    Ok(data
+        .into_iter()
+        .map(|value| value.wrapping_mul(2))
+        .collect())
+}
+
+#[op2(async(lazy))]
+#[buffer]
+async fn op_async_u16_box_return(#[buffer(copy)] data: Box<[u16]>) -> Box<[u16]> {
+    tokio::task::yield_now().await;
+    data.iter()
+        .rev()
+        .copied()
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+#[op2(async(lazy))]
+#[buffer]
+async fn op_async_option_i32_buffer_return(
+    #[buffer(copy)] data: Option<Vec<i32>>,
+) -> Option<Vec<i32>> {
+    tokio::task::yield_now().await;
+    data.map(|mut data| {
+        data.rotate_left(1);
+        data
+    })
+}
+
+#[op2(async(deferred))]
+#[buffer]
+async fn op_deferred_f64_buffer_return(#[buffer(copy)] data: Vec<f64>) -> Vec<f64> {
+    data.into_iter().map(|value| value * 1.5).collect()
+}
+
+#[op2(async)]
+#[buffer]
+async fn op_eager_u32_buffer_return(#[buffer(copy)] data: Vec<u32>) -> Vec<u32> {
+    data.into_iter().map(|value| value + 3).collect()
+}
+
+#[op2(async(lazy))]
+#[buffer]
+async fn op_async_bytes_reverse(#[buffer(copy)] data: Bytes) -> Result<Bytes, JsErrorBox> {
+    tokio::task::yield_now().await;
+    if data.is_empty() {
+        return Err(JsErrorBox::new("RangeError", "empty bytes"));
+    }
+    let mut values = data.to_vec();
+    values.reverse();
+    Ok(Bytes::from(values))
+}
+
+#[op2(async(lazy))]
+#[arraybuffer]
+async fn op_async_option_bytes_mut_ab(
+    #[arraybuffer(copy)] data: Option<BytesMut>,
+) -> Option<BytesMut> {
+    tokio::task::yield_now().await;
+    data.map(|data| {
+        let values = data
+            .iter()
+            .map(|byte| byte.wrapping_add(1))
+            .collect::<Vec<_>>();
+        BytesMut::from(values.as_slice())
+    })
+}
+
+#[op2(async(deferred))]
+#[anybuffer]
+async fn op_deferred_bytes_echo(#[anybuffer(copy)] data: Bytes) -> Bytes {
+    data
+}
+
 extension!(
     test_ops,
     ops = [
@@ -623,6 +927,11 @@ extension!(
         op_bigint_isize,
         op_bigint_usize,
         op_bigint_checked_neg,
+        op_option_bigint_i64,
+        op_option_bigint_u64,
+        op_option_bigint_isize,
+        op_option_bigint_usize,
+        op_option_bigint_result,
         op_arraybuffer_checksum,
         op_arraybuffer_zero,
         op_arraybuffer_echo,
@@ -640,6 +949,12 @@ extension!(
         op_u32_swap,
         op_u32_double,
         op_u32_box,
+        op_bytes_reverse,
+        op_bytes_mut_increment,
+        op_arraybuffer_bytes_reverse,
+        op_option_bytes_mut,
+        op_arraybuffer_bytes_mut_increment,
+        op_option_bytes_result,
         op_async_flip,
         op_async_add,
         op_async_div,
@@ -663,6 +978,34 @@ extension!(
         op_async_option_arraybuffer,
         op_async_option_any_bytes,
         op_async_u32_sum,
+        op_default_eager_double,
+        op_eager_add,
+        op_eager_flip,
+        op_eager_void,
+        op_eager_maybe,
+        op_eager_div,
+        op_eager_greet,
+        op_eager_hold,
+        op_deferred_ready,
+        op_deferred_div,
+        op_deferred_greet,
+        op_deferred_hold,
+        op_async_option_numeric,
+        op_async_option_bool,
+        op_async_option_float,
+        op_eager_option_numeric,
+        op_deferred_option_numeric,
+        op_async_option_bigint_i64,
+        op_eager_option_bigint_u64,
+        op_deferred_option_bigint_isize,
+        op_async_u32_buffer_return,
+        op_async_u16_box_return,
+        op_async_option_i32_buffer_return,
+        op_deferred_f64_buffer_return,
+        op_eager_u32_buffer_return,
+        op_async_bytes_reverse,
+        op_async_option_bytes_mut_ab,
+        op_deferred_bytes_echo,
         op_async_hold,
         op_async_hold_checked,
         op_async_sleep,
@@ -1697,4 +2040,638 @@ fn isolated_workers_cancel_and_complete_concurrently() {
     assert_eq!(result_report.quick_id, 1);
     assert_eq!(result_report.gate_value, 77);
     assert_eq!(result_report.quick_value, 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_eager_scheduling_immediate_and_pending() {
+    let env = TestEnv::new(&[&test_ops::EXTENSION]);
+    env.eval(
+        r#"
+      globalThis.eagerResults = {};
+      globalThis.eagerErrors = {};
+      globalThis.eagerPending = 0;
+      var ops = Deno.core.ops;
+      var check = (label, condition) => {
+        if (!condition) throw new Error(label);
+      };
+      var record = (promise, label) => {
+        eagerPending += 1;
+        promise.then(
+          (value) => {
+            eagerResults[label] = value;
+            eagerPending -= 1;
+          },
+          (error) => {
+            eagerErrors[label] = [error.name, error.message];
+            eagerPending -= 1;
+          },
+        );
+      };
+
+      var add = ops.op_eager_add(20, 22);
+      check("add promise", add instanceof Promise);
+      check("add immediate id", add[Deno.core.promiseIdSymbol] === undefined);
+      check("add no pending", pendingOps() === 0);
+      check("add not cancellable", Deno.core.cancelOpPromise(add) === false);
+      record(add, "add");
+      record(ops.op_default_eager_double(21), "default");
+      record(ops.op_eager_flip(true), "flip");
+      record(ops.op_eager_void(), "void");
+      record(ops.op_eager_maybe(true), "maybe_some");
+      record(ops.op_eager_maybe(false), "maybe_none");
+      record(ops.op_eager_div(88, 4), "div_ok");
+      record(ops.op_eager_div(1, 0), "div_err");
+      record(ops.op_eager_greet("world"), "greet_ok");
+      record(ops.op_eager_greet(null), "greet_arg_err");
+      record(ops.op_eager_option_numeric(undefined), "opt_num_none");
+      record(ops.op_eager_option_numeric(21), "opt_num_some");
+      record(ops.op_eager_option_bigint_u64(undefined), "opt_big_none");
+      record(ops.op_eager_option_bigint_u64(9n), "opt_big_some");
+      var eagerBuffer = ops.op_eager_u32_buffer_return(new Uint32Array([1, 2, 3]));
+      check("eager buffer id", eagerBuffer[Deno.core.promiseIdSymbol] === undefined);
+      check("eager buffer defined", eagerBuffer !== undefined);
+      record(eagerBuffer, "buffer");
+      check("immediate ops did not register", pendingOps() === 0);
+
+      var first = ops.op_eager_hold(1);
+      globalThis.eagerFirstPromise = first;
+      globalThis.eagerFirstId = first[Deno.core.promiseIdSymbol];
+      record(first, "pending_one");
+      var second = ops.op_eager_hold(1);
+      globalThis.eagerSecondId = second[Deno.core.promiseIdSymbol];
+      record(second, "pending_two");
+      check("two pending", pendingOps() === 2);
+      check("pending ids", eagerFirstId === 0 && eagerSecondId === 1);
+    "#,
+    );
+    assert_eq!(env.driver.len(), 2);
+
+    settle_ops(&env).await;
+
+    env.eval(
+        r#"
+      var check = (label, actual, expected) => {
+        if (!Object.is(actual, expected)) {
+          throw new Error(`${label}: ${actual} !== ${expected}`);
+        }
+      };
+      if (eagerPending !== 0) throw new Error(`unsettled eager ops: ${eagerPending}`);
+      check("add", eagerResults.add, 42);
+      check("default", eagerResults.default, 42);
+      check("flip", eagerResults.flip, false);
+      check("void", eagerResults.void, undefined);
+      check("maybe some", eagerResults.maybe_some, 7);
+      check("maybe none", eagerResults.maybe_none, undefined);
+      check("div ok", eagerResults.div_ok, 22);
+      check("greet ok", eagerResults.greet_ok, "eager world");
+      check("option numeric none", eagerResults.opt_num_none, undefined);
+      check("option numeric some", eagerResults.opt_num_some, 42);
+      check("option bigint none", eagerResults.opt_big_none, undefined);
+      check("option bigint some", eagerResults.opt_big_some, 9n);
+      check("pending one", eagerResults.pending_one, 1);
+      check("pending two", eagerResults.pending_two, 1);
+      if (!(eagerResults.buffer instanceof Uint32Array)) {
+        throw new Error("eager buffer type");
+      }
+      check("eager buffer", Array.from(eagerResults.buffer).join(","), "4,5,6");
+      check("div error name", eagerErrors.div_err[0], "RangeError");
+      check("div error message", eagerErrors.div_err[1], "eager division by zero");
+      check("arg error name", eagerErrors.greet_arg_err[0], "TypeError");
+      check("pending after settle", pendingOps(), 0);
+      check("settled cancel", Deno.core.cancelOpPromise(eagerFirstPromise), false);
+    "#,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_deferred_scheduling_and_errors() {
+    let env = TestEnv::new(&[&test_ops::EXTENSION]);
+    env.eval(
+        r#"
+      globalThis.deferredResults = {};
+      globalThis.deferredErrors = {};
+      globalThis.deferredSettled = 0;
+      var ops = Deno.core.ops;
+      var check = (label, condition) => {
+        if (!condition) throw new Error(label);
+      };
+      var record = (promise, label) => {
+        promise.then(
+          (value) => {
+            deferredSettled += 1;
+            deferredResults[label] = value;
+          },
+          (error) => {
+            deferredSettled += 1;
+            deferredErrors[label] = [error.name, error.message];
+          },
+        );
+      };
+
+      var ready = ops.op_deferred_ready(41);
+      globalThis.deferredReadyId = ready[Deno.core.promiseIdSymbol];
+      check("ready id", deferredReadyId === 0);
+      record(ready, "ready");
+      var divOk = ops.op_deferred_div(88, 4);
+      globalThis.deferredDivOkId = divOk[Deno.core.promiseIdSymbol];
+      check("div ok id", deferredDivOkId === 1);
+      record(divOk, "div_ok");
+      var divErr = ops.op_deferred_div(1, 0);
+      globalThis.deferredDivErrId = divErr[Deno.core.promiseIdSymbol];
+      check("div err id", deferredDivErrId === 2);
+      record(divErr, "div_err");
+      var greet = ops.op_deferred_greet("world");
+      globalThis.deferredGreetId = greet[Deno.core.promiseIdSymbol];
+      check("greet id", deferredGreetId === 3);
+      record(greet, "greet_ok");
+      var argErr = ops.op_deferred_greet(null);
+      check("arg error id", argErr[Deno.core.promiseIdSymbol] === undefined);
+      record(argErr, "greet_arg_err");
+      var optNone = ops.op_deferred_option_numeric(undefined);
+      globalThis.deferredOptNoneId = optNone[Deno.core.promiseIdSymbol];
+      check("option none id", deferredOptNoneId === 4);
+      record(optNone, "opt_none");
+      var optSome = ops.op_deferred_option_numeric(6);
+      globalThis.deferredOptSomeId = optSome[Deno.core.promiseIdSymbol];
+      check("option some id", deferredOptSomeId === 5);
+      record(optSome, "opt_some");
+      var bigint = ops.op_deferred_option_bigint_isize(5n);
+      globalThis.deferredBigintId = bigint[Deno.core.promiseIdSymbol];
+      check("bigint id", deferredBigintId === 6);
+      record(bigint, "bigint");
+      var bigintNone = ops.op_deferred_option_bigint_isize(null);
+      globalThis.deferredBigintNoneId = bigintNone[Deno.core.promiseIdSymbol];
+      check("bigint none id", deferredBigintNoneId === 7);
+      record(bigintNone, "bigint_none");
+      var floats = ops.op_deferred_f64_buffer_return(new Float64Array([2, 4]));
+      globalThis.deferredFloatsId = floats[Deno.core.promiseIdSymbol];
+      check("floats id", deferredFloatsId === 8);
+      record(floats, "floats");
+      var bytes = ops.op_deferred_bytes_echo(new Uint8Array([5, 6]));
+      globalThis.deferredBytesId = bytes[Deno.core.promiseIdSymbol];
+      check("bytes id", deferredBytesId === 9);
+      record(bytes, "bytes");
+      check("deferred pending", pendingOps() === 10);
+      check("deferred not settled yet", deferredSettled === 0);
+    "#,
+    );
+    assert_eq!(env.driver.len(), 10);
+
+    settle_ops(&env).await;
+
+    env.eval(
+        r#"
+      var check = (label, actual, expected) => {
+        if (!Object.is(actual, expected)) {
+          throw new Error(`${label}: ${actual} !== ${expected}`);
+        }
+      };
+      var bytesOf = (value) => Array.from(new Uint8Array(value)).join(",");
+      check("settled count", deferredSettled, 11);
+      check("ready", deferredResults.ready, 42);
+      check("div ok", deferredResults.div_ok, 22);
+      check("greet ok", deferredResults.greet_ok, "deferred world");
+      check("option none", deferredResults.opt_none, undefined);
+      check("option some", deferredResults.opt_some, 6);
+      check("bigint", deferredResults.bigint, -5n);
+      check("bigint none", deferredResults.bigint_none, undefined);
+      if (!(deferredResults.floats instanceof Float64Array)) {
+        throw new Error("deferred floats type");
+      }
+      check("deferred floats", Array.from(deferredResults.floats).join(","), "3,6");
+      if (!(deferredResults.bytes instanceof Uint8Array)) {
+        throw new Error("deferred bytes type");
+      }
+      check("deferred bytes", bytesOf(deferredResults.bytes), "5,6");
+      check("div error name", deferredErrors.div_err[0], "RangeError");
+      check("div error message", deferredErrors.div_err[1], "deferred division by zero");
+      check("arg error name", deferredErrors.greet_arg_err[0], "TypeError");
+      check("ready id", deferredReadyId, 0);
+      check("div ok id", deferredDivOkId, 1);
+      check("div err id", deferredDivErrId, 2);
+      check("greet id", deferredGreetId, 3);
+      check("option none id", deferredOptNoneId, 4);
+      check("option some id", deferredOptSomeId, 5);
+      check("bigint id", deferredBigintId, 6);
+      check("bigint none id", deferredBigintNoneId, 7);
+      check("floats id", deferredFloatsId, 8);
+      check("bytes id", deferredBytesId, 9);
+      check("pending after settle", pendingOps(), 0);
+    "#,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_pending_cancellation_covers_eager_and_deferred() {
+    let env = TestEnv::new(&[&test_ops::EXTENSION]);
+
+    let (started_rx, dropped) = register_hold_hook();
+    env.eval(
+        r#"
+      globalThis.eagerCancelError = undefined;
+      var hold = Deno.core.ops.op_eager_hold(60000);
+      globalThis.eagerCancelHold = hold;
+      globalThis.eagerCancelId = hold[Deno.core.promiseIdSymbol];
+      hold.then(
+        () => { eagerCancelError = ["resolved", ""]; },
+        (error) => { eagerCancelError = [error.name, error.message]; },
+      );
+      if (pendingOps() !== 1) throw new Error(`eager hold pending: ${pendingOps()}`);
+    "#,
+    );
+    started_rx.await.unwrap();
+    assert!(
+        !dropped.get(),
+        "eager hold future must stay alive while pending"
+    );
+    env.eval(
+        r#"
+      if (Deno.core.cancelOpPromise(eagerCancelHold) !== true) throw new Error("eager cancel");
+      if (Deno.core.cancelOpPromise(eagerCancelHold) !== false) throw new Error("eager double cancel");
+      if (pendingOps() !== 0) throw new Error("eager hold still pending");
+    "#,
+    );
+    assert!(
+        dropped.get(),
+        "polled eager hold future should drop synchronously on cancel"
+    );
+    settle_ops(&env).await;
+    env.eval(
+        r#"
+      if (eagerCancelId !== 0) throw new Error("eager cancel id");
+      if (eagerCancelError?.[0] !== "AbortError") throw new Error("eager cancel name");
+      if (eagerCancelError?.[1] !== "The operation was aborted") throw new Error("eager cancel message");
+      if (pendingOps() !== 0) throw new Error("eager cancel not drained");
+    "#,
+    );
+
+    let (started_rx, dropped) = register_hold_hook();
+    env.eval(
+        r#"
+      globalThis.deferredCancelError = undefined;
+      var hold = Deno.core.ops.op_deferred_hold(60000);
+      globalThis.deferredCancelHold = hold;
+      globalThis.deferredCancelId = hold[Deno.core.promiseIdSymbol];
+      hold.then(
+        () => { deferredCancelError = ["resolved", ""]; },
+        (error) => { deferredCancelError = [error.name, error.message]; },
+      );
+      if (pendingOps() !== 1) throw new Error(`deferred hold pending: ${pendingOps()}`);
+    "#,
+    );
+    started_rx.await.unwrap();
+    assert!(
+        !dropped.get(),
+        "deferred hold future must stay alive while pending"
+    );
+    env.eval(
+        r#"
+      if (Deno.core.cancelOpPromise(deferredCancelHold) !== true) throw new Error("deferred cancel");
+      if (Deno.core.cancelOpPromise(deferredCancelHold) !== false) throw new Error("deferred double cancel");
+      if (pendingOps() !== 0) throw new Error("deferred hold still pending");
+    "#,
+    );
+    assert!(
+        dropped.get(),
+        "polled deferred hold future should drop synchronously on cancel"
+    );
+    settle_ops(&env).await;
+    env.eval(
+        r#"
+      if (deferredCancelId !== 1) throw new Error("deferred cancel id");
+      if (deferredCancelError?.[0] !== "AbortError") throw new Error("deferred cancel name");
+      if (deferredCancelError?.[1] !== "The operation was aborted") throw new Error("deferred cancel message");
+      if (pendingOps() !== 0) throw new Error("deferred cancel not drained");
+    "#,
+    );
+
+    env.eval(
+        r#"
+      globalThis.deferredReadyCancelError = undefined;
+      var ready = Deno.core.ops.op_deferred_ready(5);
+      globalThis.deferredReadyCancelHold = ready;
+      globalThis.deferredReadyCancelId = ready[Deno.core.promiseIdSymbol];
+      ready.then(
+        () => { deferredReadyCancelError = ["resolved", ""]; },
+        (error) => { deferredReadyCancelError = [error.name, error.message]; },
+      );
+      if (pendingOps() !== 1) throw new Error(`deferred ready pending: ${pendingOps()}`);
+    "#,
+    );
+    env.eval(
+        r#"
+      if (Deno.core.cancelOpPromise(deferredReadyCancelHold) !== true) throw new Error("deferred ready cancel");
+      if (pendingOps() !== 0) throw new Error("deferred ready still pending");
+    "#,
+    );
+    settle_ops(&env).await;
+    env.eval(
+        r#"
+      if (deferredReadyCancelId !== 2) throw new Error("deferred ready cancel id");
+      if (deferredReadyCancelError?.[0] !== "AbortError") throw new Error("deferred ready cancel name");
+      if (deferredReadyCancelError?.[1] !== "The operation was aborted") throw new Error("deferred ready cancel message");
+      if (pendingOps() !== 0) throw new Error("deferred ready cancel not drained");
+    "#,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_optional_numeric_and_bigint_forms() {
+    let env = TestEnv::new(&[&test_ops::EXTENSION]);
+    env.eval(
+        r#"
+      globalThis.optionResults = {};
+      globalThis.optionErrors = {};
+      globalThis.optionPending = 0;
+      var ops = Deno.core.ops;
+      var record = (promise, label) => {
+        optionPending += 1;
+        promise.then(
+          (value) => {
+            optionResults[label] = value;
+            optionPending -= 1;
+          },
+          (error) => {
+            optionErrors[label] = [error.name, error.message];
+            optionPending -= 1;
+          },
+        );
+      };
+
+      record(ops.op_async_option_numeric(5), "num_some");
+      record(ops.op_async_option_numeric(undefined), "num_undefined");
+      record(ops.op_async_option_numeric(null), "num_null");
+      record(ops.op_async_option_numeric("bad"), "num_type_error");
+      record(ops.op_async_option_bool(true), "bool_true");
+      record(ops.op_async_option_bool(false), "bool_false");
+      record(ops.op_async_option_bool(undefined), "bool_undefined");
+      record(ops.op_async_option_bool(null), "bool_null");
+      record(ops.op_async_option_bool(1), "bool_type_error");
+      record(ops.op_async_option_float(3.0), "float_some");
+      record(ops.op_async_option_float(undefined), "float_undefined");
+      record(ops.op_async_option_bigint_i64(41n), "bigint_some");
+      record(ops.op_async_option_bigint_i64(undefined), "bigint_undefined");
+      record(ops.op_async_option_bigint_i64(null), "bigint_null");
+      record(ops.op_async_option_bigint_i64(-1n), "bigint_runtime_error");
+      record(ops.op_async_option_bigint_i64(1), "bigint_type_error");
+      record(ops.op_async_option_bigint_i64(9223372036854775808n), "bigint_range_error");
+      if (pendingOps() !== 13) {
+        throw new Error(`unexpected pending ops: ${pendingOps()}`);
+      }
+    "#,
+    );
+    settle_ops(&env).await;
+    env.eval(
+        r#"
+      var check = (label, actual, expected) => {
+        if (!Object.is(actual, expected)) {
+          throw new Error(`${label}: ${actual} !== ${expected}`);
+        }
+      };
+      if (optionPending !== 0) throw new Error(`unsettled option ops: ${optionPending}`);
+      check("num some", optionResults.num_some, 6);
+      check("num undefined", optionResults.num_undefined, undefined);
+      check("num null", optionResults.num_null, undefined);
+      check("bool true", optionResults.bool_true, false);
+      check("bool false", optionResults.bool_false, true);
+      check("bool undefined", optionResults.bool_undefined, undefined);
+      check("bool null", optionResults.bool_null, undefined);
+      check("float some", optionResults.float_some, 1.5);
+      check("float undefined", optionResults.float_undefined, undefined);
+      check("bigint some", optionResults.bigint_some, 42n);
+      check("bigint undefined", optionResults.bigint_undefined, undefined);
+      check("bigint null", optionResults.bigint_null, undefined);
+      check("num type error", optionErrors.num_type_error[0], "TypeError");
+      check("bool type error", optionErrors.bool_type_error[0], "TypeError");
+      check("bigint runtime error", optionErrors.bigint_runtime_error[0], "RangeError");
+      check("bigint runtime message", optionErrors.bigint_runtime_error[1], "negative option bigint");
+      check("bigint type error", optionErrors.bigint_type_error[0], "TypeError");
+      check("bigint range error", optionErrors.bigint_range_error[0], "RangeError");
+      check("pending after settle", pendingOps(), 0);
+    "#,
+    );
+}
+
+#[test]
+fn sync_optional_bigint_forms() {
+    let env = TestEnv::new(&[&test_ops::EXTENSION]);
+    env.eval(
+        r#"
+      var ops = Deno.core.ops;
+      var check = (label, actual, expected) => {
+        if (!Object.is(actual, expected)) {
+          throw new Error(`${label}: ${actual} !== ${expected}`);
+        }
+      };
+      var errorOf = (fn) => {
+        try {
+          fn();
+          throw new Error("expected an exception");
+        } catch (error) {
+          return error;
+        }
+      };
+
+      check("i64 some", ops.op_option_bigint_i64(41n), 42n);
+      check("i64 negative", ops.op_option_bigint_i64(-5n), -4n);
+      check("i64 undefined", ops.op_option_bigint_i64(undefined), undefined);
+      check("i64 null", ops.op_option_bigint_i64(null), undefined);
+      check("u64 max", ops.op_option_bigint_u64(18446744073709551614n), 18446744073709551615n);
+      check("isize", ops.op_option_bigint_isize(-7n), 7n);
+      check("usize max", ops.op_option_bigint_usize(18446744073709551615n), 18446744073709551615n);
+      check("usize undefined", ops.op_option_bigint_usize(undefined), undefined);
+
+      var wrongType = errorOf(() => ops.op_option_bigint_i64(1));
+      check("i64 wrong type", wrongType.name, "TypeError");
+      var stringType = errorOf(() => ops.op_option_bigint_u64("1"));
+      check("u64 string type", stringType.name, "TypeError");
+      var negative = errorOf(() => ops.op_option_bigint_u64(-1n));
+      check("u64 negative", negative.name, "RangeError");
+      var high = errorOf(() => ops.op_option_bigint_i64(9223372036854775808n));
+      check("i64 high", high.name, "RangeError");
+      var u64High = errorOf(() => ops.op_option_bigint_u64(18446744073709551616n));
+      check("u64 high", u64High.name, "RangeError");
+
+      check("result some", ops.op_option_bigint_result(5n), 10n);
+      check("result none undefined", ops.op_option_bigint_result(undefined), undefined);
+      check("result none null", ops.op_option_bigint_result(null), undefined);
+      var resultError = errorOf(() => ops.op_option_bigint_result(-1n));
+      check("result error name", resultError.name, "RangeError");
+      check("result error message", resultError.message, "negative option");
+      var resultType = errorOf(() => ops.op_option_bigint_result(1));
+      check("result type error", resultType.name, "TypeError");
+      var resultRange = errorOf(() => ops.op_option_bigint_result(9223372036854775808n));
+      check("result range error", resultRange.name, "RangeError");
+    "#,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sync_and_async_buffer_extensions() {
+    let env = TestEnv::new(&[&test_ops::EXTENSION]);
+    env.eval(
+        r#"
+      var ops = Deno.core.ops;
+      var check = (label, actual, expected) => {
+        if (!Object.is(actual, expected)) {
+          throw new Error(`${label}: ${actual} !== ${expected}`);
+        }
+      };
+      var errorOf = (fn) => {
+        try {
+          fn();
+          throw new Error("expected an exception");
+        } catch (error) {
+          return error;
+        }
+      };
+      var bytesOf = (value) => Array.from(new Uint8Array(value)).join(",");
+
+      var reversedBytes = ops.op_bytes_reverse(new Uint8Array([1, 2, 3]));
+      if (!(reversedBytes instanceof Uint8Array)) throw new Error("bytes reverse type");
+      check("bytes reverse", bytesOf(reversedBytes), "3,2,1");
+      var incremented = ops.op_bytes_mut_increment(new Uint8Array([1, 2]));
+      if (!(incremented instanceof Uint8Array)) throw new Error("bytes mut type");
+      check("bytes mut", bytesOf(incremented), "2,3");
+      var arrayBufferBytes = ops.op_arraybuffer_bytes_reverse(
+        new Uint8Array([4, 5, 6]).buffer,
+      );
+      if (!(arrayBufferBytes instanceof ArrayBuffer)) throw new Error("arraybuffer bytes return type");
+      check("arraybuffer bytes return", bytesOf(arrayBufferBytes), "6,5,4");
+      check(
+        "arraybuffer bytes rejects view",
+        errorOf(() => ops.op_arraybuffer_bytes_reverse(new Uint8Array([1]))).name,
+        "TypeError",
+      );
+      var optionBytesMut = ops.op_option_bytes_mut(
+        new DataView(new Uint8Array([7, 8]).buffer),
+      );
+      if (!(optionBytesMut instanceof Uint8Array)) throw new Error("option bytes mut type");
+      check("option bytes mut", bytesOf(optionBytesMut), "8,7");
+      check("option bytes mut undefined", ops.op_option_bytes_mut(undefined), undefined);
+      check("option bytes mut null", ops.op_option_bytes_mut(null), undefined);
+      var abIncremented = ops.op_arraybuffer_bytes_mut_increment(
+        new Uint8Array([9, 10]).buffer,
+      );
+      if (!(abIncremented instanceof ArrayBuffer)) throw new Error("arraybuffer mut type");
+      check("arraybuffer mut return", bytesOf(abIncremented), "10,11");
+      var optionResult = ops.op_option_bytes_result(new Uint8Array([1, 2]));
+      if (!(optionResult instanceof Uint8Array)) throw new Error("option result type");
+      check("option result", bytesOf(optionResult), "2,1");
+      check("option result undefined", ops.op_option_bytes_result(undefined), undefined);
+      check("option result null", ops.op_option_bytes_result(null), undefined);
+      check(
+        "option result empty",
+        errorOf(() => ops.op_option_bytes_result(new Uint8Array())).name,
+        "RangeError",
+      );
+      check(
+        "option result type error",
+        errorOf(() => ops.op_option_bytes_result("bad")).name,
+        "TypeError",
+      );
+
+      globalThis.bufferAsyncResults = {};
+      globalThis.bufferAsyncErrors = {};
+      globalThis.bufferAsyncPending = 0;
+      var record = (promise, label) => {
+        bufferAsyncPending += 1;
+        promise.then(
+          (value) => {
+            bufferAsyncResults[label] = value;
+            bufferAsyncPending -= 1;
+          },
+          (error) => {
+            bufferAsyncErrors[label] = [error.name, error.message];
+            bufferAsyncPending -= 1;
+          },
+        );
+      };
+      record(
+        ops.op_async_u32_buffer_return(new Uint32Array([1, 2, 3])),
+        "u32",
+      );
+      record(
+        ops.op_async_u32_buffer_return(new Uint32Array()),
+        "u32_empty",
+      );
+      record(
+        ops.op_async_u16_box_return(new Uint16Array([1, 2, 3])),
+        "u16_box",
+      );
+      record(
+        ops.op_async_option_i32_buffer_return(new Int32Array([1, 2, 3])),
+        "option_i32",
+      );
+      record(
+        ops.op_async_option_i32_buffer_return(undefined),
+        "option_i32_undefined",
+      );
+      record(
+        ops.op_async_option_i32_buffer_return(null),
+        "option_i32_null",
+      );
+      record(
+        ops.op_async_bytes_reverse(new Uint8Array([1, 2])),
+        "bytes",
+      );
+      record(
+        ops.op_async_bytes_reverse(new Uint8Array()),
+        "bytes_empty",
+      );
+      record(
+        ops.op_async_option_bytes_mut_ab(undefined),
+        "option_bytes_mut_undefined",
+      );
+      record(
+        ops.op_async_option_bytes_mut_ab(null),
+        "option_bytes_mut_null",
+      );
+      record(
+        ops.op_async_option_bytes_mut_ab(new Uint8Array([4, 5]).buffer),
+        "option_bytes_mut",
+      );
+      record(
+        ops.op_async_option_bytes_mut_ab(new Uint8Array([1])),
+        "option_bytes_mut_type_error",
+      );
+      if (pendingOps() !== 11) {
+        throw new Error(`unexpected pending buffer ops: ${pendingOps()}`);
+      }
+    "#,
+    );
+    settle_ops(&env).await;
+    env.eval(
+        r#"
+      var check = (label, actual, expected) => {
+        if (!Object.is(actual, expected)) {
+          throw new Error(`${label}: ${actual} !== ${expected}`);
+        }
+      };
+      var bytesOf = (value) => Array.from(new Uint8Array(value)).join(",");
+      if (bufferAsyncPending !== 0) throw new Error(`unsettled buffer ops: ${bufferAsyncPending}`);
+      if (!(bufferAsyncResults.u32 instanceof Uint32Array)) throw new Error("async u32 type");
+      check("async u32", Array.from(bufferAsyncResults.u32).join(","), "2,4,6");
+      if (!(bufferAsyncResults.u16_box instanceof Uint16Array)) throw new Error("async u16 type");
+      check("async u16 box", Array.from(bufferAsyncResults.u16_box).join(","), "3,2,1");
+      if (!(bufferAsyncResults.option_i32 instanceof Int32Array)) throw new Error("async option i32 type");
+      check("async option i32", Array.from(bufferAsyncResults.option_i32).join(","), "2,3,1");
+      check("async option i32 undefined", bufferAsyncResults.option_i32_undefined, undefined);
+      check("async option i32 null", bufferAsyncResults.option_i32_null, undefined);
+      if (!(bufferAsyncResults.bytes instanceof Uint8Array)) throw new Error("async bytes type");
+      check("async bytes", bytesOf(bufferAsyncResults.bytes), "2,1");
+      check("async option bytes mut undefined", bufferAsyncResults.option_bytes_mut_undefined, undefined);
+      check("async option bytes mut null", bufferAsyncResults.option_bytes_mut_null, undefined);
+      if (!(bufferAsyncResults.option_bytes_mut instanceof ArrayBuffer)) {
+        throw new Error("async option bytes mut type");
+      }
+      check("async option bytes mut", bytesOf(bufferAsyncResults.option_bytes_mut), "5,6");
+      check("async u32 empty name", bufferAsyncErrors.u32_empty[0], "RangeError");
+      check("async u32 empty message", bufferAsyncErrors.u32_empty[1], "empty u32");
+      check("async bytes empty name", bufferAsyncErrors.bytes_empty[0], "RangeError");
+      check("async bytes empty message", bufferAsyncErrors.bytes_empty[1], "empty bytes");
+      check("async bytes type name", bufferAsyncErrors.option_bytes_mut_type_error[0], "TypeError");
+      check("pending after buffer settle", pendingOps(), 0);
+    "#,
+    );
 }
