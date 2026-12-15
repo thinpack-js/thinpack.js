@@ -1,4 +1,5 @@
 use std::fmt;
+use std::time::Instant;
 
 use crate::dispatch::InstalledOp;
 use crate::error::{EngineError, ExceptionInfo};
@@ -96,6 +97,52 @@ pub trait EngineBackend {
 
     /// Runs all currently queued jobs/microtasks and returns how many ran.
     fn drain_jobs(&mut self, runtime: &mut Self::Runtime) -> Result<usize, Self::Error>;
+
+    /// Returns the earliest deadline among active timers, including repeating timers'
+    /// next fire time.
+    ///
+    /// Immediates have no deadline; they are run through
+    /// [`run_immediate`](Self::run_immediate). Backends without timers keep the default
+    /// `None`.
+    fn next_timer_deadline(
+        &mut self,
+        _runtime: &mut Self::Runtime,
+    ) -> Result<Option<Instant>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Returns whether a refed timer or refed immediate holds the event loop open.
+    ///
+    /// Unrefed handles must not keep the core turning.
+    fn has_refed_timers_or_immediates(
+        &mut self,
+        _runtime: &mut Self::Runtime,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    /// Runs at most one timer callback whose deadline is at or before `now`.
+    ///
+    /// One-shot timers are removed and repeating timers rescheduled before the
+    /// callback runs, so callbacks observe cancellation and refresh consistently.
+    /// Returns `true` when a callback ran. Callback exceptions surface through the
+    /// backend error path; the core drains jobs after this call returns.
+    fn run_due_timer(
+        &mut self,
+        _runtime: &mut Self::Runtime,
+        _now: Instant,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    /// Runs at most one queued immediate callback.
+    ///
+    /// Immediates already queued when the loop checks them run in FIFO order. Returns
+    /// `true` when a callback ran. Callback exceptions surface through the backend
+    /// error path; the core drains jobs after this call returns.
+    fn run_immediate(&mut self, _runtime: &mut Self::Runtime) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
 
     /// Returns a snapshot of currently unhandled promise rejections in report order.
     ///

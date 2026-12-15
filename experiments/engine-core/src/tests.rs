@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
     CoreError, DispatchError, EngineBackend, EngineError, ExceptionInfo, Extension, InstalledOp,
@@ -49,6 +49,21 @@ impl EngineError for MockError {
     }
 }
 
+#[derive(Debug, Clone)]
+struct MockTimer {
+    label: &'static str,
+    deadline: Instant,
+    refed: bool,
+    jobs_after: usize,
+}
+
+#[derive(Debug, Clone)]
+struct MockImmediate {
+    label: &'static str,
+    refed: bool,
+    jobs_after: usize,
+}
+
 #[derive(Debug)]
 struct MockRuntime {
     evaluated: Vec<String>,
@@ -68,6 +83,9 @@ struct MockRuntime {
     module_statuses: HashMap<String, ModuleStatus>,
     module_error: Option<MockError>,
     install_failure: Option<(usize, MockError)>,
+    timers: Vec<MockTimer>,
+    immediates: VecDeque<MockImmediate>,
+    callback_events: Vec<&'static str>,
 }
 
 impl Default for MockRuntime {
@@ -90,6 +108,9 @@ impl Default for MockRuntime {
             module_statuses: HashMap::new(),
             module_error: None,
             install_failure: None,
+            timers: Vec::new(),
+            immediates: VecDeque::new(),
+            callback_events: Vec::new(),
         }
     }
 }
@@ -226,6 +247,51 @@ impl EngineBackend for MockBackend {
             runtime.dispatch_callback();
         }
         Ok(drained)
+    }
+
+    fn next_timer_deadline(
+        &mut self,
+        runtime: &mut Self::Runtime,
+    ) -> Result<Option<Instant>, Self::Error> {
+        Ok(runtime.timers.iter().map(|timer| timer.deadline).min())
+    }
+
+    fn has_refed_timers_or_immediates(
+        &mut self,
+        runtime: &mut Self::Runtime,
+    ) -> Result<bool, Self::Error> {
+        Ok(runtime.timers.iter().any(|timer| timer.refed)
+            || runtime.immediates.iter().any(|immediate| immediate.refed))
+    }
+
+    fn run_due_timer(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        now: Instant,
+    ) -> Result<bool, Self::Error> {
+        let Some(index) = runtime
+            .timers
+            .iter()
+            .enumerate()
+            .filter(|(_, timer)| timer.deadline <= now)
+            .min_by_key(|(index, timer)| (timer.deadline, *index))
+            .map(|(index, _)| index)
+        else {
+            return Ok(false);
+        };
+        let timer = runtime.timers.remove(index);
+        runtime.callback_events.push(timer.label);
+        runtime.queued_jobs += timer.jobs_after;
+        Ok(true)
+    }
+
+    fn run_immediate(&mut self, runtime: &mut Self::Runtime) -> Result<bool, Self::Error> {
+        let Some(immediate) = runtime.immediates.pop_front() else {
+            return Ok(false);
+        };
+        runtime.callback_events.push(immediate.label);
+        runtime.queued_jobs += immediate.jobs_after;
+        Ok(true)
     }
 
     fn unhandled_rejections(
@@ -681,6 +747,227 @@ async fn exit_request_terminates_loop_despite_refed_op() {
         .expect("loop");
     assert_eq!(exit, LoopExit::Exit(7));
     assert!(core.runtime().resolutions.is_empty());
+}
+
+#[tokio::test]
+async fn runs_due_timers_and_immediates_and_drains_jobs_between_callbacks() {
+    let mut core = test_core();
+    let now = Instant::now();
+    core.runtime_mut().timers.push(MockTimer {
+        label: "timer:first",
+        deadline: now,
+        refed: true,
+        jobs_after: 1,
+    });
+    core.runtime_mut().timers.push(MockTimer {
+        label: "timer:second",
+        deadline: now,
+        refed: true,
+        jobs_after: 2,
+    });
+    core.runtime_mut().immediates.push_back(MockImmediate {
+        label: "immediate:first",
+        refed: true,
+        jobs_after: 0,
+    });
+
+    assert_eq!(core.turn().await.expect("first timer turn"), Turn::Work);
+    assert_eq!(core.runtime().callback_events, ["timer:first"]);
+    assert_eq!(core.runtime().job_drains, [0, 1]);
+
+    assert_eq!(core.turn().await.expect("second timer turn"), Turn::Work);
+    assert_eq!(
+        core.runtime().callback_events,
+        ["timer:first", "timer:second"]
+    );
+    assert_eq!(core.runtime().job_drains, [0, 1, 0, 2]);
+
+    assert_eq!(core.turn().await.expect("immediate turn"), Turn::Work);
+    assert_eq!(
+        core.runtime().callback_events,
+        ["timer:first", "timer:second", "immediate:first"]
+    );
+    assert_eq!(core.runtime().job_drains, [0, 1, 0, 2, 0, 0]);
+
+    assert_eq!(core.turn().await.expect("idle turn"), Turn::Idle);
+    assert_eq!(core.runtime().job_drains, [0, 1, 0, 2, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn waits_for_next_timer_deadline_before_running_callback() {
+    let mut core = test_core();
+    core.runtime_mut().timers.push(MockTimer {
+        label: "timer:later",
+        deadline: Instant::now() + Duration::from_millis(30),
+        refed: true,
+        jobs_after: 0,
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), core.turn())
+            .await
+            .is_err(),
+        "a refed future timer must keep the turn waiting instead of reporting idle"
+    );
+    assert!(core.runtime().callback_events.is_empty());
+    assert_eq!(
+        core.runtime().job_drains,
+        [0],
+        "the cancelled turn drained jobs once before waiting"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("timer wait timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(core.runtime().callback_events, ["timer:later"]);
+}
+
+#[tokio::test]
+async fn unrefed_timers_and_immediates_do_not_hold_loop_open() {
+    let mut core = test_core();
+    let now = Instant::now();
+    core.runtime_mut().timers.push(MockTimer {
+        label: "timer:unrefed",
+        deadline: now,
+        refed: false,
+        jobs_after: 1,
+    });
+    core.runtime_mut().immediates.push_back(MockImmediate {
+        label: "immediate:unrefed",
+        refed: false,
+        jobs_after: 0,
+    });
+
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("unrefed handles must not keep the loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert!(core.runtime().callback_events.is_empty());
+
+    core.runtime_mut().timers[0].refed = true;
+    assert_eq!(core.turn().await.expect("refed timer turn"), Turn::Work);
+    assert_eq!(core.runtime().callback_events, ["timer:unrefed"]);
+
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("unrefed immediate must not keep the loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(core.runtime().callback_events, ["timer:unrefed"]);
+
+    core.runtime_mut().immediates[0].refed = true;
+    assert_eq!(core.turn().await.expect("refed immediate turn"), Turn::Work);
+    assert_eq!(
+        core.runtime().callback_events,
+        ["timer:unrefed", "immediate:unrefed"]
+    );
+    assert_eq!(core.turn().await.expect("idle turn"), Turn::Idle);
+}
+
+#[tokio::test]
+async fn runs_due_unrefed_timer_while_refed_promise_waits_and_races_deadlines() {
+    let mut core = test_core();
+    core.register_extension(Extension::new("ops").op(OpDecl::async_op("delayed", delayed_value)))
+        .expect("registration");
+    let delayed_id = core.op_id("delayed").expect("delayed");
+    let OpOutcome::Promise(promise) = core.invoke(delayed_id, Vec::new()).expect("invoke") else {
+        panic!("async op must return a promise");
+    };
+
+    let now = Instant::now();
+    core.runtime_mut().timers.push(MockTimer {
+        label: "timer:due_unrefed",
+        deadline: now,
+        refed: false,
+        jobs_after: 0,
+    });
+    core.runtime_mut().timers.push(MockTimer {
+        label: "timer:later_unrefed",
+        deadline: now + Duration::from_millis(5),
+        refed: false,
+        jobs_after: 0,
+    });
+
+    assert_eq!(core.turn().await.expect("due timer turn"), Turn::Work);
+    assert_eq!(core.runtime().callback_events, ["timer:due_unrefed"]);
+    assert!(core.runtime().resolutions.is_empty());
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.runtime().callback_events,
+        ["timer:due_unrefed", "timer:later_unrefed"]
+    );
+    assert_eq!(
+        core.runtime().resolutions,
+        vec![(promise, OpValue::Text("done".into()))]
+    );
+}
+
+#[tokio::test]
+async fn pending_op_settlement_wins_race_with_later_refed_timer() {
+    let mut core = test_core();
+    core.register_extension(Extension::new("ops").op(OpDecl::async_op("delayed_add", delayed_add)))
+        .expect("registration");
+    let delayed_id = core.op_id("delayed_add").expect("delayed_add");
+    let OpOutcome::Promise(promise) = core
+        .invoke(delayed_id, vec![OpValue::Number(2.0), OpValue::Number(3.0)])
+        .expect("invoke")
+    else {
+        panic!("async op must return a promise");
+    };
+    core.runtime_mut().timers.push(MockTimer {
+        label: "timer:later",
+        deadline: Instant::now() + Duration::from_millis(15),
+        refed: true,
+        jobs_after: 0,
+    });
+
+    assert_eq!(core.turn().await.expect("op settlement turn"), Turn::Work);
+    assert_eq!(
+        core.runtime().resolutions,
+        vec![(promise, OpValue::Number(5.0))]
+    );
+    assert!(core.runtime().callback_events.is_empty());
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(core.runtime().callback_events, ["timer:later"]);
+}
+
+#[tokio::test]
+async fn exit_request_precedes_due_timers_and_immediates() {
+    let mut core = test_core();
+    core.runtime_mut().timers.push(MockTimer {
+        label: "timer:never",
+        deadline: Instant::now(),
+        refed: true,
+        jobs_after: 0,
+    });
+    core.runtime_mut().immediates.push_back(MockImmediate {
+        label: "immediate:never",
+        refed: true,
+        jobs_after: 0,
+    });
+    core.runtime_mut().queued_jobs = 1;
+    core.request_exit(9);
+
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("exit must not wait for due callbacks")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Exit(9));
+    assert!(core.runtime().callback_events.is_empty());
+    assert!(core.runtime().job_drains.is_empty());
 }
 
 #[test]

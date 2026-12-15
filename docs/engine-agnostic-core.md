@@ -162,10 +162,14 @@ that turns the first seam into compile-tested Rust without touching production c
   `CoreError::UnknownModuleSpecifier`);
 - an operation-centric `EngineBackend` trait with associated `Runtime`/`Error` types,
   atomic batch `install_ops`, `create_runtime`, `eval_script`, `register_module`,
-  `evaluate_module`, `module_status`, `resolve_promise`, `reject_promise`, `drain_jobs`
-  and a default `unhandled_rejections` snapshot hook. `install_ops` is all-or-nothing:
-  on error none of the batch may become callable and previously installed ops remain
-  intact, and backends must avoid or roll back partial binding mutation. Module
+  `evaluate_module`, `module_status`, `resolve_promise`, `reject_promise`, `drain_jobs`,
+  timer/immediate hooks `next_timer_deadline`, `has_refed_timers_or_immediates`,
+  `run_due_timer` and `run_immediate`, and a default `unhandled_rejections` snapshot
+  hook. Timer deadlines are engine-neutral `std::time::Instant`s; the backend owns
+  handles/callbacks and runs at most one callback per hook call, while the core owns
+  loop liveness and job-drain ordering. `install_ops` is all-or-nothing: on error none
+  of the batch may become callable and previously installed ops remain intact, and
+  backends must avoid or roll back partial binding mutation. Module
   compile/link/evaluation failures are reported through `ModuleStatus::Rejected`;
   backend errors remain for engine failures outside module evaluation;
 - a cloneable `OpDispatcher` and `InstalledOp` binding (`id`, `name`, `mode`,
@@ -179,15 +183,25 @@ that turns the first seam into compile-tested Rust without touching production c
   flush settlement after the backend call returns;
 - a `RuntimeCore<B>` that owns the backend state, registered ops, module source cache,
   pending op futures and promise ref/unref state, and provides Tokio-driven `turn` /
-  `run_until_idle`, exit requests and `unhandled_rejections` snapshots. Promises created
-  by host `RuntimeCore::invoke` calls keep one-shot settlement results readable through
+  `run_until_idle`, exit requests and `unhandled_rejections` snapshots. Each `turn`
+  drains jobs/microtasks first, then (while any refed promise, timer or immediate keeps
+  the loop alive) runs at most one due timer or queued immediate callback and drains
+  jobs after it. If no callback is due, the turn races pending op settlements against
+  the next timer deadline with Tokio time so pending ops keep their existing behavior
+  and future timers wait without busy-turning. Exit requests are checked before any
+  work; when only unrefed promises/timers/immediates remain the turn reports `Idle`
+  without running them (unrefed handles may still run while another refed source keeps
+  the loop active, but never hold it open). Due timers run before queued immediates
+  and timers are ordered by deadline then backend id. Promises created by host
+  `RuntimeCore::invoke` calls keep one-shot settlement results readable through
   `take_promise_result` (JS-initiated ops do not leak results into that map).
   `cancel_promise` removes and drops a pending op's driver future immediately, clears
   its pending/ref state, rejects through the backend with `AbortError` and exposes the
   rejection to host callers; unknown or already-settled ids return `UnknownPromise`;
 - a `#[cfg(test)]` `MockBackend` recording installations, evaluations, callback
-  dispatches, promise resolutions, rejections, job drains, module registrations and
-  evaluations, and unhandled rejection snapshots, with injectable module backend errors.
+  dispatches, promise resolutions, rejections, job drains, timer/immediate callback
+  events with optional jobs queued per callback, module registrations and evaluations,
+  and unhandled rejection snapshots, with injectable module backend errors.
 
 [`experiments/engine-core-rquickjs/`](../experiments/engine-core-rquickjs/) implements
 the seam with native `rquickjs = "=0.15.0"`:
@@ -260,10 +274,30 @@ the seam with native `rquickjs = "=0.15.0"`:
   `EngineBackend::unhandled_rejections` / `RuntimeCore::unhandled_rejections`; reasons
   use Error name/message/stack or a best-effort string (`Error` name, no stack) for
   non-Error values, and handled promises are removed so earlier reports clear.
+- The bootstrap installs Node-style timer globals `setTimeout`/`clearTimeout`,
+  `setInterval`/`clearInterval` and `setImmediate`/`clearImmediate` with basic extra
+  callback arguments and timer handles exposing `ref()`, `unref()`, `hasRef()` and
+  `refresh()` (`setImmediate` handles omit `refresh`). Callbacks and args stay in a
+  hidden JS-side `Map` keyed by backend timer id; a backend-owned
+  `Rc<RefCell<TimerStore>>` stores kinds, deadlines, repeating delays, ref state and the
+  FIFO immediate queue, and hidden `__engineCore` bridge functions schedule, clear,
+  ref/unref, refresh and query timers without retaining non-`'static` rquickjs handles.
+  Delays below 1ms (including zero and non-finite values) are clamped to 1ms and values
+  above the Node 32-bit max are clamped, without Node warning emission. Repeating
+  intervals reschedule from callback time; one-shot timers and immediates are removed
+  before invocation; cancellation during callbacks works; `refresh()` reschedules from
+  the refresh time. Each timer/immediate callback returns to the core so jobs drain
+  after it; `setImmediate` runs after synchronous code and microtasks, and
+  `queueMicrotask` remains a plain job. Callback exceptions surface through
+  `RQuickJsError::JsException(ExceptionInfo)` and the failed timer/immediate is removed
+  (including intervals). Handle `ref`/`unref` state feeds core liveness so unrefed
+  handles do not hold `run_until_idle` open. `process.nextTick` and full Node timer
+  coercion/warning, `Timeout`/`Immediate` class, numeric-handle coercion and
+  AsyncLocalStorage semantics are not implemented.
 
 Validation: `cargo fmt --all`, `cargo test` and
 `cargo clippy --all-targets -- -D warnings` pass in both experiment crates on Linux with
-rquickjs 0.15.0. `experiments/engine-core/` passes 27 tests covering resource table and
+rquickjs 0.15.0. `experiments/engine-core/` passes 33 tests covering resource table and
 op state round-trips/wrong-type/stale-id behavior, host op-state access and typed
 extension data, state-aware sync/async/lazy dispatch, resource movement into futures,
 cancellation cleanup and richer `OpValue` host/promise forms, transactional extension
@@ -274,15 +308,26 @@ settlement flushing after `evaluate` and job drains, ref/unref behavior, exit re
 host promise result observation without JS leakage, cancellation
 drop/cleanup/sibling settlement/idempotence, JS-promise cancellation isolation, module
 registration idempotence/conflict detection, cached one-time evaluation, backend status
-querying and registration rollback after backend errors.
-`experiments/engine-core-rquickjs/` passes 24 tests covering state-aware ops using
+querying and registration rollback after backend errors, and timer/immediate event-loop
+policy: due callbacks running one per turn with job drains between them, waiting on
+future deadlines, unrefed timer/immediate liveness, due unrefed callbacks running while
+a refed promise waits and racing timer deadlines against pending ops, pending op
+settlement winning vs. later refed timers, and exit precedence over due callbacks/jobs.
+`experiments/engine-core-rquickjs/` passes 33 tests covering state-aware ops using
 resources from JavaScript (sync, async/lazy, resource removal and missing-resource
 errors), `null`/`BigInt`/`ArrayBuffer`/`DataView`/typed-array-view conversions across
 host ops, scripts and Promises with wrong-type TypeErrors, error propagation and
 malformed-BigInt errors, atomic rquickjs op-install rollback after injected mid-batch
 failure, JS promise cancellation before/after polling with drop guards, `AbortError`
 rejection with sibling settlement, false returns for unknown/double/settled
-cancellation, JS ref/unref loop liveness and eventual settlement, plus the existing
+cancellation, JS ref/unref loop liveness and eventual settlement, timer/immediate
+coverage for `setTimeout` ordering/delay/arguments and zero-delay fallback,
+`clearTimeout` cancellation and callback validation, repeating `setInterval` with
+in-callback `clearInterval`, `setImmediate` ordering after sync/microtasks and
+cancellation, timer/immediate `unref`/`ref`/`hasRef` liveness, `refresh()` rescheduling,
+timer callbacks invoking async ops and modules top-level-awaiting a timer, timer and
+immediate exceptions surfacing as structured exceptions with failed timers removed,
+and interval clearing plus runtime teardown with active timers, plus the existing
 scalar/buffer conversions and thrown errors, structured exception surfacing, async/lazy
 Promise settlement with `.then` chaining, rejection name/message preservation,
 script/sync/job exception reporting, microtask and Promise ordering with idle
@@ -293,9 +338,9 @@ import/export and shared one-time execution cache, top-level await waiting on as
 lazy ops through `run_until_idle`, synchronous and TLA module rejection surfaced as
 `ModuleStatus::Rejected(ExceptionInfo)` with name/message/stack, repeated evaluation id
 reuse without re-execution, unknown static import failure, and dynamic `import()`
-resolution/caching including caught dynamic import failures. Timers/immediates,
-host-resolved/async module loading, CJS interop and the shared fixture suite are not
-covered yet.
+resolution/caching including caught dynamic import failures. Full Node timer API
+details, `process.nextTick`, host-resolved/async module loading, CJS interop and the
+shared fixture suite are not covered yet.
 
 Follow-ups discovered while building the slice:
 
@@ -315,14 +360,25 @@ Follow-ups discovered while building the slice:
   `rejectionhandled` events), stable promise identities without hashing and GC cleanup
   of unhandled entries remain to be designed for the `v8x` adapter and core.
 - Op handlers are still function pointers over `OpValue` slices; `#[op2]` lowering,
-  timers/immediates, structured object/array/symbol/function conversion,
-  `SharedArrayBuffer`/transferable ownership and snapshots stay outside the prototype.
+  structured object/array/symbol/function conversion, `SharedArrayBuffer`/transferable
+  ownership and snapshots stay outside the prototype.
   State-aware handlers receive `&mut OpState` synchronously and can move resources into
   their `'static` futures; host `op_state()`/`op_state_mut()` guards borrow the shared
   core state, and reentrant op dispatch while a state borrow is active is not supported.
   Resource ids are monotonic `u32`s that are never reused and panic on exhaustion; a
   production resource table should consider generational reclamation, host resource
   finalizers and transfer lists.
+- The timer/immediate slice is intentionally minimal Node compatibility, not the full
+  production timer implementation. There are no public `Timeout`/`Immediate` classes,
+  numeric-handle coercion or `clearTimeout(number)` support, `close`/dispose methods,
+  abort-signal wiring, delay warning policy, ideal-cadence interval drift handling, or
+  `AsyncLocalStorage` context propagation, and `process.nextTick`/priority ordering is
+  absent. The core runs at most one due callback per `turn` (jobs drained after each,
+  due timers before queued immediates, deadline then id order) rather than Node/libuv's
+  full timers/poll/check/close phase snapshot model; there is no libuv poll phase or
+  host I/O integration yet, and pending op futures race a single Tokio sleep at the
+  earliest deadline. Full Node event-loop phase fidelity, timer handle internals and
+  production integration remain follow-ups.
 - Module loading is an in-memory ES module registry only: there is no host-resolved or
   asynchronous module loader, import attributes are parsed but not interpreted (no
   JSON/text module semantics), there is no CJS/`require(esm)` or Thinpack `ModuleMap`
@@ -389,7 +445,10 @@ overhead to the default build is not acceptable without measured justification.
   (initial surface in `experiments/engine-core/`).
 - [x] Add the op-install/dispatch/reentrancy seam and validate a native `rquickjs`
   backend against the minimal core in `experiments/engine-core-rquickjs/` (scripts,
-  ops, Promise settling and job draining; timers and shared fixtures remain).
+  ops, Promise settling and job draining).
+- [x] Add the engine-neutral timer/immediate scheduling seam and Node-style `rquickjs`
+  timer globals with ref/unref/refresh handles, job draining after callbacks, callback
+  exception surfacing and loop-liveness tests.
 - [x] Define the shared structured exception contract, host promise result
   observation/cancellation and unhandled rejection snapshots across the core seam and
   native `rquickjs` backend.

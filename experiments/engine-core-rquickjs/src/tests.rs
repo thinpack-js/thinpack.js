@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use engine_core::{
     CoreError, Extension, LoopExit, ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpOutcome,
@@ -1624,6 +1624,550 @@ async fn js_cancel_returns_false_for_settled_double_and_unknown_promises() {
             .expect("settled cancel"),
         OpValue::Bool(false)
     );
+}
+
+#[tokio::test]
+async fn schedules_timeouts_after_microtasks_with_delay_and_arguments() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r#"
+        globalThis.timerOrder = [];
+        setTimeout((a, b) => {
+          globalThis.timerOrder.push(`timeout:${a}:${b}`);
+        }, 25, "x", 2);
+        Promise.resolve().then(() => {
+          globalThis.timerOrder.push("promise");
+        });
+        queueMicrotask(() => {
+          globalThis.timerOrder.push("microtask");
+        });
+        setTimeout(() => {
+          globalThis.timerOrder.push("zero");
+          Promise.resolve().then(() => {
+            globalThis.timerOrder.push("after-zero");
+          });
+        }, 0);
+        globalThis.timerOrder.push("sync");
+        0;
+        "#,
+    )
+    .expect("timer scheduling script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.timerOrder.join('|')"),
+        "sync"
+    );
+
+    let started = Instant::now();
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("timer loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert!(
+        started.elapsed() >= Duration::from_millis(15),
+        "a delayed timeout must not run immediately"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.timerOrder.join('|')"),
+        "sync|promise|microtask|zero|after-zero|timeout:x:2"
+    );
+}
+
+#[tokio::test]
+async fn clear_timeout_cancels_pending_timers_and_validates_callbacks() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r#"
+        globalThis.clearLog = [];
+        const canceled = setTimeout(() => {
+          clearLog.push("canceled");
+        }, 5);
+        clearTimeout(canceled);
+        clearTimeout(canceled);
+        clearTimeout(undefined);
+        clearTimeout({});
+        setTimeout(() => {
+          clearLog.push("zero");
+        }, 0);
+        const kept = setTimeout(() => {
+          clearLog.push("kept");
+        }, 2);
+        globalThis.clearKeptRef = kept.hasRef();
+        0;
+        "#,
+    )
+    .expect("clear timeout script");
+    assert_eq!(
+        core.evaluate("globalThis.clearKeptRef")
+            .expect("kept hasRef"),
+        OpValue::Bool(true)
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("clear loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.clearLog.join('|')"),
+        "zero|kept"
+    );
+
+    match core
+        .evaluate("setTimeout('not a function', 0)")
+        .unwrap_err()
+    {
+        CoreError::Backend(RQuickJsError::JsException(exception)) => {
+            assert_eq!(exception.name, "TypeError");
+            assert_eq!(exception.message, "Callback must be a function");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("invalid callback must not schedule a timer")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+}
+
+#[tokio::test]
+async fn repeats_interval_and_stops_when_cleared_from_callback() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r#"
+        globalThis.intervalTicks = 0;
+        globalThis.intervalHandle = setInterval(() => {
+          globalThis.intervalTicks += 1;
+          if (globalThis.intervalTicks === 3) {
+            clearInterval(globalThis.intervalHandle);
+          }
+        }, 1);
+        0;
+        "#,
+    )
+    .expect("interval script");
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("interval loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("globalThis.intervalTicks")
+            .expect("interval ticks"),
+        OpValue::Number(3.0)
+    );
+    assert_eq!(
+        core.evaluate("globalThis.intervalHandle.hasRef()")
+            .expect("cleared interval hasRef"),
+        OpValue::Bool(false)
+    );
+
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("cleared interval must not keep loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("globalThis.intervalTicks")
+            .expect("interval ticks after idle"),
+        OpValue::Number(3.0)
+    );
+}
+
+#[tokio::test]
+async fn schedules_immediates_after_sync_and_microtasks_and_cancels_them() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r#"
+        globalThis.immediateOrder = [];
+        setImmediate((a, b) => {
+          globalThis.immediateOrder.push(`immediate:${a}:${b}`);
+        }, "one", 2);
+        const canceled = setImmediate(() => {
+          globalThis.immediateOrder.push("canceled");
+        });
+        clearImmediate(canceled);
+        queueMicrotask(() => {
+          globalThis.immediateOrder.push("microtask");
+        });
+        Promise.resolve().then(() => {
+          globalThis.immediateOrder.push("promise");
+        });
+        globalThis.immediateOrder.push("sync");
+        0;
+        "#,
+    )
+    .expect("immediate script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.immediateOrder.join('|')"),
+        "sync"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("immediate loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.immediateOrder.join('|')"),
+        "sync|microtask|promise|immediate:one:2"
+    );
+}
+
+#[tokio::test]
+async fn ref_and_unref_control_timer_and_immediate_loop_liveness() {
+    let mut timer_core = test_core(Extension::new("empty"));
+    timer_core
+        .evaluate(
+            r#"
+            globalThis.livenessEvents = [];
+            globalThis.timerHandle = setTimeout(() => {
+              globalThis.livenessEvents.push("timer");
+            }, 5);
+            globalThis.unrefTimerReturnsHandle =
+              globalThis.timerHandle.unref() === globalThis.timerHandle;
+            globalThis.timerRefAfterUnref = globalThis.timerHandle.hasRef();
+            0;
+            "#,
+        )
+        .expect("timer liveness script");
+    assert_eq!(
+        timer_core
+            .evaluate("globalThis.unrefTimerReturnsHandle")
+            .expect("timer unref chain"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(
+        timer_core
+            .evaluate("globalThis.timerRefAfterUnref")
+            .expect("timer ref"),
+        OpValue::Bool(false)
+    );
+    let exit = tokio::time::timeout(Duration::from_millis(100), timer_core.run_until_idle())
+        .await
+        .expect("unrefed timer must not keep loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut timer_core, "globalThis.livenessEvents.join('|')"),
+        ""
+    );
+
+    timer_core
+        .evaluate("globalThis.timerHandle.ref(); 0")
+        .expect("ref timer");
+    assert_eq!(
+        timer_core
+            .evaluate("globalThis.timerHandle.hasRef()")
+            .expect("timer ref after ref"),
+        OpValue::Bool(true)
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(1), timer_core.run_until_idle())
+        .await
+        .expect("refed timer loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut timer_core, "globalThis.livenessEvents.join('|')"),
+        "timer"
+    );
+
+    let mut immediate_core = test_core(Extension::new("empty"));
+    immediate_core
+        .evaluate(
+            r#"
+            globalThis.immediateEvents = [];
+            globalThis.immediateHandle = setImmediate(() => {
+              globalThis.immediateEvents.push("immediate");
+            });
+            globalThis.unrefImmediateReturnsHandle =
+              globalThis.immediateHandle.unref() === globalThis.immediateHandle;
+            globalThis.immediateRefAfterUnref = globalThis.immediateHandle.hasRef();
+            0;
+            "#,
+        )
+        .expect("immediate liveness script");
+    assert_eq!(
+        immediate_core
+            .evaluate("globalThis.unrefImmediateReturnsHandle")
+            .expect("immediate unref chain"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(
+        immediate_core
+            .evaluate("globalThis.immediateRefAfterUnref")
+            .expect("immediate ref"),
+        OpValue::Bool(false)
+    );
+    let exit = tokio::time::timeout(Duration::from_millis(100), immediate_core.run_until_idle())
+        .await
+        .expect("unrefed immediate must not keep loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut immediate_core, "globalThis.immediateEvents.join('|')"),
+        ""
+    );
+
+    immediate_core
+        .evaluate("globalThis.immediateHandle.ref(); 0")
+        .expect("ref immediate");
+    let exit = tokio::time::timeout(Duration::from_secs(1), immediate_core.run_until_idle())
+        .await
+        .expect("refed immediate loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut immediate_core, "globalThis.immediateEvents.join('|')"),
+        "immediate"
+    );
+}
+
+#[tokio::test]
+async fn refresh_timer_reschedules_from_refresh_time() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r#"
+        globalThis.refreshOrder = [];
+        const later = setTimeout(() => {
+          refreshOrder.push("refreshed");
+        }, 5);
+        setTimeout(() => {
+          refreshOrder.push("other");
+        }, 6);
+        setTimeout(() => {
+          refreshOrder.push("refresher");
+          globalThis.refreshReturnsHandle = later.refresh() === later;
+        }, 2);
+        setTimeout(() => {
+          refreshOrder.push("short");
+        }, 1);
+        0;
+        "#,
+    )
+    .expect("refresh script");
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("refresh loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("globalThis.refreshReturnsHandle")
+            .expect("refresh chain"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.refreshOrder.join('|')"),
+        "short|refresher|other|refreshed"
+    );
+}
+
+#[tokio::test]
+async fn timer_callbacks_invoke_async_ops_and_modules_await_timers() {
+    let mut core =
+        test_core(Extension::new("ops").op(OpDecl::async_op("delayed_add", delayed_add)));
+    let module = core
+        .register_module(
+            "timer/main.js",
+            r#"
+            const value = await new Promise((resolve) => {
+              setTimeout(() => resolve("from-timer"), 2);
+            });
+            globalThis.timerModuleValue = value;
+            "#,
+        )
+        .expect("timer module registration");
+    assert_eq!(
+        core.evaluate_module("timer/main.js")
+            .expect("timer module evaluation"),
+        module
+    );
+    assert_eq!(
+        core.module_status(module).expect("pending timer module"),
+        ModuleStatus::Pending
+    );
+
+    core.evaluate(
+        r#"
+        globalThis.timerOpTrace = [];
+        setTimeout(() => {
+          timerOpTrace.push("timer");
+          __thinpack.ops.delayed_add(4, 6).then((value) => {
+            timerOpTrace.push(`op:${value}`);
+          });
+        }, 1);
+        0;
+        "#,
+    )
+    .expect("timer op script");
+
+    let exit = tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("timer op/module loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.module_status(module).expect("evaluated timer module"),
+        ModuleStatus::Evaluated
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.timerModuleValue"),
+        "from-timer"
+    );
+    assert_eq!(
+        eval_text(&mut core, "globalThis.timerOpTrace.join('|')"),
+        "timer|op:10"
+    );
+    assert!(core.unhandled_rejections().expect("rejections").is_empty());
+}
+
+#[tokio::test]
+async fn callback_exceptions_surface_and_remove_failed_timers() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r#"
+        globalThis.exceptionTrace = [];
+        setTimeout(() => {
+          exceptionTrace.push("before");
+          throw new RangeError("timer boom");
+        }, 0);
+        0;
+        "#,
+    )
+    .expect("throw timeout script");
+
+    match tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("timeout loop timed out")
+    {
+        Err(CoreError::Backend(RQuickJsError::JsException(exception))) => {
+            assert_eq!(exception.name, "RangeError");
+            assert_eq!(exception.message, "timer boom");
+            assert!(exception.stack.is_some());
+        }
+        other => panic!("unexpected timeout result: {other:?}"),
+    }
+    assert_eq!(
+        eval_text(&mut core, "globalThis.exceptionTrace.join('|')"),
+        "before"
+    );
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("failed timeout must be removed")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+
+    core.evaluate("setImmediate(() => { throw new TypeError('immediate boom'); }); 0")
+        .expect("throw immediate script");
+    match tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("immediate loop timed out")
+    {
+        Err(CoreError::Backend(RQuickJsError::JsException(exception))) => {
+            assert_eq!(exception.name, "TypeError");
+            assert_eq!(exception.message, "immediate boom");
+            assert!(exception.stack.is_some());
+        }
+        other => panic!("unexpected immediate result: {other:?}"),
+    }
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("failed immediate must be removed")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+
+    core.evaluate(
+        r#"
+        globalThis.intervalErrorTicks = 0;
+        setInterval(() => {
+          globalThis.intervalErrorTicks += 1;
+          throw new Error("interval boom");
+        }, 1);
+        0;
+        "#,
+    )
+    .expect("throw interval script");
+    match tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
+        .await
+        .expect("interval error loop timed out")
+    {
+        Err(CoreError::Backend(RQuickJsError::JsException(exception))) => {
+            assert_eq!(exception.name, "Error");
+            assert_eq!(exception.message, "interval boom");
+        }
+        other => panic!("unexpected interval result: {other:?}"),
+    }
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("failed interval must be removed")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("globalThis.intervalErrorTicks")
+            .expect("interval error ticks"),
+        OpValue::Number(1.0)
+    );
+}
+
+#[tokio::test]
+async fn clears_intervals_and_releases_timers_on_teardown() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r#"
+        globalThis.cleanupTicks = 0;
+        globalThis.cleanupInterval = setInterval(() => {
+          globalThis.cleanupTicks += 1;
+        }, 1);
+        0;
+        "#,
+    )
+    .expect("cleanup interval script");
+
+    for _ in 0..3 {
+        let turn = tokio::time::timeout(Duration::from_secs(1), core.turn())
+            .await
+            .expect("cleanup turn timed out")
+            .expect("turn");
+        assert_eq!(turn, Turn::Work);
+    }
+    assert_eq!(
+        core.evaluate("globalThis.cleanupTicks")
+            .expect("cleanup ticks"),
+        OpValue::Number(3.0)
+    );
+
+    core.evaluate("clearInterval(globalThis.cleanupInterval); 0")
+        .expect("clear cleanup interval");
+    assert_eq!(
+        core.evaluate("globalThis.cleanupInterval.hasRef()")
+            .expect("cleared cleanup handle"),
+        OpValue::Bool(false)
+    );
+    let exit = tokio::time::timeout(Duration::from_millis(100), core.run_until_idle())
+        .await
+        .expect("cleared interval must not keep loop alive")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("globalThis.cleanupTicks")
+            .expect("cleanup ticks after idle"),
+        OpValue::Number(3.0)
+    );
+
+    core.evaluate("globalThis.orphanInterval = setInterval(() => {}, 1); 0")
+        .expect("orphan interval script");
+    drop(core);
+
+    let mut fresh = test_core(Extension::new("empty"));
+    assert_eq!(
+        fresh
+            .evaluate("typeof setTimeout === 'function'")
+            .expect("fresh runtime"),
+        OpValue::Bool(true)
+    );
+    assert_eq!(fresh.turn().await.expect("fresh idle turn"), Turn::Idle);
 }
 
 #[tokio::test]

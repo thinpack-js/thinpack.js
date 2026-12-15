@@ -53,13 +53,27 @@
 //!   cache executes each module once. Evaluation promises are observed through
 //!   `__engineCore.trackModule` callbacks, updating `ModuleStatus` to `Evaluated` or
 //!   `Rejected(ExceptionInfo)`; static and dynamic imports both go through the loader.
+//! - The bootstrap installs Node-style timer globals: `setTimeout`/`clearTimeout`,
+//!   `setInterval`/`clearInterval` and `setImmediate`/`clearImmediate`, including basic
+//!   extra callback arguments and handle methods `ref`, `unref`, `hasRef` and
+//!   `refresh` (timers only). Scheduling metadata lives in a backend-owned
+//!   `Rc<RefCell<TimerStore>>`; callbacks stay in a JS-side Map and are invoked through
+//!   a hidden bridge so no non-`'static` rquickjs handles are stored in Rust. Delays
+//!   below 1 (including zero and non-finite values) are clamped to 1ms, repeating
+//!   intervals reschedule relative to callback time, and each due timer/immediate
+//!   callback returns to the core so jobs/microtasks drain after it. Callback
+//!   exceptions surface through `RQuickJsError::JsException`; the failed timer is
+//!   removed before the error propagates. Full Node timer coercion warnings,
+//!   `process.nextTick`, AsyncLocalStorage propagation and numeric Timeout coercion are
+//!   not implemented yet.
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
@@ -80,11 +94,21 @@ use rquickjs::{
 const BOOTSTRAP: &str = r#"
 (() => {
   const stubs = new Map();
+  const timerCallbacks = new Map();
   const promiseIdSymbol = Symbol("thinpack.promiseId");
+  const timerIdSymbol = Symbol("thinpack.timerId");
+  const timerKindSymbol = Symbol("thinpack.timerKind");
+  const TIMEOUT_TIMER = 0;
+  const INTERVAL_TIMER = 1;
+  const IMMEDIATE_TIMER = 2;
   const BigIntCtor = BigInt;
+  const NumberCtor = Number;
   const StringCtor = String;
+  const TypeErrorCtor = TypeError;
   const Uint8ArrayCtor = Uint8Array;
   const arrayBufferIsView = ArrayBuffer.isView;
+  const numberIsFinite = Number.isFinite;
+  const mathFloor = Math.floor;
   const builtinErrors = new Map([
     ["Error", Error],
     ["EvalError", EvalError],
@@ -151,6 +175,22 @@ const BOOTSTRAP: &str = r#"
         },
       );
     },
+    invokeTimer(id, repeating) {
+      const entry = timerCallbacks.get(id);
+      if (entry === undefined) {
+        return false;
+      }
+      if (!repeating) {
+        timerCallbacks.delete(id);
+      }
+      try {
+        entry.callback.apply(entry.handle, entry.args);
+      } catch (error) {
+        timerCallbacks.delete(id);
+        throw error;
+      }
+      return true;
+    },
     makeError,
     bigIntToString(value) {
       return StringCtor(value);
@@ -209,6 +249,113 @@ const BOOTSTRAP: &str = r#"
     const id = promiseIdOf(promise);
     return id === null ? false : core.unrefPromise(id);
   });
+
+  const normalizeTimerDelay = (value) => {
+    const number = NumberCtor(value);
+    if (!numberIsFinite(number) || number < 1) {
+      return 1;
+    }
+    if (number > 2147483647) {
+      return 2147483647;
+    }
+    return mathFloor(number);
+  };
+
+  const timerHandlePrototype = {
+    ref() {
+      core.setTimerRef(this[timerIdSymbol], true);
+      return this;
+    },
+    unref() {
+      core.setTimerRef(this[timerIdSymbol], false);
+      return this;
+    },
+    hasRef() {
+      return core.timerHasRef(this[timerIdSymbol]);
+    },
+    refresh() {
+      core.refreshTimer(this[timerIdSymbol]);
+      return this;
+    },
+  };
+
+  const immediateHandlePrototype = {
+    ref() {
+      core.setTimerRef(this[timerIdSymbol], true);
+      return this;
+    },
+    unref() {
+      core.setTimerRef(this[timerIdSymbol], false);
+      return this;
+    },
+    hasRef() {
+      return core.timerHasRef(this[timerIdSymbol]);
+    },
+  };
+
+  const makeTimerHandle = (id, kind) => {
+    const handle = Object.create(
+      kind === IMMEDIATE_TIMER ? immediateHandlePrototype : timerHandlePrototype,
+    );
+    Object.defineProperty(handle, timerIdSymbol, {
+      value: id,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    Object.defineProperty(handle, timerKindSymbol, {
+      value: kind,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    return handle;
+  };
+
+  const scheduleTimer = (kind, callback, delay, args) => {
+    if (typeof callback !== "function") {
+      throw new TypeErrorCtor("Callback must be a function");
+    }
+    const id = core.scheduleTimer(kind, delay, true);
+    const handle = makeTimerHandle(id, kind);
+    timerCallbacks.set(id, { callback, args, handle });
+    return handle;
+  };
+
+  const clearTimerHandle = (handle, expectedImmediate) => {
+    if (
+      handle === null ||
+      (typeof handle !== "object" && typeof handle !== "function")
+    ) {
+      return;
+    }
+    const id = handle[timerIdSymbol];
+    if (typeof id !== "number") {
+      return;
+    }
+    const isImmediate = handle[timerKindSymbol] === IMMEDIATE_TIMER;
+    if (isImmediate !== expectedImmediate) {
+      return;
+    }
+    timerCallbacks.delete(id);
+    core.clearTimer(id);
+  };
+
+  globalThis.setTimeout = (callback, delay = 0, ...args) =>
+    scheduleTimer(TIMEOUT_TIMER, callback, normalizeTimerDelay(delay), args);
+  globalThis.setInterval = (callback, delay = 0, ...args) =>
+    scheduleTimer(INTERVAL_TIMER, callback, normalizeTimerDelay(delay), args);
+  globalThis.setImmediate = (callback, ...args) =>
+    scheduleTimer(IMMEDIATE_TIMER, callback, 0, args);
+  globalThis.clearTimeout = (handle) => {
+    clearTimerHandle(handle, false);
+  };
+  globalThis.clearInterval = (handle) => {
+    clearTimerHandle(handle, false);
+  };
+  globalThis.clearImmediate = (handle) => {
+    clearTimerHandle(handle, true);
+  };
 
   Object.defineProperty(globalThis, "__thinpack", {
     value: thinpack,
@@ -339,6 +486,157 @@ impl ModuleStore {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimerKind {
+    Timeout,
+    Interval,
+    Immediate,
+}
+
+impl TimerKind {
+    fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Timeout),
+            1 => Some(Self::Interval),
+            2 => Some(Self::Immediate),
+            _ => None,
+        }
+    }
+}
+
+struct TimerEntry {
+    kind: TimerKind,
+    delay: Duration,
+    due: Option<Instant>,
+    refed: bool,
+}
+
+/// Engine-side timer and immediate schedule shared with bootstrap bridge closures.
+///
+/// Callbacks stay in the JS-side Map; this store owns only scheduling metadata so no
+/// non-`'static` rquickjs handle is retained in Rust. Holding the borrow only for
+/// metadata transitions keeps callback re-entry into `clearTimeout`/`refresh` safe.
+#[derive(Default)]
+struct TimerStore {
+    next_id: u32,
+    timers: HashMap<u32, TimerEntry>,
+    immediates: VecDeque<u32>,
+}
+
+impl TimerStore {
+    fn schedule(&mut self, kind: TimerKind, delay_ms: u32, refed: bool) -> u32 {
+        let id = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("timer id space exhausted");
+        let delay = Duration::from_millis(u64::from(delay_ms));
+        let entry = match kind {
+            TimerKind::Timeout | TimerKind::Interval => TimerEntry {
+                kind,
+                delay,
+                due: Some(Instant::now() + delay),
+                refed,
+            },
+            TimerKind::Immediate => TimerEntry {
+                kind,
+                delay: Duration::ZERO,
+                due: None,
+                refed,
+            },
+        };
+        self.timers.insert(id, entry);
+        if kind == TimerKind::Immediate {
+            self.immediates.push_back(id);
+        }
+        id
+    }
+
+    fn clear(&mut self, id: u32) -> bool {
+        match self.timers.remove(&id) {
+            Some(entry) => {
+                if entry.kind == TimerKind::Immediate {
+                    self.immediates.retain(|queued| *queued != id);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn set_refed(&mut self, id: u32, refed: bool) -> bool {
+        match self.timers.get_mut(&id) {
+            Some(entry) => {
+                entry.refed = refed;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn has_ref(&self, id: u32) -> bool {
+        self.timers.get(&id).is_some_and(|entry| entry.refed)
+    }
+
+    fn refresh(&mut self, id: u32) -> bool {
+        let Some(entry) = self.timers.get_mut(&id) else {
+            return false;
+        };
+        match entry.kind {
+            TimerKind::Timeout | TimerKind::Interval => {
+                entry.due = Some(Instant::now() + entry.delay);
+                true
+            }
+            TimerKind::Immediate => false,
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.timers.values().filter_map(|entry| entry.due).min()
+    }
+
+    fn has_refed(&self) -> bool {
+        self.timers.values().any(|entry| entry.refed)
+    }
+
+    fn take_due_timer(&mut self, now: Instant) -> Option<(u32, bool)> {
+        let (id, _) = self
+            .timers
+            .iter()
+            .filter_map(|(id, entry)| {
+                let due = entry.due?;
+                (due <= now).then_some((*id, due))
+            })
+            .min_by_key(|(id, due)| (*due, *id))?;
+        let repeating = match self.timers.get(&id)?.kind {
+            TimerKind::Timeout => false,
+            TimerKind::Interval => true,
+            TimerKind::Immediate => return None,
+        };
+        if repeating {
+            let delay = self.timers.get(&id)?.delay;
+            let entry = self.timers.get_mut(&id)?;
+            let base = Instant::now().max(now);
+            entry.due = Some(base + delay);
+        } else {
+            self.timers.remove(&id);
+        }
+        Some((id, repeating))
+    }
+
+    fn take_immediate(&mut self) -> Option<u32> {
+        while let Some(id) = self.immediates.pop_front() {
+            if let Some(entry) = self.timers.get(&id)
+                && entry.kind == TimerKind::Immediate
+            {
+                self.timers.remove(&id);
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
 /// Resolves static and dynamic import specifiers against the registered module map.
 struct RegisteredResolver {
     modules: Rc<RefCell<ModuleStore>>,
@@ -440,6 +738,7 @@ pub struct RQuickJsRuntime {
     context: rquickjs::Context,
     unhandled_rejections: Rc<RefCell<RejectionState>>,
     modules: Rc<RefCell<ModuleStore>>,
+    timers: Rc<RefCell<TimerStore>>,
     dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
 }
 
@@ -478,6 +777,7 @@ impl EngineBackend for RQuickJsBackend {
             )));
         }
         let modules = Rc::new(RefCell::new(ModuleStore::default()));
+        let timers = Rc::new(RefCell::new(TimerStore::default()));
         let dispatcher = Rc::new(RefCell::new(None));
         runtime.set_loader(
             RegisteredResolver {
@@ -494,6 +794,8 @@ impl EngineBackend for RQuickJsBackend {
             install_promise_bridge(&ctx, Rc::clone(&dispatcher))
                 .map_err(|error| map_engine_error(&ctx, error))?;
             install_module_hooks(&ctx, Rc::clone(&modules))
+                .map_err(|error| map_engine_error(&ctx, error))?;
+            install_timer_bridge(&ctx, Rc::clone(&timers))
                 .map_err(|error| map_engine_error(&ctx, error))
         })?;
         Ok(RQuickJsRuntime {
@@ -501,6 +803,7 @@ impl EngineBackend for RQuickJsBackend {
             context,
             unhandled_rejections,
             modules,
+            timers,
             dispatcher,
         })
     }
@@ -615,6 +918,38 @@ impl EngineBackend for RQuickJsBackend {
         })
     }
 
+    fn next_timer_deadline(
+        &mut self,
+        runtime: &mut Self::Runtime,
+    ) -> Result<Option<Instant>, Self::Error> {
+        Ok(runtime.timers.borrow().next_deadline())
+    }
+
+    fn has_refed_timers_or_immediates(
+        &mut self,
+        runtime: &mut Self::Runtime,
+    ) -> Result<bool, Self::Error> {
+        Ok(runtime.timers.borrow().has_refed())
+    }
+
+    fn run_due_timer(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        now: Instant,
+    ) -> Result<bool, Self::Error> {
+        let Some((id, repeating)) = runtime.timers.borrow_mut().take_due_timer(now) else {
+            return Ok(false);
+        };
+        fire_timer(runtime, id, repeating)
+    }
+
+    fn run_immediate(&mut self, runtime: &mut Self::Runtime) -> Result<bool, Self::Error> {
+        let Some(id) = runtime.timers.borrow_mut().take_immediate() else {
+            return Ok(false);
+        };
+        fire_timer(runtime, id, false)
+    }
+
     fn unhandled_rejections(
         &mut self,
         runtime: &mut Self::Runtime,
@@ -647,6 +982,93 @@ fn install_module_hooks<'js>(
     helpers.set("moduleEvaluated", on_evaluated)?;
     helpers.set("moduleRejected", on_rejected)?;
     Ok(())
+}
+
+fn install_timer_bridge<'js>(
+    ctx: &Ctx<'js>,
+    timers: Rc<RefCell<TimerStore>>,
+) -> rquickjs::Result<()> {
+    let helpers = engine_helpers(ctx)?;
+
+    let schedule_timers = Rc::clone(&timers);
+    let schedule = Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>, kind: u32, delay_ms: u32, refed: bool| -> rquickjs::Result<u32> {
+            let Some(kind) = TimerKind::from_code(kind) else {
+                return Err(Exception::throw_type(&call_ctx, "invalid timer kind"));
+            };
+            Ok(schedule_timers.borrow_mut().schedule(kind, delay_ms, refed))
+        },
+    )?;
+
+    let clear_timers = Rc::clone(&timers);
+    let clear = Function::new(ctx.clone(), move |id: f64| -> bool {
+        timer_id_from_js(id).is_some_and(|id| clear_timers.borrow_mut().clear(id))
+    })?;
+
+    let ref_timers = Rc::clone(&timers);
+    let set_ref = Function::new(ctx.clone(), move |id: f64, refed: bool| -> bool {
+        timer_id_from_js(id).is_some_and(|id| ref_timers.borrow_mut().set_refed(id, refed))
+    })?;
+
+    let has_ref_timers = Rc::clone(&timers);
+    let has_ref = Function::new(ctx.clone(), move |id: f64| -> bool {
+        timer_id_from_js(id).is_some_and(|id| has_ref_timers.borrow().has_ref(id))
+    })?;
+
+    let refresh_timers = timers;
+    let refresh = Function::new(ctx.clone(), move |id: f64| -> bool {
+        timer_id_from_js(id).is_some_and(|id| refresh_timers.borrow_mut().refresh(id))
+    })?;
+
+    helpers.set("scheduleTimer", schedule)?;
+    helpers.set("clearTimer", clear)?;
+    helpers.set("setTimerRef", set_ref)?;
+    helpers.set("timerHasRef", has_ref)?;
+    helpers.set("refreshTimer", refresh)?;
+    Ok(())
+}
+
+fn timer_id_from_js(value: f64) -> Option<u32> {
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(value as u32)
+}
+
+fn invoke_timer_in_ctx<'js>(
+    ctx: &Ctx<'js>,
+    id: u32,
+    repeating: bool,
+) -> Result<bool, RQuickJsError> {
+    let helpers = engine_helpers(ctx).map_err(|error| map_engine_error(ctx, error))?;
+    let invoke: Function<'js> = helpers
+        .get("invokeTimer")
+        .map_err(|error| map_engine_error(ctx, error))?;
+    invoke
+        .call::<_, bool>((id, repeating))
+        .map_err(|error| map_engine_error(ctx, error))
+}
+
+fn fire_timer(
+    runtime: &mut RQuickJsRuntime,
+    id: u32,
+    repeating: bool,
+) -> Result<bool, RQuickJsError> {
+    let result = runtime
+        .context
+        .with(|ctx| invoke_timer_in_ctx(&ctx, id, repeating));
+    match result {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            runtime.timers.borrow_mut().clear(id);
+            Ok(false)
+        }
+        Err(error) => {
+            runtime.timers.borrow_mut().clear(id);
+            Err(error)
+        }
+    }
 }
 
 fn evaluate_module_in_ctx<'js>(

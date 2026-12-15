@@ -1,6 +1,10 @@
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll};
+use std::time::Instant;
 
 use crate::backend::{CoreError, EngineBackend};
 use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher};
@@ -23,9 +27,10 @@ pub enum OpOutcome {
 /// One event-loop turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Turn {
-    /// Jobs ran or an op completed; the loop should keep turning.
+    /// Jobs ran, a timer/immediate callback ran, or an op completed; the loop should
+    /// keep turning.
     Work,
-    /// No refed promises or backend jobs remain.
+    /// No refed promises, timers or immediates remain and no jobs ran.
     Idle,
     /// The host requested exit with this code.
     Exit(i32),
@@ -42,7 +47,8 @@ pub enum LoopExit {
 ///
 /// The core owns the backend runtime state, the registered extension ops, pending
 /// op futures and pending promise ref state. Async turns are driven by the host's
-/// Tokio runtime; op futures themselves may use Tokio timers or scheduling.
+/// Tokio runtime; op futures and timer deadlines may use Tokio timers or scheduling,
+/// while the backend owns the engine-facing timer/immediate callbacks and handles.
 pub struct RuntimeCore<B: EngineBackend> {
     backend: B,
     runtime: B::Runtime,
@@ -293,32 +299,77 @@ impl<B: EngineBackend> RuntimeCore<B> {
             .map_err(CoreError::Backend)
     }
 
-    /// Runs one event-loop turn: drain backend jobs, then settle an op if one is
-    /// keeping the loop alive.
+    /// Runs one event-loop turn.
+    ///
+    /// Jobs/microtasks are drained first. While any refed promise, timer or immediate
+    /// keeps the loop alive, the turn runs at most one due timer or queued immediate
+    /// callback and drains jobs after it. If no callback is ready, it waits for either
+    /// a refed pending op to settle or the next timer deadline. When only unrefed
+    /// handles remain, the turn reports [`Turn::Idle`] without running them.
     pub async fn turn(&mut self) -> Result<Turn, CoreError<B::Error>> {
         if let Some(code) = self.exit_code {
             return Ok(Turn::Exit(code));
         }
 
-        let drained_jobs = self.drain_jobs()?;
+        let mut worked = self.drain_jobs()? > 0;
 
-        if !self.has_refed_promise() {
-            return Ok(if drained_jobs > 0 {
-                Turn::Work
-            } else {
-                Turn::Idle
-            });
-        }
+        loop {
+            let active_promises = self.has_refed_promise();
+            let active_timers = self
+                .backend
+                .has_refed_timers_or_immediates(&mut self.runtime)
+                .map_err(CoreError::Backend)?;
+            if !active_promises && !active_timers {
+                return Ok(if worked { Turn::Work } else { Turn::Idle });
+            }
 
-        let settled = NextSettledOp {
-            state: Rc::clone(&self.state),
+            let timer_call = self
+                .backend
+                .run_due_timer(&mut self.runtime, Instant::now())
+                .map_err(CoreError::Backend);
+            if self.finish_backend_call(timer_call)? {
+                self.drain_jobs()?;
+                return Ok(Turn::Work);
+            }
+
+            let immediate_call = self
+                .backend
+                .run_immediate(&mut self.runtime)
+                .map_err(CoreError::Backend);
+            if self.finish_backend_call(immediate_call)? {
+                self.drain_jobs()?;
+                return Ok(Turn::Work);
+            }
+
+            let deadline = self
+                .backend
+                .next_timer_deadline(&mut self.runtime)
+                .map_err(CoreError::Backend)?;
+            let wait = WaitForEvent {
+                next_op: active_promises.then(|| NextSettledOp {
+                    state: Rc::clone(&self.state),
+                }),
+                timer: deadline.map(|deadline| {
+                    Box::pin(tokio::time::sleep_until(tokio::time::Instant::from(
+                        deadline,
+                    )))
+                }),
+            };
+            match wait.await {
+                LoopWait::Settled(settled) => {
+                    self.state.borrow_mut().queue_settlement(settled);
+                    self.flush_settlements()?;
+                    self.drain_jobs()?;
+                    return Ok(Turn::Work);
+                }
+                LoopWait::Timer => {
+                    worked = true;
+                }
+                LoopWait::NoWork => {
+                    return Ok(if worked { Turn::Work } else { Turn::Idle });
+                }
+            }
         }
-        .await
-        .expect("a pending promise must have a driver future");
-        self.state.borrow_mut().queue_settlement(settled);
-        self.flush_settlements()?;
-        self.drain_jobs()?;
-        Ok(Turn::Work)
     }
 
     /// Turns the event loop until it is idle or an exit was requested.
@@ -388,5 +439,43 @@ impl<B: EngineBackend> RuntimeCore<B> {
         } else {
             Err(CoreError::UnknownPromise(promise))
         }
+    }
+}
+
+enum LoopWait {
+    Settled(SettledOp),
+    Timer,
+    NoWork,
+}
+
+/// Waits for the next pending op settlement or timer deadline without holding any
+/// state borrow across the await.
+struct WaitForEvent {
+    next_op: Option<NextSettledOp>,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Future for WaitForEvent {
+    type Output = LoopWait;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<LoopWait> {
+        let this = self.get_mut();
+        if let Some(mut next_op) = this.next_op.take() {
+            match Pin::new(&mut next_op).poll(cx) {
+                Poll::Ready(Some(settled)) => return Poll::Ready(LoopWait::Settled(settled)),
+                Poll::Ready(None) => {}
+                Poll::Pending => this.next_op = Some(next_op),
+            }
+        }
+        if let Some(timer) = this.timer.as_mut()
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            this.timer = None;
+            return Poll::Ready(LoopWait::Timer);
+        }
+        if this.next_op.is_none() && this.timer.is_none() {
+            return Poll::Ready(LoopWait::NoWork);
+        }
+        Poll::Pending
     }
 }

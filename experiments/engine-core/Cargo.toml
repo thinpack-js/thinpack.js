@@ -8,7 +8,7 @@ publish = false
 resolver = "3"
 
 [dependencies]
-tokio = { version = "1", default-features = false, features = ["rt"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["macros", "time"] }
