@@ -114,9 +114,12 @@ impl<B: EngineBackend> RuntimeCore<B> {
         } = extension;
         let scripts = js_files
             .iter()
-            .map(crate::ExtensionFileSource::load)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(CoreError::Source)?;
+            .map(|file| {
+                file.load()
+                    .map(|source| (file.specifier, source))
+                    .map_err(CoreError::Source)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let ops = ops.into_owned();
         if !ops.is_empty() {
             let first_id = {
@@ -152,10 +155,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
         if let Some(init) = op_state_fn {
             init(&mut self.op_state.borrow_mut());
         }
-        for script in scripts {
+        for (name, script) in scripts {
             let result = self
                 .backend
-                .execute_script(&mut self.runtime, &script)
+                .execute_script_named(&mut self.runtime, name, &script)
                 .map_err(CoreError::Backend);
             self.finish_backend_call(result)?;
         }
@@ -217,6 +220,43 @@ impl<B: EngineBackend> RuntimeCore<B> {
         let result = self
             .backend
             .eval_script(&mut self.runtime, source)
+            .map_err(CoreError::Backend);
+        self.finish_backend_call(result)
+    }
+
+    /// Evaluates a script attributed to `name` for stack traces and debugger filenames.
+    /// # Errors
+    /// Returns [`CoreError::Backend`] on evaluation or settlement failure.
+    pub fn evaluate_named(
+        &mut self,
+        name: &str,
+        source: &str,
+    ) -> Result<OpValue, CoreError<B::Error>> {
+        let result = self
+            .backend
+            .eval_script_named(&mut self.runtime, name, source)
+            .map_err(CoreError::Backend);
+        self.finish_backend_call(result)
+    }
+
+    /// Evaluates a named script for its side effects, discarding its completion value.
+    /// # Errors
+    /// Returns [`CoreError::Backend`] on evaluation or settlement failure.
+    pub fn execute_script(&mut self, name: &str, source: &str) -> Result<(), CoreError<B::Error>> {
+        let result = self
+            .backend
+            .execute_script_named(&mut self.runtime, name, source)
+            .map_err(CoreError::Backend);
+        self.finish_backend_call(result)
+    }
+
+    /// Resolves, loads and compiles a host module without evaluating it.
+    /// # Errors
+    /// Returns [`CoreError::Backend`] when resolution, loading or compilation fails.
+    pub fn precompile_host_module(&mut self, specifier: &str) -> Result<(), CoreError<B::Error>> {
+        let result = self
+            .backend
+            .precompile_module(&mut self.runtime, specifier)
             .map_err(CoreError::Backend);
         self.finish_backend_call(result)
     }

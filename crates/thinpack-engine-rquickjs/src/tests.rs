@@ -1189,6 +1189,30 @@ async fn core_async_context_error_classes_and_memory() {
 }
 
 #[tokio::test]
+async fn unhandled_rejection_handler_returning_true_marks_handled() {
+    let mut core = test_core(Extension::new("rejection-handled"));
+    core.evaluate(
+        r#"
+        const core = __thinpack.core;
+        core.setUnhandledPromiseRejectionHandler((promise, reason) => {
+          globalThis.hookRejection = `${reason.name}:${reason.message}:${promise instanceof Promise}`;
+          return true;
+        });
+        globalThis.hookedHandled = Promise.reject(new RangeError("handled by hook"));
+        0;
+        "#,
+    )
+    .expect("rejection handler setup");
+    let rejections = core.unhandled_rejections().expect("rejection snapshot");
+    assert!(rejections.is_empty(), "{rejections:?}");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.hookRejection"),
+        "RangeError:handled by hook:true"
+    );
+}
+
+#[tokio::test]
 async fn core_rejection_and_exception_reporting_hooks() {
     let mut core = test_core(Extension::new("core-reporting"));
     core.evaluate(

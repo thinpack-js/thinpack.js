@@ -1639,31 +1639,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "514da54e79efa36b5976232d5b3d1d8ee1b47b19ab658f1b1ebe39221696c2d8"
 
 [[package]]
-name = "icu_collator"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24cb0205c419b2036da3f9082964905d6849b3f2130dd4a517940c45899a544b"
-dependencies = [
- "icu_collator_data",
- "icu_collections",
- "icu_locale_core",
- "icu_locale_fallback",
- "icu_normalizer",
- "icu_properties",
- "icu_provider",
- "smallvec",
- "utf16_iter",
- "utf8_iter",
- "zerovec",
-]
-
-[[package]]
-name = "icu_collator_data"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "183f47e821a327661c1ebe152f61d5b6c2000010d228cadbbf226e0e2b8c2634"
-
-[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1674,21 +1649,6 @@ dependencies = [
  "utf8_iter",
  "yoke",
  "zerofrom",
- "zerovec",
-]
-
-[[package]]
-name = "icu_locale"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe8fa57bcddc15cb921582ee5259c5b77da39f946f188ca5213fad24d9241236"
-dependencies = [
- "icu_collections",
- "icu_locale_core",
- "icu_locale_data",
- "icu_locale_fallback",
- "icu_provider",
- "tinystr",
  "zerovec",
 ]
 
@@ -1705,12 +1665,6 @@ dependencies = [
  "writeable",
  "zerovec",
 ]
-
-[[package]]
-name = "icu_locale_data"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a64014dac577a11d8d2cee48517c73c1984bd72ab11031e934269bd3cefb2ad9"
 
 [[package]]
 name = "icu_locale_fallback"
@@ -1743,9 +1697,6 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "smallvec",
- "utf16_iter",
- "utf8_iter",
- "write16",
  "zerovec",
 ]
 
@@ -4260,12 +4211,15 @@ dependencies = [
 name = "thinpack-core"
 version = "0.5.0"
 dependencies = [
- "deno_core",
- "deno_error",
+ "libc",
  "percent-encoding",
- "thinpack-js",
+ "serde",
+ "thinpack-engine",
+ "thinpack-engine-rquickjs",
+ "thinpack-ops",
  "thinpack-pack",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -4298,7 +4252,7 @@ dependencies = [
 name = "thinpack-glob"
 version = "0.5.0"
 dependencies = [
- "deno_core",
+ "thinpack-engine",
  "thinpack-js",
 ]
 
@@ -4948,15 +4902,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "utf16_iter"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c7de35d9d8757dbc1f5125dc8b51438c68b4430546a735c3a9b91aaaaf9a18a"
-dependencies = [
- "utf_types",
-]
-
-[[package]]
 name = "utf8_iter"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5006,18 +4951,12 @@ source = "git+https://github.com/thinpack-js/v8x?rev=0b06c5644b73a684b716d6af54d
 dependencies = [
  "bindgen 0.70.1",
  "bitflags",
- "brotli-decompressor",
  "cc",
- "icu_collator",
- "icu_locale",
- "icu_normalizer",
- "icu_provider",
  "paste",
  "temporal_capi",
  "temporal_rs",
  "thinpack-jsc-rewrite",
  "timezone_provider",
- "zoneinfo64",
 ]
 
 [[package]]
@@ -5401,12 +5340,6 @@ dependencies = [
  "hybrid-array",
  "primefield",
 ]
-
-[[package]]
-name = "write16"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1890f4022759daae28ed4fe62859b1236caebfc61ede2f63ed4e695f3f6d936"
 
 [[package]]
 name = "writeable"

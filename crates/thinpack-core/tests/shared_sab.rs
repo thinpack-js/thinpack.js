@@ -2,101 +2,133 @@
     unused_crate_dependencies,
     reason = "integration tests only link the dependencies they exercise"
 )]
-// The system-JSC backend cannot wrap a shared backing store in a SharedArrayBuffer through
-// JSC's public C API, and v8x's serializer copies SAB bytes instead of transferring ownership.
-// These cases test that engine primitive, so they only run on QuickJS.
-#![cfg(not(feature = "backend-jsc"))]
 
-use deno_core::{JsRuntime, RuntimeOptions, v8};
+use std::rc::Rc;
 
-fn install(rt: &mut JsRuntime, store: &v8::SharedRef<v8::BackingStore>) {
-    let context = rt.main_context();
-    v8::scope!(let handle_scope, rt.v8_isolate());
-    let context = v8::Local::new(handle_scope, context);
-    let scope = &mut v8::ContextScope::new(handle_scope, context);
-    let global = context.global(scope);
-    let sab = v8::SharedArrayBuffer::with_backing_store(scope, store);
-    let key = v8::String::new(scope, "sab").unwrap();
-    global.set(scope, key.into(), sab.into());
+use thinpack_core::{BuiltinSources, Runtime};
+use thinpack_engine::{
+    Extension, ModuleError, ModuleHost, ModuleLoader, ModuleSource, OpValue, ResolvedModule,
+};
+
+struct NoopModuleLoader;
+
+impl ModuleLoader for NoopModuleLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        Err(ModuleError::new(
+            "TypeError",
+            format!("module `{specifier}` cannot be loaded"),
+        ))
+    }
+
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        Err(ModuleError::new(
+            "TypeError",
+            format!("module `{specifier}` cannot be loaded"),
+        ))
+    }
+}
+
+fn runtime() -> Runtime {
+    let mut extensions: Vec<Extension> = Vec::new();
+    let builtins = BuiltinSources::collect(&mut extensions).unwrap();
+    Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).unwrap()
+}
+
+fn evaluate(runtime: &mut Runtime, source: &str) -> OpValue {
+    runtime
+        .core_mut()
+        .evaluate_named("<shared-sab>", source)
+        .expect("evaluate script")
+}
+
+fn bytes_literal(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 #[test]
 fn shared_array_buffer_crosses_isolates() {
-    let mut rt_a = JsRuntime::new(RuntimeOptions::default());
-    let mut rt_b = JsRuntime::new(RuntimeOptions::default());
+    let mut rt_a = runtime();
+    let mut rt_b = runtime();
 
-    let store = {
-        let mut rt = JsRuntime::new(RuntimeOptions::default());
-        let context = rt.main_context();
-        v8::scope!(let handle_scope, rt.v8_isolate());
-        let context = v8::Local::new(handle_scope, context);
-        let scope = &mut v8::ContextScope::new(handle_scope, context);
-        v8::SharedArrayBuffer::new_backing_store(scope, 8).make_shared()
+    let serialized = evaluate(
+        &mut rt_a,
+        "globalThis.sab = new SharedArrayBuffer(8);
+         Atomics.store(new Int32Array(globalThis.sab), 0, 42);
+         globalThis.__thinpack.core.serialize({ sab: globalThis.sab })",
+    );
+    let OpValue::Bytes(bytes) = serialized else {
+        panic!("expected serialized bytes, got {serialized:?}");
     };
-    install(&mut rt_a, &store);
-    install(&mut rt_b, &store);
 
-    rt_a.execute_script("a", "Atomics.store(new Int32Array(sab), 0, 42)")
-        .unwrap();
-    let value = rt_b
-        .execute_script("b", "Atomics.load(new Int32Array(sab), 0)")
-        .unwrap();
-    let value = {
-        let context = rt_b.main_context();
-        v8::scope!(let handle_scope, rt_b.v8_isolate());
-        let context = v8::Local::new(handle_scope, context);
-        let scope = &mut v8::ContextScope::new(handle_scope, context);
-        v8::Local::new(scope, value).int32_value(scope).unwrap()
-    };
-    assert_eq!(value, 42, "shared stores must be visible across isolates");
+    let value = evaluate(
+        &mut rt_b,
+        &format!(
+            "const {{ sab }} = globalThis.__thinpack.core.deserialize(
+               new Uint8Array([{}])
+             );
+             const view = new Int32Array(sab);
+             const before = Atomics.load(view, 0);
+             Atomics.store(view, 0, 43);
+             before",
+            bytes_literal(&bytes)
+        ),
+    );
+    assert_eq!(value, OpValue::Number(42.0));
+
+    assert_eq!(
+        evaluate(&mut rt_a, "Atomics.load(new Int32Array(globalThis.sab), 0)"),
+        OpValue::Number(43.0),
+        "shared stores must be visible across isolates"
+    );
 }
 
 #[test]
 fn atomics_wait_notify_across_threads() {
-    let store = {
-        let mut rt = JsRuntime::new(RuntimeOptions::default());
-        let context = rt.main_context();
-        v8::scope!(let handle_scope, rt.v8_isolate());
-        let context = v8::Local::new(handle_scope, context);
-        let scope = &mut v8::ContextScope::new(handle_scope, context);
-        v8::SharedArrayBuffer::new_backing_store(scope, 8).make_shared()
+    let mut main = runtime();
+    let serialized = evaluate(
+        &mut main,
+        "globalThis.sab = new SharedArrayBuffer(8);
+         globalThis.__thinpack.core.serialize({ sab: globalThis.sab })",
+    );
+    let OpValue::Bytes(bytes) = serialized else {
+        panic!("expected serialized bytes, got {serialized:?}");
     };
 
-    let worker_store = store.clone();
     let worker = std::thread::spawn(move || {
-        let mut rt = JsRuntime::new(RuntimeOptions::default());
-        install(&mut rt, &worker_store);
-        // Slot 0 is the wait word and stays 0; the notify is repeated until the
-        // waiter acknowledges on slot 1, so a notify that lands before the wait
-        // has started cannot turn the result into "not-equal" or lose the wakeup.
-        rt.execute_script(
-            "notify",
-            "const view = new Int32Array(sab);
-             for (;;) {
+        let mut runtime = runtime();
+        let script = format!(
+            "const {{ sab }} = globalThis.__thinpack.core.deserialize(
+               new Uint8Array([{}])
+             );
+             const view = new Int32Array(sab);
+             while (Atomics.load(view, 1) === 0) {{
                Atomics.notify(view, 0, 1);
-               if (Atomics.load(view, 1) === 1) break;
-             }",
-        )
-        .unwrap();
+             }}",
+            bytes_literal(&bytes)
+        );
+        evaluate(&mut runtime, &script);
     });
 
-    let mut rt = JsRuntime::new(RuntimeOptions::default());
-    install(&mut rt, &store);
-    let status = rt
-        .execute_script(
-            "wait",
-            "const status = Atomics.wait(new Int32Array(sab), 0, 0, 5000);
-             Atomics.store(new Int32Array(sab), 1, 1);
-             status",
-        )
-        .unwrap();
-    let status = {
-        let context = rt.main_context();
-        v8::scope!(let handle_scope, rt.v8_isolate());
-        let context = v8::Local::new(handle_scope, context);
-        let scope = &mut v8::ContextScope::new(handle_scope, context);
-        v8::Local::new(scope, status).to_rust_string_lossy(scope)
-    };
+    let status = evaluate(
+        &mut main,
+        "const view = new Int32Array(globalThis.sab);
+         const status = Atomics.wait(view, 0, 0, 5000);
+         Atomics.store(view, 1, 1);
+         status",
+    );
     worker.join().unwrap();
-    assert_eq!(status, "ok", "Atomics.wait must be woken by another thread");
+    assert_eq!(
+        status,
+        OpValue::Text("ok".to_owned()),
+        "Atomics.wait must be woken by another thread"
+    );
 }

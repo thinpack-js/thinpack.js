@@ -1,7 +1,7 @@
-use std::borrow::Cow;
 use std::io::{self, Write};
 
-use deno_core::{Extension, OpDecl, op2};
+use thinpack_engine::Extension;
+use thinpack_ops::op2;
 
 fn write(is_err: bool, bytes: &[u8]) -> io::Result<()> {
     if is_err {
@@ -34,24 +34,41 @@ pub(crate) async fn op_thinpack_io_read_stdin() -> Result<Box<[u8]>, io::Error> 
     Ok(buffer.into_boxed_slice())
 }
 
+#[cfg(unix)]
+fn is_tty(fd: i32) -> bool {
+    // SAFETY: `isatty` only inspects the descriptor and reports a bad one through its
+    // return value instead of being undefined behaviour.
+    unsafe { libc::isatty(fd) == 1 }
+}
+
+#[cfg(windows)]
+fn is_tty(fd: i32) -> bool {
+    use std::io::IsTerminal as _;
+    // The standard handles have portable console detection; other CRT descriptors
+    // have no portable Rust handle mapping.
+    match fd {
+        0 => std::io::stdin().is_terminal(),
+        1 => std::io::stdout().is_terminal(),
+        2 => std::io::stderr().is_terminal(),
+        _ => false,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn is_tty(_fd: i32) -> bool {
+    false
+}
+
 #[op2(fast)]
 pub(crate) fn op_thinpack_io_isatty(#[smi] fd: i32) -> bool {
-    // `uv_guess_handle` is deno_core's libuv-compatible cross-platform check;
-    // on Windows it recognizes console handles as well as files and pipes.
-    deno_core::uv_compat::uv_guess_handle(fd) == deno_core::uv_compat::uv_handle_type::UV_TTY
+    is_tty(fd)
 }
 
 #[must_use]
 pub fn init() -> Extension {
-    const OPS: &[OpDecl] = &[
-        op_thinpack_io_write(),
-        op_thinpack_io_write_bytes(),
-        op_thinpack_io_read_stdin(),
-        op_thinpack_io_isatty(),
-    ];
-    Extension {
-        name: "thinpack_io",
-        ops: Cow::Borrowed(OPS),
-        ..Default::default()
-    }
+    Extension::new("thinpack_io")
+        .op(op_thinpack_io_write())
+        .op(op_thinpack_io_write_bytes())
+        .op(op_thinpack_io_read_stdin())
+        .op(op_thinpack_io_isatty())
 }

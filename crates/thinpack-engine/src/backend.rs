@@ -61,6 +61,48 @@ pub trait EngineBackend {
         self.eval_script(runtime, source).map(|_| ())
     }
 
+    /// Compiles and evaluates a script attributed to `name` for stack traces and
+    /// debugger filenames.
+    ///
+    /// Backends that cannot attach source names fall back to [`Self::eval_script`].
+    /// # Errors
+    /// Returns [`Self::Error`] when evaluation fails.
+    fn eval_script_named(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        _name: &str,
+        source: &str,
+    ) -> Result<OpValue, Self::Error> {
+        self.eval_script(runtime, source)
+    }
+
+    /// Evaluates a named script for its side effects, discarding its completion value.
+    /// # Errors
+    /// Returns [`Self::Error`] when evaluation fails.
+    fn execute_script_named(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        name: &str,
+        source: &str,
+    ) -> Result<(), Self::Error> {
+        self.eval_script_named(runtime, name, source).map(|_| ())
+    }
+
+    /// Resolves, loads and compiles a module without evaluating it.
+    ///
+    /// Used by warm-cache compilation. Backends may validate only the entry module's
+    /// source and leave static dependencies to load during evaluation; backends
+    /// without a compile step return `Ok(())`.
+    /// # Errors
+    /// Returns [`Self::Error`] when resolution, loading or compilation fails.
+    fn precompile_module(
+        &mut self,
+        _runtime: &mut Self::Runtime,
+        _specifier: &str,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Registers a module source without evaluating, once before
     /// [`evaluate_module`](Self::evaluate_module).
     /// # Errors

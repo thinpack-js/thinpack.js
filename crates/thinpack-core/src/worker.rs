@@ -5,19 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
 
-use deno_core::SharedArrayBufferStore;
-use deno_core::serde::Serialize;
+use serde::Serialize;
 
 use crate::Error;
 
+/// Identifier of one end of a worker message channel.
 pub type PortId = u32;
 
+/// Identifier of a spawned worker thread.
 pub type WorkerId = u32;
-
-pub fn shared_array_buffer_store() -> SharedArrayBufferStore {
-    static STORE: OnceLock<SharedArrayBufferStore> = OnceLock::new();
-    STORE.get_or_init(SharedArrayBufferStore::default).clone()
-}
 
 #[derive(Default)]
 struct Inbox {
@@ -211,7 +207,6 @@ struct WorkerState {
 
 /// A worker failure, as the parent's `error` event observes it.
 #[derive(Clone, Debug, Serialize)]
-#[serde(crate = "deno_core::serde")]
 pub struct WorkerError {
     pub message: String,
     pub code: Option<String>,

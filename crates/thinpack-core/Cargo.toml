@@ -1,22 +1,27 @@
 [package]
 name = "thinpack-core"
-description = "Engine lifecycle and backend selection for thinpack"
+description = "Engine lifecycle, builtins, worker IPC and shared runtime types for thinpack"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [features]
 default = ["backend-quickjs"]
-backend-quickjs = ["deno_core/quickjs"]
-backend-jsc = ["deno_core/jsc"]
+backend-quickjs = []
+backend-jsc = []
 
 [dependencies]
-deno_core.workspace = true
-deno_error.workspace = true
 percent-encoding = "2"
-thinpack-js.workspace = true
+serde.workspace = true
+thinpack-engine.workspace = true
+thinpack-engine-rquickjs.workspace = true
+thinpack-ops = { path = "../thinpack-ops" }
 thinpack-pack.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "sync"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

@@ -3,14 +3,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use deno_core::{Extension, ExtensionFileSource, ExtensionFileSourceCode, FastString};
+use thinpack_engine::{Extension, ExtensionFileSource, ExtensionFileSourceCode};
 
 use crate::Error;
 
 #[derive(Clone)]
 pub struct BuiltinSources(Arc<BTreeMap<String, BuiltinEntry>>);
 
-type SharedSource = Arc<OnceLock<FastString>>;
+type SharedSource = Arc<OnceLock<Arc<str>>>;
 
 enum BuiltinEntry {
     Static(&'static str),
@@ -18,7 +18,7 @@ enum BuiltinEntry {
     Compressed(ExtensionFileSource, SharedSource),
 }
 
-fn shared_source(bytes: &'static [u8]) -> SharedSource {
+fn shared_source(bytes: &[u8]) -> SharedSource {
     type Sources = HashMap<(usize, usize), SharedSource>;
     static SOURCES: OnceLock<Mutex<Sources>> = OnceLock::new();
     SOURCES
@@ -49,15 +49,14 @@ impl BuiltinSources {
             BuiltinEntry::Static(source) => *source,
             BuiltinEntry::Computed(source) => source.as_ref(),
             BuiltinEntry::Compressed(file, source) => source
-                .get_or_init(|| {
-                    file.load().unwrap_or_else(|error| {
-                        panic!(
-                            "{}: invalid embedded builtin source: {error}",
-                            file.specifier
-                        )
-                    })
+                .get_or_init(|| match file.load() {
+                    Ok(decoded) => Arc::from(decoded),
+                    Err(error) => panic!(
+                        "{}: invalid embedded builtin source: {error}",
+                        file.specifier
+                    ),
                 })
-                .as_str(),
+                .as_ref(),
         })
     }
 
@@ -81,36 +80,26 @@ impl BuiltinSources {
     ///
     /// # Errors
     ///
-    /// Returns an error when an extension declares a builtin that is loaded from
-    /// disk instead of being embedded in the binary.
+    /// Returns an error when an extension declares a builtin source that cannot be
+    /// represented as an embedded builtin.
     pub fn collect(extensions: &mut [Extension]) -> Result<Self, Error> {
         let mut sources = BTreeMap::new();
 
         for extension in extensions {
             let mut engine_scripts = Vec::new();
             for file in extension.lazy_loaded_js_files.iter() {
-                #[allow(deprecated, reason = "read sources declared by deno_core extensions")]
                 let entry = match &file.code {
                     ExtensionFileSourceCode::Compressed(bytes) => {
                         BuiltinEntry::Compressed(file.clone(), shared_source(bytes))
                     }
-                    ExtensionFileSourceCode::IncludedInBinary(code)
-                    | ExtensionFileSourceCode::LoadedFromMemoryDuringSnapshot(code) => {
-                        BuiltinEntry::Static(code.as_str())
-                    }
+                    ExtensionFileSourceCode::Static(code) => BuiltinEntry::Static(code),
                     ExtensionFileSourceCode::Computed(source) => {
                         BuiltinEntry::Computed(Arc::clone(source))
                     }
-                    ExtensionFileSourceCode::LoadedFromFsDuringSnapshot(_) => {
-                        return Err(Error::new(format!(
-                            "{}: builtin module source must be embedded (thinpack_js::js!), \
-                             not loaded from disk",
-                            file.specifier
-                        )));
-                    }
                 };
                 if file.specifier.starts_with("ext:") {
-                    // Deno extensions address these scripts through core.loadExtScript.
+                    // Extension scripts address these through core.loadExtScript; keep them
+                    // on the extension so a later backend can expose their sources.
                     engine_scripts.push(file.clone());
                     continue;
                 }
@@ -132,7 +121,7 @@ mod tests {
     use super::{BuiltinEntry, BuiltinSources};
     use std::borrow::Cow;
 
-    use deno_core::{Extension, ExtensionFileSource};
+    use thinpack_engine::{Extension, ExtensionFileSource};
 
     #[test]
     fn compressed_builtin_stays_lazy_and_shares_its_decoded_source() {

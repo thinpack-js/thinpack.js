@@ -67,6 +67,9 @@
 //!   `set_module_loader` call without clearing registered or already loaded sources.
 //!   Entry points outside the registered store evaluate through
 //!   `RuntimeCore::evaluate_host_module` (backed by `Module::import`).
+//!   `RuntimeCore::precompile_host_module` resolves and loads the entry source and
+//!   declares it without evaluation; its static dependencies are loaded on demand when
+//!   the module is evaluated.
 //! - Node-style `setTimeout`/`setInterval`/`setImmediate` and clear globals support extra
 //!   arguments and handle `ref`/`unref`/`hasRef`/`refresh` (timers). Scheduling metadata
 //!   lives in a Rust timer store while callbacks stay in a JS Map; each callback returns
@@ -101,10 +104,11 @@
 //!   `getAsyncContext`/`setAsyncContext` provide explicit runtime context storage;
 //!   `memoryUsage` reports `QuickJS` heap totals, used bytes and binary object bytes.
 //! - `setUnhandledPromiseRejectionHandler`/`setHandledPromiseRejectionHandler` are invoked
-//!   from the host rejection tracker. `setReportExceptionCallback` receives callback
-//!   exceptions from timers, immediates and `queueMicrotask` (when unset, those exceptions
-//!   propagate to the host as before). `reportUnhandledException` throws its argument into
-//!   the engine exception path.
+//!   from the host rejection tracker; returning `true` from the unhandled handler marks the
+//!   rejection handled and removes it from [`EngineBackend::unhandled_rejections`].
+//!   `setReportExceptionCallback` receives callback exceptions from timers, immediates and
+//!   `queueMicrotask` (when unset, those exceptions propagate to the host as before).
+//!   `reportUnhandledException` throws its argument into the engine exception path.
 //! - `loadExtScript(specifier)` evaluates and caches a registered module source as a
 //!   classic script. Because the backend has no lazy extension-source registry it throws a
 //!   clear unsupported error for unknown specifiers such as `ext:deno_ffi/00_ffi.js`.
@@ -160,9 +164,9 @@
 //!   promise continuations, async functions or timers; production callers save and restore
 //!   the context around scopes.
 //! - Promise rejection hooks fire synchronously from the engine rejection tracker, so an
-//!   immediately-handled rejection can still report an unhandled event. Handler return
-//!   values do not replace the host rejection snapshot, and exceptions raised by handlers
-//!   are consumed so the runtime remains usable.
+//!   immediately-handled rejection can still report an unhandled event. Handlers returning
+//!   `true` are treated as handling the rejection, while exceptions raised by handlers are
+//!   consumed so the runtime remains usable.
 //! - Lazy extension sources (`Extension::lazy_loaded_js_files`) are not exposed to backends
 //!   by `thinpack-engine` yet, so `loadExtScript` only covers registered module sources.
 
@@ -182,6 +186,7 @@ mod structured_clone;
 #[cfg(test)]
 mod tests;
 
+use rquickjs::context::EvalOptions;
 use rquickjs::function::Rest;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
@@ -1049,7 +1054,9 @@ impl EngineBackend for RQuickJsBackend {
                 } else {
                     let exception = exception_details(&reason);
                     tracked.borrow_mut().record_unhandled(key, exception);
-                    core::notify_unhandled_rejection(&ctx, promise, reason);
+                    if core::notify_unhandled_rejection(&ctx, promise, reason) {
+                        tracked.borrow_mut().mark_handled(key);
+                    }
                 }
             },
         )));
@@ -1132,6 +1139,44 @@ impl EngineBackend for RQuickJsBackend {
                 .map(|_| ())
                 .map_err(|error| map_engine_error(&ctx, error))
         })
+    }
+
+    fn eval_script_named(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        name: &str,
+        source: &str,
+    ) -> Result<OpValue, Self::Error> {
+        runtime.context.with(|ctx| {
+            let value = eval_script_with_name(&ctx, name, source)
+                .map_err(|error| map_engine_error(&ctx, error))?;
+            js_value_to_op_value(value).map_err(|error| map_conversion_error(&ctx, error))
+        })
+    }
+
+    fn execute_script_named(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        name: &str,
+        source: &str,
+    ) -> Result<(), Self::Error> {
+        runtime.context.with(|ctx| {
+            eval_script_with_name(&ctx, name, source)
+                .map(|_| ())
+                .map_err(|error| map_engine_error(&ctx, error))
+        })
+    }
+
+    fn precompile_module(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+    ) -> Result<(), Self::Error> {
+        let modules = Rc::clone(&runtime.modules);
+        let loader = Rc::clone(&runtime.module_loader);
+        runtime
+            .context
+            .with(|ctx| precompile_module_in_ctx(&ctx, &modules, &loader, specifier))
     }
 
     fn register_module(
@@ -1369,6 +1414,64 @@ fn fire_timer(runtime: &RQuickJsRuntime, id: u32, repeating: bool) -> Result<boo
             other
         }
     }
+}
+
+fn eval_script_with_name<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    source: &str,
+) -> rquickjs::Result<Value<'js>> {
+    let mut options = EvalOptions::default();
+    options.global = true;
+    options.strict = false;
+    options.filename = Some(name.to_owned());
+    ctx.eval_with_options::<Value<'js>, _>(source, options)
+}
+
+fn precompile_module_in_ctx(
+    ctx: &Ctx<'_>,
+    modules: &Rc<RefCell<ModuleStore>>,
+    loader: &Rc<RefCell<Option<Rc<dyn ModuleLoader>>>>,
+    specifier: &str,
+) -> Result<(), RQuickJsError> {
+    let existing = modules.borrow().sources.get(specifier).cloned();
+    let (module_specifier, module_source) = if let Some(existing_source) = existing {
+        (specifier.to_owned(), existing_source)
+    } else {
+        let Some(host_loader) = loader.borrow().clone() else {
+            return Err(RQuickJsError::UnknownModule(specifier.to_owned()));
+        };
+        let host = JsModuleHost { ctx };
+        let resolved = host_loader
+            .resolve(specifier, "", &host)
+            .map_err(|error| RQuickJsError::JsException(error.into()))?;
+        if let Some(preloaded) = resolved.source {
+            modules
+                .borrow_mut()
+                .store_source_once(&resolved.specifier, preloaded);
+        }
+        let stored = modules.borrow().sources.get(&resolved.specifier).cloned();
+        let resolved_source = if let Some(stored_source) = stored {
+            stored_source
+        } else {
+            let fetched = host_loader
+                .load(&resolved.specifier, &host)
+                .map_err(|error| RQuickJsError::JsException(error.into()))?;
+            modules
+                .borrow_mut()
+                .store_loaded_source(&resolved.specifier, fetched.clone());
+            fetched
+        };
+        (resolved.specifier, resolved_source)
+    };
+    if modules.borrow().declared.contains(&module_specifier) {
+        return Ok(());
+    }
+    let declaration = declaration_source(&module_source);
+    Module::declare(ctx.clone(), module_specifier.as_str(), declaration)
+        .map_err(|error| map_engine_error(ctx, error))?;
+    modules.borrow_mut().declared.insert(module_specifier);
+    Ok(())
 }
 
 fn evaluate_module_in_ctx(

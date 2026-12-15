@@ -2,18 +2,16 @@
     unused_crate_dependencies,
     reason = "integration tests only link the dependencies they exercise"
 )]
-// The system-JSC backend cannot wrap a shared backing store in a SharedArrayBuffer through
-// JSC's public C API, and v8x's serializer copies SAB bytes instead of transferring ownership.
-// These cases test that engine primitive, so they only run on QuickJS.
-#![cfg(not(feature = "backend-jsc"))]
 
-use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use deno_core::{Extension, NoopModuleLoader, OpDecl, op2};
 use thinpack_core::{BuiltinSources, Runtime};
+use thinpack_engine::{
+    Extension, ModuleError, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule,
+};
+use thinpack_ops::op2;
 
 // Both tests below drive the same process-global mailbox and counters, so they
 // must not overlap; cargo runs tests in one binary on parallel threads.
@@ -22,6 +20,29 @@ static SERIAL: Mutex<()> = Mutex::new(());
 static MAILBOX: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static RECORDED: AtomicU32 = AtomicU32::new(u32::MAX);
 static DELIVERED: AtomicU32 = AtomicU32::new(0);
+
+struct NoopModuleLoader;
+
+impl ModuleLoader for NoopModuleLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        Err(ModuleError::new(
+            "TypeError",
+            format!("module `{specifier}` cannot be loaded"),
+        ))
+    }
+
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        Err(ModuleError::new(
+            "TypeError",
+            format!("module `{specifier}` cannot be loaded"),
+        ))
+    }
+}
 
 #[op2(fast)]
 fn op_mailbox_send(#[buffer(copy)] data: Vec<u8>) {
@@ -45,17 +66,11 @@ fn op_deliver(value: u32) {
 }
 
 fn mailbox_extension() -> Extension {
-    let ops: Vec<OpDecl> = vec![
-        op_mailbox_send(),
-        op_mailbox_take(),
-        op_record(),
-        op_deliver(),
-    ];
-    Extension {
-        name: "thinpack_test_mailbox",
-        ops: Cow::Owned(ops),
-        ..Default::default()
-    }
+    Extension::new("thinpack_test_mailbox")
+        .op(op_mailbox_send())
+        .op(op_mailbox_take())
+        .op(op_record())
+        .op(op_deliver())
 }
 
 fn runtime() -> Runtime {

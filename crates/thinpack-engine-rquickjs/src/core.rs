@@ -923,17 +923,21 @@ pub(crate) fn notify_unhandled_rejection<'js>(
     ctx: &Ctx<'js>,
     promise: Value<'js>,
     reason: Value<'js>,
-) {
+) -> bool {
     let Ok(helpers) = ctx.globals().get::<_, Object<'js>>("__engineCore") else {
-        return;
+        return false;
     };
     let Ok(notify) = helpers.get::<_, Function<'js>>("notifyUnhandledRejection") else {
-        return;
+        return false;
     };
-    if let Err(error) = notify.call::<_, bool>((promise, reason))
-        && matches!(error, rquickjs::Error::Exception)
-    {
-        let _ = ctx.catch();
+    match notify.call::<_, bool>((promise, reason)) {
+        Ok(handled) => handled,
+        Err(error) => {
+            if matches!(error, rquickjs::Error::Exception) {
+                let _ = ctx.catch();
+            }
+            false
+        }
     }
 }
 

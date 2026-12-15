@@ -1,24 +1,16 @@
-use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use percent_encoding::percent_decode_str;
-
-use deno_core::{
-    Extension, ExtensionFileSource, JsRuntime, ModuleLoader, OpState, PollEventLoopOptions,
-    RuntimeOptions, url::Url,
-};
+use thinpack_engine::{Extension, ModuleLoader, RuntimeCore, Turn};
+use thinpack_engine_rquickjs::RQuickJsBackend;
+use url::Url;
 
 use crate::{BuiltinSources, Error, js_string_literal};
 
-const RUNTIME_BOOTSTRAP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
-    "thinpack:runtime-bootstrap",
-    thinpack_js::js!("bootstrap.js"),
-)];
-
 pub struct Runtime {
-    inner: JsRuntime,
+    core: RuntimeCore<RQuickJsBackend>,
 }
 
 impl fmt::Debug for Runtime {
@@ -45,45 +37,53 @@ impl Runtime {
     /// Returns an error when the engine cannot be initialised with the given
     /// extensions and module loader.
     pub fn with_state_init(
-        mut extensions: Vec<Extension>,
+        extensions: Vec<Extension>,
         builtins: BuiltinSources,
         module_loader: Rc<dyn ModuleLoader>,
-        init_state: impl FnOnce(&mut OpState) + 'static,
+        init_state: impl FnOnce(&mut thinpack_engine::OpState) + 'static,
     ) -> Result<Self, Error> {
-        // Insert at index 0 so the bootstrap script runs after deno_core's
-        // own setup and before every other extension script. It hides `core`
-        // under `__thinpack` and removes the public `Deno` global.
-        extensions.insert(
-            0,
-            Extension {
-                name: "thinpack_state_seed",
-                js_files: Cow::Borrowed(RUNTIME_BOOTSTRAP),
-                op_state_fn: Some(Box::new(move |state| {
-                    state.put(builtins);
-                    init_state(state);
-                })),
-                ..Default::default()
-            },
-        );
-        let inner = JsRuntime::try_new(RuntimeOptions {
-            extensions,
-            module_loader: Some(module_loader),
-            shared_array_buffer_store: Some(crate::worker::shared_array_buffer_store()),
-            ..Default::default()
-        })?;
-        Ok(Self { inner })
+        let mut core = RuntimeCore::new(RQuickJsBackend::new())?;
+        core.set_module_loader(module_loader)?;
+        // Register the state seed before every other extension so op-state setup and
+        // startup scripts observe the collected builtins and the caller's state.
+        let seed = Extension::new("thinpack_state_seed").init_state(move |state| {
+            state.put(builtins);
+            init_state(state);
+        });
+        core.register_extension(seed)?;
+        for extension in extensions {
+            core.register_extension(extension)?;
+        }
+        Ok(Self { core })
     }
 
+    /// Borrows the underlying engine runtime core.
     #[must_use]
-    pub fn into_inner(self) -> JsRuntime {
-        self.inner
+    pub const fn core(&self) -> &RuntimeCore<RQuickJsBackend> {
+        &self.core
+    }
+
+    /// Mutably borrows the underlying engine runtime core.
+    #[must_use]
+    pub const fn core_mut(&mut self) -> &mut RuntimeCore<RQuickJsBackend> {
+        &mut self.core
+    }
+
+    /// Consumes the wrapper and returns the underlying engine runtime core.
+    #[must_use]
+    pub fn into_core(self) -> RuntimeCore<RQuickJsBackend> {
+        self.core
     }
 
     /// # Errors
     ///
     /// Returns an error when the script fails to compile or throws.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "keeps the owned-script runtime API used by the loader and runtime templates"
+    )]
     pub fn execute_script(&mut self, name: &str, source: String) -> Result<(), Error> {
-        self.inner.execute_script(name.to_owned(), source)?;
+        self.core.execute_script(name, &source)?;
         Ok(())
     }
 
@@ -94,20 +94,13 @@ impl Runtime {
     /// the way Node reports an uncaught exception from the entry point.
     pub async fn run_esm_file(&mut self, path: &Path) -> Result<(), Error> {
         let specifier = esm_specifier(path)?;
-        self.inner
-            .load_main_es_module(&specifier)
-            .await
-            .map_err(|error| Error::esm_load(&specifier, error))?;
+        self.core.precompile_host_module(specifier.as_str())?;
         // Node catches a main-module evaluation failure and reports it as an
         // uncaught exception (`triggerUncaughtException(error, true)`), so an
-        // `unhandledRejection` listener can never mark it handled. deno_core's
-        // `mod_evaluate` instead rethrows such a failure into a derived promise,
-        // which reaches the rejection tracker as an ordinary rejection. Import
-        // the already loaded entry here to keep the failure at a boundary this
-        // runtime owns: the entry stays the main module, so `import.meta.main`
-        // is unchanged, and the failure is a rejection of this promise alone.
-        // Both globals are optional because this core also runs without the
-        // Node extensions; the runtime's own report is then the only one.
+        // `unhandledRejection` listener can never mark it handled. Import the
+        // already loaded entry here to keep the failure at a boundary this
+        // runtime owns; both globals are optional because this core also runs
+        // without the Node extensions.
         self.execute_script(
             "<thinpack:esm-main>",
             format!(
@@ -118,33 +111,56 @@ impl Runtime {
                 js_string_literal(specifier.as_str())
             ),
         )?;
-        self.inner
-            .run_event_loop(PollEventLoopOptions::default())
-            .await?;
-        Ok(())
+        self.run_event_loop().await
     }
 
     /// # Errors
     ///
     /// Returns an error when the file cannot be turned into a specifier or fails
-    /// to compile.
+    /// to compile. Static dependencies are compiled on demand when the module is
+    /// evaluated.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves the async warm-cache API while rquickjs precompilation is synchronous"
+    )]
     pub async fn precompile_esm(&mut self, path: &Path) -> Result<(), Error> {
         let specifier = esm_specifier(path)?;
-        self.inner
-            .load_side_es_module(&specifier)
-            .await
-            .map_err(|error| Error::esm_load(&specifier, error))?;
+        self.core.precompile_host_module(specifier.as_str())?;
         Ok(())
     }
 
     /// # Errors
     ///
-    /// Returns an error when a pending op fails or a module rejects.
+    /// Returns an error when a pending op fails, a module rejects, or the engine
+    /// requests a non-zero exit.
     pub async fn run_event_loop(&mut self) -> Result<(), Error> {
-        self.inner
-            .run_event_loop(PollEventLoopOptions::default())
-            .await?;
-        Ok(())
+        loop {
+            match self.core.turn().await? {
+                Turn::Work => {
+                    self.check_unhandled_rejections()?;
+                    tokio::task::yield_now().await;
+                }
+                Turn::Idle => {
+                    self.check_unhandled_rejections()?;
+                    return Ok(());
+                }
+                Turn::Exit(code) => {
+                    self.check_unhandled_rejections()?;
+                    if code == 0 {
+                        return Ok(());
+                    }
+                    return Err(Error::new(format!("event loop exited with code {code}")));
+                }
+            }
+        }
+    }
+
+    fn check_unhandled_rejections(&mut self) -> Result<(), Error> {
+        let Some(exception) = self.core.unhandled_rejections()?.into_iter().next() else {
+            return Ok(());
+        };
+        Err(Error::js_exception(exception))
     }
 }
 
@@ -198,15 +214,102 @@ pub fn path_from_url(url: &Url) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::future::Future;
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use deno_core::{Extension, ExtensionFileSource, NoopModuleLoader};
+    use thinpack_engine::{
+        Extension, ExtensionFileSource, ModuleError, ModuleHost, ModuleLoader, ModuleSource,
+        OpValue, ResolvedModule,
+    };
 
     use super::{Runtime, file_url, path_from_url};
     use crate::BuiltinSources;
+
+    #[derive(Debug)]
+    struct SeedMarker(u32);
+
+    struct NoopModuleLoader;
+
+    impl ModuleLoader for NoopModuleLoader {
+        fn resolve(
+            &self,
+            specifier: &str,
+            _referrer: &str,
+            _host: &dyn ModuleHost,
+        ) -> Result<ResolvedModule, ModuleError> {
+            Err(ModuleError::new(
+                "TypeError",
+                format!("module `{specifier}` cannot be loaded"),
+            ))
+        }
+
+        fn load(
+            &self,
+            specifier: &str,
+            _host: &dyn ModuleHost,
+        ) -> Result<ModuleSource, ModuleError> {
+            Err(ModuleError::new(
+                "TypeError",
+                format!("module `{specifier}` cannot be loaded"),
+            ))
+        }
+    }
+
+    struct MapLoader {
+        sources: HashMap<&'static str, &'static str>,
+    }
+
+    impl ModuleLoader for MapLoader {
+        fn resolve(
+            &self,
+            specifier: &str,
+            _referrer: &str,
+            _host: &dyn ModuleHost,
+        ) -> Result<ResolvedModule, ModuleError> {
+            self.sources.get(specifier).map_or_else(
+                || {
+                    Err(
+                        ModuleError::new("Error", format!("cannot find module `{specifier}`"))
+                            .with_code("ERR_MODULE_NOT_FOUND"),
+                    )
+                },
+                |_| Ok(ResolvedModule::new(specifier)),
+            )
+        }
+
+        fn load(
+            &self,
+            specifier: &str,
+            _host: &dyn ModuleHost,
+        ) -> Result<ModuleSource, ModuleError> {
+            self.sources.get(specifier).map_or_else(
+                || {
+                    Err(
+                        ModuleError::new("Error", format!("cannot load module `{specifier}`"))
+                            .with_code("ERR_MODULE_NOT_FOUND"),
+                    )
+                },
+                |source| Ok(ModuleSource::javascript(*source)),
+            )
+        }
+    }
+
+    fn runtime_with_loader(extensions: Vec<Extension>, loader: Rc<dyn ModuleLoader>) -> Runtime {
+        let mut extensions = extensions;
+        let builtins = BuiltinSources::collect(&mut extensions).expect("collect builtin sources");
+        Runtime::new(extensions, builtins, loader).expect("start engine")
+    }
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime")
+            .block_on(future)
+    }
 
     #[test]
     fn file_url_round_trips_through_path_from_url() {
@@ -217,9 +320,12 @@ mod tests {
 
     #[test]
     fn hidden_core_namespace_replaces_public_deno_global_before_extension_scripts() {
-        let probe = Extension {
-            name: "thinpack_bootstrap_probe",
-            js_files: Cow::Owned(vec![ExtensionFileSource::new_computed(
+        let probe = Extension::new("thinpack_bootstrap_probe")
+            .init_state(|state| {
+                assert_eq!(state.get::<SeedMarker>().map(|marker| marker.0), Some(7));
+                assert!(state.contains::<BuiltinSources>());
+            })
+            .js_file(ExtensionFileSource::new_computed(
                 "thinpack:bootstrap-probe",
                 Arc::from(
                     r#"
@@ -239,13 +345,24 @@ if (
 globalThis.__thinpack_probe_ok = true;
 "#,
                 ),
-            )]),
-            ..Default::default()
-        };
-        let mut extensions = vec![probe];
+            ));
+        let first =
+            Extension::new("thinpack_startup_first").js_file(ExtensionFileSource::new_computed(
+                "thinpack:startup-first",
+                Arc::from("globalThis.__thinpack_startup = ['first'];"),
+            ));
+        let second =
+            Extension::new("thinpack_startup_second").js_file(ExtensionFileSource::new_computed(
+                "thinpack:startup-second",
+                Arc::from("globalThis.__thinpack_startup.push('second');"),
+            ));
+        let mut extensions = vec![probe, first, second];
         let builtins = BuiltinSources::collect(&mut extensions).expect("collect builtin sources");
         let mut runtime =
-            Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).expect("start engine");
+            Runtime::with_state_init(extensions, builtins, Rc::new(NoopModuleLoader), |state| {
+                state.put(SeedMarker(7));
+            })
+            .expect("start engine");
         runtime
             .execute_script(
                 "<assert-hidden-core>",
@@ -255,6 +372,9 @@ if ("Deno" in globalThis || globalThis.Deno !== undefined) {
 }
 if (globalThis.__thinpack_probe_ok !== true) {
   throw new Error("extension startup did not observe the seed bootstrap");
+}
+if (globalThis.__thinpack_startup.join(",") !== "first,second") {
+  throw new Error("extensions did not run in registration order");
 }
 if (Object.keys(globalThis).includes("__thinpack")) {
   throw new Error("__thinpack must be non-enumerable");
@@ -267,5 +387,85 @@ if (error !== null || result !== 42) {
                 .to_owned(),
             )
             .expect("hidden core binding works");
+    }
+
+    #[test]
+    fn script_names_survive_in_exception_stacks() {
+        let mut runtime = runtime_with_loader(Vec::new(), Rc::new(NoopModuleLoader));
+        let error = runtime
+            .execute_script(
+                "named-script.js",
+                "throw new Error('named boom')".to_owned(),
+            )
+            .expect_err("script throws");
+        let text = error.to_string();
+        assert!(text.contains("named-script.js"), "{text}");
+    }
+
+    #[test]
+    fn precompile_esm_compiles_without_evaluating() {
+        const SPECIFIER: &str = "file:///virtual/precompile.mjs";
+        let loader = Rc::new(MapLoader {
+            sources: HashMap::from([(
+                SPECIFIER,
+                "globalThis.__precompile_ran = true; export const value = 1;",
+            )]),
+        });
+        let mut runtime = runtime_with_loader(Vec::new(), loader);
+        block_on(runtime.precompile_esm(Path::new("/virtual/precompile.mjs")))
+            .expect("precompile module");
+        let value = runtime
+            .core_mut()
+            .evaluate_named("<check>", "typeof globalThis.__precompile_ran")
+            .expect("check module side effect");
+        assert_eq!(value, OpValue::Text("undefined".to_owned()));
+    }
+
+    #[test]
+    fn run_esm_file_evaluates_host_module() {
+        const SPECIFIER: &str = "file:///virtual/main.mjs";
+        let loader = Rc::new(MapLoader {
+            sources: HashMap::from([(
+                SPECIFIER,
+                "globalThis.__esm_ran = (globalThis.__esm_ran || 0) + 1; export const value = 42;",
+            )]),
+        });
+        let mut runtime = runtime_with_loader(Vec::new(), loader);
+        block_on(runtime.run_esm_file(Path::new("/virtual/main.mjs"))).expect("run module");
+        let value = runtime
+            .core_mut()
+            .evaluate_named("<check>", "globalThis.__esm_ran")
+            .expect("check module evaluation");
+        assert_eq!(value, OpValue::Number(1.0));
+    }
+
+    #[test]
+    fn run_esm_file_reports_entry_evaluation_failure() {
+        const SPECIFIER: &str = "file:///virtual/throw.mjs";
+        let loader = Rc::new(MapLoader {
+            sources: HashMap::from([(SPECIFIER, "throw new Error('main boom');")]),
+        });
+        let mut runtime = runtime_with_loader(Vec::new(), loader);
+        let error = block_on(runtime.run_esm_file(Path::new("/virtual/throw.mjs")))
+            .expect_err("module throws");
+        let text = error.to_string();
+        assert!(text.contains("main boom"), "{text}");
+    }
+
+    #[test]
+    fn precompile_esm_reports_load_failures() {
+        let loader = Rc::new(MapLoader {
+            sources: HashMap::new(),
+        });
+        let mut runtime = runtime_with_loader(Vec::new(), loader);
+        let error = block_on(runtime.precompile_esm(Path::new("/virtual/missing.mjs")))
+            .expect_err("missing module fails");
+        assert_eq!(error.code().as_deref(), Some("ERR_MODULE_NOT_FOUND"));
+        assert!(
+            error
+                .to_string()
+                .contains("cannot find module `file:///virtual/missing.mjs`"),
+            "{error}"
+        );
     }
 }

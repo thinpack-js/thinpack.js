@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 const BUILTINS: &[ExtensionFileSource] = &[
     ExtensionFileSource::new_compressed(
