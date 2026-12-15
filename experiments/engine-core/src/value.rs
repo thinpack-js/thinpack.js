@@ -1,0 +1,54 @@
+use std::fmt;
+
+/// Engine-neutral identifier assigned to a registered op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OpId(pub u32);
+
+/// Identifier for a pending async op promise, matching the JS promise stub's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PromiseId(pub u32);
+
+/// Engine-neutral value crossing the op boundary.
+///
+/// This is deliberately a small operation result envelope rather than a portable
+/// JavaScript object model. Object, typed-array and module values stay behind the
+/// backend seam until a concrete extension needs them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpValue {
+    Void,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+    Error(OpError),
+}
+
+/// Exception-shaped error returned by an op.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpError {
+    pub name: String,
+    pub message: String,
+}
+
+impl OpError {
+    /// Creates an error with the generic `Error` name.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self::named("Error", message)
+    }
+
+    /// Creates an error with an explicit engine-level error name.
+    pub fn named(name: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for OpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.name, self.message)
+    }
+}
+
+impl std::error::Error for OpError {}

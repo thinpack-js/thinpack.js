@@ -121,6 +121,46 @@ top-level-await lifetime semantics. Implement them against backend hooks, then v
 with the existing packed tests and the Node-parity fixtures used by the rquickjs
 prototype.
 
+## Prototype slice
+
+[`experiments/engine-core/`](../experiments/engine-core/) is an isolated Cargo workspace
+that turns the first seam into compile-tested Rust without touching production crates:
+
+- engine-neutral `OpId`/`PromiseId`, `OpValue`/`OpError`, `Extension`/`OpDecl` metadata
+  (`Sync`, `Async`, `Lazy`) and atomic extension op registration;
+- an operation-centric `EngineBackend` trait with associated `Runtime`/`Error` types
+  and `create_runtime`, `eval_script`, `resolve_promise`, `reject_promise` and
+  `drain_jobs` operations;
+- a `RuntimeCore<B>` that owns the backend state, registered ops and pending op
+  futures, tracks promise ref/unref state, and provides Tokio-driven `turn` /
+  `run_until_idle` plus exit requests;
+- a `#[cfg(test)]` `MockBackend` recording evaluations, promise resolutions,
+  rejections and job drains.
+
+Running `cargo test` in `experiments/engine-core/` compiles the crate and passes seven
+unit tests covering extension registration (including duplicate rejection), sync ops,
+eager versus lazy async dispatch, real Tokio sleep/yield futures, promise resolution and
+error rejection, backend error propagation, draining idle jobs, promise ref/unref
+termination and exit requests.
+
+Follow-ups discovered while building the slice:
+
+- Backend-triggered callbacks are still missing: `eval_script` and `drain_jobs` cannot
+  invoke registered ops or call back into the core, so the mock event loop only settles
+  Rust op futures. Real engines need an explicit op-dispatch/reentrancy hook and
+  job-created work reporting.
+- `EngineBackend` needs a backend-owned way to surface JS exceptions and stack frames
+  from script/job execution instead of only `CoreError::Backend` carrying an opaque
+  backend error.
+- Promise IDs are monotonically allocated `u32`s and promise refs are a single boolean;
+  ring/map reuse, promise lifetime ownership and unhandled rejection reporting from the
+  prototype are not modeled yet.
+- Op handlers are function pointers over `OpValue` slices; `OpState`, resource tables,
+  `#[op2]` lowering and backend-specific object/typed-array conversion remain outside
+  the prototype.
+- A shared fixture contract for the `v8x` and native `rquickjs` adapters still needs to
+  be defined once a real backend implements the trait.
+
 ## Migration phases
 
 1. **Design/tracking (this PR)** — agree on the seam and keep the rquickjs prototype
@@ -162,7 +202,8 @@ overhead to the default build is not acceptable without measured justification.
 
 ## Tracking items
 
-- [ ] Define the minimal `EngineBackend` surface from PR #392's requirements.
+- [x] Define the minimal `EngineBackend` surface from PR #392's requirements
+  (initial surface in `experiments/engine-core/`).
 - [ ] Extract op-driver/extension/resource/event-loop state from V8-specific types.
 - [ ] Add a second backend adapter and make the shared fixture suite run on both.
 - [ ] Port QuickJS module/promise/fs slices with differential checks.

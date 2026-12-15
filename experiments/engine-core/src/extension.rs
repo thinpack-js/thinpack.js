@@ -1,0 +1,121 @@
+use std::future::Future;
+use std::pin::Pin;
+
+use crate::value::OpValue;
+
+/// Boxed future produced by an async or lazy op.
+pub type OpFuture = Pin<Box<dyn Future<Output = OpValue> + 'static>>;
+
+type SyncHandler = fn(&[OpValue]) -> OpValue;
+type AsyncHandler = fn(Vec<OpValue>) -> OpFuture;
+
+/// How an op is dispatched by the runtime core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpMode {
+    /// Runs synchronously and returns a value directly to the caller.
+    Sync,
+    /// Starts a future and eagerly polls it once before scheduling it.
+    Async,
+    /// Starts a future but always leaves its first poll to the event loop.
+    Lazy,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OpHandler {
+    Sync(SyncHandler),
+    Async { call: AsyncHandler, lazy: bool },
+}
+
+/// Metadata and engine-neutral handler for one registered op.
+#[derive(Debug, Clone, Copy)]
+pub struct OpDecl {
+    name: &'static str,
+    handler: OpHandler,
+}
+
+impl OpDecl {
+    /// Declares a synchronous op.
+    pub fn sync(name: &'static str, handler: fn(&[OpValue]) -> OpValue) -> Self {
+        Self {
+            name,
+            handler: OpHandler::Sync(handler),
+        }
+    }
+
+    /// Declares an async op that is polled eagerly on invocation.
+    pub fn async_op(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
+        Self {
+            name,
+            handler: OpHandler::Async {
+                call: handler,
+                lazy: false,
+            },
+        }
+    }
+
+    /// Declares an async op whose first poll happens on a driver turn.
+    pub fn lazy_async(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
+        Self {
+            name,
+            handler: OpHandler::Async {
+                call: handler,
+                lazy: true,
+            },
+        }
+    }
+
+    /// Returns the op's JavaScript-visible name.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Returns the op's dispatch mode.
+    pub fn mode(&self) -> OpMode {
+        match self.handler {
+            OpHandler::Sync(_) => OpMode::Sync,
+            OpHandler::Async { lazy: false, .. } => OpMode::Async,
+            OpHandler::Async { lazy: true, .. } => OpMode::Lazy,
+        }
+    }
+
+    pub(crate) fn handler(&self) -> OpHandler {
+        self.handler
+    }
+}
+
+/// A named collection of op declarations registered together.
+#[derive(Debug, Clone)]
+pub struct Extension {
+    name: String,
+    ops: Vec<OpDecl>,
+}
+
+impl Extension {
+    /// Creates an empty extension.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ops: Vec::new(),
+        }
+    }
+
+    /// Adds an op declaration to this extension.
+    pub fn op(mut self, op: OpDecl) -> Self {
+        self.ops.push(op);
+        self
+    }
+
+    /// Returns the extension's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the extension's op declarations in registration order.
+    pub fn ops(&self) -> &[OpDecl] {
+        &self.ops
+    }
+
+    pub(crate) fn into_ops(self) -> Vec<OpDecl> {
+        self.ops
+    }
+}
