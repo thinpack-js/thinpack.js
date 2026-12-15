@@ -3,7 +3,7 @@
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 
-use crate::parse::{AsyncKind, OpInput, ParsedOp, ParsedValue, ValueKind};
+use crate::parse::{AsyncKind, OpInput, ParsedOp, ParsedValue, StateKind, ValueKind};
 
 pub(crate) fn lower(parsed: &ParsedOp) -> TokenStream {
     let ident = &parsed.name;
@@ -25,23 +25,35 @@ pub(crate) fn lower(parsed: &ParsedOp) -> TokenStream {
         }
     }
 }
+fn state_kind(parsed: &ParsedOp) -> Option<StateKind> {
+    parsed.inputs.iter().find_map(|input| match input {
+        OpInput::State { kind } => Some(*kind),
+        OpInput::Value(_) => None,
+    })
+}
+
 fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
-    let has_state = parsed
-        .inputs
-        .iter()
-        .any(|input| matches!(input, OpInput::State { .. }));
+    let state = state_kind(parsed);
     let (conversions, call_args) = arguments(parsed, &quote!(__args));
     let call = call_inner(parsed, &call_args);
     let output = output_tokens(parsed, call, false);
-    let params = if has_state {
-        quote!(__state: &mut ::thinpack_ops::OpState, __args: &[::thinpack_ops::OpValue])
-    } else {
-        quote!(__args: &[::thinpack_ops::OpValue])
+    let params = match state {
+        Some(StateKind::Shared) => {
+            quote!(__state: ::thinpack_ops::SharedOpState, __args: &[::thinpack_ops::OpValue])
+        }
+        Some(StateKind::Ref | StateKind::Mut) => {
+            quote!(__state: &mut ::thinpack_ops::OpState, __args: &[::thinpack_ops::OpValue])
+        }
+        None => quote!(__args: &[::thinpack_ops::OpValue]),
     };
-    let constructor = if has_state {
-        quote!(::thinpack_ops::OpDecl::sync_with_state(#name, #handler))
-    } else {
-        quote!(::thinpack_ops::OpDecl::sync(#name, #handler))
+    let constructor = match state {
+        Some(StateKind::Shared) => {
+            quote!(::thinpack_ops::OpDecl::sync_with_shared_state(#name, #handler))
+        }
+        Some(StateKind::Ref | StateKind::Mut) => {
+            quote!(::thinpack_ops::OpDecl::sync_with_state(#name, #handler))
+        }
+        None => quote!(::thinpack_ops::OpDecl::sync(#name, #handler)),
     };
     quote! {
         fn #handler(#params) -> ::thinpack_ops::OpValue {
@@ -56,20 +68,42 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
 }
 fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) -> TokenStream {
     let run = format_ident!("__thinpack_run");
+    let shared = state_kind(parsed).is_some();
     let (conversions, call_args) = arguments(parsed, &quote!(&__args));
     let call = call_inner(parsed, &call_args);
     let output = output_tokens(parsed, call, true);
-    let constructor = match kind {
-        AsyncKind::Eager => quote!(::thinpack_ops::OpDecl::async_op(#name, #handler)),
-        AsyncKind::Lazy => quote!(::thinpack_ops::OpDecl::lazy_async(#name, #handler)),
+    let constructor = match (kind, shared) {
+        (AsyncKind::Eager, true) => {
+            quote!(::thinpack_ops::OpDecl::async_op_with_shared_state(#name, #handler))
+        }
+        (AsyncKind::Lazy, true) => {
+            quote!(::thinpack_ops::OpDecl::lazy_async_with_shared_state(#name, #handler))
+        }
+        (AsyncKind::Eager, false) => quote!(::thinpack_ops::OpDecl::async_op(#name, #handler)),
+        (AsyncKind::Lazy, false) => quote!(::thinpack_ops::OpDecl::lazy_async(#name, #handler)),
+    };
+    let params = if shared {
+        quote!(__state: ::thinpack_ops::SharedOpState, __args: ::std::vec::Vec<::thinpack_ops::OpValue>)
+    } else {
+        quote!(__args: ::std::vec::Vec<::thinpack_ops::OpValue>)
+    };
+    let call = if shared {
+        quote!(#run(__state, __args))
+    } else {
+        quote!(#run(__args))
+    };
+    let run_params = if shared {
+        quote!(__state: ::thinpack_ops::SharedOpState, __args: ::std::vec::Vec<::thinpack_ops::OpValue>)
+    } else {
+        quote!(__args: ::std::vec::Vec<::thinpack_ops::OpValue>)
     };
     quote! {
-        fn #handler(__args: ::std::vec::Vec<::thinpack_ops::OpValue>) -> ::thinpack_ops::OpFuture {
+        fn #handler(#params) -> ::thinpack_ops::OpFuture {
             ::std::boxed::Box::pin(async move {
-                #run(__args).await.unwrap_or_else(::thinpack_ops::OpValue::Error)
+                #call.await.unwrap_or_else(::thinpack_ops::OpValue::Error)
             })
         }
-        async fn #run(__args: ::std::vec::Vec<::thinpack_ops::OpValue>) -> __ThinpackResult {
+        async fn #run(#run_params) -> __ThinpackResult {
             #(#conversions)*
             #output
         }
@@ -81,10 +115,9 @@ fn arguments(parsed: &ParsedOp, args: &TokenStream) -> (Vec<TokenStream>, Vec<To
     let mut index = 0_usize;
     for input in &parsed.inputs {
         match input {
-            OpInput::State { mutable } => call_args.push(if *mutable {
-                quote!(__state)
-            } else {
-                quote!(&*__state)
+            OpInput::State { kind } => call_args.push(match kind {
+                StateKind::Ref => quote!(&*__state),
+                StateKind::Mut | StateKind::Shared => quote!(__state),
             }),
             OpInput::Value(value) => {
                 let local = format_ident!("__arg{index}");

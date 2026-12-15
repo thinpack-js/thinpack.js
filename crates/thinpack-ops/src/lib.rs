@@ -34,14 +34,15 @@
 //!   `#[buffer] Vec<u8>`/`Box<[u8]>` returns via [`OpValue::Bytes`] (`Uint8Array`).
 //! - `Result<T, E>` with `E: IntoOpError` ([`OpError`], [`std::io::Error`]) mapping to
 //!   [`OpValue::Error`] (thrown or rejected).
-//! - One `&mut OpState` or `&OpState` sync argument.
+//! - One `&mut OpState`/`&OpState` sync argument, or `Rc<RefCell<OpState>>` for sync and
+//!   async ops.
 //!
 //! Missing arguments read as `undefined` (required ones raise `TypeError`, optional
 //! ones become `None`); extra arguments are ignored. `None` returns map to
 //! [`OpValue::Null`]. Unsupported shapes (`v8::*`, `serde` objects, objects/promises,
-//! mutable/shared buffers, `#[arraybuffer]`, borrowed buffer returns,
-//! `Rc<RefCell<OpState>>`, `impl Future`, const/unsafe/extern/generic/receiver forms,
-//! and async state) fail at compile time. Async futures are `'static`, not `Send`.
+//! mutable/shared buffers, `#[arraybuffer]`, borrowed buffer returns, borrowed state in
+//! async ops, `impl Future`, const/unsafe/extern/generic/receiver forms, and other
+//! `OpState` shapes) fail at compile time. Async futures are `'static`, not `Send`.
 //!
 //! # Lowering seam
 //!
@@ -59,5 +60,5 @@ mod convert;
 pub use convert::{
     FromOpValue, IntoOpError, IntoOpValue, arg_value, bigint_to_op_value, from_op_bigint,
 };
-pub use thinpack_engine::{OpDecl, OpError, OpFuture, OpState, OpValue};
+pub use thinpack_engine::{OpDecl, OpError, OpFuture, OpState, OpValue, SharedOpState};
 pub use thinpack_ops_macros::op2;

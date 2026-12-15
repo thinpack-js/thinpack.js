@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+brotli-decompressor = "6"
 tokio = { workspace = true }
 
 [dev-dependencies]

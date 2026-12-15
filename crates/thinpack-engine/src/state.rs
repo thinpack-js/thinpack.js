@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use crate::extension::{OpDecl, OpFuture, OpHandler};
@@ -21,11 +23,10 @@ pub(crate) struct PendingOp {
     pub(crate) future: OpFuture,
 }
 
-#[derive(Default)]
 pub(crate) struct CoreState {
     pub(crate) ops: Vec<OpDecl>,
     pub(crate) op_ids: HashMap<&'static str, OpId>,
-    pub(crate) op_state: OpState,
+    pub(crate) op_state: Rc<RefCell<OpState>>,
     pub(crate) next_promise_id: u32,
     pub(crate) pending_promises: HashMap<PromiseId, PromiseState>,
     pub(crate) pending_ops: Vec<PendingOp>,
@@ -34,6 +35,19 @@ pub(crate) struct CoreState {
 }
 
 impl CoreState {
+    pub(crate) fn new(op_state: Rc<RefCell<OpState>>) -> Self {
+        Self {
+            ops: Vec::new(),
+            op_ids: HashMap::new(),
+            op_state,
+            next_promise_id: 0,
+            pending_promises: HashMap::new(),
+            pending_ops: Vec::new(),
+            queued_settlements: VecDeque::new(),
+            host_results: HashMap::new(),
+        }
+    }
+
     pub(crate) fn handler(&self, op_id: OpId) -> Option<OpHandler> {
         let index = usize::try_from(op_id.0).ok()?;
         self.ops.get(index).map(OpDecl::handler)

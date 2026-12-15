@@ -29,6 +29,13 @@ impl ResourceTable {
         ResourceId(raw_id)
     }
 
+    /// Alias for [`insert`](Self::insert), matching host resource-table conventions.
+    /// # Panics
+    /// Panics if the monotonic `u32` id space is exhausted.
+    pub fn add<T: Any + 'static>(&mut self, resource: T) -> ResourceId {
+        self.insert(resource)
+    }
+
     /// Returns a shared reference to the resource if it exists and has type `T`.
     #[must_use]
     pub fn get<T: Any + 'static>(&self, id: ResourceId) -> Option<&T> {
@@ -186,6 +193,48 @@ impl OpState {
     #[must_use]
     pub fn contains<T: Any + 'static>(&self) -> bool {
         self.data.contains_key(&TypeId::of::<T>())
+    }
+
+    /// Returns typed extension data, panicking when it is missing.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no value of type `T` is stored.
+    #[must_use]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "mirrors the deno_core OpState API used by capability crates during migration"
+    )]
+    pub fn borrow<T: Any + 'static>(&self) -> &T {
+        self.get()
+            .expect("OpState data of requested type is missing")
+    }
+
+    /// Returns typed extension data mutably, panicking when it is missing.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no value of type `T` is stored.
+    #[must_use]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "mirrors the deno_core OpState API used by capability crates during migration"
+    )]
+    pub fn borrow_mut<T: Any + 'static>(&mut self) -> &mut T {
+        self.get_mut()
+            .expect("OpState data of requested type is missing")
+    }
+
+    /// Returns typed extension data when present.
+    #[must_use]
+    pub fn try_borrow<T: Any + 'static>(&self) -> Option<&T> {
+        self.get()
+    }
+
+    /// Returns typed extension data mutably when present.
+    #[must_use]
+    pub fn try_borrow_mut<T: Any + 'static>(&mut self) -> Option<&mut T> {
+        self.get_mut()
     }
 }
 

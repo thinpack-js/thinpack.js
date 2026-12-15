@@ -91,11 +91,13 @@ fn installs_extension_atomically_and_rolls_back_injected_failure() {
     core.register_extension(Extension::new("base").op(OpDecl::sync("base_add", add_args)))
         .expect("base registration");
 
-    let failing = Extension::new("failing")
-        .op(OpDecl::sync("first", add_args))
-        .op(OpDecl::sync("second", add_args))
-        .op(OpDecl::sync("third", add_args));
-    let error = core.register_extension(failing.clone()).unwrap_err();
+    let failing = || {
+        Extension::new("failing")
+            .op(OpDecl::sync("first", add_args))
+            .op(OpDecl::sync("second", add_args))
+            .op(OpDecl::sync("third", add_args))
+    };
+    let error = core.register_extension(failing()).unwrap_err();
     assert!(matches!(
         error,
         CoreError::Backend(RQuickJsError::InstallFailure(1))
@@ -139,7 +141,7 @@ fn installs_extension_atomically_and_rolls_back_injected_failure() {
         OpValue::Text("undefined".to_owned())
     );
 
-    core.register_extension(failing)
+    core.register_extension(failing())
         .expect("retry after rollback");
     assert_eq!(core.op_id("first"), Some(OpId(1)));
     assert_eq!(core.op_id("second"), Some(OpId(2)));
@@ -149,6 +151,37 @@ fn installs_extension_atomically_and_rolls_back_injected_failure() {
             .expect("retried op call"),
         OpValue::Number(10.0)
     );
+}
+
+#[test]
+fn runs_extension_startup_scripts_and_initializes_state() {
+    struct Marker(u32);
+
+    fn double(args: &[OpValue]) -> OpValue {
+        match args {
+            [OpValue::Number(value)] => OpValue::Number(value * 2.0),
+            _ => OpValue::Error(OpError::named("TypeError", "double expects one number")),
+        }
+    }
+
+    let mut core = RuntimeCore::new(RQuickJsBackend::new()).expect("runtime creation");
+    let extension = Extension::new("startup")
+        .op(OpDecl::sync("double", double))
+        .js_file(thinpack_engine::ExtensionFileSource::new(
+            "startup.js",
+            "globalThis.startupValue = __thinpack.ops.double(21);",
+        ))
+        .init_state(|state| {
+            state.put(Marker(7));
+        });
+    core.register_extension(extension)
+        .expect("extension registration");
+    assert_eq!(
+        core.evaluate("globalThis.startupValue")
+            .expect("startup script result"),
+        OpValue::Number(42.0)
+    );
+    assert_eq!(core.op_state().borrow::<Marker>().0, 7);
 }
 
 #[tokio::test]

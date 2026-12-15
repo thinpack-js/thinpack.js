@@ -10,7 +10,7 @@
     clippy::too_many_lines,
     reason = "op fixtures exercise the ABI shapes capability crates pass through #[op2]"
 )]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
@@ -109,6 +109,32 @@ fn op_counter_get(state: &OpState) -> Result<u32, OpError> {
         .map(|counter| counter.value)
         .ok_or_else(|| OpError::new("missing counter"))
 }
+fn shared_counter_add(state: &Rc<RefCell<OpState>>, delta: u32) -> Result<u32, OpError> {
+    let id = state
+        .borrow()
+        .try_borrow::<ResourceIds>()
+        .map(|ids| ids.counter)
+        .ok_or_else(|| OpError::new("missing ids"))?;
+    let mut guard = state.borrow_mut();
+    let counter = guard
+        .get_resource_mut::<Counter>(id)
+        .ok_or_else(|| OpError::new("missing counter"))?;
+    let value = counter.value.checked_add(delta);
+    counter.value = value.ok_or_else(|| OpError::named("RangeError", "overflow"))?;
+    Ok(counter.value)
+}
+#[op2]
+fn op_shared_counter_add(state: Rc<RefCell<OpState>>, delta: u32) -> Result<u32, OpError> {
+    shared_counter_add(&state, delta)
+}
+#[op2(async(lazy))]
+async fn op_shared_counter_add_async(
+    state: Rc<RefCell<OpState>>,
+    delta: u32,
+) -> Result<u32, OpError> {
+    tokio::task::yield_now().await;
+    shared_counter_add(&state, delta)
+}
 #[op2(async)]
 async fn op_async_double(value: u32) -> u32 {
     let cell = Rc::new(Cell::new(value));
@@ -204,14 +230,16 @@ fn state_ops_use_resources() {
     core.register_extension(
         Extension::new("state")
             .op(op_counter_add())
-            .op(op_counter_get()),
+            .op(op_counter_get())
+            .op(op_shared_counter_add()),
     )
     .expect("registration");
     let script = r#"
             const ops = __thinpack.ops;
             if (ops.op_counter_get() !== 10) throw new Error("initial");
             if (ops.op_counter_add(5) !== 15) throw new Error("increment");
-            if (ops.op_counter_get() !== 15) throw new Error("read back");
+            if (ops.op_shared_counter_add(2) !== 17) throw new Error("shared increment");
+            if (ops.op_counter_get() !== 17) throw new Error("read back");
             "ok";
             "#;
     assert_eq!(
@@ -221,7 +249,49 @@ fn state_ops_use_resources() {
     let state = core.op_state();
     assert_eq!(
         state.get_resource::<Counter>(counter_id).map(|c| c.value),
-        Some(15)
+        Some(17)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_shared_state_op_retains_handle() {
+    let mut core = RuntimeCore::new(RQuickJsBackend::new()).expect("runtime creation");
+    let counter_id = core.op_state_mut().insert_resource(Counter { value: 20 });
+    core.op_state_mut().put(ResourceIds {
+        counter: counter_id,
+    });
+    core.register_extension(Extension::new("shared").op(op_shared_counter_add_async()))
+        .expect("registration");
+    core.evaluate(
+        r#"
+        globalThis.sharedStateResult = null;
+        __thinpack.ops.op_shared_counter_add_async(22).then((value) => {
+          sharedStateResult = value;
+        });
+        "started";
+        "#,
+    )
+    .expect("start script");
+    assert_eq!(
+        core.evaluate("globalThis.sharedStateResult")
+            .expect("before loop"),
+        OpValue::Null
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(2), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("globalThis.sharedStateResult")
+            .expect("result"),
+        OpValue::Number(42.0)
+    );
+    assert_eq!(
+        core.op_state()
+            .get_resource::<Counter>(counter_id)
+            .map(|counter| counter.value),
+        Some(42)
     );
 }
 

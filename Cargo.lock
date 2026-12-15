@@ -4272,6 +4272,7 @@ dependencies = [
 name = "thinpack-engine"
 version = "0.5.0"
 dependencies = [
+ "brotli-decompressor",
  "tokio",
 ]
 

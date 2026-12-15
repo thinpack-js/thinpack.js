@@ -33,10 +33,17 @@ pub(crate) struct ParsedValue {
     pub(crate) kind: ValueKind,
     pub(crate) optional: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateKind {
+    Ref,
+    Mut,
+    Shared,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum OpInput {
     Value(ParsedValue),
-    State { mutable: bool },
+    State { kind: StateKind },
 }
 #[derive(Debug)]
 pub(crate) struct ParsedOp {
@@ -189,15 +196,18 @@ fn parse_inputs(func: &ItemFn, is_async: bool) -> syn::Result<Vec<OpInput>> {
             return fail(argument.span(), "op receivers unsupported");
         };
         let (attr, _) = parse_attrs(&typed.attrs, false)?;
-        if let Some(mutable) = parse_state_arg(&typed.ty, attr)? {
+        if let Some(kind) = parse_state_arg(&typed.ty, attr)? {
             if has_state {
                 return fail(typed.ty.span(), "at most one `OpState` argument");
             }
-            if is_async {
-                return fail(typed.ty.span(), "`async fn` cannot take `OpState`");
+            if is_async && kind != StateKind::Shared {
+                return fail(
+                    typed.ty.span(),
+                    "`async fn` requires `Rc<RefCell<OpState>>` for state",
+                );
             }
             has_state = true;
-            inputs.push(OpInput::State { mutable });
+            inputs.push(OpInput::State { kind });
         } else {
             inputs.push(OpInput::Value(classify_value(&typed.ty, attr, false)?));
         }
@@ -344,16 +354,49 @@ fn parse_buffer_copy(attr: &Attribute) -> syn::Result<bool> {
         Meta::NameValue(_) => fail(attr.span(), "expected `#[buffer]`"),
     }
 }
-fn parse_state_arg(ty: &Type, attr: Option<ValueAttr>) -> syn::Result<Option<bool>> {
+fn is_op_state(ty: &Type) -> bool {
+    last_segment(ty).is_some_and(|segment| {
+        segment.ident == "OpState" && matches!(segment.arguments, PathArguments::None)
+    })
+}
+
+fn is_shared_state(ty: &Type) -> bool {
+    let Some(rc) = last_segment(ty) else {
+        return false;
+    };
+    if rc.ident != "Rc" {
+        return false;
+    }
+    let Ok(Type::Path(cell_path)) = type_arg(ty, rc, 1) else {
+        return false;
+    };
+    let Some(cell) = cell_path.path.segments.last() else {
+        return false;
+    };
+    if cell.ident != "RefCell" {
+        return false;
+    }
+    type_arg(ty, cell, 1).is_ok_and(is_op_state)
+}
+
+fn parse_state_arg(ty: &Type, attr: Option<ValueAttr>) -> syn::Result<Option<StateKind>> {
     if let Type::Reference(reference) = ty
-        && last_segment(&reference.elem).is_some_and(|segment| {
-            segment.ident == "OpState" && matches!(segment.arguments, PathArguments::None)
-        })
+        && is_op_state(&reference.elem)
     {
         if let Some(attr) = attr {
             return fail(attr.span, "`OpState` takes no attributes");
         }
-        return Ok(Some(reference.mutability.is_some()));
+        return Ok(Some(if reference.mutability.is_some() {
+            StateKind::Mut
+        } else {
+            StateKind::Ref
+        }));
+    }
+    if is_shared_state(ty) {
+        if let Some(attr) = attr {
+            return fail(attr.span, "`OpState` takes no attributes");
+        }
+        return Ok(Some(StateKind::Shared));
     }
     if type_text(ty).contains("OpState") {
         return fail(ty.span(), "unsupported `OpState` shape");
@@ -612,7 +655,8 @@ mod tests {
             ("async, reentrant", "async fn op() {}", "reentrant"),
             ("async", "fn op() {}", "requires an `async fn`"),
             ("async", "async fn op(state: &OpState) {}", "OpState"),
-            ("", "fn op(state: Rc<RefCell<OpState>>) {}", "OpState"),
+            ("", "fn op(state: Arc<Mutex<OpState>>) {}", "OpState"),
+            ("", "async fn op(state: &mut OpState) {}", "OpState"),
             ("", "fn op(a: &OpState, b: &mut OpState) {}", "at most one"),
             ("", "fn op(v: v8::Local<'_, v8::Value>) {}", "V8 handle"),
             ("", "fn op(#[serde] v: Key) {}", "serde"),

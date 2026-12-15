@@ -298,11 +298,13 @@ fn registers_ops_atomically_and_rolls_back_backend_failures() {
     let error = core.register_extension(duplicate).unwrap_err();
     assert!(matches!(error, CoreError::DuplicateOp("add")));
     core.runtime_mut().install_failure = Some((1, MockError("install failed", None)));
-    let failing = Extension::new("fail")
-        .op(OpDecl::sync("a", sync_add))
-        .op(OpDecl::sync("b", sync_add))
-        .op(OpDecl::sync("c", sync_add));
-    let error = core.register_extension(failing.clone()).unwrap_err();
+    let failing = || {
+        Extension::new("fail")
+            .op(OpDecl::sync("a", sync_add))
+            .op(OpDecl::sync("b", sync_add))
+            .op(OpDecl::sync("c", sync_add))
+    };
+    let error = core.register_extension(failing()).unwrap_err();
     assert_eq!(error.exception(), None);
     assert!(is_backend_error(&error, "install failed"));
     for name in ["a", "b", "c"] {
@@ -311,10 +313,53 @@ fn registers_ops_atomically_and_rolls_back_backend_failures() {
     assert_eq!(core.runtime().installed.len(), 3);
     let unknown = core.invoke(OpId(3), vec![]);
     assert!(matches!(unknown, Err(CoreError::UnknownOp(OpId(3)))));
-    core.register_extension(failing).expect("retry");
+    core.register_extension(failing()).expect("retry");
     let ids = ["a", "b", "c"].map(|name| op_id(&core, name));
     assert_eq!(ids, [OpId(3), OpId(4), OpId(5)]);
     assert_eq!(core.runtime().installed.len(), 6);
+}
+
+#[test]
+fn registers_extension_state_and_startup_scripts() {
+    let mut core = test_core();
+    let extension = Extension::new("startup")
+        .op(OpDecl::sync("add", sync_add))
+        .js_file(crate::ExtensionFileSource::new(
+            "first.js",
+            "globalThis.first = 1;",
+        ))
+        .js_file(crate::ExtensionFileSource::new_computed(
+            "second.js",
+            std::sync::Arc::from("globalThis.second = 2;"),
+        ))
+        .init_state(|state| {
+            state.put(7_u32);
+        });
+    core.register_extension(extension).expect("register");
+    assert_eq!(
+        core.runtime().evaluated,
+        ["globalThis.first = 1;", "globalThis.second = 2;"]
+    );
+    assert_eq!(*core.op_state().borrow::<u32>(), 7);
+    assert_eq!(core.op_id("add"), Some(OpId(0)));
+}
+
+#[test]
+fn rejects_undecodable_extension_sources_before_side_effects() {
+    let mut core = test_core();
+    let extension = Extension::new("broken")
+        .op(OpDecl::sync("broken", sync_add))
+        .js_file(crate::ExtensionFileSource::new_compressed(
+            "broken.js",
+            &[0, 1, 2, 3],
+        ));
+    assert!(matches!(
+        core.register_extension(extension),
+        Err(CoreError::Source(_))
+    ));
+    assert_eq!(core.op_id("broken"), None);
+    assert_eq!(core.runtime().evaluated.len(), 0);
+    assert_eq!(core.runtime().installed.len(), 0);
 }
 
 #[test]

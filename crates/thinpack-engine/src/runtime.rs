@@ -49,6 +49,7 @@ pub struct RuntimeCore<B: EngineBackend> {
     backend: B,
     runtime: B::Runtime,
     state: Rc<RefCell<CoreState>>,
+    op_state: Rc<RefCell<OpState>>,
     modules: ModuleRegistry,
     exit_code: Option<i32>,
 }
@@ -58,12 +59,14 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// # Errors
     /// Returns [`CoreError::Backend`] on runtime creation failure.
     pub fn new(mut backend: B) -> Result<Self, CoreError<B::Error>> {
-        let state = Rc::new(RefCell::new(CoreState::default()));
+        let op_state = Rc::new(RefCell::new(OpState::new()));
+        let state = Rc::new(RefCell::new(CoreState::new(Rc::clone(&op_state))));
         let runtime = backend.create_runtime().map_err(CoreError::Backend)?;
         Ok(Self {
             backend,
             runtime,
             state,
+            op_state,
             modules: ModuleRegistry::default(),
             exit_code: None,
         })
@@ -84,54 +87,76 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// Borrows the core op state; drop the guard before invoking ops or running turns.
     #[must_use]
     pub fn op_state(&self) -> Ref<'_, OpState> {
-        Ref::map(self.state.borrow(), |state| &state.op_state)
+        self.op_state.borrow()
     }
 
     /// Mutably borrows the core op state; drop the guard before invoking ops or turns.
     #[must_use]
     pub fn op_state_mut(&mut self) -> RefMut<'_, OpState> {
-        RefMut::map(self.state.borrow_mut(), |state| &mut state.op_state)
+        self.op_state.borrow_mut()
     }
 
-    /// Registers all ops from an extension atomically; duplicates fail first and ids
-    /// commit only after all-or-nothing backend installation.
+    /// Registers an extension's ops and scripts atomically for op failures; duplicate op
+    /// names fail before any backend call, and op ids commit only after installation.
     /// # Errors
-    /// Returns [`CoreError::DuplicateOp`] for duplicates, or [`CoreError::Backend`] if rejected.
+    /// Returns [`CoreError::DuplicateOp`] for duplicates, [`CoreError::Source`] for an
+    /// undecodable embedded source, or [`CoreError::Backend`] if the backend rejects ops
+    /// or a startup script.
     /// # Panics
     /// Panics if the op registry exceeds `u32::MAX` entries.
     pub fn register_extension(&mut self, extension: Extension) -> Result<(), CoreError<B::Error>> {
-        let ops = extension.into_ops();
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let first_id = {
-            let state = self.state.borrow();
-            for (index, op) in ops.iter().enumerate() {
-                let name = op.name();
-                if state.op_ids.contains_key(name)
-                    || ops[..index].iter().any(|prev| prev.name() == name)
-                {
-                    return Err(CoreError::DuplicateOp(name));
+        let Extension {
+            ops,
+            js_files,
+            op_state_fn,
+            ..
+        } = extension;
+        let scripts = js_files
+            .iter()
+            .map(crate::ExtensionFileSource::load)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CoreError::Source)?;
+        let ops = ops.into_owned();
+        if !ops.is_empty() {
+            let first_id = {
+                let state = self.state.borrow();
+                for (index, op) in ops.iter().enumerate() {
+                    let name = op.name();
+                    if state.op_ids.contains_key(name)
+                        || ops[..index].iter().any(|prev| prev.name() == name)
+                    {
+                        return Err(CoreError::DuplicateOp(name));
+                    }
                 }
+                u32::try_from(state.ops.len()).expect("op registry exceeded u32 ids")
+            };
+            let count = u32::try_from(ops.len()).expect("extension contains too many ops");
+            let last_id = first_id
+                .checked_add(count - 1)
+                .expect("op registry exceeded u32 ids");
+            let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
+            let bindings: Vec<_> = (first_id..=last_id)
+                .zip(&ops)
+                .map(|(raw_id, decl)| InstalledOp::new(OpId(raw_id), decl, dispatcher.clone()))
+                .collect();
+            self.backend
+                .install_ops(&mut self.runtime, &bindings)
+                .map_err(CoreError::Backend)?;
+            let mut state = self.state.borrow_mut();
+            for (raw_id, decl) in (first_id..=last_id).zip(ops) {
+                state.op_ids.insert(decl.name(), OpId(raw_id));
+                state.ops.push(decl);
             }
-            u32::try_from(state.ops.len()).expect("op registry exceeded u32 ids")
-        };
-        let count = u32::try_from(ops.len()).expect("extension contains too many ops");
-        let last_id = first_id
-            .checked_add(count - 1)
-            .expect("op registry exceeded u32 ids");
-        let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
-        let bindings: Vec<_> = (first_id..=last_id)
-            .zip(&ops)
-            .map(|(raw_id, decl)| InstalledOp::new(OpId(raw_id), decl, dispatcher.clone()))
-            .collect();
-        self.backend
-            .install_ops(&mut self.runtime, &bindings)
-            .map_err(CoreError::Backend)?;
-        let mut state = self.state.borrow_mut();
-        for (raw_id, decl) in (first_id..=last_id).zip(ops) {
-            state.op_ids.insert(decl.name(), OpId(raw_id));
-            state.ops.push(decl);
+        }
+        if let Some(init) = op_state_fn {
+            init(&mut self.op_state.borrow_mut());
+        }
+        for script in scripts {
+            let result = self
+                .backend
+                .execute_script(&mut self.runtime, &script)
+                .map_err(CoreError::Backend);
+            self.finish_backend_call(result)?;
         }
         Ok(())
     }

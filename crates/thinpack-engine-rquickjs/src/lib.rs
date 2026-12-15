@@ -640,6 +640,18 @@ impl EngineBackend for RQuickJsBackend {
         })
     }
 
+    fn execute_script(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        source: &str,
+    ) -> Result<(), Self::Error> {
+        runtime.context.with(|ctx| {
+            ctx.eval::<Value<'_>, _>(source)
+                .map(|_| ())
+                .map_err(|error| map_engine_error(&ctx, error))
+        })
+    }
+
     fn register_module(
         &mut self,
         runtime: &mut Self::Runtime,

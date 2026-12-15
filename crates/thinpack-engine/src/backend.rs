@@ -4,6 +4,7 @@ use std::time::Instant;
 use crate::dispatch::InstalledOp;
 use crate::error::{EngineError, ExceptionInfo};
 use crate::module::{ModuleId, ModuleStatus};
+use crate::source::SourceError;
 use crate::value::{OpError, OpId, OpValue, PromiseId};
 
 /// Operation-centric seam between [`crate::RuntimeCore`] and a JavaScript engine.
@@ -46,6 +47,17 @@ pub trait EngineBackend {
         runtime: &mut Self::Runtime,
         source: &str,
     ) -> Result<OpValue, Self::Error>;
+
+    /// Evaluates a script for its side effects, discarding its completion value.
+    /// # Errors
+    /// Returns [`Self::Error`] when evaluation fails.
+    fn execute_script(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        source: &str,
+    ) -> Result<(), Self::Error> {
+        self.eval_script(runtime, source).map(|_| ())
+    }
 
     /// Registers a module source without evaluating, once before
     /// [`evaluate_module`](Self::evaluate_module).
@@ -168,6 +180,8 @@ pub enum CoreError<E> {
     UnknownModuleSpecifier(String),
     /// A module is already registered under this specifier with different source.
     ConflictingModuleSource(String),
+    /// An embedded extension source could not be decoded.
+    Source(SourceError),
     /// The engine backend returned an error.
     Backend(E),
 }
@@ -184,6 +198,7 @@ impl<E: fmt::Display> fmt::Display for CoreError<E> {
                 f,
                 "module `{s}` is already registered with a different source"
             ),
+            Self::Source(error) => write!(f, "cannot load extension source: {error}"),
             Self::Backend(error) => write!(f, "engine backend error: {error}"),
         }
     }
@@ -203,6 +218,7 @@ impl<E: EngineError> CoreError<E> {
 impl<E: EngineError> std::error::Error for CoreError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Source(error) => Some(error),
             Self::Backend(error) => Some(error),
             _ => None,
         }
