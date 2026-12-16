@@ -183,6 +183,9 @@
         break;
       case "exitedAfterDisconnect":
         worker.exitedAfterDisconnect = true;
+        if (message.seq !== undefined) {
+          worker.process.sendInternal({ act: "ack", seq: message.seq });
+        }
         break;
       default:
         break;

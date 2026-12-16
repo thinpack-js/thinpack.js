@@ -117,9 +117,14 @@
       process.exit(0);
     }
     this.state = "destroying";
-    channel.sendInternal({ act: "exitedAfterDisconnect" });
     process.once("disconnect", () => process.exit(0));
-    process.disconnect();
+    channel.sendInternal({ act: "exitedAfterDisconnect" }, () => {
+      if (!process.connected) {
+        process.exit(0);
+        return;
+      }
+      process.disconnect();
+    });
   };
 
   module.exports = cluster;

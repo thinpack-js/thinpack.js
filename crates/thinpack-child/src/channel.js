@@ -112,10 +112,12 @@
       }
       return false;
     }
-    // Only a child query waits for a reply; every other internal message reports write
-    // completion so the caller can safely close the channel afterwards.
+    // Only a child request waits for a primary reply; every other internal message reports
+    // write completion so the caller can safely close the channel afterwards.
     const seq = state.kind === "child" ? state.seq++ : (message.seq ?? state.seq++);
-    const expectsReply = state.kind === "child" && message.act === "queryServer";
+    const expectsReply =
+      state.kind === "child" &&
+      (message.act === "queryServer" || message.act === "exitedAfterDisconnect");
     if (expectsReply && callback !== undefined) state.callbacks.set(seq, callback);
     const frame = JSON.stringify({ cmd: "NODE_CLUSTER", ...message, seq });
     write(state, frame, (error) => {
@@ -155,7 +157,7 @@
     if (
       state.kind === "child" &&
       message !== null &&
-      message.act === "port" &&
+      (message.act === "port" || message.act === "ack") &&
       state.callbacks.has(message.seq)
     ) {
       const callback = state.callbacks.get(message.seq);
