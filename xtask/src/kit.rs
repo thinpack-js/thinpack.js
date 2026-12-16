@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -67,46 +67,55 @@ pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error
         library_names.push(name_bytes);
     }
     // object 0.41 reads imports from dyld bind info, where weak lookup bindings have no
-    // dylib ordinal. Recover their library from the symbol table's n_desc ordinal.
+    // dylib ordinal. Recover undefined weak imports' libraries from the symbol table's
+    // n_desc ordinal, and skip weak-bind entries for weak definitions in the executable.
     let mut symbol_libraries: HashMap<Vec<u8>, &[u8]> = HashMap::new();
-    for symbol in executable.symbols().filter(ObjectSymbol::is_undefined) {
-        let SymbolFlags::MachO { n_desc, .. } = symbol.flags() else {
-            continue;
-        };
-        let Some(index) = n_desc.library().index() else {
-            continue;
-        };
-        let Some(library) = library_names.get(usize::from(index)).copied() else {
-            continue;
-        };
-        if !library.is_empty() {
-            symbol_libraries.insert(symbol.name_bytes()?.to_vec(), library);
+    let mut defined_symbols: HashSet<Vec<u8>> = HashSet::new();
+    for symbol in executable.symbols() {
+        if symbol.is_undefined() {
+            let SymbolFlags::MachO { n_desc, .. } = symbol.flags() else {
+                continue;
+            };
+            let Some(index) = n_desc.library().index() else {
+                continue;
+            };
+            let Some(library) = library_names.get(usize::from(index)).copied() else {
+                continue;
+            };
+            if !library.is_empty() {
+                symbol_libraries.insert(symbol.name_bytes()?.to_vec(), library);
+            }
+        } else if symbol.is_definition() {
+            defined_symbols.insert(symbol.name_bytes()?.to_vec());
         }
     }
-    let imports = executable
-        .imports()?
-        .map(|import| {
-            let import = import?;
-            let import_name = import.name();
-            let name = import_name
-                .name()
-                .ok_or("Mach-O imports identified only by ordinal are unsupported")?;
-            let library = if import.library().is_empty() {
-                *symbol_libraries.get(name).ok_or_else(|| {
-                    format!(
-                        "Mach-O import {} has no library ordinal",
-                        String::from_utf8_lossy(name)
-                    )
-                })?
-            } else {
-                import.library()
-            };
-            Ok::<_, Box<dyn std::error::Error>>((
-                std::str::from_utf8(library)?.to_owned(),
-                std::str::from_utf8(name)?.to_owned(),
-            ))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut imports = Vec::new();
+    for import in executable.imports()? {
+        let import = import?;
+        let import_name = import.name();
+        let name = import_name
+            .name()
+            .ok_or("Mach-O imports identified only by ordinal are unsupported")?;
+        let library = if import.library().is_empty() {
+            if defined_symbols.contains(name) {
+                // Weak bind entries also cover weak definitions in the executable;
+                // those are not imports that need a dylib stub.
+                continue;
+            }
+            *symbol_libraries.get(name).ok_or_else(|| {
+                format!(
+                    "Mach-O import {} has no library ordinal",
+                    String::from_utf8_lossy(name)
+                )
+            })?
+        } else {
+            import.library()
+        };
+        imports.push((
+            std::str::from_utf8(library)?.to_owned(),
+            std::str::from_utf8(name)?.to_owned(),
+        ));
+    }
     println!("{}", serde_json::to_string(&(libraries, imports))?);
     Ok(())
 }

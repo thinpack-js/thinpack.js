@@ -14,6 +14,10 @@ from manifest import finish
 TARGET = os.environ["THINPACK_KIT_TARGET"]
 MUSL = TARGET.endswith("-musl")
 X64 = TARGET.startswith("x86_64-")
+CRT_OBJECTS = {
+    "crt1.o", "crt1S.o", "rcrt1.o", "Scrt1.o", "crti.o", "crtn.o",
+    "crtbegin.o", "crtbeginS.o", "crtend.o", "crtendS.o",
+}
 SHARED = {
     "atomic": "libatomic.so.1",
     "c": "libc.so.6",
@@ -235,7 +239,9 @@ def build_musl(args, stage, kit, seed, modules):
             name = f"inputs/{len(inputs):03}-{path.name}"
             inputs[path] = name
             shutil.copyfile(path, kit / name)
-            if Path(name).suffix in {".a", ".o", ".rlib"}:
+            # CRT startup objects keep .eh_frame: crtbegin registers it itself and
+            # GNU objcopy cannot remove that section from it.
+            if Path(name).suffix in {".a", ".o", ".rlib"} and path.name not in CRT_OBJECTS:
                 strip_eh_frame(kit / name)
         return inputs[path]
 
