@@ -1760,6 +1760,96 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
     }
 
     #[test]
+    fn an_unanalyzed_dependency_dynamic_load_includes_package_runtime_files() {
+        let directory = TempDir::new("package-runtime-fallback");
+        let project = directory.path().join("project");
+        let package = project.join("node_modules/widget");
+        fs::create_dir_all(package.join("rules/one")).expect("create rule directory");
+        fs::create_dir_all(package.join("tests")).expect("create test directory");
+        fs::create_dir_all(package.join("docs")).expect("create docs directory");
+        fs::create_dir_all(package.join("types")).expect("create types directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write the project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "require('widget');\n").expect("write the entry");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "widget", "main": "index.cjs" }"#,
+        )
+        .expect("write the package manifest");
+        fs::write(
+            package.join("index.cjs"),
+            "const name = process.argv[2];\nmodule.exports = () => import(`./rules/${name}/index.mjs`);\n",
+        )
+        .expect("write the package entry");
+        fs::write(
+            package.join("rules/one/index.mjs"),
+            "import { helper } from './helper.mjs';\nexport default helper;\n",
+        )
+        .expect("write the dynamically loaded rule");
+        fs::write(
+            package.join("rules/one/helper.mjs"),
+            "export const helper = 1;\n",
+        )
+        .expect("write the rule helper");
+        fs::write(package.join("rules/one/README.md"), "docs\n").expect("write rule docs");
+        fs::write(
+            package.join("tests/rule.test.cjs"),
+            "require('missing-test-package');\n",
+        )
+        .expect("write the package test");
+        fs::write(
+            package.join("docs/example.mjs"),
+            "import 'missing-doc-package';\n",
+        )
+        .expect("write the package docs");
+        fs::write(
+            package.join("types/index.d.ts"),
+            "export type Rule = string;\n",
+        )
+        .expect("write package declarations");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        assert!(
+            stderr.contains("including the runtime files of package"),
+            "{stderr}"
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let paths: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        for path in [
+            "/app/node_modules/widget/rules/one/index.mjs",
+            "/app/node_modules/widget/rules/one/helper.mjs",
+        ] {
+            assert!(paths.contains(&path), "{path} was not packed: {paths:?}");
+        }
+        for path in [
+            "/app/node_modules/widget/tests/rule.test.cjs",
+            "/app/node_modules/widget/docs/example.mjs",
+            "/app/node_modules/widget/rules/one/README.md",
+            "/app/node_modules/widget/types/index.d.ts",
+        ] {
+            assert!(!paths.contains(&path), "{path} was packed: {paths:?}");
+        }
+    }
+
+    #[test]
     fn a_computed_module_load_packs_only_its_literal_extension() {
         let directory = TempDir::new("computed-module-directory");
         let project = directory.path().join("project");

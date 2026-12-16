@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
@@ -52,6 +52,9 @@ pub struct StaticDir {
     enumerated: bool,
     /// The extensions a computed module load selects, or `None`.
     modules: Option<BTreeSet<String>>,
+    /// A dependency package's shipped runtime files, excluding tests, docs, and
+    /// declarations. Only a fallback scan carries this flag.
+    runtime_package: bool,
 }
 
 impl StaticDir {
@@ -59,6 +62,7 @@ impl StaticDir {
         Self {
             enumerated: true,
             modules: None,
+            runtime_package: false,
         }
     }
 
@@ -66,6 +70,7 @@ impl StaticDir {
         Self {
             enumerated: false,
             modules: Some(extensions.into_iter().map(str::to_owned).collect()),
+            runtime_package: false,
         }
     }
 
@@ -79,8 +84,25 @@ impl StaticDir {
         filter
     }
 
+    /// Dependency package fallback for an unanalyzable computed module load:
+    /// carry its runtime JavaScript modules and assets, but not tests, docs,
+    /// declarations, or source maps.
+    fn runtime_package() -> Self {
+        Self {
+            enumerated: true,
+            modules: Some(
+                ["js", "cjs", "mjs"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            runtime_package: true,
+        }
+    }
+
     fn merge(&mut self, other: &Self) {
         self.enumerated |= other.enumerated;
+        self.runtime_package &= other.runtime_package;
         match (&mut self.modules, &other.modules) {
             (Some(left), Some(right)) => left.extend(right.iter().cloned()),
             (None, Some(right)) => self.modules = Some(right.clone()),
@@ -92,6 +114,12 @@ impl StaticDir {
     #[must_use]
     pub const fn is_enumerated(&self) -> bool {
         self.enumerated
+    }
+
+    /// Whether this scan carries only a dependency package's runtime files.
+    #[must_use]
+    pub const fn is_runtime_package(&self) -> bool {
+        self.runtime_package
     }
 
     /// The extensions a computed module load selects, if there is one.
@@ -109,6 +137,77 @@ impl StaticDir {
                 .is_some_and(|extension| extensions.contains(extension))
         })
     }
+
+    /// Whether `path` inside `root` may join a package fallback scan.
+    #[must_use]
+    pub fn accepts_runtime_entry(&self, root: &Path, path: &Path, is_dir: bool) -> bool {
+        if !self.runtime_package {
+            return true;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            return false;
+        };
+        let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        if !runtime_package_dir_allowed(name) {
+            return false;
+        }
+        let dirs_ok = relative.parent().is_none_or(|parent| {
+            parent.components().all(|component| match component {
+                Component::Normal(name) => name.to_str().is_some_and(runtime_package_dir_allowed),
+                _ => true,
+            })
+        });
+        dirs_ok && (is_dir || runtime_package_file_allowed(path))
+    }
+}
+
+fn runtime_package_dir_allowed(name: &str) -> bool {
+    if name.starts_with('.') {
+        return false;
+    }
+    let name = name.to_ascii_lowercase();
+    !matches!(
+        name.as_str(),
+        "test"
+            | "tests"
+            | "__tests__"
+            | "spec"
+            | "specs"
+            | "fixture"
+            | "fixtures"
+            | "docs"
+            | "doc"
+            | "example"
+            | "examples"
+            | "benchmark"
+            | "benchmarks"
+            | "coverage"
+    )
+}
+
+fn runtime_package_file_allowed(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') || thinpack_resolve::is_typescript(path) {
+        return false;
+    }
+    let name = name.to_ascii_lowercase();
+    let extension = Path::new(name.as_str())
+        .extension()
+        .and_then(|extension| extension.to_str());
+    if matches!(extension, Some("map" | "md" | "markdown" | "mdx")) {
+        return false;
+    }
+    !(name.starts_with("readme")
+        || name.starts_with("changelog")
+        || name.starts_with("changes")
+        || name.starts_with("history")
+        || name.starts_with("license")
+        || name.starts_with("licence")
+        || name.starts_with("notice"))
 }
 
 fn record_static_dir(
@@ -1178,6 +1277,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             let filter = StaticDir {
                 enumerated: filter.enumerated,
                 modules: collect_modules.then(|| extensions.clone()),
+                runtime_package: filter.runtime_package,
             };
 
             let expansion = self
@@ -1854,6 +1954,63 @@ impl<'a> SpecifierCollector<'a, '_> {
         self.add(specifier, is_import, self.try_depth > 0, false);
     }
 
+    /// The installed package root of this module when it lives under `node_modules`.
+    fn package_fallback_root(&self) -> Option<PathBuf> {
+        if !thinpack_resolve::is_under_node_modules(self.path) {
+            return None;
+        }
+        let components: Vec<_> = self.path.components().collect();
+        let node_modules = components
+            .iter()
+            .rposition(|component| component.as_os_str() == "node_modules")?;
+        let start = node_modules + 1;
+        let first = components.get(start)?.as_os_str().to_string_lossy();
+        let width = if first.starts_with('@') { 2 } else { 1 };
+        let end = start + width;
+        if components.len() <= end {
+            return None;
+        }
+        let root: PathBuf = components[..end].iter().collect();
+        (self.resolver.is_dir(&root) && self.resolver.is_file(&root.join("package.json")))
+            .then_some(root)
+    }
+
+    fn record_package_fallback(&mut self) -> Option<PathBuf> {
+        let root = self.package_fallback_root()?;
+        let dirs = if self.try_depth > 0 {
+            &mut self.guarded_dirs
+        } else {
+            &mut self.static_dirs
+        };
+        record_static_dir(dirs, root.clone(), StaticDir::runtime_package());
+        Some(root)
+    }
+
+    /// Warn about a computed load the analyzer cannot follow. Inside an installed
+    /// dependency package, include that package's shipped runtime files so default
+    /// packing stays complete without `--include`.
+    fn warn_unanalyzed_load(
+        &mut self,
+        summary: &str,
+        hint: &str,
+        strict: bool,
+        package_local: bool,
+    ) {
+        let fallback = package_local
+            .then(|| self.record_package_fallback())
+            .flatten();
+        let message = fallback.map_or_else(
+            || format!("{summary}; {hint}"),
+            |root| {
+                format!(
+                    "{summary}; including the runtime files of package {} automatically",
+                    root.display()
+                )
+            },
+        );
+        self.warnings.push(Warning { message, strict });
+    }
+
     fn add(&mut self, specifier: String, is_import: bool, optional: bool, resolve_only: bool) {
         if matches!(specifier.as_str(), "worker_threads" | "node:worker_threads") {
             self.worker_threads = true;
@@ -1997,13 +2154,15 @@ impl<'a> SpecifierCollector<'a, '_> {
             {
                 self.record_bin_selection(argument);
             }
-            self.warnings.push(Warning {
-                message: format!(
-                    "{}: a `Function`-built import with a non-literal argument cannot be analyzed; add computed local files with `--include <path>` (relative to the project root)",
+            self.warn_unanalyzed_load(
+                &format!(
+                    "{}: a `Function`-built import with a non-literal argument cannot be analyzed",
                     self.path.display()
                 ),
-                strict: true,
-            });
+                "add computed local files with `--include <path>` (relative to the project root)",
+                true,
+                true,
+            );
         }
     }
 
@@ -2017,26 +2176,37 @@ impl<'a> SpecifierCollector<'a, '_> {
         }) else {
             return;
         };
-        let (target, member, is_import, optional, resolve_only) = match target {
-            ModuleLoadCallee::Require(name) => (name, "", false, false, false),
-            ModuleLoadCallee::RequireResolve(name) => (name, ".resolve", false, false, true),
-            ModuleLoadCallee::ImportMetaResolve => ("import.meta", ".resolve", true, false, true),
-            ModuleLoadCallee::ModuleRequire => ("module", ".require", false, false, false),
+        let (target, member, is_import, optional, resolve_only, package_local) = match target {
+            ModuleLoadCallee::Require(name) => (name, "", false, false, false, true),
+            ModuleLoadCallee::RequireResolve(name) => (name, ".resolve", false, false, true, true),
+            ModuleLoadCallee::ImportMetaResolve => {
+                ("import.meta", ".resolve", true, false, true, true)
+            }
+            ModuleLoadCallee::ModuleRequire => ("module", ".require", false, false, false, true),
             ModuleLoadCallee::GetBuiltinModule => {
-                ("process", ".getBuiltinModule", false, true, false)
+                ("process", ".getBuiltinModule", false, true, false, false)
             }
             ModuleLoadCallee::CreateRequire => {
                 if !self.importer_url_is_stable() {
-                    self.warnings.push(Warning {
-                        message: format!(
-                            "{}: `createRequire(import.meta.url)(...)` may use a changed URL because this module also uses `import.meta`; add computed local files with `--include <path>` (relative to the project root)",
+                    self.warn_unanalyzed_load(
+                        &format!(
+                            "{}: `createRequire(import.meta.url)(...)` may use a changed URL because this module also uses `import.meta`",
                             self.path.display()
                         ),
-                        strict: true,
-                    });
+                        "add computed local files with `--include <path>` (relative to the project root)",
+                        true,
+                        true,
+                    );
                     return;
                 }
-                ("createRequire(import.meta.url)", "", false, false, false)
+                (
+                    "createRequire(import.meta.url)",
+                    "",
+                    false,
+                    false,
+                    false,
+                    true,
+                )
             }
         };
 
@@ -2084,13 +2254,15 @@ impl<'a> SpecifierCollector<'a, '_> {
             if let Some(argument) = expression.filter(|_| !resolve_only) {
                 self.record_bin_selection(argument);
             }
-            self.warnings.push(Warning {
-                message: format!(
-                    "{}: `{target}{member}(...)` with a non-literal argument cannot be analyzed. Add required built-ins with `--with <module>`, and computed local files with `--include <path>` (relative to the project root).",
+            self.warn_unanalyzed_load(
+                &format!(
+                    "{}: `{target}{member}(...)` with a non-literal argument cannot be analyzed",
                     self.path.display()
                 ),
-                strict: true,
-            });
+                "Add required built-ins with `--with <module>`, and computed local files with `--include <path>` (relative to the project root)",
+                true,
+                package_local,
+            );
         }
     }
 
@@ -2136,13 +2308,15 @@ impl<'a> SpecifierCollector<'a, '_> {
     ) {
         if require::late_import(callee, arguments, self.semantic).is_some() {
             if !self.late_import_factories.contains(&span) {
-                self.warnings.push(Warning {
-                    message: format!(
-                        "{}: a `Function`-built import is not confined to direct calls in this module; add the files it loads with `--include <path>` (relative to the project root)",
+                self.warn_unanalyzed_load(
+                    &format!(
+                        "{}: a `Function`-built import is not confined to direct calls in this module",
                         self.path.display()
                     ),
-                    strict: true,
-                });
+                    "add the files it loads with `--include <path>` (relative to the project root)",
+                    true,
+                    true,
+                );
             }
             return;
         }
@@ -2161,13 +2335,15 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !body.contains("require(") && !body.contains("import(") {
             return;
         }
-        self.warnings.push(Warning {
-            message: format!(
-                "{}: code built with `Function` is not analyzed; add the files it loads with `--include <path>` (relative to the project root)",
+        self.warn_unanalyzed_load(
+            &format!(
+                "{}: code built with `Function` is not analyzed",
                 self.path.display()
             ),
-            strict: false,
-        });
+            "add the files it loads with `--include <path>` (relative to the project root)",
+            false,
+            true,
+        );
     }
     /// Record a package-relative asset read through `fs.readFileSync`, `readFile`,
     /// `fs.promises.readFile`, or `createReadStream` when the path is built from
@@ -2902,13 +3078,15 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                 Reach::Required
             };
             if !parameter && !self.add_static_module_dir(&expression.source, reach) {
-                self.warnings.push(Warning {
-                    message: format!(
-                        "{}: `import(...)` with a non-literal argument cannot be analyzed; add computed local files with `--include <path>` (relative to the project root)",
+                self.warn_unanalyzed_load(
+                    &format!(
+                        "{}: `import(...)` with a non-literal argument cannot be analyzed",
                         self.path.display()
                     ),
-                    strict: true,
-                });
+                    "add computed local files with `--include <path>` (relative to the project root)",
+                    true,
+                    true,
+                );
             }
         }
         walk_js::walk_import_expression(self, expression);
@@ -3121,7 +3299,10 @@ mod tests {
         ) -> io::Result<DirectoryExpansion> {
             let mut expansion = DirectoryExpansion::default();
             for path in self.fs.files.keys() {
-                if path.as_path() == directory || !path.starts_with(directory) {
+                if path.as_path() == directory
+                    || !path.starts_with(directory)
+                    || !filter.accepts_runtime_entry(directory, path, false)
+                {
                     continue;
                 }
                 if data {
@@ -3779,6 +3960,141 @@ mod tests {
         assert!(analysis.warnings[0].message.contains("non-literal"));
         assert!(analysis.warnings[0].message.contains("--include"));
         assert!(analysis.warnings[0].strict);
+        assert!(analysis.static_dirs.is_empty());
+    }
+
+    #[test]
+    fn an_unanalyzed_dependency_load_records_package_runtime_fallback() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs"}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "const name = process.argv[2];\nmodule.exports = () => require('./lib/' + name + '/index.cjs');\n",
+            ),
+            (
+                "/app/node_modules/widget/lib/rule/index.cjs",
+                "module.exports = 1;\n",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        let root = PathBuf::from("/app/node_modules/widget");
+        let filter = analysis
+            .static_dirs
+            .get(&root)
+            .expect("package fallback static directory");
+        assert!(filter.is_runtime_package());
+        assert!(filter.accepts(&root.join("lib/rule/index.cjs")));
+        assert!(analysis.warnings.iter().any(|warning| {
+            warning.strict
+                && warning
+                    .message
+                    .contains("including the runtime files of package")
+                && warning.message.contains("widget")
+        }));
+    }
+
+    #[test]
+    fn a_scoped_dependency_fallback_uses_the_package_root() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('@scope/widget');\n"),
+            (
+                "/app/node_modules/@scope/widget/package.json",
+                r#"{"name":"@scope/widget","main":"index.cjs"}"#,
+            ),
+            (
+                "/app/node_modules/@scope/widget/index.cjs",
+                "const name = process.argv[2];\nmodule.exports = require(name);\n",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        let root = PathBuf::from("/app/node_modules/@scope/widget");
+        let filter = analysis
+            .static_dirs
+            .get(&root)
+            .expect("scoped package fallback static directory");
+        assert!(filter.is_runtime_package());
+    }
+
+    #[test]
+    fn package_runtime_fallback_packs_modules_and_skips_tests_docs_and_declarations() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs"}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "const name = process.argv[2];\nmodule.exports = () => require('./lib/' + name + '/index.cjs');\n",
+            ),
+            (
+                "/app/node_modules/widget/lib/rule/index.cjs",
+                "module.exports = require('./helper.cjs');\n",
+            ),
+            (
+                "/app/node_modules/widget/lib/rule/helper.cjs",
+                "module.exports = 1;\n",
+            ),
+            ("/app/node_modules/widget/lib/rule/data.json", "{}\n"),
+            (
+                "/app/node_modules/widget/tests/rule.test.cjs",
+                "require('missing-test-package');\n",
+            ),
+            (
+                "/app/node_modules/widget/docs/example.cjs",
+                "require('missing-doc-package');\n",
+            ),
+            (
+                "/app/node_modules/widget/example/run.cjs",
+                "require('missing-example-package');\n",
+            ),
+            (
+                "/app/node_modules/widget/types/index.d.ts",
+                "declare const value: number;\n",
+            ),
+            ("/app/node_modules/widget/lib/rule/index.cjs.map", "{}\n"),
+        ]);
+        let analysis = analyze_roots_with_directories(
+            Path::new("/app/main.cjs"),
+            &[],
+            &fs,
+            &BTreeSet::new(),
+            &[],
+            &MemoryDirectories { fs: &fs },
+        )
+        .unwrap();
+        for path in [
+            "/app/main.cjs",
+            "/app/node_modules/widget/index.cjs",
+            "/app/node_modules/widget/lib/rule/index.cjs",
+            "/app/node_modules/widget/lib/rule/helper.cjs",
+        ] {
+            assert!(
+                analysis.files.contains(&PathBuf::from(path)),
+                "missing {path}: {:?}",
+                analysis.files
+            );
+        }
+        assert!(analysis.data_files.contains(&PathBuf::from(
+            "/app/node_modules/widget/lib/rule/data.json"
+        )));
+        for excluded in [
+            "/app/node_modules/widget/tests/rule.test.cjs",
+            "/app/node_modules/widget/docs/example.cjs",
+            "/app/node_modules/widget/example/run.cjs",
+            "/app/node_modules/widget/types/index.d.ts",
+            "/app/node_modules/widget/lib/rule/index.cjs.map",
+        ] {
+            assert!(
+                !analysis.files.contains(&PathBuf::from(excluded))
+                    && !analysis.data_files.contains(&PathBuf::from(excluded)),
+                "packed excluded package file {excluded}"
+            );
+        }
     }
 
     #[test]

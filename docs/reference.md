@@ -106,6 +106,12 @@ contributes its deterministic default; unresolved values never become guessed fi
 manifest or another non-JavaScript file. A JavaScript target can be passed to a later load
 (Jest's runner and test environment do this), so its module graph is packed too.
 
+When a computed `require`/`import` inside an installed dependency package under `node_modules`
+cannot be analyzed, Thinpack automatically packs that package's shipped runtime files, including
+files loaded by their imports. Tests, docs, TypeScript declarations, and source maps are excluded
+from this fallback. `--include` remains available for app-owned files and assets and for adding
+files the analyzer cannot see.
+
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other
 files and analyzes their imports. To check that a packed CLI is standalone, copy it and its

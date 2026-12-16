@@ -192,10 +192,25 @@ impl StaticDirPolicy for ProjectDirectories<'_> {
         }
         let mut expansion = DirectoryExpansion::default();
         if data {
-            collect_files(&directory, false, None, &mut expansion.data)?;
+            let data_filter = filter.is_runtime_package().then_some(filter);
+            collect_files(
+                &directory,
+                &directory,
+                false,
+                data_filter,
+                false,
+                &mut expansion.data,
+            )?;
         }
         if modules {
-            collect_files(&directory, false, Some(filter), &mut expansion.modules)?;
+            collect_files(
+                &directory,
+                &directory,
+                false,
+                Some(filter),
+                true,
+                &mut expansion.modules,
+            )?;
         }
         Ok(expansion)
     }
@@ -260,7 +275,7 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>, Bo
             )
         })?;
         if metadata.is_dir() {
-            collect_files(&path, true, None, &mut files)?;
+            collect_files(&path, &path, true, None, false, &mut files)?;
         } else {
             files.push(path);
         }
@@ -272,12 +287,15 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>, Bo
 
 /// Collect every regular file under `directory`. An `--include` follows links; an
 /// implicitly scanned directory does not, so a link cannot carry host files into
-/// the payload. No filter means data, which keeps every file; a filter keeps only
-/// the computed module-load candidates.
+/// the payload. `modules` selects only the filter's module candidates; otherwise
+/// every accepted file is data. Package fallback scans also skip tests, docs,
+/// declarations, and source maps.
 fn collect_files(
+    root: &Path,
     directory: &Path,
     follow_links: bool,
     filter: Option<&StaticDir>,
+    modules: bool,
     files: &mut Vec<PathBuf>,
 ) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
@@ -288,12 +306,19 @@ fn collect_files(
         } else {
             entry.file_type()?
         };
+        if let Some(filter) = filter
+            && !filter.accepts_runtime_entry(root, &path, file_type.is_dir())
+        {
+            continue;
+        }
         if file_type.is_dir() {
             if entry.file_name() != ".git" && (follow_links || entry.file_name() != "node_modules")
             {
-                collect_files(&path, follow_links, filter, files)?;
+                collect_files(root, &path, follow_links, filter, modules, files)?;
             }
-        } else if file_type.is_file() && filter.is_none_or(|filter| filter.accepts(&path)) {
+        } else if file_type.is_file()
+            && (!modules || filter.is_none_or(|filter| filter.accepts(&path)))
+        {
             files.push(path);
         }
     }
