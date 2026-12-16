@@ -166,6 +166,11 @@ mod tests {
             io_error_to_uv(&io::Error::from_raw_os_error(10040)),
             UV_EMSGSIZE
         );
+        assert_eq!(
+            io_error_to_uv(&io::Error::from_raw_os_error(10049)),
+            UV_EADDRNOTAVAIL
+        );
+        assert_eq!(io_error_to_uv(&io::Error::from_raw_os_error(6)), UV_EBADF);
         assert_eq!(io_error_to_uv(&io::Error::from_raw_os_error(230)), UV_EPIPE);
         assert_eq!(
             io_error_to_uv(&io::Error::from_raw_os_error(536)),

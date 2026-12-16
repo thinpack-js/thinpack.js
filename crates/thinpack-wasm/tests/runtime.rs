@@ -1,3 +1,8 @@
+#![allow(
+    unused_crate_dependencies,
+    reason = "library dependencies belong to thinpack-wasm, not this integration test"
+)]
+
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::fs;
