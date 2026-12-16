@@ -551,19 +551,19 @@ fn op_module_file_url(#[string] filename: &str) -> String {
 fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
     let path = fs.js_path(&resolved.path);
 
-    if let Some(message) = crate::unstripped_typescript(fs, &resolved.path) {
-        return format!("e\0ERR_UNKNOWN_FILE_EXTENSION\0{message}\0");
-    }
-
     let Some(url) = file_url(&resolved.path) else {
         return invalid_url(&path);
     };
 
-    let kind = match resolved.format {
-        Format::CommonJs => 'f',
-        Format::Json => 'j',
-        Format::Esm => 'm',
-        Format::Native => 'n',
+    let kind = if crate::unstripped_typescript(fs, &resolved.path).is_some() {
+        't'
+    } else {
+        match resolved.format {
+            Format::CommonJs => 'f',
+            Format::Json => 'j',
+            Format::Esm => 'm',
+            Format::Native => 'n',
+        }
     };
     format!("{kind}\0{path}\0{url}\0")
 }

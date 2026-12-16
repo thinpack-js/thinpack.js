@@ -64,6 +64,11 @@
     if (!filename) throw new Error("module._resolveFilename needs a parent module");
     return createRequire(filename).resolve(specifier);
   };
+  Module.runMain = function _runMain() {
+    const script = globalThis.process.argv[1];
+    if (!script) throw new codes.ERR_MISSING_ARGS("script");
+    globalThis.__thinpack_run_main_file(String(script));
+  };
   Module._preloadModules = function _preloadModules(requests) {
     if (!Array.isArray(requests)) return;
     const preload = createRequire(path.resolve("__thinpack_preload__.js"));

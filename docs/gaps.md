@@ -38,7 +38,8 @@ implementations that account for them.
 - Type-only imports are erased before dependency analysis, so a module named only by `import type`
   does not have to resolve. Node resolves static specifiers before stripping and can fail there.
 - The runtime does not strip TypeScript outside the payload: a packed app that requires a host
-  `.ts` file gets `ERR_UNKNOWN_FILE_EXTENSION` instead of a parse error from the engine.
+  `.ts` file gets `ERR_UNKNOWN_FILE_EXTENSION` instead of a parse error from the engine, unless a
+  `require.extensions` handler for that extension is registered (as `ts-node` does).
 
 ## Globals
 

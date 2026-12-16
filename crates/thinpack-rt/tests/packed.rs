@@ -2139,6 +2139,42 @@ console.log('module preload ok');
         error: None,
     },
     PackedTest {
+        name: "packed::module-run-main",
+        directory: "module-run-main",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+
+assert.equal(typeof Module.runMain, 'function');
+const savedArgv = process.argv;
+process.argv = [savedArgv[0]];
+assert.throws(
+  () => Module.runMain(),
+  (error) => error.code === 'ERR_MISSING_ARGS',
+);
+process.argv = savedArgv;
+
+const file = path.join(process.cwd(), 'host-script.ts');
+fs.writeFileSync(file, 'const value: number = 41;\nglobalThis.__ranMain = value + 1;\n');
+Module._extensions['.ts'] = function (module, filename) {
+  const source = fs.readFileSync(filename, 'utf8').replace(/: number/g, '');
+  module._compile(source, filename);
+};
+process.argv = [savedArgv[0], file];
+Module.runMain();
+assert.equal(globalThis.__ranMain, 42);
+console.log('module.runMain ok');
+",
+        )],
+        capabilities: &["assert", "fs", "module", "path"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::module-compile",
         directory: "module-compile",
         entry: "/app/main.js",

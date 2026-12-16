@@ -221,6 +221,22 @@
           kind === "b" ? null : parent,
           isMain,
         );
+      case "t":
+        if (extensionHandler(id) === defaultJs) {
+          throw fail(
+            "ERR_UNKNOWN_FILE_EXTENSION",
+            `${id}: TypeScript outside the packed payload is not type-stripped; pack the app instead of running its source`,
+          );
+        }
+        return evaluate(
+          "f",
+          id,
+          url,
+          ops.op_require_source(url, false),
+          stack,
+          parent,
+          isMain,
+        );
       case "m":
         return requireEsm(id, url, parent);
       case "n":
@@ -498,6 +514,17 @@
     return require;
   };
 
+  const runMainFile = (request) => {
+    try {
+      load(String(request), "", [], true);
+    } catch (error) {
+      // Node reports a top-level throw from the CommonJS main module through the
+      // process listeners before the runtime gives up on it.
+      const fatal = globalThis.process?._fatalException;
+      if (!fatal || !fatal(error, false)) throw error;
+    }
+  };
+
   const runMain = () => {
     const [kind, id, url, source] = split(ops.op_entry());
     if (kind === "e") {
@@ -513,17 +540,11 @@
       });
       return;
     }
-    try {
-      load(id, "", [], true);
-    } catch (error) {
-      // Node reports a top-level throw from the CommonJS main module through the
-      // process listeners before the runtime gives up on it.
-      const fatal = globalThis.process?._fatalException;
-      if (!fatal || !fatal(error, false)) throw error;
-    }
+    runMainFile(id);
   };
 
   Object.defineProperty(globalThis, "__thinpack_run_main", { value: runMain });
+  Object.defineProperty(globalThis, "__thinpack_run_main_file", { value: runMainFile });
   Object.defineProperty(globalThis, "__thinpack_builtin_modules", {
     configurable: true,
     get() {
