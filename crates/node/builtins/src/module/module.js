@@ -64,6 +64,16 @@
     if (!filename) throw new Error("module._resolveFilename needs a parent module");
     return createRequire(filename).resolve(specifier);
   };
+  Module._preloadModules = function _preloadModules(requests) {
+    if (!Array.isArray(requests)) return;
+    const preload = createRequire(path.resolve("__thinpack_preload__.js"));
+    for (const request of requests) {
+      if (typeof request !== "string") {
+        throw new codes.ERR_INVALID_ARG_TYPE("id", "string", request);
+      }
+      preload(request);
+    }
+  };
   Module._cache = globalThis.__thinpack_require_cache ?? Object.create(null);
   Module._extensions = globalThis.__thinpack_module_extensions ?? Object.create(null);
   Module._load = function _load() {
