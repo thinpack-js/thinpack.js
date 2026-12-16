@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, CallExpression, Expression, Function, NewExpression, ObjectPropertyKind, Statement,
+    Argument, CallExpression, ClassElement, Expression, Function, MethodDefinitionKind,
+    NewExpression, ObjectPropertyKind, Statement,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{ScopeFlags, Semantic, SymbolId};
@@ -76,6 +77,73 @@ fn options_are_filename(arguments: &[Argument<'_>]) -> bool {
                 Expression::BooleanLiteral(literal) if !literal.value
             )
     })
+}
+
+/// The return expression of a same-file zero-argument method called through
+/// `this.<method>()`, as in npkill's `new Worker(this.getWorkerPath())`.
+pub(crate) fn method_return<'a>(
+    expression: &'a Expression<'a>,
+    semantic: &Semantic<'a>,
+) -> Option<&'a Expression<'a>> {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
+        return None;
+    };
+    if !call.arguments.is_empty() {
+        return None;
+    }
+    let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
+        return None;
+    };
+    if !matches!(
+        member.object.without_parentheses(),
+        Expression::ThisExpression(_)
+    ) {
+        return None;
+    }
+    let name = member.property.name.as_str();
+    let nodes = semantic.nodes();
+    let class = nodes.ancestors(call.node_id.get()).find_map(|node| {
+        let AstKind::Class(class) = node.kind() else {
+            return None;
+        };
+        Some(class)
+    })?;
+    let mut found = None;
+    for element in &class.body.body {
+        let ClassElement::MethodDefinition(method) = element else {
+            continue;
+        };
+        if method.r#static
+            || method.kind != MethodDefinitionKind::Method
+            || require::property_key(&method.key) != Some(name)
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let function = &method.value;
+        if !function.params.items.is_empty()
+            || function.params.rest.is_some()
+            || function.generator
+            || function.r#async
+        {
+            return None;
+        }
+        let body = function.body.as_ref()?;
+        let (last, declarations) = body.statements.split_last()?;
+        let Statement::ReturnStatement(statement) = last else {
+            return None;
+        };
+        if !declarations
+            .iter()
+            .all(|statement| matches!(statement, Statement::VariableDeclaration(_)))
+        {
+            return None;
+        }
+        found = statement.argument.as_ref();
+    }
+    found
 }
 
 /// Whether `callee` is a `Worker` constructor from `worker_threads`.

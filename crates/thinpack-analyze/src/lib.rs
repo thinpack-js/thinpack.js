@@ -19,10 +19,11 @@ pub use payload::{PayloadFile, PayloadSource, virtual_path};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, BindingPattern, CallExpression, ExportAllDeclaration, ExportFromDeclaration,
-    Expression, FormalParameters, IdentifierReference, ImportDeclaration, ImportExpression,
-    ImportMeta, NewExpression, ObjectProperty, Program, PropertyKey, StaticMemberExpression,
-    StringLiteral, TryStatement, VariableDeclarator,
+    Argument, BindingPattern, CallExpression, ConditionalExpression, ExportAllDeclaration,
+    ExportFromDeclaration, Expression, FormalParameters, IdentifierReference, IfStatement,
+    ImportDeclaration, ImportExpression, ImportMeta, LogicalExpression, NewExpression,
+    ObjectProperty, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
+    VariableDeclarator,
 };
 
 use oxc_ast_visit::{VisitJs, walk_js};
@@ -438,6 +439,21 @@ fn resolve_dependency(
             });
             Ok(None)
         }
+        Err(error) if usage.conditional => {
+            let status = if matches!(error, thinpack_resolve::Error::NotFound) {
+                "is missing"
+            } else {
+                "could not be resolved"
+            };
+            warnings.push(Warning {
+                message: format!(
+                    "{}: conditional dependency `{specifier}` {status} ({error}). The app must handle the error if this branch runs",
+                    from.display()
+                ),
+                strict: false,
+            });
+            Ok(None)
+        }
         Err(error) if allow_missing.contains(thinpack_resolve::package_name(specifier)) => {
             warnings.push(Warning {
                 message: format!(
@@ -475,6 +491,10 @@ struct Usage {
     /// Every reference only locates the target, so it joins the payload as data
     /// instead of being parsed as a module.
     resolve_only: bool,
+    /// Every reference sits in a branch (`if`/`?:`/`&&`/`||`/`??`) that may not run
+    /// during this app's lifetime. A missing target is a runtime error only if that
+    /// branch executes, so pack warns instead of failing.
+    conditional: bool,
 }
 
 impl Usage {
@@ -1449,6 +1469,7 @@ fn collect_specifiers_isolated(
         program: &program,
         specifiers: BTreeMap::new(),
         try_depth: 0,
+        conditional_depth: 0,
         semantic: &semantic,
         require_bindings,
         named_imports: None,
@@ -1541,6 +1562,7 @@ impl<'s> StaticSpecifiers<'s> {
             Usage {
                 optional: false,
                 resolve_only: false,
+                conditional: false,
             },
         );
     }
@@ -1727,6 +1749,7 @@ struct SpecifierCollector<'a, 's> {
     program: &'s Program<'a>,
     specifiers: Specifiers,
     try_depth: usize,
+    conditional_depth: usize,
     semantic: &'s Semantic<'a>,
     require_bindings: BTreeSet<SymbolId>,
     named_imports: Option<BTreeMap<SymbolId, (&'a str, &'a str)>>,
@@ -1771,6 +1794,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         if matches!(specifier.as_str(), "worker_threads" | "node:worker_threads") {
             self.worker_threads = true;
         }
+        let conditional = self.conditional_depth > 0;
         self.specifiers
             .entry((specifier, is_import))
             .and_modify(|existing| {
@@ -1778,10 +1802,12 @@ impl<'a> SpecifierCollector<'a, '_> {
                 // reference makes the edge required.
                 existing.optional &= optional;
                 existing.resolve_only &= resolve_only;
+                existing.conditional &= conditional;
             })
             .or_insert(Usage {
                 optional,
                 resolve_only,
+                conditional,
             });
     }
 
@@ -2428,7 +2454,16 @@ impl<'a> SpecifierCollector<'a, '_> {
 
     fn record_worker_path(&mut self, expression: &Expression<'_>, node: NodeId) {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-        let Some(path) = static_path::evaluate_rooted(expression, base, self.semantic) else {
+        let path = static_path::evaluate_rooted(expression, base, self.semantic).or_else(|| {
+            let returned = worker::method_return(expression, self.semantic)?;
+            static_path::evaluate_module_url(
+                returned,
+                self.path,
+                self.semantic,
+                self.importer_url_is_stable(),
+            )
+        });
+        let Some(path) = path else {
             return;
         };
         if thinpack_resolve::is_javascript(&path) && self.resolver.is_file(&path) {
@@ -2763,6 +2798,32 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         if let Some(finalizer) = &statement.finalizer {
             self.visit_block_statement(finalizer);
         }
+    }
+
+    fn visit_if_statement(&mut self, statement: &IfStatement<'a>) {
+        // The test always runs; only the selected branch is conditional.
+        self.visit_expression(&statement.test);
+        self.conditional_depth += 1;
+        self.visit_statement(&statement.consequent);
+        if let Some(alternate) = &statement.alternate {
+            self.visit_statement(alternate);
+        }
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_conditional_expression(&mut self, expression: &ConditionalExpression<'a>) {
+        self.visit_expression(&expression.test);
+        self.conditional_depth += 1;
+        self.visit_expression(&expression.consequent);
+        self.visit_expression(&expression.alternate);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_logical_expression(&mut self, expression: &LogicalExpression<'a>) {
+        self.visit_expression(&expression.left);
+        self.conditional_depth += 1;
+        self.visit_expression(&expression.right);
+        self.conditional_depth -= 1;
     }
 
     fn visit_new_expression(&mut self, expression: &NewExpression<'a>) {
@@ -3154,6 +3215,33 @@ mod tests {
 
         let required = MemoryFs::new(&[("/app/main.js", "require('required-dep');\n")]);
         assert!(analyze(Path::new("/app/main.js"), &required).is_err());
+    }
+
+    #[test]
+    fn conditional_missing_dependency_only_warns() {
+        let fs = MemoryFs::new(&[(
+            "/app/main.js",
+            "const options = process.argv[2] ? {} : {};\nif (options.spdy) require('spdy');\nconst fallback = options.spdy ? require('spdy2') : null;\nconst chained = options.spdy && require('spdy3');\n",
+        )]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        for specifier in ["spdy", "spdy2", "spdy3"] {
+            assert!(
+                analysis.warnings.iter().any(|warning| warning
+                    .message
+                    .contains(&format!("conditional dependency `{specifier}` is missing"))),
+                "{specifier}: {:?}",
+                analysis.warnings
+            );
+        }
+
+        let required = MemoryFs::new(&[(
+            "/app/main.js",
+            "if (process.argv[2]) require('spdy');\nrequire('spdy');\n",
+        )]);
+        assert!(matches!(
+            analyze(Path::new("/app/main.js"), &required),
+            Err(Error::Resolve { specifier, .. }) if specifier == "spdy"
+        ));
     }
 
     #[test]
@@ -5145,6 +5233,27 @@ mod tests {
                 "{source}: {:?}",
                 analysis.warnings
             );
+        }
+    }
+
+    #[test]
+    fn a_worker_path_returned_by_a_this_method_is_followed() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/main.mjs",
+                "import { dirname, extname } from 'node:path';\nimport { Worker } from 'node:worker_threads';\nclass Service {\n  getWorkerPath() {\n    const actualFilePath = import.meta.url;\n    const dirPath = dirname(actualFilePath);\n    const extension = extname(actualFilePath);\n    const workerName = 'files.worker';\n    return new URL(`${dirPath}/${workerName}${extension}`);\n  }\n  start() { new Worker(this.getWorkerPath()); }\n}\nnew Service().start();\n",
+            ),
+            (
+                "/app/files.worker.mjs",
+                "import { helper } from './worker-helper.mjs';\nexport const worker = helper;\n",
+            ),
+            ("/app/worker-helper.mjs", "export const helper = 1;\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        for path in ["/app/files.worker.mjs", "/app/worker-helper.mjs"] {
+            let path = PathBuf::from(path);
+            assert!(analysis.files.contains(&path), "{analysis:?}");
+            assert!(analysis.required.contains(&path), "{analysis:?}");
         }
     }
 

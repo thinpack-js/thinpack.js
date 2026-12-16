@@ -1089,6 +1089,10 @@ pub(super) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
         match nodes.parent_kind(nodes.parent_id(node.id())) {
             AstKind::CallExpression(call) => is_argument(member, &call.arguments),
             AstKind::NewExpression(expression) => is_argument(member, &expression.arguments),
+            AstKind::VariableDeclarator(declaration) => declaration
+                .init
+                .as_ref()
+                .is_some_and(|init| init.span() == member.span()),
             _ => false,
         }
     })

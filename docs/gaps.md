@@ -13,6 +13,12 @@ implementations that account for them.
   a function with 50,000 `const` declarations takes about 5 seconds to compile in a
   debug build (`crates/thinpack-rt/tests/packed.rs` keeps the fixture with a relaxed
   startup limit).
+- Upstream QuickJS has `Atomics.wait`/`notify` but no `Atomics.waitAsync`. The runtime
+  bootstrap supplies a polling compatibility implementation with Node's result shape
+  (`not-equal`/`timed-out`/`{ async: true, value: Promise }`) and unrefed timers; a
+  cross-thread wake is observed as a shared-memory value change, so `Atomics.notify`
+  without changing the watched value is not observed
+  (`crates/thinpack-engine-rquickjs/src/bootstrap.js`).
 
 ## TypeScript
 

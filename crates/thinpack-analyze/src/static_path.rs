@@ -483,6 +483,96 @@ pub(crate) fn relative_url_path(arguments: &[Argument<'_>], base: &Path) -> Opti
     relative_path(target, base)
 }
 
+/// The path a module-relative `new URL(<expression>)` names when the URL is built
+/// from `import.meta.url`, `path.dirname`/`path.extname` and static bindings.
+///
+/// This covers worker entries such as npkill's `getWorkerPath()` that wrap the
+/// module URL in a template. Callers must already have proven `URL` and
+/// `import.meta.url` stable.
+pub(crate) fn evaluate_module_url<'a>(
+    expression: &'a Expression<'a>,
+    module: &Path,
+    semantic: &Semantic<'a>,
+    importer_url_stable: bool,
+) -> Option<PathBuf> {
+    let Expression::NewExpression(url) = expression.without_parentheses() else {
+        return None;
+    };
+    if !importer_url_stable || !require::is_url_constructor(&url.callee, semantic) {
+        return None;
+    }
+    let [argument] = url.arguments.as_slice() else {
+        return None;
+    };
+    let argument = argument.as_expression()?;
+    let text = module_url_string(argument, module, semantic, &mut BTreeSet::new())?;
+    let path = PathBuf::from(text);
+    path.has_root().then(|| normalize(&path))
+}
+
+fn module_url_string<'a>(
+    expression: &'a Expression<'a>,
+    module: &Path,
+    semantic: &Semantic<'a>,
+    visiting: &mut BTreeSet<SymbolId>,
+) -> Option<String> {
+    match expression.without_parentheses() {
+        Expression::StringLiteral(literal) => Some(literal.value.as_str()?.to_owned()),
+        Expression::TemplateLiteral(template) => {
+            let mut value = String::new();
+            for (index, quasi) in template.quasis.iter().enumerate() {
+                value.push_str(quasi.value.cooked?.as_str()?);
+                if let Some(expression) = template.expressions.get(index) {
+                    value.push_str(&module_url_string(expression, module, semantic, visiting)?);
+                }
+            }
+            Some(value)
+        }
+        Expression::Identifier(identifier) => {
+            let symbol = require::referenced_symbol(identifier, semantic.scoping())?;
+            if !visiting.insert(symbol) {
+                return None;
+            }
+            let value = require::initializer(symbol, semantic)
+                .and_then(|init| module_url_string(init, module, semantic, visiting));
+            visiting.remove(&symbol);
+            value
+        }
+        Expression::StaticMemberExpression(_) if require::is_import_meta_url(expression) => {
+            Some(module.to_string_lossy().into_owned())
+        }
+        Expression::CallExpression(call) => {
+            if call.arguments.len() != 1 {
+                return None;
+            }
+            let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+                return None;
+            };
+            let name = callee.name.as_str();
+            if !matches!(name, "dirname" | "extname")
+                || !require::named_import(&call.callee, semantic, name, &["node:path", "path"])
+            {
+                return None;
+            }
+            let argument = call.arguments.first()?.as_expression()?;
+            let text = module_url_string(argument, module, semantic, visiting)?;
+            let path = Path::new(&text);
+            match name {
+                "dirname" => path
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned()),
+                "extname" => Some(
+                    path.extension()
+                        .map(|extension| format!(".{}", extension.to_string_lossy()))
+                        .unwrap_or_default(),
+                ),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The path a relative URL path names from the directory at `base`.
 ///
 /// An absolute URL, an encoded segment, a query, a fragment, or whitespace the

@@ -217,13 +217,22 @@ wrappers that store the script in an options object: pnpm 10.34.9 builds
 `path().resolve(__dirname, './threadChild.js')` follows the same rule. A capability that
 merely pulls `worker_threads` into the closure, such as the `fetch` bundle, does not arm it.
 
-A worker script selected by runtime state, or built from a path the analyzer cannot
-evaluate, can leave no static edge to follow; packing then emits no warning about it. Add it
-with `--include`; the file lands at the `/app` path the worker opens.
+A zero-argument same-file class method called as `new Worker(this.getWorkerPath())` is
+followed when its return expression is `new URL` over a template built from
+`import.meta.url`, `path.dirname`/`path.extname`, and stable literal bindings (npkill's
+worker script). A worker script selected by runtime state, or built from a path the
+analyzer cannot evaluate, can leave no static edge to follow; packing then emits no
+warning about it. Add it with `--include`; the file lands at the `/app` path the worker
+opens.
 
 A dependency's `package.json` loaded through `require` is metadata: a missing file is a
 warning, because version checks and feature detection own the failure. The app's own relative
-manifests stay required.
+manifests stay required. A missing dependency loaded only inside a conditional branch
+(`if`, `?:`, `&&`, `||`, `??`) is likewise a warning: Node only fails if that branch runs,
+and a package such as `union` can statically name an optional plugin in an inactive
+`if (options.spdy)` branch. A dependency reached outside a conditional branch still fails
+the pack unless it is guarded by `try`, declared under `optionalDependencies`, or excluded
+with `--allow-missing`.
 
 The optionality of a guarded `require`/`import()` or an `optionalDependencies` entry extends
 through the static dependencies it reaches: a missing module there becomes a warning, and the

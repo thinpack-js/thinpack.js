@@ -10,6 +10,7 @@
   const TypeErrorCtor = TypeError, Uint8ArrayCtor = Uint8Array;
   const PromiseCtor = Promise;
   const objectDefineProperty = Object.defineProperty;
+  const objectToString = Object.prototype.toString;
   const arrayBufferIsView = ArrayBuffer.isView;
   const numberIsFinite = Number.isFinite, mathFloor = Math.floor;
   const errorAdditionalPropertyKeysSymbol =
@@ -290,6 +291,74 @@
   globalThis.clearTimeout = globalThis.clearInterval =
     (handle) => clearTimerHandle(handle, false);
   globalThis.clearImmediate = (handle) => clearTimerHandle(handle, true);
+
+  // QuickJS implements the blocking Atomics.wait but not the asynchronous
+  // Atomics.waitAsync. Node (V8's Atomics builtins) returns an immediate
+  // not-equal/timed-out result or { async: true, value: Promise }, and that
+  // promise does not ref the event loop. Poll shared memory so a value change
+  // from another QuickJS worker thread resolves it, and unref both timers.
+  if (typeof Atomics.waitAsync !== "function") {
+    const atomicsLoad = Atomics.load;
+    const waitAsync = function waitAsync(typedArray, index, value, timeout = Infinity) {
+      if (typedArray === null || typedArray === undefined ||
+          !(typedArray.buffer instanceof SharedArrayBuffer)) {
+        throw new TypeError(`${objectToString.call(typedArray)} is not a shared typed array`);
+      }
+      const tag = objectToString.call(typedArray);
+      const current = atomicsLoad(typedArray, index);
+      let expected;
+      if (tag === "[object BigInt64Array]") {
+        expected = BigInt.asIntN(64, value);
+      } else if (tag === "[object BigUint64Array]") {
+        expected = BigInt.asUintN(64, value);
+      } else if (tag === "[object Int8Array]") {
+        expected = (value << 24) >> 24;
+      } else if (tag === "[object Uint8Array]" || tag === "[object Uint8ClampedArray]") {
+        expected = value & 255;
+      } else if (tag === "[object Int16Array]") {
+        expected = (value << 16) >> 16;
+      } else if (tag === "[object Uint16Array]") {
+        expected = value & 65535;
+      } else if (tag === "[object Int32Array]") {
+        expected = value | 0;
+      } else {
+        expected = value >>> 0;
+      }
+      if (current !== expected) return { async: false, value: "not-equal" };
+      let delay = timeout === undefined ? Infinity : Number(timeout);
+      if (Number.isNaN(delay)) delay = Infinity;
+      if (delay <= 0) return { async: false, value: "timed-out" };
+      return {
+        async: true,
+        value: new PromiseCtor((resolve) => {
+          let settled = false;
+          let timer = null;
+          let poll = null;
+          const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) clearTimeout(timer);
+            if (poll !== null) clearInterval(poll);
+            resolve(result);
+          };
+          poll = setInterval(() => {
+            if (atomicsLoad(typedArray, index) !== expected) finish("ok");
+          }, 1);
+          poll.unref();
+          if (Number.isFinite(delay)) {
+            timer = setTimeout(() => finish("timed-out"), delay);
+            timer.unref();
+          }
+        }),
+      };
+    };
+    Object.defineProperty(Atomics, "waitAsync", {
+      value: waitAsync,
+      writable: true,
+      configurable: true,
+    });
+  }
+
   hidden(globalThis, "__thinpack", thinpack);
 
 
