@@ -3822,12 +3822,26 @@ fn run_process_argv_test(binary: &Path, directory: &Path) -> super::Outcome {
     super::Outcome::Passed
 }
 
+fn cache_stamps(directory: &Path) -> io::Result<Vec<(PathBuf, std::time::SystemTime)>> {
+    let mut stamps = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        if metadata.is_file() && metadata.len() > 0 {
+            stamps.push((entry.path(), metadata.modified()?));
+        }
+    }
+    stamps.sort();
+    Ok(stamps)
+}
+
 fn run_bytecode_cache_test(binary: &Path, directory: &Path) -> super::Outcome {
     let cache_directory = directory.join("bytecode-cache");
     if let Err(error) = fs::create_dir(&cache_directory) {
         return super::Outcome::Failed(format!("cannot create bytecode cache directory: {error}"));
     }
 
+    let mut first_run = Vec::new();
     for run in 1..=2 {
         let mut command = Command::new(binary);
         command
@@ -3839,27 +3853,35 @@ fn run_bytecode_cache_test(binary: &Path, directory: &Path) -> super::Outcome {
         {
             return super::Outcome::Failed(format!("packed run {run} failed:\n{report}"));
         }
+        if run == 1 {
+            // A cache hit must leave the files from the first run untouched;
+            // rewriting them on every run defeats the cache.
+            thread::sleep(Duration::from_millis(20));
+            first_run = match cache_stamps(&cache_directory) {
+                Ok(stamps) if !stamps.is_empty() => stamps,
+                Ok(_) => {
+                    return super::Outcome::Failed(
+                        "THINPACK_BC_CACHE_DIR had no non-empty cache files after the first packed run"
+                            .to_owned(),
+                    );
+                }
+                Err(error) => {
+                    return super::Outcome::Failed(format!(
+                        "cannot read bytecode cache directory: {error}"
+                    ));
+                }
+            };
+        }
     }
 
-    let entries = match fs::read_dir(&cache_directory) {
-        Ok(entries) => entries,
+    match cache_stamps(&cache_directory) {
+        Ok(second_run) if second_run == first_run => super::Outcome::Passed,
+        Ok(_) => super::Outcome::Failed(
+            "bytecode cache files were rewritten on the second run instead of read".to_owned(),
+        ),
         Err(error) => {
-            return super::Outcome::Failed(format!(
-                "cannot read bytecode cache directory: {error}"
-            ));
+            super::Outcome::Failed(format!("cannot read bytecode cache directory: {error}"))
         }
-    };
-    let populated = entries.filter_map(Result::ok).any(|entry| {
-        entry
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-    });
-    if populated {
-        super::Outcome::Passed
-    } else {
-        super::Outcome::Failed(
-            "THINPACK_BC_CACHE_DIR had no non-empty cache files after two packed runs".to_owned(),
-        )
     }
 }
 

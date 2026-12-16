@@ -314,7 +314,7 @@ fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
         let _ = ctx.catch();
         return None;
     }
-    if tag != qjs::JS_TAG_OBJECT {
+    if tag != qjs::JS_TAG_FUNCTION_BYTECODE {
         // SAFETY: the value is owned and not an exception; release it before falling
         // back to compiling the source.
         unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
