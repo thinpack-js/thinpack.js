@@ -5,9 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use thinpack_caps::Module;
-#[cfg(unix)]
-use thinpack_link::Platform;
-use thinpack_link::{KitManifest, Linker, Target};
+use thinpack_link::{KitManifest, Linker, Platform, Target};
 use thinpack_pack::{Backend, TEMPLATE_API};
 
 use crate::templates::{

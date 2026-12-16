@@ -29,9 +29,12 @@
   const sharedPorts = new Map();
 
   cluster.setupPrimary = function setupPrimary(options) {
+    const packed = globalThis.__thinpack.core.ops.op_loader_is_packed?.() === true;
     const settings = {
       args: process.argv.slice(2),
-      exec: process.argv[1],
+      // A packed executable is already the script carrier; spawning it with the
+      // virtual entry path as an argument would shift the worker's user args.
+      exec: packed ? process.execPath : process.argv[1],
       execArgv: [],
       silent: false,
       ...cluster.settings,

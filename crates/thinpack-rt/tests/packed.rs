@@ -2503,6 +2503,7 @@ assert.equal(typeof __thinpack.core, 'object');
 assert.equal(typeof __thinpack.core.ops, 'object');
 assert.equal(__thinpack.core.ops.op_loader_is_packed(), true);
 assert.ok(Array.isArray(process.argv));
+assert.equal(process.argv[1], '/app/main.js');
 if (process.argv.length === 2) {
   assert.deepEqual(process.argv.slice(2), []);
 } else {

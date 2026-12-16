@@ -83,16 +83,11 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         thinpack_core::install_wasm_library(library.into_owned());
     }
 
-    let executable = std::env::args_os()
-        .next()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
     let (input, invocation) = fork_entry.map_or_else(
         || {
             (
                 Main::File(PathBuf::from(&pack.manifest.entry)),
-                Invocation::new(executable),
+                Invocation::new(pack.manifest.entry.clone()),
             )
         },
         |entry| {

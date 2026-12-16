@@ -467,8 +467,9 @@ for adding a module.
   path a symlink names, so `__dirname`, `require.resolve` and a linked package's own dependency
   lookup see the link location rather than the real path. Run Node with `--preserve-symlinks`
   when comparing a pnpm/workspace layout.
-- The artifact's `process.argv` is `[execPath, invoked path, ...args]` (same shape as Node
-  SEA); every argument goes to the app.
+- The artifact's `process.argv` is `[execPath, entryPath, ...args]`, where `entryPath` is
+  the payload entry (`/app/...`) or the resolved module path of a forked child, matching
+  Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the app.
 - `require.extensions` handlers are invoked for required files (a custom handler replaces the
   default compile/parse path); `require.main` and `require.cache` are available. See
   [Compatibility gaps](gaps.md) for the recorded gaps.
