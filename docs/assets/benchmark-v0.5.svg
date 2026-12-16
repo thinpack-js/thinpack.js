@@ -51,8 +51,8 @@
   <rect x="194.0" y="300.0" width="710.2" height="6.5" rx="2.5" fill="#94a3b8"/>
   <text x="910.2" y="306.2" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="500" text-anchor="start">147.2</text>
   <text x="36.0" y="338.0" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" text-anchor="start">prettier 3.10</text>
-  <rect x="194.0" y="320.0" width="23.3" height="6.5" rx="2.5" fill="#10b981"/>
-  <text x="223.3" y="326.2" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" text-anchor="start">4.84</text>
+  <rect x="194.0" y="320.0" width="23.4" height="6.5" rx="2.5" fill="#10b981"/>
+  <text x="223.4" y="326.2" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" text-anchor="start">4.84</text>
   <rect x="194.0" y="330.0" width="530.9" height="6.5" rx="2.5" fill="#f59e0b"/>
   <text x="730.9" y="336.2" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="500" text-anchor="start">110.0</text>
   <rect x="194.0" y="340.0" width="692.4" height="6.5" rx="2.5" fill="#94a3b8"/>
@@ -79,17 +79,17 @@
   <text x="54.0" y="546.0" fill="#f8fafc" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" text-anchor="start">Startup time</text>
   <text x="54.0" y="565.0" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="400" text-anchor="start">hello fixture · milliseconds</text>
   <text x="54.0" y="599.0" fill="#34d399" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="600" text-anchor="start">Thinpack</text>
-  <rect x="130.0" y="586.0" width="64.8" height="16.0" rx="4" fill="#10b981"/>
-  <text x="202.8" y="598.5" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="start">6.25 ms</text>
+  <rect x="130.0" y="586.0" width="62.4" height="16.0" rx="4" fill="#10b981"/>
+  <text x="200.4" y="598.5" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="start">6.02 ms</text>
   <text x="54.0" y="635.0" fill="#fbbf24" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="500" text-anchor="start">Bun</text>
-  <rect x="130.0" y="622.0" width="28.6" height="16.0" rx="4" fill="#f59e0b"/>
-  <text x="166.6" y="634.5" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">2.76 ms</text>
+  <rect x="130.0" y="622.0" width="31.9" height="16.0" rx="4" fill="#f59e0b"/>
+  <text x="169.9" y="634.5" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">3.07 ms</text>
   <text x="54.0" y="671.0" fill="#cbd5e1" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="500" text-anchor="start">Node.js</text>
-  <rect x="130.0" y="658.0" width="153.4" height="16.0" rx="4" fill="#94a3b8"/>
-  <text x="291.4" y="670.5" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">14.78 ms</text>
+  <rect x="130.0" y="658.0" width="166.1" height="16.0" rx="4" fill="#94a3b8"/>
+  <text x="304.1" y="670.5" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">16.01 ms</text>
   <rect x="52.0" y="698.0" width="298.0" height="31.0" rx="8" fill="#064e3b" stroke="#10b981" stroke-opacity="0.45"/>
-  <text x="68.0" y="718.0" fill="#a7f3d0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12.5" font-weight="700" text-anchor="start">2.4× faster than Node.js</text>
-  <text x="54.0" y="743.0" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="400" text-anchor="start">Bun is 2.3× faster than Thinpack.</text>
+  <text x="68.0" y="718.0" fill="#a7f3d0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12.5" font-weight="700" text-anchor="start">2.7× faster than Node.js</text>
+  <text x="54.0" y="743.0" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="400" text-anchor="start">Bun is 2.0× faster than Thinpack.</text>
   <rect x="395.0" y="518.0" width="330.0" height="236.0" rx="12" fill="#111c33" stroke="#1e293b" stroke-width="1"/>
   <text x="413.0" y="546.0" fill="#f8fafc" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" text-anchor="start">Peak resident memory</text>
   <text x="413.0" y="565.0" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="400" text-anchor="start">median across 15 workloads · MiB</text>
@@ -97,11 +97,11 @@
   <rect x="489.0" y="586.0" width="24.3" height="16.0" rx="4" fill="#10b981"/>
   <text x="521.3" y="598.5" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="start">8.8 MiB</text>
   <text x="413.0" y="635.0" fill="#fbbf24" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="500" text-anchor="start">Bun</text>
-  <rect x="489.0" y="622.0" width="72.8" height="16.0" rx="4" fill="#f59e0b"/>
-  <text x="569.8" y="634.5" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">26.3 MiB</text>
+  <rect x="489.0" y="622.0" width="73.0" height="16.0" rx="4" fill="#f59e0b"/>
+  <text x="570.0" y="634.5" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">26.4 MiB</text>
   <text x="413.0" y="671.0" fill="#cbd5e1" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="500" text-anchor="start">Node.js</text>
-  <rect x="489.0" y="658.0" width="144.8" height="16.0" rx="4" fill="#94a3b8"/>
-  <text x="641.8" y="670.5" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">52.3 MiB</text>
+  <rect x="489.0" y="658.0" width="145.2" height="16.0" rx="4" fill="#94a3b8"/>
+  <text x="642.2" y="670.5" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">52.5 MiB</text>
   <rect x="411.0" y="698.0" width="298.0" height="31.0" rx="8" fill="#064e3b" stroke="#10b981" stroke-opacity="0.45"/>
   <text x="427.0" y="718.0" fill="#a7f3d0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12.5" font-weight="700" text-anchor="start">6.0× less than Node.js</text>
   <text x="413.0" y="743.0" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="400" text-anchor="start">3.0× less than Bun on the same workloads.</text>
@@ -109,16 +109,16 @@
   <text x="772.0" y="546.0" fill="#f8fafc" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" text-anchor="start">Workload wall time</text>
   <text x="772.0" y="565.0" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="400" text-anchor="start">15-workload geomean · relative to Node.js</text>
   <text x="772.0" y="599.0" fill="#34d399" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="600" text-anchor="start">Thinpack</text>
-  <rect x="848.0" y="586.0" width="143.7" height="16.0" rx="4" fill="#10b981"/>
-  <text x="999.7" y="598.5" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="start">1.04×</text>
+  <rect x="848.0" y="586.0" width="140.3" height="16.0" rx="4" fill="#10b981"/>
+  <text x="996.3" y="598.5" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="start">1.01×</text>
   <text x="772.0" y="635.0" fill="#fbbf24" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="500" text-anchor="start">Bun</text>
-  <rect x="848.0" y="622.0" width="59.7" height="16.0" rx="4" fill="#f59e0b"/>
-  <text x="915.7" y="634.5" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">0.43×</text>
+  <rect x="848.0" y="622.0" width="57.4" height="16.0" rx="4" fill="#f59e0b"/>
+  <text x="913.4" y="634.5" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">0.41×</text>
   <text x="772.0" y="671.0" fill="#cbd5e1" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="500" text-anchor="start">Node.js</text>
   <rect x="848.0" y="658.0" width="138.3" height="16.0" rx="4" fill="#94a3b8"/>
   <text x="994.3" y="670.5" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" text-anchor="start">1.00×</text>
   <rect x="770.0" y="698.0" width="298.0" height="31.0" rx="8" fill="#064e3b" stroke="#10b981" stroke-opacity="0.45"/>
-  <text x="786.0" y="718.0" fill="#a7f3d0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12.5" font-weight="700" text-anchor="start">1.04× Node.js overall</text>
+  <text x="786.0" y="718.0" fill="#a7f3d0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12.5" font-weight="700" text-anchor="start">1.01× Node.js overall</text>
   <text x="772.0" y="743.0" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="400" text-anchor="start">Bun is 2.4× faster overall on the full suite.</text>
   <line x1="36.0" y1="779.0" x2="1084.0" y2="779.0" stroke="#1e293b" stroke-width="1" opacity="1"/>
   <text x="36.0" y="802.0" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="500" text-anchor="start">Sources: tests/apps (7 pinned apps), tests/benchmarks/run.py --bun (15 workloads), docs/benchmarks.md · Intel i5-13600KF</text>

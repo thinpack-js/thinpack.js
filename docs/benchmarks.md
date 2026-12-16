@@ -49,7 +49,7 @@ lower is better.
 | `pi-coding-agent@1.8.0` | 10.28 (6.95) | 115.90 (51.41) | 158.32 (47.57) |
 
 Thinpack artifacts were produced by `cargo xtask apps --dist <unpacked-release>` from the
-same fixtures; the packed hello executable is 2,306,705 bytes. The other two tools need
+same fixtures; the packed hello executable is 2,306,865 bytes. The other two tools need
 small entry adaptations to produce comparable single-file artifacts: `tsc` and `terser`
 have extensionless `bin` files copied to `.js` for Bun and esbuild, `prettier` needs a
 wrapper that imports `internal/legacy-cli.mjs` for Bun, and `eslint` uses `--external jiti`
@@ -72,30 +72,30 @@ the machine above.
 
 | Workload | Node.js wall ms | Bun wall ms | Thinpack wall ms | Node.js RSS MiB | Bun RSS MiB | Thinpack RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| startup | 14.78 | 2.76 | 6.25 | 46.2 | 15.5 | 6.9 |
-| cjs-load | 22.43 | 8.22 | 8.29 | 49.7 | 19.9 | 6.9 |
-| esm-load | 22.61 | 5.99 | 7.20 | 50.2 | 22.9 | 7.0 |
-| require-cache | 29.62 | 53.02 | 40.46 | 57.2 | 37.8 | 6.8 |
-| fs | 17.64 | 5.30 | 18.99 | 48.5 | 20.5 | 8.8 |
-| buffer | 24.61 | 8.05 | 21.92 | 67.2 | 39.0 | 8.0 |
-| json | 23.46 | 7.61 | 39.40 | 49.3 | 23.6 | 6.9 |
-| compression | 24.98 | 12.04 | 26.24 | 54.6 | 31.0 | 8.8 |
-| crypto | 19.60 | 8.30 | 25.50 | 49.8 | 24.0 | 14.9 |
-| async | 20.69 | 5.36 | 9.28 | 51.3 | 23.3 | 6.8 |
-| worker | 26.92 | 15.94 | 24.46 | 56.8 | 35.6 | 8.9 |
-| http | 32.04 | 26.60 | 34.78 | 54.1 | 37.1 | 9.7 |
-| bun-hkdf | 24.74 | 8.77 | 25.47 | 52.3 | 26.3 | 9.3 |
-| bun-response-stream | 43.20 | 15.70 | 148.44 | 79.4 | 46.0 | 19.7 |
-| tsc | 437.50 | 420.94 | 3,320.40 | 217.2 | 284.3 | 196.9 |
+| startup | 16.01 | 3.07 | 6.02 | 46.2 | 15.5 | 6.7 |
+| cjs-load | 21.55 | 6.43 | 8.75 | 49.7 | 19.9 | 7.0 |
+| esm-load | 23.69 | 4.44 | 6.97 | 50.4 | 22.9 | 7.0 |
+| require-cache | 27.97 | 51.60 | 39.44 | 56.9 | 37.6 | 6.9 |
+| fs | 16.99 | 5.38 | 18.46 | 48.6 | 20.8 | 8.8 |
+| buffer | 24.83 | 8.60 | 21.39 | 67.0 | 39.1 | 7.9 |
+| json | 26.00 | 7.67 | 39.95 | 49.3 | 23.6 | 6.8 |
+| compression | 24.69 | 11.69 | 26.26 | 54.7 | 31.1 | 8.8 |
+| crypto | 17.98 | 8.66 | 24.27 | 49.8 | 24.1 | 14.8 |
+| async | 21.03 | 4.87 | 9.21 | 51.4 | 23.3 | 6.8 |
+| worker | 29.22 | 16.17 | 25.63 | 56.9 | 35.4 | 8.9 |
+| http | 33.39 | 25.96 | 34.01 | 53.9 | 37.3 | 9.7 |
+| bun-hkdf | 25.81 | 9.32 | 23.96 | 52.5 | 26.4 | 9.4 |
+| bun-response-stream | 42.64 | 15.55 | 148.64 | 79.7 | 45.9 | 19.7 |
+| tsc | 444.42 | 429.66 | 3335.09 | 219.4 | 289.1 | 196.7 |
 
-- Across all 15 workloads, Thinpack's geometric-mean wall time is **1.04× Node.js** and
-  **2.41× Bun** (Bun is 0.43× Node.js). Thinpack is faster than Node.js for process
+- Across all 15 workloads, Thinpack's geometric-mean wall time is **1.01× Node.js** and
+  **2.45× Bun** (Bun is 0.41× Node.js). Thinpack is faster than Node.js for process
   startup, CJS/ESM loading and async turns, and slower on JSON, Buffer, crypto, stream
-  and TypeScript work; `tsc` takes 3.32 s versus 0.44 s for Node.js and 0.42 s for Bun.
-- Thinpack's median peak RSS is **8.77 MiB** versus **52.34 MiB** for Node.js and
-  **26.32 MiB** for Bun across the suite: 6.0× lower than Node.js and 3.0× lower than Bun.
-- Startup of the hello fixture is **6.25 ms** for Thinpack versus 14.78 ms for Node.js
-  (2.4× faster) and 2.76 ms for Bun.
+  and TypeScript work; `tsc` takes 3.34 s versus 0.44 s for Node.js and 0.43 s for Bun.
+- Thinpack's median peak RSS is **8.80 MiB** versus **52.48 MiB** for Node.js and
+  **26.40 MiB** for Bun across the suite: 6.0× lower than Node.js and 3.0× lower than Bun.
+- Startup of the hello fixture is **6.02 ms** for Thinpack versus 16.01 ms for Node.js
+  (2.7× faster) and 3.07 ms for Bun.
 - Reproduce the three-way run with:
 
 ```sh
