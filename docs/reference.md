@@ -113,7 +113,10 @@ loaded by their imports. Tests, docs, TypeScript declarations, and source maps a
 this fallback. Dependencies reached only through fallback files are optional, so a dead file in a
 third-party package warns instead of failing the pack. A computed load that may name another
 package keeps its warning. `--include` remains available for app-owned files and assets and for
-adding files the analyzer cannot see.
+adding files the analyzer cannot see. Every loaded dependency package also carries its root
+`package.json`, so packages that locate their own manifest at run time work without `--include`.
+An optional module that cannot be parsed stays in the payload as raw data with a warning; if a
+required edge later reaches it, the parse error still fails the pack.
 
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other

@@ -1385,6 +1385,53 @@ fn a_specifier_read_from_a_plain_object_is_followed() {
 }
 
 #[test]
+fn an_optional_unparseable_module_stays_raw_with_a_warning() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "try { require('./bad.js'); } catch {}\n"),
+        ("/app/bad.js", "const = broken;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let bad = PathBuf::from("/app/bad.js");
+    assert!(analysis.files.contains(&bad), "{analysis:?}");
+    assert!(!analysis.required.contains(&bad), "{analysis:?}");
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning
+                    .message
+                    .contains("optional module could not be analyzed")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
+#[test]
+fn a_loaded_dependency_package_carries_its_root_manifest() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"name":"fixture","type":"module"}"#),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","version":"1.2.3","type":"module"}"#,
+        ),
+        (
+            "/app/node_modules/widget/dist/bin.mjs",
+            "import fs from 'node:fs';\nconsole.log(JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);\n",
+        ),
+        (
+            "/app/node_modules/widget/dist/package.json",
+            r#"{"type":"module"}"#,
+        ),
+    ]);
+    let entry = PathBuf::from("/app/node_modules/widget/dist/bin.mjs");
+    let analysis = analyze(&entry, &fs).unwrap();
+    let manifest = PathBuf::from("/app/node_modules/widget/package.json");
+    assert!(analysis.files.contains(&entry));
+    assert!(analysis.manifests.contains(&manifest), "{analysis:?}");
+    assert!(analysis.contents.contains_key(&manifest), "{analysis:?}");
+}
+
+#[test]
 fn a_dynamic_call_keeps_the_parameter_diagnostic() {
     let fs = MemoryFs::new(&[(
         "/app/main.cjs",

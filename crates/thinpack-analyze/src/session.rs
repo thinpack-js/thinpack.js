@@ -17,6 +17,29 @@ use crate::{
     StaticDirPolicy, Usage, WalkOutput, Warning, record_static_dir,
 };
 
+/// The root `package.json` of the dependency package containing `path`, when
+/// `path` lives under `node_modules`. The resolver reads manifests for bare
+/// package resolution, but a package entered through a direct bin/subpath path
+/// can still probe its own `package.json` at run time.
+fn installed_package_manifest(path: &Path) -> Option<PathBuf> {
+    if !thinpack_resolve::is_under_node_modules(path) {
+        return None;
+    }
+    let components: Vec<_> = path.components().collect();
+    let node_modules = components
+        .iter()
+        .rposition(|component| component.as_os_str() == "node_modules")?;
+    let start = node_modules + 1;
+    let first = components.get(start)?.as_os_str().to_string_lossy();
+    let width = if first.starts_with('@') { 2 } else { 1 };
+    let end = start + width;
+    if components.len() <= end {
+        return None;
+    }
+    let root: PathBuf = components[..end].iter().collect();
+    Some(root.join("package.json"))
+}
+
 pub(crate) struct NoStaticDirs;
 
 impl StaticDirPolicy for NoStaticDirs {
@@ -72,6 +95,9 @@ pub(crate) struct AnalysisSession<'a, P: StaticDirPolicy> {
     /// Parsed modules first reached through an optional edge. A later required
     /// edge promotes the module from this cache instead of reading it again.
     optional_modules: FxHashMap<PathBuf, OptionalModule>,
+    /// Optional modules that could not be parsed. They stay in the payload as
+    /// raw bytes; a later required edge promotes the original error.
+    optional_unparsed: FxHashMap<PathBuf, Error>,
     /// Cached `optionalDependencies` lists per module directory.
     optional_dependencies: FxHashMap<PathBuf, Rc<[String]>>,
     builtins: BTreeMap<String, BTreeSet<PathBuf>>,
@@ -119,6 +145,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             static_dirs: BTreeMap::new(),
             skipped: FxHashSet::default(),
             optional_modules: FxHashMap::default(),
+            optional_unparsed: FxHashMap::default(),
             optional_dependencies: FxHashMap::default(),
             builtins: BTreeMap::new(),
             formats: BTreeMap::new(),
@@ -178,8 +205,20 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         );
         warnings.sort();
         warnings.dedup();
-        let manifests = self.resolver.manifests();
+        let mut manifests = self.resolver.manifests();
         let mut contents = self.resolver.into_manifest_contents();
+        for path in files.iter().chain(&data_files) {
+            let Some(manifest) = installed_package_manifest(path) else {
+                continue;
+            };
+            if manifests.contains(&manifest) {
+                continue;
+            }
+            if let Ok(bytes) = self.fs.read(&manifest) {
+                manifests.insert(manifest.clone());
+                contents.insert(manifest, bytes);
+            }
+        }
         let mut stripped = BTreeMap::new();
         for (path, source) in self.modules.into_sources() {
             match Arc::unwrap_or_clone(source) {
@@ -264,6 +303,9 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             Some(Reach::Optional) if reach == Reach::Required => {
                 self.visited.insert(path.clone(), Reach::Required);
                 self.required.insert(path.clone());
+                if let Some(error) = self.optional_unparsed.remove(&path) {
+                    return Err(error);
+                }
                 let Some(module) = self.optional_modules.remove(&path) else {
                     return Ok(());
                 };
@@ -282,7 +324,22 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             return Ok(());
         }
 
-        let FileOutcome { parsed, output } = outcomes.remove(&path).expect("prepared module")?;
+        let outcome = outcomes.remove(&path).expect("prepared module");
+        let FileOutcome { parsed, output } = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) if reach == Reach::Optional => {
+                self.output.warnings.push(Warning {
+                    message: format!(
+                        "{}: optional module could not be analyzed ({error}); packed as data",
+                        path.display()
+                    ),
+                    strict: false,
+                });
+                self.optional_unparsed.insert(path, error);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         self.output.warnings.extend(output.warnings);
         self.output.data_files.extend(output.data_files);
         let warnings = self.output.warnings.len();
