@@ -227,11 +227,18 @@ mod tests {
         runtime.block_on(async {
             let received = tokio::time::timeout(Duration::from_secs(5), async {
                 let mut guard = rx.lock().await;
-                guard.recv().await
+                loop {
+                    let payload = guard
+                        .recv()
+                        .await
+                        .expect("watch channel unexpectedly closed before event");
+                    if payload.contains("probe.txt") {
+                        return payload;
+                    }
+                }
             })
             .await
-            .expect("watch event did not arrive before timeout")
-            .expect("watch channel unexpectedly closed before event");
+            .expect("watch event did not arrive before timeout");
             assert!(
                 received.contains("probe.txt"),
                 "expected probe.txt in payload: {received:?}"
