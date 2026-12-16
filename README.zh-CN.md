@@ -48,7 +48,7 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 
 ## 体积与兼容性
 
-使用 Linux x64 GNU QuickJS 发布包中的链接套件，单行 hello 示例打包后为 **2.20 MiB**（2,306,865 字节），包含运行时。固定版本的 TypeScript 命令行工具（`tsc`）打包后为 **4.55 MiB**。在 Linux x64 基准对比中，Bun 1.4.4 `--compile` 打包同一版本的 `tsc` 后为 **109.6 MiB**，Node.js 26.12.0 SEA 为 **149.7 MiB**。在 15 项工作负载测试中，Thinpack 的中位峰值内存比 Node.js 低约 6 倍，启动速度比 Node.js 快 2.7 倍，整体实际耗时与 Node.js 基本持平（几何平均 1.01 倍）。[基准测试与测量方法（英文）](docs/benchmarks.md)
+使用 Linux x64 GNU QuickJS 发布包中的链接套件，单行 hello 示例打包后为 **2.20 MiB**（2,306,865 字节），包含运行时。固定版本的 TypeScript 命令行工具（`tsc`）打包后为 **4.55 MiB**。在 Linux x64 基准对比中，Bun 1.4.4 `--compile` 打包同一版本的 `tsc` 后为 **109.6 MiB**，Node.js 26.12.0 SEA 为 **149.7 MiB**。在 15 项工作负载测试中，Thinpack 的中位峰值内存比 Node.js 低约 6 倍，启动速度比 Node.js 26 快 2.7 倍；但计算密集型工作负载更慢（`tsc` 耗时 3.34 秒，Node.js 为 0.44 秒；进程内工作几何平均慢 1.35 倍）。[基准测试与测量方法（英文）](docs/benchmarks.md)
 
 Thinpack 支持许多 Node.js API，但不能完全替代 Node.js。它支持从宿主机路径或打包载荷加载 Linux Node-API（N-API）原生扩展；不支持旧版 V8/NAN 扩展，也不会自动发现原生库。额外资源文件或运行时才确定路径的本地导入，可以用 `--include <path>` 加入包内，路径相对于项目根目录。选择包的配置文件（例如 Babel 的 `.babelrc`）也需要一并加入包内；包内副本位于 `/app` 下，而不是当前目录。参见 [Babel 示例（英文）](docs/reference.md#commands)。分发前，请在每个目标平台上验证常用命令。
 

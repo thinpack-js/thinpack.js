@@ -88,14 +88,21 @@ the machine above.
 | bun-response-stream | 42.64 | 15.55 | 148.64 | 79.7 | 45.9 | 19.7 |
 | tsc | 444.42 | 429.66 | 3335.09 | 219.4 | 289.1 | 196.7 |
 
-- Across all 15 workloads, Thinpack's geometric-mean wall time is **1.01× Node.js** and
-  **2.45× Bun** (Bun is 0.41× Node.js). Thinpack is faster than Node.js for process
-  startup, CJS/ESM loading and async turns, and slower on JSON, Buffer, crypto, stream
-  and TypeScript work; `tsc` takes 3.34 s versus 0.44 s for Node.js and 0.43 s for Bun.
+- **Startup is faster, not general compute.** Hello startup is **6.02 ms** for Thinpack
+  versus 16.01 ms for Node.js (2.7× faster) and 3.07 ms for Bun. Thinpack's startup
+  advantage dominates short workloads whose total wall time is only a few milliseconds.
+- **Compute-heavy JavaScript is slower.** `tsc` takes **3.34 s** versus 0.44 s for
+  Node.js and 0.43 s for Bun (7.5× Node.js). Across the 13 workloads that report
+  in-process `work_ms` (excluding process launch), Thinpack's geometric mean is
+  **1.35× Node.js** (median 1.25×) and **2.15× Bun**.
+- **The equal-weight wall-time geomean is startup-dominated.** Thinpack's 15-workload
+  wall geomean is 1.01× Node.js and 2.45× Bun, but summing median wall times gives
+  **3,768 ms** for Thinpack versus **796 ms** for Node.js and **609 ms** for Bun (4.7×
+  Node.js). Do not read the geomean as general JavaScript throughput.
 - Thinpack's median peak RSS is **8.80 MiB** versus **52.48 MiB** for Node.js and
   **26.40 MiB** for Bun across the suite: 6.0× lower than Node.js and 3.0× lower than Bun.
-- Startup of the hello fixture is **6.02 ms** for Thinpack versus 16.01 ms for Node.js
-  (2.7× faster) and 3.07 ms for Bun.
+- For a fair performance picture, pair size and memory with startup latency; expect
+  browser/Node-style JIT workloads to favor Node.js and Bun.
 - Reproduce the three-way run with:
 
 ```sh
@@ -108,7 +115,8 @@ python3 tests/benchmarks/run.py \
 
 The generated `results.json` keeps every sample, runtime hash, and environment field;
 `results.md` is the table above. The rendered comparison graphic is
-[`docs/assets/benchmark-v0.5.svg`](assets/benchmark-v0.5.svg).
+[`docs/assets/benchmark-v0.5.svg`](assets/benchmark-v0.5.svg), and the 1200×630 social
+sharing card is [`docs/assets/social-v0.5.png`](assets/social-v0.5.png).
 
 ## Analyzer fast-path and cold pack measurements
 
