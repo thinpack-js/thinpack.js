@@ -2077,6 +2077,36 @@ console.log('module.parent ok');
         error: None,
     },
     PackedTest {
+        name: "packed::module-require",
+        directory: "module-require",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+assert.equal(typeof module.require, 'function');
+assert.equal(Object.keys(module).includes('require'), false);
+assert.equal(module.require('node:path').basename('/a/b.txt'), 'b.txt');
+assert.equal(module.require('./child.cjs'), 42);
+const childModule = require.cache[require.resolve('./child.cjs')];
+assert.equal(typeof childModule.require, 'function');
+assert.equal(childModule.require('./grandchild.cjs'), 7);
+let missing;
+try { module.require('./missing.cjs'); } catch (error) { missing = error; }
+assert.equal(missing.code, 'MODULE_NOT_FOUND');
+assert.ok(missing.message.includes('Require stack:'));
+assert.ok(missing.message.includes('/app/main.cjs'));
+console.log('module.require ok');
+",
+            ),
+            ("/app/child.cjs", "module.exports = 42;\n"),
+            ("/app/grandchild.cjs", "module.exports = 7;\n"),
+        ],
+        capabilities: &["assert", "path"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::module-compile",
         directory: "module-compile",
         entry: "/app/main.js",

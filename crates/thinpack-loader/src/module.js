@@ -55,6 +55,21 @@
     return failure;
   };
 
+  // CommonJS `module.require` is bound to the module whose record it belongs to.
+  // It shares the module's require stack so failures report the same chain as
+  // the wrapper's `require`; a built-in Module instance keeps its own method.
+  const bindModuleRequire = (module, id, stack) => {
+    if (typeof module.require === "function") return;
+    const moduleStack = stack.concat(id);
+    Object.defineProperty(module, "require", {
+      value: function require(specifier) {
+        return load(specifier, id, moduleStack);
+      },
+      writable: true,
+      configurable: true,
+    });
+  };
+
   // Compiles and runs one CommonJS source in an existing module record. Loading a
   // file and compiling caller-owned source share this half; callers own caching
   // and formats. Source arrives unwrapped; this adds the one wrapper.
@@ -70,6 +85,7 @@
       throw error.isCompileError ? compileFailure(error.thrown, id) : error.thrown;
     }
 
+    bindModuleRequire(module, id, stack);
     // Node runs the wrapper with the initial `module.exports` as `this`, even when
     // the module later replaces `exports`.
     const exports = module.exports;
@@ -154,6 +170,7 @@
       // Node keeps the first requiring module; the entry module has no parent.
       parent: parent === null ? null : cache[parent] ?? null,
     };
+    bindModuleRequire(module, id, stack);
     if (isMain) mainModule = module;
     cache[id] = module;
 
