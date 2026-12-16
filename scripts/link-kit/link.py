@@ -32,6 +32,9 @@ FLAGS = [
     "--as-needed", "--gc-sections", "--icf=safe", "--eh-frame-hdr", "--strip-all",
     "-z", "noexecstack", "-z", "relro", "-z", "now", "-z", "pack-relative-relocs",
     "--lto-O2", "-mllvm", "-enable-merge-functions",
+    # Node-API native addons resolve these entry points from the host executable
+    # when dlopen loads the .node shared library.
+    "--export-dynamic-symbol=napi_*",
 ]
 
 

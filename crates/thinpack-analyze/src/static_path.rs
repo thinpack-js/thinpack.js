@@ -10,9 +10,26 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{Semantic, SymbolId};
 use oxc_span::GetSpan;
-use thinpack_resolve::normalize;
+use thinpack_resolve::{FileSystem, Resolver, normalize};
 
 use crate::require;
+
+/// Resources available while evaluating a static path expression. `EMPTY`
+/// keeps path-only callers free of filesystem and module resolution.
+#[derive(Clone, Copy)]
+pub(crate) struct PathContext<'a> {
+    pub(crate) resolver: Option<&'a Resolver<'a>>,
+    pub(crate) fs: Option<&'a dyn FileSystem>,
+    pub(crate) module: Option<&'a Path>,
+}
+
+impl PathContext<'_> {
+    pub(crate) const EMPTY: Self = Self {
+        resolver: None,
+        fs: None,
+        module: None,
+    };
+}
 
 /// Evaluate a path expression rooted at `__dirname` (`path.join`, `path.resolve`,
 /// `join`, `resolve`, `__dirname + "..."`, or a relative `new URL`). Only literal
@@ -26,6 +43,7 @@ pub(crate) fn evaluate<'a>(
     base: &Path,
     semantic: &Semantic<'a>,
     importer_url_stable: bool,
+    context: PathContext<'_>,
 ) -> Option<PathBuf> {
     evaluate_with_bindings(
         expression,
@@ -33,6 +51,7 @@ pub(crate) fn evaluate<'a>(
         semantic,
         &BTreeMap::new(),
         importer_url_stable,
+        context,
     )
 }
 
@@ -45,6 +64,7 @@ pub(super) fn evaluate_with_member<'a>(
     semantic: &Semantic<'a>,
     property: &str,
     value: &str,
+    context: PathContext<'_>,
 ) -> Option<PathBuf> {
     evaluate_with_bindings_member(
         expression,
@@ -53,6 +73,7 @@ pub(super) fn evaluate_with_member<'a>(
         &BTreeMap::new(),
         Some(Member { property, value }),
         false,
+        context,
     )
 }
 
@@ -65,6 +86,7 @@ pub(crate) fn evaluate_with_bindings<'a>(
     semantic: &Semantic<'a>,
     bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
     importer_url_stable: bool,
+    context: PathContext<'_>,
 ) -> Option<PathBuf> {
     evaluate_with_bindings_member(
         expression,
@@ -73,6 +95,7 @@ pub(crate) fn evaluate_with_bindings<'a>(
         bindings,
         None,
         importer_url_stable,
+        context,
     )
 }
 
@@ -83,6 +106,7 @@ fn evaluate_with_bindings_member<'a>(
     bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
     member: Option<Member<'_>>,
     importer_url_stable: bool,
+    context: PathContext<'_>,
 ) -> Option<PathBuf> {
     let value = path_value(
         expression,
@@ -92,6 +116,7 @@ fn evaluate_with_bindings_member<'a>(
         &mut BTreeSet::new(),
         member,
         importer_url_stable,
+        context,
     )?;
     Some(if value.path.is_absolute() {
         normalize(&value.path)
@@ -108,6 +133,7 @@ pub(super) fn evaluate_rooted<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
+    context: PathContext<'_>,
 ) -> Option<PathBuf> {
     let value = path_value(
         expression,
@@ -117,6 +143,7 @@ pub(super) fn evaluate_rooted<'a>(
         &mut BTreeSet::new(),
         None,
         false,
+        context,
     )?;
     (value.rooted && value.path.has_root()).then(|| normalize(&value.path))
 }
@@ -185,6 +212,7 @@ pub(super) fn module_directory<'a>(
             &mut BTreeSet::new(),
             None,
             false,
+            PathContext::EMPTY,
         )
     };
     let arguments = prefix
@@ -237,6 +265,7 @@ fn binary_directory<'a>(
         &mut BTreeSet::new(),
         None,
         false,
+        PathContext::EMPTY,
     )
     .is_some()
     {
@@ -254,6 +283,7 @@ fn binary_directory<'a>(
         &mut BTreeSet::new(),
         None,
         false,
+        PathContext::EMPTY,
     )?;
     if !value.rooted && !value.path.starts_with(".") {
         return None;
@@ -342,6 +372,10 @@ struct Member<'a> {
 }
 
 /// The path an expression evaluates to, before a relative result is anchored.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "path evaluation threads the AST, bindings and resolver context"
+)]
 fn path_value<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
@@ -350,6 +384,7 @@ fn path_value<'a>(
     resolving: &mut BTreeSet<SymbolId>,
     member: Option<Member<'_>>,
     importer_url_stable: bool,
+    context: PathContext<'_>,
 ) -> Option<Value> {
     match expression.without_parentheses() {
         Expression::Identifier(identifier) if identifier.name == "__dirname" => Some(Value {
@@ -369,6 +404,7 @@ fn path_value<'a>(
                     resolving,
                     member,
                     importer_url_stable,
+                    context,
                 );
             }
             if !resolving.insert(symbol) {
@@ -383,6 +419,7 @@ fn path_value<'a>(
                     resolving,
                     member,
                     importer_url_stable,
+                    context,
                 )
             });
             resolving.remove(&symbol);
@@ -403,6 +440,7 @@ fn path_value<'a>(
                 resolving,
                 member,
                 false,
+                context,
             )?;
             let right = path_value(
                 &binary.right,
@@ -412,6 +450,7 @@ fn path_value<'a>(
                 resolving,
                 member,
                 false,
+                context,
             )?;
             let rooted = left.rooted || (left.path.as_os_str().is_empty() && right.rooted);
             let mut value = left.path.into_os_string();
@@ -443,6 +482,7 @@ fn path_value<'a>(
             resolving,
             member,
             importer_url_stable,
+            context,
         ),
         _ => None,
     }
@@ -602,6 +642,10 @@ fn is_import_meta_dirname(expression: &Expression<'_>) -> bool {
         if member.property.name == "dirname" && matches!(member.object, Expression::ImportMeta(_)))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "path evaluation threads the AST, bindings and resolver context"
+)]
 fn call_value<'a>(
     call: &'a CallExpression<'a>,
     base: &Path,
@@ -610,13 +654,47 @@ fn call_value<'a>(
     resolving: &mut BTreeSet<SymbolId>,
     member: Option<Member<'_>>,
     importer_url_stable: bool,
+    context: PathContext<'_>,
 ) -> Option<Value> {
-    let callee = match call.callee.without_parentheses() {
+    let callee_expression = call.callee.without_parentheses();
+    let callee = match callee_expression {
         Expression::Identifier(identifier) => identifier.name.as_str(),
         Expression::StaticMemberExpression(member) => member.property.name.as_str(),
         _ => return None,
     };
+    if let Expression::StaticMemberExpression(member) = callee_expression
+        && member.property.name == "resolve"
+        && require::is_runtime_require(&member.object, semantic)
+    {
+        let resolver = context.resolver?;
+        let argument = call.arguments.first()?.as_expression()?;
+        let specifier = require::static_string(argument, semantic)?;
+        let importer = base.join("__thinpack_resolve__.js");
+        let path = resolver.resolve_path(&specifier, &importer).ok()?;
+        return Some(Value { path, rooted: true });
+    }
+    if callee == "dirname" {
+        if call.arguments.len() != 1 {
+            return None;
+        }
+        let argument = call.arguments.first()?.as_expression()?;
+        let value = path_value(
+            argument, base, semantic, bindings, resolving, member, false, context,
+        )?;
+        let path = value.path.parent()?.to_path_buf();
+        return Some(Value {
+            path,
+            rooted: value.rooted,
+        });
+    }
     if callee != "join" && callee != "resolve" {
+        if let (Some(fs), Some(resolver), Some(module)) =
+            (context.fs, context.resolver, context.module)
+            && let Some(path) =
+                crate::path_calls::imported_call(module, semantic, fs, resolver, call)
+        {
+            return Some(Value { path, rooted: true });
+        }
         return None;
     }
     let arguments = call
@@ -638,7 +716,7 @@ fn call_value<'a>(
                 });
             }
             path_value(
-                expression, base, semantic, bindings, resolving, member, false,
+                expression, base, semantic, bindings, resolving, member, false, context,
             )
         })
         .collect::<Option<Vec<_>>>()?;
@@ -733,6 +811,7 @@ pub(super) fn unresolved_member_properties<'a>(
                 &mut BTreeSet::new(),
                 None,
                 false,
+                PathContext::EMPTY,
             )
             .is_none()
             {

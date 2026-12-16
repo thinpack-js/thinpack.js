@@ -59,8 +59,12 @@
   // file and compiling caller-owned source share this half; callers own caching
   // and formats. Source arrives unwrapped; this adds the one wrapper.
   const execute = (module, id, url, source, stack) => {
+    const rewritten =
+      source.length > 65536 ? ops.op_transform_large_scope_source(source) : "";
     const code =
-      "(function (exports, require, module, __filename, __dirname) {" + source + "\n})";
+      "(function (exports, require, module, __filename, __dirname) {" +
+      (rewritten || source) +
+      "\n})";
     const [factory, error] = globalThis.__thinpack.core.evalContext(code, url);
     if (error) {
       throw error.isCompileError ? compileFailure(error.thrown, id) : error.thrown;
@@ -154,7 +158,9 @@
     cache[id] = module;
 
     try {
-      const handler = kind === "f" || kind === "j" ? extensionHandler(id) : defaultJs;
+      const handler = kind === "f" || kind === "j" || kind === "n"
+        ? extensionHandler(id)
+        : defaultJs;
       if (handler !== defaultJs && handler !== defaultJson && handler !== defaultNode) {
         // A wrapper only delegates during this call, so release the load however
         // the handler returns.
@@ -164,6 +170,11 @@
         } finally {
           handlerLoads.delete(module);
         }
+      } else if (kind === "n") {
+        module.exports = globalThis.__thinpack.core.loadNativeAddon(
+          id,
+          ops.op_require_source_bytes(url),
+        );
       } else if (kind === "j" || handler === defaultJson) {
         module.exports = JSON.parse(source);
       } else {
@@ -195,13 +206,119 @@
         );
       case "m":
         return requireEsm(id, url, parent);
+      case "n":
+        return evaluate("n", id, url, "", stack, parent, isMain);
       default:
         throw fail("ERR_INTERNAL_LOADER", "unexpected loader reply: " + kind);
     }
   };
 
+  // In a packed payload the native unrs-resolver binding only sees the host
+  // file system, not the virtual `/app` tree. Jest's packed configuration
+  // resolution must continue to work through the runtime's own resolver; an
+  // unpacked runtime loads the real N-API addon above instead.
+  let unrsResolverFallback;
+  const loadUnrsResolverFallback = () => {
+    if (unrsResolverFallback !== undefined) return unrsResolverFallback;
+    const path = load("node:path", "", []);
+    const { createRequire } = load("node:module", "", []);
+    const resolveFrom = (directory, request) => {
+      const base = path.join(directory, "__thinpack_resolve__.js");
+      return createRequire(base).resolve(request);
+    };
+    const resolverOptions = (options) =>
+      options !== null && typeof options === "object" ? options : {};
+    const resolveSync = (options, directory, request) => {
+      const tried = [];
+      const errors = [];
+      const attempt = (base) => {
+        if (tried.includes(base)) return null;
+        tried.push(base);
+        try {
+          return { path: resolveFrom(base, request) };
+        } catch (error) {
+          errors.push(error);
+          return null;
+        }
+      };
+      const direct = attempt(directory);
+      if (direct !== null) return direct;
+      const roots = [];
+      const modules = options.modules ?? options.moduleDirectory;
+      if (Array.isArray(modules)) {
+        for (const entry of modules) {
+          if (typeof entry === "string" && path.isAbsolute(entry)) roots.push(entry);
+        }
+      } else if (typeof modules === "string" && path.isAbsolute(modules)) {
+        roots.push(modules);
+      }
+      if (Array.isArray(options.roots)) {
+        for (const root of options.roots) {
+          if (typeof root === "string") roots.push(root);
+        }
+      }
+      if (Array.isArray(options.paths)) {
+        for (const entry of options.paths) {
+          if (typeof entry === "string") roots.push(entry);
+        }
+      }
+      for (const root of roots) {
+        const result = attempt(root);
+        if (result !== null) return result;
+      }
+      return { error: String(errors.at(-1)?.message ?? errors.at(-1)) };
+    };
+    class ResolverFactory {
+      constructor(options) {
+        this.options = resolverOptions(options);
+      }
+      static default() {
+        return new ResolverFactory();
+      }
+      cloneWithOptions(options) {
+        return new ResolverFactory({ ...this.options, ...resolverOptions(options) });
+      }
+      clearCache() {}
+      sync(directory, request) {
+        return resolveSync(this.options, String(directory), String(request));
+      }
+      async async(directory, request) {
+        return this.sync(directory, request);
+      }
+      resolveFileSync(file, request) {
+        return this.sync(path.dirname(String(file)), request);
+      }
+      async resolveFileAsync(file, request) {
+        return this.resolveFileSync(file, request);
+      }
+      resolveDtsSync(file, request) {
+        return this.sync(path.dirname(String(file)), request);
+      }
+      async resolveDtsAsync(file, request) {
+        return this.resolveDtsSync(file, request);
+      }
+    }
+    unrsResolverFallback = {
+      ResolverFactory,
+      sync: (directory, request) => resolveSync({}, String(directory), String(request)),
+      EnforceExtension: { Auto: 0, Enabled: 1, Disabled: 2 },
+      ModuleType: {
+        Module: "module",
+        CommonJs: "commonjs",
+        Json: "json",
+        Wasm: "wasm",
+        Addon: "addon",
+      },
+      __napiBindingTarget: "native",
+    };
+    return unrsResolverFallback;
+  };
+
   const load = (specifier, parent, stack, isMain = false) => {
     const request = String(specifier);
+    if (request === "unrs-resolver" && ops.op_loader_is_packed()) {
+      return loadUnrsResolverFallback();
+    }
     const builtin = builtinCache.get(request);
     if (builtin !== undefined) {
       const cached = cache[builtin];
@@ -451,7 +568,12 @@
     },
   });
   Object.defineProperty(globalThis, "__thinpack_require_resolved__", {
-    value: (id, url) => loadTarget({ kind: "f", id, url }, null, [], false),
+    value: (id, url) => loadTarget(
+      { kind: id.endsWith(".node") ? "n" : "f", id, url },
+      null,
+      [],
+      false,
+    ),
   });
   Object.defineProperty(globalThis, "__thinpack_require_source__", {
     value: (id, url, source) => {

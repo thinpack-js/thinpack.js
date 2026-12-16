@@ -1,4 +1,5 @@
 mod constants;
+mod path_calls;
 mod payload;
 mod require;
 mod static_path;
@@ -19,9 +20,9 @@ pub use payload::{PayloadFile, PayloadSource, virtual_path};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, BindingPattern, CallExpression, ConditionalExpression, ExportAllDeclaration,
-    ExportFromDeclaration, Expression, FormalParameters, IdentifierReference, IfStatement,
-    ImportDeclaration, ImportExpression, ImportMeta, LogicalExpression, NewExpression,
+    Argument, AssignmentExpression, BindingPattern, CallExpression, ConditionalExpression,
+    ExportAllDeclaration, ExportFromDeclaration, Expression, FormalParameters, IdentifierReference,
+    IfStatement, ImportDeclaration, ImportExpression, ImportMeta, LogicalExpression, NewExpression,
     ObjectProperty, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
     VariableDeclarator,
 };
@@ -70,6 +71,12 @@ impl StaticDir {
 
     fn modules() -> Self {
         Self::extensions(["js", "cjs", "mjs", "ts", "cts", "mts", "tsx"])
+    }
+
+    fn package() -> Self {
+        let mut filter = Self::modules();
+        filter.enumerated = true;
+        filter
     }
 
     fn merge(&mut self, other: &Self) {
@@ -408,6 +415,19 @@ fn is_dependency_metadata(specifier: &str, is_import: bool) -> bool {
         && !Path::new(specifier).is_absolute()
 }
 
+/// A dependency package that requires a bare package its own manifest does not
+/// declare. Node resolves such an import lazily, so the package's code may only
+/// reach it from an optional feature; warn like a conditional dependency instead
+/// of failing the whole pack.
+fn is_undeclared_dependency(specifier: &str, from: &Path, resolver: &Resolver<'_>) -> bool {
+    !specifier.starts_with('.')
+        && !specifier.starts_with('/')
+        && !specifier.starts_with('#')
+        && !specifier.starts_with("node:")
+        && thinpack_resolve::is_under_node_modules(from)
+        && resolver.declared_dependency(from, specifier) == Some(false)
+}
+
 /// Resolves one dependency edge. `None` means an optional, `--allow-missing`, or
 /// resolve-only target is absent: each warns because the app owns the failure. A
 /// resolve-only reference locates a path without loading it, so a missing target
@@ -464,6 +484,20 @@ fn resolve_dependency(
             });
             Ok(None)
         }
+        Err(error)
+            if matches!(error, thinpack_resolve::Error::NotFound)
+                && usage.deferred
+                && is_undeclared_dependency(specifier, from, resolver) =>
+        {
+            warnings.push(Warning {
+                message: format!(
+                    "{}: undeclared dependency `{specifier}` is missing ({error}); the package manifest does not declare it and the app must handle the error if that path runs",
+                    from.display()
+                ),
+                strict: false,
+            });
+            Ok(None)
+        }
         Err(error) if usage.resolve_only && matches!(error, thinpack_resolve::Error::NotFound) => {
             warnings.push(Warning {
                 message: format!(
@@ -484,6 +518,10 @@ fn resolve_dependency(
 
 /// How the module graph uses a specifier.
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent module edge properties"
+)]
 struct Usage {
     /// The app owns a failed lookup: every reference is guarded (a `try` block or
     /// `process.getBuiltinModule`), or the edge is optional by dependency or subtree.
@@ -495,6 +533,10 @@ struct Usage {
     /// during this app's lifetime. A missing target is a runtime error only if that
     /// branch executes, so pack warns instead of failing.
     conditional: bool,
+    /// Every reference sits inside a function body or catch handler rather than at
+    /// module initialization. An undeclared missing dependency is resolved lazily
+    /// there, so it only warns like a conditional dependency.
+    deferred: bool,
 }
 
 impl Usage {
@@ -591,8 +633,9 @@ fn parser_dialect(
     let source_type = match format {
         Format::Esm => source_type.with_module(true),
         Format::CommonJs => source_type.with_commonjs(true),
-        // JSON is data, not a module; `analyze` skips it before parsing.
-        Format::Json => source_type,
+        // JSON and native addons are data, not modules; `analyze` skips them
+        // before parsing.
+        Format::Json | Format::Native => source_type,
     };
     Ok((source_type, Some(format)))
 }
@@ -622,7 +665,7 @@ fn format_mismatch(path: &Path, format: Format) -> Option<String> {
         Format::CommonJs => Some(format!(
             "uses ES module syntax but is loaded as CommonJS; rename it to {esm} or add \"type\": \"module\" to the nearest package.json. The analyzer does not run loader hooks; it uses the source and format on disk"
         )),
-        Format::Json => None,
+        Format::Json | Format::Native => None,
     }
 }
 
@@ -849,6 +892,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 !self.visited.contains_key(path)
                     && !outcomes.contains_key(path)
                     && !is_json(path)
+                    && !is_native_addon(path)
                     && seen.insert(path)
             })
             .map(PathBuf::as_path)
@@ -930,7 +974,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         if reach == Reach::Required {
             self.required.insert(path.clone());
         }
-        if is_json(&path) {
+        if is_json(&path) || is_native_addon(&path) {
             return Ok(());
         }
 
@@ -998,8 +1042,10 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             else {
                 continue;
             };
-            // A resolve-only reference only locates the target, so its bytes join
-            // the payload without being parsed.
+            // A resolve-only reference only locates the target. Data and
+            // manifests join the payload as bytes; a JavaScript module can be
+            // passed to a later require, so carry its dependency graph too
+            // (Jest loads the runner it located with require.resolve).
             if usage.resolve_only {
                 if resolved
                     .file_name()
@@ -1008,7 +1054,15 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 {
                     self.include_selected_bins(&resolved, bins, optional_edge)?;
                 }
-                self.output.data_files.insert(resolved);
+                if thinpack_resolve::is_javascript(&resolved) {
+                    if optional_edge {
+                        self.queue_optional(resolved);
+                    } else {
+                        self.queue_required(resolved);
+                    }
+                } else {
+                    self.output.data_files.insert(resolved);
+                }
             } else if optional_edge {
                 self.queue_optional(resolved);
             } else {
@@ -1176,6 +1230,11 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
 fn is_json(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension == "json")
+}
+
+fn is_native_addon(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "node")
 }
 
 #[derive(Clone)]
@@ -1470,6 +1529,8 @@ fn collect_specifiers_isolated(
         specifiers: BTreeMap::new(),
         try_depth: 0,
         conditional_depth: 0,
+        function_depth: 0,
+        catch_depth: 0,
         semantic: &semantic,
         require_bindings,
         named_imports: None,
@@ -1563,6 +1624,7 @@ impl<'s> StaticSpecifiers<'s> {
                 optional: false,
                 resolve_only: false,
                 conditional: false,
+                deferred: false,
             },
         );
     }
@@ -1750,6 +1812,8 @@ struct SpecifierCollector<'a, 's> {
     specifiers: Specifiers,
     try_depth: usize,
     conditional_depth: usize,
+    function_depth: usize,
+    catch_depth: usize,
     semantic: &'s Semantic<'a>,
     require_bindings: BTreeSet<SymbolId>,
     named_imports: Option<BTreeMap<SymbolId, (&'a str, &'a str)>>,
@@ -1795,6 +1859,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.worker_threads = true;
         }
         let conditional = self.conditional_depth > 0;
+        let deferred = self.function_depth > 0 || self.catch_depth > 0;
         self.specifiers
             .entry((specifier, is_import))
             .and_modify(|existing| {
@@ -1803,11 +1868,13 @@ impl<'a> SpecifierCollector<'a, '_> {
                 existing.optional &= optional;
                 existing.resolve_only &= resolve_only;
                 existing.conditional &= conditional;
+                existing.deferred &= deferred;
             })
             .or_insert(Usage {
                 optional,
                 resolve_only,
                 conditional,
+                deferred,
             });
     }
 
@@ -2160,6 +2227,11 @@ impl<'a> SpecifierCollector<'a, '_> {
                     self.semantic,
                     &property,
                     &value,
+                    static_path::PathContext {
+                        resolver: Some(self.resolver),
+                        fs: Some(self.fs),
+                        module: Some(self.path),
+                    },
                 ) {
                     found |= record(self, path);
                 }
@@ -2232,6 +2304,11 @@ impl<'a> SpecifierCollector<'a, '_> {
                     self.semantic,
                     &bindings,
                     self.importer_url_is_stable(),
+                    static_path::PathContext {
+                        resolver: Some(self.resolver),
+                        fs: Some(self.fs),
+                        module: Some(self.path),
+                    },
                 )
             })
             .collect()
@@ -2312,7 +2389,16 @@ impl<'a> SpecifierCollector<'a, '_> {
     ) -> bool {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let target = module_target(expression);
-        let Some(path) = static_path::evaluate_rooted(target, base, self.semantic) else {
+        let Some(path) = static_path::evaluate_rooted(
+            target,
+            base,
+            self.semantic,
+            static_path::PathContext {
+                resolver: Some(self.resolver),
+                fs: Some(self.fs),
+                module: Some(self.path),
+            },
+        ) else {
             return false;
         };
         let specifier = path_specifier(&path);
@@ -2374,7 +2460,16 @@ impl<'a> SpecifierCollector<'a, '_> {
                 );
                 if (!bare_member || Path::new(&value).is_absolute())
                     && let Some(candidate) = static_path::evaluate_with_member(
-                        argument, base, semantic, &property, &value,
+                        argument,
+                        base,
+                        semantic,
+                        &property,
+                        &value,
+                        static_path::PathContext {
+                            resolver: Some(self.resolver),
+                            fs: Some(self.fs),
+                            module: Some(self.path),
+                        },
                     )
                 {
                     let specifier = path_specifier(&candidate);
@@ -2454,7 +2549,17 @@ impl<'a> SpecifierCollector<'a, '_> {
 
     fn record_worker_path(&mut self, expression: &Expression<'_>, node: NodeId) {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-        let path = static_path::evaluate_rooted(expression, base, self.semantic).or_else(|| {
+        let path = static_path::evaluate_rooted(
+            expression,
+            base,
+            self.semantic,
+            static_path::PathContext {
+                resolver: Some(self.resolver),
+                fs: Some(self.fs),
+                module: Some(self.path),
+            },
+        )
+        .or_else(|| {
             let returned = worker::method_return(expression, self.semantic)?;
             static_path::evaluate_module_url(
                 returned,
@@ -2591,8 +2696,80 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !self.resolver.is_dir(&path) {
             return false;
         }
-        record_static_dir(&mut self.static_dirs, path, StaticDir::enumerated());
+        let filter = if thinpack_resolve::is_under_node_modules(&path)
+            && self.resolver.is_file(&path.join("package.json"))
+        {
+            StaticDir::package()
+        } else {
+            StaticDir::enumerated()
+        };
+        record_static_dir(&mut self.static_dirs, path, filter);
         true
+    }
+
+    /// A dependency package root obtained through
+    /// `path.dirname(require.resolve("<package>"))` is a directory the program can
+    /// enumerate for runtime assets (Node-RED scans its nodes package this way).
+    /// Record that package root as data when the program stores it on an object
+    /// property or binding; specific files and assembled paths still use the
+    /// ordinary static-asset rules.
+    fn record_package_root(&mut self, expression: &Expression<'a>) {
+        let Some(root) = self.package_root_directory(expression) else {
+            return;
+        };
+        self.record_directory(root);
+    }
+
+    fn package_root_directory(&self, expression: &Expression<'a>) -> Option<PathBuf> {
+        let Expression::CallExpression(call) = expression.without_parentheses() else {
+            return None;
+        };
+        let callee = match call.callee.without_parentheses() {
+            Expression::Identifier(identifier) => identifier.name.as_str(),
+            Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+            _ => return None,
+        };
+        if callee != "dirname" {
+            return None;
+        }
+        let argument = call
+            .arguments
+            .first()?
+            .as_expression()?
+            .without_parentheses();
+        let Expression::CallExpression(resolve) = argument else {
+            return None;
+        };
+        let Expression::StaticMemberExpression(member) = resolve.callee.without_parentheses()
+        else {
+            return None;
+        };
+        if member.property.name != "resolve"
+            || !require::is_runtime_require(&member.object, self.semantic)
+        {
+            return None;
+        }
+        let Expression::StringLiteral(specifier) = resolve
+            .arguments
+            .first()?
+            .as_expression()?
+            .without_parentheses()
+        else {
+            return None;
+        };
+        let specifier = specifier.value.as_str()?;
+        if specifier.starts_with('.')
+            || specifier.starts_with('/')
+            || specifier.ends_with("/package.json")
+        {
+            return None;
+        }
+        let resolved = self.resolver.resolve_path(specifier, self.path).ok()?;
+        let root = resolved.parent()?.to_path_buf();
+        (thinpack_resolve::is_under_node_modules(&root)
+            && self.resolver.is_dir(&root)
+            && self.resolver.is_file(&root.join("package.json")))
+        .then_some(root)
     }
 
     /// Whether `call` invokes a requested operation through a proven `fs`
@@ -2660,6 +2837,11 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.path.parent().unwrap_or_else(|| Path::new("/")),
             self.semantic,
             self.importer_url_is_stable(),
+            static_path::PathContext {
+                resolver: Some(self.resolver),
+                fs: Some(self.fs),
+                module: Some(self.path),
+            },
         )
     }
 }
@@ -2771,6 +2953,11 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         walk_js::walk_static_member_expression(self, member);
     }
 
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        self.record_package_root(&assignment.right);
+        walk_js::walk_assignment_expression(self, assignment);
+    }
+
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
         if let Some(Expression::Identifier(init)) = declarator.init.as_ref()
             && init.name == "globalThis"
@@ -2784,6 +2971,18 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             }
         }
         walk_js::walk_variable_declarator(self, declarator);
+    }
+
+    fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
+        self.function_depth += 1;
+        walk_js::walk_function_body(self, body);
+        self.function_depth -= 1;
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        self.catch_depth += 1;
+        walk_js::walk_catch_clause(self, clause);
+        self.catch_depth -= 1;
     }
 
     fn visit_try_statement(&mut self, statement: &TryStatement<'a>) {
@@ -3245,27 +3444,29 @@ mod tests {
     }
 
     #[test]
-    fn an_optional_native_addon_warns_that_thinpack_cannot_load_it() {
+    fn an_optional_native_addon_is_included_without_parsing() {
         let fs = MemoryFs::new(&[
             ("/app/main.js", "try { require('./addon.node'); } catch {}"),
-            ("/app/addon.node", ""),
+            ("/app/addon.node", "not UTF-8 \u{1} binary"),
+            ("/app/required.js", "require('./direct.node');"),
+            ("/app/direct.node", "not UTF-8 \u{1} binary"),
         ]);
         let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
-        let [warning] = analysis.warnings.as_slice() else {
-            panic!("expected one warning, got {:?}", analysis.warnings);
-        };
-        assert!(!warning.strict);
+        assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
         assert!(
-            warning
-                .message
-                .contains("optional dependency `./addon.node` could not be resolved"),
-            "{warning:?}"
+            analysis
+                .files
+                .iter()
+                .any(|path| path == Path::new("/app/addon.node"))
         );
+        assert!(!analysis.data_files.contains(Path::new("/app/addon.node")));
+
+        let required = analyze(Path::new("/app/required.js"), &fs).unwrap();
         assert!(
-            warning
-                .message
-                .contains("Thinpack cannot load native Node.js addons"),
-            "{warning:?}"
+            required
+                .files
+                .iter()
+                .any(|path| path == Path::new("/app/direct.node"))
         );
     }
 
@@ -4265,6 +4466,156 @@ mod tests {
         ]);
         let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
         assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+    }
+
+    #[test]
+    fn a_missing_dependency_undeclared_by_its_package_only_warns() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs","dependencies":{}}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "module.exports = function spawnTerminal() { return require('pty.js'); };\n",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        assert!(
+            analysis.warnings.iter().any(|warning| {
+                !warning.strict
+                    && warning
+                        .message
+                        .contains("undeclared dependency `pty.js` is missing")
+            }),
+            "{:?}",
+            analysis.warnings
+        );
+        assert!(
+            analysis
+                .files
+                .contains(&PathBuf::from("/app/node_modules/widget/index.cjs"))
+        );
+    }
+
+    #[test]
+    fn a_top_level_undeclared_missing_dependency_still_fails() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs","dependencies":{}}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "module.exports = require('pty.js');\n",
+            ),
+        ]);
+        assert!(matches!(
+            analyze(Path::new("/app/main.cjs"), &fs),
+            Err(Error::Resolve { specifier, .. }) if specifier == "pty.js"
+        ));
+    }
+
+    #[test]
+    fn a_declared_missing_dependency_still_fails_a_pack() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs","dependencies":{"pty.js":"1.0.0"}}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "module.exports = require('pty.js');\n",
+            ),
+        ]);
+        assert!(matches!(
+            analyze(Path::new("/app/main.cjs"), &fs),
+            Err(Error::Resolve { specifier, .. }) if specifier == "pty.js"
+        ));
+    }
+
+    #[test]
+    fn package_root_from_require_resolve_records_package_directory() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/main.cjs",
+                "const path = require('node:path');\nmodule.exports = path.dirname(require.resolve('widget'));\n",
+            ),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs"}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "module.exports = require('fs').readdirSync(__dirname);\n",
+            ),
+            (
+                "/app/node_modules/widget/examples/demo.cjs",
+                "module.exports = 1;\n",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        let root = PathBuf::from("/app/node_modules/widget");
+        let filter = &analysis.static_dirs[&root];
+        assert!(filter.is_enumerated());
+        assert!(filter.accepts(&root.join("index.cjs")));
+    }
+
+    #[test]
+    fn imported_path_helper_is_evaluated_for_static_reads() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/main.mjs",
+                "import { readFileSync } from 'node:fs';\n\
+                 import { join } from 'node:path';\n\
+                 import { getExportDir } from './config/config.mjs';\n\
+                 const dir = getExportDir();\n\
+                 console.log(readFileSync(join(dir, 'template.html'), 'utf8'));\n",
+            ),
+            (
+                "/app/config/config.mjs",
+                "import { existsSync } from 'node:fs';\n\
+                 import { dirname, join } from 'node:path';\n\
+                 import { fileURLToPath } from 'node:url';\n\
+                 const __dirname = dirname(fileURLToPath(import.meta.url));\n\
+                 export function getExportDir() {\n\
+                   const base = join(__dirname, '..');\n\
+                   const folder = existsSync(join(base, 'src')) ? 'src' : 'dist';\n\
+                   return join(base, folder, 'template');\n\
+                 }\n",
+            ),
+            ("/app/dist/template/template.html", "<h1>template</h1>\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(
+            analysis
+                .data_files
+                .contains(&PathBuf::from("/app/dist/template/template.html")),
+            "{:?}",
+            analysis.data_files
+        );
+    }
+
+    #[test]
+    fn a_resolve_only_javascript_target_includes_its_dependencies() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/main.cjs",
+                "console.log(require.resolve('./runner.cjs'));\n",
+            ),
+            (
+                "/app/runner.cjs",
+                "module.exports = require('./helper.cjs');\n",
+            ),
+            ("/app/helper.cjs", "module.exports = 42;\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        assert!(analysis.files.contains(&PathBuf::from("/app/runner.cjs")));
+        assert!(analysis.files.contains(&PathBuf::from("/app/helper.cjs")));
+        assert!(analysis.data_files.is_empty());
     }
 
     #[test]
@@ -5512,7 +5863,10 @@ mod tests {
         ]);
         let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
         let entry = PathBuf::from("/app/node_modules/jest-environment-node/build/index.js");
-        assert!(analysis.data_files.contains(&entry), "{analysis:?}");
+        // A resolved JavaScript module can be loaded later (Jest loads its runner
+        // and environment this way), so its dependency graph joins the payload.
+        assert!(analysis.files.contains(&entry), "{analysis:?}");
+        assert!(!analysis.data_files.contains(&entry), "{analysis:?}");
         assert!(
             !analysis
                 .files

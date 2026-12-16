@@ -158,6 +158,14 @@ impl FuncRef {
         let copy = unsafe { ffi::wasm_ref_copy(self.raw) };
         Self::from_raw_owned(copy, Rc::clone(&self.store)).ok_or(Error::AllocationFailed)
     }
+
+    pub(crate) const fn raw(&self) -> *mut RawRef {
+        self.raw
+    }
+
+    pub(crate) fn store(&self) -> Rc<StoreInner> {
+        Rc::clone(&self.store)
+    }
 }
 
 impl Drop for FuncRef {

@@ -3,6 +3,7 @@ mod ops;
 mod error;
 
 mod esm;
+mod source_transform;
 
 #[cfg(feature = "esm-hooks")]
 mod hook;

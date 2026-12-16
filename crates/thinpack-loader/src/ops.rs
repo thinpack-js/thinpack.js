@@ -25,6 +25,8 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_loader_is_packed(),
     op_require_target(),
     op_require_source(),
+    op_require_source_bytes(),
+    op_transform_large_scope_source(),
     op_entry(),
     op_module_file_url(),
     op_builtin_modules(),
@@ -106,7 +108,22 @@ fn require_resolve(
         Builtin::Absent => {}
     }
     let fs = op_state.borrow::<ModuleFs>();
-    match resolve_required_file(fs, specifier, parent, search) {
+    let result = match resolve_required_file(fs, specifier, parent, search) {
+        Err(error)
+            if matches!(error, thinpack_resolve::Error::NotFound)
+                && search.is_some_and(|paths| {
+                    paths.iter().any(|path| has_babel_json_config(fs, path))
+                })
+                && Path::new(parent).starts_with(thinpack_vfs::ROOT) =>
+        {
+            // A host .babelrc makes a payload Babel module resolve its preset
+            // relative to the host config directory. When that standalone lookup
+            // misses, fall back to the requiring module's packed node_modules.
+            resolve_required_file(fs, specifier, parent, None).map_err(|_| error)
+        }
+        result => result,
+    };
+    match result {
         Ok(resolved) => Ok(fs.js_path(&resolved.path)),
         Err(error) => {
             let message = if matches!(error, thinpack_resolve::Error::NotFound) {
@@ -121,6 +138,12 @@ fn require_resolve(
             }))
         }
     }
+}
+
+fn has_babel_json_config(fs: &ModuleFs, directory: &Path) -> bool {
+    [".babelrc", ".babelrc.json", "babel.config.json"]
+        .into_iter()
+        .any(|name| fs.is_file(&directory.join(name)))
 }
 
 fn resolve_required_file(
@@ -542,6 +565,7 @@ fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
         Format::CommonJs => 'f',
         Format::Json => 'j',
         Format::Esm => 'm',
+        Format::Native => 'n',
     };
     format!("{kind}\0{path}\0{url}\0")
 }
@@ -599,6 +623,32 @@ fn op_require_source(
     })
 }
 
+/// Reads a native addon from the same file-system view as `op_require_source`.
+#[op2]
+#[buffer]
+fn op_require_source_bytes(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: &str,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let path = Url::parse(url)
+        .ok()
+        .and_then(|url| path_from_url(&url))
+        .ok_or_else(|| {
+            JsErrorBox::from_err(LoaderError::new(
+                "ERR_INVALID_URL",
+                format!("{url} is not a file URL"),
+            ))
+        })?;
+    let state = state.borrow();
+    let fs = state.borrow::<ModuleFs>();
+    fs.read(&path).map_err(|error| {
+        JsErrorBox::from_err(LoaderError::new(
+            "ERR_MODULE_READ",
+            format!("{}: {error}", fs.js_path(&path)),
+        ))
+    })
+}
+
 fn invalid_url(path: &str) -> String {
     format!("e\0ERR_INVALID_URL\0{path} cannot be converted to a file URL\0")
 }
@@ -621,4 +671,13 @@ fn resolve_error(error: &thinpack_resolve::Error, fs: &ModuleFs) -> String {
         resolve_code(error),
         error.message(|path| fs.js_path(path))
     )
+}
+
+/// Wraps safe branch blocks in arrow IIFEs when a generated function would
+/// exceed `QuickJS`'s 16-bit lexical-scope id. Returns an empty string when the
+/// source needs no rewrite.
+#[op2]
+#[string]
+fn op_transform_large_scope_source(#[string] source: &str) -> String {
+    crate::source_transform::transform_large_scopes(source).unwrap_or_default()
 }

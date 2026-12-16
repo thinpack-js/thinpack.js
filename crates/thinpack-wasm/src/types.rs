@@ -4,7 +4,7 @@ use std::slice;
 
 use crate::error::Error;
 use crate::ffi::{
-    self, RawExportType, RawExternType, RawImportType, RawLimits, RawModule, RawVec,
+    self, RawExportType, RawExternType, RawFuncType, RawImportType, RawLimits, RawModule, RawVec,
     WASM_EXTERN_FUNC, WASM_EXTERN_GLOBAL, WASM_EXTERN_MEMORY, WASM_EXTERN_TABLE, WASM_EXTERNREF,
     WASM_F32, WASM_F64, WASM_FUNCREF, WASM_I32, WASM_I64, WASM_V128,
 };
@@ -288,7 +288,7 @@ unsafe fn read_name(raw: *const RawVec) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
-unsafe fn read_val_types(raw: *const RawVec) -> Result<Vec<ValType>, Error> {
+pub(crate) unsafe fn read_val_types(raw: *const RawVec) -> Result<Vec<ValType>, Error> {
     if raw.is_null() {
         return Err(Error::InvalidMetadata);
     }
@@ -313,6 +313,17 @@ unsafe fn read_val_types(raw: *const RawVec) -> Result<Vec<ValType>, Error> {
         out.push(ValType::from_raw(kind)?);
     }
     Ok(out)
+}
+
+pub(crate) unsafe fn read_func_type(raw: *const RawFuncType) -> Result<FuncType, Error> {
+    if raw.is_null() {
+        return Err(Error::InvalidMetadata);
+    }
+    // SAFETY: `raw` points to a live WAMR function type.
+    let params = unsafe { read_val_types(ffi::wasm_functype_params(raw))? };
+    // SAFETY: same as above.
+    let results = unsafe { read_val_types(ffi::wasm_functype_results(raw))? };
+    Ok(FuncType { params, results })
 }
 
 fn read_limits(raw: *const RawLimits) -> Result<Limits, Error> {

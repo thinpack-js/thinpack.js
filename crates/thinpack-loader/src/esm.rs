@@ -586,7 +586,7 @@ const fn format_name(format: Format) -> &'static str {
     match format {
         Format::Json => "json",
         Format::Esm => "module",
-        Format::CommonJs => "commonjs",
+        Format::CommonJs | Format::Native => "commonjs",
     }
 }
 
@@ -627,6 +627,12 @@ pub(crate) fn default_source(
                 }
                 .into());
             }
+            let format = resolved_format
+                .map_or_else(|| thinpack_resolve::format_of(path, fs), Ok)
+                .map_err(|error| ModuleError::generic(error.message(|path| fs.js_path(path))))?;
+            if format == Format::Native {
+                return Ok(("commonjs", String::new()));
+            }
             let bytes = fs.read(path).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     module_not_found(fs, specifier.as_str(), Some(specifier), referrer)
@@ -637,9 +643,6 @@ pub(crate) fn default_source(
             let source = String::from_utf8(bytes).map_err(|_| {
                 ModuleError::generic(format!("{}: module is not valid UTF-8", fs.js_path(path)))
             })?;
-            let format = resolved_format
-                .map_or_else(|| thinpack_resolve::format_of(path, fs), Ok)
-                .map_err(|error| ModuleError::generic(error.message(|path| fs.js_path(path))))?;
             Ok((format_name(format), source))
         }
         scheme => Err(ModuleError::generic(format!(
@@ -677,7 +680,9 @@ fn module_from_format(
     origin: SourceOrigin<'_>,
 ) -> Result<ModuleSource, ModuleError> {
     match format {
-        "module" => Ok(ModuleSource::javascript(source)),
+        "module" => Ok(ModuleSource::javascript(
+            crate::source_transform::transform_large_scopes(&source).unwrap_or(source),
+        )),
         "json" => Ok(ModuleSource::json(source)),
         "commonjs" => {
             let (hook_source, path) = match origin {

@@ -64,6 +64,16 @@ impl Function {
         }
     }
 
+    pub(crate) const fn from_ref(raw: *mut RawFunc, ty: FuncType, store: Rc<StoreInner>) -> Self {
+        Self {
+            raw,
+            ty,
+            store,
+            _env: None,
+            _imports: None,
+        }
+    }
+
     /// Returns the function signature.
     #[must_use]
     pub const fn ty(&self) -> &FuncType {
@@ -161,6 +171,43 @@ impl Function {
         // allocates a new owned reference.
         let raw = unsafe { ffi::wasm_func_as_ref(self.raw) };
         FuncRef::from_raw_owned(raw, Rc::clone(&self.store)).ok_or(Error::AllocationFailed)
+    }
+}
+
+impl FuncRef {
+    /// Resolves this function reference to the referenced function handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] or [`Error::InvalidMetadata`] if
+    /// WAMR cannot materialize the referenced function.
+    pub fn as_function(&self) -> Result<Function, Error> {
+        // SAFETY: `self.raw` is a live function reference for this store;
+        // `wasm_ref_as_func` allocates a new owned function wrapper.
+        let raw = unsafe { ffi::wasm_ref_as_func(self.raw()) };
+        if raw.is_null() {
+            return Err(Error::AllocationFailed);
+        }
+        // SAFETY: `raw` is a live function wrapper; `wasm_func_type` returns
+        // an owned copy of its type.
+        let raw_type = unsafe { ffi::wasm_func_type(raw) };
+        let ty = if raw_type.is_null() {
+            Err(Error::InvalidMetadata)
+        } else {
+            // SAFETY: `raw_type` is a live owned function type.
+            let ty = unsafe { crate::types::read_func_type(raw_type) };
+            // SAFETY: `raw_type` is owned by this call.
+            unsafe { ffi::wasm_functype_delete(raw_type) };
+            ty
+        };
+        match ty {
+            Ok(ty) => Ok(Function::from_ref(raw, ty, self.store())),
+            Err(error) => {
+                // SAFETY: `raw` is an owned function wrapper not stored yet.
+                unsafe { ffi::wasm_func_delete(raw) };
+                Err(error)
+            }
+        }
     }
 }
 

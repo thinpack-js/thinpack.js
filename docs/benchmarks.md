@@ -75,3 +75,26 @@ also checks that `tsc` can read its standard library and emit JavaScript. Bun ne
 analysis. The SEA blob has no `import.meta` and resolves `import()` against built-ins only, so
 only `terser` works; `tsc` and `eslint` print `--version` but cannot do their job, and
 `prettier`, `js-yaml` and `pi` fail while loading.
+
+## Analyzer fast-path and cold pack measurements
+
+These measurements were recorded on Linux x86_64 with the current QuickJS build and
+all built-in modules, using a fresh `THINPACK_CACHE` for cold packs and the same cache
+for warm repeats. Times are wall-clock seconds from the CLI invocation.
+
+| Workload | Analysis (`--list-capabilities`) | Cold pack | Warm pack | Artifact |
+| --- | ---: | ---: | ---: | --- |
+| Hello World (`console.log`) | 0.001 s | 8.517 s | 0.002 s | 267 B payload, 2,265,099 B total |
+| js-yaml 5.5.0 CLI | 0.003–0.004 s | 9.635 s | 0.010–0.012 s | 64,802 B payload, 2,682,434 B total |
+
+Cold pack time is dominated by linking the first runtime for the capability set; once
+that runtime is cached, analysis and payload compression are both milliseconds even for
+a small CLI. The analyzer fast path was compared on two otherwise identical 4000-function
+modules (396,404 and 396,400 source bytes) with only a leading comment different: the
+plain comment used neutral text, while the second contained inert words (`Worker`, `eval`,
+`MessageChannel`, `Function`, `import.meta`, `createRequire`, `.resolve`) that select the
+full AST-node semantic path. Seven analysis-only runs gave a median of 0.004 s for the
+plain file and 0.007 s for the marked file; full packs took 0.012 s and 0.013 s, artifact
+sizes were 2,295,288 B and 2,295,350 B, and both packed programs printed the identical
+`sum 31980006` output. The marker false positive costs a few milliseconds in this fixture
+and does not change behavior or payload reachability; no analyzer change was made for it.

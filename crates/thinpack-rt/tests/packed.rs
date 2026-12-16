@@ -1873,6 +1873,46 @@ console.log('require.resolve paths ok');
         error: None,
     },
     PackedTest {
+        name: "packed::babel-config-resolution",
+        directory: "babel-config-resolution",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+// A JSON Babel config in a host directory resolves its preset from the packed
+// Babel module's node_modules; an unrelated host directory still follows Node's
+// explicit-paths contract and does not fall back.
+const host = process.cwd();
+const configDir = path.join(host, 'babel-config');
+const emptyDir = path.join(host, 'empty');
+fs.mkdirSync(configDir);
+fs.mkdirSync(emptyDir);
+fs.writeFileSync(path.join(configDir, '.babelrc'), 'config');
+assert.equal(
+  require.resolve('packed-preset', { paths: [configDir] }),
+  '/app/node_modules/packed-preset/index.js',
+);
+assert.throws(
+  () => require.resolve('packed-preset', { paths: [emptyDir] }),
+  { code: 'MODULE_NOT_FOUND' },
+);
+console.log('babel config resolution ok');
+",
+            ),
+            (
+                "/app/node_modules/packed-preset/index.js",
+                "module.exports = {};\n",
+            ),
+        ],
+        capabilities: &["assert", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::node-test-only",
         directory: "node-test-only",
         entry: "/app/main.js",
@@ -2520,7 +2560,14 @@ assert.equal(globalThis.isolated, undefined);
 assert.equal(vm.runInContext('typeof require + typeof process', context), 'undefinedundefined');
 
 assert.throws(() => vm.runInContext('1', {}), { code: 'ERR_INVALID_ARG_TYPE' });
-assert.throws(() => vm.createContext({}), { code: 'ERR_NOT_IMPLEMENTED' });
+const sandbox = { seed: 41 };
+assert.equal(vm.createContext(sandbox), sandbox);
+assert.equal(vm.isContext(sandbox), true);
+assert.equal(vm.runInContext('seed + 1', sandbox), 42);
+assert.equal(vm.runInContext('added = seed + 1', sandbox), 42);
+assert.equal(sandbox.added, 42);
+sandbox.seed = 9;
+assert.equal(vm.runInContext('seed', sandbox), 9);
 assert.equal(vm.runInNewContext('6 * 7'), 42);
 const script = new vm.Script('40 + 2', { filename: 'unit.js' });
 assert.equal(script.runInContext(context), 42);

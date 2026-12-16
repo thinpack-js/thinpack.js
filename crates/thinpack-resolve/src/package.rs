@@ -24,7 +24,9 @@ impl PackageJson {
                     | "exports"
                     | "imports"
                     | "bin"
+                    | "dependencies"
                     | "optionalDependencies"
+                    | "peerDependencies"
                     | "peerDependenciesMeta"
             )
         })
@@ -60,6 +62,19 @@ impl PackageJson {
 
     pub(crate) fn imports(&self) -> Option<&Json> {
         self.value.get("imports")
+    }
+
+    fn declares(&self, specifier: &str) -> bool {
+        let name = package_name(specifier);
+        ["dependencies", "optionalDependencies", "peerDependencies"]
+            .into_iter()
+            .any(|field| {
+                matches!(
+                    self.value.get(field),
+                    Some(Json::Object(entries))
+                        if entries.iter().any(|(dependency, _)| dependency == name)
+                )
+            })
     }
 }
 
@@ -323,6 +338,22 @@ pub(crate) fn optional_dependencies_in<P: Pass + ?Sized>(path: &Path, pass: &P) 
                 .flatten()
         })
         .unwrap_or_default()
+}
+
+/// Whether the nearest package scope above `path` declares `specifier` in its
+/// runtime dependencies, optional dependencies or peer dependencies.
+///
+/// Returns `None` when there is no readable package scope above `path`.
+pub(crate) fn declared_dependency_in<P: Pass + ?Sized>(
+    path: &Path,
+    specifier: &str,
+    pass: &P,
+) -> Option<bool> {
+    path.parent().and_then(|directory| {
+        with_package_scope(directory, pass, |_, package| package.declares(specifier))
+            .ok()
+            .flatten()
+    })
 }
 
 #[must_use]

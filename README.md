@@ -57,7 +57,7 @@ With the shipped Linux x64 GNU QuickJS kit, the single-line hello fixture packs 
 packs to **6.22 MiB**. In the Linux x64 comparison, Bun `--compile` packages the same
 `tsc` release at **109.6 MiB**. [Benchmark fixtures and methods](docs/benchmarks.md)
 
-Thinpack supports many Node.js APIs, but it is not a drop-in replacement for Node.js. It does not load native Node addons. Use `--include <path>` to package extra files or computed local imports; paths are relative to the project root. A config file that selects a package, such as Babel's `.babelrc`, must be included too; the packed copy lives under `/app`, not in the working directory. See the [Babel example](docs/reference.md#commands). Verify important commands on every platform you ship.
+Thinpack supports many Node.js APIs, but it is not a drop-in replacement for Node.js. It loads Linux Node-API addons from a host path or packed payload (see [Native addons](docs/reference.md#native-addons)); legacy V8/NAN addons and auto-discovered native libraries are not supported. Use `--include <path>` to package extra files or computed local imports; paths are relative to the project root. A config file that selects a package, such as Babel's `.babelrc`, must be included too; the packed copy lives under `/app`, not in the working directory. See the [Babel example](docs/reference.md#commands). Verify important commands on every platform you ship.
 
 - [Website, interactive benchmarks, and architecture overview](https://thinpack.dev)
 - [Release your app with GitHub Actions](docs/github-actions.md)

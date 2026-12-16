@@ -1341,6 +1341,24 @@ fn table_get_impl<'js>(
         Ok(WasmValue::FuncRef(None) | WasmValue::ExternRef(None)) => {
             Ok(Value::new_null(ctx.clone()))
         }
+        Ok(WasmValue::FuncRef(Some(reference))) => {
+            let function = reference
+                .as_function()
+                .map_err(|error| map_table_error(ctx, &error))?;
+            let length = function.ty().params().len();
+            let descriptor = Object::new(ctx.clone())?;
+            descriptor.set("kind", "function")?;
+            descriptor.set("functionName", format!("wasm-table-function[{index}]"))?;
+            descriptor.set("length", length)?;
+            let id = {
+                let mut state = state.borrow_mut();
+                let id = state.alloc_id();
+                state.funcs.insert(id, Rc::new(function));
+                id
+            };
+            descriptor.set("id", id)?;
+            Ok(descriptor.into_value())
+        }
         Ok(value) => wasm_value_to_js(ctx, &value, state),
         Err(WasmError::IndexOutOfBounds { index, size }) => Err(Exception::throw_range(
             ctx,

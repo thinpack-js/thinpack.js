@@ -362,7 +362,12 @@
     get(index) {
       const idx = toTableIndex(index, "WebAssembly.Table.get()");
       const handle = tableHandles.get(this);
-      if (handle !== undefined) return native.tableGet(handle.id, idx);
+      if (handle !== undefined) {
+        const value = native.tableGet(handle.id, idx);
+        return handle.element === "funcref" && value !== null
+          ? wrapExport(value)
+          : value;
+      }
       const state = tableStates.get(this);
       if (state === undefined) throw new TypeErrorCtor("Illegal invocation");
       if (idx >= state.values.length) {

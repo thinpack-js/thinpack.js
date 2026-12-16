@@ -13,7 +13,9 @@ use std::sync::OnceLock;
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Opt;
 use rquickjs::promise::PromiseHookType;
-use rquickjs::{Array, Ctx, Exception, Filter, Function, Object, Persistent, Runtime, Value, qjs};
+use rquickjs::{
+    Array, Ctx, Exception, Filter, Function, Object, Persistent, Runtime, TypedArray, Value, qjs,
+};
 use thinpack_engine::ExtensionFileSource;
 
 use crate::{ModuleStore, RegisteredModules};
@@ -112,9 +114,14 @@ pub(crate) fn install_core_facade<'js>(
     promise_hooks: &Rc<RefCell<PromiseHooksState>>,
     promise_hooks_active: &Rc<Cell<bool>>,
     wasm: &Rc<RefCell<crate::wasm::WasmState>>,
+    napi: &Rc<RefCell<crate::napi::NativeAddonState>>,
 ) -> rquickjs::Result<()> {
     let helpers: Object<'js> = ctx.globals().get("__engineCore")?;
     helpers.set("coreEvalContext", eval_context_function(ctx)?)?;
+    helpers.set(
+        "coreLoadNativeAddon",
+        load_native_addon_function(ctx, Rc::clone(napi))?,
+    )?;
     helpers.set("coreRequireEsm", require_esm_function(ctx, registered)?)?;
     helpers.set("coreGetPromiseDetails", promise_details_function(ctx)?)?;
     helpers.set("coreMemoryUsage", memory_usage_function(ctx)?)?;
@@ -165,6 +172,31 @@ pub(crate) fn install_core_facade<'js>(
     crate::wasm::install(ctx, wasm)?;
     ctx.eval::<(), _>(core_facade_source())?;
     Ok(())
+}
+
+fn load_native_addon_function<'js>(
+    ctx: &Ctx<'js>,
+    state: Rc<RefCell<crate::napi::NativeAddonState>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>,
+              filename: Value<'js>,
+              bytes: TypedArray<'js, u8>|
+              -> rquickjs::Result<Value<'js>> {
+            let Some(filename) = filename.as_string() else {
+                return Err(Exception::throw_type(
+                    &call_ctx,
+                    "loadNativeAddon expects a string filename",
+                ));
+            };
+            let filename = filename.to_string()?;
+            // SAFETY: the byte slice is copied before any JavaScript can run.
+            let bytes = unsafe { bytes.as_bytes() }.unwrap_or(&[]).to_vec();
+            let mut state = state.borrow_mut();
+            state.load(&call_ctx, &filename, &bytes)
+        },
+    )
 }
 
 fn require_esm_function<'js>(

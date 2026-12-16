@@ -569,6 +569,8 @@
     engineCore.coreEvalContext(source, specifier));
   hidden(core, "requireEsm", (specifier) =>
     engineCore.coreRequireEsm(String(specifier)));
+  hidden(core, "loadNativeAddon", (filename, bytes) =>
+    engineCore.coreLoadNativeAddon(String(filename), bytes));
   hidden(core, "loadExtScript", (specifier) => {
     const key = String(specifier);
     if (loadedScripts.has(key)) return loadedScripts.get(key);

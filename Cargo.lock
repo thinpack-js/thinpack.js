@@ -3597,6 +3597,7 @@ dependencies = [
 name = "thinpack-engine-rquickjs"
 version = "0.5.0"
 dependencies = [
+ "libloading",
  "percent-encoding",
  "rquickjs",
  "thinpack-engine",

@@ -204,6 +204,7 @@ use url::Url;
 
 mod core;
 mod host;
+mod napi;
 mod sab;
 mod structured_clone;
 #[cfg(test)]
@@ -1345,6 +1346,7 @@ pub struct RQuickJsRuntime {
     realms: Rc<RefCell<core::RealmTable>>,
     promise_hooks: Rc<RefCell<core::PromiseHooksState>>,
     wasm: Rc<RefCell<wasm::WasmState>>,
+    napi: Rc<RefCell<napi::NativeAddonState>>,
     bridge: BridgeHelpers,
 }
 
@@ -1361,6 +1363,9 @@ impl Drop for RQuickJsRuntime {
         }
         if let Ok(mut realms) = self.realms.try_borrow_mut() {
             realms.clear();
+        }
+        if let Ok(mut napi) = self.napi.try_borrow_mut() {
+            napi.clear();
         }
     }
 }
@@ -1442,6 +1447,7 @@ impl EngineBackend for RQuickJsBackend {
         let realms = Rc::new(RefCell::new(core::RealmTable::default()));
         let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
         let wasm_state = Rc::new(RefCell::new(wasm::WasmState::default()));
+        let napi_state = Rc::new(RefCell::new(napi::NativeAddonState::default()));
         let registered = RegisteredModules {
             modules: Rc::clone(&modules),
             loader: Rc::clone(&module_loader),
@@ -1471,6 +1477,7 @@ impl EngineBackend for RQuickJsBackend {
                     &promise_hooks,
                     &promise_hooks_active,
                     &wasm_state,
+                    &napi_state,
                 )?;
                 BridgeHelpers::load(&ctx)
             };
@@ -1489,6 +1496,7 @@ impl EngineBackend for RQuickJsBackend {
             realms,
             promise_hooks,
             wasm: wasm_state,
+            napi: napi_state,
             bridge,
         })
     }

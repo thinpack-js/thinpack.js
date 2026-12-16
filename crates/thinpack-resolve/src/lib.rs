@@ -156,9 +156,7 @@ impl<'a> Resolver<'a> {
         parent: &Path,
         conditions: &Conditions,
     ) -> Result<PathBuf, Error> {
-        let path = resolve_with(specifier, parent, None, self, conditions)?;
-        reject_native_addon(&path)?;
-        Ok(path)
+        resolve_with(specifier, parent, None, self, conditions)
     }
 
     /// [`resolve_with_conditions`] through this pass's manifest and stat caches.
@@ -201,6 +199,14 @@ impl<'a> Resolver<'a> {
         package::optional_dependencies_in(path, self)
     }
 
+    /// Whether `specifier` is declared by the nearest package manifest above
+    /// `path`, reusing this pass's manifest cache. `None` means no readable
+    /// package scope was found.
+    #[must_use]
+    pub fn declared_dependency(&self, path: &Path, specifier: &str) -> Option<bool> {
+        package::declared_dependency_in(path, specifier, self)
+    }
+
     /// [`declared_bin`] through this pass's manifest reuse.
     ///
     /// # Errors
@@ -232,6 +238,8 @@ pub enum Format {
     CommonJs,
     Json,
     Esm,
+    /// A Node-API native addon (`.node`) loaded as a shared library.
+    Native,
 }
 
 /// The conditions a package `exports`/`imports` object is resolved with: the
@@ -282,6 +290,7 @@ impl Format {
             Self::CommonJs => "commonjs",
             Self::Json => "json",
             Self::Esm => "esm",
+            Self::Native => "native",
         }
     }
 
@@ -291,6 +300,7 @@ impl Format {
             "commonjs" => Some(Self::CommonJs),
             "json" => Some(Self::Json),
             "esm" => Some(Self::Esm),
+            "native" => Some(Self::Native),
             _ => None,
         }
     }
@@ -413,8 +423,7 @@ pub fn resolve_import(
 ///
 /// Returns the same errors as [`resolve`] except the module format: the
 /// `package.json` ancestor walk that classifies a generic `.js` file is
-/// skipped, for callers that only need the location. Native addons are still
-/// rejected.
+/// skipped, for callers that only need the location.
 pub fn resolve_path(
     specifier: &str,
     parent: &Path,
@@ -435,9 +444,7 @@ pub fn resolve_path_with_conditions(
     conditions: &Conditions,
 ) -> Result<PathBuf, Error> {
     let pass = Live::new(fs);
-    let path = resolve_with(specifier, parent, None, &pass, conditions)?;
-    reject_native_addon(&path)?;
-    Ok(path)
+    resolve_with(specifier, parent, None, &pass, conditions)
 }
 
 /// # Errors
@@ -450,18 +457,6 @@ pub fn resolve_import_path(
     fs: &impl FileSystem,
 ) -> Result<PathBuf, Error> {
     resolve_path_with_conditions(specifier, parent, fs, &Conditions::import())
-}
-
-fn reject_native_addon(path: &Path) -> Result<(), Error> {
-    if path
-        .extension()
-        .is_some_and(|extension| extension == "node")
-    {
-        return Err(Error::Unsupported {
-            path: path.to_path_buf(),
-        });
-    }
-    Ok(())
 }
 
 fn resolve_with<P: Pass + ?Sized>(
@@ -642,7 +637,7 @@ fn load_file<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathBuf> {
         return Some(path);
     }
 
-    for extension in ["js", "json", "cjs", "mjs"] {
+    for extension in ["js", "json", "node", "cjs", "mjs"] {
         let candidate = append_extension(&path, extension);
         if pass.is_file(&candidate) {
             return Some(candidate);
@@ -671,7 +666,7 @@ fn load_package_entry<P: Pass + ?Sized>(
 }
 
 fn load_index<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Option<PathBuf> {
-    for name in ["index.js", "index.json"] {
+    for name in ["index.js", "index.json", "index.node"] {
         let path = directory.join(name);
         if pass.is_file(&path) {
             return Some(normalize(&path));
@@ -730,8 +725,8 @@ fn is_node_modules(component: &OsStr) -> bool {
 
 /// # Errors
 ///
-/// Returns [`Error::Unsupported`] for native addons and the manifest errors
-/// raised while looking for the nearest `package.json`.
+/// Returns the manifest errors raised while looking for the nearest
+/// `package.json`.
 pub fn format_of(path: &Path, fs: &impl FileSystem) -> Result<Format, Error> {
     format_of_in(path, &Live::new(fs))
 }
@@ -746,9 +741,7 @@ fn format_of_in<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<Format, Error
         Some("json") => Ok(Format::Json),
         Some("mjs" | "mts") => Ok(Format::Esm),
         Some("cjs" | "cts") => Ok(Format::CommonJs),
-        Some("node") => Err(Error::Unsupported {
-            path: path.to_path_buf(),
-        }),
+        Some("node") => Ok(Format::Native),
         _ => {
             let directory = path.parent().unwrap_or_else(|| Path::new("/"));
             Ok(
@@ -1428,12 +1421,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_native_addons() {
+    fn resolves_native_addons() {
         let fs = MemoryFs::new(&[("/app/main.js", ""), ("/app/addon.node", "")]);
-        assert!(matches!(
-            resolve_from(&fs, "./addon.node", "/app/main.js"),
-            Err(Error::Unsupported { .. })
-        ));
+        let resolved = resolve_from(&fs, "./addon.node", "/app/main.js").unwrap();
+        assert_eq!(resolved.path, PathBuf::from("/app/addon.node"));
+        assert_eq!(resolved.format, Format::Native);
+        let with_extension = MemoryFs::new(&[("/app/main.js", ""), ("/app/addon.node", "")]);
+        assert_eq!(
+            resolve_from(&with_extension, "./addon", "/app/main.js")
+                .unwrap()
+                .path,
+            PathBuf::from("/app/addon.node")
+        );
     }
 
     #[test]

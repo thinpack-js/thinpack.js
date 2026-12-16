@@ -140,6 +140,29 @@ implementations that account for them.
   over (EBUSY, EMFILE, …) surface directly
   (`crates/node/fs/src/binding_fs.js`).
 
+## Native addons
+
+- Linux Node-API addons (`.node`) are loaded from a host path or from the packed
+  payload. Packing carries a `.node` file as data; at run time the loader extracts its
+  bytes to a private temporary file, opens it with `dlopen`, and calls
+  `napi_register_module_v1` while the runtime's exported `napi_*` entry points bridge
+  calls onto QuickJS (`crates/thinpack-resolve/src/lib.rs`,
+  `crates/thinpack-engine-rquickjs/src/napi.rs`). The bridge covers the entry points
+  used by `unrs-resolver` 1.13.0 and common scalar, property, class, class-wrap,
+  callback, reference, promise, async-work, error and environment-cleanup APIs. A small
+  addon tested from a host file and as a packed payload matches Node, including its
+  cleanup hook and async promise result; the real `unrs-resolver` binding's sync and
+  async resolution match Node in an unpacked runtime.
+- Legacy V8/NAN addons, automatic native-library discovery, and Node-API families not
+  exported by the bridge (`napi_get_last_error_info`, buffers/typed arrays, external
+  values, threadsafe functions and module-filename lookup among them) are not supported:
+  a missing imported symbol fails the shared-library load. Only the Linux ELF link kit
+  currently exports the `napi_*` dynamic symbols; macOS and Windows loading is
+  unverified. In a packed executable Jest still uses the loader's pure-JavaScript
+  `unrs-resolver` fallback: the real binding resolves paths against the host file system
+  and cannot see the virtual `/app` tree, whereas an unpacked runtime loads the real
+  `.node` binding (`crates/thinpack-loader/src/module.js`).
+
 ## Module resolution
 
 - The resolver keeps lexical paths (Node's `--preserve-symlinks` behavior) instead of
@@ -251,9 +274,12 @@ implementations that account for them.
 
 ## vm
 
-- `vm.createContext` still accepts only `undefined`, so it returns one realm's
-  global object rather than a contextified sandbox; `vm.isContext` therefore
-  only recognises those globals (`crates/node/vm/src/vm.js`).
+- `vm.createContext(sandbox)` copies the sandbox's own property descriptors into the
+  new realm and synchronizes changes at `runInContext` and `compileFunction`
+  boundaries rather than proxying every property access live. `vm.createContext()`
+  with no sandbox still returns one realm's global proxy. Getters/setters and nested
+  object identity shared across the boundary are preserved, but external changes
+  made while a context script is running are not observed (`crates/node/vm/src/vm.js`).
 - `vm.compileFunction` compiles in `parsingContext`'s realm, but `cachedData`,
   `produceCachedData` and `importModuleDynamically` are accepted and ignored: a
   dynamic `import()` inside the compiled function has no host callback

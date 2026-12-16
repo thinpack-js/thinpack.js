@@ -10,6 +10,7 @@
   } = require("node:thinpack/internal/validators");
 
   const contexts = new WeakMap();
+  const sandboxes = new WeakMap();
   const contextFinalizer = new FinalizationRegistry((id) => core.realmDestroy(id));
   const DEFAULT_FILENAME = "evalmachine.<anonymous>";
 
@@ -43,33 +44,109 @@
     return id;
   };
 
+  const ownDescriptors = (value) => {
+    const descriptors = new Map();
+    for (const key of Reflect.ownKeys(value)) {
+      descriptors.set(key, Object.getOwnPropertyDescriptor(value, key));
+    }
+    return descriptors;
+  };
+
+  const sameDescriptor = (left, right) =>
+    left !== undefined &&
+    right !== undefined &&
+    left.configurable === right.configurable &&
+    left.enumerable === right.enumerable &&
+    left.writable === right.writable &&
+    Object.is(left.value, right.value) &&
+    Object.is(left.get, right.get) &&
+    Object.is(left.set, right.set);
+
+  const syncSandboxToGlobal = (sandbox, state) => {
+    const { global, copied } = state;
+    const keys = Reflect.ownKeys(sandbox);
+    const present = new Set(keys);
+    for (const key of keys) {
+      const descriptor = Object.getOwnPropertyDescriptor(sandbox, key);
+      if (descriptor === undefined) continue;
+      Object.defineProperty(global, key, descriptor);
+      copied.add(key);
+    }
+    for (const key of [...copied]) {
+      if (present.has(key)) continue;
+      copied.delete(key);
+      try {
+        delete global[key];
+      } catch {}
+    }
+  };
+
+  const syncGlobalToSandbox = (sandbox, state, before) => {
+    const { global } = state;
+    const after = ownDescriptors(global);
+    for (const [key, descriptor] of after) {
+      const previous = before.get(key);
+      if (sameDescriptor(previous, descriptor)) continue;
+      try {
+        Object.defineProperty(sandbox, key, descriptor);
+      } catch {}
+    }
+    for (const key of before.keys()) {
+      if (after.has(key)) continue;
+      try {
+        delete sandbox[key];
+      } catch {}
+    }
+  };
+
+  const withSandboxSync = (context, callback) => {
+    const state = sandboxes.get(context);
+    if (state === undefined) {
+      const id = contextId(context);
+      return callback(id);
+    }
+    syncSandboxToGlobal(context, state);
+    const before = ownDescriptors(state.global);
+    try {
+      return callback(state.id);
+    } finally {
+      syncGlobalToSandbox(context, state, before);
+    }
+  };
+
   const runInContext = (code, context, options) => {
-    const id = contextId(context);
     const {
       filename = DEFAULT_FILENAME,
       lineOffset = 0,
       columnOffset = 0,
     } = optionsOf(options);
-    const [threw, result] = core.realmRun(
-      id,
-      String(code),
-      String(filename),
-      lineOffset | 0,
-      columnOffset | 0,
-    );
-    if (threw) throw result;
-    return result;
+    return withSandboxSync(context, (id) => {
+      const [threw, result] = core.realmRun(
+        id,
+        String(code),
+        String(filename),
+        lineOffset | 0,
+        columnOffset | 0,
+      );
+      if (threw) throw result;
+      return result;
+    });
   };
 
   const createContext = (object, options) => {
     if (object !== undefined && (object === null || typeof object !== "object")) {
       throw new codes.ERR_INVALID_ARG_TYPE("object", "object", object);
     }
-    if (object !== undefined) {
-      throw new codes.ERR_NOT_IMPLEMENTED("vm.createContext with a sandbox object");
-    }
     const codeGeneration = options?.codeGeneration;
     const [id, global] = core.realmCreate(codeGeneration?.strings !== false);
+    if (object !== undefined) {
+      const state = { id, global, copied: new Set() };
+      sandboxes.set(object, state);
+      contexts.set(object, id);
+      contextFinalizer.register(object, id);
+      syncSandboxToGlobal(object, state);
+      return object;
+    }
     // The native realm keeps its global alive. Use the proxy handler as the
     // lifetime token so the registry entry follows the caller's context object.
     const token = Object.create(null);
@@ -167,6 +244,8 @@
 
     let id = 0;
     if (parsingContext !== undefined) {
+      const state = sandboxes.get(parsingContext);
+      if (state !== undefined) syncSandboxToGlobal(parsingContext, state);
       id = contexts.get(parsingContext);
       if (id === undefined) {
         throw new codes.ERR_INVALID_ARG_TYPE(

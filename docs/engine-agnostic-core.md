@@ -69,6 +69,10 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
   - Node-style timer/immediate globals and core timer APIs over a Rust metadata store;
     callbacks stay in JS maps, jobs drain after each callback, callback exceptions remove
     the handle.
+  - Linux `.node` Node-API addon bridge: extracts host or packed payload bytes and calls
+    `napi_register_module_v1` through exported `napi_*` entry points backed by QuickJS,
+    covering the entry points used by `unrs-resolver` and common addon APIs (see
+    [Compatibility gaps](gaps.md#native-addons)).
 - **`thinpack-ops` / `thinpack-ops-macros`**: portable `#[op2]` support over `OpValue`.
   - Supported production shapes: scalars/Options/Results, `#[string]`, `#[number]`,
     `#[smi]`, `#[bigint]`, `#[buffer]` borrowed/owned/mutable sync buffers,

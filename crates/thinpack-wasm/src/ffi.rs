@@ -367,6 +367,8 @@ define_wamr_api! {
     fn wasm_func_delete(func: *mut RawFunc) -> ();
     fn wasm_func_copy(func: *const RawFunc) -> *mut RawFunc;
     fn wasm_func_as_ref(func: *mut RawFunc) -> *mut RawRef;
+    fn wasm_ref_as_func(reference: *mut RawRef) -> *mut RawFunc;
+    fn wasm_func_type(func: *const RawFunc) -> *mut RawFuncType;
     fn wasm_func_as_extern(func: *mut RawFunc) -> *mut RawExtern;
 
     fn wasm_globaltype_new(val_type: *mut RawValType, mutability: u8) -> *mut RawGlobalType;
