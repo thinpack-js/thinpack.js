@@ -1999,12 +1999,14 @@ impl<'a> SpecifierCollector<'a, '_> {
 
     fn record_package_fallback(&mut self) -> Option<PathBuf> {
         let root = self.package_fallback_root()?;
-        let dirs = if self.try_depth > 0 {
-            &mut self.guarded_dirs
-        } else {
-            &mut self.static_dirs
-        };
-        record_static_dir(dirs, root.clone(), StaticDir::runtime_package());
+        // Fallback files are included for completeness, not because this
+        // package definitely loads them. Treat their dependency graph as
+        // optional so a dead file in a third-party package cannot fail packing.
+        record_static_dir(
+            &mut self.guarded_dirs,
+            root.clone(),
+            StaticDir::runtime_package(),
+        );
         Some(root)
     }
 
@@ -4163,6 +4165,47 @@ mod tests {
             !analysis
                 .files
                 .contains(&PathBuf::from("/app/node_modules/widget/glue.mjs"))
+        );
+    }
+
+    #[test]
+    fn package_runtime_fallback_analyzes_files_with_optional_reachability() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs"}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "const name = process.argv[2];\nmodule.exports = () => require('./lib/' + name + '/index.cjs');\n",
+            ),
+            (
+                "/app/node_modules/widget/unused.cjs",
+                "module.exports = require('missing-dep');\n",
+            ),
+        ]);
+        let analysis = analyze_roots_with_directories(
+            Path::new("/app/main.cjs"),
+            &[],
+            &fs,
+            &BTreeSet::new(),
+            &[],
+            &MemoryDirectories { fs: &fs },
+        )
+        .unwrap();
+        let unused = PathBuf::from("/app/node_modules/widget/unused.cjs");
+        assert!(analysis.files.contains(&unused));
+        assert!(!analysis.required.contains(&unused));
+        assert!(
+            analysis.warnings.iter().any(|warning| {
+                !warning.strict
+                    && warning
+                        .message
+                        .contains("optional dependency `missing-dep` is missing")
+            }),
+            "{:?}",
+            analysis.warnings
         );
     }
 

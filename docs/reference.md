@@ -110,8 +110,10 @@ When a computed `require`/`import` inside an installed dependency package under 
 cannot be analyzed but names a package-local target (a relative path or one rooted at the module
 location), Thinpack automatically packs that package's shipped runtime files, including files
 loaded by their imports. Tests, docs, TypeScript declarations, and source maps are excluded from
-this fallback. A computed load that may name another package keeps its warning. `--include`
-remains available for app-owned files and assets and for adding files the analyzer cannot see.
+this fallback. Dependencies reached only through fallback files are optional, so a dead file in a
+third-party package warns instead of failing the pack. A computed load that may name another
+package keeps its warning. `--include` remains available for app-owned files and assets and for
+adding files the analyzer cannot see.
 
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other

@@ -1855,6 +1855,58 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
     }
 
     #[test]
+    fn a_package_fallback_file_with_a_missing_dependency_warns_instead_of_failing() {
+        let directory = TempDir::new("package-runtime-fallback-missing-dep");
+        let project = directory.path().join("project");
+        let package = project.join("node_modules/widget");
+        fs::create_dir_all(&package).expect("create package directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write the project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "require('widget');\n").expect("write the entry");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "widget", "main": "index.cjs" }"#,
+        )
+        .expect("write the package manifest");
+        fs::write(
+            package.join("index.cjs"),
+            "const name = process.argv[2];\nmodule.exports = () => require('./rules/' + name + '.cjs');\n",
+        )
+        .expect("write the package entry");
+        fs::write(
+            package.join("unused.cjs"),
+            "module.exports = require('missing-dep');\n",
+        )
+        .expect("write an unused package file with a missing dependency");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        assert!(
+            stderr.contains("optional dependency `missing-dep` is missing"),
+            "{stderr}"
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            pack.manifest
+                .files
+                .iter()
+                .any(|file| file.path == "/app/node_modules/widget/unused.cjs")
+        );
+    }
+
+    #[test]
     fn a_computed_module_load_packs_only_its_literal_extension() {
         let directory = TempDir::new("computed-module-directory");
         let project = directory.path().join("project");
