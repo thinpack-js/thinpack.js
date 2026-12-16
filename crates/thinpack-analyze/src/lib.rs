@@ -267,6 +267,9 @@ pub struct Analysis {
     /// has to carry them.
     pub manifests: BTreeSet<PathBuf>,
     pub builtins: BTreeMap<String, BTreeSet<PathBuf>>,
+    /// Capability modules selected by a global reference, including modules
+    /// that provide no Node builtin (`WebAssembly` selects `wasm`).
+    pub global_modules: BTreeSet<String>,
     /// Files whose module format packing detected (a typeless `.js` written as an ES
     /// module); the payload records them so the loader reads the same format.
     pub formats: BTreeMap<PathBuf, Format>,
@@ -524,6 +527,7 @@ pub(crate) type Specifiers = BTreeMap<(String, bool), Usage>;
 pub(crate) struct WalkOutput {
     pub(crate) warnings: Vec<Warning>,
     pub(crate) data_files: BTreeSet<PathBuf>,
+    pub(crate) global_modules: BTreeSet<String>,
 }
 
 pub(crate) struct ParsedModule {

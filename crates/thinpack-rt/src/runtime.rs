@@ -55,13 +55,59 @@ fn validate_pack(pack: &Pack) -> Result<(), String> {
     Ok(())
 }
 
+/// Environment keys the packed runtime consumes and removes before user code runs.
+const FORK_ENTRY_ENV: &str = "THINPACK_INTERNAL_FORK_ENTRY";
+const FORK_ARGV0_ENV: &str = "THINPACK_INTERNAL_FORK_ARGV0";
+const FORK_EXEC_ARGV_ENV: &str = "THINPACK_INTERNAL_FORK_EXEC_ARGV";
+
 pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
+    // `child_process.fork` asks the same executable to run a different module.
+    // Read the request before the pack is validated and remove it so user code
+    // never observes the runtime's internal variables.
+    let fork_entry = std::env::var_os(FORK_ENTRY_ENV).map(PathBuf::from);
+    let fork_argv0 = std::env::var(FORK_ARGV0_ENV).ok();
+    let fork_exec_argv = std::env::var(FORK_EXEC_ARGV_ENV).ok();
+    // SAFETY: startup is single-threaded and no user code has run yet.
+    unsafe {
+        std::env::remove_var(FORK_ENTRY_ENV);
+        std::env::remove_var(FORK_ARGV0_ENV);
+        std::env::remove_var(FORK_EXEC_ARGV_ENV);
+    }
+
     if let Err(error) = validate_pack(pack) {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }
 
-    let input = Main::File(PathBuf::from(&pack.manifest.entry));
+    if let Some(library) = pack.asset(thinpack_pack::WASM_LIBRARY_ASSET) {
+        thinpack_core::install_wasm_library(library.into_owned());
+    }
+
+    let executable = std::env::args_os()
+        .next()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let (input, invocation) = fork_entry.map_or_else(
+        || {
+            (
+                Main::File(PathBuf::from(&pack.manifest.entry)),
+                Invocation::new(executable),
+            )
+        },
+        |entry| {
+            let script = entry.to_string_lossy().into_owned();
+            (
+                Main::File(entry),
+                Invocation {
+                    script,
+                    argv0: fork_argv0,
+                    exec_argv: fork_exec_argv
+                        .map_or_default(|value| value.split('\0').map(str::to_owned).collect()),
+                },
+            )
+        },
+    );
     let (fs, assets) = match packed_parts(pack) {
         Ok(parts) => parts,
         Err(error) => {
@@ -69,13 +115,6 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let invocation = Invocation(
-        std::env::args_os()
-            .next()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-    );
     match run(input, fs, assets, Some(invocation)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

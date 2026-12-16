@@ -15,10 +15,15 @@ symbols dynamically. No `v8x`/`v82jsc_*` patches or symbols are used.
 The library is searched in this order:
 
 1. The path in `THINPACK_WAMR_LIB`.
-2. Files next to the current executable: `libiwasm.so`, `libwamr.so`,
+2. A library registered by the runtime with `install_embedded_library(bytes)`
+   (packed apps that use WebAssembly) or `install_library_path(path)` (host
+   `thinpack run`). Embedded bytes are written to a content-addressed cache
+   file under `THINPACK_CACHE`/`XDG_CACHE_HOME`/`HOME`, or the temporary
+   directory, only when a WebAssembly operation first needs them.
+3. Files next to the current executable: `libiwasm.so`, `libwamr.so`,
    versioned `.so.2` variants, `libiwasm.dylib`, `libwamr.dylib`, `iwasm.dll`,
    and related platform names.
-3. The platform loader's search path using the same library names.
+4. The platform loader's search path using the same library names.
 
 The loaded `libloading::Library` and resolved function table are kept for the
 process lifetime. If loading fails, or a required wasm-c-api symbol is
@@ -37,8 +42,11 @@ interpreter settings: fast interpreter, `WAMR_BUILD_REF_TYPES=1`,
 and software bounds checks (`WAMR_DISABLE_HW_BOUND_CHECK=1`,
 `WAMR_DISABLE_STACK_HW_BOUND_CHECK=1`, `WAMR_DISABLE_WRITE_GS_BASE=1`). It must
 export the upstream `wasm_*` C API symbols (always-on in upstream WAMR's
-`wasm_c_api.c`). The shared library is an external deployment artifact and is
-not checked into this repository.
+`wasm_c_api.c`). The shared library is not checked into this repository; link
+kits build it from the pinned upstream sources with
+`scripts/link-kit/wamr.py`, and `thinpack pack` embeds it only in apps whose
+`WebAssembly` global selects the `wasm` capability. `THINPACK_WAMR_LIB` can
+override the library in development and unpacked runs.
 
 ## Public API
 

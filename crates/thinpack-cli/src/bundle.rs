@@ -29,14 +29,18 @@ pub(crate) enum Runtime {
 }
 
 impl Runtime {
-    pub(crate) fn resolve(options: &Options, required: &[&'static Module]) -> Result<Self> {
+    pub(crate) fn resolve(
+        options: &Options,
+        required: &[&'static Module],
+    ) -> Result<(Self, Option<PathBuf>)> {
         let selected = Selection::open(options.backend, required)?;
+        let wasm_library = selected.wasm_library();
         let cache = thinpack_pack::cache_root()?;
         #[cfg(unix)]
         if selected.packs_macho() {
-            return Ok(Self::MachO(selected));
+            return Ok((Self::MachO(selected), wasm_library));
         }
-        selected.resolve(&cache).map(Self::Template)
+        Ok((selected.resolve(&cache).map(Self::Template)?, wasm_library))
     }
 
     pub(crate) const fn info(&self) -> &TemplateInfo {

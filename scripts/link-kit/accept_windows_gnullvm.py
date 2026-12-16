@@ -251,6 +251,22 @@ def accept(distribution, work, readobj, seed_size=None):
     if "answer: 42" not in greeting or microtask != "microtask completed":
         raise ValueError("hello failed to print the answer and drain its microtask")
 
+    wasm = work / "wasm case"
+    wasm.mkdir()
+    _, wasm_exe = pack_case(
+        cli, wasm, env, "wasm.cjs",
+        "const bytes = Uint8Array.from([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,"
+        "3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);\n"
+        "const mod = new WebAssembly.Module(bytes);\n"
+        "const instance = new WebAssembly.Instance(mod, {});\n"
+        "if (instance.exports.f() !== 42) throw new Error('unexpected wasm result');\n"
+        "console.log('wasm-ok');\n",
+        {"wasm"}, set(),
+    )
+    wasm_exe = standalone(wasm_exe)
+    if run(wasm_exe, env=env, cwd=empty).strip() != "wasm-ok":
+        raise ValueError("packed WASM app could not load its embedded WAMR DLL")
+
     accept_windows_run(cli, work, env, version)
     examples = work / "examples"
     examples.mkdir()

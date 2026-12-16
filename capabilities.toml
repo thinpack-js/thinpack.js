@@ -267,6 +267,11 @@ builtins = ["url"]
 deps = ["process", "querystring"]
 ambient = true
 
+[modules.wasm]
+js_only = true
+builtins = []
+globals = ["WebAssembly"]
+
 [modules.sea]
 builtins = ["sea"]
 deps = ["buffer"]

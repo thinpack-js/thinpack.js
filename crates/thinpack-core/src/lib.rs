@@ -27,11 +27,31 @@ pub use isolate::IsolateInputs;
 pub use js::js_string_literal;
 pub use process::kill_process;
 pub use runtime::{Runtime, file_url, path_from_url, spawn_blocking};
-pub use thinpack_engine_rquickjs::set_bytecode_cache_dir;
+pub use thinpack_engine_rquickjs::{
+    install_wasm_library, install_wasm_library_path, set_bytecode_cache_dir,
+};
 pub use virtual_files::{VirtualEntry, VirtualFiles, VirtualFilesRef, VirtualStat};
 
 #[derive(Debug)]
-pub struct Invocation(pub String);
+pub struct Invocation {
+    /// The script label inserted into `process.argv` at index 1.
+    pub script: String,
+    /// An explicit `process.argv0` for a forked packed child.
+    pub argv0: Option<String>,
+    /// The child's `process.execArgv` entries for a forked packed child.
+    pub exec_argv: Vec<String>,
+}
+
+impl Invocation {
+    #[must_use]
+    pub fn new(script: impl Into<String>) -> Self {
+        Self {
+            script: script.into(),
+            argv0: None,
+            exec_argv: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct IsMainIsolate(pub bool);

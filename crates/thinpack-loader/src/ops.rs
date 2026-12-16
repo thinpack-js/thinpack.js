@@ -21,6 +21,8 @@ use crate::{EsmLoader, Main, ModuleFs, missing_builtin_message, posix_separators
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_thinpack_invocation(),
+    op_thinpack_argv0(),
+    op_thinpack_exec_argv(),
     op_thinpack_is_main_isolate(),
     op_loader_is_packed(),
     op_require_target(),
@@ -52,7 +54,25 @@ pub(crate) const OPS: &[OpDecl] = &[
 #[op2]
 #[string]
 fn op_thinpack_invocation(state: &OpState) -> Option<String> {
-    state.try_borrow::<Invocation>().map(|inv| inv.0.clone())
+    state
+        .try_borrow::<Invocation>()
+        .map(|inv| inv.script.clone())
+}
+
+#[op2]
+#[string]
+fn op_thinpack_argv0(state: &OpState) -> Option<String> {
+    state
+        .try_borrow::<Invocation>()
+        .and_then(|inv| inv.argv0.clone())
+}
+
+#[op2]
+#[string]
+fn op_thinpack_exec_argv(state: &OpState) -> Option<String> {
+    state
+        .try_borrow::<Invocation>()
+        .map(|inv| inv.exec_argv.join("\0"))
 }
 
 #[op2(fast)]

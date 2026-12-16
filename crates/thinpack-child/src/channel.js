@@ -218,7 +218,8 @@
     pendingMessages: [],
     seq: 0,
     read: null,
-    refed: true,
+    refed: kind !== "child",
+    explicitRef: false,
     pending: 0,
     connect: options.connect ?? Promise.resolve(),
   });
@@ -226,10 +227,12 @@
   const install = (target, state) => {
     target.channel = {
       ref() {
+        state.explicitRef = true;
         setRefed(state, true);
         return this;
       },
       unref() {
+        state.explicitRef = false;
         setRefed(state, false);
         return this;
       },
@@ -248,6 +251,21 @@
       send(state, message, sendHandle, options, callback);
     target.disconnect = () => disconnect(state);
     watchMessages(state);
+    if (state.kind === "child") {
+      const updateRef = () => {
+        if (state.finished) return;
+        const refed = state.explicitRef ||
+          target.listenerCount("message") > 0 ||
+          target.listenerCount("disconnect") > 0;
+        if (refed !== state.refed) setRefed(state, refed);
+      };
+      target.on("newListener", (event) => {
+        if (event === "message" || event === "disconnect") queueMicrotask(updateRef);
+      });
+      target.on("removeListener", (event) => {
+        if (event === "message" || event === "disconnect") updateRef();
+      });
+    }
     pump(state);
     return state;
   };

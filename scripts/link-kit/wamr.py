@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Fetch and build the pinned WAMR shared library for a link kit."""
+
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WAMR_NAME = "wamr-2.4.6"
+WAMR_URL = (
+    "https://github.com/bytecodealliance/wasm-micro-runtime/archive/"
+    "0fa421193212b3fb45c7f59ec53662cc2851fcc7.tar.gz"
+)
+WAMR_SHA256 = "b88e781ec4b27fc568de0f758a87dd1be13e8b275efaa32bcf9d5046493dc9e7"
+SIMDE_NAME = "simde-0.8.2"
+SIMDE_URL = "https://github.com/simd-everywhere/simde/archive/refs/tags/v0.8.2.tar.gz"
+SIMDE_SHA256 = "ed2a3268658f2f2a9b5367628a85ccd4cf9516460ed8604eed369653d49b25fb"
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def download(url, digest, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_file() and sha256(destination) == digest:
+        return
+    temporary = destination.with_name(destination.name + f".{os.getpid()}.tmp")
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "thinpack-link-kit"})
+        with urllib.request.urlopen(request, timeout=180) as response, temporary.open("wb") as output:
+            shutil.copyfileobj(response, output)
+        if sha256(temporary) != digest:
+            raise ValueError(f"{url}: downloaded archive checksum mismatch")
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def source_tree(name, url, digest, cache):
+    archive = cache / f"{name}.tar.gz"
+    download(url, digest, archive)
+    root = cache / f"{name}-{digest[:16]}"
+    if root.is_dir():
+        return root
+    scratch = Path(tempfile.mkdtemp(prefix=f".{name}-", dir=cache))
+    try:
+        with tarfile.open(archive, "r:gz") as file:
+            if sys.version_info >= (3, 12):
+                file.extractall(scratch, filter="data")
+            else:
+                file.extractall(scratch)
+        members = [path for path in scratch.iterdir() if path.is_dir()]
+        if len(members) != 1:
+            raise ValueError(f"{archive}: expected one top-level directory")
+        members[0].rename(root)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return root
+
+
+def platform_for(target):
+    if target.endswith("-unknown-linux-gnu"):
+        return "linux"
+    if target.endswith("-apple-darwin"):
+        return "darwin"
+    if target == "x86_64-pc-windows-gnullvm":
+        return "windows"
+    return None
+
+
+def wamr_target(target):
+    if target.startswith("x86_64-"):
+        return "X86_64"
+    if target.startswith("aarch64-"):
+        return "AARCH64"
+    raise ValueError(f"unsupported WAMR target {target}")
+
+
+def run_quiet(arguments):
+    result = sp.run(arguments, text=True, capture_output=True)
+    if result.returncode != 0:
+        sys.stderr.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        raise sp.CalledProcessError(result.returncode, arguments)
+
+
+def build(kit, target, *, copy_notices=True):
+    platform = platform_for(target)
+    if platform is None:
+        return None
+    cache = Path(os.environ.get("THINPACK_WAMR_CACHE", Path.home() / ".cache" / "thinpack-wamr"))
+    cache.mkdir(parents=True, exist_ok=True)
+    wamr_source = os.environ.get("THINPACK_WAMR_SOURCE")
+    simde_source = os.environ.get("THINPACK_SIMDE_SOURCE")
+    wamr_root = Path(wamr_source) if wamr_source else source_tree(WAMR_NAME, WAMR_URL, WAMR_SHA256, cache)
+    simde_root = Path(simde_source) if simde_source else source_tree(SIMDE_NAME, SIMDE_URL, SIMDE_SHA256, cache)
+    if not (wamr_root / "build-scripts/runtime_lib.cmake").is_file():
+        raise ValueError(f"{wamr_root}: not a WAMR source tree")
+    if not (simde_root / "simde").is_dir():
+        raise ValueError(f"{simde_root}: not a SIMDe source tree")
+
+    with tempfile.TemporaryDirectory(prefix="thinpack-wamr-") as scratch:
+        build_dir = Path(scratch) / "build"
+        options = [
+            "cmake",
+            "-S", str(ROOT / "scripts/link-kit/wamr"),
+            "-B", str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DWAMR_ROOT_DIR={wamr_root}",
+            f"-DSIMDE_ROOT_DIR={simde_root}",
+            f"-DWAMR_BUILD_PLATFORM={platform}",
+            f"-DWAMR_BUILD_TARGET={wamr_target(target)}",
+        ]
+        generator = os.environ.get("CMAKE_GENERATOR")
+        if generator:
+            options.extend(["-G", generator])
+        if platform == "windows":
+            options.append(
+                f"-DCMAKE_PROJECT_thinpack_wamr_INCLUDE={(ROOT / 'scripts/link-kit/wamr-asm.cmake').as_posix()}"
+            )
+            toolchain = os.environ.get("CMAKE_TOOLCHAIN_FILE")
+            if toolchain:
+                options.append(f"-DCMAKE_TOOLCHAIN_FILE={Path(toolchain).as_posix()}")
+        run_quiet(options)
+        jobs = os.environ.get("CARGO_BUILD_JOBS", "4")
+        run_quiet(
+            ["cmake", "--build", str(build_dir), "--config", "Release", "--parallel", jobs]
+        )
+        if platform == "windows":
+            candidates = sorted(build_dir.rglob("iwasm.dll"))
+            name = "iwasm.dll"
+        elif platform == "darwin":
+            candidates = sorted(build_dir.rglob("libiwasm.dylib"))
+            name = "libiwasm.dylib"
+        else:
+            candidates = sorted(build_dir.rglob("libiwasm.so"))
+            name = "libiwasm.so"
+        if not candidates:
+            raise ValueError(f"WAMR build did not produce {name}")
+        destination = Path(kit) / "lib" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidates[0], destination)
+        if platform == "darwin":
+            sp.run(["/usr/bin/codesign", "--force", "--sign", "-", str(destination)], check=True)
+    if copy_notices:
+        licenses = Path(kit) / "licenses"
+        for source, relative in (
+            (wamr_root / "LICENSE", "wamr/LICENSE"),
+            (wamr_root / "ATTRIBUTIONS.md", "wamr/ATTRIBUTIONS.md"),
+            (simde_root / "COPYING", "simde/COPYING"),
+        ):
+            if source.is_file():
+                target_path = licenses / relative
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target_path)
+    return destination

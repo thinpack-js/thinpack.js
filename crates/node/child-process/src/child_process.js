@@ -8,8 +8,6 @@
   } = require("node:thinpack/internal/child_process");
   const ipc = require("node:thinpack/internal/child_process/channel");
 
-  const notImplemented = (name) => new codes.ERR_NOT_IMPLEMENTED(`child_process.${name}`);
-
   const spawnError = (error, command) => {
     const [code, detail] = opErrorParts(error);
     if (detail === undefined) return error;
@@ -94,7 +92,12 @@
       ipcSlot = index;
     };
     for (let index = 0; index < 3; index += 1) {
-      const entry = entries[index] ?? "pipe";
+      let entry = entries[index] ?? "pipe";
+      // Node accepts a stream object carrying an integer `fd` in a stdio
+      // slot; callers such as nodemon pass `process.stdout`/`process.stderr`.
+      if (entry !== null && typeof entry === "object" && typeof entry.fd === "number") {
+        entry = entry.fd;
+      }
       if (entry === "pipe" || entry === "overlapped") {
         streams.push("pipe");
       } else if (entry === "ignore") {
@@ -188,6 +191,106 @@
       normalizedOptions,
     );
     child.start();
+    return child;
+  };
+
+  const fork = (modulePath, args = [], options = {}) => {
+    if (args !== null && typeof args === "object" && !Array.isArray(args)) {
+      options = args;
+      args = [];
+    }
+    if (args === undefined || args === null) args = [];
+    options = options ?? {};
+    if (!Array.isArray(args)) {
+      throw new codes.ERR_INVALID_ARG_TYPE("args", "Array", args);
+    }
+
+    let entry;
+    if (typeof modulePath === "string") {
+      entry = modulePath;
+    } else if (Buffer.isBuffer(modulePath)) {
+      entry = modulePath.toString();
+    } else if (
+      modulePath !== null &&
+      typeof modulePath === "object" &&
+      modulePath.protocol === "file:" &&
+      typeof modulePath.href === "string"
+    ) {
+      entry = require("node:thinpack/internal/url").fileURLToPath(modulePath);
+    } else {
+      throw new codes.ERR_INVALID_ARG_TYPE(
+        "modulePath",
+        ["string", "Buffer", "URL"],
+        modulePath,
+      );
+    }
+
+    const forkOptions = { ...options };
+    if (forkOptions.stdio === undefined || forkOptions.stdio === null) {
+      forkOptions.stdio = forkOptions.silent ? "pipe" : "inherit";
+    }
+    if (typeof forkOptions.stdio === "string") {
+      const value = forkOptions.stdio;
+      if (value !== "pipe" && value !== "ignore" && value !== "inherit" && value !== "overlapped") {
+        throw new codes.ERR_INVALID_ARG_VALUE("stdio", value);
+      }
+      forkOptions.stdio = [value, value, value, "ipc"];
+    } else if (Array.isArray(forkOptions.stdio)) {
+      const entries = [...forkOptions.stdio];
+      if (!entries.includes("ipc")) {
+        throw stdioError(
+          "ERR_CHILD_PROCESS_IPC_REQUIRED",
+          "Forked processes must have an IPC channel, missing value 'ipc' in options.stdio",
+        );
+      }
+      forkOptions.stdio = entries;
+    }
+
+    const execArgvOption = forkOptions.execArgv === undefined
+      ? process.execArgv
+      : forkOptions.execArgv;
+    if (!Array.isArray(execArgvOption)) {
+      throw new codes.ERR_INVALID_ARG_TYPE("options.execArgv", "Array", execArgvOption);
+    }
+    const execArgv = execArgvOption.map(String);
+    const forkArgs = args.map(String);
+    const cwd = forkOptions.cwd !== undefined && forkOptions.cwd !== null
+      ? String(forkOptions.cwd)
+      : "";
+    const resolvedEntry = ops.op_child_resolve_entry(entry, cwd);
+    const execPath = forkOptions.execPath !== undefined
+      ? String(forkOptions.execPath)
+      : process.execPath;
+    const packedEntry = ops.op_loader_is_packed() && execPath === process.execPath;
+
+    const sourceEnv = forkOptions.env ?? process.env;
+    const childEnv = {};
+    for (const [key, value] of Object.entries(sourceEnv)) {
+      if (value !== undefined) childEnv[key] = String(value);
+    }
+    let spawnArgs;
+    if (packedEntry) {
+      // The child executable reads the entry path from its environment and
+      // builds `process.argv` from the hidden invocation. Its OS arguments are
+      // therefore only the user arguments after the module path.
+      spawnArgs = forkArgs;
+      childEnv.THINPACK_INTERNAL_FORK_ENTRY = resolvedEntry;
+      if (forkOptions.argv0 !== undefined) {
+        childEnv.THINPACK_INTERNAL_FORK_ARGV0 = String(forkOptions.argv0);
+      }
+      if (execArgv.length > 0) {
+        childEnv.THINPACK_INTERNAL_FORK_EXEC_ARGV = execArgv.join("\0");
+      }
+    } else {
+      spawnArgs = [...execArgv, resolvedEntry, ...forkArgs];
+    }
+    forkOptions.env = childEnv;
+
+    const child = spawn(execPath, spawnArgs, forkOptions);
+    const spawnArgv0 = forkOptions.argv0 !== undefined
+      ? String(forkOptions.argv0)
+      : execPath;
+    child.spawnargs = [spawnArgv0, ...execArgv, entry, ...forkArgs];
     return child;
   };
 
@@ -306,13 +409,11 @@
   module.exports = {
     ChildProcess,
     spawn,
+    fork,
     execFile,
     exec,
     spawnSync,
     execFileSync,
     execSync,
-    fork: () => {
-      throw notImplemented("fork");
-    },
   };
 })();

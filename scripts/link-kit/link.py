@@ -10,6 +10,7 @@ import sys
 import tomllib
 
 from manifest import finish
+from wamr import build as build_wamr
 
 TARGET = os.environ["THINPACK_KIT_TARGET"]
 MUSL = TARGET.endswith("-musl")
@@ -269,6 +270,8 @@ def build_musl(args, stage, kit, seed, modules):
     sp.run([kit / "bin/ld", seed, *link_args, "-o", probe], cwd=kit, check=True)
     if "INTERP" in sp.check_output(["readelf", "-lW", probe], text=True):
         raise ValueError("the musl seed executable is dynamically linked")
+    # Static musl binaries have no dynamic loader, so there is no shared WAMR
+    # library to dlopen; WebAssembly packing reports that when selected.
     finish(kit, modules, probe, "musl-static", "gnu-ld", libraries)
     shutil.copy2(probe, output)
 
@@ -312,6 +315,7 @@ def build_gnu(args, stage, kit, seed, modules):
     explicit_objects = collect_native(inputs, stage, kit)
     link_args = [*FLAGS, *start, *explicit_objects, runtime_bc, "inputs/native.a", *dynamic, *end]
     (kit / "link.args").write_text("\n".join(link_args) + "\n")
+    build_wamr(kit, TARGET)
 
     finish(kit, modules, probe, "glibc-2.36", "lld", syslibs)
     shutil.copy2(probe, output)

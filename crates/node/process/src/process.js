@@ -14,6 +14,12 @@
   if (typeof invocation === "string" && invocation.length > 0) {
     argv.splice(1, 0, invocation);
   }
+  const argv0Override = ops.op_thinpack_argv0?.();
+  const argv0 = typeof argv0Override === "string" && argv0Override.length > 0
+    ? argv0Override
+    : executable;
+  const execArgvRaw = ops.op_thinpack_exec_argv?.();
+  const execArgv = typeof execArgvRaw === "string" ? fields(execArgvRaw) : [];
 
   const loadEnv = () => {
     const snapshot = ops.op_worker_env?.();
@@ -259,7 +265,13 @@
     throw error;
   };
   const processListeners = new Map();
+  const emitProcessListeners = (event, ...args) => {
+    const entries = processListeners.get(event) ?? [];
+    for (const listener of entries.slice()) listener(...args);
+    return entries.length > 0;
+  };
   const addProcessListener = (event, listener, prepend = false) => {
+    emitProcessListeners("newListener", event, listener);
     if (!processListeners.has(event)) processListeners.set(event, []);
     const entries = processListeners.get(event);
     if (prepend) entries.unshift(listener);
@@ -269,7 +281,10 @@
   const removeProcessListener = (event, listener) => {
     const entries = processListeners.get(event);
     if (entries !== undefined) {
-      processListeners.set(event, entries.filter((entry) => entry !== listener));
+      const kept = entries.filter((entry) => entry !== listener);
+      if (kept.length === 0) processListeners.delete(event);
+      else processListeners.set(event, kept);
+      emitProcessListeners("removeListener", event, listener);
     }
     return process;
   };
@@ -381,9 +396,9 @@
 
   const process = {
     argv,
-    argv0: executable,
+    argv0,
     execPath: executable,
-    execArgv: [],
+    execArgv,
     version: "v26.13.1",
     versions: {
       node: "26.13.1",
@@ -430,15 +445,27 @@
     off: (event, listener) => removeProcessListener(event, listener),
     removeListener: (event, listener) => removeProcessListener(event, listener),
     removeAllListeners: (event) => {
-      if (event === undefined) processListeners.clear();
-      else processListeners.delete(event);
+      if (event === undefined) {
+        for (const [name, entries] of [...processListeners]) {
+          if (name === "removeListener") continue;
+          processListeners.delete(name);
+          for (const listener of entries.slice()) {
+            emitProcessListeners("removeListener", name, listener);
+          }
+        }
+        processListeners.delete("removeListener");
+      } else {
+        const entries = processListeners.get(event);
+        if (entries !== undefined) {
+          processListeners.delete(event);
+          for (const listener of entries.slice()) {
+            emitProcessListeners("removeListener", event, listener);
+          }
+        }
+      }
       return process;
     },
-    emit: (event, ...args) => {
-      const entries = processListeners.get(event) ?? [];
-      for (const listener of entries.slice()) listener(...args);
-      return entries.length > 0;
-    },
+    emit: (event, ...args) => emitProcessListeners(event, ...args),
     listeners: (event) => (processListeners.get(event) ?? []).slice(),
     listenerCount: (event) => (processListeners.get(event) ?? []).length,
     _maxListeners: undefined,
@@ -517,6 +544,7 @@
       let endEmitted = false;
       let readableScheduled = false;
       let pending = null;
+      const pipes = [];
       const popQueue = () => {
         const chunk = queue[queueHead];
         queue[queueHead++] = undefined;
@@ -737,6 +765,7 @@
             if (destination.write(chunk) === false) source.pause();
           };
           const ondrain = () => { source.resume(); };
+          let entry;
           const cleanup = () => {
             source.removeListener("data", ondata);
             source.removeListener("end", onend);
@@ -745,6 +774,8 @@
             destination.removeListener?.("drain", ondrain);
             destination.removeListener?.("error", onerror);
             destination.removeListener?.("close", onclose);
+            const index = pipes.indexOf(entry);
+            if (index !== -1) pipes.splice(index, 1);
           };
           function onend() {
             if (didOnEnd) return;
@@ -762,6 +793,8 @@
             cleanup();
             if ((this.listenerCount?.("error") ?? 0) === 0) this.emit("error", error);
           }
+          entry = { destination, cleanup };
+          pipes.push(entry);
           source.on("data", ondata);
           if (!options || options.end !== false) source.on("end", onend);
           source.once("close", onclose);
@@ -775,6 +808,16 @@
           }
           destination.emit?.("pipe", source);
           return destination;
+        },
+        unpipe(destination) {
+          const targets = destination === undefined
+            ? pipes.slice()
+            : pipes.filter((entry) => entry.destination === destination);
+          for (const entry of targets) {
+            entry.cleanup();
+            entry.destination.emit?.("unpipe", this);
+          }
+          return this;
         },
         get isRaw() {
           return stdinRawMode;

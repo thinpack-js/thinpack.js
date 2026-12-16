@@ -117,6 +117,9 @@ licenses/cargo/rquickjs-sys-0.15.0/quickjs/LICENSE and the distribution's
 LICENSE for the built sources represented in the link inventory. libloading 0.8.9
 supplies dynamic library loading for Node-API addons and WebAssembly under ISC terms;
 see licenses/cargo. The bundled SQLite C amalgamation is in the public domain.
+lib/iwasm.dll is an unmodified WAMR 2.4.6 interpreter build with SIMDe 0.8.2; see
+licenses/wamr and licenses/simde. The DLL is embedded into packed executables that
+use WebAssembly and loaded from a per-user cache at runtime.
 
 Link input inventory (file hashes are in SHA256SUMS)
 """

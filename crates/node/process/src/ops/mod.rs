@@ -1,8 +1,9 @@
 mod platform;
 mod tty;
 
+use thinpack_core::Invocation;
 use thinpack_core::uv::io_error_to_uv;
-use thinpack_ops::{JsErrorBox, OpDecl, OpValue, op2};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, OpValue, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_process_argv(),
@@ -23,18 +24,23 @@ pub(crate) const OPS: &[OpDecl] = &[
 
 #[op2]
 #[string]
-pub(crate) fn op_process_argv() -> String {
+pub(crate) fn op_process_argv(state: &OpState) -> String {
     let mut arguments = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
     let executable = arguments.next().unwrap_or_default();
     let rest: Vec<String> = arguments.collect();
 
-    let argv: Vec<String> = if matches!(rest.first().map(String::as_str), Some("-e" | "--eval")) {
-        std::iter::once(executable)
-            .chain(rest.into_iter().skip(2))
-            .collect()
-    } else {
-        std::iter::once(executable).chain(rest).collect()
-    };
+    // The host `thinpack-rt -e <code> [args]` form hides the eval source pair
+    // from `process.argv`. A packed executable always has its own Invocation
+    // and every OS argument belongs to the app, even if it starts with `-e`.
+    let packed = state.try_borrow::<Invocation>().is_some();
+    let argv: Vec<String> =
+        if !packed && matches!(rest.first().map(String::as_str), Some("-e" | "--eval")) {
+            std::iter::once(executable)
+                .chain(rest.into_iter().skip(2))
+                .collect()
+        } else {
+            std::iter::once(executable).chain(rest).collect()
+        };
     argv.join("\0")
 }
 

@@ -38,6 +38,7 @@ all = [
     "tty",
     "util",
     "v8",
+    "wasm",
 ]
 assert = []
 async-hooks = []
@@ -64,6 +65,7 @@ timers = []
 tty = []
 util = []
 v8 = []
+wasm = []
 
 [lints]
 workspace = true

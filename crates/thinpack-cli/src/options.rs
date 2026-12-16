@@ -202,6 +202,12 @@ fn parse_asset(value: &str) -> Result<AssetInput, String> {
     if key.is_empty() {
         return Err("asset key must not be empty".to_owned());
     }
+    if key.starts_with(thinpack_pack::INTERNAL_ASSET_PREFIX) {
+        return Err(format!(
+            "asset key must not start with the reserved prefix `{}`",
+            thinpack_pack::INTERNAL_ASSET_PREFIX
+        ));
+    }
     Ok(AssetInput {
         key: key.to_owned(),
         path: PathBuf::from(path),

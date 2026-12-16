@@ -234,6 +234,26 @@ def detached(distribution, workspace, target, backend):
         regression_env, _ = fresh_env("pack regressions")
         packed_regressions(cli, workspace, regression_env)
 
+    if backend == "quickjs" and not target.endswith("-musl"):
+        wasm_entry = workspace / "wasm.cjs"
+        wasm_entry.write_text(
+            "const bytes = Uint8Array.from([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,"
+            "3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);\n"
+            "const mod = new WebAssembly.Module(bytes);\n"
+            "const instance = new WebAssembly.Instance(mod, {});\n"
+            "if (instance.exports.f() !== 42) throw new Error('unexpected wasm result');\n"
+            "console.log('wasm-ok');\n",
+            encoding="utf-8",
+        )
+        wasm_output = workspace / "wasm-app"
+        wasm_env, _ = fresh_env("wasm-env")
+        run(cli, "pack", wasm_entry.name, "-o", wasm_output, env=wasm_env, cwd=workspace)
+        wasm_entry.unlink()
+        if "THINPACK_WAMR_LIB" in wasm_env:
+            raise ValueError("WASM smoke environment unexpectedly sets THINPACK_WAMR_LIB")
+        if run(wasm_output, env=wasm_env, cwd=empty_path).strip() != "wasm-ok":
+            raise ValueError("packed executable could not run embedded WebAssembly runtime")
+
     if target == "aarch64-unknown-linux-gnu":
         # Exercise the libffi closure allocator that needed the C atomic helper.
         callback = workspace / "callback.cjs"

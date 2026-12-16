@@ -160,6 +160,7 @@ pub(crate) fn collect_specifiers_isolated(
         scratch,
         warnings: &mut output.warnings,
         data_files: &mut output.data_files,
+        global_modules: &mut output.global_modules,
         static_dirs: BTreeMap::new(),
         guarded_dirs: BTreeMap::new(),
         bin_selections: BTreeMap::new(),
@@ -414,6 +415,7 @@ struct SpecifierCollector<'a, 's> {
     scratch: &'s ScratchAllocator,
     warnings: &'s mut Vec<Warning>,
     data_files: &'s mut BTreeSet<PathBuf>,
+    global_modules: &'s mut BTreeSet<String>,
     static_dirs: BTreeMap<PathBuf, StaticDir>,
     guarded_dirs: BTreeMap<PathBuf, StaticDir>,
     bin_selections: BTreeMap<String, BTreeSet<String>>,
@@ -531,6 +533,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// whole shared closure follows the reference instead of a local call name.
     fn add_global(&mut self, name: &str) {
         if let Some(module) = thinpack_caps::module_for_global(name) {
+            self.global_modules.insert(module.name.to_owned());
             self.add_builtins(module.builtins);
         }
     }

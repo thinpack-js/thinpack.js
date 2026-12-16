@@ -3,13 +3,17 @@
 //!
 //! This crate dynamically loads an unmodified, interpreter-only WebAssembly
 //! Micro Runtime (WAMR) shared library at runtime with `libloading`. It does
-//! not compile or link any WAMR C code into its consumers. The library is
+//! not compile or link any WAMR C code into its consumers. Packed executables
+//! can register an embedded library image (materialized to a per-user cache
+//! file on first use), and host runtimes can register a path. Candidates are
 //! searched in this order:
 //!
 //! 1. the path in the `THINPACK_WAMR_LIB` environment variable,
-//! 2. files next to the current executable (`libiwasm.so`, `libwamr.so`, and
+//! 2. the library registered with [`install_embedded_library`] or
+//!    [`install_library_path`],
+//! 3. files next to the current executable (`libiwasm.so`, `libwamr.so`, and
 //!    platform equivalents),
-//! 3. the platform loader's search path using the same library names.
+//! 4. the platform loader's search path using the same library names.
 //!
 //! The loaded library and resolved wasm-c-api function table are kept for the
 //! process lifetime. If no suitable library can be loaded, or a required
@@ -125,6 +129,7 @@ mod value;
 
 pub use engine::{WasmEngine, WasmStore};
 pub use error::Error;
+pub use ffi::{install_embedded_library, install_library_path};
 pub use function::Function;
 pub use global::Global;
 pub use imports::{Extern, Imports};

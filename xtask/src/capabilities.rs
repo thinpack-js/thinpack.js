@@ -196,8 +196,8 @@ fn validate<'a>(modules: &'a [Module], runtime_manifest: &str) -> Result<Vec<&'a
                 module.name
             );
         }
-        if module.builtins.is_empty() {
-            bail!("module `{}` declares no builtin", module.name);
+        if module.builtins.is_empty() && module.globals.is_empty() {
+            bail!("module `{}` declares no builtin or global", module.name);
         }
         for builtin in &module.builtins {
             if let Some(other) = builtins.insert(builtin, &module.name) {

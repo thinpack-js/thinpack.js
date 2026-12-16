@@ -320,6 +320,7 @@ fn apply_overrides(analysis: &Analysis, options: &Options) -> Result<Vec<&'stati
         .filter_map(|builtin| thinpack_caps::module_for_builtin(builtin))
         .map(|module| module.name.to_owned())
         .collect();
+    roots.extend(analysis.global_modules.iter().cloned());
     roots.extend(thinpack_caps::baseline().map(|module| module.name.to_owned()));
 
     for module_name in &options.with {

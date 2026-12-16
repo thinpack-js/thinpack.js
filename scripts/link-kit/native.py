@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 
 from manifest import finish
+from wamr import build as build_wamr
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -103,6 +104,7 @@ def capture(args):
     if any("\n" in arg or "\r" in arg for arg in packed_args):
         raise ValueError("link kit arguments cannot contain newlines")
     (kit / "link.args").write_text("\n".join(packed_args) + "\n", encoding="utf-8", newline="\n")
+    build_wamr(kit, target)
     modules = tomllib.loads((ROOT / "capabilities.toml").read_text())["modules"]
     finish(kit, modules, probe, "darwin", "lld", libraries)
     shutil.copy2(probe, output)

@@ -198,6 +198,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 .filter(|path| !files.contains(path)),
         );
         let mut warnings = self.output.warnings;
+        let global_modules = self.output.global_modules;
         warnings.extend(
             self.optional_modules
                 .into_values()
@@ -237,6 +238,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             required,
             manifests,
             builtins: self.builtins,
+            global_modules,
             formats: self.formats,
             data_files,
             static_dirs: self.static_dirs,
@@ -342,6 +344,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         };
         self.output.warnings.extend(output.warnings);
         self.output.data_files.extend(output.data_files);
+        self.output.global_modules.extend(output.global_modules);
         let warnings = self.output.warnings.len();
         self.walk_dependencies(&path, &parsed, reach)?;
         let optional_warnings =

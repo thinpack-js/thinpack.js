@@ -41,7 +41,16 @@ enum Command {
     Version,
 }
 
+const WAMR_LIBRARY_ENV: &str = "THINPACK_INTERNAL_WAMR_LIB";
+
 fn main() -> ExitCode {
+    if let Some(path) = env::var_os(WAMR_LIBRARY_ENV).map(PathBuf::from) {
+        // SAFETY: startup is single-threaded and no user code has run yet.
+        unsafe {
+            env::remove_var(WAMR_LIBRARY_ENV);
+        }
+        thinpack_core::install_wasm_library_path(path);
+    }
     let packed = match packed_payload() {
         Ok(packed) => packed.map(Arc::new),
         Err(error) => {

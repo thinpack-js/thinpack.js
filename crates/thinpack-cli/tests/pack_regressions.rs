@@ -92,6 +92,109 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn webassembly_apps_embed_the_kit_wamr_library() {
+        let directory = TempDir::new("webassembly-wamr-asset");
+        let root = directory.path();
+        let cli = copy_cli(&directory);
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let entry = root.join("main.cjs");
+        fs::write(
+            &entry,
+            "const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));\n",
+        )
+        .expect("write WebAssembly entry");
+        let library = root.join("libiwasm.so");
+        let library_bytes = b"pretend WAMR shared library";
+        fs::write(&library, library_bytes).expect("write fake WAMR library");
+        let output = root.join("app");
+        let output_arg = output.to_string_lossy().into_owned();
+        let args = ["--with", "wasm", "-o", output_arg.as_str()];
+        preseed_selected_runtime(&cli, root, &entry, &args);
+
+        let mut command = Command::new(&cli);
+        command
+            .current_dir(root)
+            .env("THINPACK_CACHE", root.join("cache"))
+            .env("THINPACK_WAMR_LIB", &library)
+            .args(["pack", "main.cjs", "--with", "wasm", "-o"])
+            .arg(&output);
+        let result = run_with_timeout(&mut command);
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            pack.manifest
+                .capabilities
+                .iter()
+                .any(|capability| capability == "wasm")
+        );
+        assert_eq!(
+            pack.asset(thinpack_pack::WASM_LIBRARY_ASSET).as_deref(),
+            Some(library_bytes.as_slice())
+        );
+        assert!(
+            !pack
+                .asset_keys()
+                .any(|key| !key.starts_with(thinpack_pack::INTERNAL_ASSET_PREFIX))
+        );
+
+        // A plain app does not carry the WebAssembly runtime asset.
+        let plain = root.join("plain.cjs");
+        fs::write(&plain, "console.log('plain');\n").expect("write plain entry");
+        let plain_output = root.join("plain");
+        let plain_arg = plain_output.to_string_lossy().into_owned();
+        preseed_selected_runtime(&cli, root, &plain, &["-o", plain_arg.as_str()]);
+        let mut command = Command::new(&cli);
+        command
+            .current_dir(root)
+            .env("THINPACK_CACHE", root.join("cache"))
+            .env_remove("THINPACK_WAMR_LIB")
+            .args(["pack", "plain.cjs", "-o"])
+            .arg(&plain_output);
+        let result = run_with_timeout(&mut command);
+        assert!(
+            result.status.success(),
+            "plain pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&plain_output)
+            .expect("read plain executable")
+            .expect("packed payload");
+        assert!(pack.asset(thinpack_pack::WASM_LIBRARY_ASSET).is_none());
+        assert!(
+            !pack
+                .manifest
+                .capabilities
+                .iter()
+                .any(|capability| capability == "wasm")
+        );
+
+        // Selecting WebAssembly without any WAMR library fails before writing an artifact.
+        let missing = root.join("missing");
+        let missing_arg = missing.to_string_lossy().into_owned();
+        preseed_selected_runtime(&cli, root, &entry, &["-o", missing_arg.as_str()]);
+        let mut command = Command::new(&cli);
+        command
+            .current_dir(root)
+            .env("THINPACK_CACHE", root.join("cache"))
+            .env_remove("THINPACK_WAMR_LIB")
+            .args(["pack", "main.cjs", "-o"])
+            .arg(&missing);
+        let result = run_with_timeout(&mut command);
+        assert!(!result.status.success());
+        assert!(!missing.exists());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("WebAssembly"), "{stderr}");
+        assert!(stderr.contains("WAMR"), "{stderr}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn parallel_host_assets_pack_deterministically_and_run_in_quickjs() {
         const ASSET_COUNT: usize = 16;
 
@@ -114,7 +217,13 @@ mod unix {
             .find(|path| path.is_file())
             .expect("QuickJS runtime built by `cargo xtask lint`");
         let cli = copy_cli(&directory);
-        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let kit = root.join("link-kit");
+        fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
+        // The fixture references every capability global, including
+        // WebAssembly; give the fake kit a library for the packed payload.
+        fs::create_dir_all(kit.join("lib")).expect("create fake kit library directory");
+        fs::write(kit.join("lib/libiwasm.so"), b"fake WAMR library")
+            .expect("write fake WAMR library");
         let runtime_template = root.join("link-kit/runtime-template");
         fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
         fs::set_permissions(

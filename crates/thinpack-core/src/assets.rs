@@ -27,6 +27,9 @@ impl Assets {
         let mut entries =
             FxHashMap::with_capacity_and_hasher(pack.manifest.assets.len(), FxBuildHasher);
         for record in &pack.manifest.assets {
+            if record.key.starts_with(thinpack_pack::INTERNAL_ASSET_PREFIX) {
+                continue;
+            }
             let range = usize::try_from(record.offset)
                 .ok()
                 .zip(usize::try_from(record.length).ok())

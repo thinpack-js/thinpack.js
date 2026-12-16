@@ -29,6 +29,11 @@ pub const TRAILER_LEN: usize = 24;
 pub const MACHO_PAYLOAD_SEGMENT: &str = "__DATA_CONST";
 pub const MACHO_PAYLOAD_SECTION: &str = "__thinpack";
 
+/// Asset keys under this prefix belong to the runtime, not the user app.
+pub const INTERNAL_ASSET_PREFIX: &str = "__thinpack/";
+/// Payload asset carrying the WAMR shared library for WebAssembly apps.
+pub const WASM_LIBRARY_ASSET: &str = "__thinpack/wasm/wamr";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Compression {

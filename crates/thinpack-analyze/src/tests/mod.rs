@@ -108,12 +108,13 @@ impl StaticDirPolicy for MemoryDirectories<'_> {
 }
 
 pub(super) fn capabilities(analysis: &Analysis) -> Vec<String> {
-    let roots: Vec<String> = analysis
+    let mut roots: Vec<String> = analysis
         .builtins
         .keys()
         .filter_map(|builtin| thinpack_caps::module_for_builtin(builtin))
         .map(|module| module.name.to_owned())
         .collect();
+    roots.extend(analysis.global_modules.iter().cloned());
     thinpack_caps::closure(&roots)
         .unwrap()
         .iter()

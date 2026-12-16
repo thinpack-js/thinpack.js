@@ -214,6 +214,16 @@ mod wasm;
 pub use crate::core::set_bytecode_cache_dir;
 pub use crate::error::RQuickJsError;
 
+/// Registers embedded WAMR shared-library bytes for `WebAssembly`.
+pub fn install_wasm_library(bytes: Vec<u8>) {
+    thinpack_wasm::install_embedded_library(bytes);
+}
+
+/// Registers a host path to a WAMR shared library for `WebAssembly`.
+pub fn install_wasm_library_path(path: std::path::PathBuf) {
+    thinpack_wasm::install_library_path(path);
+}
+
 use crate::convert::{engine_helpers, js_value_to_op_value, map_conversion_error};
 use crate::error::{
     PendingRejection, RejectionState, exception_details, flush_pending_rejections,

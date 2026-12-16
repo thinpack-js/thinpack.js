@@ -112,3 +112,5 @@ pub mod tty;
 pub mod util;
 #[cfg(feature = "v8")]
 pub mod v8;
+#[cfg(feature = "wasm")]
+pub mod wasm;

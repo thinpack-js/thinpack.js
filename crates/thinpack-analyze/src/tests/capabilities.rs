@@ -118,6 +118,36 @@ fn shadowed_fetch_globals_do_not_pull_fetch() {
 }
 
 #[test]
+fn detects_webassembly_global() {
+    for source in [
+        "new WebAssembly.Module(new Uint8Array());\n",
+        "WebAssembly.compile(new Uint8Array());\n",
+        "globalThis.WebAssembly.instantiate(new Uint8Array());\n",
+        "const { WebAssembly } = globalThis;\nconsole.log(WebAssembly);\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.global_modules.contains("wasm"),
+            "{source} did not select wasm: {:?}",
+            analysis.global_modules
+        );
+        let capabilities = capabilities(&analysis);
+        assert!(
+            capabilities.iter().any(|name| name == "wasm"),
+            "{source} did not include wasm: {capabilities:?}"
+        );
+    }
+
+    let fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "const WebAssembly = { Module: class {} };\nnew WebAssembly.Module();\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(!analysis.global_modules.contains("wasm"));
+}
+
+#[test]
 fn report_error_pulls_no_builtin() {
     let fs = MemoryFs::new(&[("/app/main.js", "reportError(new Error('x'));\n")]);
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();

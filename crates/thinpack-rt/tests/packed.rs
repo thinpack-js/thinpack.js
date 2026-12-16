@@ -2090,6 +2090,172 @@ if (process.argv[2] === 'child') {
         error: None,
     },
     PackedTest {
+        name: "packed::child-process-fork",
+        directory: "child-process-fork",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { fork } = require('node:child_process');
+
+assert.throws(
+  () => fork('/app/worker.cjs', [], { stdio: ['ignore', 'pipe', 'pipe'] }),
+  (error) => error.code === 'ERR_CHILD_PROCESS_IPC_REQUIRED',
+);
+assert.throws(
+  () => fork(123),
+  (error) => error.code === 'ERR_INVALID_ARG_TYPE' && error.message.includes('modulePath'),
+);
+
+const collect = (child) => new Promise((resolve, reject) => {
+  let stdout = '';
+  let stderr = '';
+  let message;
+  child.stdout?.setEncoding('utf8');
+  child.stderr?.setEncoding('utf8');
+  child.stdout?.on('data', (chunk) => { stdout += chunk; });
+  child.stderr?.on('data', (chunk) => { stderr += chunk; });
+  child.on('message', (value) => { message = value; });
+  child.on('error', reject);
+  child.on('close', (code, signal) => {
+    resolve({ child, code, signal, stdout, stderr, message });
+  });
+});
+
+(async () => {
+  const child = fork('/app/worker.cjs', ['-e', 'two words'], {
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    env: { ...process.env, FORK_MARK: 'yes' },
+    argv0: 'custom-fork',
+    execArgv: ['--title=worker'],
+  });
+  assert.deepEqual(child.spawnargs, [
+    'custom-fork', '--title=worker', '/app/worker.cjs', '-e', 'two words',
+  ]);
+  child.send({ ping: 'ping' });
+  const result = await collect(child);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.signal, null);
+  assert.match(result.stdout, /worker-stdout/);
+  assert.deepEqual(result.message, {
+    echo: 'ping',
+    argv: [process.execPath, '/app/worker.cjs', '-e', 'two words'],
+    argv0: 'custom-fork',
+    execArgv: ['--title=worker'],
+    execPath: process.execPath,
+    cwd: process.cwd(),
+    mark: 'yes',
+    hidden: [],
+    connected: true,
+  });
+
+  fs.writeFileSync('host-worker.cjs', `
+    console.log('host-worker-stdout');
+    process.on('message', (message) => {
+      process.send({ hostEcho: message.ping, argv: process.argv });
+      process.disconnect();
+    });
+  `);
+  const hostChild = fork('./host-worker.cjs', ['host-arg'], { silent: true });
+  hostChild.send({ ping: 'host' });
+  const hostResult = await collect(hostChild);
+  assert.equal(hostResult.code, 0, hostResult.stderr);
+  assert.match(hostResult.stdout, /host-worker-stdout/);
+  assert.deepEqual(hostResult.message, {
+    hostEcho: 'host',
+    argv: [process.execPath, fs.realpathSync('host-worker.cjs'), 'host-arg'],
+  });
+
+  const esmChild = fork('/app/worker.mjs', [], { silent: true });
+  esmChild.send({ ping: 'esm' });
+  const esmResult = await collect(esmChild);
+  assert.equal(esmResult.code, 0, esmResult.stderr);
+  assert.equal(esmResult.message.echo, 'esm');
+
+  // Stream objects in a stdio slot (nodemon's default fork shape) forward
+  // the stream's descriptor to the child.
+  const streamChild = fork('/app/worker-quiet.cjs', [], {
+    stdio: [process.stdin, process.stderr, process.stderr, 'ipc'],
+  });
+  assert.equal(streamChild.stdin, null);
+  assert.equal(streamChild.stdout, null);
+  assert.equal(streamChild.stderr, null);
+  streamChild.send({ ping: 'streams' });
+  const streamResult = await collect(streamChild);
+  assert.equal(streamResult.code, 0, streamResult.stderr);
+  assert.equal(streamResult.message.echo, 'streams');
+
+  // A forked child with no message listeners exits instead of staying alive
+  // on its IPC read.
+  const exitChild = fork('/app/worker-exit.cjs', [], { silent: true });
+  const exitResult = await collect(exitChild);
+  assert.equal(exitResult.code, 0, exitResult.stderr);
+  assert.match(exitResult.stdout, /worker-exit/);
+
+  // A child that only sends and returns still flushes its message before exit.
+  const sendChild = fork('/app/worker-send.cjs', [], { silent: true });
+  const sendResult = await collect(sendChild);
+  assert.equal(sendResult.code, 0, sendResult.stderr);
+  assert.deepEqual(sendResult.message, { echo: 'send-only' });
+
+  console.log('child_process fork ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/worker.cjs",
+                r"
+console.log('worker-stdout');
+process.on('message', (message) => {
+  process.send({
+    echo: message.ping,
+    argv: process.argv,
+    argv0: process.argv0,
+    execArgv: process.execArgv,
+    execPath: process.execPath,
+    cwd: process.cwd(),
+    mark: process.env.FORK_MARK,
+    hidden: Object.keys(process.env).filter((key) => key.startsWith('THINPACK_INTERNAL_FORK_')),
+    connected: process.connected,
+  });
+  process.disconnect();
+});
+",
+            ),
+            (
+                "/app/worker.mjs",
+                r"
+process.on('message', (message) => {
+  process.send({ echo: message.ping });
+  process.disconnect();
+});
+",
+            ),
+            (
+                "/app/worker-quiet.cjs",
+                r"
+process.on('message', (message) => {
+  process.send({ echo: message.ping });
+  process.disconnect();
+});
+",
+            ),
+            ("/app/worker-exit.cjs", "console.log('worker-exit');\n"),
+            (
+                "/app/worker-send.cjs",
+                "process.send({ echo: 'send-only' });\n",
+            ),
+        ],
+        capabilities: &["assert", "child_process", "fs"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::stdin-pipe",
         directory: "stdin-pipe",
         entry: "/app/main.cjs",
@@ -2107,7 +2273,9 @@ if (process.argv[2] === 'child') {
       callback();
     },
   });
-  process.stdin.pipe(destination);
+  assert.equal(process.stdin.pipe(destination), destination);
+  assert.equal(process.stdin.unpipe(destination), process.stdin);
+  assert.equal(process.stdin.pipe(destination), destination);
   process.stdin.on('end', () => { console.log(`piped:${chunks.join('')}`); });
 } else {
   const child = spawn(process.execPath, ['child'], { stdio: ['pipe', 'pipe', 'inherit'] });

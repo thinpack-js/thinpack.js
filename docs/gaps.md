@@ -8,12 +8,18 @@ implementations that account for them.
 - The runtime uses unmodified QuickJS-NG 0.18 through `rquickjs`. `node:http` and
   undici's client use the pure-JavaScript HTTP/1.1 parser
   (`crates/node/builtins/src/http/llhttp.js`).
-- `WebAssembly` is backed by `crates/thinpack-wasm` and an external, dynamically loaded
-  unmodified upstream WAMR 2.4.6 shared library (`libiwasm.so`); no WAMR code is linked
-  into Thinpack binaries. The library is searched through `THINPACK_WAMR_LIB`, next to the
-  executable, then loader search paths, and is opened only on first use. Without it,
-  WebAssembly operations throw a runtime-unavailable error; the `WebAssembly` object and
-  standalone `Memory`/`Global`/`Table` still exist. Upstream WAMR wasm-c-api limits remain:
+- `WebAssembly` is backed by `crates/thinpack-wasm` and a dynamically loaded, unmodified
+  upstream WAMR 2.4.6 shared library; no WAMR C code is linked into Thinpack runtime
+  templates. `WebAssembly` global references select the `wasm` capability (`--with wasm`
+  covers dynamic references). For a packed app with that capability, `thinpack pack`
+  embeds the kit's WAMR shared library in the payload and the packed runtime writes it to
+  a per-user cache file before `dlopen`; apps that do not select `wasm` do not pay for the
+  library. `THINPACK_WAMR_LIB`, a library next to the executable, or the platform loader
+  path can still override or supply it. The static musl distribution cannot load a shared
+  library, so `pack` rejects apps that use `WebAssembly` there. Without a compatible
+  library, WebAssembly operations throw a runtime-unavailable error; the `WebAssembly`
+  object and standalone `Memory`/`Global`/`Table` still exist. Upstream WAMR wasm-c-api
+  limits remain:
   host-side memory/table grow is unsupported, imported memories/tables are rejected,
   imported globals are snapshotted, `v128`/`funcref` call/global marshalling is absent,
   compile errors are generic, and no trap stack frames are attached
@@ -228,8 +234,15 @@ implementations that account for them.
   channel is a loopback TCP connection rather than an inherited handle, so it connects
   packed processes but not a native Node peer (`crates/thinpack-child/src/channel.js`,
   `crates/thinpack-child/src/channel.rs`).
-- `child_process.fork` still throws `ERR_NOT_IMPLEMENTED`; a packed app can use `spawn`
-  with `'ipc'` (`crates/node/child-process/src/child_process.js`).
+- `child_process.fork` supports JSON IPC, the default inherited or `silent`/`stdio`
+  pipes, explicit stdio stream objects with an integer `fd`, `cwd`, `env`, `argv0`, and
+  `execArgv`. A forked packed child runs the resolved module path in the same executable
+  (payload or host paths, CommonJS or ESM) with Node's `process.argv` shape and removes
+  the runtime's internal environment variables before user code. `options.execArgv` is
+  exposed in the child's `process.execArgv` but runtime flags are not interpreted;
+  `serialization: 'advanced'` and non-JSON advanced IPC remain unsupported
+  (`crates/node/child-process/src/child_process.js`,
+  `crates/thinpack-rt/src/runtime.rs`).
 
 ## Worker threads
 

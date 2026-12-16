@@ -3,11 +3,14 @@
 
 use std::env;
 use std::ffi::{c_int, c_void};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use libloading::Library;
 
@@ -368,6 +371,26 @@ struct Runtime {
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
+enum ProvidedLibrary {
+    Path(PathBuf),
+    Embedded(Vec<u8>),
+}
+
+static PROVIDED_LIBRARY: OnceLock<ProvidedLibrary> = OnceLock::new();
+
+/// Registers an in-memory WAMR shared library image for the process.
+///
+/// The bytes are materialized to a content-addressed cache file only when a
+/// WebAssembly operation first needs the runtime.
+pub fn install_embedded_library(bytes: Vec<u8>) {
+    let _ = PROVIDED_LIBRARY.set(ProvidedLibrary::Embedded(bytes));
+}
+
+/// Registers a host path to a WAMR shared library for the process.
+pub fn install_library_path(path: PathBuf) {
+    let _ = PROVIDED_LIBRARY.set(ProvidedLibrary::Path(path));
+}
+
 pub(crate) fn load_api() -> Result<(), Error> {
     match RUNTIME.get_or_init(load_runtime) {
         Ok(_) => Ok(()),
@@ -383,9 +406,14 @@ fn api() -> &'static WamrApi {
         .expect("WAMR runtime must be loaded before calling wasm-c-api")
 }
 
+enum CandidateLocation {
+    Path(PathBuf),
+    Embedded(&'static [u8]),
+}
+
 struct Candidate {
     description: String,
-    location: PathBuf,
+    location: CandidateLocation,
 }
 
 fn load_runtime() -> Result<Runtime, String> {
@@ -403,11 +431,25 @@ fn load_runtime() -> Result<Runtime, String> {
 }
 
 fn load_candidate(candidate: &Candidate) -> Result<Runtime, String> {
-    // SAFETY: loading a shared library executes its initializers. The library
-    // is selected by the embedder via `THINPACK_WAMR_LIB` or standard runtime
-    // search locations, and stays loaded for the process lifetime.
-    let library = unsafe { Library::new(candidate.location.as_os_str()) }
-        .map_err(|error| format!("failed to open library: {error}"))?;
+    let library = match &candidate.location {
+        CandidateLocation::Path(path) => {
+            // SAFETY: loading a shared library executes its initializers. The
+            // library is selected by the embedder via `THINPACK_WAMR_LIB`,
+            // an embedded payload, or standard runtime search locations, and
+            // stays loaded for the process lifetime.
+            unsafe { Library::new(path.as_os_str()) }
+                .map_err(|error| format!("failed to open library: {error}"))?
+        }
+        CandidateLocation::Embedded(bytes) => {
+            let path = materialize_embedded_library(bytes)
+                .map_err(|error| format!("failed to materialize embedded library: {error}"))?;
+            // SAFETY: the path is a freshly written content-addressed copy of
+            // the embedded library bytes, and the library stays loaded for the
+            // process lifetime.
+            unsafe { Library::new(path.as_os_str()) }
+                .map_err(|error| format!("failed to open embedded library: {error}"))?
+        }
+    };
     let api = WamrApi::resolve(&library)?;
     Ok(Runtime {
         _library: library,
@@ -423,8 +465,20 @@ fn library_candidates() -> Vec<Candidate> {
     {
         candidates.push(Candidate {
             description: format!("THINPACK_WAMR_LIB={}", path.display()),
-            location: path,
+            location: CandidateLocation::Path(path),
         });
+    }
+    if let Some(provided) = PROVIDED_LIBRARY.get() {
+        match provided {
+            ProvidedLibrary::Path(path) => candidates.push(Candidate {
+                description: format!("configured WAMR library ({})", path.display()),
+                location: CandidateLocation::Path(path.clone()),
+            }),
+            ProvidedLibrary::Embedded(bytes) => candidates.push(Candidate {
+                description: format!("embedded WAMR 2.4.6 library ({} bytes)", bytes.len()),
+                location: CandidateLocation::Embedded(bytes.as_slice()),
+            }),
+        }
     }
     if let Ok(executable) = env::current_exe()
         && let Some(directory) = executable.parent()
@@ -433,17 +487,124 @@ fn library_candidates() -> Vec<Candidate> {
             let path = directory.join(name);
             candidates.push(Candidate {
                 description: format!("next to executable ({})", path.display()),
-                location: path,
+                location: CandidateLocation::Path(path),
             });
         }
     }
     for &name in library_file_names() {
         candidates.push(Candidate {
             description: format!("loader search for `{name}`"),
-            location: PathBuf::from(name),
+            location: CandidateLocation::Path(PathBuf::from(name)),
         });
     }
     candidates
+}
+
+fn materialize_embedded_library(bytes: &[u8]) -> Result<PathBuf, String> {
+    let hash = fnv1a64(bytes);
+    let file_name = format!("libiwasm-2.4.6-{hash:016x}.{}", library_extension());
+    let mut failures = Vec::new();
+    for directory in embedded_library_directories() {
+        if let Err(error) = fs::create_dir_all(&directory) {
+            failures.push(format!("{}: {error}", directory.display()));
+            continue;
+        }
+        let path = directory.join(&file_name);
+        if fs::read(&path).is_ok_and(|existing| existing == bytes) {
+            return Ok(path);
+        }
+        match write_embedded_library(bytes, &directory, &path) {
+            Ok(()) => return Ok(path),
+            Err(error) => failures.push(format!("{}: {error}", path.display())),
+        }
+    }
+    Err(format!(
+        "cannot write the embedded library to a cache directory: {}",
+        failures.join("; ")
+    ))
+}
+
+fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temporary = directory.join(format!(
+        ".thinpack-wamr-{}-{serial}.tmp",
+        std::process::id()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        #[cfg(windows)]
+        let _ = fs::remove_file(path);
+        match fs::rename(&temporary, path) {
+            Ok(()) => Ok(()),
+            Err(_) if fs::read(path).is_ok_and(|existing| existing == bytes) => Ok(()),
+            Err(error) => Err(error),
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn embedded_library_directories() -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    if let Some(root) = env::var_os("THINPACK_CACHE").filter(|value| !value.is_empty()) {
+        directories.push(PathBuf::from(root).join("wasm"));
+    }
+    if let Some(root) = env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
+        directories.push(PathBuf::from(root).join("thinpack").join("wasm"));
+    }
+    #[cfg(windows)]
+    if let Some(root) = env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        directories.push(PathBuf::from(root).join("thinpack").join("wasm"));
+    }
+    if let Some(root) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+        directories.push(
+            PathBuf::from(root)
+                .join(".cache")
+                .join("thinpack")
+                .join("wasm"),
+        );
+    }
+    directories.push(env::temp_dir().join("thinpack-wasm"));
+    directories.dedup();
+    directories
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(target_os = "windows")]
+const fn library_extension() -> &'static str {
+    "dll"
+}
+
+#[cfg(target_vendor = "apple")]
+const fn library_extension() -> &'static str {
+    "dylib"
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+const fn library_extension() -> &'static str {
+    "so"
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn library_extension() -> &'static str {
+    "so"
 }
 
 #[cfg(target_os = "windows")]

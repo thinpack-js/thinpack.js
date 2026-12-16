@@ -58,6 +58,13 @@ Windows consumers extract the archive and keep the kit beside `thinpack.exe`.
 Packing uses the bundled linker and requires Windows x64 with the system UCRT.
 The packed executable uses Windows system DLLs.
 
+The kit also carries `lib/libiwasm.so` (or `.dylib` / `iwasm.dll`) plus WAMR and SIMDe
+licenses. Kit builders fetch and build the pinned upstream WAMR 2.4.6 and SIMDe 0.8.2
+sources with `scripts/link-kit/wamr.py`; the shared library is not linked into the runtime
+template. `thinpack pack` embeds it in the payload only when the app selects the `wasm`
+capability from a `WebAssembly` reference or `--with wasm`. The static musl distribution
+omits the library because static musl binaries cannot `dlopen`.
+
 The registry object contains a little-endian 64-bit descriptor count followed by one pointer
 slot per selected descriptor. The layer slots precede the builtin slots, which follow
 constructor order. The writer emits absolute 64-bit relocations in ELF, Mach-O or COFF.

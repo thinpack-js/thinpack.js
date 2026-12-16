@@ -433,11 +433,17 @@ for adding a module.
   X25519, plus secret keys from `createSecretKey` for HMAC, ciphers and HKDF. DSA, DH,
   Ed448 and X448 keys are rejected; encrypted PKCS#1/SEC1 PEM is not supported (PKCS#8
   encryption is).
-- `WebAssembly` dynamically loads an external unmodified WAMR 2.4.6 shared library via
-  `THINPACK_WAMR_LIB`, next to the executable, or the platform loader path; no WAMR code is
-  embedded in Thinpack binaries. The library is opened lazily on first WebAssembly use;
-  without it, operations fail with a clear runtime-unavailable error. Upstream wasm-c-api
-  gaps are documented in `crates/thinpack-wasm/README.md` and [Compatibility gaps](gaps.md).
+- `WebAssembly` dynamically loads an unmodified WAMR 2.4.6 shared library; no WAMR C code
+  is linked into runtime templates. References to the `WebAssembly` global select the
+  `wasm` capability (or pass `--with wasm`), and `thinpack pack` carries the link kit's
+  WAMR library as a payload asset only for those apps. The packed runtime materializes it
+  to a per-user cache file and opens it lazily on first WebAssembly use; `thinpack run`
+  passes the kit library path internally. `THINPACK_WAMR_LIB`, a library next to the
+  executable, or the platform loader path also works. Static musl binaries cannot load a
+  shared library, so packing a WebAssembly app for musl reports that limitation; without a
+  compatible library, operations fail with a clear runtime-unavailable error. Upstream
+  wasm-c-api gaps are documented in `crates/thinpack-wasm/README.md` and
+  [Compatibility gaps](gaps.md).
 - The analyzer does not run ESM loader hooks. It determines formats from the file extension,
   package scope and syntax on disk. A hook cannot make a module analyzable or add it to the
   payload. To include a hook file inside the project, use `pack --include`. At runtime,

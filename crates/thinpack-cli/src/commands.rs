@@ -23,7 +23,24 @@ pub(crate) fn pack_command(mut options: Options) -> Result<()> {
         .unwrap_or_else(|| bundle::default_output(&analyzed.entry));
     bundle::check_output(&analyzed.entry, &output)?;
 
-    let runtime = bundle::Runtime::resolve(&options, &analyzed.capabilities)?;
+    let (runtime, wasm_library) = bundle::Runtime::resolve(&options, &analyzed.capabilities)?;
+    if analyzed
+        .capabilities
+        .iter()
+        .any(|module| module.name == "wasm")
+    {
+        let library = wasm_library.ok_or_else(|| {
+            anyhow!(
+                "this app uses WebAssembly, but this link kit has no bundled WAMR shared \
+                 library; static musl binaries cannot dlopen one, and dynamically linked \
+                 targets need a kit built with its WAMR library (or THINPACK_WAMR_LIB)"
+            )
+        })?;
+        options.assets.push(crate::options::AssetInput {
+            key: thinpack_pack::WASM_LIBRARY_ASSET.to_owned(),
+            path: library,
+        });
+    }
     let bundle = bundle::build(
         &analyzed.root,
         &analyzed.entry,
@@ -66,11 +83,20 @@ pub(crate) fn warm_cache_command(packed: &Path) -> Result<i32> {
 
 pub(crate) fn run_command(options: &Options, rest: &[String]) -> Result<i32> {
     let analyzed = analyze_entry(options, false)?;
-    let template = Selection::open(options.backend, &analyzed.capabilities)?
-        .resolve(&thinpack_pack::cache_root()?)?;
-    let status = Command::new(&template.path)
-        .arg(analyzed.entry)
-        .args(rest)
+    let selection = Selection::open(options.backend, &analyzed.capabilities)?;
+    let wasm_library = analyzed
+        .capabilities
+        .iter()
+        .any(|module| module.name == "wasm")
+        .then(|| selection.wasm_library())
+        .flatten();
+    let template = selection.resolve(&thinpack_pack::cache_root()?)?;
+    let mut command = Command::new(&template.path);
+    command.arg(analyzed.entry).args(rest);
+    if let Some(library) = wasm_library {
+        command.env("THINPACK_INTERNAL_WAMR_LIB", library);
+    }
+    let status = command
         .status()
         .with_context(|| template.path.display().to_string())?;
     Ok(exit_code(status))
