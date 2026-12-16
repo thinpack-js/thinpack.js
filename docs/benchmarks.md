@@ -115,8 +115,7 @@ python3 tests/benchmarks/run.py \
 
 The generated `results.json` keeps every sample, runtime hash, and environment field;
 `results.md` is the table above. The rendered comparison graphic is
-[`docs/assets/benchmark-v0.5.svg`](assets/benchmark-v0.5.svg), and the 1200×630 social
-sharing card is [`docs/assets/social-v0.5.png`](assets/social-v0.5.png).
+[`docs/assets/benchmark-v0.5.svg`](assets/benchmark-v0.5.svg).
 
 ## Analyzer fast-path and cold pack measurements
 
