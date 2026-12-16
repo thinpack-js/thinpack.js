@@ -60,6 +60,20 @@ fn exercise(root: &Path, binary: &Path) -> Result<(), String> {
     if warm.join("ran-marker").exists() {
         return Err("warming evaluated app code".to_owned());
     }
+    let bytecode = root.join("cache").join("bytecode");
+    let populated = fs::read_dir(&bytecode).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        })
+    });
+    if !populated {
+        return Err(format!(
+            "warm-cache did not create QuickJS bytecode files in {}",
+            bytecode.display()
+        ));
+    }
 
     run_packed(
         root,

@@ -245,7 +245,7 @@ fn eval_context_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
 }
 
 fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
-    if std::env::var_os("THINPACK_NO_BC_CACHE").is_some() {
+    if std::env::var_os("THINPACK_NO_BC_CACHE").is_some() || !specifier.starts_with("file://") {
         return None;
     }
     let directory = std::env::var_os("THINPACK_BC_CACHE_DIR")?;
@@ -311,13 +311,12 @@ fn write_cached_bytecode(ctx_ptr: *mut qjs::JSContext, path: &PathBuf, compiled:
     unsafe { qjs::js_free(ctx_ptr, data.cast()) };
 }
 
-fn eval_context_source<'js>(
-    ctx: &Ctx<'js>,
-    source: &str,
+pub(crate) fn compile_script(
+    ctx: &Ctx<'_>,
+    filename: &CString,
     specifier: &str,
-) -> rquickjs::Result<Value<'js>> {
-    let filename = CString::new(specifier)
-        .map_err(|_| Exception::throw_type(ctx, "Invalid script specifier"))?;
+    source: &str,
+) -> rquickjs::Result<qjs::JSValue> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     let flags = c_int::try_from(qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY)
         .expect("QuickJS eval flags fit in c_int");
@@ -326,48 +325,76 @@ fn eval_context_source<'js>(
         .try_into()
         .expect("source length fits QuickJS size_t");
     let cache_path = bytecode_cache_path(specifier, source);
-    let cached = cache_path
+    if let Some(cached) = cache_path
         .as_ref()
-        .and_then(|path| read_cached_bytecode(ctx, path));
-    let compiled = cached.unwrap_or_else(|| {
-        let bytes = crate::nul_terminated_source(source);
-        // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
-        // and stays alive for the call, `filename` is NUL-terminated, and compile-only
-        // `JS_Eval` copies the source into bytecode before returning.
-        let compiled = unsafe {
-            qjs::JS_Eval(
-                ctx_ptr,
-                bytes.as_ptr().cast::<c_char>(),
-                source_len,
-                filename.as_ptr(),
-                flags,
-            )
-        };
-        // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of `compiled`.
-        if unsafe { qjs::JS_VALUE_GET_NORM_TAG(compiled) } != qjs::JS_TAG_EXCEPTION
-            && let Some(path) = &cache_path
-        {
-            write_cached_bytecode(ctx_ptr, path, compiled);
-        }
-        compiled
-    });
-    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned `JSValue`.
-    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(compiled) } == qjs::JS_TAG_EXCEPTION {
-        let thrown = ctx.catch();
-        return eval_error_result(ctx, &thrown, true);
+        .and_then(|path| read_cached_bytecode(ctx, path))
+    {
+        return Ok(cached);
     }
+    let bytes = crate::nul_terminated_source(source);
+    // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
+    // and stays alive for the call, `filename` is NUL-terminated, and compile-only
+    // `JS_Eval` copies the source into bytecode before returning.
+    let compiled = unsafe {
+        qjs::JS_Eval(
+            ctx_ptr,
+            bytes.as_ptr().cast::<c_char>(),
+            source_len,
+            filename.as_ptr(),
+            flags,
+        )
+    };
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of `compiled`.
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(compiled) } == qjs::JS_TAG_EXCEPTION {
+        return Err(rquickjs::Error::Exception);
+    }
+    if let Some(path) = &cache_path {
+        write_cached_bytecode(ctx_ptr, path, compiled);
+    }
+    Ok(compiled)
+}
+
+pub(crate) fn eval_compiled_script<'js>(
+    ctx: &Ctx<'js>,
+    compiled: qjs::JSValue,
+) -> rquickjs::Result<Value<'js>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
     // SAFETY: the compiled value is a valid, owned function value in `ctx`;
     // `JS_EvalFunction` consumes that ownership and returns an owned result or
     // `JS_EXCEPTION` after setting the context exception.
     let result = unsafe { qjs::JS_EvalFunction(ctx_ptr, compiled) };
     // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned `JSValue`.
     if unsafe { qjs::JS_VALUE_GET_NORM_TAG(result) } == qjs::JS_TAG_EXCEPTION {
-        let thrown = ctx.catch();
-        return eval_error_result(ctx, &thrown, false);
+        return Err(rquickjs::Error::Exception);
     }
     // SAFETY: `result` is a non-exception owned `JSValue` returned by
     // `JS_EvalFunction`; transferring it into `Value::from_raw` ties it to `ctx`.
-    let value = unsafe { Value::from_raw(ctx.clone(), result) };
+    Ok(unsafe { Value::from_raw(ctx.clone(), result) })
+}
+
+fn eval_context_source<'js>(
+    ctx: &Ctx<'js>,
+    source: &str,
+    specifier: &str,
+) -> rquickjs::Result<Value<'js>> {
+    let filename = CString::new(specifier)
+        .map_err(|_| Exception::throw_type(ctx, "Invalid script specifier"))?;
+    let compiled = match compile_script(ctx, &filename, specifier, source) {
+        Ok(compiled) => compiled,
+        Err(rquickjs::Error::Exception) => {
+            let thrown = ctx.catch();
+            return eval_error_result(ctx, &thrown, true);
+        }
+        Err(error) => return Err(error),
+    };
+    let value = match eval_compiled_script(ctx, compiled) {
+        Ok(value) => value,
+        Err(rquickjs::Error::Exception) => {
+            let thrown = ctx.catch();
+            return eval_error_result(ctx, &thrown, false);
+        }
+        Err(error) => return Err(error),
+    };
     eval_ok_result(ctx, value)
 }
 

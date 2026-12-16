@@ -211,7 +211,6 @@ mod structured_clone;
 mod tests;
 mod wasm;
 
-use rquickjs::context::EvalOptions;
 use rquickjs::function::Rest;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
@@ -1873,11 +1872,9 @@ fn eval_script_with_name<'js>(
     name: &str,
     source: &str,
 ) -> rquickjs::Result<Value<'js>> {
-    let mut options = EvalOptions::default();
-    options.global = true;
-    options.strict = false;
-    options.filename = Some(name.to_owned());
-    ctx.eval_with_options::<Value<'js>, _>(source, options)
+    let filename = CString::new(name)?;
+    let compiled = core::compile_script(ctx, &filename, name, source)?;
+    core::eval_compiled_script(ctx, compiled)
 }
 
 enum EnsureModuleError {
