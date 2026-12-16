@@ -542,7 +542,7 @@ impl EsmLoader {
                 let url = js_string_literal(specifier.as_str());
                 let mut facade = if hook_source {
                     crate::strip_hashbang_in_place(&mut source);
-                    let source = crate::source_transform::transform_source(&source);
+                    let source = crate::source_transform::rewrite_source(&source);
                     let source = js_string_literal(&source);
                     format!(
                         "const __exports__ = globalThis.__thinpack_require_source__({id}, {url}, {source});\n"

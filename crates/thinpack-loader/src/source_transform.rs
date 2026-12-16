@@ -18,7 +18,9 @@
 use std::borrow::Cow;
 
 const MIN_SOURCE_BYTES: usize = 64 * 1024;
-const SCOPE_LIMIT: u32 = 60_000;
+// QuickJS stores lexical-scope operands in 16 bits (65,535 scopes). Keep a
+// small margin below that limit for the scanner's conservative count.
+const SCOPE_LIMIT: u32 = 64_800;
 
 /// Rewrites runtime source for `QuickJS` limits.
 ///
@@ -29,12 +31,11 @@ const SCOPE_LIMIT: u32 = 60_000;
 /// 2. Large generated functions near `QuickJS`'s 16-bit lexical-scope limit have
 ///    safe `if`/`else` blocks wrapped in arrow IIFEs.
 pub(crate) fn transform_source(source: &str) -> Cow<'_, str> {
-    let regex = rewrite_unicode_sets_regexes(source);
-    let base = regex.as_deref().unwrap_or(source);
-    if let Some(scoped) = transform_large_scopes(base) {
+    let regex = rewrite_source(source);
+    if let Some(scoped) = transform_large_scopes(&regex) {
         return Cow::Owned(scoped);
     }
-    regex.map_or(Cow::Borrowed(source), Cow::Owned)
+    regex
 }
 
 /// Like [`transform_source`], reusing the caller's `String` allocation when no
@@ -43,6 +44,22 @@ pub(crate) fn transform_source_owned(source: String) -> String {
     match transform_source(&source) {
         Cow::Borrowed(_) => source,
         Cow::Owned(transformed) => transformed,
+    }
+}
+
+/// Applies only the Unicode `/v` regex rewrite. `CommonJS` execution wraps the
+/// result through [`transform_large_scopes`] separately, so callers on that
+/// path avoid scanning scopes twice.
+pub(crate) fn rewrite_source(source: &str) -> Cow<'_, str> {
+    rewrite_unicode_sets_regexes(source).map_or(Cow::Borrowed(source), Cow::Owned)
+}
+
+/// Like [`rewrite_source`], reusing the caller's `String` allocation when no
+/// rewrite is needed.
+pub(crate) fn rewrite_source_owned(source: String) -> String {
+    match rewrite_source(&source) {
+        Cow::Borrowed(_) => source,
+        Cow::Owned(rewritten) => rewritten,
     }
 }
 
@@ -57,7 +74,7 @@ pub(crate) fn transform_large_scopes(source: &str) -> Option<String> {
 }
 
 fn rewrite_unicode_sets_regexes(source: &str) -> Option<String> {
-    if !source.contains('v') || !source.contains('/') {
+    if !may_have_unicode_set_regex(source) {
         return None;
     }
     let mut lexer = Lexer::new(source);
@@ -95,6 +112,36 @@ fn rewrite_unicode_sets_regexes(source: &str) -> Option<String> {
     }
     output.push_str(&source[cursor..]);
     Some(output)
+}
+
+fn may_have_unicode_set_regex(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    if !bytes.contains(&b'v') {
+        return false;
+    }
+    let mut search_from = 0;
+    while let Some(offset) = memchr::memchr(b'/', &bytes[search_from..]) {
+        let slash = search_from + offset;
+        let mut index = slash + 1;
+        let mut saw_v = false;
+        while index < bytes.len() && is_regex_flag(bytes[index]) {
+            saw_v |= bytes[index] == b'v';
+            index += 1;
+        }
+        if saw_v && (index == bytes.len() || !is_identifier_continue(bytes[index])) {
+            return true;
+        }
+        search_from = slash + 1;
+    }
+    false
+}
+
+const fn is_regex_flag(byte: u8) -> bool {
+    matches!(byte, b'd' | b'g' | b'i' | b'm' | b's' | b'u' | b'v' | b'y')
+}
+
+const fn is_identifier_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
 }
 
 fn rewrite_unicode_sets_pattern(pattern: &str) -> Option<String> {
@@ -217,25 +264,45 @@ fn transform_with_limit(source: &str, scope_limit: u32) -> Option<String> {
 
 fn may_exceed_scope_limit(source: &str, scope_limit: u32) -> bool {
     let bytes = source.as_bytes();
-    // Every lexical scope construct tracked by `Scanner` (`{`, `if (`, `for (`,
-    // `switch (`, `catch (`, `catch {`) is bounded above by 2 per `{` (for
-    // `catch {`) plus 1 per `(`, starting from the root function's 2 scopes.
-    // At least one `{` is also required for any wrappable block to exist.
+    // Every lexical scope `Scanner` creates comes from a `{` block or one of
+    // four keywords (`if`, `for`, `switch`, `catch`). Counting raw braces and
+    // word-boundary matches overestimates tokens inside strings and comments,
+    // so it stays an upper bound while skipping the full lexer for ordinary
+    // large modules.
     let mut upper_bound = 2u32;
-    let mut saw_brace = false;
-    for index in memchr::memchr2_iter(b'{', b'(', bytes) {
-        let increment = if bytes[index] == b'{' {
-            saw_brace = true;
-            2
-        } else {
-            1
-        };
-        upper_bound = upper_bound.saturating_add(increment);
-        if upper_bound > scope_limit && saw_brace {
-            return true;
+    let mut braces = 0u32;
+    for _ in memchr::memchr_iter(b'{', bytes) {
+        braces = braces.saturating_add(1);
+    }
+    if braces == 0 {
+        return false;
+    }
+    upper_bound = upper_bound.saturating_add(braces);
+    if upper_bound > scope_limit {
+        return true;
+    }
+    for keyword in [&b"if"[..], b"for", b"switch", b"catch"] {
+        for position in memchr::memmem::find_iter(bytes, keyword) {
+            if position > 0 && is_word_byte(bytes[position - 1]) {
+                continue;
+            }
+            if bytes
+                .get(position + keyword.len())
+                .is_some_and(|&byte| is_word_byte(byte))
+            {
+                continue;
+            }
+            upper_bound = upper_bound.saturating_add(1);
+            if upper_bound > scope_limit {
+                return true;
+            }
         }
     }
     false
+}
+
+const fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -923,6 +990,25 @@ const f = /\p{ASCII_Hex_Digit}-/v;";
             transformed.contains(r"/\p{ASCII_Hex_Digit}\x2d/v"),
             "{transformed}"
         );
+    }
+
+    #[test]
+    fn skips_regex_lexer_without_a_unicode_set_flag_candidate() {
+        assert!(!may_have_unicode_set_regex("const v = a / b;"));
+        assert!(!may_have_unicode_set_regex(
+            "const u = 'https://example.com/v3';"
+        ));
+        assert!(!may_have_unicode_set_regex("const r = /[a-z]+/gi;"));
+        assert!(may_have_unicode_set_regex("const r = /[a-z]/v;"));
+        assert!(may_have_unicode_set_regex("const r = /-/iv;"));
+        assert!(may_have_unicode_set_regex("const r = /x/gv;"));
+    }
+
+    #[test]
+    fn scope_prefilter_ignores_words_inside_identifiers() {
+        let source = "function f() { const ifOnly = 1; const format = 2; }";
+        assert!(!may_exceed_scope_limit(source, 3));
+        assert!(may_exceed_scope_limit(source, 2));
     }
 
     #[test]

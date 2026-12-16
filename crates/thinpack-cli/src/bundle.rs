@@ -115,7 +115,7 @@ pub(crate) fn write(
         ),
         CompressionLevel::Balanced => (
             Compression::ChunkedBrotli,
-            thinpack_pack::compress_chunked(blob, 6),
+            thinpack_pack::compress_chunked(blob, 10),
         ),
         CompressionLevel::Max => (
             Compression::Brotli,

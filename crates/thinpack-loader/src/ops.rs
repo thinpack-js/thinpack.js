@@ -596,7 +596,7 @@ fn op_require_source(
             .and_then(|loader| loader.take_cjs_source(url))
     {
         crate::strip_hashbang_in_place(&mut source);
-        return Ok(crate::source_transform::transform_source_owned(source));
+        return Ok(crate::source_transform::rewrite_source_owned(source));
     }
 
     let path = Url::parse(url)
@@ -627,7 +627,7 @@ fn op_require_source(
     Ok(if json {
         source
     } else {
-        crate::source_transform::transform_source_owned(source)
+        crate::source_transform::rewrite_source_owned(source)
     })
 }
 
