@@ -208,6 +208,7 @@ mod sab;
 mod structured_clone;
 #[cfg(test)]
 mod tests;
+mod wasm;
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Rest;
@@ -1343,6 +1344,7 @@ pub struct RQuickJsRuntime {
     host: Rc<host::RQuickJsHost>,
     realms: Rc<RefCell<core::RealmTable>>,
     promise_hooks: Rc<RefCell<core::PromiseHooksState>>,
+    wasm: Rc<RefCell<wasm::WasmState>>,
     bridge: BridgeHelpers,
 }
 
@@ -1351,6 +1353,9 @@ impl Drop for RQuickJsRuntime {
         self.bridge.clear();
         self.pending_rejections.borrow_mut().clear();
         self.callbacks.borrow_mut().clear();
+        if let Ok(mut wasm) = self.wasm.try_borrow_mut() {
+            wasm.clear();
+        }
         if let Ok(mut hooks) = self.promise_hooks.try_borrow_mut() {
             hooks.clear();
         }
@@ -1436,6 +1441,7 @@ impl EngineBackend for RQuickJsBackend {
         let host_handle = Rc::new(host::RQuickJsHost::new(Rc::clone(&callbacks)));
         let realms = Rc::new(RefCell::new(core::RealmTable::default()));
         let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
+        let wasm_state = Rc::new(RefCell::new(wasm::WasmState::default()));
         let registered = RegisteredModules {
             modules: Rc::clone(&modules),
             loader: Rc::clone(&module_loader),
@@ -1464,6 +1470,7 @@ impl EngineBackend for RQuickJsBackend {
                     &runtime,
                     &promise_hooks,
                     &promise_hooks_active,
+                    &wasm_state,
                 )?;
                 BridgeHelpers::load(&ctx)
             };
@@ -1481,6 +1488,7 @@ impl EngineBackend for RQuickJsBackend {
             host: host_handle,
             realms,
             promise_hooks,
+            wasm: wasm_state,
             bridge,
         })
     }

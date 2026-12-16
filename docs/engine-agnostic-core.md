@@ -13,8 +13,8 @@ Constraints:
   No `deno_core`, `v8x`, `deno_v8`, `deno_error`, V8 or JSC production dependency remains.
 - QuickJS and WAMR are used **unmodified**; missing behavior is solved in Rust/JS or
   documented as a limitation rather than carried as C patches.
-- WebAssembly is an optional link-time capability (unmodified upstream WAMR), not linked
-  into every template.
+- WebAssembly uses an external, dynamically loaded unmodified upstream WAMR shared
+  library; no WAMR code is linked into Thinpack templates.
 - AOT (`tsn`/`scriptc`) is deferred and is not part of `EngineBackend`; any future AOT
   pipeline is a separate compile-time tool.
 - Keep strict workspace lints: no undocumented unsafe, no reasonless allowances, no new
@@ -80,10 +80,11 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 - **`thinpack-engine-contract`**: shared behavioral cases exercised by the rquickjs
   backend tests (hidden namespace, ops/state/resources, values/errors, promises/timers,
   modules/TLA, core facade and module host loader).
-- **WASM (follow-up PR)**: optional `WebAssembly` capability backed by a standalone
-  safe wrapper over unmodified upstream WAMR 2.4.6 (interpreter-only, no
-  AOT/JIT/WASI/multi-module). The wrapper and source acquisition (no vendored C tree, no
-  patches) are deferred to a separate PR after the core/loader cutover.
+- **`thinpack-wasm` + rquickjs WebAssembly binding**: safe wrapper over an external,
+  dynamically loaded unmodified upstream WAMR 2.4.6 shared library (interpreter-only, no
+  AOT/JIT/WASI/multi-module), with no vendored C tree or static linkage. The rquickjs
+  backend lazily materializes `globalThis.WebAssembly` and loads the library on first
+  WebAssembly operation.
 
 ## Runtime behavior contract
 
@@ -107,9 +108,9 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 
 - The runtime, loader, worker, VM, FFI, SQLite and builtin crates are migrated to
   `thinpack-engine`/`rquickjs`; `thinpack-ffi` uses `libffi` and `libloading` directly.
-- `node:http` and undici's client use a pure-JavaScript HTTP/1.1 parser; no WebAssembly
-  runtime is linked yet. The optional `thinpack-wasm` capability over unmodified WAMR
-  2.4.6 is the follow-up PR.
+- `node:http` and undici's client use a pure-JavaScript HTTP/1.1 parser. WebAssembly is
+  available through the dynamically loaded external WAMR 2.4.6 shared library; binaries
+  embed no WAMR C code.
 - Async-local context is propagated in the JS layer around timers, microtasks, promise
   handlers and explicit scopes because unmodified QuickJS-NG 0.18 lacks per-reaction
   before/after promise hooks and job context hooks.
@@ -134,7 +135,7 @@ Track detailed phase gates in [native-engine-migration.md](native-engine-migrati
    loader hooks; no `deno_core`/`deno_error`/`v8x` dependency remains.
 3. `thinpack-core`, `thinpack-loader`, `thinpack-rt` and builtins run on rquickjs with
    node/timer globals, module loading and hidden `__thinpack.core`.
-4. Follow-up PR: wire optional WASM capability (`thinpack-wasm` + rquickjs
-   `WebAssembly` binding), capability selection and link-kit optional inclusion.
+4. Dynamic WebAssembly support is landed: `thinpack-wasm` loads an external WAMR shared
+   library and the rquickjs backend installs a lazy `WebAssembly` binding.
 5. Cutover/deletion is landed; keep packed + Node suites and `cargo xtask lint`
    (warning-deny Rust 1.99.1) green.

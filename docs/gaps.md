@@ -5,10 +5,19 @@ implementations that account for them.
 
 ## Engine
 
-- The runtime uses unmodified QuickJS-NG 0.18 through `rquickjs`. `WebAssembly` is not
-  available in this build; the optional unmodified WAMR capability is deferred to a
-  follow-up PR. `node:http` and undici's client therefore use the pure-JavaScript
-  HTTP/1.1 parser (`crates/node/builtins/src/http/llhttp.js`).
+- The runtime uses unmodified QuickJS-NG 0.18 through `rquickjs`. `node:http` and
+  undici's client use the pure-JavaScript HTTP/1.1 parser
+  (`crates/node/builtins/src/http/llhttp.js`).
+- `WebAssembly` is backed by `crates/thinpack-wasm` and an external, dynamically loaded
+  unmodified upstream WAMR 2.4.6 shared library (`libiwasm.so`); no WAMR code is linked
+  into Thinpack binaries. The library is searched through `THINPACK_WAMR_LIB`, next to the
+  executable, then loader search paths, and is opened only on first use. Without it,
+  WebAssembly operations throw a runtime-unavailable error; the `WebAssembly` object and
+  standalone `Memory`/`Global`/`Table` still exist. Upstream WAMR wasm-c-api limits remain:
+  host-side memory/table grow is unsupported, imported memories/tables are rejected,
+  imported globals are snapshotted, `v128`/`funcref` call/global marshalling is absent,
+  compile errors are generic, and no trap stack frames are attached
+  (`crates/thinpack-wasm/README.md`).
 - Upstream QuickJS resolves function-scope declarations quadratically during parsing;
   a function with 50,000 `const` declarations takes about 5 seconds to compile in a
   debug build (`crates/thinpack-rt/tests/packed.rs` keeps the fixture with a relaxed

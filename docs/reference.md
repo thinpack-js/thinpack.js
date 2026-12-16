@@ -137,9 +137,15 @@ If the editor is enabled, also pass `--include node_modules/@node-red/editor-cli
 Those templates are in a separate package; including all of `@node-red/nodes` does not include them.
 The editor may load additional assets depending on the configuration.
 
-A config file can also select a package. For Babel 7 or 8, import
-`@babel/preset-typescript` statically from a standard `babel.config.mjs` and include
-only the config:
+A config file can also select a package. Packing follows static imports, not package
+names written in JSON data, and Babel resolves preset and plugin names relative to the
+config file's own directory. A `.babelrc` left in the host working directory therefore
+resolves against the host file system, outside the standalone artifact; the packed
+payload lives under `/app`.
+
+For Babel 7 or 8, import `@babel/preset-typescript` statically from a standard
+`babel.config.mjs` and include only the config. The static import packs the preset with
+the config:
 
 ```js
 // babel.config.mjs
@@ -162,7 +168,9 @@ so Babel does not also look for a `.babelrc` beside the input:
 ```
 
 If you keep a JSON `.babelrc`, its preset names are resolved at run time. Include
-both the config and the selected preset directory, and pass the packed config path:
+both the config and the selected preset directory, and pass the packed config path.
+Without the packed config path, a host `.babelrc` still looks for the preset from its
+host directory, even when the preset itself is packed:
 
 ```sh
 thinpack pack node_modules/@babel/cli/bin/babel.js \
@@ -358,9 +366,9 @@ for adding a module.
   `deps/undici/undici.js`, so they behave as Node does; `EventSource`, `MessageEvent`,
   `CloseEvent` and `ErrorEvent` are absent. `Blob`, `File` and `reportError` are present.
   The bundle belongs to the `fetch` capability: `node:http` and undici's client share a
-  pure-JavaScript HTTP/1.1 parser in `node:thinpack/internal/llhttp`; no WebAssembly runtime
-  is linked in this build. A `fetch` or `WebSocket` reference selects the same capability
-  and bundle. Omitting it omits both globals. [Compatibility gaps](gaps.md)
+  pure-JavaScript HTTP/1.1 parser in `node:thinpack/internal/llhttp`. A `fetch` or
+  `WebSocket` reference selects the same capability and bundle. Omitting it omits both
+  globals. [Compatibility gaps](gaps.md)
 - No N-API or native addon loading; code that needs native code goes through `node:ffi`.
   Jest 30.2.0's defaults (`jest-environment-node`, `jest-circus/runner`) are packed by the
   constant rule, but its `unrs-resolver` native addon still requires Node; run Jest under Node.
@@ -376,7 +384,11 @@ for adding a module.
   X25519, plus secret keys from `createSecretKey` for HMAC, ciphers and HKDF. DSA, DH,
   Ed448 and X448 keys are rejected; encrypted PKCS#1/SEC1 PEM is not supported (PKCS#8
   encryption is).
-- WebAssembly is not available in this build; the optional unmodified WAMR capability is deferred to a follow-up PR.
+- `WebAssembly` dynamically loads an external unmodified WAMR 2.4.6 shared library via
+  `THINPACK_WAMR_LIB`, next to the executable, or the platform loader path; no WAMR code is
+  embedded in Thinpack binaries. The library is opened lazily on first WebAssembly use;
+  without it, operations fail with a clear runtime-unavailable error. Upstream wasm-c-api
+  gaps are documented in `crates/thinpack-wasm/README.md` and [Compatibility gaps](gaps.md).
 - The analyzer does not run ESM loader hooks. It determines formats from the file extension,
   package scope and syntax on disk. A hook cannot make a module analyzable or add it to the
   payload. To include a hook file inside the project, use `pack --include`. At runtime,

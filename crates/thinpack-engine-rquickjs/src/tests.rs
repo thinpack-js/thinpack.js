@@ -2207,3 +2207,313 @@ async fn module_error_properties_reach_exceptions_and_rejections() {
         "TypeError|cannot resolve `dynamic-missing.js`|ERR_MODULE_NOT_FOUND|file:///missing.js|extra"
     );
 }
+
+const WASM_MAIN: &[u8] = &[
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 26, 5, 96, 2, 127, 127, 1, 127, 96, 1, 127, 1, 127, 96, 0, 0,
+    96, 0, 2, 127, 126, 96, 2, 126, 126, 1, 126, 2, 11, 1, 3, 101, 110, 118, 3, 108, 111, 103, 0,
+    1, 3, 7, 6, 0, 1, 2, 3, 4, 1, 5, 3, 1, 0, 1, 7, 67, 7, 6, 109, 101, 109, 111, 114, 121, 2, 0,
+    3, 97, 100, 100, 0, 1, 8, 99, 97, 108, 108, 95, 108, 111, 103, 0, 2, 11, 117, 110, 114, 101,
+    97, 99, 104, 97, 98, 108, 101, 0, 3, 5, 109, 117, 108, 116, 105, 0, 4, 7, 105, 54, 52, 95, 97,
+    100, 100, 0, 5, 5, 108, 111, 97, 100, 56, 0, 6, 10, 46, 6, 7, 0, 32, 0, 32, 1, 106, 11, 9, 0,
+    32, 0, 16, 0, 65, 1, 106, 11, 3, 0, 0, 11, 6, 0, 65, 7, 66, 9, 11, 7, 0, 32, 0, 32, 1, 124, 11,
+    7, 0, 32, 0, 45, 0, 0, 11,
+];
+
+const WASM_GROW: &[u8] = &[
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 96, 1, 127, 1, 127, 96, 0, 1, 127, 3, 3, 2, 0, 1, 5, 4,
+    1, 1, 1, 3, 7, 24, 3, 6, 109, 101, 109, 111, 114, 121, 2, 0, 4, 103, 114, 111, 119, 0, 0, 4,
+    115, 105, 122, 101, 0, 1, 10, 13, 2, 6, 0, 32, 0, 64, 0, 11, 4, 0, 63, 0, 11,
+];
+
+const WASM_GLOBAL: &[u8] = &[
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 2, 10, 1, 3, 101, 110, 118, 1, 103, 3,
+    127, 0, 3, 3, 2, 0, 0, 6, 6, 1, 127, 1, 65, 5, 11, 7, 25, 3, 4, 114, 101, 97, 100, 0, 0, 4, 98,
+    117, 109, 112, 0, 1, 7, 99, 111, 117, 110, 116, 101, 114, 3, 1, 10, 18, 2, 4, 0, 35, 0, 11, 11,
+    0, 35, 1, 65, 1, 106, 36, 1, 35, 1, 11,
+];
+
+const WASM_CUSTOM_SECTION: &[u8] = &[
+    0, 97, 115, 109, 1, 0, 0, 0, 0, 7, 3, 102, 111, 111, 98, 97, 114,
+];
+
+const WASM_INVALID: &[u8] = &[0, 97, 115, 109, 2, 0, 0, 0];
+
+fn wasm_library_available() -> bool {
+    std::env::var_os("THINPACK_WAMR_LIB").is_some_and(|path| std::path::Path::new(&path).is_file())
+}
+
+fn wasm_bytes_literal(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn webassembly_installs_with_expected_node_surface() {
+    let mut core = test_core(Extension::new("empty"));
+    let script = r#"
+      const descriptor = Object.getOwnPropertyDescriptor(globalThis, "WebAssembly");
+      const memory = new WebAssembly.Memory({ initial: 2, maximum: 4 });
+      const view = new Uint8Array(memory.buffer);
+      view[0] = 42;
+      const oldBuffer = memory.buffer;
+      const oldPages = memory.grow(1);
+      const global = new WebAssembly.Global({ value: "i32", mutable: true }, 7);
+      global.value = 9;
+      const table = new WebAssembly.Table({ initial: 2, element: "anyfunc" });
+      const compileError = new WebAssembly.CompileError("bad");
+      globalThis.__wasmStandalone = [
+        typeof WebAssembly,
+        descriptor.enumerable,
+        descriptor.writable,
+        Object.prototype.toString.call(WebAssembly),
+        memory instanceof WebAssembly.Memory,
+        Object.prototype.toString.call(memory),
+        memory.buffer.byteLength,
+        oldBuffer.byteLength,
+        oldPages,
+        new Uint8Array(memory.buffer)[0],
+        global instanceof WebAssembly.Global,
+        global.value,
+        global.valueOf(),
+        table instanceof WebAssembly.Table,
+        table.length,
+        table.get(0),
+        compileError instanceof Error,
+        compileError.name,
+        new WebAssembly.RuntimeError("x") instanceof WebAssembly.RuntimeError,
+      ].join("|");
+    "#;
+    core.evaluate(script)
+        .expect("standalone WebAssembly script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__wasmStandalone"),
+        "object|false|true|[object WebAssembly]|true|[object WebAssembly.Memory]|196608|0|2|42|true|9|9|true|2||true|CompileError|true"
+    );
+}
+
+#[test]
+fn webassembly_missing_library_reports_wamr_env_hint() {
+    if std::env::var_os("THINPACK_WAMR_LIB").is_some() {
+        return;
+    }
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r#"
+        globalThis.__wasmMissingResult = (() => {
+          try {
+            WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0]));
+            return "loaded";
+          } catch (error) {
+            return error.name + ":" + error.message;
+          }
+        })();
+        "#,
+    )
+    .expect("missing library probe");
+    let result = eval_text(&mut core, "globalThis.__wasmMissingResult");
+    if result == "loaded" {
+        // A compatible WAMR library was found through the default search path.
+        return;
+    }
+    assert!(
+        result.contains("THINPACK_WAMR_LIB"),
+        "missing library error must mention THINPACK_WAMR_LIB: {result}"
+    );
+    assert!(
+        result.starts_with("Error:"),
+        "missing library error should be a plain Error: {result}"
+    );
+}
+
+#[tokio::test]
+async fn webassembly_validates_compiles_instantiates_and_marshals_values() {
+    if !wasm_library_available() {
+        return;
+    }
+    let mut core = test_core(Extension::new("empty"));
+    let script = format!(
+        r#"
+        const mainBytes = new Uint8Array([{}]);
+        const invalidBytes = new Uint8Array([{}]);
+        const logCalls = [];
+        const module = new WebAssembly.Module(mainBytes);
+        const instance = new WebAssembly.Instance(module, {{
+          env: {{ log(value) {{ logCalls.push(value); return value * 3; }} }},
+        }});
+        const ex = instance.exports;
+        const results = [];
+        const push = (value) => results.push(String(value));
+        push(WebAssembly.validate(mainBytes));
+        push(WebAssembly.validate(invalidBytes));
+        push(module instanceof WebAssembly.Module);
+        push(Object.prototype.toString.call(module));
+        push(WebAssembly.Module.imports(module).map((x) => `${{x.module}}.${{x.name}}:${{x.kind}}`).join(","));
+        push(WebAssembly.Module.exports(module).map((x) => `${{x.name}}:${{x.kind}}`).join(","));
+        let compileError = "";
+        try {{ new WebAssembly.Module(invalidBytes); }} catch (error) {{
+          compileError = `${{error instanceof WebAssembly.CompileError}}:${{error.name}}`;
+        }}
+        push(compileError);
+        let linkError = "";
+        try {{ new WebAssembly.Instance(module, {{ env: {{}} }}); }} catch (error) {{
+          linkError = `${{error instanceof WebAssembly.LinkError}}:${{error.name}}`;
+        }}
+        push(linkError);
+        let typeError = "";
+        try {{ new WebAssembly.Instance(module, {{}}); }} catch (error) {{ typeError = error.name; }}
+        push(typeError);
+        push(instance instanceof WebAssembly.Instance);
+        push(Object.prototype.toString.call(instance));
+        push(ex.add(2, 3));
+        push(ex.add(1.9, "2"));
+        push(ex.call_log(4));
+        push(logCalls.join(","));
+        push(ex.multi().join(":"));
+        push(ex.i64_add(7n, 8n) === 15n);
+        push(ex.add.name);
+        push(ex.add.length);
+        let trap = "";
+        try {{ ex.unreachable(); }} catch (error) {{
+          trap = `${{error instanceof WebAssembly.RuntimeError}}:${{error.name}}:${{error.message}}`;
+        }}
+        push(trap);
+        const throwing = new WebAssembly.Instance(module, {{
+          env: {{ log() {{ throw new RangeError("boom"); }} }},
+        }});
+        let hostThrow = "";
+        try {{ throwing.exports.call_log(1); }} catch (error) {{
+          hostThrow = `${{error.name}}:${{error.message}}`;
+        }}
+        push(hostThrow);
+        const memory = ex.memory;
+        push(memory instanceof WebAssembly.Memory);
+        push(Object.prototype.toString.call(memory));
+        push(memory.buffer.byteLength);
+        const view = new Uint8Array(memory.buffer);
+        view[5] = 77;
+        push(ex.load8(5));
+        push(memory.buffer === memory.buffer);
+        push(Object.keys(ex.memory).length);
+        globalThis.__wasmSyncResults = results;
+        Promise.all([
+          WebAssembly.compile(mainBytes).then((m) => m instanceof WebAssembly.Module),
+          WebAssembly.compile(invalidBytes).then(() => "resolved", (e) => e.name),
+          WebAssembly.compile("not-buffer").then(() => "resolved", (e) => e.name),
+          WebAssembly.instantiate(mainBytes, {{ env: {{ log: (x) => x }} }}).then((r) =>
+            `${{r.module instanceof WebAssembly.Module}}:${{r.instance.exports.add(1, 2)}}`),
+          WebAssembly.instantiate(module, {{ env: {{ log: (x) => x }} }}).then((r) =>
+            `${{r instanceof WebAssembly.Instance}}:${{r.exports.call_log(5)}}`),
+          WebAssembly.instantiate(invalidBytes).then(() => "resolved", (e) => e.name),
+          WebAssembly.instantiate("not-buffer").then(() => "resolved", (e) => e.name),
+        ]).then((values) => {{ globalThis.__wasmAsyncResults = values; }}, (error) => {{ globalThis.__wasmAsyncResults = [`REJECTED:${{error.name}}:${{error.message}}`]; }});
+        0;
+        "#,
+        wasm_bytes_literal(WASM_MAIN),
+        wasm_bytes_literal(WASM_INVALID),
+    );
+    core.evaluate(&script).expect("wasm main script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__wasmSyncResults.join('|')"),
+        concat!(
+            "true|false|true|[object WebAssembly.Module]|env.log:function|",
+            "memory:memory,add:function,call_log:function,unreachable:function,multi:function,i64_add:function,load8:function|",
+            "true:CompileError|true:LinkError|TypeError|true|[object WebAssembly.Instance]|",
+            "5|3|13|4|7:9|true|1|2|true:RuntimeError:unreachable|RangeError:boom|",
+            "true|[object WebAssembly.Memory]|65536|77|true|0"
+        )
+    );
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__wasmAsyncResults.join('|')"),
+        "true|CompileError|TypeError|true:3|true:6|CompileError|TypeError"
+    );
+}
+
+#[test]
+fn webassembly_exported_memory_growth_refreshes_and_detaches_buffer() {
+    if !wasm_library_available() {
+        return;
+    }
+    let mut core = test_core(Extension::new("empty"));
+    let script = format!(
+        r#"
+        const module = new WebAssembly.Module(new Uint8Array([{}]));
+        const instance = new WebAssembly.Instance(module);
+        const exports = instance.exports;
+        const memory = exports.memory;
+        const before = memory.buffer;
+        new Uint8Array(before)[0] = 99;
+        const view = new Uint8Array(before);
+        const initialSize = exports.size();
+        const previousPages = exports.grow(1);
+        const after = memory.buffer;
+        let memoryGrowError = "";
+        try {{ memory.grow(1); }} catch (error) {{ memoryGrowError = error.message; }}
+        globalThis.__wasmGrowResult = [
+          initialSize,
+          previousPages,
+          exports.size(),
+          before.byteLength,
+          after.byteLength,
+          before === after,
+          view.length,
+          new Uint8Array(after)[0],
+          memoryGrowError.length > 0,
+        ].join("|");
+        "#,
+        wasm_bytes_literal(WASM_GROW)
+    );
+    core.evaluate(&script).expect("wasm grow script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__wasmGrowResult"),
+        "1|1|2|0|131072|false|0|99|true"
+    );
+}
+
+#[test]
+fn webassembly_globals_imports_and_custom_sections_work() {
+    if !wasm_library_available() {
+        return;
+    }
+    let mut core = test_core(Extension::new("empty"));
+    let script = format!(
+        r#"
+        const module = new WebAssembly.Module(new Uint8Array([{}]));
+        const instance = new WebAssembly.Instance(module, {{ env: {{ g: 10 }} }});
+        const ex = instance.exports;
+        const globalInstance = new WebAssembly.Instance(module, {{
+          env: {{ g: new WebAssembly.Global({{ value: "i32" }}, 20) }},
+        }});
+        let mutabilityError = "";
+        try {{
+          new WebAssembly.Instance(module, {{
+            env: {{ g: new WebAssembly.Global({{ value: "i32", mutable: true }}, 1) }},
+          }});
+        }} catch (error) {{ mutabilityError = error.name; }}
+        const customModule = new WebAssembly.Module(new Uint8Array([{}]));
+        const custom = WebAssembly.Module.customSections(customModule, "foo");
+        globalThis.__wasmGlobalResult = [
+          ex.read(),
+          ex.counter instanceof WebAssembly.Global,
+          ex.counter.value,
+          ex.bump(),
+          ex.counter.value,
+          ex.counter.valueOf(),
+          globalInstance.exports.read(),
+          mutabilityError,
+          custom.length,
+          new Uint8Array(custom[0]).join(","),
+        ].join("|");
+        "#,
+        wasm_bytes_literal(WASM_GLOBAL),
+        wasm_bytes_literal(WASM_CUSTOM_SECTION)
+    );
+    core.evaluate(&script).expect("wasm global script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__wasmGlobalResult"),
+        "10|true|5|6|6|6|20|LinkError|1|98,97,114"
+    );
+}

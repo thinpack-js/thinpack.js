@@ -99,6 +99,10 @@ pub(crate) fn install_promise_hook(
     })));
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one facade installer threads all runtime services through a single setup call"
+)]
 pub(crate) fn install_core_facade<'js>(
     ctx: &Ctx<'js>,
     registered: &RegisteredModules,
@@ -107,6 +111,7 @@ pub(crate) fn install_core_facade<'js>(
     runtime: &Runtime,
     promise_hooks: &Rc<RefCell<PromiseHooksState>>,
     promise_hooks_active: &Rc<Cell<bool>>,
+    wasm: &Rc<RefCell<crate::wasm::WasmState>>,
 ) -> rquickjs::Result<()> {
     let helpers: Object<'js> = ctx.globals().get("__engineCore")?;
     helpers.set("coreEvalContext", eval_context_function(ctx)?)?;
@@ -145,7 +150,7 @@ pub(crate) fn install_core_facade<'js>(
     crate::host::install_callback_helpers(ctx, &helpers, Rc::clone(callbacks))?;
     helpers.set(
         "realmCreate",
-        realm_create_function(ctx, Rc::clone(realms), runtime.clone())?,
+        realm_create_function(ctx, Rc::clone(realms), runtime.clone(), Rc::clone(wasm))?,
     )?;
     helpers.set(
         "realmDestroy",
@@ -157,6 +162,7 @@ pub(crate) fn install_core_facade<'js>(
         realm_compile_function(ctx, realms.clone())?,
     )?;
     crate::structured_clone::install_helpers(ctx, &helpers)?;
+    crate::wasm::install(ctx, wasm)?;
     ctx.eval::<(), _>(core_facade_source())?;
     Ok(())
 }
@@ -602,6 +608,7 @@ fn realm_create_function<'js>(
     ctx: &Ctx<'js>,
     realms: Rc<RefCell<RealmTable>>,
     runtime: Runtime,
+    wasm: Rc<RefCell<crate::wasm::WasmState>>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -632,6 +639,7 @@ fn realm_create_function<'js>(
             // SAFETY: the realm context is stored in `realms` and the runtime lock is
             // held; the temporary `Ctx` only borrows the context for this callback.
             let realm_ctx: Ctx<'js> = unsafe { Ctx::from_raw(raw_context) };
+            crate::wasm::install(&realm_ctx, &wasm)?;
             let global = realm_ctx.globals().into_value();
             let out = Array::new(call_ctx.clone())?;
             out.set(0, id)?;

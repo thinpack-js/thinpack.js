@@ -9,6 +9,7 @@ license.workspace = true
 rquickjs = { workspace = true }
 thinpack-engine = { workspace = true }
 thinpack-js.workspace = true
+thinpack-wasm = { path = "../thinpack-wasm" }
 percent-encoding = "2"
 url = "2"
 
