@@ -154,7 +154,7 @@
       try {
         spawned = ops.op_child_spawn(
           argv,
-          envString(this.#options.env),
+          envString(this.#options.env ?? process.env),
           this.#options.cwd ? String(this.#options.cwd) : "",
           streams.join("\0"),
           ipcSlot,
@@ -250,7 +250,7 @@
     try {
       payload = ops.op_child_spawn_sync(
         argv,
-        envString(options.env),
+        envString(options.env ?? process.env),
         options.cwd ? String(options.cwd) : "",
         streams.join("\0"),
         options.input === undefined ? new Uint8Array() : toBytes(options.input),

@@ -730,6 +730,52 @@
           more();
           return this;
         },
+        pipe(destination, options) {
+          const source = this;
+          let didOnEnd = false;
+          const ondata = (chunk) => {
+            if (destination.write(chunk) === false) source.pause();
+          };
+          const ondrain = () => { source.resume(); };
+          const cleanup = () => {
+            source.removeListener("data", ondata);
+            source.removeListener("end", onend);
+            source.removeListener("close", onclose);
+            source.removeListener("error", onerror);
+            destination.removeListener?.("drain", ondrain);
+            destination.removeListener?.("error", onerror);
+            destination.removeListener?.("close", onclose);
+          };
+          function onend() {
+            if (didOnEnd) return;
+            didOnEnd = true;
+            if (typeof destination.end === "function") destination.end();
+            cleanup();
+          }
+          function onclose() {
+            if (didOnEnd) return;
+            didOnEnd = true;
+            if (typeof destination.destroy === "function") destination.destroy();
+            cleanup();
+          }
+          function onerror(error) {
+            cleanup();
+            if ((this.listenerCount?.("error") ?? 0) === 0) this.emit("error", error);
+          }
+          source.on("data", ondata);
+          if (!options || options.end !== false) source.on("end", onend);
+          source.once("close", onclose);
+          source.prependListener("error", onerror);
+          destination.on?.("drain", ondrain);
+          destination.once?.("close", onclose);
+          if (typeof destination.prependListener === "function") {
+            destination.prependListener("error", onerror);
+          } else {
+            destination.on?.("error", onerror);
+          }
+          destination.emit?.("pipe", source);
+          return destination;
+        },
         get isRaw() {
           return stdinRawMode;
         },

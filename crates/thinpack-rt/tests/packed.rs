@@ -2056,6 +2056,77 @@ if (process.argv[2] === 'child') {
         error: None,
     },
     PackedTest {
+        name: "packed::child-process-env",
+        directory: "child-process-env",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+if (process.argv[2] === 'child') {
+  console.log(process.env.THINPACK_CHILD_ENV ?? 'missing');
+} else {
+  process.env.THINPACK_CHILD_ENV = 'mutated';
+  const explicit = spawnSync(process.execPath, ['child'], {
+    encoding: 'utf8',
+    env: { ...process.env, THINPACK_CHILD_ENV: 'explicit' },
+  });
+  assert.equal(explicit.status, 0);
+  assert.equal(explicit.stdout.trim(), 'explicit');
+  const child = spawn(process.execPath, ['child'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let output = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.on('close', (code) => {
+    assert.equal(code, 0);
+    assert.equal(output.trim(), 'mutated');
+    console.log('child process env ok');
+  });
+}
+",
+        )],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::stdin-pipe",
+        directory: "stdin-pipe",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+if (process.argv[2] === 'child') {
+  const { Writable } = require('node:stream');
+  const chunks = [];
+  const destination = new Writable({
+    write(chunk, _encoding, callback) {
+      chunks.push(chunk.toString());
+      callback();
+    },
+  });
+  process.stdin.pipe(destination);
+  process.stdin.on('end', () => { console.log(`piped:${chunks.join('')}`); });
+} else {
+  const child = spawn(process.execPath, ['child'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let output = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.on('close', (code) => {
+    assert.equal(code, 0);
+    assert.equal(output.trim(), 'piped:hello stdin');
+    console.log('stdin pipe ok');
+  });
+  child.stdin.end('hello stdin');
+}
+",
+        )],
+        capabilities: &["assert", "child_process", "stream"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::module-parent",
         directory: "module-parent",
         entry: "/app/main.js",
