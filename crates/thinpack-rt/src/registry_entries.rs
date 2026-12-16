@@ -63,6 +63,8 @@ registrations! {
     THINPACK_LINK_MODULE_VM: Some("vm") => push thinpack_node_vm,
     #[cfg(feature = "node-worker-threads")]
     THINPACK_LINK_MODULE_WORKER_THREADS: Some("worker_threads") => push thinpack_node_worker_threads,
+    #[cfg(feature = "node-repl")]
+    THINPACK_LINK_MODULE_REPL: Some("repl") => push thinpack_node_builtins::repl,
     #[cfg(feature = "node-stream")]
     THINPACK_LINK_MODULE_STREAM: Some("stream") => push thinpack_node_builtins::stream,
     #[cfg(feature = "node-url")]

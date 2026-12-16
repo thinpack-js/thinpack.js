@@ -32,6 +32,8 @@ pub mod punycode;
 pub mod querystring;
 #[cfg(feature = "readline")]
 pub mod readline;
+#[cfg(feature = "repl")]
+pub mod repl;
 #[cfg(feature = "stream")]
 pub mod stream;
 #[cfg(feature = "string-decoder")]

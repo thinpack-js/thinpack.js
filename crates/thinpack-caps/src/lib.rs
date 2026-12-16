@@ -39,6 +39,34 @@ pub fn module_of_builtin(builtin: &str) -> Option<&'static str> {
         .copied()
 }
 
+/// Node.js core modules Thinpack knows about but does not provide as a
+/// capability. Recognising their bare names lets packing report an unsupported
+/// builtin instead of falling back to npm resolution and suggesting
+/// `--allow-missing`.
+const UNSUPPORTED_BUILTINS: &[&str] = &[
+    "_http_agent",
+    "_http_client",
+    "_http_common",
+    "_http_incoming",
+    "_http_outgoing",
+    "_http_server",
+    "_tls_common",
+    "_tls_wrap",
+    "inspector/promises",
+    "sys",
+    "test/reporters",
+    "trace_events",
+    "wasi",
+];
+
+/// Whether `builtin` names any Node.js core module Thinpack recognises,
+/// including core modules it does not ship, with or without the `node:` prefix.
+#[must_use]
+pub fn is_node_builtin(builtin: &str) -> bool {
+    let name = builtin.strip_prefix("node:").unwrap_or(builtin);
+    module_of_builtin(name).is_some() || UNSUPPORTED_BUILTINS.contains(&name)
+}
+
 pub fn baseline() -> impl Iterator<Item = &'static Module> {
     MODULES.iter().filter(|module| module.ambient)
 }

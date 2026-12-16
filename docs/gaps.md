@@ -253,6 +253,13 @@ implementations that account for them.
   `ERR_NOT_IMPLEMENTED`; there is no inspector protocol implementation
   (`crates/node/builtins/src/inspector/inspector.js`).
 
+## REPL
+
+- `repl` is a capability stub so packages that eagerly require it (for example
+  `ts-node`) load; `repl.start()` throws `ERR_NOT_IMPLEMENTED` because an
+  interactive REPL server is not implemented yet
+  (`crates/node/builtins/src/repl/repl.js`).
+
 ## Test runner
 
 - `node:test` implements registration (`test`/`it`/`describe`/`suite` with the

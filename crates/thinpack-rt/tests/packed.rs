@@ -2370,6 +2370,40 @@ setTimeout(() => console.log('stdio event emitter ok'), 20);
         error: None,
     },
     PackedTest {
+        name: "packed::repl-module",
+        directory: "repl-module",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const repl = require('repl');
+const nodeRepl = require('node:repl');
+assert.equal(repl, nodeRepl);
+assert.equal(typeof repl.start, 'function');
+assert.equal(typeof repl.REPLServer, 'function');
+assert.equal(typeof repl.Recoverable, 'function');
+assert.equal(typeof repl.writer, 'function');
+assert.equal(typeof repl.isValidSyntax, 'function');
+const cause = new SyntaxError('incomplete');
+const recoverable = new repl.Recoverable(cause);
+assert.ok(recoverable instanceof SyntaxError);
+assert.equal(recoverable.err, cause);
+assert.equal(typeof repl.writer({ value: 1 }), 'string');
+assert.equal(typeof repl.isValidSyntax('1 + 1'), 'boolean');
+const server = new repl.REPLServer();
+assert.equal(typeof server.defineCommand, 'function');
+server.defineCommand('hello', { help: 'say hello', action() {} });
+assert.equal(typeof server.commands.hello.action, 'function');
+assert.equal(server.close(), server);
+assert.throws(() => repl.start({}), (error) => error.code === 'ERR_NOT_IMPLEMENTED');
+console.log('repl stub ok');
+",
+        )],
+        capabilities: &["assert", "repl"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::builtin-named-exports",
         directory: "builtin-named-exports",
         entry: "/app/main.mjs",

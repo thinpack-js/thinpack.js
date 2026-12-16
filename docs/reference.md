@@ -336,9 +336,9 @@ Ambient (every linked runtime): `console`, `process`, `timers`, `buffer`, `url`,
 
 On demand: `assert`, `async_hooks`, `child_process`, `constants`, `crypto`, `dgram`,
 `diagnostics_channel`, `dns`, `events`, `fetch`, `ffi`, `fs`, `http`, `http2`, `https`,
-`inspector`, `module`, `net`, `os`, `path`, `perf_hooks`, `querystring`, `readline`, `sea`,
-`sqlite`, `stream`, `string_decoder`, `test`, `tls`, `tty`, `util`, `v8`, `vm`, `worker_threads`,
-`zlib`.
+`inspector`, `module`, `net`, `os`, `path`, `perf_hooks`, `querystring`, `readline`, `repl`,
+`sea`, `sqlite`, `stream`, `string_decoder`, `test`, `tls`, `tty`, `util`, `v8`, `vm`,
+`worker_threads`, `zlib`.
 Subpaths (`fs/promises`, `stream/web`, `path/posix`, `util/types`, …) ship with their module.
 
 `http2` and `sqlite` are optional: a package probing for them does not fail the pack. A module

@@ -405,7 +405,7 @@ impl fmt::Display for Error {
             }
             Self::UnknownBuiltin { specifier, from } => write!(
                 formatter,
-                "unknown builtin `{specifier}` in {}",
+                "unsupported Node.js builtin `{specifier}` in {}",
                 from.display()
             ),
             Self::OutsideRoot { path, root } => write!(
@@ -429,7 +429,7 @@ impl std::error::Error for Error {}
 /// when a module does not parse in the format it will be loaded in, [`Error::Format`]
 /// when that format is undecidable or contradicts the source, [`Error::Unsupported`]
 /// for TypeScript that cannot be stripped, [`Error::Resolve`] for unresolvable
-/// non-optional specifiers and [`Error::UnknownBuiltin`] for `node:` builtins that
+/// non-optional specifiers and [`Error::UnknownBuiltin`] for Node.js builtins that
 /// thinpack does not ship.
 pub fn analyze(entry: &Path, fs: &impl FileSystem) -> Result<Analysis, Error> {
     analyze_roots(entry, &[], fs)
@@ -672,7 +672,7 @@ type Specifiers = BTreeMap<(String, bool), Usage>;
 
 /// Records `specifier` when it names a builtin and reports whether it did. A
 /// guarded reference to a builtin that may be absent only warns; an unguarded
-/// unknown `node:` builtin fails the pack.
+/// unsupported `node:` or bare Node.js builtin fails the pack.
 fn record_builtin(
     specifier: &str,
     optional: bool,
@@ -681,7 +681,7 @@ fn record_builtin(
     warnings: &mut Vec<Warning>,
 ) -> Result<bool, Error> {
     let Some(module) = thinpack_caps::module_for_builtin(specifier) else {
-        if !specifier.starts_with("node:") {
+        if !specifier.starts_with("node:") && !thinpack_caps::is_node_builtin(specifier) {
             return Ok(false);
         }
         // A guarded `require` or a `process.getBuiltinModule` probe is how an app
@@ -690,7 +690,7 @@ fn record_builtin(
         if optional {
             warnings.push(Warning {
                 message: format!(
-                    "{}: unknown builtin `{specifier}` may be absent; the app must handle ERR_UNKNOWN_BUILTIN_MODULE",
+                    "{}: unsupported Node.js builtin `{specifier}` may be absent; the app must handle ERR_UNKNOWN_BUILTIN_MODULE",
                     from.display()
                 ),
                 strict: false,
@@ -6087,6 +6087,49 @@ mod tests {
         let fs = MemoryFs::new(&[("/app/main.js", "require('node:nope');\n")]);
         let error = analyze(Path::new("/app/main.js"), &fs).unwrap_err();
         assert!(matches!(error, Error::UnknownBuiltin { .. }));
+    }
+
+    #[test]
+    fn selects_repl_with_or_without_the_node_prefix() {
+        let fs = MemoryFs::new(&[(
+            "/app/main.js",
+            "const repl = require('repl');\nrequire('node:repl');\n",
+        )]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.builtins.contains_key("repl"),
+            "{:?}",
+            analysis.builtins
+        );
+        assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+    }
+
+    #[test]
+    fn bare_unsupported_node_builtins_are_not_reported_as_missing_packages() {
+        let fs = MemoryFs::new(&[("/app/main.js", "require('wasi');\n")]);
+        let error = analyze(Path::new("/app/main.js"), &fs).unwrap_err();
+        assert!(
+            matches!(&error, Error::UnknownBuiltin { specifier, .. } if specifier == "wasi"),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("unsupported Node.js builtin `wasi`"),
+            "{message}"
+        );
+        assert!(!message.contains("--allow-missing"), "{message}");
+
+        let guarded = MemoryFs::new(&[("/app/main.js", "try { require('wasi'); } catch {}\n")]);
+        let analysis = analyze(Path::new("/app/main.js"), &guarded).unwrap();
+        assert!(!analysis.builtins.contains_key("wasi"));
+        assert!(
+            analysis.warnings.iter().any(|warning| !warning.strict
+                && warning
+                    .message
+                    .contains("unsupported Node.js builtin `wasi`")),
+            "{:?}",
+            analysis.warnings
+        );
     }
 
     /// Analyze `/app/main.mjs` with a worker that imports a helper.
