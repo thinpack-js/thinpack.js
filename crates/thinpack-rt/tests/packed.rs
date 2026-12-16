@@ -109,6 +109,39 @@ for (const text of ['', 'abc\0é中😀\ud800', 'a'.repeat(2 ** 20), 'a'.repeat(
         error: None,
     },
     PackedTest {
+        name: "packed::unicode-sets-regexp",
+        directory: "unicode-sets-regexp",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import cjs from './literal.cjs';
+import literal from './literal.mjs';
+
+assert.equal(cjs, true);
+assert.equal(literal, true);
+assert.equal(new RegExp('-256(?:color)?$', 'iv').test('-256color'), true);
+assert.equal(/-256(?:color)?$/iv.test('-256'), true);
+assert.equal(/a&&b/v.test('a&&b'), true);
+assert.equal(new RegExp('a&&b', 'v').test('a&&b'), true);
+assert.throws(() => new RegExp('[--]', 'v'), SyntaxError);
+",
+            ),
+            (
+                "/app/literal.cjs",
+                "module.exports = /-256(?:color)?$/iv.test('-256');\n",
+            ),
+            (
+                "/app/literal.mjs",
+                "export default /-256(?:color)?$/iv.test('-256');\n",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::stat-mode-birthtime",
         directory: "stat-mode-birthtime",
         entry: "/app/main.js",

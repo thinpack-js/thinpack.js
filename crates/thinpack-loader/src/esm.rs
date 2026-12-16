@@ -681,7 +681,7 @@ fn module_from_format(
 ) -> Result<ModuleSource, ModuleError> {
     match format {
         "module" => Ok(ModuleSource::javascript(
-            crate::source_transform::transform_large_scopes(&source).unwrap_or(source),
+            crate::source_transform::transform_source(&source).into_owned(),
         )),
         "json" => Ok(ModuleSource::json(source)),
         "commonjs" => {
@@ -707,7 +707,9 @@ fn module_from_format(
             let id = js_string_literal(&id);
             let url = js_string_literal(specifier.as_str());
             let mut facade = if hook_source {
-                let source = js_string_literal(&crate::strip_hashbang(&source));
+                let source = crate::strip_hashbang(&source);
+                let source = crate::source_transform::transform_source(&source);
+                let source = js_string_literal(&source);
                 format!(
                     "const __exports__ = globalThis.__thinpack_require_source__({id}, {url}, {source});\n"
                 )

@@ -177,6 +177,36 @@ fn installs_extension_atomically_and_rolls_back_injected_failure() {
 }
 
 #[test]
+fn unicode_sets_regexp_accepts_literal_punctuation_outside_classes() {
+    let mut core = test_core(Extension::new("empty"));
+    let script = r#"
+        const matches = (pattern, flags, input) => new RegExp(pattern, flags).test(input);
+        const invalidClass = (() => {
+          try { new RegExp("[--]", "v"); return false; }
+          catch (error) { return error instanceof SyntaxError; }
+        })();
+        const re = new RegExp("-256(?:color)?$", "iv");
+        globalThis.__unicodeSetRegexpResult = [
+          matches("-256(?:color)?$", "iv", "-256"),
+          matches("-256(?:color)?$", "iv", "-256color"),
+          matches("a&&b", "v", "a&&b"),
+          matches("--", "v", "--"),
+          matches("a|b", "v", "a|b"),
+          matches("a/b", "v", "a/b"),
+          new RegExp(re).test("-256"),
+          RegExp.prototype.constructor === RegExp,
+          /a/.constructor === RegExp,
+          invalidClass,
+        ].join("|");
+    "#;
+    core.evaluate(script).expect("unicode sets regexp script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__unicodeSetRegexpResult"),
+        "true|true|true|true|true|true|true|true|true|true"
+    );
+}
+
+#[test]
 fn runs_extension_startup_scripts_and_initializes_state() {
     struct Marker(u32);
 

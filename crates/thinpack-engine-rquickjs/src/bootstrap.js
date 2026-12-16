@@ -462,4 +462,137 @@
   Object.defineProperty(globalThis, "Function", {
     value: ThinpackFunction, writable: true, enumerable: false, configurable: true,
   });
+
+  // QuickJS-NG 0.18 applies its `/v` character-class checks outside classes,
+  // rejecting literal `-`, `/`, and doubled punctuators. Rewrite those
+  // characters to equivalent escapes before the engine compiles the pattern.
+  const NativeRegExp = RegExp;
+  const rewriteUnicodeSetsPattern = (pattern) => {
+    const length = pattern.length;
+    let output = "";
+    let index = 0;
+    let classDepth = 0;
+    let changed = false;
+    const isDoubledLiteral = (code) =>
+      code === 33 || code === 35 || code === 37 || code === 38 || code === 44 ||
+      code === 58 || code === 59 || code === 60 || code === 61 || code === 62 ||
+      code === 64 || code === 96 || code === 126;
+    while (index < length) {
+      const code = pattern.charCodeAt(index);
+      if (code === 92) {
+        let end = index + 1;
+        if (end < length) {
+          const next = pattern.charCodeAt(end);
+          end += 1;
+          if ((next === 112 || next === 80 || next === 113 || next === 117) &&
+              end < length && pattern.charCodeAt(end) === 123) {
+            let depth = 0;
+            while (end < length) {
+              const current = pattern.charCodeAt(end);
+              end += 1;
+              if (current === 92) {
+                if (end < length) end += 1;
+                continue;
+              }
+              if (current === 123) depth += 1;
+              else if (current === 125) {
+                depth -= 1;
+                if (depth === 0) break;
+              }
+            }
+          } else if (next === 107 && end < length && pattern.charCodeAt(end) === 60) {
+            while (end < length) {
+              const current = pattern.charCodeAt(end);
+              end += 1;
+              if (current === 62) break;
+            }
+          }
+        }
+        output += pattern.slice(index, end);
+        index = end;
+        continue;
+      }
+      if (code === 91) {
+        classDepth += 1;
+        output += "[";
+        index += 1;
+        continue;
+      }
+      if (code === 93 && classDepth > 0) {
+        classDepth -= 1;
+        output += "]";
+        index += 1;
+        continue;
+      }
+      if (classDepth > 0) {
+        output += pattern[index];
+        index += 1;
+        continue;
+      }
+      if (code === 45) {
+        output += "\\x2d";
+        index += 1;
+        changed = true;
+        continue;
+      }
+      if (code === 47) {
+        output += "\\/";
+        index += 1;
+        changed = true;
+        continue;
+      }
+      if (isDoubledLiteral(code) && index + 1 < length &&
+          pattern.charCodeAt(index + 1) === code) {
+        output += "\\x" + code.toString(16).padStart(2, "0");
+        index += 1;
+        changed = true;
+        continue;
+      }
+      output += pattern[index];
+      index += 1;
+    }
+    return changed ? output : null;
+  };
+  const rewriteRegExpArgs = (args) => {
+    if (args.length === 0) return null;
+    const pattern = args[0];
+    const flags = args[1];
+    let source;
+    let rewrittenFlags = flags;
+    if (pattern instanceof NativeRegExp) {
+      const effectiveFlags = flags === undefined ? pattern.flags : flags;
+      if (typeof effectiveFlags !== "string" || !effectiveFlags.includes("v")) return null;
+      source = rewriteUnicodeSetsPattern(pattern.source);
+      if (source === null) return null;
+      if (flags === undefined) rewrittenFlags = pattern.flags;
+    } else if (typeof pattern === "string" && typeof flags === "string" &&
+               flags.includes("v")) {
+      source = rewriteUnicodeSetsPattern(pattern);
+      if (source === null) return null;
+    } else {
+      return null;
+    }
+    const result = Array.prototype.slice.call(args);
+    result[0] = source;
+    if (rewrittenFlags !== undefined) result[1] = rewrittenFlags;
+    return result;
+  };
+  const ThinpackRegExp = new Proxy(NativeRegExp, {
+    apply(target, thisArg, args) {
+      if (args.length === 0 || (args[0] instanceof NativeRegExp && args[1] === undefined)) {
+        return Reflect.apply(target, thisArg, args);
+      }
+      return Reflect.apply(target, thisArg, rewriteRegExpArgs(args) ?? args);
+    },
+    construct(target, args, newTarget) {
+      const rewritten = rewriteRegExpArgs(args) ?? args;
+      return Reflect.construct(target, rewritten, newTarget === ThinpackRegExp ? target : newTarget);
+    },
+  });
+  Object.defineProperty(NativeRegExp.prototype, "constructor", {
+    value: ThinpackRegExp, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperty(globalThis, "RegExp", {
+    value: ThinpackRegExp, writable: true, enumerable: false, configurable: true,
+  });
 })();

@@ -616,10 +616,8 @@ fn op_require_source(
     Ok(if json {
         source
     } else {
-        match crate::strip_hashbang(&source) {
-            Cow::Borrowed(_) => source,
-            Cow::Owned(source) => source,
-        }
+        let source = crate::strip_hashbang(&source);
+        crate::source_transform::transform_source(&source).into_owned()
     })
 }
 

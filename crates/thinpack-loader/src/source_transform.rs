@@ -15,8 +15,27 @@
 //! Every other block is a plain lexical region, and an arrow preserves lexical
 //! `this`, `arguments`, `super` and `new.target`.
 
+use std::borrow::Cow;
+
 const MIN_SOURCE_BYTES: usize = 64 * 1024;
 const SCOPE_LIMIT: u32 = 60_000;
+
+/// Rewrites runtime source for `QuickJS` limits.
+///
+/// 1. Unicode `/v` regex literals cannot contain literal `-`, `/`, or doubled
+///    punctuators outside a character class in QuickJS-NG 0.18. Escape those
+///    characters so the engine accepts the pattern with identical matching
+///    semantics.
+/// 2. Large generated functions near `QuickJS`'s 16-bit lexical-scope limit have
+///    safe `if`/`else` blocks wrapped in arrow IIFEs.
+pub(crate) fn transform_source(source: &str) -> Cow<'_, str> {
+    let regex = rewrite_unicode_sets_regexes(source);
+    let base = regex.as_deref().unwrap_or(source);
+    if let Some(scoped) = transform_large_scopes(base) {
+        return Cow::Owned(scoped);
+    }
+    regex.map_or(Cow::Borrowed(source), Cow::Owned)
+}
 
 /// Rewrites `source` when one of its functions approaches `QuickJS`'s lexical
 /// scope limit. Returns `None` when the source is small or no safe rewrite
@@ -26,6 +45,153 @@ pub(crate) fn transform_large_scopes(source: &str) -> Option<String> {
         return None;
     }
     transform_with_limit(source, SCOPE_LIMIT)
+}
+
+fn rewrite_unicode_sets_regexes(source: &str) -> Option<String> {
+    if !source.contains('v') || !source.contains('/') {
+        return None;
+    }
+    let mut lexer = Lexer::new(source);
+    let mut edits = Vec::new();
+    while let Some(token) = lexer.next_token() {
+        if token.kind != TokenKind::Regex {
+            continue;
+        }
+        let literal = &source[token.start..token.end];
+        let Some(slash) = literal.rfind('/') else {
+            continue;
+        };
+        if slash == 0 {
+            continue;
+        }
+        let flags = &literal[slash + 1..];
+        if !flags.contains('v') {
+            continue;
+        }
+        let pattern = &literal[1..slash];
+        let Some(rewritten) = rewrite_unicode_sets_pattern(pattern) else {
+            continue;
+        };
+        edits.push((token.start + 1, token.start + slash, rewritten));
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut output = String::with_capacity(source.len() + edits.len() * 6);
+    let mut cursor = 0;
+    for (start, end, replacement) in edits {
+        output.push_str(&source[cursor..start]);
+        output.push_str(&replacement);
+        cursor = end;
+    }
+    output.push_str(&source[cursor..]);
+    Some(output)
+}
+
+fn rewrite_unicode_sets_pattern(pattern: &str) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len() + 8);
+    let mut index = 0;
+    let mut class_depth = 0usize;
+    let mut changed = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            output.push(byte);
+            index += 1;
+            if index >= bytes.len() {
+                break;
+            }
+            let next = bytes[index];
+            output.push(next);
+            index += 1;
+            if matches!(next, b'p' | b'P' | b'q' | b'u') && bytes.get(index) == Some(&b'{') {
+                copy_delimited(bytes, &mut index, &mut output, b'{', b'}');
+            } else if next == b'k' && bytes.get(index) == Some(&b'<') {
+                copy_delimited(bytes, &mut index, &mut output, b'<', b'>');
+            }
+            continue;
+        }
+        if byte == b'[' {
+            class_depth += 1;
+            output.push(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b']' && class_depth > 0 {
+            class_depth -= 1;
+            output.push(byte);
+            index += 1;
+            continue;
+        }
+        if class_depth > 0 {
+            output.push(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b'-' {
+            output.extend_from_slice(b"\\x2d");
+            changed = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'/' {
+            output.extend_from_slice(b"\\/");
+            changed = true;
+            index += 1;
+            continue;
+        }
+        if is_doubled_literal_punctuation(byte) && bytes.get(index + 1) == Some(&byte) {
+            output.extend_from_slice(b"\\x");
+            output.push(hex_digit(byte >> 4));
+            output.push(hex_digit(byte & 0xf));
+            changed = true;
+            index += 1;
+            continue;
+        }
+        output.push(byte);
+        index += 1;
+    }
+    changed.then(|| String::from_utf8(output).expect("rewritten pattern remains UTF-8"))
+}
+
+const fn is_doubled_literal_punctuation(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'&' | b'!' | b'#' | b'%' | b',' | b':' | b';' | b'<' | b'=' | b'>' | b'@' | b'`' | b'~'
+    )
+}
+
+const fn hex_digit(value: u8) -> u8 {
+    if value < 10 {
+        b'0' + value
+    } else {
+        b'a' + (value - 10)
+    }
+}
+
+fn copy_delimited(bytes: &[u8], index: &mut usize, output: &mut Vec<u8>, open: u8, close: u8) {
+    let mut depth = 0usize;
+    while *index < bytes.len() {
+        let byte = bytes[*index];
+        output.push(byte);
+        *index += 1;
+        if byte == b'\\' {
+            if *index < bytes.len() {
+                output.push(bytes[*index]);
+                *index += 1;
+            }
+            continue;
+        }
+        if byte == open {
+            depth += 1;
+        } else if byte == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                break;
+            }
+        }
+    }
 }
 
 fn transform_with_limit(source: &str, scope_limit: u32) -> Option<String> {
@@ -681,6 +847,32 @@ if (b) { let ok = 1; }"#;
         let source = "const f = () => { if (a) { let x = 1; } };";
         let transformed = wrap(source, 2).expect("encounters arrow context");
         assert!(transformed.contains("if (a) (()=>{ let x = 1; })();"));
+    }
+
+    #[test]
+    fn rewrites_unicode_sets_regex_literals_without_touching_classes_or_division() {
+        let source = r"const a = /-256(?:color)?$/iv;
+const b = /a&&b/v;
+const c = /[a&&b]/v;
+const d = /a\/b/v;
+const e = a / v / 2;
+const f = /\p{ASCII_Hex_Digit}-/v;";
+        let transformed = transform_source(source);
+        assert!(
+            transformed.contains(r"/\x2d256(?:color)?$/iv"),
+            "{transformed}"
+        );
+        assert!(transformed.contains(r"/a\x26&b/v"), "{transformed}");
+        assert!(transformed.contains(r"/[a&&b]/v"), "{transformed}");
+        assert!(transformed.contains(r"/a\/b/v"), "{transformed}");
+        assert!(
+            transformed.contains("const e = a / v / 2;"),
+            "{transformed}"
+        );
+        assert!(
+            transformed.contains(r"/\p{ASCII_Hex_Digit}\x2d/v"),
+            "{transformed}"
+        );
     }
 
     #[test]

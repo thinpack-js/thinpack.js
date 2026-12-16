@@ -136,6 +136,7 @@ const fn posix_separators(path: String) -> String {
 pub fn commonjs_script(path: &Path, source: &str) -> Option<(String, String)> {
     let name = String::from(file_url(path)?);
     let source = strip_hashbang(source);
+    let source = source_transform::transform_source(&source);
     Some((
         name,
         format!("(function (exports, require, module, __filename, __dirname) {{{source}\n}})"),
