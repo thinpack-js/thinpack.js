@@ -1,11 +1,31 @@
 (() => {
-  const timeOrigin = Date.now();
+  const { ops } = globalThis.__thinpack.core;
+  const timeOrigin = ops.op_thinpack_time_origin_ms();
   const marks = new Map();
   const observers = new Set();
 
-  const now = () => globalThis.__thinpack.core.ops.op_perf_now();
+  const now = () => ops.op_thinpack_monotonic_now_ms();
 
   const entries = [];
+
+  const removeEntries = (entryType, name) => {
+    let write = 0;
+    for (let read = 0; read < entries.length; read += 1) {
+      const entry = entries[read];
+      if (entry.entryType === entryType && (name === undefined || entry.name === name)) {
+        continue;
+      }
+      entries[write++] = entry;
+    }
+    entries.length = write;
+  };
+
+  const entryList = (items) => ({
+    getEntries: () => items.slice(),
+    getEntriesByName: (name, type) =>
+      items.filter((entry) => entry.name === name && (type === undefined || entry.entryType === type)),
+    getEntriesByType: (type) => items.filter((entry) => entry.entryType === type),
+  });
 
   const deliver = (entry) => {
     for (const observer of observers) observer._deliver(entry);
@@ -90,7 +110,8 @@
       return entry;
     },
     getEntries: () => entries.slice(),
-    getEntriesByName: (name) => entries.filter((entry) => entry.name === name),
+    getEntriesByName: (name, type) =>
+      entries.filter((entry) => entry.name === name && (type === undefined || entry.entryType === type)),
     getEntriesByType: (type) => entries.filter((entry) => entry.entryType === type),
     clearMarks(name) {
       if (name === undefined) marks.clear();
@@ -98,18 +119,10 @@
         name = String(name);
         marks.delete(name);
       }
-      for (let index = entries.length - 1; index >= 0; index -= 1) {
-        if (entries[index].entryType === "mark" && (name === undefined || entries[index].name === name)) {
-          entries.splice(index, 1);
-        }
-      }
+      removeEntries("mark", name);
     },
     clearMeasures(name) {
-      for (let index = entries.length - 1; index >= 0; index -= 1) {
-        if (entries[index].entryType === "measure" && (name === undefined || entries[index].name === name)) {
-          entries.splice(index, 1);
-        }
-      }
+      removeEntries("measure", name === undefined ? undefined : String(name));
     },
     eventLoopUtilization: () => ({ idle: 0, active: now(), utilization: 0 }),
     markResourceTiming() {},
@@ -117,21 +130,28 @@
 
   class PerformanceObserver {
     #callback;
-    #types = null;
+    #types = new Set();
     #records = [];
+    #scheduled = false;
 
     constructor(callback) {
+      if (typeof callback !== "function") {
+        const { codes } = require("node:thinpack/internal/errors");
+        throw new codes.ERR_INVALID_ARG_TYPE("callback", "Function", callback);
+      }
       this.#callback = callback;
-      observers.add(this);
     }
 
     observe(options = {}) {
       const types = options.entryTypes ?? (options.type === undefined ? [] : [options.type]);
       this.#types = new Set(types);
+      observers.add(this);
     }
 
     disconnect() {
       observers.delete(this);
+      this.#types.clear();
+      this.#records = [];
     }
 
     takeRecords() {
@@ -141,15 +161,15 @@
     }
 
     _deliver(entry) {
-      if (this.#types !== null && !this.#types.has(entry.entryType)) return;
+      if (!this.#types.has(entry.entryType)) return;
+      this.#records.push(entry);
+      if (this.#scheduled) return;
+      this.#scheduled = true;
       queueMicrotask(() => {
-        if (!observers.has(this)) return;
-        const list = {
-          getEntries: () => [entry],
-          getEntriesByName: (name) => (entry.name === name ? [entry] : []),
-          getEntriesByType: (type) => (entry.entryType === type ? [entry] : []),
-        };
-        this.#callback(list, this);
+        this.#scheduled = false;
+        if (!observers.has(this) || this.#records.length === 0) return;
+        const batch = this.takeRecords();
+        this.#callback(entryList(batch), this);
       });
     }
   }

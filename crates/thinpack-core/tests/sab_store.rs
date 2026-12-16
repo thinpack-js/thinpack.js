@@ -75,7 +75,7 @@ fn mailbox_extension() -> Extension {
 
 fn runtime() -> Runtime {
     let mut extensions = vec![mailbox_extension()];
-    let builtins = BuiltinSources::collect(&mut extensions).unwrap();
+    let builtins = BuiltinSources::collect(&mut extensions);
     Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).unwrap()
 }
 
@@ -89,8 +89,7 @@ fn shared_array_buffer_travels_through_serialize() {
         "send",
         "const sab = new SharedArrayBuffer(8);
          Atomics.store(new Int32Array(sab), 0, 7);
-         globalThis.__thinpack.core.ops.op_mailbox_send(globalThis.__thinpack.core.serialize({ sab }));"
-            .to_owned(),
+         globalThis.__thinpack.core.ops.op_mailbox_send(globalThis.__thinpack.core.serialize({ sab }));",
     )
     .unwrap();
 
@@ -100,8 +99,7 @@ fn shared_array_buffer_travels_through_serialize() {
             "const { sab } = globalThis.__thinpack.core.deserialize(globalThis.__thinpack.core.ops.op_mailbox_take());
              const view = new Int32Array(sab);
              globalThis.__thinpack.core.ops.op_record(Atomics.load(view, 0));
-             Atomics.store(view, 0, 9);"
-                .to_owned(),
+             Atomics.store(view, 0, 9);",
         )
         .unwrap();
 
@@ -113,8 +111,7 @@ fn shared_array_buffer_travels_through_serialize() {
 
     main.execute_script(
         "observe",
-        "globalThis.__thinpack.core.ops.op_record(Atomics.load(new Int32Array(sab), 0));"
-            .to_owned(),
+        "globalThis.__thinpack.core.ops.op_record(Atomics.load(new Int32Array(sab), 0));",
     )
     .unwrap();
     assert_eq!(
@@ -144,8 +141,7 @@ fn atomics_wait_is_woken_across_isolates() {
                          Atomics.notify(view, 0, 1);
                          globalThis.__thinpack.core.ops.op_deliver(1);
                        }
-                     })();"
-                        .to_owned(),
+                     })();",
                 )
                 .unwrap();
             if DELIVERED.load(Ordering::SeqCst) == 1 {
@@ -164,8 +160,7 @@ fn atomics_wait_is_woken_across_isolates() {
          const status = Atomics.wait(view, 0, 0, 5000);
          globalThis.__thinpack.core.ops.op_record(
            Atomics.load(view, 0) === 1 && (status === 'ok' || status === 'not-equal') ? 42 : 0
-         );"
-        .to_owned(),
+         );",
     )
     .unwrap();
 

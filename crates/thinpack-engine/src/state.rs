@@ -1,8 +1,10 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::rc::Rc;
 use std::task::{Context, Poll};
+
+use rustc_hash::FxHashMap;
 
 use crate::extension::{OpDecl, OpFuture, OpHandler};
 use crate::op_state::OpState;
@@ -25,28 +27,28 @@ pub(crate) struct PendingOp {
 
 pub(crate) struct CoreState {
     pub(crate) ops: Vec<OpDecl>,
-    pub(crate) op_ids: HashMap<&'static str, OpId>,
+    pub(crate) op_ids: FxHashMap<&'static str, OpId>,
     pub(crate) op_state: Rc<RefCell<OpState>>,
     pub(crate) next_promise_id: u32,
-    pub(crate) pending_promises: HashMap<PromiseId, PromiseState>,
+    pub(crate) pending_promises: FxHashMap<PromiseId, PromiseState>,
     refed_promises: usize,
     pub(crate) pending_ops: Vec<PendingOp>,
     pub(crate) queued_settlements: VecDeque<SettledOp>,
-    pub(crate) host_results: HashMap<PromiseId, Result<OpValue, OpError>>,
+    pub(crate) host_results: FxHashMap<PromiseId, Result<OpValue, OpError>>,
 }
 
 impl CoreState {
     pub(crate) fn new(op_state: Rc<RefCell<OpState>>) -> Self {
         Self {
             ops: Vec::new(),
-            op_ids: HashMap::new(),
+            op_ids: FxHashMap::default(),
             op_state,
             next_promise_id: 0,
-            pending_promises: HashMap::new(),
+            pending_promises: FxHashMap::default(),
             refed_promises: 0,
             pending_ops: Vec::new(),
             queued_settlements: VecDeque::new(),
-            host_results: HashMap::new(),
+            host_results: FxHashMap::default(),
         }
     }
 
@@ -95,7 +97,7 @@ impl CoreState {
             }
             if state.host {
                 let result = match &settled.value {
-                    OpValue::Error(error) => Err(error.clone()),
+                    OpValue::Error(error) => Err((**error).clone()),
                     value => Ok(value.clone()),
                 };
                 self.host_results.insert(settled.promise_id, result);
@@ -121,7 +123,7 @@ impl CoreState {
         }
         self.queue_settlement(SettledOp {
             promise_id: promise,
-            value: OpValue::Error(OpError::named("AbortError", "The operation was aborted")),
+            value: OpValue::error(OpError::named("AbortError", "The operation was aborted")),
         });
         true
     }

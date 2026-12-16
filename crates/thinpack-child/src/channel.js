@@ -205,8 +205,8 @@
     finish(state);
   };
 
-  const stateOf = (target, id, options) => ({
-    kind: "parent",
+  const stateOf = (kind, target, id, options = {}) => ({
+    kind,
     target,
     id,
     fd: options.fd ?? -1,
@@ -223,11 +223,8 @@
     connect: options.connect ?? Promise.resolve(),
   });
 
-  // The parent side of a channel: `node:child_process`'s ChildProcess and `node:cluster`'s
-  // WorkerProcess both expose send/message/disconnect on their own event emitter.
-  const attach = (target, id, options = {}) => {
-    const state = stateOf(target, id, options);
-    const control = {
+  const install = (target, state) => {
+    target.channel = {
       ref() {
         setRefed(state, true);
         return this;
@@ -246,14 +243,20 @@
         return state.fd;
       },
     };
-    target.channel = control;
     target.connected = true;
     target.send = (message, sendHandle, options, callback) =>
       send(state, message, sendHandle, options, callback);
-    target.sendInternal = (message, callback) => sendInternal(state, message, callback);
     target.disconnect = () => disconnect(state);
     watchMessages(state);
     pump(state);
+    return state;
+  };
+
+  // The parent side of a channel: `node:child_process`'s ChildProcess and `node:cluster`'s
+  // WorkerProcess both expose send/message/disconnect on their own event emitter.
+  const attach = (target, id, options = {}) => {
+    const state = install(target, stateOf("parent", target, id, options));
+    target.sendInternal = (message, callback) => sendInternal(state, message, callback);
     return state;
   };
 
@@ -283,49 +286,7 @@
     delete process.env.NODE_CHANNEL_PORT;
     delete process.env.NODE_CHANNEL_SERIALIZATION_MODE;
 
-    childState = {
-      kind: "child",
-      target: process,
-      id,
-      fd: channelFd,
-      connected: true,
-      closed: false,
-      closing: false,
-      finished: false,
-      callbacks: new Map(),
-      pendingMessages: [],
-      seq: 0,
-      read: null,
-      refed: true,
-      pending: 0,
-      connect: Promise.resolve(),
-    };
-
-    process.connected = true;
-    process.channel = {
-      ref() {
-        setRefed(childState, true);
-        return this;
-      },
-      unref() {
-        setRefed(childState, false);
-        return this;
-      },
-      hasRef() {
-        return childState.refed;
-      },
-      close() {
-        disconnect(childState);
-      },
-      get fd() {
-        return childState.fd;
-      },
-    };
-    process.send = (message, sendHandle, options, callback) =>
-      send(childState, message, sendHandle, options, callback);
-    process.disconnect = () => disconnect(childState);
-    watchMessages(childState);
-    pump(childState);
+    childState = install(process, stateOf("child", process, id, { fd: channelFd }));
     return childState;
   };
 

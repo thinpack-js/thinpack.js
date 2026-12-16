@@ -1,24 +1,11 @@
 use std::env;
-use std::process::{Command, ExitCode};
+use std::process::Command;
 
-const USAGE: &str = "Usage: cargo xtask lint";
+use anyhow::Result;
 
-pub(crate) fn run(args: &[String]) -> ExitCode {
-    if !args.is_empty() {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
+use crate::build;
 
-    match check_all() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn check_all() -> Result<(), String> {
+pub(crate) fn run() -> Result<()> {
     cargo("rustfmt", &["fmt", "--all", "--check"])?;
     println!("rustfmt: ok");
 
@@ -32,16 +19,12 @@ fn check_all() -> Result<(), String> {
     Ok(())
 }
 
-fn cargo(step: &str, args: &[&str]) -> Result<(), String> {
+fn cargo(step: &str, args: &[&str]) -> Result<()> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let status = Command::new(cargo)
-        .args(args)
-        .current_dir(crate::repo_root())
-        .status()
-        .map_err(|error| format!("{step}: cannot run cargo: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{step}: failed ({status})"))
-    }
+    build::run_status(
+        Command::new(cargo)
+            .args(args)
+            .current_dir(crate::repo_root()),
+        step,
+    )
 }

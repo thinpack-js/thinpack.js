@@ -6,6 +6,8 @@ use std::ptr;
 use std::rc::Rc;
 use std::slice;
 
+use smallvec::SmallVec;
+
 use crate::engine::StoreInner;
 use crate::error::Error;
 use crate::ffi::{self, RawFunc, RawFuncType, RawStore, RawTrap, RawVal, RawVec};
@@ -14,7 +16,7 @@ use crate::value::{FuncRef, Value};
 
 type HostCallback = dyn Fn(&[Value]) -> Result<Vec<Value>, Error>;
 
-struct HostFnEnv {
+pub(crate) struct HostFnEnv {
     callback: Box<HostCallback>,
     store: *mut RawStore,
     result_types: Vec<ValType>,
@@ -22,13 +24,14 @@ struct HostFnEnv {
 
 /// An owned WebAssembly function handle.
 ///
-/// Exported functions own a copied `wasm_func_t` wrapper; host functions own
-/// their callback environment. Dropping the handle calls `wasm_func_delete`.
+/// Exported functions own a copied `wasm_func_t` wrapper; host function
+/// environments are anchored in the owning store so `FuncRef` round-trips keep
+/// them alive. Dropping the handle calls `wasm_func_delete`.
 pub struct Function {
     raw: *mut RawFunc,
     ty: FuncType,
+    unsupported_value: Option<ValType>,
     store: Rc<StoreInner>,
-    _env: Option<Rc<HostFnEnv>>,
     _imports: Option<Rc<Vec<crate::imports::Extern>>>,
 }
 
@@ -48,28 +51,38 @@ impl Drop for Function {
     }
 }
 
+fn first_unsupported_value(ty: &FuncType) -> Option<ValType> {
+    ty.params()
+        .iter()
+        .chain(ty.results())
+        .copied()
+        .find(|ty| matches!(ty, ValType::V128 | ValType::FuncRef))
+}
+
 impl Function {
-    pub(crate) const fn from_export(
+    pub(crate) fn from_export(
         raw: *mut RawFunc,
         ty: FuncType,
         store: Rc<StoreInner>,
         imports: Rc<Vec<crate::imports::Extern>>,
     ) -> Self {
+        let unsupported_value = first_unsupported_value(&ty);
         Self {
             raw,
             ty,
+            unsupported_value,
             store,
-            _env: None,
             _imports: Some(imports),
         }
     }
 
-    pub(crate) const fn from_ref(raw: *mut RawFunc, ty: FuncType, store: Rc<StoreInner>) -> Self {
+    pub(crate) fn from_ref(raw: *mut RawFunc, ty: FuncType, store: Rc<StoreInner>) -> Self {
+        let unsupported_value = first_unsupported_value(&ty);
         Self {
             raw,
             ty,
+            unsupported_value,
             store,
-            _env: None,
             _imports: None,
         }
     }
@@ -94,14 +107,8 @@ impl Function {
     /// the arguments do not match the function signature, and
     /// [`Error::Trap`] if execution traps or a host callback fails.
     pub fn call(&self, args: &[Value]) -> Result<Vec<Value>, Error> {
-        if let Some(ty) = self
-            .ty
-            .params()
-            .iter()
-            .chain(self.ty.results())
-            .find(|ty| matches!(ty, ValType::V128 | ValType::FuncRef))
-        {
-            return Err(Error::UnsupportedValue(*ty));
+        if let Some(ty) = self.unsupported_value {
+            return Err(Error::UnsupportedValue(ty));
         }
         if args.len() != self.ty.params().len() {
             return Err(Error::ArgumentCountMismatch {
@@ -110,7 +117,7 @@ impl Function {
             });
         }
 
-        let mut raw_args = Vec::with_capacity(args.len());
+        let mut raw_args: SmallVec<[RawVal; 8]> = SmallVec::with_capacity(args.len());
         for (value, expected) in args.iter().zip(self.ty.params()) {
             if value.ty() != *expected {
                 return Err(Error::TypeMismatch {
@@ -126,7 +133,8 @@ impl Function {
         } else {
             ffi::val_vec(&mut raw_args)
         };
-        let mut raw_results = vec![RawVal::zeroed(); self.ty.results().len()];
+        let mut raw_results: SmallVec<[RawVal; 8]> =
+            SmallVec::from_elem(RawVal::zeroed(), self.ty.results().len());
         let mut results_vec = if raw_results.is_empty() {
             RawVec::empty()
         } else {
@@ -220,8 +228,8 @@ unsafe extern "C" fn host_trampoline(
     args: *const RawVec,
     results: *mut RawVec,
 ) -> *mut RawTrap {
-    // SAFETY: `env` points to the `HostFnEnv` kept alive by the owning
-    // `Function` and by every instance importing it.
+    // SAFETY: `env` points to the `HostFnEnv` anchored in `StoreInner::host_envs`,
+    // which stays alive for the entire lifetime of the WAMR store.
     let host = unsafe { &*env.cast::<HostFnEnv>() };
     let values = match read_host_args(args) {
         Ok(values) => values,
@@ -301,13 +309,8 @@ pub(crate) fn create_host_function(
     ty: FuncType,
     callback: impl Fn(&[Value]) -> Result<Vec<Value>, Error> + 'static,
 ) -> Result<Function, Error> {
-    if let Some(ty) = ty
-        .params()
-        .iter()
-        .chain(ty.results())
-        .find(|ty| matches!(ty, ValType::V128 | ValType::FuncRef))
-    {
-        return Err(Error::UnsupportedValue(*ty));
+    if let Some(unsupported) = first_unsupported_value(&ty) {
+        return Err(Error::UnsupportedValue(unsupported));
     }
 
     // SAFETY: `ty` is a valid function type and the returned wrapper owns its
@@ -320,7 +323,7 @@ pub(crate) fn create_host_function(
     });
     let env_pointer = Rc::as_ptr(&env).cast_mut().cast::<c_void>();
     // SAFETY: `store.raw()` is a live store, `raw_type` is valid for the call,
-    // and `env_pointer` stays valid while `env` is stored in the function.
+    // and `env_pointer` is anchored in `store` on success for the store's lifetime.
     let raw_func = unsafe {
         ffi::wasm_func_new_with_env(store.raw(), raw_type, host_trampoline, env_pointer, None)
     };
@@ -330,11 +333,12 @@ pub(crate) fn create_host_function(
     if raw_func.is_null() {
         return Err(Error::AllocationFailed);
     }
+    store.retain_host_env(env);
     Ok(Function {
         raw: raw_func,
         ty,
+        unsupported_value: None,
         store,
-        _env: Some(env),
         _imports: None,
     })
 }

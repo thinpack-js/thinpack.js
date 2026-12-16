@@ -6,7 +6,7 @@ use ::serde::de::{self, Visitor};
 use ::serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thinpack_engine::{OpError, OpValue};
 
-use crate::convert::{FromOpValue, IntoOpValue};
+use crate::convert::{FromOpValue, FromOwnedOpValue, IntoOpValue};
 
 /// Owned byte buffer passed to `#[buffer] JsBuffer` arguments and returned as `Uint8Array`.
 ///
@@ -14,9 +14,6 @@ use crate::convert::{FromOpValue, IntoOpValue};
 /// sequences, so JavaScript observes a `Uint8Array` rather than an array of numbers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct JsBuffer(Vec<u8>);
-
-/// Alias for [`JsBuffer`] used by structured serde payloads.
-pub type ToJsBuffer = JsBuffer;
 
 impl JsBuffer {
     /// Returns a copy of the buffer contents.
@@ -73,6 +70,15 @@ impl<'a> FromOpValue<'a> for JsBuffer {
     }
 }
 
+impl FromOwnedOpValue for JsBuffer {
+    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+        match value {
+            OpValue::Bytes(bytes) => Ok(Self(bytes)),
+            _ => Err(OpError::named("TypeError", "expected Uint8Array")),
+        }
+    }
+}
+
 impl IntoOpValue for JsBuffer {
     fn into_op_value(self) -> Result<OpValue, OpError> {
         Ok(OpValue::Bytes(self.0))
@@ -124,7 +130,9 @@ impl<'de> Visitor<'de> for BufferVisitor {
     where
         A: de::SeqAccess<'de>,
     {
-        let mut bytes = Vec::new();
+        let mut bytes = sequence
+            .size_hint()
+            .map_or_else(Vec::new, Vec::with_capacity);
         while let Some(byte) = sequence.next_element::<u8>()? {
             bytes.push(byte);
         }

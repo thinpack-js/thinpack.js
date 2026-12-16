@@ -6,24 +6,28 @@
 //! wrapper classes, standalone `Memory`/`Table`/`Global` implementations and
 //! error classes are installed during engine setup without loading WAMR.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ffi::c_void;
-use std::ptr::{self, NonNull};
+use std::ptr;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use rquickjs::function::Args;
 use rquickjs::{
     Array, ArrayBuffer, Constructor, Ctx, Exception, Function, Object, Persistent, TypedArray,
     Value, qjs,
 };
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use thinpack_engine::ExtensionFileSource;
 use thinpack_wasm::{
     Error as WasmError, Extern, ExternRef, ExternType, FuncType, Function as WasmFunction, Global,
     GlobalType, Imports, Instance, Memory, Module, Table, TableType, ValType, Value as WasmValue,
     WasmEngine, WasmStore,
 };
+
+use crate::host::{ActiveContextGuard, active_context};
 
 /// JavaScript wrapper source installed into each realm.
 const WASM_SCRIPT: ExtensionFileSource = ExtensionFileSource::new_compressed(
@@ -32,39 +36,12 @@ const WASM_SCRIPT: ExtensionFileSource = ExtensionFileSource::new_compressed(
 );
 
 fn wasm_script_source() -> &'static str {
-    static SOURCE: OnceLock<String> = OnceLock::new();
-    SOURCE.get_or_init(|| {
+    static SOURCE: LazyLock<Cow<'static, str>> = LazyLock::new(|| {
         WASM_SCRIPT
             .load()
             .expect("embedded WebAssembly binding source is valid")
-    })
-}
-
-thread_local! {
-    static ACTIVE_WASM_CONTEXT: Cell<*mut qjs::JSContext> = const { Cell::new(ptr::null_mut()) };
-}
-
-/// Saves and restores the thread-local active `QuickJS` context around wasm calls.
-struct ActiveWasmContext {
-    previous: *mut qjs::JSContext,
-}
-
-impl ActiveWasmContext {
-    fn enter(ctx: &Ctx<'_>) -> Self {
-        let pointer = ctx.as_raw().as_ptr();
-        let previous = ACTIVE_WASM_CONTEXT.with(|slot| slot.replace(pointer));
-        Self { previous }
-    }
-}
-
-impl Drop for ActiveWasmContext {
-    fn drop(&mut self) {
-        ACTIVE_WASM_CONTEXT.with(|slot| slot.set(self.previous));
-    }
-}
-
-fn active_wasm_context() -> Option<NonNull<qjs::JSContext>> {
-    NonNull::new(ACTIVE_WASM_CONTEXT.with(Cell::get))
+    });
+    &SOURCE
 }
 
 struct RuntimeState {
@@ -103,12 +80,12 @@ struct TableRecord {
 pub(crate) struct WasmState {
     runtime: Option<RuntimeState>,
     next_id: u32,
-    modules: HashMap<u32, Rc<ModuleRecord>>,
+    modules: FxHashMap<u32, Rc<ModuleRecord>>,
     instances: Vec<Rc<Instance>>,
-    funcs: HashMap<u32, Rc<WasmFunction>>,
-    memories: HashMap<u32, Rc<MemoryRecord>>,
-    globals: HashMap<u32, Rc<GlobalRecord>>,
-    tables: HashMap<u32, Rc<TableRecord>>,
+    funcs: FxHashMap<u32, Rc<WasmFunction>>,
+    memories: FxHashMap<u32, Rc<MemoryRecord>>,
+    globals: FxHashMap<u32, Rc<GlobalRecord>>,
+    tables: FxHashMap<u32, Rc<TableRecord>>,
     host_refs: Vec<Persistent<Value<'static>>>,
     pending_exception: Option<Persistent<Value<'static>>>,
 }
@@ -359,21 +336,9 @@ fn install_memory_native<'js>(
             memory_grow_impl(&call_ctx, &state, memory_id, delta)
         }
     })?;
-    set_native(
-        ctx,
-        native,
+    native.set(
         "detachArrayBuffer",
-        move |call_ctx: Ctx<'js>, value: Value<'js>| -> rquickjs::Result<()> {
-            if value.is_object() {
-                // SAFETY: the value is an object in the live context;
-                // JS_DetachArrayBuffer is a no-op for non-ArrayBuffer objects and
-                // only clears buffer state for ArrayBuffers, without running JS.
-                unsafe {
-                    qjs::JS_DetachArrayBuffer(call_ctx.as_raw().as_ptr(), value.as_raw());
-                }
-            }
-            Ok(())
-        },
+        crate::structured_clone::detach_array_buffer_function(ctx)?,
     )
 }
 
@@ -385,7 +350,7 @@ fn install_table_native<'js>(
     set_native(ctx, native, "tableLength", {
         let state = Rc::clone(state);
         move |call_ctx: Ctx<'js>, table_id: u32| -> rquickjs::Result<u32> {
-            let record = table_record(&call_ctx, &state, table_id)?;
+            let record = lookup_record(&call_ctx, &state, |s| &s.tables, table_id, "table")?;
             Ok(record.table.size())
         }
     })?;
@@ -425,7 +390,7 @@ fn install_global_native<'js>(
     set_native(ctx, native, "globalGet", {
         let state = Rc::clone(state);
         move |call_ctx: Ctx<'js>, global_id: u32| -> rquickjs::Result<Value<'js>> {
-            let record = global_record(&call_ctx, &state, global_id)?;
+            let record = lookup_record(&call_ctx, &state, |s| &s.globals, global_id, "global")?;
             let value = record
                 .global
                 .get()
@@ -436,7 +401,7 @@ fn install_global_native<'js>(
     set_native(ctx, native, "globalSet", {
         let state = Rc::clone(state);
         move |call_ctx: Ctx<'js>, global_id: u32, value: Value<'js>| -> rquickjs::Result<()> {
-            let record = global_record(&call_ctx, &state, global_id)?;
+            let record = lookup_record(&call_ctx, &state, |s| &s.globals, global_id, "global")?;
             let converted = js_to_wasm_value(&call_ctx, record.ty.value, &value, &state)?;
             record
                 .global
@@ -479,56 +444,17 @@ fn compile_impl<'js>(
     Ok(id)
 }
 
-fn module_record(
+fn lookup_record<T>(
     ctx: &Ctx<'_>,
     state: &Rc<RefCell<WasmState>>,
+    table: impl FnOnce(&WasmState) -> &FxHashMap<u32, Rc<T>>,
     id: u32,
-) -> rquickjs::Result<Rc<ModuleRecord>> {
-    state
-        .borrow()
-        .modules
+    kind: &str,
+) -> rquickjs::Result<Rc<T>> {
+    table(&state.borrow())
         .get(&id)
         .cloned()
-        .ok_or_else(|| Exception::throw_type(ctx, "WebAssembly: invalid module handle"))
-}
-
-fn memory_record(
-    ctx: &Ctx<'_>,
-    state: &Rc<RefCell<WasmState>>,
-    id: u32,
-) -> rquickjs::Result<Rc<MemoryRecord>> {
-    state
-        .borrow()
-        .memories
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| Exception::throw_type(ctx, "WebAssembly: invalid memory handle"))
-}
-
-fn global_record(
-    ctx: &Ctx<'_>,
-    state: &Rc<RefCell<WasmState>>,
-    id: u32,
-) -> rquickjs::Result<Rc<GlobalRecord>> {
-    state
-        .borrow()
-        .globals
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| Exception::throw_type(ctx, "WebAssembly: invalid global handle"))
-}
-
-fn table_record(
-    ctx: &Ctx<'_>,
-    state: &Rc<RefCell<WasmState>>,
-    id: u32,
-) -> rquickjs::Result<Rc<TableRecord>> {
-    state
-        .borrow()
-        .tables
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| Exception::throw_type(ctx, "WebAssembly: invalid table handle"))
+        .ok_or_else(|| Exception::throw_type(ctx, &format!("WebAssembly: invalid {kind} handle")))
 }
 
 fn module_export_specs_impl<'js>(
@@ -536,7 +462,7 @@ fn module_export_specs_impl<'js>(
     state: &Rc<RefCell<WasmState>>,
     module_id: u32,
 ) -> rquickjs::Result<Value<'js>> {
-    let record = module_record(ctx, state, module_id)?;
+    let record = lookup_record(ctx, state, |s| &s.modules, module_id, "module")?;
     let array = Array::new(ctx.clone())?;
     for (index, export) in record.module.exports().iter().enumerate() {
         let object = Object::new(ctx.clone())?;
@@ -552,7 +478,7 @@ fn module_import_specs_impl<'js>(
     state: &Rc<RefCell<WasmState>>,
     module_id: u32,
 ) -> rquickjs::Result<Value<'js>> {
-    let record = module_record(ctx, state, module_id)?;
+    let record = lookup_record(ctx, state, |s| &s.modules, module_id, "module")?;
     let array = Array::new(ctx.clone())?;
     for (index, import) in record.module.imports().iter().enumerate() {
         let object = Object::new(ctx.clone())?;
@@ -577,7 +503,7 @@ fn custom_sections_impl<'js>(
     module_id: u32,
     section_name: &str,
 ) -> rquickjs::Result<Value<'js>> {
-    let record = module_record(ctx, state, module_id)?;
+    let record = lookup_record(ctx, state, |s| &s.modules, module_id, "module")?;
     let sections = custom_sections(&record.bytes, section_name);
     let array = Array::new(ctx.clone())?;
     for (index, section) in sections.iter().enumerate() {
@@ -627,7 +553,7 @@ fn instantiate_impl<'js>(
     module_id: u32,
     normalized_imports: &Array<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let record = module_record(ctx, state, module_id)?;
+    let record = lookup_record(ctx, state, |s| &s.modules, module_id, "module")?;
     let store = ensure_store(ctx, state)?;
     let imports = resolve_imports(ctx, state, &store, &record, normalized_imports)?;
     let instance = match store.instantiate(&record.module, imports) {
@@ -771,7 +697,7 @@ fn create_import_global<'js>(
 fn collect_exports(
     ctx: &Ctx<'_>,
     instance: &Instance,
-    func_indices: &HashMap<String, u32>,
+    func_indices: &FxHashMap<String, u32>,
 ) -> rquickjs::Result<Vec<PendingExport>> {
     let mut pending = Vec::with_capacity(instance.exports().len());
     for export in instance.exports() {
@@ -941,14 +867,9 @@ fn call_function_impl<'js>(
     func_id: u32,
     args: &Array<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let function = state
-        .borrow()
-        .funcs
-        .get(&func_id)
-        .cloned()
-        .ok_or_else(|| Exception::throw_type(ctx, "WebAssembly: invalid function handle"))?;
+    let function = lookup_record(ctx, state, |s| &s.funcs, func_id, "function")?;
     let wasm_args = convert_call_args(ctx, state, &function, args)?;
-    let _active = ActiveWasmContext::enter(ctx);
+    let _active = ActiveContextGuard::enter(ctx);
     let result = function.call(&wasm_args);
     refresh_memory_buffers(ctx, state);
     match result {
@@ -962,9 +883,9 @@ fn convert_call_args<'js>(
     state: &Rc<RefCell<WasmState>>,
     function: &WasmFunction,
     args: &Array<'js>,
-) -> rquickjs::Result<Vec<WasmValue>> {
+) -> rquickjs::Result<SmallVec<[WasmValue; 8]>> {
     let params = function.ty().params();
-    let mut wasm_args = Vec::with_capacity(params.len());
+    let mut wasm_args = SmallVec::with_capacity(params.len());
     for (index, ty) in params.iter().enumerate() {
         let value: Value<'js> = if index < args.len() {
             args.get(index)?
@@ -1000,12 +921,12 @@ fn call_host_import(
     result_types: &[ValType],
     args: &[WasmValue],
 ) -> Result<Vec<WasmValue>, WasmError> {
-    let Some(ctx_ptr) = active_wasm_context() else {
+    let Some(ctx_ptr) = active_context() else {
         return Err(WasmError::Trap(
             "no active JavaScript context for WebAssembly import".to_owned(),
         ));
     };
-    // SAFETY: `ActiveWasmContext` keeps the QuickJS context pointer valid while
+    // SAFETY: `ActiveContextGuard` keeps the QuickJS context pointer valid while
     // the synchronous wasm call runs; `from_raw` duplicates its reference for
     // the duration of this callback.
     let ctx = unsafe { Ctx::from_raw(ctx_ptr) };
@@ -1205,33 +1126,32 @@ fn get_uint32_property<'js>(
 }
 
 fn refresh_memory_buffers(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmState>>) {
-    let memories: Vec<Rc<MemoryRecord>> = {
+    let mut outdated: Vec<Persistent<Value<'static>>> = Vec::new();
+    {
         let Ok(state) = state.try_borrow() else {
             return;
         };
-        state.memories.values().cloned().collect()
-    };
-    for record in memories {
-        let ptr = record.memory.data_ptr();
-        let len = record.memory.data_size();
-        let changed = {
-            let Ok(cache) = record.cache.try_borrow() else {
+        for record in state.memories.values() {
+            let ptr = record.memory.data_ptr();
+            let len = record.memory.data_size();
+            let Ok(mut cache) = record.cache.try_borrow_mut() else {
                 continue;
             };
-            cache
+            if cache
                 .as_ref()
                 .is_some_and(|cached| cached.ptr != ptr || cached.len != len)
-        };
-        if changed {
-            let old = record.cache.borrow_mut().take();
-            if let Some(old) = old
-                && let Ok(value) = old.buffer.restore(ctx)
+                && let Some(old) = cache.take()
             {
-                // SAFETY: the old buffer is a live ArrayBuffer in this runtime;
-                // detaching clears its data pointer and updates attached views.
-                unsafe {
-                    qjs::JS_DetachArrayBuffer(ctx.as_raw().as_ptr(), value.as_raw());
-                }
+                outdated.push(old.buffer);
+            }
+        }
+    }
+    for buffer in outdated {
+        if let Ok(value) = buffer.restore(ctx) {
+            // SAFETY: the old buffer is a live ArrayBuffer in this runtime;
+            // detaching clears its data pointer and updates attached views.
+            unsafe {
+                qjs::JS_DetachArrayBuffer(ctx.as_raw().as_ptr(), value.as_raw());
             }
         }
     }
@@ -1242,7 +1162,7 @@ fn memory_buffer_impl<'js>(
     state: &Rc<RefCell<WasmState>>,
     memory_id: u32,
 ) -> rquickjs::Result<Value<'js>> {
-    let record = memory_record(ctx, state, memory_id)?;
+    let record = lookup_record(ctx, state, |s| &s.memories, memory_id, "memory")?;
     let ptr = record.memory.data_ptr();
     let len = record.memory.data_size();
     {
@@ -1313,7 +1233,7 @@ fn memory_grow_impl(
     memory_id: u32,
     delta: u32,
 ) -> rquickjs::Result<u32> {
-    let record = memory_record(ctx, state, memory_id)?;
+    let record = lookup_record(ctx, state, |s| &s.memories, memory_id, "memory")?;
     if delta == 0 {
         return Ok(record.memory.size());
     }
@@ -1336,7 +1256,7 @@ fn table_get_impl<'js>(
     table_id: u32,
     index: u32,
 ) -> rquickjs::Result<Value<'js>> {
-    let record = table_record(ctx, state, table_id)?;
+    let record = lookup_record(ctx, state, |s| &s.tables, table_id, "table")?;
     match record.table.get(index) {
         Ok(WasmValue::FuncRef(None) | WasmValue::ExternRef(None)) => {
             Ok(Value::new_null(ctx.clone()))
@@ -1375,7 +1295,7 @@ fn table_set_impl<'js>(
     index: u32,
     value: &Value<'js>,
 ) -> rquickjs::Result<()> {
-    let record = table_record(ctx, state, table_id)?;
+    let record = lookup_record(ctx, state, |s| &s.tables, table_id, "table")?;
     let converted = match record.ty.element {
         ValType::FuncRef => {
             if value.is_null() {
@@ -1408,7 +1328,7 @@ fn table_grow_impl<'js>(
     delta: u32,
     value: &Value<'js>,
 ) -> rquickjs::Result<u32> {
-    let record = table_record(ctx, state, table_id)?;
+    let record = lookup_record(ctx, state, |s| &s.tables, table_id, "table")?;
     let initial = match record.ty.element {
         ValType::FuncRef => {
             if value.is_null() || value.is_undefined() {
@@ -1488,9 +1408,6 @@ fn map_link_error(
             format!(
                 "WebAssembly.Instance(): Import #{index} \"{module}\" \"{name}\": imported value has an incompatible type"
             )
-        }
-        WasmError::UnsupportedImport { .. } | WasmError::UnsupportedValue(_) => {
-            format!("WebAssembly.Instance(): Import #{index} \"{module}\" \"{name}\": {error}")
         }
         other => {
             format!("WebAssembly.Instance(): Import #{index} \"{module}\" \"{name}\": {other}")
@@ -1574,8 +1491,7 @@ fn map_call_error(
     }
 }
 
-fn clean_trap_message(message: &str) -> &str {
-    let message = message.strip_prefix("Exception: ").unwrap_or(message);
+const fn clean_trap_message(message: &str) -> &str {
     if message.is_empty() {
         "WebAssembly trap"
     } else {
@@ -1638,6 +1554,9 @@ fn read_leb(bytes: &[u8], mut offset: usize) -> Option<(u32, usize)> {
     while offset < bytes.len() && shift < 35 {
         let byte = bytes[offset];
         offset += 1;
+        if shift == 28 && (byte & 0xf0) != 0 {
+            return None;
+        }
         result |= u32::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Some((result, offset - start));
@@ -1672,8 +1591,8 @@ fn wasm_section_bytes(bytes: &[u8]) -> Vec<(u8, &[u8])> {
     sections
 }
 
-fn export_function_indices(bytes: &[u8]) -> HashMap<String, u32> {
-    let mut indices = HashMap::new();
+fn export_function_indices(bytes: &[u8]) -> FxHashMap<String, u32> {
+    let mut indices = FxHashMap::default();
     for (id, section) in wasm_section_bytes(bytes) {
         if id != 7 {
             continue;
@@ -1710,7 +1629,7 @@ fn export_function_indices(bytes: &[u8]) -> HashMap<String, u32> {
     indices
 }
 
-fn custom_sections(bytes: &[u8], wanted: &str) -> Vec<Vec<u8>> {
+fn custom_sections<'a>(bytes: &'a [u8], wanted: &str) -> Vec<&'a [u8]> {
     let mut result = Vec::new();
     for (id, section) in wasm_section_bytes(bytes) {
         if id != 0 {
@@ -1726,8 +1645,24 @@ fn custom_sections(bytes: &[u8], wanted: &str) -> Vec<Vec<u8>> {
             continue;
         };
         if String::from_utf8_lossy(&section[name_offset..name_end]) == wanted {
-            result.push(section[name_end..].to_vec());
+            result.push(&section[name_end..]);
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_leb;
+
+    #[test]
+    fn leb128_rejects_u32_overflow_in_fifth_byte() {
+        assert_eq!(
+            read_leb(&[0xff, 0xff, 0xff, 0xff, 0x0f], 0),
+            Some((u32::MAX, 5))
+        );
+        assert_eq!(read_leb(&[0x80, 0x80, 0x80, 0x80, 0x10], 0), None);
+        assert_eq!(read_leb(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00], 0), None);
+        assert_eq!(read_leb(&[0x80], 0), None);
+    }
 }

@@ -35,7 +35,7 @@ impl ModuleLoader for NoopModuleLoader {
 
 fn runtime() -> Runtime {
     let mut extensions: Vec<Extension> = Vec::new();
-    let builtins = BuiltinSources::collect(&mut extensions).unwrap();
+    let builtins = BuiltinSources::collect(&mut extensions);
     Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).unwrap()
 }
 

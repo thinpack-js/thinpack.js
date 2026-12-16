@@ -9,7 +9,7 @@
 //! `module.registerHooks` deliberately does not come here. Those hooks are synchronous
 //! and share the app's isolate, as in Node.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -415,11 +415,13 @@ impl HookRuntime {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(encoded, "{byte:02x}");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(HEX[usize::from(byte >> 4)]);
+        encoded.push(HEX[usize::from(byte & 0x0f)]);
     }
-    encoded
+    String::from_utf8(encoded).expect("hex digits are valid ASCII")
 }
 
 fn core_hook_error<E: EngineError>(error: &CoreError<E>) -> HookError {
@@ -467,5 +469,16 @@ fn describe_reply(reply: &str) -> HookError {
         message: message.to_owned(),
         code: (!code.is_empty()).then(|| code.to_owned()),
         stack: (!stack.is_empty()).then(|| stack.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hex_encode;
+
+    #[test]
+    fn hex_encode_formats_lowercase_pairs() {
+        assert_eq!(hex_encode(&[]), "");
+        assert_eq!(hex_encode(&[0x00, 0x0a, 0x5f, 0xff]), "000a5fff");
     }
 }

@@ -155,10 +155,8 @@ fn resolve_required_file(
     let parent_path = Path::new(parent);
     let conditions = fs.conditions(false);
     search.map_or_else(
-        || thinpack_resolve::resolve_with_conditions(specifier, parent_path, fs, &conditions),
-        |paths| {
-            thinpack_resolve::resolve_from_paths(specifier, parent_path, paths, fs, &conditions)
-        },
+        || thinpack_resolve::resolve_with_conditions(specifier, parent_path, fs, conditions),
+        |paths| thinpack_resolve::resolve_from_paths(specifier, parent_path, paths, fs, conditions),
     )
 }
 
@@ -173,30 +171,33 @@ enum Builtin<'a> {
     Absent,
 }
 
-// These builtins require the `node:` prefix.
-fn builtin_name(specifier: &str) -> Option<Cow<'_, str>> {
-    if specifier.starts_with("node:") {
-        return Some(Cow::Borrowed(specifier));
-    }
-    if specifier.starts_with("thinpack/") || matches!(specifier, "ffi" | "sea" | "sqlite" | "test")
-    {
-        return None;
-    }
-    Some(Cow::Owned(format!("node:{specifier}")))
-}
-
 fn classify_builtin<'a>(builtins: &BuiltinSources, specifier: &'a str) -> Builtin<'a> {
-    let Some(name) = builtin_name(specifier) else {
+    if specifier.starts_with("node:") {
+        let name = Cow::Borrowed(specifier);
+        return if builtins.contains(specifier) {
+            Builtin::Present(name)
+        } else if thinpack_caps::module_of_builtin(specifier).is_some() {
+            Builtin::Missing(name)
+        } else {
+            Builtin::UnknownNode
+        };
+    }
+    // Path, scoped, subpath-import, internal `thinpack/`, and `node:`-only builtins
+    // are never bare builtins; also short-circuit non-catalog bare specifiers before
+    // allocating `"node:{specifier}"`.
+    if specifier.is_empty()
+        || specifier.starts_with(['.', '/', '@', '#'])
+        || specifier.starts_with("thinpack/")
+        || matches!(specifier, "ffi" | "sea" | "sqlite" | "test")
+        || thinpack_caps::module_of_builtin(specifier).is_none()
+    {
         return Builtin::Absent;
-    };
+    }
+    let name = format!("node:{specifier}");
     if builtins.contains(&name) {
-        Builtin::Present(name)
-    } else if thinpack_caps::module_of_builtin(&name).is_some() {
-        Builtin::Missing(name)
-    } else if specifier.starts_with("node:") {
-        Builtin::UnknownNode
+        Builtin::Present(Cow::Owned(name))
     } else {
-        Builtin::Absent
+        Builtin::Missing(Cow::Owned(name))
     }
 }
 
@@ -279,13 +280,10 @@ fn op_module_global_paths() -> String {
 fn module_global_paths() -> Vec<String> {
     let mut paths = Vec::new();
     if let Some(value) = std::env::var_os("NODE_PATH") {
-        let delimiter = if cfg!(windows) { ';' } else { ':' };
         paths.extend(
-            value
-                .to_string_lossy()
-                .split(delimiter)
-                .filter(|entry| !entry.is_empty())
-                .map(str::to_owned),
+            std::env::split_paths(&value)
+                .filter(|entry| !entry.as_os_str().is_empty())
+                .map(|entry| entry.to_string_lossy().into_owned()),
         );
     }
     let home_name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -592,6 +590,15 @@ fn op_require_source(
             });
     }
 
+    if !json
+        && let Some(mut source) = state
+            .try_borrow::<Rc<EsmLoader>>()
+            .and_then(|loader| loader.take_cjs_source(url))
+    {
+        crate::strip_hashbang_in_place(&mut source);
+        return Ok(crate::source_transform::transform_source_owned(source));
+    }
+
     let path = Url::parse(url)
         .ok()
         .and_then(|url| path_from_url(&url))
@@ -608,16 +615,19 @@ fn op_require_source(
             format!("{}: {message}", fs.js_path(&path)),
         ))
     };
-    let bytes = fs
+    let mut bytes = fs
         .read(&path)
         .map_err(|error| read_error(error.to_string()))?;
+    if !json && bytes.starts_with(b"#!") {
+        bytes[0] = b'/';
+        bytes[1] = b'/';
+    }
     let source =
         String::from_utf8(bytes).map_err(|_| read_error("module is not valid UTF-8".to_owned()))?;
     Ok(if json {
         source
     } else {
-        let source = crate::strip_hashbang(&source);
-        crate::source_transform::transform_source(&source).into_owned()
+        crate::source_transform::transform_source_owned(source)
     })
 }
 
@@ -657,7 +667,6 @@ const fn resolve_code(error: &thinpack_resolve::Error) -> &'static str {
     match error {
         Error::NotFound => "MODULE_NOT_FOUND",
         Error::NotExported { .. } => "ERR_PACKAGE_PATH_NOT_EXPORTED",
-        Error::Unsupported { .. } => "ERR_UNKNOWN_FILE_EXTENSION",
         Error::InvalidPackage { .. } => "ERR_INVALID_PACKAGE_CONFIG",
         Error::Io { .. } => "ERR_MODULE_READ",
     }

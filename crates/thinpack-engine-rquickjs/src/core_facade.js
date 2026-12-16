@@ -54,7 +54,6 @@
     value: IMMEDIATE, writable: false, configurable: false, enumerable: false,
   };
   const activeImmediates = new MapCtor();
-  const loadedScripts = new MapCtor();
   const emptyTimerArgs = [];
   let asyncContext;
   let unhandledPromiseRejectionHandler = null;
@@ -339,7 +338,18 @@
     if (value instanceof ErrorCtor) {
       throw dataCloneError("Error objects could not be cloned");
     }
-    if (value instanceof DateCtor || value instanceof RegExpCtor) return value;
+    if (value instanceof DateCtor) return value;
+    if (value instanceof RegExpCtor) {
+      const placeholder = {};
+      state.seen.set(value, placeholder);
+      state.entries.push({
+        kind: "regExp",
+        source: value.source,
+        flags: value.flags,
+      });
+      state.placeholders.push(placeholder);
+      return placeholder;
+    }
     if (value instanceof MapCtor) {
       const copy = new MapCtor();
       state.seen.set(value, copy);
@@ -441,6 +451,14 @@
         throw new TypeErrorCtor(
           "could not deserialize value: invalid structured clone entry",
         );
+      }
+      if (entry.kind === "regExp") {
+        if (typeof entry.source !== "string" || typeof entry.flags !== "string") {
+          throw new TypeErrorCtor("could not deserialize value: invalid RegExp payload");
+        }
+        const regExp = new RegExpCtor(entry.source, entry.flags);
+        state.memo.set(value, regExp);
+        return regExp;
       }
       if (entry.kind === "dataView") {
         if (!numberIsInteger(entry.byteOffset) || !numberIsInteger(entry.byteLength)) {
@@ -571,13 +589,6 @@
     engineCore.coreRequireEsm(String(specifier)));
   hidden(core, "loadNativeAddon", (filename, bytes) =>
     engineCore.coreLoadNativeAddon(String(filename), bytes));
-  hidden(core, "loadExtScript", (specifier) => {
-    const key = String(specifier);
-    if (loadedScripts.has(key)) return loadedScripts.get(key);
-    const result = engineCore.coreLoadExtScript(key);
-    loadedScripts.set(key, result);
-    return result;
-  });
   hidden(core, "serialize", (value, options) => {
     const parsed = parseSerializeOptions(options);
     const state = {
@@ -725,6 +736,9 @@
       microtaskHead += 2;
       if (microtaskHead === microtaskQueue.length) {
         microtaskQueue.length = 0;
+        microtaskHead = 0;
+      } else if (microtaskHead >= 1024 && microtaskHead * 2 >= microtaskQueue.length) {
+        microtaskQueue.splice(0, microtaskHead);
         microtaskHead = 0;
       }
       const previous = asyncContext;

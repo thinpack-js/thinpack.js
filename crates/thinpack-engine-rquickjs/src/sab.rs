@@ -7,7 +7,6 @@
 //! through `JS_NewArrayBuffer(..., is_shared = true)` / `ArrayBuffer::from_source_shared`).
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -15,6 +14,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use rquickjs::Ctx;
 use rquickjs::qjs;
 use rquickjs::qjs::size_t;
+use rustc_hash::FxHashMap;
 
 /// Alignment sufficient for `Atomics` and all built-in typed array element types.
 const SAB_ALIGNMENT: usize = 16;
@@ -25,10 +25,10 @@ struct BackingStore {
     refs: usize,
 }
 
-static BACKING_STORES: LazyLock<Mutex<HashMap<usize, BackingStore>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static BACKING_STORES: LazyLock<Mutex<FxHashMap<usize, BackingStore>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
-fn registry() -> MutexGuard<'static, HashMap<usize, BackingStore>> {
+fn registry() -> MutexGuard<'static, FxHashMap<usize, BackingStore>> {
     BACKING_STORES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

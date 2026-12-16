@@ -1,7 +1,7 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::path::Path;
 
+use rustc_hash::FxHashSet;
 use thinpack_resolve::{FileSystem, normalize};
 
 use crate::{Analysis, Error};
@@ -33,7 +33,7 @@ impl Analysis {
         mut warn: impl FnMut(String),
     ) -> Result<Vec<PayloadFile<'a>>, Error> {
         let mut files = Vec::with_capacity(self.files.len());
-        let mut seen = BTreeSet::new();
+        let mut seen = FxHashSet::default();
         for path in &self.files {
             let Some(project_path) = virtual_path(root, path) else {
                 if self.required.contains(path) {

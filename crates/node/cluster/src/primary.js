@@ -122,8 +122,17 @@
     args.push(...(settings.args ?? []).map(String));
 
     const environment = [];
-    for (const [key, value] of Object.entries({ ...process.env, ...env })) {
+    const overrides = env !== undefined && env !== null && typeof env === "object" ? env : null;
+    for (const [key, value] of Object.entries(process.env)) {
+      if (overrides !== null && Object.prototype.propertyIsEnumerable.call(overrides, key)) {
+        continue;
+      }
       if (value !== undefined) environment.push(`${key}=${value}`);
+    }
+    if (overrides !== null) {
+      for (const [key, value] of Object.entries(overrides)) {
+        if (value !== undefined) environment.push(`${key}=${value}`);
+      }
     }
 
     let payload;
@@ -136,10 +145,10 @@
         id,
       );
     } catch (error) {
-      const [code] = opErrorParts(error);
-      if (/^-?\d+$/.test(code)) {
+      const errno = error.errno !== undefined ? Number(error.errno) : NaN;
+      if (Number.isInteger(errno)) {
         throw new UVException({
-          errno: Number(code),
+          errno,
           syscall: "spawn",
           path: process.execPath,
         });
@@ -147,7 +156,7 @@
       throw error;
     }
 
-    const [entryId, pid, channelId] = payload.split("\0").map(Number);
+    const [entryId, pid, channelId] = payload;
     const child = new WorkerProcess(entryId, pid, channelId, settings.silent === true);
     child.spawnargs = [process.execPath, ...args];
     return new Worker({ id, process: child });

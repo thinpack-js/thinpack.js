@@ -1,19 +1,15 @@
-use std::error::Error;
-use std::process::ExitStatus;
+use std::path::Path;
+use std::process::{Command, ExitStatus};
+
+use anyhow::{Context as _, Result, anyhow};
 
 use crate::bundle;
 use crate::capabilities::{analyze_entry, print_capabilities};
 use crate::link_kit::{self, Selection};
-use crate::options::{parse_options, parse_warm_cache};
+use crate::options::Options;
 use crate::templates;
 
-pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
-    let parsed = parse_options(args, true)?;
-    if parsed.help {
-        println!("{}", crate::USAGE);
-        return Ok(());
-    }
-    let mut options = parsed.options;
+pub(crate) fn pack_command(mut options: Options) -> Result<()> {
     let analyzed = analyze_entry(&options, true)?;
 
     if options.list_capabilities {
@@ -56,39 +52,27 @@ pub(crate) fn pack_command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub(crate) fn warm_cache_command(args: Vec<String>) -> Result<i32, Box<dyn Error>> {
-    let parsed = parse_warm_cache(args)?;
-    if parsed.help {
-        println!("{}", crate::USAGE);
-        return Ok(0);
-    }
-    let packed = parsed.packed.expect("warm-cache checks for a packed path");
-    let manifest = thinpack_pack::read_manifest_from_executable(&packed)?
-        .ok_or_else(|| format!("{} is not a packed executable", packed.display()))?;
-    let template = link_kit::resolve_artifact(&packed, &manifest)?;
-    let status = std::process::Command::new(&template.path)
+pub(crate) fn warm_cache_command(packed: &Path) -> Result<i32> {
+    let manifest = thinpack_pack::read_manifest_from_executable(packed)?
+        .ok_or_else(|| anyhow!("{} is not a packed executable", packed.display()))?;
+    let template = link_kit::resolve_artifact(packed, &manifest)?;
+    let status = Command::new(&template.path)
         .arg("--warm-cache")
-        .arg(&packed)
+        .arg(packed)
         .status()
-        .map_err(|error| format!("{}: {error}", template.path.display()))?;
+        .with_context(|| template.path.display().to_string())?;
     Ok(exit_code(status))
 }
 
-pub(crate) fn run_command(args: Vec<String>) -> Result<i32, Box<dyn Error>> {
-    let parsed = parse_options(args, false)?;
-    if parsed.help {
-        println!("{}", crate::USAGE);
-        return Ok(0);
-    }
-    let options = parsed.options;
-    let analyzed = analyze_entry(&options, false)?;
+pub(crate) fn run_command(options: &Options, rest: &[String]) -> Result<i32> {
+    let analyzed = analyze_entry(options, false)?;
     let template = Selection::open(options.backend, &analyzed.capabilities)?
         .resolve(&thinpack_pack::cache_root()?)?;
-    let status = std::process::Command::new(&template.path)
+    let status = Command::new(&template.path)
         .arg(analyzed.entry)
-        .args(&parsed.rest)
+        .args(rest)
         .status()
-        .map_err(|error| format!("{}: {error}", template.path.display()))?;
+        .with_context(|| template.path.display().to_string())?;
     Ok(exit_code(status))
 }
 
@@ -108,7 +92,7 @@ fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-pub(crate) fn templates_command() -> Result<(), Box<dyn Error>> {
+pub(crate) fn templates_command() -> Result<()> {
     let root = thinpack_pack::cache_root()?;
     let mut entries = link_kit::cached_runtimes(&root, None)
         .filter_map(|path| Some((templates::inspect_cached(&path, None).ok()?, path)))

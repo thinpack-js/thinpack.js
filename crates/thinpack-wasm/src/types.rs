@@ -288,7 +288,7 @@ unsafe fn read_name(raw: *const RawVec) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
-pub(crate) unsafe fn read_val_types(raw: *const RawVec) -> Result<Vec<ValType>, Error> {
+unsafe fn read_val_types(raw: *const RawVec) -> Result<Vec<ValType>, Error> {
     if raw.is_null() {
         return Err(Error::InvalidMetadata);
     }
@@ -347,16 +347,10 @@ unsafe fn read_extern_type(raw: *const RawExternType) -> Result<ExternType, Erro
     let extern_kind = ExternKind::from_raw(kind)?;
     match extern_kind {
         ExternKind::Func => {
-            // SAFETY: the kind tag says `raw` is a function type.
-            let raw_func = unsafe { ffi::wasm_externtype_as_functype_const(raw) };
-            if raw_func.is_null() {
-                return Err(Error::InvalidMetadata);
-            }
-            // SAFETY: `raw_func` is a live function type.
-            let params = unsafe { read_val_types(ffi::wasm_functype_params(raw_func))? };
-            // SAFETY: same as above.
-            let results = unsafe { read_val_types(ffi::wasm_functype_results(raw_func))? };
-            Ok(ExternType::Func(FuncType { params, results }))
+            // SAFETY: the kind tag says `raw` is a function type, and
+            // `read_func_type` rejects a null pointer.
+            let func_type = unsafe { read_func_type(ffi::wasm_externtype_as_functype_const(raw))? };
+            Ok(ExternType::Func(func_type))
         }
         ExternKind::Global => {
             // SAFETY: the kind tag says `raw` is a global type.

@@ -1,0 +1,1397 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::{
+    Error, PayloadSource, StaticDir, analyze, analyze_roots_with_directories, analyze_with,
+};
+
+use super::{MemoryDirectories, MemoryFs};
+
+#[test]
+fn records_a_static_asset_read_through_dirname() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            "const fs = require('node:fs');\nconst path = require('node:path');\nfs.readFileSync(path.join(__dirname, 'data.css'), 'utf8');\n",
+        ),
+        ("/app/data.css", "body {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new("/app/data.css")),
+        "{:?}",
+        analysis.data_files
+    );
+}
+
+#[test]
+fn records_assets_only_from_the_stable_module_directory() {
+    let entry = Path::new("/app/main.mjs");
+    let builtin = "import { join } from 'node:path';";
+    for (join, change, expected) in [
+        (builtin, "", true),
+        (builtin, "import.meta.dirname = '/app/other';", false),
+        (
+            builtin,
+            "const meta = import.meta; meta.dirname = '/app/other';",
+            false,
+        ),
+        (
+            "function join() { return '/app/other/template.txt'; }",
+            "",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "import {{ readFileSync }} from 'node:fs';
+             {join}
+             {change}
+             readFileSync(join(import.meta.dirname, 'template.txt'));"
+        );
+        let fs = MemoryFs::new(&[
+            ("/app/main.mjs", &source),
+            ("/app/template.txt", "template"),
+        ]);
+        let analysis = analyze(entry, &fs).unwrap();
+        assert_eq!(
+            analysis.data_files.contains(Path::new("/app/template.txt")),
+            expected
+        );
+    }
+}
+
+#[test]
+fn records_assets_named_by_relative_module_urls() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/cases/url.mjs",
+            "import fs from 'node:fs';\n\
+             import { URL as NodeURL } from 'node:url';\n\
+             import { readFileSync as read } from 'node:fs';\n\
+             fs.readFileSync(new URL('./data.json', import.meta.url), 'utf8');\n\
+             const text = new URL('./text.txt', import.meta.url);\n\
+             fs.readFileSync(text, 'utf8');\n\
+             const imported = new NodeURL('./imported.txt', import.meta.url);\n\
+             read(imported, 'utf8');\n",
+        ),
+        ("/app/cases/data.json", "{}\n"),
+        ("/app/cases/text.txt", "text\n"),
+        ("/app/cases/imported.txt", "imported\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/cases/url.mjs"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([
+            PathBuf::from("/app/cases/data.json"),
+            PathBuf::from("/app/cases/imported.txt"),
+            PathBuf::from("/app/cases/text.txt"),
+        ])
+    );
+}
+
+#[test]
+fn does_not_infer_assets_from_unproved_module_urls() {
+    let source = |body: &str| {
+        MemoryFs::new(&[
+            ("/app/main.mjs", body),
+            ("/app/data.json", "{}\n"),
+            ("/app/other.json", "{}\n"),
+        ])
+    };
+    for body in [
+        "import fs from 'node:fs';\nconst URL = class {};\nconst data = new URL('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+        "import fs from 'node:fs';\nconst Resource = URL;\nconst data = new Resource('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+        "import fs from 'node:fs';\nglobalThis.URL = function () { return '/app/other.json'; };\nconst data = new URL('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+        "import fs from 'node:fs';\nURL = function () { return '/app/other.json'; };\nconst data = new URL('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+        "import fs from 'node:fs';\nimport.meta.url = '/app/other.json';\nconst data = new URL('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
+        "import fs from 'node:fs';\nconst name = process.argv[2];\nfs.readFileSync(new URL(name, import.meta.url));\n",
+        "import fs from 'node:fs';\nfs.readFileSync(new URL('file:///app/data.json'));\n",
+        "const data = new URL('./data.json', import.meta.url);\nconsole.log(data);\n",
+        "import fs from 'node:fs';\nlet data = new URL('./data.json', import.meta.url);\ndata = new URL('./other.json', import.meta.url);\nfs.readFileSync(data);\n",
+    ] {
+        let analysis = analyze(Path::new("/app/main.mjs"), &source(body)).unwrap();
+        assert!(
+            analysis.data_files.is_empty(),
+            "{body}: {:?}",
+            analysis.data_files
+        );
+    }
+}
+
+#[test]
+fn records_a_declaration_file_named_beside_a_module() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/compiler.js",
+            "const fs = require('node:fs');\nconst libs = ['lib.d.ts', 'helper.js', 'data.json', 'nested/lib.d.ts'];\nfor (const lib of libs) fs.readFileSync(lib);\n",
+        ),
+        ("/app/lib.d.ts", "/// <reference lib=\"es2020\" />\n"),
+        ("/app/helper.js", "module.exports = 42;\n"),
+        ("/app/data.json", "{}\n"),
+        ("/app/nested/lib.d.ts", "declare const nested: number;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/compiler.js"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([PathBuf::from("/app/lib.d.ts")])
+    );
+}
+
+#[test]
+fn a_resolve_only_target_is_payload_data_not_a_module() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"type":"commonjs"}"#),
+        (
+            "/app/main.cjs",
+            "const tool = require.resolve('./tool');\nconsole.log(tool.endsWith('/tool'));\n",
+        ),
+        ("/app/tool", "#!/bin/sh\nset -e\necho never-run\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new("/app/tool")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        !analysis
+            .files
+            .iter()
+            .any(|path| path == Path::new("/app/tool"))
+    );
+    assert_eq!(fs.reads.lock().unwrap().get(Path::new("/app/tool")), None);
+}
+
+#[test]
+fn a_missing_resolve_only_target_only_warns() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"type":"commonjs"}"#),
+        (
+            "/app/main.cjs",
+            "console.log(require.resolve('./missing.js'));\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+    assert!(
+        analysis.warnings.iter().any(|warning| !warning.strict
+            && warning
+                .message
+                .contains("resolve-only target `./missing.js` is missing")),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
+#[test]
+fn a_missing_target_still_fails_when_a_resolve_only_reference_also_loads_it() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"type":"commonjs"}"#),
+        (
+            "/app/main.cjs",
+            "console.log(require.resolve('./missing.js'));\nrequire('./missing.js');\n",
+        ),
+    ]);
+    assert!(matches!(
+        analyze(Path::new("/app/main.cjs"), &fs),
+        Err(Error::Resolve { specifier, .. }) if specifier == "./missing.js"
+    ));
+}
+
+#[test]
+fn static_manifest_names_need_plain_data_and_direct_calls() {
+    let load = "const load = (options) => require.resolve(`${options.package}/package.json`);";
+    let cases = [
+        (
+            "plain",
+            format!("const cli = {{ package: 'tool' }};\n{load}\nload(cli);\n"),
+            false,
+        ),
+        (
+            "string key",
+            format!("const cli = {{ \"package\": 'tool' }};\n{load}\nload(cli);\n"),
+            false,
+        ),
+        (
+            "object literal argument",
+            format!("{load}\nload({{ package: 'tool' }});\n"),
+            false,
+        ),
+        (
+            "spread",
+            format!("const cli = {{ ...{{ package: 'tool' }} }};\n{load}\nload(cli);\n"),
+            true,
+        ),
+        (
+            "computed key",
+            format!("const cli = {{ ['package']: 'tool' }};\n{load}\nload(cli);\n"),
+            true,
+        ),
+        (
+            "duplicate key",
+            format!("const cli = {{ package: 'old', package: 'tool' }};\n{load}\nload(cli);\n"),
+            true,
+        ),
+        (
+            "getter",
+            format!("const cli = {{ get package() {{ return 'tool'; }} }};\n{load}\nload(cli);\n"),
+            true,
+        ),
+        (
+            "alias write",
+            format!(
+                "const cli = {{ package: 'tool' }};\nconst alias = cli;\nalias.package = 'old';\n{load}\nload(cli);\n"
+            ),
+            true,
+        ),
+        (
+            "escape",
+            format!("const cli = {{ package: 'tool' }};\nmutate(cli);\n{load}\nload(cli);\n"),
+            true,
+        ),
+        (
+            "parameter reassignment",
+            "const load = (options) => { options = { package: 'tool' }; return require.resolve(`${options.package}/package.json`); };\nload({ package: 'tool' });\n"
+                .to_owned(),
+            true,
+        ),
+        (
+            "parameter destructuring",
+            "const load = ({ package: name }) => require.resolve(`${name}/package.json`);\nload({ package: 'tool' });\n"
+                .to_owned(),
+            true,
+        ),
+        (
+            "conflicting calls",
+            format!(
+                "const cli = {{ package: 'tool' }};\nconst other = {{ package: 'other' }};\n{load}\nload(cli);\nload(other);\n"
+            ),
+            true,
+        ),
+        (
+            "escaped function",
+            format!(
+                "const cli = {{ package: 'tool' }};\n{load}\nmodule.exports.load = load;\nload(cli);\n"
+            ),
+            true,
+        ),
+    ];
+    for (name, source, rejected) in cases {
+        let fs = MemoryFs::new(&[
+            ("/app/package.json", r#"{"type":"commonjs"}"#),
+            ("/app/main.cjs", &source),
+            (
+                "/app/node_modules/tool/package.json",
+                r#"{"name":"tool","version":"1.0.0"}"#,
+            ),
+            (
+                "/app/node_modules/other/package.json",
+                r#"{"name":"other","version":"1.0.0"}"#,
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        let strict = analysis.warnings.iter().any(|warning| warning.strict);
+        assert_eq!(strict, rejected, "{name}: {:?}", analysis.warnings);
+        let resolved = analysis
+            .data_files
+            .iter()
+            .any(|path| path.ends_with("tool/package.json"));
+        assert_eq!(resolved, !rejected, "{name}: {:?}", analysis.data_files);
+    }
+}
+
+#[test]
+fn a_resolve_only_target_is_still_parsed_when_also_loaded() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "console.log(require.resolve('./tool'));\nrequire('./tool');\n",
+        ),
+        ("/app/tool", "#!/bin/sh\nset -e\necho never-run\n"),
+    ]);
+    assert!(matches!(
+        analyze(Path::new("/app/main.cjs"), &fs),
+        Err(Error::Parse { .. })
+    ));
+}
+
+#[test]
+fn an_extensionless_javascript_module_still_loads() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "console.log(require('./tool'));\n"),
+        ("/app/tool", "#!/usr/bin/env node\nmodule.exports = 42;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .iter()
+            .any(|path| path == Path::new("/app/tool")),
+        "{:?}",
+        analysis.files
+    );
+}
+
+#[test]
+fn a_leading_slash_in_a_joined_asset_stays_under_dirname() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/nested/main.cjs",
+            "const fs = require('node:fs');\nconst path = require('node:path');\nfs.readFileSync(path.join(__dirname, '/public/style.css'), 'utf8');\n",
+        ),
+        ("/app/nested/public/style.css", "body {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/nested/main.cjs"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([PathBuf::from("/app/nested/public/style.css")])
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_resolved_asset_still_resets_at_a_leading_slash() {
+    // Control for the join case: `path.resolve` drops the module directory.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            "const fs = require('node:fs');\nconst path = require('node:path');\nfs.readFileSync(path.resolve(__dirname, '/public/style.css'), 'utf8');\n",
+        ),
+        ("/public/style.css", "body {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([PathBuf::from("/public/style.css")])
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_concatenated_asset_keeps_its_leading_slash_under_dirname() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            "const fs = require('node:fs');\nfs.readFileSync(__dirname + '/data.css', 'utf8');\n",
+        ),
+        ("/app/data.css", "body {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([PathBuf::from("/app/data.css")])
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_dynamic_asset_path_is_left_alone() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            "const fs = require('node:fs');\nconst path = require('node:path');\nfs.readFileSync(path.join(__dirname, name), 'utf8');\n",
+        ),
+        ("/app/data.css", "body {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty());
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn records_assets_read_through_literal_calls_of_a_stable_function() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             async function asset(name) {\n\
+               return (await fs.promises.readFile(path.resolve(__dirname, name))).toString();\n\
+             }\n\
+             async function watchAsset() { return asset('watch.js'); }\n\
+             const inline = (name) => fs.readFileSync(path.join(__dirname, name));\n\
+             console.log(watchAsset, asset('bespoke.js'), asset(process.argv[2]), inline('inline.css'));\n",
+        ),
+        ("/app/bespoke.js", "console.log('bespoke');\n"),
+        ("/app/watch.js", "console.log('watch');\n"),
+        ("/app/inline.css", "a {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([
+            PathBuf::from("/app/bespoke.js"),
+            PathBuf::from("/app/inline.css"),
+            PathBuf::from("/app/watch.js")
+        ])
+    );
+}
+
+#[test]
+fn does_not_infer_assets_from_a_reassigned_parameter_or_binding() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             function read(name) {\n\
+               name = name + '.bak';\n\
+               fs.readFileSync(path.join(__dirname, name));\n\
+             }\n\
+             let suffix = '.css';\n\
+             function theme(name) {\n\
+               fs.readFileSync(path.join(__dirname, name + suffix));\n\
+             }\n\
+             read('watch.js');\n\
+             theme('plain');\n\
+             function mapped(name) {\n\
+               arguments[0] = 'other.css';\n\
+               fs.readFileSync(path.join(__dirname, name));\n\
+             }\n\
+             mapped('plain.css');\n\
+             suffix = '.bak';\n",
+        ),
+        ("/app/watch.js", "console.log('watch');\n"),
+        ("/app/plain.css", "plain {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+}
+
+#[test]
+fn does_not_infer_assets_from_redeclared_functions_or_parameters() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             function read(name) { fs.readFileSync(path.join(__dirname, name + '-one.css')); }\n\
+             function read(name) { fs.readFileSync(path.join(__dirname, name + '-two.css')); }\n\
+             read('dup');\n\
+             function pair(first, first) { fs.readFileSync(path.join(__dirname, first)); }\n\
+             pair('only.css');\n",
+        ),
+        ("/app/dup-one.css", "a {}\n"),
+        ("/app/dup-two.css", "b {}\n"),
+        ("/app/only.css", "c {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+}
+
+#[test]
+fn records_direct_asset_reads_without_a_proven_fs_binding() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const path = require('node:path');\n\
+             async function main() {\n\
+               const fs = await import('node:fs');\n\
+               fs.readFileSync(path.join(__dirname, 'data.txt'), 'utf8');\n\
+             }\n\
+             main();\n\
+             require('node:fs').readFileSync(__dirname + '/inline.txt', 'utf8');\n\
+             const chained = require('node:fs').promises;\n\
+             chained.readFile(path.join(__dirname, 'chained.txt'));\n\
+             const reader = { readFileSync: () => 'x', promises: { readFile: async () => 'x' } };\n\
+             reader.readFileSync(path.join(__dirname, 'reader.txt'));\n\
+             reader.promises.readFile(path.join(__dirname, 'promised.txt'));\n",
+        ),
+        ("/app/data.txt", "asset-visible\n"),
+        ("/app/inline.txt", "inline\n"),
+        ("/app/chained.txt", "chained\n"),
+        ("/app/reader.txt", "reader\n"),
+        ("/app/promised.txt", "promised\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([
+            PathBuf::from("/app/chained.txt"),
+            PathBuf::from("/app/data.txt"),
+            PathBuf::from("/app/inline.txt"),
+            PathBuf::from("/app/promised.txt"),
+            PathBuf::from("/app/reader.txt"),
+        ])
+    );
+}
+
+#[test]
+fn does_not_infer_through_unproven_promise_handlers_or_aliased_functions() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             const reader = { promises: { readFile: async (name) => name } };\n\
+             function show(name) { return reader.promises.readFile(path.join(__dirname, name)); }\n\
+             show('handler.css');\n\
+             function load(name) { fs.readFileSync(path.join(__dirname, name)); }\n\
+             const loadAlias = load;\n\
+             loadAlias('aliased.css');\n\
+             load('direct.css');\n",
+        ),
+        ("/app/handler.css", "a {}\n"),
+        ("/app/aliased.css", "a {}\n"),
+        ("/app/direct.css", "a {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+}
+
+#[test]
+fn does_not_infer_assets_through_an_exported_function() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             export function read(name) {\n\
+               fs.readFileSync(path.join(__dirname, name));\n\
+             }\n\
+             read('exported.css');\n",
+        ),
+        ("/app/exported.css", "a {}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+}
+
+#[test]
+fn package_root_from_require_resolve_records_package_directory() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const path = require('node:path');\nmodule.exports = path.dirname(require.resolve('widget'));\n",
+        ),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","main":"index.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/widget/index.cjs",
+            "module.exports = require('fs').readdirSync(__dirname);\n",
+        ),
+        (
+            "/app/node_modules/widget/examples/demo.cjs",
+            "module.exports = 1;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let root = PathBuf::from("/app/node_modules/widget");
+    let filter = &analysis.static_dirs[&root];
+    assert!(filter.is_enumerated());
+    assert!(filter.accepts(&root.join("index.cjs")));
+}
+
+#[test]
+fn imported_path_helper_is_evaluated_for_static_reads() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { readFileSync } from 'node:fs';\n\
+             import { join } from 'node:path';\n\
+             import { getExportDir } from './config/config.mjs';\n\
+             const dir = getExportDir();\n\
+             console.log(readFileSync(join(dir, 'template.html'), 'utf8'));\n",
+        ),
+        (
+            "/app/config/config.mjs",
+            "import { existsSync } from 'node:fs';\n\
+             import { dirname, join } from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const __dirname = dirname(fileURLToPath(import.meta.url));\n\
+             export function getExportDir() {\n\
+               const base = join(__dirname, '..');\n\
+               const folder = existsSync(join(base, 'src')) ? 'src' : 'dist';\n\
+               return join(base, folder, 'template');\n\
+             }\n",
+        ),
+        ("/app/dist/template/template.html", "<h1>template</h1>\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(&PathBuf::from("/app/dist/template/template.html")),
+        "{:?}",
+        analysis.data_files
+    );
+}
+
+#[test]
+fn imported_path_helper_is_cached_and_shares_module_source() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.mjs", "import './a.mjs';\nimport './b.mjs';\n"),
+        (
+            "/app/a.mjs",
+            "import { readFileSync } from 'node:fs';\n\
+             import { join } from 'node:path';\n\
+             import { getExportDir } from './config.mjs';\n\
+             readFileSync(join(getExportDir(), 'one.html'), 'utf8');\n\
+             readFileSync(join(getExportDir(), 'two.html'), 'utf8');\n",
+        ),
+        (
+            "/app/b.mjs",
+            "import { readFileSync } from 'node:fs';\n\
+             import { join } from 'node:path';\n\
+             import { getExportDir } from './config.mjs';\n\
+             readFileSync(join(getExportDir(), 'three.html'), 'utf8');\n",
+        ),
+        (
+            "/app/config.mjs",
+            "import { dirname, join } from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const __dirname = dirname(fileURLToPath(import.meta.url));\n\
+             function ignored({ destructured }) { return destructured; }\n\
+             function nested(sub) { return join(__dirname, sub); }\n\
+             export function getExportDir() {\n\
+               ignored({});\n\
+               return nested('assets');\n\
+             }\n",
+        ),
+        ("/app/assets/one.html", "1\n"),
+        ("/app/assets/two.html", "2\n"),
+        ("/app/assets/three.html", "3\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([
+            PathBuf::from("/app/assets/one.html"),
+            PathBuf::from("/app/assets/three.html"),
+            PathBuf::from("/app/assets/two.html"),
+        ])
+    );
+    // `config.mjs` is read once across both `imported_call` evaluations and its
+    // own graph visit.
+    assert_eq!(
+        fs.reads.lock().unwrap().get(Path::new("/app/config.mjs")),
+        Some(&1)
+    );
+}
+
+#[test]
+fn records_a_static_directory_scanned_through_dirname() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\nconst dir = __dirname + '/plugins';\nfs.readdirSync(dir);\n",
+        ),
+        ("/app/plugins/plugin.cjs", "module.exports = 42;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let filter = &analysis.static_dirs[Path::new("/app/plugins")];
+    assert!(filter.is_enumerated());
+    assert!(!filter.accepts(Path::new("/app/plugins/plugin.cjs")));
+}
+
+#[test]
+fn records_a_static_directory_scanned_through_promises() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\nfs.promises.readdir(__dirname + '/plugins');\n",
+        ),
+        ("/app/plugins/plugin.cjs", "module.exports = 42;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert_eq!(
+        analysis.static_dirs,
+        BTreeMap::from([(PathBuf::from("/app/plugins"), StaticDir::enumerated())])
+    );
+}
+
+#[test]
+fn enumeration_and_a_computed_load_keep_both_signals() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\nfor (const file of fs.readdirSync(__dirname + '/plugins')) require('./plugins/' + file);\n",
+        ),
+        ("/app/plugins/plugin.cjs", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let filter = &analysis.static_dirs[Path::new("/app/plugins")];
+    assert!(filter.is_enumerated());
+    assert!(filter.accepts(Path::new("/app/plugins/plugin.cjs")));
+}
+
+#[test]
+fn static_directory_roots_keep_the_reach_of_the_importer() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "try { require('./plugins/modules/shared.cjs'); } catch {}\n\
+             try { require('./plugins/scanner.cjs'); } catch {}\n\
+             require('./plugins/required.cjs');\n",
+        ),
+        (
+            "/app/plugins/required.cjs",
+            "require('./modules/' + process.argv[2] + '.js');\n",
+        ),
+        (
+            "/app/plugins/scanner.cjs",
+            "const name = process.argv[2];\nrequire('./modules/' + name + '.cjs');\n",
+        ),
+        (
+            "/app/plugins/modules/shared.cjs",
+            "const path = require('node:path');\n\
+             const name = process.argv[2];\n\
+             require.resolve('./missing.cjs');\n\
+             require(path.join(__dirname, '../extra', name + '.cjs'));\n",
+        ),
+        ("/app/plugins/modules/required.js", "module.exports = 23;\n"),
+        ("/app/plugins/extra/helper.cjs", "module.exports = 42;\n"),
+    ]);
+    let directories = MemoryDirectories { fs: &fs };
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &directories,
+    )
+    .unwrap();
+
+    assert_eq!(
+        analysis.files,
+        vec![
+            PathBuf::from("/app/main.cjs"),
+            PathBuf::from("/app/plugins/extra/helper.cjs"),
+            PathBuf::from("/app/plugins/modules/required.js"),
+            PathBuf::from("/app/plugins/modules/shared.cjs"),
+            PathBuf::from("/app/plugins/required.cjs"),
+            PathBuf::from("/app/plugins/scanner.cjs"),
+        ]
+    );
+    assert_eq!(
+        analysis.required,
+        BTreeSet::from([
+            PathBuf::from("/app/main.cjs"),
+            PathBuf::from("/app/plugins/modules/required.js"),
+            PathBuf::from("/app/plugins/required.cjs"),
+        ])
+    );
+    for path in [
+        "/app/plugins/extra/helper.cjs",
+        "/app/plugins/modules/shared.cjs",
+        "/app/plugins/scanner.cjs",
+    ] {
+        assert_eq!(
+            fs.reads.lock().unwrap().get(Path::new(path)),
+            Some(&1),
+            "{path} was read more than once"
+        );
+    }
+    let [warning] = analysis.warnings.as_slice() else {
+        panic!("expected one warning, got {:?}", analysis.warnings);
+    };
+    assert!(
+        warning
+            .message
+            .contains("optional dependency `./missing.cjs`"),
+        "{}",
+        warning.message
+    );
+}
+
+#[test]
+fn a_guarded_computed_import_does_not_add_a_static_directory() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "try { await import('./plugins/' + process.argv[2] + '.mjs'); } catch {}\n",
+        ),
+        ("/app/plugins/plugin.mjs", "export default 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(analysis.static_dirs.is_empty());
+    assert_eq!(analysis.files, [PathBuf::from("/app/main.mjs")]);
+}
+
+#[test]
+fn guarded_file_url_import_keeps_bounded_candidates_optional() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/lib/main.cjs",
+            r"const path = require('node:path');
+               const { pathToFileURL } = require('node:url');
+               async function load(name) {
+                 let target;
+                 try { target = require.resolve(name); }
+                 catch { target = path.resolve(__dirname, '../plugins', `${name}.cjs`); }
+                 try { return await import(pathToFileURL(target)); } catch {}
+               }
+               load(process.argv[2]);",
+        ),
+        ("/app/plugins/one.cjs", "require('./missing.cjs');"),
+        ("/app/plugins/two.js", "export default 2;"),
+    ]);
+    let entry = Path::new("/app/lib/main.cjs");
+    let analysis = analyze_roots_with_directories(
+        entry,
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/plugins/one.cjs"))
+    );
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/plugins/two.js"))
+    );
+    assert_eq!(analysis.required, BTreeSet::from([entry.to_path_buf()]));
+    assert!(analysis.warnings.iter().any(|warning| {
+        warning
+            .message
+            .contains("optional dependency `./missing.cjs`")
+    }));
+}
+
+#[test]
+fn a_concatenated_module_load_keeps_its_literal_extension() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const names = ['one'];\nfor (const name of names) require('./lib/formatters/' + name + '.cjs');\n",
+        ),
+        ("/app/lib/formatters/one.cjs", "module.exports = 1;\n"),
+        ("/app/lib/formatters/one.js", "module.exports = 2;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let filter = &analysis.static_dirs[Path::new("/app/lib/formatters")];
+    assert!(filter.accepts(Path::new("/app/lib/formatters/one.cjs")));
+    assert!(!filter.accepts(Path::new("/app/lib/formatters/one.js")));
+}
+
+#[test]
+fn a_concatenated_module_load_requires_a_directory_separator() {
+    // `'./plugins' + name` can name the sibling `plugins-extra` as easily as
+    // a child of `./plugins`, so it does not prove a directory.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const name = process.argv[2];\nrequire('./plugins' + name);\n",
+        ),
+        ("/app/plugins/plugin.cjs", "module.exports = 1;\n"),
+        ("/app/plugins-extra.cjs", "module.exports = 2;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert_eq!(analysis.warnings.len(), 1);
+    assert!(analysis.warnings[0].message.contains("non-literal"));
+}
+
+#[test]
+fn a_concatenated_module_load_keeps_a_non_extension_suffix_diagnostic() {
+    // `/index.js` selects a path below `./plugins`, not an entry in it, so the
+    // suffix cannot turn the directory's files into module roots.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const name = process.argv[2];\nrequire('./plugins/' + name + '/index.js');\n",
+        ),
+        ("/app/plugins/one/index.js", "module.exports = 1;\n"),
+        ("/app/plugins/unrelated.cjs", "module.exports = 2;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert_eq!(analysis.warnings.len(), 1);
+    assert!(analysis.warnings[0].message.contains("non-literal"));
+}
+
+#[test]
+fn a_joined_module_load_keeps_a_non_extension_suffix_diagnostic() {
+    // The same rule holds when `join` inserts the separators: appending
+    // `/index.js` names a path below the directory, not an entry in it.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const path = require('node:path');\nconst name = process.argv[2];\nrequire(path.join(__dirname, 'plugins', name + '/index.js'));\n",
+        ),
+        ("/app/plugins/one/index.js", "module.exports = 1;\n"),
+        ("/app/plugins/unrelated.cjs", "module.exports = 2;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert_eq!(analysis.warnings.len(), 1);
+    assert!(analysis.warnings[0].message.contains("non-literal"));
+}
+
+#[test]
+fn a_computed_module_load_records_its_candidate_directory() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/lib/main.cjs",
+            "const path = require('node:path');\n\
+             const { pathToFileURL } = require('node:url');\n\
+             async function load(name) {\n\
+               let formatterPath = path.resolve(process.cwd(), name);\n\
+               formatterPath = path.resolve(__dirname, '../', 'formatters', `${name}.js`);\n\
+               return import(pathToFileURL(formatterPath));\n\
+             }\n\
+             console.log(load);\n",
+        ),
+        ("/app/formatters/stylish.js", "module.exports = () => '';\n"),
+        ("/app/formatters/meta.json", "[]\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/lib/main.cjs"), &fs).unwrap();
+    let filter = &analysis.static_dirs[Path::new("/app/formatters")];
+    assert!(filter.accepts(Path::new("/app/formatters/stylish.js")));
+    assert!(!filter.accepts(Path::new("/app/formatters/meta.json")));
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn direct_eval_keeps_a_computed_manifest_dynamic() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            r#"const paths = { package: "old" };
+               eval('paths.package = "needed"');
+               require.resolve(`${paths.package}/package.json`);"#,
+        ),
+        ("/app/node_modules/old/package.json", r#"{"name":"old"}"#),
+    ]);
+    let result = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(result.data_files.is_empty());
+    assert!(result.warnings.iter().any(|warning| warning.strict));
+}
+
+#[test]
+fn follows_a_require_of_a_resolved_constant_path() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/lib/cli.js",
+            "const path = require('node:path');\nconst cliEntry = path.resolve(__dirname, 'cli/entry.js');\nmodule.exports = () => require(cliEntry);\n",
+        ),
+        ("/app/lib/cli/entry.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/lib/cli.js"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/lib/cli/entry.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[cfg(windows)]
+#[test]
+fn follows_a_require_of_a_resolved_constant_path_on_a_windows_host() {
+    let fs = MemoryFs::new(&[
+        (
+            "C:\\app\\lib\\cli.js",
+            "const path = require('node:path');\nconst cliEntry = path.resolve(__dirname, 'cli/entry.js');\nmodule.exports = () => require(cliEntry);\n",
+        ),
+        ("C:\\app\\lib\\cli\\entry.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("C:\\app\\lib\\cli.js"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("C:\\app\\lib\\cli\\entry.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_require_path_resolved_from_the_working_directory_is_left_alone() {
+    // Control for the rooted case: `path.resolve('cli/entry.js')` is relative to
+    // the process working directory, which packing does not know.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/lib/cli.js",
+            "const path = require('node:path');\nrequire(path.resolve('cli/entry.js'));\n",
+        ),
+        ("/app/lib/cli/entry.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/lib/cli.js"), &fs).unwrap();
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/lib/cli/entry.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert_eq!(analysis.warnings.len(), 1);
+    assert!(analysis.warnings[0].message.contains("non-literal"));
+}
+
+#[test]
+fn a_direct_template_module_load_records_its_candidate_directory() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/lib/npm.js",
+            "const command = process.argv[2];\nmodule.exports = () => require(`./commands/${command}.js`);\n",
+        ),
+        ("/app/lib/commands/pkg.js", "module.exports = 1;\n"),
+        ("/app/lib/commands/README.md", "not a command\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/lib/npm.js"), &fs).unwrap();
+    let filter = &analysis.static_dirs[Path::new("/app/lib/commands")];
+    assert!(filter.accepts(Path::new("/app/lib/commands/pkg.js")));
+    assert!(!filter.accepts(Path::new("/app/lib/commands/README.md")));
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_direct_template_without_a_literal_extension_keeps_its_warning() {
+    // Control for the bounded directory: only a literal extension bounds the
+    // candidates the template can name.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/lib/npm.js",
+            "const command = process.argv[2];\nrequire(`./commands/${command}`);\n",
+        ),
+        ("/app/lib/commands/pkg.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/lib/npm.js"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert_eq!(analysis.warnings.len(), 1);
+    assert!(analysis.warnings[0].message.contains("non-literal"));
+}
+
+#[test]
+fn a_resolve_only_direct_template_keeps_its_warning() {
+    // `require.resolve` only locates its target, so the candidate directory is
+    // not a module subtree to pack.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/lib/npm.js",
+            "const command = process.argv[2];\nmodule.exports = require.resolve(`./commands/${command}.js`);\n",
+        ),
+        ("/app/lib/commands/pkg.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/lib/npm.js"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert_eq!(analysis.warnings.len(), 1);
+    assert!(analysis.warnings[0].message.contains("non-literal"));
+}
+
+#[test]
+fn a_guarded_direct_template_keeps_its_warning() {
+    // A guarded load may be absent at run time; packing the directory as a
+    // required include root would promote it to a required subtree.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/lib/npm.js",
+            "const command = process.argv[2];\ntry { require(`./commands/${command}.js`); } catch {}\n",
+        ),
+        ("/app/lib/commands/pkg.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/lib/npm.js"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert_eq!(analysis.warnings.len(), 1);
+    assert!(analysis.warnings[0].message.contains("non-literal"));
+}
+
+#[test]
+fn a_computed_module_load_without_a_literal_dir_keeps_its_warning() {
+    let fs = MemoryFs::new(&[(
+        "/app/lib/main.cjs",
+        "const path = require('node:path');\n\
+         const name = process.argv[2];\n\
+         require(path.resolve(process.cwd(), name));\n",
+    )]);
+    let analysis = analyze(Path::new("/app/lib/main.cjs"), &fs).unwrap();
+    assert!(analysis.static_dirs.is_empty());
+    assert_eq!(analysis.warnings.len(), 1);
+    assert!(analysis.warnings[0].message.contains("non-literal"));
+}
+
+#[test]
+fn a_dynamic_directory_scan_is_left_alone() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\nfs.readdirSync(__dirname + '/' + process.argv[2]);\n",
+        ),
+        ("/app/plugins/plugin.cjs", "module.exports = 42;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+}
+
+#[test]
+fn an_unrelated_readdir_is_left_alone() {
+    // Only `fs` enumerates files the payload carries; another object's
+    // `readdirSync` returns whatever it likes.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const scanner = { readdirSync: () => ['plugin.cjs'] };\nscanner.readdirSync(__dirname + '/plugins');\n",
+        ),
+        ("/app/plugins/plugin.cjs", "module.exports = 42;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+}
+
+#[test]
+fn an_unrelated_promises_readdir_is_left_alone() {
+    // The promise API only counts on the `fs` binding, like `readdirSync`.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const scanner = { promises: { readdir: () => ['plugin.cjs'] } };\nscanner.promises.readdir(__dirname + '/plugins');\n",
+        ),
+        ("/app/plugins/plugin.cjs", "module.exports = 42;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+}
+
+#[test]
+fn direct_eval_does_not_approve_a_constant_asset() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('fs');\nconst path = require('path');\nconst opts = { BANNER: './lib/motd' };\neval(\"opts.BANNER = './lib/evil'\");\nfs.readFileSync(path.join(__dirname, opts.BANNER));\n",
+        ),
+        ("/app/lib/motd", "banner\n"),
+        ("/app/lib/evil", "evil\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        !analysis.data_files.contains(Path::new("/app/lib/motd")),
+        "{analysis:?}"
+    );
+}
+
+#[test]
+fn a_path_read_from_a_plain_object_is_an_asset() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('fs');\nconst path = require('path');\nconst constants = { BANNER: './lib/motd' };\nfs.readFileSync(path.join(__dirname, constants.BANNER));\n",
+        ),
+        ("/app/lib/motd", "banner\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new("/app/lib/motd")),
+        "{analysis:?}"
+    );
+}
+
+#[test]
+fn a_path_read_from_a_relative_dependency_constant_is_an_asset() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('fs');\nconst path = require('path');\nconst options = require('./options.js');\nfs.readFileSync(path.join(__dirname, options.BANNER));\n",
+        ),
+        (
+            "/app/options.js",
+            "module.exports = { BANNER: './lib/motd' };\n",
+        ),
+        ("/app/lib/motd", "banner\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new("/app/lib/motd")),
+        "{analysis:?}"
+    );
+}
+
+#[test]
+fn shared_constants_reuse_sources_for_analysis_and_payload() {
+    let importer = "import { readFileSync } from 'node:fs';\n\
+                    import { join } from 'node:path';\n\
+                    import { text } from './options.ts';\n\
+                    import { json } from './options.js';\n\
+                    readFileSync(join(__dirname, text.TXT));\n\
+                    readFileSync(join(__dirname, json.JSON));\n";
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", "{}\n"),
+        (
+            "/app/main.mjs",
+            "import './a.mjs';\nimport './b.mjs';\nimport './options.js';\n",
+        ),
+        ("/app/a.mjs", importer),
+        ("/app/b.mjs", importer),
+        (
+            "/app/options.ts",
+            "export const text: object = { TXT: 'data.txt' };\n",
+        ),
+        (
+            "/app/options.js",
+            "export const json = { JSON: 'data.json' };\n",
+        ),
+        ("/app/data.txt", "text\n"),
+        ("/app/data.json", "{}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    let files = analysis
+        .payload_files(Path::new("/app"), &fs, |_| {})
+        .unwrap();
+    let source = |path| &files.iter().find(|file| file.path == path).unwrap().source;
+    assert!(matches!(
+        source("/app/package.json"),
+        PayloadSource::Bytes(b"{}\n")
+    ));
+    assert!(
+        matches!(source("/app/a.mjs"), PayloadSource::Bytes(bytes) if *bytes == importer.as_bytes())
+    );
+    assert!(
+        matches!(source("/app/options.ts"), PayloadSource::JavaScript(js) if !js.contains(": object"))
+    );
+    assert!(matches!(source("/app/options.js"), PayloadSource::Bytes(_)));
+    assert!(matches!(source("/app/data.txt"), PayloadSource::Host(_)));
+    assert!(matches!(source("/app/data.json"), PayloadSource::Host(_)));
+    for path in ["/app/options.ts", "/app/options.js", "/app/package.json"] {
+        assert_eq!(
+            fs.reads.lock().unwrap().get(Path::new(path)),
+            Some(&1),
+            "{path}"
+        );
+    }
+    for path in ["/app/options.ts", "/app/options.js"] {
+        assert_eq!(
+            fs.format_checks.lock().unwrap().get(Path::new(path)),
+            Some(&1),
+            "{path}"
+        );
+    }
+}
+
+fn dual_helper_fixture() -> MemoryFs {
+    MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { readFileSync } from 'node:fs';\n\
+             import { join } from 'node:path';\n\
+             import { getAssetDir } from 'dual-helper';\n\
+             import './cjs_user.cjs';\n\
+             readFileSync(join(getAssetDir(), 'template.html'), 'utf8');\n",
+        ),
+        (
+            "/app/cjs_user.cjs",
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             const dir = path.dirname(require.resolve('dual-helper'));\n\
+             fs.readFileSync(path.join(dir, 'marker.txt'), 'utf8');\n",
+        ),
+        (
+            "/app/node_modules/dual-helper/package.json",
+            r#"{"name":"dual-helper","exports":{".":{"custom":"./custom/index.mjs","import":"./esm/index.mjs","require":"./cjs/index.cjs"}}}"#,
+        ),
+        (
+            "/app/node_modules/dual-helper/esm/index.mjs",
+            "import { dirname, join } from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const __dirname = dirname(fileURLToPath(import.meta.url));\n\
+             export function getAssetDir() { return join(__dirname, '..', 'esm-assets'); }\n",
+        ),
+        (
+            "/app/node_modules/dual-helper/custom/index.mjs",
+            "import { dirname, join } from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const __dirname = dirname(fileURLToPath(import.meta.url));\n\
+             export function getAssetDir() { return join(__dirname, '..', 'custom-assets'); }\n",
+        ),
+        (
+            "/app/node_modules/dual-helper/cjs/index.cjs",
+            "module.exports = { getAssetDir: () => 'unused' };\n",
+        ),
+        (
+            "/app/node_modules/dual-helper/esm-assets/template.html",
+            "esm\n",
+        ),
+        (
+            "/app/node_modules/dual-helper/custom-assets/template.html",
+            "custom\n",
+        ),
+        ("/app/node_modules/dual-helper/cjs/marker.txt", "cjs\n"),
+        ("/app/node_modules/dual-helper/esm/marker.txt", "esm\n"),
+    ])
+}
+
+#[test]
+fn imported_path_helper_and_require_resolve_respect_dual_exports_and_custom_conditions() {
+    let fs = dual_helper_fixture();
+
+    // Default conditions: ESM import picks "import", CJS require.resolve picks "require".
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(analysis.data_files.contains(Path::new(
+        "/app/node_modules/dual-helper/esm-assets/template.html"
+    )));
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/dual-helper/cjs/marker.txt"))
+    );
+    assert!(
+        !analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/dual-helper/esm/marker.txt"))
+    );
+    assert!(!analysis.data_files.contains(Path::new(
+        "/app/node_modules/dual-helper/custom-assets/template.html"
+    )));
+
+    // Custom condition: imported path helper follows "custom" before "import".
+    let custom = analyze_with(
+        Path::new("/app/main.mjs"),
+        &fs,
+        &BTreeSet::new(),
+        &["custom".to_owned()],
+    )
+    .unwrap();
+    assert!(custom.data_files.contains(Path::new(
+        "/app/node_modules/dual-helper/custom-assets/template.html"
+    )));
+    assert!(!custom.data_files.contains(Path::new(
+        "/app/node_modules/dual-helper/esm-assets/template.html"
+    )));
+}

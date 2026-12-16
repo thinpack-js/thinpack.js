@@ -46,7 +46,15 @@ pub enum OpValue {
     /// Plain JavaScript object as ordered own enumerable string properties.
     Object(Vec<(String, Self)>),
     /// Error thrown or rejected by an op.
-    Error(OpError),
+    Error(Box<OpError>),
+}
+
+impl OpValue {
+    /// Wraps an [`OpError`] in an [`OpValue::Error`] variant.
+    #[must_use]
+    pub fn error(error: OpError) -> Self {
+        Self::Error(Box::new(error))
+    }
 }
 
 /// Exception-shaped error returned by an op.

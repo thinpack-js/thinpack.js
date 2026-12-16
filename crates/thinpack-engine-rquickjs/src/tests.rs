@@ -18,7 +18,7 @@ fn clone_mailbox_send(args: &[OpValue]) -> OpValue {
             *CLONE_MAILBOX.lock().expect("clone mailbox mutex poisoned") = bytes.clone();
             OpValue::Void
         }
-        _ => OpValue::Error(OpError::named(
+        _ => OpValue::error(OpError::named(
             "TypeError",
             "mailbox_send expects a Uint8Array",
         )),
@@ -60,7 +60,7 @@ async fn run_idle(core: &mut RuntimeCore<RQuickJsBackend>) -> LoopExit {
 fn add_args(args: &[OpValue]) -> OpValue {
     match args {
         [OpValue::Number(a), OpValue::Number(b)] => OpValue::Number(a + b),
-        _ => OpValue::Error(OpError::named("TypeError", "add expects two numbers")),
+        _ => OpValue::error(OpError::named("TypeError", "add expects two numbers")),
     }
 }
 
@@ -72,7 +72,7 @@ fn delayed_add(args: Vec<OpValue>) -> OpFuture {
 }
 
 fn failing_async(_args: Vec<OpValue>) -> OpFuture {
-    Box::pin(async { OpValue::Error(OpError::named("RangeError", "async boom")) })
+    Box::pin(async { OpValue::error(OpError::named("RangeError", "async boom")) })
 }
 
 fn never_value(_args: Vec<OpValue>) -> OpFuture {
@@ -86,7 +86,7 @@ fn reverse_array_buffer(args: &[OpValue]) -> OpValue {
             reversed.reverse();
             OpValue::ArrayBuffer(reversed)
         }
-        _ => OpValue::Error(OpError::named(
+        _ => OpValue::error(OpError::named(
             "TypeError",
             "reverse_array_buffer expects ArrayBuffer or view",
         )),
@@ -213,7 +213,7 @@ fn runs_extension_startup_scripts_and_initializes_state() {
     fn double(args: &[OpValue]) -> OpValue {
         match args {
             [OpValue::Number(value)] => OpValue::Number(value * 2.0),
-            _ => OpValue::Error(OpError::named("TypeError", "double expects one number")),
+            _ => OpValue::error(OpError::named("TypeError", "double expects one number")),
         }
     }
 
@@ -335,7 +335,7 @@ fn round_trips_structured_values_and_skips_non_enumerable_properties() {
     fn echo_value(args: &[OpValue]) -> OpValue {
         match args {
             [value] => value.clone(),
-            _ => OpValue::Error(OpError::named("TypeError", "echo expects one value")),
+            _ => OpValue::error(OpError::named("TypeError", "echo expects one value")),
         }
     }
 
@@ -455,8 +455,8 @@ fn reentrant_resolver_and_loader_guards_fail_cleanly() {
         resolves: Rc::clone(&resolves),
         loads: Rc::clone(&loads),
     });
-    let mut registered = crate::RegisteredModules {
-        modules: Rc::new(RefCell::new(crate::ModuleStore::default())),
+    let mut registered = crate::modules::RegisteredModules {
+        modules: Rc::new(RefCell::new(crate::modules::ModuleStore::default())),
         loader: Rc::new(RefCell::new(Some(loader))),
         in_host_call: Rc::new(Cell::new(true)),
     };
@@ -475,14 +475,15 @@ fn reentrant_resolver_and_loader_guards_fail_cleanly() {
             ",
         )
         .expect("minimal helper");
-        let resolve_error = <crate::RegisteredModules as rquickjs::loader::Resolver>::resolve(
-            &mut registered,
-            &ctx,
-            "",
-            "nested.js",
-            None,
-        )
-        .expect_err("reentrant resolve must fail");
+        let resolve_error =
+            <crate::modules::RegisteredModules as rquickjs::loader::Resolver>::resolve(
+                &mut registered,
+                &ctx,
+                "",
+                "nested.js",
+                None,
+            )
+            .expect_err("reentrant resolve must fail");
         assert!(matches!(resolve_error, rquickjs::Error::Exception));
         let thrown = ctx.catch();
         let message = thrown
@@ -493,7 +494,7 @@ fn reentrant_resolver_and_loader_guards_fail_cleanly() {
             message,
             "re-entrant module resolution or loading is not supported"
         );
-        let load_error = <crate::RegisteredModules as rquickjs::loader::Loader>::load(
+        let load_error = <crate::modules::RegisteredModules as rquickjs::loader::Loader>::load(
             &mut registered,
             &ctx,
             "nested.js",
@@ -876,11 +877,6 @@ async fn timer_callbacks_drive_async_ops() {
 #[test]
 fn core_facade_is_hidden_aliases_ops_and_evaluates_context() {
     let mut core = test_core(Extension::new("facade").op(OpDecl::sync("add", add_args)));
-    core.register_module(
-        "ext:test/00_test.js",
-        "(function () { return { value: 17 }; })()",
-    )
-    .expect("extension script registration");
 
     core.evaluate(
         r#"
@@ -925,13 +921,6 @@ fn core_facade_is_hidden_aliases_ops_and_evaluates_context() {
           runtimeError.thrown.message, runtimeError.isNativeError, runtimeError.isCompileError,
           rawValue === null, rawError.thrown, rawError.isNativeError, rawError.isCompileError,
         ].join("|");
-        const first = facade.loadExtScript("ext:test/00_test.js");
-        const second = facade.loadExtScript("ext:test/00_test.js");
-        globalThis.extSummary = [first.value, first === second].join("|");
-        let missingExt = "";
-        try { facade.loadExtScript("ext:missing/00_missing.js"); }
-        catch (error) { missingExt = error.message; }
-        globalThis.missingExt = missingExt;
         const roundTrip = facade.deserialize(facade.serialize({ a: 1 }));
         globalThis.roundTripValue = roundTrip.a;
         0;
@@ -947,12 +936,6 @@ fn core_facade_is_hidden_aliases_ops_and_evaluates_context() {
         eval_text(&mut core, "globalThis.evalSummary"),
         "true|true|true|true|true|function|true|true|true|true|true|true|true|true|\
          runtime boom|true|false|true|raw boom|false|false"
-    );
-    assert_eq!(eval_text(&mut core, "globalThis.extSummary"), "17|true");
-    let missing_ext = eval_text(&mut core, "globalThis.missingExt");
-    assert!(
-        missing_ext.contains("no extension source registered"),
-        "{missing_ext}"
     );
     assert_eq!(
         core.evaluate("globalThis.roundTripValue")
@@ -1153,7 +1136,7 @@ async fn core_promise_controls_and_details_match_lifecycle() {
 async fn core_async_context_error_classes_and_memory() {
     let mut core = test_core(
         Extension::new("core-hooks").op(OpDecl::sync("fs_fail", |_args: &[OpValue]| {
-            OpValue::Error(OpError::named("FsError", "forced fs failure"))
+            OpValue::error(OpError::named("FsError", "forced fs failure"))
         })),
     );
     core.evaluate(
@@ -2034,7 +2017,7 @@ fn typed_array_views_round_trip_empty_generic_and_detached_cases() {
     fn mirror(args: &[OpValue]) -> OpValue {
         match args {
             [value] => value.clone(),
-            _ => OpValue::Error(OpError::named("TypeError", "mirror expects one value")),
+            _ => OpValue::error(OpError::named("TypeError", "mirror expects one value")),
         }
     }
 
@@ -2545,5 +2528,166 @@ fn webassembly_globals_imports_and_custom_sections_work() {
     assert_eq!(
         eval_text(&mut core, "globalThis.__wasmGlobalResult"),
         "10|true|5|6|6|6|20|LinkError|1|98,97,114"
+    );
+}
+
+#[test]
+fn resized_resizable_array_buffer_views_read_and_write_live_length() {
+    fn read_bytes(args: &[OpValue]) -> OpValue {
+        match args {
+            [OpValue::Bytes(bytes) | OpValue::ArrayBuffer(bytes)] => OpValue::Bytes(bytes.clone()),
+            _ => OpValue::error(OpError::named("TypeError", "read_bytes expects a buffer")),
+        }
+    }
+
+    fn increment_bytes(args: &[OpValue]) -> OpValue {
+        match args {
+            [OpValue::MutableBytes(bytes)] => {
+                let mut guard = bytes.borrow_mut();
+                for byte in guard.iter_mut() {
+                    *byte = byte.wrapping_add(1);
+                }
+                OpValue::Number(f64::from(
+                    u32::try_from(guard.len()).expect("test buffer length fits u32"),
+                ))
+            }
+            _ => OpValue::error(OpError::named(
+                "TypeError",
+                "increment_bytes expects a mutable buffer",
+            )),
+        }
+    }
+
+    let mut core = test_core(
+        Extension::new("rab")
+            .op(OpDecl::sync("read_bytes", read_bytes))
+            .op(OpDecl::sync("increment_bytes", increment_bytes).with_mutable_buffer_mask(1)),
+    );
+
+    let result = eval_text(
+        &mut core,
+        r#"
+        const rab = new ArrayBuffer(8, { maxByteLength: 16 });
+        const view = new Uint8Array(rab);
+        view.set([1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // Shrink the resizable buffer and verify both read and mutable ops use the live length.
+        rab.resize(3);
+        const shrunkRead = Array.from(__thinpack.ops.read_bytes(view)).join(",");
+        const shrunkMutLen = __thinpack.ops.increment_bytes(view);
+        const shrunkAfter = Array.from(view).join(",");
+
+        // Grow the resizable buffer beyond its initial length and verify both read and mutable ops.
+        rab.resize(10);
+        view[9] = 40;
+        const grownRead = Array.from(__thinpack.ops.read_bytes(view)).join(",");
+        const grownMutLen = __thinpack.ops.increment_bytes(view);
+        const grownAfter = Array.from(view).join(",");
+
+        // Resize to 0 bytes.
+        rab.resize(0);
+        const emptyRead = __thinpack.ops.read_bytes(view).length;
+        const emptyMutLen = __thinpack.ops.increment_bytes(view);
+
+        // Non-zero offset view shrunk out-of-bounds must be rejected.
+        rab.resize(6);
+        const offsetView = new Uint8Array(rab, 4);
+        rab.resize(2);
+        let oobReadErr = "";
+        try { __thinpack.ops.read_bytes(offsetView); } catch (error) { oobReadErr = error.name; }
+        let oobMutErr = "";
+        try { __thinpack.ops.increment_bytes(offsetView); } catch (error) { oobMutErr = error.name; }
+
+        [
+          shrunkRead,
+          shrunkMutLen,
+          shrunkAfter,
+          grownRead,
+          grownMutLen,
+          grownAfter,
+          emptyRead,
+          emptyMutLen,
+          oobReadErr,
+          oobMutErr,
+        ].join("|");
+        "#,
+    );
+
+    assert_eq!(
+        result,
+        concat!(
+            "1,2,3|3|2,3,4|",
+            "2,3,4,0,0,0,0,0,0,40|10|3,4,5,1,1,1,1,1,1,41|",
+            "0|0|TypeError|TypeError"
+        )
+    );
+}
+
+#[test]
+fn immutable_array_buffer_rejects_mutable_buffer_op_without_mutating() {
+    fn fill_bytes(args: &[OpValue]) -> OpValue {
+        match args {
+            [OpValue::MutableBytes(bytes)] => {
+                bytes.borrow_mut().fill(0xff);
+                OpValue::Void
+            }
+            _ => OpValue::error(OpError::named(
+                "TypeError",
+                "fill_bytes expects a mutable buffer",
+            )),
+        }
+    }
+
+    let mut core = test_core(
+        Extension::new("immutable")
+            .op(OpDecl::sync("fill_bytes", fill_bytes).with_mutable_buffer_mask(1)),
+    );
+
+    let result = eval_text(
+        &mut core,
+        r#"
+        const source = new Uint8Array([10, 20, 30, 40]);
+        const immutable = source.buffer.transferToImmutable();
+        const view = new Uint8Array(immutable);
+        let errorName = "";
+        try {
+          __thinpack.ops.fill_bytes(view);
+        } catch (error) {
+          errorName = error.name;
+        }
+        `${errorName}|${Array.from(view).join(",")}`;
+        "#,
+    );
+
+    assert_eq!(result, "TypeError|10,20,30,40");
+}
+
+#[tokio::test]
+async fn queued_microtask_chain_compacts_and_preserves_order() {
+    let mut core = test_core(Extension::new("empty"));
+    core.evaluate(
+        r"
+        globalThis.__mtCount = 0;
+        globalThis.__mtDone = false;
+        const step = () => {
+          globalThis.__mtCount += 1;
+          if (globalThis.__mtCount < 3000) {
+            queueMicrotask(step);
+          } else {
+            globalThis.__mtDone = true;
+          }
+        };
+        queueMicrotask(step);
+        queueMicrotask(() => {});
+        ",
+    )
+    .expect("schedule chained microtasks");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(
+            &mut core,
+            "`${globalThis.__mtCount}|${globalThis.__mtDone}`"
+        ),
+        "3000|true"
     );
 }

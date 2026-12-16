@@ -58,6 +58,12 @@ impl<'a> FromOpValue<'a> for OpValue {
     }
 }
 
+impl FromOwnedOpValue for OpValue {
+    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+        Ok(value)
+    }
+}
+
 impl IntoOpError for OpError {
     fn into_op_error(self) -> OpError {
         self
@@ -94,6 +100,16 @@ pub trait FromOpValue<'a>: Sized {
     fn from_op_value(value: &'a OpValue) -> Result<Self, OpError>;
 }
 
+/// Converts an owned [`OpValue`] into a Rust argument type, moving owned strings and
+/// byte buffers out of the value without cloning.
+pub trait FromOwnedOpValue: Sized {
+    /// Converts `value` by ownership.
+    ///
+    /// # Errors
+    /// Returns a `TypeError` or `RangeError`.
+    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError>;
+}
+
 /// Converts a Rust op result into an [`OpValue`].
 ///
 /// `None` maps to [`OpValue::Null`]. Integers use the safe-integer range; use
@@ -125,6 +141,11 @@ macro_rules! impl_ints {
                     .map_err(|_| range_error(concat!("number out of range for ", $name)))
             }
         }
+        impl FromOwnedOpValue for $ty {
+            fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+                Self::from_op_value(&value)
+            }
+        }
         impl IntoOpValue for $ty {
             fn into_op_value(self) -> Result<OpValue, OpError> {
                 let wide = i128::try_from(self)
@@ -146,7 +167,7 @@ impl_ints! {
 }
 
 macro_rules! impl_from {
-    ($ty:ty, $expected:literal, $variant:ident, |$value:ident| $convert:expr) => {
+    ($ty:ty, $expected:literal, $variant:ident, |$value:ident| $convert:expr, |$owned:ident| $convert_owned:expr) => {
         impl<'a> FromOpValue<'a> for $ty {
             fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
                 match value {
@@ -155,13 +176,33 @@ macro_rules! impl_from {
                 }
             }
         }
+        impl FromOwnedOpValue for $ty {
+            fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+                match value {
+                    OpValue::$variant($owned) => Ok($convert_owned),
+                    _ => Err(type_error($expected)),
+                }
+            }
+        }
     };
 }
-impl_from!(bool, "bool", Bool, |flag| *flag);
-impl_from!(f64, "f64", Number, |number| *number);
-impl_from!(String, "string", Text, |text| text.clone());
-impl_from!(Vec<u8>, "Uint8Array", Bytes, |bytes| bytes.clone());
-impl_from!(Box<[u8]>, "Uint8Array", Bytes, |bytes| bytes.clone().into());
+impl_from!(bool, "bool", Bool, |flag| *flag, |flag| flag);
+impl_from!(f64, "f64", Number, |number| *number, |number| number);
+impl_from!(String, "string", Text, |text| text.clone(), |text| text);
+impl_from!(
+    Vec<u8>,
+    "Uint8Array",
+    Bytes,
+    |bytes| bytes.clone(),
+    |bytes| bytes
+);
+impl_from!(
+    Box<[u8]>,
+    "Uint8Array",
+    Bytes,
+    |bytes| Box::from(bytes.as_slice()),
+    |bytes| bytes.into_boxed_slice()
+);
 
 impl<'a> FromOpValue<'a> for f32 {
     fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
@@ -173,6 +214,12 @@ impl<'a> FromOpValue<'a> for f32 {
             }
             _ => Err(type_error("f32")),
         }
+    }
+}
+
+impl FromOwnedOpValue for f32 {
+    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+        Self::from_op_value(&value)
     }
 }
 
@@ -221,6 +268,14 @@ impl<'a, T: FromOpValue<'a>> FromOpValue<'a> for Option<T> {
         }
     }
 }
+impl<T: FromOwnedOpValue> FromOwnedOpValue for Option<T> {
+    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+        match value {
+            OpValue::Void | OpValue::Null => Ok(None),
+            other => T::from_owned_op_value(other).map(Some),
+        }
+    }
+}
 impl<T: IntoOpValue> IntoOpValue for Option<T> {
     fn into_op_value(self) -> Result<OpValue, OpError> {
         self.map_or(Ok(OpValue::Null), IntoOpValue::into_op_value)
@@ -243,4 +298,40 @@ pub fn from_op_bigint<T: std::str::FromStr>(value: &OpValue) -> Result<T, OpErro
 #[must_use]
 pub fn bigint_to_op_value<T: fmt::Display>(value: T) -> OpValue {
     OpValue::BigInt(value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use thinpack_engine::OpValue;
+
+    use crate::{FromOwnedOpValue, JsBuffer};
+
+    #[test]
+    fn from_owned_moves_buffers_and_strings_without_cloning() {
+        let text = String::from("zero-copy-async-text");
+        let text_ptr = text.as_ptr();
+        let moved_text = String::from_owned_op_value(OpValue::Text(text)).expect("string");
+        assert_eq!(moved_text.as_ptr(), text_ptr);
+
+        let bytes = vec![1_u8, 2, 3, 4, 5];
+        let bytes_ptr = bytes.as_ptr();
+        let moved_bytes = Vec::<u8>::from_owned_op_value(OpValue::Bytes(bytes)).expect("vec");
+        assert_eq!(moved_bytes.as_ptr(), bytes_ptr);
+
+        let js_bytes = vec![9_u8, 8, 7];
+        let js_ptr = js_bytes.as_ptr();
+        let moved_js = JsBuffer::from_owned_op_value(OpValue::Bytes(js_bytes)).expect("js buffer");
+        assert_eq!(moved_js.as_ptr(), js_ptr);
+
+        let opt_bytes = vec![4_u8, 5, 6];
+        let opt_ptr = opt_bytes.as_ptr();
+        let moved_opt = Option::<Vec<u8>>::from_owned_op_value(OpValue::Bytes(opt_bytes))
+            .expect("optional vec")
+            .expect("some");
+        assert_eq!(moved_opt.as_ptr(), opt_ptr);
+        assert_eq!(
+            Option::<Vec<u8>>::from_owned_op_value(OpValue::Null).expect("null"),
+            None
+        );
+    }
 }

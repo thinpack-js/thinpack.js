@@ -1,6 +1,5 @@
 //! Serde conversion between [`OpValue`] and structured Rust values.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use ::serde::de::value::{
@@ -11,6 +10,7 @@ use ::serde::ser::{
     self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
     SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
 };
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use thinpack_engine::{OpError, OpValue};
 
 use crate::convert::{parse_safe_integer, safe_i128_to_f64, safe_u128_to_f64};
@@ -190,16 +190,18 @@ fn single_char(text: &str) -> BridgeResult<char> {
 #[derive(Debug, Clone, Copy)]
 struct ValueSerializer;
 
+const MAP_INDEX_THRESHOLD: usize = 16;
+
 #[derive(Debug)]
 struct SequenceSerializer {
-    variant: Option<String>,
+    variant: Option<&'static str>,
     items: Vec<OpValue>,
 }
 
 impl SequenceSerializer {
-    fn new(variant: Option<&str>, len: Option<usize>) -> Self {
+    fn new(variant: Option<&'static str>, len: Option<usize>) -> Self {
         Self {
-            variant: variant.map(str::to_owned),
+            variant,
             items: len.map_or_else(Vec::new, Vec::with_capacity),
         }
     }
@@ -212,7 +214,7 @@ impl SequenceSerializer {
     fn finish(self) -> OpValue {
         let items = OpValue::Array(self.items);
         match self.variant {
-            Some(variant) => tagged(variant, items),
+            Some(variant) => tagged(variant.to_owned(), items),
             None => items,
         }
     }
@@ -249,28 +251,102 @@ impl_sequence_serializer! {
 }
 
 #[derive(Debug)]
+struct StructSerializer {
+    entries: Vec<(String, OpValue)>,
+    variant: Option<&'static str>,
+}
+
+impl StructSerializer {
+    fn new(variant: Option<&'static str>, len: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(len),
+            variant,
+        }
+    }
+
+    fn push<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> BridgeResult<()> {
+        let value = value.serialize(ValueSerializer)?;
+        self.entries.push((key.to_owned(), value));
+        Ok(())
+    }
+
+    fn finish(self) -> OpValue {
+        let object = OpValue::Object(self.entries);
+        match self.variant {
+            Some(variant) => tagged(variant.to_owned(), object),
+            None => object,
+        }
+    }
+}
+
+macro_rules! impl_struct_serializer {
+    ($( $trait:ident; )*) => {
+        $(
+            impl $trait for StructSerializer {
+                type Ok = OpValue;
+                type Error = BridgeError;
+
+                fn serialize_field<T: ?Sized + Serialize>(
+                    &mut self,
+                    key: &'static str,
+                    value: &T,
+                ) -> BridgeResult<()> {
+                    self.push(key, value)
+                }
+
+                fn end(self) -> BridgeResult<OpValue> {
+                    Ok(self.finish())
+                }
+            }
+        )*
+    };
+}
+
+impl_struct_serializer! {
+    SerializeStruct;
+    SerializeStructVariant;
+}
+
+#[derive(Debug)]
 struct MapSerializer {
     entries: Vec<(String, OpValue)>,
-    index: HashMap<String, usize>,
+    index: Option<FxHashMap<String, usize>>,
     pending_key: Option<String>,
-    variant: Option<String>,
 }
 
 impl MapSerializer {
-    fn new(variant: Option<&str>, len: Option<usize>) -> Self {
+    fn new(len: Option<usize>) -> Self {
         Self {
             entries: len.map_or_else(Vec::new, Vec::with_capacity),
-            index: HashMap::new(),
+            index: None,
             pending_key: None,
-            variant: variant.map(str::to_owned),
         }
     }
 
     fn insert(&mut self, key: String, value: OpValue) {
-        if let Some(&slot) = self.index.get(&key) {
-            self.entries[slot].1 = value;
+        if let Some(index) = &mut self.index {
+            if let Some(&slot) = index.get(&key) {
+                self.entries[slot].1 = value;
+            } else {
+                index.insert(key.clone(), self.entries.len());
+                self.entries.push((key, value));
+            }
+            return;
+        }
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &key) {
+            *existing = value;
+            return;
+        }
+        if self.entries.len() == MAP_INDEX_THRESHOLD {
+            let mut index =
+                FxHashMap::with_capacity_and_hasher(self.entries.len() + 1, FxBuildHasher);
+            for (slot, (existing_key, _)) in self.entries.iter().enumerate() {
+                index.insert(existing_key.clone(), slot);
+            }
+            index.insert(key.clone(), self.entries.len());
+            self.entries.push((key, value));
+            self.index = Some(index);
         } else {
-            self.index.insert(key.clone(), self.entries.len());
             self.entries.push((key, value));
         }
     }
@@ -279,11 +355,7 @@ impl MapSerializer {
         if self.pending_key.is_some() {
             return Err(BridgeError::generic("map key serialized without a value"));
         }
-        let object = OpValue::Object(self.entries);
-        Ok(match self.variant {
-            Some(variant) => tagged(variant, object),
-            None => object,
-        })
+        Ok(OpValue::Object(self.entries))
     }
 }
 
@@ -306,39 +378,23 @@ impl SerializeMap for MapSerializer {
         Ok(())
     }
 
+    fn serialize_entry<K: ?Sized + Serialize, V: ?Sized + Serialize>(
+        &mut self,
+        key: &K,
+        value: &V,
+    ) -> BridgeResult<()> {
+        if self.pending_key.is_some() {
+            return Err(BridgeError::generic("map key serialized without a value"));
+        }
+        let key = map_key_to_string(key)?;
+        let value = value.serialize(ValueSerializer)?;
+        self.insert(key, value);
+        Ok(())
+    }
+
     fn end(self) -> BridgeResult<OpValue> {
         self.finish()
     }
-}
-
-macro_rules! impl_struct_serializer {
-    ($( $trait:ident; )*) => {
-        $(
-            impl $trait for MapSerializer {
-                type Ok = OpValue;
-                type Error = BridgeError;
-
-                fn serialize_field<T: ?Sized + Serialize>(
-                    &mut self,
-                    key: &'static str,
-                    value: &T,
-                ) -> BridgeResult<()> {
-                    let value = value.serialize(ValueSerializer)?;
-                    self.insert(key.to_owned(), value);
-                    Ok(())
-                }
-
-                fn end(self) -> BridgeResult<OpValue> {
-                    self.finish()
-                }
-            }
-        )*
-    };
-}
-
-impl_struct_serializer! {
-    SerializeStruct;
-    SerializeStructVariant;
 }
 
 fn map_key_to_string<T: ?Sized + Serialize>(key: &T) -> BridgeResult<String> {
@@ -379,8 +435,8 @@ impl Serializer for ValueSerializer {
     type SerializeTupleStruct = SequenceSerializer;
     type SerializeTupleVariant = SequenceSerializer;
     type SerializeMap = MapSerializer;
-    type SerializeStruct = MapSerializer;
-    type SerializeStructVariant = MapSerializer;
+    type SerializeStruct = StructSerializer;
+    type SerializeStructVariant = StructSerializer;
 
     serialize_value! {
         serialize_bool(value: bool) -> OpValue => OpValue::Bool(value);
@@ -404,10 +460,10 @@ impl Serializer for ValueSerializer {
         serialize_unit_struct(_name: &'static str) -> OpValue => OpValue::Null;
         serialize_unit_variant(_name: &'static str, _variant_index: u32, variant: &'static str) -> OpValue => OpValue::Text(variant.to_owned());
         serialize_seq(len: Option<usize>) -> Self::SerializeSeq => SequenceSerializer::new(None, len);
-        serialize_map(len: Option<usize>) -> Self::SerializeMap => MapSerializer::new(None, len);
-        serialize_struct(_name: &'static str, len: usize) -> Self::SerializeStruct => MapSerializer::new(None, Some(len));
+        serialize_map(len: Option<usize>) -> Self::SerializeMap => MapSerializer::new(len);
+        serialize_struct(_name: &'static str, len: usize) -> Self::SerializeStruct => StructSerializer::new(None, len);
         serialize_tuple_variant(_name: &'static str, _variant_index: u32, variant: &'static str, len: usize) -> Self::SerializeTupleVariant => SequenceSerializer::new(Some(variant), Some(len));
-        serialize_struct_variant(_name: &'static str, _variant_index: u32, variant: &'static str, len: usize) -> Self::SerializeStructVariant => MapSerializer::new(Some(variant), Some(len));
+        serialize_struct_variant(_name: &'static str, _variant_index: u32, variant: &'static str, len: usize) -> Self::SerializeStructVariant => StructSerializer::new(Some(variant), len);
     }
 
     fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> BridgeResult<OpValue> {
@@ -627,9 +683,12 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
             OpValue::Bytes(bytes) | OpValue::ArrayBuffer(bytes) => visitor.visit_seq(
                 SeqDeserializer::<_, BridgeError>::new(bytes.iter().copied()),
             ),
-            OpValue::MutableBytes(bytes) => visitor.visit_seq(
-                SeqDeserializer::<_, BridgeError>::new(bytes.borrow().clone().into_iter()),
-            ),
+            OpValue::MutableBytes(bytes) => {
+                let bytes = bytes.borrow();
+                visitor.visit_seq(SeqDeserializer::<_, BridgeError>::new(
+                    bytes.iter().copied(),
+                ))
+            }
             other => Err(invalid_type(other, "sequence")),
         }
     }
@@ -694,6 +753,71 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
-        self.deserialize_any(visitor)
+        visitor.visit_unit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use ::serde::Deserialize;
+    use ::serde::ser::{Serialize, SerializeMap, Serializer};
+    use thinpack_engine::OpValue;
+
+    use crate::{from_serde, to_serde};
+
+    #[test]
+    fn map_serializer_handles_threshold_transition_and_overwrites() {
+        struct LargeMap;
+
+        impl Serialize for LargeMap {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(24))?;
+                for index in 0_u32..24 {
+                    map.serialize_entry(&format!("k{index}"), &index)?;
+                }
+                map.serialize_entry("k0", &100_u32)?;
+                map.serialize_entry("k20", &200_u32)?;
+                map.end()
+            }
+        }
+
+        let OpValue::Object(entries) = to_serde(&LargeMap).expect("large map") else {
+            panic!("expected object");
+        };
+        assert_eq!(entries.len(), 24);
+        assert_eq!(entries[0], ("k0".to_owned(), OpValue::Number(100.0)));
+        assert_eq!(entries[15], ("k15".to_owned(), OpValue::Number(15.0)));
+        assert_eq!(entries[16], ("k16".to_owned(), OpValue::Number(16.0)));
+        assert_eq!(entries[20], ("k20".to_owned(), OpValue::Number(200.0)));
+    }
+
+    #[test]
+    fn deserialize_ignored_any_skips_unknown_fields_and_mutable_bytes_seq() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(crate = "::serde")]
+        struct Partial {
+            keep: u32,
+        }
+
+        let input = OpValue::Object(vec![
+            ("keep".to_owned(), OpValue::Number(7.0)),
+            (
+                "ignored".to_owned(),
+                OpValue::Array(vec![OpValue::Text("skip".to_owned())]),
+            ),
+        ]);
+        assert_eq!(
+            from_serde::<Partial>(&input).expect("partial"),
+            Partial { keep: 7 }
+        );
+
+        let mutable = OpValue::MutableBytes(Rc::new(RefCell::new(vec![10_u8, 20, 30])));
+        assert_eq!(
+            from_serde::<Vec<u8>>(&mutable).expect("mutable seq"),
+            vec![10, 20, 30]
+        );
     }
 }

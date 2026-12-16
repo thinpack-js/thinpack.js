@@ -970,4 +970,4 @@ function createLlhttp(env) {
   };
 }
 
-module.exports = { Parser, ParseError, REQUEST, RESPONSE, createLlhttp };
+module.exports = { Parser, ParseError, REQUEST, RESPONSE, createLlhttp, decodeLatin1 };

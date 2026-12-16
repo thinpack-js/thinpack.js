@@ -8,6 +8,8 @@ use crate::{Error, Reader};
 #[cfg(feature = "encode")]
 pub(crate) const CHUNK_SIZE: usize = 128 * 1024;
 
+const HEADER_LEN: usize = 16;
+
 #[derive(Debug)]
 pub(crate) struct ChunkedBlob {
     bytes: Box<[u8]>,
@@ -17,35 +19,87 @@ pub(crate) struct ChunkedBlob {
     len: usize,
 }
 
+fn invalid_table() -> Error {
+    Error::Invalid("invalid Brotli chunk table".to_owned())
+}
+
+fn parse_header(header: &[u8]) -> Result<(usize, usize, usize), Error> {
+    let mut reader = Reader {
+        bytes: header,
+        index: 0,
+    };
+    let chunk_size = reader.u32()? as usize;
+    let len = usize::try_from(reader.u64()?).map_err(|_| invalid_table())?;
+    let count = reader.u32()? as usize;
+    if chunk_size == 0 || count != len.div_ceil(chunk_size) {
+        return Err(invalid_table());
+    }
+    Ok((chunk_size, len, count))
+}
+
+fn parse_table(table: &[u8], data_len: usize, count: usize) -> Result<Box<[Range<usize>]>, Error> {
+    let mut chunks = Vec::with_capacity(count);
+    let mut start = 0usize;
+    for &length in table.as_chunks::<4>().0 {
+        let length = u32::from_le_bytes(length) as usize;
+        let end = start.checked_add(length).ok_or_else(invalid_table)?;
+        if length == 0 || end > data_len {
+            return Err(invalid_table());
+        }
+        chunks.push(start..end);
+        start = end;
+    }
+    if start != data_len {
+        return Err(invalid_table());
+    }
+    Ok(chunks.into_boxed_slice())
+}
+
 impl ChunkedBlob {
     pub(crate) fn read(bytes: &[u8]) -> Result<Self, Error> {
-        let invalid = || Error::Invalid("invalid Brotli chunk table".to_owned());
         let mut reader = Reader { bytes, index: 0 };
-        let chunk_size = reader.u32()? as usize;
-        let len = usize::try_from(reader.u64()?).map_err(|_| invalid())?;
-        let count = reader.u32()? as usize;
-        if chunk_size == 0 || count != len.div_ceil(chunk_size) {
-            return Err(invalid());
-        }
-        let table = reader.take(count.checked_mul(4).ok_or_else(invalid)?)?;
-        let bytes = &bytes[reader.index..];
-        let mut chunks = Vec::with_capacity(count);
-        let mut start = 0usize;
-        for &length in table.as_chunks::<4>().0 {
-            let length = u32::from_le_bytes(length) as usize;
-            let end = start.checked_add(length).ok_or_else(invalid)?;
-            if length == 0 || end > bytes.len() {
-                return Err(invalid());
-            }
-            chunks.push(start..end);
-            start = end;
-        }
-        if start != bytes.len() {
-            return Err(invalid());
-        }
+        let header = reader.take(HEADER_LEN)?;
+        let (chunk_size, len, count) = parse_header(header)?;
+        let table_len = count.checked_mul(4).ok_or_else(invalid_table)?;
+        let table = reader.take(table_len)?;
+        let data = &bytes[reader.index..];
+        let chunks = parse_table(table, data.len(), count)?;
         Ok(Self {
-            bytes: bytes.into(),
-            chunks: chunks.into_boxed_slice(),
+            bytes: data.into(),
+            chunks,
+            decoded: (0..count).map(|_| OnceLock::new()).collect(),
+            chunk_size,
+            len,
+        })
+    }
+
+    pub(crate) fn read_from(
+        reader: &mut impl Read,
+        blob_len: usize,
+        io_error: impl Fn(std::io::Error) -> Error,
+    ) -> Result<Self, Error> {
+        if blob_len < HEADER_LEN {
+            return Err(Error::Invalid("unexpected end of payload".to_owned()));
+        }
+        let mut header = [0u8; HEADER_LEN];
+        reader.read_exact(&mut header).map_err(&io_error)?;
+        let (chunk_size, len, count) = parse_header(&header)?;
+        let table_len = count.checked_mul(4).ok_or_else(invalid_table)?;
+        let header_and_table = HEADER_LEN
+            .checked_add(table_len)
+            .ok_or_else(invalid_table)?;
+        if header_and_table > blob_len {
+            return Err(Error::Invalid("unexpected end of payload".to_owned()));
+        }
+        let mut table = vec![0u8; table_len];
+        reader.read_exact(&mut table).map_err(&io_error)?;
+        let data_len = blob_len - header_and_table;
+        let chunks = parse_table(&table, data_len, count)?;
+        let mut data = vec![0u8; data_len];
+        reader.read_exact(&mut data).map_err(&io_error)?;
+        Ok(Self {
+            bytes: data.into_boxed_slice(),
+            chunks,
             decoded: (0..count).map(|_| OnceLock::new()).collect(),
             chunk_size,
             len,
@@ -87,7 +141,7 @@ impl ChunkedBlob {
         let expected = (self.len - index * self.chunk_size).min(self.chunk_size);
         let bytes = self.decoded[index].get_or_init(|| {
             let compressed = &self.bytes[self.chunks[index].clone()];
-            let mut output = Vec::new();
+            let mut output = Vec::with_capacity(expected.saturating_add(1));
             let decoded = brotli_decompressor::Decompressor::new(compressed, 4096)
                 .take(expected as u64 + 1)
                 .read_to_end(&mut output);
@@ -135,65 +189,26 @@ fn compress(blob: &[u8], quality: u32, lgwin: i32) -> Vec<u8> {
 ///
 /// # Panics
 ///
-/// Panics if the chunk count exceeds the format's limit or a Brotli worker panics.
+/// Panics if the chunk count exceeds the format's limit or Brotli encoding fails.
 #[cfg(feature = "encode")]
 #[must_use]
 pub fn compress_chunked(blob: &[u8], quality: u32) -> Vec<u8> {
     let count = blob.len().div_ceil(CHUNK_SIZE);
     let count_field = u32::try_from(count).expect("chunk count fits in u32");
-    let workers = if count > 1 {
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(count)
+    let chunks: Vec<Vec<u8>> = if blob.is_empty() {
+        Vec::new()
+    } else if blob.len() <= CHUNK_SIZE {
+        vec![compress(blob, quality, 17)]
     } else {
-        1
-    };
-    let encode = |group: &[u8]| {
-        group
-            .chunks(CHUNK_SIZE)
-            .map(|chunk| compress(chunk, quality, 17))
-            .collect::<Vec<_>>()
-    };
-    let chunks: Vec<_> = if workers > 1 {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use rayon::prelude::*;
 
-        let chunks_per_worker = count.div_ceil(workers);
-        let active_workers = count.div_ceil(chunks_per_worker);
-        let claim_size = if active_workers == 2 {
-            chunks_per_worker
-        } else {
-            1
-        };
-        let cursor = AtomicUsize::new(0);
-        let results: Vec<_> = (0..count).map(|_| OnceLock::new()).collect();
-        let slots = results.chunks(claim_size);
-        let batches = blob.chunks(claim_size * CHUNK_SIZE);
-        std::thread::scope(|scope| {
-            for _ in 0..active_workers {
-                scope.spawn(|| {
-                    loop {
-                        let index = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some(bytes) = batches.clone().nth(index) else {
-                            break;
-                        };
-                        let slots = slots.clone().nth(index).expect("Brotli batch slots");
-                        for (slot, chunk) in slots.iter().zip(bytes.chunks(CHUNK_SIZE)) {
-                            slot.get_or_init(|| compress(chunk, quality, 17));
-                        }
-                    }
-                });
-            }
-        });
-        results
-            .into_iter()
-            .map(|result| result.into_inner().expect("Brotli worker completed"))
+        blob.par_chunks(CHUNK_SIZE)
+            .map(|chunk| compress(chunk, quality, 17))
             .collect()
-    } else {
-        encode(blob)
     };
 
     let compressed_len = chunks.iter().map(Vec::len).sum::<usize>();
-    let mut framed = Vec::with_capacity(16 + chunks.len() * 4 + compressed_len);
+    let mut framed = Vec::with_capacity(HEADER_LEN + chunks.len() * 4 + compressed_len);
     framed.extend_from_slice(
         &u32::try_from(CHUNK_SIZE)
             .expect("chunk size fits in u32")

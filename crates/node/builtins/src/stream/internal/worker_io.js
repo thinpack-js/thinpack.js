@@ -1,9 +1,13 @@
-module.exports = {
-  MessageChannel: class MessageChannel {
-    constructor() {
-      const error = new Error("MessageChannel is not implemented yet");
-      error.code = "ERR_NOT_IMPLEMENTED";
-      throw error;
+const { codes } = require("node:thinpack/internal/errors");
+
+class MessageChannel {
+  constructor() {
+    const Channel = globalThis.MessageChannel;
+    if (typeof Channel === "function") {
+      return new Channel();
     }
-  },
-};
+    throw new codes.ERR_NOT_IMPLEMENTED("MessageChannel");
+  }
+}
+
+module.exports = { MessageChannel };

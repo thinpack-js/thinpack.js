@@ -1,0 +1,343 @@
+use std::cell::RefCell;
+use std::future::Future;
+use std::rc::Rc;
+
+use thinpack_ops::{JsErrorBox, OpState, op2};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::sync::oneshot;
+
+use super::transport::Transport;
+#[cfg(windows)]
+use super::transport::pipe_transport;
+use super::{CancelFlag, NetState, bad_connection, cancelled, io_error, option_error};
+
+pub(super) struct Connection {
+    stream: Transport,
+    read_buffer: tokio::sync::Mutex<Vec<u8>>,
+    read_cancel: CancelFlag,
+    local: String,
+    remote: String,
+}
+
+pub(super) fn insert_connection(state: &NetState, stream: Transport) -> u32 {
+    let (local, remote) = stream.addresses();
+    let id = state.next_connection_id();
+    state.connections.borrow_mut().insert(
+        id,
+        Rc::new(Connection {
+            stream,
+            read_buffer: tokio::sync::Mutex::new(Vec::new()),
+            read_cancel: CancelFlag::new(),
+            local,
+            remote,
+        }),
+    );
+    id
+}
+
+fn connection_of(state: &NetState, id: u32) -> Result<Rc<Connection>, JsErrorBox> {
+    state
+        .connections
+        .borrow()
+        .get(&id)
+        .map(Rc::clone)
+        .ok_or_else(bad_connection)
+}
+
+#[op2(fast)]
+pub(super) fn op_net_cancel_connect(state: &OpState, attempt: u32) {
+    let state = state.borrow::<Rc<NetState>>();
+    if let Some(sender) = state.connect_cancels.borrow_mut().remove(&attempt) {
+        let _ = sender.send(());
+    }
+}
+
+async fn with_connect_cancel<F>(
+    state: &NetState,
+    attempt: u32,
+    connect: F,
+) -> Result<u32, JsErrorBox>
+where
+    F: Future<Output = Result<u32, JsErrorBox>>,
+{
+    let (sender, cancelled_signal) = oneshot::channel();
+    state.connect_cancels.borrow_mut().insert(attempt, sender);
+    let result = tokio::select! {
+        result = connect => result,
+        _ = cancelled_signal => Err(cancelled("connect aborted")),
+    };
+    state.connect_cancels.borrow_mut().remove(&attempt);
+    result
+}
+
+#[op2(async(lazy), fast)]
+pub(super) async fn op_net_connect(
+    state: Rc<RefCell<OpState>>,
+    #[string] host: String,
+    port: u16,
+    attempt: u32,
+) -> Result<u32, JsErrorBox> {
+    let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
+    with_connect_cancel(&state, attempt, connect_tcp(&state, host, port)).await
+}
+
+async fn connect_tcp(state: &NetState, host: String, port: u16) -> Result<u32, JsErrorBox> {
+    let stream = TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(io_error)?;
+    let _ = stream.set_nodelay(true);
+    Ok(insert_connection(state, Transport::Tcp(stream)))
+}
+
+#[cfg(unix)]
+#[op2(async(lazy), fast)]
+pub(super) async fn op_net_connect_unix(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    attempt: u32,
+) -> Result<u32, JsErrorBox> {
+    let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
+    with_connect_cancel(&state, attempt, connect_unix(&state, path)).await
+}
+
+#[cfg(unix)]
+async fn connect_unix(state: &NetState, path: String) -> Result<u32, JsErrorBox> {
+    let stream = UnixStream::connect(&path).await.map_err(io_error)?;
+    Ok(insert_connection(state, Transport::Stream(stream)))
+}
+
+#[cfg(windows)]
+#[op2(async(lazy), fast)]
+pub(super) async fn op_net_connect_unix(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    attempt: u32,
+) -> Result<u32, JsErrorBox> {
+    let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
+    with_connect_cancel(
+        &state,
+        attempt,
+        std::future::ready(connect_pipe(&state, &path)),
+    )
+    .await
+}
+
+#[cfg(windows)]
+fn connect_pipe(state: &NetState, path: &str) -> Result<u32, JsErrorBox> {
+    let client = ClientOptions::new().open(path).map_err(io_error)?;
+    Ok(insert_connection(
+        state,
+        Transport::Pipe(pipe_transport(client)),
+    ))
+}
+
+#[op2(fast)]
+pub(super) fn op_net_cancel_read(state: &OpState, id: u32) {
+    let state = state.borrow::<Rc<NetState>>();
+    if let Some(connection) = state.connections.borrow().get(&id) {
+        connection.read_cancel.cancel();
+    }
+}
+
+#[op2(async(lazy), fast)]
+#[buffer]
+pub(super) async fn op_net_read(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
+    let Some(connection) = state.connections.borrow().get(&id).cloned() else {
+        #[cfg(windows)]
+        if state.take_pipe_eof(id) {
+            return Ok(Vec::new());
+        }
+        return Err(bad_connection());
+    };
+    let mut buffer = connection.read_buffer.lock().await;
+    if buffer.is_empty() {
+        buffer.resize(65536, 0);
+    }
+    if connection.read_cancel.take_cancelled() {
+        return Err(cancelled("read aborted"));
+    }
+    let notified = connection.read_cancel.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if connection.read_cancel.take_cancelled() {
+        return Err(cancelled("read aborted"));
+    }
+    let outcome = tokio::select! {
+        biased;
+        () = &mut notified => {
+            connection.read_cancel.clear();
+            None
+        }
+        result = connection.stream.read(&mut buffer) => Some(result),
+    };
+    let read = match outcome {
+        Some(result) => result.map_err(io_error)?,
+        None => {
+            // A Windows pipe shutdown cancels the pending read; report EOF so
+            // the JS pump sees `end` rather than an error.
+            #[cfg(windows)]
+            if state.take_pipe_eof(id) {
+                return Ok(Vec::new());
+            }
+            return Err(cancelled("read aborted"));
+        }
+    };
+    Ok(buffer[..read].to_vec())
+}
+
+#[op2(async(lazy), fast)]
+pub(super) async fn op_net_write(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+    #[buffer(copy)] data: Vec<u8>,
+) -> Result<u32, JsErrorBox> {
+    let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
+    connection_of(&state, id)?
+        .stream
+        .write_all(&data)
+        .await
+        .map_err(io_error)?;
+    Ok(u32::try_from(data.len()).unwrap_or(u32::MAX))
+}
+
+#[op2(fast)]
+pub(super) fn op_net_shutdown(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Rc<NetState>>();
+    shutdown(state, id, 1)
+}
+
+#[op2(fast)]
+pub(super) fn op_net_close(state: &OpState, id: u32) {
+    let state = state.borrow::<Rc<NetState>>();
+    #[cfg(windows)]
+    state.take_pipe_eof(id);
+    let Some(connection) = state.connections.borrow_mut().remove(&id) else {
+        return;
+    };
+    connection.read_cancel.cancel();
+    let _ = connection.stream.shutdown(2);
+}
+
+#[op2]
+#[string]
+pub(super) fn op_net_info(state: &OpState, id: u32) -> String {
+    let state = state.borrow::<Rc<NetState>>();
+    state.connections.borrow().get(&id).map_or_else(
+        || "\0\0".to_owned(),
+        |connection| {
+            format!(
+                "{}\0{}\0{}",
+                connection.stream.kind(),
+                connection.local,
+                connection.remote
+            )
+        },
+    )
+}
+
+#[op2(fast)]
+pub(super) fn op_net_set_no_delay(
+    state: &OpState,
+    id: u32,
+    no_delay: bool,
+) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Rc<NetState>>();
+    connection_of(state, id)?
+        .stream
+        .set_no_delay(no_delay)
+        .map_err(option_error)
+}
+
+#[op2(fast)]
+pub(super) fn op_net_set_keep_alive(
+    state: &OpState,
+    id: u32,
+    enable: bool,
+    delay_seconds: u32,
+) -> Result<(), JsErrorBox> {
+    let state = state.borrow::<Rc<NetState>>();
+    connection_of(state, id)?
+        .stream
+        .set_keep_alive(enable, delay_seconds)
+        .map_err(option_error)
+}
+
+fn shutdown(state: &NetState, id: u32, how: i32) -> Result<(), JsErrorBox> {
+    let connection = connection_of(state, id)?;
+    #[cfg(windows)]
+    if matches!(connection.stream, Transport::Pipe(_)) {
+        // Named pipes have no half-close. Cancel the pending read, then drop the table
+        // entry so the handle closes and the peer sees EOF. The read op maps this
+        // particular cancellation to EOF.
+        state.shutdown_reads.borrow_mut().insert(id);
+        connection.read_cancel.cancel();
+        state.connections.borrow_mut().remove(&id);
+        return Ok(());
+    }
+    connection.stream.shutdown(how).map_err(io_error)
+}
+
+#[derive(Debug)]
+pub enum TakeStreamError {
+    NotFound,
+    Busy,
+    NotTcp,
+}
+
+/// Takes the TCP stream out of the connection table, so TLS or HTTP/2 can take over
+/// the socket directly without re-registering it on the Tokio reactor.
+///
+/// # Errors
+///
+/// Returns [`TakeStreamError::NotFound`] for an unknown id, [`TakeStreamError::Busy`]
+/// while another op still holds the connection, and [`TakeStreamError::NotTcp`] for a
+/// Unix socket or pipe.
+pub fn take_stream(state: &OpState, id: u32) -> Result<TcpStream, TakeStreamError> {
+    let state = state.borrow::<Rc<NetState>>();
+    let entry = state
+        .connections
+        .borrow_mut()
+        .remove(&id)
+        .ok_or(TakeStreamError::NotFound)?;
+    let connection = match Rc::try_unwrap(entry) {
+        Ok(connection) => connection,
+        Err(entry) => {
+            state.connections.borrow_mut().insert(id, entry);
+            return Err(TakeStreamError::Busy);
+        }
+    };
+    let Connection {
+        stream,
+        read_buffer,
+        read_cancel,
+        local,
+        remote,
+    } = connection;
+    match stream {
+        Transport::Tcp(tcp) => Ok(tcp),
+        // NotTcp is a caller error, not a socket death: put the connection back
+        // like the Busy branch so the handle stays owned and usable instead of
+        // silently closing the fd under the JS socket that still references it.
+        stream => {
+            state.connections.borrow_mut().insert(
+                id,
+                Rc::new(Connection {
+                    stream,
+                    read_buffer,
+                    read_cancel,
+                    local,
+                    remote,
+                }),
+            );
+            Err(TakeStreamError::NotTcp)
+        }
+    }
+}

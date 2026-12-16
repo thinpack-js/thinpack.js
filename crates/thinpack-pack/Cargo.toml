@@ -6,12 +6,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-encode = ["dep:brotli"]
+encode = ["dep:brotli", "dep:rayon", "dep:same-file"]
 
 [dependencies]
 brotli = { version = "9", optional = true }
 brotli-decompressor = "6"
-same-file = "1"
+rayon = { workspace = true, optional = true }
+same-file = { version = "1", optional = true }
 thinpack-resolve.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

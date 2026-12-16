@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
-use std::error::Error;
+use std::io;
 use std::path::{Path, PathBuf};
 
+use anyhow::{Result, anyhow, bail};
 use thinpack_analyze::{
     Analysis, DirectoryExpansion, StaticDir, StaticDirPolicy, analyze_roots_with_directories,
 };
 use thinpack_caps::Module;
-
 use thinpack_resolve::{HostFs, Resolver, normalize};
+use walkdir::WalkDir;
 
 use crate::bundle::project_root;
 use crate::options::Options;
@@ -19,18 +20,13 @@ pub(crate) struct Analyzed {
     pub capabilities: Vec<&'static Module>,
 }
 
-pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed, Box<dyn Error>> {
+pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
     // `absolute` keeps `..` components; a manifest record built from them would
     // never match the runtime's normalized lookup, so the whole pipeline works
     // on lexically clean paths.
-    let entry = normalize(&std::path::absolute(
-        options.entry.as_ref().expect("entry checked"),
-    )?);
+    let entry = normalize(&std::path::absolute(&options.entry)?);
     let root = project_root(&entry)?;
     let allow_missing: BTreeSet<String> = options.allow_missing.iter().cloned().collect();
-    let mut conditions = options.conditions.clone();
-    conditions.sort_unstable();
-    conditions.dedup();
     let mut include_roots = options.include.clone();
     include_roots.extend(discover_babel_config_packages(&root));
     let included = expand_includes(&root, &include_roots)?;
@@ -38,9 +34,9 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed, B
     let mut analysis = analyze_roots_with_directories(
         &entry,
         &included,
-        &thinpack_resolve::HostFs,
+        &HostFs,
         &allow_missing,
-        &conditions,
+        &options.conditions,
         &directories,
     )?;
     if pack {
@@ -62,11 +58,10 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed, B
     }
     for warning in &analysis.warnings {
         if options.strict && warning.strict {
-            return Err(format!(
+            bail!(
                 "{}\n(--strict turns this warning into an error)",
                 warning.message
-            )
-            .into());
+            );
         }
         eprintln!("warning: {}", warning.message);
     }
@@ -178,7 +173,7 @@ impl StaticDirPolicy for ProjectDirectories<'_> {
         filter: &StaticDir,
         data: bool,
         modules: bool,
-    ) -> std::io::Result<DirectoryExpansion> {
+    ) -> io::Result<DirectoryExpansion> {
         let directory = normalize(directory);
         // The payload is rooted at the project, so a directory above it cannot
         // be reached from `/app`. Leave it to the host.
@@ -193,18 +188,10 @@ impl StaticDirPolicy for ProjectDirectories<'_> {
         let mut expansion = DirectoryExpansion::default();
         if data {
             let data_filter = filter.is_runtime_package().then_some(filter);
-            collect_files(
-                &directory,
-                &directory,
-                false,
-                data_filter,
-                false,
-                &mut expansion.data,
-            )?;
+            collect_files(&directory, false, data_filter, false, &mut expansion.data)?;
         }
         if modules {
             collect_files(
-                &directory,
                 &directory,
                 false,
                 Some(filter),
@@ -245,7 +232,7 @@ fn expandable_scan(root: &Path, directory: &Path) -> bool {
     inside_node_modules || !directory.join("package.json").is_file()
 }
 
-fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let root = normalize(root);
     let mut files = Vec::new();
     for include in includes {
@@ -258,24 +245,23 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>, Bo
         // A packed executable only sees the virtual `/app` tree, so an include
         // outside the project root would ship as unreachable weight.
         if !path.starts_with(&root) {
-            return Err(format!(
+            bail!(
                 "--include {} resolves to {}, outside the project root {}; \
                  copy the file into the project or pack it with --asset",
                 include.display(),
                 path.display(),
                 root.display()
-            )
-            .into());
+            );
         }
         let metadata = std::fs::metadata(&path).map_err(|error| {
-            format!(
+            anyhow!(
                 "{}: {error}\n--include paths are relative to the project root {}",
                 path.display(),
                 root.display()
             )
         })?;
         if metadata.is_dir() {
-            collect_files(&path, &path, true, None, false, &mut files)?;
+            collect_files(&path, true, None, false, &mut files)?;
         } else {
             files.push(path);
         }
@@ -291,44 +277,43 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>, Bo
 /// every accepted file is data. Package fallback scans also skip tests, docs,
 /// declarations, and source maps.
 fn collect_files(
-    root: &Path,
     directory: &Path,
     follow_links: bool,
     filter: Option<&StaticDir>,
     modules: bool,
     files: &mut Vec<PathBuf>,
-) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = if follow_links {
-            entry.metadata()?.file_type()
-        } else {
-            entry.file_type()?
-        };
-        if let Some(filter) = filter
-            && !filter.accepts_runtime_entry(root, &path, file_type.is_dir())
-        {
-            continue;
-        }
-        if file_type.is_dir() {
-            if entry.file_name() != ".git" && (follow_links || entry.file_name() != "node_modules")
-            {
-                collect_files(root, &path, follow_links, filter, modules, files)?;
+) -> io::Result<()> {
+    let walker = WalkDir::new(directory)
+        .follow_links(follow_links)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
             }
-        } else if file_type.is_file()
-            && (!modules || filter.is_none_or(|filter| filter.accepts(&path)))
+            let is_dir = entry.file_type().is_dir();
+            if let Some(filter) = filter
+                && !filter.accepts_runtime_entry(directory, entry.path(), is_dir)
+            {
+                return false;
+            }
+            if !is_dir {
+                return true;
+            }
+            let name = entry.file_name();
+            name != ".git" && (follow_links || name != "node_modules")
+        });
+    for entry in walker {
+        let entry = entry.map_err(io::Error::from)?;
+        if entry.file_type().is_file()
+            && (!modules || filter.is_none_or(|filter| filter.accepts(entry.path())))
         {
-            files.push(path);
+            files.push(entry.into_path());
         }
     }
     Ok(())
 }
 
-fn apply_overrides(
-    analysis: &Analysis,
-    options: &Options,
-) -> Result<Vec<&'static Module>, Box<dyn Error>> {
+fn apply_overrides(analysis: &Analysis, options: &Options) -> Result<Vec<&'static Module>> {
     let mut roots: Vec<String> = analysis
         .builtins
         .keys()
@@ -339,29 +324,29 @@ fn apply_overrides(
 
     for module_name in &options.with {
         if thinpack_caps::module(module_name).is_none() {
-            return Err(unknown_module(module_name).into());
+            return Err(unknown_module(module_name));
         }
         roots.push(module_name.clone());
     }
 
-    let capabilities = thinpack_caps::closure(&roots)?;
+    let capabilities = thinpack_caps::closure(&roots).map_err(anyhow::Error::msg)?;
     for name in &options.without {
         if thinpack_caps::module(name).is_none() {
-            return Err(unknown_module(name).into());
+            return Err(unknown_module(name));
         }
         if !capabilities.iter().any(|module| module.name == name) {
-            return Err(format!("module `{name}` is not part of this build").into());
+            bail!("module `{name}` is not part of this build");
         }
     }
     if options.without.is_empty() {
         Ok(capabilities)
     } else {
-        Ok(thinpack_caps::closure_excluding(&roots, &options.without)?)
+        thinpack_caps::closure_excluding(&roots, &options.without).map_err(anyhow::Error::msg)
     }
 }
 
-fn unknown_module(name: &str) -> String {
-    format!(
+fn unknown_module(name: &str) -> anyhow::Error {
+    anyhow!(
         "unknown module `{name}`\nRun `thinpack capabilities` to see the modules supported by this CLI."
     )
 }
@@ -402,5 +387,60 @@ pub(crate) fn print_capabilities(
                 required_by.join(", ")
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn collect_files_skips_git_and_conditionally_skips_node_modules() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            root.join("node_modules/pkg/index.js"),
+            "module.exports = 1;",
+        )
+        .unwrap();
+        fs::write(root.join("sub/data.txt"), "hello").unwrap();
+
+        let mut implicit = Vec::new();
+        collect_files(root, false, None, false, &mut implicit).unwrap();
+        assert_eq!(implicit, vec![root.join("sub/data.txt")]);
+
+        let mut explicit = Vec::new();
+        collect_files(root, true, None, false, &mut explicit).unwrap();
+        explicit.sort();
+        assert_eq!(
+            explicit,
+            vec![
+                root.join("node_modules/pkg/index.js"),
+                root.join("sub/data.txt"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_files_detects_cyclic_symlinks_without_stack_overflow() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let sub = root.join("sub");
+        fs::create_dir(&sub).unwrap();
+        symlink(root, sub.join("loop")).unwrap();
+
+        let mut files = Vec::new();
+        let error =
+            collect_files(root, true, None, false, &mut files).expect_err("loop must error");
+        assert!(error.to_string().contains("loop"), "{error}");
     }
 }

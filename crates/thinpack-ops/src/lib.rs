@@ -81,9 +81,10 @@ mod convert;
 mod error;
 mod serde_bridge;
 
-pub use buffer::{JsBuffer, ToJsBuffer};
+pub use buffer::JsBuffer;
 pub use convert::{
-    FromOpValue, IntoOpError, IntoOpValue, arg_value, bigint_to_op_value, from_op_bigint,
+    FromOpValue, FromOwnedOpValue, IntoOpError, IntoOpValue, arg_value, bigint_to_op_value,
+    from_op_bigint,
 };
 pub use error::{JsErrorBox, JsErrorClass};
 pub use serde;

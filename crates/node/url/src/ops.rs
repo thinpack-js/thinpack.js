@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use thinpack_ops::{OpDecl, op2};
 use url::{Host, Url};
 
@@ -14,7 +16,7 @@ fn op_url_parse(#[string] input: &str, #[string] base: &str) -> String {
     parse(input, base).map_or_default(|url| encode(&url))
 }
 
-#[op2(fast)]
+#[op2]
 fn op_url_can_parse(#[string] input: &str, #[string] base: &str) -> bool {
     parse(input, base).is_ok()
 }
@@ -86,49 +88,66 @@ fn op_url_domain_to_ascii(#[string] domain: &str) -> String {
 }
 
 fn encode(url: &Url) -> String {
+    let href = url.as_str();
+    let scheme = url.scheme();
+    let username = url.username();
+    let password = url.password().unwrap_or_default();
     let hostname = url.host_str().unwrap_or_default();
-    let port = url.port().map_or_default(|port| port.to_string());
-    let host = if port.is_empty() {
-        hostname.to_owned()
-    } else {
-        format!("{hostname}:{port}")
-    };
-    let protocol = format!("{}:", url.scheme());
-    let search = match url.query() {
-        Some(query) if !query.is_empty() => format!("?{query}"),
-        _ => String::new(),
-    };
-    let hash = match url.fragment() {
-        Some(fragment) if !fragment.is_empty() => format!("#{fragment}"),
-        _ => String::new(),
-    };
-    let origin = origin(url);
+    let port = url.port();
+    let path = url.path();
+    let query = url.query().filter(|query| !query.is_empty());
+    let fragment = url.fragment().filter(|fragment| !fragment.is_empty());
+    let origin = url.origin().ascii_serialization();
 
-    [
-        url.as_str(),
-        &protocol,
-        url.username(),
-        url.password().unwrap_or_default(),
-        &host,
-        hostname,
-        &port,
-        url.path(),
-        &search,
-        &hash,
-        &origin,
-    ]
-    .join("\0")
-}
+    // `u16` takes at most 5 ASCII digits; `host` adds `:<port>` (6) and `port` adds `<port>` (5).
+    let port_extra = if port.is_some() { 11 } else { 0 };
+    let capacity = href.len()
+        + scheme.len()
+        + 1
+        + username.len()
+        + password.len()
+        + hostname.len() * 2
+        + port_extra
+        + path.len()
+        + query.map_or(0, |query| query.len() + 1)
+        + fragment.map_or(0, |fragment| fragment.len() + 1)
+        + origin.len()
+        + 10;
 
-fn origin(url: &Url) -> String {
-    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss" | "ftp") {
-        return "null".to_owned();
+    let mut out = String::with_capacity(capacity);
+    out.push_str(href);
+    out.push('\0');
+    out.push_str(scheme);
+    out.push_str(":\0");
+    out.push_str(username);
+    out.push('\0');
+    out.push_str(password);
+    out.push('\0');
+    out.push_str(hostname);
+    if let Some(port) = port {
+        let _ = write!(out, ":{port}");
     }
-    let hostname = url.host_str().unwrap_or_default();
-    url.port().map_or_else(
-        || format!("{}://{hostname}", url.scheme()),
-        |port| format!("{}://{hostname}:{port}", url.scheme()),
-    )
+    out.push('\0');
+    out.push_str(hostname);
+    out.push('\0');
+    if let Some(port) = port {
+        let _ = write!(out, "{port}");
+    }
+    out.push('\0');
+    out.push_str(path);
+    out.push('\0');
+    if let Some(query) = query {
+        out.push('?');
+        out.push_str(query);
+    }
+    out.push('\0');
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out.push('\0');
+    out.push_str(&origin);
+    out
 }
 
 fn set_host(url: &mut Url, value: &str) {
@@ -157,5 +176,49 @@ fn set_port(url: &mut Url, value: &str) {
     let end = value.bytes().take_while(u8::is_ascii_digit).count();
     if let Ok(port) = value[..end].parse::<u16>() {
         let _ = url.set_port(Some(port));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use url::Url;
+
+    use super::encode;
+
+    #[test]
+    fn encodes_all_url_components() {
+        let url = Url::parse("https://user:pass@example.com:8443/a/b?k=1#frag").expect("valid url");
+        let encoded = encode(&url);
+        let parts: Vec<&str> = encoded.split('\0').collect();
+        assert_eq!(
+            parts,
+            [
+                "https://user:pass@example.com:8443/a/b?k=1#frag",
+                "https:",
+                "user",
+                "pass",
+                "example.com:8443",
+                "example.com",
+                "8443",
+                "/a/b",
+                "?k=1",
+                "#frag",
+                "https://example.com:8443",
+            ]
+        );
+    }
+
+    #[test]
+    fn blob_url_inherits_inner_origin() {
+        let url = Url::parse("blob:https://example.com:8443/550e8400-e29b-41d4-a716-446655440000")
+            .expect("valid blob url");
+        let encoded = encode(&url);
+        let parts: Vec<&str> = encoded.split('\0').collect();
+        assert_eq!(parts[10], "https://example.com:8443");
+
+        let file = Url::parse("file:///tmp/example.txt").expect("valid file url");
+        let file_encoded = encode(&file);
+        let file_parts: Vec<&str> = file_encoded.split('\0').collect();
+        assert_eq!(file_parts[10], "null");
     }
 }

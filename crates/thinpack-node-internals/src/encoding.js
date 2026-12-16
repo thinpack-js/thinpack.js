@@ -1,6 +1,4 @@
 (() => {
-  const { ArrayBufferPrototypeTransfer } = primordials;
-
   const unsupported = (encoding) => {
     const error = new RangeError(
       "The encoding label provided ('" + encoding + "') is invalid.",
@@ -21,16 +19,11 @@
   };
 
   const {
-    op_binding_is_utf8,
     op_binding_latin1_slice,
-    op_binding_utf8_length,
-    op_binding_utf8_slice,
-    op_binding_utf8_write,
+    op_binding_utf8_decode,
+    op_binding_utf8_encode,
     op_binding_utf8_write_into,
   } = globalThis.__thinpack.core.ops;
-
-  // Limit the temporary buffer for the single-pass UTF-8 write to 3 MiB.
-  const MAX_UTF8_ENCODE_UNITS = 1024 * 1024;
 
   const EMPTY_BYTES = new Uint8Array(0);
 
@@ -115,13 +108,13 @@
     for (let i = 0; i < length; i++) {
       const byte = bytes[i];
       if (byte >= 0x80 && byte <= 0x9f) {
-        if (i > start) out += op_binding_latin1_slice(bytes, start, i);
+        if (i > start) out += op_binding_latin1_slice(bytes.subarray(start, i));
         out += WINDOWS_1252_C1[byte - 0x80];
         start = i + 1;
       }
     }
-    if (start === 0) return op_binding_latin1_slice(bytes, 0, length);
-    if (start < length) out += op_binding_latin1_slice(bytes, start, length);
+    if (start === 0) return op_binding_latin1_slice(bytes);
+    if (start < length) out += op_binding_latin1_slice(bytes.subarray(start, length));
     return out;
   };
 
@@ -169,10 +162,13 @@
         if (this.encoding === "utf-8") {
           tail = stream ? utf8TailLength(bytes) : 0;
           const end = bytes.length - tail;
-          if (this.fatal && !op_binding_is_utf8(bytes.subarray(0, end))) {
-            throw invalidEncoding(this.encoding);
+          if (end === 0) {
+            out = "";
+          } else {
+            const slice = end === bytes.length ? bytes : bytes.subarray(0, end);
+            out = op_binding_utf8_decode(slice, this.fatal);
+            if (out === null) throw invalidEncoding(this.encoding);
           }
-          out = op_binding_utf8_slice(bytes, 0, end);
         } else if (this.encoding === "utf-16le") {
           tail = stream ? utf16TailLength(bytes) : 0;
           out = decodeUtf16le(bytes, bytes.length - tail, this.fatal);
@@ -201,19 +197,20 @@
 
     encode(input = "") {
       const text = String(input);
-      const capacity =
-        text.length <= MAX_UTF8_ENCODE_UNITS
-          ? text.length * 3
-          : op_binding_utf8_length(text);
-      const bytes = new Uint8Array(capacity);
-      const written = op_binding_utf8_write(bytes, 0, capacity, text);
-      return written === capacity
-        ? bytes
-        : new Uint8Array(ArrayBufferPrototypeTransfer(bytes.buffer, written));
+      return text.length === 0 ? new Uint8Array(0) : op_binding_utf8_encode(text);
     }
 
     encodeInto(source, destination) {
       const text = String(source);
+      if (destination instanceof Uint8Array) {
+        const maxBytes = Math.min(destination.byteLength, text.length * 3);
+        if (maxBytes === 0) return { read: 0, written: 0 };
+        const view = maxBytes === destination.byteLength
+          ? destination
+          : destination.subarray(0, maxBytes);
+        const [read, written] = op_binding_utf8_write_into(view, text);
+        return { read, written };
+      }
       const [read, written] = op_binding_utf8_write_into(destination, text);
       return { read, written };
     }

@@ -55,40 +55,100 @@
   const setInterval = (delay, value, options) => {
     const signal = validateSignal(options);
     if (signal !== undefined && signal.aborted) {
-      return rejection(signal);
+      let done = false;
+      return {
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+        next() {
+          if (done) return Promise.resolve({ value: undefined, done: true });
+          done = true;
+          return rejection(signal);
+        },
+        return() {
+          done = true;
+          return Promise.resolve({ value: undefined, done: true });
+        },
+      };
     }
 
-    const queue = [];
-    let waiter;
-    let waiterReject;
+    let pendingTicks = 0;
+    let waiters = [];
+    let waiterHead = 0;
+    let closed = false;
+
+    const takeWaiter = () => {
+      if (waiterHead >= waiters.length) return undefined;
+      const waiter = waiters[waiterHead];
+      waiters[waiterHead] = undefined;
+      waiterHead += 1;
+      if (waiterHead === waiters.length) {
+        waiters.length = 0;
+        waiterHead = 0;
+      } else if (waiterHead >= 64 && waiterHead * 2 >= waiters.length) {
+        waiters = waiters.slice(waiterHead);
+        waiterHead = 0;
+      }
+      return waiter;
+    };
+
+    const drainWaiters = (settle) => {
+      if (waiterHead >= waiters.length) return;
+      const pending = waiters;
+      const start = waiterHead;
+      waiters = [];
+      waiterHead = 0;
+      for (let i = start; i < pending.length; i += 1) {
+        settle(pending[i]);
+      }
+    };
+
     const timer = timers.setInterval(() => {
+      const waiter = takeWaiter();
       if (waiter !== undefined) {
-        const current = waiter;
-        waiter = undefined;
-        current({ value, done: false });
+        waiter.resolve({ value, done: false });
       } else {
-        queue.push(value);
+        pendingTicks += 1;
       }
     }, delay);
 
-    const iterator = {
+    const onAbort = () => {
+      timers.clearInterval(timer);
+      const error = new AbortError(undefined, { cause: signal.reason });
+      drainWaiters((waiter) => waiter.reject(error));
+    };
+
+    if (signal !== undefined) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    return {
       [Symbol.asyncIterator]() {
         return this;
       },
       next() {
-        if (queue.length > 0) {
-          return Promise.resolve({ value: queue.shift(), done: false });
+        if (pendingTicks > 0) {
+          pendingTicks -= 1;
+          return Promise.resolve({ value, done: false });
+        }
+        if (closed) {
+          return Promise.resolve({ value: undefined, done: true });
         }
         if (signal !== undefined && signal.aborted) {
-          return Promise.reject(new AbortError(undefined, { cause: signal.reason }));
+          return rejection(signal);
         }
         return new Promise((resolve, reject) => {
-          waiter = resolve;
-          waiterReject = reject;
+          waiters.push({ resolve, reject });
         });
       },
       return() {
-        timers.clearInterval(timer);
+        if (!closed) {
+          closed = true;
+          pendingTicks = 0;
+          timers.clearInterval(timer);
+          signal?.removeEventListener("abort", onAbort);
+          drainWaiters((waiter) => waiter.resolve({ value: undefined, done: true }));
+        }
         return Promise.resolve({ value: undefined, done: true });
       },
       ref() {
@@ -100,23 +160,6 @@
         return this;
       },
     };
-
-    if (signal !== undefined) {
-      signal.addEventListener(
-        "abort",
-        () => {
-          timers.clearInterval(timer);
-          if (waiterReject !== undefined) {
-            const reject = waiterReject;
-            waiterReject = undefined;
-            waiter = undefined;
-            reject(new AbortError(undefined, { cause: signal.reason }));
-          }
-        },
-        { once: true },
-      );
-    }
-    return iterator;
   };
 
   module.exports = { setTimeout, setImmediate, setInterval };

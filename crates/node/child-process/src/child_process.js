@@ -15,10 +15,32 @@
     if (detail === undefined) return error;
     const failure = new Error(detail);
     failure.code = code;
-    failure.errno = code === "ENOENT" ? -2 : undefined;
+    const errno = error.errno !== undefined ? Number(error.errno) : NaN;
+    failure.errno = Number.isInteger(errno) ? errno : undefined;
     failure.syscall = "spawn";
     failure.path = command;
     return failure;
+  };
+
+  const commandFailedError = (label, { code, status, stdout, stderr, suffix = "" }) => {
+    const error = new Error(`Command failed: ${label}${suffix}`);
+    if (code !== undefined) error.code = code;
+    if (status !== undefined) error.status = status;
+    error.stdout = stdout;
+    error.stderr = stderr;
+    return error;
+  };
+
+  const unwrapSync = (result, label) => {
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      throw commandFailedError(label, {
+        status: result.status,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      });
+    }
+    return result.stdout;
   };
 
   // `exec` runs the command through the platform shell; Windows resolves the shell the
@@ -141,7 +163,7 @@
         queueMicrotask(() => this.emit("error", spawnError(error, this.spawnfile)));
         return;
       }
-      const [id, pid, channel, fd] = spawned.split("\0").map(Number);
+      const [id, pid, channel, fd] = spawned;
       this._attach(id, pid, {
         stdin: streams[0] === "pipe",
         stdout: streams[1] === "pipe",
@@ -198,11 +220,16 @@
         callback?.(null, stdout, stderr);
         return;
       }
-      const error = new Error(`Command failed: ${file} ${args.join(" ")}\n${stderr}`);
-      error.code = code;
-      error.stdout = stdout;
-      error.stderr = stderr;
-      callback?.(error, stdout, stderr);
+      callback?.(
+        commandFailedError(`${file} ${args.join(" ")}`, {
+          code,
+          stdout,
+          stderr,
+          suffix: `\n${stderr}`,
+        }),
+        stdout,
+        stderr,
+      );
     });
     return child;
   };
@@ -231,19 +258,13 @@
     } catch (error) {
       return { error: spawnError(error, String(file)), status: null, signal: null, stdout: null, stderr: null };
     }
-    const buffer = Buffer.from(payload.buffer ?? payload, payload.byteOffset ?? 0, payload.byteLength);
-    // Header layout: status (i32), signal (i32), pid (u32), stdout length (u32),
-    // stderr length (u32), all little-endian; then the two outputs.
-    const status = buffer.readInt32LE(0);
-    const signal = signalName(buffer.readInt32LE(4));
-    const pid = buffer.readUInt32LE(8);
-    const stdoutLength = buffer.readUInt32LE(12);
-    const stderrLength = buffer.readUInt32LE(16);
+    const [status, signalCode, pid, stdoutBytes, stderrBytes] = payload;
+    const signal = signalName(signalCode);
     const stdout = streams[1] === "pipe"
-      ? Buffer.from(buffer.subarray(20, 20 + stdoutLength))
+      ? Buffer.from(stdoutBytes.buffer, stdoutBytes.byteOffset, stdoutBytes.byteLength)
       : null;
     const stderr = streams[2] === "pipe"
-      ? Buffer.from(buffer.subarray(20 + stdoutLength, 20 + stdoutLength + stderrLength))
+      ? Buffer.from(stderrBytes.buffer, stderrBytes.byteOffset, stderrBytes.byteLength)
       : null;
     const encoding = options.encoding;
     return {
@@ -274,30 +295,12 @@
       options = args ?? {};
       args = [];
     }
-    const result = runSync(String(file), args, options);
-    if (result.error) throw result.error;
-    if (result.status !== 0) {
-      const error = new Error(`Command failed: ${file} ${args.join(" ")}`);
-      error.status = result.status;
-      error.stdout = result.stdout;
-      error.stderr = result.stderr;
-      throw error;
-    }
-    return result.stdout;
+    return unwrapSync(runSync(String(file), args, options), `${file} ${args.join(" ")}`);
   };
 
   const execSync = (command, options = {}) => {
     const [file, ...flags] = shell();
-    const result = runSync(file, [...flags, String(command)], options);
-    if (result.error) throw result.error;
-    if (result.status !== 0) {
-      const error = new Error(`Command failed: ${command}`);
-      error.status = result.status;
-      error.stdout = result.stdout;
-      error.stderr = result.stderr;
-      throw error;
-    }
-    return result.stdout;
+    return unwrapSync(runSync(file, [...flags, String(command)], options), String(command));
   };
 
   module.exports = {

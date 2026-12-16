@@ -21,7 +21,7 @@ pub fn init() -> Extension {
         deps: &["thinpack_node_internals", "thinpack_node_stream"],
         ops: Cow::Borrowed(ops::OPS),
         op_state_fn: Some(Box::new(|state| {
-            state.put(std::sync::Arc::new(ops::NetState::default()));
+            state.put(std::rc::Rc::new(ops::NetState::default()));
         })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         ..Default::default()

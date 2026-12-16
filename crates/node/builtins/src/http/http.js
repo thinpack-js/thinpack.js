@@ -2,58 +2,9 @@
   const net = require("node:net");
   const { Readable, Writable } = require("node:stream");
   const { codes } = require("node:thinpack/internal/errors");
-  const { Parser, ParseError, REQUEST, RESPONSE } = require("node:thinpack/internal/llhttp");
+  const { Parser, ParseError, REQUEST, RESPONSE, decodeLatin1 } = require("node:thinpack/internal/llhttp");
 
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
-  const latin1Slice = Buffer.prototype.latin1Slice;
-
-  // Header names and values are usually short latin1 tokens. Building those with
-  // String.fromCharCode avoids Buffer.prototype.toString argument validation;
-  // longer values use the buffer binding's latin1Slice.
-  const fromCharCode = String.fromCharCode;
-  const decodeLatin1 = (bytes, start, end) => {
-    const length = end - start;
-    switch (length) {
-      case 0: return "";
-      case 1: return fromCharCode(bytes[start]);
-      case 2: return fromCharCode(
-        bytes[start], bytes[start + 1],
-      );
-      case 3: return fromCharCode(
-        bytes[start], bytes[start + 1], bytes[start + 2],
-      );
-      case 4: return fromCharCode(
-        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
-      );
-      case 5: return fromCharCode(
-        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
-        bytes[start + 4],
-      );
-      case 6: return fromCharCode(
-        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
-        bytes[start + 4], bytes[start + 5],
-      );
-      case 7: return fromCharCode(
-        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
-        bytes[start + 4], bytes[start + 5], bytes[start + 6],
-      );
-      case 8: return fromCharCode(
-        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
-        bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7],
-      );
-      case 9: return fromCharCode(
-        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
-        bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7],
-        bytes[start + 8],
-      );
-      case 10: return fromCharCode(
-        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
-        bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7],
-        bytes[start + 8], bytes[start + 9],
-      );
-      default: return latin1Slice.call(bytes, start, end);
-    }
-  };
 
   let dateSecond;
   let dateLine;

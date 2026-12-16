@@ -1,4 +1,3 @@
-use std::fmt;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -234,42 +233,32 @@ pub trait EngineBackend {
 }
 
 /// Runtime-core operation failure or backend error.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CoreError<E> {
     /// An op with this name is already registered.
+    #[error("op `{0}` is already registered")]
     DuplicateOp(&'static str),
     /// No op is registered for this id.
+    #[error("op {} is not registered", .0.0)]
     UnknownOp(OpId),
     /// No pending promise exists for this id.
+    #[error("promise {} is not pending", .0.0)]
     UnknownPromise(PromiseId),
     /// No module is registered for this id.
+    #[error("module {} is not registered", .0.0)]
     UnknownModule(ModuleId),
     /// No module is registered under this specifier.
+    #[error("module `{0}` is not registered")]
     UnknownModuleSpecifier(String),
     /// A module is already registered under this specifier with different source.
+    #[error("module `{0}` is already registered with a different source")]
     ConflictingModuleSource(String),
     /// An embedded extension source could not be decoded.
-    Source(SourceError),
+    #[error("cannot load extension source: {0}")]
+    Source(#[source] SourceError),
     /// The engine backend returned an error.
-    Backend(E),
-}
-
-impl<E: fmt::Display> fmt::Display for CoreError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateOp(name) => write!(f, "op `{name}` is already registered"),
-            Self::UnknownOp(id) => write!(f, "op {} is not registered", id.0),
-            Self::UnknownPromise(id) => write!(f, "promise {} is not pending", id.0),
-            Self::UnknownModule(id) => write!(f, "module {} is not registered", id.0),
-            Self::UnknownModuleSpecifier(s) => write!(f, "module `{s}` is not registered"),
-            Self::ConflictingModuleSource(s) => write!(
-                f,
-                "module `{s}` is already registered with a different source"
-            ),
-            Self::Source(error) => write!(f, "cannot load extension source: {error}"),
-            Self::Backend(error) => write!(f, "engine backend error: {error}"),
-        }
-    }
+    #[error("engine backend error: {0}")]
+    Backend(#[source] E),
 }
 
 impl<E: EngineError> CoreError<E> {
@@ -278,16 +267,6 @@ impl<E: EngineError> CoreError<E> {
     pub fn exception(&self) -> Option<&ExceptionInfo> {
         match self {
             Self::Backend(error) => error.exception(),
-            _ => None,
-        }
-    }
-}
-
-impl<E: EngineError> std::error::Error for CoreError<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Source(error) => Some(error),
-            Self::Backend(error) => Some(error),
             _ => None,
         }
     }

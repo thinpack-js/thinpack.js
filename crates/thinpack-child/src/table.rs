@@ -1,7 +1,7 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rustc_hash::FxHashMap;
 use thinpack_engine::OpState;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -33,7 +33,7 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub(crate) struct ChildTable(Mutex<HashMap<u32, Arc<Entry>>>);
+pub(crate) struct ChildTable(Mutex<FxHashMap<u32, Arc<Entry>>>);
 
 pub(crate) fn children(state: &OpState) -> &Arc<ChildTable> {
     state.borrow::<Arc<ChildTable>>()
@@ -82,25 +82,24 @@ pub(crate) async fn read(
     table: &ChildTable,
     id: u32,
     stream: Stream,
-) -> Result<Box<[u8]>, ChildError> {
+) -> Result<Vec<u8>, ChildError> {
     let entry = entry_of(table, id)?;
-    let mut buffer = vec![0u8; PIPE_CHUNK];
-    let count = match stream {
+    let mut buffer = Vec::with_capacity(PIPE_CHUNK);
+    match stream {
         Stream::Stdout => read_pipe(&entry.stdout, &mut buffer).await?,
         Stream::Stderr => read_pipe(&entry.stderr, &mut buffer).await?,
-    };
+    }
     reap_if_drained(table, id, &entry);
-    buffer.truncate(count);
-    Ok(buffer.into_boxed_slice())
+    Ok(buffer)
 }
 
 async fn read_pipe<T: AsyncRead + Unpin>(
     pipe: &AsyncMutex<Option<T>>,
-    buffer: &mut [u8],
-) -> Result<usize, ChildError> {
+    buffer: &mut Vec<u8>,
+) -> Result<(), ChildError> {
     let mut guard = pipe.lock().await;
     let result = match guard.as_mut() {
-        Some(pipe) => pipe.read(buffer).await,
+        Some(pipe) => pipe.read_buf(buffer).await,
         None => Ok(0),
     };
     // EOF and a failed read both mean the pipe can never produce more data, so dropping it
@@ -108,7 +107,9 @@ async fn read_pipe<T: AsyncRead + Unpin>(
     if matches!(result, Ok(0) | Err(_)) {
         guard.take();
     }
-    result.map_err(|error| ChildError::io("EIO", error))
+    result
+        .map(|_| ())
+        .map_err(|error| ChildError::io("EIO", error))
 }
 
 /// Writes data to the child's stdin.
@@ -159,22 +160,13 @@ pub(crate) async fn wait(table: &ChildTable, id: u32) -> Result<Exited, ChildErr
     Ok(Exited::new(status))
 }
 
-/// The pid the child was spawned with, which stays valid after it exits.
-///
-/// # Errors
-///
-/// Returns `ESRCH` once the entry is reaped.
-pub fn pid(state: &OpState, id: u32) -> Result<u32, ChildError> {
-    Ok(entry_of(children(state), id)?.pid)
-}
-
 /// Signals the child.
 ///
 /// # Errors
 ///
 /// Returns `ESRCH` once the process is gone, `EPERM` when the signal is not permitted, and
 /// `EIO` for any other OS failure.
-pub fn kill(state: &OpState, id: u32, signal: i32) -> Result<(), ChildError> {
+pub(crate) fn kill(state: &OpState, id: u32, signal: i32) -> Result<(), ChildError> {
     kill_in_table(children(state), id, signal)
 }
 
@@ -186,7 +178,7 @@ pub(crate) fn kill_in_table(table: &ChildTable, id: u32, signal: i32) -> Result<
     if entry.exited.load(Ordering::Acquire) {
         return Err(ChildError::new("ESRCH", "the process has exited"));
     }
-    terminate(entry.pid, signal)
+    thinpack_core::kill_process(entry.pid.cast_signed(), signal).map_err(ChildError::signal)
 }
 
 /// Removes the table entry once `wait` has reaped the child and both output pipes are
@@ -210,47 +202,4 @@ fn reap_if_drained(table: &ChildTable, id: u32, entry: &Entry) {
         return;
     }
     table.0.lock().expect("child table").remove(&id);
-}
-
-#[cfg(unix)]
-fn terminate(pid: u32, signal: i32) -> Result<(), ChildError> {
-    // A kernel never hands out a pid above the `pid_t` maximum, so the value the child
-    // reported does round-trip.
-    let pid = pid as libc::pid_t;
-    // SAFETY: `kill(2)` takes plain integers; a wrong pid or signal is reported through the
-    // return value instead of being undefined behaviour.
-    if unsafe { libc::kill(pid, signal) } == -1 {
-        return Err(ChildError::signal(std::io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn terminate(pid: u32, signal: i32) -> Result<(), ChildError> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
-    };
-
-    let access = if signal == 0 {
-        PROCESS_QUERY_LIMITED_INFORMATION
-    } else {
-        PROCESS_TERMINATE
-    };
-    // SAFETY: plain Win32 call; the returned handle is closed before returning.
-    let process = unsafe { OpenProcess(access, 0, pid) };
-    if process.is_null() {
-        return Err(ChildError::signal(std::io::Error::last_os_error()));
-    }
-    let result = if signal == 0 {
-        Ok(())
-    // SAFETY: `process` is the handle opened above.
-    } else if unsafe { TerminateProcess(process, 1) } == 0 {
-        Err(ChildError::signal(std::io::Error::last_os_error()))
-    } else {
-        Ok(())
-    };
-    // SAFETY: `process` is a valid handle opened by `OpenProcess`.
-    unsafe { CloseHandle(process) };
-    result
 }

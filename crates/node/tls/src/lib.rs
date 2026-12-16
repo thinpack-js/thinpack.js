@@ -1,6 +1,6 @@
 mod ops;
 
-pub use ops::{AsyncReadWrite, ServerAcceptor, TakeError, take_connection};
+pub use ops::{ServerAcceptor, TakeError, TlsStream, take_connection};
 
 use std::borrow::Cow;
 
@@ -22,7 +22,7 @@ pub fn init() -> Extension {
         ],
         ops: Cow::Borrowed(ops::OPS),
         op_state_fn: Some(Box::new(|state| {
-            state.put(std::sync::Arc::new(ops::TlsState::default()));
+            state.put(std::rc::Rc::new(ops::TlsState::default()));
         })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         ..Default::default()

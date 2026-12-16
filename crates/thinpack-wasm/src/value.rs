@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 use crate::engine::StoreInner;
@@ -78,10 +78,10 @@ impl ExternRef {
     #[must_use]
     pub fn new(host_info: *mut c_void) -> Self {
         let host_ref = Box::new(HostExternRef {
-            store: std::ptr::null_mut(),
+            store: ptr::null_mut(),
             kind: WASM_REF_FOREIGN,
             host_info,
-            finalizer: std::ptr::null_mut(),
+            finalizer: ptr::null_mut(),
         });
         let raw = NonNull::from(host_ref.as_ref());
         let owned = Box::into_raw(host_ref);
@@ -149,8 +149,14 @@ impl FuncRef {
     }
 
     pub(crate) fn into_raw(self) -> *mut RawRef {
-        let this = ManuallyDrop::new(self);
-        this.raw
+        let mut this = ManuallyDrop::new(self);
+        let raw = this.raw;
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `FuncRef::drop` will
+        // not run and `this.store` will never be read or dropped again.
+        // Dropping `this.store` releases our `Rc<StoreInner>` reference while
+        // transferring ownership of `raw` to the caller.
+        unsafe { ptr::drop_in_place(&raw mut this.store) };
+        raw
     }
 
     pub(crate) fn try_clone(&self) -> Result<Self, Error> {
@@ -165,6 +171,10 @@ impl FuncRef {
 
     pub(crate) fn store(&self) -> Rc<StoreInner> {
         Rc::clone(&self.store)
+    }
+
+    pub(crate) const fn store_ref(&self) -> &Rc<StoreInner> {
+        &self.store
     }
 }
 

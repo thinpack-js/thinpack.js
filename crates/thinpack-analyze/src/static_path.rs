@@ -1,7 +1,7 @@
 //! Evaluation of filesystem paths built from `__dirname` or a module URL.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -10,8 +10,11 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{Semantic, SymbolId};
 use oxc_span::GetSpan;
-use thinpack_resolve::{FileSystem, Resolver, normalize};
+use rustc_hash::{FxHashMap, FxHashSet};
+use thinpack_resolve::{Conditions, FileSystem, Resolver, normalize};
 
+use crate::cache::{ModuleCache, ScratchAllocator};
+use crate::path_util::{self, PathValue};
 use crate::require;
 
 /// Resources available while evaluating a static path expression. `EMPTY`
@@ -21,6 +24,9 @@ pub(crate) struct PathContext<'a> {
     pub(crate) resolver: Option<&'a Resolver<'a>>,
     pub(crate) fs: Option<&'a dyn FileSystem>,
     pub(crate) module: Option<&'a Path>,
+    pub(crate) modules: Option<&'a ModuleCache>,
+    pub(crate) scratch: Option<&'a ScratchAllocator>,
+    pub(crate) custom_conditions: &'a [String],
 }
 
 impl PathContext<'_> {
@@ -28,6 +34,9 @@ impl PathContext<'_> {
         resolver: None,
         fs: None,
         module: None,
+        modules: None,
+        scratch: None,
+        custom_conditions: &[],
     };
 }
 
@@ -45,11 +54,12 @@ pub(crate) fn evaluate<'a>(
     importer_url_stable: bool,
     context: PathContext<'_>,
 ) -> Option<PathBuf> {
-    evaluate_with_bindings(
+    evaluate_with_options(
         expression,
         base,
         semantic,
-        &BTreeMap::new(),
+        None,
+        None,
         importer_url_stable,
         context,
     )
@@ -58,7 +68,7 @@ pub(crate) fn evaluate<'a>(
 /// [`evaluate`] with one static member read replaced by `value`. The analyzer
 /// cannot prove the receiver of `options.BANNER`, but a literal property value
 /// collected from this module or a directly required module can stand in for it.
-pub(super) fn evaluate_with_member<'a>(
+pub(crate) fn evaluate_with_member<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
@@ -66,11 +76,11 @@ pub(super) fn evaluate_with_member<'a>(
     value: &str,
     context: PathContext<'_>,
 ) -> Option<PathBuf> {
-    evaluate_with_bindings_member(
+    evaluate_with_options(
         expression,
         base,
         semantic,
-        &BTreeMap::new(),
+        None,
         Some(Member { property, value }),
         false,
         context,
@@ -84,40 +94,36 @@ pub(crate) fn evaluate_with_bindings<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
-    bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
+    bindings: &FxHashMap<SymbolId, &'a Expression<'a>>,
     importer_url_stable: bool,
     context: PathContext<'_>,
 ) -> Option<PathBuf> {
-    evaluate_with_bindings_member(
+    evaluate_with_options(
         expression,
         base,
         semantic,
-        bindings,
+        Some(bindings),
         None,
         importer_url_stable,
         context,
     )
 }
 
-fn evaluate_with_bindings_member<'a>(
+fn evaluate_with_options<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
-    bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
+    bindings: Option<&FxHashMap<SymbolId, &'a Expression<'a>>>,
     member: Option<Member<'_>>,
     importer_url_stable: bool,
     context: PathContext<'_>,
 ) -> Option<PathBuf> {
-    let value = path_value(
-        expression,
-        base,
-        semantic,
+    let mut eval = PathEval {
         bindings,
-        &mut BTreeSet::new(),
         member,
-        importer_url_stable,
-        context,
-    )?;
+        ..PathEval::new(base, semantic, context)
+    };
+    let value = eval.path_value(expression, importer_url_stable)?;
     Some(if value.path.is_absolute() {
         normalize(&value.path)
     } else {
@@ -129,22 +135,13 @@ fn evaluate_with_bindings_member<'a>(
 /// the process working directory. Unlike [`evaluate`], a relative
 /// `path.resolve(...)` is rejected: Node would resolve it against `cwd`, which
 /// packing does not know.
-pub(super) fn evaluate_rooted<'a>(
+pub(crate) fn evaluate_rooted<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     context: PathContext<'_>,
 ) -> Option<PathBuf> {
-    let value = path_value(
-        expression,
-        base,
-        semantic,
-        &BTreeMap::new(),
-        &mut BTreeSet::new(),
-        None,
-        false,
-        context,
-    )?;
+    let value = PathEval::new(base, semantic, context).path_value(expression, false)?;
     (value.rooted && value.path.has_root()).then(|| normalize(&value.path))
 }
 
@@ -160,7 +157,7 @@ pub(super) fn evaluate_rooted<'a>(
 ///
 /// The module's own directory and its ancestors are rejected: a computed load
 /// there would sweep every sibling instead of a shipped candidate directory.
-pub(super) fn module_directory<'a>(
+pub(crate) fn module_directory<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
@@ -203,24 +200,13 @@ pub(super) fn module_directory<'a>(
     }
     // Only a final computed segment can select from a fixed directory.
     let (last, prefix) = call.arguments.split_last()?;
-    let value = |expression| {
-        path_value(
-            expression,
-            base,
-            semantic,
-            &BTreeMap::new(),
-            &mut BTreeSet::new(),
-            None,
-            false,
-            PathContext::EMPTY,
-        )
-    };
+    let mut eval = PathEval::new(base, semantic, PathContext::EMPTY);
     let arguments = prefix
         .iter()
-        .map(|argument| value(argument.as_expression()?))
+        .map(|argument| eval.path_value(argument.as_expression()?, false))
         .collect::<Option<Vec<_>>>()?;
     let dynamic = last.as_expression()?;
-    if value(dynamic).is_some() {
+    if eval.path_value(dynamic, false).is_some() {
         return None;
     }
     if !arguments
@@ -230,9 +216,9 @@ pub(super) fn module_directory<'a>(
         return None;
     }
     let path = if callee == "join" {
-        join(&arguments)
+        path_util::join(&arguments)
     } else {
-        resolve(&arguments, base)
+        path_util::resolve(&arguments, base)
     };
     if path.path == base || base.starts_with(&path.path) {
         return None;
@@ -257,34 +243,15 @@ fn binary_directory<'a>(
     if binary.operator != BinaryOperator::Addition {
         return None;
     }
-    if path_value(
-        &binary.right,
-        base,
-        semantic,
-        &BTreeMap::new(),
-        &mut BTreeSet::new(),
-        None,
-        false,
-        PathContext::EMPTY,
-    )
-    .is_some()
-    {
+    let mut eval = PathEval::new(base, semantic, PathContext::EMPTY);
+    if eval.path_value(&binary.right, false).is_some() {
         // The appended literal is a suffix on the computed segment, so only an
         // extension keeps it inside the directory; `'/index.js'` names a path
         // below it, and a non-extension suffix cannot be a candidate filter.
         let (directory, _) = module_directory(&binary.left, base, semantic)?;
         return Some((directory, Some(extension(expression)?)));
     }
-    let value = path_value(
-        &binary.left,
-        base,
-        semantic,
-        &BTreeMap::new(),
-        &mut BTreeSet::new(),
-        None,
-        false,
-        PathContext::EMPTY,
-    )?;
+    let value = eval.path_value(&binary.left, false)?;
     if !value.rooted && !value.path.starts_with(".") {
         return None;
     }
@@ -358,133 +325,163 @@ fn extension<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
     .then_some(extension)
 }
 
-/// The path an expression evaluates to, before a relative result is anchored,
-/// and whether its first segment is rooted away from the working directory.
-struct Value {
-    path: PathBuf,
-    rooted: bool,
-}
-
 #[derive(Clone, Copy)]
 struct Member<'a> {
     property: &'a str,
     value: &'a str,
 }
 
-/// The path an expression evaluates to, before a relative result is anchored.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "path evaluation threads the AST, bindings and resolver context"
-)]
-fn path_value<'a>(
-    expression: &'a Expression<'a>,
-    base: &Path,
-    semantic: &Semantic<'a>,
-    bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
-    resolving: &mut BTreeSet<SymbolId>,
-    member: Option<Member<'_>>,
-    importer_url_stable: bool,
-    context: PathContext<'_>,
-) -> Option<Value> {
-    match expression.without_parentheses() {
-        Expression::Identifier(identifier) if identifier.name == "__dirname" => Some(Value {
-            path: base.to_path_buf(),
-            rooted: true,
-        }),
-        // `const dir = __dirname + '/plugins'` is as predictable as the inline
-        // expression, so follow a binding that is never reassigned.
-        Expression::Identifier(identifier) => {
-            let symbol = require::referenced_symbol(identifier, semantic.scoping())?;
-            if let Some(bound) = bindings.get(&symbol) {
-                return path_value(
-                    bound,
-                    base,
-                    semantic,
-                    bindings,
-                    resolving,
-                    member,
-                    importer_url_stable,
-                    context,
-                );
-            }
-            if !resolving.insert(symbol) {
-                return None;
-            }
-            let value = require::initializer(symbol, semantic).and_then(|init| {
-                path_value(
-                    init,
-                    base,
-                    semantic,
-                    bindings,
-                    resolving,
-                    member,
-                    importer_url_stable,
-                    context,
-                )
-            });
-            resolving.remove(&symbol);
-            value
-        }
-        Expression::StringLiteral(literal) => literal.value.as_str().map(|value| {
-            let path = PathBuf::from(value);
-            let rooted = path.has_root();
-            Value { path, rooted }
-        }),
-        Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
-            // String concatenation, so an absolute right operand never resets.
-            let left = path_value(
-                &binary.left,
-                base,
-                semantic,
-                bindings,
-                resolving,
-                member,
-                false,
-                context,
-            )?;
-            let right = path_value(
-                &binary.right,
-                base,
-                semantic,
-                bindings,
-                resolving,
-                member,
-                false,
-                context,
-            )?;
-            let rooted = left.rooted || (left.path.as_os_str().is_empty() && right.rooted);
-            let mut value = left.path.into_os_string();
-            value.push(right.path);
-            Some(Value {
-                path: PathBuf::from(value),
-                rooted,
-            })
-        }
-        Expression::StaticMemberExpression(member_expression) => {
-            let value = require::static_string(expression, semantic).or_else(|| {
-                let member = member?;
-                (member_expression.property.name == member.property)
-                    .then(|| member.value.to_owned())
-            })?;
-            let path = PathBuf::from(value);
-            let rooted = path.has_root();
-            Some(Value { path, rooted })
-        }
-        Expression::NewExpression(expression) => {
-            url_path(expression, base, semantic, importer_url_stable)
-                .map(|path| Value { path, rooted: true })
-        }
-        Expression::CallExpression(call) => call_value(
-            call,
+struct PathEval<'a, 's> {
+    base: &'s Path,
+    semantic: &'s Semantic<'a>,
+    bindings: Option<&'s FxHashMap<SymbolId, &'a Expression<'a>>>,
+    resolving: FxHashSet<SymbolId>,
+    member: Option<Member<'s>>,
+    context: PathContext<'s>,
+}
+
+impl<'a, 's> PathEval<'a, 's> {
+    fn new(base: &'s Path, semantic: &'s Semantic<'a>, context: PathContext<'s>) -> Self {
+        Self {
             base,
             semantic,
-            bindings,
-            resolving,
-            member,
-            importer_url_stable,
+            bindings: None,
+            resolving: FxHashSet::default(),
+            member: None,
             context,
-        ),
-        _ => None,
+        }
+    }
+
+    /// The path an expression evaluates to, before a relative result is anchored.
+    fn path_value(
+        &mut self,
+        expression: &Expression<'a>,
+        importer_url_stable: bool,
+    ) -> Option<PathValue> {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) if identifier.name == "__dirname" => {
+                Some(PathValue {
+                    path: self.base.to_path_buf(),
+                    rooted: true,
+                })
+            }
+            // `const dir = __dirname + '/plugins'` is as predictable as the inline
+            // expression, so follow a binding that is never reassigned.
+            Expression::Identifier(identifier) => {
+                let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
+                if let Some(bound) = self.bindings.and_then(|bindings| bindings.get(&symbol)) {
+                    return self.path_value(bound, importer_url_stable);
+                }
+                if !self.resolving.insert(symbol) {
+                    return None;
+                }
+                let value = require::initializer(symbol, self.semantic)
+                    .and_then(|init| self.path_value(init, importer_url_stable));
+                self.resolving.remove(&symbol);
+                value
+            }
+            Expression::StringLiteral(literal) => literal.value.as_str().map(PathValue::from_str),
+            Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+                // String concatenation, so an absolute right operand never resets.
+                let left = self.path_value(&binary.left, false)?;
+                let right = self.path_value(&binary.right, false)?;
+                let rooted = left.rooted || (left.path.as_os_str().is_empty() && right.rooted);
+                let mut value = left.path.into_os_string();
+                value.push(right.path);
+                Some(PathValue {
+                    path: PathBuf::from(value),
+                    rooted,
+                })
+            }
+            Expression::StaticMemberExpression(member_expression) => {
+                let value = require::static_string(expression, self.semantic).or_else(|| {
+                    let member = self.member?;
+                    (member_expression.property.name == member.property)
+                        .then(|| member.value.to_owned())
+                })?;
+                Some(PathValue::from_str(&value))
+            }
+            Expression::NewExpression(expression) => {
+                url_path(expression, self.base, self.semantic, importer_url_stable)
+                    .map(|path| PathValue { path, rooted: true })
+            }
+            Expression::CallExpression(call) => self.call_value(call, importer_url_stable),
+            _ => None,
+        }
+    }
+
+    fn call_value(
+        &mut self,
+        call: &CallExpression<'a>,
+        importer_url_stable: bool,
+    ) -> Option<PathValue> {
+        let callee_expression = call.callee.without_parentheses();
+        let callee = match callee_expression {
+            Expression::Identifier(identifier) => identifier.name.as_str(),
+            Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+            _ => return None,
+        };
+        if let Expression::StaticMemberExpression(member) = callee_expression
+            && member.property.name == "resolve"
+            && require::is_runtime_require(&member.object, self.semantic)
+        {
+            let resolver = self.context.resolver?;
+            let argument = call.arguments.first()?.as_expression()?;
+            let specifier = require::static_string(argument, self.semantic)?;
+            let importer = self.base.join("__thinpack_resolve__.js");
+            let conditions = Conditions::with_custom(false, self.context.custom_conditions);
+            let path = resolver
+                .resolve_path_with_conditions(&specifier, &importer, conditions)
+                .ok()?;
+            return Some(PathValue { path, rooted: true });
+        }
+        if callee == "dirname" {
+            if call.arguments.len() != 1 {
+                return None;
+            }
+            let argument = call.arguments.first()?.as_expression()?;
+            let value = self.path_value(argument, false)?;
+            let path = value.path.parent()?.to_path_buf();
+            return Some(PathValue {
+                path,
+                rooted: value.rooted,
+            });
+        }
+        if callee != "join" && callee != "resolve" {
+            if let Some(module) = self.context.module
+                && let Some(path) =
+                    crate::path_calls::imported_call(module, self.semantic, self.context, call)
+            {
+                return Some(PathValue { path, rooted: true });
+            }
+            return None;
+        }
+        let arguments = call
+            .arguments
+            .iter()
+            .map(|argument| {
+                let expression = argument.as_expression()?.without_parentheses();
+                if is_import_meta_dirname(expression) {
+                    return (importer_url_stable
+                        && require::named_import(
+                            &call.callee,
+                            self.semantic,
+                            callee,
+                            &["node:path", "path"],
+                        ))
+                    .then(|| PathValue {
+                        path: self.base.to_path_buf(),
+                        rooted: true,
+                    });
+                }
+                self.path_value(expression, false)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(if callee == "join" {
+            path_util::join(&arguments)
+        } else {
+            path_util::resolve(&arguments, self.base)
+        })
     }
 }
 
@@ -493,7 +490,7 @@ fn path_value<'a>(
 /// The constructor has to be the unmodified global or the immutable named import
 /// from `url`, and this module's URL has to stay its own.
 fn url_path<'a>(
-    expression: &'a NewExpression<'a>,
+    expression: &NewExpression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     importer_url_stable: bool,
@@ -545,7 +542,7 @@ pub(crate) fn evaluate_module_url<'a>(
         return None;
     };
     let argument = argument.as_expression()?;
-    let text = module_url_string(argument, module, semantic, &mut BTreeSet::new())?;
+    let text = module_url_string(argument, module, semantic, &mut FxHashSet::default())?;
     let path = PathBuf::from(text);
     path.has_root().then(|| normalize(&path))
 }
@@ -554,7 +551,7 @@ fn module_url_string<'a>(
     expression: &'a Expression<'a>,
     module: &Path,
     semantic: &Semantic<'a>,
-    visiting: &mut BTreeSet<SymbolId>,
+    visiting: &mut FxHashSet<SymbolId>,
 ) -> Option<String> {
     match expression.without_parentheses() {
         Expression::StringLiteral(literal) => Some(literal.value.as_str()?.to_owned()),
@@ -603,8 +600,7 @@ fn module_url_string<'a>(
                     .map(|parent| parent.to_string_lossy().into_owned()),
                 "extname" => Some(
                     path.extension()
-                        .map(|extension| format!(".{}", extension.to_string_lossy()))
-                        .unwrap_or_default(),
+                        .map_or_default(|extension| format!(".{}", extension.to_string_lossy())),
                 ),
                 _ => None,
             }
@@ -642,156 +638,23 @@ fn is_import_meta_dirname(expression: &Expression<'_>) -> bool {
         if member.property.name == "dirname" && matches!(member.object, Expression::ImportMeta(_)))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "path evaluation threads the AST, bindings and resolver context"
-)]
-fn call_value<'a>(
-    call: &'a CallExpression<'a>,
-    base: &Path,
-    semantic: &Semantic<'a>,
-    bindings: &BTreeMap<SymbolId, &'a Expression<'a>>,
-    resolving: &mut BTreeSet<SymbolId>,
-    member: Option<Member<'_>>,
-    importer_url_stable: bool,
-    context: PathContext<'_>,
-) -> Option<Value> {
-    let callee_expression = call.callee.without_parentheses();
-    let callee = match callee_expression {
-        Expression::Identifier(identifier) => identifier.name.as_str(),
-        Expression::StaticMemberExpression(member) => member.property.name.as_str(),
-        _ => return None,
-    };
-    if let Expression::StaticMemberExpression(member) = callee_expression
-        && member.property.name == "resolve"
-        && require::is_runtime_require(&member.object, semantic)
-    {
-        let resolver = context.resolver?;
-        let argument = call.arguments.first()?.as_expression()?;
-        let specifier = require::static_string(argument, semantic)?;
-        let importer = base.join("__thinpack_resolve__.js");
-        let path = resolver.resolve_path(&specifier, &importer).ok()?;
-        return Some(Value { path, rooted: true });
-    }
-    if callee == "dirname" {
-        if call.arguments.len() != 1 {
-            return None;
-        }
-        let argument = call.arguments.first()?.as_expression()?;
-        let value = path_value(
-            argument, base, semantic, bindings, resolving, member, false, context,
-        )?;
-        let path = value.path.parent()?.to_path_buf();
-        return Some(Value {
-            path,
-            rooted: value.rooted,
-        });
-    }
-    if callee != "join" && callee != "resolve" {
-        if let (Some(fs), Some(resolver), Some(module)) =
-            (context.fs, context.resolver, context.module)
-            && let Some(path) =
-                crate::path_calls::imported_call(module, semantic, fs, resolver, call)
-        {
-            return Some(Value { path, rooted: true });
-        }
-        return None;
-    }
-    let arguments = call
-        .arguments
-        .iter()
-        .map(|argument| {
-            let expression = argument.as_expression()?.without_parentheses();
-            if is_import_meta_dirname(expression) {
-                return (importer_url_stable
-                    && require::named_import(
-                        &call.callee,
-                        semantic,
-                        callee,
-                        &["node:path", "path"],
-                    ))
-                .then(|| Value {
-                    path: base.to_path_buf(),
-                    rooted: true,
-                });
-            }
-            path_value(
-                expression, base, semantic, bindings, resolving, member, false, context,
-            )
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(if callee == "join" {
-        join(&arguments)
-    } else {
-        resolve(&arguments, base)
-    })
-}
-
-/// `path.join`: concatenate the arguments, then normalize. A leading separator on a
-/// later argument does not reset the path, so `join(__dirname, "/asset")` stays
-/// inside `__dirname`.
-fn join(arguments: &[Value]) -> Value {
-    let mut joined = PathBuf::new();
-    let mut rooted = false;
-    let mut started = false;
-    for argument in arguments
-        .iter()
-        .filter(|argument| !argument.path.as_os_str().is_empty())
-    {
-        if !started {
-            rooted = argument.rooted;
-        }
-        for component in argument.path.components() {
-            if started && matches!(component, Component::Prefix(_) | Component::RootDir) {
-                continue;
-            }
-            joined.push(component.as_os_str());
-        }
-        started = true;
-    }
-    Value {
-        path: normalize(&joined),
-        rooted,
-    }
-}
-
-/// `path.resolve`: a rooted argument resets the result, so
-/// `resolve(__dirname, "/asset")` leaves the module directory. `base` stands in for
-/// the process working directory; the result is rooted only when an argument
-/// overrides it.
-fn resolve(arguments: &[Value], base: &Path) -> Value {
-    let mut resolved = base.to_path_buf();
-    for argument in arguments {
-        if argument.path.has_root() {
-            resolved.clone_from(&argument.path);
-        } else {
-            resolved.push(&argument.path);
-        }
-    }
-    Value {
-        path: normalize(&resolved),
-        rooted: arguments.iter().any(|argument| argument.rooted),
-    }
-}
-
 /// The static member property names an expression reads through a receiver the
 /// evaluator cannot prove. They are candidates for a literal constant lookup.
-pub(super) fn unresolved_member_properties<'a>(
+pub(crate) fn unresolved_member_properties<'a>(
     expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
 ) -> BTreeSet<String> {
-    struct Collector<'s, 'a> {
-        base: &'s Path,
-        semantic: &'s Semantic<'a>,
+    struct Collector<'a, 's> {
+        eval: PathEval<'a, 's>,
         properties: BTreeSet<String>,
     }
-    impl<'a> VisitJs<'a> for Collector<'_, 'a> {
+    impl<'a> VisitJs<'a> for Collector<'a, '_> {
         fn visit_static_member_expression(
             &mut self,
             expression: &oxc_ast::ast::StaticMemberExpression<'a>,
         ) {
-            let nodes = self.semantic.nodes();
+            let nodes = self.eval.semantic.nodes();
             match nodes.parent_kind(expression.node_id.get()) {
                 AstKind::CallExpression(call) if call.callee.span() == expression.span => {
                     walk_js::walk_static_member_expression(self, expression);
@@ -803,18 +666,7 @@ pub(super) fn unresolved_member_properties<'a>(
                 }
                 _ => {}
             }
-            if path_value(
-                &expression.object,
-                self.base,
-                self.semantic,
-                &BTreeMap::new(),
-                &mut BTreeSet::new(),
-                None,
-                false,
-                PathContext::EMPTY,
-            )
-            .is_none()
-            {
+            if self.eval.path_value(&expression.object, false).is_none() {
                 // The outer property is the value being read; its receiver is a
                 // namespace, not another constant.
                 self.properties
@@ -825,8 +677,7 @@ pub(super) fn unresolved_member_properties<'a>(
         }
     }
     let mut collector = Collector {
-        base,
-        semantic,
+        eval: PathEval::new(base, semantic, PathContext::EMPTY),
         properties: BTreeSet::new(),
     };
     collector.visit_expression(expression);

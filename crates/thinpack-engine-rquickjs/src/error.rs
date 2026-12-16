@@ -1,0 +1,277 @@
+use std::ffi::c_char;
+
+use rquickjs::{Coerced, Ctx, Exception, FromJs, Object, Symbol, Value, qjs};
+use rustc_hash::FxHashSet;
+use thinpack_engine::{EngineError, ExceptionInfo};
+
+use crate::{RQuickJsRuntime, notify_unhandled_rejection};
+
+/// Backend failure surfaced through the core's backend error variant.
+#[derive(Debug, thiserror::Error)]
+pub enum RQuickJsError {
+    /// An engine-level failure reported by `rquickjs`.
+    #[error("quickjs error: {0}")]
+    Engine(#[source] rquickjs::Error),
+    /// A JavaScript exception with engine-neutral structured details.
+    #[error("{0}")]
+    JsException(ExceptionInfo),
+    /// A JavaScript value that cannot cross the engine-neutral op boundary.
+    #[error("unsupported JavaScript value: {0}")]
+    UnsupportedValue(String),
+    /// A module specifier that is not present in the registered module store.
+    #[error("module `{0}` is not registered")]
+    UnknownModule(String),
+    /// Test-only injected op installation failure at the given batch index.
+    #[cfg(test)]
+    #[error("injected op installation failure at index {0}")]
+    InstallFailure(usize),
+}
+
+impl EngineError for RQuickJsError {
+    fn exception(&self) -> Option<&ExceptionInfo> {
+        if let Self::JsException(exception) = self {
+            Some(exception)
+        } else {
+            None
+        }
+    }
+}
+
+/// Currently unhandled promise rejections keyed by promise identity.
+#[derive(Default)]
+pub(crate) struct RejectionState {
+    entries: Vec<(u64, ExceptionInfo)>,
+}
+
+impl RejectionState {
+    pub(crate) fn record_unhandled(&mut self, key: u64, exception: ExceptionInfo) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(entry, _)| *entry == key) {
+            *existing = exception;
+        } else {
+            self.entries.push((key, exception));
+        }
+    }
+
+    pub(crate) fn mark_handled(&mut self, key: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|(entry, _)| *entry != key);
+        self.entries.len() != before
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<ExceptionInfo> {
+        self.entries
+            .iter()
+            .map(|(_, exception)| exception.clone())
+            .collect()
+    }
+}
+
+pub(crate) struct PendingRejection {
+    pub(crate) key: u64,
+    pub(crate) promise: rquickjs::Persistent<Value<'static>>,
+    pub(crate) reason: rquickjs::Persistent<Value<'static>>,
+}
+
+pub(crate) fn promise_key(promise: &Value<'_>) -> u64 {
+    let raw = promise.as_raw();
+    // SAFETY: `JS_VALUE_GET_TAG` reads only the tag field of `JSValue`.
+    if unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_OBJECT {
+        // SAFETY: object-tagged values store a heap object pointer in their payload.
+        let ptr = unsafe { qjs::JS_VALUE_GET_PTR(raw) };
+        u64::try_from(ptr.addr()).expect("object pointer fits in u64")
+    } else {
+        // SAFETY: `JS_VALUE_GET_FLOAT64` reads the raw 64-bit value payload.
+        unsafe { qjs::JS_VALUE_GET_FLOAT64(raw) }.to_bits()
+    }
+}
+
+pub(crate) fn flush_pending_rejections(runtime: &RQuickJsRuntime) -> Result<(), RQuickJsError> {
+    loop {
+        let entry = {
+            let mut pending = runtime.pending_rejections.borrow_mut();
+            let Some(entry) = pending.pop_front() else {
+                return Ok(());
+            };
+            entry
+        };
+        let key = entry.key;
+        let result: rquickjs::Result<()> = runtime.context.with(|ctx| {
+            let promise = entry.promise.restore(&ctx)?;
+            let reason = entry.reason.restore(&ctx)?;
+            if notify_unhandled_rejection(&ctx, &runtime.bridge, promise, reason) {
+                runtime.unhandled_rejections.borrow_mut().mark_handled(key);
+            }
+            Ok(())
+        });
+        result.map_err(RQuickJsError::Engine)?;
+    }
+}
+
+pub(crate) fn flush_pending_rejections_when_idle(
+    runtime: &RQuickJsRuntime,
+) -> Result<(), RQuickJsError> {
+    if runtime.runtime.is_job_pending() {
+        return Ok(());
+    }
+    flush_pending_rejections(runtime)
+}
+
+pub(crate) fn map_engine_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> RQuickJsError {
+    if matches!(error, rquickjs::Error::Exception) {
+        RQuickJsError::JsException(exception_details(&ctx.catch()))
+    } else {
+        RQuickJsError::Engine(error)
+    }
+}
+
+pub(crate) fn exception_details(value: &Value<'_>) -> ExceptionInfo {
+    let Some(exception) = value.as_exception() else {
+        return ExceptionInfo::new("Error", thrown_value_message(value), None);
+    };
+    let name = exception
+        .get::<_, Option<String>>("name")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "Error".to_owned());
+    let properties = exception_properties(exception);
+    ExceptionInfo::new(
+        name,
+        exception.message().unwrap_or_default(),
+        exception.stack(),
+    )
+    .with_properties(properties)
+}
+
+fn exception_properties<'js>(exception: &Exception<'js>) -> Vec<(String, String)> {
+    let object = exception.as_object();
+    let ctx = object.ctx().clone();
+    let mut properties = Vec::new();
+    let mut seen = FxHashSet::default();
+    if let Ok(symbol) = Symbol::new_global(ctx.clone(), "errorAdditionalPropertyKeys") {
+        match object.get::<_, Value<'js>>(symbol.as_atom()) {
+            Ok(keys_value) => {
+                if let Some(keys) = keys_value.as_array() {
+                    for index in 0..keys.len() {
+                        let Ok(entry) = keys.get::<Value<'js>>(index) else {
+                            let _ = ctx.catch();
+                            continue;
+                        };
+                        let Some(key) = entry.as_string().and_then(|key| key.to_string().ok())
+                        else {
+                            continue;
+                        };
+                        if seen.contains(&key) {
+                            continue;
+                        }
+                        if let Some(property_value) = own_property_string(&ctx, object, &key) {
+                            seen.insert(key.clone());
+                            properties.push((key, property_value));
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = ctx.catch();
+            }
+        }
+    }
+    if !seen.contains("code")
+        && let Some(code) = string_property(&ctx, object, "code")
+    {
+        properties.push(("code".to_owned(), code));
+    }
+    properties
+}
+
+fn owns_string_property(object: &Object<'_>, name: &str) -> bool {
+    let ctx = object.ctx();
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    let Ok(name_len) = qjs::size_t::try_from(name.len()) else {
+        return false;
+    };
+    // SAFETY: `ctx_ptr` is the live context and `name` points to `name_len` valid UTF-8 bytes.
+    let atom = unsafe { qjs::JS_NewAtomLen(ctx_ptr, name.as_ptr().cast::<c_char>(), name_len) };
+    if atom == qjs::JS_ATOM_NULL {
+        let _ = ctx.catch();
+        return false;
+    }
+    // SAFETY: `ctx_ptr`, `object`, and `atom` are live in the same context; passing null
+    // for the descriptor pointer queries own-property presence without allocating.
+    let rc =
+        unsafe { qjs::JS_GetOwnProperty(ctx_ptr, std::ptr::null_mut(), object.as_raw(), atom) };
+    // SAFETY: `atom` was allocated by `JS_NewAtomLen` above and is freed once here.
+    unsafe {
+        qjs::JS_FreeAtom(ctx_ptr, atom);
+    }
+    if rc < 0 {
+        let _ = ctx.catch();
+        return false;
+    }
+    rc > 0
+}
+
+fn own_property_value<'js>(ctx: &Ctx<'js>, object: &Object<'js>, name: &str) -> Option<Value<'js>> {
+    if !owns_string_property(object, name) {
+        return None;
+    }
+    let Ok(value) = object.get::<_, Value<'js>>(name) else {
+        let _ = ctx.catch();
+        return None;
+    };
+    Some(value)
+}
+
+fn own_property_string<'js>(ctx: &Ctx<'js>, object: &Object<'js>, name: &str) -> Option<String> {
+    let value = own_property_value(ctx, object, name)?;
+    if value.is_undefined() || value.is_null() {
+        return None;
+    }
+    let Ok(value) = Coerced::<String>::from_js(ctx, value) else {
+        let _ = ctx.catch();
+        return None;
+    };
+    Some(value.0)
+}
+
+fn string_property<'js>(ctx: &Ctx<'js>, object: &Object<'js>, name: &str) -> Option<String> {
+    let Ok(value) = object.get::<_, Value<'js>>(name) else {
+        let _ = ctx.catch();
+        return None;
+    };
+    value.as_string().and_then(|value| value.to_string().ok())
+}
+
+fn thrown_value_message(value: &Value<'_>) -> String {
+    if let Some(value) = value.as_string() {
+        return value
+            .to_string()
+            .unwrap_or_else(|_| "<invalid UTF-8 string>".to_owned());
+    }
+    if let Some(value) = value.as_number() {
+        return value.to_string();
+    }
+    if let Some(value) = value.as_bool() {
+        return value.to_string();
+    }
+    if value.is_null() {
+        return "null".to_owned();
+    }
+    if value.is_undefined() {
+        return "undefined".to_owned();
+    }
+    format!(
+        "thrown JavaScript value of type `{}`",
+        describe_value_type(value)
+    )
+}
+
+pub(crate) fn describe_value_type(value: &Value<'_>) -> &'static str {
+    match value.type_name() {
+        "bool" => "boolean",
+        "int" | "float" => "number",
+        "big_int" => "bigint",
+        "constructor" | "function" => "function",
+        "exception" | "proxy" => "object",
+        other => other,
+    }
+}

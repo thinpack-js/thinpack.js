@@ -90,15 +90,15 @@
     return failure;
   };
 
-  const query = (servers, hostname, rrtype) =>
+  const query = (servers, hostname, rrtype = "A") =>
     ops
       .op_dns_resolve(servers, String(hostname), rrtype)
-      .then((json) => JSON.parse(json), (error) => Promise.reject(queryError(error, hostname, rrtype)));
+      .catch((error) => Promise.reject(queryError(error, hostname, rrtype)));
 
   const reverse = (servers, address) =>
     ops
       .op_dns_reverse(servers, String(address))
-      .then((json) => JSON.parse(json), (error) => {
+      .catch((error) => {
         const [code, detail] = opErrorParts(error);
         if (detail === undefined) return Promise.reject(error);
         const failure = new Error(`getHostByAddr ${code} ${address}`);
@@ -108,6 +108,12 @@
       });
 
   const resolveWith = (servers, hostname, rrtype, callback) => {
+    if (typeof rrtype === "function") {
+      callback = rrtype;
+      rrtype = "A";
+    } else if (rrtype === undefined) {
+      rrtype = "A";
+    }
     const promise = query(servers, hostname, rrtype);
     if (typeof callback === "function") {
       promise.then((value) => callback(null, value), callback);
@@ -177,7 +183,7 @@
 
   const promises = {
     Resolver,
-    resolve: (hostname, rrtype) => query("", hostname, rrtype),
+    resolve: (hostname, rrtype = "A") => query("", hostname, rrtype),
     resolve4: (hostname) => query("", hostname, "A"),
     resolve6: (hostname) => query("", hostname, "AAAA"),
     resolveCname: (hostname) => query("", hostname, "CNAME"),

@@ -1,80 +1,499 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use crate::json::{self, Json};
-use crate::{Conditions, Error, FileSystem};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+use crate::{Conditions, EntryKind, Error, FileSystem};
+
+/// A JSON value inside `package.json`'s `exports` or `imports` field, preserving
+/// object key order because Node evaluates conditional exports in declaration order.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExportValue {
+    Null,
+    Str(String),
+    Array(Vec<Self>),
+    Object(Vec<(String, Self)>),
+}
+
+impl ExportValue {
+    pub(crate) const fn object_map(&self) -> Option<&[(String, Self)]> {
+        match self {
+            Self::Object(entries) => Some(entries.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn subpath_map(&self) -> Option<&[(String, Self)]> {
+        match self {
+            Self::Object(entries) if entries.iter().all(|(key, _)| key.starts_with('.')) => {
+                Some(entries.as_slice())
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExportValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ExportVisitor;
+
+        impl<'de> Visitor<'de> for ExportVisitor {
+            type Value = ExportValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ExportValue::Null)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ExportValue::Null)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ExportValue::Null)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ExportValue::Null)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ExportValue::Null)
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ExportValue::Str(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ExportValue::Str(value))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(ExportValue::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries: Vec<(String, ExportValue)> =
+                    Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((key, value)) = map.next_entry::<String, ExportValue>()? {
+                    // Match JS `JSON.parse`: keep first-seen key order while taking the last value.
+                    if let Some((_, existing)) = entries
+                        .iter_mut()
+                        .find(|(existing_key, _)| *existing_key == key)
+                    {
+                        *existing = value;
+                    } else {
+                        entries.push((key, value));
+                    }
+                }
+                Ok(ExportValue::Object(entries))
+            }
+        }
+
+        deserializer.deserialize_any(ExportVisitor)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MaybeString {
+    Str(String),
+    Other(IgnoredAny),
+}
+
+impl MaybeString {
+    fn into_option(self) -> Option<String> {
+        match self {
+            Self::Str(value) => Some(value),
+            Self::Other(_) => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(value) => Some(value),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeBool {
+    Bool(bool),
+    Other(IgnoredAny),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum BinField {
+    Single(String),
+    Map(FxHashMap<String, MaybeString>),
+    Other(IgnoredAny),
+}
+
+struct PeerMeta {
+    optional: bool,
+}
+
+impl<'de> Deserialize<'de> for PeerMeta {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PeerMetaVisitor;
+
+        impl<'de> Visitor<'de> for PeerMetaVisitor {
+            type Value = PeerMeta;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a peerDependenciesMeta entry")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut optional = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "optional" {
+                        optional = matches!(map.next_value::<MaybeBool>()?, MaybeBool::Bool(true));
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(PeerMeta { optional })
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PeerMeta { optional: false })
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PeerMeta { optional: false })
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PeerMeta { optional: false })
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PeerMeta { optional: false })
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PeerMeta { optional: false })
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PeerMeta { optional: false })
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PeerMeta { optional: false })
+            }
+        }
+
+        deserializer.deserialize_any(PeerMetaVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PeerMetaMap {
+    Map(BTreeMap<String, PeerMeta>),
+    Other(IgnoredAny),
+}
+
+impl PeerMetaMap {
+    fn into_optional_names(self) -> Vec<String> {
+        match self {
+            Self::Map(entries) => entries
+                .into_iter()
+                .filter_map(|(name, meta)| meta.optional.then_some(name))
+                .collect(),
+            Self::Other(_) => Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPackageType {
+    Str(String),
+    Other(serde_json::Value),
+}
+
+/// Extracts only the keys of a JSON dependency object, skipping version values
+/// with [`IgnoredAny`] and tolerating non-object values.
+struct ObjectKeys(Vec<String>);
+
+impl<'de> Deserialize<'de> for ObjectKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectKeysVisitor;
+
+        impl<'de> Visitor<'de> for ObjectKeysVisitor {
+            type Value = ObjectKeys;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a dependency map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut keys = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((key, _)) = map.next_entry::<String, IgnoredAny>()? {
+                    keys.push(key);
+                }
+                Ok(ObjectKeys(keys))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ObjectKeys(Vec::new()))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ObjectKeys(Vec::new()))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ObjectKeys(Vec::new()))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ObjectKeys(Vec::new()))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ObjectKeys(Vec::new()))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ObjectKeys(Vec::new()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ObjectKeys(Vec::new()))
+            }
+        }
+
+        deserializer.deserialize_any(ObjectKeysVisitor)
+    }
+}
+
+enum PackageField {
+    Name,
+    Main,
+    Type,
+    Exports,
+    Imports,
+    Bin,
+    Dependencies,
+    OptionalDependencies,
+    PeerDependencies,
+    PeerDependenciesMeta,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for PackageField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+
+        impl Visitor<'_> for FieldVisitor {
+            type Value = PackageField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a package.json field name")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(match value {
+                    "name" => PackageField::Name,
+                    "main" => PackageField::Main,
+                    "type" => PackageField::Type,
+                    "exports" => PackageField::Exports,
+                    "imports" => PackageField::Imports,
+                    "bin" => PackageField::Bin,
+                    "dependencies" => PackageField::Dependencies,
+                    "optionalDependencies" => PackageField::OptionalDependencies,
+                    "peerDependencies" => PackageField::PeerDependencies,
+                    "peerDependenciesMeta" => PackageField::PeerDependenciesMeta,
+                    _ => PackageField::Ignore,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+struct RawPackageJson {
+    name: Option<String>,
+    main: Option<String>,
+    package_type: Option<RawPackageType>,
+    exports: Option<ExportValue>,
+    imports: Option<ExportValue>,
+    bin: Option<BinField>,
+    declared_deps: FxHashSet<String>,
+    optional_deps: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for RawPackageJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PackageVisitor;
+
+        impl<'de> Visitor<'de> for PackageVisitor {
+            type Value = RawPackageJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a package.json object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut name = None;
+                let mut main = None;
+                let mut package_type = None;
+                let mut exports = None;
+                let mut imports = None;
+                let mut bin = None;
+                let mut dependencies = Vec::new();
+                let mut optional_dependencies = Vec::new();
+                let mut peer_dependencies = Vec::new();
+                let mut optional_peers = Vec::new();
+
+                while let Some(field) = map.next_key::<PackageField>()? {
+                    match field {
+                        PackageField::Name => name = map.next_value::<MaybeString>()?.into_option(),
+                        PackageField::Main => main = map.next_value::<MaybeString>()?.into_option(),
+                        PackageField::Type => {
+                            package_type = Some(map.next_value::<RawPackageType>()?);
+                        }
+                        PackageField::Exports => {
+                            exports = map.next_value::<Option<ExportValue>>()?;
+                        }
+                        PackageField::Imports => {
+                            imports = Some(map.next_value::<ExportValue>()?);
+                        }
+                        PackageField::Bin => bin = Some(map.next_value::<BinField>()?),
+                        PackageField::Dependencies => {
+                            dependencies = map.next_value::<ObjectKeys>()?.0;
+                        }
+                        PackageField::OptionalDependencies => {
+                            optional_dependencies = map.next_value::<ObjectKeys>()?.0;
+                        }
+                        PackageField::PeerDependencies => {
+                            peer_dependencies = map.next_value::<ObjectKeys>()?.0;
+                        }
+                        PackageField::PeerDependenciesMeta => {
+                            optional_peers = map.next_value::<PeerMetaMap>()?.into_optional_names();
+                        }
+                        PackageField::Ignore => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let mut declared_deps = FxHashSet::default();
+                declared_deps.extend(dependencies);
+                declared_deps.extend(peer_dependencies);
+                declared_deps.extend(optional_dependencies.iter().cloned());
+
+                let mut optional_deps = optional_dependencies;
+                optional_deps.extend(optional_peers);
+
+                Ok(RawPackageJson {
+                    name,
+                    main,
+                    package_type,
+                    exports,
+                    imports,
+                    bin,
+                    declared_deps,
+                    optional_deps,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PackageVisitor)
+    }
+}
 
 /// The validated `package.json` fields used by resolution and packing.
 #[derive(Debug)]
 pub(crate) struct PackageJson {
-    value: Json,
+    name: Option<String>,
+    main: Option<String>,
     module_type: Option<bool>,
+    exports: Option<ExportValue>,
+    imports: Option<ExportValue>,
+    bin: Option<BinField>,
+    declared_deps: FxHashSet<String>,
+    optional_deps: Vec<String>,
 }
 
 impl PackageJson {
     fn parse(path: &Path, bytes: &[u8]) -> Result<Self, Error> {
-        let text = String::from_utf8_lossy(bytes);
-        let value = json::parse(&text, |key| {
-            matches!(
-                key,
-                "name"
-                    | "main"
-                    | "type"
-                    | "exports"
-                    | "imports"
-                    | "bin"
-                    | "dependencies"
-                    | "optionalDependencies"
-                    | "peerDependencies"
-                    | "peerDependenciesMeta"
-            )
-        })
-        .map_err(|message| Error::InvalidPackage {
-            path: path.to_path_buf(),
-            message,
-        })?;
-        let module_type = match value.get("type") {
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        let raw: RawPackageJson =
+            serde_json::from_slice(bytes).map_err(|error| Error::InvalidPackage {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })?;
+        let module_type = match raw.package_type {
             None => None,
-            Some(Json::Str(kind)) if kind == "module" => Some(true),
-            Some(Json::Str(kind)) if kind == "commonjs" => Some(false),
-            Some(other) => {
+            Some(RawPackageType::Str(kind)) if kind == "module" => Some(true),
+            Some(RawPackageType::Str(kind)) if kind == "commonjs" => Some(false),
+            Some(RawPackageType::Str(other)) => {
                 return Err(Error::InvalidPackage {
                     path: path.to_path_buf(),
                     message: format!("`type` must be \"module\" or \"commonjs\", got {other:?}"),
                 });
             }
+            Some(RawPackageType::Other(other)) => {
+                return Err(Error::InvalidPackage {
+                    path: path.to_path_buf(),
+                    message: format!("`type` must be \"module\" or \"commonjs\", got {other}"),
+                });
+            }
         };
-        Ok(Self { value, module_type })
+        Ok(Self {
+            name: raw.name,
+            main: raw.main,
+            module_type,
+            exports: raw.exports,
+            imports: raw.imports,
+            bin: raw.bin,
+            declared_deps: raw.declared_deps,
+            optional_deps: raw.optional_deps,
+        })
     }
 
     pub(crate) fn name(&self) -> Option<&str> {
-        self.value.get("name").and_then(Json::as_str)
+        self.name.as_deref()
     }
 
     pub(crate) fn main(&self) -> Option<&str> {
-        self.value.get("main").and_then(Json::as_str)
+        self.main.as_deref()
     }
 
-    pub(crate) fn exports(&self) -> Option<&Json> {
-        self.value.get("exports")
+    pub(crate) const fn exports(&self) -> Option<&ExportValue> {
+        self.exports.as_ref()
     }
 
-    pub(crate) fn imports(&self) -> Option<&Json> {
-        self.value.get("imports")
+    pub(crate) const fn imports(&self) -> Option<&ExportValue> {
+        self.imports.as_ref()
     }
 
     fn declares(&self, specifier: &str) -> bool {
-        let name = package_name(specifier);
-        ["dependencies", "optionalDependencies", "peerDependencies"]
-            .into_iter()
-            .any(|field| {
-                matches!(
-                    self.value.get(field),
-                    Some(Json::Object(entries))
-                        if entries.iter().any(|(dependency, _)| dependency == name)
-                )
-            })
+        self.declared_deps.contains(package_name(specifier))
     }
 }
 
@@ -86,6 +505,15 @@ fn read_manifest<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<Option<Vec<u
         path: path.to_path_buf(),
         message: error.to_string(),
     })
+}
+
+/// Whether a `package.json` exists at a given directory and, if so, what its
+/// `type` field declares (`Some(true)` for `"module"`, `Some(false)` for
+/// `"commonjs"`, `None` when omitted).
+#[derive(Clone, Copy)]
+pub(crate) enum ManifestType {
+    Missing,
+    Present(Option<bool>),
 }
 
 /// One resolution pass: a file system and the package manifests it reads.
@@ -108,22 +536,41 @@ pub(crate) trait Pass {
         self.fs().is_dir(path)
     }
 
+    fn entry_kind(&self, path: &Path) -> EntryKind {
+        self.fs().entry_kind(path)
+    }
+
     /// Calls `read` with the parsed manifest at `path`, if the file exists.
     fn with_package<T>(
         &self,
         path: &Path,
         read: impl FnOnce(Option<&PackageJson>) -> T,
     ) -> Result<T, Error>;
+
+    /// Reads only the `type` field of `manifest`, if the file exists.
+    fn package_type(&self, manifest: &Path) -> Result<ManifestType, Error> {
+        self.with_package(manifest, |package| {
+            package.map_or(ManifestType::Missing, |package| {
+                ManifestType::Present(package.module_type)
+            })
+        })
+    }
 }
 
-/// A pass over the live file system, which re-reads every manifest it needs.
+/// A pass over the live file system, which re-reads every manifest it needs
+/// across calls while reusing the last parsed `package.json` `type` within a
+/// single `resolve` + `format_of` call.
 pub(crate) struct Live<'a, F: FileSystem + ?Sized> {
     fs: &'a F,
+    last_type: RefCell<Option<(PathBuf, Option<bool>)>>,
 }
 
 impl<'a, F: FileSystem + ?Sized> Live<'a, F> {
     pub(crate) const fn new(fs: &'a F) -> Self {
-        Self { fs }
+        Self {
+            fs,
+            last_type: RefCell::new(None),
+        }
     }
 }
 
@@ -144,7 +591,28 @@ impl<F: FileSystem + ?Sized> Pass for Live<'_, F> {
             .as_deref()
             .map(|bytes| PackageJson::parse(path, bytes))
             .transpose()?;
+        if let Some(package) = &package {
+            self.last_type
+                .replace(Some((path.to_path_buf(), package.module_type)));
+        }
         Ok(read(package.as_ref()))
+    }
+
+    fn package_type(&self, manifest: &Path) -> Result<ManifestType, Error> {
+        let cached = self
+            .last_type
+            .borrow()
+            .as_ref()
+            .filter(|(cached_path, _)| cached_path == manifest)
+            .map(|(_, module_type)| *module_type);
+        if let Some(module_type) = cached {
+            return Ok(ManifestType::Present(module_type));
+        }
+        self.with_package(manifest, |package| {
+            package.map_or(ManifestType::Missing, |package| {
+                ManifestType::Present(package.module_type)
+            })
+        })
     }
 }
 
@@ -160,7 +628,7 @@ struct CachedManifest {
 /// [`Live`] pass never allocates one.
 #[derive(Debug, Default)]
 pub(crate) struct ManifestCache {
-    packages: RwLock<BTreeMap<PathBuf, CachedManifest>>,
+    packages: RwLock<FxHashMap<PathBuf, CachedManifest>>,
 }
 
 impl ManifestCache {
@@ -170,7 +638,8 @@ impl ManifestCache {
         pass: &P,
         read: impl FnOnce(Option<&PackageJson>) -> T,
     ) -> Result<T, Error> {
-        // Own the handle so the callback can resolve through this cache again.
+        // Own the handle so the callback can resolve through this cache again,
+        // and never hold the map lock across file I/O or JSON parsing.
         let cached = self
             .packages
             .read()
@@ -180,24 +649,18 @@ impl ManifestCache {
         let package = if let Some(package) = cached {
             package
         } else {
-            let mut packages = self.packages.write().unwrap();
-            if let Some(manifest) = packages.get(path) {
-                manifest.package.clone()
-            } else {
-                let bytes = read_manifest(path, pass)?;
-                let package = bytes
-                    .as_deref()
-                    .map(|bytes| PackageJson::parse(path, bytes).map(Arc::new))
-                    .transpose();
-                packages.insert(
-                    path.to_path_buf(),
-                    CachedManifest {
-                        bytes,
-                        package: package.clone(),
-                    },
-                );
-                package
-            }
+            let bytes = read_manifest(path, pass)?;
+            let package = bytes
+                .as_deref()
+                .map(|bytes| PackageJson::parse(path, bytes).map(Arc::new))
+                .transpose();
+            self.packages
+                .write()
+                .unwrap()
+                .entry(path.to_path_buf())
+                .or_insert_with(|| CachedManifest { bytes, package })
+                .package
+                .clone()
         }?;
         Ok(read(package.as_deref()))
     }
@@ -237,6 +700,10 @@ impl<'a> Pass for crate::Resolver<'a> {
         crate::Resolver::is_dir(self, path)
     }
 
+    fn entry_kind(&self, path: &Path) -> EntryKind {
+        crate::Resolver::entry_kind(self, path)
+    }
+
     fn with_package<T>(
         &self,
         path: &Path,
@@ -267,48 +734,13 @@ pub(crate) fn with_package_scope<T, P: Pass + ?Sized>(
 
 fn package_bin(package: &PackageJson, manifest: &Path, name: &str) -> Option<PathBuf> {
     let directory = manifest.parent()?;
-    let target = match package.value.get("bin")? {
-        Json::Str(target) if package.name() == Some(name) => target,
-        Json::Object(entries) => entries
-            .iter()
-            .rev()
-            .filter(|(key, _)| key == name)
-            .find_map(|(_, target)| target.as_str())?,
-        _ => return None,
+    let target = match package.bin.as_ref()? {
+        BinField::Single(target) if package.name() == Some(name) => target.as_str(),
+        BinField::Map(entries) => entries.get(name)?.as_str()?,
+        BinField::Single(_) | BinField::Other(_) => return None,
     };
     let path = crate::normalize(&directory.join(target));
     path.starts_with(directory).then_some(path)
-}
-
-fn optional_names(value: &Json) -> Vec<String> {
-    let mut names = Vec::new();
-    if let Some(Json::Object(entries)) = value.get("optionalDependencies") {
-        names.extend(entries.iter().map(|(name, _)| name.clone()));
-    }
-    if let Some(Json::Object(entries)) = value.get("peerDependenciesMeta") {
-        for (name, meta) in entries {
-            if matches!(meta.get("optional"), Some(Json::Bool(true))) {
-                names.push(name.clone());
-            }
-        }
-    }
-    names
-}
-
-/// The executable target declared as `name` by the package manifest at `manifest`.
-///
-/// The target is resolved against the package directory; a target that leaves the
-/// package is ignored. The caller decides whether the target is code or data.
-///
-/// # Errors
-///
-/// Returns the manifest read and parse errors.
-pub fn declared_bin(
-    manifest: &Path,
-    name: &str,
-    fs: &(impl FileSystem + ?Sized),
-) -> Result<Option<PathBuf>, Error> {
-    declared_bin_in(manifest, name, &Live::new(fs))
 }
 
 pub(crate) fn declared_bin_in<P: Pass + ?Sized>(
@@ -321,19 +753,10 @@ pub(crate) fn declared_bin_in<P: Pass + ?Sized>(
     })
 }
 
-/// The optional dependency names declared by the nearest package scope above `path`.
-///
-/// `optionalDependencies` and optional `peerDependenciesMeta` both count. Read once per
-/// analyzed file so a resolved package outside the project root can still be classified
-/// as optional.
-pub fn optional_dependencies(path: &Path, fs: &(impl FileSystem + ?Sized)) -> Vec<String> {
-    optional_dependencies_in(path, &Live::new(fs))
-}
-
 pub(crate) fn optional_dependencies_in<P: Pass + ?Sized>(path: &Path, pass: &P) -> Vec<String> {
     path.parent()
         .and_then(|directory| {
-            with_package_scope(directory, pass, |_, package| optional_names(&package.value))
+            with_package_scope(directory, pass, |_, package| package.optional_deps.clone())
                 .ok()
                 .flatten()
         })
@@ -362,10 +785,6 @@ pub fn is_optional_dependency(specifier: &str, optional: &[String]) -> bool {
     optional.iter().any(|entry| entry == name)
 }
 
-pub fn declares_optional(specifier: &str, path: &Path, fs: &(impl FileSystem + ?Sized)) -> bool {
-    is_optional_dependency(specifier, &optional_dependencies(path, fs))
-}
-
 #[must_use]
 pub fn package_name(specifier: &str) -> &str {
     split_package(specifier).0
@@ -389,9 +808,9 @@ pub(crate) fn split_package(specifier: &str) -> (&str, &str) {
 }
 
 pub(crate) fn resolve_subpath(
-    exports: &Json,
+    exports: &ExportValue,
     subpath: &str,
-    conditions: &Conditions,
+    conditions: Conditions<'_>,
 ) -> Option<String> {
     if let Some(map) = exports.subpath_map() {
         let key = if subpath.is_empty() {
@@ -411,24 +830,28 @@ pub(crate) fn resolve_subpath(
     resolve_target(exports, conditions, strip_relative)
 }
 
-fn lookup_exact<'a>(map: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+fn lookup_exact<'a>(map: &'a [(String, ExportValue)], key: &str) -> Option<&'a ExportValue> {
     map.iter()
         .find(|(pattern, _)| pattern == key)
         .map(|(_, target)| target)
 }
 
-fn lookup_pattern(map: &[(String, Json)], key: &str, conditions: &Conditions) -> Option<String> {
+fn lookup_pattern(
+    map: &[(String, ExportValue)],
+    key: &str,
+    conditions: Conditions<'_>,
+) -> Option<String> {
     lookup_star(map, key, &|target| {
         resolve_target(target, conditions, strip_relative)
     })
 }
 
 fn lookup_star(
-    map: &[(String, Json)],
+    map: &[(String, ExportValue)],
     key: &str,
-    resolve: &dyn Fn(&Json) -> Option<String>,
+    resolve: &dyn Fn(&ExportValue) -> Option<String>,
 ) -> Option<String> {
-    let mut best: Option<(&str, &str, &Json)> = None;
+    let mut best: Option<(&str, &str, &ExportValue)> = None;
     for (pattern, target) in map {
         let Some((prefix, suffix)) = pattern.split_once('*') else {
             continue;
@@ -453,32 +876,33 @@ fn lookup_star(
 }
 
 fn resolve_target(
-    value: &Json,
-    conditions: &Conditions,
+    value: &ExportValue,
+    conditions: Conditions<'_>,
     parse_path: impl Fn(&str) -> Option<String> + Copy,
 ) -> Option<String> {
     match value {
-        Json::Str(target) => parse_path(target),
-        Json::Array(targets) => targets
+        ExportValue::Str(target) => parse_path(target),
+        ExportValue::Array(targets) => targets
             .iter()
             .find_map(|target| resolve_target(target, conditions, parse_path)),
-        Json::Object(entries) => entries.iter().find_map(|(condition, target)| {
+        ExportValue::Object(entries) => entries.iter().find_map(|(condition, target)| {
             conditions
                 .accepts(condition)
                 .then(|| resolve_target(target, conditions, parse_path))
                 .flatten()
         }),
-        _ => None,
+        ExportValue::Null => None,
     }
 }
 
 pub(crate) fn resolve_import(
-    imports: &Json,
+    imports: &ExportValue,
     specifier: &str,
-    conditions: &Conditions,
+    conditions: Conditions<'_>,
 ) -> Option<String> {
     let map = imports.object_map()?;
-    let resolve = |target: &Json| resolve_target(target, conditions, |path| Some(path.to_owned()));
+    let resolve =
+        |target: &ExportValue| resolve_target(target, conditions, |path| Some(path.to_owned()));
     if let Some(target) = lookup_exact(map, specifier) {
         return resolve(target);
     }
@@ -493,68 +917,113 @@ fn strip_relative(target: &str) -> Option<String> {
     Some(relative.to_owned())
 }
 
-/// The `type` of the nearest package scope.
-///
-/// `Some(true)` is `module`, `Some(false)` is `commonjs`, and `None` means the field
-/// is absent or there is no package.json. Node's syntax detection only applies to the
-/// `None` case.
-///
-/// # Errors
-///
-/// Returns the manifest read and parse errors from the package scope walk.
-pub fn package_type(path: &Path, fs: &(impl FileSystem + ?Sized)) -> Result<Option<bool>, Error> {
-    path.parent().map_or(Ok(None), |directory| {
-        package_type_in(directory, &Live::new(fs))
-    })
-}
-
 pub(crate) fn package_type_in<P: Pass + ?Sized>(
     directory: &Path,
     pass: &P,
 ) -> Result<Option<bool>, Error> {
-    Ok(with_package_scope(directory, pass, |_, package| package.module_type)?.flatten())
+    for ancestor in directory.ancestors() {
+        if ancestor.file_name().is_some_and(crate::is_node_modules) {
+            break;
+        }
+        let manifest = ancestor.join("package.json");
+        if let ManifestType::Present(module_type) = pass.package_type(&manifest)? {
+            return Ok(module_type);
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn exports(source: &str) -> Json {
-        json::parse(source, |_| true).unwrap()
+    fn exports(source: &str) -> ExportValue {
+        serde_json::from_str(source).unwrap()
     }
 
     #[test]
     fn resolves_root_string() {
         let value = exports(r#""./index.js""#);
         assert_eq!(
-            resolve_subpath(&value, "", &Conditions::require()).as_deref(),
+            resolve_subpath(&value, "", Conditions::require()).as_deref(),
             Some("index.js")
         );
-        assert_eq!(resolve_subpath(&value, "sub", &Conditions::require()), None);
+        assert_eq!(resolve_subpath(&value, "sub", Conditions::require()), None);
     }
 
     #[test]
     fn follows_condition_order() {
         let value = exports(r#"{"import": "./esm.js", "default": "./cjs.js"}"#);
         assert_eq!(
-            resolve_subpath(&value, "", &Conditions::require()).as_deref(),
+            resolve_subpath(&value, "", Conditions::require()).as_deref(),
             Some("cjs.js")
         );
+    }
+
+    #[test]
+    fn keeps_object_key_order_and_overwrites_duplicates_last_wins() {
+        let value = exports(r#"{"require": "./a.js", "default": "./b.js", "require": "./c.js"}"#);
+        let ExportValue::Object(entries) = &value else {
+            panic!("expected object");
+        };
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "require");
+        assert_eq!(entries[0].1, ExportValue::Str("./c.js".to_owned()));
+        assert_eq!(entries[1].0, "default");
+        assert_eq!(
+            resolve_subpath(&value, "", Conditions::require()).as_deref(),
+            Some("c.js")
+        );
+    }
+
+    #[test]
+    fn parses_nested_values_and_escapes() {
+        let value =
+            exports(r#"{"exports": {".": ["./a\u00e9.js", {"default": "./\ud83d\ude00.js"}]}}"#);
+        let ExportValue::Object(root) = value else {
+            panic!("expected object");
+        };
+        let ExportValue::Object(exports) = &root[0].1 else {
+            panic!("expected exports object");
+        };
+        let ExportValue::Array(targets) = &exports[0].1 else {
+            panic!("expected array");
+        };
+        assert_eq!(targets[0], ExportValue::Str("./aé.js".to_owned()));
+        assert_eq!(
+            targets[1],
+            ExportValue::Object(vec![(
+                "default".to_owned(),
+                ExportValue::Str("./😀.js".to_owned())
+            )])
+        );
+    }
+
+    #[test]
+    fn package_json_ignores_unknown_fields_and_keeps_unicode() {
+        let pkg = PackageJson::parse(
+            Path::new("/app/package.json"),
+            r#"{"description": {"nested": [1, 2, 3]}, "main": "entrée.js", "scripts": {"test": "echo"}}"#
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(pkg.main(), Some("entrée.js"));
+        assert!(PackageJson::parse(Path::new("/app/package.json"), b"{} {}").is_err());
     }
 
     #[test]
     fn resolves_subpath_map_and_patterns() {
         let value = exports(r#"{"./a": "./a.js", "./lib/*": "./src/*.js"}"#);
         assert_eq!(
-            resolve_subpath(&value, "a", &Conditions::require()).as_deref(),
+            resolve_subpath(&value, "a", Conditions::require()).as_deref(),
             Some("a.js")
         );
         assert_eq!(
-            resolve_subpath(&value, "lib/x", &Conditions::require()).as_deref(),
+            resolve_subpath(&value, "lib/x", Conditions::require()).as_deref(),
             Some("src/x.js")
         );
         assert_eq!(
-            resolve_subpath(&value, "other", &Conditions::require()),
+            resolve_subpath(&value, "other", Conditions::require()),
             None
         );
     }
@@ -563,7 +1032,7 @@ mod tests {
     fn prefers_the_longer_pattern_when_prefixes_match() {
         let value = exports(r#"{"./x/*": "./old/*.js", "./x/*.js": "./new/*.js"}"#);
         assert_eq!(
-            resolve_subpath(&value, "x/a.js", &Conditions::require()).as_deref(),
+            resolve_subpath(&value, "x/a.js", Conditions::require()).as_deref(),
             Some("new/a.js")
         );
     }
@@ -571,6 +1040,58 @@ mod tests {
     #[test]
     fn rejects_escaping_targets() {
         let value = exports(r#""../outside.js""#);
-        assert_eq!(resolve_subpath(&value, "", &Conditions::require()), None);
+        assert_eq!(resolve_subpath(&value, "", Conditions::require()), None);
+    }
+
+    #[test]
+    fn top_level_exports_null_is_absent_while_nested_null_blocks_subpath() {
+        let pkg = PackageJson::parse(
+            Path::new("/app/package.json"),
+            br#"{"name": "demo", "main": "./main.js", "exports": null}"#,
+        )
+        .unwrap();
+        assert_eq!(pkg.exports(), None);
+        assert_eq!(pkg.main(), Some("./main.js"));
+
+        let nested = PackageJson::parse(
+            Path::new("/app/package.json"),
+            br#"{"exports": {".": "./index.js", "./internal": null}}"#,
+        )
+        .unwrap();
+        let value = nested.exports().expect("nested exports kept");
+        assert_eq!(
+            resolve_subpath(value, "", Conditions::require()).as_deref(),
+            Some("index.js")
+        );
+        assert_eq!(
+            resolve_subpath(value, "internal", Conditions::require()),
+            None
+        );
+    }
+
+    #[test]
+    fn peer_dependencies_meta_duplicate_optional_uses_last_wins() {
+        let pkg = PackageJson::parse(
+            Path::new("/app/package.json"),
+            br#"{
+                "peerDependencies": {"a": "*", "b": "*", "c": "*"},
+                "peerDependenciesMeta": {
+                    "a": {"optional": false, "optional": true},
+                    "b": {"optional": true, "optional": false},
+                    "c": {"optional": true, "optional": "nope"}
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(pkg.optional_deps, vec!["a".to_owned()]);
+    }
+
+    #[test]
+    fn package_json_strips_leading_utf8_bom() {
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(br#"{"name": "bom-pkg", "main": "./entry.js"}"#);
+        let pkg = PackageJson::parse(Path::new("/app/package.json"), &bytes).unwrap();
+        assert_eq!(pkg.name(), Some("bom-pkg"));
+        assert_eq!(pkg.main(), Some("./entry.js"));
     }
 }

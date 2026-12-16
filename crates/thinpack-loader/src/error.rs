@@ -140,7 +140,6 @@ mod hooks {
 
         /// Encodes the failure for the JS side of the bridge, which rebuilds the error
         /// with the class, message, `code` and stack the hook threw.
-        #[cfg(feature = "esm-hooks")]
         pub(crate) fn encode(&self) -> String {
             format!(
                 "err\0{}\0{}\0{}\0{}",

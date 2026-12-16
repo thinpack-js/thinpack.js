@@ -37,6 +37,18 @@ unsafe extern "C" {
     fn merve_get_reexport_name(result: *mut c_void, index: usize) -> MerveString;
 }
 
+struct MerveHandle(*mut c_void);
+
+impl Drop for MerveHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `merve_parse_commonjs` and is
+            // owned exclusively by this guard.
+            unsafe { merve_free(self.0) };
+        }
+    }
+}
+
 /// The named exports and re-export specifiers a `CommonJS` source exposes.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Analysis {
@@ -63,35 +75,33 @@ pub fn analyze(source: &str) -> Analysis {
     terminated.extend_from_slice(source.as_bytes());
     terminated.push(0);
     // SAFETY: the pointer/length pair describes `source` for the duration of the call,
-    // and the returned handle is freed before this function returns.
-    let handle =
-        unsafe { merve_parse_commonjs(terminated.as_ptr().cast(), source.len(), &raw mut error) };
-    // SAFETY: `handle` is either null or a live result owned by this function.
-    if handle.is_null() || !unsafe { merve_is_valid(handle) } {
-        // SAFETY: freeing a null handle is a no-op; a live invalid result is owned here.
-        unsafe { merve_free(handle) };
+    // and `MerveHandle` frees the returned handle on drop (before `terminated` drops).
+    let handle = MerveHandle(unsafe {
+        merve_parse_commonjs(terminated.as_ptr().cast(), source.len(), &raw mut error)
+    });
+    // SAFETY: `handle.0` is either null or a live result owned by `handle`.
+    if handle.0.is_null() || !unsafe { merve_is_valid(handle.0) } {
         return Analysis::default();
     }
 
     let mut analysis = Analysis::default();
-    // SAFETY: `handle` is a valid analysis result.
-    let exports = unsafe { merve_get_exports_count(handle) };
+    // SAFETY: `handle.0` is a valid analysis result and `terminated` stays live.
+    let exports = unsafe { merve_get_exports_count(handle.0) };
     for index in 0..exports {
         // SAFETY: `index` is below the count just read, and the handle stays live.
-        if let Some(name) = unsafe { string_at(merve_get_export_name(handle, index)) } {
+        if let Some(name) = unsafe { string_at(merve_get_export_name(handle.0, index)) } {
             analysis.exports.insert(name);
         }
     }
-    // SAFETY: `handle` is a valid analysis result.
-    let reexports = unsafe { merve_get_reexports_count(handle) };
+    // SAFETY: `handle.0` is a valid analysis result and `terminated` stays live.
+    let reexports = unsafe { merve_get_reexports_count(handle.0) };
+    analysis.reexports.reserve(reexports);
     for index in 0..reexports {
         // SAFETY: `index` is below the count just read, and the handle stays live.
-        if let Some(name) = unsafe { string_at(merve_get_reexport_name(handle, index)) } {
+        if let Some(name) = unsafe { string_at(merve_get_reexport_name(handle.0, index)) } {
             analysis.reexports.push(name);
         }
     }
-    // SAFETY: the handle was created by `merve_parse_commonjs` and is freed once here.
-    unsafe { merve_free(handle) };
     analysis
 }
 

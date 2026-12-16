@@ -19,20 +19,21 @@
     return options ?? {};
   };
 
-  const filenameOf = (options) => optionsOf(options).filename ?? DEFAULT_FILENAME;
-
-  const specifierOf = (filename) => {
-    if (filename.startsWith("file://")) return filename;
-    const path = filename.startsWith("/") ? filename : `/${filename}`;
-    return "file://" + path.split("/").map(encodeURIComponent).join("/");
-  };
-
-  const evaluate = (code, options) => {
-    const filename = filenameOf(options);
-    const specifier = specifierOf(filename);
-    const [value, error] = core.evalContext(String(code), specifier);
-    if (error) throw error.thrown;
-    return value;
+  const runInRealm = (id, code, options) => {
+    const {
+      filename = DEFAULT_FILENAME,
+      lineOffset = 0,
+      columnOffset = 0,
+    } = optionsOf(options);
+    const [threw, result] = core.realmRun(
+      id,
+      String(code),
+      String(filename),
+      lineOffset | 0,
+      columnOffset | 0,
+    );
+    if (threw) throw result;
+    return result;
   };
 
   const invalidContext = (context) =>
@@ -63,39 +64,55 @@
     Object.is(left.set, right.set);
 
   const syncSandboxToGlobal = (sandbox, state) => {
-    const { global, copied } = state;
+    const { global, copied, descriptors } = state;
     const keys = Reflect.ownKeys(sandbox);
-    const present = new Set(keys);
+    const present = copied.size > 0 ? new Set(keys) : null;
     for (const key of keys) {
       const descriptor = Object.getOwnPropertyDescriptor(sandbox, key);
       if (descriptor === undefined) continue;
-      Object.defineProperty(global, key, descriptor);
       copied.add(key);
+      if (sameDescriptor(descriptors.get(key), descriptor)) continue;
+      Object.defineProperty(global, key, descriptor);
+      descriptors.set(key, descriptor);
     }
-    for (const key of [...copied]) {
-      if (present.has(key)) continue;
-      copied.delete(key);
-      try {
-        delete global[key];
-      } catch {}
+    if (present !== null) {
+      for (const key of copied) {
+        if (present.has(key)) continue;
+        copied.delete(key);
+        try {
+          if (delete global[key]) {
+            descriptors.delete(key);
+          } else {
+            descriptors.set(key, Object.getOwnPropertyDescriptor(global, key));
+          }
+        } catch {}
+      }
     }
   };
 
-  const syncGlobalToSandbox = (sandbox, state, before) => {
-    const { global } = state;
-    const after = ownDescriptors(global);
-    for (const [key, descriptor] of after) {
-      const previous = before.get(key);
+  const syncGlobalToSandbox = (sandbox, state) => {
+    const { global, descriptors, copied } = state;
+    const keys = Reflect.ownKeys(global);
+    for (const key of keys) {
+      const descriptor = Object.getOwnPropertyDescriptor(global, key);
+      const previous = descriptors.get(key);
       if (sameDescriptor(previous, descriptor)) continue;
+      descriptors.set(key, descriptor);
       try {
         Object.defineProperty(sandbox, key, descriptor);
+        copied.add(key);
       } catch {}
     }
-    for (const key of before.keys()) {
-      if (after.has(key)) continue;
-      try {
-        delete sandbox[key];
-      } catch {}
+    if (keys.length !== descriptors.size) {
+      const present = new Set(keys);
+      for (const key of descriptors.keys()) {
+        if (present.has(key)) continue;
+        descriptors.delete(key);
+        copied.delete(key);
+        try {
+          delete sandbox[key];
+        } catch {}
+      }
     }
   };
 
@@ -106,45 +123,33 @@
       return callback(id);
     }
     syncSandboxToGlobal(context, state);
-    const before = ownDescriptors(state.global);
     try {
       return callback(state.id);
     } finally {
-      syncGlobalToSandbox(context, state, before);
+      syncGlobalToSandbox(context, state);
     }
   };
 
-  const runInContext = (code, context, options) => {
-    const {
-      filename = DEFAULT_FILENAME,
-      lineOffset = 0,
-      columnOffset = 0,
-    } = optionsOf(options);
-    return withSandboxSync(context, (id) => {
-      const [threw, result] = core.realmRun(
-        id,
-        String(code),
-        String(filename),
-        lineOffset | 0,
-        columnOffset | 0,
-      );
-      if (threw) throw result;
-      return result;
-    });
-  };
+  const runInContext = (code, context, options) =>
+    withSandboxSync(context, (id) => runInRealm(id, code, options));
 
-  const createContext = (object, options) => {
+  const createContextInternal = (object, options, sync) => {
     if (object !== undefined && (object === null || typeof object !== "object")) {
       throw new codes.ERR_INVALID_ARG_TYPE("object", "object", object);
     }
     const codeGeneration = options?.codeGeneration;
     const [id, global] = core.realmCreate(codeGeneration?.strings !== false);
     if (object !== undefined) {
-      const state = { id, global, copied: new Set() };
+      const state = {
+        id,
+        global,
+        copied: new Set(),
+        descriptors: ownDescriptors(global),
+      };
       sandboxes.set(object, state);
       contexts.set(object, id);
       contextFinalizer.register(object, id);
-      syncSandboxToGlobal(object, state);
+      if (sync) syncSandboxToGlobal(object, state);
       return object;
     }
     // The native realm keeps its global alive. Use the proxy handler as the
@@ -156,16 +161,17 @@
     return context;
   };
 
+  const createContext = (object, options) =>
+    createContextInternal(object, options, true);
+
   const runInNewContext = (code, contextObject, options) => {
-    const context = createContext(contextObject, options);
+    const context = createContextInternal(contextObject, options, false);
     return runInContext(code, context, options);
   };
 
   class Script {
     #code;
-    #filename;
-    #lineOffset;
-    #columnOffset;
+    #options;
 
     constructor(code, options) {
       this.#code = String(code);
@@ -174,32 +180,33 @@
         lineOffset = 0,
         columnOffset = 0,
       } = optionsOf(options);
-      this.#filename = filename;
-      this.#lineOffset = lineOffset;
-      this.#columnOffset = columnOffset;
+      this.#options = { filename, lineOffset, columnOffset };
     }
 
     runInThisContext(options) {
-      return evaluate(this.#code, options ?? this.#runOptions());
+      return runInRealm(0, this.#code, this.#mergeOptions(options));
     }
 
     runInContext(context, options) {
-      return runInContext(this.#code, context, options ?? this.#runOptions());
+      return runInContext(this.#code, context, this.#mergeOptions(options));
     }
 
     runInNewContext(contextObject, options) {
       return runInNewContext(
         this.#code,
         contextObject,
-        options ?? this.#runOptions(),
+        this.#mergeOptions(options),
       );
     }
 
-    #runOptions() {
+    #mergeOptions(options) {
+      if (options === undefined) return this.#options;
+      const overrides = optionsOf(options);
       return {
-        filename: this.#filename,
-        lineOffset: this.#lineOffset,
-        columnOffset: this.#columnOffset,
+        ...overrides,
+        filename: overrides.filename ?? this.#options.filename,
+        lineOffset: overrides.lineOffset ?? this.#options.lineOffset,
+        columnOffset: overrides.columnOffset ?? this.#options.columnOffset,
       };
     }
 
@@ -279,7 +286,7 @@
     createContext,
     runInContext,
     runInNewContext,
-    runInThisContext: (code, options) => evaluate(code, options),
+    runInThisContext: (code, options) => runInRealm(0, code, options),
     isContext: (object) => contexts.has(object),
     compileFunction,
     SourceTextModule: Module,

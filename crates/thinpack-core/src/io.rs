@@ -26,12 +26,12 @@ pub(crate) fn op_thinpack_io_write_bytes(
 
 #[op2(async(lazy), fast)]
 #[buffer]
-pub(crate) async fn op_thinpack_io_read_stdin() -> Result<Box<[u8]>, io::Error> {
+pub(crate) async fn op_thinpack_io_read_stdin() -> Result<Vec<u8>, io::Error> {
     use tokio::io::AsyncReadExt;
     let mut buffer = vec![0u8; 8192];
     let read = tokio::io::stdin().read(&mut buffer).await?;
     buffer.truncate(read);
-    Ok(buffer.into_boxed_slice())
+    Ok(buffer)
 }
 
 #[cfg(unix)]
@@ -64,6 +64,22 @@ pub(crate) fn op_thinpack_io_isatty(#[smi] fd: i32) -> bool {
     is_tty(fd)
 }
 
+#[op2(fast)]
+pub(crate) fn op_thinpack_monotonic_now_ms() -> f64 {
+    crate::clock::monotonic_now_ms()
+}
+
+#[op2(fast)]
+#[bigint]
+pub(crate) fn op_thinpack_monotonic_now_ns() -> u64 {
+    crate::clock::monotonic_now_ns()
+}
+
+#[op2(fast)]
+pub(crate) fn op_thinpack_time_origin_ms() -> f64 {
+    crate::clock::time_origin_ms()
+}
+
 #[must_use]
 pub fn init() -> Extension {
     Extension::new("thinpack_io")
@@ -71,4 +87,7 @@ pub fn init() -> Extension {
         .op(op_thinpack_io_write_bytes())
         .op(op_thinpack_io_read_stdin())
         .op(op_thinpack_io_isatty())
+        .op(op_thinpack_monotonic_now_ms())
+        .op(op_thinpack_monotonic_now_ns())
+        .op(op_thinpack_time_origin_ms())
 }

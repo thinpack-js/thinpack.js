@@ -1,8 +1,10 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use rustc_hash::FxHashMap;
 use thinpack_core::{BuiltinSources, file_url, js_string_literal, path_from_url};
 use thinpack_engine::{ModuleError, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 use thinpack_resolve::{FileSystem, Format};
@@ -28,13 +30,135 @@ struct ResolvedFile {
     path: PathBuf,
 }
 
+/// Caps for the one-shot `CommonJS` source cache so entries left behind by failed
+/// module graphs or already-cached `CommonJS` modules cannot accumulate unboundedly.
+const MAX_CJS_SOURCE_ENTRIES: usize = 128;
+const MAX_CJS_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FsFingerprint {
+    len: u64,
+    modified: SystemTime,
+}
+
+fn fs_fingerprint(path: &Path) -> Option<FsFingerprint> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    Some(FsFingerprint {
+        len: metadata.len(),
+        modified,
+    })
+}
+
+struct HostSourceGuard {
+    path: PathBuf,
+    fingerprint: FsFingerprint,
+}
+
+struct CachedCjsSource {
+    source: String,
+    host: Option<HostSourceGuard>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct CjsSourceCache {
+    entries: FxHashMap<String, CachedCjsSource>,
+    order: VecDeque<(String, u64)>,
+    total_bytes: usize,
+    next_generation: u64,
+}
+
+impl CjsSourceCache {
+    fn insert(&mut self, url: String, source: String, host: Option<HostSourceGuard>) {
+        let size = source.len();
+        if let Some(previous) = self.entries.remove(&url) {
+            self.total_bytes -= previous.source.len();
+        }
+        if size > MAX_CJS_SOURCE_BYTES {
+            self.compact_order();
+            return;
+        }
+        while self.entries.len() >= MAX_CJS_SOURCE_ENTRIES
+            || self.total_bytes + size > MAX_CJS_SOURCE_BYTES
+        {
+            let Some((oldest_url, generation)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&oldest_url)
+                .is_some_and(|entry| entry.generation == generation)
+                && let Some(removed) = self.entries.remove(&oldest_url)
+            {
+                self.total_bytes -= removed.source.len();
+            }
+        }
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        self.total_bytes += size;
+        self.entries.insert(
+            url.clone(),
+            CachedCjsSource {
+                source,
+                host,
+                generation,
+            },
+        );
+        self.order.push_back((url, generation));
+        self.compact_order();
+    }
+
+    fn take(&mut self, url: &str) -> Option<String> {
+        let entry = self.entries.remove(url)?;
+        self.total_bytes -= entry.source.len();
+        if self.entries.is_empty() {
+            self.order.clear();
+        }
+        match entry.host {
+            None => Some(entry.source),
+            Some(guard) => {
+                (fs_fingerprint(&guard.path) == Some(guard.fingerprint)).then_some(entry.source)
+            }
+        }
+    }
+
+    fn compact_order(&mut self) {
+        if self.entries.is_empty() {
+            self.order.clear();
+            return;
+        }
+        while let Some((head_url, generation)) = self.order.front() {
+            let live = self
+                .entries
+                .get(head_url)
+                .is_some_and(|entry| entry.generation == *generation);
+            if live {
+                break;
+            }
+            self.order.pop_front();
+        }
+        if self.order.len() > MAX_CJS_SOURCE_ENTRIES * 2 {
+            self.order.retain(|(url, generation)| {
+                self.entries
+                    .get(url)
+                    .is_some_and(|entry| entry.generation == *generation)
+            });
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SourceOrigin<'a> {
     /// Source from a load hook; `CommonJS` facades embed it.
     #[cfg(feature = "esm-hooks")]
     HookLoad,
     /// Source from the default loader, with the resolved path when its URL was cached.
-    Default(Option<&'a Path>),
+    Default {
+        path: Option<&'a Path>,
+        is_native: bool,
+        cjs_fingerprint: Option<FsFingerprint>,
+    },
 }
 
 pub struct EsmLoader {
@@ -45,12 +169,15 @@ pub struct EsmLoader {
     /// `ObjectKeys(module.exports)` and builds the facade once per module. The probe also
     /// adds getter-backed names the module declares, since reading a getter to discover it
     /// could initialize a capability the template omitted.
-    builtin_exports: RefCell<HashMap<String, BTreeSet<String>>>,
-    resolved_files: RefCell<HashMap<String, ResolvedFile>>,
+    builtin_exports: RefCell<FxHashMap<String, BTreeSet<String>>>,
+    resolved_files: RefCell<FxHashMap<String, ResolvedFile>>,
+    /// Bounded one-shot cache of `CommonJS` sources already read while building an ESM facade,
+    /// popped by `op_require_source` so evaluating the facade does not read the file twice.
+    cjs_sources: RefCell<CjsSourceCache>,
     #[cfg(feature = "esm-hooks")]
-    hook_loads: RefCell<HashMap<String, HookLoad>>,
+    hook_loads: RefCell<FxHashMap<String, HookLoad>>,
     #[cfg(feature = "esm-hooks")]
-    hook_attributes: RefCell<HashMap<String, String>>,
+    hook_attributes: RefCell<FxHashMap<String, String>>,
     #[cfg(feature = "esm-hooks")]
     hook_factory: RefCell<Option<HookRuntimeFactory>>,
     #[cfg(feature = "esm-hooks")]
@@ -83,12 +210,13 @@ impl EsmLoader {
         Self {
             fs,
             builtins,
-            builtin_exports: RefCell::new(HashMap::new()),
-            resolved_files: RefCell::new(HashMap::new()),
+            builtin_exports: RefCell::new(FxHashMap::default()),
+            resolved_files: RefCell::new(FxHashMap::default()),
+            cjs_sources: RefCell::new(CjsSourceCache::default()),
             #[cfg(feature = "esm-hooks")]
-            hook_loads: RefCell::new(HashMap::new()),
+            hook_loads: RefCell::new(FxHashMap::default()),
             #[cfg(feature = "esm-hooks")]
-            hook_attributes: RefCell::new(HashMap::new()),
+            hook_attributes: RefCell::new(FxHashMap::default()),
             #[cfg(feature = "esm-hooks")]
             hook_factory: RefCell::new(None),
             #[cfg(feature = "esm-hooks")]
@@ -150,6 +278,10 @@ impl EsmLoader {
             .borrow()
             .get(url.as_str())
             .map(|file| file.format)
+    }
+
+    pub(crate) fn take_cjs_source(&self, url: &str) -> Option<String> {
+        self.cjs_sources.borrow_mut().take(url)
     }
 
     #[cfg(feature = "esm-hooks")]
@@ -303,7 +435,7 @@ impl EsmLoader {
             .unwrap_or_default();
         #[cfg(feature = "esm-hooks")]
         if let Some(hook_load) = self.hook_loads.borrow_mut().remove(url.as_str()) {
-            return load_from_hook(&self.fs, &self.builtins, url, hook_load, names);
+            return self.load_from_hook(url, hook_load, names);
         }
 
         #[cfg(feature = "esm-hooks")]
@@ -316,15 +448,7 @@ impl EsmLoader {
                 .async_load(url.as_str(), format, &attributes, &conditions)
                 .map_err(ModuleError::from)
                 .and_then(|(format, source)| {
-                    module_from_format(
-                        &self.fs,
-                        &self.builtins,
-                        url,
-                        &format,
-                        source,
-                        names,
-                        SourceOrigin::HookLoad,
-                    )
+                    self.module_from_format(url, &format, source, names, SourceOrigin::HookLoad)
                 });
         }
 
@@ -335,7 +459,7 @@ impl EsmLoader {
         let resolved = resolved_files.get(url.as_str());
         let resolved_format = resolved.map(|file| file.format);
         let resolved_path = resolved.map(|file| file.path.as_path());
-        default_source(
+        read_default_source(
             &self.fs,
             &self.builtins,
             url,
@@ -343,17 +467,127 @@ impl EsmLoader {
             resolved_format,
             resolved_path,
         )
-        .and_then(|(format, source)| {
-            module_from_format(
-                &self.fs,
-                &self.builtins,
+        .and_then(|loaded| {
+            self.module_from_format(
                 url,
-                format,
-                source,
+                loaded.format,
+                loaded.source,
                 None,
-                SourceOrigin::Default(resolved_path),
+                SourceOrigin::Default {
+                    path: resolved_path,
+                    is_native: loaded.is_native,
+                    cjs_fingerprint: loaded.cjs_fingerprint,
+                },
             )
         })
+    }
+
+    #[cfg(feature = "esm-hooks")]
+    fn load_from_hook(
+        &self,
+        specifier: &Url,
+        hook_load: HookLoad,
+        builtin_names: Option<&BTreeSet<String>>,
+    ) -> Result<ModuleSource, ModuleError> {
+        self.module_from_format(
+            specifier,
+            &hook_load.format,
+            hook_load.source,
+            builtin_names,
+            SourceOrigin::HookLoad,
+        )
+    }
+
+    fn module_from_format(
+        &self,
+        specifier: &Url,
+        format: &str,
+        mut source: String,
+        builtin_names: Option<&BTreeSet<String>>,
+        origin: SourceOrigin<'_>,
+    ) -> Result<ModuleSource, ModuleError> {
+        match format {
+            "module" => Ok(ModuleSource::javascript(
+                crate::source_transform::transform_source_owned(source),
+            )),
+            "json" => Ok(ModuleSource::json(source)),
+            "commonjs" => {
+                let (hook_source, path, is_native, cjs_fingerprint) = match origin {
+                    #[cfg(feature = "esm-hooks")]
+                    SourceOrigin::HookLoad => (true, None, false, None),
+                    SourceOrigin::Default {
+                        path,
+                        is_native,
+                        cjs_fingerprint,
+                    } => (false, path, is_native, cjs_fingerprint),
+                };
+                let owned_path = path.is_none().then(|| path_from_url(specifier)).flatten();
+                let path = path.or(owned_path.as_deref());
+                let analysis = thinpack_cjs_lexer::analyze(&source);
+                let mut names = analysis.exports;
+                if let Some(path) = path {
+                    collect_reexports(
+                        &self.fs,
+                        path,
+                        &analysis.reexports,
+                        &mut names,
+                        &mut BTreeSet::new(),
+                    );
+                }
+                let id = path.map_or_else(
+                    || specifier.as_str().to_owned(),
+                    |path| self.fs.js_path(path),
+                );
+                let id = js_string_literal(&id);
+                let url = js_string_literal(specifier.as_str());
+                let mut facade = if hook_source {
+                    crate::strip_hashbang_in_place(&mut source);
+                    let source = crate::source_transform::transform_source(&source);
+                    let source = js_string_literal(&source);
+                    format!(
+                        "const __exports__ = globalThis.__thinpack_require_source__({id}, {url}, {source});\n"
+                    )
+                } else {
+                    if !is_native {
+                        if path.is_some_and(|path| self.fs.is_packed(path)) {
+                            self.cjs_sources.borrow_mut().insert(
+                                specifier.as_str().to_owned(),
+                                source,
+                                None,
+                            );
+                        } else if let (Some(path), Some(fingerprint)) = (path, cjs_fingerprint) {
+                            self.cjs_sources.borrow_mut().insert(
+                                specifier.as_str().to_owned(),
+                                source,
+                                Some(HostSourceGuard {
+                                    path: path.to_path_buf(),
+                                    fingerprint,
+                                }),
+                            );
+                        }
+                    }
+                    format!(
+                        "const __exports__ = globalThis.__thinpack_require_resolved__({id}, {url});\n"
+                    )
+                };
+                append_named_exports(&mut facade, &names);
+                Ok(ModuleSource::javascript(facade))
+            }
+            "builtin" => {
+                let exports = builtin_names.map_or_else(
+                    || {
+                        let names =
+                            builtin_export_names(&self.builtins, &source, &mut BTreeSet::new());
+                        facade(specifier.as_str(), &names)
+                    },
+                    |names| facade(specifier.as_str(), names),
+                );
+                Ok(ModuleSource::javascript(exports))
+            }
+            other => Err(ModuleError::generic(format!(
+                "{specifier}: unsupported module format `{other}`"
+            ))),
+        }
     }
 }
 
@@ -463,7 +697,7 @@ pub(crate) fn resolve(
         .transpose()?;
     let base = parent.as_deref().unwrap_or_else(|| Path::new("/"));
     let resolved =
-        thinpack_resolve::resolve_with_conditions(specifier, base, fs, &fs.conditions(true))
+        thinpack_resolve::resolve_with_conditions(specifier, base, fs, fs.conditions(true))
             .map_err(|error| {
                 if let (thinpack_resolve::Error::NotFound, Some(parent_url)) = (&error, &parent_url)
                     && !specifier.starts_with('#')
@@ -526,7 +760,7 @@ fn collect_reexports(
 
     for specifier in reexports {
         let Ok(resolved) =
-            thinpack_resolve::resolve_with_conditions(specifier, path, fs, &fs.conditions(false))
+            thinpack_resolve::resolve_with_conditions(specifier, path, fs, fs.conditions(false))
         else {
             continue;
         };
@@ -590,6 +824,13 @@ const fn format_name(format: Format) -> &'static str {
     }
 }
 
+struct LoadedSource {
+    format: &'static str,
+    source: String,
+    is_native: bool,
+    cjs_fingerprint: Option<FsFingerprint>,
+}
+
 pub(crate) fn default_source(
     fs: &ModuleFs,
     builtins: &BuiltinSources,
@@ -598,10 +839,34 @@ pub(crate) fn default_source(
     resolved_format: Option<Format>,
     resolved_path: Option<&Path>,
 ) -> Result<(&'static str, String), ModuleError> {
+    read_default_source(
+        fs,
+        builtins,
+        specifier,
+        referrer,
+        resolved_format,
+        resolved_path,
+    )
+    .map(|loaded| (loaded.format, loaded.source))
+}
+
+fn read_default_source(
+    fs: &ModuleFs,
+    builtins: &BuiltinSources,
+    specifier: &Url,
+    referrer: Option<&Url>,
+    resolved_format: Option<Format>,
+    resolved_path: Option<&Path>,
+) -> Result<LoadedSource, ModuleError> {
     match specifier.scheme() {
         "node" => builtins
             .get(specifier.as_str())
-            .map(|source| ("builtin", source.to_owned()))
+            .map(|source| LoadedSource {
+                format: "builtin",
+                source: source.to_owned(),
+                is_native: false,
+                cjs_fingerprint: None,
+            })
             .ok_or_else(|| {
                 LoaderError {
                     code: "ERR_UNKNOWN_BUILTIN_MODULE",
@@ -631,8 +896,16 @@ pub(crate) fn default_source(
                 .map_or_else(|| thinpack_resolve::format_of(path, fs), Ok)
                 .map_err(|error| ModuleError::generic(error.message(|path| fs.js_path(path))))?;
             if format == Format::Native {
-                return Ok(("commonjs", String::new()));
+                return Ok(LoadedSource {
+                    format: "commonjs",
+                    source: String::new(),
+                    is_native: true,
+                    cjs_fingerprint: None,
+                });
             }
+            let fingerprint = (format == Format::CommonJs && !fs.is_packed(path))
+                .then(|| fs_fingerprint(path))
+                .flatten();
             let bytes = fs.read(path).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     module_not_found(fs, specifier.as_str(), Some(specifier), referrer)
@@ -640,99 +913,19 @@ pub(crate) fn default_source(
                     ModuleError::generic(format!("{}: {error}", fs.js_path(path)))
                 }
             })?;
+            let cjs_fingerprint = fingerprint.filter(|fp| fp.len == bytes.len() as u64);
             let source = String::from_utf8(bytes).map_err(|_| {
                 ModuleError::generic(format!("{}: module is not valid UTF-8", fs.js_path(path)))
             })?;
-            Ok((format_name(format), source))
+            Ok(LoadedSource {
+                format: format_name(format),
+                source,
+                is_native: false,
+                cjs_fingerprint,
+            })
         }
         scheme => Err(ModuleError::generic(format!(
             "{specifier}: unsupported module scheme `{scheme}`"
-        ))),
-    }
-}
-
-#[cfg(feature = "esm-hooks")]
-fn load_from_hook(
-    fs: &ModuleFs,
-    builtins: &BuiltinSources,
-    specifier: &Url,
-    hook_load: HookLoad,
-    builtin_names: Option<&BTreeSet<String>>,
-) -> Result<ModuleSource, ModuleError> {
-    module_from_format(
-        fs,
-        builtins,
-        specifier,
-        &hook_load.format,
-        hook_load.source,
-        builtin_names,
-        SourceOrigin::HookLoad,
-    )
-}
-
-fn module_from_format(
-    fs: &ModuleFs,
-    builtins: &BuiltinSources,
-    specifier: &Url,
-    format: &str,
-    source: String,
-    builtin_names: Option<&BTreeSet<String>>,
-    origin: SourceOrigin<'_>,
-) -> Result<ModuleSource, ModuleError> {
-    match format {
-        "module" => Ok(ModuleSource::javascript(
-            crate::source_transform::transform_source(&source).into_owned(),
-        )),
-        "json" => Ok(ModuleSource::json(source)),
-        "commonjs" => {
-            let (hook_source, path) = match origin {
-                #[cfg(feature = "esm-hooks")]
-                SourceOrigin::HookLoad => (true, None),
-                SourceOrigin::Default(path) => (false, path),
-            };
-            let owned_path = path.is_none().then(|| path_from_url(specifier)).flatten();
-            let path = path.or(owned_path.as_deref());
-            let analysis = thinpack_cjs_lexer::analyze(&source);
-            let mut names = analysis.exports;
-            if let Some(path) = path {
-                collect_reexports(
-                    fs,
-                    path,
-                    &analysis.reexports,
-                    &mut names,
-                    &mut BTreeSet::new(),
-                );
-            }
-            let id = path.map_or_else(|| specifier.as_str().to_owned(), |path| fs.js_path(path));
-            let id = js_string_literal(&id);
-            let url = js_string_literal(specifier.as_str());
-            let mut facade = if hook_source {
-                let source = crate::strip_hashbang(&source);
-                let source = crate::source_transform::transform_source(&source);
-                let source = js_string_literal(&source);
-                format!(
-                    "const __exports__ = globalThis.__thinpack_require_source__({id}, {url}, {source});\n"
-                )
-            } else {
-                format!(
-                    "const __exports__ = globalThis.__thinpack_require_resolved__({id}, {url});\n"
-                )
-            };
-            append_named_exports(&mut facade, &names);
-            Ok(ModuleSource::javascript(facade))
-        }
-        "builtin" => {
-            let exports = builtin_names.map_or_else(
-                || {
-                    let names = builtin_export_names(builtins, &source, &mut BTreeSet::new());
-                    facade(specifier.as_str(), &names)
-                },
-                |names| facade(specifier.as_str(), names),
-            );
-            Ok(ModuleSource::javascript(exports))
-        }
-        other => Err(ModuleError::generic(format!(
-            "{specifier}: unsupported module format `{other}`"
         ))),
     }
 }
@@ -782,16 +975,142 @@ const fn is_identifier_part(byte: u8) -> bool {
 }
 
 /// Words that cannot appear as a binding name in a module (strict mode).
-const RESERVED: &str = "arguments await break case catch class const continue debugger delete do \
-else enum eval export extends false finally for function if implements import in instanceof \
-interface let new null package private protected public return static super switch this throw \
-true try typeof var void while with yield";
-
 fn is_reserved(name: &str) -> bool {
-    RESERVED.split_whitespace().any(|reserved| reserved == name)
+    matches!(
+        name,
+        "arguments"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "eval"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "implements"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "interface"
+            | "let"
+            | "new"
+            | "null"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "static"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+    )
 }
 
 #[must_use]
 pub fn is_esm(path: &Path, fs: &ModuleFs) -> bool {
     matches!(thinpack_resolve::format_of(path, fs), Ok(Format::Esm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CjsSourceCache, HostSourceGuard, MAX_CJS_SOURCE_BYTES, MAX_CJS_SOURCE_ENTRIES,
+        fs_fingerprint,
+    };
+
+    #[test]
+    fn cjs_source_cache_bounds_entries_and_bytes() {
+        let mut cache = CjsSourceCache::default();
+        for index in 0..(MAX_CJS_SOURCE_ENTRIES + 10) {
+            cache.insert(
+                format!("file:///app/m{index}.cjs"),
+                format!("v{index}"),
+                None,
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_CJS_SOURCE_ENTRIES);
+        assert!(cache.take("file:///app/m0.cjs").is_none());
+        assert_eq!(
+            cache
+                .take(&format!("file:///app/m{}.cjs", MAX_CJS_SOURCE_ENTRIES + 9))
+                .as_deref(),
+            Some(format!("v{}", MAX_CJS_SOURCE_ENTRIES + 9).as_str())
+        );
+
+        // Oversized entries are skipped without poisoning existing state.
+        let oversized = "x".repeat(MAX_CJS_SOURCE_BYTES + 1);
+        cache.insert("file:///app/huge.cjs".to_owned(), oversized, None);
+        assert!(cache.take("file:///app/huge.cjs").is_none());
+    }
+
+    #[test]
+    fn cjs_source_cache_validates_host_fingerprint_and_serves_packed_directly() {
+        let dir = std::env::temp_dir().join(format!("thinpack-cjs-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("create temp dir");
+        let path = dir.join("mod.cjs");
+        std::fs::write(&path, "exports.v = 1;\n").expect("write v1");
+        let fp = fs_fingerprint(&path).expect("fingerprint v1");
+
+        let mut cache = CjsSourceCache::default();
+        cache.insert(
+            "file:///app/packed.cjs".to_owned(),
+            "exports.packed = true;\n".to_owned(),
+            None,
+        );
+        assert_eq!(
+            cache.take("file:///app/packed.cjs").as_deref(),
+            Some("exports.packed = true;\n")
+        );
+
+        // Unchanged host file hits cache once.
+        cache.insert(
+            "file:///host/mod.cjs".to_owned(),
+            "exports.v = 1;\n".to_owned(),
+            Some(HostSourceGuard {
+                path: path.clone(),
+                fingerprint: fp,
+            }),
+        );
+        assert_eq!(
+            cache.take("file:///host/mod.cjs").as_deref(),
+            Some("exports.v = 1;\n")
+        );
+
+        // Modified host file invalidates cached source.
+        cache.insert(
+            "file:///host/mod.cjs".to_owned(),
+            "exports.v = 1;\n".to_owned(),
+            Some(HostSourceGuard {
+                path: path.clone(),
+                fingerprint: fp,
+            }),
+        );
+        std::fs::write(&path, "exports.v = 200;\n").expect("write v2");
+        assert!(cache.take("file:///host/mod.cjs").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

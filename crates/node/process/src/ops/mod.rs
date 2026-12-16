@@ -1,0 +1,151 @@
+mod platform;
+mod tty;
+
+use thinpack_core::uv::io_error_to_uv;
+use thinpack_ops::{JsErrorBox, OpDecl, OpValue, op2};
+
+pub(crate) const OPS: &[OpDecl] = &[
+    op_process_argv(),
+    op_process_env(),
+    op_process_cwd(),
+    op_process_chdir(),
+    op_process_info(),
+    op_process_exit(),
+    op_process_kill(),
+    op_process_umask(),
+    op_process_ids(),
+    op_process_rss(),
+    op_process_cpu_usage(),
+    op_process_resource_usage(),
+    op_process_tty_size(),
+    op_process_set_raw_mode(),
+];
+
+#[op2]
+#[string]
+pub(crate) fn op_process_argv() -> String {
+    let mut arguments = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
+    let executable = arguments.next().unwrap_or_default();
+    let rest: Vec<String> = arguments.collect();
+
+    let argv: Vec<String> = if matches!(rest.first().map(String::as_str), Some("-e" | "--eval")) {
+        std::iter::once(executable)
+            .chain(rest.into_iter().skip(2))
+            .collect()
+    } else {
+        std::iter::once(executable).chain(rest).collect()
+    };
+    argv.join("\0")
+}
+
+#[op2]
+pub(crate) fn op_process_env() -> OpValue {
+    let entries = std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.to_string_lossy().into_owned();
+            if key.is_empty() || key.starts_with('=') {
+                return None;
+            }
+            Some((key, OpValue::Text(value.to_string_lossy().into_owned())))
+        })
+        .collect();
+    OpValue::Object(entries)
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_process_cwd() -> String {
+    std::env::current_dir().map_or_default(|directory| directory.display().to_string())
+}
+
+#[op2(nofast)]
+pub(crate) fn op_process_chdir(#[string] path: &str) -> Result<(), JsErrorBox> {
+    std::env::set_current_dir(path)
+        .map_err(|error| JsErrorBox::generic(io_error_to_uv(&error).to_string()))
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_process_info() -> String {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    // Node's names differ from `std::env::consts::OS` for two targets.
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    format!("{platform}\0{arch}\0{}", std::process::id())
+}
+
+#[op2(fast)]
+pub(crate) fn op_process_exit(code: i32) {
+    // Node restores the terminal from its exit path; the local terminal registry
+    // owns the saved mode.
+    tty::reset_mode();
+    std::process::exit(code);
+}
+
+#[op2(fast)]
+pub(crate) fn op_process_kill(pid: i32, signal: i32) -> Result<(), JsErrorBox> {
+    thinpack_core::kill_process(pid, signal)
+        .map_err(|error| JsErrorBox::coded(io_error_to_uv(&error), error))
+}
+
+#[op2(fast)]
+pub(crate) fn op_process_umask(#[smi] mask: i32) -> i32 {
+    platform::umask(mask)
+}
+
+#[op2]
+pub(crate) fn op_process_ids() -> OpValue {
+    platform::ids()
+}
+
+#[op2(fast)]
+pub(crate) fn op_process_rss() -> u64 {
+    platform::rss()
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_process_cpu_usage() -> Result<String, JsErrorBox> {
+    platform::cpu_usage()
+}
+
+#[op2]
+pub(crate) fn op_process_resource_usage() -> Result<OpValue, JsErrorBox> {
+    platform::resource_usage()
+}
+
+/// Map Node's `setRawMode` argument to the terminal mode it selects.
+fn tty_mode(mode: &str) -> tty::Mode {
+    match mode {
+        "io" => tty::Mode::Io,
+        // Node's raw mode asks the Windows console for VT input, so key presses
+        // arrive as escape sequences; on Unix the two raw modes are the same.
+        "raw" => tty::Mode::RawVt,
+        _ => tty::Mode::Normal,
+    }
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_process_tty_size(#[smi] fd: i32) -> String {
+    let (columns, rows) = tty::size(fd);
+    format!("{columns}\0{rows}")
+}
+
+#[op2(nofast)]
+pub(crate) fn op_process_set_raw_mode(
+    #[smi] fd: i32,
+    #[string] mode: &str,
+) -> Result<(), JsErrorBox> {
+    match tty::set_mode(fd, tty_mode(mode)) {
+        0 => Ok(()),
+        status => Err(JsErrorBox::generic(status.to_string())),
+    }
+}

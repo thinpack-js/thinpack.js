@@ -106,8 +106,9 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::IndexOutOfBounds`], [`Error::TypeMismatch`] or
-    /// [`Error::TableSetFailed`] if the write is rejected.
+    /// Returns [`Error::IndexOutOfBounds`], [`Error::TypeMismatch`],
+    /// [`Error::StoreMismatch`] or [`Error::TableSetFailed`] if the write is
+    /// rejected.
     pub fn set(&self, index: u32, value: Value) -> Result<(), Error> {
         let size = self.size();
         if index >= size {
@@ -133,9 +134,15 @@ impl Table {
                 }
             }
             Value::FuncRef(reference) => {
+                if let Some(reference) = &reference
+                    && !Rc::ptr_eq(&self.store, reference.store_ref())
+                {
+                    return Err(Error::StoreMismatch);
+                }
                 let raw = reference.map_or(ptr::null_mut(), FuncRef::into_raw);
-                // SAFETY: `self.raw` is a live table handle; WAMR takes
-                // ownership of a non-null funcref and deletes it on success.
+                // SAFETY: `self.raw` is a live table handle and `raw` (if
+                // non-null) belongs to the same store; WAMR takes ownership of
+                // a non-null funcref and deletes it on success.
                 let ok = unsafe { ffi::wasm_table_set(self.raw, index, raw) };
                 if ok {
                     Ok(())

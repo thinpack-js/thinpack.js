@@ -3,7 +3,7 @@
   const { ops } = core;
   const { codes } = require("node:thinpack/internal/errors");
   const { toPathIfFileURL } = require("node:thinpack/internal/url");
-  const { TextDecoder, TextEncoder } = require("node:thinpack/internal/encoding");
+  const { TextDecoder } = require("node:thinpack/internal/encoding");
   const constants = {
     SQLITE_CHANGESET_OMIT: 0,
     SQLITE_CHANGESET_REPLACE: 1,
@@ -56,7 +56,6 @@
   const MAX_INT64 = 9223372036854775807n;
   const ABSENT = 0xffffffff;
 
-  const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
 
@@ -82,18 +81,11 @@
     }
     return failure;
   };
-  const CALLBACK_ERROR = "ERR_SQLITE_CALLBACK";
-
   const runOp = (op) => {
     try {
       return op();
     } catch (error) {
-      const failure = sqliteError(error);
-      if (failure.code === CALLBACK_ERROR) {
-        const pending = ops.op_sqlite_take_callback_error();
-        if (pending !== undefined) throw pending;
-      }
-      throw failure;
+      throw sqliteError(error);
     }
   };
 
@@ -198,6 +190,7 @@
     #handle = 0;
     #path;
     #options;
+    #limits = null;
 
     constructor(path, options = {}) {
       if (options === null || typeof options !== "object") {
@@ -237,6 +230,14 @@
     get isTransaction() {
       this.#requireOpen();
       return !runOp(() => ops.op_sqlite_is_autocommit(this.#handle));
+    }
+
+    get limits() {
+      this.#requireOpen();
+      if (this.#limits === null) {
+        this.#limits = limitObject(this);
+      }
+      return this.#limits;
     }
 
     #requireOpen() {
@@ -609,11 +610,9 @@
 
   class Session {
     #handle = 0;
-    #database;
 
-    constructor(token, database, handle) {
+    constructor(token, handle) {
       if (token !== kSession) throw new codes.ERR_ILLEGAL_CONSTRUCTOR();
-      this.#database = database;
       this.#handle = handle;
     }
 
@@ -666,18 +665,17 @@
     };
   };
 
-  const encodeStart = (start) => {
+  const normalizeStart = (start) => {
     if (typeof start === "function") {
-      return { k: "callback", v: core.registerCallback(start) };
+      return [null, core.registerCallback(start)];
     }
-    if (start === undefined || start === null) return { k: "null" };
-    if (typeof start === "number") return { k: "number", v: start };
-    if (typeof start === "bigint") return { k: "bigint", v: start.toString() };
-    if (typeof start === "string") return { k: "string", v: start };
-    if (typeof start === "boolean") return { k: "bool", v: start };
+    if (start === null || typeof start === "number" || typeof start === "bigint" ||
+        typeof start === "string" || typeof start === "boolean") {
+      return [start, null];
+    }
     if (ArrayBuffer.isView(start) || start instanceof ArrayBuffer ||
         (typeof SharedArrayBuffer === "function" && start instanceof SharedArrayBuffer)) {
-      return { k: "bytes", v: blobBytes(start) };
+      return [blobBytes(start), null];
     }
     throw new codes.ERR_INVALID_ARG_TYPE(
       "options.start",
@@ -694,48 +692,60 @@
     const argumentsCount = options.varargs ? -1 : values.arguments;
     if (values.kind === 0) {
       const callback = core.registerCallback(values.callbacks[0]);
+      try {
+        runOp(() => ops.op_sqlite_create_function(
+          handle,
+          name,
+          argumentsCount,
+          0,
+          options.deterministic,
+          options.directOnly,
+          options.useBigIntArguments,
+          callback,
+          0,
+          0,
+          null,
+          null,
+        ));
+      } catch (error) {
+        core.unregisterCallback(callback);
+        throw error;
+      }
+      return;
+    }
+    const [start, step, result, inverse] = values.callbacks;
+    const [startValue, startCallback] = normalizeStart(start);
+    const stepId = core.registerCallback(step);
+    const resultId = result === null || result === undefined ? 0 : core.registerCallback(result);
+    const inverseId = inverse === null || inverse === undefined ? 0 : core.registerCallback(inverse);
+    try {
       runOp(() => ops.op_sqlite_create_function(
         handle,
         name,
         argumentsCount,
-        0,
+        1,
         options.deterministic,
         options.directOnly,
         options.useBigIntArguments,
-        callback,
-        0,
-        0,
-        { k: "null" },
+        stepId,
+        resultId,
+        inverseId,
+        startValue,
+        startCallback,
       ));
-      return;
+    } catch (error) {
+      if (startCallback !== null) core.unregisterCallback(startCallback);
+      core.unregisterCallback(stepId);
+      if (resultId !== 0) core.unregisterCallback(resultId);
+      if (inverseId !== 0) core.unregisterCallback(inverseId);
+      throw error;
     }
-    const [start, step, result, inverse] = values.callbacks;
-    const startValue = encodeStart(start);
-    const stepId = core.registerCallback(step);
-    const resultId = result === null || result === undefined ? 0 : core.registerCallback(result);
-    const inverseId = inverse === null || inverse === undefined ? 0 : core.registerCallback(inverse);
-    runOp(() => ops.op_sqlite_create_function(
-      handle,
-      name,
-      argumentsCount,
-      1,
-      options.deterministic,
-      options.directOnly,
-      options.useBigIntArguments,
-      stepId,
-      resultId,
-      inverseId,
-      startValue,
-    ));
   };
 
   Database.prototype.function = function (name, options, callback) {
     if (typeof options === "function") {
       callback = options;
       options = {};
-    }
-    if (callback === undefined) {
-      throw new codes.ERR_INVALID_ARG_TYPE("function", "function", callback);
     }
     if (typeof callback !== "function") {
       throw new codes.ERR_INVALID_ARG_TYPE("function", "function", callback);
@@ -782,7 +792,7 @@
         normalized.table,
       )
     );
-    return new Session(kSession, this, handle);
+    return new Session(kSession, handle);
   };
 
   Database.prototype.applyChangeset = function (changeset, options = {}) {
@@ -848,13 +858,6 @@
     return limits;
   };
 
-  Object.defineProperty(Database.prototype, "limits", {
-    get() {
-      this[kDatabase]();
-      return limitObject(this);
-    },
-  });
-
   Database.prototype.location = function (database = "main") {
     if (typeof database !== "string") {
       throw new codes.ERR_INVALID_ARG_TYPE("database", "string", database);
@@ -883,9 +886,10 @@
     if (callback !== null && typeof callback !== "function") {
       throw new codes.ERR_INVALID_ARG_TYPE("callback", "function or null", callback);
     }
+    const handle = this[kDatabase]();
     const callbackId = callback === null ? null : core.registerCallback(callback);
     try {
-      runOp(() => ops.op_sqlite_set_authorizer(this[kDatabase](), callbackId));
+      runOp(() => ops.op_sqlite_set_authorizer(handle, callbackId));
     } catch (error) {
       if (callbackId !== null) core.unregisterCallback(callbackId);
       throw error;
@@ -1075,14 +1079,12 @@
     const rows = () => {
       const returned = options.rows();
       let entries;
-      if (returned !== null && typeof returned === "object" &&
-          typeof returned.next === "function") {
-        entries = Array.from(returned);
-      } else if (returned !== null && typeof returned === "object" &&
-          typeof returned[Symbol.iterator] === "function") {
-        entries = Array.from(returned);
-      } else if (Array.isArray(returned)) {
+      if (Array.isArray(returned)) {
         entries = returned;
+      } else if (returned !== null && typeof returned === "object" &&
+          (typeof returned.next === "function" ||
+           typeof returned[Symbol.iterator] === "function")) {
+        entries = Array.from(returned);
       } else {
         throw new codes.ERR_INVALID_ARG_TYPE("options.rows result", "iterable", returned);
       }
@@ -1094,13 +1096,19 @@
         return names.map((column) => row[column]);
       });
     };
+    const handle = this[kDatabase]();
     const rowsId = core.registerCallback(rows);
-    runOp(() => ops.op_sqlite_create_module(
-      this[kDatabase](),
-      name,
-      declaration,
-      rowsId,
-    ));
+    try {
+      runOp(() => ops.op_sqlite_create_module(
+        handle,
+        name,
+        declaration,
+        rowsId,
+      ));
+    } catch (error) {
+      core.unregisterCallback(rowsId);
+      throw error;
+    }
   };
 
   const backup = async (sourceDb, path, options = {}) => {

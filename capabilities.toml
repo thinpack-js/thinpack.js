@@ -284,4 +284,3 @@ optional = true
 [modules.ffi]
 builtins = ["ffi"]
 deps = []
-per_isolate = true

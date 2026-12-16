@@ -18,6 +18,8 @@ thinpack-ops.workspace = true
 thinpack-resolve.workspace = true
 thinpack-caps.workspace = true
 thinpack-vfs.workspace = true
+memchr.workspace = true
+rustc-hash.workspace = true
 url = "2"
 tokio = { workspace = true, optional = true }
 

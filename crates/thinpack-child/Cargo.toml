@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+memchr.workspace = true
+rustc-hash.workspace = true
 thinpack-js.workspace = true
 thinpack-core.workspace = true
 thinpack-engine.workspace = true
@@ -19,4 +21,4 @@ workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation"] }

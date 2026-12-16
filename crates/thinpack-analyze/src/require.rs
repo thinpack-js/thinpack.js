@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -8,9 +9,10 @@ use oxc_ast::ast::{
 };
 use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
+use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(super) fn bindings(semantic: &Semantic<'_>) -> BTreeSet<SymbolId> {
-    let mut bindings: BTreeSet<SymbolId> = semantic
+pub(crate) fn bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
+    let mut bindings: FxHashSet<SymbolId> = semantic
         .scoping()
         .symbol_ids()
         .filter(|&symbol| {
@@ -34,9 +36,9 @@ pub(super) fn bindings(semantic: &Semantic<'_>) -> BTreeSet<SymbolId> {
 /// dependency edges. Only inline callbacks passed to direct IIFE calls are
 /// considered, and the wrapper must pass a runtime `require` for every direct
 /// factory call at that argument position.
-fn umd_factory_require_bindings(semantic: &Semantic<'_>) -> BTreeSet<SymbolId> {
+fn umd_factory_require_bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
     let nodes = semantic.nodes();
-    let mut bindings = BTreeSet::new();
+    let mut bindings = FxHashSet::default();
     for node in nodes.iter() {
         let AstKind::CallExpression(call) = node.kind() else {
             continue;
@@ -100,18 +102,18 @@ fn umd_factory_require_bindings(semantic: &Semantic<'_>) -> BTreeSet<SymbolId> {
     bindings
 }
 
-pub(super) fn exported_esbuild_wrappers(
+pub(crate) fn exported_esbuild_wrappers(
     program: &oxc_ast::ast::Program<'_>,
     semantic: &Semantic<'_>,
-) -> BTreeSet<String> {
+) -> FxHashSet<String> {
     let scoping = semantic.scoping();
     if scoping.root_scope_flags().contains_direct_eval() {
-        return BTreeSet::new();
+        return FxHashSet::default();
     }
     let is_wrapper = |symbol| {
         initializer(symbol, semantic).is_some_and(|init| is_esbuild_wrapper(init, semantic))
     };
-    let mut names = BTreeSet::new();
+    let mut names = FxHashSet::default();
     for statement in &program.body {
         match statement {
             Statement::ExportNamedDeclaration(export) => {
@@ -143,9 +145,9 @@ pub(super) fn exported_esbuild_wrappers(
     names
 }
 
-pub(super) fn named_imports<'a>(
+pub(crate) fn named_imports<'a>(
     program: &oxc_ast::ast::Program<'a>,
-) -> BTreeMap<SymbolId, (&'a str, &'a str)> {
+) -> FxHashMap<SymbolId, (&'a str, &'a str)> {
     program
         .body
         .iter()
@@ -171,7 +173,7 @@ pub(super) fn named_imports<'a>(
         .collect()
 }
 
-pub(super) fn referenced_symbol(
+pub(crate) fn referenced_symbol(
     identifier: &IdentifierReference<'_>,
     scoping: &Scoping,
 ) -> Option<SymbolId> {
@@ -183,7 +185,7 @@ pub(super) fn referenced_symbol(
 pub(crate) fn is_require_binding(
     identifier: &IdentifierReference<'_>,
     scoping: &Scoping,
-    bindings: &BTreeSet<SymbolId>,
+    bindings: &FxHashSet<SymbolId>,
 ) -> bool {
     matches_require_binding(identifier, scoping, |symbol| bindings.contains(&symbol))
 }
@@ -209,7 +211,7 @@ fn matches_require_binding(
 /// imported export itself, whether that is a built-in's own value or another
 /// module's export. A local binding, a destructure, or a namespace member is not
 /// an import binding and proves nothing.
-pub(super) fn named_import(
+pub(crate) fn named_import(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
     name: &str,
@@ -241,7 +243,7 @@ pub(super) fn named_import(
 /// The global `URL` is ordinary writable state, so a bare `URL` only proves the
 /// constructor while this module never writes it. A named import from `url` is
 /// immutable and stays valid even when the global is replaced.
-pub(super) fn is_url_constructor(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+pub(crate) fn is_url_constructor(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     if named_import(expression, semantic, "URL", &["url", "node:url"]) {
         return true;
     }
@@ -291,7 +293,7 @@ fn global_url_is_stable(semantic: &Semantic<'_>) -> bool {
 /// its argument in the module that created it, so a literal call names a module the
 /// analyzer can follow. Only the literal body `return import(<parameter>)` is
 /// recognized; nothing in it is evaluated.
-pub(super) fn late_import(
+pub(crate) fn late_import(
     callee: &Expression<'_>,
     arguments: &[Argument<'_>],
     semantic: &Semantic<'_>,
@@ -314,16 +316,16 @@ pub(super) fn late_import(
 }
 
 /// A stable binding created by a `Function`-built import factory.
-pub(super) struct LateImport {
+pub(crate) struct LateImport {
     /// The argument index the factory body imports.
-    pub argument: usize,
+    pub(crate) argument: usize,
     /// The constructor expression, so its generic warning can be suppressed.
-    pub span: Span,
+    pub(crate) span: Span,
 }
 
 /// The stable bindings (`const load = new Function(...)`) that late-import their
 /// argument, with the argument index the body reads.
-pub(super) fn late_import_bindings(semantic: &Semantic<'_>) -> BTreeMap<SymbolId, LateImport> {
+pub(crate) fn late_import_bindings(semantic: &Semantic<'_>) -> FxHashMap<SymbolId, LateImport> {
     semantic
         .scoping()
         .symbol_ids()
@@ -332,15 +334,7 @@ pub(super) fn late_import_bindings(semantic: &Semantic<'_>) -> BTreeMap<SymbolId
             // so keep its construction warning instead of treating it as handled. Only
             // a directly exported declaration qualifies; a factory inside an exported
             // function stays local to its own call graph.
-            let declaration = semantic.symbol_declaration(symbol);
-            let variable = semantic.nodes().parent_id(declaration.id());
-            if matches!(
-                semantic.nodes().kind(variable),
-                AstKind::VariableDeclaration(_)
-            ) && matches!(
-                semantic.nodes().parent_kind(variable),
-                AstKind::ExportDeclaration(_)
-            ) {
+            if is_exported(symbol, semantic) {
                 return None;
             }
             let (argument, span) = match initializer(symbol, semantic)? {
@@ -371,12 +365,12 @@ pub(super) fn late_import_bindings(semantic: &Semantic<'_>) -> BTreeMap<SymbolId
 /// per call instead of a guessed union. A spread, a non-call reference or a
 /// redeclaration leaves the function unresolved, and a parameter without a
 /// literal argument stays absent from that call's map.
-pub(super) fn literal_calls<'a>(
+pub(crate) fn literal_calls<'a>(
     symbol: SymbolId,
     parameters: &'a FormalParameters<'a>,
     scope: Option<ScopeId>,
     semantic: &Semantic<'a>,
-) -> Option<Vec<BTreeMap<SymbolId, &'a Expression<'a>>>> {
+) -> Option<Vec<FxHashMap<SymbolId, &'a Expression<'a>>>> {
     let scoping = semantic.scoping();
     if parameters.rest.is_some()
         || scope.is_some_and(|scope| scoping.scope_flags(scope).contains_direct_eval())
@@ -478,7 +472,7 @@ enum PendingSpecifier<'a, 'e> {
     Resolved(SymbolId),
 }
 
-pub(super) fn specifiers<'a>(
+pub(crate) fn specifiers<'a>(
     argument: &Expression<'a>,
     semantic: &Semantic<'a>,
     add: impl FnMut(String),
@@ -488,7 +482,7 @@ pub(super) fn specifiers<'a>(
 
 /// [`specifiers`] with one static member read replaced by `value`, for a module
 /// target kept in a constants object.
-pub(super) fn specifiers_with_member<'a>(
+pub(crate) fn specifiers_with_member<'a>(
     argument: &Expression<'a>,
     semantic: &Semantic<'a>,
     property: &str,
@@ -506,7 +500,7 @@ fn specifiers_with<'a>(
 ) -> bool {
     let argument = argument.without_parentheses();
     let mut pending = vec![PendingSpecifier::Expression(argument)];
-    let mut bindings = BTreeMap::new();
+    let mut bindings = FxHashMap::default();
     let mut complete = true;
     while let Some(next) = pending.pop() {
         let expression = match next {
@@ -570,17 +564,17 @@ fn specifiers_with<'a>(
 /// package: a relative path literal, or a path rooted at the module location.
 /// A bare identifier or runtime expression can just as well name an external
 /// package, so it does not justify scanning the whole dependency package.
-pub(super) fn is_package_local_target(
+pub(crate) fn is_package_local_target(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
 ) -> bool {
-    local_target(expression, semantic, &mut BTreeSet::new())
+    local_target(expression, semantic, &mut FxHashSet::default())
 }
 
 fn local_target(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
-    visiting: &mut BTreeSet<SymbolId>,
+    visiting: &mut FxHashSet<SymbolId>,
 ) -> bool {
     match expression.without_parentheses() {
         Expression::StringLiteral(literal) => {
@@ -658,20 +652,20 @@ fn is_relative_prefix(value: &str) -> bool {
 /// mutate or replace the object, so
 /// the object binding is limited to `const` initialized by an unambiguous literal
 /// whose references are member reads or known direct calls.
-pub(super) fn static_string(
+pub(crate) fn static_string(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
 ) -> Option<String> {
     if semantic.scoping().root_scope_flags().contains_direct_eval() {
         return None;
     }
-    static_string_with(expression, semantic, &mut BTreeSet::new())
+    static_string_with(expression, semantic, &mut FxHashSet::default())
 }
 
 fn static_string_with(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
-    visiting: &mut BTreeSet<SymbolId>,
+    visiting: &mut FxHashSet<SymbolId>,
 ) -> Option<String> {
     match expression.without_parentheses() {
         Expression::StringLiteral(literal) => Some(super::js_string(literal.value)),
@@ -695,7 +689,7 @@ fn static_string_with(
 fn member_value(
     member: &StaticMemberExpression<'_>,
     semantic: &Semantic<'_>,
-    visiting: &mut BTreeSet<SymbolId>,
+    visiting: &mut FxHashSet<SymbolId>,
 ) -> Option<String> {
     let property = member.property.name.as_str();
     let Expression::Identifier(object) = member.object.without_parentheses() else {
@@ -719,7 +713,7 @@ fn member_value(
 
 /// A plain object literal: no spread, methods, accessors, computed keys, duplicate
 /// keys, or `__proto__`. The remaining properties have one unambiguous value.
-pub(super) fn plain_object<'a>(expression: &'a Expression<'a>) -> Option<&'a ObjectExpression<'a>> {
+pub(crate) fn plain_object<'a>(expression: &'a Expression<'a>) -> Option<&'a ObjectExpression<'a>> {
     let Expression::ObjectExpression(object) = expression.without_parentheses() else {
         return None;
     };
@@ -727,8 +721,8 @@ pub(super) fn plain_object<'a>(expression: &'a Expression<'a>) -> Option<&'a Obj
 }
 
 /// [`plain_object`] for the object node itself.
-pub(super) fn plain_object_expression(object: &ObjectExpression<'_>) -> bool {
-    let mut keys = BTreeSet::new();
+pub(crate) fn plain_object_expression(object: &ObjectExpression<'_>) -> bool {
+    let mut keys = FxHashSet::default();
     object.properties.iter().all(|entry| {
         let ObjectPropertyKind::ObjectProperty(property) = entry else {
             return false;
@@ -741,7 +735,7 @@ pub(super) fn plain_object_expression(object: &ObjectExpression<'_>) -> bool {
 }
 
 /// The static name of a data property key.
-pub(super) fn property_key<'a>(key: &PropertyKey<'a>) -> Option<&'a str> {
+pub(crate) fn property_key<'a>(key: &PropertyKey<'a>) -> Option<&'a str> {
     match key {
         PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.as_str()),
         PropertyKey::StaticStringLiteral(literal) => literal.value.as_str(),
@@ -753,7 +747,7 @@ fn object_value<'a>(
     object: &'a ObjectExpression<'a>,
     property_name: &str,
     semantic: &Semantic<'a>,
-    visiting: &mut BTreeSet<SymbolId>,
+    visiting: &mut FxHashSet<SymbolId>,
 ) -> Option<String> {
     let property = object.properties.iter().find_map(|entry| {
         let ObjectPropertyKind::ObjectProperty(property) = entry else {
@@ -776,7 +770,7 @@ fn object_binding<'a>(
 /// value through `exports`. Unlike [`object_binding`], a direct export is
 /// allowed; a later assignment, including one through an external caller of the
 /// exported object, is still invisible.
-pub(super) fn stable_object<'a>(
+pub(crate) fn stable_object<'a>(
     symbol: SymbolId,
     semantic: &Semantic<'a>,
 ) -> Option<&'a ObjectExpression<'a>> {
@@ -807,7 +801,7 @@ fn object_argument_value(
     argument: &Expression<'_>,
     property: &str,
     semantic: &Semantic<'_>,
-    visiting: &mut BTreeSet<SymbolId>,
+    visiting: &mut FxHashSet<SymbolId>,
 ) -> Option<String> {
     match argument.without_parentheses() {
         Expression::ObjectExpression(_) => {
@@ -893,7 +887,7 @@ fn call_argument<'a>(call: &'a CallExpression<'a>, index: usize) -> Option<&'a E
     call.arguments.get(index)?.as_expression()
 }
 
-pub(super) fn is_member_read(reference: &Reference, semantic: &Semantic<'_>) -> bool {
+fn is_member_read(reference: &Reference, semantic: &Semantic<'_>) -> bool {
     let nodes = semantic.nodes();
     let AstKind::StaticMemberExpression(member) = nodes.parent_kind(reference.node_id()) else {
         return false;
@@ -1013,7 +1007,7 @@ fn is_exported(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
 /// Every expression assigned to a binding: its initializer and each assignment.
 /// A computed module path often has no initializer and several assignments, so
 /// the literal prefix cannot be read from the declaration alone.
-pub(super) fn assigned_values<'a>(
+pub(crate) fn assigned_values<'a>(
     symbol: SymbolId,
     semantic: &Semantic<'a>,
 ) -> Vec<&'a Expression<'a>> {
@@ -1034,7 +1028,7 @@ pub(super) fn assigned_values<'a>(
     values
 }
 
-pub(super) fn initializer<'a>(
+pub(crate) fn initializer<'a>(
     symbol: SymbolId,
     semantic: &Semantic<'a>,
 ) -> Option<&'a Expression<'a>> {
@@ -1064,10 +1058,10 @@ fn is_constant(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
 /// The selection is only a member access such as `pkg.bin[binName]` inside a
 /// computed `require`/`import` target; reading the manifest for its version alone
 /// selects nothing.
-pub(super) fn selected_bins(
+pub(crate) fn selected_bins(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
-    manifests: &BTreeMap<SymbolId, BTreeSet<String>>,
+    manifests: &FxHashMap<SymbolId, FxHashSet<String>>,
 ) -> Vec<(String, String)> {
     let mut selected = BTreeSet::new();
     collect_bin_selections(expression, semantic, manifests, &mut selected);
@@ -1077,7 +1071,7 @@ pub(super) fn selected_bins(
 fn collect_bin_selections(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
-    manifests: &BTreeMap<SymbolId, BTreeSet<String>>,
+    manifests: &FxHashMap<SymbolId, FxHashSet<String>>,
     selected: &mut BTreeSet<(String, String)>,
 ) {
     match expression.without_parentheses() {
@@ -1126,7 +1120,7 @@ fn add_bin_selection(
     object: &Expression<'_>,
     name: &str,
     semantic: &Semantic<'_>,
-    manifests: &BTreeMap<SymbolId, BTreeSet<String>>,
+    manifests: &FxHashMap<SymbolId, FxHashSet<String>>,
     selected: &mut BTreeSet<(String, String)>,
 ) {
     let Expression::Identifier(identifier) = object.without_parentheses() else {
@@ -1148,8 +1142,8 @@ fn add_bin_selection(
 fn manifest_specifiers<'a>(
     symbol: SymbolId,
     semantic: &Semantic<'_>,
-    manifests: &'a BTreeMap<SymbolId, BTreeSet<String>>,
-) -> Option<&'a BTreeSet<String>> {
+    manifests: &'a FxHashMap<SymbolId, FxHashSet<String>>,
+) -> Option<&'a FxHashSet<String>> {
     if let Some(specifiers) = manifests.get(&symbol) {
         return Some(specifiers);
     }
@@ -1214,7 +1208,7 @@ fn is_create_require(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
 /// `import.meta.url`. Another base, or a same-name helper, is never a direct
 /// require; [`importer_url_is_stable`] decides whether that URL is provably
 /// unchanged.
-pub(super) fn is_importer_require_call(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> bool {
+pub(crate) fn is_importer_require_call(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> bool {
     if !is_create_require(&call.callee, semantic) {
         return false;
     }
@@ -1225,7 +1219,7 @@ pub(super) fn is_importer_require_call(call: &CallExpression<'_>, semantic: &Sem
 }
 
 /// Whether `expression` reads `import.meta.url`.
-pub(super) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
+pub(crate) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
     let Expression::StaticMemberExpression(member) = expression.without_parentheses() else {
         return false;
     };
@@ -1239,7 +1233,7 @@ pub(super) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
 /// `import.meta` to code that does. `import.meta` has no symbol or reference for
 /// the existing mutation helpers, so every AST use is checked directly: an
 /// argument receives a copy of the string and cannot change the URL.
-pub(super) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
+pub(crate) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
     let nodes = semantic.nodes();
     nodes.iter().all(|node| {
         if !matches!(node.kind(), AstKind::ImportMeta(_)) {
@@ -1330,16 +1324,16 @@ fn is_esbuild_wrapper(expression: &Expression<'_>, semantic: &Semantic<'_>) -> b
 /// this module; an escaping wrapper keeps the dynamic diagnostic even though its
 /// internal calls still contribute candidates.
 #[derive(Clone)]
-pub(super) struct ParameterArguments<'a> {
-    pub arguments: Vec<&'a Expression<'a>>,
-    pub confined: bool,
+pub(crate) struct ParameterArguments<'a> {
+    pub(crate) arguments: Vec<&'a Expression<'a>>,
+    pub(crate) confined: bool,
 }
 
 pub(crate) fn parameter_specifiers<'a>(
     semantic: &Semantic<'a>,
-) -> BTreeMap<SymbolId, ParameterArguments<'a>> {
+) -> FxHashMap<SymbolId, ParameterArguments<'a>> {
     let nodes = semantic.nodes();
-    let mut targets = BTreeMap::new();
+    let mut targets = FxHashMap::default();
     let mut method_calls = None;
     for node in nodes.iter() {
         let (formal, scope) = match node.kind() {
@@ -1639,10 +1633,7 @@ fn index_method_calls<'a>(semantic: &Semantic<'a>) -> MethodCalls<'a> {
 
 /// Whether the reference is the right-hand side of `exports.x = value` or
 /// `module.exports = value`.
-pub(super) fn is_export_assignment(
-    reference: &oxc_semantic::Reference,
-    semantic: &Semantic<'_>,
-) -> bool {
+fn is_export_assignment(reference: &oxc_semantic::Reference, semantic: &Semantic<'_>) -> bool {
     let nodes = semantic.nodes();
     let AstKind::AssignmentExpression(assignment) = nodes.parent_kind(reference.node_id()) else {
         return false;
@@ -1652,7 +1643,7 @@ pub(super) fn is_export_assignment(
 }
 
 /// Whether `assignment` writes an `exports`/`module.exports` property.
-pub(super) fn is_export_target(assignment: &AssignmentExpression<'_>) -> bool {
+pub(crate) fn is_export_target(assignment: &AssignmentExpression<'_>) -> bool {
     let oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) = &assignment.left else {
         return false;
     };

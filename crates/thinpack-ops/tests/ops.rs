@@ -20,8 +20,7 @@ use thinpack_engine::{Extension, LoopExit, OpDecl, OpMode, OpOutcome, ResourceId
 use thinpack_engine_rquickjs::RQuickJsBackend;
 use thinpack_ops::serde::{Deserialize, Serialize};
 use thinpack_ops::{
-    JsBuffer, JsErrorBox, JsErrorClass, OpError, OpState, OpValue, ToJsBuffer, from_serde, op2,
-    to_serde,
+    JsBuffer, JsErrorBox, JsErrorClass, OpError, OpState, OpValue, from_serde, op2, to_serde,
 };
 #[derive(Debug)]
 struct Counter {
@@ -492,7 +491,7 @@ struct SerdeRequest {
     tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
-    data: ToJsBuffer,
+    data: JsBuffer,
     mode: Mode,
 }
 
@@ -507,7 +506,7 @@ enum Mode {
 #[serde(crate = "thinpack_ops::serde", rename_all = "camelCase")]
 struct SerdeSummary {
     label: String,
-    payload: ToJsBuffer,
+    payload: JsBuffer,
     mode: Mode,
 }
 
@@ -661,7 +660,7 @@ fn serde_ops_round_trip_structs_enums_buffers_and_errors() {
     assert_eq!(
         core.invoke(echo_id, vec![failing])
             .expect("host error invoke"),
-        OpOutcome::Value(OpValue::Error(OpError::named(
+        OpOutcome::Value(OpValue::error(OpError::named(
             "RangeError",
             "ERR_BAD_INPUT\0bad request"
         )))
@@ -724,7 +723,7 @@ struct Detail {
 #[serde(crate = "thinpack_ops::serde", rename_all = "kebab-case")]
 enum External {
     Unit,
-    Newtype(ToJsBuffer),
+    Newtype(JsBuffer),
     Tuple(u32, String),
     Struct { value: Option<i64> },
 }
@@ -1076,7 +1075,7 @@ fn serde_bridge_reads_mutable_buffer_cells() {
         (1, 2, 3)
     );
     assert_eq!(
-        from_serde::<ToJsBuffer>(&value)
+        from_serde::<JsBuffer>(&value)
             .expect("byte buffer")
             .to_vec(),
         vec![1, 2, 3]
@@ -1121,7 +1120,7 @@ fn serde_bridge_supports_tagged_flattened_maps_external_enums_and_large_ints() {
     for (variant, expected) in [
         (External::Unit, OpValue::Text("unit".into())),
         (
-            External::Newtype(ToJsBuffer::from(vec![1_u8, 2])),
+            External::Newtype(JsBuffer::from(vec![1_u8, 2])),
             OpValue::Object(vec![("newtype".into(), OpValue::Bytes(vec![1, 2]))]),
         ),
         (

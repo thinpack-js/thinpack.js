@@ -1,9 +1,9 @@
-use std::error::Error;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use anyhow::{Context as _, Result, anyhow, bail};
 use thinpack_caps::Module;
 #[cfg(unix)]
 use thinpack_link::Platform;
@@ -33,19 +33,21 @@ pub(crate) struct Selection {
 }
 
 impl Kit {
-    fn load(backend: Option<Backend>) -> Result<Self, Box<dyn Error>> {
-        let target = Target::current().ok_or("link kits do not support this executable target")?;
+    fn load(backend: Option<Backend>) -> Result<Self> {
+        let target = Target::current()
+            .ok_or_else(|| anyhow!("link kits do not support this executable target"))?;
         let directory = std::env::current_exe()?
             .canonicalize()?
             .with_file_name("link-kit");
         let root = directory
             .canonicalize()
-            .map_err(|error| format!("{}: cannot open link kit: {error}", directory.display()))?;
+            .with_context(|| format!("{}: cannot open link kit", directory.display()))?;
         let path = root.join("kit.json");
-        let manifest = KitManifest::load(&path)?;
+        let manifest = KitManifest::load(&path).map_err(anyhow::Error::msg)?;
         let backend = manifest
             .validate(target, backend, VERSION, TEMPLATE_API)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+            .map_err(anyhow::Error::msg)
+            .with_context(|| path.display().to_string())?;
 
         Ok(Self {
             root,
@@ -55,8 +57,10 @@ impl Kit {
         })
     }
 
-    fn select(self, required: &[&'static Module]) -> Result<Selection, Box<dyn Error>> {
-        self.manifest.check_modules(required)?;
+    fn select(self, required: &[&'static Module]) -> Result<Selection> {
+        self.manifest
+            .check_modules(required)
+            .map_err(anyhow::Error::msg)?;
         let mut modules = required.to_vec();
         modules.sort_unstable_by_key(|module| module.registration_order);
         let names: Vec<_> = modules.iter().map(|module| module.name).collect();
@@ -78,26 +82,24 @@ impl Kit {
 }
 
 impl Selection {
-    fn link(
-        &self,
-        payload: Option<&Path>,
-        output: &Path,
-        cache_miss: bool,
-    ) -> Result<(), Box<dyn Error>> {
+    fn link(&self, payload: Option<&Path>, output: &Path, cache_miss: bool) -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let selection = scratch.path().canonicalize()?.join("selection.o");
         fs::write(
             &selection,
             thinpack_link::selection(self.target, &self.modules)?,
         )?;
-        let mut command = self.linker.command(
-            &self.root,
-            self.target,
-            scratch.path(),
-            &selection,
-            payload,
-            output,
-        )?;
+        let mut command = self
+            .linker
+            .command(
+                &self.root,
+                self.target,
+                scratch.path(),
+                &selection,
+                payload,
+                output,
+            )
+            .map_err(anyhow::Error::msg)?;
         let artifact = if payload.is_some() {
             "executable"
         } else {
@@ -118,21 +120,20 @@ impl Selection {
             );
         }
         let started = Instant::now();
-        let result = command.output().map_err(|error| {
+        let result = command.output().with_context(|| {
             format!(
-                "{}: cannot run kit linker: {error}",
+                "{}: cannot run kit linker",
                 Path::new(command.get_program()).display()
             )
         })?;
         if !result.status.success() {
-            return Err(format!(
+            bail!(
                 "{}: link kit failed ({}): {}{}",
                 self.root.display(),
                 result.status,
                 String::from_utf8_lossy(&result.stderr).trim(),
                 String::from_utf8_lossy(&result.stdout).trim()
-            )
-            .into());
+            );
         }
         let _ = writeln!(
             io::stderr(),
@@ -142,12 +143,10 @@ impl Selection {
         );
         Ok(())
     }
-    pub(crate) fn open(
-        backend: Option<Backend>,
-        required: &[&'static Module],
-    ) -> Result<Self, Box<dyn Error>> {
+
+    pub(crate) fn open(backend: Option<Backend>, required: &[&'static Module]) -> Result<Self> {
         Kit::load(backend)
-            .map_err(|error| format!("{error}\nInstall the matching Thinpack distribution."))?
+            .map_err(|error| anyhow!("{error:#}\nInstall the matching Thinpack distribution."))?
             .select(required)
     }
 
@@ -167,7 +166,7 @@ impl Selection {
         })
     }
 
-    pub(crate) fn resolve(&self, root: &Path) -> Result<ResolvedTemplate, Box<dyn Error>> {
+    pub(crate) fn resolve(&self, root: &Path) -> Result<ResolvedTemplate> {
         let cache = self.cache_dir(root);
         let runtime = cache.join(runtime_binary());
         if let Some(cached) = self.cached_runtime(&runtime) {
@@ -191,13 +190,12 @@ impl Selection {
         self.link(None, &output, true)?;
         let info = inspect(&output)?;
         if info != self.info {
-            return Err(format!(
+            bail!(
                 "{}: linked runtime metadata does not match the selected {} closure ({})",
                 self.root.display(),
                 self.info.backend,
                 self.info.capabilities.join(", ")
-            )
-            .into());
+            );
         }
         let metadata = TemplateMetadata::new(&output, &info)?;
         fs::rename(output, &runtime)?;
@@ -209,7 +207,7 @@ impl Selection {
     }
 
     #[cfg(unix)]
-    pub(crate) fn link_macho(&self, payload: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn link_macho(&self, payload: &Path, output: &Path) -> Result<()> {
         self.link(Some(payload), output, false)
     }
 
@@ -233,15 +231,14 @@ pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<I
 pub(crate) fn resolve_artifact(
     packed: &Path,
     manifest: &thinpack_pack::Manifest,
-) -> Result<ResolvedTemplate, Box<dyn Error>> {
+) -> Result<ResolvedTemplate> {
     let target = &manifest.template;
     if target.version != VERSION {
-        return Err(format!(
+        bail!(
             "{} was packed by thinpack {}; use the matching thinpack CLI instead of {VERSION}",
             packed.display(),
             target.version
-        )
-        .into());
+        );
     }
     let root = thinpack_pack::cache_root()?;
     for path in cached_runtimes(&root, Some(target.capabilities_hash)) {
@@ -260,16 +257,16 @@ pub(crate) fn resolve_artifact(
         .iter()
         .map(|name| {
             thinpack_caps::module(name)
-                .ok_or_else(|| format!("artifact requires unknown capability `{name}`"))
+                .ok_or_else(|| anyhow!("artifact requires unknown capability `{name}`"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>>>()?;
     let selection = Selection::open(Some(target.backend), &modules)?;
     if !selection.info.matches_target(target) {
-        return Err(format!(
+        bail!(
             "link kit selection has capabilities hash {:016x}; the artifact requires {:016x}",
-            selection.info.capabilities_hash, target.capabilities_hash,
-        )
-        .into());
+            selection.info.capabilities_hash,
+            target.capabilities_hash,
+        );
     }
     selection.resolve(&root)
 }

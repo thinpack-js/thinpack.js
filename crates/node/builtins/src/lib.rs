@@ -1,3 +1,67 @@
+/// Defines a `pub fn init() -> Extension` returning a static builtin extension.
+macro_rules! builtin_extension {
+    (@startup) => {
+        ::std::borrow::Cow::Borrowed(&[])
+    };
+    (@startup $($spec:literal => $path:tt),* $(,)?) => {{
+        const STARTUP: &[::thinpack_engine::ExtensionFileSource] = &[
+            $(
+                ::thinpack_engine::ExtensionFileSource::new_compressed(
+                    $spec,
+                    ::thinpack_js::js_script!($path),
+                ),
+            )*
+        ];
+        ::std::borrow::Cow::Borrowed(STARTUP)
+    }};
+    (@entries [$($acc:expr,)*]) => {
+        &[$($acc,)*]
+    };
+    (@entries [$($acc:expr,)*] $spec:literal => inline $source:literal $(, $($rest:tt)*)?) => {
+        crate::builtin_extension!(
+            @entries [
+                $($acc,)*
+                ::thinpack_engine::ExtensionFileSource::new($spec, $source),
+            ]
+            $($($rest)*)?
+        )
+    };
+    (@entries [$($acc:expr,)*] $spec:literal => $path:tt $(, $($rest:tt)*)?) => {
+        crate::builtin_extension!(
+            @entries [
+                $($acc,)*
+                ::thinpack_engine::ExtensionFileSource::new_compressed(
+                    $spec,
+                    ::thinpack_js::js!($path),
+                ),
+            ]
+            $($($rest)*)?
+        )
+    };
+    (
+        name: $name:literal,
+        deps: [$($dep:literal),* $(,)?],
+        $(startup: [$($startup_spec:literal => $startup_path:tt),* $(,)?],)?
+        builtins: [$($builtins:tt)*] $(,)?
+    ) => {
+        #[must_use]
+        pub fn init() -> ::thinpack_engine::Extension {
+            const BUILTINS: &[::thinpack_engine::ExtensionFileSource] =
+                crate::builtin_extension!(@entries [] $($builtins)*);
+
+            ::thinpack_engine::Extension {
+                name: $name,
+                deps: &[$($dep),*],
+                js_files: crate::builtin_extension!(@startup $($($startup_spec => $startup_path),*)?),
+                lazy_loaded_js_files: ::std::borrow::Cow::Borrowed(BUILTINS),
+                ..::thinpack_engine::Extension::default()
+            }
+        }
+    };
+}
+
+pub(crate) use builtin_extension;
+
 #[cfg(feature = "assert")]
 pub mod assert;
 #[cfg(feature = "async-hooks")]

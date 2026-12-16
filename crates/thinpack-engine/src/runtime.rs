@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use crate::backend::{CoreError, EngineBackend};
-use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher};
+use crate::dispatch::{InstalledOp, OpDispatcher, dispatch_with_origin};
 use crate::error::ExceptionInfo;
 use crate::extension::{Extension, OpDecl};
 use crate::loader::ModuleLoader;
@@ -190,10 +190,8 @@ impl<B: EngineBackend> RuntimeCore<B> {
         op_id: OpId,
         args: Vec<OpValue>,
     ) -> Result<OpOutcome, CoreError<B::Error>> {
-        let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
-        let outcome = dispatcher
-            .invoke_with_origin(op_id, args, true)
-            .map_err(|DispatchError::UnknownOp(id)| CoreError::UnknownOp(id))?;
+        let outcome =
+            dispatch_with_origin(&self.state, op_id, args, true).map_err(CoreError::UnknownOp)?;
         self.flush_settlements()?;
         Ok(outcome)
     }
@@ -441,12 +439,14 @@ impl<B: EngineBackend> RuntimeCore<B> {
                 .backend
                 .next_timer_deadline(&mut self.runtime)
                 .map_err(CoreError::Backend)?;
+            let sleep =
+                std::pin::pin!(deadline.map(|deadline| tokio::time::sleep_until(deadline.into())));
             let wait = WaitForEvent {
                 // Poll pending op futures even when their promises are unrefed: a refed
                 // timer may keep the loop alive while an unrefed watcher still delivers
                 // work. Liveness is decided by `active_promises`/`active_timers` above.
-                next_op: Some(Rc::clone(&self.state)),
-                timer: deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into()))),
+                next_op: Some(&self.state),
+                timer: sleep.as_pin_mut(),
             };
             match wait.await {
                 LoopWait::Settled(settled) => {
@@ -495,7 +495,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
             let delivery = match value {
                 OpValue::Error(error) => {
                     self.backend
-                        .reject_promise(&mut self.runtime, promise_id, error)
+                        .reject_promise(&mut self.runtime, promise_id, *error)
                 }
                 value => self
                     .backend
@@ -540,12 +540,12 @@ enum LoopWait {
     NoWork,
 }
 
-struct WaitForEvent {
-    next_op: Option<Rc<RefCell<CoreState>>>,
-    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+struct WaitForEvent<'a> {
+    next_op: Option<&'a RefCell<CoreState>>,
+    timer: Option<Pin<&'a mut tokio::time::Sleep>>,
 }
 
-impl Future for WaitForEvent {
+impl Future for WaitForEvent<'_> {
     type Output = LoopWait;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<LoopWait> {

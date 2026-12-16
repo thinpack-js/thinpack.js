@@ -36,17 +36,42 @@
   };
   const ansi = (name) => (...args) => require("node:readline")[name](...args);
 
+  const queryWindowSize = (fd) => {
+    if (
+      typeof ops.op_process_tty_size !== "function" ||
+      !Number.isInteger(fd) ||
+      fd < 0
+    ) {
+      return null;
+    }
+    const raw = ops.op_process_tty_size(fd);
+    const separator = raw.indexOf("\0");
+    if (separator === -1) return null;
+    const columns = Number(raw.slice(0, separator));
+    const rows = Number(raw.slice(separator + 1));
+    return Number.isFinite(columns) && Number.isFinite(rows) ? [columns, rows] : null;
+  };
+
   const targets = new WeakMap();
   const withListeners = (target) => {
     const listeners = new Map();
     const on = (event, listener) => {
-      if (!listeners.has(event)) listeners.set(event, []);
-      listeners.get(event).push(listener);
+      let entries = listeners.get(event);
+      if (entries === undefined) {
+        entries = [];
+        listeners.set(event, entries);
+      }
+      entries.push(listener);
       return target;
     };
     const off = (event, listener) => {
       const entries = listeners.get(event);
-      if (entries) listeners.set(event, entries.filter((entry) => entry !== listener));
+      if (entries !== undefined) {
+        for (let i = entries.length - 1; i >= 0; i -= 1) {
+          if (entries[i] === listener) entries.splice(i, 1);
+        }
+        if (entries.length === 0) listeners.delete(event);
+      }
       return target;
     };
     return Object.assign(target, {
@@ -128,6 +153,11 @@
     }
 
     getWindowSize() {
+      const size = queryWindowSize(this.fd);
+      if (size !== null) {
+        [this.columns, this.rows] = size;
+        return size;
+      }
       return [this.columns, this.rows];
     }
 

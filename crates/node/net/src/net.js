@@ -366,10 +366,13 @@
     }
 
     #shutdownNow(callback) {
-      op_net_shutdown(this.#id).then(
-        () => callback(),
-        (error) => callback(socketError(error, "shutdown", this.remoteAddress)),
-      );
+      try {
+        op_net_shutdown(this.#id);
+      } catch (error) {
+        callback(socketError(error, "shutdown", this.remoteAddress));
+        return;
+      }
+      callback();
     }
 
     _destroy(error, callback) {
@@ -460,7 +463,11 @@
 
     setKeepAlive(enable = false, initialDelay = 0) {
       if (this.#isStream || this.#id === 0) return this;
-      op_net_set_keep_alive(this.#id, Boolean(enable), ~~(Number(initialDelay) / 1000));
+      const delay = Number(initialDelay);
+      const seconds = Number.isFinite(delay) && delay > 0
+        ? Math.min(0xffffffff, Math.trunc(delay / 1000))
+        : 0;
+      op_net_set_keep_alive(this.#id, Boolean(enable), seconds);
       return this;
     }
 
@@ -614,12 +621,17 @@
     }
 
     #listenUnix(path, callback) {
-      op_net_listen_unix(path)
-        .then((id) => {
-          this.#path = path;
-          this.#listening(id, callback);
-        })
-        .catch((error) => this.emit("error", socketError(error, "listen", path)));
+      queueMicrotask(() => {
+        let id;
+        try {
+          id = op_net_listen_unix(path);
+        } catch (error) {
+          this.emit("error", socketError(error, "listen", path));
+          return;
+        }
+        this.#path = path;
+        this.#listening(id, callback);
+      });
     }
 
     #listening(id, callback) {

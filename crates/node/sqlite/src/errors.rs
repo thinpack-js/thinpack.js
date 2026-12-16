@@ -5,16 +5,13 @@ use rusqlite::ffi;
 use thinpack_ops::JsErrorBox;
 
 pub(crate) fn error(code: &str, message: &str) -> JsErrorBox {
-    JsErrorBox::new("Error", format!("{code}\0{message}"))
+    JsErrorBox::coded(code, message)
 }
 
 pub(crate) fn sqlite_error(errcode: c_int, message: &str) -> JsErrorBox {
-    JsErrorBox::new(
-        "Error",
-        format!(
-            "ERR_SQLITE_ERROR\0{message}\0{errcode}\0{}",
-            errstr(errcode)
-        ),
+    JsErrorBox::coded(
+        "ERR_SQLITE_ERROR",
+        format!("{message}\0{errcode}\0{}", errstr(errcode)),
     )
 }
 

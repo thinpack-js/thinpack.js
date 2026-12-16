@@ -10,24 +10,32 @@
   };
   const constants = require("node:thinpack/internal/constants").os;
 
+  const ENDIANNESS =
+    new Uint8Array(new Uint16Array([1]).buffer)[0] === 1 ? "LE" : "BE";
+  const OS_TYPE = ({
+    win32: "Windows_NT",
+    linux: "Linux",
+    darwin: "Darwin",
+    freebsd: "FreeBSD",
+    openbsd: "OpenBSD",
+    sunos: "SunOS",
+  })[process.platform] ?? process.platform;
+  const MACHINE = ({
+    x64: "x86_64",
+    arm64: "aarch64",
+    ia32: "i386",
+  })[process.arch] ?? process.arch;
+
   let system;
-  const systemInfo = () => system ??= ops.op_os_system_info().split("\0");
-  const live = () => ops.op_os_live_info().split("\0");
+  const systemInfo = () => system ??= ops.op_os_system_info();
 
   const os = {
     arch: () => process.arch,
     platform: () => process.platform,
-    type: () => ({
-      win32: "Windows_NT",
-      linux: "Linux",
-      darwin: "Darwin",
-      freebsd: "FreeBSD",
-      openbsd: "OpenBSD",
-      sunos: "SunOS",
-    })[process.platform] ?? process.platform,
+    type: () => OS_TYPE,
     release: () => systemInfo()[1] || "unknown",
     version: () => systemInfo()[2] || "unknown",
-    hostname: () => systemInfo()[3] || "localhost",
+    hostname: () => ops.op_os_hostname() || "localhost",
     homedir: () => homedir(),
     tmpdir: () => {
       let path = process.env.TMPDIR || process.env.TMP || process.env.TEMP;
@@ -36,33 +44,29 @@
       }
       return path || ops.op_os_tmpdir();
     },
-    endianness: () =>
-      new Uint8Array(new Uint16Array([1]).buffer)[0] === 1 ? "LE" : "BE",
+    endianness: () => ENDIANNESS,
     cpus: () => {
-      const fields = ops.op_os_cpus().split("\0");
+      const fields = ops.op_os_cpus();
       const cpus = [];
       for (let index = 0; index + 6 < fields.length; index += 7) {
         cpus.push({
           model: fields[index],
-          speed: Number(fields[index + 1]),
+          speed: fields[index + 1],
           times: {
-            user: Number(fields[index + 2]),
-            nice: Number(fields[index + 3]),
-            sys: Number(fields[index + 4]),
-            idle: Number(fields[index + 5]),
-            irq: Number(fields[index + 6]),
+            user: fields[index + 2],
+            nice: fields[index + 3],
+            sys: fields[index + 4],
+            idle: fields[index + 5],
+            irq: fields[index + 6],
           },
         });
       }
       return cpus;
     },
-    totalmem: () => Number(systemInfo()[0]) || 0,
-    freemem: () => Number(live()[0]) || 0,
-    uptime: () => Number(live()[1]) || 0,
-    loadavg: () => {
-      const fields = live();
-      return [fields[2], fields[3], fields[4]].map(Number);
-    },
+    totalmem: () => systemInfo()[0] || 0,
+    freemem: () => ops.op_os_freemem(),
+    uptime: () => ops.op_os_uptime(),
+    loadavg: () => ops.op_os_loadavg(),
     userInfo: () => {
       const env = process.env;
       // Windows has no uid/gid; Node reports -1 there (and no shell).
@@ -113,7 +117,7 @@
       }
       return result;
     },
-    machine: () => ({ x64: "x86_64", arm64: "aarch64", ia32: "i386" })[process.arch] ?? process.arch,
+    machine: () => MACHINE,
     availableParallelism: () => ops.op_os_available_parallelism(),
     constants,
     // `os.constants.priority` is not implemented; the priority accessors are

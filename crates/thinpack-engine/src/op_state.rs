@@ -1,7 +1,9 @@
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
 
 use crate::host::HostCallbacks;
 
@@ -13,7 +15,8 @@ pub struct ResourceId(pub u32);
 /// leave entries intact, and removed resources drop immediately.
 #[derive(Default)]
 pub struct ResourceTable {
-    slots: Vec<Option<Box<dyn Any>>>,
+    entries: FxHashMap<ResourceId, Box<dyn Any>>,
+    next_id: u32,
 }
 
 impl ResourceTable {
@@ -27,72 +30,66 @@ impl ResourceTable {
     /// # Panics
     /// Panics if the monotonic `u32` id space is exhausted.
     pub fn insert<T: Any + 'static>(&mut self, resource: T) -> ResourceId {
-        let raw_id = u32::try_from(self.slots.len()).expect("resource id space exhausted");
-        self.slots.push(Some(Box::new(resource)));
-        ResourceId(raw_id)
-    }
-
-    /// Alias for [`insert`](Self::insert), matching host resource-table conventions.
-    /// # Panics
-    /// Panics if the monotonic `u32` id space is exhausted.
-    pub fn add<T: Any + 'static>(&mut self, resource: T) -> ResourceId {
-        self.insert(resource)
+        let raw_id = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("resource id space exhausted");
+        let id = ResourceId(raw_id);
+        self.entries.insert(id, Box::new(resource));
+        id
     }
 
     /// Returns a shared reference to the resource if it exists and has type `T`.
     #[must_use]
     pub fn get<T: Any + 'static>(&self, id: ResourceId) -> Option<&T> {
-        self.slots.get(Self::index(id)?)?.as_ref()?.downcast_ref()
+        self.entries.get(&id)?.downcast_ref()
     }
 
     /// Returns a mutable reference to the resource if it exists and has type `T`.
     #[must_use]
     pub fn get_mut<T: Any + 'static>(&mut self, id: ResourceId) -> Option<&mut T> {
-        let slot = self.slots.get_mut(Self::index(id)?)?;
-        slot.as_mut()?.downcast_mut()
+        self.entries.get_mut(&id)?.downcast_mut()
     }
 
     /// Removes and returns the resource if it exists and has type `T`.
     /// A mismatched type leaves the resource in the table.
     pub fn take<T: Any + 'static>(&mut self, id: ResourceId) -> Option<T> {
-        let slot = self.slots.get_mut(Self::index(id)?)?;
-        match slot.take()?.downcast::<T>() {
-            Ok(resource) => Some(*resource),
-            Err(resource) => {
-                *slot = Some(resource);
-                None
-            }
+        let Entry::Occupied(entry) = self.entries.entry(id) else {
+            return None;
+        };
+        if !entry.get().as_ref().is::<T>() {
+            return None;
         }
+        entry
+            .remove()
+            .downcast::<T>()
+            .ok()
+            .map(|resource| *resource)
     }
 
     /// Removes a resource without inspecting its type, returning whether it existed.
     #[must_use]
     pub fn remove(&mut self, id: ResourceId) -> bool {
-        let slot = Self::index(id).and_then(|index| self.slots.get_mut(index));
-        slot.is_some_and(|slot| slot.take().is_some())
+        self.entries.remove(&id).is_some()
     }
 
     /// Returns whether a resource with `id` is present.
     #[must_use]
     pub fn contains(&self, id: ResourceId) -> bool {
-        let slot = Self::index(id).and_then(|index| self.slots.get(index));
-        slot.is_some_and(Option::is_some)
+        self.entries.contains_key(&id)
     }
 
     /// Returns the number of stored resources.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.is_some()).count()
+        self.entries.len()
     }
 
     /// Returns whether the table has no resources.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
-    }
-
-    fn index(id: ResourceId) -> Option<usize> {
-        usize::try_from(id.0).ok()
+        self.entries.is_empty()
     }
 }
 
@@ -110,7 +107,7 @@ impl fmt::Debug for ResourceTable {
 #[derive(Default)]
 pub struct OpState {
     resources: ResourceTable,
-    data: HashMap<TypeId, Box<dyn Any>>,
+    data: FxHashMap<TypeId, Box<dyn Any>>,
     host: Option<Rc<dyn HostCallbacks>>,
 }
 

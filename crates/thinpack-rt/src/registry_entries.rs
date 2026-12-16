@@ -1,8 +1,4 @@
 registrations! {
-    #[cfg(any(feature = "node-path", feature = "node-fs"))]
-    THINPACK_LINK_LAYER_THINPACK_GLOB: None => push thinpack_glob,
-    #[cfg(any(feature = "node-child-process", feature = "node-cluster"))]
-    THINPACK_LINK_LAYER_THINPACK_CHILD: None => push thinpack_child,
     #[cfg(feature = "node-async-hooks")]
     THINPACK_LINK_MODULE_ASYNC_HOOKS: Some("async_hooks") => push thinpack_node_builtins::async_hooks,
     #[cfg(feature = "node-constants")]
@@ -12,7 +8,7 @@ registrations! {
     #[cfg(feature = "node-dns")]
     THINPACK_LINK_MODULE_DNS: Some("dns") => push thinpack_node_dns,
     #[cfg(feature = "node-ffi")]
-    THINPACK_LINK_MODULE_FFI: Some("ffi") => extend thinpack_node_ffi,
+    THINPACK_LINK_MODULE_FFI: Some("ffi") => push thinpack_node_ffi,
     #[cfg(feature = "node-inspector")]
     THINPACK_LINK_MODULE_INSPECTOR: Some("inspector") => push thinpack_node_builtins::inspector,
     #[cfg(feature = "node-perf-hooks")]
@@ -29,6 +25,8 @@ registrations! {
     THINPACK_LINK_MODULE_EVENTS: Some("events") => push thinpack_node_builtins::events,
     #[cfg(feature = "node-os")]
     THINPACK_LINK_MODULE_OS: Some("os") => push thinpack_node_os,
+    #[cfg(any(feature = "node-path", feature = "node-fs"))]
+    THINPACK_LINK_LAYER_THINPACK_GLOB: None => push thinpack_glob,
     #[cfg(feature = "node-path")]
     THINPACK_LINK_MODULE_PATH: Some("path") => push thinpack_node_builtins::path,
     #[cfg(feature = "node-punycode")]
@@ -69,6 +67,8 @@ registrations! {
     THINPACK_LINK_MODULE_STREAM: Some("stream") => push thinpack_node_builtins::stream,
     #[cfg(feature = "node-url")]
     THINPACK_LINK_MODULE_URL: Some("url") => push thinpack_node_url,
+    #[cfg(any(feature = "node-child-process", feature = "node-cluster"))]
+    THINPACK_LINK_LAYER_THINPACK_CHILD: None => push thinpack_child,
     #[cfg(feature = "node-child-process")]
     THINPACK_LINK_MODULE_CHILD_PROCESS: Some("child_process") => push thinpack_node_child_process,
     #[cfg(feature = "node-crypto")]

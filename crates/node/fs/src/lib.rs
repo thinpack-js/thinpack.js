@@ -103,7 +103,7 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
         ops: Cow::Borrowed(OPS),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         op_state_fn: Some(Box::new(move |state| {
-            state.put(std::sync::Arc::new(ops::WatchRegistry::default()));
+            state.put(ops::WatchRegistry::default());
             if let Some(files) = files {
                 state.put(VirtualMount::new(files));
             }

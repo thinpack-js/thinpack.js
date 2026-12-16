@@ -144,15 +144,46 @@
     [-8, ["ENOEXEC", "exec format error"]],
   ]);
   // The table holds Linux errno values. macOS and Windows use libuv's platform
-  // values for EMSGSIZE and ECONNREFUSED, so project those entries to the same
-  // code and message instead of duplicating the complete platform tables.
+  // values, so project the platform-specific codes to the same names and
+  // messages instead of duplicating the complete platform tables.
   // Provenance: pinned Deno 894c3bb ext/node/polyfills/internal_binding/uv.ts.
   if (process.platform === "win32") {
     systemErrors.delete(-111);
-    systemErrors.set(-4078, connectionRefused);
-    systemErrors.set(-4065, ["EMSGSIZE", "message too long"]);
-    // libuv's Windows UV_ENOENT, which uv_compat reports for a missing host path.
-    systemErrors.set(-4058, ["ENOENT", "no such file or directory"]);
+    // Every Windows libuv errno emitted by `crates/thinpack-core/src/uv.rs`.
+    for (const [errno, entry] of [
+      [-4092, ["EACCES", "permission denied"]],
+      [-4091, ["EADDRINUSE", "address already in use"]],
+      [-4090, ["EADDRNOTAVAIL", "address not available"]],
+      [-4088, ["EAGAIN", "resource temporarily unavailable"]],
+      [-4083, ["EBADF", "bad file descriptor"]],
+      [-4082, ["EBUSY", "resource busy or locked"]],
+      [-4081, ["ECANCELED", "operation canceled"]],
+      [-4079, ["ECONNABORTED", "software caused connection abort"]],
+      [-4078, connectionRefused],
+      [-4077, ["ECONNRESET", "connection reset by peer"]],
+      [-4075, ["EEXIST", "file already exists"]],
+      [-4072, ["EINTR", "interrupted system call"]],
+      [-4071, ["EINVAL", "invalid argument"]],
+      [-4070, ["EIO", "i/o error"]],
+      [-4068, ["EISDIR", "illegal operation on a directory"]],
+      [-4065, ["EMSGSIZE", "message too long"]],
+      [-4058, ["ENOENT", "no such file or directory"]],
+      [-4055, ["ENOSPC", "no space left on device"]],
+      [-4053, ["ENOTCONN", "socket is not connected"]],
+      [-4052, ["ENOTDIR", "not a directory"]],
+      [-4051, ["ENOTEMPTY", "directory not empty"]],
+      [-4050, ["ENOTSOCK", "socket operation on non-socket"]],
+      [-4049, ["ENOTSUP", "operation not supported on socket"]],
+      [-4048, ["EPERM", "operation not permitted"]],
+      [-4047, ["EPIPE", "broken pipe"]],
+      [-4043, ["EROFS", "read-only file system"]],
+      [-4040, ["ESRCH", "no such process"]],
+      [-4039, ["ETIMEDOUT", "connection timed out"]],
+      [-4037, ["EXDEV", "cross-device link not permitted"]],
+      [-4036, ["EFBIG", "file too large"]],
+    ]) {
+      systemErrors.set(errno, entry);
+    }
   } else if (process.platform === "darwin") {
     systemErrors.delete(-111);
     systemErrors.set(-61, connectionRefused);

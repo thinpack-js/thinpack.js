@@ -1,6 +1,4 @@
 (() => {
-  const kSep = "\0";
-
   const toBytes = (part) => {
     if (part instanceof Uint8Array) return part;
     if (ArrayBuffer.isView(part)) {
@@ -73,7 +71,7 @@
     const joined = new Uint8Array(total);
     let offset = 0;
     for (const buffer of buffers) {
-      joined.set(new Uint8Array(buffer.buffer ?? buffer, buffer.byteOffset ?? 0, buffer.byteLength ?? buffer.length), offset);
+      joined.set(toBytes(buffer), offset);
       offset += buffer.byteLength;
     }
     return joined.buffer;

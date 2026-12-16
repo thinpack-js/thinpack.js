@@ -1,5 +1,3 @@
-use std::fmt;
-
 use crate::error::ExceptionInfo;
 use crate::value::OpValue;
 
@@ -9,34 +7,24 @@ use crate::value::OpValue;
 pub struct CallbackId(pub u32);
 
 /// Failure while invoking a JavaScript callback from a capability op.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HostCallbackError {
     /// No live JavaScript call frame is available for re-entering the engine.
+    #[error("JavaScript callbacks are unavailable")]
     Unavailable,
     /// The callback id is unknown or was unregistered.
+    #[error("unknown JavaScript callback {}", .0.0)]
     UnknownCallback(CallbackId),
     /// The callback threw a JavaScript exception.
+    #[error("{0}")]
     Exception(ExceptionInfo),
     /// The callback's return value cannot cross the engine-neutral op boundary.
+    #[error("{0}")]
     UnsupportedValue(String),
     /// A non-exception engine failure.
+    #[error("{0}")]
     Engine(String),
 }
-
-impl fmt::Display for HostCallbackError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unavailable => write!(formatter, "JavaScript callbacks are unavailable"),
-            Self::UnknownCallback(id) => write!(formatter, "unknown JavaScript callback {}", id.0),
-            Self::Exception(error) => write!(formatter, "{error}"),
-            Self::UnsupportedValue(message) | Self::Engine(message) => {
-                write!(formatter, "{message}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for HostCallbackError {}
 
 /// Backend host interface for synchronously invoking JavaScript callbacks from ops.
 ///

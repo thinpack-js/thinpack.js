@@ -28,15 +28,12 @@ fn cached_require_skips_reading_source_until_evicted() {
     let filename = js_string_literal(path.to_str().expect("UTF-8 fixture path"));
     let main = Main::Eval(format!("globalThis.filename = {filename};"));
     let mut extensions = vec![init(main, module_fs.clone())];
-    let builtins = BuiltinSources::collect(&mut extensions).expect("collect builtin sources");
+    let builtins = BuiltinSources::collect(&mut extensions);
     let loader = esm_loader(module_fs, builtins.clone());
     let mut runtime = Runtime::new(extensions, builtins, loader).expect("start QuickJS");
     run(&mut runtime).expect("install the eval entry's require");
     runtime
-        .execute_script(
-            "<prime-cache>",
-            "globalThis.cached = require(filename);".to_owned(),
-        )
+        .execute_script("<prime-cache>", "globalThis.cached = require(filename);")
         .expect("load the original source");
 
     fs::write(&path, [0xff]).expect("replace the source with invalid UTF-8");
@@ -60,7 +57,6 @@ if (failure?.code !== 'ERR_MODULE_READ' ||
   throw new Error('a cache miss must read the changed file and report its error', { cause: failure });
 }
 "
-            .to_owned(),
         )
         .expect("serve the cached exports and report the read error only after eviction");
 
@@ -71,8 +67,7 @@ if (failure?.code !== 'ERR_MODULE_READ' ||
             r"
 const repaired = require(filename);
 if (repaired === cached || repaired.version !== 2) throw new Error('stale exports after eviction');
-"
-            .to_owned(),
+",
         )
         .expect("load fresh exports after repairing the source");
 }

@@ -17,6 +17,8 @@
   }
 
   const path = require("node:path");
+  const { fileURLToPath, toPathIfFileURL } = require("node:thinpack/internal/url");
+  const { codes } = require("node:thinpack/internal/errors");
 
   Module._nodeModulePaths = function _nodeModulePaths(from) {
     const paths = [];
@@ -43,11 +45,8 @@
   };
 
   const filenameOf = (value) => {
-    const text = String(value);
-    if (!text.startsWith("file://")) return text;
-    const url = new URL(text);
-    const filename = decodeURIComponent(url.pathname);
-    return path.sep === "\\" && /^\/[A-Za-z]:/.test(filename) ? filename.slice(1) : filename;
+    const resolved = String(toPathIfFileURL(value));
+    return resolved.startsWith("file://") ? fileURLToPath(resolved) : resolved;
   };
 
   const createRequire = (filename) =>
@@ -68,9 +67,7 @@
   Module._cache = globalThis.__thinpack_require_cache ?? Object.create(null);
   Module._extensions = globalThis.__thinpack_module_extensions ?? Object.create(null);
   Module._load = function _load() {
-    const error = new Error("module._load is not available");
-    error.code = "ERR_NOT_IMPLEMENTED";
-    throw error;
+    throw new codes.ERR_NOT_IMPLEMENTED("module._load");
   };
 
   module.exports = Module;

@@ -16,16 +16,20 @@ impl Error {
         Self::from(CoreError::Backend(RQuickJsError::JsException(exception)))
     }
 
+    fn exception(&self) -> Option<&ExceptionInfo> {
+        if let Some(error) = self.0.downcast_ref::<CoreError<RQuickJsError>>() {
+            return error.exception();
+        }
+        if let Some(error) = self.0.downcast_ref::<RQuickJsError>() {
+            return error.exception();
+        }
+        None
+    }
+
     /// The JavaScript error's `code` property, when the failure came from one.
     #[must_use]
     pub fn code(&self) -> Option<String> {
-        if let Some(error) = self.0.downcast_ref::<CoreError<RQuickJsError>>() {
-            return error.exception().and_then(exception_code);
-        }
-        if let Some(error) = self.0.downcast_ref::<RQuickJsError>() {
-            return error.exception().and_then(exception_code);
-        }
-        None
+        self.exception().and_then(exception_code)
     }
 }
 
@@ -53,14 +57,7 @@ fn write_exception(formatter: &mut fmt::Formatter<'_>, exception: &ExceptionInfo
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(error) = self.0.downcast_ref::<CoreError<RQuickJsError>>()
-            && let Some(exception) = error.exception()
-        {
-            return write_exception(formatter, exception);
-        }
-        if let Some(error) = self.0.downcast_ref::<RQuickJsError>()
-            && let Some(exception) = error.exception()
-        {
+        if let Some(exception) = self.exception() {
             return write_exception(formatter, exception);
         }
         fmt::Display::fmt(&self.0, formatter)

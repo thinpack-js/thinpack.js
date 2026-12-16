@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::error::ExceptionInfo;
 
@@ -34,7 +34,7 @@ struct RegisteredModule {
 #[derive(Debug, Default)]
 pub(crate) struct ModuleRegistry {
     modules: Vec<RegisteredModule>,
-    ids: HashMap<String, ModuleId>,
+    ids: FxHashMap<String, ModuleId>,
 }
 
 impl ModuleRegistry {

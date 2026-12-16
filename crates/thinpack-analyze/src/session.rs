@@ -1,0 +1,722 @@
+//! Graph traversal session, parallel wave parsing, and static directory
+//! expansion.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
+
+use crate::cache::{ModuleCache, ModuleSource, ParseArenas};
+use crate::{
+    Analysis, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach, StaticDir,
+    StaticDirPolicy, Usage, WalkOutput, Warning, record_static_dir,
+};
+
+pub(crate) struct NoStaticDirs;
+
+impl StaticDirPolicy for NoStaticDirs {
+    fn expand(
+        &self,
+        _directory: &Path,
+        _filter: &StaticDir,
+        _data: bool,
+        _modules: bool,
+    ) -> io::Result<DirectoryExpansion> {
+        Ok(DirectoryExpansion::default())
+    }
+}
+
+/// A module first reached through an optional edge. Its resolution warnings are
+/// kept aside so a later required edge can replace them with the required ones.
+struct OptionalModule {
+    parsed: ParsedModule,
+    warnings: Vec<Warning>,
+}
+
+/// Extensions already expanded for one directory, separated by reach.
+#[derive(Default)]
+struct ExpandedExtensions {
+    required: FxHashSet<String>,
+    optional: FxHashSet<String>,
+}
+
+/// One graph walk. It owns the frontier, reachability, diagnostics, and static
+/// directory expansion, so a directory discovered late joins the same walk
+/// instead of restarting analysis over the whole graph.
+pub(crate) struct AnalysisSession<'a, P: StaticDirPolicy> {
+    fs: &'a dyn FileSystem,
+    resolver: Resolver<'a>,
+    modules: ModuleCache,
+    allow_missing: &'a BTreeSet<String>,
+    custom_conditions: &'a [String],
+    policy: &'a P,
+    pending_required: VecDeque<PathBuf>,
+    pending_optional: VecDeque<PathBuf>,
+    visited: FxHashMap<PathBuf, Reach>,
+    required: BTreeSet<PathBuf>,
+    /// Initial and discovered non-module roots, which join the result as data
+    /// after the walk instead of being parsed.
+    data_roots: FxHashMap<PathBuf, Reach>,
+    /// Files found by an enumerated directory; a file also reached as a module
+    /// stays out of `data_files`.
+    scanned_data: FxHashSet<PathBuf>,
+    expanded_data: FxHashSet<PathBuf>,
+    expanded_extensions: FxHashMap<PathBuf, ExpandedExtensions>,
+    static_dirs: BTreeMap<PathBuf, StaticDir>,
+    skipped: FxHashSet<PathBuf>,
+    /// Parsed modules first reached through an optional edge. A later required
+    /// edge promotes the module from this cache instead of reading it again.
+    optional_modules: FxHashMap<PathBuf, OptionalModule>,
+    /// Cached `optionalDependencies` lists per module directory.
+    optional_dependencies: FxHashMap<PathBuf, Rc<[String]>>,
+    builtins: BTreeMap<String, BTreeSet<PathBuf>>,
+    formats: BTreeMap<PathBuf, Format>,
+    output: WalkOutput,
+}
+
+impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
+    pub(crate) fn new(
+        entry: &Path,
+        roots: &[PathBuf],
+        fs: &'a dyn FileSystem,
+        allow_missing: &'a BTreeSet<String>,
+        custom_conditions: &'a [String],
+        policy: &'a P,
+    ) -> Self {
+        let roots: BTreeSet<PathBuf> = roots.iter().cloned().collect();
+        let mut data_roots = FxHashMap::default();
+        let mut module_roots = Vec::new();
+        for root in roots {
+            if thinpack_resolve::is_javascript(&root) {
+                module_roots.push(root);
+            } else {
+                data_roots.insert(root, Reach::Required);
+            }
+        }
+        let mut pending_required = VecDeque::with_capacity(module_roots.len() + 1);
+        pending_required.push_back(entry.to_path_buf());
+        pending_required.extend(module_roots);
+        Self {
+            fs,
+            resolver: Resolver::new(fs),
+            modules: ModuleCache::default(),
+            allow_missing,
+            custom_conditions,
+            policy,
+            pending_required,
+            pending_optional: VecDeque::new(),
+            visited: FxHashMap::default(),
+            required: BTreeSet::new(),
+            data_roots,
+            scanned_data: FxHashSet::default(),
+            expanded_data: FxHashSet::default(),
+            expanded_extensions: FxHashMap::default(),
+            static_dirs: BTreeMap::new(),
+            skipped: FxHashSet::default(),
+            optional_modules: FxHashMap::default(),
+            optional_dependencies: FxHashMap::default(),
+            builtins: BTreeMap::new(),
+            formats: BTreeMap::new(),
+            output: WalkOutput::default(),
+        }
+    }
+
+    pub(crate) fn analyze(mut self) -> Result<Analysis, Error> {
+        let mut arenas = ParseArenas::default();
+        let mut outcomes = FxHashMap::default();
+        let mut ready_required = VecDeque::new();
+        let mut ready_optional = VecDeque::new();
+        loop {
+            if !self.pending_required.is_empty() {
+                self.prepare_wave(&self.pending_required, &mut outcomes, &mut arenas);
+                // New required edges go ahead of earlier siblings even when
+                // the siblings have already finished parsing.
+                for path in self.pending_required.drain(..).rev() {
+                    ready_required.push_front(path);
+                }
+            }
+            if let Some(path) = ready_required.pop_front() {
+                self.visit(path, Reach::Required, &mut outcomes)?;
+                continue;
+            }
+            if ready_optional.is_empty() {
+                if self.pending_optional.is_empty() {
+                    break;
+                }
+                self.prepare_wave(&self.pending_optional, &mut outcomes, &mut arenas);
+                std::mem::swap(&mut ready_optional, &mut self.pending_optional);
+            }
+            if let Some(path) = ready_optional.pop_front() {
+                self.visit(path, Reach::Optional, &mut outcomes)?;
+            }
+        }
+
+        let mut files: BTreeSet<PathBuf> = self.visited.into_keys().collect();
+        let mut required = self.required;
+        for (path, reach) in self.data_roots {
+            if reach == Reach::Required {
+                required.insert(path.clone());
+            }
+            files.insert(path);
+        }
+        let mut data_files = self.output.data_files;
+        data_files.extend(
+            self.scanned_data
+                .into_iter()
+                .filter(|path| !files.contains(path)),
+        );
+        let mut warnings = self.output.warnings;
+        warnings.extend(
+            self.optional_modules
+                .into_values()
+                .flat_map(|module| module.warnings),
+        );
+        warnings.sort();
+        warnings.dedup();
+        let manifests = self.resolver.manifests();
+        let mut contents = self.resolver.into_manifest_contents();
+        let mut stripped = BTreeMap::new();
+        for (path, source) in self.modules.into_sources() {
+            match Arc::unwrap_or_clone(source) {
+                ModuleSource::JavaScript(source) => {
+                    contents.insert(path, source.into_bytes());
+                }
+                ModuleSource::Stripped(source) => {
+                    if files.contains(&path) {
+                        stripped.insert(path, source);
+                    }
+                }
+            }
+        }
+        Ok(Analysis {
+            files: files.into_iter().collect(),
+            required,
+            manifests,
+            builtins: self.builtins,
+            formats: self.formats,
+            data_files,
+            static_dirs: self.static_dirs,
+            stripped,
+            contents,
+            warnings,
+        })
+    }
+
+    fn prepare_wave(
+        &self,
+        pending: &VecDeque<PathBuf>,
+        outcomes: &mut FxHashMap<PathBuf, Result<FileOutcome, Error>>,
+        arenas: &mut ParseArenas,
+    ) {
+        let mut seen = FxHashSet::default();
+        let batch: Vec<_> = pending
+            .iter()
+            .filter(|&path| {
+                !self.visited.contains_key(path)
+                    && !outcomes.contains_key(path)
+                    && !is_json(path)
+                    && !is_native_addon(path)
+                    && seen.insert(path)
+            })
+            .map(PathBuf::as_path)
+            .collect();
+        let results = self.analyze_batch(&batch, arenas);
+        outcomes.extend(batch.into_iter().map(Path::to_path_buf).zip(results));
+    }
+
+    fn analyze_batch(
+        &self,
+        batch: &[&Path],
+        arenas: &mut ParseArenas,
+    ) -> Vec<Result<FileOutcome, Error>> {
+        if batch.is_empty() {
+            return Vec::new();
+        }
+        let (modules, fs, resolver, custom_conditions) = (
+            &self.modules,
+            self.fs,
+            &self.resolver,
+            self.custom_conditions,
+        );
+        if let [path] = batch {
+            return vec![modules.analyze_file(path, fs, resolver, custom_conditions, arenas)];
+        }
+        batch
+            .par_iter()
+            .map_init(ParseArenas::default, |worker_arenas, &path| {
+                modules.analyze_file(path, fs, resolver, custom_conditions, worker_arenas)
+            })
+            .collect()
+    }
+
+    fn visit(
+        &mut self,
+        path: PathBuf,
+        reach: Reach,
+        outcomes: &mut FxHashMap<PathBuf, Result<FileOutcome, Error>>,
+    ) -> Result<(), Error> {
+        match self.visited.get(&path).copied() {
+            Some(Reach::Optional) if reach == Reach::Required => {
+                self.visited.insert(path.clone(), Reach::Required);
+                self.required.insert(path.clone());
+                let Some(module) = self.optional_modules.remove(&path) else {
+                    return Ok(());
+                };
+                self.walk_dependencies(&path, &module.parsed, reach)?;
+                return self.expand_module_dirs(&module.parsed, reach);
+            }
+            Some(_) => return Ok(()),
+            None => {}
+        }
+
+        self.visited.insert(path.clone(), reach);
+        if reach == Reach::Required {
+            self.required.insert(path.clone());
+        }
+        if is_json(&path) || is_native_addon(&path) {
+            return Ok(());
+        }
+
+        let FileOutcome { parsed, output } = outcomes.remove(&path).expect("prepared module")?;
+        self.output.warnings.extend(output.warnings);
+        self.output.data_files.extend(output.data_files);
+        let warnings = self.output.warnings.len();
+        self.walk_dependencies(&path, &parsed, reach)?;
+        let optional_warnings =
+            (reach == Reach::Optional).then(|| self.output.warnings.split_off(warnings));
+        self.expand_module_dirs(&parsed, reach)?;
+        if let Some(warnings) = optional_warnings {
+            self.optional_modules
+                .insert(path, OptionalModule { parsed, warnings });
+        }
+        Ok(())
+    }
+
+    fn optional_dependencies_for(&mut self, path: &Path) -> Rc<[String]> {
+        let Some(directory) = path.parent() else {
+            return Rc::from([]);
+        };
+        if let Some(deps) = self.optional_dependencies.get(directory) {
+            return Rc::clone(deps);
+        }
+        let deps: Rc<[String]> = self.resolver.optional_dependencies(path).into();
+        self.optional_dependencies
+            .insert(directory.to_path_buf(), Rc::clone(&deps));
+        deps
+    }
+
+    fn walk_dependencies(
+        &mut self,
+        path: &Path,
+        parsed: &ParsedModule,
+        reach: Reach,
+    ) -> Result<(), Error> {
+        let optional_subtree = reach == Reach::Optional;
+        if let Some(format) = parsed.detected {
+            self.formats.insert(path.to_path_buf(), format);
+        }
+        let optional_dependencies = self.optional_dependencies_for(path);
+        for ((specifier, is_import), usage) in &parsed.specifiers {
+            // A dependency listed in `optionalDependencies` is optional even when the
+            // request is unguarded, so a hoisted install the payload cannot reach is
+            // omitted with a warning instead of failing the pack. The inherited edge is
+            // deliberately excluded here: `record_builtin` decides whether to link an
+            // optional builtin from the reference itself.
+            let direct_optional = usage.optional
+                || is_dependency_metadata(specifier, *is_import)
+                || thinpack_resolve::is_optional_dependency(specifier, &optional_dependencies);
+            if record_builtin(
+                specifier,
+                direct_optional,
+                path,
+                &mut self.builtins,
+                &mut self.output.warnings,
+            )? {
+                continue;
+            }
+            // Every file under an optional edge is optional, however the file itself
+            // reaches its dependencies. Required targets are visited first, so a file
+            // also reachable by a required edge still fails the pack.
+            let optional_edge = optional_subtree || direct_optional;
+            let conditions = Conditions::with_custom(*is_import, self.custom_conditions);
+            let Some(resolved) = resolve_dependency(
+                specifier,
+                usage.with_optional(optional_edge),
+                path,
+                &self.resolver,
+                conditions,
+                self.allow_missing,
+                &mut self.output.warnings,
+            )?
+            else {
+                continue;
+            };
+            // A resolve-only reference only locates the target. Data and
+            // manifests join the payload as bytes; a JavaScript module can be
+            // passed to a later require, so carry its dependency graph too
+            // (Jest loads the runner it located with require.resolve).
+            if usage.resolve_only {
+                if resolved
+                    .file_name()
+                    .is_some_and(|name| name == "package.json")
+                    && let Some(bins) = parsed.bin_selections.get(specifier)
+                {
+                    self.include_selected_bins(&resolved, bins, optional_edge)?;
+                }
+                if thinpack_resolve::is_javascript(&resolved) {
+                    if optional_edge {
+                        self.queue_optional(resolved);
+                    } else {
+                        self.queue_required(resolved);
+                    }
+                } else {
+                    self.output.data_files.insert(resolved);
+                }
+            } else if optional_edge {
+                self.queue_optional(resolved);
+            } else {
+                self.queue_required(resolved);
+            }
+        }
+        Ok(())
+    }
+
+    fn include_selected_bins(
+        &mut self,
+        manifest: &Path,
+        bins: &BTreeSet<String>,
+        optional: bool,
+    ) -> Result<(), Error> {
+        for bin in bins {
+            self.include_selected_bin(manifest, bin, optional)?;
+        }
+        Ok(())
+    }
+
+    /// Queue one executable target that a computed module load selected from a
+    /// resolved package manifest. The manifest can be resolved for its version
+    /// without selecting anything; only a literal `pkg.bin[name]` used as a module
+    /// target reaches this path.
+    fn include_selected_bin(
+        &mut self,
+        manifest: &Path,
+        name: &str,
+        optional: bool,
+    ) -> Result<(), Error> {
+        let bin = self
+            .resolver
+            .declared_bin(manifest, name)
+            .map_err(|error| Error::Format {
+                path: manifest.to_path_buf(),
+                message: error.to_string(),
+            })?;
+        let Some(bin) = bin else {
+            return Ok(());
+        };
+        if !self.resolver.is_file(&bin) {
+            self.output.warnings.push(Warning {
+                message: format!(
+                    "{}: declared bin {} is missing; the app must handle the error",
+                    manifest.display(),
+                    bin.display()
+                ),
+                strict: false,
+            });
+            return Ok(());
+        }
+        if thinpack_resolve::is_javascript(&bin) {
+            if optional {
+                self.queue_optional(bin);
+            } else {
+                self.queue_required(bin);
+            }
+        } else {
+            self.output.data_files.insert(bin);
+        }
+        Ok(())
+    }
+
+    fn queue_required(&mut self, path: PathBuf) {
+        if self.visited.get(&path) == Some(&Reach::Required) {
+            return;
+        }
+        self.pending_required.push_front(path);
+    }
+
+    fn queue_optional(&mut self, path: PathBuf) {
+        if self.visited.contains_key(&path) {
+            return;
+        }
+        self.pending_optional.push_back(path);
+    }
+
+    fn expand_module_dirs(&mut self, parsed: &ParsedModule, reach: Reach) -> Result<(), Error> {
+        self.expand_static_dirs(&parsed.static_dirs, reach)?;
+        self.expand_static_dirs(&parsed.guarded_dirs, Reach::Optional)
+    }
+
+    fn expand_static_dirs(
+        &mut self,
+        dirs: &BTreeMap<PathBuf, StaticDir>,
+        reach: Reach,
+    ) -> Result<(), Error> {
+        for (directory, filter) in dirs {
+            record_static_dir(&mut self.static_dirs, directory.clone(), filter.clone());
+            if self.skipped.contains(directory) {
+                continue;
+            }
+            let collect_data = filter.is_enumerated() && !self.expanded_data.contains(directory);
+            let previously_expanded = self.expanded_extensions.get(directory.as_path());
+            let extensions: BTreeSet<_> = filter
+                .module_extensions()
+                .into_iter()
+                .flatten()
+                .filter(|extension| {
+                    previously_expanded.is_none_or(|expanded| {
+                        !expanded.required.contains(*extension)
+                            && (reach != Reach::Optional || !expanded.optional.contains(*extension))
+                    })
+                })
+                .cloned()
+                .collect();
+            let collect_modules = !extensions.is_empty();
+            if !collect_data && !collect_modules {
+                continue;
+            }
+            let filter = StaticDir {
+                enumerated: filter.enumerated,
+                modules: collect_modules.then(|| extensions.clone()),
+                runtime_package: filter.runtime_package,
+            };
+
+            let expansion = self
+                .policy
+                .expand(directory, &filter, collect_data, collect_modules)
+                .map_err(|error| Error::Scan {
+                    directory: directory.clone(),
+                    message: error.to_string(),
+                })?;
+            if let Some(reason) = expansion.skipped {
+                self.output.warnings.push(Warning {
+                    message: format!(
+                        "static directory {} {reason}; add it with --include",
+                        directory.display()
+                    ),
+                    strict: false,
+                });
+                self.skipped.insert(directory.clone());
+                continue;
+            }
+            if collect_data {
+                self.expanded_data.insert(directory.clone());
+                self.scanned_data.extend(expansion.data);
+            }
+            if collect_modules {
+                let entry = self
+                    .expanded_extensions
+                    .entry(directory.clone())
+                    .or_default();
+                match reach {
+                    Reach::Required => entry.required.extend(extensions),
+                    Reach::Optional => entry.optional.extend(extensions),
+                }
+                let mut modules = expansion.modules;
+                modules.sort();
+                modules.dedup();
+                for path in modules {
+                    if thinpack_resolve::is_javascript(&path) {
+                        match reach {
+                            Reach::Optional => self.queue_optional(path),
+                            Reach::Required => self.queue_required(path),
+                        }
+                    } else {
+                        let current = self.data_roots.entry(path).or_insert(reach);
+                        *current = (*current).max(reach);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A dependency's `package.json` is metadata a program may probe: version
+/// checks and feature detection handle its absence, and a config branch that
+/// never runs must not stop the pack. The app's own relative manifests stay
+/// required.
+fn is_dependency_metadata(specifier: &str, is_import: bool) -> bool {
+    !is_import
+        && specifier.ends_with("/package.json")
+        && !specifier.starts_with('.')
+        && !specifier.starts_with('#')
+        && !Path::new(specifier).is_absolute()
+}
+
+/// A dependency package that requires a bare package its own manifest does not
+/// declare. Node resolves such an import lazily, so the package's code may only
+/// reach it from an optional feature; warn like a conditional dependency instead
+/// of failing the whole pack.
+fn is_undeclared_dependency(specifier: &str, from: &Path, resolver: &Resolver<'_>) -> bool {
+    !specifier.starts_with('.')
+        && !specifier.starts_with('/')
+        && !specifier.starts_with('#')
+        && !specifier.starts_with("node:")
+        && thinpack_resolve::is_under_node_modules(from)
+        && resolver.declared_dependency(from, specifier) == Some(false)
+}
+
+/// Resolves one dependency edge. `None` means an optional, `--allow-missing`, or
+/// resolve-only target is absent: each warns because the app owns the failure. A
+/// resolve-only reference locates a path without loading it, so a missing target
+/// needs no bytes and fails at run time exactly as it does under Node. Any other
+/// resolution error fails the pack.
+fn resolve_dependency(
+    specifier: &str,
+    usage: Usage,
+    from: &Path,
+    resolver: &Resolver<'_>,
+    conditions: Conditions<'_>,
+    allow_missing: &BTreeSet<String>,
+    warnings: &mut Vec<Warning>,
+) -> Result<Option<PathBuf>, Error> {
+    match resolver.resolve_path_with_conditions(specifier, from, conditions) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if usage.optional => {
+            let status = if matches!(error, thinpack_resolve::Error::NotFound) {
+                "is missing"
+            } else {
+                "could not be resolved"
+            };
+            warnings.push(Warning {
+                message: format!(
+                    "{}: optional dependency `{specifier}` {status} ({error}). The app must handle the error",
+                    from.display()
+                ),
+                strict: false,
+            });
+            Ok(None)
+        }
+        Err(error) if usage.conditional => {
+            let status = if matches!(error, thinpack_resolve::Error::NotFound) {
+                "is missing"
+            } else {
+                "could not be resolved"
+            };
+            warnings.push(Warning {
+                message: format!(
+                    "{}: conditional dependency `{specifier}` {status} ({error}). The app must handle the error if this branch runs",
+                    from.display()
+                ),
+                strict: false,
+            });
+            Ok(None)
+        }
+        Err(error) if allow_missing.contains(thinpack_resolve::package_name(specifier)) => {
+            warnings.push(Warning {
+                message: format!(
+                    "{}: dependency `{specifier}` excluded by --allow-missing ({error})",
+                    from.display()
+                ),
+                strict: false,
+            });
+            Ok(None)
+        }
+        Err(error)
+            if matches!(error, thinpack_resolve::Error::NotFound)
+                && usage.deferred
+                && is_undeclared_dependency(specifier, from, resolver) =>
+        {
+            warnings.push(Warning {
+                message: format!(
+                    "{}: undeclared dependency `{specifier}` is missing ({error}); the package manifest does not declare it and the app must handle the error if that path runs",
+                    from.display()
+                ),
+                strict: false,
+            });
+            Ok(None)
+        }
+        Err(error) if usage.resolve_only && matches!(error, thinpack_resolve::Error::NotFound) => {
+            warnings.push(Warning {
+                message: format!(
+                    "{}: resolve-only target `{specifier}` is missing ({error}); the reference is kept and fails at run time if reached",
+                    from.display()
+                ),
+                strict: false,
+            });
+            Ok(None)
+        }
+        Err(error) => Err(Error::Resolve {
+            specifier: specifier.to_owned(),
+            from: from.to_path_buf(),
+            message: error.to_string(),
+        }),
+    }
+}
+
+/// Records `specifier` when it names a builtin and reports whether it did. A
+/// guarded reference to a builtin that may be absent only warns; an unguarded
+/// unsupported `node:` or bare Node.js builtin fails the pack.
+fn record_builtin(
+    specifier: &str,
+    optional: bool,
+    from: &Path,
+    builtins: &mut BTreeMap<String, BTreeSet<PathBuf>>,
+    warnings: &mut Vec<Warning>,
+) -> Result<bool, Error> {
+    let Some(module) = thinpack_caps::module_for_builtin(specifier) else {
+        if !specifier.starts_with("node:") && !thinpack_caps::is_node_builtin(specifier) {
+            return Ok(false);
+        }
+        // A guarded `require` or a `process.getBuiltinModule` probe is how an app
+        // checks for a builtin that may not ship; warn like an optional dependency
+        // instead of failing the pack.
+        if optional {
+            warnings.push(Warning {
+                message: format!(
+                    "{}: unsupported Node.js builtin `{specifier}` may be absent; the app must handle ERR_UNKNOWN_BUILTIN_MODULE",
+                    from.display()
+                ),
+                strict: false,
+            });
+            return Ok(true);
+        }
+        return Err(Error::UnknownBuiltin {
+            specifier: specifier.to_owned(),
+            from: from.to_path_buf(),
+        });
+    };
+    if module.optional && optional {
+        warnings.push(Warning {
+            message: format!(
+                "{}: optional builtin `{specifier}` may be absent; the app must handle ERR_UNKNOWN_BUILTIN_MODULE",
+                from.display()
+            ),
+            strict: false,
+        });
+        return Ok(true);
+    }
+    let builtin = specifier
+        .strip_prefix("node:")
+        .unwrap_or(specifier)
+        .to_owned();
+    builtins
+        .entry(builtin)
+        .or_default()
+        .insert(from.to_path_buf());
+    Ok(true)
+}
+
+fn is_json(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "json")
+}
+
+fn is_native_addon(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "node")
+}

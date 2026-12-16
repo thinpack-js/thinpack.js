@@ -1,13 +1,14 @@
 use std::fmt;
 
 use thinpack_core::uv::io_error_to_uv;
+use thinpack_ops::{IntoOpError, JsErrorBox, OpError};
 
 /// A failed operation on a child process, in the shape both JavaScript surfaces need.
 ///
 /// `code` is the symbolic name `node:child_process` sets on `error.code`; `errno` is the
-/// libuv code when the failure came from the operating system, which is what
-/// `node:cluster` raises a `UVException` from. Carrying both keeps one error value usable
-/// by either surface instead of formatting a wire string inside the layer.
+/// libuv code when the failure came from the operating system, carried as an `errno`
+/// property on the resulting JavaScript error so both `node:child_process` and
+/// `node:cluster` can inspect it without re-encoding on the wire.
 #[derive(Debug)]
 pub struct ChildError {
     code: &'static str,
@@ -56,21 +57,21 @@ impl ChildError {
         };
         Self::io(code, error)
     }
+}
 
-    /// `code\0detail`, the encoding `node:thinpack/internal/errors` decodes.
-    #[must_use]
-    pub fn to_wire(&self) -> String {
-        format!("{}\0{}", self.code, self.detail)
+impl From<ChildError> for JsErrorBox {
+    fn from(error: ChildError) -> Self {
+        let boxed = Self::coded(error.code, error.detail);
+        match error.errno {
+            Some(errno) => boxed.with_property("errno", errno.to_string()),
+            None => boxed,
+        }
     }
+}
 
-    /// `errno\0detail` for a surface that raises a `UVException`, falling back to the
-    /// symbolic form when the failure has no errno (an invalid argument, say).
-    #[must_use]
-    pub fn to_uv_wire(&self) -> String {
-        self.errno.map_or_else(
-            || self.to_wire(),
-            |errno| format!("{errno}\0{}", self.detail),
-        )
+impl IntoOpError for ChildError {
+    fn into_op_error(self) -> OpError {
+        JsErrorBox::from(self).into_op_error()
     }
 }
 
@@ -86,10 +87,36 @@ fn signal_code(error: &std::io::Error) -> &'static str {
 
 #[cfg(windows)]
 fn signal_code(error: &std::io::Error) -> &'static str {
-    match error.raw_os_error() {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+
+    match error.raw_os_error().map(i32::cast_unsigned) {
         // `OpenProcess` reports a pid that no longer exists as an invalid parameter.
-        Some(87) => "ESRCH",
-        Some(5) => "EPERM",
+        Some(ERROR_INVALID_PARAMETER) => "ESRCH",
+        Some(ERROR_ACCESS_DENIED) => "EPERM",
         _ => "EIO",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use thinpack_ops::{IntoOpError as _, JsErrorBox};
+
+    use super::ChildError;
+
+    #[test]
+    fn child_error_preserves_code_detail_and_optional_errno() {
+        let plain = JsErrorBox::from(ChildError::new("ESRCH", "gone"));
+        assert_eq!(plain.get_message(), "ESRCH\0gone");
+        assert_eq!(plain.property("errno"), None);
+
+        let os =
+            ChildError::spawn(io::Error::new(io::ErrorKind::NotFound, "missing")).into_op_error();
+        assert_eq!(os.message, "ENOENT\0missing");
+        assert_eq!(
+            os.property("errno"),
+            Some(thinpack_core::uv::UV_ENOENT.to_string().as_str())
+        );
     }
 }

@@ -10,6 +10,7 @@
 
   const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
   const UCS2_CHUNK = 4096;
+  const EMPTY_BYTES = new Uint8Array(0);
 
   // Every op below reads bytes: a `Uint32Array` view of the same memory has to be
   // reduced to its byte representation first, the way Node's binding does.
@@ -18,6 +19,17 @@
     if (input instanceof Uint8Array) return input;
     return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   };
+
+  // Slice to the active byte window before crossing the op boundary so only the
+  // active region is copied instead of the entire backing buffer.
+  const sliceView = (bytes, start, end) => {
+    const length = bytes.length;
+    const from = start > 0 ? Math.min(start, length) : 0;
+    const to = end === undefined || end >= length ? length : Math.max(from, end);
+    if (from >= to) return EMPTY_BYTES;
+    return from === 0 && to === length ? bytes : bytes.subarray(from, to);
+  };
+
   const {
     op_binding_ascii_slice,
     op_binding_base64_decode,
@@ -28,38 +40,59 @@
     op_binding_index_of,
     op_binding_index_of_byte,
     op_binding_is_ascii,
+    op_binding_is_latin1,
     op_binding_is_utf8,
     op_binding_latin1_slice,
     op_binding_latin1_write,
     op_binding_string_length_utf8,
     op_binding_swap,
+    op_binding_utf8_decode,
+    op_binding_utf8_encode,
     op_binding_utf8_length,
-    op_binding_utf8_slice,
     op_binding_utf8_write,
   } = globalThis.__thinpack.core.ops;
-  const utf8Length = (string) => op_binding_utf8_length(string);
-  const utf8WriteInto = (target, offset, maxBytes, string) =>
-    op_binding_utf8_write(toBytes(target), offset, maxBytes, string);
 
-  const utf8Encode = (string) => {
-    const bytes = new Uint8Array(utf8Length(string));
-    utf8WriteInto(bytes, 0, bytes.length, string);
-    return bytes;
+  const utf8Length = (string) => op_binding_utf8_length(string);
+
+  const utf8WriteInto = (target, offset, maxBytes, string) => {
+    const bytes = toBytes(target);
+    const start = offset > 0 ? Math.min(offset, bytes.length) : 0;
+    const room = maxBytes > 0 ? Math.min(maxBytes, bytes.length - start) : 0;
+    const bound = Math.min(room, string.length * 3);
+    if (bound === 0) return 0;
+    const view = start === 0 && bound === bytes.length
+      ? bytes
+      : bytes.subarray(start, start + bound);
+    return op_binding_utf8_write(view, string);
   };
-  const utf8Decode = (bytes, start, end) =>
-    op_binding_utf8_slice(bytes, start, end);
+
+  const utf8Encode = (string) =>
+    string.length === 0 ? new Uint8Array(0) : op_binding_utf8_encode(string);
+
+  const utf8Decode = (bytes, start, end) => {
+    const view = sliceView(bytes, start, end);
+    return view.length === 0 ? "" : op_binding_utf8_decode(view, false);
+  };
+
   // `ucs2` writes stay here: they consume raw UTF-16 code units, and a JS string
   // may hold unpaired surrogates that the engine's Rust-facing conversions
   // replace with U+FFFD. The `latin1`/`ascii` write op truncates the units itself,
   // but on QuickJS it recovers them from the string's UTF-8 bytes, so only a
   // well-formed string, which round-trips exactly, may take it.
   const latin1WriteInto = (target, offset, maxBytes, string) => {
+    const bytes = toBytes(target);
+    const start = offset > 0 ? Math.min(offset, bytes.length) : 0;
+    const room = maxBytes > 0 ? Math.min(maxBytes, bytes.length - start) : 0;
+    const written = Math.min(room, string.length);
+    if (written === 0) return 0;
     if (string.isWellFormed()) {
-      return op_binding_latin1_write(target, offset, maxBytes, string);
+      const view = start === 0 && written === bytes.length
+        ? bytes
+        : bytes.subarray(start, start + written);
+      return op_binding_latin1_write(view, string);
     }
-    const written = Math.min(maxBytes, string.length);
     for (let index = 0; index < written; index += 1) {
-      target[offset + index] = string.charCodeAt(index) & 0xff;
+      bytes[start + index] = string.charCodeAt(index) & 0xff;
     }
     return written;
   };
@@ -85,21 +118,46 @@
     ucs2WriteInto(bytes, 0, bytes.length, string);
     return bytes;
   };
-  const hexDecode = (string) => op_binding_hex_decode(string);
 
-  const hexSlice = (bytes, start, end) =>
-    op_binding_hex_slice(toBytes(bytes), start, end);
-  const base64Decode = (string) => op_binding_base64_decode(string);
-  const base64Encode = (bytes, start, end, url) =>
-    op_binding_base64_slice(toBytes(bytes), start, end, url);
+  const hexDecode = (string, maxBytes) => {
+    if (string.length < 2) return new Uint8Array(0);
+    if (maxBytes !== undefined) {
+      if (maxBytes <= 0) return new Uint8Array(0);
+      if (string.length > maxBytes * 2) {
+        string = string.slice(0, maxBytes * 2);
+      }
+    }
+    return op_binding_hex_decode(string, maxBytes);
+  };
+
+  const hexSlice = (bytes, start, end) => {
+    const view = sliceView(toBytes(bytes), start, end);
+    return view.length === 0 ? "" : op_binding_hex_slice(view);
+  };
+
+  const base64Decode = (string, maxBytes) => {
+    if (string.length === 0 || (maxBytes !== undefined && maxBytes <= 0)) {
+      return new Uint8Array(0);
+    }
+    return op_binding_base64_decode(string, maxBytes);
+  };
+
+  const base64Encode = (bytes, start, end, url) => {
+    const view = sliceView(toBytes(bytes), start, end);
+    return view.length === 0 ? "" : op_binding_base64_slice(view, url);
+  };
 
   const utf8Slice = (buffer, start, end) => utf8Decode(toBytes(buffer), start, end);
 
-  const asciiSlice = (buffer, start, end) =>
-    op_binding_ascii_slice(toBytes(buffer), start, end);
+  const asciiSlice = (buffer, start, end) => {
+    const view = sliceView(toBytes(buffer), start, end);
+    return view.length === 0 ? "" : op_binding_ascii_slice(view);
+  };
 
-  const latin1Slice = (buffer, start, end) =>
-    op_binding_latin1_slice(toBytes(buffer), start, end);
+  const latin1Slice = (buffer, start, end) => {
+    const view = sliceView(toBytes(buffer), start, end);
+    return view.length === 0 ? "" : op_binding_latin1_slice(view);
+  };
 
   const ucs2Slice = (buffer, start, end) => {
     const bytes = toBytes(buffer);
@@ -133,18 +191,21 @@
   };
 
   const writeBase64 = (buffer, string, offset, length) => {
-    const decoded = base64Decode(string);
-    const written = Math.min(length, decoded.length);
-    buffer.set(decoded.subarray(0, written), offset);
-    return written;
+    const room = Math.min(length, buffer.byteLength - offset);
+    if (room <= 0 || string.length === 0) return 0;
+    const decoded = base64Decode(string, room);
+    buffer.set(decoded, offset);
+    return decoded.length;
   };
 
   const hexWrite = (buffer, string, offset, length) => {
-    const decoded = hexDecode(string);
-    const written = Math.min(length, decoded.length);
-    buffer.set(decoded.subarray(0, written), offset);
-    return written;
+    const room = Math.min(length, buffer.byteLength - offset);
+    if (room <= 0 || string.length < 2) return 0;
+    const decoded = hexDecode(string, room);
+    buffer.set(decoded, offset);
+    return decoded.length;
   };
+
   const normalizeCompare = (value, leftLength, rightLength) => {
     if (value !== 0) return value > 0 ? 1 : -1;
     if (leftLength === rightLength) return 0;
@@ -169,6 +230,21 @@
     return normalizeCompare(value, sourceEnd - sourceStart, targetEnd - targetStart);
   };
 
+  const clampEnd = (end, length) => {
+    if (end === undefined) return length;
+    const numeric = Number(end);
+    if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+    return Math.min(Math.trunc(numeric) || 0, length);
+  };
+
+  const truncateOffset = (offset, length, forward) => {
+    const numeric = Number(offset);
+    if (Number.isNaN(numeric)) return forward ? 0 : length;
+    if (numeric === Infinity) return length;
+    if (numeric === -Infinity) return -length - 1;
+    return Math.trunc(numeric) || 0;
+  };
+
   const indexOfOffset = (length, offset, needleLength, forward) => {
     if (offset < 0) {
       if (offset + length >= 0) return length + offset;
@@ -178,11 +254,18 @@
     if (needleLength === 0) return length;
     return forward ? -1 : length - 1;
   };
+
   const indexOfUnits = (haystack, needle, offset, forward, end, unit) => {
-    const haystackLength = unit === 2 ? haystack.length & ~1 : haystack.length;
-    const needleLength = unit === 2 ? needle.length & ~1 : needle.length;
-    const searchEnd = Math.min(Math.max(end, 0), haystackLength);
-    const start = indexOfOffset(haystackLength, offset, needleLength, forward);
+    const haystackLength = unit === 2 ? haystack.length - (haystack.length % 2) : haystack.length;
+    const needleLength = unit === 2 ? needle.length - (needle.length % 2) : needle.length;
+    const rawEnd = clampEnd(end, haystackLength);
+    const searchEnd = unit === 2 ? rawEnd - (rawEnd % 2) : rawEnd;
+    const start = indexOfOffset(
+      haystackLength,
+      truncateOffset(offset, haystackLength, forward),
+      needleLength,
+      forward,
+    );
 
     if (needleLength === 0) {
       return needle.length !== 0 ? -1 : Math.min(start, searchEnd);
@@ -191,6 +274,9 @@
     if (unit === 2 && searchEnd < 2) return -1;
 
     let from = start;
+    if (unit === 2) {
+      from = forward ? from + (from % 2) : from - (from % 2);
+    }
     if (from >= searchEnd) {
       if (forward || searchEnd === 0) return -1;
       from = searchEnd - unit;
@@ -200,14 +286,20 @@
     }
 
     const last = searchEnd - needleLength;
-    return op_binding_index_of(
-      haystack,
-      needle,
-      forward ? from : Math.min(from, last),
-      last,
-      unit,
-      forward,
-    );
+    const needleSlice = needleLength === needle.length
+      ? needle
+      : needle.subarray(0, needleLength);
+    if (forward) {
+      const view = from === 0 && searchEnd === haystack.length
+        ? haystack
+        : haystack.subarray(from, searchEnd);
+      const found = op_binding_index_of(view, needleSlice, 0, last - from, unit, true);
+      return found === -1 ? -1 : from + found;
+    }
+    const searchFrom = Math.min(from, last);
+    const viewEnd = searchFrom + needleLength;
+    const view = viewEnd === haystack.length ? haystack : haystack.subarray(0, viewEnd);
+    return op_binding_index_of(view, needleSlice, searchFrom, last, unit, false);
   };
 
   const indexOfBuffer = (haystack, needle, offset, encoding, forward, end) =>
@@ -224,11 +316,29 @@
   };
 
   const indexOfNumber = (haystack, value, offset, forward, end) => {
-    const start = indexOfOffset(haystack.length, offset, 1, forward);
+    const start = indexOfOffset(
+      haystack.length,
+      truncateOffset(offset, haystack.length, forward),
+      1,
+      forward,
+    );
     if (start <= -1 || haystack.length === 0) return -1;
-    const searchEnd = Math.min(Math.max(end, 0), haystack.length);
-    return op_binding_index_of_byte(haystack, value & 0xff, start, searchEnd, forward);
+    const searchEnd = clampEnd(end, haystack.length);
+    const byte = value & 0xff;
+    if (forward) {
+      if (start >= searchEnd) return -1;
+      const view = start === 0 && searchEnd === haystack.length
+        ? haystack
+        : haystack.subarray(start, searchEnd);
+      const found = op_binding_index_of_byte(view, byte, 0, view.length, true);
+      return found === -1 ? -1 : start + found;
+    }
+    const viewEnd = Math.min(start + 1, searchEnd);
+    if (viewEnd === 0) return -1;
+    const view = viewEnd === haystack.length ? haystack : haystack.subarray(0, viewEnd);
+    return op_binding_index_of_byte(view, byte, viewEnd - 1, viewEnd, false);
   };
+
   const fill = (buffer, value, offset, end, encoding) => {
     const fillLength = end - offset;
     if (offset > end || fillLength + offset > buffer.byteLength) return -2;
@@ -240,7 +350,7 @@
 
     const pattern = ArrayBuffer.isView(value)
       ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-      : fillPattern(String(value), encoding);
+      : fillPattern(String(value), encoding, fillLength);
     const written = Math.min(pattern.length, fillLength);
     if (written === 0) return -1;
 
@@ -255,6 +365,7 @@
     }
     return undefined;
   };
+
   const copy = (source, target, targetStart, sourceStart, toCopy) => {
     const length = Math.max(
       0,
@@ -263,13 +374,14 @@
     target.set(source.subarray(sourceStart, sourceStart + length), targetStart);
     return length;
   };
-  const fillPattern = (string, encoding) => {
+
+  const fillPattern = (string, encoding, maxBytes) => {
     switch (normalizeEncoding(encoding)) {
       case "hex":
-        return hexDecode(string);
+        return hexDecode(string, maxBytes);
       case "base64":
       case "base64url":
-        return base64Decode(string);
+        return base64Decode(string, maxBytes);
       case "utf16le":
         return ucs2Encode(string);
       case "latin1":
@@ -279,10 +391,12 @@
         return utf8Encode(string);
     }
   };
+
   const isAscii = (input) => op_binding_is_ascii(toBytes(input));
   const isUtf8 = (input) => op_binding_is_utf8(toBytes(input));
 
   const swap = (bytes, size) => op_binding_swap(bytes, size);
+
   const atob = (string) => {
     const compact = string.replace(/[\t\n\f\r ]/g, "");
     const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;

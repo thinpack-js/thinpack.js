@@ -1,27 +1,28 @@
 use std::fs;
-use std::path::Path;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result};
+use clap::Args as ClapArgs;
 
 use crate::measure::{gzip_size, mib};
 
-pub(crate) fn run(args: &[String]) -> ExitCode {
-    if args.is_empty() {
-        eprintln!("Usage: cargo xtask size <executable>...");
-        return ExitCode::from(2);
-    }
-
-    for path in args.iter().map(Path::new) {
-        if let Err(error) = measure(path) {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
-    }
-    ExitCode::SUCCESS
+#[derive(Debug, ClapArgs)]
+pub(crate) struct Args {
+    /// Executables to measure.
+    #[arg(required = true, value_name = "executable")]
+    pub executables: Vec<PathBuf>,
 }
 
-fn measure(path: &Path) -> Result<(), String> {
+pub(crate) fn run(args: &Args) -> Result<()> {
+    for path in &args.executables {
+        measure(path)?;
+    }
+    Ok(())
+}
+
+fn measure(path: &Path) -> Result<()> {
     let raw = fs::metadata(path)
-        .map_err(|error| format!("{}: {error}", path.display()))?
+        .with_context(|| path.display().to_string())?
         .len();
     let gzip = gzip_size(path)?;
     println!(

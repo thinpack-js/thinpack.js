@@ -40,18 +40,18 @@ fn hooks_extension() -> Extension {
     }
 }
 
-fn hook_parts(fs: ModuleFs) -> Result<HookRuntimeParts, String> {
+fn hook_parts(fs: ModuleFs) -> HookRuntimeParts {
     let mut extensions = vec![
         init(Main::Eval(String::new()), fs.clone()),
         hooks_extension(),
     ];
-    let builtins = BuiltinSources::collect(&mut extensions).map_err(|error| error.to_string())?;
-    Ok(HookRuntimeParts {
+    let builtins = BuiltinSources::collect(&mut extensions);
+    HookRuntimeParts {
         extensions,
         builtins: builtins.clone(),
         assets: Assets::host(),
         loader: esm_loader(fs, builtins),
-    })
+    }
 }
 
 fn url_literal(path: &std::path::Path) -> String {
@@ -87,7 +87,7 @@ fn main_runtime(fs: &ModuleFs, hooks: Rc<EsmLoader>) -> Runtime {
         init(Main::Eval(String::new()), ModuleFs::clone(fs)),
         hooks_extension(),
     ];
-    let builtins = BuiltinSources::collect(&mut extensions).expect("collect builtins");
+    let builtins = BuiltinSources::collect(&mut extensions);
     let state_loader = hooks.clone();
     let mut runtime = Runtime::with_state_init(extensions, builtins, hooks, move |state| {
         state.put(IsMainIsolate(true));
@@ -116,7 +116,7 @@ fn queue_hooked_imports(runtime: &mut Runtime, target_url: &str, veto_url: &str)
     runtime
         .execute_script(
             "<import-through-hooks>",
-            format!(
+            &format!(
                 r"
 globalThis.__hookResult = undefined;
 globalThis.__hookFailure = undefined;
@@ -157,8 +157,7 @@ if (globalThis.__hookResult !== 'from async hook') {
 if (globalThis.__hookFailure !== 'SyntaxError|the hook refused veto.mjs|stack|no-code') {
   throw new Error('unexpected hook failure: ' + String(globalThis.__hookFailure));
 }
-"
-            .to_owned(),
+",
         )
         .expect("hook results");
 }
@@ -181,9 +180,9 @@ fn hook_thread_resolves_and_loads_modules() {
                 init(Main::Eval(String::new()), fs.clone()),
                 hooks_extension(),
             ];
-            BuiltinSources::collect(&mut extensions).expect("collect main builtins")
+            BuiltinSources::collect(&mut extensions)
         },
-        Box::new(move || hook_parts(factory_fs.clone())),
+        Box::new(move || Ok(hook_parts(factory_fs.clone()))),
     );
     let mut runtime = main_runtime(&fs, hooks.clone());
     let data = hook_data(&mut runtime);

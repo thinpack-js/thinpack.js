@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 
+use anyhow::{Context as _, Result, anyhow, bail};
+use clap::Args as ClapArgs;
 use serde::Deserialize;
 
 const MANIFEST: &str = "capabilities.toml";
@@ -14,6 +15,13 @@ const BUILTINS_CRATE: &str = "thinpack-node-builtins";
 const FEATURES_BEGIN: &str = "# BEGIN GENERATED FEATURES";
 const FEATURES_END: &str = "# END GENERATED FEATURES";
 
+#[derive(Debug, ClapArgs)]
+pub(crate) struct Args {
+    /// Fail if generated files differ from capabilities.toml instead of rewriting them.
+    #[arg(long)]
+    pub check: bool,
+}
+
 fn repo_path(relative: &str) -> PathBuf {
     crate::repo_root().join(relative)
 }
@@ -23,19 +31,19 @@ fn repo_path(relative: &str) -> PathBuf {
     clippy::struct_excessive_bools,
     reason = "independent capability flags"
 )]
-pub(crate) struct Module {
-    pub name: String,
-    pub krate: String,
-    pub feature: String,
-    pub js_only: bool,
-    pub builtins: Vec<String>,
-    pub deps: Vec<String>,
-    pub optional_deps: Vec<String>,
-    pub globals: Vec<String>,
-    pub layers: Vec<String>,
-    pub per_isolate: bool,
-    pub ambient: bool,
-    pub optional: bool,
+struct Module {
+    name: String,
+    krate: String,
+    feature: String,
+    js_only: bool,
+    builtins: Vec<String>,
+    deps: Vec<String>,
+    optional_deps: Vec<String>,
+    globals: Vec<String>,
+    layers: Vec<String>,
+    per_isolate: bool,
+    ambient: bool,
+    optional: bool,
 }
 
 impl Module {
@@ -90,30 +98,19 @@ struct Entry {
     optional: bool,
 }
 
-pub(crate) fn run(args: &[String]) -> ExitCode {
-    let check = match args {
-        [] => false,
-        [flag] if flag == "--check" => true,
-        _ => {
-            eprintln!("Usage: cargo xtask gen [--check]");
-            return ExitCode::from(2);
-        }
-    };
-
-    match generate(check) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
-        }
-    }
+#[derive(Deserialize)]
+struct CargoManifest {
+    #[serde(default)]
+    dependencies: BTreeMap<String, toml::Value>,
 }
 
-pub(crate) fn load() -> Result<Vec<Module>, String> {
-    let text =
-        fs::read_to_string(repo_path(MANIFEST)).map_err(|error| format!("{MANIFEST}: {error}"))?;
-    let manifest: Manifest =
-        toml::from_str(&text).map_err(|error| format!("{MANIFEST}: {error}"))?;
+pub(crate) fn run(args: &Args) -> Result<()> {
+    generate(args.check)
+}
+
+fn load() -> Result<(Vec<Module>, String)> {
+    let text = fs::read_to_string(repo_path(MANIFEST)).context(MANIFEST)?;
+    let manifest: Manifest = toml::from_str(&text).context(MANIFEST)?;
 
     let mut modules: Vec<Module> = manifest
         .modules
@@ -122,27 +119,27 @@ pub(crate) fn load() -> Result<Vec<Module>, String> {
         .collect();
     modules.sort_by(|left, right| left.name.cmp(&right.name));
 
-    let runtime_manifest = fs::read_to_string(repo_path(RT_MANIFEST))
-        .map_err(|error| format!("{RT_MANIFEST}: {error}"))?;
-    validate(&modules, &runtime_manifest)?;
-    Ok(modules)
+    let runtime_manifest = fs::read_to_string(repo_path(RT_MANIFEST)).context(RT_MANIFEST)?;
+    Ok((modules, runtime_manifest))
 }
 
-fn generate(check: bool) -> Result<(), String> {
-    let modules = load()?;
-    let order = dependency_order(&modules)?;
-    let manifest = fs::read_to_string(repo_path(RT_MANIFEST))
-        .map_err(|error| format!("{RT_MANIFEST}: {error}"))?;
+fn generate(check: bool) -> Result<()> {
+    let (modules, runtime_manifest) = load()?;
+    let order = validate(&modules, &runtime_manifest)?;
     let sources = [
-        (TABLE, render_table(&modules, &order)),
-        (REGISTRY, render_registry(&order)),
-        (RT_MANIFEST, render_manifest(&manifest, &modules)?),
+        (TABLE, None, render_table(&modules, &order)),
+        (REGISTRY, None, render_registry(&order)),
+        (
+            RT_MANIFEST,
+            Some(runtime_manifest.as_str()),
+            render_manifest(&runtime_manifest, &modules)?,
+        ),
     ];
 
     let mut stale = Vec::new();
-    for (name, expected) in &sources {
-        if !sync(&repo_path(name), expected, check)? {
-            stale.push((*name).to_owned());
+    for (name, current, expected) in &sources {
+        if !sync(&repo_path(name), *current, expected, check)? {
+            stale.push(*name);
         }
     }
 
@@ -150,29 +147,33 @@ fn generate(check: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let details = format!(
-        "generated files disagree with their source: {}\nrun `cargo xtask gen` to regenerate.",
-        stale.join(", ")
-    );
     if check {
-        return Err(details);
+        bail!(
+            "generated files disagree with their source: {}\nrun `cargo xtask gen` to regenerate.",
+            stale.join(", ")
+        );
     }
 
     println!("regenerated: {}", stale.join(", "));
     Ok(())
 }
 
-fn sync(path: &Path, expected: &str, check: bool) -> Result<bool, String> {
-    if fs::read_to_string(path).ok().as_deref() == Some(expected) {
+fn sync(path: &Path, current: Option<&str>, expected: &str, check: bool) -> Result<bool> {
+    let matches = current.map_or_else(
+        || fs::read_to_string(path).ok().as_deref() == Some(expected),
+        |existing| existing == expected,
+    );
+    if matches {
         return Ok(true);
     }
     if !check {
-        fs::write(path, expected).map_err(|error| format!("{}: {error}", path.display()))?;
+        fs::write(path, expected).with_context(|| path.display().to_string())?;
     }
     Ok(false)
 }
 
-fn validate(modules: &[Module], runtime_manifest: &str) -> Result<(), String> {
+fn validate<'a>(modules: &'a [Module], runtime_manifest: &str) -> Result<Vec<&'a Module>> {
+    let cargo_manifest: CargoManifest = toml::from_str(runtime_manifest).context(RT_MANIFEST)?;
     let mut features: BTreeMap<&str, &str> = thinpack_pack::Backend::ALL
         .into_iter()
         .map(|backend| (backend.feature(), "thinpack-rt backend"))
@@ -183,91 +184,84 @@ fn validate(modules: &[Module], runtime_manifest: &str) -> Result<(), String> {
 
     for module in modules {
         if !is_module_name(&module.name) {
-            return Err(format!(
+            bail!(
                 "module name `{}` must be a lowercase identifier (a letter followed by lowercase letters, digits or underscores)",
                 module.name
-            ));
+            );
         }
         if let Some(other) = features.insert(&module.feature, &module.name) {
-            return Err(format!(
+            bail!(
                 "feature `{}` is declared twice: by `{other}` and by `{}`",
-                module.feature, module.name
-            ));
+                module.feature,
+                module.name
+            );
         }
         if module.builtins.is_empty() {
-            return Err(format!("module `{}` declares no builtin", module.name));
+            bail!("module `{}` declares no builtin", module.name);
         }
         for builtin in &module.builtins {
             if let Some(other) = builtins.insert(builtin, &module.name) {
-                return Err(format!(
+                bail!(
                     "builtin `{builtin}` is declared twice: by `{other}` and by `{}`",
                     module.name
-                ));
+                );
             }
         }
         for global in &module.globals {
             if let Some(other) = globals.insert(global, &module.name) {
-                return Err(format!(
+                bail!(
                     "global `{global}` is declared twice: by `{other}` and by `{}`",
                     module.name
-                ));
+                );
             }
         }
         check_crate_dir(&module.krate)?;
         if module.js_only {
             let relative = format!("crates/node/builtins/src/{}/mod.rs", module.name);
             if !repo_path(&relative).is_file() {
-                return Err(format!(
-                    "no source file {relative} for module `{}`",
-                    module.name
-                ));
+                bail!("no source file {relative} for module `{}`", module.name);
             }
         }
         if checked_dependencies.insert(module.krate.as_str()) {
-            check_optional_dependency(runtime_manifest, &module.krate)?;
+            check_optional_dependency(&cargo_manifest, &module.krate)?;
         }
     }
 
     for module in modules {
         for dep in &module.deps {
             if dep == &module.name {
-                return Err(format!("module `{}` depends on itself", module.name));
+                bail!("module `{}` depends on itself", module.name);
             }
             if !modules.iter().any(|candidate| &candidate.name == dep) {
-                return Err(format!(
+                bail!(
                     "module `{}` depends on undeclared module `{dep}`",
                     module.name
-                ));
+                );
             }
         }
         for dep in &module.optional_deps {
             if dep == &module.name {
-                return Err(format!(
-                    "module `{}` optionally depends on itself",
-                    module.name
-                ));
+                bail!("module `{}` optionally depends on itself", module.name);
             }
             if !modules.iter().any(|candidate| &candidate.name == dep) {
-                return Err(format!(
+                bail!(
                     "module `{}` optionally depends on undeclared module `{dep}`",
                     module.name
-                ));
+                );
             }
         }
         for layer in &module.layers {
             if !is_layer_name(layer) {
-                return Err(format!(
-                    "layer `{layer}` must be a package name starting with `thinpack-`"
-                ));
+                bail!("layer `{layer}` must be a package name starting with `thinpack-`");
             }
             check_crate_dir(layer)?;
             if checked_dependencies.insert(layer.as_str()) {
-                check_optional_dependency(runtime_manifest, layer)?;
+                check_optional_dependency(&cargo_manifest, layer)?;
             }
         }
     }
 
-    dependency_order(modules).map(|_| ())
+    dependency_order(modules)
 }
 
 fn is_module_name(name: &str) -> bool {
@@ -285,7 +279,7 @@ fn is_layer_name(name: &str) -> bool {
     })
 }
 
-fn dependency_order(modules: &[Module]) -> Result<Vec<&Module>, String> {
+fn dependency_order(modules: &[Module]) -> Result<Vec<&Module>> {
     let mut ordered: Vec<&Module> = Vec::with_capacity(modules.len());
     let mut remaining: Vec<&Module> = modules.iter().collect();
 
@@ -306,7 +300,7 @@ fn dependency_order(modules: &[Module]) -> Result<Vec<&Module>, String> {
                 .iter()
                 .map(|module| module.name.as_str())
                 .collect();
-            return Err(format!("dependency cycle: {}", names.join(", ")));
+            bail!("dependency cycle: {}", names.join(", "));
         }
 
         remaining.retain(|module| !ready.iter().any(|before| before.name == module.name));
@@ -318,34 +312,35 @@ fn dependency_order(modules: &[Module]) -> Result<Vec<&Module>, String> {
 
 /// Checks that `krate` has a crate directory: `crates/node/<name>` for a module crate and
 /// `crates/<package>` for anything else.
-fn check_crate_dir(krate: &str) -> Result<(), String> {
+fn check_crate_dir(krate: &str) -> Result<()> {
     let relative = if let Some(name) = krate.strip_prefix("thinpack-node-") {
         format!("crates/node/{name}")
     } else if krate.starts_with("thinpack-") {
         format!("crates/{krate}")
     } else {
-        return Err(format!("package `{krate}` must start with thinpack-"));
+        bail!("package `{krate}` must start with thinpack-");
     };
 
     if !repo_path(&relative).join("Cargo.toml").is_file() {
-        return Err(format!(
-            "no crate directory {relative} for package `{krate}`"
-        ));
+        bail!("no crate directory {relative} for package `{krate}`");
     }
     Ok(())
 }
 
-fn check_optional_dependency(manifest: &str, krate: &str) -> Result<(), String> {
-    let declaration = format!("{krate} =");
-    let line = manifest
-        .lines()
-        .find(|line| line.trim_start().starts_with(&declaration))
-        .ok_or_else(|| format!("{RT_MANIFEST} has no dependency on `{krate}`"))?;
-
-    if !line.contains("optional = true") {
-        return Err(format!(
+fn check_optional_dependency(manifest: &CargoManifest, krate: &str) -> Result<()> {
+    let dep = manifest
+        .dependencies
+        .get(krate)
+        .ok_or_else(|| anyhow!("{RT_MANIFEST} has no dependency on `{krate}`"))?;
+    let optional = dep
+        .as_table()
+        .and_then(|table| table.get("optional"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if !optional {
+        bail!(
             "`{krate}` must be an optional dependency, otherwise it is linked even when disabled"
-        ));
+        );
     }
     Ok(())
 }
@@ -436,26 +431,34 @@ pub const MODULES: &[Module] = &[
 }
 
 fn render_registry(ordered: &[&Module]) -> String {
+    let layer_users: BTreeMap<&str, Vec<&Module>> = layers(ordered).into_iter().collect();
+    let mut emitted_layers = BTreeSet::new();
     let mut source = String::from("registrations! {\n");
-    for (layer, users) in layers(ordered) {
-        let features: Vec<String> = users
-            .iter()
-            .map(|module| format!("feature = {:?}", module.feature))
-            .collect();
-        let condition = if let [only] = features.as_slice() {
-            only.clone()
-        } else {
-            format!("any({})", features.join(", "))
-        };
-        let krate = layer.replace('-', "_");
-        let symbol = krate.to_ascii_uppercase();
-        let _ = writeln!(source, "    #[cfg({condition})]");
-        let _ = writeln!(
-            source,
-            "    THINPACK_LINK_LAYER_{symbol}: None => push {krate},"
-        );
-    }
+
     for module in ordered {
+        for layer in &module.layers {
+            if !emitted_layers.insert(layer.as_str()) {
+                continue;
+            }
+            let users = &layer_users[layer.as_str()];
+            let features: Vec<String> = users
+                .iter()
+                .map(|user| format!("feature = {:?}", user.feature))
+                .collect();
+            let condition = if let [only] = features.as_slice() {
+                only.clone()
+            } else {
+                format!("any({})", features.join(", "))
+            };
+            let krate = layer.replace('-', "_");
+            let symbol = krate.to_ascii_uppercase();
+            let _ = writeln!(source, "    #[cfg({condition})]");
+            let _ = writeln!(
+                source,
+                "    THINPACK_LINK_LAYER_{symbol}: None => push {krate},"
+            );
+        }
+
         let symbol = module.name.to_ascii_uppercase();
         let mut krate = module.krate.replace('-', "_");
         if module.js_only {
@@ -473,13 +476,13 @@ fn render_registry(ordered: &[&Module]) -> String {
     source
 }
 
-fn render_manifest(manifest: &str, modules: &[Module]) -> Result<String, String> {
+fn render_manifest(manifest: &str, modules: &[Module]) -> Result<String> {
     let begin = manifest
         .find(FEATURES_BEGIN)
-        .ok_or_else(|| format!("{RT_MANIFEST} lacks `{FEATURES_BEGIN}`"))?;
+        .ok_or_else(|| anyhow!("{RT_MANIFEST} lacks `{FEATURES_BEGIN}`"))?;
     let end = manifest
         .find(FEATURES_END)
-        .ok_or_else(|| format!("{RT_MANIFEST} lacks `{FEATURES_END}`"))?;
+        .ok_or_else(|| anyhow!("{RT_MANIFEST} lacks `{FEATURES_END}`"))?;
 
     let all: Vec<String> = modules
         .iter()
@@ -560,11 +563,12 @@ mod tests {
         )
     }
 
-    fn layered_module(name: &str, layers: &[&str]) -> Module {
+    fn layered_module(name: &str, deps: &[&str], layers: &[&str]) -> Module {
         Module::new(
             name.to_owned(),
             Entry {
                 builtins: vec![name.to_owned()],
+                deps: deps.iter().map(ToString::to_string).collect(),
                 layers: layers.iter().map(ToString::to_string).collect(),
                 ..Entry::default()
             },
@@ -574,13 +578,15 @@ mod tests {
     #[test]
     fn accepts_an_acyclic_graph() {
         let modules = [module("buffer", &[]), module("stream", &["buffer"])];
-        assert_eq!(dependency_order(&modules).map(|order| order.len()), Ok(2));
+        assert_eq!(dependency_order(&modules).unwrap().len(), 2);
     }
 
     #[test]
     fn rejects_a_cycle() {
         let modules = [module("stream", &["fs"]), module("fs", &["stream"])];
-        let error = dependency_order(&modules).expect_err("dependency cycle must be rejected");
+        let error = dependency_order(&modules)
+            .expect_err("dependency cycle must be rejected")
+            .to_string();
         assert!(error.contains("dependency cycle"), "{error}");
     }
 
@@ -633,8 +639,8 @@ mod tests {
     fn manifest_features_enable_the_layers_a_module_uses() {
         let manifest = "# BEGIN GENERATED FEATURES\n# END GENERATED FEATURES\n";
         let modules = [
-            layered_module("child_process", &["thinpack-child"]),
-            layered_module("cluster", &["thinpack-child"]),
+            layered_module("child_process", &[], &["thinpack-child"]),
+            layered_module("cluster", &[], &["thinpack-child"]),
         ];
         let rendered = render_manifest(manifest, &modules).expect("markers exist");
 
@@ -661,26 +667,81 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_layer_is_registered_once_before_the_modules_that_use_it() {
+    fn a_shared_layer_is_registered_once_before_its_first_user_and_after_earlier_deps() {
         let modules = [
-            layered_module("child_process", &["thinpack-child"]),
-            layered_module("cluster", &["thinpack-child"]),
+            layered_module("child_process", &["process"], &["thinpack-child"]),
+            layered_module("cluster", &["process"], &["thinpack-child"]),
+            module("process", &[]),
         ];
         let order = dependency_order(&modules).expect("the graph is acyclic");
         let rendered = render_registry(&order);
 
         assert_eq!(rendered.matches("None => push thinpack_child,").count(), 1);
+        let process = rendered
+            .find("Some(\"process\") => push thinpack_node_process,")
+            .expect("process is registered");
         let layer = rendered
             .find("None => push thinpack_child,")
             .expect("the layer is registered");
-        let module = rendered
-            .find("Some(\"child_process\") => push thinpack_node_child_process")
-            .expect("the module is registered");
-        assert!(layer < module, "a layer is registered before its users");
+        let child_process = rendered
+            .find("Some(\"child_process\") => push thinpack_node_child_process,")
+            .expect("child_process is registered");
+        let cluster = rendered
+            .find("Some(\"cluster\") => push thinpack_node_cluster,")
+            .expect("cluster is registered");
+        assert!(
+            process < layer,
+            "a layer is registered after dependencies of its first user:\n{rendered}"
+        );
+        assert!(
+            layer < child_process && child_process < cluster,
+            "a layer is registered immediately before its first user:\n{rendered}"
+        );
         assert!(
             rendered.contains(
                 "#[cfg(any(feature = \"node-child-process\", feature = \"node-cluster\"))]"
             )
+        );
+    }
+
+    #[test]
+    fn optional_dependency_check_parses_toml_tables() {
+        let manifest: CargoManifest = toml::from_str(
+            r#"
+[dependencies]
+thinpack-glob = { workspace = true, optional = true }
+thinpack-required = { workspace = true }
+thinpack-string = "1.0"
+
+[dependencies.thinpack-child]
+workspace = true
+optional = true
+
+[dev-dependencies]
+thinpack-dev-only = { version = "1", optional = true }
+"#,
+        )
+        .unwrap();
+
+        check_optional_dependency(&manifest, "thinpack-glob").unwrap();
+        check_optional_dependency(&manifest, "thinpack-child").unwrap();
+        assert!(
+            check_optional_dependency(&manifest, "thinpack-required")
+                .unwrap_err()
+                .to_string()
+                .contains("must be an optional dependency")
+        );
+        assert!(
+            check_optional_dependency(&manifest, "thinpack-string")
+                .unwrap_err()
+                .to_string()
+                .contains("must be an optional dependency")
+        );
+        assert!(
+            check_optional_dependency(&manifest, "thinpack-dev-only")
+                .unwrap_err()
+                .to_string()
+                .contains("has no dependency")
         );
     }
 }

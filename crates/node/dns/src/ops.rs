@@ -12,6 +12,7 @@ use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::{Resolver, ResolverBuilder, TokioResolver};
+use thinpack_ops::serde::Serialize;
 use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 #[cfg(windows)]
 use tokio::net::lookup_host;
@@ -37,6 +38,8 @@ const EAI_SERVICE: i32 = -3010;
 #[cfg(unix)]
 const EAI_SOCKTYPE: i32 = -3011;
 
+const MAX_CACHED_RESOLVERS: usize = 32;
+
 /// The platform's `AI_*` values, which Node re-exports as `dns.V4MAPPED`,
 /// `dns.ADDRCONFIG` and `dns.ALL` ("V4MAPPED", "ADDRCONFIG", "ALL" order).
 /// The POSIX headers and Winsock number the flags differently.
@@ -54,45 +57,23 @@ const AI_FLAGS: [u32; 3] = [
 ];
 
 /// Mirrors libuv's `uv__getaddrinfo_translate_error`: the platform's EAI_*
-/// codes (negative on glibc/musl, small positives on apple) become libuv's
-/// stable numbers. Codes without a translation (e.g. `EAI_SYSTEM`) fall back
-/// to `EAI_NONAME`, the previous behavior.
+/// codes become libuv's stable numbers. Codes without a translation (e.g.
+/// `EAI_SYSTEM`) fall back to `EAI_NONAME`, the previous behavior.
 #[cfg(unix)]
+#[expect(
+    clippy::match_same_arms,
+    reason = "explicitly lists EAI_NONAME alongside the fallback arm"
+)]
 const fn eai_to_uv(code: i32) -> i32 {
     match code {
-        #[cfg(target_vendor = "apple")]
-        2 => EAI_AGAIN,
-        #[cfg(target_vendor = "apple")]
-        3 => EAI_BADFLAGS,
-        #[cfg(target_vendor = "apple")]
-        4 => EAI_FAIL,
-        #[cfg(target_vendor = "apple")]
-        5 => EAI_FAMILY,
-        #[cfg(target_vendor = "apple")]
-        6 => EAI_MEMORY,
-        #[cfg(target_vendor = "apple")]
-        8 => EAI_NONAME,
-        #[cfg(target_vendor = "apple")]
-        9 => EAI_SERVICE,
-        #[cfg(target_vendor = "apple")]
-        10 => EAI_SOCKTYPE,
-        // glibc and musl share this numbering for the codes below.
-        #[cfg(not(target_vendor = "apple"))]
-        -1 => EAI_BADFLAGS,
-        #[cfg(not(target_vendor = "apple"))]
-        -2 => EAI_NONAME,
-        #[cfg(not(target_vendor = "apple"))]
-        -3 => EAI_AGAIN,
-        #[cfg(not(target_vendor = "apple"))]
-        -4 => EAI_FAIL,
-        #[cfg(not(target_vendor = "apple"))]
-        -6 => EAI_FAMILY,
-        #[cfg(not(target_vendor = "apple"))]
-        -7 => EAI_SOCKTYPE,
-        #[cfg(not(target_vendor = "apple"))]
-        -8 => EAI_SERVICE,
-        #[cfg(not(target_vendor = "apple"))]
-        -10 => EAI_MEMORY,
+        libc::EAI_AGAIN => EAI_AGAIN,
+        libc::EAI_BADFLAGS => EAI_BADFLAGS,
+        libc::EAI_FAIL => EAI_FAIL,
+        libc::EAI_FAMILY => EAI_FAMILY,
+        libc::EAI_MEMORY => EAI_MEMORY,
+        libc::EAI_NONAME => EAI_NONAME,
+        libc::EAI_SERVICE => EAI_SERVICE,
+        libc::EAI_SOCKTYPE => EAI_SOCKTYPE,
         _ => EAI_NONAME,
     }
 }
@@ -101,12 +82,20 @@ const fn eai_to_uv(code: i32) -> i32 {
 /// the ones libuv translates (win/getaddrinfo.c). Errors without a code (see
 /// the unix note above) keep the previous ENOTFOUND result.
 #[cfg(windows)]
-fn wsa_to_uv(code: Option<i32>) -> i32 {
+#[expect(
+    clippy::match_same_arms,
+    reason = "explicitly lists WSAHOST_NOT_FOUND alongside the fallback arm"
+)]
+const fn wsa_to_uv(code: Option<i32>) -> i32 {
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAHOST_NOT_FOUND, WSANO_DATA, WSANO_RECOVERY, WSATRY_AGAIN,
+    };
+
     match code {
-        Some(11_001) => EAI_NONAME, // WSAHOST_NOT_FOUND
-        Some(11_002) => EAI_AGAIN,  // WSATRY_AGAIN
-        Some(11_003) => EAI_FAIL,   // WSANO_RECOVERY
-        Some(11_004) => EAI_NODATA, // WSANO_DATA
+        Some(WSAHOST_NOT_FOUND) => EAI_NONAME,
+        Some(WSATRY_AGAIN) => EAI_AGAIN,
+        Some(WSANO_RECOVERY) => EAI_FAIL,
+        Some(WSANO_DATA) => EAI_NODATA,
         _ => EAI_NONAME,
     }
 }
@@ -178,7 +167,7 @@ fn getaddrinfo_addresses(hostname: &str, family: u8) -> Result<Vec<IpAddr>, i32>
 /// representation, so surface it as an internal failure.
 #[cfg(unix)]
 fn task_panic(error: &tokio::task::JoinError) -> JsErrorBox {
-    JsErrorBox::new("Error", format!("ERR_DNS_INTERNAL\0{error}"))
+    JsErrorBox::coded("ERR_DNS_INTERNAL", error)
 }
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -192,10 +181,10 @@ pub(crate) const OPS: &[OpDecl] = &[
 #[op2]
 #[string]
 pub(crate) fn op_dns_flags() -> String {
-    AI_FLAGS.map(|flag| flag.to_string()).join("\0")
+    format!("{}\0{}\0{}", AI_FLAGS[0], AI_FLAGS[1], AI_FLAGS[2])
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 async fn op_dns_lookup(#[string] hostname: String, family: u8) -> Result<String, JsErrorBox> {
     // getaddrinfo can block on network I/O for seconds, so it runs off the
@@ -205,33 +194,39 @@ async fn op_dns_lookup(#[string] hostname: String, family: u8) -> Result<String,
         tokio::task::spawn_blocking(move || getaddrinfo_addresses(&hostname, family))
             .await
             .map_err(|error| task_panic(&error))?
-            .map_err(|errno| JsErrorBox::new("Error", errno.to_string()))?
+            .map_err(|errno| JsErrorBox::generic(errno.to_string()))?
     };
     #[cfg(windows)]
     let addresses: Vec<IpAddr> = lookup_host((hostname.as_str(), 0))
         .await
         .map_err(|error: std::io::Error| {
-            JsErrorBox::new("Error", wsa_to_uv(error.raw_os_error()).to_string())
+            JsErrorBox::generic(wsa_to_uv(error.raw_os_error()).to_string())
         })?
         .map(|address| address.ip())
         .collect();
 
-    let mut entries = Vec::new();
+    format_lookup_addresses(&addresses, family)
+}
+
+fn format_lookup_addresses(addresses: &[IpAddr], family: u8) -> Result<String, JsErrorBox> {
+    let mut out = String::with_capacity(addresses.len() * 20);
     for address in addresses {
-        let (address_family, ip) = match address {
-            IpAddr::V4(ip) => (4u8, ip.to_string()),
-            IpAddr::V6(ip) => (6u8, ip.to_string()),
+        let address_family = match address {
+            IpAddr::V4(_) => 4u8,
+            IpAddr::V6(_) => 6u8,
         };
         if family != 0 && family != address_family {
             continue;
         }
-        entries.push(address_family.to_string());
-        entries.push(ip);
+        if !out.is_empty() {
+            out.push('\0');
+        }
+        let _ = write!(out, "{address_family}\0{address}");
     }
-    if entries.is_empty() {
-        return Err(JsErrorBox::new("Error", EAI_NONAME.to_string()));
+    if out.is_empty() {
+        return Err(JsErrorBox::generic(EAI_NONAME.to_string()));
     }
-    Ok(entries.join("\0"))
+    Ok(out)
 }
 
 /// Resolvers are `Clone` over a name-server pool and a cache, so one per server set
@@ -260,14 +255,16 @@ impl Resolvers {
             Ok::<_, JsErrorBox>((servers, resolver))
         })
         .await
-        .map_err(|error| JsErrorBox::new("Error", format!("ESERVFAIL\0{error}")))??;
-        Ok(self
-            .0
-            .lock()
-            .expect("dns resolver cache")
-            .entry(servers)
-            .or_insert(resolver)
-            .clone())
+        .map_err(|error| JsErrorBox::coded("ESERVFAIL", error))??;
+        let mut cache = self.0.lock().expect("dns resolver cache");
+        if let Some(existing) = cache.get(&servers) {
+            return Ok(existing.clone());
+        }
+        if cache.len() >= MAX_CACHED_RESOLVERS {
+            cache.retain(|key, _| key.is_empty());
+        }
+        cache.insert(servers, resolver.clone());
+        Ok(resolver)
     }
 }
 
@@ -284,25 +281,32 @@ fn system_resolver() -> Result<TokioResolver, JsErrorBox> {
     builder.build().map_err(resolver_error)
 }
 
+fn parse_server_address(server: &str) -> std::io::Result<SocketAddr> {
+    use std::net::ToSocketAddrs as _;
+
+    if let Ok(address) = server.parse::<SocketAddr>() {
+        return Ok(address);
+    }
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, 53));
+    }
+    (server, 53)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown resolver address {server}"),
+            )
+        })
+}
+
 fn custom_config(servers: &str) -> Result<ResolverConfig, JsErrorBox> {
     let mut configs = Vec::new();
     for server in servers.split(',').filter(|value| !value.is_empty()) {
-        let address: SocketAddr = server
-            .parse()
-            .or_else(|_| {
-                use std::net::ToSocketAddrs;
-                (server, 53)
-                    .to_socket_addrs()
-                    .ok()
-                    .and_then(|mut addresses| addresses.next())
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("unknown resolver address {server}"),
-                        )
-                    })
-            })
-            .map_err(|error| JsErrorBox::new("Error", format!("EINVAL\0{error}")))?;
+        let address =
+            parse_server_address(server).map_err(|error| JsErrorBox::coded("EINVAL", error))?;
         // c-ares retries a truncated answer over TCP; configure both transports.
         let mut name_server = NameServerConfig::udp_and_tcp(address.ip());
         for connection in &mut name_server.connections {
@@ -320,18 +324,10 @@ fn custom_resolver(servers: &str) -> Result<TokioResolver, JsErrorBox> {
     builder.build().map_err(resolver_error)
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "used as a direct `map_err` handler, which requires an owned error"
-)]
 fn resolver_error(error: NetError) -> JsErrorBox {
-    JsErrorBox::new("Error", format!("ESERVFAIL\0{error}"))
+    JsErrorBox::coded("ESERVFAIL", error)
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "used as a direct `map_err` handler, which requires an owned error"
-)]
 fn request_error(error: NetError) -> JsErrorBox {
     let code = match &error {
         NetError::Dns(DnsError::NoRecordsFound(no_records)) => {
@@ -343,75 +339,61 @@ fn request_error(error: NetError) -> JsErrorBox {
         }
         _ => "ESERVFAIL",
     };
-    JsErrorBox::new("Error", format!("{code}\0{error}"))
+    JsErrorBox::coded(code, error)
 }
 
-fn json_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            value if (value as u32) < 0x20 => {
-                write!(out, "\\u{:04x}", value as u32).expect("writing to a `String` cannot fail");
-            }
-            value => out.push(value),
-        }
-    }
-    out.push('"');
-    out
+#[derive(Serialize)]
+#[serde(crate = "thinpack_ops::serde", untagged)]
+enum DnsRecord {
+    Text(String),
+    Mx { priority: u16, exchange: String },
+    Txt(Vec<String>),
 }
 
 fn name_text(name: &hickory_resolver::proto::rr::Name) -> String {
-    name.to_string().trim_end_matches('.').to_owned()
+    let mut text = name.to_string();
+    let trimmed = text.trim_end_matches('.').len();
+    text.truncate(trimmed);
+    text
 }
 
-fn record_json(record: &RData) -> Option<String> {
+fn record_value(record: &RData) -> Option<DnsRecord> {
     match record {
-        RData::A(address) => Some(json_string(&address.0.to_string())),
-        RData::AAAA(address) => Some(json_string(&address.0.to_string())),
-        RData::CNAME(name) => Some(json_string(&name_text(&name.0))),
-        RData::NS(name) => Some(json_string(&name_text(&name.0))),
-        RData::PTR(name) => Some(json_string(&name_text(&name.0))),
-        RData::MX(mx) => Some(format!(
-            "{{\"priority\":{},\"exchange\":{}}}",
-            mx.preference,
-            json_string(&name_text(&mx.exchange))
-        )),
-        RData::TXT(txt) => {
-            let chunks: Vec<String> = txt
-                .txt_data
+        RData::A(address) => Some(DnsRecord::Text(address.0.to_string())),
+        RData::AAAA(address) => Some(DnsRecord::Text(address.0.to_string())),
+        RData::CNAME(name) => Some(DnsRecord::Text(name_text(&name.0))),
+        RData::NS(name) => Some(DnsRecord::Text(name_text(&name.0))),
+        RData::PTR(name) => Some(DnsRecord::Text(name_text(&name.0))),
+        RData::MX(mx) => Some(DnsRecord::Mx {
+            priority: mx.preference,
+            exchange: name_text(&mx.exchange),
+        }),
+        RData::TXT(txt) => Some(DnsRecord::Txt(
+            txt.txt_data
                 .iter()
-                .map(|chunk| json_string(&String::from_utf8_lossy(chunk)))
-                .collect();
-            Some(format!("[{}]", chunks.join(",")))
-        }
+                .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+                .collect(),
+        )),
         _ => None,
     }
 }
 
-/// Renders the answer section of a lookup as the JSON array the JS layer parses.
-fn records_json(lookup: &Lookup) -> String {
-    let records: Vec<String> = lookup
+fn lookup_records(lookup: &Lookup) -> Vec<DnsRecord> {
+    lookup
         .answers()
         .iter()
-        .filter_map(|record| record_json(&record.data))
-        .collect();
-    format!("[{}]", records.join(","))
+        .filter_map(|record| record_value(&record.data))
+        .collect()
 }
 
-#[op2(async(lazy), fast)]
-#[string]
+#[op2(async(lazy))]
+#[serde]
 async fn op_dns_resolve(
     state: Rc<RefCell<OpState>>,
     #[string] servers: String,
     #[string] hostname: String,
     #[string] rrtype: String,
-) -> Result<String, JsErrorBox> {
+) -> Result<Vec<DnsRecord>, JsErrorBox> {
     let record_type = match rrtype.as_str() {
         "A" => RecordType::A,
         "AAAA" => RecordType::AAAA,
@@ -421,9 +403,9 @@ async fn op_dns_resolve(
         "NS" => RecordType::NS,
         "PTR" => RecordType::PTR,
         _ => {
-            return Err(JsErrorBox::new(
-                "Error",
-                format!("ERR_NOT_IMPLEMENTED\0dns.resolve({rrtype})"),
+            return Err(JsErrorBox::coded(
+                "ERR_NOT_IMPLEMENTED",
+                format!("dns.resolve({rrtype})"),
             ));
         }
     };
@@ -433,36 +415,43 @@ async fn op_dns_resolve(
         .lookup(hostname.as_str(), record_type)
         .await
         .map_err(request_error)?;
-    Ok(records_json(&lookup))
+    Ok(lookup_records(&lookup))
 }
 
-#[op2(async(lazy), fast)]
-#[string]
+#[op2(async(lazy))]
+#[serde]
 async fn op_dns_reverse(
     state: Rc<RefCell<OpState>>,
     #[string] servers: String,
     #[string] address: String,
-) -> Result<String, JsErrorBox> {
+) -> Result<Vec<DnsRecord>, JsErrorBox> {
     let ip: IpAddr = address
         .parse()
-        .map_err(|error| JsErrorBox::new("Error", format!("EINVAL\0{error}")))?;
+        .map_err(|error| JsErrorBox::coded("EINVAL", error))?;
     let resolvers = Arc::clone(state.borrow().borrow::<Arc<Resolvers>>());
     let resolver = resolvers.get(servers).await?;
     let lookup = resolver
         .reverse_lookup(hickory_resolver::proto::rr::Name::from(ip))
         .await
         .map_err(request_error)?;
-    Ok(records_json(&lookup))
+    Ok(lookup_records(&lookup))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::custom_config;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, MX, NS, PTR, TXT};
+    use hickory_resolver::proto::rr::{Name, RData};
+    use thinpack_ops::{OpValue, to_serde};
+
+    use super::{custom_config, format_lookup_addresses, record_value};
 
     #[test]
     fn custom_servers_get_udp_and_tcp_on_the_requested_port() {
-        let config = custom_config("127.0.0.1:5353,::1").expect("valid server list");
-        assert_eq!(config.name_servers.len(), 2);
+        let config =
+            custom_config("127.0.0.1:5353,::1,[::1]:5354,8.8.8.8").expect("valid server list");
+        assert_eq!(config.name_servers.len(), 4);
         for server in &config.name_servers {
             assert_eq!(server.connections.len(), 2);
         }
@@ -476,6 +465,16 @@ mod tests {
                 .iter()
                 .all(|port| *port == 53)
         );
+        assert!(
+            server_ports(&config.name_servers[2])
+                .iter()
+                .all(|port| *port == 5354)
+        );
+        assert!(
+            server_ports(&config.name_servers[3])
+                .iter()
+                .all(|port| *port == 53)
+        );
     }
 
     fn server_ports(server: &hickory_resolver::config::NameServerConfig) -> Vec<u16> {
@@ -485,9 +484,10 @@ mod tests {
             .map(|connection| connection.port)
             .collect()
     }
+
     #[test]
     fn resolve_resolvers_disable_hosts_and_cache() {
-        use super::{ResolveHosts, Resolver, TokioRuntimeProvider, configure, custom_config};
+        use super::{ResolveHosts, Resolver, TokioRuntimeProvider, configure};
 
         let mut builder = Resolver::builder_with_config(
             custom_config("127.0.0.1:53").expect("valid server"),
@@ -497,5 +497,78 @@ mod tests {
         let resolver = builder.build().expect("the resolver builds");
         assert_eq!(resolver.options().cache_size, 0);
         assert_eq!(resolver.options().use_hosts_file, ResolveHosts::Never);
+    }
+
+    #[test]
+    fn serde_record_shapes_match_node_dns() {
+        let a = record_value(&RData::A(A(Ipv4Addr::LOCALHOST))).expect("A record");
+        assert_eq!(
+            to_serde(&a).expect("serialize A"),
+            OpValue::Text("127.0.0.1".to_owned())
+        );
+
+        let aaaa = record_value(&RData::AAAA(AAAA(Ipv6Addr::LOCALHOST))).expect("AAAA record");
+        assert_eq!(
+            to_serde(&aaaa).expect("serialize AAAA"),
+            OpValue::Text("::1".to_owned())
+        );
+
+        let name = Name::from_ascii("example.com.").expect("valid name");
+        for record in [
+            RData::CNAME(CNAME(name.clone())),
+            RData::NS(NS(name.clone())),
+            RData::PTR(PTR(name.clone())),
+        ] {
+            let value = record_value(&record).expect("name record");
+            assert_eq!(
+                to_serde(&value).expect("serialize name"),
+                OpValue::Text("example.com".to_owned())
+            );
+        }
+
+        let mx = record_value(&RData::MX(MX::new(10, name))).expect("MX record");
+        assert_eq!(
+            to_serde(&mx).expect("serialize MX"),
+            OpValue::Object(vec![
+                ("priority".to_owned(), OpValue::Number(10.0)),
+                (
+                    "exchange".to_owned(),
+                    OpValue::Text("example.com".to_owned())
+                ),
+            ])
+        );
+
+        let txt = record_value(&RData::TXT(
+            TXT::try_new([b"v=spf1".as_slice(), b"-all".as_slice()].into_iter())
+                .expect("valid TXT"),
+        ))
+        .expect("TXT record");
+        assert_eq!(
+            to_serde(&txt).expect("serialize TXT"),
+            OpValue::Array(vec![
+                OpValue::Text("v=spf1".to_owned()),
+                OpValue::Text("-all".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn lookup_formatting_filters_family() {
+        let addresses = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        assert_eq!(
+            format_lookup_addresses(&addresses, 0).expect("all"),
+            "4\x00127.0.0.1\x006\0::1"
+        );
+        assert_eq!(
+            format_lookup_addresses(&addresses, 4).expect("v4"),
+            "4\x00127.0.0.1"
+        );
+        assert_eq!(
+            format_lookup_addresses(&addresses, 6).expect("v6"),
+            "6\0::1"
+        );
     }
 }

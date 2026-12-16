@@ -1,11 +1,19 @@
-//! Cargo build locations and fingerprints shared by the xtask commands.
+//! Cargo build locations, subprocess helpers, and fingerprints shared by the xtask commands.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::fs::File;
+#[cfg(test)]
+use std::io::Read as _;
+use std::path::PathBuf;
 use std::process::Command;
 
-use sha2::{Digest, Sha256};
+use anyhow::{Context as _, Result, anyhow, bail};
+#[cfg(test)]
+use sha2::{Digest as _, Sha256};
+
+#[cfg(test)]
+const HASH_CHUNK_LEN: usize = 64 * 1024;
 
 /// Cargo's target directory for this workspace. `CARGO_TARGET_DIR` wins because it is
 /// the documented way to build without the checked-in `target` symlink.
@@ -14,29 +22,65 @@ pub(crate) fn target_root() -> PathBuf {
         .map_or_else(|| crate::repo_root().join("target"), PathBuf::from)
 }
 
-pub(crate) fn host_triple() -> Result<String, String> {
-    let output = Command::new("rustc")
-        .arg("-vV")
-        .output()
-        .map_err(|error| format!("rustc: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("rustc -vV failed ({})", output.status));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+pub(crate) fn host_triple() -> Result<String> {
+    let text = run_output(Command::new("rustc").arg("-vV"), "rustc -vV")?;
     text.lines()
         .find_map(|line| line.strip_prefix("host: "))
         .map(str::to_owned)
-        .ok_or_else(|| "rustc -vV printed no host line".to_owned())
+        .ok_or_else(|| anyhow!("rustc -vV printed no host line"))
 }
 
-pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let digest = Sha256::digest(&bytes);
-    let mut hex = String::with_capacity(64);
+pub(crate) fn run_status(command: &mut Command, label: &str) -> Result<()> {
+    let status = command
+        .status()
+        .with_context(|| format!("cannot run {label}"))?;
+    if !status.success() {
+        bail!("{label} failed ({status})");
+    }
+    Ok(())
+}
+
+pub(crate) fn run_output(command: &mut Command, label: &str) -> Result<String> {
+    let output = command
+        .output()
+        .with_context(|| format!("cannot run {label}"))?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let details = match (stdout.trim(), stderr.trim()) {
+            ("", "") => String::new(),
+            (out, "") => format!(":\n{out}"),
+            ("", err) => format!(":\n{err}"),
+            (out, err) => format!(":\n{out}\n{err}"),
+        };
+        bail!("{label} failed ({}){details}", output.status);
+    }
+    String::from_utf8(output.stdout).with_context(|| format!("{label}: output is not UTF-8"))
+}
+
+#[cfg(test)]
+pub(crate) fn sha256_file(path: &std::path::Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| path.display().to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; HASH_CHUNK_LEN];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| path.display().to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format_sha256(&hasher.finalize()))
+}
+
+pub(crate) fn format_sha256(digest: &[u8]) -> String {
+    let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         let _ = write!(hex, "{byte:02x}");
     }
-    Ok(hex)
+    hex
 }
 
 /// Size-oriented flags for the release template build.

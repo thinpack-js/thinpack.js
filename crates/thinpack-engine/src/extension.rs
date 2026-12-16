@@ -15,12 +15,12 @@ pub type OpFuture = Pin<Box<dyn Future<Output = OpValue> + 'static>>;
 /// Shared op-state handle passed to state-aware handlers that may retain it asynchronously.
 pub type SharedOpState = Rc<RefCell<OpState>>;
 
-type SyncHandler = fn(&[OpValue]) -> OpValue;
-type SyncStateHandler = fn(&mut OpState, &[OpValue]) -> OpValue;
-type SyncSharedStateHandler = fn(SharedOpState, &[OpValue]) -> OpValue;
-type AsyncHandler = fn(Vec<OpValue>) -> OpFuture;
-type AsyncStateHandler = fn(&mut OpState, Vec<OpValue>) -> OpFuture;
-type AsyncSharedStateHandler = fn(SharedOpState, Vec<OpValue>) -> OpFuture;
+pub(crate) type SyncHandler = fn(&[OpValue]) -> OpValue;
+pub(crate) type SyncStateHandler = fn(&mut OpState, &[OpValue]) -> OpValue;
+pub(crate) type SyncSharedStateHandler = fn(SharedOpState, &[OpValue]) -> OpValue;
+pub(crate) type AsyncHandler = fn(Vec<OpValue>) -> OpFuture;
+pub(crate) type AsyncStateHandler = fn(&mut OpState, Vec<OpValue>) -> OpFuture;
+pub(crate) type AsyncSharedStateHandler = fn(SharedOpState, Vec<OpValue>) -> OpFuture;
 
 /// How an op is dispatched by the runtime core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -125,7 +125,8 @@ impl Target {
 /// Emit the native object defining the runtime's `THINPACK_LINK_REGISTRY` symbol.
 ///
 /// Its little-endian 64-bit count is followed immediately by one pointer per opaque
-/// descriptor. Shared layers come first, then modules in constructor order.
+/// descriptor. Modules appear in constructor order, with each shared layer emitted once
+/// immediately before its first dependent module.
 /// The linker fills the pointer slots using absolute 64-bit relocations.
 ///
 /// # Errors
@@ -134,19 +135,23 @@ impl Target {
 pub fn selection(target: Target, modules: &[&Module]) -> Result<Vec<u8>, object::write::Error> {
     let mut modules = modules.to_vec();
     modules.sort_unstable_by_key(|module| module.registration_order);
-    let layers = thinpack_caps::LINK_LAYERS
-        .iter()
-        .filter(|layer| modules.iter().any(|module| module.layers.contains(layer)))
-        .map(|layer| {
-            format!(
-                "THINPACK_LINK_LAYER_{}",
-                layer.replace('-', "_").to_ascii_uppercase()
-            )
-        });
-    let names = modules
-        .iter()
-        .map(|module| format!("THINPACK_LINK_MODULE_{}", module.name.to_ascii_uppercase()));
-    let symbols: Vec<_> = layers.chain(names).collect();
+    let mut emitted_layers = Vec::new();
+    let mut symbols = Vec::with_capacity(modules.len() + thinpack_caps::LINK_LAYERS.len());
+    for module in &modules {
+        for &layer in module.layers {
+            if !emitted_layers.contains(&layer) {
+                emitted_layers.push(layer);
+                symbols.push(format!(
+                    "THINPACK_LINK_LAYER_{}",
+                    layer.replace('-', "_").to_ascii_uppercase()
+                ));
+            }
+        }
+        symbols.push(format!(
+            "THINPACK_LINK_MODULE_{}",
+            module.name.to_ascii_uppercase()
+        ));
+    }
 
     let mut object = Object::new(target.format(), target.architecture, Endianness::Little);
     let section = object.section_id(StandardSection::ReadOnlyDataWithRel);
@@ -204,15 +209,32 @@ mod tests {
             .expect("known builtin modules");
         let mut ordered = modules.clone();
         ordered.sort_unstable_by_key(|module| module.registration_order);
-        let mut names = vec![
-            "THINPACK_LINK_LAYER_THINPACK_GLOB".to_owned(),
-            "THINPACK_LINK_LAYER_THINPACK_CHILD".to_owned(),
-        ];
-        names.extend(
-            ordered
-                .iter()
-                .map(|module| format!("THINPACK_LINK_MODULE_{}", module.name.to_ascii_uppercase())),
-        );
+        let mut emitted = Vec::new();
+        let mut names = Vec::new();
+        for module in &ordered {
+            for &layer in module.layers {
+                if !emitted.contains(&layer) {
+                    emitted.push(layer);
+                    names.push(format!(
+                        "THINPACK_LINK_LAYER_{}",
+                        layer.replace('-', "_").to_ascii_uppercase()
+                    ));
+                }
+            }
+            names.push(format!(
+                "THINPACK_LINK_MODULE_{}",
+                module.name.to_ascii_uppercase()
+            ));
+        }
+        let process_pos = names
+            .iter()
+            .position(|name| name == "THINPACK_LINK_MODULE_PROCESS")
+            .expect("process module");
+        let child_layer_pos = names
+            .iter()
+            .position(|name| name == "THINPACK_LINK_LAYER_THINPACK_CHILD")
+            .expect("child layer");
+        assert!(process_pos < child_layer_pos);
 
         for target in TARGETS {
             let bytes = selection(target, &modules).expect("encode registry");

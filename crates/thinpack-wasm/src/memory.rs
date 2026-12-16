@@ -84,6 +84,23 @@ impl Memory {
         unsafe { ffi::wasm_memory_data(self.raw) }
     }
 
+    fn checked_range_ptr(&self, offset: usize, len: usize) -> Result<Option<*mut u8>, Error> {
+        let size = self.data_size();
+        if offset.checked_add(len).is_none_or(|end| end > size) {
+            return Err(Error::MemoryOutOfBounds { offset, len, size });
+        }
+        if len == 0 {
+            return Ok(None);
+        }
+        let data = self.data_ptr();
+        if data.is_null() {
+            return Err(Error::InvalidMetadata);
+        }
+        // SAFETY: `offset + len <= size` was validated above and `data` points
+        // to at least `size` bytes owned by the live instance.
+        Ok(Some(unsafe { data.add(offset) }))
+    }
+
     /// Copies `len` bytes starting at `offset` into a new vector.
     ///
     /// # Errors
@@ -91,24 +108,18 @@ impl Memory {
     /// Returns [`Error::MemoryOutOfBounds`] if the range exceeds the current
     /// memory size.
     pub fn read(&self, offset: usize, len: usize) -> Result<Vec<u8>, Error> {
-        let size = self.data_size();
-        let end = offset
-            .checked_add(len)
-            .ok_or(Error::MemoryOutOfBounds { offset, len, size })?;
-        if end > size {
-            return Err(Error::MemoryOutOfBounds { offset, len, size });
-        }
-        if len == 0 {
+        let Some(src) = self.checked_range_ptr(offset, len)? else {
             return Ok(Vec::new());
+        };
+        let mut bytes = Vec::with_capacity(len);
+        // SAFETY: `checked_range_ptr` validated that `src` points to at least
+        // `len` readable bytes of live linear memory, `bytes` has capacity for
+        // `len` bytes without overlapping wasm memory, and `copy_nonoverlapping`
+        // initializes all `len` bytes before `set_len`.
+        unsafe {
+            ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), len);
+            bytes.set_len(len);
         }
-        let data = self.data_ptr();
-        if data.is_null() {
-            return Err(Error::InvalidMetadata);
-        }
-        let mut bytes = vec![0_u8; len];
-        // SAFETY: bounds were validated against `data_size`; `data` points to
-        // at least `size` writable bytes owned by the live instance.
-        unsafe { ptr::copy_nonoverlapping(data.add(offset), bytes.as_mut_ptr(), len) };
         Ok(bytes)
     }
 
@@ -119,31 +130,13 @@ impl Memory {
     /// Returns [`Error::MemoryOutOfBounds`] if the range exceeds the current
     /// memory size.
     pub fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
-        let size = self.data_size();
-        let end = offset
-            .checked_add(bytes.len())
-            .ok_or(Error::MemoryOutOfBounds {
-                offset,
-                len: bytes.len(),
-                size,
-            })?;
-        if end > size {
-            return Err(Error::MemoryOutOfBounds {
-                offset,
-                len: bytes.len(),
-                size,
-            });
-        }
-        if bytes.is_empty() {
+        let Some(dst) = self.checked_range_ptr(offset, bytes.len())? else {
             return Ok(());
-        }
-        let data = self.data_ptr();
-        if data.is_null() {
-            return Err(Error::InvalidMetadata);
-        }
-        // SAFETY: bounds were validated against `data_size`; `data` points to
-        // at least `size` writable bytes owned by the live instance.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(offset), bytes.len()) };
+        };
+        // SAFETY: `checked_range_ptr` validated that `dst` points to at least
+        // `bytes.len()` writable bytes of live linear memory, which cannot
+        // overlap the borrowed slice `bytes`.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
         Ok(())
     }
 

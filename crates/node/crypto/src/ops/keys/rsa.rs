@@ -11,10 +11,10 @@ use rsa::{BoxedUint, PrivateKey, PublicKey};
 use spki::SubjectPublicKeyInfoRef;
 use thinpack_ops::JsErrorBox;
 
-use super::{coded_error, crypto_error, invalid_key};
+use super::invalid_key;
 
-const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
-const RSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+pub(super) const RSA_ENCRYPTION: ObjectIdentifier = pkcs1::ALGORITHM_OID;
+pub(super) const RSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
 
 /// The largest modulus the JWK path accepts; Node leaves this to OpenSSL, and a bound keeps
 /// a hostile JWK from turning into an unbounded allocation.
@@ -32,27 +32,22 @@ pub(super) struct Public {
 
 pub(super) fn generate(bits: u32, exponent: u32, pss: bool) -> Result<Private, JsErrorBox> {
     let bits = usize::try_from(bits)
-        .map_err(|_| coded_error("ERR_OUT_OF_RANGE", "invalid modulus length"))?;
+        .map_err(|_| JsErrorBox::coded("ERR_OUT_OF_RANGE", "invalid modulus length"))?;
     let exponent = BoxedUint::from(exponent);
     let key = PrivateKey::new_with_exp(&mut SysRng, bits, exponent)
-        .map_err(|error| crypto_error("ERR_CRYPTO_KEYGEN_FAILED", &error))?;
+        .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_KEYGEN_FAILED", error))?;
     finish(key, pss)
 }
 
-/// Parse an unencrypted PKCS#8 document, including the RSASSA-PSS algorithm identifier that
-/// OpenSSL emits for an `rsa-pss` key. The stored form is always `rsaEncryption`, because the
-/// signing ops hand the DER to ring, which rejects the PSS identifier.
-pub(super) fn parse_pkcs8_private(der: &[u8]) -> Result<Option<Private>, JsErrorBox> {
-    let Ok(info) = pkcs8::PrivateKeyInfoRef::try_from(der) else {
-        return Ok(None);
-    };
-    let pss = match info.algorithm.oid {
-        RSA_ENCRYPTION => false,
-        RSA_PSS => true,
-        _ => return Ok(None),
-    };
+/// Parse an unencrypted PKCS#8 `PrivateKeyInfo` whose algorithm OID is `rsaEncryption` or
+/// `id-RSASSA-PSS`. The stored form is always `rsaEncryption`, because the signing ops hand
+/// the DER to ring, which rejects the PSS identifier.
+pub(super) fn parse_pkcs8_info(
+    info: &pkcs8::PrivateKeyInfoRef<'_>,
+    pss: bool,
+) -> Result<Private, JsErrorBox> {
     let key = PrivateKey::from_pkcs1_der(info.private_key.as_bytes()).map_err(invalid_key)?;
-    finish(key, pss).map(Some)
+    finish(key, pss)
 }
 
 pub(super) fn parse_pkcs1_private(der: &[u8]) -> Option<Private> {
@@ -61,17 +56,12 @@ pub(super) fn parse_pkcs1_private(der: &[u8]) -> Option<Private> {
         .and_then(|key| finish(key, false).ok())
 }
 
-pub(super) fn parse_spki_public(der: &[u8]) -> Result<Option<Public>, JsErrorBox> {
-    let Ok(info) = SubjectPublicKeyInfoRef::try_from(der) else {
-        return Ok(None);
-    };
-    let pss = match info.algorithm.oid {
-        RSA_ENCRYPTION => false,
-        RSA_PSS => true,
-        _ => return Ok(None),
-    };
+pub(super) fn parse_spki_info(
+    info: &SubjectPublicKeyInfoRef<'_>,
+    pss: bool,
+) -> Result<Public, JsErrorBox> {
     let key = decode_public_der(info.subject_public_key.raw_bytes())?;
-    Ok(Some(Public { key, pss }))
+    Ok(Public { key, pss })
 }
 
 pub(super) fn parse_pkcs1_public(der: &[u8]) -> Option<Public> {
@@ -124,14 +114,18 @@ pub(super) fn pkcs1_public_der(key: &PublicKey) -> Result<Vec<u8>, JsErrorBox> {
         .map_err(invalid_key)
 }
 
-pub(super) fn modulus_length(key: &PublicKey) -> u32 {
+pub(super) fn modulus_length(key: &impl PublicKeyParts) -> u32 {
     key.n().bit_width()
 }
 
-pub(super) fn public_numbers(key: &PublicKey) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn public_exponent(key: &impl PublicKeyParts) -> Vec<u8> {
+    key.e().to_be_bytes_trimmed_vartime().into_vec()
+}
+
+pub(super) fn public_numbers(key: &impl PublicKeyParts) -> (Vec<u8>, Vec<u8>) {
     (
         key.n().to_be_bytes_trimmed_vartime().into_vec(),
-        key.e().to_be_bytes_trimmed_vartime().into_vec(),
+        public_exponent(key),
     )
 }
 
@@ -192,7 +186,7 @@ pub(super) fn from_jwk_private(
             BoxedUint::from_be_slice_vartime(prime2),
         ],
     )
-    .map_err(|error| invalid_jwk(&error))?;
+    .map_err(invalid_jwk)?;
     finish(key, false)
 }
 
@@ -202,10 +196,10 @@ pub(super) fn from_jwk_public(modulus: &[u8], exponent: &[u8]) -> Result<Public,
         BoxedUint::from_be_slice_vartime(exponent),
         PublicKey::MIN_SIZE..=usize::from(MAX_MODULUS_BITS),
     )
-    .map_err(|error| invalid_jwk(&error))?;
+    .map_err(invalid_jwk)?;
     Ok(Public { key, pss: false })
 }
 
 fn invalid_jwk(error: impl Display) -> JsErrorBox {
-    coded_error("ERR_CRYPTO_INVALID_JWK", &error.to_string())
+    JsErrorBox::coded("ERR_CRYPTO_INVALID_JWK", error)
 }

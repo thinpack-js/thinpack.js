@@ -6,6 +6,7 @@
       "node:thinpack/internal/async_hooks",
     ));
 
+  const kTimer = Symbol("thinpack.timer");
   const kScope = Symbol("thinpack.timerScope");
   const kTimeoutRefed = Symbol("thinpack.timeoutRefed");
 
@@ -15,26 +16,53 @@
     return error;
   };
   class Timeout {
+    constructor(timer, scope) {
+      this[kTimer] = timer;
+      this[kScope] = scope;
+      this[kTimeoutRefed] = true;
+    }
     ref() {
-      core.refTimer(this);
+      core.refTimer(this[kTimer]);
       this[kTimeoutRefed] = true;
       return this;
     }
     unref() {
-      core.unrefTimer(this);
+      core.unrefTimer(this[kTimer]);
       this[kTimeoutRefed] = false;
       return this;
     }
     refresh() {
-      core.refreshTimer(this);
+      core.refreshTimer(this[kTimer]);
       return this;
     }
     hasRef() {
-      return this[kTimeoutRefed] !== false;
+      return this[kTimeoutRefed];
     }
     [Symbol.toPrimitive]() {
-      return this._timerId;
+      return this[kTimer]._timerId;
     }
+  }
+
+  for (const key of [
+    "_idleTimeout",
+    "_idlePrev",
+    "_idleNext",
+    "_idleStart",
+    "_onTimeout",
+    "_timerArgs",
+    "_repeat",
+    "_destroyed",
+    "_timerId",
+  ]) {
+    Object.defineProperty(Timeout.prototype, key, {
+      configurable: true,
+      get() {
+        return this[kTimer][key];
+      },
+      set(value) {
+        this[kTimer][key] = value;
+      },
+    });
   }
 
   const create = (repeat) => (callback, delay, ...args) => {
@@ -57,10 +85,9 @@
       true,
       false,
     );
-    timer[kScope] = scope;
-    Object.setPrototypeOf(timer, Timeout.prototype);
-    asyncHooks.attachResource(scope, timer);
-    return timer;
+    const timeout = new Timeout(timer, scope);
+    asyncHooks.attachResource(scope, timeout);
+    return timeout;
   };
 
   const setTimeout = create(false);
@@ -120,9 +147,11 @@
   };
 
   const clearTimer = (timer) => {
-    if (timer !== null && typeof timer === "object") {
+    if (timer instanceof Timeout) {
       const scope = timer[kScope];
       if (scope !== undefined) hooks().destroyScope(scope);
+      core.cancelTimer(timer[kTimer]);
+    } else if (timer !== null && typeof timer === "object") {
       core.cancelTimer(timer);
     }
   };

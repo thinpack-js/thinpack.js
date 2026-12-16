@@ -1,19 +1,19 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use thinpack_core::{VirtualEntry, VirtualFiles, VirtualStat};
-use thinpack_resolve::{FileSystem, Format};
+use thinpack_resolve::{EntryKind, FileSystem, Format};
 
 #[derive(Debug)]
 pub struct Vfs {
     payload: Arc<thinpack_pack::Pack>,
-    files: BTreeMap<PathBuf, Range<usize>>,
-    children: BTreeMap<PathBuf, Vec<VirtualEntry>>,
-    formats: BTreeMap<PathBuf, Format>,
+    files: FxHashMap<PathBuf, Range<usize>>,
+    children: FxHashMap<PathBuf, Vec<VirtualEntry>>,
+    formats: FxHashMap<PathBuf, Format>,
 }
 
 /// The virtual root a payload is mounted at.
@@ -40,12 +40,14 @@ impl Vfs {
     /// Returns [`thinpack_pack::Error::Invalid`] when a file in the manifest lives
     /// outside `/app` or is missing from the payload blob.
     pub fn from_shared(pack: Arc<thinpack_pack::Pack>) -> Result<Self, thinpack_pack::Error> {
-        let mut files = BTreeMap::new();
-        let mut directories = BTreeSet::new();
+        let mut files =
+            FxHashMap::with_capacity_and_hasher(pack.manifest.files.len(), FxBuildHasher);
+        let mut children: FxHashMap<PathBuf, Vec<VirtualEntry>> = FxHashMap::default();
+        let root = Path::new(ROOT);
 
         for record in &pack.manifest.files {
             let path = PathBuf::from(&record.path);
-            if !path.starts_with(ROOT) {
+            if !path.starts_with(root) {
                 return Err(thinpack_pack::Error::Invalid(format!(
                     "{}: payload paths must live under {ROOT}",
                     record.path
@@ -57,20 +59,38 @@ impl Vfs {
                     record.path
                 ))
             })?;
-            let mut parent = path.parent();
-            while let Some(directory) = parent {
-                if !directories.insert(directory.to_path_buf()) {
+
+            // Walk ancestors bottom-up, registering each file and newly seen
+            // directory directly in its parent until we hit an existing directory.
+            let mut child: &Path = &path;
+            let mut is_dir = false;
+            while let Some((parent, name)) = child.parent().zip(child.file_name()) {
+                let entry = VirtualEntry {
+                    name: name.to_string_lossy().into_owned(),
+                    is_dir,
+                };
+                if let Some(entries) = children.get_mut(parent) {
+                    entries.push(entry);
                     break;
                 }
-                parent = directory.parent();
+                children.insert(parent.to_path_buf(), vec![entry]);
+                child = parent;
+                is_dir = true;
             }
+
             files.insert(path, range);
         }
 
-        let mut formats = BTreeMap::new();
+        for entries in children.values_mut() {
+            entries.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(b.is_dir.cmp(&a.is_dir)));
+            entries.dedup_by(|later, earlier| later.name == earlier.name);
+        }
+
+        let mut formats =
+            FxHashMap::with_capacity_and_hasher(pack.manifest.formats.len(), FxBuildHasher);
         for record in &pack.manifest.formats {
             let path = PathBuf::from(&record.path);
-            if !path.starts_with(ROOT) || !files.contains_key(&path) {
+            if !path.starts_with(root) || !files.contains_key(&path) {
                 return Err(thinpack_pack::Error::Invalid(format!(
                     "{}: format override does not name a packed file",
                     record.path
@@ -78,35 +98,6 @@ impl Vfs {
             }
             formats.insert(path, record.format);
         }
-
-        let mut children: BTreeMap<_, BTreeMap<_, _>> = directories
-            .iter()
-            .map(|directory| (directory.clone(), BTreeMap::new()))
-            .collect();
-        for (path, is_dir) in files.keys().map(|path| (path, false)).chain(
-            directories
-                .iter()
-                .filter(|path| path.starts_with(ROOT))
-                .map(|path| (path, true)),
-        ) {
-            if let Some((parent, name)) = path.parent().zip(path.file_name())
-                && let Some(entries) = children.get_mut(parent)
-            {
-                entries.insert(name.to_string_lossy().into_owned(), is_dir);
-            }
-        }
-        let children = children
-            .into_iter()
-            .map(|(path, entries)| {
-                (
-                    path,
-                    entries
-                        .into_iter()
-                        .map(|(name, is_dir)| VirtualEntry { name, is_dir })
-                        .collect(),
-                )
-            })
-            .collect();
 
         Ok(Self {
             payload: pack,
@@ -211,6 +202,20 @@ impl FileSystem for Vfs {
             .is_some_and(|path| self.children.contains_key(path.as_ref()))
     }
 
+    fn entry_kind(&self, path: &Path) -> EntryKind {
+        let Some(path) = self.key(path) else {
+            return EntryKind::Missing;
+        };
+        let path = path.as_ref();
+        if self.files.contains_key(path) {
+            EntryKind::File
+        } else if self.children.contains_key(path) {
+            EntryKind::Dir
+        } else {
+            EntryKind::Missing
+        }
+    }
+
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         self.contents(path)
             .map(Cow::into_owned)
@@ -223,5 +228,109 @@ impl FileSystem for Vfs {
 
     fn custom_conditions(&self) -> &[String] {
         &self.payload.manifest.conditions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_str(out: &mut Vec<u8>, value: &str) {
+        let len = u16::try_from(value.len()).unwrap();
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn build_pack(files: &[(&str, &[u8])], formats: &[(&str, Format)]) -> Arc<thinpack_pack::Pack> {
+        let mut blob = Vec::new();
+        let mut manifest = Vec::new();
+        manifest.extend_from_slice(&u32::try_from(files.len()).unwrap().to_le_bytes());
+        manifest.extend_from_slice(&0u32.to_le_bytes()); // capabilities
+        push_str(&mut manifest, "/app/main.js");
+        push_str(&mut manifest, "0.6.0");
+        push_str(&mut manifest, "quickjs");
+        manifest.extend_from_slice(&0u64.to_le_bytes()); // capabilities_hash
+        manifest.extend_from_slice(&0u32.to_le_bytes()); // conditions
+        for (path, contents) in files {
+            let offset = blob.len() as u64;
+            let len = u32::try_from(contents.len()).unwrap();
+            blob.extend_from_slice(contents);
+            push_str(&mut manifest, path);
+            manifest.extend_from_slice(&offset.to_le_bytes());
+            manifest.extend_from_slice(&len.to_le_bytes());
+        }
+        manifest.extend_from_slice(&u32::try_from(formats.len()).unwrap().to_le_bytes());
+        for (path, format) in formats {
+            push_str(&mut manifest, path);
+            push_str(&mut manifest, format.name());
+        }
+        manifest.extend_from_slice(&0u32.to_le_bytes()); // assets
+
+        let mut payload = Vec::new();
+        payload.push(thinpack_pack::Compression::None as u8);
+        payload.extend_from_slice(&u32::try_from(manifest.len()).unwrap().to_le_bytes());
+        payload.extend_from_slice(&manifest);
+        payload.extend_from_slice(&u32::try_from(blob.len()).unwrap().to_le_bytes());
+        payload.extend_from_slice(&blob);
+
+        Arc::new(thinpack_pack::Pack::read(&payload).unwrap())
+    }
+
+    fn entry_pairs(vfs: &Vfs, dir: &str) -> Vec<(String, bool)> {
+        vfs.entries(dir)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.name, entry.is_dir))
+            .collect()
+    }
+
+    #[test]
+    fn indexes_sorted_deduplicated_directory_entries_and_formats() {
+        let pack = build_pack(
+            &[
+                ("/app/src/z.js", b"z"),
+                ("/app/src/a.js", b"a"),
+                ("/app/src/a.js", b"a"),
+                ("/app/lib/nested/deep.js", b"d"),
+                ("/app/data.txt", b"hello"),
+            ],
+            &[("/app/src/a.js", Format::Esm)],
+        );
+        let vfs = Vfs::from_shared(pack).unwrap();
+
+        assert_eq!(entry_pairs(&vfs, "/"), vec![("app".to_owned(), true)]);
+        assert_eq!(
+            entry_pairs(&vfs, "/app"),
+            vec![
+                ("data.txt".to_owned(), false),
+                ("lib".to_owned(), true),
+                ("src".to_owned(), true),
+            ]
+        );
+        assert_eq!(
+            entry_pairs(&vfs, "/app/src"),
+            vec![("a.js".to_owned(), false), ("z.js".to_owned(), false)]
+        );
+        assert_eq!(vfs.entry_kind(Path::new("/app/src/a.js")), EntryKind::File);
+        assert_eq!(vfs.entry_kind(Path::new("/app/src")), EntryKind::Dir);
+        assert_eq!(
+            vfs.entry_kind(Path::new("/app/missing")),
+            EntryKind::Missing
+        );
+        assert_eq!(
+            vfs.format_override(Path::new("/app/src/a.js")),
+            Some(Format::Esm)
+        );
+        assert_eq!(
+            VirtualFiles::read(&vfs, "/app/lib/../data.txt").as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert!(VirtualFiles::read(&vfs, "/app/missing/../data.txt").is_none());
+    }
+
+    #[test]
+    fn rejects_paths_outside_root() {
+        let pack = build_pack(&[("/etc/passwd", b"nope")], &[]);
+        assert!(Vfs::from_shared(pack).is_err());
     }
 }

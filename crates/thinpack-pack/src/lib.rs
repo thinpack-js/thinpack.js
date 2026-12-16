@@ -1,7 +1,11 @@
 use std::borrow::Cow;
 use std::fmt;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+#[cfg(feature = "encode")]
+use std::fs::OpenOptions;
+#[cfg(feature = "encode")]
+use std::io::Write;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -136,11 +140,19 @@ pub struct Manifest {
     pub assets: Vec<AssetRecord>,
 }
 
+/// Minimum encoded byte sizes used to cap upfront `Vec::with_capacity`
+/// allocations against remaining manifest bytes.
+const MIN_STRING_BYTES: usize = 2;
+const MIN_FILE_RECORD_BYTES: usize = MIN_STRING_BYTES + 8 + 4;
+const MIN_FORMAT_RECORD_BYTES: usize = MIN_STRING_BYTES * 2;
+const MIN_ASSET_RECORD_BYTES: usize = MIN_STRING_BYTES + 8 + 4;
+
 impl Manifest {
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] when the manifest has more entries or a longer
     /// string than the payload format can encode.
+    #[cfg(feature = "encode")]
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::with_capacity(64 + (self.files.len() + self.assets.len()) * 48);
         push_count(&mut bytes, self.files.len(), "files")?;
@@ -194,18 +206,21 @@ impl Manifest {
             capabilities_hash: reader.u64()?,
         };
 
-        let mut capabilities = Vec::with_capacity(capability_count);
+        let mut capabilities =
+            Vec::with_capacity(capability_count.min(reader.remaining() / MIN_STRING_BYTES));
         for _ in 0..capability_count {
             capabilities.push(reader.string()?);
         }
 
         let condition_count = reader.u32()? as usize;
-        let mut conditions = Vec::with_capacity(condition_count);
+        let mut conditions =
+            Vec::with_capacity(condition_count.min(reader.remaining() / MIN_STRING_BYTES));
         for _ in 0..condition_count {
             conditions.push(reader.string()?);
         }
 
-        let mut files = Vec::with_capacity(file_count);
+        let mut files =
+            Vec::with_capacity(file_count.min(reader.remaining() / MIN_FILE_RECORD_BYTES));
         for _ in 0..file_count {
             files.push(FileRecord {
                 path: reader.string()?,
@@ -215,7 +230,8 @@ impl Manifest {
         }
 
         let format_count = reader.u32()? as usize;
-        let mut formats = Vec::with_capacity(format_count);
+        let mut formats =
+            Vec::with_capacity(format_count.min(reader.remaining() / MIN_FORMAT_RECORD_BYTES));
         for _ in 0..format_count {
             let path = reader.string()?;
             let name = reader.string()?;
@@ -225,7 +241,8 @@ impl Manifest {
         }
 
         let asset_count = reader.u32()? as usize;
-        let mut assets = Vec::with_capacity(asset_count);
+        let mut assets =
+            Vec::with_capacity(asset_count.min(reader.remaining() / MIN_ASSET_RECORD_BYTES));
         for _ in 0..asset_count {
             assets.push(AssetRecord {
                 key: reader.string()?,
@@ -285,6 +302,7 @@ impl Pack {
             blob,
         })
     }
+
     #[must_use]
     pub fn slice_of(&self, file: &FileRecord) -> Option<Cow<'_, [u8]>> {
         self.slice(file.offset, file.length)
@@ -322,6 +340,7 @@ impl Pack {
     }
 }
 
+#[cfg(feature = "encode")]
 fn push_payload_prefix(
     bytes: &mut Vec<u8>,
     manifest: &Manifest,
@@ -340,6 +359,7 @@ fn push_payload_prefix(
     Ok(())
 }
 
+#[cfg(feature = "encode")]
 fn trailer(payload_len: u64) -> [u8; TRAILER_LEN] {
     let mut trailer = [0u8; TRAILER_LEN];
     trailer[0..8].copy_from_slice(&payload_len.to_le_bytes());
@@ -349,6 +369,7 @@ fn trailer(payload_len: u64) -> [u8; TRAILER_LEN] {
 }
 
 /// The number of payload and artifact bytes a [`write_artifact`] call wrote.
+#[cfg(feature = "encode")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArtifactSize {
     pub payload: u64,
@@ -359,6 +380,7 @@ pub struct ArtifactSize {
 ///
 /// Returns [`Error::Invalid`] when the blob or the encoded manifest does not fit
 /// the payload format.
+#[cfg(feature = "encode")]
 pub fn assemble(
     manifest: &Manifest,
     blob: &[u8],
@@ -373,6 +395,7 @@ pub fn assemble(
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when the payload is larger than `u64::MAX` bytes.
+#[cfg(feature = "encode")]
 pub fn append_to_binary(runtime: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error> {
     let payload_len =
         u64::try_from(payload.len()).map_err(|_| Error::Invalid("payload too large".to_owned()))?;
@@ -396,6 +419,7 @@ pub fn append_to_binary(runtime: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error
 ///
 /// Returns [`Error::Invalid`] when the manifest or blob does not fit the payload
 /// format, or when a file cannot be opened, read, resized or written.
+#[cfg(feature = "encode")]
 pub fn write_artifact(
     template: &Path,
     manifest: &Manifest,
@@ -480,8 +504,9 @@ pub fn write_artifact(
 /// its trailer points past the end of the file or when the embedded payload does
 /// not decode.
 pub fn read_from_executable(path: &Path) -> Result<Option<Pack>, Error> {
-    payload_from_executable(path)?
-        .map(|payload| Pack::read(&payload))
+    let (mut file, payload) = open_executable(path)?;
+    payload
+        .map(|payload| read_payload_from_reader(&mut file, payload, path))
         .transpose()
 }
 
@@ -502,11 +527,11 @@ pub fn read_manifest_from_executable(path: &Path) -> Result<Option<Manifest>, Er
         .transpose()
 }
 
-fn read_payload_manifest(
+fn read_payload_header(
     file: &mut (impl Read + Seek),
     payload: PayloadLocation,
     path: &Path,
-) -> Result<Manifest, Error> {
+) -> Result<(Compression, Manifest, u64), Error> {
     let io_error = |error| executable_error(path, &error);
     let mut header = [0; 5];
     if payload.len < (header.len() + 4) as u64 {
@@ -515,7 +540,7 @@ fn read_payload_manifest(
     file.seek(SeekFrom::Start(payload.start))
         .and_then(|_| file.read_exact(&mut header))
         .map_err(io_error)?;
-    Compression::from_byte(header[0])?;
+    let compression = Compression::from_byte(header[0])?;
     let manifest_len = u32::from_le_bytes(header[1..].try_into().expect("4 bytes"));
     let blob_length_offset = header.len() as u64 + u64::from(manifest_len);
     let blob_offset = blob_length_offset + 4;
@@ -524,35 +549,57 @@ fn read_payload_manifest(
             "manifest exceeds the payload size".to_owned(),
         ));
     }
+
+    let mut manifest = vec![0; manifest_len as usize];
     let mut blob_length = [0; 4];
-    file.seek(SeekFrom::Start(payload.start + blob_length_offset))
-        .and_then(|_| file.read_exact(&mut blob_length))
+    file.read_exact(&mut manifest)
+        .and_then(|()| file.read_exact(&mut blob_length))
         .map_err(io_error)?;
-    if payload.len - blob_offset != u64::from(u32::from_le_bytes(blob_length)) {
+    let blob_len = u64::from(u32::from_le_bytes(blob_length));
+    if payload.len - blob_offset != blob_len {
         return Err(Error::Invalid(
             "blob length does not match the payload size".to_owned(),
         ));
     }
 
-    let mut manifest = vec![0; manifest_len as usize];
-    file.seek(SeekFrom::Start(payload.start + header.len() as u64))
-        .and_then(|_| file.read_exact(&mut manifest))
-        .map_err(io_error)?;
-    Manifest::decode(&manifest)
+    Ok((compression, Manifest::decode(&manifest)?, blob_len))
 }
 
-fn payload_from_executable(path: &Path) -> Result<Option<Vec<u8>>, Error> {
-    let (mut file, payload) = open_executable(path)?;
-    let Some(payload) = payload else {
-        return Ok(None);
-    };
-    let payload_len = usize::try_from(payload.len)
+fn read_payload_manifest(
+    file: &mut (impl Read + Seek),
+    payload: PayloadLocation,
+    path: &Path,
+) -> Result<Manifest, Error> {
+    read_payload_header(file, payload, path).map(|(_, manifest, _)| manifest)
+}
+
+fn read_payload_from_reader(
+    file: &mut (impl Read + Seek),
+    payload: PayloadLocation,
+    path: &Path,
+) -> Result<Pack, Error> {
+    let io_error = |error| executable_error(path, &error);
+    let (compression, manifest, blob_len) = read_payload_header(file, payload, path)?;
+    let blob_len_usize = usize::try_from(blob_len)
         .map_err(|_| Error::Invalid("payload is too large for this platform".to_owned()))?;
-    let mut bytes = vec![0; payload_len];
-    file.seek(SeekFrom::Start(payload.start))
-        .and_then(|_| file.read_exact(&mut bytes))
-        .map_err(|error| executable_error(path, &error))?;
-    Ok(Some(bytes))
+    let blob = match compression {
+        Compression::None => {
+            let mut bytes = vec![0; blob_len_usize];
+            file.read_exact(&mut bytes).map_err(io_error)?;
+            PackBlob::Solid(bytes)
+        }
+        Compression::Brotli => {
+            let mut reader = BufReader::with_capacity(64 * 1024, file.take(blob_len));
+            let mut output = Vec::new();
+            brotli_decompressor::BrotliDecompress(&mut reader, &mut output)
+                .map_err(|error| Error::Invalid(format!("brotli: {error}")))?;
+            PackBlob::Solid(output)
+        }
+        Compression::ChunkedBrotli => {
+            PackBlob::Chunked(ChunkedBlob::read_from(file, blob_len_usize, io_error)?)
+        }
+    };
+    Ok(Pack { manifest, blob })
 }
 
 #[derive(Clone, Copy)]
@@ -701,6 +748,10 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    const fn remaining(&self) -> usize {
+        self.bytes.len() - self.index
+    }
+
     fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
         let end = self
             .index
@@ -729,15 +780,18 @@ impl<'a> Reader<'a> {
     fn string(&mut self) -> Result<String, Error> {
         let length = u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")) as usize;
         let bytes = self.take(length)?;
-        String::from_utf8(bytes.to_vec())
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
             .map_err(|_| Error::Invalid("path is not valid UTF-8".to_owned()))
     }
 }
 
+#[cfg(feature = "encode")]
 fn push_u32(bytes: &mut Vec<u8>, value: u32) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "encode")]
 fn push_count(bytes: &mut Vec<u8>, count: usize, field: &str) -> Result<(), Error> {
     let count = u32::try_from(count)
         .map_err(|_| Error::Invalid(format!("too many {field} for the manifest format")))?;
@@ -745,6 +799,7 @@ fn push_count(bytes: &mut Vec<u8>, count: usize, field: &str) -> Result<(), Erro
     Ok(())
 }
 
+#[cfg(feature = "encode")]
 fn push_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), Error> {
     let length = u16::try_from(value.len())
         .map_err(|_| Error::Invalid(format!("`{value}` is longer than 64 KiB")))?;
@@ -757,6 +812,7 @@ fn push_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "encode")]
     fn manifest() -> Manifest {
         Manifest {
             entry: "/app/main.js".to_owned(),
@@ -788,6 +844,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "encode")]
     #[test]
     fn payload_roundtrip() {
         let manifest = manifest();
@@ -849,6 +906,7 @@ mod tests {
         assert!(pack.read_range(CHUNK_SIZE..CHUNK_SIZE + 1).is_none());
     }
 
+    #[cfg(feature = "encode")]
     #[test]
     fn manifest_read_ignores_the_blob() {
         let manifest = manifest();
@@ -877,7 +935,7 @@ mod tests {
         use object::write::Object;
         use object::{Architecture, BinaryFormat, Endianness, SectionKind};
 
-        let payload = assemble(&manifest(), b"main{}hello", Compression::None).unwrap();
+        let payload = b"macho-payload-bytes";
         let mut object = Object::new(
             BinaryFormat::MachO,
             Architecture::Aarch64,
@@ -888,7 +946,7 @@ mod tests {
             MACHO_PAYLOAD_SECTION.as_bytes().to_vec(),
             SectionKind::ReadOnlyData,
         );
-        object.append_section_data(section, &payload, 8);
+        object.append_section_data(section, payload, 8);
         let file = object.write().unwrap();
         let location = macho_payload_location(
             std::io::Cursor::new(&file),
@@ -902,6 +960,7 @@ mod tests {
         assert_eq!(&file[start..start + payload.len()], payload);
     }
 
+    #[cfg(feature = "encode")]
     #[test]
     fn trailer_roundtrip() {
         let payload = b"payload-bytes".to_vec();
@@ -912,10 +971,37 @@ mod tests {
         assert!(trailer_payload_len(&[0u8; TRAILER_LEN]).is_none());
     }
 
+    #[cfg(feature = "encode")]
     #[test]
     fn manifest_rejects_trailing_bytes() {
         let mut bytes = manifest().encode().expect("manifest fits the format");
         bytes.push(0);
         assert!(Manifest::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn manifest_decode_rejects_corrupted_counts_without_oom() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // file_count
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // capability_count
+        // entry = ""
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        // version = ""
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        // backend = "quickjs"
+        bytes.extend_from_slice(&7u16.to_le_bytes());
+        bytes.extend_from_slice(b"quickjs");
+        // capabilities_hash = 0
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        assert!(Manifest::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn reader_rejects_invalid_utf8_strings() {
+        let mut reader = Reader {
+            bytes: &[2, 0, 0xff, 0xfe],
+            index: 0,
+        };
+        assert!(reader.string().is_err());
     }
 }

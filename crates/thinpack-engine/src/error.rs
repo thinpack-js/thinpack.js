@@ -36,11 +36,7 @@ impl ExceptionInfo {
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
         let code = code.into();
         self.code = Some(code.clone());
-        if let Some((_, value)) = self.properties.iter_mut().find(|(key, _)| key == "code") {
-            *value = code;
-        } else {
-            self.properties.push(("code".to_owned(), code));
-        }
+        set_code_property(&mut self.properties, code);
         self
     }
 
@@ -51,8 +47,10 @@ impl ExceptionInfo {
         let value = value.into();
         if name == "code" {
             self.code = Some(value.clone());
+            set_code_property(&mut self.properties, value);
+        } else {
+            self.properties.push((name, value));
         }
-        self.properties.push((name, value));
         self
     }
 
@@ -86,6 +84,24 @@ impl fmt::Display for ExceptionInfo {
             write!(f, "\n{stack}")?;
         }
         Ok(())
+    }
+}
+
+/// Ensures at most one `"code"` entry exists in `properties`, updating the first in place
+/// or pushing a new entry when absent.
+pub(crate) fn set_code_property(properties: &mut Vec<(String, String)>, code: String) {
+    let mut code = Some(code);
+    properties.retain_mut(|(key, value)| {
+        if key != "code" {
+            return true;
+        }
+        code.take().is_some_and(|next| {
+            *value = next;
+            true
+        })
+    });
+    if let Some(code) = code {
+        properties.push(("code".to_owned(), code));
     }
 }
 

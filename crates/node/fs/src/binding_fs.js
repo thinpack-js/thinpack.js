@@ -6,6 +6,8 @@
   const kSep = "\0";
   const ENOENT = -2;
   const ENOTDIR = -20;
+  const WIN_ENOENT = -4058;
+  const WIN_ENOTDIR = -4052;
 
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
   const kUsePromises = Symbol("kUsePromises");
@@ -65,7 +67,11 @@
     return stats;
   };
 
-  const isNoEntry = (error) => error.errno === ENOENT || error.errno === ENOTDIR;
+  const isNoEntry = (error) =>
+    error.errno === ENOENT ||
+    error.errno === ENOTDIR ||
+    error.errno === WIN_ENOENT ||
+    error.errno === WIN_ENOTDIR;
 
   const decodeDirectory = (result, encoding, withFileTypes) => {
     const fields = result === "" ? [] : result.split(kSep);

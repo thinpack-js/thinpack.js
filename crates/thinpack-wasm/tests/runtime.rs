@@ -1,8 +1,3 @@
-#![expect(
-    unused_crate_dependencies,
-    reason = "libloading is used by the library target, not this integration test"
-)]
-
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::fs;
@@ -534,4 +529,62 @@ fn decode_base64(input: &str) -> Vec<u8> {
         }
     }
     output
+}
+
+#[test]
+fn table_set_rejects_cross_store_funcref() {
+    let Some(engine) = engine() else {
+        return;
+    };
+    let store_a = engine.store().expect("store a");
+    let module_a = store_a.compile(&FUNCREF_TABLE_MODULE).expect("compile a");
+    let instance_a = store_a
+        .instantiate(&module_a, Imports::new())
+        .expect("instantiate a");
+    let table_a = instance_a.table("table").expect("table a");
+
+    // Create a funcref in store B, then drop store B's handle so `foreign_ref`
+    // is the sole remaining owner of store B.
+    let foreign_ref = {
+        let store_b = engine.store().expect("store b");
+        let module_b = store_b.compile(&RETURN_42).expect("compile b");
+        let instance_b = store_b
+            .instantiate(&module_b, Imports::new())
+            .expect("instantiate b");
+        let func_b = instance_b.func("f").expect("func b");
+        func_b.as_func_ref().expect("funcref b")
+    };
+
+    assert_eq!(
+        table_a.set(0, Value::FuncRef(Some(foreign_ref))),
+        Err(Error::StoreMismatch)
+    );
+}
+
+#[test]
+fn host_func_env_stays_alive_across_funcref_after_original_function_drops() {
+    let Some(engine) = engine() else {
+        return;
+    };
+    let resolved = {
+        let store = engine.store().expect("store");
+        let host = store
+            .host_func(
+                FuncType::new([ValType::I32], [ValType::I32]),
+                |args| match args {
+                    [Value::I32(value)] => Ok(vec![Value::I32(value + 10)]),
+                    _ => Err(Error::Trap("unexpected args".to_owned())),
+                },
+            )
+            .expect("host func");
+        let funcref = host.as_func_ref().expect("as_func_ref");
+        drop(host);
+        drop(store);
+        funcref.as_function().expect("as_function")
+    };
+
+    assert_eq!(
+        resolved.call(&[Value::I32(32)]).expect("call resolved"),
+        vec![Value::I32(42)]
+    );
 }

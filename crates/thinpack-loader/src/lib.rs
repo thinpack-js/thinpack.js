@@ -61,6 +61,10 @@ impl FileSystem for ModuleFs {
         self.files(path).is_dir(path)
     }
 
+    fn entry_kind(&self, path: &Path) -> thinpack_resolve::EntryKind {
+        self.files(path).entry_kind(path)
+    }
+
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
         self.files(path).read(path)
     }
@@ -87,11 +91,8 @@ impl ModuleFs {
         }
     }
 
-    pub(crate) fn conditions(&self, import: bool) -> thinpack_resolve::Conditions {
-        thinpack_resolve::Conditions {
-            import,
-            custom: self.custom_conditions().to_vec(),
-        }
+    pub(crate) fn conditions(&self, import: bool) -> thinpack_resolve::Conditions<'_> {
+        thinpack_resolve::Conditions::with_custom(import, self.custom_conditions())
     }
 
     /// Whether `path` is a payload file, whose TypeScript packing already stripped.
@@ -161,6 +162,12 @@ fn strip_hashbang(source: &str) -> Cow<'_, str> {
     )
 }
 
+pub(crate) fn strip_hashbang_in_place(source: &mut String) {
+    if source.starts_with("#!") {
+        source.replace_range(..2, "//");
+    }
+}
+
 #[must_use]
 pub fn esm_loader(fs: ModuleFs, builtins: BuiltinSources) -> Rc<EsmLoader> {
     Rc::new(EsmLoader::new(fs, builtins))
@@ -218,7 +225,7 @@ pub fn init(main: Main, fs: ModuleFs) -> Extension {
 ///
 /// Returns the error raised by the entry script or by its event loop.
 pub fn run(runtime: &mut thinpack_core::Runtime) -> Result<(), thinpack_core::Error> {
-    runtime.execute_script("<thinpack:main>", "__thinpack_run_main()".to_owned())
+    runtime.execute_script("<thinpack:main>", "__thinpack_run_main()")
 }
 
 #[cfg(test)]

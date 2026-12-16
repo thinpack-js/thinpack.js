@@ -42,7 +42,6 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
     let packed = match packed_payload() {
         Ok(packed) => packed.map(Arc::new),
         Err(error) => {
@@ -55,6 +54,7 @@ fn main() -> ExitCode {
     if let Some(pack) = packed {
         return runtime::run_packed(&pack);
     }
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.is_empty() {
         eprintln!("missing script\n{USAGE}");
         return ExitCode::from(2);

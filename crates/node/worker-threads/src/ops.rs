@@ -1,9 +1,7 @@
-use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use thinpack_core::worker::{self, WorkerContext, WorkerSpec};
-use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, OpValue, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_worker_channel(),
@@ -20,10 +18,12 @@ pub(crate) const OPS: &[OpDecl] = &[
 ];
 
 #[op2]
-#[string]
-fn op_worker_channel() -> String {
+fn op_worker_channel() -> OpValue {
     let (a, b) = worker::channel();
-    format!("{a}\0{b}")
+    OpValue::Array(vec![
+        OpValue::Number(f64::from(a)),
+        OpValue::Number(f64::from(b)),
+    ])
 }
 
 #[op2(fast)]
@@ -69,39 +69,32 @@ async fn op_worker_exit(id: u32) -> WorkerExit {
 }
 
 #[op2]
-#[string]
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "op2 exposes instance state as `&mut OpState` or `Rc<RefCell<OpState>>`; this op only reads it"
-)]
-fn op_worker_context(state: Rc<RefCell<OpState>>) -> String {
+fn op_worker_context(state: &OpState) -> OpValue {
     state
-        .borrow()
         .try_borrow::<WorkerContext>()
-        .map_or_else(String::new, |context| {
-            format!("{}\0{}\0{}", context.thread_id, context.port, context.peer)
+        .map_or(OpValue::Null, |context| {
+            OpValue::Array(vec![
+                OpValue::Number(f64::from(context.thread_id)),
+                OpValue::Number(f64::from(context.port)),
+                OpValue::Number(f64::from(context.peer)),
+            ])
         })
 }
 
 #[op2]
 #[buffer]
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "op2 exposes instance state as `&mut OpState` or `Rc<RefCell<OpState>>`; this op only reads it"
-)]
-fn op_worker_data(state: Rc<RefCell<OpState>>) -> Vec<u8> {
+fn op_worker_data(state: &mut OpState) -> Vec<u8> {
     state
-        .borrow()
-        .try_borrow::<WorkerContext>()
-        .map_or_else(Vec::new, |context| context.data.clone())
+        .try_borrow_mut::<WorkerContext>()
+        .map_or_else(Vec::new, |context| std::mem::take(&mut context.data))
 }
 
 #[op2]
 #[string]
-fn op_worker_env(state: &OpState) -> String {
+fn op_worker_env(state: &mut OpState) -> String {
     state
-        .try_borrow::<WorkerContext>()
-        .map_or_else(String::new, |context| context.env.clone())
+        .try_borrow_mut::<WorkerContext>()
+        .map_or_else(String::new, |context| std::mem::take(&mut context.env))
 }
 
 #[op2(fast)]

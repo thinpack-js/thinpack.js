@@ -1,5 +1,6 @@
 //! Embedded JavaScript source files declared by an [`crate::Extension`].
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -7,26 +8,9 @@ use std::sync::Arc;
 use brotli_decompressor::BrotliDecompress;
 
 /// Failure while loading an embedded extension source.
-#[derive(Debug)]
-pub struct SourceError(std::io::Error);
-
-impl fmt::Display for SourceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl std::error::Error for SourceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-impl From<std::io::Error> for SourceError {
-    fn from(error: std::io::Error) -> Self {
-        Self(error)
-    }
-}
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct SourceError(#[from] std::io::Error);
 
 /// How an [`ExtensionFileSource`] stores its JavaScript text.
 #[derive(Clone)]
@@ -50,16 +34,16 @@ impl fmt::Debug for ExtensionFileSourceCode {
 }
 
 impl ExtensionFileSourceCode {
-    fn load(&self) -> Result<String, SourceError> {
+    fn load(&self) -> Result<Cow<'static, str>, SourceError> {
         match self {
-            Self::Static(source) => Ok((*source).to_owned()),
-            Self::Computed(source) => Ok(source.to_string()),
+            Self::Static(source) => Ok(Cow::Borrowed(source)),
+            Self::Computed(source) => Ok(Cow::Owned(source.to_string())),
             Self::Compressed(compressed) => {
                 let mut bytes = Vec::with_capacity(compressed.len() * 4);
                 BrotliDecompress(&mut Cursor::new(compressed), &mut bytes)?;
-                String::from_utf8(bytes).map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, error).into()
-                })
+                let decoded = String::from_utf8(bytes)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                Ok(Cow::Owned(decoded))
             }
         }
     }
@@ -117,14 +101,25 @@ impl ExtensionFileSource {
     /// # Errors
     ///
     /// Returns [`SourceError`] when compressed bytes are invalid or not UTF-8.
-    pub fn load(&self) -> Result<String, SourceError> {
+    pub fn load(&self) -> Result<Cow<'static, str>, SourceError> {
         self.code.load()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::ExtensionFileSource;
+
+    #[test]
+    fn static_sources_borrow_without_allocating() {
+        let source = ExtensionFileSource::new("static", "module.exports = 1;");
+        assert!(matches!(
+            source.load().expect("valid static source"),
+            Cow::Borrowed("module.exports = 1;")
+        ));
+    }
 
     #[test]
     fn decodes_compressed_sources() {

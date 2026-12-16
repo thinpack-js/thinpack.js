@@ -312,17 +312,25 @@ pub fn run_to_completion(
     let pid = child.id();
     let input_pipe = child.stdin.take();
     // Writing stdin in-line would deadlock with a child that fills an output pipe while the
-    // parent is still writing, so the input is written from a side thread while the parent
-    // drains the pipes. Dropping the handle inside the thread closes the pipe and gives the
-    // child EOF even when the write fails.
-    let writer =
-        std::thread::spawn(move || input_pipe.map_or(Ok(()), |mut pipe| pipe.write_all(&input)));
+    // parent is still writing, so non-empty input is written from a side thread while the
+    // parent drains the pipes. Dropping the handle closes the pipe and gives the child EOF.
+    let writer = match input_pipe {
+        Some(mut pipe) if !input.is_empty() => {
+            Some(std::thread::spawn(move || pipe.write_all(&input)))
+        }
+        pipe => {
+            drop(pipe);
+            None
+        }
+    };
     let output = child
         .wait_with_output()
         .map_err(|error| ChildError::io("ECHILD", error))?;
-    let written = writer.join().expect("the stdin writer thread cannot panic");
-    if let Err(error) = written {
-        return Err(ChildError::io("EPIPE", error));
+    if let Some(writer) = writer {
+        let written = writer.join().expect("the stdin writer thread cannot panic");
+        if let Err(error) = written {
+            return Err(ChildError::io("EPIPE", error));
+        }
     }
     Ok(Completed {
         exited: Exited::new(output.status),

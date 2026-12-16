@@ -217,14 +217,14 @@ fn dispatch(core: &mut MockCore, name: &str, args: Vec<OpValue>) {
 fn sync_add(args: &[OpValue]) -> OpValue {
     match args {
         [Number(a), Number(b)] => Number(a + b),
-        _ => OpValue::Error(OpError::new("add expects two numbers")),
+        _ => OpValue::error(OpError::new("add expects two numbers")),
     }
 }
 
 fn echo_one(args: &[OpValue]) -> OpValue {
     match args {
         [value] => value.clone(),
-        _ => OpValue::Error(OpError::named("TypeError", "expected one value")),
+        _ => OpValue::error(OpError::named("TypeError", "expected one value")),
     }
 }
 
@@ -242,7 +242,7 @@ fn ready_value(_args: Vec<OpValue>) -> OpFuture {
 fn failing_op(_args: Vec<OpValue>) -> OpFuture {
     Box::pin(async {
         tokio::task::yield_now().await;
-        OpValue::Error(OpError::named("TypeError", "boom"))
+        OpValue::error(OpError::named("TypeError", "boom"))
     })
 }
 
@@ -846,9 +846,10 @@ fn carries_value_and_error_variants() {
         let result = core.invoke(echo, vec![value.clone()]).expect("echo");
         assert_eq!(result, OpOutcome::Value(value));
     }
-    let error = OpValue::Error(OpError::named("TypeError", "expected one value"));
+    let error = OpValue::error(OpError::named("TypeError", "expected one value"));
     let result = core.invoke(echo, vec![]).expect("error");
     assert_eq!(result, OpOutcome::Value(error));
+    assert!(std::mem::size_of::<OpValue>() <= 32);
 }
 
 #[test]
@@ -865,5 +866,57 @@ fn module_error_properties_convert_to_exception_info() {
     assert_eq!(info.stack.as_deref(), Some("at module.js:1:1"));
     assert_eq!(info.property("code"), Some("ERR_MODULE_BOOM"));
     assert_eq!(info.property("url"), Some("file:///module.js"));
+    assert_eq!(error.property("code"), Some("ERR_MODULE_BOOM"));
     assert_eq!(error.property("url"), Some("file:///module.js"));
+    assert_eq!(
+        info.properties.iter().filter(|(k, _)| k == "code").count(),
+        1
+    );
+
+    let overwritten = crate::ModuleError::new("Error", "msg")
+        .with_code("FIRST")
+        .with_property("code", "SECOND")
+        .with_code("THIRD");
+    assert_eq!(overwritten.code.as_deref(), Some("THIRD"));
+    assert_eq!(overwritten.property("code"), Some("THIRD"));
+    assert_eq!(
+        overwritten
+            .properties
+            .iter()
+            .filter(|(k, _)| k == "code")
+            .count(),
+        1
+    );
+    let info = ExceptionInfo::from(overwritten);
+    assert_eq!(info.code.as_deref(), Some("THIRD"));
+    assert_eq!(info.property("code"), Some("THIRD"));
+    assert_eq!(
+        info.properties.iter().filter(|(k, _)| k == "code").count(),
+        1
+    );
+}
+
+#[test]
+fn dispatcher_invoke_sync_dispatches_borrowed_slices_and_rejects_async() {
+    let mut core = test_core();
+    core.register_extension(
+        Extension::new("sync")
+            .op(OpDecl::sync("add", sync_add))
+            .op(OpDecl::async_op("ready", ready_value)),
+    )
+    .expect("register");
+    let ops = core.runtime().installed.clone();
+    let (add, ready) = (&ops[0], &ops[1]);
+    assert_eq!(
+        add.invoke_sync(&[Number(3.0), Number(4.0)]).expect("sync"),
+        Number(7.0)
+    );
+    assert_eq!(
+        ready.invoke_sync(&[]).unwrap_err(),
+        DispatchError::NotSync(ready.id())
+    );
+    assert_eq!(
+        add.dispatcher().invoke_sync(OpId(99), &[]).unwrap_err(),
+        DispatchError::UnknownOp(OpId(99))
+    );
 }

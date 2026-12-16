@@ -941,11 +941,9 @@
             const rawName = typeof algorithm === "string" ? algorithm : algorithm?.name;
             const normalized = normalizeAlgorithm(rawName);
             const isAes = normalized === "aesgcm" || normalized === "aescbc";
-            let key;
-            try {
-              key = await ops.op_crypto_import_raw_async(toBytes(keyData), isAes);
-            } catch (error) {
-              throw opFailure(error);
+            const key = toBytes(keyData).slice();
+            if (isAes && key.length !== 16 && key.length !== 24 && key.length !== 32) {
+              throw cipherFailure("ERR_CRYPTO_INVALID_KEYLEN", `Invalid AES key length: ${key.length}`);
             }
             const algorithm_ = { name: rawName };
             if (isAes) algorithm_.length = key.length * 8;

@@ -1,32 +1,23 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use thinpack_core::Assets;
-use thinpack_ops::{OpDecl, OpState, op2};
+use thinpack_ops::{OpDecl, OpState, OpValue, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[op_sea_is_sea(), op_sea_asset_keys(), op_sea_asset()];
 
 #[op2(fast)]
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "op2 exposes instance state as `&mut OpState` or `Rc<RefCell<OpState>>`; these ops only read it"
-)]
-fn op_sea_is_sea(state: Rc<RefCell<OpState>>) -> bool {
-    state.borrow().borrow::<Assets>().is_packed()
+fn op_sea_is_sea(state: &OpState) -> bool {
+    state.borrow::<Assets>().is_packed()
 }
 
 #[op2]
-#[string]
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "op2 exposes instance state as `&mut OpState` or `Rc<RefCell<OpState>>`; these ops only read it"
-)]
-fn op_sea_asset_keys(state: Rc<RefCell<OpState>>) -> String {
-    let state = state.borrow();
-    let assets = state.borrow::<Assets>();
-    let keys: Vec<&str> = assets.keys().collect();
-    keys.join("\0")
+fn op_sea_asset_keys(state: &OpState) -> OpValue {
+    let keys = state
+        .borrow::<Assets>()
+        .keys()
+        .map(|key| OpValue::Text(key.to_owned()))
+        .collect();
+    OpValue::Array(keys)
 }
 
 #[op2]

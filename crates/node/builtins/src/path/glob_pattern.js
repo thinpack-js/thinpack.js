@@ -47,11 +47,10 @@ function matchGlobPattern(path, pattern, windows = isWindows) {
     matcher = createMatcher(pattern, {
       platform: windows ? 'win32' : 'posix',
     });
-    patternFnCache.set(cacheKey, matcher);
-
     if (patternFnCache.size >= kGlobPatternCacheLimit) {
       patternFnCache.delete(patternFnCache.keys().next().value);
     }
+    patternFnCache.set(cacheKey, matcher);
   }
 
   return matcher.match(path);

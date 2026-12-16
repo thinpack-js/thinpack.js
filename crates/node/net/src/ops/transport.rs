@@ -1,0 +1,256 @@
+use std::io;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, OwnedFd};
+
+#[cfg(unix)]
+use tokio::io::unix::AsyncFd;
+#[cfg(windows)]
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
+pub(super) enum Transport {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Stream(UnixStream),
+    #[cfg(unix)]
+    Pipe(AsyncFd<OwnedFd>),
+    #[cfg(windows)]
+    Pipe(PipeTransport),
+}
+
+/// Named-pipe half of Node's path-based `net` on Windows; libuv uses named
+/// pipes for `net.connect(path)` and `server.listen(path)` there.
+///
+/// Reads and writes are split so the connection's read pump does not hold a
+/// lock the write side needs. A single mutex around the pipe deadlocks as soon
+/// as both directions are used.
+#[cfg(windows)]
+pub(super) struct PipeTransport {
+    read: tokio::sync::Mutex<Box<dyn AsyncRead + Unpin + Send>>,
+    write: tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
+}
+
+#[cfg(windows)]
+pub(super) fn pipe_transport<T>(pipe: T) -> PipeTransport
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read, write) = tokio::io::split(pipe);
+    PipeTransport {
+        read: tokio::sync::Mutex::new(Box::new(read)),
+        write: tokio::sync::Mutex::new(Box::new(write)),
+    }
+}
+
+macro_rules! read_ready {
+    ($stream:expr, $buffer:expr) => {{
+        loop {
+            $stream.readable().await?;
+            match $stream.try_read($buffer) {
+                Ok(read) => break Ok(read),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => break Err(error),
+            }
+        }
+    }};
+}
+
+macro_rules! write_ready {
+    ($stream:expr, $data:expr) => {{
+        let mut offset = 0;
+        while offset < $data.len() {
+            $stream.writable().await?;
+            match $stream.try_write(&$data[offset..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => offset += written,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }};
+}
+
+impl Transport {
+    pub(super) const fn kind(&self) -> &'static str {
+        match self {
+            Self::Tcp(_) => "tcp",
+            #[cfg(unix)]
+            Self::Stream(_) | Self::Pipe(_) => "stream",
+            #[cfg(windows)]
+            Self::Pipe(_) => "stream",
+        }
+    }
+
+    pub(super) async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => read_ready!(stream, buffer),
+            #[cfg(unix)]
+            Self::Stream(stream) => read_ready!(stream, buffer),
+            #[cfg(unix)]
+            Self::Pipe(fd) => pipe_read(fd, buffer).await,
+            #[cfg(windows)]
+            Self::Pipe(pipe) => pipe.read.lock().await.read(buffer).await,
+        }
+    }
+
+    pub(super) async fn write_all(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => write_ready!(stream, data),
+            #[cfg(unix)]
+            Self::Stream(stream) => write_ready!(stream, data),
+            #[cfg(unix)]
+            Self::Pipe(fd) => pipe_write(fd, data).await,
+            #[cfg(windows)]
+            Self::Pipe(pipe) => pipe.write.lock().await.write_all(data).await,
+        }
+    }
+
+    pub(super) fn addresses(&self) -> (String, String) {
+        match self {
+            Self::Tcp(stream) => (
+                stream
+                    .local_addr()
+                    .map_or_default(|address| address.to_string()),
+                stream
+                    .peer_addr()
+                    .map_or_default(|address| address.to_string()),
+            ),
+            #[cfg(unix)]
+            Self::Stream(stream) => (
+                path_name(stream.local_addr()),
+                path_name(stream.peer_addr()),
+            ),
+            #[cfg(unix)]
+            Self::Pipe(_) => (String::new(), String::new()),
+            #[cfg(windows)]
+            Self::Pipe(_) => (String::new(), String::new()),
+        }
+    }
+
+    pub(super) fn shutdown(&self, how: i32) -> io::Result<()> {
+        use std::net::Shutdown;
+
+        use socket2::SockRef;
+
+        let shutdown = match how {
+            0 => Shutdown::Read,
+            1 => Shutdown::Write,
+            _ => Shutdown::Both,
+        };
+        match self {
+            Self::Tcp(stream) => SockRef::from(stream).shutdown(shutdown),
+            #[cfg(unix)]
+            Self::Stream(stream) => SockRef::from(stream).shutdown(shutdown),
+            #[cfg(unix)]
+            Self::Pipe(fd) => {
+                // SAFETY: the descriptor stays open for the call because `self` owns it.
+                if unsafe { libc::shutdown(fd.as_raw_fd(), how) } == 0 {
+                    return Ok(());
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ENOTSOCK) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            #[cfg(windows)]
+            Self::Pipe(_) => Ok(()),
+        }
+    }
+
+    pub(super) fn set_no_delay(&self, no_delay: bool) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_nodelay(no_delay),
+            #[cfg(unix)]
+            Self::Stream(_) | Self::Pipe(_) => Ok(()),
+            #[cfg(windows)]
+            Self::Pipe(_) => Ok(()),
+        }
+    }
+
+    pub(super) fn set_keep_alive(&self, enable: bool, delay_seconds: u32) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => {
+                use std::time::Duration;
+
+                use socket2::{SockRef, TcpKeepalive};
+
+                let socket = SockRef::from(stream);
+                socket.set_keepalive(enable)?;
+                if enable {
+                    socket.set_tcp_keepalive(
+                        &TcpKeepalive::new()
+                            .with_time(Duration::from_secs(u64::from(delay_seconds))),
+                    )?;
+                }
+                Ok(())
+            }
+            #[cfg(unix)]
+            Self::Stream(_) | Self::Pipe(_) => Ok(()),
+            #[cfg(windows)]
+            Self::Pipe(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn pipe_read(fd: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        let mut ready = fd.readable().await?;
+        if let Ok(result) = ready.try_io(|inner| {
+            // SAFETY: `buffer` is a live writable slice of `buffer.len()` bytes and
+            // `inner.as_raw_fd()` is the descriptor this guard reported readable.
+            let read =
+                unsafe { libc::read(inner.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+            if read < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(read.cast_unsigned())
+            }
+        }) {
+            return result;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn pipe_write(fd: &AsyncFd<OwnedFd>, data: &[u8]) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < data.len() {
+        let mut ready = fd.writable().await?;
+        match ready.try_io(|inner| {
+            // SAFETY: `data[offset..]` is a live readable slice of `data.len() - offset`
+            // bytes and `inner.as_raw_fd()` is the descriptor this guard reported writable.
+            let written = unsafe {
+                libc::write(
+                    inner.as_raw_fd(),
+                    data[offset..].as_ptr().cast(),
+                    data.len() - offset,
+                )
+            };
+            if written < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(written.cast_unsigned())
+            }
+        }) {
+            Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(Ok(written)) => offset += written,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn path_name(address: io::Result<tokio::net::unix::SocketAddr>) -> String {
+    address
+        .ok()
+        .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
+        .unwrap_or_default()
+}

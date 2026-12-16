@@ -1,29 +1,40 @@
 use std::cell::RefCell;
-use std::fmt;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use crate::extension::{OpDecl, OpFuture, OpHandler, OpMode};
+use crate::extension::{
+    AsyncHandler, AsyncSharedStateHandler, AsyncStateHandler, OpDecl, OpFuture, OpHandler, OpMode,
+    SharedOpState, SyncHandler, SyncSharedStateHandler, SyncStateHandler,
+};
 use crate::runtime::OpOutcome;
 use crate::state::{CoreState, SettledOp};
 use crate::value::{OpId, OpValue, PromiseId};
 
 /// Failure while dispatching an op through an [`OpDispatcher`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DispatchError {
     /// No op is registered for this id.
+    #[error("op {} is not registered", .0.0)]
     UnknownOp(OpId),
+    /// The op is asynchronous and cannot be dispatched through [`OpDispatcher::invoke_sync`].
+    #[error("op {} is not synchronous", .0.0)]
+    NotSync(OpId),
 }
 
-impl fmt::Display for DispatchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownOp(id) => write!(f, "op {} is not registered", id.0),
-        }
-    }
+enum PreparedOp {
+    Sync(SyncHandler),
+    SyncWithState(SyncStateHandler, SharedOpState),
+    SyncWithSharedState(SyncSharedStateHandler, SharedOpState),
+    Async(PromiseId, AsyncHandler, bool),
+    AsyncWithState(PromiseId, AsyncStateHandler, SharedOpState, bool),
+    AsyncWithSharedState(PromiseId, AsyncSharedStateHandler, SharedOpState, bool),
 }
 
-impl std::error::Error for DispatchError {}
+enum PreparedSync {
+    Plain(SyncHandler),
+    WithState(SyncStateHandler, SharedOpState),
+    WithSharedState(SyncSharedStateHandler, SharedOpState),
+}
 
 /// Cloneable handle for invoking registered ops from a backend callback without
 /// calling back into the backend, so it is safe during JS execution.
@@ -41,7 +52,39 @@ impl OpDispatcher {
     /// # Errors
     /// Returns [`DispatchError::UnknownOp`] when `op_id` is not registered.
     pub fn invoke(&self, op_id: OpId, args: Vec<OpValue>) -> Result<OpOutcome, DispatchError> {
-        self.invoke_with_origin(op_id, args, false)
+        dispatch_with_origin(&self.state, op_id, args, false).map_err(DispatchError::UnknownOp)
+    }
+
+    /// Dispatches a synchronous op with borrowed arguments without allocating an argument `Vec`.
+    /// # Errors
+    /// Returns [`DispatchError::UnknownOp`] when `op_id` is not registered, or
+    /// [`DispatchError::NotSync`] when `op_id` is an async or lazy op.
+    pub fn invoke_sync(&self, op_id: OpId, args: &[OpValue]) -> Result<OpValue, DispatchError> {
+        let prepared = {
+            let state = self.state.borrow();
+            let handler = state
+                .handler(op_id)
+                .ok_or(DispatchError::UnknownOp(op_id))?;
+            match handler {
+                OpHandler::Sync(call) => PreparedSync::Plain(call),
+                OpHandler::SyncWithState(call) => {
+                    PreparedSync::WithState(call, Rc::clone(&state.op_state))
+                }
+                OpHandler::SyncWithSharedState(call) => {
+                    PreparedSync::WithSharedState(call, Rc::clone(&state.op_state))
+                }
+                OpHandler::Async(_, _)
+                | OpHandler::AsyncWithState(_, _)
+                | OpHandler::AsyncWithSharedState(_, _) => {
+                    return Err(DispatchError::NotSync(op_id));
+                }
+            }
+        };
+        Ok(match prepared {
+            PreparedSync::Plain(call) => call(args),
+            PreparedSync::WithState(call, op_state) => call(&mut op_state.borrow_mut(), args),
+            PreparedSync::WithSharedState(call, op_state) => call(op_state, args),
+        })
     }
 
     /// Cancels a pending op promise synchronously, queuing an `AbortError` settlement for
@@ -62,62 +105,74 @@ impl OpDispatcher {
     pub fn unref_promise(&self, promise: PromiseId) -> bool {
         self.state.borrow_mut().set_promise_refed(promise, false)
     }
+}
 
-    pub(crate) fn invoke_with_origin(
-        &self,
-        op_id: OpId,
-        args: Vec<OpValue>,
-        host: bool,
-    ) -> Result<OpOutcome, DispatchError> {
-        let handler = self
-            .state
-            .borrow()
-            .handler(op_id)
-            .ok_or(DispatchError::UnknownOp(op_id))?;
-        let outcome = match handler {
-            OpHandler::Sync(handler) => OpOutcome::Value(handler(&args)),
-            OpHandler::SyncWithState(handler) => {
-                let op_state = self.state.borrow().op_state.clone();
-                OpOutcome::Value(handler(&mut op_state.borrow_mut(), &args))
+pub(crate) fn dispatch_with_origin(
+    state: &RefCell<CoreState>,
+    op_id: OpId,
+    args: Vec<OpValue>,
+    host: bool,
+) -> Result<OpOutcome, OpId> {
+    let prepared = {
+        let mut core_state = state.borrow_mut();
+        let handler = core_state.handler(op_id).ok_or(op_id)?;
+        match handler {
+            OpHandler::Sync(call) => PreparedOp::Sync(call),
+            OpHandler::SyncWithState(call) => {
+                PreparedOp::SyncWithState(call, Rc::clone(&core_state.op_state))
             }
-            OpHandler::SyncWithSharedState(handler) => {
-                let op_state = self.state.borrow().op_state.clone();
-                OpOutcome::Value(handler(op_state, &args))
+            OpHandler::SyncWithSharedState(call) => {
+                PreparedOp::SyncWithSharedState(call, Rc::clone(&core_state.op_state))
             }
             OpHandler::Async(call, lazy) => {
-                let id = self.state.borrow_mut().allocate_promise(host);
-                self.finish_async(id, call(args), lazy)
+                let id = core_state.allocate_promise(host);
+                PreparedOp::Async(id, call, lazy)
             }
             OpHandler::AsyncWithState(call, lazy) => {
-                let op_state = self.state.borrow().op_state.clone();
-                let id = self.state.borrow_mut().allocate_promise(host);
-                let future = call(&mut op_state.borrow_mut(), args);
-                self.finish_async(id, future, lazy)
+                let id = core_state.allocate_promise(host);
+                PreparedOp::AsyncWithState(id, call, Rc::clone(&core_state.op_state), lazy)
             }
             OpHandler::AsyncWithSharedState(call, lazy) => {
-                let op_state = self.state.borrow().op_state.clone();
-                let id = self.state.borrow_mut().allocate_promise(host);
-                self.finish_async(id, call(op_state, args), lazy)
-            }
-        };
-        Ok(outcome)
-    }
-
-    fn finish_async(&self, promise_id: PromiseId, mut future: OpFuture, lazy: bool) -> OpOutcome {
-        if !lazy {
-            let mut context = Context::from_waker(Waker::noop());
-            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-                self.state
-                    .borrow_mut()
-                    .queue_settlement(SettledOp { promise_id, value });
-                return OpOutcome::Promise(promise_id);
+                let id = core_state.allocate_promise(host);
+                PreparedOp::AsyncWithSharedState(id, call, Rc::clone(&core_state.op_state), lazy)
             }
         }
-        self.state
-            .borrow_mut()
-            .register_pending_op(promise_id, future);
-        OpOutcome::Promise(promise_id)
+    };
+    let outcome = match prepared {
+        PreparedOp::Sync(call) => OpOutcome::Value(call(&args)),
+        PreparedOp::SyncWithState(call, op_state) => {
+            OpOutcome::Value(call(&mut op_state.borrow_mut(), &args))
+        }
+        PreparedOp::SyncWithSharedState(call, op_state) => OpOutcome::Value(call(op_state, &args)),
+        PreparedOp::Async(id, call, lazy) => finish_async(state, id, call(args), lazy),
+        PreparedOp::AsyncWithState(id, call, op_state, lazy) => {
+            let future = call(&mut op_state.borrow_mut(), args);
+            finish_async(state, id, future, lazy)
+        }
+        PreparedOp::AsyncWithSharedState(id, call, op_state, lazy) => {
+            finish_async(state, id, call(op_state, args), lazy)
+        }
+    };
+    Ok(outcome)
+}
+
+fn finish_async(
+    state: &RefCell<CoreState>,
+    promise_id: PromiseId,
+    mut future: OpFuture,
+    lazy: bool,
+) -> OpOutcome {
+    if !lazy {
+        let mut context = Context::from_waker(Waker::noop());
+        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            state
+                .borrow_mut()
+                .queue_settlement(SettledOp { promise_id, value });
+            return OpOutcome::Promise(promise_id);
+        }
     }
+    state.borrow_mut().register_pending_op(promise_id, future);
+    OpOutcome::Promise(promise_id)
 }
 
 /// Backend-facing description of one op installed into a JS realm.
@@ -176,5 +231,13 @@ impl InstalledOp {
     /// Returns [`DispatchError::UnknownOp`] when the op is no longer registered.
     pub fn invoke(&self, args: Vec<OpValue>) -> Result<OpOutcome, DispatchError> {
         self.dispatcher.invoke(self.id, args)
+    }
+
+    /// Dispatches this synchronous op with borrowed arguments without allocating an argument `Vec`.
+    /// # Errors
+    /// Returns [`DispatchError::UnknownOp`] when the op is not registered, or
+    /// [`DispatchError::NotSync`] when this op is async or lazy.
+    pub fn invoke_sync(&self, args: &[OpValue]) -> Result<OpValue, DispatchError> {
+        self.dispatcher.invoke_sync(self.id, args)
     }
 }

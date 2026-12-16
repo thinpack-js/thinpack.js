@@ -496,8 +496,11 @@
     }
     let opaque = new Uint8Array(0);
     if (opaqueData !== undefined) {
-      if (typeof opaqueData === "string" || ArrayBuffer.isView(opaqueData) ||
-          opaqueData instanceof ArrayBuffer) {
+      if (ArrayBuffer.isView(opaqueData)) {
+        opaque = new Uint8Array(opaqueData.buffer, opaqueData.byteOffset, opaqueData.byteLength);
+      } else if (opaqueData instanceof ArrayBuffer) {
+        opaque = new Uint8Array(opaqueData);
+      } else if (typeof opaqueData === "string") {
         opaque = Buffer.from(opaqueData);
       } else {
         throw new codes.ERR_INVALID_ARG_TYPE(
@@ -514,7 +517,11 @@
     if (closed) {
       throw http2Error("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");
     }
-    ops.op_http2_goaway(sessionId, code, last, opaque);
+    try {
+      ops.op_http2_goaway(sessionId, code, last, opaque);
+    } catch (error) {
+      throw opError(error);
+    }
   };
 
   class ClientHttp2Session extends EventEmitter {

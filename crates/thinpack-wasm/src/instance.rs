@@ -12,7 +12,7 @@ use crate::global::Global;
 use crate::imports::Extern;
 use crate::memory::Memory;
 use crate::table::Table;
-use crate::types::{Export, ExternKind, ExternType};
+use crate::types::{Export, ExternKind, ExternType, FuncType, GlobalType, TableType};
 
 /// An instantiated WebAssembly module.
 ///
@@ -100,84 +100,82 @@ impl Instance {
         unsafe { data.add(index).read() }
     }
 
-    fn make_func(&self, index: usize, ty: crate::types::FuncType) -> Result<Function, Error> {
+    /// Extracts export `index`, copies its underlying C handle, and wraps it
+    /// with the instance's store and import keepalive references.
+    ///
+    /// # Safety
+    ///
+    /// Export `index` must match the extern kind expected by `as_raw` and
+    /// `copy_raw`.
+    unsafe fn clone_export<T, R>(
+        &self,
+        index: usize,
+        as_raw: unsafe fn(*mut RawExtern) -> *mut T,
+        copy_raw: unsafe fn(*const T) -> *mut T,
+        wrap: impl FnOnce(*mut T, Rc<StoreInner>, Rc<Vec<Extern>>) -> R,
+    ) -> Result<R, Error> {
         let raw_extern = self.raw_export(index);
         if raw_extern.is_null() {
             return Err(Error::InvalidMetadata);
         }
-        // SAFETY: the export metadata says this extern is a function, and
-        // `raw_extern` is a live extern wrapper.
-        let raw = unsafe { ffi::wasm_extern_as_func(raw_extern) };
-        // SAFETY: `raw` is a live function wrapper; copy creates an owned copy.
-        let copy = unsafe { ffi::wasm_func_copy(raw) };
+        // SAFETY: the caller validated export `index`'s kind matches `as_raw`,
+        // and `raw_extern` is a live extern wrapper owned by `self`.
+        let raw = unsafe { as_raw(raw_extern) };
+        // SAFETY: `raw` is a live handle of type `T`; `copy_raw` allocates an
+        // owned copy or returns null on allocation failure.
+        let copy = unsafe { copy_raw(raw) };
         if copy.is_null() {
             return Err(Error::AllocationFailed);
         }
-        Ok(Function::from_export(
-            copy,
-            ty,
-            Rc::clone(&self.store),
-            Rc::clone(&self.imports),
-        ))
+        Ok(wrap(copy, Rc::clone(&self.store), Rc::clone(&self.imports)))
     }
 
-    fn make_global(&self, index: usize, ty: crate::types::GlobalType) -> Result<Global, Error> {
-        let raw_extern = self.raw_export(index);
-        if raw_extern.is_null() {
-            return Err(Error::InvalidMetadata);
+    fn make_func(&self, index: usize, ty: FuncType) -> Result<Function, Error> {
+        // SAFETY: the caller validated export `index` is a function.
+        unsafe {
+            self.clone_export(
+                index,
+                ffi::wasm_extern_as_func,
+                ffi::wasm_func_copy,
+                |raw, store, imports| Function::from_export(raw, ty, store, imports),
+            )
         }
-        // SAFETY: the export metadata says this extern is a global.
-        let raw = unsafe { ffi::wasm_extern_as_global(raw_extern) };
-        // SAFETY: `raw` is a live global wrapper; copy creates an owned copy.
-        let copy = unsafe { ffi::wasm_global_copy(raw) };
-        if copy.is_null() {
-            return Err(Error::AllocationFailed);
+    }
+
+    fn make_global(&self, index: usize, ty: GlobalType) -> Result<Global, Error> {
+        // SAFETY: the caller validated export `index` is a global.
+        unsafe {
+            self.clone_export(
+                index,
+                ffi::wasm_extern_as_global,
+                ffi::wasm_global_copy,
+                |raw, store, imports| Global::from_export(raw, ty, store, imports),
+            )
         }
-        Ok(Global::from_export(
-            copy,
-            ty,
-            Rc::clone(&self.store),
-            Rc::clone(&self.imports),
-        ))
     }
 
     fn make_memory(&self, index: usize) -> Result<Memory, Error> {
-        let raw_extern = self.raw_export(index);
-        if raw_extern.is_null() {
-            return Err(Error::InvalidMetadata);
+        // SAFETY: the caller validated export `index` is a memory.
+        unsafe {
+            self.clone_export(
+                index,
+                ffi::wasm_extern_as_memory,
+                ffi::wasm_memory_copy,
+                Memory::from_export,
+            )
         }
-        // SAFETY: the export metadata says this extern is a memory.
-        let raw = unsafe { ffi::wasm_extern_as_memory(raw_extern) };
-        // SAFETY: `raw` is a live memory wrapper; copy creates an owned copy.
-        let copy = unsafe { ffi::wasm_memory_copy(raw) };
-        if copy.is_null() {
-            return Err(Error::AllocationFailed);
-        }
-        Ok(Memory::from_export(
-            copy,
-            Rc::clone(&self.store),
-            Rc::clone(&self.imports),
-        ))
     }
 
-    fn make_table(&self, index: usize, ty: crate::types::TableType) -> Result<Table, Error> {
-        let raw_extern = self.raw_export(index);
-        if raw_extern.is_null() {
-            return Err(Error::InvalidMetadata);
+    fn make_table(&self, index: usize, ty: TableType) -> Result<Table, Error> {
+        // SAFETY: the caller validated export `index` is a table.
+        unsafe {
+            self.clone_export(
+                index,
+                ffi::wasm_extern_as_table,
+                ffi::wasm_table_copy,
+                |raw, store, imports| Table::from_export(raw, ty, store, imports),
+            )
         }
-        // SAFETY: the export metadata says this extern is a table.
-        let raw = unsafe { ffi::wasm_extern_as_table(raw_extern) };
-        // SAFETY: `raw` is a live table wrapper; copy creates an owned copy.
-        let copy = unsafe { ffi::wasm_table_copy(raw) };
-        if copy.is_null() {
-            return Err(Error::AllocationFailed);
-        }
-        Ok(Table::from_export(
-            copy,
-            ty,
-            Rc::clone(&self.store),
-            Rc::clone(&self.imports),
-        ))
     }
 
     /// Looks up an export by name and returns an owned handle.

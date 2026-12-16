@@ -1,5 +1,3 @@
-mod json;
-
 mod package;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,17 +7,34 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
-use json::Json;
-use package::{Live, ManifestCache, PackageJson, Pass};
+use package::{ExportValue, Live, ManifestCache, PackageJson, Pass};
+use rustc_hash::FxHashMap;
 
-pub use package::{
-    declared_bin, declares_optional, is_optional_dependency, optional_dependencies, package_name,
-    package_type,
-};
+pub use package::{is_optional_dependency, package_name};
+
+/// Classification of a file-system path returned by a single metadata probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Missing,
+}
 
 pub trait FileSystem: Sync {
     fn is_file(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
+
+    /// Classifies `path` as a file, directory, or neither. Implementors backed
+    /// by OS metadata or an in-memory index can answer in one lookup.
+    fn entry_kind(&self, path: &Path) -> EntryKind {
+        if self.is_file(path) {
+            EntryKind::File
+        } else if self.is_dir(path) {
+            EntryKind::Dir
+        } else {
+            EntryKind::Missing
+        }
+    }
 
     /// # Errors
     ///
@@ -47,6 +62,10 @@ impl<T: FileSystem + ?Sized> FileSystem for &T {
         (*self).is_dir(path)
     }
 
+    fn entry_kind(&self, path: &Path) -> EntryKind {
+        (*self).entry_kind(path)
+    }
+
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         (*self).read(path)
     }
@@ -72,6 +91,14 @@ impl FileSystem for HostFs {
         path.is_dir()
     }
 
+    fn entry_kind(&self, path: &Path) -> EntryKind {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => EntryKind::File,
+            Ok(meta) if meta.is_dir() => EntryKind::Dir,
+            _ => EntryKind::Missing,
+        }
+    }
+
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
     }
@@ -83,12 +110,11 @@ impl FileSystem for HostFs {
 /// resolver and records every manifest whose bytes it read, so analysis carries
 /// exactly those files in the payload. Runtime entry points resolve through an
 /// internal pass that reads the live file system on every call and carries no
-/// cache.
+/// persistent cache.
 pub struct Resolver<'a> {
     fs: &'a dyn FileSystem,
     manifests: ManifestCache,
-    files: RwLock<BTreeMap<PathBuf, bool>>,
-    directories: RwLock<BTreeMap<PathBuf, bool>>,
+    entries: RwLock<FxHashMap<PathBuf, EntryKind>>,
 }
 
 impl fmt::Debug for Resolver<'_> {
@@ -107,8 +133,7 @@ impl<'a> Resolver<'a> {
         Self {
             fs,
             manifests: ManifestCache::default(),
-            files: RwLock::default(),
-            directories: RwLock::default(),
+            entries: RwLock::default(),
         }
     }
 
@@ -124,53 +149,56 @@ impl<'a> Resolver<'a> {
         self.manifests.into_contents()
     }
 
+    fn entry_kind(&self, path: &Path) -> EntryKind {
+        if let Some(&kind) = self.entries.read().unwrap().get(path) {
+            return kind;
+        }
+        let kind = self.fs.entry_kind(path);
+        *self
+            .entries
+            .write()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_insert(kind)
+    }
+
     /// Checks whether `path` is a file, reusing this pass's file-system probes.
     #[must_use]
     pub fn is_file(&self, path: &Path) -> bool {
-        cached_probe(&self.files, path, || self.fs.is_file(path))
+        self.entry_kind(path) == EntryKind::File
     }
 
     /// Checks whether `path` is a directory, reusing this pass's file-system probes.
     #[must_use]
     pub fn is_dir(&self, path: &Path) -> bool {
-        cached_probe(&self.directories, path, || self.fs.is_dir(path))
+        self.entry_kind(path) == EntryKind::Dir
     }
 
-    /// [`resolve_path`] through this pass's manifest reuse.
+    /// Resolves `specifier` from `parent` using `require` conditions and this
+    /// pass's manifest and stat caches.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`resolve_path`].
+    /// Returns [`Error::NotFound`] when the specifier cannot be resolved, and
+    /// the parse, export-map and I/O errors reported by the walked
+    /// `package.json` manifests.
     pub fn resolve_path(&self, specifier: &str, parent: &Path) -> Result<PathBuf, Error> {
-        self.resolve_path_with_conditions(specifier, parent, &Conditions::require())
+        self.resolve_path_with_conditions(specifier, parent, Conditions::require())
     }
 
-    /// [`resolve_path_with_conditions`] through this pass's manifest reuse.
+    /// Resolves `specifier` from `parent` with explicit package conditions
+    /// through this pass's manifest and stat caches.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`resolve_path_with_conditions`].
+    /// Returns the same errors as [`Self::resolve_path`].
     pub fn resolve_path_with_conditions(
         &self,
         specifier: &str,
         parent: &Path,
-        conditions: &Conditions,
+        conditions: Conditions<'_>,
     ) -> Result<PathBuf, Error> {
         resolve_with(specifier, parent, None, self, conditions)
-    }
-
-    /// [`resolve_with_conditions`] through this pass's manifest and stat caches.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`resolve_with_conditions`].
-    pub fn resolve_with_conditions_full(
-        &self,
-        specifier: &str,
-        parent: &Path,
-        conditions: &Conditions,
-    ) -> Result<Resolved, Error> {
-        resolve_full(specifier, parent, None, self, conditions)
     }
 
     /// [`format_of`] through this pass's manifest reuse.
@@ -182,18 +210,23 @@ impl<'a> Resolver<'a> {
         format_of_in(path, self)
     }
 
-    /// [`package_type`] through this pass's manifest reuse.
+    /// The `type` of the nearest package scope above `path`, reusing this
+    /// pass's manifest cache.
+    ///
+    /// `Some(true)` is `module`, `Some(false)` is `commonjs`, and `None` means
+    /// the field is absent or there is no `package.json`.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`package_type`].
+    /// Returns the manifest read and parse errors from the package scope walk.
     pub fn package_type(&self, path: &Path) -> Result<Option<bool>, Error> {
         path.parent().map_or(Ok(None), |directory| {
             package::package_type_in(directory, self)
         })
     }
 
-    /// [`optional_dependencies`] through this pass's manifest reuse.
+    /// The optional dependency names declared by the nearest package scope
+    /// above `path`, reusing this pass's manifest cache.
     #[must_use]
     pub fn optional_dependencies(&self, path: &Path) -> Vec<String> {
         package::optional_dependencies_in(path, self)
@@ -207,30 +240,15 @@ impl<'a> Resolver<'a> {
         package::declared_dependency_in(path, specifier, self)
     }
 
-    /// [`declared_bin`] through this pass's manifest reuse.
+    /// The executable target declared as `name` by the package manifest at
+    /// `manifest`, reusing this pass's manifest cache.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`declared_bin`].
+    /// Returns the manifest read and parse errors.
     pub fn declared_bin(&self, manifest: &Path, name: &str) -> Result<Option<PathBuf>, Error> {
         package::declared_bin_in(manifest, name, self)
     }
-}
-
-fn cached_probe(
-    cache: &RwLock<BTreeMap<PathBuf, bool>>,
-    path: &Path,
-    probe: impl FnOnce() -> bool,
-) -> bool {
-    if let Some(&exists) = cache.read().unwrap().get(path) {
-        return exists;
-    }
-    let exists = probe();
-    *cache
-        .write()
-        .unwrap()
-        .entry(path.to_path_buf())
-        .or_insert(exists)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,36 +262,36 @@ pub enum Format {
 
 /// The conditions a package `exports`/`imports` object is resolved with: the
 /// caller kind (`import` or `require`) plus any `--conditions` names.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Conditions {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Conditions<'a> {
     pub import: bool,
-    pub custom: Vec<String>,
+    pub custom: &'a [String],
 }
 
-impl Conditions {
+impl<'a> Conditions<'a> {
     #[must_use]
-    pub fn require() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub fn import() -> Self {
+    pub const fn require() -> Self {
         Self {
-            import: true,
-            ..Self::default()
+            import: false,
+            custom: &[],
         }
     }
 
     #[must_use]
-    pub fn with_custom(mut self, custom: impl IntoIterator<Item = String>) -> Self {
-        self.custom = custom.into_iter().collect();
-        self.custom.sort_unstable();
-        self.custom.dedup();
-        self
+    pub const fn import() -> Self {
+        Self {
+            import: true,
+            custom: &[],
+        }
     }
 
     #[must_use]
-    pub fn accepts(&self, condition: &str) -> bool {
+    pub const fn with_custom(import: bool, custom: &'a [String]) -> Self {
+        Self { import, custom }
+    }
+
+    #[must_use]
+    pub fn accepts(self, condition: &str) -> bool {
         match condition {
             "node" | "default" => true,
             "import" => self.import,
@@ -312,12 +330,15 @@ pub struct Resolved {
     pub format: Format,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    #[error("module not found")]
     NotFound,
+    #[error("package subpath '{subpath}' is not exported")]
     NotExported { subpath: String },
-    Unsupported { path: PathBuf },
+    #[error("invalid {}: {message}", path.display())]
     InvalidPackage { path: PathBuf, message: String },
+    #[error("{}: {message}", path.display())]
     Io { path: PathBuf, message: String },
 }
 
@@ -331,10 +352,6 @@ impl Error {
         match self {
             Self::NotFound => "module not found".to_owned(),
             Self::NotExported { subpath } => format!("package subpath '{subpath}' is not exported"),
-            Self::Unsupported { path } => format!(
-                "{}: Thinpack cannot load native Node.js addons. Run the app with Node.js if it requires this addon",
-                render(path)
-            ),
             Self::InvalidPackage { path, message } => {
                 format!("invalid {}: {message}", render(path))
             }
@@ -343,33 +360,18 @@ impl Error {
     }
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message(|path| path.display().to_string()))
-    }
-}
-
-impl std::error::Error for Error {}
-
+/// Resolves `specifier` from `parent` with explicit package conditions.
+///
 /// # Errors
 ///
 /// Returns [`Error::NotFound`] when the specifier cannot be resolved, and the
 /// parse, export-map and I/O errors reported by the walked `package.json`
 /// manifests.
-pub fn resolve(specifier: &str, parent: &Path, fs: &impl FileSystem) -> Result<Resolved, Error> {
-    resolve_with_conditions(specifier, parent, fs, &Conditions::require())
-}
-
-/// [`resolve`] with explicit package conditions.
-///
-/// # Errors
-///
-/// Returns the same errors as [`resolve`].
 pub fn resolve_with_conditions(
     specifier: &str,
     parent: &Path,
     fs: &impl FileSystem,
-    conditions: &Conditions,
+    conditions: Conditions<'_>,
 ) -> Result<Resolved, Error> {
     resolve_full(specifier, parent, None, &Live::new(fs), conditions)
 }
@@ -390,7 +392,7 @@ pub fn resolve_from_paths(
     parent: &Path,
     paths: &[PathBuf],
     fs: &impl FileSystem,
-    conditions: &Conditions,
+    conditions: Conditions<'_>,
 ) -> Result<Resolved, Error> {
     resolve_full(specifier, parent, Some(paths), &Live::new(fs), conditions)
 }
@@ -400,63 +402,11 @@ fn resolve_full<P: Pass + ?Sized>(
     parent: &Path,
     search: Option<&[PathBuf]>,
     pass: &P,
-    conditions: &Conditions,
+    conditions: Conditions<'_>,
 ) -> Result<Resolved, Error> {
     let path = resolve_with(specifier, parent, search, pass, conditions)?;
     let format = format_of_in(&path, pass)?;
     Ok(Resolved { path, format })
-}
-
-/// # Errors
-///
-/// Returns the same errors as [`resolve`], resolved with `import` conditions
-/// taking precedence over `require`.
-pub fn resolve_import(
-    specifier: &str,
-    parent: &Path,
-    fs: &impl FileSystem,
-) -> Result<Resolved, Error> {
-    resolve_with_conditions(specifier, parent, fs, &Conditions::import())
-}
-
-/// # Errors
-///
-/// Returns the same errors as [`resolve`] except the module format: the
-/// `package.json` ancestor walk that classifies a generic `.js` file is
-/// skipped, for callers that only need the location.
-pub fn resolve_path(
-    specifier: &str,
-    parent: &Path,
-    fs: &impl FileSystem,
-) -> Result<PathBuf, Error> {
-    resolve_path_with_conditions(specifier, parent, fs, &Conditions::require())
-}
-
-/// [`resolve_path`] with explicit package conditions.
-///
-/// # Errors
-///
-/// Returns the same errors as [`resolve_path`].
-pub fn resolve_path_with_conditions(
-    specifier: &str,
-    parent: &Path,
-    fs: &impl FileSystem,
-    conditions: &Conditions,
-) -> Result<PathBuf, Error> {
-    let pass = Live::new(fs);
-    resolve_with(specifier, parent, None, &pass, conditions)
-}
-
-/// # Errors
-///
-/// Returns the same errors as [`resolve_path`], resolved with `import`
-/// conditions taking precedence over `require`.
-pub fn resolve_import_path(
-    specifier: &str,
-    parent: &Path,
-    fs: &impl FileSystem,
-) -> Result<PathBuf, Error> {
-    resolve_path_with_conditions(specifier, parent, fs, &Conditions::import())
 }
 
 fn resolve_with<P: Pass + ?Sized>(
@@ -464,7 +414,7 @@ fn resolve_with<P: Pass + ?Sized>(
     parent: &Path,
     search: Option<&[PathBuf]>,
     pass: &P,
-    conditions: &Conditions,
+    conditions: Conditions<'_>,
 ) -> Result<PathBuf, Error> {
     if specifier.starts_with('#') {
         return resolve_package_import(specifier, parent, pass, conditions);
@@ -481,7 +431,7 @@ fn resolve_with<P: Pass + ?Sized>(
     {
         if let Some(paths) = search {
             for path in paths {
-                match load_path(&path.join(specifier), pass) {
+                match load_path(&normalize(&path.join(specifier)), pass) {
                     Ok(path) => return Ok(path),
                     Err(Error::NotFound) => {}
                     Err(error) => return Err(error),
@@ -499,7 +449,7 @@ fn resolve_package_import<P: Pass + ?Sized>(
     specifier: &str,
     parent: &Path,
     pass: &P,
-    conditions: &Conditions,
+    conditions: Conditions<'_>,
 ) -> Result<PathBuf, Error> {
     let base = parent.parent().unwrap_or_else(|| Path::new("/"));
     package::with_package_scope(base, pass, |directory, manifest| {
@@ -523,7 +473,7 @@ fn load_package<P: Pass + ?Sized>(
     parent: &Path,
     search: Option<&[PathBuf]>,
     pass: &P,
-    conditions: &Conditions,
+    conditions: Conditions<'_>,
 ) -> Result<PathBuf, Error> {
     let (name, subpath) = package::split_package(specifier);
     let base = parent.parent().unwrap_or_else(|| Path::new("/"));
@@ -539,17 +489,14 @@ fn load_package<P: Pass + ?Sized>(
     if let Some(result) = self_reference.flatten() {
         return result;
     }
-    let directories: Vec<PathBuf> = search.map_or_else(
-        || node_module_paths(base),
-        |paths| {
-            paths
-                .iter()
-                .flat_map(|path| node_module_paths(path))
-                .collect()
-        },
-    );
-    for directory in directories {
-        let directory = directory.join(name);
+    for mut directory in search
+        .into_iter()
+        .flatten()
+        .map(PathBuf::as_path)
+        .chain(search.is_none().then_some(base))
+        .flat_map(iter_node_module_paths)
+    {
+        directory.push(name);
         if !pass.is_dir(&directory) {
             continue;
         }
@@ -582,9 +529,9 @@ fn load_package<P: Pass + ?Sized>(
 
 fn resolve_export<P: Pass + ?Sized>(
     directory: &Path,
-    exports: &Json,
+    exports: &ExportValue,
     subpath: &str,
-    conditions: &Conditions,
+    conditions: Conditions<'_>,
     pass: &P,
 ) -> Result<PathBuf, Error> {
     let target = package::resolve_subpath(exports, subpath, conditions).ok_or_else(|| {
@@ -592,7 +539,9 @@ fn resolve_export<P: Pass + ?Sized>(
             subpath: subpath.to_owned(),
         }
     })?;
-    let path = directory.join(target);
+    // Export targets may carry `.` segments, and the payload's virtual file
+    // system only knows normalized paths.
+    let path = normalize(&directory.join(target));
     load_file(&path, pass).ok_or(Error::NotFound)
 }
 
@@ -606,39 +555,41 @@ fn resolve_legacy_package<P: Pass + ?Sized>(
         return load_package_entry(directory, main, pass)?.ok_or(Error::NotFound);
     }
 
-    load_path(&directory.join(subpath), pass)
+    load_path(&normalize(&directory.join(subpath)), pass)
 }
 
 fn load_path<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<PathBuf, Error> {
     load_file_or_directory(path, pass)?.ok_or(Error::NotFound)
 }
 
+/// Loads an already-normalized path as a file (with optional extension) or a
+/// directory.
 fn load_file_or_directory<P: Pass + ?Sized>(
     path: &Path,
     pass: &P,
 ) -> Result<Option<PathBuf>, Error> {
-    // `main` may point outside its directory; the runtime's virtual file system only
-    // knows normalized paths, so normalize before looking the joined path up.
-    let path = normalize(path);
-    if let Some(path) = load_file(&path, pass) {
-        return Ok(Some(path));
+    match pass.entry_kind(path) {
+        EntryKind::File => Ok(Some(path.to_path_buf())),
+        EntryKind::Dir => {
+            if let Some(file) = load_file_extensions(path, pass) {
+                return Ok(Some(file));
+            }
+            load_directory(path, pass)
+        }
+        EntryKind::Missing => Ok(load_file_extensions(path, pass)),
     }
-    if pass.is_dir(&path) {
-        return load_directory(&path, pass);
-    }
-    Ok(None)
 }
 
 fn load_file<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathBuf> {
-    // Export targets and `main` may carry `.` segments, and the payload's virtual
-    // file system only knows normalized paths.
-    let path = normalize(path);
-    if pass.is_file(&path) {
-        return Some(path);
+    if pass.is_file(path) {
+        return Some(path.to_path_buf());
     }
+    load_file_extensions(path, pass)
+}
 
+fn load_file_extensions<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathBuf> {
     for extension in ["js", "json", "node", "cjs", "mjs"] {
-        let candidate = append_extension(&path, extension);
+        let candidate = append_extension(path, extension);
         if pass.is_file(&candidate) {
             return Some(candidate);
         }
@@ -657,8 +608,9 @@ fn load_package_entry<P: Pass + ?Sized>(
     main: Option<&str>,
     pass: &P,
 ) -> Result<Option<PathBuf>, Error> {
+    // `main` may carry `.` or `..` segments; normalize once before lookup.
     if let Some(main) = main
-        && let Some(path) = load_file_or_directory(&directory.join(main), pass)?
+        && let Some(path) = load_file_or_directory(&normalize(&directory.join(main)), pass)?
     {
         return Ok(Some(path));
     }
@@ -669,7 +621,7 @@ fn load_index<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Option<PathBuf> {
     for name in ["index.js", "index.json", "index.node"] {
         let path = directory.join(name);
         if pass.is_file(&path) {
-            return Some(normalize(&path));
+            return Some(path);
         }
     }
     None
@@ -762,18 +714,35 @@ fn append_extension(path: &Path, extension: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn iter_node_module_paths(from: &Path) -> impl Iterator<Item = PathBuf> {
+    let mut current = normalize(from);
+    let mut done = false;
+    std::iter::from_fn(move || {
+        while !done {
+            if current.as_os_str().is_empty() {
+                done = true;
+                return None;
+            }
+            let skip = current.file_name().is_some_and(is_node_modules);
+            let candidate = (!skip).then(|| current.join("node_modules"));
+            if !current.pop() {
+                done = true;
+            }
+            if candidate.is_some() {
+                return candidate;
+            }
+        }
+        None
+    })
+}
+
 /// Returns the `node_modules` lookup directories, nearest first.
 ///
 /// A directory already named `node_modules` does not gain a nested entry,
 /// matching Node's `Module._nodeModulePaths`.
 #[must_use]
 pub fn node_module_paths(from: &Path) -> Vec<PathBuf> {
-    let from = normalize(from);
-    from.ancestors()
-        .filter(|directory| !directory.as_os_str().is_empty())
-        .filter(|directory| !directory.file_name().is_some_and(is_node_modules))
-        .map(|directory| directory.join("node_modules"))
-        .collect()
+    iter_node_module_paths(from).collect()
 }
 
 /// Lexically removes `.` components and resolves `..`, the same semantics the
@@ -844,7 +813,7 @@ mod tests {
     }
 
     fn resolve_from(fs: &MemoryFs, specifier: &str, parent: &str) -> Result<Resolved, Error> {
-        resolve(specifier, Path::new(parent), fs)
+        resolve_with_conditions(specifier, Path::new(parent), fs, Conditions::require())
     }
 
     #[test]
@@ -889,7 +858,7 @@ mod tests {
                 Path::new(parent),
                 &[PathBuf::from(path)],
                 &fs,
-                &Conditions::require(),
+                Conditions::require(),
             )
         };
 
@@ -920,7 +889,7 @@ mod tests {
                 Path::new("/app/main.js"),
                 &[],
                 &fs,
-                &Conditions::require()
+                Conditions::require()
             ),
             Err(Error::NotFound)
         ));
@@ -1005,6 +974,47 @@ mod tests {
     }
 
     #[test]
+    fn live_resolve_does_not_reparse_resolved_package_manifest_for_format() {
+        let fs = CountingFs::new(&[
+            ("/app/main.js", ""),
+            (
+                "/app/node_modules/pkg/package.json",
+                r#"{"name":"pkg","type":"module","exports":"./dist/index.js"}"#,
+            ),
+            ("/app/node_modules/pkg/dist/index.js", ""),
+        ]);
+        let resolved =
+            resolve_with_conditions("pkg", Path::new("/app/main.js"), &fs, Conditions::require())
+                .unwrap();
+        assert_eq!(
+            resolved,
+            Resolved {
+                path: PathBuf::from("/app/node_modules/pkg/dist/index.js"),
+                format: Format::Esm,
+            }
+        );
+        assert_eq!(fs.package_reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn live_resolve_respects_nested_subpackage_type_override() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            (
+                "/app/node_modules/pkg/package.json",
+                r#"{"name":"pkg","type":"module","exports":"./cjs/index.js"}"#,
+            ),
+            (
+                "/app/node_modules/pkg/cjs/package.json",
+                r#"{"type":"commonjs"}"#,
+            ),
+            ("/app/node_modules/pkg/cjs/index.js", ""),
+        ]);
+        let resolved = resolve_from(&fs, "pkg", "/app/main.js").unwrap();
+        assert_eq!(resolved.format, Format::CommonJs);
+    }
+
+    #[test]
     fn a_resolver_reads_each_manifest_once_for_the_pass() {
         let fs = CountingFs::new(&[
             ("/app/main.js", ""),
@@ -1022,7 +1032,7 @@ mod tests {
                 .resolve_path_with_conditions(
                     "pkg",
                     Path::new("/app/main.js"),
-                    &Conditions::require()
+                    Conditions::require()
                 )
                 .unwrap(),
             PathBuf::from("/app/node_modules/pkg/index.js")
@@ -1135,15 +1145,16 @@ mod tests {
             ("/app/node_modules/pkg/custom.js", ""),
             ("/app/node_modules/pkg/default.js", ""),
         ]);
-        let conditions = Conditions::require().with_custom(["custom".to_owned()]);
+        let custom = ["custom".to_owned()];
+        let conditions = Conditions::with_custom(false, &custom);
         assert_eq!(
-            resolve_with_conditions("pkg", Path::new("/app/main.js"), &fs, &conditions)
+            resolve_with_conditions("pkg", Path::new("/app/main.js"), &fs, conditions)
                 .unwrap()
                 .path,
             PathBuf::from("/app/node_modules/pkg/custom.js")
         );
         assert_eq!(
-            resolve("pkg", Path::new("/app/main.js"), &fs).unwrap().path,
+            resolve_from(&fs, "pkg", "/app/main.js").unwrap().path,
             PathBuf::from("/app/node_modules/pkg/default.js")
         );
     }
@@ -1159,20 +1170,15 @@ mod tests {
             ("/app/cjs.js", ""),
         ]);
         assert_eq!(
-            resolve_with_conditions("#x", Path::new("/app/main.mjs"), &fs, &Conditions::import())
+            resolve_with_conditions("#x", Path::new("/app/main.mjs"), &fs, Conditions::import())
                 .unwrap()
                 .path,
             PathBuf::from("/app/esm.js")
         );
         assert_eq!(
-            resolve_with_conditions(
-                "#x",
-                Path::new("/app/main.cjs"),
-                &fs,
-                &Conditions::require()
-            )
-            .unwrap()
-            .path,
+            resolve_with_conditions("#x", Path::new("/app/main.cjs"), &fs, Conditions::require())
+                .unwrap()
+                .path,
             PathBuf::from("/app/cjs.js")
         );
     }
@@ -1257,10 +1263,11 @@ mod tests {
             ),
             ("/app/node_modules/pkg/lib/x.js", ""),
         ]);
-        let path = Path::new("/app/node_modules/pkg/lib/x.js");
-        assert!(declares_optional("native-helper", path, &fs));
-        assert!(declares_optional("jiti/sub", path, &fs));
-        assert!(!declares_optional("lodash", path, &fs));
+        let resolver = Resolver::new(&fs);
+        let optional = resolver.optional_dependencies(Path::new("/app/node_modules/pkg/lib/x.js"));
+        assert!(is_optional_dependency("native-helper", &optional));
+        assert!(is_optional_dependency("jiti/sub", &optional));
+        assert!(!is_optional_dependency("lodash", &optional));
     }
 
     #[test]
@@ -1437,16 +1444,14 @@ mod tests {
 
     #[test]
     fn errors_render_paths_through_the_caller() {
-        let unsupported = Error::Unsupported {
-            path: PathBuf::from("/app/addon.node"),
+        let invalid = Error::InvalidPackage {
+            path: PathBuf::from("/app/package.json"),
+            message: "bad json".to_owned(),
         };
+        assert_eq!(invalid.to_string(), "invalid /app/package.json: bad json");
         assert_eq!(
-            unsupported.to_string(),
-            "/app/addon.node: Thinpack cannot load native Node.js addons. Run the app with Node.js if it requires this addon"
-        );
-        assert_eq!(
-            unsupported.message(|path| path.display().to_string().replace('/', "\\")),
-            "\\app\\addon.node: Thinpack cannot load native Node.js addons. Run the app with Node.js if it requires this addon"
+            invalid.message(|path| path.display().to_string().replace('/', "\\")),
+            "invalid \\app\\package.json: bad json"
         );
     }
 
@@ -1460,6 +1465,47 @@ mod tests {
         assert_eq!(
             resolve_from(&fs, "nope", "/app/main.js"),
             Err(Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn top_level_null_exports_falls_back_to_main_while_nested_null_blocks_subpath() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            (
+                "/app/node_modules/null-exports/package.json",
+                r#"{"name": "null-exports", "main": "./entry.js", "exports": null}"#,
+            ),
+            ("/app/node_modules/null-exports/entry.js", ""),
+            ("/app/node_modules/null-exports/sub.js", ""),
+            (
+                "/app/node_modules/blocked/package.json",
+                r#"{"name": "blocked", "exports": {".": "./index.js", "./internal": null}}"#,
+            ),
+            ("/app/node_modules/blocked/index.js", ""),
+            ("/app/node_modules/blocked/internal.js", ""),
+        ]);
+        assert_eq!(
+            resolve_from(&fs, "null-exports", "/app/main.js")
+                .unwrap()
+                .path,
+            PathBuf::from("/app/node_modules/null-exports/entry.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "null-exports/sub", "/app/main.js")
+                .unwrap()
+                .path,
+            PathBuf::from("/app/node_modules/null-exports/sub.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "blocked", "/app/main.js").unwrap().path,
+            PathBuf::from("/app/node_modules/blocked/index.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "blocked/internal", "/app/main.js"),
+            Err(Error::NotExported {
+                subpath: "internal".to_owned()
+            })
         );
     }
 }

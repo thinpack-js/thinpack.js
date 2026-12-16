@@ -1,9 +1,9 @@
-use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
+use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use thinpack_pack::Backend;
 
@@ -19,7 +19,7 @@ pub(crate) struct TemplateMetadata {
 }
 
 impl TemplateMetadata {
-    pub(crate) fn new(binary: &Path, info: &TemplateInfo) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn new(binary: &Path, info: &TemplateInfo) -> Result<Self> {
         let (len, modified) = Self::stamp(binary)?;
         Ok(Self {
             len,
@@ -32,7 +32,7 @@ impl TemplateMetadata {
         })
     }
 
-    fn stamp(binary: &Path) -> Result<(u64, u128), Box<dyn Error>> {
+    fn stamp(binary: &Path) -> Result<(u64, u128)> {
         let metadata = binary.metadata()?;
         let modified = metadata.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
         Ok((metadata.len(), modified))
@@ -54,7 +54,7 @@ impl TemplateMetadata {
         })
     }
 
-    pub(crate) fn write(&self, binary: &Path) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn write(&self, binary: &Path) -> Result<()> {
         let path = binary.with_file_name("meta.json");
         let mut staging = tempfile::NamedTempFile::new_in(
             path.parent()
@@ -69,7 +69,7 @@ impl TemplateMetadata {
 pub(crate) fn inspect_cached(
     binary: &Path,
     expected: Option<&TemplateInfo>,
-) -> Result<TemplateInfo, Box<dyn Error>> {
+) -> Result<TemplateInfo> {
     if let Some(info) = TemplateMetadata::read(binary)
         && expected.is_none_or(|expected| info == *expected)
     {
@@ -110,7 +110,7 @@ pub(crate) struct ResolvedTemplate {
     pub info: TemplateInfo,
 }
 
-pub(crate) fn inspect(binary: &Path) -> Result<TemplateInfo, Box<dyn Error>> {
+pub(crate) fn inspect(binary: &Path) -> Result<TemplateInfo> {
     let info = run(binary, "--template-info")?;
     let mut version = None;
     let mut backend = None;
@@ -124,14 +124,14 @@ pub(crate) fn inspect(binary: &Path) -> Result<TemplateInfo, Box<dyn Error>> {
             "version" => version = Some(value.to_owned()),
             "backend" => {
                 backend = Some(Backend::parse(value).ok_or_else(|| {
-                    format!("{} reports unknown backend `{value}`", binary.display())
+                    anyhow!("{} reports unknown backend `{value}`", binary.display())
                 })?);
             }
             "template-api" => template_api = Some(value),
             "capabilities-hash" => {
                 capabilities_hash = Some(
                     u64::from_str_radix(value.trim_start_matches("0x"), 16)
-                        .map_err(|error| format!("template capabilities-hash: {error}"))?,
+                        .context("template capabilities-hash")?,
                 );
             }
             _ => {}
@@ -139,13 +139,12 @@ pub(crate) fn inspect(binary: &Path) -> Result<TemplateInfo, Box<dyn Error>> {
     }
 
     if template_api != Some(thinpack_pack::TEMPLATE_API) {
-        return Err(format!(
+        bail!(
             "{} reports template API {}; expected {}. Use a runtime from a matching release.",
             binary.display(),
             template_api.unwrap_or("(unreported)"),
             thinpack_pack::TEMPLATE_API,
-        )
-        .into());
+        );
     }
 
     let capabilities = run(binary, "--capabilities")?
@@ -155,26 +154,26 @@ pub(crate) fn inspect(binary: &Path) -> Result<TemplateInfo, Box<dyn Error>> {
         .collect();
 
     Ok(TemplateInfo {
-        version: version.ok_or("template reported no version")?,
-        backend: backend.ok_or("template reported no backend")?,
-        capabilities_hash: capabilities_hash.ok_or("template reported no capabilities hash")?,
+        version: version.ok_or_else(|| anyhow!("template reported no version"))?,
+        backend: backend.ok_or_else(|| anyhow!("template reported no backend"))?,
+        capabilities_hash: capabilities_hash
+            .ok_or_else(|| anyhow!("template reported no capabilities hash"))?,
         capabilities,
     })
 }
 
-fn run(binary: &Path, argument: &str) -> Result<String, Box<dyn Error>> {
+fn run(binary: &Path, argument: &str) -> Result<String> {
     let output = Command::new(binary)
         .arg(argument)
         .output()
-        .map_err(|error| format!("{}: {error}", binary.display()))?;
+        .with_context(|| binary.display().to_string())?;
     if !output.status.success() {
-        return Err(format!(
+        bail!(
             "{} {argument} failed: {}",
             binary.display(),
             String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
+        );
     }
     String::from_utf8(output.stdout)
-        .map_err(|_| format!("{} {argument}: output is not UTF-8", binary.display()).into())
+        .map_err(|_| anyhow!("{} {argument}: output is not UTF-8", binary.display()))
 }

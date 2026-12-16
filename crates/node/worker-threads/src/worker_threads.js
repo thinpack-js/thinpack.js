@@ -18,8 +18,6 @@
       ? undefined
       : transferList.filter((item) => item instanceof ArrayBuffer);
 
-  const ids = (raw) => raw.split("\0").map(Number);
-
   // Packed payload paths are POSIX absolute paths. Win32 `path.resolve` rebases
   // them onto the current drive (`/app/main.js` -> `C:\app\main.js`), a path the
   // virtual fs never holds, so absolute payload paths keep their POSIX root and
@@ -135,16 +133,15 @@
 
   class MessageChannel {
     constructor() {
-      const [a, b] = ids(ops.op_worker_channel());
+      const [a, b] = ops.op_worker_channel();
       this.port1 = new MessagePort(a, b);
       this.port2 = new MessagePort(b, a);
     }
   }
 
   const rawContext = ops.op_worker_context();
-  const isMainThread = rawContext === "";
-  const workerContext = isMainThread ? [0, 0, 0] : ids(rawContext);
-  const [threadId, parentPortId, parentPeerId] = workerContext;
+  const isMainThread = rawContext === null;
+  const [threadId, parentPortId, parentPeerId] = rawContext ?? [0, 0, 0];
   const parentPort = isMainThread ? null : new MessagePort(parentPortId, parentPeerId);
   const workerData = isMainThread
     ? null
@@ -169,7 +166,7 @@
       const data = core.serialize(options.workerData, {
         transferredArrayBuffers: transferBuffers(options.transferList),
       });
-      const [port, parent] = ids(ops.op_worker_channel());
+      const [port, parent] = ops.op_worker_channel();
       this.#parent = parent;
       this.#port = new MessagePort(port, parent);
       this.#id = ops.op_worker_spawn(scriptPath(filename), data, env, parent, port);

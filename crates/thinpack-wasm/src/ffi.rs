@@ -26,100 +26,38 @@ pub(crate) const WASM_EXTERN_GLOBAL: u8 = 1;
 pub(crate) const WASM_EXTERN_TABLE: u8 = 2;
 pub(crate) const WASM_EXTERN_MEMORY: u8 = 3;
 
-#[repr(C)]
-pub(crate) struct RawEngine {
-    _private: [u8; 0],
+macro_rules! opaque_raw_type {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            #[repr(C)]
+            pub(crate) struct $name {
+                _private: [u8; 0],
+            }
+        )+
+    };
 }
 
-#[repr(C)]
-pub(crate) struct RawStore {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawModule {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawInstance {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawFunc {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawMemory {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawGlobal {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawTable {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawTrap {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawRef {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawExtern {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawFuncType {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawValType {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawGlobalType {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawTableType {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawMemoryType {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawExternType {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawImportType {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub(crate) struct RawExportType {
-    _private: [u8; 0],
-}
+opaque_raw_type!(
+    RawEngine,
+    RawStore,
+    RawModule,
+    RawInstance,
+    RawFunc,
+    RawMemory,
+    RawGlobal,
+    RawTable,
+    RawTrap,
+    RawRef,
+    RawExtern,
+    RawFuncType,
+    RawValType,
+    RawGlobalType,
+    RawTableType,
+    RawMemoryType,
+    RawExternType,
+    RawImportType,
+    RawExportType,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -569,27 +507,26 @@ pub(crate) fn take_trap_message(trap: *mut RawTrap) -> String {
     // SAFETY: `trap` is non-null and owned by the caller; WAMR initializes
     // `message` as an owned byte vector.
     unsafe { wasm_trap_message(trap, ptr::from_mut(&mut message)) };
-    let bytes = if message.data.is_null() || message.num_elems == 0 {
-        Vec::new()
+    let text = if message.data.is_null() || message.num_elems == 0 {
+        "WebAssembly trap".to_owned()
     } else {
-        // SAFETY: WAMR initialized `message.data` with `message.num_elems` bytes.
-        unsafe { slice::from_raw_parts(message.data.cast::<u8>(), message.num_elems) }.to_vec()
+        // SAFETY: WAMR initialized `message.data` with `message.num_elems` bytes
+        // that remain valid until `wasm_byte_vec_delete` below.
+        let bytes = unsafe { slice::from_raw_parts(message.data.cast::<u8>(), message.num_elems) };
+        let decoded = String::from_utf8_lossy(bytes);
+        let trimmed = decoded.trim_end_matches('\0');
+        let stripped = trimmed.strip_prefix("Exception: ").unwrap_or(trimmed);
+        if stripped.is_empty() {
+            "WebAssembly trap".to_owned()
+        } else {
+            stripped.to_owned()
+        }
     };
     // SAFETY: `message` was initialized by `wasm_trap_message`.
     unsafe { wasm_byte_vec_delete(ptr::from_mut(&mut message)) };
     // SAFETY: `trap` is owned by the caller and non-null.
     unsafe { wasm_trap_delete(trap) };
-    let mut text = String::from_utf8_lossy(&bytes)
-        .trim_end_matches('\0')
-        .to_owned();
-    if text.starts_with("Exception: ") {
-        text.drain(.."Exception: ".len());
-    }
-    if text.is_empty() {
-        "WebAssembly trap".to_owned()
-    } else {
-        text
-    }
+    text
 }
 
 pub(crate) fn new_trap(store: *mut RawStore, message: &str) -> *mut RawTrap {

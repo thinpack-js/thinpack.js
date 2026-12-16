@@ -1,0 +1,493 @@
+//! `dist`: build the artifacts users download, verify them end to end, and archive them.
+//!
+//! Stage the CLI together with its link kit. Pack and run
+//! `examples/hello.js` through the staged CLI with an empty cache before archiving. Archive
+//! entries use sorted paths and fixed timestamps, ownership and permissions.
+//!
+//! Each archive gets a `thinpack-<stem>.release.toml` fragment with one `[[asset]]` table: the
+//! archive name, backend, target and, for a glibc Linux target, the oldest glibc the distribution needs.
+//! The fragments are the release manifest once concatenated, and `scripts/install.sh` reads it
+//! instead of taking the archive layout and the glibc floor apart a second time.
+
+mod elf;
+#[cfg(test)]
+mod tests;
+
+use std::env;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use clap::Args as ClapArgs;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use thinpack_link::Platform;
+use thinpack_pack::Backend;
+use walkdir::WalkDir;
+
+use crate::build::{self, profile};
+
+const CLI: &str = "thinpack";
+const KIT_DIR: &str = "link-kit";
+
+/// Entries staged beside the kit, sorted by archive name.
+const STAGED: [(&str, bool); 3] = [("LICENSE", false), ("README.md", false), (CLI, true)];
+
+/// The app the staged CLI has to pack and run before the archive is written.
+const PROBE: &str = "examples/hello.js";
+
+/// Output of `examples/hello.js`: a synchronous log and a microtask. Both have to appear, so a
+/// runtime that starts but never drains the microtask queue fails the release.
+const PROBE_EXPECTED: [&str; 2] = ["answer: 42", "microtask completed"];
+
+#[derive(Debug, ClapArgs)]
+pub(crate) struct Args {
+    /// JavaScript runtime backend.
+    #[arg(
+        long,
+        default_value = "quickjs",
+        value_name = "quickjs",
+        value_parser = parse_backend
+    )]
+    backend: Backend,
+
+    /// Rust target triple to build (defaults to the host triple).
+    #[arg(long, value_name = "triple")]
+    target: Option<String>,
+
+    /// Output directory for staging, archives, and release metadata.
+    #[arg(long, value_name = "dir")]
+    out: Option<PathBuf>,
+}
+
+struct Config {
+    backend: Backend,
+    target: String,
+    out: PathBuf,
+}
+
+impl Config {
+    fn from_args(args: &Args) -> Result<Self> {
+        let out = std::path::absolute(
+            args.out
+                .clone()
+                .unwrap_or_else(|| crate::repo_root().join("dist")),
+        )?;
+        let target = match &args.target {
+            Some(target) => target.clone(),
+            None => build::host_triple()?,
+        };
+        Ok(Self {
+            backend: args.backend,
+            target,
+            out,
+        })
+    }
+
+    /// The same name for the staging directory, archive stem and archive contents.
+    fn stem(&self) -> String {
+        let suffix = self.backend.archive_suffix();
+        // Older versions of the Pack action construct the Windows asset name directly.
+        let asset_target = match self.target.as_str() {
+            "x86_64-pc-windows-gnullvm" => "x86_64-pc-windows-msvc",
+            target => target,
+        };
+        format!(
+            "thinpack-{}{suffix}-{asset_target}",
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+
+    fn exe_suffix(&self) -> &'static str {
+        if self.target.contains("windows") {
+            ".exe"
+        } else {
+            ""
+        }
+    }
+
+    /// A staged file. Programs take the target's executable suffix; documentation keeps its name.
+    fn file_name(&self, name: &str, binary: bool) -> String {
+        if binary {
+            format!("{name}{}", self.exe_suffix())
+        } else {
+            name.to_owned()
+        }
+    }
+}
+
+fn parse_backend(value: &str) -> Result<Backend, String> {
+    Backend::parse(value).ok_or_else(|| format!("unknown backend `{value}`; expected quickjs"))
+}
+
+pub(crate) fn run(args: &Args) -> Result<()> {
+    let config = Config::from_args(args)?;
+    dist(&config)
+}
+
+fn dist(config: &Config) -> Result<()> {
+    let target = thinpack_link::Target::parse(&config.target)
+        .filter(|target| target.supports(config.backend))
+        .ok_or_else(|| {
+            anyhow!(
+                "unsupported release target {}/{}",
+                config.target,
+                config.backend
+            )
+        })?;
+    let stage = config.out.join(config.stem());
+    let mut kit_builder = kit_builder(config, target.platform, &stage)?;
+
+    println!("staging {}", stage.display());
+    if target.platform != Platform::GnuPe {
+        let built = build_cli(config)?;
+        stage_files(config, &stage, &built)?;
+    }
+    build::run_status(&mut kit_builder, "building the release link kit")?;
+    let glibc = elf::glibc_floor(config, &stage)?;
+    let windows_seed_size = if target.platform == Platform::GnuPe {
+        let seed = stage.join("thinpack-rt.exe");
+        let size = fs::metadata(&seed)
+            .and_then(|metadata| {
+                fs::remove_file(&seed)?;
+                Ok(metadata.len())
+            })
+            .with_context(|| seed.display().to_string())?;
+        Some(size)
+    } else {
+        verify(config, &stage)?;
+        None
+    };
+    let archive = archive(config, &stage)?;
+    let release = release_metadata(config, &archive.path, glibc)?;
+
+    println!(
+        "\n{}  {} bytes ({} MiB), sha256 {}",
+        archive.path.display(),
+        archive.bytes,
+        archive.bytes / 1_048_576,
+        archive.sha256
+    );
+    println!("metadata {}", release.display());
+    if let Some(seed_size) = windows_seed_size {
+        build::run_status(
+            Command::new("python.exe")
+                .args(["-B", "-u"])
+                .arg(crate::repo_root().join("scripts/link-kit/verify-release.py"))
+                .arg(archive.path)
+                .arg("--windows-seed-size")
+                .arg(seed_size.to_string()),
+            "verifying the Windows release archive",
+        )?;
+    }
+    Ok(())
+}
+
+fn kit_builder(config: &Config, platform: Platform, stage: &Path) -> Result<Command> {
+    let xtask = env::current_exe().context("locate xtask")?;
+    let scripts = crate::repo_root().join("scripts/link-kit");
+    let command = match platform {
+        Platform::Gnu | Platform::Musl => {
+            let mut command = Command::new("bash");
+            command
+                .arg(scripts.join("build.sh"))
+                .env("THINPACK_KIT_XTASK", &xtask)
+                .arg(stage)
+                .args([&config.target, config.backend.name()]);
+            command
+        }
+        Platform::Darwin => {
+            let mut command = Command::new("python3");
+            command
+                .arg(scripts.join("native.py"))
+                .arg(stage)
+                .args([&config.target, config.backend.name()])
+                .arg(xtask);
+            command
+        }
+        Platform::GnuPe if cfg!(all(target_os = "windows", target_abi = "llvm")) => {
+            let mut command = Command::new("python.exe");
+            command
+                .args(["-B", "-u"])
+                .arg(scripts.join("probe-windows-gnullvm.py"))
+                .arg("build")
+                .arg(stage)
+                .arg(xtask);
+            command
+        }
+        Platform::GnuPe => {
+            bail!("build the Windows x64 release with scripts/link-kit/dist-windows.ps1");
+        }
+    };
+    Ok(command)
+}
+
+fn build_cli(config: &Config) -> Result<PathBuf> {
+    let target_dir = build::target_root().join("dist");
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let mut command = Command::new(cargo);
+    command.current_dir(crate::repo_root()).args([
+        "build",
+        "--release",
+        "--locked",
+        "--package",
+        "thinpack-cli",
+    ]);
+    command.arg("--target-dir").arg(&target_dir);
+    command.args(["--target", &config.target]);
+    let release_flags = profile::rust_flags_for_target(&config.target);
+    command.env(
+        "RUSTFLAGS",
+        profile::append(env::var("RUSTFLAGS").ok(), &release_flags),
+    );
+    command.env(
+        "CFLAGS",
+        profile::append(env::var("CFLAGS").ok(), profile::C_FLAGS),
+    );
+    command.env(
+        "CXXFLAGS",
+        profile::append(env::var("CXXFLAGS").ok(), profile::C_FLAGS),
+    );
+    if config.target == "x86_64-unknown-linux-gnu"
+        && env::var_os("CFLAGS_x86_64_unknown_linux_gnu").is_none()
+    {
+        // CFLAGS already supplies -Os. Suppress the Cargo config default for this build.
+        command.env("CFLAGS_x86_64_unknown_linux_gnu", "");
+    }
+
+    build::run_status(&mut command, "cargo build")?;
+    Ok(target_dir.join(&config.target).join("release"))
+}
+
+fn stage_files(config: &Config, stage: &Path, built: &Path) -> Result<()> {
+    if stage.exists() {
+        fs::remove_dir_all(stage).with_context(|| stage.display().to_string())?;
+    }
+    fs::create_dir_all(stage).with_context(|| stage.display().to_string())?;
+
+    for (name, binary) in STAGED {
+        let file = config.file_name(name, binary);
+        let source = if binary {
+            built.join(&file)
+        } else {
+            crate::repo_root().join(&file)
+        };
+        let destination = stage.join(&file);
+        fs::copy(&source, &destination).with_context(|| source.display().to_string())?;
+        if binary && config.target.ends_with("-apple-darwin") {
+            build::run_output(
+                Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(&destination),
+                "/usr/bin/codesign",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Pack from the same staged layout that consumers unpack, with an empty cache.
+fn verify(config: &Config, stage: &Path) -> Result<()> {
+    let scratch = build::target_root().join("dist/probe");
+    let cache = scratch.join("cache");
+    if cache.exists() {
+        fs::remove_dir_all(&cache).with_context(|| cache.display().to_string())?;
+    }
+    fs::create_dir_all(&cache).with_context(|| cache.display().to_string())?;
+
+    let artifact = scratch.join(config.file_name("hello", true));
+    let cli = stage.join(config.file_name(CLI, true));
+    build::run_output(
+        Command::new(&cli)
+            .current_dir(crate::repo_root())
+            .env("THINPACK_CACHE", &cache)
+            .args(["pack", PROBE, "-o"])
+            .arg(&artifact),
+        &cli.display().to_string(),
+    )?;
+
+    let caches_runtime_on_pack = !config.target.ends_with("-apple-darwin");
+    if cache.join("link-kits").is_dir() != caches_runtime_on_pack {
+        bail!("the staged CLI did not follow the expected runtime cache policy");
+    }
+    let stdout = build::run_output(
+        &mut Command::new(&artifact),
+        &artifact.display().to_string(),
+    )?;
+    for expected in PROBE_EXPECTED {
+        if !stdout.contains(expected) {
+            bail!(
+                "{} did not print `{expected}`:\n{stdout}",
+                artifact.display()
+            );
+        }
+    }
+    println!("verified: the staged CLI packs and runs {PROBE}");
+    Ok(())
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            written: 0,
+        }
+    }
+
+    fn finish(self) -> (u64, String) {
+        (self.written, build::format_sha256(&self.hasher.finalize()))
+    }
+}
+
+impl<W: io::Write> io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        self.hasher.update(&buf[..count]);
+        self.written += count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct Archive {
+    path: PathBuf,
+    bytes: u64,
+    sha256: String,
+}
+
+fn archive(config: &Config, stage: &Path) -> Result<Archive> {
+    let stem = config.stem();
+    let path = config.out.join(format!("{stem}.tar.gz"));
+    fs::create_dir_all(&config.out).with_context(|| config.out.display().to_string())?;
+
+    let file = File::create(&path).with_context(|| path.display().to_string())?;
+    let encoder = GzEncoder::new(HashingWriter::new(file), Compression::best());
+    let mut tar = tar::Builder::new(encoder);
+
+    for (name, binary) in STAGED {
+        let file = PathBuf::from(config.file_name(name, binary));
+        append_file(&mut tar, stage, &stem, &file, binary)?;
+    }
+    for file in kit_files(stage)? {
+        let executable = file.starts_with(Path::new(KIT_DIR).join("bin"));
+        append_file(&mut tar, stage, &stem, &file, executable)?;
+    }
+    let hashing = tar
+        .into_inner()
+        .and_then(GzEncoder::finish)
+        .with_context(|| path.display().to_string())?;
+    let (bytes, sha256) = hashing.finish();
+
+    let sums = config.out.join(format!("{stem}.tar.gz.sha256"));
+    fs::write(&sums, format!("{sha256}  {stem}.tar.gz\n"))
+        .with_context(|| sums.display().to_string())?;
+    Ok(Archive {
+        path,
+        bytes,
+        sha256,
+    })
+}
+
+pub(super) fn kit_files(stage: &Path) -> Result<Vec<PathBuf>> {
+    let kit_root = stage.join(KIT_DIR);
+    let mut files = Vec::new();
+    for entry in WalkDir::new(&kit_root) {
+        let entry = entry.with_context(|| kit_root.display().to_string())?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(stage)
+            .expect("kit entry is inside stage")
+            .to_path_buf();
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            continue;
+        }
+        if kind.is_file() {
+            files.push(relative);
+        } else {
+            bail!("unexpected kit entry {}", relative.display());
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+fn append_file<W: io::Write>(
+    tar: &mut tar::Builder<W>,
+    stage: &Path,
+    stem: &str,
+    file: &Path,
+    executable: bool,
+) -> Result<()> {
+    let path = stage.join(file);
+    let input = File::open(&path).with_context(|| path.display().to_string())?;
+    let size = input
+        .metadata()
+        .with_context(|| path.display().to_string())?
+        .len();
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(size);
+    header.set_mode(if executable { 0o755 } else { 0o644 });
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_cksum();
+    tar.append_data(&mut header, Path::new(stem).join(file), input)
+        .with_context(|| path.display().to_string())
+}
+
+/// One `[[asset]]` table, the unit the release job concatenates into the release manifest.
+#[derive(Serialize)]
+struct Release {
+    asset: [Asset; 1],
+}
+
+/// What the installer would otherwise have to re-derive: the archive's name and backend, the
+/// target it was built for, and the glibc floor only the builder can measure.
+#[derive(Serialize)]
+struct Asset {
+    archive: String,
+    backend: &'static str,
+    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_glibc: Option<String>,
+}
+
+fn release_metadata(config: &Config, archive: &Path, min_glibc: Option<String>) -> Result<PathBuf> {
+    let name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("{}: the archive name is not UTF-8", archive.display()))?
+        .to_owned();
+    let body = toml::to_string(&Release {
+        asset: [Asset {
+            archive: name,
+            backend: config.backend.name(),
+            target: config.target.clone(),
+            min_glibc,
+        }],
+    })
+    .context("cannot encode the release metadata")?;
+
+    let path = config.out.join(format!("{}.release.toml", config.stem()));
+    fs::write(&path, body).with_context(|| path.display().to_string())?;
+    Ok(path)
+}

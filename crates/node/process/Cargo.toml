@@ -6,9 +6,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+thinpack-core.workspace = true
 thinpack-engine.workspace = true
 thinpack-js.workspace = true
 thinpack-ops.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

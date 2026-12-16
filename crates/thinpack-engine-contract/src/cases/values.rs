@@ -167,7 +167,7 @@ pub(crate) async fn value_round_trips_and_error_mapping<B: EngineBackend>(
     let failure = engine.invoke("fail_sync", Vec::new())?;
     ensure_eq!(
         failure,
-        OpOutcome::Value(OpValue::Error(OpError::named("TypeError", "bad sync"))),
+        OpOutcome::Value(OpValue::error(OpError::named("TypeError", "bad sync"))),
         "host op error"
     );
     structured_value_round_trips(&mut engine)?;

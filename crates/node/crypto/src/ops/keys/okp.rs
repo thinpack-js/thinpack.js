@@ -15,8 +15,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::invalid_key;
 
-const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
-const X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
+pub(super) const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+pub(super) const X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
 
 pub(super) fn generate_ed25519() -> SigningKey {
     SigningKey::generate(&mut UnwrapErr(SysRng))
@@ -34,26 +34,18 @@ pub(super) fn ed25519_public_der(key: &VerifyingKey) -> Result<Vec<u8>, JsErrorB
     rfc8410_public(ED25519, key.as_bytes())
 }
 
-pub(super) fn ed25519_parse_private(der: &[u8]) -> Result<Option<SigningKey>, JsErrorBox> {
-    let Some(seed) = rfc8410_private_bytes(der, ED25519)? else {
-        return Ok(None);
-    };
-    let seed: [u8; 32] = seed
-        .try_into()
-        .map_err(|_| invalid_key("Ed25519 private key has the wrong length"))?;
-    Ok(Some(SigningKey::from_bytes(&seed)))
+pub(super) fn ed25519_parse_private_info(
+    info: &pkcs8::PrivateKeyInfoRef<'_>,
+) -> Result<SigningKey, JsErrorBox> {
+    let seed = rfc8410_private_32(info, "Ed25519")?;
+    Ok(SigningKey::from_bytes(&seed))
 }
 
-pub(super) fn ed25519_parse_public(der: &[u8]) -> Result<Option<VerifyingKey>, JsErrorBox> {
-    let Some(bytes) = rfc8410_public_bytes(der, ED25519) else {
-        return Ok(None);
-    };
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| invalid_key("Ed25519 public key has the wrong length"))?;
-    VerifyingKey::from_bytes(&bytes)
-        .map(Some)
-        .map_err(invalid_key)
+pub(super) fn ed25519_parse_public_info(
+    info: &spki::SubjectPublicKeyInfoRef<'_>,
+) -> Result<VerifyingKey, JsErrorBox> {
+    let bytes = rfc8410_public_32(info, "Ed25519")?;
+    VerifyingKey::from_bytes(&bytes).map_err(invalid_key)
 }
 
 pub(super) fn x25519_private_der(key: &StaticSecret) -> Result<Vec<u8>, JsErrorBox> {
@@ -64,24 +56,18 @@ pub(super) fn x25519_public_der(key: &PublicKey) -> Result<Vec<u8>, JsErrorBox> 
     rfc8410_public(X25519, key.as_bytes())
 }
 
-pub(super) fn x25519_parse_private(der: &[u8]) -> Result<Option<StaticSecret>, JsErrorBox> {
-    let Some(bytes) = rfc8410_private_bytes(der, X25519)? else {
-        return Ok(None);
-    };
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| invalid_key("X25519 private key has the wrong length"))?;
-    Ok(Some(StaticSecret::from(bytes)))
+pub(super) fn x25519_parse_private_info(
+    info: &pkcs8::PrivateKeyInfoRef<'_>,
+) -> Result<StaticSecret, JsErrorBox> {
+    let bytes = rfc8410_private_32(info, "X25519")?;
+    Ok(StaticSecret::from(bytes))
 }
 
-pub(super) fn x25519_parse_public(der: &[u8]) -> Result<Option<PublicKey>, JsErrorBox> {
-    let Some(bytes) = rfc8410_public_bytes(der, X25519) else {
-        return Ok(None);
-    };
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| invalid_key("X25519 public key has the wrong length"))?;
-    Ok(Some(PublicKey::from(bytes)))
+pub(super) fn x25519_parse_public_info(
+    info: &spki::SubjectPublicKeyInfoRef<'_>,
+) -> Result<PublicKey, JsErrorBox> {
+    let bytes = rfc8410_public_32(info, "X25519")?;
+    Ok(PublicKey::from(bytes))
 }
 
 fn rfc8410_private(oid: ObjectIdentifier, raw: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
@@ -110,21 +96,26 @@ fn rfc8410_public(oid: ObjectIdentifier, raw: &[u8]) -> Result<Vec<u8>, JsErrorB
     info.to_der().map_err(invalid_key)
 }
 
-fn rfc8410_private_bytes(der: &[u8], oid: ObjectIdentifier) -> Result<Option<Vec<u8>>, JsErrorBox> {
-    let Ok(info) = pkcs8::PrivateKeyInfoRef::try_from(der) else {
-        return Ok(None);
-    };
-    if info.algorithm.oid != oid || info.algorithm.parameters.is_some() {
-        return Ok(None);
+fn rfc8410_private_32(
+    info: &pkcs8::PrivateKeyInfoRef<'_>,
+    name: &str,
+) -> Result<[u8; 32], JsErrorBox> {
+    if info.algorithm.parameters.is_some() {
+        return Err(invalid_key("unsupported private key"));
     }
     let inner = <&OctetStringRef>::from_der(info.private_key.as_bytes()).map_err(invalid_key)?;
-    Ok(Some(inner.as_bytes().to_vec()))
+    inner
+        .as_bytes()
+        .try_into()
+        .map_err(|_| invalid_key(format!("{name} private key has the wrong length")))
 }
 
-fn rfc8410_public_bytes(der: &[u8], oid: ObjectIdentifier) -> Option<Vec<u8>> {
-    let info = spki::SubjectPublicKeyInfoRef::try_from(der).ok()?;
-    if info.algorithm.oid != oid {
-        return None;
-    }
-    Some(info.subject_public_key.raw_bytes().to_vec())
+fn rfc8410_public_32(
+    info: &spki::SubjectPublicKeyInfoRef<'_>,
+    name: &str,
+) -> Result<[u8; 32], JsErrorBox> {
+    info.subject_public_key
+        .raw_bytes()
+        .try_into()
+        .map_err(|_| invalid_key(format!("{name} public key has the wrong length")))
 }

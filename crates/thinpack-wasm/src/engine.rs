@@ -1,5 +1,6 @@
 //! Runtime engine and store ownership.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
@@ -7,7 +8,7 @@ use std::rc::Rc;
 
 use crate::error::Error;
 use crate::ffi::{self, RawEngine, RawStore, RawTrap, RawVec};
-use crate::function::{self, Function};
+use crate::function::{self, Function, HostFnEnv};
 use crate::global::{self, Global};
 use crate::imports::{self, Extern, Imports};
 use crate::instance::Instance;
@@ -31,12 +32,22 @@ impl Drop for EngineInner {
 
 pub(crate) struct StoreInner {
     raw: *mut RawStore,
+    // Anchors every `HostFnEnv` created in this store so any `Function`,
+    // `FuncRef`, `Table`, or `Instance` holding `Rc<StoreInner>` keeps the
+    // callback environment alive for the full lifetime of the WAMR store.
+    // `StoreInner::drop` deletes `self.raw` before Rust drops struct fields,
+    // so `host_envs` is released strictly after `wasm_store_delete`.
+    host_envs: RefCell<Vec<Rc<HostFnEnv>>>,
     _engine: Rc<EngineInner>,
 }
 
 impl StoreInner {
     pub(crate) const fn raw(&self) -> *mut RawStore {
         self.raw
+    }
+
+    pub(crate) fn retain_host_env(&self, env: Rc<HostFnEnv>) {
+        self.host_envs.borrow_mut().push(env);
     }
 }
 
@@ -111,6 +122,7 @@ impl WasmEngine {
         Ok(WasmStore {
             inner: Rc::new(StoreInner {
                 raw,
+                host_envs: RefCell::new(Vec::new()),
                 _engine: Rc::clone(&self.inner),
             }),
         })
@@ -212,17 +224,17 @@ impl WasmStore {
 
         let mut raw_imports = Vec::with_capacity(module.imports().len());
         for import in module.imports() {
-            let entry =
+            let value =
                 imports
                     .find(&import.module, &import.name)
                     .ok_or_else(|| Error::ImportMissing {
                         module: import.module.clone(),
                         name: import.name.clone(),
                     })?;
-            if entry.value.kind() != import.ty.kind() {
+            if value.kind() != import.ty.kind() {
                 return Err(imports::import_type_mismatch(&import.module, &import.name));
             }
-            match (&import.ty, &entry.value) {
+            match (&import.ty, value) {
                 (crate::types::ExternType::Func(expected), Extern::Func(function)) => {
                     if function.ty() != expected {
                         return Err(imports::import_type_mismatch(&import.module, &import.name));

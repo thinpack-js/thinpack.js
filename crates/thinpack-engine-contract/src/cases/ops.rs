@@ -161,7 +161,7 @@ struct TokenKeys {
 }
 
 fn error(message: &str) -> OpValue {
-    OpValue::Error(OpError::new(message))
+    OpValue::error(OpError::new(message))
 }
 
 fn state_increment(state: &mut OpState, args: &[OpValue]) -> OpValue {
@@ -172,7 +172,7 @@ fn state_increment(state: &mut OpState, args: &[OpValue]) -> OpValue {
         return error("counter resource is missing");
     };
     let [OpValue::Number(delta)] = args else {
-        return OpValue::Error(OpError::named("TypeError", "increment expects one number"));
+        return OpValue::error(OpError::named("TypeError", "increment expects one number"));
     };
     counter.0 += delta;
     OpValue::Number(counter.0)
@@ -199,7 +199,7 @@ fn token(
     };
     let Some(TokenResource(value)) = state.take_resource::<TokenResource>(pick(&keys)) else {
         return Box::pin(
-            async move { OpValue::Error(OpError::new(format!("{kind} token missing"))) },
+            async move { OpValue::error(OpError::new(format!("{kind} token missing"))) },
         );
     };
     Box::pin(async move {

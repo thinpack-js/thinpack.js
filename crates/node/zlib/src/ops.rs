@@ -1,14 +1,13 @@
 use std::io::{Read, Write};
 
+use brotli::BrotliDecompress;
+use brotli::enc::backward_references::BrotliEncoderMode;
+use brotli::enc::{BrotliCompress, BrotliEncoderParams};
 use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use thinpack_ops::{JsErrorBox, OpDecl, op2};
-
-use brotli::BrotliDecompress;
-use brotli::enc::backward_references::BrotliEncoderMode;
-use brotli::enc::{BrotliCompress, BrotliEncoderParams};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_zlib_transform(),
@@ -16,21 +15,15 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_zlib_crc32(),
 ];
 
-#[op2(fast)]
+#[op2]
 fn op_zlib_crc32(#[buffer] data: &[u8], value: u32) -> u32 {
-    let mut crc = flate2::Crc::new();
-    if value != 0 {
-        // Crc starts at zero. Invert four zero-byte updates to find a prefix
-        // whose checksum is the requested starting value.
-        let mut state = !value;
-        for _ in 0..32 {
-            let bit = state >> 31;
-            state = ((state ^ (0xedb8_8320 * bit)) << 1) | bit;
-        }
-        crc.update(&(!state).to_le_bytes());
-    }
-    crc.update(data);
-    crc.sum()
+    crc32(data, value)
+}
+
+fn crc32(data: &[u8], value: u32) -> u32 {
+    let mut hasher = crc32fast::Hasher::new_with_initial(value);
+    hasher.update(data);
+    hasher.finalize()
 }
 
 #[op2]
@@ -41,11 +34,11 @@ fn op_zlib_transform(
     #[smi] level: i32,
     #[smi] window: i32,
     #[smi] mode: i32,
-) -> Result<Box<[u8]>, JsErrorBox> {
+) -> Result<Vec<u8>, JsErrorBox> {
     transform(format, data, level, window, mode)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 async fn op_zlib_transform_async(
     #[string] format: String,
@@ -53,7 +46,7 @@ async fn op_zlib_transform_async(
     #[smi] level: i32,
     #[smi] window: i32,
     #[smi] mode: i32,
-) -> Result<Box<[u8]>, JsErrorBox> {
+) -> Result<Vec<u8>, JsErrorBox> {
     blocking(move || transform(&format, &data, level, window, mode)).await
 }
 
@@ -71,7 +64,7 @@ fn transform(
     level: i32,
     window: i32,
     mode: i32,
-) -> Result<Box<[u8]>, JsErrorBox> {
+) -> Result<Vec<u8>, JsErrorBox> {
     match format {
         "brotli" => brotli_compress(data, level, window, mode),
         "unbrotli" => brotli_decompress(data),
@@ -92,12 +85,8 @@ fn transform(
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "used as a direct `map_err` handler, which requires an owned error"
-)]
 fn zlib_error(error: std::io::Error) -> JsErrorBox {
-    JsErrorBox::new("Error", format!("ERR_ZLIB\0{error}"))
+    JsErrorBox::coded("ERR_ZLIB", error)
 }
 
 fn read_gzip(mut input: &[u8], output: &mut Vec<u8>) -> std::io::Result<()> {
@@ -112,40 +101,40 @@ fn read_gzip(mut input: &[u8], output: &mut Vec<u8>) -> std::io::Result<()> {
     }
 }
 
-fn compress(format: &str, data: &[u8], level: i32) -> Result<Box<[u8]>, JsErrorBox> {
+fn compress(format: &str, data: &[u8], level: i32) -> Result<Vec<u8>, JsErrorBox> {
     let level = u32::try_from(level).map_or(6, |level| level.min(9));
     let compression = Compression::new(level);
-    let mut output = Vec::new();
-    let result = match format {
-        "gzip" => GzEncoder::new(&mut output, compression).write_all(data),
-        "deflate" => ZlibEncoder::new(&mut output, compression).write_all(data),
-        "deflate-raw" => DeflateEncoder::new(&mut output, compression).write_all(data),
-        other => {
-            return Err(JsErrorBox::new(
-                "Error",
-                format!("ERR_ZLIB_UNKNOWN_FORMAT\0{other}"),
-            ));
+    let output = Vec::with_capacity((data.len() / 2).max(64));
+    match format {
+        "gzip" => {
+            let mut encoder = GzEncoder::new(output, compression);
+            encoder.write_all(data).map_err(zlib_error)?;
+            encoder.finish().map_err(zlib_error)
         }
-    };
-    result.map_err(zlib_error)?;
-    Ok(output.into_boxed_slice())
+        "deflate" => {
+            let mut encoder = ZlibEncoder::new(output, compression);
+            encoder.write_all(data).map_err(zlib_error)?;
+            encoder.finish().map_err(zlib_error)
+        }
+        "deflate-raw" => {
+            let mut encoder = DeflateEncoder::new(output, compression);
+            encoder.write_all(data).map_err(zlib_error)?;
+            encoder.finish().map_err(zlib_error)
+        }
+        other => Err(JsErrorBox::coded("ERR_ZLIB_UNKNOWN_FORMAT", other)),
+    }
 }
 
-fn decompress(format: &str, data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
-    let mut output = Vec::new();
+fn decompress(format: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let mut output = Vec::with_capacity(data.len());
     let result = match format {
         "gzip" => read_gzip(data, &mut output),
         "deflate" => ZlibDecoder::new(data).read_to_end(&mut output).map(drop),
         "deflate-raw" => DeflateDecoder::new(data).read_to_end(&mut output).map(drop),
-        other => {
-            return Err(JsErrorBox::new(
-                "Error",
-                format!("ERR_ZLIB_UNKNOWN_FORMAT\0{other}"),
-            ));
-        }
+        other => return Err(JsErrorBox::coded("ERR_ZLIB_UNKNOWN_FORMAT", other)),
     };
     result.map_err(zlib_error)?;
-    Ok(output.into_boxed_slice())
+    Ok(output)
 }
 
 fn brotli_compress(
@@ -153,7 +142,7 @@ fn brotli_compress(
     quality: i32,
     lgwin: i32,
     mode: i32,
-) -> Result<Box<[u8]>, JsErrorBox> {
+) -> Result<Vec<u8>, JsErrorBox> {
     let params = BrotliEncoderParams {
         quality: quality.clamp(0, 11),
         lgwin: lgwin.clamp(10, 24),
@@ -164,25 +153,53 @@ fn brotli_compress(
         },
         ..Default::default()
     };
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity((data.len() / 2).max(64));
     BrotliCompress(&mut &data[..], &mut output, &params).map_err(zlib_error)?;
-    Ok(output.into_boxed_slice())
+    Ok(output)
 }
 
-fn brotli_decompress(data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
-    let mut output = Vec::new();
+fn brotli_decompress(data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let mut output = Vec::with_capacity(data.len());
     BrotliDecompress(&mut &data[..], &mut output).map_err(zlib_error)?;
-    Ok(output.into_boxed_slice())
+    Ok(output)
 }
 
-fn zstd_compress(data: &[u8], level: i32) -> Result<Box<[u8]>, JsErrorBox> {
-    zstd::stream::encode_all(data, level)
-        .map(Vec::into_boxed_slice)
-        .map_err(zlib_error)
+fn zstd_compress(data: &[u8], level: i32) -> Result<Vec<u8>, JsErrorBox> {
+    zstd::stream::encode_all(data, level).map_err(zlib_error)
 }
 
-fn zstd_decompress(data: &[u8]) -> Result<Box<[u8]>, JsErrorBox> {
-    zstd::stream::decode_all(data)
-        .map(Vec::into_boxed_slice)
-        .map_err(zlib_error)
+fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    zstd::stream::decode_all(data).map_err(zlib_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{crc32, transform};
+
+    #[test]
+    fn crc32_matches_node_semantics_and_chaining() {
+        assert_eq!(crc32(b"", 0), 0);
+        assert_eq!(crc32(b"", 0x1234_5678), 0x1234_5678);
+        assert_eq!(crc32(b"hello", 0), 0x3610_a686);
+
+        let first = crc32(b"hello", 0);
+        let chained = crc32(b" world", first);
+        assert_eq!(chained, crc32(b"hello world", 0));
+    }
+
+    #[test]
+    fn roundtrip_compression_formats() {
+        let payload = b"the quick brown fox jumps over the lazy dog ".repeat(16);
+        for (compress_fmt, decompress_fmt) in [
+            ("gzip", "ungzip"),
+            ("deflate", "inflate"),
+            ("deflate-raw", "inflate-raw"),
+            ("brotli", "unbrotli"),
+            ("zstd", "unzstd"),
+        ] {
+            let compressed = transform(compress_fmt, &payload, 6, 22, 0).expect("compress");
+            let restored = transform(decompress_fmt, &compressed, 0, 0, 0).expect("decompress");
+            assert_eq!(restored, payload, "mismatch for {compress_fmt}");
+        }
+    }
 }

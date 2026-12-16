@@ -1,8 +1,8 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use thinpack_pack::{Error, Pack};
 
 #[derive(Clone, Debug)]
@@ -11,7 +11,7 @@ pub struct Assets(Option<Arc<PackedAssets>>);
 #[derive(Debug)]
 struct PackedAssets {
     pack: Arc<Pack>,
-    entries: HashMap<String, Range<usize>>,
+    entries: FxHashMap<String, Range<usize>>,
 }
 
 impl Assets {
@@ -24,12 +24,16 @@ impl Assets {
     ///
     /// Returns an error when an asset record points outside the payload blob.
     pub fn from_pack(pack: Arc<Pack>) -> Result<Self, Error> {
-        let mut entries = HashMap::with_capacity(pack.manifest.assets.len());
+        let mut entries =
+            FxHashMap::with_capacity_and_hasher(pack.manifest.assets.len(), FxBuildHasher);
         for record in &pack.manifest.assets {
-            let range = usize::try_from(record.offset).ok().and_then(|start| {
-                let end = start.checked_add(record.length as usize)?;
-                (end <= pack.blob_len()).then_some(start..end)
-            });
+            let range = usize::try_from(record.offset)
+                .ok()
+                .zip(usize::try_from(record.length).ok())
+                .and_then(|(start, length)| {
+                    let end = start.checked_add(length)?;
+                    (end <= pack.blob_len()).then_some(start..end)
+                });
             let range = range.ok_or_else(|| {
                 Error::Invalid(format!("{}: missing from the payload blob", record.key))
             })?;

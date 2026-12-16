@@ -1,11 +1,11 @@
-use std::borrow::Cow;
-use std::error::Error;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Instant;
 
+use anyhow::{Context as _, Result, anyhow, bail};
+use rayon::prelude::*;
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
 use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest};
@@ -15,6 +15,13 @@ use crate::link_kit::Selection;
 use crate::options::{AssetInput, CompressionLevel, Options};
 use crate::templates::{ResolvedTemplate, TemplateInfo};
 
+/// Host files at or above this threshold stream directly into the payload blob
+/// rather than buffering in a temporary `Vec<u8>`.
+const STREAM_THRESHOLD: u64 = 1024 * 1024;
+
+/// Maximum files processed per parallel read batch to bound transient memory.
+const READ_BATCH: usize = 64;
+
 pub(crate) enum Runtime {
     Template(ResolvedTemplate),
     #[cfg(unix)]
@@ -22,10 +29,7 @@ pub(crate) enum Runtime {
 }
 
 impl Runtime {
-    pub(crate) fn resolve(
-        options: &Options,
-        required: &[&'static Module],
-    ) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn resolve(options: &Options, required: &[&'static Module]) -> Result<Self> {
         let selected = Selection::open(options.backend, required)?;
         let cache = thinpack_pack::cache_root()?;
         #[cfg(unix)]
@@ -49,10 +53,10 @@ pub(crate) struct Bundle {
     pub blob: Vec<u8>,
 }
 
-pub(crate) fn project_root(entry: &Path) -> Result<PathBuf, Box<dyn Error>> {
+pub(crate) fn project_root(entry: &Path) -> Result<PathBuf> {
     let directory = entry
         .parent()
-        .ok_or("entry has no parent directory")?
+        .ok_or_else(|| anyhow!("entry has no parent directory"))?
         .to_path_buf();
     for ancestor in directory.ancestors() {
         if thinpack_resolve::is_under_node_modules(ancestor) {
@@ -64,6 +68,7 @@ pub(crate) fn project_root(entry: &Path) -> Result<PathBuf, Box<dyn Error>> {
     }
     Ok(directory)
 }
+
 pub(crate) fn build(
     root: &Path,
     entry: &Path,
@@ -72,39 +77,28 @@ pub(crate) fn build(
     analysis: &Analysis,
     assets: &[AssetInput],
     conditions: &[String],
-) -> Result<Bundle, Box<dyn Error>> {
+) -> Result<Bundle> {
     let files = analysis.payload_files(root, &HostFs, |message| eprintln!("warning: {message}"))?;
-    let (mut manifest, mut blob) =
-        build_manifest(root, entry, capabilities, info, files, analysis, conditions)?;
-    for asset in assets {
-        let contents =
-            fs::read(&asset.path).map_err(|error| format!("{}: {error}", asset.path.display()))?;
-        if manifest
-            .assets
-            .iter()
-            .any(|existing| existing.key == asset.key)
-        {
-            return Err(format!("duplicate asset key `{}`", asset.key).into());
-        }
-        let offset = blob.len() as u64;
-        let length = record_length(&contents)?;
-        blob.extend_from_slice(&contents);
-        manifest.assets.push(AssetRecord {
-            key: asset.key.clone(),
-            offset,
-            length,
-        });
-    }
-
+    let (manifest, blob) = build_manifest(
+        root,
+        entry,
+        capabilities,
+        info,
+        files,
+        analysis,
+        assets,
+        conditions,
+    )?;
     Ok(Bundle { manifest, blob })
 }
+
 pub(crate) fn write(
     runtime: &Runtime,
     manifest: &Manifest,
     blob: &[u8],
     level: CompressionLevel,
     output: &Path,
-) -> Result<(u64, u64), Box<dyn Error>> {
+) -> Result<(u64, u64)> {
     let report_progress = blob.len() >= 1024 * 1024;
     if report_progress {
         let _ = writeln!(
@@ -153,7 +147,9 @@ pub(crate) fn write(
         Runtime::MachO(selection) => {
             let payload = thinpack_pack::assemble(manifest, &compressed, compression)?;
             let output = std::path::absolute(output)?;
-            let parent = output.parent().ok_or("output has no parent directory")?;
+            let parent = output
+                .parent()
+                .ok_or_else(|| anyhow!("output has no parent directory"))?;
             let scratch = tempfile::tempdir_in(parent)?;
             let input = scratch.path().canonicalize()?.join("payload");
             fs::write(&input, &payload)?;
@@ -180,63 +176,151 @@ fn copy_permissions(_template: &Path, _output: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
+pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
     let output_handle = match same_file::Handle::from_path(output) {
         Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            return Err(format!("cannot open output {}: {error}", output.display()).into());
+            return Err(error).with_context(|| format!("cannot open output {}", output.display()));
         }
     };
     if same_file::Handle::from_path(entry)? == output_handle {
-        return Err(format!(
+        bail!(
             "output {} would overwrite the entry; choose a different -o path",
             output.display()
-        )
-        .into());
+        );
     }
     Ok(())
 }
 
 pub(crate) fn default_output(entry: &Path) -> PathBuf {
-    let name = entry.file_stem().map_or_else(
+    let stem = entry.file_stem().map_or_else(
         || "app".to_owned(),
         |stem| stem.to_string_lossy().into_owned(),
     );
-    PathBuf::from(name)
+    PathBuf::from(format!("{stem}{}", std::env::consts::EXE_SUFFIX))
 }
 
-fn record_length(contents: &[u8]) -> Result<u32, Box<dyn Error>> {
-    Ok(u32::try_from(contents.len())?)
+fn record_length(len: usize) -> Result<u32> {
+    u32::try_from(len).context("payload entry exceeds 4 GiB")
 }
 
-fn read_host_files(files: &[PayloadFile<'_>]) -> Vec<io::Result<Vec<u8>>> {
-    let paths: Vec<_> = files
-        .iter()
-        .filter_map(|file| match &file.source {
-            PayloadSource::Host(path) => Some(path.as_ref()),
-            PayloadSource::JavaScript(_) | PayloadSource::Bytes(_) => None,
-        })
-        .collect();
+fn append_streamed_file(blob: &mut Vec<u8>, path: &Path) -> Result<u32> {
+    let mut file = fs::File::open(path).with_context(|| path.display().to_string())?;
+    let written = io::copy(&mut file, blob).with_context(|| path.display().to_string())?;
+    u32::try_from(written).with_context(|| format!("{}: file exceeds 4 GiB", path.display()))
+}
+
+fn read_small_host_files(paths: &[&Path]) -> Vec<io::Result<Vec<u8>>> {
     if paths.len() < 4 {
-        return paths.into_iter().map(fs::read).collect();
+        paths.iter().map(fs::read).collect()
+    } else {
+        paths.par_iter().map(fs::read).collect()
+    }
+}
+
+fn pack_blob(
+    files: Vec<PayloadFile<'_>>,
+    assets: &[AssetInput],
+) -> Result<(Vec<FileRecord>, Vec<AssetRecord>, Vec<u8>)> {
+    let mut seen_assets = HashSet::with_capacity(assets.len());
+    let mut total_len: usize = 0;
+    for asset in assets {
+        if !seen_assets.insert(asset.key.as_str()) {
+            bail!("duplicate asset key `{}`", asset.key);
+        }
+        let len = fs::metadata(&asset.path)
+            .with_context(|| asset.path.display().to_string())?
+            .len();
+        total_len = total_len.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
     }
 
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(paths.len());
-    thread::scope(|scope| {
-        let mut reads = Vec::with_capacity(workers);
-        for chunk in paths.chunks(paths.len().div_ceil(workers)) {
-            reads.push(scope.spawn(|| chunk.iter().map(fs::read).collect::<Vec<_>>()));
+    let mut sized_files = Vec::with_capacity(files.len());
+    for file in files {
+        let stream = match &file.source {
+            PayloadSource::Host(path) => {
+                let len = fs::metadata(path.as_ref())
+                    .with_context(|| path.display().to_string())?
+                    .len();
+                total_len = total_len.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+                len >= STREAM_THRESHOLD
+            }
+            PayloadSource::JavaScript(source) => {
+                total_len = total_len.saturating_add(source.len());
+                false
+            }
+            PayloadSource::Bytes(bytes) => {
+                total_len = total_len.saturating_add(bytes.len());
+                false
+            }
+        };
+        sized_files.push((file, stream));
+    }
+
+    let mut blob = Vec::with_capacity(total_len);
+    let mut records = Vec::with_capacity(sized_files.len());
+    let mut pending = sized_files.into_iter().peekable();
+    while pending.peek().is_some() {
+        let batch: Vec<_> = pending.by_ref().take(READ_BATCH).collect();
+        let small_paths: Vec<&Path> = batch
+            .iter()
+            .filter_map(|(file, stream)| match (&file.source, *stream) {
+                (PayloadSource::Host(path), false) => Some(path.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let mut prefetched = read_small_host_files(&small_paths).into_iter();
+        for (file, stream) in batch {
+            let offset = blob.len() as u64;
+            let length = match file.source {
+                PayloadSource::Host(path) if stream => append_streamed_file(&mut blob, &path)?,
+                PayloadSource::Host(path) => {
+                    let contents = prefetched
+                        .next()
+                        .expect("read host file")
+                        .with_context(|| path.display().to_string())?;
+                    let length = record_length(contents.len())?;
+                    blob.extend_from_slice(&contents);
+                    length
+                }
+                PayloadSource::JavaScript(source) => {
+                    let bytes = source.as_bytes();
+                    let length = record_length(bytes.len())?;
+                    blob.extend_from_slice(bytes);
+                    length
+                }
+                PayloadSource::Bytes(bytes) => {
+                    let length = record_length(bytes.len())?;
+                    blob.extend_from_slice(bytes);
+                    length
+                }
+            };
+            records.push(FileRecord {
+                path: file.path,
+                offset,
+                length,
+            });
         }
-        reads
-            .into_iter()
-            .flat_map(|read| read.join().unwrap())
-            .collect()
-    })
+    }
+
+    let mut asset_records = Vec::with_capacity(assets.len());
+    for asset in assets {
+        let offset = blob.len() as u64;
+        let length = append_streamed_file(&mut blob, &asset.path)?;
+        asset_records.push(AssetRecord {
+            key: asset.key.clone(),
+            offset,
+            length,
+        });
+    }
+
+    Ok((records, asset_records, blob))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal manifest builder keeps all bundle inputs explicit without an extra wrapper struct"
+)]
 fn build_manifest(
     root: &Path,
     entry: &Path,
@@ -244,37 +328,10 @@ fn build_manifest(
     info: &TemplateInfo,
     files: Vec<PayloadFile<'_>>,
     analysis: &Analysis,
+    assets: &[AssetInput],
     conditions: &[String],
-) -> Result<(Manifest, Vec<u8>), Box<dyn Error>> {
-    let mut host_files = read_host_files(&files).into_iter();
-    let mut payload = Vec::with_capacity(files.len());
-    let mut total_len = 0;
-    for file in files {
-        let contents = match file.source {
-            PayloadSource::Host(path) => Cow::Owned(
-                host_files
-                    .next()
-                    .expect("read host file")
-                    .map_err(|error| format!("{}: {error}", path.display()))?,
-            ),
-            PayloadSource::JavaScript(source) => Cow::Borrowed(source.as_bytes()),
-            PayloadSource::Bytes(bytes) => Cow::Borrowed(bytes),
-        };
-        let length = record_length(&contents)?;
-        total_len += contents.len();
-        payload.push((file.path, contents, length));
-    }
-    let mut blob = Vec::with_capacity(total_len);
-    let mut records = Vec::with_capacity(payload.len());
-    for (path, contents, length) in payload {
-        let offset = blob.len() as u64;
-        blob.extend_from_slice(&contents);
-        records.push(FileRecord {
-            path,
-            offset,
-            length,
-        });
-    }
+) -> Result<(Manifest, Vec<u8>)> {
+    let (records, asset_records, blob) = pack_blob(files, assets)?;
     let manifest = Manifest {
         entry: virtual_path(root, entry).expect("the project root contains the entry"),
         capabilities: capabilities
@@ -298,16 +355,38 @@ fn build_manifest(
                 })
             })
             .collect(),
-        assets: Vec::new(),
+        assets: asset_records,
     };
     Ok((manifest, blob))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::borrow::Cow;
 
     use super::*;
+
+    fn test_info() -> TemplateInfo {
+        TemplateInfo {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            backend: thinpack_pack::Backend::QuickJs,
+            capabilities_hash: 0,
+            capabilities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn default_output_uses_stem_and_executable_suffix() {
+        let expected = format!("app{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(
+            default_output(Path::new("src/app.js")),
+            PathBuf::from(&expected)
+        );
+        assert_eq!(
+            default_output(Path::new("app.exe")),
+            PathBuf::from(&expected)
+        );
+    }
 
     #[test]
     fn parallel_host_reads_keep_manifest_order_and_offsets() {
@@ -328,14 +407,9 @@ mod tests {
                 source: PayloadSource::Host(Cow::Owned(path)),
             });
         }
-        let info = TemplateInfo {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            backend: thinpack_pack::Backend::QuickJs,
-            capabilities_hash: 0,
-            capabilities: Vec::new(),
-        };
+        let info = test_info();
         let (manifest, blob) =
-            build_manifest(root, &entry, &[], &info, files, &analysis, &[]).unwrap();
+            build_manifest(root, &entry, &[], &info, files, &analysis, &[], &[]).unwrap();
 
         assert_eq!(blob, b"entryfourthreetwoone");
         assert_eq!(
@@ -355,16 +429,73 @@ mod tests {
     }
 
     #[test]
+    fn assets_are_presized_and_duplicates_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let entry = root.join("main.cjs");
+        fs::write(&entry, b"entry").unwrap();
+        let asset_a = root.join("a.bin");
+        let asset_b = root.join("b.bin");
+        fs::write(&asset_a, b"alpha").unwrap();
+        fs::write(&asset_b, b"beta-data").unwrap();
+        let analysis = thinpack_analyze::analyze(&entry, &HostFs).unwrap();
+        let info = test_info();
+
+        let files = vec![PayloadFile {
+            path: "/app/main.cjs".to_owned(),
+            source: PayloadSource::Bytes(b"entry"),
+        }];
+        let assets = vec![
+            AssetInput {
+                key: "a".to_owned(),
+                path: asset_a.clone(),
+            },
+            AssetInput {
+                key: "b".to_owned(),
+                path: asset_b,
+            },
+        ];
+        let (manifest, blob) =
+            build_manifest(root, &entry, &[], &info, files, &analysis, &assets, &[]).unwrap();
+
+        assert_eq!(blob, b"entryalphabeta-data");
+        assert_eq!(blob.capacity(), blob.len());
+        assert_eq!(
+            manifest
+                .assets
+                .iter()
+                .map(|asset| (asset.key.as_str(), asset.offset, asset.length))
+                .collect::<Vec<_>>(),
+            [("a", 5, 5), ("b", 10, 9)]
+        );
+
+        let dup = vec![
+            AssetInput {
+                key: "same".to_owned(),
+                path: asset_a.clone(),
+            },
+            AssetInput {
+                key: "same".to_owned(),
+                path: asset_a,
+            },
+        ];
+        let err = build_manifest(root, &entry, &[], &info, Vec::new(), &analysis, &dup, &[])
+            .expect_err("duplicate asset key must fail");
+        assert!(
+            err.to_string().contains("duplicate asset key `same`"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn writing_over_existing_paths_preserves_artifact_bytes_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let write = |source: &Path, output: &Path| {
-            let info = TemplateInfo {
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                backend: thinpack_pack::Backend::QuickJs,
-                capabilities_hash: 0,
-                capabilities: Vec::new(),
-            };
+            let info = test_info();
             let manifest = Manifest {
                 entry: "/app/main.cjs".to_owned(),
                 capabilities: Vec::new(),

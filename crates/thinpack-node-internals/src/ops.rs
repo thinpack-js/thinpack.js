@@ -21,6 +21,7 @@
 )]
 
 use std::cmp::Ordering;
+use std::fmt::Write as _;
 
 use thinpack_ops::{OpDecl, op2};
 
@@ -41,36 +42,14 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_latin1_write(),
     op_binding_string_length_utf8(),
     op_binding_swap(),
+    op_binding_utf8_decode(),
+    op_binding_utf8_encode(),
     op_binding_utf8_length(),
     op_binding_utf8_slice(),
     op_binding_utf8_write(),
     op_binding_utf8_write_into(),
     op_binding_signals(),
 ];
-
-/// `Buffer#write` with `latin1` or `ascii`: Node writes the low byte of every
-/// UTF-16 code unit, so `\u20ac` becomes `0xac`. The JS side sends only
-/// well-formed strings here; other inputs take its fallback loop.
-#[op2(nofast)]
-#[number]
-pub(crate) fn op_binding_latin1_write(
-    #[buffer] target: &mut [u8],
-    #[number] offset: usize,
-    #[number] max_bytes: usize,
-    #[string] value: &str,
-) -> usize {
-    let start = offset.min(target.len());
-    let room = max_bytes.min(target.len() - start);
-    let mut written = 0;
-    for unit in value.encode_utf16() {
-        if written == room {
-            break;
-        }
-        target[start + written] = unit as u8;
-        written += 1;
-    }
-    written
-}
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -81,6 +60,272 @@ fn clamp_range(len: usize, start: usize, end: usize) -> (usize, usize) {
     (start, end.clamp(start, len))
 }
 
+fn latin1_write(target: &mut [u8], value: &str) -> usize {
+    if value.is_ascii() {
+        let written = value.len().min(target.len());
+        target[..written].copy_from_slice(&value.as_bytes()[..written]);
+        return written;
+    }
+    let mut written = 0;
+    for unit in value.encode_utf16() {
+        if written == target.len() {
+            break;
+        }
+        target[written] = unit as u8;
+        written += 1;
+    }
+    written
+}
+
+fn utf8_write(target: &mut [u8], value: &str) -> usize {
+    let written = value.floor_char_boundary(target.len());
+    target[..written].copy_from_slice(&value.as_bytes()[..written]);
+    written
+}
+
+fn utf8_write_into(target: &mut [u8], value: &str) -> (u32, u32) {
+    let end = value.floor_char_boundary(target.len());
+    let prefix = &value[..end];
+    target[..end].copy_from_slice(prefix.as_bytes());
+    let read = if prefix.is_ascii() {
+        end
+    } else {
+        prefix.encode_utf16().count()
+    };
+    (read as u32, end as u32)
+}
+
+fn index_of(
+    haystack: &[u8],
+    needle: &[u8],
+    from: usize,
+    last: usize,
+    step: usize,
+    forward: bool,
+) -> i32 {
+    let step = step.max(1);
+    let from = from.min(haystack.len());
+    let Some((&first, rest)) = needle.split_first() else {
+        return -1;
+    };
+    if forward {
+        let end = last.saturating_add(needle.len()).min(haystack.len());
+        let Some(search) = haystack.get(from..end) else {
+            return -1;
+        };
+        if step == 1 {
+            let found = if rest.is_empty() {
+                memchr::memchr(first, search)
+            } else {
+                memchr::memmem::find(search, needle)
+            };
+            return found.map_or(-1, |index| (from + index) as i32);
+        }
+        return search
+            .windows(needle.len())
+            .step_by(step)
+            .position(|window| window[0] == first && window[1..] == *rest)
+            .map_or(-1, |index| (from + index * step) as i32);
+    }
+
+    let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
+        return -1;
+    };
+    let skipped_steps = from.saturating_sub(last_start).div_ceil(step);
+    let Some(start) = from.checked_sub(skipped_steps * step) else {
+        return -1;
+    };
+    let search = &haystack[..start + needle.len()];
+    if step == 1 {
+        let found = if rest.is_empty() {
+            memchr::memrchr(first, search)
+        } else {
+            memchr::memmem::rfind(search, needle)
+        };
+        return found.map_or(-1, |index| index as i32);
+    }
+    search
+        .windows(needle.len())
+        .rev()
+        .step_by(step)
+        .position(|window| window[0] == first && window[1..] == *rest)
+        .map_or(-1, |index| (start - index * step) as i32)
+}
+
+fn index_of_byte(haystack: &[u8], value: u32, from: usize, last: usize, forward: bool) -> i32 {
+    let Ok(needle) = u8::try_from(value) else {
+        return -1;
+    };
+    let last = last.min(haystack.len());
+    let from = from.min(haystack.len());
+    if forward {
+        return haystack
+            .get(from..last)
+            .and_then(|search| memchr::memchr(needle, search))
+            .map_or(-1, |offset| (from + offset) as i32);
+    }
+
+    let end = from.saturating_add(1).min(last);
+    memchr::memrchr(needle, &haystack[..end]).map_or(-1, |position| position as i32)
+}
+
+fn ascii_slice(bytes: &[u8]) -> String {
+    let out: Vec<u8> = if bytes.is_ascii() {
+        bytes.to_vec()
+    } else {
+        bytes.iter().map(|&byte| byte & 0x7f).collect()
+    };
+    String::from_utf8(out).expect("masked bytes are valid ASCII")
+}
+
+fn latin1_slice(bytes: &[u8]) -> String {
+    if bytes.is_ascii() {
+        return String::from_utf8(bytes.to_vec()).expect("ASCII bytes are valid UTF-8");
+    }
+    let non_ascii = bytes.iter().filter(|&&byte| byte >= 0x80).count();
+    let mut out = Vec::with_capacity(bytes.len() + non_ascii);
+    for &byte in bytes {
+        if byte < 0x80 {
+            out.push(byte);
+        } else {
+            out.push(0xc0 | (byte >> 6));
+            out.push(0x80 | (byte & 0x3f));
+        }
+    }
+    String::from_utf8(out).expect("Latin-1 UTF-8 encoding is valid")
+}
+
+fn hex_slice(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX_DIGITS[usize::from(byte >> 4)]);
+        out.push(HEX_DIGITS[usize::from(byte & 0x0f)]);
+    }
+    String::from_utf8(out).expect("hex digits are valid ASCII")
+}
+
+fn hex_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let limit = (bytes.len() / 2).min(max_bytes.unwrap_or(usize::MAX));
+    let mut out = Vec::with_capacity(limit);
+    for pair in bytes.as_chunks::<2>().0.iter().take(limit) {
+        let (Some(high), Some(low)) = (hex_value(pair[0]), hex_value(pair[1])) else {
+            break;
+        };
+        out.push((high << 4) | low);
+    }
+    out
+}
+
+fn string_length_utf8(bytes: &[u8]) -> usize {
+    if bytes.is_ascii() {
+        return bytes.len();
+    }
+    let mut length = 0;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        length += if valid.is_ascii() {
+            valid.len()
+        } else {
+            valid.chars().map(char::len_utf16).sum()
+        };
+        if !chunk.invalid().is_empty() {
+            length += 1;
+        }
+    }
+    length
+}
+
+fn base64_slice(bytes: &[u8], url: bool) -> String {
+    let digits = if url { BASE64_URL } else { BASE64 };
+    let capacity = if url {
+        (bytes.len() / 3) * 4
+            + match bytes.len() % 3 {
+                0 => 0,
+                1 => 2,
+                _ => 3,
+            }
+    } else {
+        bytes.len().div_ceil(3) * 4
+    };
+    let mut out = Vec::with_capacity(capacity);
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for &[first, second, third] in chunks {
+        let triple = (u32::from(first) << 16) | (u32::from(second) << 8) | u32::from(third);
+        out.push(digits[((triple >> 18) & 0x3f) as usize]);
+        out.push(digits[((triple >> 12) & 0x3f) as usize]);
+        out.push(digits[((triple >> 6) & 0x3f) as usize]);
+        out.push(digits[(triple & 0x3f) as usize]);
+    }
+    match remainder {
+        [first] => {
+            let triple = u32::from(*first) << 16;
+            out.push(digits[((triple >> 18) & 0x3f) as usize]);
+            out.push(digits[((triple >> 12) & 0x3f) as usize]);
+            if !url {
+                out.push(b'=');
+                out.push(b'=');
+            }
+        }
+        [first, second] => {
+            let triple = (u32::from(*first) << 16) | (u32::from(*second) << 8);
+            out.push(digits[((triple >> 18) & 0x3f) as usize]);
+            out.push(digits[((triple >> 12) & 0x3f) as usize]);
+            out.push(digits[((triple >> 6) & 0x3f) as usize]);
+            if !url {
+                out.push(b'=');
+            }
+        }
+        _ => {}
+    }
+    String::from_utf8(out).expect("base64 digits are valid ASCII")
+}
+
+fn base64_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
+    let limit = max_bytes.unwrap_or(usize::MAX);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len().saturating_mul(3) / 4).min(limit));
+    let mut accumulator: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in bytes {
+        if byte == b'=' {
+            break;
+        }
+        let Some(value) = base64_value(byte) else {
+            continue;
+        };
+        accumulator = ((accumulator << 6) | u32::from(value)) & 0x00ff_ffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((accumulator >> bits) & 0xff) as u8);
+            if out.len() == limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// `Buffer#write` with `latin1` or `ascii`: Node writes the low byte of every
+/// UTF-16 code unit, so `\u20ac` becomes `0xac`. The JS side sends only
+/// well-formed strings here and slices `target` to the active write window.
+#[op2(nofast)]
+#[number]
+pub(crate) fn op_binding_latin1_write(#[buffer] target: &mut [u8], #[string] value: &str) -> usize {
+    latin1_write(target, value)
+}
+
+/// Encodes `value` directly to UTF-8 bytes, replacing unpaired surrogates with U+FFFD.
+#[op2]
+#[buffer]
+pub(crate) const fn op_binding_utf8_encode(#[string] value: String) -> Vec<u8> {
+    value.into_bytes()
+}
+
 /// Bytes `value` occupies once encoded, counting unpaired surrogates as U+FFFD.
 #[op2(nofast)]
 #[number]
@@ -88,29 +333,12 @@ pub(crate) const fn op_binding_utf8_length(#[string] value: &str) -> usize {
     value.len()
 }
 
-/// Encodes `value` into `target[offset..]`, never past `length` bytes, and
+/// Encodes `value` into `target`, never past `target.len()` bytes, and
 /// returns the bytes written. A character that does not fit is not split.
 #[op2(nofast)]
 #[number]
-pub(crate) fn op_binding_utf8_write(
-    #[buffer] target: &mut [u8],
-    #[number] offset: usize,
-    #[number] length: usize,
-    #[string] value: &str,
-) -> usize {
-    let start = offset.min(target.len());
-    let room = length.min(target.len() - start);
-    let bytes = value.as_bytes();
-    let mut written = 0;
-    for (index, character) in value.char_indices() {
-        let end = index + character.len_utf8();
-        if end > room {
-            break;
-        }
-        written = end;
-    }
-    target[start..start + written].copy_from_slice(&bytes[..written]);
-    written
+pub(crate) fn op_binding_utf8_write(#[buffer] target: &mut [u8], #[string] value: &str) -> usize {
+    utf8_write(target, value)
 }
 
 /// Encodes into the destination and returns the UTF-16 units read and bytes written.
@@ -120,17 +348,19 @@ pub(crate) fn op_binding_utf8_write_into(
     #[buffer] target: &mut [u8],
     #[string] value: &str,
 ) -> (u32, u32) {
-    let bytes = value.as_bytes();
-    let written = bytes.len().min(target.len());
-    let end = value
-        .char_indices()
-        .take_while(|(index, character)| index + character.len_utf8() <= written)
-        .map(|(index, character)| index + character.len_utf8())
-        .last()
-        .unwrap_or(0);
-    target[..end].copy_from_slice(&bytes[..end]);
-    let read = value[..end].encode_utf16().count();
-    (read as u32, end as u32)
+    utf8_write_into(target, value)
+}
+
+/// Decodes `bytes` as UTF-8. When `fatal` is true, returns `None` on invalid UTF-8
+/// instead of substituting U+FFFD.
+#[op2]
+#[string]
+pub(crate) fn op_binding_utf8_decode(#[buffer] bytes: &[u8], fatal: bool) -> Option<String> {
+    if fatal {
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    } else {
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 /// Decodes `bytes[start..end]` as UTF-8, replacing malformed sequences with
@@ -169,36 +399,7 @@ pub(crate) fn op_binding_index_of(
     #[number] step: usize,
     forward: bool,
 ) -> i32 {
-    let step = step.max(1);
-    let from = from.min(haystack.len());
-    let Some((&first, rest)) = needle.split_first() else {
-        return -1;
-    };
-    let matches = |window: &[u8]| window[0] == first && window[1..] == *rest;
-    if forward {
-        let end = last.saturating_add(needle.len()).min(haystack.len());
-        return haystack.get(from..end).map_or(-1, |search| {
-            search
-                .windows(needle.len())
-                .step_by(step)
-                .position(matches)
-                .map_or(-1, |index| (from + index * step) as i32)
-        });
-    }
-
-    let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
-        return -1;
-    };
-    let skipped_steps = from.saturating_sub(last_start).div_ceil(step);
-    let Some(start) = from.checked_sub(skipped_steps * step) else {
-        return -1;
-    };
-    haystack[..start + needle.len()]
-        .windows(needle.len())
-        .rev()
-        .step_by(step)
-        .position(matches)
-        .map_or(-1, |index| (start - index * step) as i32)
+    index_of(haystack, needle, from, last, step, forward)
 }
 
 /// First position of `value` (a byte) at `from, from + 1, ..` below `last` when
@@ -212,20 +413,7 @@ pub(crate) fn op_binding_index_of_byte(
     #[number] last: usize,
     forward: bool,
 ) -> i32 {
-    let last = last.min(haystack.len());
-    let from = from.min(haystack.len());
-    if forward {
-        return haystack
-            .get(from..last)
-            .and_then(|search| search.iter().position(|&byte| u32::from(byte) == value))
-            .map_or(-1, |offset| (from + offset) as i32);
-    }
-
-    let end = from.saturating_add(1).min(last);
-    haystack[..end]
-        .iter()
-        .rposition(|&byte| u32::from(byte) == value)
-        .map_or(-1, |position| position as i32)
+    index_of_byte(haystack, value, from, last, forward)
 }
 
 /// `Buffer#swap16`/`32`/`64`: reverse the bytes inside every `size`-byte group.
@@ -252,69 +440,41 @@ pub(crate) const fn op_binding_is_utf8(#[buffer] bytes: &[u8]) -> bool {
 /// `Buffer#toString('ascii')`.
 #[op2]
 #[string]
-pub(crate) fn op_binding_ascii_slice(
-    #[buffer] bytes: &[u8],
-    #[number] start: usize,
-    #[number] end: usize,
-) -> String {
-    let (start, end) = clamp_range(bytes.len(), start, end);
-    let slice = &bytes[start..end];
-    let mut out = String::with_capacity(slice.len());
-    out.extend(slice.iter().map(|byte| char::from(byte & 0x7f)));
-    out
+pub(crate) fn op_binding_ascii_slice(#[buffer] bytes: &[u8]) -> String {
+    ascii_slice(bytes)
 }
 
 /// `Buffer#toString('latin1')`.
 #[op2]
 #[string]
-pub(crate) fn op_binding_latin1_slice(
-    #[buffer] bytes: &[u8],
-    #[number] start: usize,
-    #[number] end: usize,
-) -> String {
-    let (start, end) = clamp_range(bytes.len(), start, end);
-    let slice = &bytes[start..end];
-    let mut out = String::with_capacity(slice.len() * 2);
-    out.extend(slice.iter().map(|byte| char::from(*byte)));
-    out
+pub(crate) fn op_binding_latin1_slice(#[buffer] bytes: &[u8]) -> String {
+    latin1_slice(bytes)
 }
 
 /// `Buffer#toString('hex')`.
 #[op2]
 #[string]
-pub(crate) fn op_binding_hex_slice(
-    #[buffer] bytes: &[u8],
-    #[number] start: usize,
-    #[number] end: usize,
-) -> String {
-    let (start, end) = clamp_range(bytes.len(), start, end);
-    let mut out = String::with_capacity((end - start) * 2);
-    for byte in &bytes[start..end] {
-        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
-    }
-    out
+pub(crate) fn op_binding_hex_slice(#[buffer] bytes: &[u8]) -> String {
+    hex_slice(bytes)
 }
 
 /// Decodes a hex string up to the first pair that is not two hex digits, the way
 /// `Buffer#write` and `Buffer.fill` consume their input.
 #[op2]
 #[buffer]
-pub(crate) fn op_binding_hex_decode(#[string] value: &str) -> Vec<u8> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        let (Some(high), Some(low)) = (hex_value(pair[0]), hex_value(pair[1])) else {
-            break;
-        };
-        out.push((high << 4) | low);
-    }
-    out
+pub(crate) fn op_binding_hex_decode(
+    #[string] value: &str,
+    #[number] max_bytes: Option<usize>,
+) -> Vec<u8> {
+    hex_decode(value, max_bytes)
 }
 
 /// `Buffer.isLatin1`: every code unit is representable in Latin-1.
 #[op2(fast)]
 pub(crate) fn op_binding_is_latin1(#[string] value: &str) -> bool {
+    if value.is_ascii() {
+        return true;
+    }
     value.chars().all(|character| u32::from(character) <= 0xff)
 }
 
@@ -322,7 +482,7 @@ pub(crate) fn op_binding_is_latin1(#[string] value: &str) -> bool {
 #[op2(fast)]
 #[number]
 pub(crate) fn op_binding_string_length_utf8(#[buffer] bytes: &[u8]) -> usize {
-    String::from_utf8_lossy(bytes).encode_utf16().count()
+    string_length_utf8(bytes)
 }
 
 const fn hex_value(byte: u8) -> Option<u8> {
@@ -337,63 +497,19 @@ const fn hex_value(byte: u8) -> Option<u8> {
 /// `Buffer#toString('base64')` and `Buffer#toString('base64url')`.
 #[op2]
 #[string]
-pub(crate) fn op_binding_base64_slice(
-    #[buffer] bytes: &[u8],
-    #[number] start: usize,
-    #[number] end: usize,
-    url: bool,
-) -> String {
-    let (start, end) = clamp_range(bytes.len(), start, end);
-    let digits = if url { BASE64_URL } else { BASE64 };
-    let bytes = &bytes[start..end];
-
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied().unwrap_or(0);
-        let third = chunk.get(2).copied().unwrap_or(0);
-        let triple = (u32::from(first) << 16) | (u32::from(second) << 8) | u32::from(third);
-
-        out.push(char::from(digits[((triple >> 18) & 0x3f) as usize]));
-        out.push(char::from(digits[((triple >> 12) & 0x3f) as usize]));
-        if chunk.len() > 1 {
-            out.push(char::from(digits[((triple >> 6) & 0x3f) as usize]));
-        } else if !url {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(char::from(digits[(triple & 0x3f) as usize]));
-        } else if !url {
-            out.push('=');
-        }
-    }
-    out
+pub(crate) fn op_binding_base64_slice(#[buffer] bytes: &[u8], url: bool) -> String {
+    base64_slice(bytes, url)
 }
 
 /// Decodes base64 leniently: characters outside the alphabet are skipped, `=`
 /// ends the input, and a trailing group of fewer than eight bits is dropped.
 #[op2]
 #[buffer]
-pub(crate) fn op_binding_base64_decode(#[string] value: &str) -> Vec<u8> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    let mut accumulator: u32 = 0;
-    let mut bits: u32 = 0;
-    for &byte in bytes {
-        if byte == b'=' {
-            break;
-        }
-        let Some(value) = base64_value(byte) else {
-            continue;
-        };
-        accumulator = ((accumulator << 6) | u32::from(value)) & 0x00ff_ffff;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((accumulator >> bits) & 0xff) as u8);
-        }
-    }
-    out
+pub(crate) fn op_binding_base64_decode(
+    #[string] value: &str,
+    #[number] max_bytes: Option<usize>,
+) -> Vec<u8> {
+    base64_decode(value, max_bytes)
 }
 
 const fn base64_value(byte: u8) -> Option<u8> {
@@ -413,7 +529,7 @@ const fn base64_value(byte: u8) -> Option<u8> {
 #[op2]
 #[string]
 pub(crate) fn op_binding_signals() -> String {
-    format_constants(signals())
+    format_constants(&signals())
 }
 
 #[cfg(unix)]
@@ -493,7 +609,7 @@ macro_rules! errno_entries {
 #[op2]
 #[string]
 pub(crate) fn op_binding_errnos() -> String {
-    format_constants(errnos())
+    format_constants(&errnos())
 }
 
 #[rustfmt::skip]
@@ -542,10 +658,124 @@ fn extend_platform_errnos(entries: &mut Vec<(&'static str, i32)>) {
     entries.push(("EDEADLOCK", 36));
 }
 
-fn format_constants(entries: Vec<(&'static str, i32)>) -> String {
-    entries
-        .into_iter()
-        .map(|(name, number)| format!("{name}={number}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+fn format_constants(entries: &[(&'static str, i32)]) -> String {
+    let capacity = entries.iter().map(|(name, _)| name.len() + 6).sum();
+    let mut out = String::with_capacity(capacity);
+    for (index, &(name, number)) in entries.iter().enumerate() {
+        if index != 0 {
+            out.push('\n');
+        }
+        let _ = write!(out, "{name}={number}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ascii_slice, base64_decode, base64_slice, format_constants, hex_decode, hex_slice,
+        index_of, index_of_byte, latin1_slice, latin1_write, string_length_utf8, utf8_write,
+        utf8_write_into,
+    };
+
+    #[test]
+    fn utf8_write_respects_char_boundaries() {
+        let mut buf = [0u8; 6];
+        assert_eq!(utf8_write(&mut buf[..2], "a€b"), 1);
+        assert_eq!(&buf[..1], b"a");
+        assert_eq!(utf8_write(&mut buf[..4], "a€b"), 4);
+        assert_eq!(&buf[..4], "a€".as_bytes());
+
+        let mut dst = [0u8; 5];
+        assert_eq!(utf8_write_into(&mut dst, "a😀b"), (3, 5));
+        assert_eq!(&dst, "a😀".as_bytes());
+        assert_eq!(utf8_write_into(&mut dst[..3], "a😀b"), (1, 1));
+        assert_eq!(utf8_write_into(&mut dst, "hello"), (5, 5));
+    }
+
+    #[test]
+    fn latin1_write_handles_ascii_and_utf16() {
+        let mut buf = [0u8; 4];
+        assert_eq!(latin1_write(&mut buf, "abcdef"), 4);
+        assert_eq!(&buf, b"abcd");
+
+        let mut unicode = [0u8; 3];
+        assert_eq!(latin1_write(&mut unicode, "A€B"), 3);
+        assert_eq!(&unicode, &[b'A', 0xac, b'B']);
+    }
+
+    #[test]
+    fn slice_encoders_match_expected_output() {
+        assert_eq!(ascii_slice(b"abc"), "abc");
+        assert_eq!(ascii_slice(&[0xc1, 0x80, 0xff]), "A\0\x7f");
+
+        assert_eq!(latin1_slice(b"hello"), "hello");
+        assert_eq!(
+            latin1_slice(&[0x41, 0x80, 0xbf, 0xc0, 0xff]),
+            "A\u{0080}\u{00bf}\u{00c0}\u{00ff}"
+        );
+
+        assert_eq!(hex_slice(&[0x00, 0xde, 0xad, 0xbe, 0xef]), "00deadbeef");
+
+        assert_eq!(base64_slice(b"", false), "");
+        assert_eq!(base64_slice(b"f", false), "Zg==");
+        assert_eq!(base64_slice(b"fo", false), "Zm8=");
+        assert_eq!(base64_slice(b"foo", false), "Zm9v");
+        assert_eq!(base64_slice(&[0xfb, 0xff], false), "+/8=");
+        assert_eq!(base64_slice(&[0xfb, 0xff], true), "-_8");
+    }
+
+    #[test]
+    fn bounded_decoders_stop_at_max_bytes() {
+        assert_eq!(hex_decode("41424344", None), b"ABCD");
+        assert_eq!(hex_decode("41424344", Some(2)), b"AB");
+        assert_eq!(hex_decode("41424344", Some(0)), b"");
+        assert_eq!(hex_decode("41zz43", Some(4)), b"A");
+
+        assert_eq!(base64_decode("SGVsbG8=", None), b"Hello");
+        assert_eq!(base64_decode("SGVsbG8=", Some(2)), b"He");
+        assert_eq!(base64_decode("  \n SGVsbG8=", Some(2)), b"He");
+        assert_eq!(base64_decode("SGVsbG8=", Some(0)), b"");
+    }
+
+    #[test]
+    fn string_length_utf8_matches_lossy_utf16_count() {
+        let samples: &[&[u8]] = &[
+            b"",
+            b"plain ascii",
+            "café € 😀".as_bytes(),
+            &[0xff, b'a', 0xc3, 0x28, 0xf0, 0x9f, 0x98, 0x80, 0xe2, 0x82],
+            &[0x80, 0x81, 0xc0, 0xaf],
+        ];
+        for &sample in samples {
+            let expected = String::from_utf8_lossy(sample).encode_utf16().count();
+            assert_eq!(string_length_utf8(sample), expected);
+        }
+    }
+
+    #[test]
+    fn index_of_and_byte_match_forward_and_backward() {
+        let haystack = b"ababaXYZababa";
+        assert_eq!(index_of(haystack, b"aba", 0, 10, 1, true), 0);
+        assert_eq!(index_of(haystack, b"aba", 1, 10, 1, true), 2);
+        assert_eq!(index_of(haystack, b"aba", 10, 10, 1, false), 10);
+        assert_eq!(index_of(haystack, b"aba", 9, 10, 1, false), 8);
+        assert_eq!(index_of(haystack, b"X", 0, 12, 1, true), 5);
+        assert_eq!(index_of(haystack, b"a", 12, 12, 1, false), 12);
+
+        // UCS-2 step=2 alignment
+        let utf16 = b"a\0b\0a\0b\0";
+        assert_eq!(index_of(utf16, b"b\0", 0, 6, 2, true), 2);
+        assert_eq!(index_of(utf16, b"b\0", 6, 6, 2, false), 6);
+
+        assert_eq!(index_of_byte(haystack, u32::from(b'a'), 1, 13, true), 2);
+        assert_eq!(index_of_byte(haystack, u32::from(b'a'), 11, 13, false), 10);
+        assert_eq!(index_of_byte(haystack, 256, 0, 13, true), -1);
+    }
+
+    #[test]
+    fn format_constants_joins_with_newlines() {
+        assert_eq!(format_constants(&[]), "");
+        assert_eq!(format_constants(&[("A", 1), ("B", 22)]), "A=1\nB=22");
+    }
 }

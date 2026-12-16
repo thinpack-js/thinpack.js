@@ -10,15 +10,19 @@ name = "thinpack"
 path = "src/main.rs"
 
 [dependencies]
-thinpack-pack = { workspace = true, features = ["encode"] }
-thinpack-analyze = { workspace = true }
-thinpack-resolve = { workspace = true }
-thinpack-caps = { workspace = true }
-thinpack-link.workspace = true
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tempfile = "3"
+anyhow.workspace = true
+clap.workspace = true
+rayon.workspace = true
 same-file = "1"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thinpack-analyze.workspace = true
+thinpack-caps.workspace = true
+thinpack-link.workspace = true
+thinpack-pack = { workspace = true, features = ["encode"] }
+thinpack-resolve.workspace = true
+walkdir.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,501 @@
+use std::ffi::{c_char, c_int};
+use std::ptr;
+
+use rquickjs::qjs;
+use rustc_hash::FxHashSet;
+
+use super::env::{
+    AtomGuard, HandleSlot, NAPI_ARRAY_EXPECTED, NAPI_CONFIGURABLE, NAPI_ENUMERABLE,
+    NAPI_GENERIC_FAILURE, NAPI_INVALID_ARG, NAPI_WRITABLE, NapiEnv, NapiPropertyDescriptor,
+    OwnedValue, PROP_CONFIGURABLE, PROP_ENUMERABLE, PROP_WRITABLE, napi_call, require_object,
+    require_out, write_out,
+};
+use super::functions::make_function;
+
+pub(super) const fn descriptor_slice<'a>(
+    properties: *const NapiPropertyDescriptor,
+    count: usize,
+) -> Result<&'a [NapiPropertyDescriptor], i32> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if properties.is_null() {
+        return Err(NAPI_INVALID_ARG);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(properties, count) })
+}
+
+fn property_atom<'a>(
+    env: &'a NapiEnv,
+    descriptor: &NapiPropertyDescriptor,
+) -> Result<AtomGuard<'a>, i32> {
+    if !descriptor.utf8name.is_null() {
+        return AtomGuard::from_cstr(env, descriptor.utf8name);
+    }
+    if !descriptor.name.is_null() {
+        let key = NapiEnv::value(descriptor.name)?;
+        return AtomGuard::from_value(env, key);
+    }
+    Err(NAPI_INVALID_ARG)
+}
+
+const fn attribute_flags(attributes: u32) -> c_int {
+    let mut flags = 0;
+    if attributes & NAPI_WRITABLE != 0 {
+        flags |= PROP_WRITABLE;
+    }
+    if attributes & NAPI_ENUMERABLE != 0 {
+        flags |= PROP_ENUMERABLE;
+    }
+    if attributes & NAPI_CONFIGURABLE != 0 {
+        flags |= PROP_CONFIGURABLE;
+    }
+    flags
+}
+
+pub(super) fn define_property(
+    env: &NapiEnv,
+    target: qjs::JSValue,
+    descriptor: &NapiPropertyDescriptor,
+) -> Result<(), i32> {
+    let atom = property_atom(env, descriptor)?;
+    let flags = attribute_flags(descriptor.attributes);
+    let rc = if descriptor.getter.is_some() || descriptor.setter.is_some() {
+        let getter = if let Some(getter) = descriptor.getter {
+            Some(OwnedValue::new(
+                env,
+                make_function(env, Some(getter), descriptor.data, None, false)?,
+            ))
+        } else {
+            None
+        };
+        let setter = if let Some(setter) = descriptor.setter {
+            make_function(env, Some(setter), descriptor.data, None, false)?
+        } else {
+            qjs::JS_UNDEFINED
+        };
+        let getter = getter.map_or(qjs::JS_UNDEFINED, OwnedValue::into_raw);
+        unsafe { qjs::JS_DefinePropertyGetSet(env.ctx, target, atom.raw(), getter, setter, flags) }
+    } else if let Some(method) = descriptor.method {
+        let function = make_function(env, Some(method), descriptor.data, None, false)?;
+        unsafe { qjs::JS_DefinePropertyValue(env.ctx, target, atom.raw(), function, flags) }
+    } else {
+        let value = if descriptor.value.is_null() {
+            qjs::JS_UNDEFINED
+        } else {
+            let raw = NapiEnv::value(descriptor.value)?;
+            unsafe { qjs::JS_DupValue(env.ctx, raw) }
+        };
+        unsafe { qjs::JS_DefinePropertyValue(env.ctx, target, atom.raw(), value, flags) }
+    };
+    env.check_rc(rc)
+}
+
+fn set_property_atom(
+    env: &NapiEnv,
+    object: qjs::JSValue,
+    atom: &AtomGuard<'_>,
+    value: *mut HandleSlot,
+) -> Result<(), i32> {
+    let raw = NapiEnv::value(value)?;
+    let duplicate = unsafe { qjs::JS_DupValue(env.ctx, raw) };
+    let rc = unsafe { qjs::JS_SetProperty(env.ctx, object, atom.raw(), duplicate) };
+    env.check_rc(rc)
+}
+
+fn get_property_atom(
+    env: &NapiEnv,
+    object: qjs::JSValue,
+    atom: &AtomGuard<'_>,
+    result: *mut *mut HandleSlot,
+) -> Result<(), i32> {
+    let value = env.check_owned(unsafe { qjs::JS_GetProperty(env.ctx, object, atom.raw()) })?;
+    env.result_handle(result, value)
+}
+
+fn has_property_atom(
+    env: &NapiEnv,
+    object: qjs::JSValue,
+    atom: &AtomGuard<'_>,
+    result: *mut bool,
+) -> Result<(), i32> {
+    require_out(result)?;
+    let rc = unsafe { qjs::JS_HasProperty(env.ctx, object, atom.raw()) };
+    env.check_rc(rc)?;
+    write_out(result, rc > 0)
+}
+
+fn delete_property_atom(
+    env: &NapiEnv,
+    object: qjs::JSValue,
+    atom: &AtomGuard<'_>,
+    result: *mut bool,
+) -> Result<(), i32> {
+    let rc = unsafe { qjs::JS_DeleteProperty(env.ctx, object, atom.raw(), 0) };
+    env.check_rc(rc)?;
+    if !result.is_null() {
+        unsafe {
+            *result = rc > 0;
+        }
+    }
+    Ok(())
+}
+
+struct PropertyEnumGuard<'a> {
+    ctx: *mut qjs::JSContext,
+    table: *mut qjs::JSPropertyEnum,
+    length: u32,
+    _marker: std::marker::PhantomData<&'a NapiEnv>,
+}
+
+impl Drop for PropertyEnumGuard<'_> {
+    fn drop(&mut self) {
+        if !self.table.is_null() {
+            unsafe {
+                qjs::JS_FreePropertyEnum(self.ctx, self.table, self.length);
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_create_object(
+    env: *mut NapiEnv,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        let value = env.check_owned(unsafe { qjs::JS_NewObject(env.ctx) })?;
+        env.result_handle(result, value)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_create_array(env: *mut NapiEnv, result: *mut *mut HandleSlot) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        let value = env.check_owned(unsafe { qjs::JS_NewArray(env.ctx) })?;
+        env.result_handle(result, value)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_create_array_with_length(
+    env: *mut NapiEnv,
+    length: usize,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        let length = i64::try_from(length).map_err(|_| NAPI_GENERIC_FAILURE)?;
+        let array = OwnedValue::new(env, env.check_owned(unsafe { qjs::JS_NewArray(env.ctx) })?);
+        let rc = unsafe { qjs::JS_SetLength(env.ctx, array.raw(), length) };
+        env.check_rc(rc)?;
+        env.result_handle(result, array.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_prototype(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let prototype = env.check_owned(unsafe { qjs::JS_GetPrototype(env.ctx, object) })?;
+        env.result_handle(result, prototype)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_property_names(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        require_out(result)?;
+        let array = OwnedValue::new(env, env.check_owned(unsafe { qjs::JS_NewArray(env.ctx) })?);
+        let mut current = OwnedValue::new(env, unsafe { qjs::JS_DupValue(env.ctx, object) });
+        let mut visited = FxHashSet::default();
+        let mut seen_atoms = FxHashSet::default();
+        let mut index = 0_u32;
+        loop {
+            let pointer = unsafe { qjs::JS_VALUE_GET_PTR(current.raw()) } as usize;
+            if !visited.insert(pointer) {
+                break;
+            }
+            let mut table: *mut qjs::JSPropertyEnum = ptr::null_mut();
+            let mut length = 0_u32;
+            let flags = qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY | qjs::JS_GPN_SET_ENUM;
+            let rc = unsafe {
+                qjs::JS_GetOwnPropertyNames(
+                    env.ctx,
+                    &raw mut table,
+                    &raw mut length,
+                    current.raw(),
+                    flags.cast_signed(),
+                )
+            };
+            env.check_rc(rc)?;
+            let prop_enum = PropertyEnumGuard {
+                ctx: env.ctx,
+                table,
+                length,
+                _marker: std::marker::PhantomData,
+            };
+            for position in 0..prop_enum.length as usize {
+                let entry = unsafe { &*prop_enum.table.add(position) };
+                if !entry.is_enumerable || !seen_atoms.insert(entry.atom) {
+                    continue;
+                }
+                let name = env.check_owned(unsafe { qjs::JS_AtomToString(env.ctx, entry.atom) })?;
+                let rc = unsafe { qjs::JS_SetPropertyUint32(env.ctx, array.raw(), index, name) };
+                env.check_rc(rc)?;
+                index = index.saturating_add(1);
+            }
+            drop(prop_enum);
+            let prototype =
+                env.check_owned(unsafe { qjs::JS_GetPrototype(env.ctx, current.raw()) })?;
+            let prototype = OwnedValue::new(env, prototype);
+            if unsafe { qjs::JS_VALUE_GET_TAG(prototype.raw()) } != qjs::JS_TAG_OBJECT {
+                break;
+            }
+            current = prototype;
+        }
+        env.result_handle(result, array.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_set_property(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    key: *mut HandleSlot,
+    value: *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let key = NapiEnv::value(key)?;
+        let atom = AtomGuard::from_value(env, key)?;
+        set_property_atom(env, object, &atom, value)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_property(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    key: *mut HandleSlot,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let key = NapiEnv::value(key)?;
+        let atom = AtomGuard::from_value(env, key)?;
+        get_property_atom(env, object, &atom, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_has_property(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    key: *mut HandleSlot,
+    result: *mut bool,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let key = NapiEnv::value(key)?;
+        require_out(result)?;
+        let atom = AtomGuard::from_value(env, key)?;
+        has_property_atom(env, object, &atom, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_has_own_property(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    key: *mut HandleSlot,
+    result: *mut bool,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let key = NapiEnv::value(key)?;
+        require_out(result)?;
+        let atom = AtomGuard::from_value(env, key)?;
+        let rc = unsafe { qjs::JS_GetOwnProperty(env.ctx, ptr::null_mut(), object, atom.raw()) };
+        env.check_rc(rc)?;
+        write_out(result, rc > 0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_delete_property(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    key: *mut HandleSlot,
+    result: *mut bool,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let key = NapiEnv::value(key)?;
+        let atom = AtomGuard::from_value(env, key)?;
+        delete_property_atom(env, object, &atom, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_set_named_property(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    utf8name: *const c_char,
+    value: *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let atom = AtomGuard::from_cstr(env, utf8name)?;
+        set_property_atom(env, object, &atom, value)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_named_property(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    utf8name: *const c_char,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let atom = AtomGuard::from_cstr(env, utf8name)?;
+        get_property_atom(env, object, &atom, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_has_named_property(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    utf8name: *const c_char,
+    result: *mut bool,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        require_out(result)?;
+        let atom = AtomGuard::from_cstr(env, utf8name)?;
+        has_property_atom(env, object, &atom, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_element(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    index: u32,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let value =
+            env.check_owned(unsafe { qjs::JS_GetPropertyUint32(env.ctx, object, index) })?;
+        env.result_handle(result, value)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_set_element(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    index: u32,
+    value: *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let value = NapiEnv::value(value)?;
+        let duplicate = unsafe { qjs::JS_DupValue(env.ctx, value) };
+        let rc = unsafe { qjs::JS_SetPropertyUint32(env.ctx, object, index, duplicate) };
+        env.check_rc(rc)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_has_element(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    index: u32,
+    result: *mut bool,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        require_out(result)?;
+        let atom = AtomGuard::from_u32(env, index)?;
+        has_property_atom(env, object, &atom, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_delete_element(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    index: u32,
+    result: *mut bool,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let atom = AtomGuard::from_u32(env, index)?;
+        delete_property_atom(env, object, &atom, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_array_length(
+    env: *mut NapiEnv,
+    value: *mut HandleSlot,
+    result: *mut u32,
+) -> i32 {
+    napi_call(env, |env| {
+        let raw = NapiEnv::value(value)?;
+        if !unsafe { qjs::JS_IsArray(raw) } {
+            return Err(NAPI_ARRAY_EXPECTED);
+        }
+        require_out(result)?;
+        let mut length = 0_i64;
+        let rc = unsafe { qjs::JS_GetLength(env.ctx, raw, &raw mut length) };
+        env.check_rc(rc)?;
+        let length = u32::try_from(length).map_err(|_| NAPI_GENERIC_FAILURE)?;
+        write_out(result, length)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_is_array(
+    env: *mut NapiEnv,
+    value: *mut HandleSlot,
+    result: *mut bool,
+) -> i32 {
+    napi_call(env, |_| {
+        let raw = NapiEnv::value(value)?;
+        write_out(result, unsafe { qjs::JS_IsArray(raw) })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_define_properties(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    property_count: usize,
+    properties: *const NapiPropertyDescriptor,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let descriptors = descriptor_slice(properties, property_count)?;
+        for descriptor in descriptors {
+            define_property(env, object, descriptor)?;
+        }
+        Ok(())
+    })
+}

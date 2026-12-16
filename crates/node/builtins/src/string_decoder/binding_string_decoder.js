@@ -1,6 +1,4 @@
 (() => {
-  const { Buffer } = require("node:buffer");
-
   const kIncompleteCharactersStart = 0;
   const kIncompleteCharactersEnd = 4;
   const kMissingBytes = 4;
@@ -14,26 +12,23 @@
     state[kMissingBytes] = 0;
     state[kBufferedBytes] = 0;
   };
-  // Length of the multi-byte sequence that starts at `start` (2-4 bytes).
-  // Only called on a leading byte that `incompleteUtf8Tail` has already
-  // classified as the start of an incomplete sequence.
-  const leadingSequenceLength = (bytes, start) => {
-    const byte = bytes[start];
-    if (byte >= 0xf0) return 4;
-    if (byte >= 0xe0) return 3;
-    return 2;
+
+  // Matches Node's `StringDecoder::DecodeUTF8` byte-class check (`src/string_decoder.cc`):
+  // 0xc0..=0xdf -> 2, 0xe0..=0xef -> 3, 0xf0..=0xf7 -> 4; bytes >= 0xf8 are never
+  // buffered as multi-byte leaders.
+  const leadingSequenceLength = (byte) => {
+    if ((byte & 0xe0) === 0xc0) return 2;
+    if ((byte & 0xf0) === 0xe0) return 3;
+    if ((byte & 0xf8) === 0xf0) return 4;
+    return 0;
   };
-  const incompleteUtf8Tail = (bytes) => {
-    const length = bytes.length;
+
+  const incompleteUtf8Tail = (bytes, start, end) => {
+    const length = end - start;
     for (let back = 1; back <= 3 && back <= length; back += 1) {
-      const byte = bytes[length - back];
+      const byte = bytes[end - back];
       if ((byte & 0xc0) === 0x80) continue;
-      let expected;
-      if (byte < 0x80) return 0;
-      if (byte >= 0xf0) expected = 4;
-      else if (byte >= 0xe0) expected = 3;
-      else if (byte >= 0xc0) expected = 2;
-      else return 0;
+      const expected = leadingSequenceLength(byte);
       return back < expected ? back : 0;
     }
     return 0;
@@ -43,48 +38,69 @@
   // complete the buffered character: the full length of the leading sequence
   // minus what is already buffered.
   const decodeUtf8 = (state, buffer) => {
+    const length = buffer.length;
+    if (length === 0) return "";
+
+    let start = 0;
+    let prefix = "";
     const buffered = state[kBufferedBytes];
-    const bytes =
-      buffered === 0
-        ? buffer
-        : Buffer.concat([
-            Buffer.from(state.subarray(kIncompleteCharactersStart, buffered)),
-            buffer,
-          ]);
-    const tail = incompleteUtf8Tail(bytes);
-    const complete = tail === 0 ? bytes.length : bytes.length - tail;
-    const decoded = bytes.toString("utf8", 0, complete);
-    state[kBufferedBytes] = tail;
-    state[kMissingBytes] = tail === 0 ? 0 : leadingSequenceLength(bytes, complete) - tail;
-    if (tail > 0) {
-      bytes.copy(
-        state,
+    if (buffered !== 0) {
+      const expected = leadingSequenceLength(state[kIncompleteCharactersStart]);
+      const missing = expected - buffered;
+      let take = 0;
+      while (take < missing && take < length && (buffer[take] & 0xc0) === 0x80) {
+        take += 1;
+      }
+      if (take > 0) {
+        buffer.copy(state, kIncompleteCharactersStart + buffered, 0, take);
+      }
+      const available = buffered + take;
+      if (take === length && available < expected) {
+        state[kBufferedBytes] = available;
+        state[kMissingBytes] = expected - available;
+        return "";
+      }
+      prefix = state.toString(
+        "utf8",
         kIncompleteCharactersStart,
-        complete,
-        complete + tail,
+        kIncompleteCharactersStart + available,
       );
+      start = take;
     }
-    return decoded;
+
+    const tail = incompleteUtf8Tail(buffer, start, length);
+    const complete = length - tail;
+    state[kBufferedBytes] = tail;
+    state[kMissingBytes] = tail === 0 ? 0 : leadingSequenceLength(buffer[complete]) - tail;
+    if (tail > 0) {
+      buffer.copy(state, kIncompleteCharactersStart, complete, length);
+    }
+    if (complete === start) return prefix;
+    const rest = buffer.toString("utf8", start, complete);
+    return prefix === "" ? rest : prefix + rest;
   };
 
   const decodeUtf16le = (state, buffer) => {
-    const buffered = state[kBufferedBytes];
-    const bytes =
-      buffered === 0
-        ? buffer
-        : Buffer.concat([
-            Buffer.from(state.subarray(kIncompleteCharactersStart, buffered)),
-            buffer,
-          ]);
-    const tail = bytes.length & 1;
-    const complete = bytes.length - tail;
-    const decoded = bytes.toString("utf16le", 0, complete);
+    const length = buffer.length;
+    if (length === 0) return "";
+
+    let start = 0;
+    let prefix = "";
+    if (state[kBufferedBytes] !== 0) {
+      prefix = String.fromCharCode(state[kIncompleteCharactersStart] | (buffer[0] << 8));
+      start = 1;
+    }
+
+    const tail = (length - start) & 1;
+    const complete = length - tail;
     state[kBufferedBytes] = tail;
     state[kMissingBytes] = tail;
-    if (tail > 0) {
-      bytes.copy(state, kIncompleteCharactersStart, complete);
+    if (tail !== 0) {
+      state[kIncompleteCharactersStart] = buffer[complete];
     }
-    return decoded;
+    if (complete === start) return prefix;
+    const rest = buffer.toString("utf16le", start, complete);
+    return prefix === "" ? rest : prefix + rest;
   };
 
   const decodeBase64 = (state, buffer, encoding) => {

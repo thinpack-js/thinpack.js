@@ -24,7 +24,6 @@ use thinpack_engine::{Extension, ExtensionFileSource};
 
 pub use error::ChildError;
 pub use spawn::{Completed, Exited, InheritedFd, Spawn, Spawned, Stdio, run_to_completion, spawn};
-pub use table::{kill, pid};
 
 #[must_use]
 pub fn init() -> Extension {

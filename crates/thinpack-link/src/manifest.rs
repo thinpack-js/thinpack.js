@@ -200,8 +200,8 @@ impl KitManifest {
 }
 
 fn version_pair(version: &str) -> Option<(u32, u32)> {
-    let (major, minor) = version.split_once('.')?;
-    Some((major.parse().ok()?, minor.parse().ok()?))
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -213,4 +213,19 @@ fn glibc_version() -> &'static str {
     unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) }
         .to_str()
         .expect("glibc version is ASCII")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_pair;
+
+    #[test]
+    fn version_pair_parses_two_and_three_component_versions() {
+        assert_eq!(version_pair("2.39"), Some((2, 39)));
+        assert_eq!(version_pair("2.39.1"), Some((2, 39)));
+        assert_eq!(version_pair("2.17.0"), Some((2, 17)));
+        assert_eq!(version_pair("2"), None);
+        assert_eq!(version_pair("2.foo"), None);
+        assert_eq!(version_pair(""), None);
+    }
 }

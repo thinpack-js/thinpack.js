@@ -279,18 +279,18 @@ pub(crate) fn check_rejected<B: EngineBackend>(
 pub(crate) fn sync_add(args: &[OpValue]) -> OpValue {
     match args {
         [OpValue::Number(left), OpValue::Number(right)] => OpValue::Number(left + right),
-        _ => OpValue::Error(OpError::named("TypeError", "add expects two numbers")),
+        _ => OpValue::error(OpError::named("TypeError", "add expects two numbers")),
     }
 }
 
 pub(crate) fn sync_fail(_args: &[OpValue]) -> OpValue {
-    OpValue::Error(OpError::named("TypeError", "bad sync"))
+    OpValue::error(OpError::named("TypeError", "bad sync"))
 }
 
 pub(crate) fn echo_value(args: &[OpValue]) -> OpValue {
     match args {
         [value] => value.clone(),
-        _ => OpValue::Error(OpError::named("TypeError", "echo expects one value")),
+        _ => OpValue::error(OpError::named("TypeError", "echo expects one value")),
     }
 }
 
@@ -319,7 +319,7 @@ pub(crate) fn lazy_ready(_args: Vec<OpValue>) -> OpFuture {
 pub(crate) fn failing_async(_args: Vec<OpValue>) -> OpFuture {
     Box::pin(async {
         tokio::task::yield_now().await;
-        OpValue::Error(OpError::named("RangeError", "async boom"))
+        OpValue::error(OpError::named("RangeError", "async boom"))
     })
 }
 

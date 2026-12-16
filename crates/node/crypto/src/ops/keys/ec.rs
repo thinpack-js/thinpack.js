@@ -9,16 +9,19 @@ use der::asn1::ObjectIdentifier;
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use p256::elliptic_curve::Generate as _;
 use p256::elliptic_curve::sec1::ToSec1Point as _;
-use pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
-use spki::{DecodePublicKey as _, EncodePublicKey as _};
+use p256::pkcs8::AssociatedOid as _;
+use pkcs8::EncodePrivateKey as _;
+use spki::EncodePublicKey as _;
 use thinpack_ops::JsErrorBox;
 
-use super::{coded_error, invalid_key};
+use super::invalid_key;
 
-const P256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
-const P384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
-const P521_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
-const SECP256K1_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.10");
+pub(super) const ALGORITHM_OID: ObjectIdentifier = sec1::ALGORITHM_OID;
+
+const P256_OID: ObjectIdentifier = p256::NistP256::OID;
+const P384_OID: ObjectIdentifier = p384::NistP384::OID;
+const P521_OID: ObjectIdentifier = p521::NistP521::OID;
+const SECP256K1_OID: ObjectIdentifier = k256::Secp256k1::OID;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Curve {
@@ -78,7 +81,7 @@ impl Curve {
         }
     }
 
-    const fn from_oid(oid: ObjectIdentifier) -> Option<Self> {
+    pub(super) const fn from_oid(oid: ObjectIdentifier) -> Option<Self> {
         match oid {
             P256_OID => Some(Self::P256),
             P384_OID => Some(Self::P384),
@@ -103,6 +106,28 @@ pub(super) enum Public {
     Secp256k1(k256::PublicKey),
 }
 
+macro_rules! dispatch_private {
+    ($key:expr, |$inner:ident| $body:expr) => {
+        match $key {
+            Private::P256($inner) => $body,
+            Private::P384($inner) => $body,
+            Private::P521($inner) => $body,
+            Private::Secp256k1($inner) => $body,
+        }
+    };
+}
+
+macro_rules! dispatch_public {
+    ($key:expr, |$inner:ident| $body:expr) => {
+        match $key {
+            Public::P256($inner) => $body,
+            Public::P384($inner) => $body,
+            Public::P521($inner) => $body,
+            Public::Secp256k1($inner) => $body,
+        }
+    };
+}
+
 pub(super) fn generate(curve: Curve) -> Private {
     let mut rng = UnwrapErr(SysRng);
     match curve {
@@ -113,17 +138,30 @@ pub(super) fn generate(curve: Curve) -> Private {
     }
 }
 
-pub(super) fn parse_pkcs8(der: &[u8]) -> Option<Private> {
-    p256::SecretKey::from_pkcs8_der(der)
-        .ok()
-        .map(Private::P256)
-        .or_else(|| p384::SecretKey::from_pkcs8_der(der).ok().map(Private::P384))
-        .or_else(|| p521::SecretKey::from_pkcs8_der(der).ok().map(Private::P521))
-        .or_else(|| {
-            k256::SecretKey::from_pkcs8_der(der)
-                .ok()
-                .map(Private::Secp256k1)
-        })
+pub(super) fn parse_pkcs8_info(info: pkcs8::PrivateKeyInfoRef<'_>) -> Result<Private, JsErrorBox> {
+    let oid = info.algorithm.parameters_oid().map_err(invalid_key)?;
+    let curve = Curve::from_oid(oid).ok_or_else(|| invalid_key("unsupported EC curve"))?;
+    match curve {
+        Curve::P256 => p256::SecretKey::try_from(info).map(Private::P256),
+        Curve::P384 => p384::SecretKey::try_from(info).map(Private::P384),
+        Curve::P521 => p521::SecretKey::try_from(info).map(Private::P521),
+        Curve::Secp256k1 => k256::SecretKey::try_from(info).map(Private::Secp256k1),
+    }
+    .map_err(invalid_key)
+}
+
+pub(super) fn parse_spki_info(
+    info: &spki::SubjectPublicKeyInfoRef<'_>,
+) -> Result<Public, JsErrorBox> {
+    let oid = info.algorithm.parameters_oid().map_err(invalid_key)?;
+    let curve = Curve::from_oid(oid).ok_or_else(|| invalid_key("unsupported EC curve"))?;
+    match curve {
+        Curve::P256 => p256::PublicKey::try_from(info).map(Public::P256),
+        Curve::P384 => p384::PublicKey::try_from(info).map(Public::P384),
+        Curve::P521 => p521::PublicKey::try_from(info).map(Public::P521),
+        Curve::Secp256k1 => k256::PublicKey::try_from(info).map(Public::Secp256k1),
+    }
+    .map_err(invalid_key)
 }
 
 pub(super) fn parse_sec1(der: &[u8]) -> Option<Private> {
@@ -134,64 +172,52 @@ pub(super) fn parse_sec1(der: &[u8]) -> Option<Private> {
         // curve, and a key without either is rejected rather than guessed.
         _ => return infer_curve(key.private_key, key.public_key),
     };
-    private_from_parts(curve, key.private_key, key.public_key).ok()
+    parse_secret_key(
+        curve,
+        key.private_key,
+        key.public_key,
+        |message| invalid_key(message),
+        "SEC1 public key does not match its private key",
+    )
+    .ok()
 }
 
 fn infer_curve(private: &[u8], public: Option<&[u8]>) -> Option<Private> {
     let public = public?;
     [Curve::P256, Curve::P384, Curve::P521, Curve::Secp256k1]
         .into_iter()
-        .find_map(|curve| private_from_parts(curve, private, Some(public)).ok())
+        .find_map(|curve| {
+            parse_secret_key(
+                curve,
+                private,
+                Some(public),
+                |message| invalid_key(message),
+                "SEC1 public key does not match its private key",
+            )
+            .ok()
+        })
 }
 
-fn private_from_parts(
+fn parse_secret_key(
     curve: Curve,
     private: &[u8],
-    public: Option<&[u8]>,
+    expected_public: Option<&[u8]>,
+    make_error: fn(&str) -> JsErrorBox,
+    mismatch_message: &str,
 ) -> Result<Private, JsErrorBox> {
     let key = match curve {
-        Curve::P256 => p256::SecretKey::from_slice(private)
-            .map(Private::P256)
-            .map_err(|error| invalid_key(error.to_string()))?,
-        Curve::P384 => p384::SecretKey::from_slice(private)
-            .map(Private::P384)
-            .map_err(|error| invalid_key(error.to_string()))?,
-        Curve::P521 => p521::SecretKey::from_slice(private)
-            .map(Private::P521)
-            .map_err(|error| invalid_key(error.to_string()))?,
-        Curve::Secp256k1 => k256::SecretKey::from_slice(private)
-            .map(Private::Secp256k1)
-            .map_err(|error| invalid_key(error.to_string()))?,
-    };
-    if let Some(public) = public
-        && public_point(&public_key(&key)) != public
+        Curve::P256 => p256::SecretKey::from_slice(private).map(Private::P256),
+        Curve::P384 => p384::SecretKey::from_slice(private).map(Private::P384),
+        Curve::P521 => p521::SecretKey::from_slice(private).map(Private::P521),
+        Curve::Secp256k1 => k256::SecretKey::from_slice(private).map(Private::Secp256k1),
+    }
+    .map_err(|error| make_error(&error.to_string()))?;
+    if let Some(expected) = expected_public
+        && with_public_point(&public_key(&key), |actual| actual != expected)
     {
-        return Err(invalid_key(
-            "SEC1 public key does not match its private key",
-        ));
+        return Err(make_error(mismatch_message));
     }
     Ok(key)
-}
-
-pub(super) fn parse_spki(der: &[u8]) -> Option<Public> {
-    p256::PublicKey::from_public_key_der(der)
-        .ok()
-        .map(Public::P256)
-        .or_else(|| {
-            p384::PublicKey::from_public_key_der(der)
-                .ok()
-                .map(Public::P384)
-        })
-        .or_else(|| {
-            p521::PublicKey::from_public_key_der(der)
-                .ok()
-                .map(Public::P521)
-        })
-        .or_else(|| {
-            k256::PublicKey::from_public_key_der(der)
-                .ok()
-                .map(Public::Secp256k1)
-        })
 }
 
 pub(super) const fn curve(key: &Private) -> Curve {
@@ -222,57 +248,38 @@ pub(super) fn public_key(key: &Private) -> Public {
 }
 
 pub(super) fn pkcs8_der(key: &Private) -> Result<Vec<u8>, JsErrorBox> {
-    let document = match key {
-        Private::P256(key) => key.to_pkcs8_der(),
-        Private::P384(key) => key.to_pkcs8_der(),
-        Private::P521(key) => key.to_pkcs8_der(),
-        Private::Secp256k1(key) => key.to_pkcs8_der(),
-    }
-    .map_err(invalid_key)?;
+    let document = dispatch_private!(key, |inner| inner.to_pkcs8_der()).map_err(invalid_key)?;
     Ok(document.as_bytes().to_vec())
 }
 
 pub(super) fn sec1_der(key: &Private) -> Result<Vec<u8>, JsErrorBox> {
     // `SecretKey::to_sec1_der` writes no curve parameters; OpenSSL (and Node) need the named
     // curve in the ECPrivateKey, so the wrapper is built here.
-    let private = secret_bytes(key);
-    let public = public_point(&public_key(key));
-    sec1::EcPrivateKey {
-        private_key: &private,
-        parameters: Some(sec1::EcParameters::NamedCurve(curve(key).oid())),
-        public_key: Some(&public),
-    }
-    .to_der()
-    .map_err(invalid_key)
+    let public = public_key(key);
+    with_secret_bytes(key, |private| {
+        with_public_point(&public, |public| {
+            sec1::EcPrivateKey {
+                private_key: private,
+                parameters: Some(sec1::EcParameters::NamedCurve(curve(key).oid())),
+                public_key: Some(public),
+            }
+            .to_der()
+            .map_err(invalid_key)
+        })
+    })
 }
 
 pub(super) fn spki_der(key: &Public) -> Result<Vec<u8>, JsErrorBox> {
-    let document = match key {
-        Public::P256(key) => key.to_public_key_der(),
-        Public::P384(key) => key.to_public_key_der(),
-        Public::P521(key) => key.to_public_key_der(),
-        Public::Secp256k1(key) => key.to_public_key_der(),
-    }
-    .map_err(invalid_key)?;
+    let document = dispatch_public!(key, |inner| inner.to_public_key_der()).map_err(invalid_key)?;
     Ok(document.as_bytes().to_vec())
 }
 
-pub(super) fn secret_bytes(key: &Private) -> Vec<u8> {
-    match key {
-        Private::P256(key) => key.to_bytes().to_vec(),
-        Private::P384(key) => key.to_bytes().to_vec(),
-        Private::P521(key) => key.to_bytes().to_vec(),
-        Private::Secp256k1(key) => key.to_bytes().to_vec(),
-    }
+pub(super) fn with_secret_bytes<R>(key: &Private, f: impl FnOnce(&[u8]) -> R) -> R {
+    dispatch_private!(key, |inner| f(&inner.to_bytes()))
 }
 
-pub(super) fn public_point(key: &Public) -> Vec<u8> {
-    match key {
-        Public::P256(key) => key.to_sec1_point(false).as_bytes().to_vec(),
-        Public::P384(key) => key.to_sec1_point(false).as_bytes().to_vec(),
-        Public::P521(key) => key.to_sec1_point(false).as_bytes().to_vec(),
-        Public::Secp256k1(key) => key.to_sec1_point(false).as_bytes().to_vec(),
-    }
+pub(super) fn with_public_point<R>(key: &Public, f: impl FnOnce(&[u8]) -> R) -> R {
+    dispatch_public!(key, |inner| f(inner.to_sec1_point(false).as_bytes()))
 }
 
 pub(super) fn from_jwk_private(
@@ -282,36 +289,24 @@ pub(super) fn from_jwk_private(
     d: &[u8],
 ) -> Result<Private, JsErrorBox> {
     let point = affine_point(curve, x, y)?;
-    let key = match curve {
-        Curve::P256 => p256::SecretKey::from_slice(d)
-            .map(Private::P256)
-            .map_err(|error| invalid_jwk(&error.to_string()))?,
-        Curve::P384 => p384::SecretKey::from_slice(d)
-            .map(Private::P384)
-            .map_err(|error| invalid_jwk(&error.to_string()))?,
-        Curve::P521 => p521::SecretKey::from_slice(d)
-            .map(Private::P521)
-            .map_err(|error| invalid_jwk(&error.to_string()))?,
-        Curve::Secp256k1 => k256::SecretKey::from_slice(d)
-            .map(Private::Secp256k1)
-            .map_err(|error| invalid_jwk(&error.to_string()))?,
-    };
-    if public_point(&public_key(&key)) != point {
-        return Err(invalid_jwk("JWK public key does not match its private key"));
-    }
-    Ok(key)
+    parse_secret_key(
+        curve,
+        d,
+        Some(&point),
+        invalid_jwk,
+        "JWK public key does not match its private key",
+    )
 }
 
 pub(super) fn from_jwk_public(curve: Curve, x: &[u8], y: &[u8]) -> Result<Public, JsErrorBox> {
     let point = affine_point(curve, x, y)?;
-    let key = match curve {
+    match curve {
         Curve::P256 => p256::PublicKey::from_sec1_bytes(&point).map(Public::P256),
         Curve::P384 => p384::PublicKey::from_sec1_bytes(&point).map(Public::P384),
         Curve::P521 => p521::PublicKey::from_sec1_bytes(&point).map(Public::P521),
         Curve::Secp256k1 => k256::PublicKey::from_sec1_bytes(&point).map(Public::Secp256k1),
     }
-    .map_err(|error| invalid_jwk(&error.to_string()))?;
-    Ok(key)
+    .map_err(|error| invalid_jwk(&error.to_string()))
 }
 
 /// The uncompressed SEC1 point (`0x04 || X || Y`) for a JWK pair.
@@ -356,7 +351,7 @@ pub(super) fn diffie_hellman(private: &Private, public: &Public) -> Result<Vec<u
                 .to_vec()
         }
         _ => {
-            return Err(coded_error(
+            return Err(JsErrorBox::coded(
                 "ERR_CRYPTO_INCOMPATIBLE_KEY",
                 "Incompatible key types for Diffie-Hellman",
             ));
@@ -366,5 +361,5 @@ pub(super) fn diffie_hellman(private: &Private, public: &Public) -> Result<Vec<u
 }
 
 fn invalid_jwk(message: &str) -> JsErrorBox {
-    coded_error("ERR_CRYPTO_INVALID_JWK", message)
+    JsErrorBox::coded("ERR_CRYPTO_INVALID_JWK", message)
 }

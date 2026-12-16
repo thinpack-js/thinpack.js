@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+use anyhow::{Context as _, Result, anyhow, bail};
 use object::read::macho::MachOFile64;
 use object::read::pe::PeFile64;
 use object::{Object, ObjectSymbol, SymbolFlags};
@@ -29,8 +30,8 @@ pub(crate) fn capture() -> Option<ExitCode> {
     })
 }
 
-pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = fs::read(path)?;
+pub(crate) fn macho_imports(path: &Path) -> Result<()> {
+    let bytes = fs::read(path).with_context(|| path.display().to_string())?;
     let executable = MachOFile64::<object::LittleEndian, _>::parse(bytes.as_slice())?;
     let endian = executable.endian();
     let mut libraries = Vec::new();
@@ -47,16 +48,12 @@ pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error
         if flags.without(object::macho::DYLIB_USE_WEAK_LINK)
             != object::macho::DylibUseFlags::default()
         {
-            return Err(format!("unsupported Mach-O dylib flags {flags:#x} for {name}").into());
+            bail!("unsupported Mach-O dylib flags {flags:#x} for {name}");
         }
         let weak = match command.cmd() {
             object::macho::LC_LOAD_DYLIB => flags.contains(object::macho::DYLIB_USE_WEAK_LINK),
             object::macho::LC_LOAD_WEAK_DYLIB => true,
-            kind => {
-                return Err(
-                    format!("unsupported Mach-O dylib command {kind:#x} for {name}").into(),
-                );
-            }
+            kind => bail!("unsupported Mach-O dylib command {kind:#x} for {name}"),
         };
         libraries.push((
             name.to_owned(),
@@ -95,7 +92,7 @@ pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error
         let import_name = import.name();
         let name = import_name
             .name()
-            .ok_or("Mach-O imports identified only by ordinal are unsupported")?;
+            .ok_or_else(|| anyhow!("Mach-O imports identified only by ordinal are unsupported"))?;
         let library = if import.library().is_empty() {
             if defined_symbols.contains(name) {
                 // Weak bind entries also cover weak definitions in the executable;
@@ -103,7 +100,7 @@ pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error
                 continue;
             }
             *symbol_libraries.get(name).ok_or_else(|| {
-                format!(
+                anyhow!(
                     "Mach-O import {} has no library ordinal",
                     String::from_utf8_lossy(name)
                 )
@@ -120,10 +117,10 @@ pub(crate) fn macho_imports(path: &Path) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-pub(crate) fn pe_imports(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = fs::read(path)?;
+pub(crate) fn pe_imports(path: &Path) -> Result<()> {
+    let bytes = fs::read(path).with_context(|| path.display().to_string())?;
     let executable = PeFile64::parse(bytes.as_slice())?;
-    let mut libraries = std::collections::BTreeSet::new();
+    let mut libraries = BTreeSet::new();
     for import in executable.imports()? {
         libraries.insert(std::str::from_utf8(import?.library())?);
     }

@@ -10,6 +10,7 @@
   const kFSWatchStart = Symbol("kFSWatchStart");
   const kFSStatWatcherStart = Symbol("kFSStatWatcherStart");
   const kFSStatWatcherAddOrCleanRef = Symbol("kFSStatWatcherAddOrCleanRef");
+  const ENOENT = globalThis.process?.platform === "win32" ? -4058 : -2;
 
   class FSWatcher extends EventEmitter {
     #id = null;
@@ -30,14 +31,24 @@
       this.#ignoreMatcher = createIgnoreMatcher(ignore);
       this.#encoding = encoding;
       const fs = require("node:fs");
+      const pathString = String(path);
       if (!fs.existsSync(path)) {
         // Like Node's watcher when the FSEvent handle fails to start, a missing
         // entry with `throwIfNoEntry: false` leaves the watcher inert instead of
         // throwing.
         if (throwIfNoEntry === false) return this;
-        throw new UVException({ errno: -2, syscall: "watch", path: String(path) });
+        throw new UVException({ errno: ENOENT, syscall: "watch", path: pathString });
       }
-      this.#id = ops.op_fs_watch_start(String(path), Boolean(recursive));
+      try {
+        this.#id = ops.op_fs_watch_start(pathString, Boolean(recursive));
+      } catch (error) {
+        if (error?.name !== "FsError") throw error;
+        const errno = Number(error.message);
+        if (throwIfNoEntry === false && (errno === -2 || errno === -4058)) {
+          return this;
+        }
+        throw new UVException({ errno, syscall: "watch", path: pathString });
+      }
       this.#persistent = persistent;
       this.#drain();
       return this;

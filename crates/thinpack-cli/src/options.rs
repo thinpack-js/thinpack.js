@@ -1,10 +1,125 @@
 use std::path::PathBuf;
 
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use thinpack_pack::Backend;
 
-#[derive(Default)]
+/// Pack a JavaScript/TypeScript entry's module graph and needed built-ins into a single executable.
+#[derive(Debug, Parser)]
+#[command(
+    name = "thinpack",
+    version,
+    about = "Pack a JavaScript/TypeScript app and its needed Node built-ins into a single executable.",
+    after_long_help = "Thinpack finds its link kit beside the installed executable.\n\n\
+        `--with` adds built-in capability modules and `--without` removes them from the\n\
+        derived set; both accept comma-separated names or repeated flags.\n\
+        `--allow-missing` packs without the named missing packages and turns those\n\
+        resolution failures into warnings; use it only for dependencies an inactive\n\
+        feature branch loads."
+)]
+pub(crate) struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+    /// Pack the entry's module graph and needed built-ins into a single executable.
+    Pack(Box<PackArgs>),
+    /// Execute an entry directly using a cached runtime template.
+    Run(Box<RunArgs>),
+    /// Pre-compile a packed executable's modules without running its app code.
+    WarmCache(WarmCacheArgs),
+    /// List cached runtime templates.
+    Templates,
+    /// List the capability modules supported by this CLI.
+    Capabilities,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CommonArgs {
+    /// Entry JavaScript or TypeScript module.
+    #[arg(value_name = "entry.js")]
+    pub entry: PathBuf,
+
+    /// Additional capability modules to include (comma-delimited, repeatable).
+    #[arg(long, value_name = "module[,module...]", value_parser = parse_module_list)]
+    pub with: Vec<ModuleList>,
+
+    /// Capability modules to exclude (comma-delimited, repeatable).
+    #[arg(long, value_name = "module[,module...]", value_parser = parse_module_list)]
+    pub without: Vec<ModuleList>,
+
+    /// Custom package exports and imports conditions (comma-delimited, repeatable).
+    #[arg(long, value_name = "name[,name...]", value_parser = parse_module_list)]
+    pub conditions: Vec<ModuleList>,
+
+    /// JavaScript runtime backend.
+    #[arg(long, value_name = "quickjs", value_parser = parse_backend)]
+    pub backend: Option<Backend>,
+
+    /// Turn analyzer warnings about dynamic or unverified imports into errors.
+    #[arg(long)]
+    pub strict: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_long_help = "A computed module path with a literal `__dirname` directory packs that \
+                       directory's matching files; other computed paths need `--include`."
+)]
+pub(crate) struct PackArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+
+    /// Output executable path (defaults to the entry file stem).
+    #[arg(short = 'o', long, value_name = "output")]
+    pub output: Option<PathBuf>,
+
+    /// Pack an additional asset exposed through `node:sea` (`<key>=<path>`).
+    #[arg(long = "asset", value_name = "key=path", value_parser = parse_asset)]
+    pub assets: Vec<AssetInput>,
+
+    /// Packages allowed to be missing during static analysis (comma-delimited, repeatable).
+    #[arg(
+        long,
+        value_name = "package[,package...]",
+        value_parser = parse_module_list
+    )]
+    pub allow_missing: Vec<ModuleList>,
+
+    /// Payload compression level (`fast` reduces pack time; `max` uses solid Brotli).
+    #[arg(long, value_enum, default_value_t = CompressionLevel::Balanced)]
+    pub compression: CompressionLevel,
+
+    /// Additional files or directories relative to the project root to pack and analyze.
+    #[arg(long, value_name = "path")]
+    pub include: Vec<PathBuf>,
+
+    /// Print the derived capability set and exit.
+    #[arg(long)]
+    pub list_capabilities: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RunArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+
+    /// Arguments forwarded to the executed script after `--`.
+    #[arg(last = true, value_name = "args")]
+    pub rest: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct WarmCacheArgs {
+    /// Path to a packed executable.
+    #[arg(value_name = "packed-executable")]
+    pub packed: PathBuf,
+}
+
+#[derive(Debug)]
 pub(crate) struct Options {
-    pub entry: Option<PathBuf>,
+    pub entry: PathBuf,
     pub output: Option<PathBuf>,
     pub assets: Vec<AssetInput>,
     pub with: Vec<String>,
@@ -18,7 +133,7 @@ pub(crate) struct Options {
     pub compression: CompressionLevel,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub(crate) enum CompressionLevel {
     Fast,
     #[default]
@@ -26,144 +141,66 @@ pub(crate) enum CompressionLevel {
     Max,
 }
 
-#[derive(Debug)]
-pub(crate) struct Usage(pub String);
-
-impl std::fmt::Display for Usage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Usage {}
-
-pub(crate) struct Parsed {
-    pub options: Options,
-    pub rest: Vec<String>,
-    pub help: bool,
-}
-
-pub(crate) struct WarmOptions {
-    pub packed: Option<PathBuf>,
-    pub help: bool,
-}
-
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AssetInput {
     pub key: String,
     pub path: PathBuf,
 }
 
-pub(crate) fn parse_options(args: Vec<String>, pack: bool) -> Result<Parsed, Usage> {
-    let mut options = Options::default();
-    let mut rest = Vec::new();
-    let mut args = args.into_iter();
+#[derive(Clone, Debug)]
+pub(crate) struct ModuleList(Vec<String>);
 
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--" if !pack => {
-                rest.extend(args);
-                break;
-            }
-            "-o" | "--output" if pack => {
-                options.output = Some(PathBuf::from(value(&mut args, &arg)?));
-            }
-            "--asset" if pack => options.assets.push(parse_asset(&value(&mut args, &arg)?)?),
-            "--with" => options
-                .with
-                .extend(module_list(&value(&mut args, &arg)?, &arg)?),
-            "--without" => options
-                .without
-                .extend(module_list(&value(&mut args, &arg)?, &arg)?),
-            "--allow-missing" if pack => options
-                .allow_missing
-                .extend(module_list(&value(&mut args, &arg)?, &arg)?),
-            "--compression" if pack => {
-                let level = value(&mut args, &arg)?;
-                options.compression = match level.as_str() {
-                    "fast" => CompressionLevel::Fast,
-                    "balanced" => CompressionLevel::Balanced,
-                    "max" => CompressionLevel::Max,
-                    _ => {
-                        return Err(Usage(format!(
-                            "unknown compression level `{level}`; expected fast, balanced or max"
-                        )));
-                    }
-                };
-            }
-            "--conditions" => options
-                .conditions
-                .extend(module_list(&value(&mut args, &arg)?, &arg)?),
-            "--backend" => {
-                let backend = value(&mut args, &arg)?;
-                options.backend = Some(Backend::parse(&backend).ok_or_else(|| {
-                    Usage(format!("unknown backend `{backend}`; expected quickjs"))
-                })?);
-            }
-            "--strict" => options.strict = true,
-            "--include" if pack => options.include.push(PathBuf::from(value(&mut args, &arg)?)),
-            "--list-capabilities" if pack => options.list_capabilities = true,
-            "-h" | "--help" => {
-                return Ok(Parsed {
-                    options,
-                    rest,
-                    help: true,
-                });
-            }
-            other if other.starts_with('-') => {
-                return Err(Usage(format!("unknown option `{other}`")));
-            }
-            other if options.entry.is_none() => options.entry = Some(PathBuf::from(other)),
-            other => {
-                return Err(Usage(format!(
-                    "unexpected argument `{other}`; pass application arguments after `--`"
-                )));
-            }
+impl CommonArgs {
+    fn into_options(self) -> Options {
+        let mut conditions = flatten_lists(self.conditions);
+        conditions.sort_unstable();
+        conditions.dedup();
+        Options {
+            entry: self.entry,
+            output: None,
+            assets: Vec::new(),
+            with: flatten_lists(self.with),
+            without: flatten_lists(self.without),
+            backend: self.backend,
+            strict: self.strict,
+            include: Vec::new(),
+            allow_missing: Vec::new(),
+            conditions,
+            list_capabilities: false,
+            compression: CompressionLevel::Balanced,
         }
     }
-
-    if options.entry.is_none() {
-        return Err(Usage("missing entry file".to_owned()));
-    }
-    options.conditions.sort_unstable();
-    options.conditions.dedup();
-    Ok(Parsed {
-        options,
-        rest,
-        help: false,
-    })
 }
 
-pub(crate) fn parse_warm_cache(args: Vec<String>) -> Result<WarmOptions, Usage> {
-    let mut packed = None;
-    let mut help = false;
-
-    for arg in args {
-        match arg.as_str() {
-            "-h" | "--help" => help = true,
-            other if other.starts_with('-') => {
-                return Err(Usage(format!("unknown option `{other}`")));
-            }
-            other if packed.is_none() => packed = Some(PathBuf::from(other)),
-            other => {
-                return Err(Usage(format!(
-                    "unexpected argument `{other}`; warm-cache takes one packed executable"
-                )));
-            }
-        }
+impl PackArgs {
+    pub(crate) fn into_options(self) -> Options {
+        let mut options = self.common.into_options();
+        options.output = self.output;
+        options.assets = self.assets;
+        options.allow_missing = flatten_lists(self.allow_missing);
+        options.compression = self.compression;
+        options.include = self.include;
+        options.list_capabilities = self.list_capabilities;
+        options
     }
-
-    if !help && packed.is_none() {
-        return Err(Usage("missing packed executable".to_owned()));
-    }
-    Ok(WarmOptions { packed, help })
 }
 
-fn parse_asset(value: &str) -> Result<AssetInput, Usage> {
+impl RunArgs {
+    pub(crate) fn into_parts(self) -> (Options, Vec<String>) {
+        (self.common.into_options(), self.rest)
+    }
+}
+
+fn flatten_lists(lists: Vec<ModuleList>) -> Vec<String> {
+    lists.into_iter().flat_map(|list| list.0).collect()
+}
+
+fn parse_asset(value: &str) -> Result<AssetInput, String> {
     let (key, path) = value
         .split_once('=')
-        .ok_or_else(|| Usage(format!("`--asset` expects <key>=<path>, got `{value}`")))?;
+        .ok_or_else(|| format!("`--asset` expects <key>=<path>, got `{value}`"))?;
     if key.is_empty() {
-        return Err(Usage("asset key must not be empty".to_owned()));
+        return Err("asset key must not be empty".to_owned());
     }
     Ok(AssetInput {
         key: key.to_owned(),
@@ -171,23 +208,135 @@ fn parse_asset(value: &str) -> Result<AssetInput, Usage> {
     })
 }
 
-fn value(args: &mut impl Iterator<Item = String>, option: &str) -> Result<String, Usage> {
-    args.next()
-        .ok_or_else(|| Usage(format!("`{option}` needs a value")))
+fn parse_backend(value: &str) -> Result<Backend, String> {
+    Backend::parse(value).ok_or_else(|| format!("unknown backend `{value}`; expected quickjs"))
 }
 
-fn module_list(value: &str, option: &str) -> Result<Vec<String>, Usage> {
+fn parse_module_list(value: &str) -> Result<ModuleList, String> {
     value
         .split(',')
         .map(str::trim)
         .map(|module| {
             if module.is_empty() {
-                Err(Usage(format!(
-                    "`{option}` contains an empty module name in `{value}`"
-                )))
+                Err(format!("contains an empty module name in `{value}`"))
             } else {
                 Ok(module.to_owned())
             }
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .map(ModuleList)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("thinpack").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn pack_normalizes_conditions_and_parses_equals_flags() {
+        let cli = parse(&[
+            "pack",
+            "app.js",
+            "--output=out.bin",
+            "--asset=cfg=config.json",
+            "--with=fs,path",
+            "--with",
+            "os",
+            "--conditions=workerd,browser,workerd",
+            "--compression=max",
+            "--backend=quickjs",
+            "--strict",
+        ])
+        .expect("parse pack");
+
+        let Command::Pack(args) = cli.command else {
+            panic!("expected pack subcommand");
+        };
+        let options = args.into_options();
+        assert_eq!(options.entry, PathBuf::from("app.js"));
+        assert_eq!(options.output, Some(PathBuf::from("out.bin")));
+        assert_eq!(
+            options.assets,
+            vec![AssetInput {
+                key: "cfg".to_owned(),
+                path: PathBuf::from("config.json"),
+            }]
+        );
+        assert_eq!(options.with, vec!["fs", "path", "os"]);
+        assert_eq!(options.conditions, vec!["browser", "workerd"]);
+        assert_eq!(options.compression, CompressionLevel::Max);
+        assert_eq!(options.backend, Some(Backend::QuickJs));
+        assert!(options.strict);
+    }
+
+    #[test]
+    fn run_forwards_trailing_args_only_after_double_dash() {
+        let cli = parse(&["run", "app.js", "--strict", "--", "--flag", "value"]).expect("parse");
+        let Command::Run(args) = cli.command else {
+            panic!("expected run subcommand");
+        };
+        let (options, rest) = args.into_parts();
+        assert_eq!(options.entry, PathBuf::from("app.js"));
+        assert!(options.strict);
+        assert_eq!(rest, vec!["--flag", "value"]);
+
+        let err = parse(&["run", "app.js", "unexpected"]).expect_err("must require `--`");
+        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn unit_subcommands_reject_trailing_arguments() {
+        for subcommand in ["templates", "capabilities"] {
+            let err = parse(&[subcommand, "extra"]).expect_err("must reject trailing arg");
+            assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        }
+    }
+
+    #[test]
+    fn validates_empty_module_names_and_asset_syntax() {
+        let err = parse(&["pack", "app.js", "--with", "dns,,os"]).expect_err("empty module");
+        let rendered = err.to_string();
+        assert!(rendered.contains("--with"), "{rendered}");
+        assert!(rendered.contains("empty module name"), "{rendered}");
+        assert!(rendered.contains("dns,,os"), "{rendered}");
+
+        let err = parse(&["pack", "app.js", "--asset", "missing-equals"]).expect_err("bad asset");
+        assert!(err.to_string().contains("<key>=<path>"));
+
+        let err = parse(&["pack", "app.js", "--asset", "=file.txt"]).expect_err("empty key");
+        assert!(err.to_string().contains("asset key must not be empty"));
+    }
+
+    #[test]
+    fn help_and_version_report_display_error_kinds() {
+        let help = parse(&["--help"]).expect_err("help");
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        let rendered = help.to_string();
+        assert!(
+            rendered
+                .contains("`--with` adds built-in capability modules and `--without` removes them"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("`--allow-missing` packs without the named missing packages"),
+            "{rendered}"
+        );
+        assert_eq!(
+            parse(&["pack", "--help"]).expect_err("pack help").kind(),
+            ErrorKind::DisplayHelp
+        );
+        assert_eq!(
+            parse(&["--version"]).expect_err("version").kind(),
+            ErrorKind::DisplayVersion
+        );
+        assert_eq!(
+            parse(&[]).expect_err("no args").kind(),
+            ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+    }
 }

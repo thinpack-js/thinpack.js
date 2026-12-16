@@ -153,7 +153,7 @@ pub(crate) fn method_return<'a>(
 /// `function _worker_threads() { const data = require('worker_threads'); ...
 /// return data; }()` wrapper. A same-named class or a namespace from another
 /// module proves nothing.
-pub(super) fn constructor(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+pub(crate) fn constructor(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     match callee.without_parentheses() {
         Expression::Identifier(identifier) if identifier.name == "Worker" => require::named_import(
             callee,

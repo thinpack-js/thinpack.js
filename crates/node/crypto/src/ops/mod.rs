@@ -1,0 +1,112 @@
+mod cipher;
+mod hash;
+mod kdf;
+mod keys;
+mod sign;
+
+use ring::rand::{SecureRandom, SystemRandom};
+use subtle::ConstantTimeEq as _;
+use thinpack_ops::{JsErrorBox, OpDecl, op2};
+
+pub(crate) const OPS: &[OpDecl] = &[
+    op_crypto_random(),
+    op_crypto_random_async(),
+    op_crypto_random_fill(),
+    hash::op_crypto_hash(),
+    hash::op_crypto_hash_async(),
+    hash::op_crypto_hmac(),
+    hash::op_crypto_hmac_async(),
+    op_crypto_timing_safe_equal(),
+    sign::op_crypto_verify(),
+    sign::op_crypto_verify_async(),
+    sign::op_crypto_sign(),
+    sign::op_crypto_sign_async(),
+    cipher::op_crypto_cipher(),
+    cipher::op_crypto_cipher_async(),
+    kdf::op_crypto_pbkdf2(),
+    kdf::op_crypto_pbkdf2_async(),
+    kdf::op_crypto_scrypt(),
+    kdf::op_crypto_scrypt_async(),
+    kdf::op_crypto_hkdf(),
+    kdf::op_crypto_hkdf_async(),
+    keys::op_crypto_generate_key_pair(),
+    keys::op_crypto_generate_key_pair_async(),
+    keys::op_crypto_import_key(),
+    keys::op_crypto_import_key_async(),
+    keys::op_crypto_export_key(),
+    keys::op_crypto_import_jwk(),
+    keys::op_crypto_import_jwk_async(),
+    keys::op_crypto_export_jwk(),
+    keys::op_crypto_diffie_hellman(),
+    keys::op_crypto_diffie_hellman_async(),
+];
+
+#[derive(Clone, Copy)]
+enum ShaDigest {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl ShaDigest {
+    const fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("sha1") || name.eq_ignore_ascii_case("sha-1") {
+            Some(Self::Sha1)
+        } else if name.eq_ignore_ascii_case("sha256") || name.eq_ignore_ascii_case("sha-256") {
+            Some(Self::Sha256)
+        } else if name.eq_ignore_ascii_case("sha384") || name.eq_ignore_ascii_case("sha-384") {
+            Some(Self::Sha384)
+        } else if name.eq_ignore_ascii_case("sha512") || name.eq_ignore_ascii_case("sha-512") {
+            Some(Self::Sha512)
+        } else {
+            None
+        }
+    }
+}
+
+fn invalid_digest(name: &str) -> JsErrorBox {
+    JsErrorBox::coded("ERR_CRYPTO_INVALID_DIGEST", name)
+}
+
+fn fill_random(buffer: &mut [u8]) -> Result<(), JsErrorBox> {
+    SystemRandom::new()
+        .fill(buffer)
+        .map_err(|_| JsErrorBox::coded("ERR_CRYPTO_RANDOM", "system random failed"))
+}
+
+fn random(length: u32) -> Result<Vec<u8>, JsErrorBox> {
+    let mut buffer = vec![0u8; length as usize];
+    fill_random(&mut buffer)?;
+    Ok(buffer)
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, JsErrorBox> + Send + 'static,
+) -> Result<T, JsErrorBox> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_INTERNAL", error))?
+}
+
+#[op2]
+#[buffer]
+fn op_crypto_random(#[smi] length: u32) -> Result<Vec<u8>, JsErrorBox> {
+    random(length)
+}
+
+#[op2(async(lazy))]
+#[buffer]
+async fn op_crypto_random_async(#[smi] length: u32) -> Result<Vec<u8>, JsErrorBox> {
+    blocking(move || random(length)).await
+}
+
+#[op2]
+fn op_crypto_random_fill(#[buffer] buffer: &mut [u8]) -> Result<(), JsErrorBox> {
+    fill_random(buffer)
+}
+
+#[op2]
+fn op_crypto_timing_safe_equal(#[buffer] left: &[u8], #[buffer] right: &[u8]) -> bool {
+    bool::from(left.ct_eq(right))
+}

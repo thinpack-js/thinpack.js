@@ -5,45 +5,47 @@ use std::rc::Rc;
 
 use rusqlite::ffi;
 use thinpack_engine::{CallbackId, OpState, OpValue};
-use thinpack_ops::JsErrorBox;
+use thinpack_ops::{JsErrorBox, op2};
 
 use super::{Resources, Session};
 use crate::callbacks;
 use crate::errors::{connection_error, error};
 
-impl Resources {
-    pub(crate) fn create_session(
-        state: &Rc<RefCell<OpState>>,
-        database: u32,
-        database_name: &str,
-        table: Option<String>,
-    ) -> Result<u32, JsErrorBox> {
-        let connection = { state.borrow().borrow::<Self>().connection(database)? };
-        let database_name = CString::new(database_name).map_err(|_| {
-            error(
-                "ERR_INVALID_ARG_VALUE",
-                "The database name contains a null byte.",
-            )
-        })?;
+#[op2]
+pub(super) fn op_sqlite_session_create(
+    state: &mut OpState,
+    #[smi] database: u32,
+    #[string] database_name: &str,
+    #[string] table: Option<&str>,
+) -> Result<u32, JsErrorBox> {
+    let connection = state.borrow::<Resources>().connection(database)?;
+    let database_name = CString::new(database_name).map_err(|_| {
+        error(
+            "ERR_INVALID_ARG_VALUE",
+            "The database name contains a null byte.",
+        )
+    })?;
+    let table = table
+        .map(|table| {
+            CString::new(table).map_err(|_| {
+                error(
+                    "ERR_INVALID_ARG_VALUE",
+                    "The table name contains a null byte.",
+                )
+            })
+        })
+        .transpose()?;
+    let raw = {
+        let conn = connection.borrow();
         let mut raw = ptr::null_mut();
         // SAFETY: the connection is alive and `database_name` is NUL-terminated; the
         // returned session handle is owned by us and deleted by `Session::drop`.
         let rc = unsafe {
-            ffi::sqlite3session_create(connection.handle(), database_name.as_ptr(), &raw mut raw)
+            ffi::sqlite3session_create(conn.handle(), database_name.as_ptr(), &raw mut raw)
         };
         if rc != ffi::SQLITE_OK {
-            return Err(connection_error(&connection));
+            return Err(connection_error(&conn));
         }
-        let table = table
-            .map(|table| {
-                CString::new(table).map_err(|_| {
-                    error(
-                        "ERR_INVALID_ARG_VALUE",
-                        "The table name contains a null byte.",
-                    )
-                })
-            })
-            .transpose()?;
         // SAFETY: `raw` is the session handle created above, and the table name is
         // NUL-terminated or null.
         let rc = unsafe {
@@ -56,97 +58,113 @@ impl Resources {
             // SAFETY: the session was created above and is not registered anywhere
             // yet, so this is the only owner.
             unsafe { ffi::sqlite3session_delete(raw) };
-            return Err(connection_error(&connection));
+            return Err(connection_error(&conn));
         }
+        raw
+    };
 
-        let mut op_state = state.borrow_mut();
-        Ok(op_state
-            .borrow_mut::<Self>()
-            .add_session(Session { connection, raw }))
-    }
+    Ok(state
+        .borrow_mut::<Resources>()
+        .add_session(Session { connection, raw }))
+}
 
-    pub(crate) fn session_changeset(
-        state: &Rc<RefCell<OpState>>,
-        id: u32,
-        patchset: bool,
-    ) -> Result<Box<[u8]>, JsErrorBox> {
-        let mut op_state = state.borrow_mut();
-        let resources = op_state.borrow_mut::<Self>();
-        let session = resources
-            .sessions
-            .get(&id)
-            .ok_or_else(|| error("ERR_INVALID_STATE", "session is not open"))?;
-        let connection = session.connection.clone();
-        let mut length: c_int = 0;
-        let mut bytes: *mut c_void = ptr::null_mut();
-        // SAFETY: `session.raw` is the live session handle; SQLite writes a buffer of
-        // `length` bytes that is freed below.
-        let rc = unsafe {
-            if patchset {
-                ffi::sqlite3session_patchset(session.raw, &raw mut length, &raw mut bytes)
-            } else {
-                ffi::sqlite3session_changeset(session.raw, &raw mut length, &raw mut bytes)
-            }
-        };
-        if rc != ffi::SQLITE_OK {
-            return Err(connection_error(&connection));
+#[op2]
+#[buffer]
+pub(super) fn op_sqlite_session_changeset(
+    state: &OpState,
+    #[smi] id: u32,
+    patchset: bool,
+) -> Result<Box<[u8]>, JsErrorBox> {
+    let resources = state.borrow::<Resources>();
+    let session = resources
+        .sessions
+        .get(&id)
+        .ok_or_else(|| error("ERR_INVALID_STATE", "session is not open"))?;
+    let mut length: c_int = 0;
+    let mut bytes: *mut c_void = ptr::null_mut();
+    // SAFETY: `session.raw` is the live session handle; SQLite writes a buffer of
+    // `length` bytes that is freed below.
+    let rc = unsafe {
+        if patchset {
+            ffi::sqlite3session_patchset(session.raw, &raw mut length, &raw mut bytes)
+        } else {
+            ffi::sqlite3session_changeset(session.raw, &raw mut length, &raw mut bytes)
         }
-        let changeset = callbacks::slice(bytes.cast::<u8>(), length).to_vec();
-        // SAFETY: `bytes` is the buffer SQLite allocated for this changeset and it has
-        // been copied out; it is freed exactly once here.
-        unsafe { ffi::sqlite3_free(bytes) };
-        Ok(changeset.into_boxed_slice())
+    };
+    if rc != ffi::SQLITE_OK {
+        return Err(connection_error(&session.connection.borrow()));
     }
+    let changeset = callbacks::slice(bytes.cast::<u8>(), length).to_vec();
+    // SAFETY: `bytes` is the buffer SQLite allocated for this changeset and it has
+    // been copied out; it is freed exactly once here.
+    unsafe { ffi::sqlite3_free(bytes) };
+    Ok(changeset.into_boxed_slice())
+}
 
-    pub(crate) fn close_session(state: &Rc<RefCell<OpState>>, id: u32) -> Result<(), JsErrorBox> {
-        let mut op_state = state.borrow_mut();
-        if op_state.borrow_mut::<Self>().sessions.remove(&id).is_none() {
-            return Err(error("ERR_INVALID_STATE", "session is not open"));
+#[op2(fast)]
+pub(super) fn op_sqlite_session_close(
+    state: &mut OpState,
+    #[smi] id: u32,
+) -> Result<(), JsErrorBox> {
+    if state
+        .borrow_mut::<Resources>()
+        .sessions
+        .remove(&id)
+        .is_none()
+    {
+        return Err(error("ERR_INVALID_STATE", "session is not open"));
+    }
+    Ok(())
+}
+
+#[op2(nofast)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "op2 shared OpState parameter must be owned by value"
+)]
+pub(super) fn op_sqlite_apply_changeset(
+    state: Rc<RefCell<OpState>>,
+    #[smi] database: u32,
+    #[buffer] changeset: &[u8],
+    filter: Option<u32>,
+    conflict: Option<u32>,
+) -> Result<bool, JsErrorBox> {
+    let connection = { state.borrow().borrow::<Resources>().connection(database)? };
+    let length = c_int::try_from(changeset.len())
+        .map_err(|_| error("ERR_INVALID_ARG_VALUE", "The changeset is too large."))?;
+    let context = ApplyContext {
+        filter: filter.map(CallbackId),
+        conflict: conflict.map(CallbackId),
+    };
+    let has_filter = context.filter.is_some();
+    let context_ptr = (&raw const context).cast_mut().cast::<c_void>();
+    // SAFETY: `connection` is kept alive by the local `Rc` for the whole op,
+    // and releasing the `RefCell` borrow lets JS callbacks re-enter the DB.
+    let handle = unsafe { connection.borrow().handle() };
+
+    let rc = {
+        let _installed = callbacks::install(&state);
+        // SAFETY: `context_ptr` points at the `ApplyContext` local, which outlives
+        // the synchronous apply call; SQLite only reads `changeset` despite the
+        // non-const C parameter type.
+        unsafe {
+            ffi::sqlite3changeset_apply(
+                handle,
+                length,
+                changeset.as_ptr().cast_mut().cast::<c_void>(),
+                if has_filter { Some(filter_table) } else { None },
+                Some(conflict_handler),
+                context_ptr,
+            )
         }
-        Ok(())
-    }
-
-    pub(crate) fn apply_changeset(
-        state: &Rc<RefCell<OpState>>,
-        database: u32,
-        changeset: Vec<u8>,
-        filter: Option<u32>,
-        conflict: Option<u32>,
-    ) -> Result<bool, JsErrorBox> {
-        let connection = { state.borrow().borrow::<Self>().connection(database)? };
-        let length = c_int::try_from(changeset.len())
-            .map_err(|_| error("ERR_INVALID_ARG_VALUE", "The changeset is too large."))?;
-        let filter = filter.map(CallbackId);
-        let on_conflict = conflict.map(CallbackId);
-        let context = ApplyContext {
-            filter,
-            conflict: on_conflict,
-        };
-        let has_filter = context.filter.is_some();
-        let context = (&raw const context).cast_mut().cast::<c_void>();
-        let mut bytes = changeset;
-
-        let rc = {
-            let _installed = callbacks::install(state);
-            // SAFETY: `context` points at the `ApplyContext` local, which outlives the
-            // synchronous apply call that is the only consumer of the pointer.
-            unsafe {
-                ffi::sqlite3changeset_apply(
-                    connection.handle(),
-                    length,
-                    bytes.as_mut_ptr().cast::<c_void>(),
-                    if has_filter { Some(filter_table) } else { None },
-                    Some(conflict_handler),
-                    context,
-                )
-            }
-        };
-        match rc {
-            ffi::SQLITE_OK => callbacks::finish(state, None).map(|()| true),
-            ffi::SQLITE_ABORT | ffi::SQLITE_CONSTRAINT => {
-                callbacks::finish(state, None).map(|()| false)
-            }
-            _ => callbacks::finish(state, Some(connection_error(&connection))).map(|()| false),
+    };
+    match rc {
+        ffi::SQLITE_OK => callbacks::finish(&state, None).map(|()| true),
+        ffi::SQLITE_ABORT | ffi::SQLITE_CONSTRAINT => {
+            callbacks::finish(&state, None).map(|()| false)
+        }
+        _ => {
+            callbacks::finish(&state, Some(connection_error(&connection.borrow()))).map(|()| false)
         }
     }
 }

@@ -1,14 +1,13 @@
 //! Production-compatible hidden `__thinpack.core` facade for the rquickjs backend.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int};
 use std::fmt::Write as _;
-use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Opt;
@@ -16,9 +15,11 @@ use rquickjs::promise::PromiseHookType;
 use rquickjs::{
     Array, Ctx, Exception, Filter, Function, Object, Persistent, Runtime, TypedArray, Value, qjs,
 };
+use rustc_hash::FxHashMap;
 use thinpack_engine::ExtensionFileSource;
 
-use crate::{ModuleStore, RegisteredModules};
+use crate::convert::{js_string_to_rust, wtf8_to_string};
+use crate::modules::{RegisteredModules, nul_terminated_source, rewrite_link_error_value};
 
 const CORE_FACADE: ExtensionFileSource = ExtensionFileSource::new_compressed(
     "thinpack:engine/core-facade",
@@ -26,18 +27,32 @@ const CORE_FACADE: ExtensionFileSource = ExtensionFileSource::new_compressed(
 );
 
 fn core_facade_source() -> &'static str {
-    static SOURCE: OnceLock<String> = OnceLock::new();
-    SOURCE.get_or_init(|| {
+    static SOURCE: LazyLock<Cow<'static, str>> = LazyLock::new(|| {
         CORE_FACADE
             .load()
             .expect("embedded core facade source is valid")
-    })
+    });
+    &SOURCE
+}
+
+static BYTECODE_CACHE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Configures the directory used to cache compiled script bytecode (`.qbc`).
+///
+/// Pass `None` to clear an explicitly configured directory and fall back to the
+/// `THINPACK_BC_CACHE_DIR` environment variable if set. Setting
+/// `THINPACK_NO_BC_CACHE` disables bytecode caching regardless of this setting.
+pub fn set_bytecode_cache_dir(dir: Option<PathBuf>) {
+    let mut guard = BYTECODE_CACHE_DIR
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = dir;
 }
 
 #[derive(Default)]
 pub(crate) struct RealmTable {
     next_id: u32,
-    contexts: HashMap<u32, rquickjs::Context>,
+    contexts: FxHashMap<u32, rquickjs::Context>,
 }
 
 impl RealmTable {
@@ -126,10 +141,6 @@ pub(crate) fn install_core_facade<'js>(
     helpers.set("coreGetPromiseDetails", promise_details_function(ctx)?)?;
     helpers.set("coreMemoryUsage", memory_usage_function(ctx)?)?;
     helpers.set(
-        "coreLoadExtScript",
-        load_ext_script_function(ctx, registered.modules())?,
-    )?;
-    helpers.set(
         "coreReportUnhandledException",
         report_unhandled_exception_function(ctx)?,
     )?;
@@ -138,7 +149,7 @@ pub(crate) fn install_core_facade<'js>(
         helpers.set(
             "normalizeModuleLinkError",
             Function::new(ctx.clone(), move |error: Value<'js>| {
-                crate::rewrite_link_error_value(&modules, &error);
+                rewrite_link_error_value(&modules, &error);
             })?,
         )?;
     }
@@ -193,8 +204,7 @@ fn load_native_addon_function<'js>(
             let filename = filename.to_string()?;
             // SAFETY: the byte slice is copied before any JavaScript can run.
             let bytes = unsafe { bytes.as_bytes() }.unwrap_or(&[]).to_vec();
-            let mut state = state.borrow_mut();
-            state.load(&call_ctx, &filename, &bytes)
+            crate::napi::NativeAddonState::load(&state, &call_ctx, &filename, &bytes)
         },
     )
 }
@@ -244,19 +254,44 @@ fn eval_context_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
     )
 }
 
-fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
-    if std::env::var_os("THINPACK_NO_BC_CACHE").is_some() || !specifier.starts_with("file://") {
-        return None;
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0100_0000_01b3;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
     }
-    let directory = std::env::var_os("THINPACK_BC_CACHE_DIR")?;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    1_u32.hash(&mut hasher);
-    specifier.hash(&mut hasher);
-    source.hash(&mut hasher);
-    Some(PathBuf::from(directory).join(format!("{:016x}.qbc", hasher.finish())))
+    hash
 }
 
-fn read_cached_bytecode(ctx: &Ctx<'_>, path: &PathBuf) -> Option<qjs::JSValue> {
+fn bytecode_cache_hash(specifier: &str, source: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    let hash = fnv1a_update(OFFSET_BASIS, &[1]);
+    let hash = fnv1a_update(hash, specifier.as_bytes());
+    let hash = fnv1a_update(hash, &[0]);
+    fnv1a_update(hash, source.as_bytes())
+}
+
+fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
+    if !specifier.starts_with("file://") {
+        return None;
+    }
+    if std::env::var_os("THINPACK_NO_BC_CACHE").is_some() {
+        return None;
+    }
+    let directory = {
+        let guard = BYTECODE_CACHE_DIR
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.clone()
+    }
+    .or_else(|| std::env::var_os("THINPACK_BC_CACHE_DIR").map(PathBuf::from))?;
+    Some(directory.join(format!(
+        "{:016x}.qbc",
+        bytecode_cache_hash(specifier, source)
+    )))
+}
+
+fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.is_empty() {
         return None;
@@ -288,7 +323,7 @@ fn read_cached_bytecode(ctx: &Ctx<'_>, path: &PathBuf) -> Option<qjs::JSValue> {
     Some(value)
 }
 
-fn write_cached_bytecode(ctx_ptr: *mut qjs::JSContext, path: &PathBuf, compiled: qjs::JSValue) {
+fn write_cached_bytecode(ctx_ptr: *mut qjs::JSContext, path: &Path, compiled: qjs::JSValue) {
     let Ok(flags) = c_int::try_from(qjs::JS_WRITE_OBJ_BYTECODE) else {
         return;
     };
@@ -306,7 +341,13 @@ fn write_cached_bytecode(ctx_ptr: *mut qjs::JSContext, path: &PathBuf, compiled:
     };
     // SAFETY: `data` points to `size` initialized bytes written by `JS_WriteObject`.
     let bytes = unsafe { std::slice::from_raw_parts(data, size) };
-    let _ = std::fs::write(path, bytes);
+    if let Err(error) = std::fs::write(path, bytes)
+        && error.kind() == std::io::ErrorKind::NotFound
+        && let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let _ = std::fs::write(path, bytes);
+    }
     // SAFETY: `data` was allocated by `JS_WriteObject` and is freed exactly once here.
     unsafe { qjs::js_free(ctx_ptr, data.cast()) };
 }
@@ -331,7 +372,7 @@ pub(crate) fn compile_script(
     {
         return Ok(cached);
     }
-    let bytes = crate::nul_terminated_source(source);
+    let bytes = nul_terminated_source(source);
     // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
     // and stays alive for the call, `filename` is NUL-terminated, and compile-only
     // `JS_Eval` copies the source into bytecode before returning.
@@ -483,38 +524,6 @@ fn memory_usage_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
     )
 }
 
-fn load_ext_script_function<'js>(
-    ctx: &Ctx<'js>,
-    modules: &Rc<RefCell<ModuleStore>>,
-) -> rquickjs::Result<Function<'js>> {
-    let modules = Rc::clone(modules);
-    Function::new(
-        ctx.clone(),
-        move |call_ctx: Ctx<'js>, specifier: Value<'js>| -> rquickjs::Result<Value<'js>> {
-            let Some(specifier_value) = specifier.as_string() else {
-                return Err(Exception::throw_type(
-                    &call_ctx,
-                    "loadExtScript expects a string specifier",
-                ));
-            };
-            let specifier = specifier_value.to_string()?;
-            let source = modules.borrow().source(&specifier);
-            let Some(source) = source else {
-                let message = format!(
-                    "__thinpack.core.loadExtScript: no extension source registered for \
-                     `{specifier}` in the rquickjs backend"
-                );
-                return Err(Exception::throw_message(&call_ctx, &message));
-            };
-            let mut options = EvalOptions::default();
-            options.global = true;
-            options.strict = false;
-            options.filename = Some(specifier);
-            call_ctx.eval_with_options::<Value<'js>, _>(source, options)
-        },
-    )
-}
-
 fn report_unhandled_exception_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -522,42 +531,6 @@ fn report_unhandled_exception_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<
             Err(call_ctx.throw(value))
         },
     )
-}
-
-pub(crate) fn notify_unhandled_rejection<'js>(
-    ctx: &Ctx<'js>,
-    promise: Value<'js>,
-    reason: Value<'js>,
-) -> bool {
-    let Ok(helpers) = ctx.globals().get::<_, Object<'js>>("__engineCore") else {
-        return false;
-    };
-    let Ok(notify) = helpers.get::<_, Function<'js>>("notifyUnhandledRejection") else {
-        return false;
-    };
-    match notify.call::<_, bool>((promise, reason)) {
-        Ok(handled) => handled,
-        Err(error) => {
-            if matches!(error, rquickjs::Error::Exception) {
-                let _ = ctx.catch();
-            }
-            false
-        }
-    }
-}
-
-pub(crate) fn notify_handled_rejection<'js>(ctx: &Ctx<'js>, promise: Value<'js>) {
-    let Ok(helpers) = ctx.globals().get::<_, Object<'js>>("__engineCore") else {
-        return;
-    };
-    let Ok(notify) = helpers.get::<_, Function<'js>>("notifyHandledRejection") else {
-        return;
-    };
-    if let Err(error) = notify.call::<_, ()>((promise,))
-        && matches!(error, rquickjs::Error::Exception)
-    {
-        let _ = ctx.catch();
-    }
 }
 
 fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
@@ -585,7 +558,7 @@ fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
                 if std::str::from_utf8(cstring.as_bytes()).is_ok() {
                     keys.set(index, key)?;
                 } else {
-                    keys.set(index, crate::wtf8_to_string(cstring.as_bytes()))?;
+                    keys.set(index, wtf8_to_string(cstring.as_bytes()))?;
                 }
                 index += 1;
             }
@@ -595,23 +568,13 @@ fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
 }
 
 fn is_array_index(key: &[u8]) -> bool {
-    if key.is_empty() || !key.iter().all(u8::is_ascii_digit) {
+    if !matches!(key.first(), Some(b'0'..=b'9')) || (key.len() > 1 && key[0] == b'0') {
         return false;
     }
-    if key.len() > 1 && key[0] == b'0' {
-        return false;
-    }
-    let mut value = 0_u32;
-    for &digit in key {
-        let Some(next) = value
-            .checked_mul(10)
-            .and_then(|current| current.checked_add(u32::from(digit - b'0')))
-        else {
-            return false;
-        };
-        value = next;
-    }
-    value != u32::MAX
+    std::str::from_utf8(key)
+        .ok()
+        .and_then(|text| text.parse::<u32>().ok())
+        .is_some_and(|index| index != u32::MAX)
 }
 
 fn set_promise_hooks_function<'js>(
@@ -766,8 +729,8 @@ fn realm_run_function<'js>(
               column_offset: i32|
               -> rquickjs::Result<Value<'js>> {
             let target = target_realm_context(&call_ctx, &realms, id)?;
-            let line_offset = usize::try_from(line_offset.max(0)).unwrap_or(0);
-            let column_offset = usize::try_from(column_offset.max(0)).unwrap_or(0);
+            let line_offset = usize::try_from(line_offset).unwrap_or(0);
+            let column_offset = usize::try_from(column_offset).unwrap_or(0);
             let source = if line_offset == 0 && column_offset == 0 {
                 source
             } else {
@@ -809,31 +772,35 @@ fn realm_compile_function<'js>(
               offsets: Array<'js>|
               -> rquickjs::Result<Value<'js>> {
             let target = target_realm_context(&call_ctx, &realms, id)?;
-            let line_offset = offsets.get::<i32>(0).unwrap_or(0).max(0);
-            let column_offset = offsets.get::<i32>(1).unwrap_or(0).max(0);
+            let line_offset = usize::try_from(offsets.get::<i32>(0).unwrap_or(0)).unwrap_or(0);
+            let column_offset = usize::try_from(offsets.get::<i32>(1).unwrap_or(0)).unwrap_or(0);
             let mut parameter_names = Vec::with_capacity(params.len());
             for parameter in params.iter::<rquickjs::String<'js>>() {
-                parameter_names.push(crate::js_string_to_rust(&parameter?)?);
+                parameter_names.push(js_string_to_rust(&parameter?)?);
             }
             let extension_values = extensions
                 .iter::<Value<'js>>()
                 .collect::<rquickjs::Result<Vec<_>>>()?;
             let extension_count = extension_values.len();
-            let mut function_source = String::new();
+            let params_len: usize = parameter_names.iter().map(|name| name.len() + 1).sum();
+            let mut function_source = String::with_capacity(
+                source.len() + params_len + line_offset + column_offset + extension_count * 26 + 64,
+            );
             if extension_count == 0 {
                 function_source.push_str("(function(");
-                function_source.push_str(&parameter_names.join(","));
-                function_source.push_str("){");
             } else {
                 function_source.push_str("(function(__thinpack_exts){return function(");
-                function_source.push_str(&parameter_names.join(","));
-                function_source.push_str("){");
-                for index in 0..extension_count {
-                    let _ = write!(function_source, "with(__thinpack_exts[{index}]){{");
-                }
             }
-            let line_offset = usize::try_from(line_offset.max(0)).unwrap_or(0);
-            let column_offset = usize::try_from(column_offset.max(0)).unwrap_or(0);
+            for (index, name) in parameter_names.iter().enumerate() {
+                if index > 0 {
+                    function_source.push(',');
+                }
+                function_source.push_str(name);
+            }
+            function_source.push_str("){");
+            for index in 0..extension_count {
+                let _ = write!(function_source, "with(__thinpack_exts[{index}]){{");
+            }
             function_source.extend(std::iter::repeat_n('\n', line_offset));
             function_source.extend(std::iter::repeat_n(' ', column_offset));
             function_source.push_str(&source);

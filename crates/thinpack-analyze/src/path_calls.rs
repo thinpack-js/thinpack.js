@@ -7,47 +7,43 @@
 //! Every unproven expression becomes [`Value::Unknown`], so an environment
 //! override or a computed path never turns into a guessed payload file.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression,
     Declaration, Expression, Function, LogicalOperator, Program, Statement, UnaryOperator,
     VariableDeclaration,
 };
-use oxc_parser::Parser;
-use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
-use thinpack_resolve::{FileSystem, Resolver, normalize};
+use oxc_semantic::{Semantic, SymbolId};
+use rustc_hash::{FxHashMap, FxHashSet};
+use thinpack_resolve::{Conditions, Resolver, normalize};
 
+use crate::path_util::{self, PathValue};
 use crate::require;
+use crate::static_path::PathContext;
 
 /// A value the path-helper evaluator can prove.
 #[derive(Clone, Debug)]
 enum Value {
-    Path { path: PathBuf, rooted: bool },
+    Path(PathValue),
     Text(String),
     Bool(bool),
     Unknown,
 }
 
 impl Value {
-    fn path_parts(&self) -> Option<(PathBuf, bool)> {
+    fn path_value(&self) -> Option<PathValue> {
         match self {
-            Self::Path { path, rooted } => Some((path.clone(), *rooted)),
-            Self::Text(text) => {
-                let path = PathBuf::from(text);
-                let rooted = path.has_root();
-                Some((path, rooted))
-            }
+            Self::Path(value) => Some(value.clone()),
+            Self::Text(text) => Some(PathValue::from_str(text)),
             Self::Bool(_) | Self::Unknown => None,
         }
     }
 
     fn text(&self) -> Option<String> {
         match self {
-            Self::Path { path, .. } => Some(path.to_string_lossy().into_owned()),
+            Self::Path(value) => Some(value.path.to_string_lossy().into_owned()),
             Self::Text(text) => Some(text.clone()),
             Self::Bool(value) => Some(value.to_string()),
             Self::Unknown => None,
@@ -56,7 +52,7 @@ impl Value {
 
     fn truthy(&self) -> Option<bool> {
         match self {
-            Self::Path { path, .. } => Some(!path.as_os_str().is_empty()),
+            Self::Path(value) => Some(!value.path.as_os_str().is_empty()),
             Self::Text(text) => Some(!text.is_empty()),
             Self::Bool(value) => Some(*value),
             Self::Unknown => None,
@@ -67,14 +63,20 @@ impl Value {
 /// Evaluate an imported zero-argument helper call in the current module.
 ///
 /// Returns the concrete file-system path only when the target module's helper
-/// resolves deterministically with the pack's resolver.
-pub(super) fn imported_call(
+/// resolves deterministically with the pack's resolver. Results are cached per
+/// `(target_module, export_name)` on `ModuleCache`.
+pub(crate) fn imported_call(
     module: &Path,
     semantic: &Semantic<'_>,
-    fs: &dyn FileSystem,
-    resolver: &Resolver<'_>,
+    context: PathContext<'_>,
     call: &CallExpression<'_>,
 ) -> Option<PathBuf> {
+    let (fs, resolver, modules, scratch) = (
+        context.fs?,
+        context.resolver?,
+        context.modules?,
+        context.scratch?,
+    );
     if !call.arguments.is_empty() {
         return None;
     }
@@ -91,51 +93,45 @@ pub(super) fn imported_call(
     };
     let exported = specifier.imported.name();
     let source = import.source.value.as_str()?;
-    let target = resolver.resolve_path(source, module).ok()?;
+    let conditions = Conditions::with_custom(true, context.custom_conditions);
+    let target = resolver
+        .resolve_path_with_conditions(source, module, conditions)
+        .ok()?;
     if !thinpack_resolve::is_javascript(&target) {
         return None;
     }
-    let bytes = fs.read(&target).ok()?;
-    let source = String::from_utf8(bytes).ok()?;
-    let allocator = Allocator::default();
-    let (source_type, _) = crate::parser_dialect(&target, resolver).ok()?;
-    let parsed = Parser::new(&allocator, &source, source_type).parse();
-    if !parsed.diagnostics.is_empty() {
-        return None;
-    }
-    let program = &parsed.program;
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .build(program)
-        .semantic;
-    let function = exported_function(program, &semantic, exported.as_str())?;
+    modules.imported_path_call(&target, exported.as_str(), fs, resolver, scratch)
+}
+
+/// Evaluate an already-parsed target module's exported zero-argument path helper.
+pub(crate) fn evaluate_exported(
+    target: &Path,
+    program: &Program<'_>,
+    semantic: &Semantic<'_>,
+    exported: &str,
+    resolver: &Resolver<'_>,
+) -> Option<PathBuf> {
+    let function = exported_function(program, semantic, exported)?;
     let mut evaluator = Evaluator {
-        module: &target,
+        module: target,
         resolver,
-        semantic: &semantic,
-        env: BTreeMap::new(),
-        visiting: BTreeSet::new(),
+        semantic,
+        env: FxHashMap::default(),
+        visiting: FxHashSet::default(),
         steps: 0,
         depth: 0,
     };
-    let arguments = Vec::new();
-    match evaluator.call_function(function, &arguments)? {
-        Value::Path { path, rooted } if rooted => Some(normalize(&path)),
-        Value::Path { path, .. } => Some(normalize(
-            &target.parent().unwrap_or_else(|| Path::new("/")).join(path),
-        )),
-        Value::Text(text) => {
-            let path = PathBuf::from(text);
-            if path.has_root() {
-                Some(normalize(&path))
-            } else {
-                Some(normalize(
-                    &target.parent().unwrap_or_else(|| Path::new("/")).join(path),
-                ))
-            }
-        }
-        Value::Bool(_) | Value::Unknown => None,
-    }
+    let value = evaluator.call_function(function, &[])?.path_value()?;
+    Some(if value.rooted {
+        normalize(&value.path)
+    } else {
+        normalize(
+            &target
+                .parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .join(value.path),
+        )
+    })
 }
 
 fn exported_function<'a>(
@@ -177,8 +173,8 @@ struct Evaluator<'a, 'r> {
     module: &'r Path,
     resolver: &'r Resolver<'r>,
     semantic: &'r Semantic<'a>,
-    env: BTreeMap<SymbolId, Value>,
-    visiting: BTreeSet<SymbolId>,
+    env: FxHashMap<SymbolId, Value>,
+    visiting: FxHashSet<SymbolId>,
     steps: u32,
     depth: u32,
 }
@@ -191,22 +187,28 @@ impl<'a> Evaluator<'a, '_> {
 
     fn call_function(&mut self, function: &Function<'a>, arguments: &[Value]) -> Option<Value> {
         self.step()?;
-        if self.depth >= 64 || function.r#async || function.generator {
+        if self.depth >= 64
+            || function.r#async
+            || function.generator
+            || function.params.rest.is_some()
+        {
             return None;
         }
-        self.depth += 1;
         let body = function.body.as_ref()?;
-        for (index, parameter) in function.params.items.iter().enumerate() {
-            let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
-                return None;
-            };
-            let symbol = binding.symbol_id.get()?;
+        let parameters = function
+            .params
+            .items
+            .iter()
+            .map(|parameter| match &parameter.pattern {
+                BindingPattern::BindingIdentifier(binding) => binding.symbol_id.get(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        for (index, symbol) in parameters.into_iter().enumerate() {
             let value = arguments.get(index).cloned().unwrap_or(Value::Unknown);
             self.env.insert(symbol, value);
         }
-        if function.params.rest.is_some() {
-            return None;
-        }
+        self.depth += 1;
         let result = match self.execute_statements(&body.statements) {
             Some(Flow::Return(value)) => Some(value),
             Some(Flow::Normal) => Some(Value::Unknown),
@@ -388,38 +390,27 @@ impl<'a> Evaluator<'a, '_> {
             return Value::Unknown;
         }
         match identifier.name.as_str() {
-            "__dirname" => Value::Path {
+            "__dirname" => Value::Path(PathValue {
                 path: self
                     .module
                     .parent()
                     .unwrap_or_else(|| Path::new("/"))
                     .to_path_buf(),
                 rooted: true,
-            },
-            "__filename" => Value::Path {
+            }),
+            "__filename" => Value::Path(PathValue {
                 path: self.module.to_path_buf(),
                 rooted: true,
-            },
+            }),
             _ => Value::Unknown,
         }
     }
 
-    fn member(&mut self, member: &oxc_ast::ast::StaticMemberExpression<'a>) -> Value {
-        if let Expression::ImportMeta(_) = &member.object {
-            if member.property.name == "url" {
-                return Value::Text(format!("file://{}", self.module.to_string_lossy()));
-            }
-            return Value::Unknown;
-        }
-        let object = self.expression(&member.object);
-        if matches!(object, Value::Unknown) {
-            return Value::Unknown;
-        }
-        if let Expression::Identifier(path) = member.object.without_parentheses()
-            && path.name == "path"
+    fn member(&self, member: &oxc_ast::ast::StaticMemberExpression<'a>) -> Value {
+        if let Expression::ImportMeta(_) = &member.object
+            && member.property.name == "url"
         {
-            // `path.join` and friends are resolved by the call evaluator.
-            return Value::Unknown;
+            return Value::Text(format!("file://{}", self.module.to_string_lossy()));
         }
         Value::Unknown
     }
@@ -482,16 +473,16 @@ impl<'a> Evaluator<'a, '_> {
         let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return Value::Unknown;
         };
-        let Some((path, rooted)) = self.expression(argument).path_parts() else {
+        let Some(value) = self.expression(argument).path_value() else {
             return Value::Unknown;
         };
-        let path = if rooted {
-            path
+        let path = if value.rooted {
+            value.path
         } else {
             self.module
                 .parent()
                 .unwrap_or_else(|| Path::new("/"))
-                .join(path)
+                .join(value.path)
         };
         let path = normalize(&path);
         Value::Bool(self.resolver.is_file(&path) || self.resolver.is_dir(&path))
@@ -506,10 +497,10 @@ impl<'a> Evaluator<'a, '_> {
                 if member.property.name == "url"
                     && matches!(&member.object, Expression::ImportMeta(_)) =>
             {
-                Value::Path {
+                Value::Path(PathValue {
                     path: self.module.to_path_buf(),
                     rooted: true,
-                }
+                })
             }
             _ => Value::Unknown,
         }
@@ -557,34 +548,8 @@ impl<'a> Evaluator<'a, '_> {
             };
             arguments.push(self.expression(argument));
         }
-        if function.params.rest.is_some() || function.r#async || function.generator {
-            return Value::Unknown;
-        }
-        let Some(body) = &function.body else {
-            return Value::Unknown;
-        };
-        if self.depth >= 64 {
-            return Value::Unknown;
-        }
-        for (index, parameter) in function.params.items.iter().enumerate() {
-            let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
-                return Value::Unknown;
-            };
-            let Some(symbol) = binding.symbol_id.get() else {
-                return Value::Unknown;
-            };
-            self.env.insert(
-                symbol,
-                arguments.get(index).cloned().unwrap_or(Value::Unknown),
-            );
-        }
-        self.depth += 1;
-        let result = match self.execute_statements(&body.statements) {
-            Some(Flow::Return(value)) => value,
-            _ => Value::Unknown,
-        };
-        self.depth -= 1;
-        result
+        self.call_function(function, &arguments)
+            .unwrap_or(Value::Unknown)
     }
 
     fn path_call(&self, name: &str, arguments: &[Value]) -> Value {
@@ -592,86 +557,47 @@ impl<'a> Evaluator<'a, '_> {
             "join" => {
                 let Some(values) = arguments
                     .iter()
-                    .map(Value::path_parts)
+                    .map(Value::path_value)
                     .collect::<Option<Vec<_>>>()
                 else {
                     return Value::Unknown;
                 };
-                let mut joined = PathBuf::new();
-                let mut rooted = false;
-                let mut started = false;
-                for (path, arg_rooted) in values {
-                    if path.as_os_str().is_empty() {
-                        continue;
-                    }
-                    if !started {
-                        rooted = arg_rooted;
-                    }
-                    for component in path.components() {
-                        if started && matches!(component, Component::Prefix(_) | Component::RootDir)
-                        {
-                            continue;
-                        }
-                        joined.push(component.as_os_str());
-                    }
-                    started = true;
-                }
-                Value::Path {
-                    path: normalize(&joined),
-                    rooted,
-                }
+                Value::Path(path_util::join(&values))
             }
             "resolve" => {
                 let Some(values) = arguments
                     .iter()
-                    .map(Value::path_parts)
+                    .map(Value::path_value)
                     .collect::<Option<Vec<_>>>()
                 else {
                     return Value::Unknown;
                 };
-                let base = self
-                    .module
-                    .parent()
-                    .unwrap_or_else(|| Path::new("/"))
-                    .to_path_buf();
-                let mut resolved = base;
-                let mut rooted = false;
-                for (path, arg_rooted) in values {
-                    rooted |= arg_rooted;
-                    if path.has_root() {
-                        resolved = path;
-                    } else {
-                        resolved.push(path);
-                    }
-                }
-                Value::Path {
-                    path: normalize(&resolved),
-                    rooted,
-                }
+                let base = self.module.parent().unwrap_or_else(|| Path::new("/"));
+                Value::Path(path_util::resolve(&values, base))
             }
             "dirname" => {
                 let [argument] = arguments else {
                     return Value::Unknown;
                 };
-                let Some((path, rooted)) = argument.path_parts() else {
+                let Some(value) = argument.path_value() else {
                     return Value::Unknown;
                 };
-                let Some(parent) = path.parent() else {
+                let Some(parent) = value.path.parent() else {
                     return Value::Unknown;
                 };
-                Value::Path {
+                Value::Path(PathValue {
                     path: parent.to_path_buf(),
-                    rooted,
-                }
+                    rooted: value.rooted,
+                })
             }
             "basename" => {
                 let Some(argument) = arguments.first() else {
                     return Value::Unknown;
                 };
-                let Some((path, _)) = argument.path_parts() else {
+                let Some(value) = argument.path_value() else {
                     return Value::Unknown;
                 };
-                let Some(name) = path.file_name() else {
+                let Some(name) = value.path.file_name() else {
                     return Value::Unknown;
                 };
                 Value::Text(name.to_string_lossy().into_owned())

@@ -10,7 +10,8 @@ thinpack-engine.workspace = true
 thinpack-js.workspace = true
 thinpack-ops.workspace = true
 tokio.workspace = true
-flate2 = "1"
+flate2.workspace = true
+crc32fast.workspace = true
 brotli = "9"
 zstd = { version = "0.14", default-features = false, features = ["thin"] }
 

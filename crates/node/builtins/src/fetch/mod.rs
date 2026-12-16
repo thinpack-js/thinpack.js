@@ -1,36 +1,31 @@
-use std::borrow::Cow;
-
-use thinpack_engine::{Extension, ExtensionFileSource};
-
-#[must_use]
-pub fn init() -> Extension {
-    const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
-        "thinpack:node/fetch-globals",
-        thinpack_js::js_script!("fetch/fetch_globals.js"),
-    )];
-    const BUILTINS: &[ExtensionFileSource] = &[
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/undici",
-            thinpack_js::js!("fetch/vendor/undici.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/undici/websocket",
-            thinpack_js::js!("fetch/vendor/undici_websocket.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/undici/h1",
-            thinpack_js::js!("fetch/vendor/undici_h1.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/undici/h2",
-            thinpack_js::js!("fetch/vendor/undici_h2.js"),
-        ),
-    ];
-
-    Extension {
-        name: "thinpack_node_fetch",
-        js_files: Cow::Borrowed(STARTUP),
-        lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
-        ..Default::default()
-    }
+crate::builtin_extension! {
+    name: "thinpack_node_fetch",
+    deps: [
+        "thinpack_node_internals",
+        "thinpack_node_assert",
+        "thinpack_node_async_hooks",
+        "thinpack_node_buffer",
+        "thinpack_node_crypto",
+        "thinpack_node_diagnostics_channel",
+        "thinpack_node_events",
+        "thinpack_node_http",
+        "thinpack_node_net",
+        "thinpack_node_perf_hooks",
+        "thinpack_node_querystring",
+        "thinpack_node_stream",
+        "thinpack_node_tls",
+        "thinpack_node_url",
+        "thinpack_node_util",
+        "thinpack_node_worker_threads",
+        "thinpack_node_zlib",
+    ],
+    startup: [
+        "thinpack:node/fetch-globals" => "fetch/fetch_globals.js",
+    ],
+    builtins: [
+        "node:thinpack/internal/undici" => "fetch/vendor/undici.js",
+        "node:thinpack/internal/undici/websocket" => "fetch/vendor/undici_websocket.js",
+        "node:thinpack/internal/undici/h1" => "fetch/vendor/undici_h1.js",
+        "node:thinpack/internal/undici/h2" => "fetch/vendor/undici_h2.js",
+    ],
 }

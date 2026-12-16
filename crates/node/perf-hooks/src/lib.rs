@@ -2,10 +2,6 @@ use std::borrow::Cow;
 
 use thinpack_engine::{Extension, ExtensionFileSource};
 
-mod ops;
-
-use crate::ops::OPS;
-
 #[must_use]
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
@@ -19,8 +15,7 @@ pub fn init() -> Extension {
 
     Extension {
         name: "thinpack_node_perf_hooks",
-        deps: &["thinpack_node_internals"],
-        ops: Cow::Borrowed(OPS),
+        deps: &["thinpack_io", "thinpack_node_internals"],
         js_files: Cow::Borrowed(STARTUP),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         ..Default::default()

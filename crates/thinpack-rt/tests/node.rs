@@ -651,10 +651,7 @@ fn truncate(text: &str) -> String {
     if text.len() <= OUTPUT_LIMIT {
         return text.to_owned();
     }
-    let mut end = OUTPUT_LIMIT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(OUTPUT_LIMIT);
     format!(
         "{}\n... {} bytes omitted ...\n",
         &text[..end],

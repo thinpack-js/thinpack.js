@@ -3,36 +3,10 @@ use std::borrow::Cow;
 use thinpack_engine::{Extension, ExtensionFileSource};
 
 pub(crate) fn init() -> Extension {
-    const JS: &[ExtensionFileSource] = &[
-        ExtensionFileSource::new_compressed(
-            "thinpack:node-dom-exception",
-            thinpack_js::js_script!("bootstrap/dom_exception.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "thinpack:node-structured-clone",
-            thinpack_js::js_script!("bootstrap/structured_clone.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "thinpack:node-globals",
-            thinpack_js::js_script!("bootstrap/node_globals.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "thinpack:node-report-error",
-            thinpack_js::js_script!("bootstrap/report_error.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "thinpack:node-event-abort-globals",
-            thinpack_js::js_script!("bootstrap/event_abort_globals.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "thinpack:node-encoding-globals",
-            thinpack_js::js_script!("bootstrap/encoding_globals.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "thinpack:node-intl-globals",
-            thinpack_js::js_script!("bootstrap/intl_globals.js"),
-        ),
-    ];
+    const JS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
+        "thinpack:node-bootstrap",
+        thinpack_js::js_script!("bootstrap/startup.js"),
+    )];
     const LAZY: &[ExtensionFileSource] = &[
         ExtensionFileSource::new_compressed(
             "node:thinpack/internal/event_impl",

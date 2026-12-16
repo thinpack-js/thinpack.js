@@ -1,11 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
+use rustc_hash::FxHashMap;
 use thinpack_engine::{Extension, ExtensionFileSource, ExtensionFileSourceCode};
-
-use crate::Error;
 
 #[derive(Clone)]
 pub struct BuiltinSources(Arc<BTreeMap<String, BuiltinEntry>>);
@@ -19,10 +18,9 @@ enum BuiltinEntry {
 }
 
 fn shared_source(bytes: &[u8]) -> SharedSource {
-    type Sources = HashMap<(usize, usize), SharedSource>;
-    static SOURCES: OnceLock<Mutex<Sources>> = OnceLock::new();
+    type Sources = FxHashMap<(usize, usize), SharedSource>;
+    static SOURCES: LazyLock<Mutex<Sources>> = LazyLock::new(Mutex::default);
     SOURCES
-        .get_or_init(Mutex::default)
         .lock()
         .expect("builtin source cache")
         .entry((bytes.as_ptr() as usize, bytes.len()))
@@ -50,7 +48,7 @@ impl BuiltinSources {
             BuiltinEntry::Computed(source) => source.as_ref(),
             BuiltinEntry::Compressed(file, source) => source
                 .get_or_init(|| match file.load() {
-                    Ok(decoded) => Arc::from(decoded),
+                    Ok(decoded) => Arc::from(decoded.as_ref()),
                     Err(error) => panic!(
                         "{}: invalid embedded builtin source: {error}",
                         file.specifier
@@ -77,16 +75,11 @@ impl BuiltinSources {
     /// Collects every builtin module source declared by the extensions.
     ///
     /// Compressed entries are decoded on first use and shared across isolates.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when an extension declares a builtin source that cannot be
-    /// represented as an embedded builtin.
-    pub fn collect(extensions: &mut [Extension]) -> Result<Self, Error> {
+    #[must_use]
+    pub fn collect(extensions: &mut [Extension]) -> Self {
         let mut sources = BTreeMap::new();
 
         for extension in extensions {
-            let mut engine_scripts = Vec::new();
             for file in extension.lazy_loaded_js_files.iter() {
                 let entry = match &file.code {
                     ExtensionFileSourceCode::Compressed(bytes) => {
@@ -97,22 +90,12 @@ impl BuiltinSources {
                         BuiltinEntry::Computed(Arc::clone(source))
                     }
                 };
-                if file.specifier.starts_with("ext:") {
-                    // Extension scripts address these through core.loadExtScript; keep them
-                    // on the extension so a later backend can expose their sources.
-                    engine_scripts.push(file.clone());
-                    continue;
-                }
                 sources.insert(file.specifier.to_owned(), entry);
             }
-            extension.lazy_loaded_js_files = if engine_scripts.is_empty() {
-                Cow::Borrowed(&[])
-            } else {
-                Cow::Owned(engine_scripts)
-            };
+            extension.lazy_loaded_js_files = Cow::Borrowed(&[]);
         }
 
-        Ok(Self(Arc::new(sources)))
+        Self(Arc::new(sources))
     }
 }
 
@@ -139,7 +122,7 @@ mod tests {
                 lazy_loaded_js_files: Cow::Borrowed(FILES),
                 ..Default::default()
             }];
-            let builtins = BuiltinSources::collect(&mut extensions).expect("embedded source");
+            let builtins = BuiltinSources::collect(&mut extensions);
             assert!(extensions[0].lazy_loaded_js_files.is_empty());
             builtins
         };

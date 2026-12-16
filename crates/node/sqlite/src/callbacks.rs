@@ -3,7 +3,7 @@ use std::ffi::{CString, c_char, c_int, c_uchar};
 use std::rc::Rc;
 
 use rusqlite::ffi;
-use thinpack_engine::{CallbackId, HostCallbackError, OpState, OpValue};
+use thinpack_engine::{CallbackId, HostCallbackError, HostCallbacks, OpState, OpValue};
 use thinpack_ops::JsErrorBox;
 
 /// The `enc` argument of `sqlite3_result_text64`/`sqlite3_bind_text64` is a
@@ -19,6 +19,38 @@ const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 #[derive(Default)]
 pub(crate) struct Pending(Option<JsErrorBox>);
+
+/// Owns a registered JS callback id and releases it via [`HostCallbacks`] on
+/// drop, without requiring an active JS frame or `OpState` borrow.
+pub(crate) struct OwnedCallback {
+    id: CallbackId,
+    host: Option<Rc<dyn HostCallbacks>>,
+}
+
+impl OwnedCallback {
+    pub(crate) fn new(state: &OpState, id: u32) -> Self {
+        Self {
+            id: CallbackId(id),
+            host: state.host().cloned(),
+        }
+    }
+
+    pub(crate) fn optional(state: &OpState, id: u32) -> Option<Self> {
+        (id != 0).then(|| Self::new(state, id))
+    }
+
+    pub(crate) const fn id(&self) -> CallbackId {
+        self.id
+    }
+}
+
+impl Drop for OwnedCallback {
+    fn drop(&mut self) {
+        if let Some(host) = &self.host {
+            host.release_callback(self.id);
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Frame {
@@ -80,12 +112,6 @@ pub(crate) fn invoke(
     }
 }
 
-pub(crate) fn release(state: &Rc<RefCell<OpState>>, callback: CallbackId) {
-    if let Some(host) = state.borrow().host().cloned() {
-        host.release_callback(callback);
-    }
-}
-
 #[expect(
     clippy::cast_possible_truncation,
     reason = "JavaScript callback results coerce to SQLite int32 codes"
@@ -118,15 +144,11 @@ pub(crate) fn is_truthy(value: &OpValue) -> bool {
     }
 }
 
-pub(crate) fn take_pending(state: &Rc<RefCell<OpState>>) -> Option<JsErrorBox> {
-    state.borrow_mut().borrow_mut::<Pending>().0.take()
-}
-
 pub(crate) fn finish(
     state: &Rc<RefCell<OpState>>,
     failure: Option<JsErrorBox>,
 ) -> Result<(), JsErrorBox> {
-    if let Some(pending) = take_pending(state) {
+    if let Some(pending) = state.borrow_mut().borrow_mut::<Pending>().0.take() {
         return Err(pending);
     }
     failure.map_or(Ok(()), Err)

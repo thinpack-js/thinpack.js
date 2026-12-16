@@ -1,11 +1,11 @@
-use std::collections::{HashMap, VecDeque};
-use std::future::poll_fn;
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::task::{Poll, Waker};
+use std::pin::pin;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
+use rustc_hash::FxHashMap;
 use serde::Serialize;
+use tokio::sync::Notify;
 
 use crate::Error;
 
@@ -16,63 +16,58 @@ pub type PortId = u32;
 pub type WorkerId = u32;
 
 #[derive(Default)]
+struct InboxState {
+    messages: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+#[derive(Default)]
 struct Inbox {
-    messages: Mutex<VecDeque<Vec<u8>>>,
-    waiters: Mutex<Vec<Waker>>,
-    closed: AtomicBool,
+    state: Mutex<InboxState>,
+    notify: Notify,
 }
 
 impl Inbox {
     fn push(&self, message: Vec<u8>) {
-        if self.closed.load(Ordering::SeqCst) {
-            return;
+        {
+            let mut state = self.state.lock().expect("port inbox");
+            if state.closed {
+                return;
+            }
+            state.messages.push_back(message);
         }
-        self.messages.lock().expect("port inbox").push_back(message);
-        self.wake();
+        self.notify.notify_one();
     }
 
     fn take(&self) -> Option<Vec<u8>> {
-        self.messages.lock().expect("port inbox").pop_front()
+        self.state.lock().expect("port inbox").messages.pop_front()
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.messages.lock().expect("port inbox").clear();
-        self.wake();
-    }
-
-    fn wake(&self) {
-        for waker in drain_waiters(&self.waiters) {
-            waker.wake();
+        {
+            let mut state = self.state.lock().expect("port inbox");
+            state.closed = true;
+            state.messages.clear();
         }
+        self.notify.notify_waiters();
     }
 
     async fn next(&self) -> Option<Vec<u8>> {
-        poll_fn(|context| {
-            let mut waiters = self.waiters.lock().expect("port waiters");
-            let message = self.messages.lock().expect("port inbox").pop_front();
-            if let Some(message) = message {
-                return Poll::Ready(Some(message));
+        loop {
+            let mut notified = pin!(self.notify.notified());
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("port inbox");
+                if let Some(message) = state.messages.pop_front() {
+                    return Some(message);
+                }
+                if state.closed {
+                    return None;
+                }
             }
-            if self.closed.load(Ordering::SeqCst) {
-                return Poll::Ready(None);
-            }
-            add_waiter(&mut waiters, context.waker());
-            Poll::Pending
-        })
-        .await
+            notified.await;
+        }
     }
-}
-
-fn add_waiter(waiters: &mut Vec<Waker>, waker: &Waker) {
-    if !waiters.iter().any(|waiting| waiting.will_wake(waker)) {
-        waiters.push(waker.clone());
-    }
-}
-
-/// Drains a waker list without holding its lock across the wake-up calls.
-fn drain_waiters(waiters: &Mutex<Vec<Waker>>) -> Vec<Waker> {
-    std::mem::take(&mut *waiters.lock().expect("port waiters"))
 }
 
 struct Port {
@@ -80,12 +75,9 @@ struct Port {
     inbox: Inbox,
 }
 
-fn ports() -> MutexGuard<'static, HashMap<PortId, Arc<Port>>> {
-    static PORTS: OnceLock<Mutex<HashMap<PortId, Arc<Port>>>> = OnceLock::new();
-    PORTS
-        .get_or_init(Default::default)
-        .lock()
-        .expect("port table")
+fn ports() -> MutexGuard<'static, FxHashMap<PortId, Arc<Port>>> {
+    static PORTS: LazyLock<Mutex<FxHashMap<PortId, Arc<Port>>>> = LazyLock::new(Mutex::default);
+    PORTS.lock().expect("port table")
 }
 
 pub fn channel() -> (PortId, PortId) {
@@ -141,11 +133,14 @@ pub async fn wait(id: PortId) -> Option<Vec<u8>> {
 /// `wait` settles so its pump observes the close instead of blocking the
 /// event loop forever.
 pub fn close(id: PortId) {
-    let port = ports().remove(&id);
-    let Some(port) = port else {
-        return;
+    let (port, peer) = {
+        let mut table = ports();
+        let Some(port) = table.remove(&id) else {
+            return;
+        };
+        let peer = table.remove(&port.peer);
+        (port, peer)
     };
-    let peer = ports().remove(&port.peer);
     port.inbox.close();
     if let Some(peer) = peer {
         peer.inbox.close();
@@ -198,11 +193,10 @@ pub fn install_boot(boot: impl Fn(WorkerSpec) -> Result<(), Error> + Send + Sync
     );
 }
 
-#[derive(Default)]
 struct WorkerState {
     parent_port: PortId,
-    outcome: Mutex<Option<Result<(), WorkerError>>>,
-    waiters: Mutex<Vec<Waker>>,
+    outcome: OnceLock<Result<(), WorkerError>>,
+    done: Notify,
 }
 
 /// A worker failure, as the parent's `error` event observes it.
@@ -222,40 +216,44 @@ impl WorkerError {
 }
 
 impl WorkerState {
-    fn finish(&self, outcome: Result<(), WorkerError>) {
-        *self.outcome.lock().expect("worker outcome") = Some(outcome);
-        for waker in drain_waiters(&self.waiters) {
-            waker.wake();
+    const fn new(parent_port: PortId) -> Self {
+        Self {
+            parent_port,
+            outcome: OnceLock::new(),
+            done: Notify::const_new(),
         }
     }
 
+    fn finish(&self, outcome: Result<(), WorkerError>) {
+        let _ = self.outcome.set(outcome);
+        self.done.notify_waiters();
+    }
+
     async fn done(&self) {
-        poll_fn(|context| {
-            let mut waiters = self.waiters.lock().expect("worker waiters");
-            if self.outcome.lock().expect("worker outcome").is_some() {
-                return Poll::Ready(());
-            }
-            add_waiter(&mut waiters, context.waker());
-            Poll::Pending
-        })
-        .await;
+        if self.outcome.get().is_some() {
+            return;
+        }
+        let mut notified = pin!(self.done.notified());
+        notified.as_mut().enable();
+        if self.outcome.get().is_some() {
+            return;
+        }
+        notified.await;
     }
 
     fn outcome(&self) -> Option<Result<(), WorkerError>> {
-        self.outcome.lock().expect("worker outcome").clone()
+        self.outcome.get().cloned()
     }
 
     fn succeeded(&self) -> bool {
-        matches!(&*self.outcome.lock().expect("worker outcome"), Some(Ok(())))
+        matches!(self.outcome.get(), Some(Ok(())))
     }
 }
 
-fn workers() -> MutexGuard<'static, HashMap<WorkerId, Arc<WorkerState>>> {
-    static WORKERS: OnceLock<Mutex<HashMap<WorkerId, Arc<WorkerState>>>> = OnceLock::new();
-    WORKERS
-        .get_or_init(Default::default)
-        .lock()
-        .expect("workers")
+fn workers() -> MutexGuard<'static, FxHashMap<WorkerId, Arc<WorkerState>>> {
+    static WORKERS: LazyLock<Mutex<FxHashMap<WorkerId, Arc<WorkerState>>>> =
+        LazyLock::new(Mutex::default);
+    WORKERS.lock().expect("workers")
 }
 
 pub fn next_thread_id() -> WorkerId {
@@ -272,11 +270,7 @@ pub fn spawn(spec: WorkerSpec) -> Result<WorkerId, Error> {
         .get()
         .ok_or_else(|| Error::new("worker support is not installed"))?;
     let id = spec.thread_id;
-    let parent_port = spec.parent_port;
-    let state = Arc::new(WorkerState {
-        parent_port,
-        ..Default::default()
-    });
+    let state = Arc::new(WorkerState::new(spec.parent_port));
 
     let child = Arc::clone(&state);
     std::thread::Builder::new()
@@ -320,5 +314,74 @@ pub fn terminate(id: WorkerId) {
     let state = workers().get(&id).cloned();
     if let Some(state) = state {
         close(state.parent_port);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::Arc;
+
+    use super::{WorkerError, WorkerState, channel, close, peer, send, try_take, wait};
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn channel_delivers_messages_and_close_wakes_both_ends() {
+        let (a, b) = channel();
+        assert_eq!(peer(a), Some(b));
+        assert_eq!(peer(b), Some(a));
+
+        send(a, b"first".to_vec());
+        send(a, b"second".to_vec());
+        assert_eq!(try_take(a), Some(b"first".to_vec()));
+        assert_eq!(block_on(wait(a)), Some(b"second".to_vec()));
+
+        let sender = std::thread::spawn(move || {
+            send(b, b"async".to_vec());
+        });
+        assert_eq!(block_on(wait(b)), Some(b"async".to_vec()));
+        sender.join().expect("sender thread");
+
+        let closer = std::thread::spawn(move || {
+            close(a);
+        });
+        assert_eq!(block_on(wait(b)), None);
+        closer.join().expect("closer thread");
+
+        assert_eq!(peer(a), None);
+        assert_eq!(peer(b), None);
+        send(a, b"ignored".to_vec());
+        assert_eq!(try_take(a), None);
+    }
+
+    #[test]
+    fn worker_state_wakes_waiters_and_records_outcome() {
+        let state = Arc::new(WorkerState::new(0));
+        let waiter_a = Arc::clone(&state);
+        let waiter_b = Arc::clone(&state);
+        let thread_a = std::thread::spawn(move || block_on(waiter_a.done()));
+        let thread_b = std::thread::spawn(move || block_on(waiter_b.done()));
+        state.finish(Ok(()));
+        thread_a.join().expect("waiter A");
+        thread_b.join().expect("waiter B");
+        assert!(state.succeeded());
+
+        let failed = WorkerState::new(0);
+        failed.finish(Err(WorkerError {
+            message: "boom".to_owned(),
+            code: Some("ERR_TEST".to_owned()),
+        }));
+        block_on(failed.done());
+        assert!(!failed.succeeded());
+        assert_eq!(
+            failed.outcome().and_then(Result::err).map(|e| e.message),
+            Some("boom".to_owned())
+        );
     }
 }

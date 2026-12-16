@@ -1,5 +1,7 @@
 //! Host import objects and the import map builder.
 
+use rustc_hash::FxHashMap;
+
 use crate::error::Error;
 use crate::function::Function;
 use crate::global::Global;
@@ -57,20 +59,13 @@ impl From<Memory> for Extern {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ImportEntry {
-    pub(crate) module: String,
-    pub(crate) name: String,
-    pub(crate) value: Extern,
-}
-
 /// A host import map keyed by `(module, name)`.
 ///
 /// `Imports` is consumed by [`crate::WasmStore::instantiate`]; imported
 /// objects stay alive with the instance and all handles exported from it.
 #[derive(Debug, Default)]
 pub struct Imports {
-    entries: Vec<ImportEntry>,
+    entries: FxHashMap<(String, String), Extern>,
 }
 
 impl Imports {
@@ -84,31 +79,20 @@ impl Imports {
     ///
     /// Defining the same pair twice replaces the previous value.
     pub fn define(&mut self, module: &str, name: &str, value: impl Into<Extern>) -> &mut Self {
-        let entry = ImportEntry {
-            module: module.to_owned(),
-            name: name.to_owned(),
-            value: value.into(),
-        };
-        if let Some(existing) = self
-            .entries
-            .iter_mut()
-            .find(|candidate| candidate.module == entry.module && candidate.name == entry.name)
-        {
-            *existing = entry;
-        } else {
-            self.entries.push(entry);
-        }
+        self.entries
+            .insert((module.to_owned(), name.to_owned()), value.into());
         self
     }
 
-    pub(crate) fn find(&self, module: &str, name: &str) -> Option<&ImportEntry> {
-        self.entries
-            .iter()
-            .find(|entry| entry.module == module && entry.name == name)
+    pub(crate) fn find(&self, module: &str, name: &str) -> Option<&Extern> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.entries.get(&(module.to_owned(), name.to_owned()))
     }
 
     pub(crate) fn into_values(self) -> Vec<Extern> {
-        self.entries.into_iter().map(|entry| entry.value).collect()
+        self.entries.into_values().collect()
     }
 }
 

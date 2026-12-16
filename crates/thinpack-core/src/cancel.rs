@@ -1,11 +1,11 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use rustc_hash::FxHashMap;
 use tokio::sync::oneshot;
 
 pub struct CancelTable {
-    senders: OnceLock<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
+    senders: OnceLock<Mutex<FxHashMap<u32, oneshot::Sender<()>>>>,
 }
 
 impl fmt::Debug for CancelTable {
@@ -31,7 +31,7 @@ impl CancelTable {
         }
     }
 
-    fn senders(&self) -> MutexGuard<'_, HashMap<u32, oneshot::Sender<()>>> {
+    fn senders(&self) -> MutexGuard<'_, FxHashMap<u32, oneshot::Sender<()>>> {
         self.senders
             .get_or_init(Default::default)
             .lock()

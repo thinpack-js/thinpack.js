@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::error::ExceptionInfo;
+use crate::error::{ExceptionInfo, set_code_property};
 
 /// Format of a module source returned by a [`ModuleLoader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +121,9 @@ impl ModuleError {
     /// Attaches a machine-readable error code.
     #[must_use]
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
-        self.code = Some(code.into());
+        let code = code.into();
+        self.code = Some(code.clone());
+        set_code_property(&mut self.properties, code);
         self
     }
 
@@ -135,7 +137,14 @@ impl ModuleError {
     /// Attaches an additional string-valued exception property.
     #[must_use]
     pub fn with_property(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.properties.push((name.into(), value.into()));
+        let name = name.into();
+        let value = value.into();
+        if name == "code" {
+            self.code = Some(value.clone());
+            set_code_property(&mut self.properties, value);
+        } else {
+            self.properties.push((name, value));
+        }
         self
     }
 
@@ -145,7 +154,9 @@ impl ModuleError {
         mut self,
         properties: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
-        self.properties.extend(properties);
+        for (name, value) in properties {
+            self = self.with_property(name, value);
+        }
         self
     }
 
@@ -177,12 +188,12 @@ impl std::error::Error for ModuleError {}
 
 impl From<ModuleError> for ExceptionInfo {
     fn from(error: ModuleError) -> Self {
-        let info = Self::new(error.name, error.message, error.stack);
-        let info = match error.code {
+        let info =
+            Self::new(error.name, error.message, error.stack).with_properties(error.properties);
+        match error.code {
             Some(code) => info.with_code(code),
             None => info,
-        };
-        info.with_properties(error.properties)
+        }
     }
 }
 

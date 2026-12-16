@@ -1,18 +1,43 @@
-use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::rc::Rc;
 
 use rusqlite::ffi;
-use thinpack_engine::{CallbackId, OpState, OpValue};
-use thinpack_ops::JsErrorBox;
+use thinpack_engine::{OpState, OpValue};
+use thinpack_ops::{JsErrorBox, op2};
 
 use super::Resources;
-use crate::callbacks;
+use crate::callbacks::{self, OwnedCallback};
 use crate::errors::{connection_error, error};
 
+static MODULE: ffi::sqlite3_module = ffi::sqlite3_module {
+    iVersion: 1,
+    xCreate: Some(x_create),
+    xConnect: Some(x_connect),
+    xBestIndex: Some(x_best_index),
+    xDisconnect: Some(x_disconnect),
+    xDestroy: Some(x_destroy),
+    xOpen: Some(x_open),
+    xClose: Some(x_close),
+    xFilter: Some(x_filter),
+    xNext: Some(x_next),
+    xEof: Some(x_eof),
+    xColumn: Some(x_column),
+    xRowid: Some(x_rowid),
+    xUpdate: Some(x_update),
+    xBegin: None,
+    xSync: None,
+    xCommit: None,
+    xRollback: None,
+    xFindFunction: None,
+    xRename: Some(x_rename),
+    xSavepoint: None,
+    xRelease: None,
+    xRollbackTo: None,
+    xShadowName: None,
+    xIntegrity: None,
+};
+
 struct Registration {
-    module: Box<ffi::sqlite3_module>,
-    rows: CallbackId,
+    rows: OwnedCallback,
     declaration: CString,
 }
 
@@ -132,7 +157,7 @@ unsafe extern "C" fn x_filter(
     // owns the `rows` callback for as long as the table exists.
     let registration = unsafe { &*(*cursor.base.pVtab.cast::<VTab>()).registration };
     let outcome = callbacks::with_frame(|state| {
-        let returned = callbacks::invoke(state, registration.rows, &[])?;
+        let returned = callbacks::invoke(state, registration.rows.id(), &[])?;
         let OpValue::Array(rows) = returned else {
             return None;
         };
@@ -167,24 +192,24 @@ unsafe extern "C" fn x_column(
 ) -> c_int {
     // SAFETY: `pointer` is the live cursor SQLite is reading from.
     let cursor = unsafe { &*pointer.cast::<Cursor>() };
-    let outcome = callbacks::with_frame(|_state| {
-        let rows = cursor.rows.as_ref()?;
-        let row = rows.get(usize::try_from(cursor.index).ok()?)?;
-        let OpValue::Array(values) = row else {
-            return None;
-        };
-        let value = values
-            .get(usize::try_from(column).ok()?)
-            .cloned()
-            .unwrap_or(OpValue::Null);
-        callbacks::to_sqlite(context, &value);
-        Some(())
-    });
-    if outcome == Some(Some(())) {
-        ffi::SQLITE_OK
-    } else {
-        ffi::SQLITE_ERROR
-    }
+    let Some(rows) = cursor.rows.as_ref() else {
+        return ffi::SQLITE_ERROR;
+    };
+    let Some(row) = usize::try_from(cursor.index)
+        .ok()
+        .and_then(|index| rows.get(index))
+    else {
+        return ffi::SQLITE_ERROR;
+    };
+    let OpValue::Array(values) = row else {
+        return ffi::SQLITE_ERROR;
+    };
+    let Some(col) = usize::try_from(column).ok() else {
+        return ffi::SQLITE_ERROR;
+    };
+    let value = values.get(col).unwrap_or(&OpValue::Null);
+    callbacks::to_sqlite(context, value);
+    ffi::SQLITE_OK
 }
 
 unsafe extern "C" fn x_rowid(
@@ -210,81 +235,52 @@ const unsafe extern "C" fn x_rename(_vtab: *mut ffi::sqlite3_vtab, _name: *const
     ffi::SQLITE_OK
 }
 
-fn module_definition() -> ffi::sqlite3_module {
-    // SAFETY: the all-zero `sqlite3_module` is SQLite's documented "no callbacks"
-    // state; every field is a function pointer or an integer, for which zero is
-    // the null representation.
-    let mut module: ffi::sqlite3_module = unsafe { std::mem::zeroed() };
-    module.iVersion = 1;
-    module.xCreate = Some(x_create);
-    module.xConnect = Some(x_connect);
-    module.xBestIndex = Some(x_best_index);
-    module.xDisconnect = Some(x_disconnect);
-    module.xDestroy = Some(x_destroy);
-    module.xOpen = Some(x_open);
-    module.xClose = Some(x_close);
-    module.xFilter = Some(x_filter);
-    module.xNext = Some(x_next);
-    module.xEof = Some(x_eof);
-    module.xColumn = Some(x_column);
-    module.xRowid = Some(x_rowid);
-    module.xUpdate = Some(x_update);
-    module.xRename = Some(x_rename);
-    module
-}
-
 unsafe extern "C" fn destroy_registration(data: *mut c_void) {
-    // SAFETY: `data` is the `Registration` leaked by `create_module` and
-    // SQLite calls this destructor exactly once per module registration.
+    // SAFETY: `data` is the `Registration` leaked by `op_sqlite_create_module`
+    // and SQLite calls this destructor exactly once (including on failure,
+    // overwrite, and connection close).
     drop(unsafe { Box::from_raw(data.cast::<Registration>()) });
 }
 
-impl Resources {
-    pub(crate) fn create_module(
-        state: &Rc<RefCell<OpState>>,
-        id: u32,
-        name: &str,
-        declaration: &str,
-        rows: u32,
-    ) -> Result<(), JsErrorBox> {
-        let connection = { state.borrow().borrow::<Self>().connection(id)? };
-        let name = CString::new(name).map_err(|_| {
-            error(
-                "ERR_INVALID_ARG_VALUE",
-                "The module name contains a null byte.",
-            )
-        })?;
-        let declaration = CString::new(declaration).map_err(|_| {
-            error(
-                "ERR_INVALID_ARG_VALUE",
-                "The module declaration contains a null byte.",
-            )
-        })?;
-        let registration = Box::new(Registration {
-            module: Box::new(module_definition()),
-            rows: CallbackId(rows),
-            declaration,
-        });
-        let pointer = Box::into_raw(registration);
-        // SAFETY: `pointer` is the box leaked just above and is still alive here.
-        let module_pointer = unsafe { &(*pointer).module };
-        // SAFETY: `pointer` is handed to SQLite, which calls `destroy_registration`
-        // exactly once; the failure branch below frees it instead.
-        let rc = unsafe {
-            ffi::sqlite3_create_module_v2(
-                connection.handle(),
-                name.as_ptr(),
-                &raw const **module_pointer,
-                pointer.cast::<c_void>(),
-                Some(destroy_registration),
-            )
-        };
-        if rc != ffi::SQLITE_OK {
-            // SAFETY: SQLite rejected the registration, so it never took ownership of
-            // the box.
-            unsafe { drop(Box::from_raw(pointer)) };
-            return Err(connection_error(&connection));
-        }
-        Ok(())
+#[op2(nofast)]
+pub(super) fn op_sqlite_create_module(
+    state: &OpState,
+    #[smi] id: u32,
+    #[string] name: &str,
+    #[string] declaration: &str,
+    #[smi] rows: u32,
+) -> Result<(), JsErrorBox> {
+    let rows = OwnedCallback::new(state, rows);
+    let connection = state.borrow::<Resources>().connection(id)?;
+    let name = CString::new(name).map_err(|_| {
+        error(
+            "ERR_INVALID_ARG_VALUE",
+            "The module name contains a null byte.",
+        )
+    })?;
+    let declaration = CString::new(declaration).map_err(|_| {
+        error(
+            "ERR_INVALID_ARG_VALUE",
+            "The module declaration contains a null byte.",
+        )
+    })?;
+    let registration = Box::new(Registration { rows, declaration });
+    let pointer = Box::into_raw(registration).cast::<c_void>();
+    let conn = connection.borrow();
+    // SAFETY: `conn` is live, `name` is NUL-terminated, `MODULE` is `'static`,
+    // and SQLite unconditionally calls `destroy_registration(pointer)` on
+    // failure, overwrite, and connection close.
+    let rc = unsafe {
+        ffi::sqlite3_create_module_v2(
+            conn.handle(),
+            name.as_ptr(),
+            &raw const MODULE,
+            pointer,
+            Some(destroy_registration),
+        )
+    };
+    if rc != ffi::SQLITE_OK {
+        return Err(connection_error(&conn));
     }
+    Ok(())
 }

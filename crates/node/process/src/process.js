@@ -6,7 +6,8 @@
 
   const [platform, arch, pidText] = fields(ops.op_process_info());
   const pid = Number(pidText);
-  const [uid, gid, euid, egid] = fields(ops.op_process_ids()).map(Number);
+  let processIds;
+  const readProcessIds = () => processIds ??= ops.op_process_ids();
   const argv = fields(ops.op_process_argv());
   const executable = argv[0];
   const invocation = ops.op_thinpack_invocation?.();
@@ -17,14 +18,7 @@
   const loadEnv = () => {
     const snapshot = ops.op_worker_env?.();
     if (snapshot) return JSON.parse(snapshot);
-    const env = {};
-    for (const entry of fields(ops.op_process_env())) {
-      const separator = entry.indexOf("=");
-      if (separator > 0) {
-        env[entry.slice(0, separator)] = entry.slice(separator + 1);
-      }
-    }
-    return env;
+    return ops.op_process_env();
   };
 
   const invalidArgument = (name, expected) => {
@@ -209,14 +203,8 @@
     process.nextTick(() => process.emit("warning", details));
   };
 
-  const monotonicNanoseconds = () => {
-    const perf = globalThis.performance;
-    if (perf && typeof perf.now === "function") {
-      return BigInt(Math.round(perf.now() * 1e6));
-    }
-    return BigInt(Date.now()) * 1_000_000n;
-  };
-  let startNanoseconds = null;
+  const monotonicNanoseconds = () => ops.op_thinpack_monotonic_now_ns();
+  const startNanoseconds = monotonicNanoseconds();
 
   const hrtime = (previous) => {
     const current = monotonicNanoseconds();
@@ -233,20 +221,38 @@
   };
   hrtime.bigint = monotonicNanoseconds;
 
+  const memoryUsage = () => {
+    const { heapTotal, heapUsed, external } = core.memoryUsage();
+    return {
+      rss: ops.op_process_rss(),
+      heapTotal,
+      heapUsed,
+      external,
+      arrayBuffers: external,
+    };
+  };
+  memoryUsage.rss = () => ops.op_process_rss();
+
   let exitCode;
   let exiting = false;
-  // The shared host table, so process.kill accepts every name os.constants.signals
-  // exposes and the numbers match the platform.
-  const SIGNALS = {};
-  for (const line of ops.op_binding_signals().split("\n")) {
-    const separator = line.indexOf("=");
-    if (separator <= 0) continue;
-    SIGNALS[line.slice(0, separator)] = Number(line.slice(separator + 1));
-  }
+  // The shared host table, loaded lazily on first named signal lookup so startup
+  // avoids parsing signal constants when `process.kill` is unused.
+  let signals;
+  const loadSignals = () => {
+    if (signals !== undefined) return signals;
+    signals = Object.create(null);
+    for (const line of ops.op_binding_signals().split("\n")) {
+      const separator = line.indexOf("=");
+      if (separator <= 0) continue;
+      signals[line.slice(0, separator)] = Number(line.slice(separator + 1));
+    }
+    return signals;
+  };
   const signalNumber = (signal) => {
-    if (signal === undefined) return SIGNALS.SIGTERM;
     if (typeof signal === "number") return signal;
-    const number = SIGNALS[String(signal)];
+    const table = loadSignals();
+    if (signal === undefined) return table.SIGTERM;
+    const number = table[String(signal)];
     if (number !== undefined) return number;
     const error = new Error(`Unknown signal: ${signal}`);
     error.code = "ERR_UNKNOWN_SIGNAL";
@@ -390,7 +396,7 @@
     title: "node",
     mainModule: undefined,
     resourceUsage: () => {
-      const values = ops.op_process_resource_usage().split("\0").map(Number);
+      const values = ops.op_process_resource_usage();
       return {
         userCPUTime: values[0],
         systemCPUTime: values[1],
@@ -464,11 +470,7 @@
         specifier.startsWith("node:") ? specifier : "node:" + specifier,
       );
     },
-    memoryUsage: () => {
-      const [rss, heapTotal, heapUsed, external, arrayBuffers] =
-        fields(ops.op_process_memory()).map(Number);
-      return { rss, heapTotal, heapUsed, external, arrayBuffers };
-    },
+    memoryUsage,
     cpuUsage: (previous) => {
       const [user, system] = fields(ops.op_process_cpu_usage()).map(Number);
       if (previous === undefined) return { user, system };
@@ -477,10 +479,10 @@
     ...(platform === "win32"
       ? {}
       : {
-        getuid: () => uid,
-        getgid: () => gid,
-        geteuid: () => euid,
-        getegid: () => egid,
+        getuid: () => readProcessIds()[0],
+        getgid: () => readProcessIds()[1],
+        geteuid: () => readProcessIds()[2],
+        getegid: () => readProcessIds()[3],
       }),
     umask: (mask) => {
       if (mask === undefined) return ops.op_process_umask(-1);
@@ -491,10 +493,7 @@
       return ops.op_process_umask(value);
     },
     hrtime,
-    uptime: () => {
-      if (startNanoseconds === null) startNanoseconds = monotonicNanoseconds();
-      return Number(monotonicNanoseconds() - startNanoseconds) / 1e9;
-    },
+    uptime: () => Number(monotonicNanoseconds() - startNanoseconds) / 1e9,
     platform,
     arch,
     pid,
@@ -506,6 +505,7 @@
       // this many buffered units and resume the read op from `read()`.
       let highWaterMark = 64 * 1024;
       const queue = [];
+      let queueHead = 0;
       let queuedLength = 0;
       let decoder = null;
       // A readable listener pulls chunks, a data listener consumes all of them.
@@ -517,27 +517,41 @@
       let endEmitted = false;
       let readableScheduled = false;
       let pending = null;
+      const popQueue = () => {
+        const chunk = queue[queueHead];
+        queue[queueHead++] = undefined;
+        if (queueHead === queue.length) {
+          queue.length = 0;
+          queueHead = 0;
+        } else if (queueHead > 64 && queueHead * 2 >= queue.length) {
+          queue.splice(0, queueHead);
+          queueHead = 0;
+        }
+        return chunk;
+      };
+      const sliceChunk = (chunk, start, end) =>
+        typeof chunk === "string" ? chunk.slice(start, end) : chunk.subarray(start, end);
       const take = (size) => {
-        const chunk = queue[0];
+        const chunk = queue[queueHead];
         if (size >= chunk.length) {
-          queue.shift();
+          popQueue();
           queuedLength -= chunk.length;
           return chunk;
         }
-        queue[0] = chunk.slice(size);
+        queue[queueHead] = sliceChunk(chunk, size);
         queuedLength -= size;
-        return chunk.slice(0, size);
+        return sliceChunk(chunk, 0, size);
       };
       // A multi-piece read allocates its result once instead of recopying the
       // prefix for every chunk it joins.
       const collect = (amount) => {
         if (amount === 0) return null;
-        if (amount <= queue[0].length) return take(amount);
-        const text = typeof queue[0] === "string";
+        if (amount <= queue[queueHead].length) return take(amount);
+        const text = typeof queue[queueHead] === "string";
         let chunk = text ? "" : Buffer.allocUnsafe(amount);
         let offset = 0;
         while (amount > 0) {
-          const piece = take(Math.min(amount, queue[0].length));
+          const piece = take(Math.min(amount, queue[queueHead].length));
           if (text) chunk += piece;
           else {
             chunk.set(piece, offset);
@@ -553,8 +567,8 @@
         nextTick(() => emit("end"));
       };
       const drain = () => {
-        while (flowing && queue.length > 0) {
-          const chunk = queue.shift();
+        while (flowing && queueHead < queue.length) {
+          const chunk = popQueue();
           queuedLength -= chunk.length;
           emit("data", chunk);
         }

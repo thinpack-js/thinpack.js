@@ -98,32 +98,23 @@ fn macro_call(name: &str, arguments: impl IntoIterator<Item = TokenTree>) -> [To
     ]
 }
 
-fn minify(source: &str, mangle_top_level: bool) -> Option<Vec<u8>> {
-    let allocator = Allocator::default();
-    let options = ParseOptions {
-        allow_return_outside_function: true,
-        preserve_parens: false,
-        ..ParseOptions::default()
-    };
-    let parse = |source_type| {
-        Parser::new(&allocator, source, source_type)
-            .with_options(options)
-            .parse()
-    };
-    // Scripts are parsed first so sloppy-mode syntax (`with`, top-level `return`)
-    // keeps working; ESM syntax falls back to a module parse.
-    let mut program = {
-        let script = parse(SourceType::script());
-        if !script.fatal_error && script.diagnostics.is_empty() {
-            script.program
-        } else {
-            let module = parse(SourceType::mjs());
-            if module.fatal_error || !module.diagnostics.is_empty() {
-                return None;
-            }
-            module.program
-        }
-    };
+fn try_minify(
+    allocator: &Allocator,
+    source: &str,
+    source_type: SourceType,
+    mangle_top_level: bool,
+) -> Option<Vec<u8>> {
+    let parsed = Parser::new(allocator, source, source_type)
+        .with_options(ParseOptions {
+            allow_return_outside_function: true,
+            preserve_parens: false,
+            ..ParseOptions::default()
+        })
+        .parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let mut program = parsed.program;
 
     // Preserve function/class names (observable via `.name`, stack traces, and
     // `util.inspect`), mangle top-level bindings only for module/builtin sources,
@@ -144,7 +135,7 @@ fn minify(source: &str, mangle_top_level: bool) -> Option<Vec<u8>> {
         }),
         mangle_properties: None,
     });
-    let result = minifier.minify(&allocator, &mut program);
+    let result = minifier.minify(allocator, &mut program);
     let code = Codegen::new()
         .with_options(CodegenOptions {
             ascii_only: false,
@@ -157,15 +148,25 @@ fn minify(source: &str, mangle_top_level: bool) -> Option<Vec<u8>> {
     Some(code.into_bytes())
 }
 
-/// The release build override disables debug assertions for proc macros, which
-/// selects release quality when rustc expands this macro without `PROFILE`.
+fn minify(source: &str, mangle_top_level: bool) -> Option<Vec<u8>> {
+    let mut allocator = Allocator::default();
+    // Parse as a script first so CommonJS/builtin sources keep `'use strict'`
+    // directives and sloppy-mode syntax (`with`, top-level `return`); reset the
+    // arena before falling back to an ES module parse.
+    if let Some(code) = try_minify(&allocator, source, SourceType::script(), mangle_top_level) {
+        return Some(code);
+    }
+    allocator.reset();
+    try_minify(&allocator, source, SourceType::mjs(), mangle_top_level)
+}
+
+/// The workspace release build override disables debug assertions for proc
+/// macros, selecting release Brotli quality in release builds.
 fn compress(source: &str, mangle_top_level: bool) -> Vec<u8> {
-    let release =
-        env::var("PROFILE").map_or(!cfg!(debug_assertions), |profile| profile == "release");
-    let quality = if release {
-        RELEASE_QUALITY
-    } else {
+    let quality = if cfg!(debug_assertions) {
         DEV_QUALITY
+    } else {
+        RELEASE_QUALITY
     };
     let minified = minify(source, mangle_top_level);
     let source = minified.as_deref().unwrap_or(source.as_bytes());

@@ -1,11 +1,11 @@
 //! JSON Web Key import and export for the key types this module supports.
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64ct::{Base64UrlUnpadded, Encoding as _};
 use thinpack_ops::JsErrorBox;
 use thinpack_ops::serde::{Deserialize, Serialize};
 
 use super::ec;
-use super::{KeyData, PrivateKey, PublicKey, coded_error};
+use super::{KeyData, PrivateKey, PublicKey};
 
 #[derive(Deserialize, Serialize)]
 #[serde(crate = "thinpack_ops::serde", tag = "kty")]
@@ -47,7 +47,7 @@ pub(super) struct RsaPrivate {
 
 pub(super) fn export_private(key: &PrivateKey) -> Result<Jwk, JsErrorBox> {
     match key {
-        PrivateKey::Rsa { key, .. } => {
+        PrivateKey::Rsa(key) => {
             let numbers = super::rsa::private_numbers(&key.key)?;
             Ok(Jwk::Rsa {
                 n: encode(numbers.n),
@@ -63,12 +63,12 @@ pub(super) fn export_private(key: &PrivateKey) -> Result<Jwk, JsErrorBox> {
             })
         }
         PrivateKey::Ec(key) => {
-            let (x, y) = coordinates(&ec::public_key(key));
+            let (x, y) = encode_coordinates(&ec::public_key(key));
             Ok(Jwk::Ec {
                 crv: ec::curve(key).jwk_name().to_owned(),
-                x: encode(x),
-                y: encode(y),
-                d: Some(encode(ec::secret_bytes(key))),
+                x,
+                y,
+                d: Some(ec::with_secret_bytes(key, |bytes| encode(bytes))),
             })
         }
         PrivateKey::Ed25519(key) => Ok(Jwk::Okp {
@@ -86,7 +86,7 @@ pub(super) fn export_private(key: &PrivateKey) -> Result<Jwk, JsErrorBox> {
 
 pub(super) fn export_public(key: &PublicKey) -> Jwk {
     match key {
-        PublicKey::Rsa { key, .. } => {
+        PublicKey::Rsa(key) => {
             let (n, e) = super::rsa::public_numbers(&key.key);
             Jwk::Rsa {
                 n: encode(n),
@@ -95,11 +95,11 @@ pub(super) fn export_public(key: &PublicKey) -> Jwk {
             }
         }
         PublicKey::Ec(key) => {
-            let (x, y) = coordinates(key);
+            let (x, y) = encode_coordinates(key);
             Jwk::Ec {
                 crv: ec::public_curve(key).jwk_name().to_owned(),
-                x: encode(x),
-                y: encode(y),
+                x,
+                y,
                 d: None,
             }
         }
@@ -130,16 +130,13 @@ fn private_key(jwk: Jwk) -> Result<PrivateKey, JsErrorBox> {
             n,
             e,
             private: Some(private),
-        } => Ok(PrivateKey::Rsa {
-            key: super::rsa::from_jwk_private(
-                &decode(&n)?,
-                &decode(&e)?,
-                &decode(&private.d)?,
-                &decode(&private.p)?,
-                &decode(&private.q)?,
-            )?,
-            pss: false,
-        }),
+        } => Ok(PrivateKey::Rsa(super::rsa::from_jwk_private(
+            &decode(&n)?,
+            &decode(&e)?,
+            &decode(&private.d)?,
+            &decode(&private.p)?,
+            &decode(&private.q)?,
+        )?)),
         Jwk::Rsa { private: None, .. } | Jwk::Ec { d: None, .. } | Jwk::Okp { d: None, .. } => {
             Err(invalid_jwk("JWK is missing private parameters"))
         }
@@ -163,10 +160,10 @@ fn private_key(jwk: Jwk) -> Result<PrivateKey, JsErrorBox> {
 
 fn public_key(jwk: Jwk) -> Result<PublicKey, JsErrorBox> {
     match jwk {
-        Jwk::Rsa { n, e, .. } => Ok(PublicKey::Rsa {
-            key: super::rsa::from_jwk_public(&decode(&n)?, &decode(&e)?)?,
-            pss: false,
-        }),
+        Jwk::Rsa { n, e, .. } => Ok(PublicKey::Rsa(super::rsa::from_jwk_public(
+            &decode(&n)?,
+            &decode(&e)?,
+        )?)),
         Jwk::Ec { crv, x, y, .. } => {
             let curve = curve(&crv)?;
             Ok(PublicKey::Ec(ec::from_jwk_public(
@@ -233,29 +230,29 @@ fn curve(name: &str) -> Result<ec::Curve, JsErrorBox> {
     ec::Curve::from_jwk_name(name).ok_or_else(|| unsupported_curve(name))
 }
 
-fn coordinates(key: &ec::Public) -> (Vec<u8>, Vec<u8>) {
-    let point = ec::public_point(key);
-    let (x, y) = point[1..].split_at((point.len() - 1) / 2);
-    (x.to_vec(), y.to_vec())
+fn encode_coordinates(key: &ec::Public) -> (String, String) {
+    ec::with_public_point(key, |point| {
+        let (x, y) = point[1..].split_at((point.len() - 1) / 2);
+        (encode(x), encode(y))
+    })
 }
 
 fn unsupported_curve(name: &str) -> JsErrorBox {
-    coded_error(
+    JsErrorBox::coded(
         "ERR_CRYPTO_JWK_UNSUPPORTED_CURVE",
-        &format!("Unsupported JWK curve `{name}`"),
+        format!("Unsupported JWK curve `{name}`"),
     )
 }
 
 fn encode(bytes: impl AsRef<[u8]>) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
+    Base64UrlUnpadded::encode_string(bytes.as_ref())
 }
 
 fn decode(value: &str) -> Result<Vec<u8>, JsErrorBox> {
-    URL_SAFE_NO_PAD
-        .decode(value)
+    Base64UrlUnpadded::decode_vec(value)
         .map_err(|_| invalid_jwk("Invalid base64url encoded JWK parameter"))
 }
 
 fn invalid_jwk(message: &str) -> JsErrorBox {
-    coded_error("ERR_CRYPTO_INVALID_JWK", message)
+    JsErrorBox::coded("ERR_CRYPTO_INVALID_JWK", message)
 }

@@ -5,12 +5,11 @@ use std::rc::Rc;
 
 use rusqlite::ffi;
 use thinpack_engine::{CallbackId, OpState, OpValue};
-use thinpack_ops::JsErrorBox;
+use thinpack_ops::{JsErrorBox, op2};
 
 use super::Resources;
-use crate::callbacks;
+use crate::callbacks::{self, OwnedCallback};
 use crate::errors::{connection_error, error};
-use crate::values::SqlArgument;
 
 const SCALAR: u32 = 0;
 
@@ -24,15 +23,34 @@ const SCALAR: u32 = 0;
 const GROUP_SLOT: c_int = std::mem::size_of::<*mut Group>() as c_int;
 
 struct Scalar {
-    function: CallbackId,
+    function: OwnedCallback,
     big_int: bool,
 }
 
+enum Start {
+    Value(OpValue),
+    Callback(OwnedCallback),
+}
+
+enum StartInput {
+    Value(OpValue),
+    Callback(CallbackId),
+}
+
+impl Start {
+    fn snapshot(&self) -> StartInput {
+        match self {
+            Self::Value(value) => StartInput::Value(value.clone()),
+            Self::Callback(callback) => StartInput::Callback(callback.id()),
+        }
+    }
+}
+
 struct Aggregate {
-    start: SqlArgument,
-    step: CallbackId,
-    result: Option<CallbackId>,
-    inverse: Option<CallbackId>,
+    start: Start,
+    step: OwnedCallback,
+    result: Option<OwnedCallback>,
+    inverse: Option<OwnedCallback>,
     big_int: bool,
 }
 
@@ -44,7 +62,8 @@ struct Group {
 
 unsafe extern "C" fn destroy<T>(data: *mut c_void) {
     // SAFETY: `data` is a `Box<T>` leaked by `Box::into_raw` in this module and
-    // SQLite calls this destructor exactly once per registration.
+    // SQLite calls this destructor exactly once per registration (including on
+    // registration failure, overwrite, and connection close).
     drop(unsafe { Box::from_raw(data.cast::<T>()) });
 }
 
@@ -53,10 +72,14 @@ unsafe extern "C" fn scalar_call(
     count: c_int,
     args: *mut *mut ffi::sqlite3_value,
 ) {
-    // SAFETY: `context` is the function context of this call, and
-    // `sqlite3_user_data` yields the `Scalar` registered for it, which SQLite
-    // frees through `destroy::<Scalar>` only after the last call.
-    let scalar = unsafe { &*(ffi::sqlite3_user_data(context) as *const Scalar) };
+    let (function, big_int) = {
+        // SAFETY: `context` is the function context of this call, and
+        // `sqlite3_user_data` yields the `Scalar` registered for it. Copy its
+        // fields before entering JS so overwriting the function re-entrantly
+        // cannot invalidate a live `&Scalar` reference.
+        let scalar = unsafe { &*(ffi::sqlite3_user_data(context) as *const Scalar) };
+        (scalar.function.id(), scalar.big_int)
+    };
     #[expect(
         clippy::cast_sign_loss,
         reason = "SQLite never passes a negative argument count"
@@ -67,18 +90,15 @@ unsafe extern "C" fn scalar_call(
         for index in 0..count {
             // SAFETY: SQLite passes exactly `count` argument pointers.
             let value = unsafe { *args.add(index) };
-            arguments.push(callbacks::to_op_value(state, value, scalar.big_int).ok_or(())?);
+            arguments.push(callbacks::to_op_value(state, value, big_int).ok_or(())?);
         }
-        let returned = callbacks::invoke(state, scalar.function, &arguments).ok_or(())?;
+        let returned = callbacks::invoke(state, function, &arguments).ok_or(())?;
         callbacks::to_sqlite(context, &returned);
         Ok(())
     });
     match outcome {
         Some(Ok(())) => {}
         Some(Err(())) => callbacks::result_error(context, "the JavaScript function failed"),
-        // Unreachable through the public entry points — they all run inside a
-        // statement, which installs the callback frame `with_frame` needs. Kept
-        // as the loud failure if a future entry point forgets it.
         None => callbacks::result_error(
             context,
             "the JavaScript function cannot be invoked outside a statement",
@@ -140,11 +160,11 @@ unsafe fn take_group(context: *mut ffi::sqlite3_context) -> Option<Box<Group>> {
     Some(group)
 }
 
-fn start_accumulator(state: &Rc<RefCell<OpState>>, start: &SqlArgument) -> Option<OpValue> {
-    if let SqlArgument::Callback(callback) = start {
-        return callbacks::invoke(state, CallbackId(*callback), &[]);
+fn start_accumulator(state: &Rc<RefCell<OpState>>, start: StartInput) -> Option<OpValue> {
+    match start {
+        StartInput::Callback(callback) => callbacks::invoke(state, callback, &[]),
+        StartInput::Value(value) => Some(value),
     }
-    start.to_op_value()
 }
 
 unsafe fn accumulate(
@@ -153,19 +173,27 @@ unsafe fn accumulate(
     args: *mut *mut ffi::sqlite3_value,
     inverse: bool,
 ) -> Result<(), ()> {
-    // SAFETY: `context` is the function context of this step, and
-    // `sqlite3_user_data` yields the `Aggregate` registered for it, which SQLite
-    // frees through `destroy::<Aggregate>` only after the last call.
-    let aggregate = unsafe { &*(ffi::sqlite3_user_data(context) as *const Aggregate) };
     // SAFETY: the step callback always runs with an aggregate slot available.
     let group = unsafe { group(context) }.ok_or(())?;
     if group.failed {
         return Ok(());
     }
-    let function = match (inverse, &aggregate.inverse) {
-        (true, Some(inverse)) => *inverse,
-        (true, None) => return Ok(()),
-        (false, _) => aggregate.step,
+    let (function, big_int, start) = {
+        // SAFETY: `context` is the function context of this step, and
+        // `sqlite3_user_data` yields the `Aggregate` registered for it. Copy
+        // out all needed fields before re-entering JS so overwriting the
+        // function inside a callback cannot invalidate a live `&Aggregate`.
+        let aggregate = unsafe { &*(ffi::sqlite3_user_data(context) as *const Aggregate) };
+        let function = match (inverse, &aggregate.inverse) {
+            (true, Some(inverse)) => inverse.id(),
+            (true, None) => return Ok(()),
+            (false, _) => aggregate.step.id(),
+        };
+        let start = group
+            .accumulator
+            .is_none()
+            .then(|| aggregate.start.snapshot());
+        (function, aggregate.big_int, start)
     };
     #[expect(
         clippy::cast_sign_loss,
@@ -176,14 +204,14 @@ unsafe fn accumulate(
         let accumulator = if let Some(accumulator) = &group.accumulator {
             accumulator.clone()
         } else {
-            start_accumulator(state, &aggregate.start).ok_or(())?
+            start_accumulator(state, start.ok_or(())?).ok_or(())?
         };
         let mut arguments = Vec::with_capacity(count + 1);
         arguments.push(accumulator);
         for index in 0..count {
             // SAFETY: SQLite passes exactly `count` argument pointers.
             let value = unsafe { *args.add(index) };
-            arguments.push(callbacks::to_op_value(state, value, aggregate.big_int).ok_or(())?);
+            arguments.push(callbacks::to_op_value(state, value, big_int).ok_or(())?);
         }
         let returned = callbacks::invoke(state, function, &arguments).ok_or(())?;
         group.accumulator = Some(returned);
@@ -197,9 +225,24 @@ unsafe fn accumulate(
     Ok(())
 }
 
+unsafe fn snapshot_emit_inputs(
+    context: *mut ffi::sqlite3_context,
+    need_start: bool,
+) -> (Option<StartInput>, Option<CallbackId>) {
+    // SAFETY: `context` is the function context of this callback, and
+    // `sqlite3_user_data` yields the registered `Aggregate`. Copy out the
+    // needed fields before any JS re-entry so overwriting the function cannot
+    // invalidate a live `&Aggregate` reference.
+    let aggregate = unsafe { &*(ffi::sqlite3_user_data(context) as *const Aggregate) };
+    let start = need_start.then(|| aggregate.start.snapshot());
+    let result = aggregate.result.as_ref().map(OwnedCallback::id);
+    (start, result)
+}
+
 fn emit(
     context: *mut ffi::sqlite3_context,
-    aggregate: &Aggregate,
+    start: Option<StartInput>,
+    result: Option<CallbackId>,
     group: Option<&mut Group>,
     consume: bool,
 ) {
@@ -209,9 +252,9 @@ fn emit(
         {
             accumulator.clone()
         } else {
-            start_accumulator(state, &aggregate.start).ok_or(())?
+            start_accumulator(state, start.ok_or(())?).ok_or(())?
         };
-        let value = match aggregate.result {
+        let value = match result {
             Some(result) => callbacks::invoke(state, result, &[accumulator]).ok_or(())?,
             None => accumulator,
         };
@@ -247,27 +290,32 @@ unsafe extern "C" fn aggregate_inverse(
 }
 
 unsafe extern "C" fn aggregate_final(context: *mut ffi::sqlite3_context) {
-    // SAFETY: same registration contract as `accumulate`; the final callback runs
-    // once per group before SQLite destroys the registration.
-    let aggregate = unsafe { &*(ffi::sqlite3_user_data(context) as *const Aggregate) };
     // SAFETY: the final callback owns the group state and takes it exactly once.
     let mut group = unsafe { take_group(context) };
     let failed = group.as_ref().is_some_and(|group| group.failed);
     if !failed {
-        emit(context, aggregate, group.as_deref_mut(), true);
+        let need_start = group
+            .as_ref()
+            .is_none_or(|group| group.accumulator.is_none());
+        // SAFETY: `context` is the live SQLite callback context for this final call.
+        let (start, result) = unsafe { snapshot_emit_inputs(context, need_start) };
+        emit(context, start, result, group.as_deref_mut(), true);
     }
     drop(group);
 }
 
 unsafe extern "C" fn aggregate_value(context: *mut ffi::sqlite3_context) {
-    // SAFETY: same registration contract as `accumulate`.
-    let aggregate = unsafe { &*(ffi::sqlite3_user_data(context) as *const Aggregate) };
     // SAFETY: the value callback only reads the group state; the final callback
     // frees it afterwards.
     let group = unsafe { peek_group(context) };
     let failed = group.as_ref().is_some_and(|group| group.failed);
     if !failed {
-        emit(context, aggregate, group, false);
+        let need_start = group
+            .as_ref()
+            .is_none_or(|group| group.accumulator.is_none());
+        // SAFETY: `context` is the live SQLite callback context for this value call.
+        let (start, result) = unsafe { snapshot_emit_inputs(context, need_start) };
+        emit(context, start, result, group, false);
     }
 }
 
@@ -282,115 +330,113 @@ const fn flags_of(deterministic: bool, direct_only: bool) -> c_int {
     flags
 }
 
-impl Resources {
-    pub(crate) fn create_function(
-        state: &Rc<RefCell<OpState>>,
-        database: u32,
-        name: &str,
-        arguments: i32,
-        kind: u32,
-        deterministic: bool,
-        direct_only: bool,
-        big_int: bool,
-        callback: u32,
-        result: u32,
-        inverse: u32,
-        start: SqlArgument,
-    ) -> Result<(), JsErrorBox> {
-        let name = CString::new(name).map_err(|_| {
-            error(
-                "ERR_INVALID_ARG_VALUE",
-                "The function name contains a null byte.",
-            )
-        })?;
-        let connection = { state.borrow().borrow::<Self>().connection(database)? };
-        // SAFETY: the connection is alive for the whole op.
-        let handle = unsafe { connection.handle() };
-        let flags = flags_of(deterministic, direct_only);
+#[op2(nofast)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "op arity and order are fixed by the `node:sqlite` JavaScript API"
+)]
+pub(super) fn op_sqlite_create_function(
+    state: &OpState,
+    #[smi] database: u32,
+    #[string] name: &str,
+    #[smi] arguments: i32,
+    #[smi] kind: u32,
+    deterministic: bool,
+    direct_only: bool,
+    big_int: bool,
+    #[smi] callback: u32,
+    #[smi] result: u32,
+    #[smi] inverse: u32,
+    start: OpValue,
+    start_callback: Option<u32>,
+) -> Result<(), JsErrorBox> {
+    let callback = OwnedCallback::new(state, callback);
+    let result = OwnedCallback::optional(state, result);
+    let inverse = OwnedCallback::optional(state, inverse);
+    let start_callback = start_callback.map(|id| OwnedCallback::new(state, id));
 
-        let registered = if kind == SCALAR {
-            let state = Box::new(Scalar {
-                function: CallbackId(callback),
-                big_int,
-            });
-            let pointer = Box::into_raw(state).cast::<c_void>();
-            // SAFETY: `pointer` is a fresh box owned by the registration on success
-            // and by the failure branch below otherwise; `destroy::<Scalar>` runs
-            // exactly once in either case.
-            let rc = unsafe {
+    let name = CString::new(name).map_err(|_| {
+        error(
+            "ERR_INVALID_ARG_VALUE",
+            "The function name contains a null byte.",
+        )
+    })?;
+    let connection = state.borrow::<Resources>().connection(database)?;
+    let conn = connection.borrow();
+    // SAFETY: the connection is alive for the whole op.
+    let handle = unsafe { conn.handle() };
+    let flags = flags_of(deterministic, direct_only);
+
+    let registered = if kind == SCALAR {
+        let state = Box::new(Scalar {
+            function: callback,
+            big_int,
+        });
+        let pointer = Box::into_raw(state).cast::<c_void>();
+        // SAFETY: `handle` is live and `name` is NUL-terminated. SQLite unconditionally
+        // invokes `destroy::<Scalar>(pointer)` on failure, overwrite, and connection close.
+        unsafe {
+            ffi::sqlite3_create_function_v2(
+                handle,
+                name.as_ptr(),
+                arguments,
+                flags,
+                pointer,
+                Some(scalar_call),
+                None,
+                None,
+                Some(destroy::<Scalar>),
+            )
+        }
+    } else {
+        let start = start_callback.map_or_else(|| Start::Value(start), Start::Callback);
+        let window = inverse.is_some();
+        let state = Box::new(Aggregate {
+            start,
+            step: callback,
+            result,
+            inverse,
+            big_int,
+        });
+        let pointer = Box::into_raw(state).cast::<c_void>();
+        if window {
+            // SAFETY: `handle` is live and `name` is NUL-terminated. SQLite unconditionally
+            // invokes `destroy::<Aggregate>(pointer)` on failure, overwrite, and connection close.
+            unsafe {
+                ffi::sqlite3_create_window_function(
+                    handle,
+                    name.as_ptr(),
+                    arguments,
+                    flags,
+                    pointer,
+                    Some(aggregate_step),
+                    Some(aggregate_final),
+                    Some(aggregate_value),
+                    Some(aggregate_inverse),
+                    Some(destroy::<Aggregate>),
+                )
+            }
+        } else {
+            // SAFETY: same ownership contract as `sqlite3_create_window_function`.
+            unsafe {
                 ffi::sqlite3_create_function_v2(
                     handle,
                     name.as_ptr(),
                     arguments,
                     flags,
                     pointer,
-                    Some(scalar_call),
                     None,
-                    None,
-                    Some(destroy::<Scalar>),
+                    Some(aggregate_step),
+                    Some(aggregate_final),
+                    Some(destroy::<Aggregate>),
                 )
-            };
-            if rc != ffi::SQLITE_OK {
-                // SAFETY: SQLite rejected the registration, so it never took
-                // ownership of the box.
-                unsafe { destroy::<Scalar>(pointer) };
             }
-            rc
-        } else {
-            let window = inverse != 0;
-            let state = Box::new(Aggregate {
-                start,
-                step: CallbackId(callback),
-                result: (result != 0).then_some(CallbackId(result)),
-                inverse: window.then_some(CallbackId(inverse)),
-                big_int,
-            });
-            let pointer = Box::into_raw(state).cast::<c_void>();
-            let rc = if window {
-                // SAFETY: `pointer` is a fresh box owned by the registration on
-                // success and by the failure branch below otherwise.
-                unsafe {
-                    ffi::sqlite3_create_window_function(
-                        handle,
-                        name.as_ptr(),
-                        arguments,
-                        flags,
-                        pointer,
-                        Some(aggregate_step),
-                        Some(aggregate_final),
-                        Some(aggregate_value),
-                        Some(aggregate_inverse),
-                        Some(destroy::<Aggregate>),
-                    )
-                }
-            } else {
-                // SAFETY: same ownership contract as the window registration.
-                unsafe {
-                    ffi::sqlite3_create_function_v2(
-                        handle,
-                        name.as_ptr(),
-                        arguments,
-                        flags,
-                        pointer,
-                        None,
-                        Some(aggregate_step),
-                        Some(aggregate_final),
-                        Some(destroy::<Aggregate>),
-                    )
-                }
-            };
-            if rc != ffi::SQLITE_OK {
-                // SAFETY: SQLite rejected the registration, so it never took
-                // ownership of the box.
-                unsafe { destroy::<Aggregate>(pointer) };
-            }
-            rc
-        };
-
-        if registered == ffi::SQLITE_OK {
-            Ok(())
-        } else {
-            Err(connection_error(&connection))
         }
+    };
+
+    if registered == ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(connection_error(&conn))
     }
 }

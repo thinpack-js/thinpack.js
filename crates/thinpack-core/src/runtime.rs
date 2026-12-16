@@ -5,6 +5,7 @@ use std::rc::Rc;
 use percent_encoding::percent_decode_str;
 use thinpack_engine::{Extension, ModuleLoader, RuntimeCore, Turn};
 use thinpack_engine_rquickjs::RQuickJsBackend;
+use thinpack_ops::JsErrorBox;
 use url::Url;
 
 use crate::{BuiltinSources, Error, js_string_literal};
@@ -78,12 +79,8 @@ impl Runtime {
     /// # Errors
     ///
     /// Returns an error when the script fails to compile or throws.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "keeps the owned-script runtime API used by the loader and runtime templates"
-    )]
-    pub fn execute_script(&mut self, name: &str, source: String) -> Result<(), Error> {
-        self.core.execute_script(name, &source)?;
+    pub fn execute_script(&mut self, name: &str, source: &str) -> Result<(), Error> {
+        self.core.execute_script(name, source)?;
         Ok(())
     }
 
@@ -101,16 +98,14 @@ impl Runtime {
         // already loaded entry here to keep the failure at a boundary this
         // runtime owns; both globals are optional because this core also runs
         // without the Node extensions.
-        self.execute_script(
-            "<thinpack:esm-main>",
-            format!(
-                "import({}).then(undefined, (error) => {{\n  \
-                 const fatal = globalThis.process?._fatalException;\n  \
-                 if (fatal === undefined || !fatal(error, true)) {{\n    \
-                 globalThis.__thinpack.core.reportUnhandledException(error);\n  }}\n}});\n",
-                js_string_literal(specifier.as_str())
-            ),
-        )?;
+        let entry_script = format!(
+            "import({}).then(undefined, (error) => {{\n  \
+             const fatal = globalThis.process?._fatalException;\n  \
+             if (fatal === undefined || !fatal(error, true)) {{\n    \
+             globalThis.__thinpack.core.reportUnhandledException(error);\n  }}\n}});\n",
+            js_string_literal(specifier.as_str())
+        );
+        self.execute_script("<thinpack:esm-main>", &entry_script)?;
         self.run_event_loop().await
     }
 
@@ -119,12 +114,7 @@ impl Runtime {
     /// Returns an error when the file cannot be turned into a specifier or fails
     /// to compile. Static dependencies are compiled on demand when the module is
     /// evaluated.
-    #[expect(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "preserves the async warm-cache API while rquickjs precompilation is synchronous"
-    )]
-    pub async fn precompile_esm(&mut self, path: &Path) -> Result<(), Error> {
+    pub fn precompile_esm(&mut self, path: &Path) -> Result<(), Error> {
         let specifier = esm_specifier(path)?;
         self.core.precompile_host_module(specifier.as_str())?;
         Ok(())
@@ -162,6 +152,20 @@ impl Runtime {
         };
         Err(Error::js_exception(exception))
     }
+}
+
+/// Runs blocking work on Tokio's blocking thread pool, mapping a task panic
+/// or cancellation into a [`JsErrorBox`].
+///
+/// # Errors
+///
+/// Returns an error when the spawned blocking task panics or is cancelled.
+pub async fn spawn_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, JsErrorBox> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| JsErrorBox::generic(format!("blocking task failed: {error}")))
 }
 
 fn esm_specifier(path: &Path) -> Result<Url, Error> {
@@ -225,8 +229,8 @@ mod tests {
         OpValue, ResolvedModule,
     };
 
-    use super::{Runtime, file_url, path_from_url};
-    use crate::BuiltinSources;
+    use super::{Runtime, file_url, path_from_url, spawn_blocking};
+    use crate::{BuiltinSources, io};
 
     #[derive(Debug)]
     struct SeedMarker(u32);
@@ -299,7 +303,7 @@ mod tests {
 
     fn runtime_with_loader(extensions: Vec<Extension>, loader: Rc<dyn ModuleLoader>) -> Runtime {
         let mut extensions = extensions;
-        let builtins = BuiltinSources::collect(&mut extensions).expect("collect builtin sources");
+        let builtins = BuiltinSources::collect(&mut extensions);
         Runtime::new(extensions, builtins, loader).expect("start engine")
     }
 
@@ -357,7 +361,7 @@ globalThis.__thinpack_probe_ok = true;
                 Arc::from("globalThis.__thinpack_startup.push('second');"),
             ));
         let mut extensions = vec![probe, first, second];
-        let builtins = BuiltinSources::collect(&mut extensions).expect("collect builtin sources");
+        let builtins = BuiltinSources::collect(&mut extensions);
         let mut runtime =
             Runtime::with_state_init(extensions, builtins, Rc::new(NoopModuleLoader), |state| {
                 state.put(SeedMarker(7));
@@ -383,8 +387,7 @@ const [result, error] = globalThis.__thinpack.core.evalContext("21 * 2", "inline
 if (error !== null || result !== 42) {
   throw new Error("__thinpack.core.evalContext failed");
 }
-"#
-                .to_owned(),
+"#,
             )
             .expect("hidden core binding works");
     }
@@ -393,10 +396,7 @@ if (error !== null || result !== 42) {
     fn script_names_survive_in_exception_stacks() {
         let mut runtime = runtime_with_loader(Vec::new(), Rc::new(NoopModuleLoader));
         let error = runtime
-            .execute_script(
-                "named-script.js",
-                "throw new Error('named boom')".to_owned(),
-            )
+            .execute_script("named-script.js", "throw new Error('named boom')")
             .expect_err("script throws");
         let text = error.to_string();
         assert!(text.contains("named-script.js"), "{text}");
@@ -412,7 +412,8 @@ if (error !== null || result !== 42) {
             )]),
         });
         let mut runtime = runtime_with_loader(Vec::new(), loader);
-        block_on(runtime.precompile_esm(Path::new("/virtual/precompile.mjs")))
+        runtime
+            .precompile_esm(Path::new("/virtual/precompile.mjs"))
             .expect("precompile module");
         let value = runtime
             .core_mut()
@@ -458,7 +459,8 @@ if (error !== null || result !== 42) {
             sources: HashMap::new(),
         });
         let mut runtime = runtime_with_loader(Vec::new(), loader);
-        let error = block_on(runtime.precompile_esm(Path::new("/virtual/missing.mjs")))
+        let error = runtime
+            .precompile_esm(Path::new("/virtual/missing.mjs"))
             .expect_err("missing module fails");
         assert_eq!(error.code().as_deref(), Some("ERR_MODULE_NOT_FOUND"));
         assert!(
@@ -467,5 +469,37 @@ if (error !== null || result !== 42) {
                 .contains("cannot find module `file:///virtual/missing.mjs`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn io_extension_exposes_shared_monotonic_clock_ops() {
+        let mut runtime = runtime_with_loader(vec![io::init()], Rc::new(NoopModuleLoader));
+        runtime
+            .execute_script(
+                "<clock-ops>",
+                r#"
+const ops = globalThis.__thinpack.core.ops;
+const origin = ops.op_thinpack_time_origin_ms();
+const ms = ops.op_thinpack_monotonic_now_ms();
+const ns1 = ops.op_thinpack_monotonic_now_ns();
+const ns2 = ops.op_thinpack_monotonic_now_ns();
+if (typeof origin !== "number" || !(origin > 0)) {
+  throw new Error(`unexpected time origin: ${origin}`);
+}
+if (typeof ms !== "number" || !(ms >= 0)) {
+  throw new Error(`unexpected monotonic ms: ${ms}`);
+}
+if (typeof ns1 !== "bigint" || typeof ns2 !== "bigint" || ns2 < ns1) {
+  throw new Error(`unexpected monotonic ns: ${ns1}, ${ns2}`);
+}
+"#,
+            )
+            .expect("clock ops work");
+    }
+
+    #[test]
+    fn spawn_blocking_runs_work_and_returns_value() {
+        let value = block_on(spawn_blocking(|| 21 * 2)).expect("blocking task succeeds");
+        assert_eq!(value, 42);
     }
 }

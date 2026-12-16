@@ -8,7 +8,7 @@
 //! collected without following code: only literal strings and templates in a
 //! plain object belong here, so a lookup can never approve a computed one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use oxc_ast::ast::ObjectPropertyKind;
@@ -18,17 +18,18 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::Semantic;
-use thinpack_resolve::{Resolver, is_javascript};
+use rustc_hash::{FxHashMap, FxHashSet};
+use thinpack_resolve::{Conditions, Resolver, is_javascript};
 
 use crate::require;
 
-pub(crate) type Properties = BTreeMap<String, BTreeSet<String>>;
+pub(crate) type Properties = FxHashMap<String, BTreeSet<String>>;
 
 /// The literal string properties of one module and its relative dependencies.
 #[derive(Default)]
 pub(crate) struct Constants {
     pub(crate) local: Properties,
-    pub(crate) specifiers: BTreeSet<String>,
+    pub(crate) specifiers: FxHashSet<String>,
 }
 
 impl Constants {
@@ -175,6 +176,13 @@ pub(crate) fn dependency_file(
 }
 
 /// Whether a member-derived specifier names a module this pack can carry.
-pub(super) fn resolves(specifier: &str, from: &Path, resolver: &Resolver<'_>) -> bool {
-    resolver.resolve_path(specifier, from).is_ok()
+pub(crate) fn resolves(
+    specifier: &str,
+    from: &Path,
+    resolver: &Resolver<'_>,
+    conditions: Conditions<'_>,
+) -> bool {
+    resolver
+        .resolve_path_with_conditions(specifier, from, conditions)
+        .is_ok()
 }

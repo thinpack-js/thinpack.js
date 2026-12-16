@@ -1,7 +1,7 @@
 //! Typed results shared by the HTTP/2 ops and `node:http2`.
 //!
-//! Node bindings return structured values instead of hand-encoded byte blobs: every result
-//! derives `Serialize`/`Deserialize` through `thinpack_ops::serde`, so the Rust shape and the
+//! Node bindings return structured values instead of hand-encoded byte blobs: results
+//! derive `Serialize` through `thinpack_ops::serde`, so the Rust shape and the
 //! JavaScript consumer are the same declaration. Events are adjacently tagged (`{ type, value }`)
 //! so JavaScript dispatches on a stable name, header entries are `[name, value]` tuples of
 //! Latin-1 strings that keep the HTTP/2 field bytes without inventing an object, and payloads use
@@ -12,7 +12,7 @@ use std::fmt;
 
 use h2::RecvStream;
 use http::{HeaderMap, Request};
-use thinpack_ops::ToJsBuffer;
+use thinpack_ops::JsBuffer;
 use thinpack_ops::serde::de::{self, Visitor};
 use thinpack_ops::serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -60,6 +60,10 @@ impl Serialize for ByteString {
     where
         S: Serializer,
     {
+        if self.0.is_ascii() {
+            let text = std::str::from_utf8(&self.0).expect("ascii bytes are valid UTF-8");
+            return serializer.serialize_str(text);
+        }
         serializer.serialize_str(&self.as_latin1())
     }
 }
@@ -133,7 +137,7 @@ pub(crate) fn request_entries(request: &Request<RecvStream>) -> Headers {
     entries
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(crate = "thinpack_ops::serde", tag = "type", content = "value")]
 pub(crate) enum StreamEvent {
     #[serde(rename = "response")]
@@ -144,7 +148,7 @@ pub(crate) enum StreamEvent {
         headers: Headers,
     },
     #[serde(rename = "data")]
-    Data(ToJsBuffer),
+    Data(JsBuffer),
     #[serde(rename = "trailers")]
     Trailers(Headers),
     #[serde(rename = "end")]
@@ -155,7 +159,7 @@ pub(crate) enum StreamEvent {
     Failure(String),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(crate = "thinpack_ops::serde", tag = "type", content = "value")]
 pub(crate) enum SessionEvent {
     #[serde(rename = "stream")]
@@ -165,8 +169,8 @@ pub(crate) enum SessionEvent {
         code: u32,
         #[serde(rename = "lastStreamId")]
         last_stream_id: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        opaque: Option<ToJsBuffer>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opaque: Option<JsBuffer>,
     },
     #[serde(rename = "close")]
     Close,
@@ -174,14 +178,14 @@ pub(crate) enum SessionEvent {
     Failure(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(crate = "thinpack_ops::serde")]
 pub(crate) struct SessionInfo {
     pub local: String,
     pub remote: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(crate = "thinpack_ops::serde")]
 pub(crate) struct ListenerInfo {
     pub id: u32,

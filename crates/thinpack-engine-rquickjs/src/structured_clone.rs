@@ -6,15 +6,16 @@
 //! framing header and the lifetime pins for shared backing stores carried by a
 //! serialized message.
 
-use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use rquickjs::{Array, Ctx, Exception, Function, TypedArray, Value, qjs};
+use rustc_hash::FxHashMap;
 
 use crate::sab;
+use crate::timers::js_u32_from_f64;
 
 const WIRE_MAGIC: &[u8; 4] = b"TPSC";
 const WIRE_VERSION: u8 = 1;
@@ -29,9 +30,10 @@ struct PinEntry {
 }
 
 static NEXT_PIN_ID: AtomicU32 = AtomicU32::new(1);
-static PINS: LazyLock<Mutex<HashMap<u32, PinEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static PINS: LazyLock<Mutex<FxHashMap<u32, PinEntry>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
-fn pins() -> MutexGuard<'static, HashMap<u32, PinEntry>> {
+fn pins() -> MutexGuard<'static, FxHashMap<u32, PinEntry>> {
     PINS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -171,9 +173,23 @@ fn encode_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
             };
             let payload_size =
                 usize::try_from(size).expect("QuickJS write payload size fits usize");
-            // SAFETY: `payload_ptr` addresses `size` initialized bytes allocated by
-            // QuickJS; no JavaScript runs while the bytes are copied.
-            let payload = unsafe { std::slice::from_raw_parts(payload_ptr, payload_size) }.to_vec();
+            let encoded = u32::try_from(payload_size).map(|payload_length| {
+                let pin_id = if sab_addresses.is_empty() {
+                    0
+                } else {
+                    allocate_pin_id()
+                };
+                let mut output = Vec::with_capacity(WIRE_HEADER_LENGTH + payload_size);
+                output.extend_from_slice(WIRE_MAGIC);
+                output.push(WIRE_VERSION);
+                output.extend_from_slice(&payload_length.to_le_bytes());
+                output.extend_from_slice(&pin_id.to_le_bytes());
+                // SAFETY: `payload_ptr` addresses `payload_size` initialized bytes
+                // allocated by QuickJS; no JavaScript runs while the bytes are copied.
+                let payload = unsafe { std::slice::from_raw_parts(payload_ptr, payload_size) };
+                output.extend_from_slice(payload);
+                (output, pin_id)
+            });
             // SAFETY: both pointers were allocated by QuickJS using its context
             // allocator and are not retained after being freed here.
             unsafe {
@@ -182,22 +198,10 @@ fn encode_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
                     qjs::js_free(ctx_ptr, sab_tab.tab.cast::<c_void>());
                 }
             }
-
-            let payload_length = u32::try_from(payload.len())
+            let (output, pin_id) = encoded
                 .map_err(|_| Exception::throw_range(&call_ctx, "serialized value is too large"))?;
-            let pin_id = if sab_addresses.is_empty() {
-                0
-            } else {
-                allocate_pin_id()
-            };
-            let mut output = Vec::with_capacity(WIRE_HEADER_LENGTH + payload.len());
-            output.extend_from_slice(WIRE_MAGIC);
-            output.push(WIRE_VERSION);
-            output.extend_from_slice(&payload_length.to_le_bytes());
-            output.extend_from_slice(&pin_id.to_le_bytes());
-            output.extend_from_slice(&payload);
 
-            let bytes = TypedArray::<u8>::new_copy(call_ctx.clone(), output)?;
+            let bytes = TypedArray::<u8>::new(call_ctx.clone(), output)?;
             if pin_id != 0 {
                 register_pins(pin_id, &sab_addresses);
             }
@@ -216,44 +220,45 @@ fn decode_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
                     "could not deserialize value: expected a Uint8Array",
                 )
             })?;
-            // SAFETY: the bytes are copied before any JavaScript runs; the view's
-            // backing store is alive for the duration of this borrow.
-            let Some(data) = (unsafe { typed.as_bytes() }).map(<[u8]>::to_vec) else {
-                return Err(throw_invalid_wire(&call_ctx, "detached input buffer"));
-            };
+            let validated: Result<(Vec<u8>, u32), &'static str> = (|| {
+                // SAFETY: no JavaScript runs during header validation and payload copy;
+                // the view's backing store stays alive while `typed` is borrowed.
+                let Some(data) = (unsafe { typed.as_bytes() }) else {
+                    return Err("detached input buffer");
+                };
+                if data.len() < WIRE_HEADER_LENGTH {
+                    return Err("truncated header");
+                }
+                if &data[..4] != WIRE_MAGIC {
+                    return Err("invalid header");
+                }
+                if data[4] != WIRE_VERSION {
+                    return Err("unsupported format version");
+                }
+                let payload_length =
+                    usize::try_from(u32::from_le_bytes([data[5], data[6], data[7], data[8]]))
+                        .expect("u32 payload lengths fit usize");
+                let pin_id = u32::from_le_bytes([data[9], data[10], data[11], data[12]]);
+                let actual_length = data.len() - WIRE_HEADER_LENGTH;
+                if payload_length < actual_length {
+                    return Err("trailing data");
+                }
+                if payload_length > actual_length {
+                    return Err("truncated payload");
+                }
+                if payload_length == 0 {
+                    return Err("empty payload");
+                }
+                if pin_id != 0 && !pin_is_active(pin_id) {
+                    return Err("SharedArrayBuffer backing store is no longer available");
+                }
+                Ok((data[WIRE_HEADER_LENGTH..].to_vec(), pin_id))
+            })();
             drop(typed);
-
-            if data.len() < WIRE_HEADER_LENGTH {
-                return Err(throw_invalid_wire(&call_ctx, "truncated header"));
-            }
-            if &data[..4] != WIRE_MAGIC {
-                return Err(throw_invalid_wire(&call_ctx, "invalid header"));
-            }
-            if data[4] != WIRE_VERSION {
-                return Err(throw_invalid_wire(&call_ctx, "unsupported format version"));
-            }
-            let payload_length =
-                usize::try_from(u32::from_le_bytes([data[5], data[6], data[7], data[8]]))
-                    .expect("u32 payload lengths fit usize");
-            let pin_id = u32::from_le_bytes([data[9], data[10], data[11], data[12]]);
-            let actual_length = data.len() - WIRE_HEADER_LENGTH;
-            if payload_length < actual_length {
-                return Err(throw_invalid_wire(&call_ctx, "trailing data"));
-            }
-            if payload_length > actual_length {
-                return Err(throw_invalid_wire(&call_ctx, "truncated payload"));
-            }
-            if payload_length == 0 {
-                return Err(throw_invalid_wire(&call_ctx, "empty payload"));
-            }
-            if pin_id != 0 && !pin_is_active(pin_id) {
-                return Err(throw_invalid_wire(
-                    &call_ctx,
-                    "SharedArrayBuffer backing store is no longer available",
-                ));
-            }
-
-            let payload = &data[WIRE_HEADER_LENGTH..];
+            let (payload, pin_id) = match validated {
+                Ok(parsed) => parsed,
+                Err(detail) => return Err(throw_invalid_wire(&call_ctx, detail)),
+            };
             let flags = c_int::try_from(READ_FLAGS)
                 .expect("QuickJS read flags are small positive constants");
             let ctx_ptr = call_ctx.as_raw().as_ptr();
@@ -314,7 +319,7 @@ fn finish_decode_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>
     Function::new(
         ctx.clone(),
         move |call_ctx: Ctx<'js>, pin_id: f64| -> rquickjs::Result<()> {
-            let Some(pin_id) = crate::js_u32_from_f64(pin_id) else {
+            let Some(pin_id) = js_u32_from_f64(pin_id) else {
                 return Err(Exception::throw_type(
                     &call_ctx,
                     "invalid structured clone decode token",
@@ -330,7 +335,7 @@ fn validate_shared_array_buffer_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
     Function::new(
         ctx.clone(),
         move |call_ctx: Ctx<'js>, value: Value<'js>, pin_id: f64| -> rquickjs::Result<bool> {
-            let Some(pin_id) = crate::js_u32_from_f64(pin_id) else {
+            let Some(pin_id) = js_u32_from_f64(pin_id) else {
                 return Ok(false);
             };
             if pin_id == 0 || !value.is_object() {
@@ -374,7 +379,7 @@ fn validate_shared_array_buffer_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
     )
 }
 
-fn detach_array_buffer_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+pub(crate) fn detach_array_buffer_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
         move |call_ctx: Ctx<'js>, value: Value<'js>| -> rquickjs::Result<()> {

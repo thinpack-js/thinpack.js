@@ -1,13 +1,14 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
 use rquickjs::function::Args;
 use rquickjs::{Ctx, Function, Persistent, Value, qjs};
+use rustc_hash::FxHashMap;
 use thinpack_engine::{CallbackId, HostCallbackError, HostCallbacks, OpValue};
 
-use crate::{ConversionError, exception_details, js_value_to_op_value, op_value_to_js};
+use crate::convert::{ConversionError, js_value_to_op_value, op_value_ref_to_js};
+use crate::error::exception_details;
 
 thread_local! {
     static ACTIVE_CONTEXT: Cell<*mut qjs::JSContext> = const { Cell::new(std::ptr::null_mut()) };
@@ -32,7 +33,7 @@ impl Drop for ActiveContextGuard {
     }
 }
 
-fn active_context() -> Option<NonNull<qjs::JSContext>> {
+pub(crate) fn active_context() -> Option<NonNull<qjs::JSContext>> {
     let pointer = ACTIVE_CONTEXT.with(Cell::get);
     NonNull::new(pointer)
 }
@@ -41,7 +42,7 @@ fn active_context() -> Option<NonNull<qjs::JSContext>> {
 #[derive(Default)]
 pub(crate) struct CallbackTable {
     next_id: u32,
-    callbacks: HashMap<u32, Persistent<Value<'static>>>,
+    callbacks: FxHashMap<u32, Persistent<Value<'static>>>,
 }
 
 impl CallbackTable {
@@ -105,7 +106,7 @@ impl HostCallbacks for RQuickJsHost {
         };
         let mut js_args = Args::new(ctx.clone(), args.len());
         for argument in args {
-            let converted = op_value_to_js(&ctx, argument.clone())
+            let converted = op_value_ref_to_js(&ctx, argument)
                 .map_err(|error| HostCallbackError::Engine(error.to_string()))?;
             js_args
                 .push_arg(converted)

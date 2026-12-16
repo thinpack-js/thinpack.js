@@ -11,6 +11,9 @@ thinpack-js.workspace = true
 thinpack-wasm = { path = "../thinpack-wasm" }
 libloading.workspace = true
 percent-encoding = "2"
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
 url = "2"
 
 [target.'cfg(all(windows, target_env = "gnu", target_abi = "llvm"))'.dependencies]

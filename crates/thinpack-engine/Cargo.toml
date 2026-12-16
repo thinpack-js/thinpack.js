@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 brotli-decompressor = "6"
+rustc-hash.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true }
 
 [dev-dependencies]

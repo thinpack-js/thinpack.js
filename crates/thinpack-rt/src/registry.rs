@@ -107,6 +107,29 @@ pub(crate) fn selected(name: &str) -> bool {
     registrations().iter().any(|entry| entry.name == Some(name))
 }
 
+#[cfg(feature = "link-kit")]
+pub(crate) fn needs_io() -> bool {
+    registrations().iter().any(|entry| {
+        matches!(
+            entry.name,
+            Some("net" | "dgram" | "dns" | "tls" | "http2" | "child_process" | "cluster")
+        )
+    })
+}
+
+#[cfg(not(feature = "link-kit"))]
+pub(crate) const fn needs_io() -> bool {
+    cfg!(any(
+        feature = "node-net",
+        feature = "node-dgram",
+        feature = "node-dns",
+        feature = "node-tls",
+        feature = "node-http2",
+        feature = "node-child-process",
+        feature = "node-cluster",
+    ))
+}
+
 #[cfg(all(
     not(feature = "link-kit"),
     any(feature = "node-module", feature = "node-worker-threads")

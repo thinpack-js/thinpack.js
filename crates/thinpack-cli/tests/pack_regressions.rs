@@ -99,16 +99,18 @@ mod unix {
         let root = directory.path();
         let (entry, expected_assets) = write_parallel_host_asset_project(root, ASSET_COUNT);
 
-        let test_target = std::env::current_exe()
-            .expect("test executable path")
-            .parent()
-            .and_then(Path::parent)
-            .expect("test executable lives under target/debug/deps")
-            .join("thinpack-rt");
+        let current_exe = std::env::current_exe().expect("test executable path");
+        let test_target = current_exe
+            .ancestors()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "debug"))
+            .map(|dir| dir.join("thinpack-rt"));
+        let env_target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(|dir| PathBuf::from(dir).join("debug/thinpack-rt"));
         let workspace_target =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt");
-        let quickjs = [test_target, workspace_target]
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt"));
+        let quickjs = [test_target, env_target, workspace_target]
             .into_iter()
+            .flatten()
             .find(|path| path.is_file())
             .expect("QuickJS runtime built by `cargo xtask lint`");
         let cli = copy_cli(&directory);
@@ -2749,10 +2751,10 @@ module.exports = function loadSystemModule(networkEnabled) {
             &entry,
             &["--compression", "invalid", "--output", invalid_output_arg],
         );
-        assert!(!invalid.status.success());
+        assert_eq!(invalid.status.code(), Some(2));
         let error = String::from_utf8_lossy(&invalid.stderr);
         assert!(
-            error.contains("unknown compression level `invalid`"),
+            error.contains("invalid value 'invalid' for '--compression"),
             "{error}"
         );
         assert!(!invalid_output.exists());
@@ -3099,10 +3101,10 @@ module.exports = function loadSystemModule(networkEnabled) {
             ("--link-kit", "link-kit"),
         ] {
             let result = run_pack(&cli, directory.path(), &entry, &[option, value]);
-            assert!(!result.status.success(), "accepted {option}");
+            assert_eq!(result.status.code(), Some(2), "accepted {option}");
             assert!(
                 String::from_utf8_lossy(&result.stderr)
-                    .contains(&format!("unknown option `{option}`")),
+                    .contains(&format!("unexpected argument '{option}'")),
                 "unexpected {option} error: {}",
                 String::from_utf8_lossy(&result.stderr)
             );

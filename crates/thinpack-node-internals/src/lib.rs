@@ -27,10 +27,6 @@ const BUILTINS: &[ExtensionFileSource] = &[
         thinpack_js::js!("myers_diff.js"),
     ),
     ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/binding/config",
-        thinpack_js::js!("binding_config.js"),
-    ),
-    ExtensionFileSource::new_compressed(
         "node:thinpack/internal/binding/constants",
         thinpack_js::js!("binding_constants.js"),
     ),
