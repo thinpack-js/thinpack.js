@@ -33,7 +33,7 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `capabilities` | list the module names accepted by this CLI |
 | `--backend <quickjs>` | require the installed kit to use the QuickJS engine for `pack` or `run` |
 | `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
-| `--include <path>` | pack extra files (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
+| `--include <path>` | pack extra files or directories (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
 | `--allow-missing <package>` | pack despite a missing package (it becomes a warning); use only for dependencies an inactive feature branch loads |
 | `--conditions <name>` | add custom `exports`/`imports` conditions, like Node's `--conditions`; the payload records them for runtime resolution |
