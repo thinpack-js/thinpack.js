@@ -40,7 +40,6 @@ REGISTRY_NOTICES = {
     "windows-result": (),
     "windows-strings": (),
     "windows-sys": (),
-    "windows_x86_64_gnullvm": (),
     "zstd-sys": ("zstd/LICENSE",),
 }
 
@@ -111,14 +110,13 @@ Windows supplies the DLLs themselves. LLVM and MinGW-w64 terms are in
 licenses/llvm and licenses/mingw-w64.
 
 Rust {rust_channel} supplies std and compiler_builtins; see licenses/rust.
-windows_x86_64_gnullvm 0.52.6 supplies the windows-rs GNU import archive under
-the package's MIT or Apache-2.0 terms; see licenses/cargo.
 
 The Cargo-built JavaScript runtime (librquickjs_sys-*.rlib / libquickjs.a) is
 rquickjs-sys with unmodified QuickJS-NG 0.18. See licenses/cargo (rquickjs, rquickjs-sys),
 licenses/cargo/rquickjs-sys-0.15.0/quickjs/LICENSE and the distribution's
-LICENSE for the built sources represented in the link inventory. The bundled
-SQLite C amalgamation is in the public domain.
+LICENSE for the built sources represented in the link inventory. libloading 0.8.9
+supplies dynamic library loading for Node-API addons and WebAssembly under ISC terms;
+see licenses/cargo. The bundled SQLite C amalgamation is in the public domain.
 
 Link input inventory (file hashes are in SHA256SUMS)
 """
@@ -130,22 +128,23 @@ Link input inventory (file hashes are in SHA256SUMS)
 
     def cargo_notices(self, licenses, root, env):
         cargo_home = Path(env.get("CARGO_HOME", Path.home() / ".cargo"))
-        [windows_rs] = [path for origin, path, _ in self.inputs if origin == "windows-rs"]
-        registry = cargo_home.joinpath(*windows_rs.parts[:3])
+        registries = sorted(path for path in (cargo_home / "registry" / "src").iterdir() if path.is_dir())
         packages = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))["package"]
         for name, extra in REGISTRY_NOTICES.items():
             found = False
             for package in packages:
                 if package["name"] != name:
                     continue
-                source = registry / f"{name}-{package['version']}"
-                if not source.is_dir():
-                    continue
-                files = [path.name for path in source.iterdir() if path.is_file()
-                         and path.name.lower().startswith(("license", "copying", "notice"))]
-                if not files and not extra:
-                    raise ValueError(f"missing license texts in {source}")
-                copy_notices(source, licenses / "cargo" / source.name, [*files, *extra])
-                found = True
+                for registry in registries:
+                    source = registry / f"{name}-{package['version']}"
+                    if not source.is_dir():
+                        continue
+                    files = [path.name for path in source.iterdir() if path.is_file()
+                             and path.name.lower().startswith(("license", "copying", "notice"))]
+                    if not files and not extra:
+                        raise ValueError(f"missing license texts in {source}")
+                    copy_notices(source, licenses / "cargo" / source.name, [*files, *extra])
+                    found = True
+                    break
             if not found:
                 raise ValueError(f"missing Cargo source notices for {name}")
