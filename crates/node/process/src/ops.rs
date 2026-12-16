@@ -360,6 +360,7 @@ mod tty {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum Mode {
         Normal,
+        #[cfg(unix)]
         Raw,
         RawVt,
         Io,
@@ -618,7 +619,6 @@ mod tty {
             }
             let (flags, optional): (u32, u32) = match mode {
                 Mode::Normal => (terminal.saved_mode, 0),
-                Mode::Raw => (ENABLE_WINDOW_INPUT, 0),
                 Mode::RawVt => (ENABLE_WINDOW_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT),
                 Mode::Io => return UV_ENOTSUP,
             };

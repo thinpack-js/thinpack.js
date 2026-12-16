@@ -18,8 +18,8 @@ libws2_32.a libntdll.a libuserenv.a
 # bundled unmodified QuickJS-NG C sources.
 PROJECT_RLIBS = set("""
 zstd_sys ring windows windows_core windows_strings windows_result libsqlite3_sys
-libffi_sys windows_registry thinpack_cjs_lexer rquickjs_sys getrandom windows_sys
-parking_lot_core std
+libffi_sys windows_registry thinpack_cjs_lexer rquickjs_sys libloading getrandom
+windows_sys parking_lot_core std
 """.split())
 MINGW_NOTICES = (
     "COPYING", "COPYING.MinGW-w64.txt", "COPYING.MinGW-w64-runtime.txt", "COPYING.winpthreads.txt",
@@ -27,6 +27,7 @@ MINGW_NOTICES = (
 REGISTRY_NOTICES = {
     "getrandom": (),
     "libffi-sys": ("libffi/LICENSE",),
+    "libloading": (),
     "libsqlite3-sys": (),
     "parking_lot_core": (),
     "rquickjs": (),
