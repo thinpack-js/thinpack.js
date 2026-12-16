@@ -387,27 +387,459 @@ unsafe extern "C" fn take_pending_module_ptr(
 
 /// Compiles a module source in `ctx` and registers it in `QuickJS`'s loaded module list.
 fn invalid_import_specifier_line(source: &str) -> Option<usize> {
-    // Most sources contain none of the null-byte spellings; avoid scanning every line.
+    // Most sources contain none of the null-byte spellings; avoid lexing them.
     if !(source.contains('\0')
+        || source.contains("\\0")
         || source.contains("\\u0000")
         || source.contains("\\x00")
         || source.contains("\\u{0}"))
     {
         return None;
     }
-    for (index, line) in source.lines().enumerate() {
-        if !(line.contains("import") || line.contains("export")) {
-            continue;
-        }
-        if line.contains('\0')
-            || line.contains("\\u0000")
-            || line.contains("\\x00")
-            || line.contains("\\u{0}")
-        {
-            return Some(index + 1);
+    let mut lexer = ModuleLexer::new(source);
+    let mut previous_word = None;
+    while let Some(token) = lexer.next_token() {
+        match token.kind {
+            LexKind::Word => previous_word = Some(&source[token.start..token.end]),
+            LexKind::String => {
+                let literal = &source[token.start..token.end];
+                if matches!(previous_word, Some("import" | "from"))
+                    && string_literal_contains_nul(literal)
+                {
+                    let line = source[..token.start]
+                        .bytes()
+                        .filter(|&byte| byte == b'\n')
+                        .count()
+                        + 1;
+                    return Some(line);
+                }
+                previous_word = None;
+            }
+            LexKind::Punct | LexKind::Other => previous_word = None,
         }
     }
     None
+}
+
+/// Decodes enough of a string literal to detect a NUL code point, including
+/// raw NUL bytes and the `\0`, `\x00`, `\u0000`, and `\u{0}` escapes.
+fn string_literal_contains_nul(literal: &str) -> bool {
+    let bytes = literal.as_bytes();
+    let Some(&quote) = bytes.first() else {
+        return false;
+    };
+    let mut index = 1;
+    while index + 1 < bytes.len() {
+        let byte = bytes[index];
+        if byte == quote {
+            return false;
+        }
+        if byte != b'\\' {
+            if byte == 0 {
+                return true;
+            }
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let Some(&escaped) = bytes.get(index) else {
+            return false;
+        };
+        match escaped {
+            b'0' => {
+                if bytes.get(index + 1).is_none_or(|b| !b.is_ascii_digit()) {
+                    return true;
+                }
+                index += 1;
+            }
+            b'x' => {
+                if let Some(value) = two_hex_digits(bytes.get(index + 1), bytes.get(index + 2)) {
+                    if value == 0 {
+                        return true;
+                    }
+                    index += 3;
+                } else {
+                    index += 1;
+                }
+            }
+            b'u' if bytes.get(index + 1) == Some(&b'{') => {
+                let mut cursor = index + 2;
+                let mut value = 0u32;
+                let mut digits = 0usize;
+                while let Some(&digit) = bytes.get(cursor) {
+                    if digit == b'}' {
+                        break;
+                    }
+                    let Some(hex) = hex_value(digit) else {
+                        break;
+                    };
+                    value = value.saturating_mul(16).saturating_add(hex);
+                    digits += 1;
+                    cursor += 1;
+                }
+                if digits > 0 && bytes.get(cursor) == Some(&b'}') {
+                    if value == 0 {
+                        return true;
+                    }
+                    index = cursor + 1;
+                } else {
+                    index += 1;
+                }
+            }
+            b'u' => {
+                let value = four_hex_digits(bytes, index + 1);
+                if let Some((value, next)) = value {
+                    if value == 0 {
+                        return true;
+                    }
+                    index = next;
+                } else {
+                    index += 1;
+                }
+            }
+            b'\r' => {
+                index += 1;
+                if bytes.get(index) == Some(&b'\n') {
+                    index += 1;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+fn two_hex_digits(first: Option<&u8>, second: Option<&u8>) -> Option<u8> {
+    let high = hex_value(*first?)?;
+    let low = hex_value(*second?)?;
+    u8::try_from(high * 16 + low).ok()
+}
+
+fn four_hex_digits(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut value = 0u32;
+    for offset in 0..4 {
+        value = value * 16 + hex_value(*bytes.get(start + offset)?)?;
+    }
+    Some((value, start + 4))
+}
+
+const fn hex_value(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some((byte - b'0') as u32),
+        b'a'..=b'f' => Some((byte - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((byte - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LexKind {
+    Word,
+    String,
+    Punct,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+struct LexToken {
+    kind: LexKind,
+    start: usize,
+    end: usize,
+}
+
+struct ModuleLexer<'a> {
+    source: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    regex_allowed: bool,
+    pending_control_paren: bool,
+    control_parens: Vec<bool>,
+    prev_was_dot: bool,
+}
+
+impl<'a> ModuleLexer<'a> {
+    fn new(source: &'a str) -> Self {
+        let mut lexer = Self::nested(source);
+        if lexer.bytes.starts_with(b"#!") {
+            lexer.pos = memchr_line_end(&lexer.bytes[lexer.pos..]);
+        }
+        lexer
+    }
+
+    const fn nested(source: &'a str) -> Self {
+        Self {
+            source,
+            bytes: source.as_bytes(),
+            pos: 0,
+            regex_allowed: true,
+            pending_control_paren: false,
+            control_parens: Vec::new(),
+            prev_was_dot: false,
+        }
+    }
+
+    fn next_token(&mut self) -> Option<LexToken> {
+        self.skip_trivia();
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        let start = self.pos;
+        let byte = self.bytes[self.pos];
+        let (end, kind) = match byte {
+            b'\'' | b'"' => {
+                self.scan_string(byte);
+                (self.pos, LexKind::String)
+            }
+            b'`' => {
+                self.pos += 1;
+                self.scan_template();
+                (self.pos, LexKind::Other)
+            }
+            b'0'..=b'9' => {
+                self.scan_number();
+                (self.pos, LexKind::Other)
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$' | 0x80..=0xff => {
+                self.scan_word();
+                (self.pos, LexKind::Word)
+            }
+            b'/' if self.regex_allowed && self.scan_regex() => (self.pos, LexKind::Other),
+            _ => self.scan_punct(start),
+        };
+        self.finish_token(kind, start, end);
+        Some(LexToken { kind, start, end })
+    }
+
+    fn skip_trivia(&mut self) {
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+                self.pos += 1;
+                continue;
+            }
+            if self.bytes[self.pos..].starts_with(b"//") {
+                self.pos += memchr_line_end(&self.bytes[self.pos..]);
+                continue;
+            }
+            if self.bytes[self.pos..].starts_with(b"/*") {
+                self.pos += 2;
+                while let Some(offset) =
+                    self.bytes[self.pos..].iter().position(|&byte| byte == b'*')
+                {
+                    self.pos += offset + 1;
+                    if self.bytes.get(self.pos) == Some(&b'/') {
+                        self.pos += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn skip_char(&mut self) {
+        if let Some(ch) = self.source[self.pos..].chars().next() {
+            self.pos += ch.len_utf8();
+        }
+    }
+
+    fn scan_string(&mut self, quote: u8) {
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            self.pos += 1;
+            if byte == b'\\' {
+                self.skip_char();
+            } else if byte == quote {
+                return;
+            }
+        }
+        self.pos = self.bytes.len();
+    }
+
+    fn scan_template(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'\\' => {
+                    self.pos += 1;
+                    self.skip_char();
+                }
+                b'`' => {
+                    self.pos += 1;
+                    return;
+                }
+                b'$' if self.bytes.get(self.pos + 1) == Some(&b'{') => {
+                    self.pos += 2;
+                    self.skip_template_expression();
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn skip_template_expression(&mut self) {
+        let mut inner = Self::nested(&self.source[self.pos..]);
+        let mut depth = 1usize;
+        while depth > 0 {
+            let Some(token) = inner.next_token() else {
+                self.pos = self.bytes.len();
+                return;
+            };
+            if token.kind == LexKind::Punct {
+                match &inner.source[token.start..token.end] {
+                    "{" => depth += 1,
+                    "}" => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        self.pos += inner.pos;
+    }
+
+    const fn scan_number(&mut self) {
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    const fn scan_word(&mut self) {
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80 {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn scan_regex(&mut self) -> bool {
+        let start = self.pos;
+        self.pos += 1;
+        let mut in_class = false;
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            match byte {
+                b'\\' => {
+                    self.pos += 1;
+                    if matches!(self.bytes.get(self.pos), Some(b'\n' | b'\r') | None) {
+                        break;
+                    }
+                    self.skip_char();
+                }
+                b'[' => {
+                    in_class = true;
+                    self.pos += 1;
+                }
+                b']' => {
+                    in_class = false;
+                    self.pos += 1;
+                }
+                b'/' if !in_class => {
+                    self.pos += 1;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic()
+                    {
+                        self.pos += 1;
+                    }
+                    return true;
+                }
+                b'\n' | b'\r' => break,
+                _ => self.pos += 1,
+            }
+        }
+        self.pos = start + 1;
+        false
+    }
+
+    fn scan_punct(&mut self, start: usize) -> (usize, LexKind) {
+        let bytes = self.bytes;
+        let byte = bytes[start];
+        let next = bytes.get(start + 1).copied();
+        if matches!(
+            (byte, next),
+            (b'=', Some(b'>')) | (b'+', Some(b'+')) | (b'-', Some(b'-')) | (b'?', Some(b'.'))
+        ) {
+            self.pos = start + 2;
+        } else {
+            self.pos = start + 1;
+        }
+        (self.pos, LexKind::Punct)
+    }
+
+    fn finish_token(&mut self, kind: LexKind, start: usize, end: usize) {
+        let text = &self.source[start..end];
+        let was_dot = self.prev_was_dot;
+        self.prev_was_dot = matches!(text, "." | "?.");
+        match kind {
+            LexKind::Word => {
+                let control = !was_dot
+                    && matches!(text, "if" | "while" | "for" | "with" | "switch" | "catch");
+                self.pending_control_paren = control;
+                self.regex_allowed = !was_dot && keyword_allows_regex(text);
+            }
+            LexKind::String | LexKind::Other => {
+                self.pending_control_paren = false;
+                self.regex_allowed = false;
+            }
+            LexKind::Punct => match text {
+                "(" => {
+                    let pending = self.pending_control_paren;
+                    self.control_parens.push(pending);
+                    self.pending_control_paren = false;
+                    self.regex_allowed = true;
+                }
+                ")" => {
+                    let control = self.control_parens.pop().unwrap_or(false);
+                    self.pending_control_paren = false;
+                    self.regex_allowed = control;
+                }
+                "]" | "++" | "--" | "." | "?." => {
+                    self.pending_control_paren = false;
+                    self.regex_allowed = false;
+                }
+                _ => {
+                    self.pending_control_paren = false;
+                    self.regex_allowed = true;
+                }
+            },
+        }
+    }
+}
+
+fn memchr_line_end(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(bytes.len())
+}
+
+fn keyword_allows_regex(word: &str) -> bool {
+    matches!(
+        word,
+        "return"
+            | "throw"
+            | "case"
+            | "delete"
+            | "void"
+            | "typeof"
+            | "new"
+            | "in"
+            | "instanceof"
+            | "of"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+            | "extends"
+            | "default"
+            | "export"
+    )
 }
 
 /// Returns `source` with a trailing NUL as required by `QuickJS`'s `JS_Eval` input contract.
@@ -1116,4 +1548,43 @@ fn track_module_promise<'js>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::invalid_import_specifier_line;
+
+    #[test]
+    fn finds_null_bytes_only_in_import_or_export_specifiers() {
+        assert_eq!(
+            invalid_import_specifier_line("// line\nimport './dep.mjs\0';"),
+            Some(2)
+        );
+        assert_eq!(
+            invalid_import_specifier_line("// line\nimport './dep.mjs\\u0000';"),
+            Some(2)
+        );
+        assert_eq!(
+            invalid_import_specifier_line("export * from './dep.mjs\\x00';"),
+            Some(1)
+        );
+        assert_eq!(
+            invalid_import_specifier_line("import './dep.mjs\\0';"),
+            Some(1)
+        );
+        assert_eq!(
+            invalid_import_specifier_line("import {\n  value\n} from './dep.mjs\\u{0}';"),
+            Some(3)
+        );
+        assert_eq!(
+            invalid_import_specifier_line(
+                "import{fileURLToPath as Ii}from'node:url';const re=/[^\\x00-\\x7f]/;"
+            ),
+            None
+        );
+        assert_eq!(
+            invalid_import_specifier_line("const s = '\\0SLASH'; import 'node:url';"),
+            None
+        );
+    }
 }
