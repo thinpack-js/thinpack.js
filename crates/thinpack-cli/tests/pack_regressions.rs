@@ -1142,6 +1142,11 @@ mod unix {
             &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(!blocked.status.success(), "packed an unresolved package");
+        let error = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            error.contains("--allow-missing spdy"),
+            "missing allow-missing hint: {error}"
+        );
 
         let allowed = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
@@ -2648,6 +2653,26 @@ module.exports = function loadSystemModule(networkEnabled) {
             .map(|module| module.name)
             .collect();
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn help_documents_module_overrides_and_allow_missing() {
+        let directory = TempDir::new("help");
+        let result = run_cli(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            directory.path(),
+            &["--help"],
+        );
+        assert!(result.status.success(), "{result:?}");
+        let help = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            help.contains("`--with` adds built-in capability modules and `--without` removes them"),
+            "{help}"
+        );
+        assert!(
+            help.contains("`--allow-missing` packs without the named missing packages"),
+            "{help}"
+        );
     }
 
     #[test]

@@ -289,11 +289,21 @@ impl fmt::Display for Error {
                 specifier,
                 from,
                 message,
-            } => write!(
-                formatter,
-                "cannot resolve `{specifier}` from {}: {message}",
-                from.display()
-            ),
+            } => {
+                write!(
+                    formatter,
+                    "cannot resolve `{specifier}` from {}: {message}",
+                    from.display()
+                )?;
+                if is_package_specifier(specifier) {
+                    let package = thinpack_resolve::package_name(specifier);
+                    write!(
+                        formatter,
+                        "\nIf `{package}` is intentionally unused, retry with `--allow-missing {package}` to exclude it."
+                    )?;
+                }
+                Ok(())
+            }
             Self::UnknownBuiltin { specifier, from } => write!(
                 formatter,
                 "unknown builtin `{specifier}` in {}",
@@ -401,6 +411,18 @@ pub fn analyze_roots_with_directories(
     policy: &impl StaticDirPolicy,
 ) -> Result<Analysis, Error> {
     AnalysisSession::new(entry, roots, fs, allow_missing, custom_conditions, policy).analyze()
+}
+
+/// Whether `specifier` names a package rather than a relative, absolute, or
+/// builtin module, so `--allow-missing <package>` can exclude it.
+fn is_package_specifier(specifier: &str) -> bool {
+    !specifier.is_empty()
+        && !specifier.starts_with('.')
+        && !specifier.starts_with('/')
+        && !specifier.starts_with('\\')
+        && !specifier.starts_with('#')
+        && !specifier.starts_with("node:")
+        && !Path::new(specifier).is_absolute()
 }
 
 /// A dependency's `package.json` is metadata a program may probe: version
@@ -3413,7 +3435,20 @@ mod tests {
         assert_eq!(analysis.files.len(), 2);
 
         let required = MemoryFs::new(&[("/app/main.js", "require('required-dep');\n")]);
-        assert!(analyze(Path::new("/app/main.js"), &required).is_err());
+        let error = analyze(Path::new("/app/main.js"), &required).unwrap_err();
+        assert!(
+            error.to_string().contains("--allow-missing required-dep"),
+            "{error}"
+        );
+        let scoped = MemoryFs::new(&[("/app/main.js", "require('@scope/missing/subpath');\n")]);
+        let error = analyze(Path::new("/app/main.js"), &scoped).unwrap_err();
+        assert!(
+            error.to_string().contains("--allow-missing @scope/missing"),
+            "{error}"
+        );
+        let relative = MemoryFs::new(&[("/app/main.js", "require('./missing.js');\n")]);
+        let error = analyze(Path::new("/app/main.js"), &relative).unwrap_err();
+        assert!(!error.to_string().contains("--allow-missing"), "{error}");
     }
 
     #[test]

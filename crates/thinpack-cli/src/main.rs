@@ -34,6 +34,11 @@ Assets are exposed through node:sea;
 `--list-capabilities` prints the derived capability set and exits. `--include` packs
 additional files (data, declarations) and analyzes them when they are JavaScript;
 its paths are relative to the project root (the entry's nearest package.json).
+`--with` adds built-in capability modules and `--without` removes them from the
+derived set; both accept comma-separated names or repeated flags.
+`--allow-missing` packs without the named missing packages and turns those
+resolution failures into warnings; use it only for dependencies an inactive
+feature branch loads.
 `--conditions` adds custom package exports and imports conditions. For
 `thinpack run`, these conditions apply during capability analysis.
 `--compression` defaults to balanced. Fast reduces pack time, and max uses
