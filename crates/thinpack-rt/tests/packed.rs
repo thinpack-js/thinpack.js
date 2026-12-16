@@ -2304,6 +2304,72 @@ setImmediate(() => {
         error: None,
     },
     PackedTest {
+        name: "packed::stdio-event-emitter",
+        directory: "stdio-event-emitter",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { Readable } = require('node:stream');
+
+for (const name of ['stdin', 'stdout', 'stderr']) {
+  const stream = process[name];
+  for (const method of [
+    'on', 'once', 'addListener', 'prependListener', 'prependOnceListener',
+    'off', 'removeListener', 'removeAllListeners', 'emit', 'listeners',
+    'rawListeners', 'listenerCount', 'eventNames', 'getMaxListeners', 'setMaxListeners',
+  ]) {
+    assert.equal(typeof stream[method], 'function', `${name}.${method}`);
+  }
+  assert.equal(stream.listenerCount('custom'), 0);
+  const calls = [];
+  const first = (...args) => calls.push(['first', ...args]);
+  const second = (...args) => calls.push(['second', ...args]);
+  stream.on('custom', second);
+  stream.prependListener('custom', first);
+  assert.equal(stream.emit('custom', 1), true);
+  assert.deepEqual(calls, [['first', 1], ['second', 1]]);
+  assert.equal(stream.listenerCount('custom'), 2);
+  assert.deepEqual(stream.listeners('custom'), [first, second]);
+  assert.equal(stream.rawListeners('custom').length, 2);
+  assert.ok(stream.eventNames().includes('custom'));
+  let onceCalls = 0;
+  stream.once('once-custom', () => { onceCalls += 1; });
+  stream.emit('once-custom');
+  stream.emit('once-custom');
+  assert.equal(onceCalls, 1);
+  let prependOnceCalls = 0;
+  const prependOnce = () => { prependOnceCalls += 1; };
+  stream.prependOnceListener('prepend-once', prependOnce);
+  assert.deepEqual(stream.listeners('prepend-once'), [prependOnce]);
+  stream.emit('prepend-once');
+  stream.emit('prepend-once');
+  assert.equal(prependOnceCalls, 1);
+  stream.removeAllListeners('custom');
+  assert.equal(stream.listenerCount('custom'), 0);
+  assert.equal(stream.emit('custom'), false);
+  assert.equal(stream.setMaxListeners(20), stream);
+  assert.equal(stream.getMaxListeners(), 20);
+}
+process.stdin.on('end', () => {});
+process.stdin.emit('end');
+const piped = [];
+process.stdout.on('pipe', (source) => piped.push(source));
+let prepended = false;
+process.stdout.prependOnceListener('pipe', () => { prepended = true; });
+const source = Readable.from(['stdio emitter pipe ok\n']);
+source.pipe(process.stdout);
+assert.equal(prepended, true);
+assert.equal(piped.length, 1);
+assert.equal(process.stdout.emit('unpipe', source), true);
+setTimeout(() => console.log('stdio event emitter ok'), 20);
+",
+        )],
+        capabilities: &["assert", "stream"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::builtin-named-exports",
         directory: "builtin-named-exports",
         entry: "/app/main.mjs",

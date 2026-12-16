@@ -1319,7 +1319,6 @@ ignore = "requires Node's internal test binding"
 
 [tests."parallel/test-tty-stdin-end.js"]
 module = "tty"
-ignore = "process.stdin is not an EventEmitter"
 
 [tests."parallel/test-tty-stdin-pipe.js"]
 module = "tty"

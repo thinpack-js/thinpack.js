@@ -146,12 +146,6 @@
   };
 
   const stream = (isError, fd) => {
-    const listeners = new Map();
-    const on = (event, listener) => {
-      if (!listeners.has(event)) listeners.set(event, []);
-      listeners.get(event).push(listener);
-      return result;
-    };
     const isTTY = ops.op_thinpack_io_isatty(fd);
     const sink = write(isError);
     const result = {
@@ -183,24 +177,8 @@
       destroy() {
         return result;
       },
-      on,
-      addListener: on,
-      once(event, listener) {
-        const wrapper = (...args) => {
-          result.off(event, wrapper);
-          listener(...args);
-        };
-        return on(event, wrapper);
-      },
-      off(event, listener) {
-        const entries = listeners.get(event);
-        if (entries) listeners.set(event, entries.filter((entry) => entry !== listener));
-        return result;
-      },
-      removeListener(event, listener) {
-        return result.off(event, listener);
-      },
     };
+    installEmitter(result);
     if (isTTY) {
       const [columns, rows] = fields(ops.op_process_tty_size(fd)).map(Number);
       result.columns = columns;
@@ -303,6 +281,96 @@
   const defaultMaxListeners = () => {
     if (!globalThis.__thinpack_builtin_modules.includes("node:events")) return 10;
     return globalThis.__thinpack_require__("node:events").defaultMaxListeners;
+  };
+
+  const installEmitter = (target, onAdd) => {
+    const listeners = new Map();
+    let maxListeners;
+    const add = (event, listener, prepend) => {
+      if (typeof listener !== "function") {
+        throw invalidArgument("listener", "function");
+      }
+      const entries = listeners.get(event);
+      if (entries === undefined) listeners.set(event, [listener]);
+      else if (prepend) entries.unshift(listener);
+      else entries.push(listener);
+      onAdd?.(event);
+      return target;
+    };
+    const remove = (event, listener) => {
+      const entries = listeners.get(event);
+      if (entries === undefined) return target;
+      const kept = entries.filter(
+        (entry) => entry !== listener && entry.listener !== listener,
+      );
+      if (kept.length === 0) listeners.delete(event);
+      else listeners.set(event, kept);
+      return target;
+    };
+    const once = (event, listener, prepend) => {
+      if (typeof listener !== "function") {
+        throw invalidArgument("listener", "function");
+      }
+      const wrapper = (...args) => {
+        remove(event, wrapper);
+        return listener.apply(target, args);
+      };
+      wrapper.listener = listener;
+      return add(event, wrapper, prepend);
+    };
+    const emit = (event, ...args) => {
+      const entries = listeners.get(event);
+      if (entries === undefined || entries.length === 0) return false;
+      for (const listener of entries.slice()) listener.apply(target, args);
+      return true;
+    };
+    Object.assign(target, {
+      on(event, listener) { return add(event, listener, false); },
+      addListener(event, listener) { return add(event, listener, false); },
+      prependListener(event, listener) { return add(event, listener, true); },
+      once(event, listener) { return once(event, listener, false); },
+      prependOnceListener(event, listener) { return once(event, listener, true); },
+      off(event, listener) { return remove(event, listener); },
+      removeListener(event, listener) { return remove(event, listener); },
+      removeAllListeners(event) {
+        if (arguments.length === 0) listeners.clear();
+        else listeners.delete(event);
+        return target;
+      },
+      emit,
+      listeners(event) {
+        return (listeners.get(event) ?? []).map((entry) => entry.listener ?? entry);
+      },
+      rawListeners(event) {
+        return (listeners.get(event) ?? []).slice();
+      },
+      listenerCount(event, listener) {
+        const entries = listeners.get(event) ?? [];
+        if (listener === undefined) return entries.length;
+        return entries.filter(
+          (entry) => entry === listener || entry.listener === listener,
+        ).length;
+      },
+      eventNames() {
+        const names = [];
+        for (const [event, entries] of listeners) {
+          if (entries.length > 0) names.push(event);
+        }
+        return names;
+      },
+      getMaxListeners() {
+        return maxListeners ?? defaultMaxListeners();
+      },
+      setMaxListeners(n) {
+        internalValidators().validateNumber(n, "setMaxListeners", 0);
+        maxListeners = n;
+        return target;
+      },
+    });
+    return {
+      emit,
+      isListening: (event) => (listeners.get(event)?.length ?? 0) > 0,
+    };
   };
 
   const process = {
@@ -431,7 +499,9 @@
     arch,
     pid,
     stdin: (() => {
-      const listeners = new Map();
+      let emitter;
+      const emit = (event, ...args) => emitter.emit(event, ...args);
+      const listening = (event) => emitter.isListening(event);
       // Node 26 reports this for a pipe-backed socket. Pull readers stop at
       // this many buffered units and resume the read op from `read()`.
       let highWaterMark = 64 * 1024;
@@ -447,10 +517,6 @@
       let endEmitted = false;
       let readableScheduled = false;
       let pending = null;
-      const emit = (event, ...args) => {
-        for (const listener of listeners.get(event) ?? []) listener(...args);
-      };
-      const listening = (event) => (listeners.get(event)?.length ?? 0) > 0;
       const take = (size) => {
         const chunk = queue[0];
         if (size >= chunk.length) {
@@ -567,43 +633,10 @@
           },
         );
       };
-      return {
+      const result = {
         fd: 0,
         isTTY: ops.op_thinpack_io_isatty(0),
         readable: true,
-        on(event, listener) {
-          if (!listeners.has(event)) listeners.set(event, []);
-          listeners.get(event).push(listener);
-          if (event === "data") {
-            flowing = true;
-            paused = false;
-            if (pending !== null) core.refOpPromise(pending);
-            drain();
-            more();
-          } else if (event === "readable") {
-            demand = true;
-            paused = false;
-            if (pending !== null) core.refOpPromise(pending);
-            if (queuedLength > 0) emit("readable");
-            else more();
-          }
-          return this;
-        },
-        once(event, listener) {
-          const wrapper = (...args) => {
-            this.removeListener(event, wrapper);
-            listener(...args);
-          };
-          return this.on(event, wrapper);
-        },
-        removeListener(event, listener) {
-          const list = listeners.get(event);
-          if (list !== undefined) listeners.set(event, list.filter((entry) => entry !== listener));
-          return this;
-        },
-        off(event, listener) {
-          return this.removeListener(event, listener);
-        },
         setEncoding(encoding) {
           // Node's StringDecoder keeps a leading BOM, unlike a default
           // TextDecoder.
@@ -691,6 +724,22 @@
           return this;
         },
       };
+      emitter = installEmitter(result, (event) => {
+        if (event === "data") {
+          flowing = true;
+          paused = false;
+          if (pending !== null) core.refOpPromise(pending);
+          drain();
+          more();
+        } else if (event === "readable") {
+          demand = true;
+          paused = false;
+          if (pending !== null) core.refOpPromise(pending);
+          if (queuedLength > 0) emit("readable");
+          else more();
+        }
+      });
+      return result;
     })(),
     stdout: stream(false, 1),
     stderr: stream(true, 2),
