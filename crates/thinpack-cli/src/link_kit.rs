@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use thinpack_caps::Module;
 #[cfg(unix)]
@@ -77,7 +78,12 @@ impl Kit {
 }
 
 impl Selection {
-    fn link(&self, payload: Option<&Path>, output: &Path) -> Result<(), Box<dyn Error>> {
+    fn link(
+        &self,
+        payload: Option<&Path>,
+        output: &Path,
+        cache_miss: bool,
+    ) -> Result<(), Box<dyn Error>> {
         let scratch = tempfile::tempdir()?;
         let selection = scratch.path().canonicalize()?.join("selection.o");
         fs::write(
@@ -97,11 +103,21 @@ impl Selection {
         } else {
             "runtime"
         };
-        let _ = writeln!(
-            io::stderr(),
-            "thinpack: linking {artifact} for {}...",
-            self.target.triple
-        );
+        if cache_miss {
+            let _ = writeln!(
+                io::stderr(),
+                "thinpack: runtime cache miss for {}-capability closure; linking {artifact} for {}...",
+                self.modules.len(),
+                self.target.triple
+            );
+        } else {
+            let _ = writeln!(
+                io::stderr(),
+                "thinpack: linking {artifact} for {}...",
+                self.target.triple
+            );
+        }
+        let started = Instant::now();
         let result = command.output().map_err(|error| {
             format!(
                 "{}: cannot run kit linker: {error}",
@@ -118,6 +134,12 @@ impl Selection {
             )
             .into());
         }
+        let _ = writeln!(
+            io::stderr(),
+            "thinpack: linked {artifact} for {} in {:.1}s",
+            self.target.triple,
+            started.elapsed().as_secs_f64()
+        );
         Ok(())
     }
     pub(crate) fn open(
@@ -166,7 +188,7 @@ impl Selection {
 
         let staging = tempfile::tempdir_in(cache.canonicalize()?)?;
         let output = staging.path().join(runtime_binary());
-        self.link(None, &output)?;
+        self.link(None, &output, true)?;
         let info = inspect(&output)?;
         if info != self.info {
             return Err(format!(
@@ -188,7 +210,7 @@ impl Selection {
 
     #[cfg(unix)]
     pub(crate) fn link_macho(&self, payload: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
-        self.link(Some(payload), output)
+        self.link(Some(payload), output, false)
     }
 
     fn cache_dir(&self, root: &Path) -> PathBuf {

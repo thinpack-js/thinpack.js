@@ -2702,6 +2702,8 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert_eq!(stdout.lines().count(), 1, "{stdout}");
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(stderr.starts_with("thinpack: compressing "), "{stderr}");
+        assert!(stderr.contains("thinpack: compressed "), "{stderr}");
+        assert!(stderr.contains(" bytes in "), "{stderr}");
         if cfg!(target_os = "macos") {
             assert!(
                 stderr.contains("thinpack: linking executable for"),
@@ -2710,6 +2712,52 @@ module.exports = function loadSystemModule(networkEnabled) {
         } else {
             assert!(!stderr.contains("linking"), "{stderr}");
         }
+    }
+
+    #[test]
+    fn pack_explains_a_runtime_cache_miss_and_reports_link_time() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let directory = TempDir::new("runtime-cache-miss");
+        let root = directory.path();
+        let cli = copy_cli(&directory);
+        let entry = root.join("main.js");
+        let output = root.join("packed-app");
+        let roots = thinpack_caps::baseline()
+            .map(|module| module.name.to_owned())
+            .collect::<Vec<_>>();
+        let mut modules =
+            thinpack_caps::closure(&roots).expect("ambient capability dependencies are valid");
+        modules.sort_unstable_by_key(|module| module.registration_order);
+        let capabilities: Vec<&str> = modules.into_iter().map(|module| module.name).collect();
+        fake_link_kit_with(
+            &root.join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            &capabilities,
+            true,
+        );
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+
+        let result = run_pack_raw(
+            &cli,
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(result.status.success(), "{result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("thinpack: runtime cache miss for "),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("-capability closure; linking runtime for "),
+            "{stderr}"
+        );
+        assert!(stderr.contains("thinpack: linked runtime for "), "{stderr}");
+        assert!(stderr.contains(" in "), "{stderr}");
     }
 
     #[test]

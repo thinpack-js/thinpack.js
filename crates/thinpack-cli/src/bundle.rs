@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::thread;
+use std::time::Instant;
 
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
@@ -104,13 +105,15 @@ pub(crate) fn write(
     level: CompressionLevel,
     output: &Path,
 ) -> Result<(u64, u64), Box<dyn Error>> {
-    if blob.len() >= 1024 * 1024 {
+    let report_progress = blob.len() >= 1024 * 1024;
+    if report_progress {
         let _ = writeln!(
             io::stderr(),
             "thinpack: compressing {} bytes...",
             blob.len()
         );
     }
+    let started = Instant::now();
     let (compression, compressed) = match level {
         CompressionLevel::Fast => (
             Compression::ChunkedBrotli,
@@ -125,6 +128,14 @@ pub(crate) fn write(
             thinpack_pack::compress_brotli(blob, 11),
         ),
     };
+    if report_progress {
+        let _ = writeln!(
+            io::stderr(),
+            "thinpack: compressed {} bytes in {:.1}s",
+            blob.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
 
     match runtime {
         Runtime::Template(template) => {
