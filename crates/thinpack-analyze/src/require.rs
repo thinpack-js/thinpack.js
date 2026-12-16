@@ -10,7 +10,7 @@ use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Seman
 use oxc_span::{GetSpan, Span};
 
 pub(super) fn bindings(semantic: &Semantic<'_>) -> BTreeSet<SymbolId> {
-    semantic
+    let mut bindings: BTreeSet<SymbolId> = semantic
         .scoping()
         .symbol_ids()
         .filter(|&symbol| {
@@ -20,7 +20,84 @@ pub(super) fn bindings(semantic: &Semantic<'_>) -> BTreeSet<SymbolId> {
                     || is_esbuild_wrapper(init, semantic)
             })
         })
-        .collect()
+        .collect();
+    bindings.extend(umd_factory_require_bindings(semantic));
+    bindings
+}
+
+/// Function parameters that a TypeScript UMD wrapper receives through
+/// `factory(require, exports)`.
+///
+/// The factory is an inline callback passed to an IIFE. Its `require` parameter
+/// is shadowed by the callback signature, but the CJS branch invokes the callback
+/// with this module's real `require`, so static loads inside the factory are real
+/// dependency edges. Only inline callbacks passed to direct IIFE calls are
+/// considered, and the wrapper must pass a runtime `require` for every direct
+/// factory call at that argument position.
+fn umd_factory_require_bindings(semantic: &Semantic<'_>) -> BTreeSet<SymbolId> {
+    let nodes = semantic.nodes();
+    let mut bindings = BTreeSet::new();
+    for node in nodes.iter() {
+        let AstKind::CallExpression(call) = node.kind() else {
+            continue;
+        };
+        let wrapper_params = match call.callee.without_parentheses() {
+            Expression::FunctionExpression(wrapper) if !wrapper.r#async && !wrapper.generator => {
+                &wrapper.params
+            }
+            Expression::ArrowFunctionExpression(wrapper) if !wrapper.r#async => &wrapper.params,
+            _ => continue,
+        };
+        for (parameter_index, parameter) in wrapper_params.items.iter().enumerate() {
+            if parameter.initializer.is_some() {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
+                continue;
+            };
+            let Some(wrapper_parameter) = binding.symbol_id.get() else {
+                continue;
+            };
+            if semantic.scoping().symbol_is_mutated(wrapper_parameter) {
+                continue;
+            }
+            let Some(argument) = call_argument(call, parameter_index) else {
+                continue;
+            };
+            let factory_params = match argument.without_parentheses() {
+                Expression::FunctionExpression(factory)
+                    if !factory.r#async && !factory.generator =>
+                {
+                    &factory.params
+                }
+                Expression::ArrowFunctionExpression(factory) if !factory.r#async => &factory.params,
+                _ => continue,
+            };
+            for (factory_index, factory_parameter) in factory_params.items.iter().enumerate() {
+                if factory_parameter.initializer.is_some() {
+                    continue;
+                }
+                let BindingPattern::BindingIdentifier(binding) = &factory_parameter.pattern else {
+                    continue;
+                };
+                let Some(factory_parameter) = binding.symbol_id.get() else {
+                    continue;
+                };
+                if semantic.scoping().symbol_is_mutated(factory_parameter) {
+                    continue;
+                }
+                let arguments = direct_call_arguments(wrapper_parameter, factory_index, semantic);
+                if !arguments.is_empty()
+                    && arguments
+                        .iter()
+                        .all(|argument| is_runtime_require(argument, semantic))
+                {
+                    bindings.insert(factory_parameter);
+                }
+            }
+        }
+    }
+    bindings
 }
 
 pub(super) fn exported_esbuild_wrappers(

@@ -5744,6 +5744,65 @@ mod tests {
     }
 
     #[test]
+    fn follows_type_script_umd_factory_requires() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/main.js",
+                "(function (factory) {\n\
+                   if (typeof module === 'object' && typeof module.exports === 'object') {\n\
+                     var v = factory(require, exports);\n\
+                     if (v !== undefined) module.exports = v;\n\
+                   } else if (typeof define === 'function' && define.amd) {\n\
+                     define(['require', 'exports', './impl/format', './impl/edit'], factory);\n\
+                   }\n\
+                 })(function (require, exports) {\n\
+                   'use strict';\n\
+                   Object.defineProperty(exports, '__esModule', { value: true });\n\
+                   const formatter = require('./impl/format');\n\
+                   const edit = require('./impl/edit');\n\
+                   exports.format = formatter.format;\n\
+                   exports.edit = edit;\n\
+                 });\n",
+            ),
+            (
+                "/app/impl/format.js",
+                "exports.format = (value) => value;\n",
+            ),
+            ("/app/impl/edit.js", "exports.edit = () => {};\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        for path in ["/app/impl/format.js", "/app/impl/edit.js"] {
+            let path = PathBuf::from(path);
+            assert!(
+                analysis.files.contains(&path) && analysis.required.contains(&path),
+                "missing {path:?}: {analysis:?}"
+            );
+        }
+        assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+    }
+
+    #[test]
+    fn a_umd_factory_require_parameter_must_receive_the_real_require() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/main.js",
+                "(function (factory) {\n\
+                   if (typeof module === 'object') module.exports = factory(function () {});\n\
+                 })(function (require) {\n\
+                   module.exports = require('./only-if-real.cjs');\n\
+                 });\n",
+            ),
+            ("/app/only-if-real.cjs", "module.exports = 1;\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis
+                .files
+                .contains(&PathBuf::from("/app/only-if-real.cjs"))
+        );
+    }
+
+    #[test]
     fn follows_require_aliases_and_minified_wrappers() {
         let cases = [
             ("const load = require;\nload('node:tty');\n", "tty"),
