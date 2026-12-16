@@ -438,6 +438,12 @@ for adding a module.
   they may await I/O; the isolate has the app's capabilities and payload but its own globals.
   `module.registerHooks` stays synchronous on the app's isolate, and `require()` (including
   `require(esm)`) does not use the asynchronous hooks.
+- Runtime `require` hooks and custom module-path monkey-patching are not supported. Thinpack
+  resolves modules with Node's standard algorithm over the project tree and packed payload;
+  it does not replay `Module._resolveFilename`, `Module.wrap`, or `module.paths` mutations.
+  Packages that inject extra lookup paths or compile wrappers at run time (such as
+  `requizzle`'s `requirePaths` injection in JSDoc 4.0.5 with non-standard specifiers like
+  `jsdoc/name`) fail to pack or run; use a build that relies on standard module resolution.
 - `/app/**` comes from the payload: `fs` reads it, writes return `EROFS`, and modules under
   it are the bundled ones; anything outside `/app` goes to the host file system, including a
   module the app computes at run time (a project ESLint config, say), as it does under Node.

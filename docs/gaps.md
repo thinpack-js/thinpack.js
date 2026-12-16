@@ -170,6 +170,12 @@ implementations that account for them.
   dependency lookup therefore see the link location, and two specifiers that reach the
   same real file through different links remain distinct modules
   (`crates/thinpack-resolve/src/lib.rs`).
+- Runtime `require` hooks and custom module-path injection are unsupported. The analyzer
+  and loader use Node's standard resolution over the project tree and payload; mutations
+  to `Module._resolveFilename`, `Module.wrap`, or `module.paths` are not replayed.
+  `requizzle`'s `requirePaths` injection in JSDoc 4.0.5, which makes `require('jsdoc/name')`
+  resolve to `lib/jsdoc/name.js`, therefore fails packing or at run time. Use a package
+  build that relies on standard module resolution.
 
 ## Networking
 
