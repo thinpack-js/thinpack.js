@@ -29,56 +29,90 @@ cargo xtask apps
 Use `cargo xtask apps --dist <unpacked-release-directory>` to measure a separately
 extracted archive. [Fixture and baseline instructions](../tests/apps/README.md)
 
-## Compared with other single-file approaches
+## v0.5 compared with Node.js and Bun
 
-These are comparisons for the versions printed below, not a live view of the current
-release fixtures. In v0.4.0, the Size gate used Terser 5.51.3 and Pi 1.8.0; the tables
-retain the earlier versions used in the side-by-side comparisons. Use the lockfiles and
-`tests/apps/baseline.toml` in the release tag to reproduce its Size gate.
+These are fresh `v0.5.0` measurements on Linux x86_64 (Intel Core i5-13600KF, 20 logical
+CPUs, glibc 2.44) using the pinned fixtures in `tests/apps/`. Thinpack uses the Linux x64
+GNU QuickJS release link kit. Bun 1.4.4 uses `bun build --compile`. Node.js 26.12.0 SEA
+bundles each entry with esbuild 0.25.10 (`--bundle --platform=node --format=cjs`) and
+injects the blob with postject 1.0.0-alpha.6. Sizes are MiB with `gzip -9` in parentheses;
+lower is better.
 
-Same app (`@earendil-works/pi-coding-agent@1.5.0`) on Linux x86_64. Thinpack sizes use
-the shipped QuickJS kit. Bun and Node SEA sizes and all peak RSS and startup measurements
-are from the prior comparison.
+| App | Thinpack 0.5.0 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA |
+| --- | ---: | ---: | ---: |
+| Hello World | 2.20 (1.16) | 104.07 (49.24) | 143.50 (44.84) |
+| `js-yaml@5.5.0` | 2.59 (1.43) | 104.29 (49.28) | 143.69 (44.88) |
+| `terser@5.51.3` | 2.88 (1.67) | 105.38 (49.48) | 144.88 (45.08) |
+| `eslint@10.15.0` | 4.42 (2.71) | 107.14 (49.78) | 147.19 (45.47) |
+| `prettier@3.10.1` | 4.84 (3.20) | 110.04 (50.85) | 143.50 (44.84) |
+| `tsc` (`typescript@5.9.3`) | 4.55 (2.92) | 109.56 (50.18) | 149.69 (45.85) |
+| `pi-coding-agent@1.8.0` | 10.28 (6.95) | 115.90 (51.41) | 158.32 (47.57) |
 
-| Approach | Artifact | gzip | Peak RSS | Runs |
-| --- | ---: | ---: | ---: | --- |
-| thinpack (QuickJS, 35 capabilities) | 12.09 MiB | 7.75 MiB | 104 | yes |
-| bun 1.4.4 `build --compile` | 115.24 MiB | 51.30 MiB | 84–91 | yes |
-| Node 26.8.1 SEA (esbuild CJS blob) | 157.75 MiB | 46.94 MiB | — | no |
+Thinpack artifacts were produced by `cargo xtask apps --dist <unpacked-release>` from the
+same fixtures; the packed hello executable is 2,306,705 bytes. The other two tools need
+small entry adaptations to produce comparable single-file artifacts: `tsc` and `terser`
+have extensionless `bin` files copied to `.js` for Bun and esbuild, `prettier` needs a
+wrapper that imports `internal/legacy-cli.mjs` for Bun, and `eslint` uses `--external jiti`
+(or `--external:jiti` for esbuild). `pi` compares the package's statically linked
+`dist/cli.js`, which is also the entry Thinpack packs. Node SEA is a size reference for
+most rows: only `terser` runs its full workload; `tsc` and `eslint` start and print
+`--version`; `prettier`, `js-yaml` and `pi` fail while loading because the blob has no
+`import.meta` and resolves dynamic imports against built-ins only. Bun starts
+`--version` for every row; `js-yaml` fails opening its `package.json` URL as an embedded
+asset, and `pi` prints `0.0.0`.
 
-The earlier comparison measured 102 MiB of engine in Bun and 143.5 MiB in Node SEA.
-The current Thinpack executable contains 3.05 MiB of compressed app payload. In the
-earlier `pi --help` test, QuickJS took 777 ms and Bun took 192 ms. SEA failed in
-`fileURLToPath(import.meta.url)` before reaching `main`.
+### Runtime performance
 
-### Other CLIs
+`tests/benchmarks/run.py --bun <path>` runs the same 15 workloads against Node.js, Bun and
+Thinpack: fresh processes, 9 samples and 2 warmups per runtime in rotating order, compile
+and bytecode caches disabled, and validated results. Node.js and TypeScript are the pinned
+versions in `tests/benchmarks/baselines.json`; the Bun version is recorded in the report.
+The table below shows median wall time and peak resident set size (`wait4` `ru_maxrss`) on
+the machine above.
 
-Thinpack links each app's capabilities from the package's `bin` entry. For `pi`, the entry
-is the ES module bundle at `dist/cli.js`. Bun uses the `bin` entry, and SEA uses an esbuild
-`--bundle --format=cjs` blob injected with postject. Sizes are in MiB with gzip size in
-parentheses. The historical startup figures are cold/warm medians of seven `--version` runs.
+| Workload | Node.js wall ms | Bun wall ms | Thinpack wall ms | Node.js RSS MiB | Bun RSS MiB | Thinpack RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| startup | 14.78 | 2.76 | 6.25 | 46.2 | 15.5 | 6.9 |
+| cjs-load | 22.43 | 8.22 | 8.29 | 49.7 | 19.9 | 6.9 |
+| esm-load | 22.61 | 5.99 | 7.20 | 50.2 | 22.9 | 7.0 |
+| require-cache | 29.62 | 53.02 | 40.46 | 57.2 | 37.8 | 6.8 |
+| fs | 17.64 | 5.30 | 18.99 | 48.5 | 20.5 | 8.8 |
+| buffer | 24.61 | 8.05 | 21.92 | 67.2 | 39.0 | 8.0 |
+| json | 23.46 | 7.61 | 39.40 | 49.3 | 23.6 | 6.9 |
+| compression | 24.98 | 12.04 | 26.24 | 54.6 | 31.0 | 8.8 |
+| crypto | 19.60 | 8.30 | 25.50 | 49.8 | 24.0 | 14.9 |
+| async | 20.69 | 5.36 | 9.28 | 51.3 | 23.3 | 6.8 |
+| worker | 26.92 | 15.94 | 24.46 | 56.8 | 35.6 | 8.9 |
+| http | 32.04 | 26.60 | 34.78 | 54.1 | 37.1 | 9.7 |
+| bun-hkdf | 24.74 | 8.77 | 25.47 | 52.3 | 26.3 | 9.3 |
+| bun-response-stream | 43.20 | 15.70 | 148.44 | 79.4 | 46.0 | 19.7 |
+| tsc | 437.50 | 420.94 | 3,320.40 | 217.2 | 284.3 | 196.9 |
 
-| Program | thinpack | bun | Node SEA | thinpack startup | SEA startup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `typescript@5.9.3` (`tsc`) | 6.22 (3.79) | 109.63 (50.19) | 149.82 (45.35) | 578 / 347 ms | 77 ms |
-| `prettier@3.10.1` | 6.52 (4.08) | 110.04 (50.85) | 143.57 (44.32) | 235 / 155 ms | — |
-| `eslint@10.15.0` | 6.10 (3.58) | 107.15 (49.78) | 147.25 (44.96) | 288 / 186 ms | 64 ms |
-| `terser@5.51.2` | 4.67 (2.61) | 105.38 (49.48) | 144.94 (44.57) | 226 / 145 ms | 35 ms |
-| `js-yaml@5.5.0` | 4.38 (2.37) | 104.29 (49.28) | 143.75 (44.37) | 150 / 100 ms | — |
-| `pi-coding-agent@1.5.0` | 12.09 (7.75) | 115.24 (51.30) | 157.75 (46.94) | 983 / 702 ms | — |
+- Across all 15 workloads, Thinpack's geometric-mean wall time is **1.04× Node.js** and
+  **2.41× Bun** (Bun is 0.43× Node.js). Thinpack is faster than Node.js for process
+  startup, CJS/ESM loading and async turns, and slower on JSON, Buffer, crypto, stream
+  and TypeScript work; `tsc` takes 3.32 s versus 0.44 s for Node.js and 0.42 s for Bun.
+- Thinpack's median peak RSS is **8.77 MiB** versus **52.34 MiB** for Node.js and
+  **26.32 MiB** for Bun across the suite: 6.0× lower than Node.js and 3.0× lower than Bun.
+- Startup of the hello fixture is **6.25 ms** for Thinpack versus 14.78 ms for Node.js
+  (2.4× faster) and 2.76 ms for Bun.
+- Reproduce the three-way run with:
 
-In the prior timing comparison, the SEA binaries that started did so 4–8× faster.
-Thinpack's fixtures include Prettier's internal files with `--include`. The compiler fixture
-also checks that `tsc` can read its standard library and emit JavaScript. Bun needs a copy of
-`bin/tsc` and `bin/terser` named `*.js`, `--external jiti` for `eslint` and a wrapper for
-`prettier`, but `bun <entry>` runs all six unchanged — the limit is `--compile`'s static
-analysis. The SEA blob has no `import.meta` and resolves `import()` against built-ins only, so
-only `terser` works; `tsc` and `eslint` print `--version` but cannot do their job, and
-`prettier`, `js-yaml` and `pi` fail while loading.
+```sh
+python3 tests/benchmarks/run.py \
+  --thinpack /path/to/release/thinpack \
+  --bun /path/to/bun \
+  --downloads /path/to/archives \
+  --output /tmp/thinpack-perf
+```
+
+The generated `results.json` keeps every sample, runtime hash, and environment field;
+`results.md` is the table above. The rendered comparison graphic is
+[`docs/assets/benchmark-v0.5.svg`](assets/benchmark-v0.5.svg).
 
 ## Analyzer fast-path and cold pack measurements
 
-These measurements were recorded on Linux x86_64 with the current QuickJS build and
+These measurements were recorded during v0.5 development on Linux x86_64 with QuickJS and
 all built-in modules, using a fresh `THINPACK_CACHE` for cold packs and the same cache
 for warm repeats. Times are wall-clock seconds from the CLI invocation.
 

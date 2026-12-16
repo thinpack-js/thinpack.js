@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="https://thinpack.dev/benchmarks">
-    <img src="docs/assets/benchmark-size.svg" alt="Standalone executable size comparison: Thinpack.js vs Bun --compile vs Node SEA on Linux x86_64" width="820">
+    <img src="docs/assets/benchmark-v0.5.svg" alt="Thinpack.js v0.5 vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
   </a>
 </p>
 
@@ -53,9 +53,12 @@ On a cache miss, the first pack can spend around a minute linking, even for Hell
 ## Size and compatibility
 
 With the shipped Linux x64 GNU QuickJS kit, the single-line hello fixture packs to
-**3.92 MiB** (4,106,249 bytes), including the runtime. The pinned TypeScript CLI (`tsc`)
-packs to **6.22 MiB**. In the Linux x64 comparison, Bun `--compile` packages the same
-`tsc` release at **109.6 MiB**. [Benchmark fixtures and methods](docs/benchmarks.md)
+**2.20 MiB** (2,306,705 bytes), including the runtime. The pinned TypeScript CLI (`tsc`)
+packs to **4.55 MiB**. In the Linux x64 comparison, Bun 1.4.4 `--compile` packages the same
+`tsc` release at **109.6 MiB** and Node.js 26.12.0 SEA at **149.7 MiB**. Across a
+15-workload suite Thinpack used about 6× less median peak memory than Node.js and started
+2.4× faster than Node.js, while matching Node.js overall wall time (1.04× geomean).
+[Benchmark fixtures and methods](docs/benchmarks.md)
 
 Thinpack supports many Node.js APIs, but it is not a drop-in replacement for Node.js. It loads Linux Node-API addons from a host path or packed payload (see [Native addons](docs/reference.md#native-addons)); legacy V8/NAN addons and auto-discovered native libraries are not supported. Use `--include <path>` to package extra files or computed local imports; paths are relative to the project root. A config file that selects a package, such as Babel's `.babelrc`, must be included too; the packed copy lives under `/app`, not in the working directory. See the [Babel example](docs/reference.md#commands). Verify important commands on every platform you ship.
 

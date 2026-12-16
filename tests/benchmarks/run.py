@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Linux Node/Thinpack comparison and write JSON and Markdown."""
+"""Run the Linux Node/Thinpack/Bun comparison and write JSON and Markdown."""
 
 import argparse
 import hashlib
@@ -182,15 +182,21 @@ def record(row, sample, measured):
             row["samples"].append(observed)
 
 
-def run_suite(timer, node, cli, app, scratch, names, runs, warmups, pack_runs):
+def runtime_labels(bun):
+    return ("node", "bun", "thinpack") if bun is not None else ("node", "thinpack")
+
+
+def run_suite(timer, node, bun, cli, app, scratch, names, runs, warmups, pack_runs):
     binary = scratch / "packed"
     env = {"PATH": os.defpath, "HOME": str(scratch), "LANG": "C.UTF-8", "TZ": "UTC",
            "THINPACK_CACHE": str(scratch / "runtime-cache"), "THINPACK_NO_BC_CACHE": "1",
-           "NODE_DISABLE_COMPILE_CACHE": "1"}
+           "NODE_DISABLE_COMPILE_CACHE": "1",
+           "BUN_INSTALL_CACHE_DIR": str(scratch / "bun-cache"),
+           "BUN_RUNTIME_TRANSPILER_CACHE_PATH": str(scratch / "bun-runtime-cache")}
     cases = {}
     for index, name in enumerate(names):
         print(f"Benchmarking {name}", flush=True)
-        rows = {label: result() for label in ("node", "thinpack", "pack_cold", "pack_warm")}
+        rows = {label: result() for label in (*runtime_labels(bun), "pack_cold", "pack_warm")}
         cases[name] = {"description": CASES[name].description, "packed_bytes": None, **rows}
         if name == "http":
             try:
@@ -200,14 +206,17 @@ def run_suite(timer, node, cli, app, scratch, names, runs, warmups, pack_runs):
                 for row in rows.values():
                     row.update(status="unsupported", reason=f"IPv4 loopback is unavailable: {error}")
                 continue
-        node_row, thinpack_row = rows["node"], rows["thinpack"]
+        thinpack_row = rows["thinpack"]
         record(thinpack_row, lambda: pack_case(timer, cli, name, app, binary, env), False)
         if thinpack_row["status"] == "ok":
             cases[name]["packed_bytes"] = binary.stat().st_size
-        commands = ((node_row, [node, CASES[name].entry]), (thinpack_row, [binary]))
+        commands = [(rows["node"], [node, CASES[name].entry])]
+        if bun is not None:
+            commands.append((rows["bun"], [bun, CASES[name].entry]))
+        commands.append((thinpack_row, [binary]))
         for iteration in range(warmups + runs):
-            order = commands if (iteration + index) % 2 == 0 else reversed(commands)
-            for row, command in order:
+            shift = (iteration + index) % len(commands)
+            for row, command in commands[shift:] + commands[:shift]:
                 record(row, lambda: run_case(timer, name, command, app, env), iteration >= warmups)
 
         cold, warm = rows["pack_cold"], rows["pack_warm"]
@@ -257,31 +266,39 @@ def cell(row, metric):
 
 def markdown(report):
     environment = report["environment"]
-    lines = ["# Thinpack and Node performance", "",
-             f"Node {environment['node_version']} · {environment['thinpack_version']} (QuickJS) · "
-             f"TypeScript {BASELINES['typescript']['version']}", "",
+    runtimes = ("node", "bun", "thinpack") if "bun_version" in environment else ("node", "thinpack")
+    title = "Thinpack, Node and Bun performance" if "bun" in runtimes else "Thinpack and Node performance"
+    versions = [f"Node {environment['node_version']}"]
+    if "bun" in runtimes:
+        versions.append(f"Bun {environment['bun_version']}")
+    versions.extend([f"{environment['thinpack_version']} (QuickJS)",
+                     f"TypeScript {BASELINES['typescript']['version']}"])
+    lines = [f"# {title}", "", " · ".join(versions), "",
              f"{environment['os']} · {environment['kernel']} · {environment['cpu']} · "
              f"{environment['logical_cpus']} logical CPUs · runner image {environment['runner_image']}", "",
              f"Harness commit `{environment['harness_commit']}` · {environment['rust_toolchain']} · "
              f"Python {environment['python']}", "",
              f"Fresh processes, {report['runs']} samples and {report['warmups']} warmups per runtime. "
              f"Pack timings use {report['pack_runs']} cold/warm pairs. Cells show median [min, max].", "",
-             "| Workload | Node wall ms | Thinpack wall ms | Node work ms | Thinpack work ms | "
-             "Node peak RSS KiB | Thinpack peak RSS KiB |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+             "| Workload | " + " | ".join(
+                 f"{runtime.title()} {metric}" for metric in ("wall ms", "work ms", "peak RSS KiB")
+                 for runtime in runtimes) + " |",
+             "| --- | " + " | ".join("---:" for _ in range(3 * len(runtimes))) + " |"]
     issues = []
     for name, case in report["cases"].items():
         cells = [cell(case[runtime], metric) for metric in ("wall_ms", "work_ms", "peak_rss_kib")
-                 for runtime in ("node", "thinpack")]
+                 for runtime in runtimes]
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
-        for label in ("node", "thinpack", "pack_cold", "pack_warm"):
+        for label in (*runtimes, "pack_cold", "pack_warm"):
             row = case[label]
             if row["status"] in {"failed", "unsupported", "unavailable"}:
                 reason = " ".join(row["reason"].splitlines()).replace("`", "'")
                 issues.append(f"- {name} / {label} · {row['status']} · `{reason}`")
     if any(name.startswith("bun-") for name in report["cases"]):
         lines.extend(["", "Bun fixtures use Thinpack’s fixed-iteration adapter. "
-                      "Compare these samples between Node and Thinpack."])
+                      + ("Compare these samples between Node, Bun and Thinpack."
+                         if "bun" in runtimes else
+                         "Compare these samples between Node and Thinpack.")])
     lines.extend(["", "## Packaging and executable size", "",
                   f"Raw Node executable {environment['node_bytes']:,} bytes. "
                   f"Raw Thinpack CLI {environment['thinpack_cli_bytes']:,} bytes.", "",
@@ -297,7 +314,7 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
-def environment(node, cli, node_version, thinpack_version):
+def environment(node, cli, node_version, thinpack_version, bun=None):
     cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                if line.startswith("model name"))
     os_release = platform.freedesktop_os_release()
@@ -317,6 +334,8 @@ def environment(node, cli, node_version, thinpack_version):
         "thinpack_cli_sha256": sha256(cli), "backend": kit["backend"], "thinpack_kit_id": kit["id"],
         "thinpack_kit_abi": kit["abi"], "thinpack_kit_linker": kit["linker"],
         "thinpack_kit_manifest_sha256": sha256(kit_manifest),
+        **({"bun_version": version([bun, "--version"]), "bun_bytes": bun.stat().st_size,
+            "bun_sha256": sha256(bun)} if bun is not None else {}),
     }
 
 
@@ -326,6 +345,7 @@ def main():
                         help="Thinpack release CLI next to its QuickJS link kit")
     parser.add_argument("--output", required=True, type=Path, help="directory for results.json and results.md")
     parser.add_argument("--downloads", type=Path, help="directory for cached baseline archives")
+    parser.add_argument("--bun", type=Path, help="Bun executable to include in the comparison")
     parser.add_argument("--case", action="append", choices=CASES, help="select one or more workloads")
     parser.add_argument("--runs", type=int, default=9)
     parser.add_argument("--warmups", type=int, default=2)
@@ -336,6 +356,7 @@ def main():
     if min(args.runs, args.pack_runs) < 1 or args.warmups < 0:
         parser.error("runs and pack-runs must be positive, warmups must be nonnegative")
     cli = args.thinpack.resolve(strict=True)
+    bun = args.bun.resolve(strict=True) if args.bun else None
     names = list(dict.fromkeys(args.case or CASES))
     with tempfile.TemporaryDirectory(prefix="thinpack-bench-") as temporary:
         scratch = Path(temporary)
@@ -359,18 +380,18 @@ def main():
             prepare_tsc(app)
         report = {
             "schema_version": 1, "baselines": BASELINES,
-            "environment": environment(node, cli, BASELINES["node"]["version"], version([cli, "--version"])),
+            "environment": environment(node, cli, BASELINES["node"]["version"], version([cli, "--version"]), bun),
             "runs": args.runs, "warmups": args.warmups, "pack_runs": args.pack_runs,
-            "cases": run_suite(timer, node, cli, app, scratch, names, args.runs, args.warmups, args.pack_runs),
+            "cases": run_suite(timer, node, bun, cli, app, scratch, names, args.runs, args.warmups, args.pack_runs),
         }
     for case in report["cases"].values():
-        for label in ("node", "thinpack", "pack_cold", "pack_warm"):
+        for label in (*runtime_labels(bun), "pack_cold", "pack_warm"):
             summarize(case[label])
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     (args.output / "results.md").write_text(markdown(report))
     return any(case[label]["status"] == "failed" for case in report["cases"].values()
-               for label in ("node", "thinpack", "pack_cold", "pack_warm"))
+               for label in (*runtime_labels(bun), "pack_cold", "pack_warm"))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# Thinpack and Node performance
+# Thinpack, Node and Bun performance
 
 Run **Performance** from the GitHub Actions tab on a trusted ref. The manual
 Linux x86_64 job builds the checkout’s QuickJS release distribution and uploads
@@ -11,8 +11,10 @@ Thinpack QuickJS distribution with `thinpack` next to `link-kit/`.
 python3 tests/benchmarks/run.py --thinpack /path/to/dist/thinpack --output /tmp/thinpack-perf
 ```
 
-`--downloads /path/to/archives` reuses checked archives from a previous run or an
-offline mirror. For a smoke run, add `--case tsc --runs 1 --warmups 0 --pack-runs 1`.
+Pass `--bun /path/to/bun` to compare a third runtime in the same alternating run. The
+report records the Bun version, executable size and hash, and adds Bun columns to the
+Markdown and JSON results. `--downloads /path/to/archives` reuses checked archives from a
+previous run or an offline mirror. For a smoke run, add `--case tsc --runs 1 --warmups 0 --pack-runs 1`.
 The harness verifies the Node Linux binary archive and the TypeScript tarball
 against [`baselines.json`](baselines.json) before extraction. The Node digest comes
 from the [official release checksums](https://nodejs.org/en/blog/release/v26.12.0).
