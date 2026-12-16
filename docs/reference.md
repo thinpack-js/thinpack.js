@@ -107,10 +107,11 @@ manifest or another non-JavaScript file. A JavaScript target can be passed to a 
 (Jest's runner and test environment do this), so its module graph is packed too.
 
 When a computed `require`/`import` inside an installed dependency package under `node_modules`
-cannot be analyzed, Thinpack automatically packs that package's shipped runtime files, including
-files loaded by their imports. Tests, docs, TypeScript declarations, and source maps are excluded
-from this fallback. `--include` remains available for app-owned files and assets and for adding
-files the analyzer cannot see.
+cannot be analyzed but names a package-local target (a relative path or one rooted at the module
+location), Thinpack automatically packs that package's shipped runtime files, including files
+loaded by their imports. Tests, docs, TypeScript declarations, and source maps are excluded from
+this fallback. A computed load that may name another package keeps its warning. `--include`
+remains available for app-owned files and assets and for adding files the analyzer cannot see.
 
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other

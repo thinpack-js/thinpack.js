@@ -2283,7 +2283,10 @@ impl<'a> SpecifierCollector<'a, '_> {
                 ),
                 "Add required built-ins with `--with <module>`, and computed local files with `--include <path>` (relative to the project root)",
                 true,
-                package_local,
+                package_local
+                    && expression.is_some_and(|argument| {
+                        require::is_package_local_target(argument, self.semantic)
+                    }),
             );
         }
     }
@@ -3107,7 +3110,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                     ),
                     "add computed local files with `--include <path>` (relative to the project root)",
                     true,
-                    true,
+                    require::is_package_local_target(&expression.source, self.semantic),
                 );
             }
         }
@@ -4042,7 +4045,7 @@ mod tests {
             ),
             (
                 "/app/node_modules/@scope/widget/index.cjs",
-                "const name = process.argv[2];\nmodule.exports = require(name);\n",
+                "const name = process.argv[2];\nmodule.exports = require('./lib/' + name + '/index.cjs');\n",
             ),
         ]);
         let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
@@ -4052,6 +4055,115 @@ mod tests {
             .get(&root)
             .expect("scoped package fallback static directory");
         assert!(filter.is_runtime_package());
+    }
+
+    #[test]
+    fn a_non_local_dependency_dynamic_load_does_not_include_package_files() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs"}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "const plugin = process.argv[2];\nmodule.exports = require(plugin);\n",
+            ),
+            (
+                "/app/node_modules/widget/unused.cjs",
+                "module.exports = 1;\n",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        assert!(analysis.static_dirs.is_empty());
+        assert!(
+            analysis.warnings.iter().any(|warning| warning.strict
+                && warning.message.contains("non-literal")
+                && warning.message.contains("--include")
+                && !warning
+                    .message
+                    .contains("including the runtime files of package")),
+            "{:?}",
+            analysis.warnings
+        );
+        assert!(
+            !analysis
+                .files
+                .contains(&PathBuf::from("/app/node_modules/widget/unused.cjs"))
+        );
+    }
+
+    #[test]
+    fn a_module_rooted_dependency_load_records_package_runtime_fallback() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs"}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "const path = require('node:path');\nconst name = process.argv[2];\nmodule.exports = require(path.join(__dirname, name));\n",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        let root = PathBuf::from("/app/node_modules/widget");
+        let filter = analysis
+            .static_dirs
+            .get(&root)
+            .expect("module-rooted package fallback static directory");
+        assert!(filter.is_runtime_package());
+    }
+
+    #[test]
+    fn a_static_template_require_is_resolved_like_a_literal() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/main.js",
+                "const path = require(`node:path`);\nconst helper = require(`./helper.cjs`);\n",
+            ),
+            ("/app/helper.cjs", "module.exports = path;\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+        assert_eq!(
+            analysis.files,
+            vec![
+                PathBuf::from("/app/helper.cjs"),
+                PathBuf::from("/app/main.js")
+            ]
+        );
+        assert_eq!(
+            analysis.builtins["path"],
+            BTreeSet::from([PathBuf::from("/app/main.js")])
+        );
+    }
+
+    #[test]
+    fn a_static_template_require_inside_a_package_does_not_include_package_files() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            (
+                "/app/node_modules/widget/package.json",
+                r#"{"name":"widget","main":"index.cjs"}"#,
+            ),
+            (
+                "/app/node_modules/widget/index.cjs",
+                "const { TextEncoder } = require(`util`);\nmodule.exports = TextEncoder;\n",
+            ),
+            (
+                "/app/node_modules/widget/glue.mjs",
+                "import wasm from './glue.wasm';\nexport default wasm;\n",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        assert!(analysis.static_dirs.is_empty());
+        assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+        assert!(
+            !analysis
+                .files
+                .contains(&PathBuf::from("/app/node_modules/widget/glue.mjs"))
+        );
     }
 
     #[test]

@@ -452,6 +452,14 @@ fn specifiers_with<'a>(
                     complete = false;
                 }
             }
+            Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
+                let Some(value) = template.quasis.first().and_then(|quasi| quasi.value.cooked)
+                else {
+                    complete = false;
+                    continue;
+                };
+                add(super::js_string(value));
+            }
             Expression::ConditionalExpression(branch) => {
                 pending.push(PendingSpecifier::Expression(&branch.alternate));
                 pending.push(PendingSpecifier::Expression(&branch.consequent));
@@ -479,6 +487,90 @@ fn specifiers_with<'a>(
         }
     }
     complete
+}
+
+/// Whether a dynamic module specifier can name a file in the module's own
+/// package: a relative path literal, or a path rooted at the module location.
+/// A bare identifier or runtime expression can just as well name an external
+/// package, so it does not justify scanning the whole dependency package.
+pub(super) fn is_package_local_target(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+) -> bool {
+    local_target(expression, semantic, &mut BTreeSet::new())
+}
+
+fn local_target(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+    visiting: &mut BTreeSet<SymbolId>,
+) -> bool {
+    match expression.without_parentheses() {
+        Expression::StringLiteral(literal) => {
+            literal.value.as_str().is_some_and(is_relative_prefix)
+        }
+        Expression::TemplateLiteral(template) => {
+            template
+                .quasis
+                .first()
+                .and_then(|quasi| quasi.value.cooked)
+                .and_then(oxc_str::JSStr::as_str)
+                .is_some_and(is_relative_prefix)
+                || template
+                    .expressions
+                    .iter()
+                    .any(|expression| local_target(expression, semantic, visiting))
+        }
+        Expression::Identifier(identifier) => {
+            if matches!(identifier.name.as_str(), "__dirname" | "__filename") {
+                return true;
+            }
+            let Some(symbol) = referenced_symbol(identifier, semantic.scoping()) else {
+                return false;
+            };
+            if !visiting.insert(symbol) {
+                return false;
+            }
+            let local = assigned_values(symbol, semantic)
+                .into_iter()
+                .any(|value| local_target(value, semantic, visiting));
+            visiting.remove(&symbol);
+            local
+        }
+        Expression::StaticMemberExpression(member) => {
+            matches!(
+                member.object.without_parentheses(),
+                Expression::ImportMeta(_)
+            ) && matches!(member.property.name.as_str(), "url" | "dirname")
+        }
+        Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+            local_target(&binary.left, semantic, visiting)
+                || local_target(&binary.right, semantic, visiting)
+        }
+        Expression::CallExpression(call) => call.arguments.iter().any(|argument| {
+            argument
+                .as_expression()
+                .is_some_and(|argument| local_target(argument, semantic, visiting))
+        }),
+        Expression::NewExpression(expression) => expression.arguments.iter().any(|argument| {
+            argument
+                .as_expression()
+                .is_some_and(|argument| local_target(argument, semantic, visiting))
+        }),
+        Expression::ConditionalExpression(branch) => {
+            local_target(&branch.consequent, semantic, visiting)
+                || local_target(&branch.alternate, semantic, visiting)
+        }
+        Expression::LogicalExpression(logical) => {
+            local_target(&logical.left, semantic, visiting)
+                || local_target(&logical.right, semantic, visiting)
+        }
+        _ => false,
+    }
+}
+
+fn is_relative_prefix(value: &str) -> bool {
+    value.starts_with("./") || value.starts_with("../")
 }
 
 /// The string an expression always produces, for the manifest and bin names a
