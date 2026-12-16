@@ -348,7 +348,9 @@ fn validate_shared_array_buffer_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
             // `JS_GetClassName` returns an owned atom reference (or null) that is
             // released below with `JS_FreeAtom`.
             let class_atom = unsafe { qjs::JS_GetClassName(runtime, class_id) };
-            let is_shared_array_buffer = class_atom == qjs::JS_ATOM_SharedArrayBuffer;
+            let shared_array_buffer_atom =
+                u32::try_from(i64::from(qjs::JS_ATOM_SharedArrayBuffer)).unwrap_or(u32::MAX);
+            let is_shared_array_buffer = class_atom == shared_array_buffer_atom;
             if class_atom != 0 {
                 // SAFETY: the atom reference returned by `JS_GetClassName` is owned
                 // by this call, so freeing it releases only that reference.

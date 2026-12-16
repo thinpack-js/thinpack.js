@@ -2397,8 +2397,12 @@ fn array_buffer_raw(value: &Value<'_>) -> Option<NonNull<[u8]>> {
     Some(NonNull::slice_from_raw_parts(NonNull::new(ptr)?, len))
 }
 
-const fn is_uint8_array_type(array_type: i32) -> bool {
-    array_type == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8.cast_signed()
+fn typed_array_enum_i32(value: qjs::JSTypedArrayEnum) -> i32 {
+    i32::try_from(i64::from(value)).unwrap_or(-1)
+}
+
+fn is_uint8_array_type(array_type: i32) -> bool {
+    array_type == typed_array_enum_i32(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8)
 }
 
 /// Returns a raw pointer to a typed array's bytes without copying.
@@ -2410,7 +2414,7 @@ fn typed_array_raw_with_type(value: &Value<'_>, array_type: i32) -> Option<NonNu
     let ctx = value.ctx();
     let ctx_ptr = ctx.as_raw().as_ptr();
     if is_uint8_array_type(array_type)
-        || array_type == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8C.cast_signed()
+        || array_type == typed_array_enum_i32(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8C)
     {
         let mut len = MaybeUninit::<qjs::size_t>::uninit();
         // SAFETY: `value` is a typed array in `ctx`; `JS_GetUint8Array` either

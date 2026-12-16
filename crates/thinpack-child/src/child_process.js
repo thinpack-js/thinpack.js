@@ -42,6 +42,7 @@
       this.signalCode = null;
       this.killed = false;
       this.connected = false;
+      this.channel = null;
       this.stdin = null;
       this.stdout = null;
       this.stderr = null;
@@ -153,6 +154,12 @@
       const [code, signal] = payload.split("\0").map(Number);
       this.exitCode = code >= 0 ? code : null;
       this.signalCode = signalName(signal);
+      // A process that exited cannot keep its IPC channel; close it before
+      // emitting `exit` so listeners see the same disconnected state Node's
+      // child_process presents (and cluster removes the dead worker first).
+      if (this.connected && this.channel !== null) {
+        this.channel.close();
+      }
       this.emit("exit", this.exitCode, this.signalCode);
       // Drain untouched pipes so they can close even when no one reads them.
       process.nextTick(() => {
