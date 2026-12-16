@@ -267,7 +267,7 @@ def verify(cli, kit, seed, backend, xtask, env):
         raise ValueError("selected runtime is no smaller than the all-module seed")
     for removed in ("--rebuild", "--source"):
         result = sp.run([cli, "pack", entry.name, removed], text=True, capture_output=True, cwd=app, env=env)
-        if result.returncode != 2 or f"unknown option `{removed}`" not in result.stderr:
+        if result.returncode != 2 or f"unexpected argument '{removed}'" not in result.stderr:
             raise ValueError(f"retired pack option still exposed: {removed}")
     tools = kit / "bin"
     verifier["platform_checks"](

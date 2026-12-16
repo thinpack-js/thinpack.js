@@ -122,7 +122,7 @@ def retired_option_rejection(cli, mode, entry, packed, env):
         ]
         for args in commands:
             result = sp.run(args, cwd=mode, env=env, capture_output=True, text=True, timeout=180)
-            if result.returncode != 2 or f"unknown option `{flag}`" not in result.stderr:
+            if result.returncode != 2 or f"unexpected argument '{flag}'" not in result.stderr:
                 raise ValueError(f"expected retired {flag} rejection, got exit {result.returncode}: {result.stderr}")
         if rejected_output.exists():
             raise ValueError(f"retired {flag} command created {rejected_output}")

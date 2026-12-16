@@ -50,12 +50,12 @@ reject() {
     test ! -e rejected
 }
 
-reject thinpack 'unknown option `--rebuild`' --rebuild
-reject thinpack 'unknown option `--source`' --source checkout
+reject thinpack "unexpected argument '--rebuild'" --rebuild
+reject thinpack "unexpected argument '--source'" --source checkout
 reject thinpack 'unknown backend `jsc`' --backend jsc
 reject thinpack 'unknown backend `v8`' --backend v8
-reject thinpack 'unknown option `--template`' --template unused
-reject thinpack 'unknown option `--link-kit`' --link-kit unused
+reject thinpack "unexpected argument '--template'" --template unused
+reject thinpack "unexpected argument '--link-kit'" --link-kit unused
 mkdir -p incompatible
 invalid_cli="$scratch/incompatible/thinpack"
 cp "$dist/thinpack" "$invalid_cli"
