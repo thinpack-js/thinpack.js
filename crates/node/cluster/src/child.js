@@ -20,14 +20,12 @@
 
   cluster._setupWorker = function _setupWorker() {
     const id = Number(process.env.NODE_UNIQUE_ID) | 0;
-    if (process.platform === "win32") console.error("DBG child setupWorker start", process.pid, id);
     channel.setup();
     delete process.env.NODE_UNIQUE_ID;
     globalThis.__thinpack.core.ops.op_cluster_clear_env();
 
     worker = new Worker({ id, process, state: "online" });
     cluster.worker = worker;
-    if (process.platform === "win32") console.error("DBG child setupWorker worker created");
 
     process.once("disconnect", () => {
       worker.emit("disconnect");
@@ -41,9 +39,7 @@
     });
 
     net.Server[kClusterListen] = onListen;
-    if (process.platform === "win32") console.error("DBG child setupWorker online send");
     channel.sendInternalSync({ act: "online" });
-    if (process.platform === "win32") console.error("DBG child setupWorker done");
   };
 
   function onListen(server, options, bind) {

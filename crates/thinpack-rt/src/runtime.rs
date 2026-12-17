@@ -62,11 +62,6 @@ const FORK_EXEC_ARGV_ENV: &str = "THINPACK_INTERNAL_FORK_EXEC_ARGV";
 const NODE_QUERY_ENV: &str = "THINPACK_INTERNAL_NODE_QUERY";
 
 pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
-    eprintln!(
-        "DBG rust run_packed start pid={} unique={:?}",
-        std::process::id(),
-        std::env::var_os("NODE_UNIQUE_ID")
-    );
     // `child_process.fork` asks the same executable to run a different module.
     // Read the request before the pack is validated and remove it so user code
     // never observes the runtime's internal variables.
@@ -86,7 +81,6 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }
-    eprintln!("DBG rust validated");
 
     if node_query.as_deref() == Some("--v8-options") {
         // v8flags calls `process.execPath --v8-options` to discover flags. The
@@ -131,10 +125,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         }
     };
     match run(input, fs, assets, Some(invocation)) {
-        Ok(()) => {
-            eprintln!("DBG rust run returned ok");
-            ExitCode::SUCCESS
-        }
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE

@@ -291,9 +291,7 @@
     // Windows uses a loopback port because the runtime does not pass handles; unix uses
     // the inherited descriptor, as Node does on every platform.
     if (process.platform === "win32" && Number.isInteger(port) && port > 0) {
-      if (process.platform === "win32") console.error("DBG channel adopt port", port);
       id = ops.op_child_channel_adopt_port(port);
-      if (process.platform === "win32") console.error("DBG channel adopted id", id);
     } else if (Number.isInteger(fd) && fd >= 0) {
       channelFd = fd;
       id = ops.op_child_channel_adopt(fd);
@@ -307,7 +305,6 @@
     delete process.env.NODE_CHANNEL_SERIALIZATION_MODE;
 
     childState = install(process, stateOf("child", process, id, { fd: channelFd }));
-    if (process.platform === "win32") console.error("DBG channel installed");
     return childState;
   };
 

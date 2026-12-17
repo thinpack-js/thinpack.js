@@ -1,12 +1,8 @@
 (() => {
-  if (process.platform === "win32") console.error("DBG primary module start");
   const { EventEmitter } = require("node:events");
-  if (process.platform === "win32") console.error("DBG primary events loaded");
   const { codes, opErrorParts, UVException } = require("node:thinpack/internal/errors");
   const Worker = require("node:thinpack/internal/cluster/worker");
-  if (process.platform === "win32") console.error("DBG primary worker loaded");
   const WorkerProcess = require("node:thinpack/internal/cluster/worker_process");
-  if (process.platform === "win32") console.error("DBG primary requires done");
 
   const SCHED_NONE = 1;
   const SCHED_RR = 2;
@@ -144,7 +140,6 @@
 
     let payload;
     try {
-      if (process.platform === "win32") console.error("DBG primary op_cluster_spawn");
       payload = globalThis.__thinpack.core.ops.op_cluster_spawn(
         [process.execPath, ...args].join("\0"),
         environment.join("\0"),
@@ -165,7 +160,6 @@
     }
 
     const [entryId, pid, channelId] = payload;
-    if (process.platform === "win32") console.error("DBG primary spawned", entryId, pid, channelId);
     const child = new WorkerProcess(entryId, pid, channelId, settings.silent === true);
     child.spawnargs = [process.execPath, ...args];
     return new Worker({ id, process: child });

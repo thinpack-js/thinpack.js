@@ -2493,35 +2493,24 @@ const { fork, spawnSync } = require('node:child_process');
         files: &[(
             "/app/main.cjs",
             r"
-console.error('DBG app top', process.pid);
 const assert = require('node:assert/strict');
-console.error('DBG app assert loaded');
 const cluster = require('node:cluster');
-console.error('DBG app cluster loaded');
 
-console.error('DBG cluster app', process.pid, 'unique=', process.env.NODE_UNIQUE_ID, 'primary=', cluster.isPrimary);
 assert.equal(process.argv[1], '/app/main.cjs');
 if (cluster.isPrimary) {
-  console.error('DBG primary before fork');
   const worker = cluster.fork();
-  console.error('DBG primary after fork pid=', worker.process.pid);
   const messages = [];
-  worker.on('message', (message) => { console.error('DBG primary message'); messages.push(message); });
+  worker.on('message', (message) => messages.push(message));
   worker.once('exit', (code) => {
-    console.error('DBG primary exit', code);
     assert.equal(code, 0);
     assert.deepEqual(messages, ['worker-ok']);
     console.log('cluster fork ok');
   });
 } else {
-  console.error('DBG worker branch');
   assert.equal(cluster.isWorker, true);
   assert.equal(process.argv[1], '/app/main.cjs');
-  console.error('DBG worker send');
   process.send('worker-ok');
-  console.error('DBG worker disconnect');
   process.disconnect();
-  console.error('DBG worker after disconnect');
 }
 ",
         )],
