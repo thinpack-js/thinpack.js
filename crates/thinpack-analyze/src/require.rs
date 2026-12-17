@@ -102,7 +102,7 @@ fn umd_factory_require_bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> 
     bindings
 }
 
-pub(crate) fn exported_esbuild_wrappers(
+pub(crate) fn exported_require_wrappers(
     program: &oxc_ast::ast::Program<'_>,
     semantic: &Semantic<'_>,
 ) -> FxHashSet<String> {
@@ -111,7 +111,9 @@ pub(crate) fn exported_esbuild_wrappers(
         return FxHashSet::default();
     }
     let is_wrapper = |symbol| {
-        initializer(symbol, semantic).is_some_and(|init| is_esbuild_wrapper(init, semantic))
+        initializer(symbol, semantic).is_some_and(|init| {
+            is_create_require_call(init, semantic) || is_esbuild_wrapper(init, semantic)
+        })
     };
     let mut names = FxHashSet::default();
     for statement in &program.body {

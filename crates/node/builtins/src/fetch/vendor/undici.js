@@ -9,7 +9,9 @@
 //   agents, Dispatcher convenience methods, CloseEvent/ErrorEvent/MessageEvent/
 //   createFastMessageEvent, getGlobalDispatcher/setGlobalDispatcher) are trimmed together with
 //   the modules that become unreachable, and the module exports only fetch, Headers, Request,
-//   Response and FormData. The WebSocket stack and the HTTP/1.1 and HTTP/2 clients live in
+//   Response and FormData. Because Response is exported lazily, request.js initializes
+//   response.js before constructing its shared RequestInit converter, so BodyInit exists
+//   when a body option is converted. The WebSocket stack and the HTTP/1.1 and HTTP/2 clients live in
 //   the lazy chunks `node:thinpack/internal/undici/websocket`, `.../h1` and `.../h2`, which
 //   share this bundle's internal module instances through a hidden symbol-keyed dependency
 //   object. The core bundle is registered as `node:thinpack/internal/undici` and requires only
@@ -7335,6 +7337,9 @@ var require_response = __commonJS({
 var require_request2 = __commonJS({
   "lib/web/fetch/request.js"(exports2, module2) {
     "use strict";
+    // Thinpack patch: response.js defines the shared BodyInit converter used by
+    // RequestInit below; initialize it even though Response is exported lazily.
+    require_response();
     var { extractBody, mixinBody, cloneBody, bodyUnusable } = require_body();
     var { Headers, fill: fillHeaders, HeadersList, setHeadersGuard, getHeadersGuard, setHeadersList, getHeadersList } = require_headers();
     var util = require_util();

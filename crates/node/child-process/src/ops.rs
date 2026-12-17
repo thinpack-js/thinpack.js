@@ -11,9 +11,20 @@ pub(crate) const OPS: &[OpDecl] = &[
 
 /// Resolves a `fork` module path against `cwd` (or the current directory)
 /// with Node's lexical normalization, without touching the file system.
+///
+/// A packed payload is rooted at the POSIX `/app` path on every platform. Win32
+/// path resolution would rebase `/app/worker.cjs` onto the current drive
+/// (`C:\app\worker.cjs`), which the virtual file system never holds, so payload
+/// paths keep their POSIX spelling.
 #[op2]
 #[string]
-fn op_child_resolve_entry(#[string] entry: &str, #[string] cwd: &str) -> String {
+fn op_child_resolve_entry(#[string] entry: &str, #[string] cwd: &str, packed: bool) -> String {
+    if packed && entry.starts_with('/') {
+        let normalized = normalize_posix(entry);
+        if normalized == "/app" || normalized.starts_with("/app/") {
+            return normalized;
+        }
+    }
     let current = std::env::current_dir().unwrap_or_default();
     let base = if cwd.is_empty() {
         normalize(&current)
@@ -22,6 +33,28 @@ fn op_child_resolve_entry(#[string] entry: &str, #[string] cwd: &str) -> String 
     };
     let resolved = resolve_against(&base, Path::new(entry));
     resolved.to_string_lossy().into_owned()
+}
+
+fn normalize_posix(path: &str) -> String {
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    let mut normalized = String::with_capacity(path.len());
+    for segment in segments {
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    if normalized.is_empty() {
+        normalized.push('/');
+    }
+    normalized
 }
 
 fn resolve_against(base: &Path, path: &Path) -> PathBuf {

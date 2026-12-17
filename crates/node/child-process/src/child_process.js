@@ -8,6 +8,23 @@
   } = require("node:thinpack/internal/child_process");
   const ipc = require("node:thinpack/internal/child_process/channel");
 
+  // Node's `shell` spawn option: run the command line through the platform
+  // shell. String shells use `-c` on POSIX; Windows follows cmd.exe's `/d /s /c`.
+  const shellCommand = (command, args, options) => {
+    if (!options.shell) return [command, args];
+    const windows = process.platform === "win32";
+    const shell = typeof options.shell === "string"
+      ? options.shell
+      : windows
+        ? ((options.env ?? process.env).ComSpec ?? process.env.ComSpec ?? "cmd.exe")
+        : "/bin/sh";
+    const commandLine = [command, ...args].join(" ");
+    return [
+      shell,
+      windows ? ["/d", "/s", "/c", commandLine] : ["-c", commandLine],
+    ];
+  };
+
   const spawnError = (error, command) => {
     const [code, detail] = opErrorParts(error);
     if (detail === undefined) return error;
@@ -185,11 +202,12 @@
   const spawn = (command, args = [], options = {}) => {
     const normalizedArgs = Array.isArray(args) ? args : [];
     const normalizedOptions = Array.isArray(args) ? options ?? {} : args ?? {};
-    const child = new ChildProcess(
+    const [program, programArgs] = shellCommand(
       String(command),
       normalizedArgs.map(String),
       normalizedOptions,
     );
+    const child = new ChildProcess(program, programArgs, normalizedOptions);
     child.start();
     return child;
   };
@@ -257,11 +275,12 @@
     const cwd = forkOptions.cwd !== undefined && forkOptions.cwd !== null
       ? String(forkOptions.cwd)
       : "";
-    const resolvedEntry = ops.op_child_resolve_entry(entry, cwd);
+    const packed = ops.op_loader_is_packed();
+    const resolvedEntry = ops.op_child_resolve_entry(entry, cwd, packed);
     const execPath = forkOptions.execPath !== undefined
       ? String(forkOptions.execPath)
       : process.execPath;
-    const packedEntry = ops.op_loader_is_packed() && execPath === process.execPath;
+    const packedEntry = packed && execPath === process.execPath;
 
     const sourceEnv = forkOptions.env ?? process.env;
     const childEnv = {};
@@ -348,7 +367,12 @@
 
   const runSync = (file, args, options = {}) => {
     const { streams } = stdioOf(options, true);
-    const argv = [String(file), ...args.map(String)].join("\0");
+    const [program, programArgs] = shellCommand(
+      String(file),
+      args.map(String),
+      options,
+    );
+    const argv = [program, ...programArgs].join("\0");
     let payload;
     try {
       payload = ops.op_child_spawn_sync(

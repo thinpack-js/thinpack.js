@@ -188,7 +188,9 @@ impl ModuleCache {
                     return FxHashSet::default();
                 };
                 let source = source.text();
-                if !source.contains("typeof") || !source.contains("require") {
+                if !source.contains("createRequire")
+                    && (!source.contains("typeof") || !source.contains("require"))
+                {
                     return FxHashSet::default();
                 }
                 let Ok(dialect) = module.dialect(path, resolver) else {
@@ -203,7 +205,7 @@ impl ModuleCache {
                         .with_build_nodes(true)
                         .build(&program)
                         .semantic;
-                    require::exported_esbuild_wrappers(&program, &semantic)
+                    require::exported_require_wrappers(&program, &semantic)
                 })
             })
             .contains(name)

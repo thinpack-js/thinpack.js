@@ -1708,6 +1708,44 @@ console.log('signals shared');
         error: None,
     },
     PackedTest {
+        name: "packed::fetch-request-body",
+        directory: "fetch-request-body",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+
+(async () => {
+  const request = new Request('https://example.test', { method: 'POST', body: 'hello' });
+  assert.equal(request.method, 'POST');
+  assert.equal(request.headers.get('content-type'), 'text/plain;charset=UTF-8');
+  assert.equal(await request.text(), 'hello');
+
+  const streamed = new Request('https://example.test', {
+    method: 'POST',
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('streamed'));
+        controller.close();
+      },
+    }),
+    duplex: 'half',
+  });
+  assert.equal(await streamed.text(), 'streamed');
+
+  assert.equal(await new Response('body').text(), 'body');
+  console.log('fetch request body ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "fetch"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::websocket-undici",
         directory: "websocket-undici",
         entry: "/app/main.js",
@@ -2253,6 +2291,79 @@ process.on('message', (message) => {
             ),
         ],
         capabilities: &["assert", "child_process", "fs"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::child-process-shell",
+        directory: "child-process-shell",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+
+(async () => {
+  const sync = spawnSync('printf sync-shell', [], { shell: true, encoding: 'utf8' });
+  assert.equal(sync.status, 0, sync.stderr);
+  assert.equal(sync.stdout, 'sync-shell');
+
+  const custom = spawnSync('printf custom-shell', [], { shell: '/bin/sh', encoding: 'utf8' });
+  assert.equal(custom.status, 0, custom.stderr);
+  assert.equal(custom.stdout, 'custom-shell');
+
+  const child = spawn('printf async-shell', [], { shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  assert.equal(code, 0, stderr);
+  assert.equal(stdout, 'async-shell');
+  console.log('child_process shell ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::cluster-fork",
+        directory: "cluster-fork",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const cluster = require('node:cluster');
+
+assert.equal(process.argv[1], '/app/main.cjs');
+if (cluster.isPrimary) {
+  const worker = cluster.fork();
+  const messages = [];
+  worker.on('message', (message) => messages.push(message));
+  worker.once('exit', (code) => {
+    assert.equal(code, 0);
+    assert.deepEqual(messages, ['worker-ok']);
+    console.log('cluster fork ok');
+  });
+} else {
+  assert.equal(cluster.isWorker, true);
+  assert.equal(process.argv[1], '/app/main.cjs');
+  process.send('worker-ok');
+  process.disconnect();
+}
+",
+        )],
+        capabilities: &["assert", "cluster"],
         error: None,
     },
     PackedTest {

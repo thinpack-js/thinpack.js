@@ -78,7 +78,14 @@ endif ()
 set_target_properties(vmlib PROPERTIES OUTPUT_NAME iwasm)
 if (WIN32)
   set_target_properties(vmlib PROPERTIES PREFIX "")
-  target_link_libraries(vmlib PRIVATE ws2_32)
+  # win_clock.c calls NtQueryTimerResolution from ntdll. MinGW's clock_gettime
+  # resolves to clock_gettime64 from winpthreads, which the clang driver does
+  # not link implicitly.
+  if (MINGW)
+    target_link_libraries(vmlib PRIVATE ws2_32 ntdll winpthread)
+  else ()
+    target_link_libraries(vmlib PRIVATE ws2_32 ntdll)
+  endif ()
 elseif (APPLE)
   set_target_properties(vmlib PROPERTIES INSTALL_NAME_DIR "@rpath")
   target_link_options(vmlib PRIVATE -Wl,-dead_strip)

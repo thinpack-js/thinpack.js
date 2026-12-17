@@ -1040,6 +1040,29 @@ fn follows_split_esbuild_require_for_builtin_calls_only() {
 }
 
 #[test]
+fn follows_exported_create_require_alias_for_builtin_calls() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/chunks/runtime.mjs",
+            "import { createRequire as e } from 'node:module';
+             const p = e(import.meta.url);
+             export { p as i };",
+        ),
+        (
+            "/app/main.mjs",
+            "import { i as load } from './chunks/runtime.mjs';
+             load('constants');",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("constants"),
+        "{:?}",
+        analysis.builtins
+    );
+}
+
+#[test]
 fn follows_type_script_umd_factory_requires() {
     let fs = MemoryFs::new(&[
         (
