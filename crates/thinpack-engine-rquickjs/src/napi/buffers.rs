@@ -38,7 +38,7 @@ const QJS_TYPED_ARRAY_BIG_UINT64: c_int = 8;
 const QJS_TYPED_ARRAY_FLOAT32: c_int = 10;
 const QJS_TYPED_ARRAY_FLOAT64: c_int = 11;
 
-fn napi_typedarray_type(qjs_type: c_int) -> Option<c_int> {
+const fn napi_typedarray_type(qjs_type: c_int) -> Option<c_int> {
     match qjs_type {
         QJS_TYPED_ARRAY_UINT8C => Some(NAPI_UINT8_CLAMPED_ARRAY),
         QJS_TYPED_ARRAY_INT8 => Some(NAPI_INT8_ARRAY),
