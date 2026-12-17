@@ -21,9 +21,9 @@
   const execArgvRaw = ops.op_thinpack_exec_argv?.();
   const execArgv = typeof execArgvRaw === "string" ? fields(execArgvRaw) : [];
   // Node 26.13.1's NODE_OPTIONS policy: libraries such as v8flags iterate this
-  // Set and supports-preserve-symlinks-flag probes it. The runtime does not
-  // interpret NODE_OPTIONS yet, but the surface still matches Node's list.
-  const allowedNodeEnvironmentFlags = new Set((
+  // Set and supports-preserve-symlinks-flag probes it. Build it on first access:
+  // every packed app starts this script, while most never read the flag list.
+  const loadAllowedNodeEnvironmentFlags = () => new Set((
     "--allow-addons --no-allow-addons --experimental-package-map --allow-fs-read --experimental-abortcontroller --experimental-report --experimental-modules --force-context-aware " +
     "--no-force-context-aware --max-semi-space-size --perf-prof-unwinding-info --http-parser --experimental-fetch --experimental-quic --disable-sigusr1 --no-disable-sigusr1 " +
     "--allow-wasi --no-allow-wasi --input-type --jitless --experimental-sqlite --no-experimental-sqlite --allow-inspector --no-allow-inspector " +
@@ -199,6 +199,8 @@
       destroyed: false,
       writableEnded: false,
       write: sink,
+      cork() {},
+      uncork() {},
       // A Writable destination forwards its chunk here. This stays on the same
       // sink as `write`; routing it back through the public method would
       // recurse if stdio were a Writable.
@@ -284,6 +286,7 @@
   memoryUsage.rss = () => ops.op_process_rss();
 
   let exitCode;
+  let sourceMapsEnabled = false;
   let exiting = false;
   // The shared host table, loaded lazily on first named signal lookup so startup
   // avoids parsing signal constants when `process.kill` is unused.
@@ -443,7 +446,6 @@
     argv0,
     execPath: executable,
     execArgv,
-    allowedNodeEnvironmentFlags,
     version: "v26.13.1",
     versions: {
       node: "26.13.1",
@@ -905,6 +907,16 @@
     },
     nextTick,
     emitWarning,
+    get sourceMapsEnabled() {
+      return sourceMapsEnabled;
+    },
+    setSourceMapsEnabled(enabled) {
+      if (typeof enabled !== "boolean") {
+        const { codes } = internalErrors();
+        throw new codes.ERR_INVALID_ARG_TYPE("enabled", "boolean", enabled);
+      }
+      sourceMapsEnabled = enabled;
+    },
     kill: (pid, signal) => {
       try {
         ops.op_process_kill(pid | 0, signalNumber(signal));
@@ -930,6 +942,23 @@
     get: () => exitCode,
     set: (value) => {
       exitCode = value;
+    },
+  });
+  Object.defineProperty(process, "allowedNodeEnvironmentFlags", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      const flags = loadAllowedNodeEnvironmentFlags();
+      process.allowedNodeEnvironmentFlags = flags;
+      return process.allowedNodeEnvironmentFlags;
+    },
+    set(value) {
+      Object.defineProperty(process, "allowedNodeEnvironmentFlags", {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
     },
   });
 

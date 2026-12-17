@@ -4,10 +4,16 @@ use thinpack_engine::Extension;
 use thinpack_ops::op2;
 
 fn write(is_err: bool, bytes: &[u8]) -> io::Result<()> {
-    if is_err {
+    let result = if is_err {
         io::stderr().lock().write_all(bytes)
     } else {
         io::stdout().lock().write_all(bytes)
+    };
+    // A downstream pipeline (`cli | head`) closing stdout is normal; Node exits
+    // quietly instead of reporting a broken pipe as an application error.
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        _ => result,
     }
 }
 

@@ -97,4 +97,43 @@
   Module.enableCompileCache = () => ({ enabled: false, path: undefined });
   Module.flushCompileCache = () => {};
   Module.getCompileCacheDir = () => undefined;
+
+  class SourceMap {
+    constructor(payload = {}) {
+      this.payload = payload;
+    }
+
+    findEntry() {
+      return {};
+    }
+
+    findOrigin() {
+      return {};
+    }
+  }
+
+  let sourceMapsSupport = {
+    enabled: false,
+    nodeModules: false,
+    generatedCode: false,
+  };
+  Module.SourceMap = SourceMap;
+  Module.findSourceMap = () => undefined;
+  Module.findPackageJSON = () => undefined;
+  Module.getSourceMapsSupport = () =>
+    Object.assign(Object.create(null), sourceMapsSupport);
+  Module.setSourceMapsSupport = (enabled, options) => {
+    if (typeof enabled !== "boolean") {
+      throw new codes.ERR_INVALID_ARG_TYPE("enabled", "boolean", enabled);
+    }
+    sourceMapsSupport.enabled = enabled;
+    if (options !== null && typeof options === "object") {
+      if (options.nodeModules !== undefined) {
+        sourceMapsSupport.nodeModules = Boolean(options.nodeModules);
+      }
+      if (options.generatedCode !== undefined) {
+        sourceMapsSupport.generatedCode = Boolean(options.generatedCode);
+      }
+    }
+  };
 })();

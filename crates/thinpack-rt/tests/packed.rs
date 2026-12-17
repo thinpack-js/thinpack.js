@@ -4106,6 +4106,209 @@ console.log('esm hashbang nested require hooks ok');
         capabilities: &["assert"],
         error: None,
     },
+    PackedTest {
+        name: "packed::process-esm-exports",
+        directory: "process-esm-exports",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import process from 'node:process';
+import {
+  cwd,
+  env,
+  hrtime,
+  setSourceMapsEnabled,
+  sourceMapsEnabled,
+} from 'node:process';
+assert.equal(typeof process, 'object');
+assert.equal(cwd(), process.cwd());
+assert.equal(typeof env, 'object');
+assert.equal(typeof hrtime, 'function');
+assert.equal(typeof setSourceMapsEnabled, 'function');
+assert.equal(sourceMapsEnabled, false);
+console.log('process esm exports ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::v8-serializer-surface",
+        directory: "v8-serializer-surface",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const v8 = require('node:v8');
+const headerSerializer = new v8.DefaultSerializer();
+headerSerializer.writeHeader();
+const header = headerSerializer.releaseBuffer();
+assert.equal(header.length, 2);
+assert.deepEqual([...header], [0xff, 0x0f]);
+const serializer = new v8.DefaultSerializer();
+serializer.writeHeader();
+serializer.writeRawBytes(Buffer.alloc(4));
+serializer.writeHeader();
+serializer.writeValue({ hello: 'world', values: [1, 2, 3] });
+const message = serializer.releaseBuffer();
+const size = message.length - 6;
+message.writeUInt32BE(size, 2);
+const deserializer = new v8.DefaultDeserializer(message.subarray(6));
+deserializer.readHeader();
+assert.deepEqual(deserializer.readValue(), {
+  hello: 'world',
+  values: [1, 2, 3],
+});
+const encoded = v8.serialize({ n: 42, values: [1, 2] });
+assert.deepEqual(v8.deserialize(encoded), { n: 42, values: [1, 2] });
+const plain = new v8.Serializer();
+plain.writeValue('abc');
+const plainBytes = plain.releaseBuffer();
+assert.deepEqual(new v8.Deserializer(plainBytes).readValue(), 'abc');
+console.log('v8 serializer ok');
+",
+        )],
+        capabilities: &["assert", "v8"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::module-source-map-surface",
+        directory: "module-source-map-surface",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import {
+  SourceMap,
+  findPackageJSON,
+  findSourceMap,
+  getSourceMapsSupport,
+  setSourceMapsSupport,
+} from 'node:module';
+assert.equal(typeof SourceMap, 'function');
+assert.equal(typeof findSourceMap, 'function');
+assert.equal(findSourceMap('file:///app/main.mjs'), undefined);
+assert.equal(findPackageJSON('node:path'), undefined);
+const map = new SourceMap({ version: 3, sources: [], names: [], mappings: '' });
+assert.deepEqual(map.payload, { version: 3, sources: [], names: [], mappings: '' });
+assert.deepEqual(map.findEntry(1, 1), {});
+const support = getSourceMapsSupport();
+assert.equal(support.enabled, false);
+assert.equal(support.nodeModules, false);
+assert.equal(support.generatedCode, false);
+setSourceMapsSupport(true, { nodeModules: true, generatedCode: true });
+assert.deepEqual({ ...getSourceMapsSupport() }, {
+  enabled: true,
+  nodeModules: true,
+  generatedCode: true,
+});
+assert.throws(() => setSourceMapsSupport(1), { code: 'ERR_INVALID_ARG_TYPE' });
+console.log('module source maps ok');
+",
+        )],
+        capabilities: &["assert", "module"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::buffer-esm-exports",
+        directory: "buffer-esm-exports",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import {
+  Buffer,
+  Blob,
+  File,
+  resolveObjectURL,
+  INSPECT_MAX_BYTES,
+} from 'node:buffer';
+const buffer = Buffer.from('hello');
+assert.equal(buffer.toString(), 'hello');
+assert.equal(typeof Blob, 'function');
+assert.equal(typeof File, 'function');
+assert.equal(typeof resolveObjectURL, 'function');
+assert.equal(INSPECT_MAX_BYTES, 50);
+const file = new File(['abc'], 'test.txt', { type: 'text/plain' });
+assert.equal(file.name, 'test.txt');
+assert.equal(await file.text(), 'abc');
+console.log('buffer esm exports ok');
+",
+        )],
+        capabilities: &["assert", "buffer"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::net-block-list",
+        directory: "net-block-list",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { BlockList } = require('node:net');
+const block = new BlockList();
+block.addSubnet('10.0.0.0', 8, 'ipv4');
+block.addSubnet('fc00::', 7, 'ipv6');
+assert.equal(block.check('10.1.2.3', 'ipv4'), true);
+assert.equal(block.check('11.1.2.3', 'ipv4'), false);
+assert.equal(block.check('fd00::1', 'ipv6'), true);
+assert.equal(block.check('::ffff:10.1.2.3', 'ipv6'), true);
+assert.equal(block.check('10.1.2.3', 'ipv6'), false);
+assert.equal(block.check('bogus', 'ipv4'), false);
+assert.deepEqual(block.rules, [
+  'Subnet: IPv6 fc00::/7',
+  'Subnet: IPv4 10.0.0.0/8',
+]);
+assert.equal(block.size, 2);
+block.removeSubnet('10.0.0.0', 8, 'ipv4');
+assert.equal(block.size, 1);
+const copy = new BlockList();
+assert.equal(copy.fromJSON(block.toJSON()), undefined);
+assert.equal(copy.check('fc00::1', 'ipv6'), true);
+assert.equal(BlockList.isBlockList(block), true);
+assert.equal(BlockList.isBlockList({}), false);
+assert.equal(BlockList.PRIVATE_RANGES.includes('10.0.0.0/8'), true);
+assert.throws(() => block.addSubnet('10.0.0.0', 99, 'ipv4'), { code: 'ERR_OUT_OF_RANGE' });
+assert.throws(() => block.addSubnet('10.0.0.0', 8, 'bad'), { code: 'ERR_INVALID_ARG_VALUE' });
+console.log('net block list ok');
+",
+        )],
+        capabilities: &["assert", "net"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-source-maps-surface",
+        directory: "process-source-maps-surface",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+assert.equal(process.sourceMapsEnabled, false);
+assert.equal(process.setSourceMapsEnabled(true), undefined);
+assert.equal(process.sourceMapsEnabled, true);
+process.setSourceMapsEnabled(false);
+assert.equal(process.sourceMapsEnabled, false);
+assert.throws(() => process.setSourceMapsEnabled(1), { code: 'ERR_INVALID_ARG_TYPE' });
+const descriptor = Object.getOwnPropertyDescriptor(process, 'sourceMapsEnabled');
+assert.equal(typeof descriptor.get, 'function');
+assert.equal(descriptor.enumerable, true);
+assert.equal(typeof process.stdout.cork, 'function');
+assert.equal(process.stdout.cork(), undefined);
+assert.equal(process.stdout.uncork(), undefined);
+assert.equal(typeof process.stderr.uncork, 'function');
+console.log('process source maps ok');
+",
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {
