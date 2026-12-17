@@ -1746,6 +1746,74 @@ const assert = require('node:assert/strict');
         error: None,
     },
     PackedTest {
+        name: "packed::fetch-http2-secure",
+        directory: "fetch-http2-secure",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http2 = require('node:http2');
+const tls = require('node:tls');
+
+// The fixture CA is not in the host trust store, so give fetch's TLS
+// connector the same `ca` the fixture uses.
+const connectTls = tls.connect;
+tls.connect = (options, ...rest) =>
+  connectTls({ ca: fs.readFileSync('/app/ca.pem'), ...options }, ...rest);
+
+(async () => {
+  const server = http2.createSecureServer({
+    key: fs.readFileSync('/app/server.key'),
+    cert: fs.readFileSync('/app/server.pem'),
+  });
+  const sessions = new Set();
+  server.on('session', (session) => {
+    sessions.add(session);
+    session.on('close', () => sessions.delete(session));
+  });
+  server.on('stream', (stream, headers) => {
+    stream.respond({ ':status': 200, 'content-type': 'text/plain' });
+    stream.end(`h2-ok:${headers[':method']}:${headers[':path']}`);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const response = await fetch(`https://127.0.0.1:${server.address().port}/hello`);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'h2-ok:GET:/hello');
+  } finally {
+    for (const session of sessions) session.destroy();
+    server.close();
+  }
+  console.log('fetch http2 secure ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/ca.pem",
+                include_str!("../../../tests/fixtures/tls/ca.pem"),
+            ),
+            (
+                "/app/server.pem",
+                include_str!("../../../tests/fixtures/tls/server.pem"),
+            ),
+            (
+                "/app/server.key",
+                include_str!("../../../tests/fixtures/tls/server.key"),
+            ),
+        ],
+        capabilities: &["assert", "fetch", "fs", "http2", "tls"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::websocket-undici",
         directory: "websocket-undici",
         entry: "/app/main.js",
@@ -2304,15 +2372,21 @@ const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 
 (async () => {
-  const sync = spawnSync('printf sync-shell', [], { shell: true, encoding: 'utf8' });
-  assert.equal(sync.status, 0, sync.stderr);
-  assert.equal(sync.stdout, 'sync-shell');
+  const sync = spawnSync('echo sync-shell', [], { shell: true, encoding: 'utf8' });
+  assert.equal(sync.status, 0, sync.stderr ?? 'shell spawn failed');
+  assert.equal(sync.stdout.trim(), 'sync-shell');
 
-  const custom = spawnSync('printf custom-shell', [], { shell: '/bin/sh', encoding: 'utf8' });
-  assert.equal(custom.status, 0, custom.stderr);
-  assert.equal(custom.stdout, 'custom-shell');
+  const customShell = process.platform === 'win32'
+    ? (process.env.ComSpec ?? 'cmd.exe')
+    : '/bin/sh';
+  const custom = spawnSync('echo custom-shell', [], {
+    shell: customShell,
+    encoding: 'utf8',
+  });
+  assert.equal(custom.status, 0, custom.stderr ?? 'custom shell spawn failed');
+  assert.equal(custom.stdout.trim(), 'custom-shell');
 
-  const child = spawn('printf async-shell', [], { shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn('echo async-shell', [], { shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
   child.stdout.setEncoding('utf8');
@@ -2323,8 +2397,8 @@ const { spawn, spawnSync } = require('node:child_process');
     child.on('error', reject);
     child.on('close', resolve);
   });
-  assert.equal(code, 0, stderr);
-  assert.equal(stdout, 'async-shell');
+  assert.equal(code, 0, stderr || 'async shell failed');
+  assert.equal(stdout.trim(), 'async-shell');
   console.log('child_process shell ok');
 })().catch((error) => {
   console.error(error);
@@ -3457,7 +3531,7 @@ new Promise((resolve, reject) => {
 
   server.listen({ port: 0, host: '127.0.0.1' }, () => {
     try {
-      client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+      client = http2.connect(new URL(`http://127.0.0.1:${server.address().port}`));
       client.on('error', fail);
       const request = client.request({ ':method': 'POST', ':path': '/' });
       const responseChunks = [];

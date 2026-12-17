@@ -15,7 +15,7 @@ enum Stream {
     Inherit,
     Ignore,
     /// A descriptor in this process, moved to the stream's own number in the child.
-    #[cfg(unix)]
+    /// Windows only accepts the three standard handles.
     Descriptor(i32),
 }
 
@@ -49,11 +49,26 @@ impl Stream {
         Ok(Self::Descriptor(fd))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn descriptor(word: &str) -> Result<Self, ChildError> {
+        let fd = word
+            .strip_prefix("fd:")
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|fd| (0..=2).contains(fd))
+            .ok_or_else(|| {
+                ChildError::new(
+                    "ERR_NOT_IMPLEMENTED",
+                    format!("explicit stdio descriptor {word:?} is not supported on Windows"),
+                )
+            })?;
+        Ok(Self::Descriptor(fd))
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn descriptor(_word: &str) -> Result<Self, ChildError> {
         Err(ChildError::new(
             "ERR_NOT_IMPLEMENTED",
-            "explicit stdio descriptors are not supported on Windows",
+            "explicit stdio descriptors are not supported on this platform",
         ))
     }
 
@@ -64,6 +79,15 @@ impl Stream {
             Self::Ignore => ProcessStdio::null(),
             #[cfg(unix)]
             Self::Descriptor(fd) => duplicate_stdio(fd)?,
+            #[cfg(windows)]
+            Self::Descriptor(fd) => duplicate_standard_stream(fd)?,
+            #[cfg(not(any(unix, windows)))]
+            Self::Descriptor(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "explicit stdio descriptors are not supported",
+                ));
+            }
         })
     }
 }
@@ -98,7 +122,7 @@ impl Stdio {
     /// # Errors
     ///
     /// Returns `ERR_INVALID_ARG_VALUE` for an unknown word or a count other than three;
-    /// explicit descriptors are `ERR_NOT_IMPLEMENTED` on Windows.
+    /// on Windows explicit descriptors are limited to the three standard handles.
     pub fn parse(spec: &str) -> Result<Self, ChildError> {
         let mut words = spec.split('\0');
         let stdio = Self {
@@ -249,6 +273,58 @@ fn inherit_fd(command: &mut std::process::Command, fd: Option<InheritedFd>) {
             Ok(())
         });
     }
+}
+
+/// Duplicates one of the parent's standard handles for a stdio slot on Windows.
+///
+/// `stdio` stream objects such as `process.stderr` name fd 2, and callers reuse that
+/// descriptor for another slot (nodemon routes the child's stdout onto stderr).
+#[cfg(windows)]
+fn duplicate_standard_stream(fd: i32) -> std::io::Result<ProcessStdio> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let which = match fd {
+        0 => STD_INPUT_HANDLE,
+        1 => STD_OUTPUT_HANDLE,
+        2 => STD_ERROR_HANDLE,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "only standard streams can be used as explicit stdio descriptors",
+            ));
+        }
+    };
+    // SAFETY: `GetStdHandle` just returns the current process's standard handle.
+    let source: HANDLE = unsafe { GetStdHandle(which) };
+    if source.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let process = unsafe { GetCurrentProcess() };
+    let mut duplicate: HANDLE = std::ptr::null_mut();
+    // SAFETY: both handles belong to the current process, `duplicate` is a valid out
+    // pointer, and the new handle is inheritable for the child's stdio slot.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            process,
+            source,
+            process,
+            &raw mut duplicate,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if duplicated == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: DuplicateHandle returned a fresh owned handle.
+    let handle = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(duplicate) };
+    Ok(ProcessStdio::from(handle))
 }
 
 /// Windows has no descriptor inheritance to set up: a cluster worker's channel is a loopback

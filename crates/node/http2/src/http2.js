@@ -357,6 +357,10 @@
       this.#pump();
     }
 
+    setTimeout() {
+      return this;
+    }
+
     _read() {
       this.#pump();
     }
@@ -459,7 +463,6 @@
         const flags = endStream ? 1 : 0;
         const decoded = decodeHeaders(headers);
         decoded[":status"] = status;
-        this.emit("headers", decoded, flags);
         this.emit("response", decoded, flags);
       } else if (event.type === "data") {
         return this.push(event.value);
@@ -775,10 +778,14 @@
       listener = options;
       options = undefined;
     }
-    if (typeof authority !== "string") {
-      throw new codes.ERR_INVALID_ARG_TYPE("authority", "string", authority);
+    let url;
+    if (typeof authority === "string") {
+      url = new URL(authority);
+    } else if (authority instanceof URL) {
+      url = authority;
+    } else {
+      throw new codes.ERR_INVALID_ARG_TYPE("authority", ["string", "URL"], authority);
     }
-    const url = new URL(authority);
     const secure = url.protocol === "https:";
     if (!secure && url.protocol !== "http:") {
       throw notImplemented("http2.connect with " + url.protocol);

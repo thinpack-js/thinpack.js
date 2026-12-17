@@ -127,6 +127,12 @@ def build(kit, target, *, copy_notices=True):
             options.append(
                 f"-DCMAKE_PROJECT_thinpack_wamr_INCLUDE={(ROOT / 'scripts/link-kit/wamr-asm.cmake').as_posix()}"
             )
+            compiler = os.environ.get("CC") or "x86_64-w64-mingw32-clang"
+            archive = Path(sp.check_output(
+                [compiler, "--print-file-name=libwinpthread.a"], text=True).strip())
+            if not archive.is_absolute() or not archive.is_file():
+                raise ValueError(f"cannot locate LLVM-MinGW static winpthreads archive via {compiler}")
+            options.append(f"-DWAMR_WINPTHREAD_LIBRARY={archive.as_posix()}")
             toolchain = os.environ.get("CMAKE_TOOLCHAIN_FILE")
             if toolchain:
                 options.append(f"-DCMAKE_TOOLCHAIN_FILE={Path(toolchain).as_posix()}")

@@ -80,9 +80,14 @@ if (WIN32)
   set_target_properties(vmlib PROPERTIES PREFIX "")
   # win_clock.c calls NtQueryTimerResolution from ntdll. MinGW's clock_gettime
   # resolves to clock_gettime64 from winpthreads, which the clang driver does
-  # not link implicitly.
+  # not link implicitly. Link the static archive by path: `-lwinpthread`
+  # could select an import library and make the DLL depend on a runtime DLL
+  # that packed applications do not ship.
   if (MINGW)
-    target_link_libraries(vmlib PRIVATE ws2_32 ntdll winpthread)
+    if (NOT WAMR_WINPTHREAD_LIBRARY)
+      message(FATAL_ERROR "WAMR_WINPTHREAD_LIBRARY is required for MinGW builds")
+    endif ()
+    target_link_libraries(vmlib PRIVATE ws2_32 ntdll "${WAMR_WINPTHREAD_LIBRARY}")
   else ()
     target_link_libraries(vmlib PRIVATE ws2_32 ntdll)
   endif ()

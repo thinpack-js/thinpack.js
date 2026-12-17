@@ -193,6 +193,9 @@ def accept(distribution, work, readobj, seed_size=None):
     source_kit = distribution / "link-kit"
     if (distribution / "thinpack-rt.exe").exists():
         raise ValueError("release distribution unexpectedly ships a sibling runtime")
+    # The DLL is loaded with LoadLibraryExW in a clean environment, so it may
+    # only depend on Windows system DLLs (not a winpthread/libgcc runtime DLL).
+    check_pe(readobj, source_kit / "lib/iwasm.dll", system)
     manifest = json.loads((source_kit / "kit.json").read_text(encoding="utf-8"))
     expected = (2, "x86_64-pc-windows-gnullvm", "gnu-pe-ucrt", "quickjs", "lld")
     if tuple(manifest[key] for key in ("format", "target", "abi", "backend", "linker")) != expected:

@@ -430,6 +430,14 @@ fn load_runtime() -> Result<Runtime, String> {
     ))
 }
 
+fn describe_load_error(error: &libloading::Error) -> String {
+    use std::error::Error as _;
+
+    error
+        .source()
+        .map_or_else(|| error.to_string(), |source| format!("{error}: {source}"))
+}
+
 fn load_candidate(candidate: &Candidate) -> Result<Runtime, String> {
     let library = match &candidate.location {
         CandidateLocation::Path(path) => {
@@ -437,8 +445,9 @@ fn load_candidate(candidate: &Candidate) -> Result<Runtime, String> {
             // library is selected by the embedder via `THINPACK_WAMR_LIB`,
             // an embedded payload, or standard runtime search locations, and
             // stays loaded for the process lifetime.
-            unsafe { Library::new(path.as_os_str()) }
-                .map_err(|error| format!("failed to open library: {error}"))?
+            unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
+                format!("failed to open library: {}", describe_load_error(&error))
+            })?
         }
         CandidateLocation::Embedded(bytes) => {
             let path = materialize_embedded_library(bytes)
@@ -446,8 +455,12 @@ fn load_candidate(candidate: &Candidate) -> Result<Runtime, String> {
             // SAFETY: the path is a freshly written content-addressed copy of
             // the embedded library bytes, and the library stays loaded for the
             // process lifetime.
-            unsafe { Library::new(path.as_os_str()) }
-                .map_err(|error| format!("failed to open embedded library: {error}"))?
+            unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
+                format!(
+                    "failed to open embedded library: {}",
+                    describe_load_error(&error)
+                )
+            })?
         }
     };
     let api = WamrApi::resolve(&library)?;
