@@ -20,7 +20,8 @@ implementations that account for them.
   library, WebAssembly operations throw a runtime-unavailable error; the `WebAssembly`
   object and standalone `Memory`/`Global`/`Table` still exist. Upstream WAMR wasm-c-api
   limits remain:
-  host-side memory/table grow is unsupported, imported memories/tables are rejected,
+  host-side memory grow remains unsupported (host table grow uses the bundled
+  patched WAMR library), imported memories/tables are rejected,
   imported globals are snapshotted, `v128`/`funcref` call/global marshalling is absent,
   compile errors are generic, and no trap stack frames are attached
   (`crates/thinpack-wasm/README.md`).
