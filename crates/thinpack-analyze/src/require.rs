@@ -27,6 +27,50 @@ pub(crate) fn bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
     bindings
 }
 
+/// Bindings created by the `import-lazy` factory around the runtime `require`,
+/// such as `const importLazy = require('import-lazy')(require)`. Calling such a
+/// binding with a literal specifier is a deferred `require` of that module.
+pub(crate) fn lazy_require_bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
+    semantic
+        .scoping()
+        .symbol_ids()
+        .filter(|&symbol| {
+            initializer(symbol, semantic)
+                .is_some_and(|init| is_lazy_require_factory(init, semantic))
+        })
+        .collect()
+}
+
+fn is_lazy_require_factory(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
+        return false;
+    };
+    let Expression::CallExpression(factory) = call.callee.without_parentheses() else {
+        return false;
+    };
+    let Expression::Identifier(require_identifier) = factory.callee.without_parentheses() else {
+        return false;
+    };
+    if !is_runtime_require_reference(require_identifier, semantic) {
+        return false;
+    }
+    let Some(Expression::StringLiteral(specifier)) = factory
+        .arguments
+        .first()
+        .and_then(Argument::as_expression)
+        .map(Expression::without_parentheses)
+    else {
+        return false;
+    };
+    if specifier.value.as_str() != Some("import-lazy") {
+        return false;
+    }
+    call.arguments
+        .first()
+        .and_then(Argument::as_expression)
+        .is_some_and(|argument| is_runtime_require(argument, semantic))
+}
+
 /// Function parameters that a TypeScript UMD wrapper receives through
 /// `factory(require, exports)`.
 ///

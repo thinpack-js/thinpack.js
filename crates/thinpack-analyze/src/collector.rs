@@ -80,6 +80,10 @@ fn needs_specifier_collection(
     module_loads || asset_calls || module_paths || CAPABILITY_GLOBAL_MATCHER.is_match(source)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "collector setup assembles all lexical analysis tables in one place"
+)]
 pub(crate) fn collect_specifiers_isolated(
     (program, detected): ModuleSyntax<'_>,
     path: &Path,
@@ -128,15 +132,21 @@ pub(crate) fn collect_specifiers_isolated(
         .values()
         .map(|late_import| late_import.span)
         .collect();
-    let require_bindings = if full_nodes && module_loads {
+    let full_loads = full_nodes && module_loads;
+    let require_bindings = if full_loads {
         require::bindings(&semantic)
     } else {
         FxHashSet::default()
     };
-    let parameter_specifiers = if full_nodes && module_loads {
+    let parameter_specifiers = if full_loads {
         require::parameter_specifiers(&semantic)
     } else {
         FxHashMap::default()
+    };
+    let lazy_require_bindings = if full_loads {
+        require::lazy_require_bindings(&semantic)
+    } else {
+        FxHashSet::default()
     };
     let mut collector = SpecifierCollector {
         path,
@@ -148,6 +158,7 @@ pub(crate) fn collect_specifiers_isolated(
         catch_depth: 0,
         semantic: &semantic,
         require_bindings,
+        lazy_require_bindings,
         named_imports: None,
         late_import_bindings,
         late_import_factories,
@@ -259,7 +270,11 @@ impl<'a> VisitJs<'a> for StaticSpecifiers<'_> {
 }
 
 fn needs_full_nodes(program: &Program<'_>, escaped: bool, asset_calls: bool) -> bool {
-    if escaped || asset_calls || FULL_NODES_MATCHER.is_match(program.source_text) {
+    if escaped
+        || asset_calls
+        || FULL_NODES_MATCHER.is_match(program.source_text)
+        || program.source_text.contains("import-lazy")
+    {
         return true;
     }
     let mut check = NodeRequirements::default();
@@ -437,6 +452,8 @@ struct SpecifierCollector<'a, 's> {
     catch_depth: usize,
     semantic: &'s Semantic<'a>,
     require_bindings: FxHashSet<SymbolId>,
+    /// Bindings created by `require('import-lazy')(require)`.
+    lazy_require_bindings: FxHashSet<SymbolId>,
     named_imports: Option<FxHashMap<SymbolId, (&'a str, &'a str)>>,
     late_import_bindings: FxHashMap<SymbolId, require::LateImport>,
     /// The constructor expressions that belong to a stable late-import binding.
@@ -705,6 +722,35 @@ impl<'a> SpecifierCollector<'a, '_> {
                 "add computed local files with `--include <path>` (relative to the project root)",
                 true,
                 true,
+            );
+        }
+    }
+
+    fn lazy_require_call(&mut self, call: &CallExpression<'_>) {
+        let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
+            return;
+        };
+        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+            return;
+        };
+        if !self.lazy_require_bindings.contains(&symbol) {
+            return;
+        }
+        let expression = call.arguments.first().and_then(Argument::as_expression);
+        let complete = expression.is_some_and(|argument| {
+            require::specifiers(argument, self.semantic, |specifier| {
+                self.add(specifier, false, self.try_depth > 0, false);
+            })
+        });
+        if !complete {
+            self.warn_unanalyzed_load(
+                &format!(
+                    "{}: `import-lazy(...)` with a non-literal argument cannot be analyzed",
+                    self.path.display()
+                ),
+                "Add required built-ins with `--with <module>`, and computed local files with `--include <path>` (relative to the project root)",
+                true,
+                false,
             );
         }
     }
@@ -1818,6 +1864,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             ModuleLoads::Full => {
                 self.dynamic_function(call.span, &call.callee, &call.arguments);
                 self.late_import_call(call);
+                self.lazy_require_call(call);
                 self.require_call(call);
                 self.record_factory_relative_path(call);
             }

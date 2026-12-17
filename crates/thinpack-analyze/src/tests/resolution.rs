@@ -1101,6 +1101,43 @@ fn follows_type_script_umd_factory_requires() {
 }
 
 #[test]
+fn follows_import_lazy_factory_requires() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const importLazy = require('import-lazy')(require);\n\
+             const load = importLazy('configstore');\n\
+             module.exports = load;\n",
+        ),
+        (
+            "/app/node_modules/import-lazy/index.js",
+            "module.exports = (fn) => (id) => () => fn(id);\n",
+        ),
+        (
+            "/app/node_modules/configstore/index.js",
+            "module.exports = require('./dep.js');\n",
+        ),
+        (
+            "/app/node_modules/configstore/dep.js",
+            "module.exports = 1;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    for path in [
+        "/app/node_modules/import-lazy/index.js",
+        "/app/node_modules/configstore/index.js",
+        "/app/node_modules/configstore/dep.js",
+    ] {
+        let path = PathBuf::from(path);
+        assert!(
+            analysis.files.contains(&path),
+            "missing {path:?}: {analysis:?}"
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
 fn a_umd_factory_require_parameter_must_receive_the_real_require() {
     let fs = MemoryFs::new(&[
         (
