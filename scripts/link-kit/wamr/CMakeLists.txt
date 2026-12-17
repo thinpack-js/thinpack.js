@@ -58,7 +58,6 @@ add_library(vmlib SHARED ${WAMR_RUNTIME_LIB_SOURCE})
 if (WIN32)
   target_compile_definitions(vmlib PRIVATE
     "WASM_API_EXTERN=__declspec(dllexport)"
-    "WASM_RUNTIME_API_EXTERN=__declspec(dllexport)"
     COMPILING_WASM_RUNTIME_API
   )
 else ()
@@ -89,6 +88,10 @@ if (WIN32)
       message(FATAL_ERROR "WAMR_WINPTHREAD_LIBRARY is required for MinGW builds")
     endif ()
     target_link_libraries(vmlib PRIVATE ws2_32 ntdll "${WAMR_WINPTHREAD_LIBRARY}")
+    # wasm_export.h's WASM_RUNTIME_API_EXTERN falls back to ELF visibility
+    # attributes under MinGW rather than dllexport, so export the remaining
+    # runtime API symbols from the PE DLL explicitly.
+    target_link_options(vmlib PRIVATE -Wl,--export-all-symbols)
   else ()
     target_link_libraries(vmlib PRIVATE ws2_32 ntdll)
   endif ()

@@ -1,8 +1,12 @@
 (() => {
+  if (process.platform === "win32") console.error("DBG primary module start");
   const { EventEmitter } = require("node:events");
+  if (process.platform === "win32") console.error("DBG primary events loaded");
   const { codes, opErrorParts, UVException } = require("node:thinpack/internal/errors");
   const Worker = require("node:thinpack/internal/cluster/worker");
+  if (process.platform === "win32") console.error("DBG primary worker loaded");
   const WorkerProcess = require("node:thinpack/internal/cluster/worker_process");
+  if (process.platform === "win32") console.error("DBG primary requires done");
 
   const SCHED_NONE = 1;
   const SCHED_RR = 2;

@@ -2493,8 +2493,11 @@ const { fork, spawnSync } = require('node:child_process');
         files: &[(
             "/app/main.cjs",
             r"
+console.error('DBG app top', process.pid);
 const assert = require('node:assert/strict');
+console.error('DBG app assert loaded');
 const cluster = require('node:cluster');
+console.error('DBG app cluster loaded');
 
 console.error('DBG cluster app', process.pid, 'unique=', process.env.NODE_UNIQUE_ID, 'primary=', cluster.isPrimary);
 assert.equal(process.argv[1], '/app/main.cjs');
