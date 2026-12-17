@@ -24,10 +24,12 @@ use libloading::Library;
 use rquickjs::{Ctx, Exception, Value, qjs};
 
 mod async_work;
+mod buffers;
 mod env;
 mod errors;
 mod functions;
 mod objects;
+mod threadsafe;
 mod values;
 mod wrap;
 
@@ -252,7 +254,7 @@ mod tests {
         CallbackInfo, HandleSlot, NAPI_AUTO_LENGTH, NAPI_INVALID_ARG, NAPI_OK, NapiEnv,
     };
     use super::functions::{napi_create_function, napi_get_cb_info};
-    use super::objects::napi_set_named_property;
+    use super::objects::{napi_create_object, napi_set_named_property};
     use super::values::{
         napi_create_int32, napi_create_string_utf8, napi_get_global, napi_get_value_int32,
         napi_get_value_string_latin1, napi_get_value_string_utf8,
@@ -399,7 +401,6 @@ mod tests {
     #[test]
     fn remove_wrap_detaches_without_calling_finalizer_and_failed_wrap_does_not_leak() {
         use super::env::NAPI_GENERIC_FAILURE;
-        use super::objects::napi_create_object;
         use super::wrap::{napi_remove_wrap, napi_unwrap, napi_wrap};
 
         let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
@@ -546,6 +547,266 @@ mod tests {
             assert_eq!(latin1_buf, [0x5a_i8; 4]);
 
             state.clear();
+        });
+    }
+
+    #[test]
+    fn buffers_and_typed_arrays_roundtrip() {
+        use super::buffers::{
+            napi_create_buffer_copy, napi_get_buffer_info, napi_get_typedarray_info,
+        };
+        use super::env::{NAPI_INVALID_ARG, NAPI_OK};
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state.create_env(&ctx).expect("Node-API environment");
+
+            let source = [1_u8, 2, 3, 4];
+            let mut copied_data = ptr::null_mut();
+            let mut buffer = ptr::null_mut();
+            assert_eq!(
+                napi_create_buffer_copy(
+                    env,
+                    source.len(),
+                    source.as_ptr().cast(),
+                    &raw mut copied_data,
+                    &raw mut buffer,
+                ),
+                NAPI_OK
+            );
+            assert!(!copied_data.is_null());
+            let mut data = ptr::null_mut();
+            let mut length = 0_usize;
+            assert_eq!(
+                napi_get_buffer_info(env, buffer, &raw mut data, &raw mut length),
+                NAPI_OK
+            );
+            assert_eq!(data, copied_data);
+            assert_eq!(length, source.len());
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) },
+                source
+            );
+
+            let subarray: rquickjs::Value<'_> = ctx
+                .eval("globalThis.__ta = new Uint16Array([10, 20, 30, 40]); __ta.subarray(1, 3)")
+                .expect("subarray eval");
+            let typedarray = unsafe { (*env).make_handle_dup(subarray.as_raw()) };
+            let mut ty = -1_i32;
+            let mut ta_length = 0_usize;
+            let mut ta_data = ptr::null_mut();
+            let mut arraybuffer = ptr::null_mut();
+            let mut byte_offset = 0_usize;
+            assert_eq!(
+                napi_get_typedarray_info(
+                    env,
+                    typedarray,
+                    &raw mut ty,
+                    &raw mut ta_length,
+                    &raw mut ta_data,
+                    &raw mut arraybuffer,
+                    &raw mut byte_offset,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(ty, 4); // napi_uint16_array
+            assert_eq!(ta_length, 2);
+            assert_eq!(byte_offset, 2);
+            assert!(!arraybuffer.is_null());
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(ta_data.cast::<u16>(), 2) },
+                [20, 30]
+            );
+
+            let wrong_type: rquickjs::Value<'_> = ctx.eval("({})").expect("object eval");
+            let wrong_handle = unsafe { (*env).make_handle_dup(wrong_type.as_raw()) };
+            assert_eq!(
+                napi_get_typedarray_info(
+                    env,
+                    wrong_handle,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                NAPI_INVALID_ARG
+            );
+            assert_eq!(
+                napi_get_buffer_info(env, wrong_handle, &raw mut data, &raw mut length),
+                NAPI_INVALID_ARG
+            );
+            state.clear();
+        });
+    }
+
+    #[test]
+    fn strings_scripts_and_handle_scopes_roundtrip() {
+        use super::buffers::{napi_create_string_utf16, napi_run_script};
+        use super::env::{
+            NAPI_AUTO_LENGTH, NAPI_OK, napi_close_handle_scope, napi_open_handle_scope,
+        };
+        use super::values::{
+            napi_create_string_utf8, napi_get_value_int32, napi_get_value_string_utf8,
+        };
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state.create_env(&ctx).expect("Node-API environment");
+
+            let units = [0x0048_u16, 0x00E9, 0xD83D, 0xDE00, 0];
+            let mut utf16 = ptr::null_mut();
+            assert_eq!(
+                napi_create_string_utf16(env, units.as_ptr(), NAPI_AUTO_LENGTH, &raw mut utf16),
+                NAPI_OK
+            );
+            let mut utf8 = [0_i8; 16];
+            let mut utf8_len = 0_usize;
+            assert_eq!(
+                napi_get_value_string_utf8(
+                    env,
+                    utf16,
+                    utf8.as_mut_ptr(),
+                    utf8.len(),
+                    &raw mut utf8_len
+                ),
+                NAPI_OK
+            );
+            let bytes = utf8[..utf8_len]
+                .iter()
+                .map(|byte| byte.cast_unsigned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                std::str::from_utf8(&bytes).expect("utf8"),
+                "H\u{e9}\u{1f600}"
+            );
+
+            let mut script_source = ptr::null_mut();
+            assert_eq!(
+                napi_create_string_utf8(
+                    env,
+                    c"6 * 7".as_ptr(),
+                    NAPI_AUTO_LENGTH,
+                    &raw mut script_source
+                ),
+                NAPI_OK
+            );
+            let mut script_result = ptr::null_mut();
+            assert_eq!(
+                napi_run_script(env, script_source, &raw mut script_result),
+                NAPI_OK
+            );
+            let mut script_value = 0_i32;
+            assert_eq!(
+                napi_get_value_int32(env, script_result, &raw mut script_value),
+                NAPI_OK
+            );
+            assert_eq!(script_value, 42);
+
+            let mut scope = ptr::null_mut();
+            assert_eq!(napi_open_handle_scope(env, &raw mut scope), NAPI_OK);
+            assert_eq!(napi_close_handle_scope(env, scope), NAPI_OK);
+            state.clear();
+        });
+    }
+
+    #[test]
+    fn external_buffers_and_threadsafe_functions_finalize() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::buffers::napi_create_external_buffer;
+        use super::env::{NAPI_OK, NapiEnv};
+        use super::threadsafe::{
+            napi_call_threadsafe_function, napi_create_threadsafe_function,
+            napi_release_threadsafe_function, napi_unref_threadsafe_function,
+        };
+
+        unsafe extern "C" fn finalize_external(
+            _env: *mut NapiEnv,
+            _data: *mut c_void,
+            hint: *mut c_void,
+        ) {
+            let counter = unsafe { &*hint.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        unsafe extern "C" fn tsfn_call(
+            _env: *mut NapiEnv,
+            _callback: *mut HandleSlot,
+            context: *mut c_void,
+            data: *mut c_void,
+        ) {
+            let calls = unsafe { &*context.cast::<AtomicUsize>() };
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(data, 0x1234_usize as *mut c_void);
+        }
+
+        unsafe extern "C" fn tsfn_finalize(
+            _env: *mut NapiEnv,
+            data: *mut c_void,
+            _hint: *mut c_void,
+        ) {
+            let finalized = unsafe { &*data.cast::<AtomicUsize>() };
+            finalized.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state.create_env(&ctx).expect("Node-API environment");
+
+            let external_finalized = AtomicUsize::new(0);
+            let mut external_data = vec![5_u8, 6, 7];
+            let mut external = ptr::null_mut();
+            assert_eq!(
+                napi_create_external_buffer(
+                    env,
+                    external_data.len(),
+                    external_data.as_mut_ptr().cast(),
+                    Some(finalize_external),
+                    (&raw const external_finalized).cast_mut().cast(),
+                    &raw mut external,
+                ),
+                NAPI_OK
+            );
+
+            let tsfn_calls = AtomicUsize::new(0);
+            let tsfn_finalized = AtomicUsize::new(0);
+            let mut tsfn = ptr::null_mut();
+            assert_eq!(
+                napi_create_threadsafe_function(
+                    env,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    1,
+                    (&raw const tsfn_finalized).cast_mut().cast(),
+                    Some(tsfn_finalize),
+                    (&raw const tsfn_calls).cast_mut().cast(),
+                    Some(tsfn_call),
+                    &raw mut tsfn,
+                ),
+                NAPI_OK
+            );
+            assert!(!tsfn.is_null());
+            assert_eq!(
+                napi_call_threadsafe_function(tsfn, 0x1234_usize as *mut c_void, 0),
+                NAPI_OK
+            );
+            assert_eq!(tsfn_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(napi_unref_threadsafe_function(env, tsfn), NAPI_OK);
+            assert_eq!(napi_release_threadsafe_function(tsfn, 0), NAPI_OK);
+            assert_eq!(tsfn_finalized.load(Ordering::Relaxed), 1);
+
+            state.clear();
+            assert_eq!(external_finalized.load(Ordering::Relaxed), 1);
+            let _ = external;
         });
     }
 

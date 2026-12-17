@@ -164,3 +164,20 @@ pub(crate) extern "C" fn napi_delete_async_work(env: *mut NapiEnv, work: *mut As
         Ok(())
     })
 }
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_cancel_async_work(env: *mut NapiEnv, work: *mut AsyncWork) -> i32 {
+    napi_call(env, |env| {
+        if work.is_null() {
+            return Err(NAPI_INVALID_ARG);
+        }
+        // Queued work executes before `napi_queue_async_work` returns, so
+        // cancellation only needs to validate the live work handle.
+        env.state
+            .borrow()
+            .async_works
+            .get(&(work as usize))
+            .ok_or(NAPI_INVALID_ARG)?;
+        Ok(())
+    })
+}

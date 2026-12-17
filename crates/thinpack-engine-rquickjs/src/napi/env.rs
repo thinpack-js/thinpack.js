@@ -1,11 +1,14 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::marker::PhantomData;
+use std::rc::Weak;
 
 use rquickjs::qjs;
 use rustc_hash::FxHashMap;
 
+use super::buffers::ExternalBufferState;
 use super::functions::release_env_functions;
+use super::threadsafe::ThreadsafeFunction;
 
 pub(super) const NAPI_OK: i32 = 0;
 pub(super) const NAPI_INVALID_ARG: i32 = 1;
@@ -105,6 +108,12 @@ pub(super) struct EnvState {
     pub(super) async_works: FxHashMap<usize, Box<AsyncWork>>,
     pub(super) cleanup_hooks: Vec<(NapiCleanupHook, *mut c_void)>,
     pub(super) function_ids: Vec<u32>,
+    pub(super) threadsafe_functions: FxHashMap<usize, Box<ThreadsafeFunction>>,
+    pub(super) external_buffers: Vec<Weak<RefCell<ExternalBufferState>>>,
+}
+
+pub(crate) struct NapiHandleScope {
+    env: *mut NapiEnv,
 }
 
 pub(crate) struct NapiEnv {
@@ -270,6 +279,17 @@ impl NapiEnv {
             }
         }
         self.state.borrow_mut().async_works.clear();
+        let threadsafe_functions =
+            std::mem::take(&mut self.state.borrow_mut().threadsafe_functions);
+        for (_, tsfn) in threadsafe_functions {
+            tsfn.destroy(self);
+        }
+        let external_buffers = std::mem::take(&mut self.state.borrow_mut().external_buffers);
+        for buffer in external_buffers {
+            if let Some(buffer) = buffer.upgrade() {
+                buffer.borrow_mut().finalize();
+            }
+        }
         let handles = std::mem::take(&mut self.state.borrow_mut().handles);
         for handle in handles {
             let value = unsafe { (*handle).value };
@@ -454,4 +474,35 @@ pub(super) fn require_string(handle: *mut HandleSlot) -> Result<qjs::JSValue, i3
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn napi_get_version(env: *mut NapiEnv, result: *mut u32) -> i32 {
     napi_call(env, |_| write_out(result, 8))
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_open_handle_scope(
+    env: *mut NapiEnv,
+    result: *mut *mut NapiHandleScope,
+) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        env.push_scope();
+        let scope = Box::into_raw(Box::new(NapiHandleScope { env: env.ptr() }));
+        write_out(result, scope)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_close_handle_scope(
+    env: *mut NapiEnv,
+    scope: *mut NapiHandleScope,
+) -> i32 {
+    napi_call(env, |env| {
+        if scope.is_null() {
+            return Err(NAPI_INVALID_ARG);
+        }
+        let scope = unsafe { Box::from_raw(scope) };
+        if scope.env != env.ptr() {
+            return Err(NAPI_INVALID_ARG);
+        }
+        env.pop_scope();
+        Ok(())
+    })
 }
