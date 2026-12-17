@@ -1395,3 +1395,109 @@ fn imported_path_helper_and_require_resolve_respect_dual_exports_and_custom_cond
         "/app/node_modules/dual-helper/esm-assets/template.html"
     )));
 }
+
+#[test]
+fn records_a_static_directory_passed_to_a_helper() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const path = require('node:path');\nconst help = require('./helper.cjs');\nhelp({ dir: path.join(__dirname, 'help'), ext: '.txt' });\n",
+        ),
+        ("/app/helper.cjs", "module.exports = () => 1;\n"),
+        ("/app/help/help.txt", "help text\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let filter = &analysis.static_dirs[Path::new("/app/help")];
+    assert!(filter.is_enumerated());
+    assert!(analysis.data_files.is_empty());
+}
+
+#[test]
+fn records_a_static_file_passed_to_a_helper() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const path = require('node:path');\nrequire('./helper.cjs')(path.join(__dirname, 'config.json'));\n",
+        ),
+        ("/app/helper.cjs", "module.exports = () => 1;\n"),
+        ("/app/config.json", "{}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new("/app/config.json")),
+        "{:?}",
+        analysis.data_files
+    );
+}
+
+#[test]
+fn static_argument_paths_stay_inside_the_package_root() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const path = require('node:path');\nrequire('./helper.cjs')(path.join(__dirname, '..', 'outside'));\n",
+        ),
+        ("/app/helper.cjs", "module.exports = () => 1;\n"),
+        ("/outside/file.txt", "outside\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+
+    let dependency = MemoryFs::new(&[
+        ("/app/main.cjs", "require('widget');\n"),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","main":"lib/index.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/widget/lib/index.cjs",
+            "const path = require('node:path');\nmodule.exports = require('./helper.cjs')({ dir: path.join(__dirname, '../help') });\n",
+        ),
+        (
+            "/app/node_modules/widget/lib/helper.cjs",
+            "module.exports = () => 1;\n",
+        ),
+        ("/app/node_modules/widget/help/help.txt", "help\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &dependency).unwrap();
+    assert!(
+        analysis
+            .static_dirs
+            .contains_key(Path::new("/app/node_modules/widget/help")),
+        "{:?}",
+        analysis.static_dirs
+    );
+}
+
+#[test]
+fn file_url_to_path_assets_include_package_configs() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/pkg/package.json",
+            r#"{"name":"pkg","type":"module"}"#,
+        ),
+        (
+            "/app/node_modules/pkg/lib/options.js",
+            "import { fileURLToPath } from 'node:url';\nconst config = fileURLToPath(new URL('../eslintrc.json', import.meta.url));\nexport default { config };\n",
+        ),
+        ("/app/node_modules/pkg/eslintrc.json", "{}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/node_modules/pkg/lib/options.js"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/pkg/eslintrc.json")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        !analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/pkg/lib/options.js"))
+    );
+}

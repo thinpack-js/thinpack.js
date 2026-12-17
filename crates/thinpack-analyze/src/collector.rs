@@ -12,8 +12,8 @@ use oxc_ast::ast::{
     Argument, AssignmentExpression, BindingPattern, CallExpression, ConditionalExpression,
     ExportAllDeclaration, ExportFromDeclaration, Expression, FormalParameters, IdentifierReference,
     IfStatement, ImportDeclaration, ImportExpression, ImportMeta, LogicalExpression, NewExpression,
-    ObjectProperty, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
-    VariableDeclarator,
+    ObjectProperty, ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression,
+    StringLiteral, TryStatement, VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -71,6 +71,15 @@ pub(crate) struct CollectContext<'a> {
     pub(crate) modules: &'a ModuleCache,
 }
 
+fn needs_specifier_collection(
+    module_loads: bool,
+    asset_calls: bool,
+    module_paths: bool,
+    source: &str,
+) -> bool {
+    module_loads || asset_calls || module_paths || CAPABILITY_GLOBAL_MATCHER.is_match(source)
+}
+
 pub(crate) fn collect_specifiers_isolated(
     (program, detected): ModuleSyntax<'_>,
     path: &Path,
@@ -89,8 +98,9 @@ pub(crate) fn collect_specifiers_isolated(
     let escaped = source.contains('\\');
     let module_loads = escaped || MODULE_LOAD_MATCHER.is_match(source);
     let asset_calls = escaped || ASSET_CALL_MATCHER.is_match(source);
+    let module_paths = escaped || source.contains("__dirname") || source.contains("import.meta");
 
-    if !module_loads && !asset_calls && !CAPABILITY_GLOBAL_MATCHER.is_match(source) {
+    if !needs_specifier_collection(module_loads, asset_calls, module_paths, source) {
         return StaticSpecifiers::collect(
             &program,
             detected,
@@ -100,7 +110,7 @@ pub(crate) fn collect_specifiers_isolated(
         );
     }
 
-    let full_nodes = needs_full_nodes(&program, escaped, asset_calls);
+    let full_nodes = needs_full_nodes(&program, escaped, asset_calls || module_paths);
     let builder = SemanticBuilder::new();
     let builder = if full_nodes {
         builder.with_build_nodes(true)
@@ -151,6 +161,7 @@ pub(crate) fn collect_specifiers_isolated(
             (true, true) => ModuleLoads::Full,
         },
         asset_calls,
+        module_paths,
         worker_threads: false,
         worker_candidates: FxHashMap::default(),
         parameter_specifiers,
@@ -263,6 +274,39 @@ fn literal_module_argument<'a, 'e>(argument: &'e Argument<'a>) -> Option<&'e Str
     }
 }
 
+/// `require("wrapper")("../lib/cli.js", ...)` calls a factory with a relative
+/// module path. CLI wrappers such as `standard` pass their real entry to a
+/// version guard this way, so the wrapper cannot see the imported file itself.
+fn factory_relative_argument<'a>(call: &'a CallExpression<'a>) -> Option<&'a StringLiteral<'a>> {
+    let Expression::CallExpression(require_call) = call.callee.without_parentheses() else {
+        return None;
+    };
+    let Expression::Identifier(identifier) = require_call.callee.without_parentheses() else {
+        return None;
+    };
+    if identifier.name != "require" {
+        return None;
+    }
+    let module_argument = require_call
+        .arguments
+        .first()?
+        .as_expression()?
+        .without_parentheses();
+    if !matches!(module_argument, Expression::StringLiteral(_)) {
+        return None;
+    }
+    let Expression::StringLiteral(literal) = call
+        .arguments
+        .first()?
+        .as_expression()?
+        .without_parentheses()
+    else {
+        return None;
+    };
+    let specifier = literal.value.as_str()?;
+    (specifier.starts_with("./") || specifier.starts_with("../")).then_some(literal)
+}
+
 #[derive(Default)]
 struct NodeRequirements {
     full_nodes: bool,
@@ -276,6 +320,10 @@ impl<'a> VisitJs<'a> for NodeRequirements {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if factory_relative_argument(call).is_some() {
+            self.full_nodes = true;
+            return;
+        }
         let callee = call.callee.without_parentheses();
         let name = match callee {
             Expression::Identifier(identifier) => identifier.name.as_str(),
@@ -401,6 +449,9 @@ struct SpecifierCollector<'a, 's> {
     importer_url_stable: Cell<Option<bool>>,
     module_loads: ModuleLoads,
     asset_calls: bool,
+    /// Whether the source names `__dirname` or `import.meta`, so call arguments
+    /// can carry a package-relative path used by an imported helper.
+    module_paths: bool,
     /// Whether this module loads `worker_threads`; a computed `__dirname` path to
     /// an existing JavaScript file may then be the worker it starts.
     worker_threads: bool,
@@ -759,6 +810,37 @@ impl<'a> SpecifierCollector<'a, '_> {
                     }),
             );
         }
+    }
+
+    fn record_factory_relative_path(&mut self, call: &CallExpression<'_>) {
+        let Some(literal) = factory_relative_argument(call) else {
+            return;
+        };
+        let Expression::CallExpression(require_call) = call.callee.without_parentheses() else {
+            return;
+        };
+        let Expression::Identifier(identifier) = require_call.callee.without_parentheses() else {
+            return;
+        };
+        if !self.is_require_binding(identifier) {
+            return;
+        }
+        let Some(specifier) = literal.value.as_str() else {
+            return;
+        };
+        let Some(root) = self.package_fallback_root() else {
+            return;
+        };
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let path = thinpack_resolve::normalize(&base.join(specifier));
+        if path == root
+            || !path.starts_with(&root)
+            || !self.resolver.is_file(&path)
+            || !thinpack_resolve::is_javascript(&path)
+        {
+            return;
+        }
+        self.add(path_specifier(&path), true, self.try_depth > 0, false);
     }
 
     fn record_manifest_binding(&mut self, call: &CallExpression<'_>, specifiers: &[String]) {
@@ -1355,6 +1437,162 @@ impl<'a> SpecifierCollector<'a, '_> {
         true
     }
 
+    /// Follow a static package-relative path handed to another function, often
+    /// inside an options object. `help-me` receives `{ dir: path.join(__dirname,
+    /// 'help') }` from pino-pretty and reads that directory through its own `fs`
+    /// call, so the analyzer cannot see the asset otherwise. Only paths strictly
+    /// below the module's directory (or, inside a dependency package, below that
+    /// package root) are considered.
+    fn static_argument_assets(&mut self, call: &CallExpression<'_>) {
+        if let Some(member) = call.callee.as_member_expression()
+            && matches!(
+                member
+                    .static_property_name()
+                    .and_then(oxc_str::JSStr::as_str),
+                Some("readdir" | "readdirSync" | "readFile" | "readFileSync" | "createReadStream")
+            )
+        {
+            // Only a proven `fs` binding owns these calls; an unrelated object's
+            // method with the same name is not evidence about the payload.
+            return;
+        }
+        let base = self
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf();
+        let root = self.package_fallback_root().unwrap_or_else(|| base.clone());
+        for argument in &call.arguments {
+            if let Some(expression) = argument.as_expression() {
+                self.record_static_argument_path(expression, &base, &root, 0);
+            }
+        }
+    }
+
+    fn record_static_argument_path(
+        &mut self,
+        expression: &Expression<'_>,
+        base: &Path,
+        root: &Path,
+        depth: u8,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        let expression = expression.without_parentheses();
+        match expression {
+            Expression::ObjectExpression(object) => {
+                for property in &object.properties {
+                    if let ObjectPropertyKind::ObjectProperty(property) = property
+                        && !property.key.is_computed()
+                    {
+                        self.record_static_argument_path(&property.value, base, root, depth + 1);
+                    }
+                }
+                return;
+            }
+            Expression::ArrayExpression(array) => {
+                for element in &array.elements {
+                    if let Some(expression) = element.as_expression() {
+                        self.record_static_argument_path(expression, base, root, depth + 1);
+                    }
+                }
+                return;
+            }
+            Expression::CallExpression(_)
+            | Expression::BinaryExpression(_)
+            | Expression::Identifier(_) => {}
+            _ => return,
+        }
+        if !self.is_module_path_expression(expression, 0) {
+            return;
+        }
+        let Some(path) = static_path::evaluate(
+            expression,
+            base,
+            self.semantic,
+            self.importer_url_is_stable(),
+            self.path_context(),
+        ) else {
+            return;
+        };
+        if path == base || path == root || !path.starts_with(root) {
+            return;
+        }
+        if self.resolver.is_dir(&path) {
+            self.record_directory(path);
+        } else if self.resolver.is_file(&path) {
+            self.data_files.insert(path);
+        }
+    }
+
+    /// `fileURLToPath(new URL("./config.json", import.meta.url))` names a local
+    /// file without reading it in the same module; packages like `standard` pass
+    /// the resulting path to an imported linter. Include an existing non-module
+    /// file unless it is the module itself (`fileURLToPath(import.meta.url)`).
+    fn static_file_url_asset(&mut self, call: &CallExpression<'_>) {
+        if !require::named_import(
+            &call.callee,
+            self.semantic,
+            "fileURLToPath",
+            &["node:url", "url"],
+        ) || call.arguments.len() != 1
+        {
+            return;
+        }
+        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        let base = self
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf();
+        let root = self.package_fallback_root().unwrap_or_else(|| base.clone());
+        let Some(path) = static_path::evaluate(
+            argument,
+            &base,
+            self.semantic,
+            self.importer_url_is_stable(),
+            self.path_context(),
+        ) else {
+            return;
+        };
+        if path == self.path
+            || path == root
+            || !path.starts_with(&root)
+            || !self.resolver.is_file(&path)
+            || thinpack_resolve::is_javascript(&path)
+        {
+            return;
+        }
+        self.data_files.insert(path);
+    }
+
+    /// A `URL` object is a path-like value but not evidence that another function
+    /// reads it as a file, so argument scanning follows only string path helpers.
+    fn is_module_path_expression(&self, expression: &Expression<'_>, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match expression.without_parentheses() {
+            Expression::CallExpression(_) | Expression::BinaryExpression(_) => true,
+            Expression::Identifier(identifier) => {
+                if identifier.name == "__dirname" || identifier.name == "import.meta" {
+                    return true;
+                }
+                let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping())
+                else {
+                    return false;
+                };
+                require::initializer(symbol, self.semantic).is_some_and(|initializer| {
+                    self.is_module_path_expression(initializer, depth + 1)
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// A dependency package root obtained through
     /// `path.dirname(require.resolve("<package>"))` is a directory the program can
     /// enumerate for runtime assets (Node-RED scans its nodes package this way).
@@ -1569,6 +1807,10 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             self.static_asset(call);
             self.static_directory(call);
         }
+        if self.module_paths {
+            self.static_argument_assets(call);
+            self.static_file_url_asset(call);
+        }
         self.imported_require_builtin(call);
         match self.module_loads {
             ModuleLoads::None => {}
@@ -1577,6 +1819,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                 self.dynamic_function(call.span, &call.callee, &call.arguments);
                 self.late_import_call(call);
                 self.require_call(call);
+                self.record_factory_relative_path(call);
             }
         }
         walk_js::walk_call_expression(self, call);

@@ -609,10 +609,15 @@ fn load_package_entry<P: Pass + ?Sized>(
     pass: &P,
 ) -> Result<Option<PathBuf>, Error> {
     // `main` may carry `.` or `..` segments; normalize once before lookup.
-    if let Some(main) = main
-        && let Some(path) = load_file_or_directory(&normalize(&directory.join(main)), pass)?
-    {
-        return Ok(Some(path));
+    if let Some(main) = main {
+        let target = normalize(&directory.join(main));
+        // Node treats `"main": "."` or `"./"` as the package directory itself;
+        // recursing into `load_directory` there would revisit the same manifest.
+        if target != directory
+            && let Some(path) = load_file_or_directory(&target, pass)?
+        {
+            return Ok(Some(path));
+        }
     }
     Ok(load_index(directory, pass))
 }
@@ -928,6 +933,22 @@ mod tests {
             resolve_from(&fs, "pkg", "/app/main.js").unwrap().path,
             PathBuf::from("/app/node_modules/pkg/index.js")
         );
+    }
+
+    #[test]
+    fn a_package_main_that_names_its_own_directory_uses_the_index() {
+        let fs = MemoryFs::new(&[
+            ("/app/node_modules/dot/package.json", r#"{"main":"."}"#),
+            ("/app/node_modules/dot/index.js", ""),
+            ("/app/node_modules/slash/package.json", r#"{"main":"./"}"#),
+            ("/app/node_modules/slash/index.js", ""),
+        ]);
+        for package in ["dot", "slash"] {
+            assert_eq!(
+                resolve_from(&fs, package, "/app/main.js").unwrap().path,
+                PathBuf::from(format!("/app/node_modules/{package}/index.js"))
+            );
+        }
     }
 
     #[test]
