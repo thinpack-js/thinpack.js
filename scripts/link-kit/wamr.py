@@ -227,7 +227,16 @@ def build(kit, target, *, copy_notices=True):
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(candidates[0], destination)
         if platform == "darwin":
-            sp.run(["/usr/bin/codesign", "--force", "--sign", "-", str(destination)], check=True)
+            # Arm64's linker ad-hoc signs the dylib already, so `codesign --force`
+            # prints "replacing existing signature" to stderr. Cargo forwards the
+            # linker driver's stderr as a warning, which release builds deny;
+            # silence the expected notice while still failing on a real error.
+            sp.run(
+                ["/usr/bin/codesign", "--force", "--sign", "-", str(destination)],
+                check=True,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
     if copy_notices:
         licenses = Path(kit) / "licenses"
         for source, relative in (

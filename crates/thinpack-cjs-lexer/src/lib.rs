@@ -56,6 +56,68 @@ pub struct Analysis {
     pub reexports: Vec<String>,
 }
 
+/// Minimal Itanium C++ allocation runtime for the exception-free vendored
+/// `merve` lexer. Packed apps provide these symbols themselves instead of
+/// loading a platform `libstdc++`, which also removes a large shared-library
+/// dependency from startup.
+#[cfg(target_os = "linux")]
+mod cxx_runtime {
+    use std::ffi::c_void;
+
+    // SAFETY: these are the standard C allocation functions from the linked
+    // libc; `malloc` returns memory aligned for `max_align_t` (16 bytes on the
+    // Linux targets Thinpack supports), matching C++ `operator new`.
+    unsafe extern "C" {
+        fn malloc(size: usize) -> *mut c_void;
+        fn free(pointer: *mut c_void);
+    }
+
+    fn allocate(size: usize) -> *mut c_void {
+        // SAFETY: `malloc` accepts any size; `max(1)` preserves a non-null
+        // distinct allocation for zero-sized C++ requests.
+        unsafe { malloc(size.max(1)) }
+    }
+
+    #[unsafe(export_name = "_Znwm")]
+    pub(crate) extern "C" fn operator_new(size: usize) -> *mut c_void {
+        let pointer = allocate(size);
+        if pointer.is_null() {
+            std::process::abort();
+        }
+        pointer
+    }
+
+    #[unsafe(export_name = "_ZnwmRKSt9nothrow_t")]
+    pub(crate) extern "C" fn operator_new_nothrow(size: usize) -> *mut c_void {
+        allocate(size)
+    }
+
+    #[unsafe(export_name = "_ZdlPvm")]
+    pub(crate) extern "C" fn operator_delete_sized(pointer: *mut c_void, _size: usize) {
+        // SAFETY: `pointer` came from `operator_new`/`malloc` and is freed once.
+        unsafe { free(pointer) };
+    }
+
+    #[unsafe(export_name = "_ZdlPv")]
+    pub(crate) extern "C" fn operator_delete(pointer: *mut c_void) {
+        // SAFETY: `pointer` came from `operator_new`/`malloc` and is freed once.
+        unsafe { free(pointer) };
+    }
+
+    #[unsafe(export_name = "_ZSt7nothrow")]
+    static NOTHROW: u8 = 0;
+
+    #[unsafe(export_name = "_ZSt20__throw_length_errorPKc")]
+    pub(crate) extern "C" fn throw_length_error(_message: *const i8) -> ! {
+        std::process::abort()
+    }
+
+    #[unsafe(export_name = "_ZSt17__throw_bad_allocv")]
+    pub(crate) extern "C" fn throw_bad_alloc() -> ! {
+        std::process::abort()
+    }
+}
+
 /// Parse `source` the way Node's `cjs-module-lexer` does.
 ///
 /// Invalid source produces an empty analysis, matching the previous tokenizer: the

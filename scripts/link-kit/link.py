@@ -60,7 +60,12 @@ def rust_inputs(args):
         elif arg == "-o":
             output = Path(next(remaining)).resolve()
         elif arg.startswith("-l"):
-            libraries.append(SHARED[arg[2:]])
+            name = arg[2:]
+            # The cjs lexer provides its tiny C++ allocation runtime itself;
+            # keeping libstdc++ would load a multi-megabyte shared library at
+            # every packed process startup.
+            if name != "stdc++":
+                libraries.append(SHARED[name])
         elif Path(arg).suffix in {".rlib", ".a", ".o"}:
             inputs.append(Path(arg).resolve())
         elif arg not in {
@@ -254,6 +259,9 @@ def build_musl(args, stage, kit, seed, modules):
             next(remaining)
         elif arg == "-o":
             output = Path(next(remaining)).resolve()
+        elif arg in {"-lstdc++", "-l:libstdc++.a", "-lstdc++.a"}:
+            # The cjs lexer provides the six C++ allocation symbols it needs.
+            pass
         elif arg.startswith("-l"):
             name = arg[3:] if arg.startswith("-l:") else f"lib{arg[2:]}.a"
             path = next((directory / name for directory in search if (directory / name).is_file()), None)
