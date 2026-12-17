@@ -610,6 +610,98 @@ fn resolves_registered_file_url_relative_imports() {
 }
 
 #[tokio::test]
+async fn resolves_dynamic_import_entry_with_top_level_await_dependency() {
+    let mut core = test_core(Extension::new("dynamic-import-entry-tla"));
+    core.register_module(
+        "entry-tla/dep.js",
+        "await Promise.resolve(); export const value = 7;",
+    )
+    .expect("tla dependency registration");
+    core.register_module(
+        "entry-tla/mid.js",
+        "import { value } from './dep.js'; export const doubled = value * 2;",
+    )
+    .expect("sync middle module registration");
+    core.register_module(
+        "entry-tla/main.js",
+        r#"
+        import { doubled } from "./mid.js";
+        globalThis.__entryStaticDoubled = doubled;
+        globalThis.__entryDynamicResult = "pending";
+        import("./mid.js").then(
+          (module) => {
+            globalThis.__entryDynamicResult = String(module.doubled);
+          },
+          (error) => {
+            globalThis.__entryDynamicResult = `rejected:${error.message}`;
+          },
+        );
+        "#,
+    )
+    .expect("main module registration");
+    core.evaluate(
+        r#"
+        globalThis.__entryError = "none";
+        import("entry-tla/main.js").catch((error) => {
+          globalThis.__entryError = `${error.name}:${error.message}`;
+        });
+        0;
+        "#,
+    )
+    .expect("start entry dynamic import");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(eval_text(&mut core, "globalThis.__entryError"), "none");
+    assert_eq!(
+        core.evaluate("globalThis.__entryStaticDoubled")
+            .expect("static dependency value"),
+        OpValue::Number(14.0)
+    );
+    assert_eq!(
+        core.evaluate("globalThis.__entryDynamicResult")
+            .expect("dynamic import result"),
+        OpValue::Text("14".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn resolves_dynamic_imports_of_modules_that_depend_on_top_level_await() {
+    let mut core = test_core(Extension::new("dynamic-import-evaluated"));
+    core.register_module(
+        "tla/dep.js",
+        "await Promise.resolve(); export const value = 7;",
+    )
+    .expect("tla dependency registration");
+    core.register_module(
+        "tla/mid.js",
+        "import { value } from './dep.js'; export const doubled = value * 2;",
+    )
+    .expect("sync middle module registration");
+    core.register_module(
+        "tla/main.js",
+        r#"
+        import { doubled } from "./mid.js";
+        globalThis.__staticDoubled = doubled;
+        const module = await import("./mid.js");
+        globalThis.__dynamicResult = String(module.doubled);
+        "#,
+    )
+    .expect("main module registration");
+    core.evaluate_module("tla/main.js")
+        .expect("evaluate main module");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        core.evaluate("globalThis.__staticDoubled")
+            .expect("static dependency value"),
+        OpValue::Number(14.0)
+    );
+    assert_eq!(
+        core.evaluate("globalThis.__dynamicResult")
+            .expect("dynamic import result"),
+        OpValue::Text("14".to_owned())
+    );
+}
+
+#[tokio::test]
 async fn resolves_dynamic_imports_and_reports_unknown_imports() {
     let mut core = test_core(Extension::new("empty"));
     let unknown = core

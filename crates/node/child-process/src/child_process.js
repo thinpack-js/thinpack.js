@@ -8,6 +8,7 @@
   } = require("node:thinpack/internal/child_process");
   const ipc = require("node:thinpack/internal/child_process/channel");
   const NODE_QUERY_ENV = "THINPACK_INTERNAL_NODE_QUERY";
+  const IPC_ADVANCED_ENV = "THINPACK_INTERNAL_IPC_ADVANCED";
 
   // Libraries such as v8flags ask the Node executable itself for its V8
   // options. A packed executable normally runs its app for every argument;
@@ -184,20 +185,25 @@
     start() {
       const { streams, ipc: ipcSlot } = stdioOf(this.#options);
       const serialization = this.#options.serialization;
-      if (serialization !== undefined && serialization !== "json") {
-        if (serialization !== "advanced") {
-          throw new codes.ERR_INVALID_ARG_VALUE("options.serialization", serialization);
-        }
-        if (ipcSlot !== -1) {
-          throw new codes.ERR_NOT_IMPLEMENTED("child_process serialization: advanced");
-        }
+      if (
+        serialization !== undefined &&
+        serialization !== "json" &&
+        serialization !== "advanced"
+      ) {
+        throw new codes.ERR_INVALID_ARG_VALUE("options.serialization", serialization);
+      }
+      const advanced = serialization === "advanced" && ipcSlot !== -1;
+      let env = this.#options.env ?? process.env;
+      if (advanced) {
+        // The channel bootstrap removes this before running user code.
+        env = { ...env, [IPC_ADVANCED_ENV]: "1" };
       }
       const argv = [this.spawnfile, ...this.spawnargs.slice(1)].join("\0");
       let spawned;
       try {
         spawned = ops.op_child_spawn(
           argv,
-          envString(this.#options.env ?? process.env),
+          envString(env),
           this.#options.cwd ? String(this.#options.cwd) : "",
           streams.join("\0"),
           ipcSlot,
@@ -216,6 +222,7 @@
         ipc.attach(this, channel, {
           fd,
           connect: ops.op_child_channel_accept(channel, id),
+          advanced,
         });
       }
       queueMicrotask(() => this.emit("spawn"));

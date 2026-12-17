@@ -2,6 +2,7 @@
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const { codes, opError } = require("node:thinpack/internal/errors");
+  const ADVANCED_ENV = "THINPACK_INTERNAL_IPC_ADVANCED";
 
   const ipcError = (code, message) => {
     const error = new Error(message);
@@ -96,9 +97,14 @@
       else queueMicrotask(() => state.target.emit("error", error));
       return false;
     }
-    const frame = JSON.stringify(message);
-    if (frame === undefined) {
-      throw ipcError("ERR_INVALID_ARG_TYPE", "message must be serializable");
+    let frame;
+    if (state.advanced) {
+      frame = "~" + Buffer.from(core.serialize(message)).toString("base64");
+    } else {
+      frame = JSON.stringify(message);
+      if (frame === undefined) {
+        throw ipcError("ERR_INVALID_ARG_TYPE", "message must be serializable");
+      }
     }
     write(state, frame, callback);
     return true;
@@ -150,7 +156,9 @@
   const dispatch = (state, frame) => {
     let message;
     try {
-      message = JSON.parse(frame);
+      message = frame.startsWith("~")
+        ? core.deserialize(Buffer.from(frame.slice(1), "base64"))
+        : JSON.parse(frame);
     } catch {
       return;
     }
@@ -210,6 +218,7 @@
     target,
     id,
     fd: options.fd ?? -1,
+    advanced: options.advanced === true,
     connected: true,
     closed: false,
     closing: false,
@@ -286,6 +295,7 @@
 
     const port = Number(process.env.NODE_CHANNEL_PORT);
     const fd = Number(process.env.NODE_CHANNEL_FD);
+    const advanced = process.env[ADVANCED_ENV] === "1";
     let channelFd = -1;
     let id;
     // Windows uses a loopback port because the runtime does not pass handles; unix uses
@@ -303,8 +313,12 @@
     delete process.env.NODE_CHANNEL_FD;
     delete process.env.NODE_CHANNEL_PORT;
     delete process.env.NODE_CHANNEL_SERIALIZATION_MODE;
+    delete process.env[ADVANCED_ENV];
 
-    childState = install(process, stateOf("child", process, id, { fd: channelFd }));
+    childState = install(
+      process,
+      stateOf("child", process, id, { fd: channelFd, advanced }),
+    );
     return childState;
   };
 

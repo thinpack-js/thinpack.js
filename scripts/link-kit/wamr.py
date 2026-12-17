@@ -93,6 +93,76 @@ def run_quiet(arguments):
         raise sp.CalledProcessError(result.returncode, arguments)
 
 
+def apply_patch(source_root, patch):
+    lines = patch.read_text(encoding="utf-8").splitlines()
+    index = 0
+    target = None
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("+++ b/"):
+            target = source_root / line[6:]
+            index += 1
+            continue
+        if not line.startswith("@@ "):
+            index += 1
+            continue
+        if target is None:
+            raise ValueError(f"{patch}: hunk before file header")
+        index += 1
+        old_lines = []
+        new_lines = []
+        while index < len(lines):
+            hunk_line = lines[index]
+            if hunk_line.startswith(("@@ ", "--- ", "+++ ", "diff --git ")):
+                break
+            if hunk_line.startswith("\\ No newline"):
+                index += 1
+                continue
+            prefix = hunk_line[:1]
+            text = hunk_line[1:]
+            if prefix == " ":
+                old_lines.append(text)
+                new_lines.append(text)
+            elif prefix == "-":
+                old_lines.append(text)
+            elif prefix == "+":
+                new_lines.append(text)
+            elif hunk_line == "":
+                old_lines.append("")
+                new_lines.append("")
+            else:
+                raise ValueError(f"{patch}: malformed hunk line {hunk_line!r}")
+            index += 1
+        old_text = "\n".join(old_lines) + "\n"
+        new_text = "\n".join(new_lines) + "\n"
+        source = target.read_text(encoding="utf-8")
+        if source.count(old_text) != 1:
+            raise ValueError(f"{patch}: hunk does not match {target} exactly once")
+        target.write_text(source.replace(old_text, new_text), encoding="utf-8")
+
+
+def patched_source_tree(wamr_root, cache):
+    patches = sorted((ROOT / "scripts/link-kit/wamr").glob("*.patch"))
+    if not patches:
+        return wamr_root
+    digest = hashlib.sha256(wamr_root.name.encode())
+    for patch in patches:
+        digest.update(patch.read_bytes())
+    patched_root = cache / f"{wamr_root.name}-patched-{digest.hexdigest()[:16]}"
+    if patched_root.is_dir():
+        return patched_root
+    scratch = Path(tempfile.mkdtemp(prefix=f".{patched_root.name}-", dir=cache))
+    try:
+        source = scratch / "source"
+        shutil.copytree(wamr_root, source, symlinks=True)
+        for patch in patches:
+            apply_patch(source, patch)
+        source.rename(patched_root)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return patched_root
+
+
 def build(kit, target, *, copy_notices=True):
     platform = platform_for(target)
     if platform is None:
@@ -103,6 +173,7 @@ def build(kit, target, *, copy_notices=True):
     simde_source = os.environ.get("THINPACK_SIMDE_SOURCE")
     wamr_root = Path(wamr_source) if wamr_source else source_tree(WAMR_NAME, WAMR_URL, WAMR_SHA256, cache)
     simde_root = Path(simde_source) if simde_source else source_tree(SIMDE_NAME, SIMDE_URL, SIMDE_SHA256, cache)
+    wamr_root = patched_source_tree(wamr_root, cache)
     if not (wamr_root / "build-scripts/runtime_lib.cmake").is_file():
         raise ValueError(f"{wamr_root}: not a WAMR source tree")
     if not (simde_root / "simde").is_dir():

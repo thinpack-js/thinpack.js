@@ -441,11 +441,27 @@
     };
   };
 
+  let nativeModuleTable;
+  const loadNativeModuleTable = () => {
+    if (nativeModuleTable !== undefined) return nativeModuleTable;
+    nativeModuleTable = Object.create(null);
+    for (const specifier of globalThis.__thinpack_builtin_modules ?? []) {
+      if (!specifier.startsWith("node:")) continue;
+      const name = specifier.slice("node:".length);
+      if (!name.startsWith("thinpack/")) nativeModuleTable[name] = "";
+    }
+    return nativeModuleTable;
+  };
+
   const process = {
     argv,
     argv0,
     execPath: executable,
     execArgv,
+    binding(name) {
+      if (name === "natives") return loadNativeModuleTable();
+      throw new Error(`No such module: ${name}`);
+    },
     version: "v26.13.1",
     versions: {
       node: "26.13.1",

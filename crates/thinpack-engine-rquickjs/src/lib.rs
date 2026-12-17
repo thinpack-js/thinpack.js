@@ -191,7 +191,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use rquickjs::{Ctx, Function, Object, Persistent, Runtime, Value};
+use rquickjs::{Ctx, Function, Object, Persistent, Runtime, Value, qjs};
 use thinpack_engine::{
     EngineBackend, ExceptionInfo, ExtensionFileSource, HostCallbacks, InstalledOp, ModuleLoader,
     ModuleStatus, OpDispatcher, OpError, OpValue, PromiseId,
@@ -403,6 +403,9 @@ pub struct RQuickJsRuntime {
     pub(crate) unhandled_rejections: Rc<RefCell<RejectionState>>,
     pub(crate) pending_rejections: Rc<RefCell<VecDeque<PendingRejection>>>,
     registered: RegisteredModules,
+    /// Owns the `RegisteredModules` value pointed to by the runtime's dynamic
+    /// import hook opaque pointer.
+    _dynamic_import_state: Box<RegisteredModules>,
     pub(crate) timers: Rc<RefCell<TimerStore>>,
     dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
     callbacks: Rc<RefCell<host::CallbackTable>>,
@@ -492,12 +495,28 @@ impl EngineBackend for RQuickJsBackend {
         let promise_hooks_active = Rc::new(Cell::new(false));
         core::install_promise_hook(
             &runtime,
+            Rc::clone(&modules),
             Rc::clone(&promise_hooks),
             Rc::clone(&promise_hooks_active),
         );
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
+        let dynamic_import_state = Box::new(registered.clone());
+        let dynamic_import_opaque = (&raw const *dynamic_import_state)
+            .cast_mut()
+            .cast::<std::ffi::c_void>();
         let loaded_bridge = context.with(|ctx| {
             let install = || -> rquickjs::Result<BridgeHelpers> {
+                // SAFETY: `ctx` is live and `dynamic_import_opaque` points to a
+                // heap allocation owned by `RQuickJsRuntime` for the runtime's
+                // entire lifetime.
+                unsafe {
+                    let runtime_ptr = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                    qjs::JS_SetDynamicImportFunc(
+                        runtime_ptr,
+                        Some(modules::dynamic_import_hook),
+                        dynamic_import_opaque,
+                    );
+                }
                 sab::install_shared_array_buffer_hooks(&ctx);
                 ctx.eval::<(), _>(bootstrap_source())?;
                 install_promise_bridge(&ctx, &dispatcher)?;
@@ -534,6 +553,7 @@ impl EngineBackend for RQuickJsBackend {
             wasm: wasm_state,
             napi: napi_state,
             bridge,
+            _dynamic_import_state: dynamic_import_state,
         })
     }
 

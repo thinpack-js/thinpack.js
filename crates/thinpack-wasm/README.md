@@ -67,15 +67,16 @@ override the library in development and unpacked runs.
 All handles own their wasm-c-api wrappers and keep the store alive; exported
 handles also keep imported host objects alive.
 
-## Limitations from unpatched upstream WAMR 2.4.6
+## Limitations from WAMR 2.4.6 with Thinpack's host-side patches
 
-These are exposed as explicit errors or documented behavior rather than patched
-in WAMR:
+These are exposed as explicit errors or documented behavior rather than
+further patching WAMR:
 
-- Host `wasm_memory_grow` and `wasm_table_grow` are upstream stubs that always
-  return `false`; `Memory::grow` and `Table::grow` return
-  `MemoryGrowFailed`/`TableGrowFailed`. Wasm `memory.grow`/`table.grow`
-  instructions inside modules still work.
+- Host `wasm_memory_grow` is an upstream stub that always returns `false`;
+  `Memory::grow` returns `MemoryGrowFailed`. Wasm `memory.grow`/`table.grow`
+  instructions inside modules still work. Host `Table::grow` is supported by
+  patching `wasm_table_grow` to use the interpreter's `wasm_enlarge_table`;
+  non-null initializers are applied through `wasm_table_set` by the wrapper.
 - Linear memory is not reserved up front on grow; wasm `memory.grow` can move
   the base pointer, so refresh `Memory::data_ptr` after calls that may grow.
 - Upstream WAMR collapses linear memories to one page for modules with no

@@ -211,8 +211,14 @@ fn function_references_and_table_growth() {
     let loaded = table.get(0).expect("get funcref");
     assert!(matches!(loaded, Value::FuncRef(Some(_))));
 
-    // Upstream WAMR 2.4.6's wasm-c-api does not expose host-side table grow.
-    assert!(matches!(table.grow(1, None), Err(Error::TableGrowFailed)));
+    assert_eq!(table.grow(2, None), Ok(2));
+    assert_eq!(table.size(), 4);
+    assert!(matches!(table.get(2), Ok(Value::FuncRef(None))));
+    let grown_reference = function.as_func_ref().expect("funcref");
+    table
+        .set(2, Value::FuncRef(Some(grown_reference)))
+        .expect("set grown funcref");
+    assert!(matches!(table.get(2), Ok(Value::FuncRef(Some(_)))));
     assert!(matches!(table.get(9), Err(Error::IndexOutOfBounds { .. })));
 }
 
@@ -252,11 +258,15 @@ fn extern_references_in_tables() {
         table.get(0).expect("cleared externref"),
         Value::ExternRef(None)
     );
-    assert!(matches!(
-        table.grow(1, Some(Value::ExternRef(Some(reference)))),
-        Err(Error::TableGrowFailed)
-    ));
-    assert_eq!(table.size(), 1);
+    assert_eq!(
+        table.grow(2, Some(Value::ExternRef(Some(reference)))),
+        Ok(1)
+    );
+    assert_eq!(table.size(), 3);
+    match table.get(2).expect("grown externref") {
+        Value::ExternRef(Some(loaded)) => assert_eq!(loaded.host_info(), host_info),
+        other => panic!("unexpected grown externref value: {other:?}"),
+    }
 }
 
 #[test]

@@ -19,7 +19,9 @@ use rustc_hash::FxHashMap;
 use thinpack_engine::ExtensionFileSource;
 
 use crate::convert::{js_string_to_rust, wtf8_to_string};
-use crate::modules::{RegisteredModules, nul_terminated_source, rewrite_link_error_value};
+use crate::modules::{
+    ModuleStore, RegisteredModules, nul_terminated_source, rewrite_link_error_value,
+};
 
 const CORE_FACADE: ExtensionFileSource = ExtensionFileSource::new_compressed(
     "thinpack:engine/core-facade",
@@ -80,10 +82,20 @@ impl PromiseHooksState {
 
 pub(crate) fn install_promise_hook(
     runtime: &Runtime,
+    modules: Rc<RefCell<ModuleStore>>,
     state: Rc<RefCell<PromiseHooksState>>,
     active: Rc<Cell<bool>>,
 ) {
     runtime.set_promise_hook(Some(Box::new(move |ctx, kind, promise, parent| {
+        if kind == PromiseHookType::Resolve {
+            // SAFETY: `promise` is a live JS promise value and the pointer is
+            // used only as an identity key in the runtime's promise map.
+            let pointer = unsafe { qjs::JS_VALUE_GET_PTR(promise.as_raw()) }
+                .cast::<std::ffi::c_void>() as usize;
+            if let Ok(mut store) = modules.try_borrow_mut() {
+                store.promise_fulfilled(pointer);
+            }
+        }
         if !active.get() {
             return;
         }

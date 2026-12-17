@@ -49,9 +49,190 @@
 
   const cloneDetail = (detail) => detail == null ? null : structuredClone(detail);
 
+  const outOfRange = (message) => {
+    const error = new RangeError(message);
+    error.code = "ERR_OUT_OF_RANGE";
+    return error;
+  };
+
+  const invalidArgument = (name, expected, actual) => {
+    const error = new TypeError(
+      `The "${name}" argument must be of type ${expected}. Received ${typeof actual}`,
+    );
+    error.code = "ERR_INVALID_ARG_TYPE";
+    return error;
+  };
+
+  class RecordableHistogram {
+    #values = [];
+    #sorted = null;
+    #highest;
+
+    constructor(options = {}) {
+      this.#highest = options?.highest ?? Number.MAX_SAFE_INTEGER;
+    }
+
+    #sort() {
+      if (this.#sorted === null) {
+        this.#sorted = this.#values.slice().sort((left, right) => left - right);
+      }
+      return this.#sorted;
+    }
+
+    record(value) {
+      if (typeof value !== "number") {
+        throw invalidArgument("val", "number", value);
+      }
+      if (!Number.isInteger(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
+        throw outOfRange(
+          `The value of "val" is out of range. It must be >= 0 && <= ${Number.MAX_SAFE_INTEGER}. Received ${value}`,
+        );
+      }
+      this.#values.push(value);
+      this.#sorted = null;
+    }
+
+    #lastDelta = now();
+
+    recordDelta() {
+      const current = now();
+      const elapsed = Math.max(0, Math.round((current - this.#lastDelta) * 1e6));
+      this.#lastDelta = current;
+      this.record(elapsed);
+    }
+
+    recordCorrected(value, expected, margin = 0) {
+      this.record(Math.max(0, value - expected - margin));
+    }
+
+    add(other) {
+      if (!(other instanceof RecordableHistogram)) {
+        throw invalidArgument("histogram", "RecordableHistogram", other);
+      }
+      this.#values.push(...other.#values);
+      this.#sorted = null;
+    }
+
+    subtract(other) {
+      if (!(other instanceof RecordableHistogram)) {
+        throw invalidArgument("histogram", "RecordableHistogram", other);
+      }
+      const removing = new Map();
+      for (const value of other.#values) {
+        removing.set(value, (removing.get(value) ?? 0) + 1);
+      }
+      this.#values = this.#values.filter((value) => {
+        const count = removing.get(value) ?? 0;
+        if (count === 0) return true;
+        removing.set(value, count - 1);
+        return false;
+      });
+      this.#sorted = null;
+    }
+
+    reset() {
+      this.#values = [];
+      this.#sorted = null;
+    }
+
+    get count() {
+      return this.#values.length;
+    }
+
+    get min() {
+      if (this.#values.length === 0) return 9223372036854776000;
+      return this.#sort()[0];
+    }
+
+    get max() {
+      if (this.#values.length === 0) return 0;
+      const sorted = this.#sort();
+      return sorted[sorted.length - 1];
+    }
+
+    get mean() {
+      if (this.#values.length === 0) return NaN;
+      let sum = 0;
+      for (const value of this.#values) sum += value;
+      return sum / this.#values.length;
+    }
+
+    get stddev() {
+      if (this.#values.length === 0) return NaN;
+      const mean = this.mean;
+      let squares = 0;
+      for (const value of this.#values) {
+        const difference = value - mean;
+        squares += difference * difference;
+      }
+      return Math.sqrt(squares / this.#values.length);
+    }
+
+    get exceeds() {
+      return 0;
+    }
+
+    percentile(percentile) {
+      if (
+        typeof percentile !== "number" ||
+        !Number.isFinite(percentile) ||
+        percentile <= 0 ||
+        percentile > 100
+      ) {
+        throw outOfRange(
+          `The value of "percentile" is out of range. It must be > 0 && <= 100. Received ${percentile}`,
+        );
+      }
+      if (this.#values.length === 0) return 0;
+      const sorted = this.#sort();
+      const index = Math.min(
+        sorted.length - 1,
+        Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1),
+      );
+      return sorted[index];
+    }
+
+    get percentiles() {
+      const result = new Map();
+      result.set(0, this.count === 0 ? 0 : this.percentile(1));
+      if (this.count > 0) result.set(50, this.percentile(50));
+      result.set(100, this.percentile(100));
+      return result;
+    }
+  }
+
+  const timerify = (fn, options = {}) => {
+    if (typeof fn !== "function") {
+      throw invalidArgument("fn", "Function", fn);
+    }
+    const histogram = options?.histogram ?? new RecordableHistogram();
+    if (!(histogram instanceof RecordableHistogram)) {
+      throw invalidArgument("options.histogram", "RecordableHistogram", histogram);
+    }
+    const wrapped = function (...args) {
+      const start = now() * 1e6;
+      const result = fn.apply(this, args);
+      const finish = () => {
+        histogram.record(Math.max(0, Math.round(now() * 1e6 - start)));
+      };
+      if (result !== null && typeof result === "object" && typeof result.then === "function") {
+        result.then(finish, finish);
+      } else {
+        finish();
+      }
+      return result;
+    };
+    Object.defineProperty(wrapped, "name", {
+      value: `timerified ${fn.name}`,
+      configurable: true,
+    });
+    return wrapped;
+  };
+
   const performance = {
     timeOrigin,
     now,
+    timerify,
     mark(name, options) {
       name = String(name);
       const startTime = options?.startTime ?? now();
@@ -181,6 +362,8 @@
     PerformanceMark: class PerformanceMark {},
     PerformanceMeasure: class PerformanceMeasure {},
     constants: { NODE_PERFORMANCE_GC_MAJOR: 4 },
+    createHistogram: (options) => new RecordableHistogram(options),
+    timerify,
     monitorEventLoopDelay() {
       const { codes } = require("node:thinpack/internal/errors");
       throw new codes.ERR_NOT_IMPLEMENTED("perf_hooks.monitorEventLoopDelay");

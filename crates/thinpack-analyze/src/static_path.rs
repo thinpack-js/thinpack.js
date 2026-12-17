@@ -325,6 +325,16 @@ fn extension<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
     .then_some(extension)
 }
 
+fn concatenate(left: PathValue, right: PathValue) -> PathValue {
+    let rooted = left.rooted || (left.path.as_os_str().is_empty() && right.rooted);
+    let mut path = left.path.into_os_string();
+    path.push(right.path);
+    PathValue {
+        path: PathBuf::from(path),
+        rooted,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Member<'a> {
     property: &'a str,
@@ -381,17 +391,26 @@ impl<'a, 's> PathEval<'a, 's> {
                 value
             }
             Expression::StringLiteral(literal) => literal.value.as_str().map(PathValue::from_str),
+            Expression::TemplateLiteral(template) => {
+                let mut value = PathValue {
+                    path: PathBuf::new(),
+                    rooted: false,
+                };
+                for (index, quasi) in template.quasis.iter().enumerate() {
+                    let text = quasi.value.cooked.as_ref()?.as_str()?;
+                    value = concatenate(value, PathValue::from_str(text));
+                    if let Some(expression) = template.expressions.get(index) {
+                        let part = self.path_value(expression, false)?;
+                        value = concatenate(value, part);
+                    }
+                }
+                Some(value)
+            }
             Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
                 // String concatenation, so an absolute right operand never resets.
                 let left = self.path_value(&binary.left, false)?;
                 let right = self.path_value(&binary.right, false)?;
-                let rooted = left.rooted || (left.path.as_os_str().is_empty() && right.rooted);
-                let mut value = left.path.into_os_string();
-                value.push(right.path);
-                Some(PathValue {
-                    path: PathBuf::from(value),
-                    rooted,
-                })
+                Some(concatenate(left, right))
             }
             Expression::StaticMemberExpression(member_expression) => {
                 let value = require::static_string(expression, self.semantic).or_else(|| {

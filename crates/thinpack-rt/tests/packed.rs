@@ -2438,6 +2438,88 @@ const { spawn, spawnSync } = require('node:child_process');
         error: None,
     },
     PackedTest {
+        name: "packed::child-process-advanced-ipc",
+        directory: "child-process-advanced-ipc",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { fork } = require('node:child_process');
+
+(async () => {
+  const child = fork('/app/worker.cjs', [], {
+    serialization: 'advanced',
+    silent: true,
+  });
+  const circular = { name: 'circle' };
+  circular.self = circular;
+  const payload = {
+    big: 1234567890123456789n,
+    map: new Map([['a', 1], ['b', 2]]),
+    set: new Set([1, 2, 3]),
+    date: new Date(123456),
+    regexp: /abc/gi,
+    bytes: new Uint8Array([4, 5, 6]),
+    circular,
+    missing: undefined,
+  };
+  child.send(payload);
+  const reply = await new Promise((resolve, reject) => {
+    child.once('message', resolve);
+    child.once('error', reject);
+  });
+  assert.equal(reply.ok, true);
+  assert.equal(reply.echo.big, 1234567890123456789n);
+  assert.equal(reply.echo.map.get('b'), 2);
+  assert.equal(reply.echo.set.has(3), true);
+  assert.equal(reply.echo.date.getTime(), 123456);
+  assert.equal(reply.echo.regexp.source, 'abc');
+  assert.equal(reply.echo.regexp.flags, 'gi');
+  assert.equal(reply.echo.bytes[1], 5);
+  assert.equal(reply.echo.circular.self, reply.echo.circular);
+  const code = await new Promise((resolve, reject) => {
+    child.once('close', resolve);
+    child.once('error', reject);
+  });
+  assert.equal(code, 0);
+  assert.equal(process.env.THINPACK_INTERNAL_IPC_ADVANCED, undefined);
+  console.log('child process advanced ipc ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/worker.cjs",
+                r"
+process.on('message', (message) => {
+  const ok = message.big === 1234567890123456789n &&
+    message.map instanceof Map &&
+    message.map.get('a') === 1 &&
+    message.set instanceof Set &&
+    message.set.has(2) &&
+    message.date instanceof Date &&
+    message.date.getTime() === 123456 &&
+    message.regexp instanceof RegExp &&
+    message.regexp.source === 'abc' &&
+    message.bytes instanceof Uint8Array &&
+    message.bytes[2] === 6 &&
+    message.circular.self === message.circular &&
+    Object.hasOwn(message, 'missing') &&
+    message.missing === undefined &&
+    process.env.THINPACK_INTERNAL_IPC_ADVANCED === undefined;
+  process.send({ ok, echo: message }, () => process.disconnect());
+});
+",
+            ),
+        ],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::node-environment-flags",
         directory: "node-environment-flags",
         entry: "/app/main.cjs",
@@ -4041,6 +4123,34 @@ parentPort.on('message', (message) => parentPort.postMessage({ echo: message }))
         error: None,
     },
     PackedTest {
+        name: "packed::esm-dynamic-import-after-tla-dependency",
+        directory: "esm-dynamic-import-after-tla-dependency",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/dep.mjs",
+                "await Promise.resolve();\nexport const value = 7;\n",
+            ),
+            (
+                "/app/mid.mjs",
+                "import { value } from './dep.mjs';\nexport const doubled = value * 2;\n",
+            ),
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import { doubled } from './mid.mjs';
+assert.equal(doubled, 14);
+const module = await import('./mid.mjs');
+assert.equal(module.doubled, 14);
+console.log('esm dynamic tla ok');
+",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-hashbang-nested-require-hooks",
         directory: "esm-hashbang-nested-require-hooks",
         entry: "/app/main.mjs",
@@ -4307,6 +4417,70 @@ console.log('process source maps ok');
 ",
         )],
         capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-natives-binding",
+        directory: "process-natives-binding",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const natives = process.binding('natives');
+assert.equal(typeof natives.assert, 'string');
+assert.equal(natives['node:assert'], undefined);
+assert.ok(!Object.keys(natives).some((name) => name.startsWith('thinpack/')));
+assert.throws(() => process.binding('missing'), /No such module: missing/);
+console.log('process natives binding ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::perf-hooks-histogram",
+        directory: "perf-hooks-histogram",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import {
+  createHistogram,
+  performance,
+  timerify,
+} from 'node:perf_hooks';
+const histogram = createHistogram();
+histogram.record(1000);
+histogram.record(3000);
+assert.equal(histogram.count, 2);
+assert.equal(histogram.min, 1000);
+assert.equal(histogram.max, 3000);
+assert.equal(histogram.mean, 2000);
+assert.equal(histogram.percentile(50), 1000);
+assert.equal(histogram.percentiles.get(100), 3000);
+const copy = createHistogram();
+copy.record(1000);
+histogram.subtract(copy);
+assert.equal(histogram.count, 1);
+assert.equal(histogram.max, 3000);
+histogram.reset();
+assert.equal(histogram.count, 0);
+const timed = createHistogram();
+function sum(left, right) {
+  return left + right;
+}
+const add = timerify(sum, { histogram: timed });
+assert.equal(add(2, 3), 5);
+assert.equal(add.name, 'timerified sum');
+assert.equal(timed.count, 1);
+assert.equal(typeof performance.timerify, 'function');
+assert.equal(typeof performance.now(), 'number');
+console.log('perf hooks histogram ok');
+",
+        )],
+        capabilities: &["assert", "perf_hooks"],
         error: None,
     },
 ];

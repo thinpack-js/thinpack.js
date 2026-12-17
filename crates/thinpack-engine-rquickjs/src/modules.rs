@@ -1,10 +1,11 @@
 use std::cell::{Cell, RefCell};
-use std::ffi::{CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
 use percent_encoding::percent_decode_str;
+use rquickjs::function::This;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
@@ -37,6 +38,9 @@ pub(crate) struct ModuleStore {
     /// Static import edges recorded by the resolver for active-cycle detection and
     /// Node-style link diagnostics.
     dependencies: FxHashMap<String, Vec<Dependency>>,
+    /// Evaluation promises still pending, keyed by their `QuickJS` object pointer
+    /// and mapped to the graph root specifier whose graph completes with them.
+    pending_promises: FxHashMap<usize, String>,
     /// Graphs currently being linked/evaluated synchronously by this backend.
     eval_graphs: Vec<FxHashSet<String>>,
 }
@@ -83,6 +87,25 @@ impl ModuleStore {
 
     fn set_status(&mut self, specifier: &str, status: ModuleStatus) {
         self.statuses.insert(specifier.to_owned(), status);
+    }
+
+    fn set_graph_evaluated(&mut self, root: &str) {
+        let graph = self.module_graph(root);
+        for specifier in graph {
+            self.set_status(&specifier, ModuleStatus::Evaluated);
+        }
+    }
+
+    pub(crate) fn promise_fulfilled(&mut self, pointer: usize) {
+        if let Some(root) = self.pending_promises.remove(&pointer) {
+            self.set_graph_evaluated(&root);
+        }
+    }
+
+    fn is_in_pending_graph(&self, specifier: &str) -> bool {
+        self.pending_promises
+            .values()
+            .any(|root| self.module_graph(root).contains(specifier))
     }
 
     fn record_dependency(&mut self, referrer: &str, resolved: &str, specifier: &str) {
@@ -1266,19 +1289,458 @@ pub(crate) fn install_module_hooks<'js>(
     let on_evaluated = Function::new(ctx.clone(), move |specifier: String| {
         evaluated_modules
             .borrow_mut()
-            .set_status(&specifier, ModuleStatus::Evaluated);
+            .set_graph_evaluated(&specifier);
     })?;
 
     let rejected_modules = Rc::clone(modules);
     let on_rejected = Function::new(ctx.clone(), move |specifier: String, reason: Value<'js>| {
         let exception = exception_details(&reason);
-        rejected_modules
-            .borrow_mut()
-            .set_status(&specifier, ModuleStatus::Rejected(exception));
+        let mut store = rejected_modules.borrow_mut();
+        store.pending_promises.retain(|_, root| root != &specifier);
+        store.set_status(&specifier, ModuleStatus::Rejected(exception));
     })?;
 
     helpers.set("moduleEvaluated", on_evaluated)?;
     helpers.set("moduleRejected", on_rejected)
+}
+
+fn import_attributes_from_raw(ctx: &Ctx<'_>, attributes: qjs::JSValue) -> Vec<(String, String)> {
+    // SAFETY: `attributes` is a borrowed JS value; duplicating gives `Value`
+    // ownership without stealing QuickJS's reference.
+    let owned = unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), attributes) };
+    // SAFETY: `owned` is a fresh reference to a value belonging to `ctx`.
+    let value = unsafe { Value::from_raw(ctx.clone(), owned) };
+    let Some(object) = value.as_object() else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for key in object.keys::<String>().flatten() {
+        if let Ok(attribute) = object.get::<_, String>(key.as_str()) {
+            pairs.push((key, attribute));
+        }
+    }
+    pairs
+}
+
+fn resolve_dynamic_source(
+    ctx: &Ctx<'_>,
+    registered: &RegisteredModules,
+    basename: &str,
+    filename: &str,
+    attributes: &[(String, String)],
+) -> Result<(String, Rc<ModuleSource>, bool), EnsureModuleError> {
+    if let Some(provisional) = resolve_specifier(basename, filename) {
+        let source = registered
+            .modules
+            .borrow()
+            .sources
+            .get(&provisional)
+            .cloned();
+        if let Some(source) = source {
+            return Ok((provisional, source, false));
+        }
+    }
+    let Some(loader) = registered.host_loader() else {
+        return Err(ModuleError::new(
+            "ReferenceError",
+            format!("module `{filename}` is not registered"),
+        )
+        .into());
+    };
+    let _guard = registered.host_guard()?;
+    let host = JsModuleHost { ctx };
+    let resolved = loader.resolve_with_attributes(filename, basename, attributes, &host)?;
+    let canonical = resolved.specifier;
+    let existed = registered.modules.borrow().sources.contains_key(&canonical);
+    if let Some(preloaded) = resolved.source {
+        registered
+            .modules
+            .borrow_mut()
+            .store_source_once(&canonical, preloaded);
+    }
+    let stored = registered.modules.borrow().sources.get(&canonical).cloned();
+    let source = if let Some(stored) = stored {
+        stored
+    } else {
+        let source = Rc::new(loader.load(&canonical, &host)?);
+        registered
+            .modules
+            .borrow_mut()
+            .store_loaded_source(&canonical, Rc::clone(&source));
+        source
+    };
+    Ok((canonical, source, !existed))
+}
+
+fn ensure_dynamic_declared(
+    ctx: &Ctx<'_>,
+    registered: &RegisteredModules,
+    basename: &str,
+    filename: &str,
+    attributes: &[(String, String)],
+) -> Result<(String, NonNull<qjs::JSModuleDef>), EnsureModuleError> {
+    if let Some(provisional) = resolve_specifier(basename, filename)
+        && let Some(ptr) = registered
+            .modules
+            .borrow()
+            .declared
+            .get(&provisional)
+            .copied()
+    {
+        return Ok((provisional, ptr));
+    }
+    let (canonical, source, inserted_source) =
+        resolve_dynamic_source(ctx, registered, basename, filename, attributes)?;
+    if let Some(ptr) = registered
+        .modules
+        .borrow()
+        .declared
+        .get(&canonical)
+        .copied()
+    {
+        return Ok((canonical, ptr));
+    }
+    match declare_module_source(ctx, &canonical, &source) {
+        Ok(ptr) => {
+            let mut store = registered.modules.borrow_mut();
+            store.declared.insert(canonical.clone(), ptr);
+            store
+                .statuses
+                .entry(canonical.clone())
+                .or_insert(ModuleStatus::Pending);
+            Ok((canonical, ptr))
+        }
+        Err(error) => {
+            if inserted_source {
+                registered.modules.borrow_mut().forget_source(&canonical);
+            }
+            Err(EnsureModuleError::Js(error))
+        }
+    }
+}
+
+/// Resolves an already-evaluated module for a dynamic `import()` call.
+///
+/// `QuickJS` 0.18 keeps `async_evaluation` set on modules that synchronously
+/// finished after a top-level-await dependency. A later dynamic import of such
+/// a module creates a fresh promise that is never settled. The hook evaluates
+/// imports through the Rust module store and returns namespaces directly for
+/// finished modules, bypassing the broken `QuickJS` path.
+fn evaluated_module_for_dynamic_import(
+    registered: &RegisteredModules,
+    canonical: &str,
+) -> Option<NonNull<qjs::JSModuleDef>> {
+    let modules = registered.modules.borrow();
+    if !matches!(modules.status(canonical), ModuleStatus::Evaluated) {
+        return None;
+    }
+    modules.declared.get(canonical).copied()
+}
+
+/// Settles a dynamic import token with an owned exception value.
+unsafe fn finish_dynamic_import_error(
+    ctx_ptr: *mut qjs::JSContext,
+    token: qjs::JSValue,
+    exception: qjs::JSValue,
+) {
+    // SAFETY: `ctx_ptr` is the live context passed to the dynamic import hook;
+    // `token` and `exception` are owned values consumed by QuickJS.
+    unsafe {
+        qjs::JS_FinishDynamicImport(ctx_ptr, token, qjs::JS_EXCEPTION, exception);
+    }
+}
+
+/// Settles a dynamic import token with a resolved namespace promise.
+unsafe fn finish_dynamic_import_namespace(
+    ctx_ptr: *mut qjs::JSContext,
+    token: qjs::JSValue,
+    ptr: NonNull<qjs::JSModuleDef>,
+) {
+    let mut resolving = [qjs::JS_UNDEFINED, qjs::JS_UNDEFINED];
+    // SAFETY: `ctx_ptr` is a live context and `resolving` has two slots for the
+    // resolve and reject functions created by `JS_NewPromiseCapability`.
+    let promise = unsafe { qjs::JS_NewPromiseCapability(ctx_ptr, resolving.as_mut_ptr()) };
+    // SAFETY: `promise` is a raw JSValue that may be the exception sentinel.
+    if unsafe { qjs::JS_IsException(promise) } {
+        // SAFETY: a pending exception was stored in `ctx_ptr`.
+        let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
+        // SAFETY: consumes `token` and returns the exception to the caller.
+        unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+        return;
+    }
+    // SAFETY: `ptr` is a live module definition in `ctx_ptr`.
+    let namespace = unsafe { qjs::JS_GetModuleNamespace(ctx_ptr, ptr.as_ptr()) };
+    // SAFETY: `namespace` may be the exception sentinel (e.g. link failure).
+    if unsafe { qjs::JS_IsException(namespace) } {
+        // SAFETY: a pending exception was stored in `ctx_ptr`.
+        let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
+        // SAFETY: free the owned promise and resolver functions before returning.
+        unsafe {
+            qjs::JS_FreeValue(ctx_ptr, promise);
+            qjs::JS_FreeValue(ctx_ptr, resolving[0]);
+            qjs::JS_FreeValue(ctx_ptr, resolving[1]);
+        }
+        // SAFETY: consumes `token` and returns the exception to the caller.
+        unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+        return;
+    }
+    let mut argument = namespace;
+    // SAFETY: `resolving[0]` is the resolve function of the promise, `argument`
+    // is an owned namespace value, and `JS_Call` borrows all arguments.
+    let result = unsafe {
+        qjs::JS_Call(
+            ctx_ptr,
+            resolving[0],
+            qjs::JS_UNDEFINED,
+            1,
+            &raw mut argument,
+        )
+    };
+    // SAFETY: `result` may be the exception sentinel.
+    if unsafe { qjs::JS_IsException(result) } {
+        // SAFETY: a pending exception was stored in `ctx_ptr`.
+        let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
+        // SAFETY: release the namespace, resolver functions, and promise.
+        unsafe {
+            qjs::JS_FreeValue(ctx_ptr, namespace);
+            qjs::JS_FreeValue(ctx_ptr, resolving[0]);
+            qjs::JS_FreeValue(ctx_ptr, resolving[1]);
+            qjs::JS_FreeValue(ctx_ptr, promise);
+        }
+        // SAFETY: consumes `token` and returns the exception to the caller.
+        unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+        return;
+    }
+    // SAFETY: `result`, `namespace`, and the resolver functions are owned.
+    unsafe {
+        qjs::JS_FreeValue(ctx_ptr, result);
+        qjs::JS_FreeValue(ctx_ptr, namespace);
+        qjs::JS_FreeValue(ctx_ptr, resolving[0]);
+        qjs::JS_FreeValue(ctx_ptr, resolving[1]);
+    }
+    // SAFETY: `promise` is an owned resolved promise; `token` and `promise` are
+    // consumed by QuickJS.
+    unsafe {
+        qjs::JS_FinishDynamicImport(ctx_ptr, token, promise, qjs::JS_UNDEFINED);
+    }
+}
+
+fn reject_dynamic_import_module_error(
+    ctx: &Ctx<'_>,
+    ctx_ptr: *mut qjs::JSContext,
+    token: qjs::JSValue,
+    error: &ModuleError,
+) {
+    let exception = module_error_to_js(ctx, error).map_or_else(
+        |_| {
+            // SAFETY: reading the pending exception clears it from `ctx` and
+            // transfers the owned reference to the caller.
+            unsafe { qjs::JS_GetException(ctx_ptr) }
+        },
+        |value| {
+            // SAFETY: `value` is an owned value in `ctx`; duplicate it so the
+            // raw value passed to QuickJS survives `value`'s drop.
+            unsafe { qjs::JS_DupValue(ctx_ptr, value.as_raw()) }
+        },
+    );
+    // SAFETY: `token` and `exception` are owned and consumed by QuickJS.
+    unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+}
+
+fn reject_dynamic_import_js_error(
+    ctx_ptr: *mut qjs::JSContext,
+    token: qjs::JSValue,
+    error: &rquickjs::Error,
+) {
+    if matches!(error, rquickjs::Error::Exception) {
+        // SAFETY: a pending exception was stored in `ctx_ptr` by the failed
+        // module compile, load, or promise operation.
+        let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
+        // SAFETY: consumes `token` and the owned exception.
+        unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+    } else {
+        let error = ModuleError::generic(format!("module operation failed: {error:?}"));
+        // SAFETY: `ctx_ptr` is live for the duration of the dynamic import hook.
+        let Some(ctx_nonnull) = NonNull::new(ctx_ptr) else {
+            return;
+        };
+        // SAFETY: `ctx_nonnull` is a live QuickJS context pointer.
+        let ctx = unsafe { Ctx::from_raw(ctx_nonnull) };
+        reject_dynamic_import_module_error(&ctx, ctx_ptr, token, &error);
+    }
+}
+
+fn handle_dynamic_import<'js>(
+    ctx: &Ctx<'js>,
+    ctx_ptr: *mut qjs::JSContext,
+    registered: &RegisteredModules,
+    basename: &str,
+    filename: &str,
+    token: qjs::JSValue,
+    attributes: qjs::JSValue,
+) {
+    let attribute_pairs = import_attributes_from_raw(ctx, attributes);
+    let (canonical, ptr) =
+        match ensure_dynamic_declared(ctx, registered, basename, filename, &attribute_pairs) {
+            Ok(found) => found,
+            Err(EnsureModuleError::Module(error)) => {
+                reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
+                return;
+            }
+            Err(EnsureModuleError::Js(error)) => {
+                reject_dynamic_import_js_error(ctx_ptr, token, &error);
+                return;
+            }
+        };
+    let in_progress = {
+        let modules = registered.modules.borrow();
+        modules.is_in_active_graph(&canonical) || modules.is_in_pending_graph(&canonical)
+    };
+    if in_progress {
+        // SAFETY: `ctx_ptr`, `token`, and `ptr` belong to this dynamic import.
+        unsafe { finish_dynamic_import_namespace(ctx_ptr, token, ptr) };
+        return;
+    }
+    if let Some(evaluated_ptr) = evaluated_module_for_dynamic_import(registered, &canonical) {
+        // SAFETY: `ctx_ptr`, `token`, and `evaluated_ptr` belong to this
+        // dynamic import callback.
+        unsafe { finish_dynamic_import_namespace(ctx_ptr, token, evaluated_ptr) };
+        return;
+    }
+    let graph = registered.modules.borrow().module_graph(&canonical);
+    registered.modules.borrow_mut().eval_graphs.push(graph);
+    let evaluated = eval_module_ptr(ctx, ptr);
+    let _ = registered.modules.borrow_mut().eval_graphs.pop();
+    match evaluated {
+        Ok(value) => {
+            let Ok(evaluation_promise) = Promise::from_value(value) else {
+                let error = ModuleError::generic("module evaluation did not return a promise");
+                reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
+                return;
+            };
+            if let Err(error) =
+                track_module_promise(ctx, &registered.modules, &canonical, &evaluation_promise)
+            {
+                let error = ModuleError::generic(format!("module tracking failed: {error:?}"));
+                reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
+                return;
+            }
+            let module_ptr = ptr.as_ptr() as usize;
+            let on_fulfilled = Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+                    let module_ptr = module_ptr as *mut qjs::JSModuleDef;
+                    // SAFETY: `module_ptr` is the live module definition in
+                    // `ctx`; `JS_GetModuleNamespace` returns an owned value.
+                    let raw =
+                        unsafe { qjs::JS_GetModuleNamespace(ctx.as_raw().as_ptr(), module_ptr) };
+                    // SAFETY: `raw` may be the exception sentinel.
+                    if unsafe { qjs::JS_IsException(raw) } {
+                        return Err(rquickjs::Error::Exception);
+                    }
+                    // SAFETY: `raw` is an owned namespace value belonging to `ctx`.
+                    Ok(unsafe { Value::from_raw(ctx, raw) })
+                },
+            );
+            let Ok(on_fulfilled) = on_fulfilled else {
+                let error = ModuleError::generic("cannot create module namespace handler");
+                reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
+                return;
+            };
+            let Ok(then) = evaluation_promise.then() else {
+                let error = ModuleError::generic("cannot access module promise then method");
+                reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
+                return;
+            };
+            let transformed: Result<Promise<'js>, _> =
+                then.call((This(evaluation_promise.clone()), on_fulfilled));
+            let Ok(transformed) = transformed else {
+                let error = rquickjs::Error::Exception;
+                reject_dynamic_import_js_error(ctx_ptr, token, &error);
+                return;
+            };
+            // SAFETY: duplicating the transformed promise keeps an owned
+            // reference for `JS_FinishDynamicImport` while the local wrapper
+            // is dropped.
+            let raw_promise = unsafe { qjs::JS_DupValue(ctx_ptr, transformed.as_value().as_raw()) };
+            // SAFETY: `raw_promise` is an owned promise value consumed by
+            // QuickJS along with `token`.
+            unsafe {
+                qjs::JS_FinishDynamicImport(ctx_ptr, token, raw_promise, qjs::JS_UNDEFINED);
+            }
+        }
+        Err(error) => {
+            reject_dynamic_import_js_error(ctx_ptr, token, &error);
+        }
+    }
+}
+
+/// Dynamic `import()` hook installed on the `QuickJS` runtime.
+///
+/// # Safety
+///
+/// Called only by `QuickJS` with a live context, valid C strings, an owned token,
+/// a borrowed attributes value, and the `RegisteredModules` pointer installed by
+/// the engine.
+pub(crate) unsafe extern "C" fn dynamic_import_hook(
+    ctx_ptr: *mut qjs::JSContext,
+    basename: *const c_char,
+    filename: *const c_char,
+    token: qjs::JSValue,
+    attributes: qjs::JSValue,
+    opaque: *mut c_void,
+) {
+    let cstr = |ptr: *const c_char| -> Option<&str> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: QuickJS passes NUL-terminated module names that live for the
+        // duration of the callback.
+        let text = unsafe { CStr::from_ptr(ptr) };
+        text.to_str().ok()
+    };
+    // SAFETY: `opaque` points to the `RegisteredModules` box owned by the
+    // runtime for its entire lifetime.
+    let Some(registered) = (unsafe { (opaque as *const RegisteredModules).as_ref() }) else {
+        // SAFETY: reject the token so QuickJS never leaks its promise.
+        let exception =
+            unsafe { qjs::JS_ThrowInternalError(ctx_ptr, c"module registry missing".as_ptr()) };
+        // SAFETY: `JS_ThrowInternalError` returned an owned exception value.
+        unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+        return;
+    };
+    let Some(basename) = cstr(basename) else {
+        // SAFETY: reject the token so QuickJS never leaks its promise.
+        let exception =
+            unsafe { qjs::JS_ThrowInternalError(ctx_ptr, c"invalid module base name".as_ptr()) };
+        // SAFETY: `JS_ThrowInternalError` returned an owned exception value.
+        unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+        return;
+    };
+    let Some(filename) = cstr(filename) else {
+        // SAFETY: reject the token so QuickJS never leaks its promise.
+        let exception =
+            unsafe { qjs::JS_ThrowInternalError(ctx_ptr, c"invalid module specifier".as_ptr()) };
+        // SAFETY: `JS_ThrowInternalError` returned an owned exception value.
+        unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+        return;
+    };
+    // SAFETY: `ctx_ptr` is the live context passed by QuickJS for this callback.
+    let Some(ctx_nonnull) = NonNull::new(ctx_ptr) else {
+        return;
+    };
+    // SAFETY: `ctx_nonnull` is a live QuickJS context; `Ctx::from_raw` duplicates
+    // its internal context reference for the callback's lifetime.
+    let ctx = unsafe { Ctx::from_raw(ctx_nonnull) };
+    handle_dynamic_import(
+        &ctx,
+        ctx_nonnull.as_ptr(),
+        registered,
+        basename,
+        filename,
+        token,
+        attributes,
+    );
 }
 
 enum EnsureModuleError {
@@ -1493,7 +1955,7 @@ fn require_esm_in_ctx<'js>(
             registered
                 .modules
                 .borrow_mut()
-                .set_status(&canonical, ModuleStatus::Evaluated);
+                .set_graph_evaluated(&canonical);
             Ok(namespace)
         }
         PromiseState::Pending => {
@@ -1528,9 +1990,7 @@ fn track_module_promise<'js>(
 ) -> Result<(), RQuickJsError> {
     match promise.state() {
         PromiseState::Resolved => {
-            modules
-                .borrow_mut()
-                .set_status(specifier, ModuleStatus::Evaluated);
+            modules.borrow_mut().set_graph_evaluated(specifier);
         }
         PromiseState::Rejected => {
             let exception = exception_details(&consume_rejected_promise(ctx, promise));
@@ -1539,6 +1999,17 @@ fn track_module_promise<'js>(
                 .set_status(specifier, ModuleStatus::Rejected(exception));
         }
         PromiseState::Pending => {
+            // Promise hooks fire synchronously when QuickJS resolves the
+            // module promise, before later jobs can dynamically import a
+            // module from this graph.
+            // SAFETY: `promise` is a live JS promise value owned by the engine;
+            // its object pointer identifies it for the duration of the callback.
+            let pointer = unsafe { qjs::JS_VALUE_GET_PTR(promise.as_value().as_raw()) }
+                .cast::<c_void>() as usize;
+            modules
+                .borrow_mut()
+                .pending_promises
+                .insert(pointer, specifier.to_owned());
             let track: Function<'js> = engine_helpers(ctx)
                 .and_then(|helpers| helpers.get("trackModule"))
                 .map_err(|error| map_engine_error(ctx, error))?;

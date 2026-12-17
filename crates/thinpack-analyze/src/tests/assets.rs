@@ -368,7 +368,7 @@ fn a_resolved_asset_still_resets_at_a_leading_slash() {
 }
 
 #[test]
-fn a_concatenated_asset_keeps_its_leading_slash_under_dirname() {
+fn records_a_concatenated_asset_keeps_its_leading_slash_under_dirname() {
     let fs = MemoryFs::new(&[
         (
             "/app/main.js",
@@ -380,6 +380,23 @@ fn a_concatenated_asset_keeps_its_leading_slash_under_dirname() {
     assert_eq!(
         analysis.data_files,
         BTreeSet::from([PathBuf::from("/app/data.css")])
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn records_an_asset_read_through_a_template_literal_path() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\nconst wasmPath = `${__dirname}/one_ini_bg.wasm`;\nfs.readFileSync(wasmPath);\n",
+        ),
+        ("/app/one_ini_bg.wasm", "wasm"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([PathBuf::from("/app/one_ini_bg.wasm")])
     );
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
