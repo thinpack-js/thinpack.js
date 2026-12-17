@@ -24,19 +24,33 @@ const NAPI_FLOAT64_ARRAY: c_int = 8;
 const NAPI_BIGINT64_ARRAY: c_int = 9;
 const NAPI_BIGUINT64_ARRAY: c_int = 10;
 
+// `rquickjs-sys` exposes `JSTypedArrayEnum` as `c_uint` on Unix and `c_int` on
+// Windows, so spell the pinned QuickJS values in the comparison type.
+const QJS_TYPED_ARRAY_UINT8C: c_int = 0;
+const QJS_TYPED_ARRAY_INT8: c_int = 1;
+const QJS_TYPED_ARRAY_UINT8: c_int = 2;
+const QJS_TYPED_ARRAY_INT16: c_int = 3;
+const QJS_TYPED_ARRAY_UINT16: c_int = 4;
+const QJS_TYPED_ARRAY_INT32: c_int = 5;
+const QJS_TYPED_ARRAY_UINT32: c_int = 6;
+const QJS_TYPED_ARRAY_BIG_INT64: c_int = 7;
+const QJS_TYPED_ARRAY_BIG_UINT64: c_int = 8;
+const QJS_TYPED_ARRAY_FLOAT32: c_int = 10;
+const QJS_TYPED_ARRAY_FLOAT64: c_int = 11;
+
 fn napi_typedarray_type(qjs_type: c_int) -> Option<c_int> {
-    match u32::try_from(qjs_type).ok()? {
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8C => Some(NAPI_UINT8_CLAMPED_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_INT8 => Some(NAPI_INT8_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 => Some(NAPI_UINT8_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_INT16 => Some(NAPI_INT16_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT16 => Some(NAPI_UINT16_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_INT32 => Some(NAPI_INT32_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT32 => Some(NAPI_UINT32_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_BIG_INT64 => Some(NAPI_BIGINT64_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_BIG_UINT64 => Some(NAPI_BIGUINT64_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT32 => Some(NAPI_FLOAT32_ARRAY),
-        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT64 => Some(NAPI_FLOAT64_ARRAY),
+    match qjs_type {
+        QJS_TYPED_ARRAY_UINT8C => Some(NAPI_UINT8_CLAMPED_ARRAY),
+        QJS_TYPED_ARRAY_INT8 => Some(NAPI_INT8_ARRAY),
+        QJS_TYPED_ARRAY_UINT8 => Some(NAPI_UINT8_ARRAY),
+        QJS_TYPED_ARRAY_INT16 => Some(NAPI_INT16_ARRAY),
+        QJS_TYPED_ARRAY_UINT16 => Some(NAPI_UINT16_ARRAY),
+        QJS_TYPED_ARRAY_INT32 => Some(NAPI_INT32_ARRAY),
+        QJS_TYPED_ARRAY_UINT32 => Some(NAPI_UINT32_ARRAY),
+        QJS_TYPED_ARRAY_BIG_INT64 => Some(NAPI_BIGINT64_ARRAY),
+        QJS_TYPED_ARRAY_BIG_UINT64 => Some(NAPI_BIGUINT64_ARRAY),
+        QJS_TYPED_ARRAY_FLOAT32 => Some(NAPI_FLOAT32_ARRAY),
+        QJS_TYPED_ARRAY_FLOAT64 => Some(NAPI_FLOAT64_ARRAY),
         _ => None,
     }
 }
