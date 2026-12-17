@@ -442,6 +442,17 @@ enum ModuleLoads {
     Full,
 }
 
+/// Whether the call itself only combines path components. Its arguments are
+/// inputs to a path expression, not paths handed to another function.
+fn is_path_composition(call: &CallExpression<'_>) -> bool {
+    let callee = match call.callee.without_parentheses() {
+        Expression::Identifier(identifier) => identifier.name.as_str(),
+        Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+        _ => return false,
+    };
+    matches!(callee, "join" | "resolve" | "dirname")
+}
+
 struct SpecifierCollector<'a, 's> {
     path: &'s Path,
     program: &'s Program<'a>,
@@ -1490,6 +1501,13 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// below the module's directory (or, inside a dependency package, below that
     /// package root) are considered.
     fn static_argument_assets(&mut self, call: &CallExpression<'_>) {
+        if is_path_composition(call) {
+            // Arguments of `path.join`/`path.resolve` are components of the
+            // path the call returns, not assets read by the callee. Scanning
+            // them would record intermediate directories such as a package's
+            // whole `docs/` directory from `join(getDocsPath(), 'guide.md')`.
+            return;
+        }
         if let Some(member) = call.callee.as_member_expression()
             && matches!(
                 member
