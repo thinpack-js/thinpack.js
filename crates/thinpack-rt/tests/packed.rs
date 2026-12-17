@@ -1569,6 +1569,34 @@ const padded = Buffer.concat([gzip, Buffer.alloc(4)]);
 assert.equal(zlib.gunzipSync(gzip).toString(), 'firstsecond');
 assert.equal(zlib.unzipSync(padded).toString(), 'firstsecond');
 
+// minizlib (minipass-fetch, tar) drives Node's sync zlib handle directly:
+// it swaps Buffer.concat for a passthrough around `_processChunk` and requires
+// a closeable `_handle` object.
+const handle = new zlib.Gunzip({
+  flush: zlib.constants.Z_SYNC_FLUSH,
+  finishFlush: zlib.constants.Z_SYNC_FLUSH,
+});
+assert.equal(typeof handle._handle.close, 'function');
+const compressedHandleInput = zlib.gzipSync('minizlib handle mode');
+const handleOutput = [];
+const savedConcat = Buffer.concat;
+try {
+  Buffer.concat = (pieces) => pieces;
+  for (let index = 0; index < compressedHandleInput.length; index += 7) {
+    handleOutput.push(handle._processChunk(
+      compressedHandleInput.subarray(index, index + 7),
+      zlib.constants.Z_SYNC_FLUSH,
+    ));
+  }
+  handleOutput.push(handle._processChunk(
+    Buffer.alloc(0),
+    zlib.constants.Z_SYNC_FLUSH,
+  ));
+} finally {
+  Buffer.concat = savedConcat;
+}
+assert.equal(Buffer.concat(handleOutput).toString(), 'minizlib handle mode');
+
 const gunzip = zlib.createGunzip();
 const members = [];
 gunzip.on('data', (chunk) => members.push(chunk));
@@ -2410,6 +2438,55 @@ const { spawn, spawnSync } = require('node:child_process');
         error: None,
     },
     PackedTest {
+        name: "packed::node-environment-flags",
+        directory: "node-environment-flags",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { fork, spawnSync } = require('node:child_process');
+
+(async () => {
+  const flags = process.allowedNodeEnvironmentFlags;
+  assert.ok(flags instanceof Set);
+  assert.ok(Array.from(flags).includes('--preserve-symlinks'));
+  assert.equal(flags.has('--preserve-symlinks'), true);
+  assert.equal(flags.has('--no-warnings'), true);
+
+  const v8 = spawnSync(process.execPath, ['--v8-options'], {
+    encoding: 'utf8',
+    env: {},
+  });
+  assert.equal(v8.status, 0, v8.stderr ?? 'v8 options failed');
+  assert.match(v8.stdout, /\nOptions:/);
+
+  const child = fork('/app/worker.cjs', ['--v8-options'], { silent: true });
+  let message;
+  child.on('message', (value) => { message = value; });
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(message, { args: ['--v8-options'] });
+  console.log('node environment flags ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/worker.cjs",
+                "process.send({ args: process.argv.slice(2) });\n",
+            ),
+        ],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::cluster-fork",
         directory: "cluster-fork",
         entry: "/app/main.cjs",
@@ -2419,21 +2496,29 @@ const { spawn, spawnSync } = require('node:child_process');
 const assert = require('node:assert/strict');
 const cluster = require('node:cluster');
 
+console.error('DBG cluster app', process.pid, 'unique=', process.env.NODE_UNIQUE_ID, 'primary=', cluster.isPrimary);
 assert.equal(process.argv[1], '/app/main.cjs');
 if (cluster.isPrimary) {
+  console.error('DBG primary before fork');
   const worker = cluster.fork();
+  console.error('DBG primary after fork pid=', worker.process.pid);
   const messages = [];
-  worker.on('message', (message) => messages.push(message));
+  worker.on('message', (message) => { console.error('DBG primary message'); messages.push(message); });
   worker.once('exit', (code) => {
+    console.error('DBG primary exit', code);
     assert.equal(code, 0);
     assert.deepEqual(messages, ['worker-ok']);
     console.log('cluster fork ok');
   });
 } else {
+  console.error('DBG worker branch');
   assert.equal(cluster.isWorker, true);
   assert.equal(process.argv[1], '/app/main.cjs');
+  console.error('DBG worker send');
   process.send('worker-ok');
+  console.error('DBG worker disconnect');
   process.disconnect();
+  console.error('DBG worker after disconnect');
 }
 ",
         )],
@@ -3767,6 +3852,58 @@ console.log('string decoder chunk splits ok');
 ",
         )],
         capabilities: &["assert", "buffer", "string_decoder"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http-agent-response-surface",
+        directory: "http-agent-response-surface",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const http = require('node:http');
+
+(async () => {
+  const server = http.createServer((req, res) => {
+    res.setHeader('connection', 'keep-alive');
+    res.end('agent body');
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const agent = new http.Agent({ keepAlive: true });
+  const response = await new Promise((resolve, reject) => {
+    const request = http.request({
+      hostname: '127.0.0.1',
+      port: String(server.address().port),
+      path: '/',
+      method: 'GET',
+      agent,
+    }, resolve);
+    request.on('error', reject);
+    request.end();
+  });
+  assert.deepEqual(response.trailers, {});
+  assert.deepEqual(response.rawTrailers, []);
+  response.setEncoding('utf8');
+  let body = '';
+  response.on('data', (chunk) => { body += chunk; });
+  await new Promise((resolve) => response.on('end', resolve));
+  assert.equal(response.complete, true);
+  assert.equal(body, 'agent body');
+  // The agent holds the idle keep-alive socket unref'd, so closing the
+  // listening server is enough for the process to exit.
+  server.close();
+  console.log('http agent response surface ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "http"],
         error: None,
     },
     PackedTest {

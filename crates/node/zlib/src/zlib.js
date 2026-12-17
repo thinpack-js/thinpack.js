@@ -6,6 +6,9 @@
 
   const { ops } = globalThis.__thinpack.core;
   const wrap = (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // minizlib temporarily replaces Buffer.concat while it calls `_processChunk`
+  // on Node's sync zlib handle, so keep a private reference for that path.
+  const concatBuffers = Buffer.concat;
 
   const levelOf = (options) => {
     if (typeof options === "number") return options;
@@ -56,6 +59,11 @@
       this.#format = format;
       this.#parameters = parameters(format, options);
       this.#chunks = [];
+      // Node's zlib streams carry an internal sync handle; minizlib (used by
+      // minipass-fetch and tar) calls `_processChunk` and expects a
+      // closeable `_handle` object. Buffer pieces are decoded synchronously
+      // at the final flush.
+      this._handle = { close() {} };
     }
 
     _transform(chunk, encoding, callback) {
@@ -67,6 +75,37 @@
       const input = Buffer.concat(this.#chunks);
       this.#chunks.length = 0;
       complete(ops.op_zlib_transform_async(this.#format, input, ...this.#parameters), callback);
+    }
+
+    _processChunk(chunk, _flushFlag) {
+      const data = chunk === undefined
+        ? Buffer.alloc(0)
+        : Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(chunk);
+      if (data.length > 0) {
+        this.#chunks.push(data);
+        return Buffer.alloc(0);
+      }
+      if (this.#chunks.length === 0) return Buffer.alloc(0);
+      const input = concatBuffers(this.#chunks);
+      this.#chunks.length = 0;
+      try {
+        return wrap(ops.op_zlib_transform(this.#format, input, ...this.#parameters));
+      } catch (error) {
+        throw opError(error);
+      }
+    }
+
+    close(callback) {
+      this.#chunks.length = 0;
+      if (typeof callback === "function") process.nextTick(callback);
+      return this;
+    }
+
+    reset() {
+      this.#chunks.length = 0;
+      return this;
     }
   }
 

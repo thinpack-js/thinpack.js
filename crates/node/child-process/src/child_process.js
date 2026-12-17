@@ -7,6 +7,29 @@
     signalName,
   } = require("node:thinpack/internal/child_process");
   const ipc = require("node:thinpack/internal/child_process/channel");
+  const NODE_QUERY_ENV = "THINPACK_INTERNAL_NODE_QUERY";
+
+  // Libraries such as v8flags ask the Node executable itself for its V8
+  // options. A packed executable normally runs its app for every argument;
+  // this narrow runtime query still reaches the runtime instead of recursing
+  // into the app.
+  const nodeQuery = (command, args, options) =>
+    !options.shell &&
+    ops.op_loader_is_packed() &&
+    String(command) === process.execPath &&
+    args.length === 1 &&
+    String(args[0]) === "--v8-options" &&
+    (options.env ?? process.env).THINPACK_INTERNAL_FORK_ENTRY === undefined
+      ? "--v8-options"
+      : null;
+
+  const withNodeQuery = (options, query) =>
+    query === null
+      ? options
+      : {
+        ...options,
+        env: { ...(options.env ?? process.env), [NODE_QUERY_ENV]: query },
+      };
 
   // Node's `shell` spawn option: run the command line through the platform
   // shell. String shells use `-c` on POSIX; Windows follows cmd.exe's `/d /s /c`.
@@ -207,7 +230,12 @@
       normalizedArgs.map(String),
       normalizedOptions,
     );
-    const child = new ChildProcess(program, programArgs, normalizedOptions);
+    const query = nodeQuery(command, normalizedArgs, normalizedOptions);
+    const child = new ChildProcess(
+      program,
+      programArgs,
+      withNodeQuery(normalizedOptions, query),
+    );
     child.start();
     return child;
   };
@@ -373,11 +401,15 @@
       options,
     );
     const argv = [program, ...programArgs].join("\0");
+    const query = nodeQuery(file, args, options);
+    const env = query === null
+      ? options.env
+      : { ...(options.env ?? process.env), [NODE_QUERY_ENV]: query };
     let payload;
     try {
       payload = ops.op_child_spawn_sync(
         argv,
-        envString(options.env ?? process.env),
+        envString(env ?? process.env),
         options.cwd ? String(options.cwd) : "",
         streams.join("\0"),
         options.input === undefined ? new Uint8Array() : toBytes(options.input),

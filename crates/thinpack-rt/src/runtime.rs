@@ -59,24 +59,44 @@ fn validate_pack(pack: &Pack) -> Result<(), String> {
 const FORK_ENTRY_ENV: &str = "THINPACK_INTERNAL_FORK_ENTRY";
 const FORK_ARGV0_ENV: &str = "THINPACK_INTERNAL_FORK_ARGV0";
 const FORK_EXEC_ARGV_ENV: &str = "THINPACK_INTERNAL_FORK_EXEC_ARGV";
+const NODE_QUERY_ENV: &str = "THINPACK_INTERNAL_NODE_QUERY";
 
 pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
+    eprintln!(
+        "DBG rust run_packed start pid={} unique={:?}",
+        std::process::id(),
+        std::env::var_os("NODE_UNIQUE_ID")
+    );
     // `child_process.fork` asks the same executable to run a different module.
     // Read the request before the pack is validated and remove it so user code
     // never observes the runtime's internal variables.
     let fork_entry = std::env::var_os(FORK_ENTRY_ENV).map(PathBuf::from);
     let fork_argv0 = std::env::var(FORK_ARGV0_ENV).ok();
     let fork_exec_argv = std::env::var(FORK_EXEC_ARGV_ENV).ok();
+    let node_query = std::env::var(NODE_QUERY_ENV).ok();
     // SAFETY: startup is single-threaded and no user code has run yet.
     unsafe {
         std::env::remove_var(FORK_ENTRY_ENV);
         std::env::remove_var(FORK_ARGV0_ENV);
         std::env::remove_var(FORK_EXEC_ARGV_ENV);
+        std::env::remove_var(NODE_QUERY_ENV);
     }
 
     if let Err(error) = validate_pack(pack) {
         eprintln!("{error}");
         return ExitCode::FAILURE;
+    }
+    eprintln!("DBG rust validated");
+
+    if node_query.as_deref() == Some("--v8-options") {
+        // v8flags calls `process.execPath --v8-options` to discover flags. The
+        // runtime has no V8, so report an empty option table with the section
+        // marker that parser searches for; allowedNodeEnvironmentFlags still
+        // supplies Node's policy flags.
+        println!("The following syntax for options is accepted (both '-' and '--' are ok):");
+        println!();
+        println!("Options:");
+        return ExitCode::SUCCESS;
     }
 
     if let Some(library) = pack.asset(thinpack_pack::WASM_LIBRARY_ASSET) {
@@ -111,7 +131,10 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         }
     };
     match run(input, fs, assets, Some(invocation)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            eprintln!("DBG rust run returned ok");
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE

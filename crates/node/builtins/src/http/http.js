@@ -115,6 +115,8 @@
       this.httpVersion = httpVersion;
       this.headers = headers;
       this.rawHeaders = rawHeaders ?? [];
+      this.trailers = {};
+      this.rawTrailers = [];
       this.complete = false;
       this.aborted = false;
       this.res = null;
@@ -840,7 +842,9 @@
     take(origin) {
       const list = this.#idle.get(origin);
       const socket = list?.pop();
-      return socket === undefined || socket.destroyed ? null : socket;
+      if (socket === undefined || socket.destroyed) return null;
+      socket.ref?.();
+      return socket;
     }
 
     release(origin, socket) {
@@ -853,6 +857,9 @@
         list = [];
         this.#idle.set(origin, list);
       }
+      // Node's agent unrefs idle keep-alive sockets so they do not keep a
+      // finished CLI process alive; a later request refs the socket again.
+      socket.unref?.();
       list.push(socket);
     }
 
@@ -964,7 +971,9 @@
       this.#sent = true;
       const options = this.#options;
       const host = options.hostname ?? options.host ?? "localhost";
-      const port = Number(options.port ?? (this.#secure ? 443 : 80));
+      const port = options.port === undefined || options.port === null || options.port === ""
+        ? (this.#secure ? 443 : 80)
+        : Number(options.port);
       this.#origin = `${this.#secure ? "https" : "http"}://${host}:${port}`;
       const reused = this.#agent?.take(this.#origin) ?? null;
       const socket = reused ?? (typeof options.createConnection === "function"

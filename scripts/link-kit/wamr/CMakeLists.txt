@@ -58,6 +58,7 @@ add_library(vmlib SHARED ${WAMR_RUNTIME_LIB_SOURCE})
 if (WIN32)
   target_compile_definitions(vmlib PRIVATE
     "WASM_API_EXTERN=__declspec(dllexport)"
+    "WASM_RUNTIME_API_EXTERN=__declspec(dllexport)"
     COMPILING_WASM_RUNTIME_API
   )
 else ()
