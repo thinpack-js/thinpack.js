@@ -158,9 +158,49 @@
     value: "AbortController",
   });
 
+  function aborted(signal, resource) {
+    if (
+      signal === undefined ||
+      signal === null ||
+      typeof signal !== "object" ||
+      !("aborted" in signal)
+    ) {
+      const error = new TypeError(
+        `The "signal" argument must be an instance of AbortSignal. Received ${String(signal)}`,
+      );
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
+    }
+    if (
+      resource === null ||
+      (typeof resource !== "object" && typeof resource !== "function")
+    ) {
+      const error = new TypeError(
+        `The "resource" argument must be of type object. Received ${
+          resource === undefined
+            ? "undefined"
+            : typeof resource === "object"
+              ? "null"
+              : `type ${typeof resource} (${String(resource)})`
+        }`,
+      );
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
+    }
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      signal.addEventListener("abort", resolve, {
+        __proto__: null,
+        once: true,
+        [kWeakHandler]: resource,
+        [kResistStopPropagation]: true,
+      });
+    });
+  }
+
   // The globals are installed by the lazy startup getter
   // (event_abort_globals.js); this module owns the classes and internal table.
-  const internal = { AbortController, AbortSignal };
+  const internal = { AbortController, AbortSignal, aborted };
   Object.defineProperty(globalThis, "__thinpack_abort", {
     value: internal,
     writable: false,

@@ -193,6 +193,11 @@ fn unicode_sets_regexp_accepts_literal_punctuation_outside_classes() {
           matches("--", "v", "--"),
           matches("a|b", "v", "a|b"),
           matches("a/b", "v", "a/b"),
+          matches("(?::x)", "v", ":x"),
+          matches("(?==a)", "v", "=a"),
+          matches("(?!!a)", "v", "a"),
+          matches("(?<name>>a)", "v", ">a"),
+          matches("(?i::x)", "v", ":x"),
           new RegExp(re).test("-256"),
           RegExp.prototype.constructor === RegExp,
           /a/.constructor === RegExp,
@@ -202,7 +207,7 @@ fn unicode_sets_regexp_accepts_literal_punctuation_outside_classes() {
     core.evaluate(script).expect("unicode sets regexp script");
     assert_eq!(
         eval_text(&mut core, "globalThis.__unicodeSetRegexpResult"),
-        "true|true|true|true|true|true|true|true|true|true"
+        "true|true|true|true|true|true|true|true|true|true|true|true|true|true|true"
     );
 }
 

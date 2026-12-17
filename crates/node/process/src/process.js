@@ -453,6 +453,21 @@
     return nativeModuleTable;
   };
 
+  let bindingConstants;
+  const loadBindingConstants = () => {
+    if (bindingConstants !== undefined) return bindingConstants;
+    const constants = globalThis.__thinpack_require__(
+      "node:thinpack/internal/constants",
+    );
+    bindingConstants = {
+      os: constants.os,
+      fs: constants.fs,
+      crypto: constants.crypto ?? {},
+      zlib: constants.zlib,
+    };
+    return bindingConstants;
+  };
+
   const process = {
     argv,
     argv0,
@@ -460,6 +475,7 @@
     execArgv,
     binding(name) {
       if (name === "natives") return loadNativeModuleTable();
+      if (name === "constants") return loadBindingConstants();
       throw new Error(`No such module: ${name}`);
     },
     version: "v26.13.1",

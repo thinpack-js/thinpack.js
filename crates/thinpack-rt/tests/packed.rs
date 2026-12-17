@@ -4151,6 +4151,38 @@ console.log('esm dynamic tla ok');
         error: None,
     },
     PackedTest {
+        name: "packed::esm-dynamic-import-new-module-after-tla-graph",
+        directory: "esm-dynamic-import-new-module-after-tla-graph",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/dep.mjs",
+                "await Promise.resolve();\nexport const value = 7;\n",
+            ),
+            (
+                "/app/mid.mjs",
+                "import { value } from './dep.mjs';\nexport const doubled = value * 2;\n",
+            ),
+            (
+                "/app/later.mjs",
+                "import { doubled } from './mid.mjs';\nexport const value = doubled;\n",
+            ),
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import { doubled } from './mid.mjs';
+assert.equal(doubled, 14);
+const later = await import('./later.mjs');
+assert.equal(later.value, 14);
+console.log('esm dynamic import new tla graph ok');
+",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-hashbang-nested-require-hooks",
         directory: "esm-hashbang-nested-require-hooks",
         entry: "/app/main.mjs",
@@ -4436,6 +4468,81 @@ console.log('process natives binding ok');
 ",
         )],
         capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-constants-binding",
+        directory: "process-constants-binding",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const constants = process.binding('constants');
+assert.equal(constants, process.binding('constants'));
+assert.equal(constants.fs.O_CREAT, fs.constants.O_CREAT);
+assert.equal(constants.os.errno.ENOENT, os.constants.errno.ENOENT);
+assert.equal(typeof constants.zlib.Z_OK, 'number');
+assert.equal(typeof constants.crypto, 'object');
+console.log('process constants binding ok');
+",
+        )],
+        capabilities: &["assert", "fs", "os"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::util-aborted",
+        directory: "util-aborted",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import { aborted } from 'node:util';
+
+const controller = new AbortController();
+const pending = aborted(controller.signal, {});
+assert.ok(pending instanceof Promise);
+controller.abort();
+const event = await pending;
+assert.equal(event.type, 'abort');
+
+const alreadyAborted = new AbortController();
+alreadyAborted.abort();
+assert.equal(await aborted(alreadyAborted.signal, {}), undefined);
+assert.throws(() => aborted(controller.signal), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_ARG_TYPE',
+});
+assert.throws(() => aborted(controller.signal, 1), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_ARG_TYPE',
+});
+console.log('util aborted ok');
+",
+        )],
+        capabilities: &["assert", "util"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::timers-promises-scheduler",
+        directory: "timers-promises-scheduler",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import { scheduler } from 'node:timers/promises';
+assert.equal(typeof scheduler.wait, 'function');
+assert.equal(typeof scheduler.yield, 'function');
+await scheduler.wait(1);
+await scheduler.yield();
+console.log('timers promises scheduler ok');
+",
+        )],
+        capabilities: &["assert", "timers"],
         error: None,
     },
     PackedTest {

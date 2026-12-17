@@ -667,6 +667,7 @@ globalThis.__thinpack_declare_builtin_exports__('node:util', [
   'MIMEType',
   'TextDecoder',
   'TextEncoder',
+  'aborted',
   'debounce',
   'diff',
   'parseArgs',

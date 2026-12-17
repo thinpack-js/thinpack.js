@@ -529,6 +529,50 @@
         index += 1;
         continue;
       }
+      if (code === 40 && pattern.charCodeAt(index + 1) === 63) {
+        const third = pattern.charCodeAt(index + 2);
+        if (third === 58 || third === 61 || third === 33) {
+          output += pattern.slice(index, index + 3);
+          index += 3;
+          continue;
+        }
+        if (third === 60) {
+          const fourth = pattern.charCodeAt(index + 3);
+          if (fourth === 61 || fourth === 33) {
+            output += pattern.slice(index, index + 4);
+            index += 4;
+            continue;
+          }
+          let end = index + 3;
+          while (end < length) {
+            const current = pattern.charCodeAt(end);
+            end += 1;
+            if (current === 92 && end < length) {
+              end += 1;
+              continue;
+            }
+            if (current === 62) break;
+          }
+          output += pattern.slice(index, end);
+          index = end;
+          continue;
+        }
+        if (third === 105 || third === 109 || third === 115 || third === 45) {
+          let end = index + 2;
+          while (end < length) {
+            const current = pattern.charCodeAt(end);
+            if (current !== 105 && current !== 109 && current !== 115 && current !== 45) {
+              break;
+            }
+            end += 1;
+          }
+          if (pattern.charCodeAt(end) === 58) {
+            output += pattern.slice(index, end + 1);
+            index = end + 1;
+            continue;
+          }
+        }
+      }
       if (code === 45) {
         output += "\\x2d";
         index += 1;

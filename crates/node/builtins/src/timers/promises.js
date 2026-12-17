@@ -162,5 +162,21 @@
     };
   };
 
-  module.exports = { setTimeout, setImmediate, setInterval };
+  const scheduler = {
+    async wait(delay, options) {
+      if (typeof delay !== "number") {
+        throw new TypeError(
+          `The "delay" argument must be of type number. Received type ${typeof delay}`,
+        );
+      }
+      await setTimeout(delay, undefined, options);
+    },
+    yield() {
+      return new Promise((resolve) => {
+        timers.setImmediate(resolve);
+      });
+    },
+  };
+
+  module.exports = { setTimeout, setImmediate, setInterval, scheduler };
 })();
