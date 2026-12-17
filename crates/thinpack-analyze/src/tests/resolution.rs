@@ -719,6 +719,27 @@ fn dynamic_import_is_required_unless_guarded() {
 }
 
 #[test]
+fn follows_a_guarded_require_binding() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "var exports = exports || this,\n\
+             require = require || function () { return exports; };\n\
+             module.exports = require('./dependency').value;\n",
+        ),
+        ("/app/dependency.js", "exports.value = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/dependency.js")),
+        "{analysis:?}"
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
 fn a_shadowed_require_is_not_a_dependency() {
     let fs = MemoryFs::new(&[(
         "/app/main.js",

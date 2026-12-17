@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BinaryOperator, BindingPattern, CallExpression, Expression,
-    FormalParameters, IdentifierReference, ObjectExpression, ObjectPropertyKind, PropertyKey,
-    Statement, StaticMemberExpression,
+    FormalParameters, IdentifierReference, LogicalOperator, ObjectExpression, ObjectPropertyKind,
+    PropertyKey, Statement, StaticMemberExpression,
 };
 use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -20,6 +20,7 @@ pub(crate) fn bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
                 is_runtime_require(init, semantic)
                     || is_create_require_call(init, semantic)
                     || is_esbuild_wrapper(init, semantic)
+                    || is_require_fallback(init)
             })
         })
         .collect();
@@ -69,6 +70,22 @@ fn is_lazy_require_factory(expression: &Expression<'_>, semantic: &Semantic<'_>)
         .first()
         .and_then(Argument::as_expression)
         .is_some_and(|argument| is_runtime_require(argument, semantic))
+}
+
+/// `var require = require || fallback` guards seen in old `CommonJS` bundles
+/// (such as JSV's `jsv.js`): the initializer keeps the real wrapper `require`
+/// when one is present, so its literal calls remain module dependencies.
+fn is_require_fallback(expression: &Expression<'_>) -> bool {
+    let Expression::LogicalExpression(logical) = expression.without_parentheses() else {
+        return false;
+    };
+    if logical.operator != LogicalOperator::Or {
+        return false;
+    }
+    matches!(
+        logical.left.without_parentheses(),
+        Expression::Identifier(identifier) if identifier.name == "require"
+    )
 }
 
 /// Function parameters that a TypeScript UMD wrapper receives through
