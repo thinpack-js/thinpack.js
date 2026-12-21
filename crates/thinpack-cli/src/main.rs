@@ -3,6 +3,7 @@ mod capabilities;
 mod commands;
 mod link_kit;
 mod options;
+mod root;
 mod templates;
 
 use std::process::ExitCode;

@@ -1,0 +1,449 @@
+// Workspace discovery follows Deno's `deno_config` workspace implementation
+// (denoland/deno, MIT):
+// - `libs/config/workspace/discovery.rs`: `discover_workspace_config_files`,
+//   `handle_workspace_with_members`, and `resolve_workspace_for_config_folder`.
+// - `libs/package_json/lib.rs`: `PackageJson::load_from_value` for the
+//   `workspaces` array and `{ "packages": [...] }` object forms.
+// - `libs/config/glob/mod.rs`: `PathOrPattern::from_relative`, `GlobPattern`,
+//   `is_glob_pattern`, and `match_options` for member glob matching.
+// - `cli/util/pnpm_workspace.rs`: `parse_pnpm_workspace` and
+//   `collect_string_seq` for the pnpm `packages` list semantics.
+
+use std::borrow::Cow;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use serde_json::Value;
+use thinpack_resolve::normalize;
+
+/// Resolve the payload's project root, honoring an explicit `--root` or
+/// discovering the entry's package or workspace root.
+pub(crate) fn project_root(entry: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(root) = explicit {
+        return explicit_root(entry, root);
+    }
+    detected_root(entry)
+}
+
+fn explicit_root(entry: &Path, root: &Path) -> Result<PathBuf> {
+    let root = normalize(&std::path::absolute(root)?);
+    let metadata = fs::metadata(&root)
+        .with_context(|| format!("--root {}: cannot read directory", root.display()))?;
+    if !metadata.is_dir() {
+        bail!("--root {} is not a directory", root.display());
+    }
+    if !entry.starts_with(&root) {
+        bail!(
+            "entry {} is outside --root {}; the project root must contain the entry",
+            entry.display(),
+            root.display()
+        );
+    }
+    Ok(root)
+}
+
+fn detected_root(entry: &Path) -> Result<PathBuf> {
+    let directory = entry
+        .parent()
+        .ok_or_else(|| anyhow!("entry has no parent directory"))?;
+    let mut node_modules_root = None;
+    let mut package_root = None;
+    for ancestor in directory.ancestors() {
+        if ancestor.join("package.json").is_file() {
+            if !thinpack_resolve::is_under_node_modules(ancestor) {
+                package_root = Some(ancestor.to_path_buf());
+                break;
+            }
+            // Keep the nearest package manifest under node_modules as a fallback
+            // for packing an installed package bin without an outer project manifest.
+            node_modules_root.get_or_insert_with(|| ancestor.to_path_buf());
+        }
+    }
+    let Some(package_root) = package_root else {
+        if let Some(root) = node_modules_root {
+            return Ok(root);
+        }
+        return Ok(workspace_root(directory)?.unwrap_or_else(|| directory.to_path_buf()));
+    };
+    Ok(workspace_root(&package_root)?.unwrap_or(package_root))
+}
+
+/// Find the nearest ancestor workspace whose declared members include
+/// `package_root`. A workspace declaration that does not include the package is
+/// a boundary: detection does not climb past it into an unrelated parent,
+/// matching Deno's `handle_workspace_with_members` fallback to the start folder.
+fn workspace_root(package_root: &Path) -> Result<Option<PathBuf>> {
+    if thinpack_resolve::is_under_node_modules(package_root) {
+        return Ok(None);
+    }
+    for ancestor in package_root.ancestors().skip(1) {
+        let mut declared = false;
+        let manifest = ancestor.join("package.json");
+        if manifest.is_file()
+            && let Some(patterns) = read_workspaces(&manifest)?
+        {
+            declared = true;
+            if workspace_matches(ancestor, package_root, &patterns)? {
+                return Ok(Some(ancestor.to_path_buf()));
+            }
+        }
+        let pnpm = ancestor.join("pnpm-workspace.yaml");
+        if pnpm.is_file() {
+            let patterns = read_pnpm_workspaces(&pnpm)?;
+            declared = true;
+            if workspace_matches(ancestor, package_root, &patterns)? {
+                return Ok(Some(ancestor.to_path_buf()));
+            }
+        }
+        if declared {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+/// Extract workspace member patterns from `package.json`, following Deno's
+/// `PackageJson::load_from_value`: `workspaces` may be an array of globs or an
+/// object with a `packages` array, and unknown shapes are ignored.
+fn read_workspaces(manifest: &Path) -> Result<Option<Vec<String>>> {
+    let bytes = fs::read(manifest)
+        .with_context(|| format!("{}: cannot read package manifest", manifest.display()))?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{}: invalid package manifest", manifest.display()))?;
+    let Some(workspaces) = value.get("workspaces") else {
+        return Ok(None);
+    };
+    let entries = match workspaces {
+        Value::Array(entries) => entries,
+        Value::Object(object) => match object.get("packages") {
+            Some(Value::Array(entries)) => entries,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let mut patterns = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            Value::String(pattern) => patterns.push(pattern.clone()),
+            Value::Number(pattern) => patterns.push(pattern.to_string()),
+            _ => {}
+        }
+    }
+    Ok(Some(patterns))
+}
+
+fn read_pnpm_workspaces(path: &Path) -> Result<Vec<String>> {
+    let contents = fs::read_to_string(path)
+        .with_context(|| format!("{}: cannot read pnpm workspace file", path.display()))?;
+    parse_pnpm_packages(&contents).with_context(|| format!("{}: invalid YAML", path.display()))
+}
+
+/// Parse the pnpm `packages` list, mirroring Deno's `parse_pnpm_workspace` and
+/// `collect_string_seq` (which read a block or flow sequence of scalars and
+/// return no members for a file without a `packages` list).
+fn parse_pnpm_packages(contents: &str) -> Result<Vec<String>> {
+    let value: serde_yaml::Value = serde_yaml::from_str(contents)?;
+    let Some(map) = value.as_mapping() else {
+        return Ok(Vec::new());
+    };
+    let Some(packages) = map
+        .iter()
+        .find_map(|(key, value)| (key.as_str() == Some("packages")).then_some(value))
+    else {
+        return Ok(Vec::new());
+    };
+    match packages {
+        serde_yaml::Value::Null => Ok(Vec::new()),
+        serde_yaml::Value::Sequence(entries) => {
+            let mut patterns = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let Some(pattern) = entry.as_str() else {
+                    bail!("workspace package entries must be strings");
+                };
+                patterns.push(pattern.to_owned());
+            }
+            Ok(patterns)
+        }
+        _ => bail!("`packages` must be a list"),
+    }
+}
+
+/// Workspace member matching mirrors Deno's `PathOrPattern::from_relative` and
+/// `GlobPattern` from `libs/config/glob/mod.rs`. Literal members resolve to a
+/// normalized path; glob members compile with the same `glob` crate and match
+/// options Deno uses, with `[` and `]` treated literally.
+struct MemberPattern {
+    negated: bool,
+    matcher: MemberMatcher,
+}
+
+enum MemberMatcher {
+    Path(PathBuf),
+    Glob(glob::Pattern),
+}
+
+impl MemberPattern {
+    fn from_relative(root: &Path, raw_member: &str) -> Result<Self> {
+        let separator = if raw_member.ends_with('/') { "" } else { "/" };
+        let member_manifest = format!("{raw_member}{separator}package.json");
+        let (negated, pattern) = member_manifest
+            .strip_prefix('!')
+            .map_or((false, member_manifest.as_str()), |rest| (true, rest));
+        let matcher = if is_glob_pattern(pattern) {
+            let base = root.to_string_lossy().replace('\\', "/");
+            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+            let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
+            let separator = if base.ends_with('/') { "" } else { "/" };
+            let text = escape_brackets(&format!("{base}{separator}{pattern}")).replace('\\', "/");
+            let pattern = glob::Pattern::new(&text)
+                .with_context(|| format!("invalid workspace member pattern `{raw_member}`"))?;
+            MemberMatcher::Glob(pattern)
+        } else {
+            MemberMatcher::Path(normalize(&root.join(pattern)))
+        };
+        Ok(Self { negated, matcher })
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        match &self.matcher {
+            MemberMatcher::Path(pattern) => path.starts_with(pattern),
+            MemberMatcher::Glob(pattern) => pattern.matches_path_with(path, match_options()),
+        }
+    }
+}
+
+fn workspace_matches(root: &Path, package_root: &Path, patterns: &[String]) -> Result<bool> {
+    let Ok(relative) = package_root.strip_prefix(root) else {
+        return Ok(false);
+    };
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| component.as_os_str() == "node_modules")
+    {
+        return Ok(false);
+    }
+    let member_manifest = package_root.join("package.json");
+    // Deno's `PathOrPatternSet::matches_path_detail` checks members in reverse
+    // order, so the last matching include or negation wins.
+    for raw_member in patterns.iter().rev() {
+        if raw_member.trim().is_empty() {
+            continue;
+        }
+        let pattern = MemberPattern::from_relative(root, raw_member)?;
+        if pattern.matches(&member_manifest) {
+            return Ok(!pattern.negated);
+        }
+    }
+    Ok(false)
+}
+
+/// Deno's `is_glob_pattern`: only `*` and `?` are glob metacharacters; URLs are
+/// never treated as path globs.
+fn is_glob_pattern(pattern: &str) -> bool {
+    !has_url_prefix(pattern) && pattern.chars().any(|ch| matches!(ch, '*' | '?'))
+}
+
+fn has_url_prefix(pattern: &str) -> bool {
+    ["http://", "https://", "file://", "npm:", "jsr:"]
+        .iter()
+        .any(|prefix| pattern.starts_with(prefix))
+}
+
+/// Deno escapes brackets because wrappers such as `pages/[id].ts` should stay
+/// literal rather than becoming a character class.
+fn escape_brackets(pattern: &str) -> Cow<'_, str> {
+    if pattern.contains(['[', ']']) {
+        Cow::Owned(pattern.replace('[', "[[]").replace(']', "[]]"))
+    } else {
+        Cow::Borrowed(pattern)
+    }
+}
+
+/// Deno's `match_options` for workspace member globs.
+const fn match_options() -> glob::MatchOptions {
+    glob::MatchOptions {
+        case_sensitive: false,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, contents: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn project_root_prefers_an_outer_manifest_and_falls_back_to_a_node_modules_package() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let package = root.join("node_modules/tool");
+        let entry = package.join("bin/tool.js");
+        write(&entry, "module.exports = 1;\n");
+
+        assert_eq!(project_root(&entry, None).unwrap(), entry.parent().unwrap());
+        write(&package.join("package.json"), "{}");
+        assert_eq!(project_root(&entry, None).unwrap(), package);
+        write(&root.join("package.json"), "{}");
+        assert_eq!(project_root(&entry, None).unwrap(), root);
+    }
+
+    #[test]
+    fn project_root_uses_a_package_json_workspace_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            &root.join("package.json"),
+            r#"{ "private": true, "workspaces": ["packages/*", "!packages/ignored"] }"#,
+        );
+        let package = root.join("packages/app");
+        write(&package.join("package.json"), r#"{ "name": "app" }"#);
+        let entry = package.join("src/main.js");
+        write(&entry, "module.exports = 1;\n");
+
+        assert_eq!(project_root(&entry, None).unwrap(), root);
+    }
+
+    #[test]
+    fn project_root_uses_workspaces_packages_object() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            &root.join("package.json"),
+            r#"{ "private": true, "workspaces": { "packages": ["apps/**"] } }"#,
+        );
+        let package = root.join("apps/web");
+        write(&package.join("package.json"), r#"{ "name": "web" }"#);
+        let entry = package.join("main.js");
+        write(&entry, "module.exports = 1;\n");
+
+        assert_eq!(project_root(&entry, None).unwrap(), root);
+    }
+
+    #[test]
+    fn project_root_uses_pnpm_workspace_yaml() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            &root.join("pnpm-workspace.yaml"),
+            "packages:\n  - 'packages/*' # packages\n  - \"tools/*\"\n",
+        );
+        write(&root.join("package.json"), r#"{ "private": true }"#);
+        let package = root.join("packages/app");
+        write(&package.join("package.json"), r#"{ "name": "app" }"#);
+        let entry = package.join("main.js");
+        write(&entry, "module.exports = 1;\n");
+
+        assert_eq!(project_root(&entry, None).unwrap(), root);
+    }
+
+    #[test]
+    fn project_root_uses_pnpm_workspace_yaml_without_package_manifests() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            &root.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n",
+        );
+        let package = root.join("packages/app");
+        let entry = package.join("main.js");
+        write(&entry, "module.exports = 1;\n");
+
+        assert_eq!(project_root(&entry, None).unwrap(), root);
+    }
+
+    #[test]
+    fn project_root_does_not_escape_past_a_workspace_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            &root.join("package.json"),
+            r#"{ "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        let outside_workspace = root.join("scripts/tool");
+        write(
+            &outside_workspace.join("package.json"),
+            r#"{ "name": "tool" }"#,
+        );
+        let entry = outside_workspace.join("main.js");
+        write(&entry, "module.exports = 1;\n");
+
+        assert_eq!(project_root(&entry, None).unwrap(), outside_workspace);
+    }
+
+    #[test]
+    fn explicit_root_is_not_widened_to_a_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            &root.join("package.json"),
+            r#"{ "private": true, "workspaces": ["packages/*"] }"#,
+        );
+        let package = root.join("packages/app");
+        write(&package.join("package.json"), r#"{ "name": "app" }"#);
+        let entry = package.join("main.js");
+        write(&entry, "module.exports = 1;\n");
+
+        assert_eq!(project_root(&entry, Some(&package)).unwrap(), package);
+    }
+
+    #[test]
+    fn explicit_root_must_be_a_directory_containing_the_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let entry = root.join("project/main.js");
+        write(&entry, "module.exports = 1;\n");
+        let file = root.join("file");
+        write(&file, "not a directory");
+
+        let err = project_root(&entry, Some(&root.join("missing"))).unwrap_err();
+        assert!(err.to_string().contains("cannot read directory"), "{err}");
+        let err = project_root(&entry, Some(&file)).unwrap_err();
+        assert!(err.to_string().contains("is not a directory"), "{err}");
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        let err = project_root(&entry, Some(&other)).unwrap_err();
+        assert!(err.to_string().contains("outside --root"), "{err}");
+    }
+
+    #[test]
+    fn parses_pnpm_inline_and_flow_workspace_lists() {
+        let patterns = parse_pnpm_packages("packages: ['packages/*', \"apps/*\"]\n").unwrap();
+        assert_eq!(patterns, ["packages/*", "apps/*"]);
+        let patterns =
+            parse_pnpm_packages("packages:\n  - packages/*\n  - '!packages/ignored'\n").unwrap();
+        assert_eq!(patterns, ["packages/*", "!packages/ignored"]);
+        assert_eq!(
+            parse_pnpm_packages("catalog:\n  react: 19\n").unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(parse_pnpm_packages("packages: [\n").is_err());
+    }
+
+    #[test]
+    fn workspace_members_follow_deno_negation_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let skipped = root.join("packages/skipped");
+        let patterns = vec!["packages/*".to_owned(), "!packages/skipped".to_owned()];
+        assert!(!workspace_matches(root, &skipped, &patterns).unwrap());
+
+        let patterns = vec![
+            "packages/*".to_owned(),
+            "!packages/skipped".to_owned(),
+            "packages/skipped".to_owned(),
+        ];
+        assert!(workspace_matches(root, &skipped, &patterns).unwrap());
+
+        let patterns = vec!["**/*".to_owned()];
+        assert!(workspace_matches(root, &root.join("packages/app"), &patterns).unwrap());
+    }
+}

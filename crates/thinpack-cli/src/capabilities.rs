@@ -10,8 +10,8 @@ use thinpack_caps::Module;
 use thinpack_resolve::{HostFs, Resolver, normalize};
 use walkdir::WalkDir;
 
-use crate::bundle::project_root;
 use crate::options::Options;
+use crate::root::project_root;
 
 pub(crate) struct Analyzed {
     pub entry: PathBuf,
@@ -25,7 +25,7 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
     // never match the runtime's normalized lookup, so the whole pipeline works
     // on lexically clean paths.
     let entry = normalize(&std::path::absolute(&options.entry)?);
-    let root = project_root(&entry)?;
+    let root = project_root(&entry, options.root.as_deref())?;
     let allow_missing: BTreeSet<String> = options.allow_missing.iter().cloned().collect();
     let mut include_roots = options.include.clone();
     include_roots.extend(discover_babel_config_packages(&root));
@@ -47,7 +47,7 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
             if !path.starts_with(&root) && !analysis.required.contains(path) {
                 analysis.warnings.push(thinpack_analyze::Warning {
                     message: format!(
-                        "{}: optional module resolves outside the project root {}; it is left out of the payload and the app must handle its absence",
+                        "{}: optional module resolves outside the project root {}; it is left out of the payload and the app must handle its absence (pass --root <path> to include it)",
                         path.display(),
                         root.display()
                     ),

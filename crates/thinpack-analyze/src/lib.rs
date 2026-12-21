@@ -375,7 +375,7 @@ impl fmt::Display for Error {
             ),
             Self::OutsideRoot { path, root } => write!(
                 formatter,
-                "{} resolves outside the project root {}; the payload is rooted there, so the file would be unreachable at run time. Copy it into the project or install the dependency inside the root",
+                "{} resolves outside the project root {}; the payload is rooted there, so the file would be unreachable at run time. Copy it into the project, install the dependency inside the root, or pass --root <path> to choose a project root that contains both",
                 path.display(),
                 root.display(),
             ),

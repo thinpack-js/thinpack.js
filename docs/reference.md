@@ -28,6 +28,7 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | --- | --- |
 | `pack <entry> [-o <out>]` | analyze the module graph and write a single-file artifact |
 | `run <entry> [-- <args>...]` | run the entry with a linked runtime |
+| `--root <path>` | set the project root explicitly; it must be a directory containing the entry |
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
 | `templates` | list cached linked runtimes |
 | `capabilities` | list the module names accepted by this CLI |
@@ -40,6 +41,18 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `--compression <fast\|balanced\|max>` | compress the app payload. `balanced` is the default. `fast` favors packing speed and `max` compresses the whole payload for size. |
 | `--strict` | a `require`/`import` that cannot be statically evaluated is an error; missing optional dependencies only warn |
 | `--list-capabilities` | print the derived capability set and exit |
+
+By default the project root is the entry package's workspace root when a workspace
+declaration includes the package: `workspaces` in a root `package.json` (npm, Yarn,
+Bun) or a `pnpm-workspace.yaml` `packages` list (pnpm). This lets hoisted
+dependencies under the workspace's `node_modules` resolve and pack. A declaration
+that does not include the entry's package is a boundary, so detection does not climb
+past it, and it does not widen an installed package inside `node_modules`. Otherwise
+the entry's nearest `package.json` outside `node_modules` is the root (falling back
+to the package's own manifest under `node_modules`). Pass `--root <path>` to choose
+the root explicitly, for example in a nonstandard layout or to pack a subdirectory
+of a workspace. The path must be a directory containing the entry; the payload,
+`--include` paths, and discovered directory scans stay confined to it.
 
 The installed kit sits beside the CLI executable and determines the engine.
 Thinpack follows installer symlinks to find it. The CLI checks the kit's
@@ -137,8 +150,9 @@ thinpack pack node_modules/@earendil-works/pi-coding-agent/dist/cli.js -o pi-pac
 ./pi-packed --export session.jsonl export.html
 ```
 
-When there is no enclosing project `package.json`, the nearest package manifest under
-`node_modules` is the project root, so package-relative imports are packed under `/app`.
+When there is no enclosing project `package.json` or workspace declaration, the nearest
+package manifest under `node_modules` is the project root, so package-relative imports
+are packed under `/app`.
 
 If an older or modified bundle computes the directory in a way the analyzer cannot prove,
 the six files can still be supplied with `--include "$export_dir/template.html"`,
@@ -463,9 +477,14 @@ for adding a module.
 - `/app/**` comes from the payload: `fs` reads it, writes return `EROFS`, and modules under
   it are the bundled ones; anything outside `/app` goes to the host file system, including a
   module the app computes at run time (a project ESLint config, say), as it does under Node.
-- The payload is rooted at the entry's nearest `package.json`. A required dependency resolved
-  above that root (a hoisted monorepo install) fails the pack; an optional one is left out with
-  a warning, and the app must handle its absence.
+- The payload is rooted at the detected project root: the entry's workspace root when its
+  `workspaces`/`pnpm-workspace.yaml` patterns include the entry's package, otherwise the
+  nearest non-`node_modules` `package.json` (or an installed package's own manifest), unless
+  `--root <path>` overrides it. A required dependency resolved above that root still fails the
+  pack with a diagnostic that suggests `--root`; an optional one is left out with a warning,
+  and the app must handle its absence. `--root` must be a directory containing the entry;
+  automatic workspace detection never climbs past the nearest workspace declaration that does
+  not include the package.
 - Resolution is lexical, i.e. Node's `--preserve-symlinks` semantics: the payload records the
   path a symlink names, so `__dirname`, `require.resolve` and a linked package's own dependency
   lookup see the link location rather than the real path. Run Node with `--preserve-symlinks`

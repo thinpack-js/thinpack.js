@@ -604,6 +604,306 @@ mod unix {
     }
 
     #[test]
+    fn a_workspace_packs_a_hoisted_dependency() {
+        let directory = TempDir::new("workspace-hoisted-dependency");
+        let root = directory.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{ "private": true, "workspaces": ["packages/*"] }"#,
+        )
+        .expect("write workspace manifest");
+        let package = root.join("packages/app");
+        fs::create_dir_all(&package).expect("create workspace package");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "app", "type": "commonjs" }"#,
+        )
+        .expect("write package manifest");
+        let entry = package.join("main.js");
+        fs::write(&entry, "console.log(require('hoisted').value);\n").expect("write entry");
+        let dependency = root.join("node_modules/hoisted");
+        fs::create_dir_all(&dependency).expect("create hoisted dependency");
+        fs::write(
+            dependency.join("package.json"),
+            r#"{ "name": "hoisted", "version": "1.0.0" }"#,
+        )
+        .expect("write hoisted manifest");
+        fs::write(
+            dependency.join("index.js"),
+            "module.exports = { value: 'hoisted' };\n",
+        )
+        .expect("write hoisted module");
+
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = root.join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert_eq!(pack.manifest.entry, "/app/packages/app/main.js");
+        let files: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        for expected in [
+            "/app/package.json",
+            "/app/packages/app/package.json",
+            "/app/packages/app/main.js",
+            "/app/node_modules/hoisted/package.json",
+            "/app/node_modules/hoisted/index.js",
+        ] {
+            assert!(files.contains(&expected), "missing {expected}: {files:?}");
+        }
+    }
+
+    #[test]
+    fn a_pnpm_workspace_packs_a_hoisted_symlinked_dependency() {
+        let directory = TempDir::new("pnpm-workspace-hoisted-dependency");
+        let root = directory.path();
+        fs::write(root.join("package.json"), r#"{ "private": true }"#)
+            .expect("write workspace manifest");
+        fs::write(
+            root.join("pnpm-workspace.yaml"),
+            "packages:\n  - 'packages/*'\n",
+        )
+        .expect("write pnpm workspace");
+        let package = root.join("packages/app");
+        fs::create_dir_all(&package).expect("create workspace package");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "app", "type": "commonjs" }"#,
+        )
+        .expect("write package manifest");
+        let entry = package.join("main.js");
+        fs::write(&entry, "console.log(require('hoisted').value);\n").expect("write entry");
+        let store = root.join("node_modules/.pnpm/hoisted@1.0.0/node_modules/hoisted");
+        fs::create_dir_all(&store).expect("create pnpm store entry");
+        fs::write(
+            store.join("package.json"),
+            r#"{ "name": "hoisted", "version": "1.0.0" }"#,
+        )
+        .expect("write hoisted manifest");
+        fs::write(
+            store.join("index.js"),
+            "module.exports = { value: 'hoisted' };\n",
+        )
+        .expect("write hoisted module");
+        std::os::unix::fs::symlink(
+            ".pnpm/hoisted@1.0.0/node_modules/hoisted",
+            root.join("node_modules/hoisted"),
+        )
+        .expect("link hoisted dependency");
+
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = root.join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert_eq!(pack.manifest.entry, "/app/packages/app/main.js");
+        let files: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(
+            files.contains(&"/app/node_modules/hoisted/index.js"),
+            "{files:?}"
+        );
+        assert!(
+            files.contains(&"/app/node_modules/hoisted/package.json"),
+            "{files:?}"
+        );
+        assert!(
+            files.iter().all(|path| !path.contains(".pnpm")),
+            "packed the pnpm store path instead of the workspace symlink: {files:?}"
+        );
+    }
+
+    #[test]
+    fn an_explicit_root_packs_a_hoisted_dependency() {
+        let directory = TempDir::new("explicit-project-root");
+        let repo = directory.path().join("repo");
+        let project = repo.join("project");
+        fs::create_dir_all(&project).expect("create project directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let entry = project.join("main.js");
+        fs::write(&entry, "console.log(require('hoisted').value);\n").expect("write entry");
+        let dependency = repo.join("node_modules/hoisted");
+        fs::create_dir_all(&dependency).expect("create hoisted dependency");
+        fs::write(
+            dependency.join("package.json"),
+            r#"{ "name": "hoisted", "version": "1.0.0" }"#,
+        )
+        .expect("write hoisted manifest");
+        fs::write(
+            dependency.join("index.js"),
+            "module.exports = { value: 'hoisted' };\n",
+        )
+        .expect("write hoisted module");
+
+        fake_link_kit(
+            &directory.path().join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let output = directory.path().join("packed-app");
+        let root_arg = repo.to_str().expect("root path is UTF-8");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            directory.path(),
+            &entry,
+            &[
+                "--root",
+                root_arg,
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert_eq!(pack.manifest.entry, "/app/project/main.js");
+        let files: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(
+            files.contains(&"/app/node_modules/hoisted/index.js"),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn root_choice_cannot_escape_a_workspace_declaration_without_explicit_root() {
+        let directory = TempDir::new("workspace-boundary");
+        let root = directory.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{ "private": true, "workspaces": ["packages/*"] }"#,
+        )
+        .expect("write workspace manifest");
+        let tool = root.join("tools/tool");
+        fs::create_dir_all(&tool).expect("create tool directory");
+        fs::write(tool.join("package.json"), r#"{ "name": "tool" }"#).expect("write tool manifest");
+        let entry = tool.join("main.js");
+        fs::write(&entry, "require('hoisted');\n").expect("write entry");
+        let dependency = root.join("node_modules/hoisted");
+        fs::create_dir_all(&dependency).expect("create hoisted dependency");
+        fs::write(dependency.join("package.json"), r#"{ "name": "hoisted" }"#)
+            .expect("write hoisted manifest");
+        fs::write(dependency.join("index.js"), "module.exports = 1;\n")
+            .expect("write hoisted module");
+
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+        let output = root.join("packed-app");
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let result = run_pack(
+            cli,
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("resolves outside the project root"),
+            "{error}"
+        );
+        assert!(error.contains("--root <path>"), "{error}");
+        assert!(!output.exists());
+
+        let root_arg = root.to_str().expect("root path is UTF-8");
+        let result = run_pack(
+            cli,
+            root,
+            &entry,
+            &[
+                "--root",
+                root_arg,
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "pack with explicit --root failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert_eq!(pack.manifest.entry, "/app/tools/tool/main.js");
+    }
+
+    #[test]
+    fn invalid_root_reports_a_clear_error() {
+        let directory = TempDir::new("invalid-root");
+        let root = directory.path();
+        let project = root.join("project");
+        fs::create_dir_all(&project).expect("create project directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let entry = project.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        let file = root.join("file");
+        fs::write(&file, "not a directory").expect("write file");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("create unrelated directory");
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+        for (root_arg, expected) in [
+            (root.join("missing"), "cannot read directory"),
+            (file, "is not a directory"),
+            (elsewhere, "outside --root"),
+        ] {
+            let result = run_pack_raw(
+                cli,
+                root,
+                &entry,
+                &["--root", root_arg.to_str().expect("root path is UTF-8")],
+            );
+            assert!(!result.status.success(), "{root_arg:?} must fail");
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(error.contains("--root"), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
     fn require_resolve_keeps_a_non_javascript_asset_without_parsing_it() {
         let directory = TempDir::new("resolve-only-asset");
         fs::write(
@@ -3186,6 +3486,10 @@ module.exports = function loadSystemModule(networkEnabled) {
             help.contains("`--allow-missing` packs without the named missing packages"),
             "{help}"
         );
+        assert!(
+            help.contains("`--root <path>` selects the project root explicitly"),
+            "{help}"
+        );
     }
 
     #[test]
@@ -4414,7 +4718,7 @@ fi
                     }
                 }
                 "--asset" | "--with" | "--without" | "--allow-missing" | "--conditions"
-                | "--include" | "--backend" => {
+                | "--include" | "--backend" | "--root" => {
                     arguments.push(arg.to_owned());
                     arguments.push((*args.next()?).to_owned());
                 }

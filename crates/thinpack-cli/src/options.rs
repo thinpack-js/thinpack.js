@@ -14,7 +14,11 @@ use thinpack_pack::Backend;
         derived set; both accept comma-separated names or repeated flags.\n\
         `--allow-missing` packs without the named missing packages and turns those\n\
         resolution failures into warnings; use it only for dependencies an inactive\n\
-        feature branch loads."
+        feature branch loads.\n\n\
+        By default the project root is the entry package's workspace root (declared by\n\
+        `workspaces` in package.json or pnpm-workspace.yaml), or the entry's nearest\n\
+        package.json. `--root <path>` selects the project root explicitly; it must be a\n\
+        directory containing the entry."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -60,6 +64,10 @@ pub(crate) struct CommonArgs {
     /// Turn analyzer warnings about dynamic or unverified imports into errors.
     #[arg(long)]
     pub strict: bool,
+
+    /// Project root directory (defaults to the entry's workspace or package root).
+    #[arg(long, value_name = "path")]
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -126,6 +134,7 @@ pub(crate) struct Options {
     pub without: Vec<String>,
     pub backend: Option<Backend>,
     pub strict: bool,
+    pub root: Option<PathBuf>,
     pub include: Vec<PathBuf>,
     pub allow_missing: Vec<String>,
     pub conditions: Vec<String>,
@@ -163,6 +172,7 @@ impl CommonArgs {
             without: flatten_lists(self.without),
             backend: self.backend,
             strict: self.strict,
+            root: self.root,
             include: Vec::new(),
             allow_missing: Vec::new(),
             conditions,
@@ -256,6 +266,7 @@ mod tests {
             "--conditions=workerd,browser,workerd",
             "--compression=max",
             "--backend=quickjs",
+            "--root=packages/app",
             "--strict",
         ])
         .expect("parse pack");
@@ -266,6 +277,7 @@ mod tests {
         let options = args.into_options();
         assert_eq!(options.entry, PathBuf::from("app.js"));
         assert_eq!(options.output, Some(PathBuf::from("out.bin")));
+        assert_eq!(options.root, Some(PathBuf::from("packages/app")));
         assert_eq!(
             options.assets,
             vec![AssetInput {
@@ -330,6 +342,10 @@ mod tests {
         );
         assert!(
             rendered.contains("`--allow-missing` packs without the named missing packages"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("`--root <path>` selects the project root explicitly"),
             "{rendered}"
         );
         assert_eq!(
