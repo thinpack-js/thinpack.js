@@ -750,6 +750,30 @@ fn a_shadowed_require_is_not_a_dependency() {
 }
 
 #[test]
+fn browserify_module_maps_keep_bundled_dependencies_out_of_host_resolution() {
+    let fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "(function (modules) {\n\
+           return modules[1][0];\n\
+         })({\n\
+           1: [function (require, module, exports) {\n\
+             const local = require('./bundled-only');\n\
+             const builtin = require('child_process');\n\
+             exports.value = [local, builtin];\n\
+           }, {\n\
+             './bundled-only': 2,\n\
+             'child_process': undefined\n\
+           }],\n\
+           2: [function (require, module, exports) {}, {}]\n\
+         });\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert_eq!(analysis.files, vec![PathBuf::from("/app/main.js")]);
+    assert!(analysis.builtins.contains_key("child_process"));
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
 fn follows_a_function_built_import_target() {
     let factory = "const load = new Function('specifier', 'return import(specifier)');\n";
     for source in [

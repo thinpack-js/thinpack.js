@@ -5,7 +5,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BinaryOperator, BindingPattern, CallExpression, Expression,
     FormalParameters, IdentifierReference, LogicalOperator, ObjectExpression, ObjectPropertyKind,
-    PropertyKey, Statement, StaticMemberExpression,
+    PropertyKey, Statement, StaticMemberExpression, UnaryOperator,
 };
 use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -26,6 +26,123 @@ pub(crate) fn bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
         .collect();
     bindings.extend(umd_factory_require_bindings(semantic));
     bindings
+}
+
+/// Dependency maps of browserify-style module wrappers, keyed by the wrapper's
+/// local `require` parameter.
+///
+/// Browserify stores each module as an entry
+/// `[function (require, module, exports) { ... }, { "./dep": 2, "fs": undefined }]`
+/// in its module table. The runtime supplies the wrapper's `require` parameter:
+/// mapped entries load bundled modules, while an entry mapped to `undefined`
+/// falls back to the host module's real `require`. Only that table-entry shape
+/// with an explicit `undefined` entry is recognized, so an arbitrary function
+/// that happens to name a parameter `require` is not treated as a module loader.
+pub(crate) fn module_wrapper_requires<'a>(
+    semantic: &Semantic<'a>,
+) -> FxHashMap<SymbolId, &'a ObjectExpression<'a>> {
+    let nodes = semantic.nodes();
+    let scoping = semantic.scoping();
+    let mut requires = FxHashMap::default();
+    for node in nodes.iter() {
+        let AstKind::ArrayExpression(entry) = node.kind() else {
+            continue;
+        };
+        if entry.elements.len() != 2
+            || !matches!(nodes.parent_kind(node.id()), AstKind::ObjectProperty(_))
+        {
+            continue;
+        }
+        let Some(first) = entry.elements[0].as_expression() else {
+            continue;
+        };
+        let Some(second) = entry.elements[1].as_expression() else {
+            continue;
+        };
+        let params = match first.without_parentheses() {
+            Expression::FunctionExpression(wrapper) if !wrapper.r#async && !wrapper.generator => {
+                &wrapper.params
+            }
+            Expression::ArrowFunctionExpression(wrapper) if !wrapper.r#async => &wrapper.params,
+            _ => continue,
+        };
+        let Some(parameter) = params.items.first() else {
+            continue;
+        };
+        if parameter.initializer.is_some() {
+            continue;
+        }
+        let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
+            continue;
+        };
+        if binding.name != "require" {
+            continue;
+        }
+        let Some(symbol) = binding.symbol_id.get() else {
+            continue;
+        };
+        let Expression::ObjectExpression(dependencies) = second.without_parentheses() else {
+            continue;
+        };
+        let dependencies = &**dependencies;
+        if !plain_object_expression(dependencies)
+            || scoping.symbol_is_mutated(symbol)
+            || !scoping.symbol_redeclarations(symbol).is_empty()
+        {
+            continue;
+        }
+        requires.insert(symbol, dependencies);
+    }
+    // A stable local alias of a wrapper's `require` follows the same rules as
+    // an alias of the runtime `require`.
+    let aliases: Vec<_> = scoping
+        .symbol_ids()
+        .filter_map(|symbol| {
+            let Expression::Identifier(identifier) = initializer(symbol, semantic)? else {
+                return None;
+            };
+            let target = referenced_symbol(identifier, scoping)?;
+            Some((symbol, *requires.get(&target)?))
+        })
+        .collect();
+    requires.extend(aliases);
+    requires
+}
+
+/// Whether a literal specifier called through a browserify-style module wrapper
+/// is forwarded to the host module's `require` rather than loaded from the
+/// bundle's own module table.
+pub(crate) fn module_wrapper_external_specifier(
+    dependencies: &ObjectExpression<'_>,
+    specifier: &str,
+    semantic: &Semantic<'_>,
+) -> bool {
+    for entry in &dependencies.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = entry else {
+            return false;
+        };
+        let Some(key) = property_key(&property.key) else {
+            return false;
+        };
+        if key != specifier {
+            continue;
+        }
+        return is_external_dependency_value(&property.value, semantic);
+    }
+    false
+}
+
+/// A dependency-map value that makes browserify's generated local `require`
+/// fall back to the outer `require` (`map[specifier] || specifier`).
+fn is_external_dependency_value(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::Identifier(identifier) => {
+            identifier.name == "undefined" && identifier.is_global_reference(semantic.scoping())
+        }
+        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+        Expression::NullLiteral(_) => true,
+        _ => false,
+    }
 }
 
 /// Bindings created by the `import-lazy` factory around the runtime `require`,

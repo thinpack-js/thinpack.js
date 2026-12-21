@@ -169,6 +169,65 @@ fn detects_builtins_fetched_by_process_get_builtin_module() {
 }
 
 #[test]
+fn detects_builtins_required_by_browserify_module_wrappers() {
+    let source = r#"
+(function (modules) {
+  function load(id) { return modules[id][0]; }
+  return load(1);
+})({
+  1: [function (require, module, exports) {
+    const childProcess = require('child_process');
+    const fs = require('node:fs');
+    const path = require('path');
+    const local = require('./local');
+    const load = require;
+    const os = load('os');
+    exports.deps = [childProcess, fs, path, local, os];
+  }, {
+    "./local": 2,
+    "child_process": undefined,
+    "node:fs": undefined,
+    "path": undefined,
+    "os": undefined
+  }],
+  2: [function (require, module, exports) {}, {}]
+});
+"#;
+    let fs = MemoryFs::new(&[("/app/main.js", source)]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    for builtin in ["child_process", "fs", "path", "os"] {
+        assert!(
+            analysis.builtins.contains_key(builtin),
+            "missing {builtin}: {:?}",
+            analysis.builtins
+        );
+    }
+    assert_eq!(analysis.files, vec![PathBuf::from("/app/main.js")]);
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn local_require_parameters_need_a_wrapper_dependency_map() {
+    for source in [
+        "function load(require) { return require('child_process'); }\nload((id) => id);\n",
+        "(function (require) { return require('node:fs'); })((id) => id);\n",
+        "const entry = [function (require, module, exports) { require('child_process'); }, { child_process: undefined }];\n",
+        "const wrapper = { load(require) { return require('path'); } };\nwrapper.load((id) => id);\n",
+        "const modules = { 1: [function (require) { require('fs'); }, { fs: 2 }], 2: [function () {}, {}] };\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        for builtin in ["child_process", "fs", "path"] {
+            assert!(
+                !analysis.builtins.contains_key(builtin),
+                "{source} pulled {builtin}: {:?}",
+                analysis.builtins
+            );
+        }
+    }
+}
+
+#[test]
 fn optional_builtin_is_required_outside_try() {
     let probed = MemoryFs::new(&[("/app/main.js", "try { require('node:http2'); } catch {}\n")]);
     let analysis = analyze(Path::new("/app/main.js"), &probed).unwrap();

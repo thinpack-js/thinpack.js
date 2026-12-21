@@ -271,6 +271,11 @@ usage are documented in the [runtime reference](reference.md).
   and target-specific `.node` addons and optional dependencies must already be
   installed for the target in `node_modules`; the analyzer does not filter packages
   by target `os`/`cpu` fields.
+- Built-in `require('...')` calls inside browserify-style module table wrappers
+  are followed only when the wrapper keeps its local `require` parameter and
+  the inline dependency map marks the literal as `undefined`. Minified wrappers
+  with renamed parameters or computed specifiers still need `--with` or
+  `--include`.
 
 ## Networking
 

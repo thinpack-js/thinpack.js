@@ -9,11 +9,12 @@ use std::sync::LazyLock;
 use aho_corasick::AhoCorasick;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentOperator, BindingPattern, CallExpression,
-    ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
-    FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
-    ImportMeta, LogicalExpression, NewExpression, ObjectProperty, ObjectPropertyKind, Program,
-    PropertyKey, StaticMemberExpression, StringLiteral, TryStatement, VariableDeclarator,
+    Argument, AssignmentExpression, AssignmentOperator, BindingIdentifier, BindingPattern,
+    CallExpression, ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration,
+    Expression, FormalParameters, IdentifierReference, IfStatement, ImportDeclaration,
+    ImportExpression, ImportMeta, LogicalExpression, NewExpression, ObjectExpression,
+    ObjectProperty, ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression,
+    StringLiteral, TryStatement, VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -138,6 +139,11 @@ pub(crate) fn collect_specifiers_isolated(
     } else {
         FxHashSet::default()
     };
+    let module_wrapper_requires = if full_loads {
+        require::module_wrapper_requires(&semantic)
+    } else {
+        FxHashMap::default()
+    };
     let parameter_specifiers = if full_loads {
         require::parameter_specifiers(&semantic)
     } else {
@@ -158,6 +164,7 @@ pub(crate) fn collect_specifiers_isolated(
         catch_depth: 0,
         semantic: &semantic,
         require_bindings,
+        module_wrapper_requires,
         lazy_require_bindings,
         named_imports: None,
         late_import_bindings,
@@ -365,6 +372,10 @@ impl<'a> VisitJs<'a> for NodeRequirements {
         self.full_nodes |= matches!(identifier.name.as_str(), "require" | "module");
     }
 
+    fn visit_binding_identifier(&mut self, identifier: &BindingIdentifier<'a>) {
+        self.full_nodes |= identifier.name == "require";
+    }
+
     fn visit_import_expression(&mut self, expression: &ImportExpression<'a>) {
         self.full_nodes |= !matches!(expression.source, Expression::StringLiteral(_));
         walk_js::walk_import_expression(self, expression);
@@ -489,6 +500,9 @@ struct SpecifierCollector<'a, 's> {
     catch_depth: usize,
     semantic: &'s Semantic<'a>,
     require_bindings: FxHashSet<SymbolId>,
+    /// Dependency maps of browserify-style module wrappers, keyed by their
+    /// local `require` parameter.
+    module_wrapper_requires: FxHashMap<SymbolId, &'a ObjectExpression<'a>>,
     /// Bindings created by `require('import-lazy')(require)`.
     lazy_require_bindings: FxHashSet<SymbolId>,
     named_imports: Option<FxHashMap<SymbolId, (&'a str, &'a str)>>,
@@ -792,8 +806,36 @@ impl<'a> SpecifierCollector<'a, '_> {
         }
     }
 
+    /// Follow a literal require through a browserify-style module wrapper's
+    /// local `require` parameter when its dependency map forwards the specifier
+    /// to the host module's require.
+    fn module_wrapper_require_call(&mut self, call: &CallExpression<'_>) {
+        let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
+            return;
+        };
+        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+            return;
+        };
+        let Some(dependencies) = self.module_wrapper_requires.get(&symbol).copied() else {
+            return;
+        };
+        let Some(literal) = call.arguments.first().and_then(literal_module_argument) else {
+            return;
+        };
+        let Some(specifier) = literal.value.as_str() else {
+            return;
+        };
+        if !require::module_wrapper_external_specifier(dependencies, specifier, self.semantic) {
+            return;
+        }
+        self.add_specifier(js_string(literal.value), false);
+    }
+
     fn require_call(&mut self, call: &CallExpression<'a>) {
         let Some(target) = self.module_load_target(&call.callee) else {
+            self.module_wrapper_require_call(call);
+            return;
+        };
             return;
         };
         let ModuleLoadTarget {
