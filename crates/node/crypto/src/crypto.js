@@ -568,16 +568,8 @@
     }
   }
 
-  const toDer = (key) => {
-    if (key instanceof KeyObject) return keyDer(key);
-    if (typeof key !== "string") return Buffer.from(key);
-    const match = /-----BEGIN [^-]+-----([\s\S]*?)-----END [^-]+-----/.exec(key);
-    if (match === null) return Buffer.from(key);
-    return Buffer.from(match[1].replace(/\s+/g, ""), "base64");
-  };
-
   const toVerifyKey = (key) => {
-    const der = toDer(key);
+    const der = keyDer(key);
     if (der[0] !== 0x30) return der;
     const outer = readDerElement(der, 0);
     const first = readDerElement(der, outer.start);
@@ -613,31 +605,128 @@
     if (detail === undefined) return error;
     return cipherFailure(code, detail);
   };
-  const signAlgorithms = (algorithm) => {
-    const name = String(algorithm).toUpperCase().replace(/_/g, "-");
-    if (name.startsWith("RSA-PSS")) {
-      throw notImplemented('crypto.createSign("RSA-PSS")');
+
+  const keyTypeError = (actual, expected) => {
+    const error = new TypeError(`Invalid key object type ${actual}, expected ${expected}.`);
+    error.code = "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE";
+    return error;
+  };
+
+  const signDigest = (algorithm) => {
+    if (typeof algorithm !== "string") {
+      throw new codes.ERR_INVALID_ARG_TYPE("algorithm", "string", algorithm);
     }
-    if (name.startsWith("RSA-")) {
-      const digest = name.slice(4).toLowerCase();
-      if (!["sha256", "sha384", "sha512"].includes(digest)) {
-        throw notImplemented(`crypto.createSign("${algorithm}")`);
+    const name = algorithm.toLowerCase();
+    const bare = /^sha-?(256|384|512)$/.exec(name);
+    const prefixed = bare === null ? /^rsa-sha(256|384|512)$/.exec(name) : null;
+    const bits = bare?.[1] ?? prefixed?.[1];
+    if (bits === undefined) {
+      const error = new TypeError(`Invalid digest: ${algorithm}`);
+      error.code = "ERR_CRYPTO_INVALID_DIGEST";
+      throw error;
+    }
+    return `sha${bits}`;
+  };
+
+  const unsupportedOperation = () => {
+    const error = new Error("Unsupported crypto operation");
+    error.code = "ERR_CRYPTO_UNSUPPORTED_OPERATION";
+    return error;
+  };
+
+  const keyObjectSource = (key) => {
+    if (key instanceof KeyObject) return key;
+    if (key !== null && typeof key === "object" && key.key instanceof KeyObject) {
+      return key.key;
+    }
+    return null;
+  };
+
+  const signKeyInfo = (key) => {
+    const source = keyObjectSource(key);
+    const keyObject = source ?? createPrivateKey(key);
+    if (keyObject.type !== "private") throw keyTypeError(keyObject.type, "private");
+    return {
+      der: keyDer(keyObject),
+      type: keyObject.asymmetricKeyType,
+      namedCurve: keyObject.asymmetricKeyDetails?.namedCurve,
+    };
+  };
+
+  const verifyKeyInfo = (key) => {
+    const source = keyObjectSource(key);
+    let keyObject;
+    let type;
+    let namedCurve;
+    if (source === null) {
+      keyObject = createPublicKey(key);
+    } else if (source.type === "private") {
+      type = source.asymmetricKeyType;
+      namedCurve = source.asymmetricKeyDetails?.namedCurve;
+      keyObject = createPublicKey(source);
+    } else if (source.type === "public") {
+      keyObject = source;
+    } else {
+      throw keyTypeError(source.type, "public or private");
+    }
+    return {
+      der: toVerifyKey(keyObject),
+      type: type ?? keyObject.asymmetricKeyType,
+      namedCurve: namedCurve ?? keyObject.asymmetricKeyDetails?.namedCurve,
+    };
+  };
+
+  const signingOperation = (digest, info) => {
+    if (info.type === "ed25519") {
+      if (digest === null) return "ed25519";
+      throw unsupportedOperation();
+    }
+    const hash = digest ?? "sha256";
+    if (info.type === "rsa") return `rsa-${hash}`;
+    if (info.type === "rsa-pss") return `rsa-pss-${hash}`;
+    if (info.type === "ec") {
+      if (info.namedCurve === "prime256v1") return `ecdsa-p256-${hash}`;
+      if (info.namedCurve === "secp384r1") return `ecdsa-p384-${hash}`;
+    }
+    throw unsupportedOperation();
+  };
+
+  const signData = (digest, data, key) => {
+    const info = signKeyInfo(key);
+    const algorithm = signingOperation(digest, info);
+    try {
+      const signature = wrapBytes(ops.op_crypto_sign(algorithm, info.der, data));
+      return algorithm.startsWith("ecdsa") ? ecdsaRawToDer(signature) : signature;
+    } catch (error) {
+      throw opFailure(error);
+    }
+  };
+
+  const verifyData = (digest, data, key, bytes) => {
+    const info = verifyKeyInfo(key);
+    const algorithm = signingOperation(digest, info);
+    const candidates = [bytes];
+    if (algorithm.startsWith("ecdsa") && bytes[0] === 0x30) {
+      const size = info.namedCurve === "secp384r1" ? 48 : 32;
+      const raw = ecdsaDerToRaw(bytes, size);
+      if (raw !== null) candidates.push(raw);
+    }
+    for (const candidate of candidates) {
+      try {
+        if (ops.op_crypto_verify(algorithm, info.der, candidate, data)) return true;
+      } catch (error) {
+        throw opFailure(error);
       }
-      return [`rsa-${digest}`];
     }
-    const match = /^SHA-?(256|384)$/.exec(name);
-    if (match === null) {
-      throw notImplemented(`crypto.createSign("${algorithm}")`);
-    }
-    return [`ecdsa-p256-sha${match[1]}`, `ecdsa-p384-sha${match[1]}`];
+    return false;
   };
 
   class Sign {
-    #algorithms;
+    #digest;
     #chunks = [];
 
     constructor(algorithm) {
-      this.#algorithms = signAlgorithms(algorithm);
+      this.#digest = signDigest(algorithm);
     }
 
     update(data, inputEncoding) {
@@ -646,28 +735,17 @@
     }
 
     sign(key, outputEncoding) {
-      const der = toDer(key);
-      const data = Buffer.concat(this.#chunks);
-      let failure;
-      for (const algorithm of this.#algorithms) {
-        try {
-          let signature = wrapBytes(ops.op_crypto_sign(algorithm, der, data));
-          if (algorithm.startsWith("ecdsa")) signature = ecdsaRawToDer(signature);
-          return output(signature, outputEncoding);
-        } catch (error) {
-          failure = error;
-        }
-      }
-      throw opFailure(failure);
+      const signature = signData(this.#digest, Buffer.concat(this.#chunks), key);
+      return output(signature, outputEncoding);
     }
   }
 
   class Verify {
-    #algorithms;
+    #digest;
     #chunks = [];
 
     constructor(algorithm) {
-      this.#algorithms = signAlgorithms(algorithm);
+      this.#digest = signDigest(algorithm);
     }
 
     update(data, inputEncoding) {
@@ -676,27 +754,29 @@
     }
 
     verify(key, signature, signatureEncoding) {
-      const der = toVerifyKey(key);
       const data = Buffer.concat(this.#chunks);
       const bytes = typeof signature === "string" && signatureEncoding !== undefined
         ? Buffer.from(signature, signatureEncoding)
         : decode(signature, signatureEncoding);
-      const ecCurve = der[0] === 0x04 && der.length === 97 ? "p384" : "p256";
-      for (const algorithm of this.#algorithms) {
-        if (algorithm.startsWith("ecdsa") && !algorithm.includes(ecCurve)) continue;
-        const candidates = [bytes];
-        if (algorithm.startsWith("ecdsa") && bytes[0] === 0x30) {
-          const size = ecCurve === "p384" ? 48 : 32;
-          const raw = ecdsaDerToRaw(bytes, size);
-          if (raw !== null) candidates.push(raw);
-        }
-        for (const candidate of candidates) {
-          if (ops.op_crypto_verify(algorithm, der, candidate, data)) return true;
-        }
-      }
-      return false;
+      return verifyData(this.#digest, data, key, bytes);
     }
   }
+
+  const sign = (algorithm, data, key) => {
+    if (algorithm != null && typeof algorithm !== "string") {
+      throw new codes.ERR_INVALID_ARG_TYPE("algorithm", "string", algorithm);
+    }
+    const digest = algorithm == null ? null : signDigest(algorithm);
+    return signData(digest, decode(data), key);
+  };
+
+  const verify = (algorithm, data, key, signature) => {
+    if (algorithm != null && typeof algorithm !== "string") {
+      throw new codes.ERR_INVALID_ARG_TYPE("algorithm", "string", algorithm);
+    }
+    const digest = algorithm == null ? null : signDigest(algorithm);
+    return verifyData(digest, decode(data), key, decode(signature));
+  };
 
   const pbkdf2Sync = (password, salt, iterations, keylen, digest) => {
     const bytes = ops.op_crypto_pbkdf2(
@@ -914,9 +994,8 @@
     Verify,
     createSign: (algorithm) => new Sign(algorithm),
     createVerify: (algorithm) => new Verify(algorithm),
-    sign: (algorithm, data, key) => new Sign(algorithm).update(data).sign(key),
-    verify: (algorithm, data, key, signature) =>
-      new Verify(algorithm).update(data).verify(key, signature),
+    sign,
+    verify,
     pbkdf2,
     pbkdf2Sync,
     scrypt,

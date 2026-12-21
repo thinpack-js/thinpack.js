@@ -1269,6 +1269,87 @@ for (const [type, options] of [
         error: None,
     },
     PackedTest {
+        name: "packed::crypto-signing-algorithms",
+        directory: "crypto-signing-algorithms",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const data = Buffer.from('crypto signing regression payload');
+
+const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+for (const algorithm of ['sha256', 'SHA256', 'sha-256', 'RSA-SHA256']) {
+  const signature = crypto.sign(algorithm, data, rsa.privateKey);
+  assert.equal(crypto.verify(algorithm, data, rsa.publicKey, signature), true);
+  assert.equal(crypto.verify('sha256', data, rsa.publicKey, signature), true);
+  const streamed = crypto.createSign(algorithm).update(data).sign(rsa.privateKey);
+  assert.equal(crypto.createVerify(algorithm).update(data).verify(rsa.publicKey, streamed), true);
+}
+for (const algorithm of ['sha384', 'sha512']) {
+  const signature = crypto.sign(algorithm, data, rsa.privateKey);
+  assert.equal(crypto.verify(algorithm, data, rsa.publicKey, signature), true);
+}
+const rsaPem = rsa.privateKey.export({ format: 'pem', type: 'pkcs8' });
+const rsaPubPem = rsa.publicKey.export({ format: 'pem', type: 'spki' });
+const pemSignature = crypto.sign('sha256', data, rsaPem);
+assert.equal(crypto.verify('sha256', data, rsaPubPem, pemSignature), true);
+assert.equal(crypto.verify('sha256', data, rsa.privateKey, pemSignature), true);
+
+const pss = crypto.generateKeyPairSync('rsa-pss', { modulusLength: 2048 });
+for (const algorithm of ['sha256', 'SHA256']) {
+  const signature = crypto.sign(algorithm, data, pss.privateKey);
+  assert.equal(crypto.verify(algorithm, data, pss.publicKey, signature), true);
+  const streamed = crypto.createSign(algorithm).update(data).sign(pss.privateKey);
+  assert.equal(crypto.createVerify(algorithm).update(data).verify(pss.publicKey, streamed), true);
+}
+assert.equal(crypto.verify('sha384', data, pss.publicKey, crypto.sign('sha384', data, pss.privateKey)), true);
+assert.equal(crypto.verify('sha512', data, pss.publicKey, crypto.sign('sha512', data, pss.privateKey)), true);
+
+for (const [curve, digest] of [['prime256v1', 'sha256'], ['secp384r1', 'sha384']]) {
+  const pair = crypto.generateKeyPairSync('ec', { namedCurve: curve });
+  for (const algorithm of [digest, digest.toUpperCase(), `RSA-${digest.toUpperCase()}`]) {
+    const signature = crypto.sign(algorithm, data, pair.privateKey);
+    assert.equal(crypto.verify(algorithm, data, pair.publicKey, signature), true);
+    const streamed = crypto.createSign(algorithm).update(data).sign(pair.privateKey);
+    assert.equal(crypto.createVerify(algorithm).update(data).verify(pair.publicKey, streamed), true);
+  }
+}
+
+const ed = crypto.generateKeyPairSync('ed25519');
+for (const algorithm of [null, undefined]) {
+  const signature = crypto.sign(algorithm, data, ed.privateKey);
+  assert.equal(signature.length, 64);
+  assert.equal(crypto.verify(algorithm, data, ed.publicKey, signature), true);
+  assert.equal(crypto.verify(algorithm, data, ed.privateKey, signature), true);
+  assert.equal(crypto.verify(algorithm, Buffer.from('tampered'), ed.publicKey, signature), false);
+  assert.equal(crypto.verify(algorithm, data, ed.publicKey, Buffer.alloc(64)), false);
+}
+const edPrivatePem = ed.privateKey.export({ format: 'pem', type: 'pkcs8' });
+const edPublicPem = ed.publicKey.export({ format: 'pem', type: 'spki' });
+const edPemSignature = crypto.sign(null, data, edPrivatePem);
+assert.equal(crypto.verify(null, data, edPublicPem, edPemSignature), true);
+
+assert.throws(() => crypto.createSign(null), { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => crypto.createVerify(null), { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => crypto.createSign(undefined), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => crypto.createVerify(42), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => crypto.createSign('RSA-PSS'), { code: 'ERR_CRYPTO_INVALID_DIGEST' });
+assert.throws(
+  () => crypto.createSign('sha256').update(data).sign(ed.privateKey),
+  { code: 'ERR_CRYPTO_UNSUPPORTED_OPERATION' },
+);
+assert.throws(
+  () => crypto.createVerify('sha256').update(data).verify(ed.publicKey, Buffer.alloc(64)),
+  { code: 'ERR_CRYPTO_UNSUPPORTED_OPERATION' },
+);
+",
+        )],
+        capabilities: &["assert", "crypto"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::crypto-secret-key-commonjs",
         directory: "crypto-secret-key-commonjs",
         entry: "/app/main.js",

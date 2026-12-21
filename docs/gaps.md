@@ -124,8 +124,9 @@ implementations that account for them.
   unsupported. Selecting the RSA-PSS hash, MGF1 hash or salt length, or selecting a DSA
   divisor length, throws `ERR_NOT_IMPLEMENTED` (`crates/node/crypto/src/keypair.js`).
 - An `rsa-pss` key is stored as RSA key material: a PSS-parameterized PKCS#8 import is
-  accepted and normalized, and export writes `rsaEncryption`. The JS signing surface still
-  rejects `RSA-PSS` (`crates/node/crypto/src/ops/keys.rs`).
+  accepted and normalized, and export writes `rsaEncryption`. Signing selects RSA-PSS
+  padding from the key type; ECDSA signing covers P-256/SHA-256 and P-384/SHA-384
+  (`crates/node/crypto/src/ops/keys.rs`, `crates/node/crypto/src/crypto.js`).
 - EC key generation accepts `paramEncoding: 'explicit'` but always writes named-curve
   parameters, and only P-256, P-384, P-521 and secp256k1 are available (P-192 and P-224
   throw `ERR_CRYPTO_INVALID_CURVE`); `crates/node/crypto/src/ops/keys/ec.rs` carries the
