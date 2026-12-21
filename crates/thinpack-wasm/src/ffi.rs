@@ -904,6 +904,7 @@ pub(crate) fn new_trap(store: *mut RawStore, message: &str) -> *mut RawTrap {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    #[cfg(unix)]
     use std::fs;
     use std::path::Path;
     #[cfg(unix)]
