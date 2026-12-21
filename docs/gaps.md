@@ -166,6 +166,15 @@ usage are documented in the [runtime reference](reference.md).
   (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`); other legacy PEM ciphers fail
   with `ERR_CRYPTO_UNKNOWN_CIPHER`
   (`crates/node/crypto/src/ops/keys.rs`, `keypair.js`, `ec.rs`, `pem.rs`).
+- `X509Certificate` exposes Node's certificate properties (`subject`, `issuer`,
+  `validFrom`/`validTo`, `validFromDate`/`validToDate`, `serialNumber`,
+  `fingerprint*`, `publicKey`, `raw`, `ca`, `subjectAltName`, `infoAccess`,
+  `keyUsage`, `signatureAlgorithm*`, `toString`/`toJSON`), `toLegacyObject`,
+  `checkHost`/`checkEmail`/`checkIP`, `checkIssued`, `checkPrivateKey` and
+  `verify`, parsing PEM or DER through a shared `thinpack-node-x509` crate used
+  by TLS as well. DSA/Ed448 public keys and uncommon ECDSA hash/curve
+  combinations (such as P-256/P-384 with SHA-1) are not verified
+  (`crates/node/x509/src/lib.rs`, `crates/node/crypto/src/ops/x509.rs`).
 
 ## File system
 

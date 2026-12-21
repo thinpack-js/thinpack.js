@@ -1402,6 +1402,10 @@ timeout_ms = 10000
 module = "tls"
 timeout_ms = 10000
 
+[tests."parallel/test-thinpack-crypto-x509-certificate.js"]
+module = "crypto"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-tls-unix-duplex.js"]
 module = "tls"
 timeout_ms = 10000

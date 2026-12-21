@@ -1,0 +1,17 @@
+[package]
+name = "thinpack-node-x509"
+description = "X.509 certificate parsing shared by the crypto and tls built-ins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64ct.workspace = true
+der = { version = "0.8", features = ["alloc", "derive", "oid", "pem"] }
+sha1 = "0.11"
+sha2 = "0.11"
+thinpack-ops.workspace = true
+x509-cert = { version = "0.3", features = ["pem"] }
+
+[lints]
+workspace = true

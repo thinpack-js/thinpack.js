@@ -3,6 +3,7 @@ mod hash;
 mod kdf;
 mod keys;
 mod sign;
+mod x509;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq as _;
@@ -45,6 +46,12 @@ pub(crate) const OPS: &[OpDecl] = &[
     keys::op_crypto_export_jwk(),
     keys::op_crypto_diffie_hellman(),
     keys::op_crypto_diffie_hellman_async(),
+    x509::op_crypto_x509_certificate(),
+    x509::op_crypto_x509_check_host(),
+    x509::op_crypto_x509_check_email(),
+    x509::op_crypto_x509_check_ip(),
+    x509::op_crypto_x509_check_issued(),
+    x509::op_crypto_x509_verify(),
 ];
 
 #[derive(Clone, Copy)]
