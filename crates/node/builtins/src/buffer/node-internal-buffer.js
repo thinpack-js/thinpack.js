@@ -1093,6 +1093,7 @@ function markAsUntransferable(obj) {
   if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null)
     return;  // This object is a primitive and therefore already untransferable.
   obj[untransferable_object_private_symbol] = true;
+  globalThis.__thinpack_untransferable?.add(obj);
 
   if (isArrayBuffer(obj)) {
     setDetachKey(obj, kDetachKey);

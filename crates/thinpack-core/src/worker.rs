@@ -171,6 +171,7 @@ pub fn finish(id: PortId) {
 pub enum WorkerEntry {
     File(PathBuf),
     Eval(String),
+    ModuleEval(String),
 }
 
 #[derive(Debug)]
@@ -178,6 +179,7 @@ pub struct WorkerSpec {
     pub entry: WorkerEntry,
     pub argv: Vec<String>,
     pub data: Vec<u8>,
+    pub environment_data: Vec<u8>,
     pub env: String,
     pub parent_port: PortId,
     pub parent_peer: PortId,
@@ -191,6 +193,7 @@ pub struct WorkerContext {
     pub peer: PortId,
     pub argv: Vec<String>,
     pub data: Vec<u8>,
+    pub environment_data: Vec<u8>,
     pub env: String,
 }
 
@@ -203,6 +206,7 @@ impl WorkerSpec {
             peer: self.parent_peer,
             argv: self.argv.clone(),
             data: self.data.clone(),
+            environment_data: self.environment_data.clone(),
             env: self.env.clone(),
         }
     }
@@ -231,6 +235,7 @@ struct WorkerState {
 /// A worker failure, as the parent's `error` event observes it.
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkerError {
+    pub name: String,
     pub message: String,
     pub code: Option<String>,
 }
@@ -238,6 +243,7 @@ pub struct WorkerError {
 impl WorkerError {
     fn new(error: &Error) -> Self {
         Self {
+            name: error.name().unwrap_or_else(|| "Error".to_owned()),
             message: error.to_string(),
             code: error.code(),
         }
@@ -351,7 +357,10 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
-    use super::{WorkerError, WorkerState, channel, close, finish, peer, send, try_take, wait};
+    use super::{
+        WorkerEntry, WorkerError, WorkerSpec, WorkerState, channel, close, finish, peer, send,
+        try_take, wait,
+    };
 
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -404,6 +413,28 @@ mod tests {
     }
 
     #[test]
+    fn worker_spec_context_carries_serialized_state() {
+        let spec = WorkerSpec {
+            entry: WorkerEntry::ModuleEval("postMessage(1)".to_owned()),
+            argv: vec!["[worker eval]".to_owned()],
+            data: vec![1, 2],
+            environment_data: vec![3, 4],
+            env: "{}".to_owned(),
+            parent_port: 10,
+            parent_peer: 11,
+            thread_id: 12,
+        };
+        let context = spec.context();
+        assert_eq!(context.thread_id, 12);
+        assert_eq!(context.port, 10);
+        assert_eq!(context.peer, 11);
+        assert_eq!(context.argv, vec!["[worker eval]"]);
+        assert_eq!(context.data, vec![1, 2]);
+        assert_eq!(context.environment_data, vec![3, 4]);
+        assert_eq!(context.env, "{}");
+    }
+
+    #[test]
     fn worker_state_wakes_waiters_and_records_outcome() {
         let state = Arc::new(WorkerState::new(0));
         let waiter_a = Arc::clone(&state);
@@ -417,6 +448,7 @@ mod tests {
 
         let failed = WorkerState::new(0);
         failed.finish(Err(WorkerError {
+            name: "Error".to_owned(),
             message: "boom".to_owned(),
             code: Some("ERR_TEST".to_owned()),
         }));

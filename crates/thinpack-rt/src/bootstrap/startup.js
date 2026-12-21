@@ -60,11 +60,7 @@
   });
 
   // structuredClone
-  const dataCloneError = (message) => {
-    const error = new Error(message);
-    error.name = "DataCloneError";
-    return error;
-  };
+  const dataCloneError = (message) => new DOMException(message, "DataCloneError");
 
   // `worker_threads.markAsUncloneable` marks an object so cloning it throws; the set lives on
   // globalThis because the worker_threads module owns the marking and this bootstrap owns the
@@ -72,6 +68,16 @@
   const uncloneable = new WeakSet();
   Object.defineProperty(globalThis, "__thinpack_uncloneable", {
     value: uncloneable,
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+
+  // `markAsUntransferable` marks objects that cannot be moved through a
+  // transfer list; the core serializer consults the same per-realm set.
+  const untransferable = new WeakSet();
+  Object.defineProperty(globalThis, "__thinpack_untransferable", {
+    value: untransferable,
     writable: false,
     configurable: false,
     enumerable: false,
@@ -85,7 +91,6 @@
       return value;
     }
     if (seen.has(value)) return seen.get(value);
-    if (uncloneable.has(value)) throw dataCloneError("Value could not be cloned");
 
     if (value instanceof Date) return new Date(value.getTime());
     if (value instanceof RegExp) return new RegExp(value.source, value.flags);
@@ -132,6 +137,9 @@
       return copy;
     }
 
+    if (uncloneable.has(value)) {
+      throw dataCloneError("Cannot clone object of unsupported type.");
+    }
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) {
       throw dataCloneError("Value could not be cloned");

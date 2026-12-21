@@ -31,6 +31,12 @@ impl Error {
     pub fn code(&self) -> Option<String> {
         self.exception().and_then(exception_code)
     }
+
+    /// The JavaScript error's constructor name, when the failure came from one.
+    #[must_use]
+    pub fn name(&self) -> Option<String> {
+        self.exception().map(|exception| exception.name.clone())
+    }
 }
 
 fn exception_code(exception: &ExceptionInfo) -> Option<String> {

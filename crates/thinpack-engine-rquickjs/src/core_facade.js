@@ -180,8 +180,14 @@
   const ENVELOPE_KIND = "thinpack.structured-clone";
   const ENVELOPE_VERSION = 1;
   const dataCloneError = (message) => {
+    const DOMExceptionCtor =
+      globalThis.__thinpack_dom_exception ?? globalThis.DOMException;
+    if (typeof DOMExceptionCtor === "function") {
+      return new DOMExceptionCtor(message, "DataCloneError");
+    }
     const error = new ErrorCtor(message);
     error.name = "DataCloneError";
+    error.code = 25;
     return error;
   };
   const optionsObject = (options) =>
@@ -194,6 +200,11 @@
   const parseSerializeOptions = (options) => {
     const opts = optionsObject(options);
     const transferList = [];
+    const rawUntransferable = globalThis.__thinpack_untransferable;
+    const untransferable =
+      rawUntransferable !== undefined && rawUntransferable !== null
+        ? rawUntransferable
+        : null;
     const transferred = opts.transferredArrayBuffers;
     if (transferred !== undefined) {
       if (!arrayIsArray(transferred)) {
@@ -228,6 +239,11 @@
       for (let index = 0; index < hostObjects.length; index++) {
         const item = hostObjects[index];
         if (!hostIndices.has(item)) hostIndices.set(item, index);
+      }
+    }
+    for (const buffer of transferList) {
+      if (untransferable !== null && untransferable.has(buffer)) {
+        throw dataCloneError("Cannot transfer object of unsupported type.");
       }
     }
     const rawUncloneable = globalThis.__thinpack_uncloneable;
@@ -284,33 +300,10 @@
     }
     if (type === "symbol") throw dataCloneError("Symbol could not be cloned");
     if (type === "function") throw dataCloneError("Function could not be cloned");
-    if (state.uncloneable !== null && state.uncloneable.has(value)) {
-      throw dataCloneError("Value could not be cloned");
-    }
     if (state.seen.has(value)) return state.seen.get(value);
 
-    if (hostObjectBrand in value) {
-      const method = value[hostObjectBrand];
-      if (typeof method === "function") {
-        const placeholder = {};
-        state.seen.set(value, placeholder);
-        const payload = method.call(value);
-        const serializedPayload = cloneForSerialize(payload, state);
-        state.entries.push({ kind: "host", payload: serializedPayload });
-        state.placeholders.push(placeholder);
-        return placeholder;
-      }
-      if (state.hostIndices === null || !state.hostIndices.has(value)) {
-        throw dataCloneError("Unsupported object type");
-      }
-    }
-    if (state.hostIndices !== null && state.hostIndices.has(value)) {
-      const placeholder = {};
-      state.seen.set(value, placeholder);
-      state.entries.push({ kind: "hostObject", index: state.hostIndices.get(value) });
-      state.placeholders.push(placeholder);
-      return placeholder;
-    }
+    // Built-in cloneable types ignore markAsUncloneable like Node's structured
+    // clone; host/plain objects carry the uncloneable transfer mode instead.
     if (SharedArrayBufferCtor !== undefined && value instanceof SharedArrayBufferCtor) {
       if (state.forStorage) {
         throw dataCloneError("SharedArrayBuffer could not be cloned for storage");
@@ -382,6 +375,31 @@
     if (tag === "[object Number]" || tag === "[object String]" ||
         tag === "[object Boolean]" || tag === "[object BigInt]") {
       return value;
+    }
+    if (state.uncloneable !== null && state.uncloneable.has(value)) {
+      throw dataCloneError("Cannot clone object of unsupported type.");
+    }
+    if (hostObjectBrand in value) {
+      const method = value[hostObjectBrand];
+      if (typeof method === "function") {
+        const placeholder = {};
+        state.seen.set(value, placeholder);
+        const payload = method.call(value);
+        const serializedPayload = cloneForSerialize(payload, state);
+        state.entries.push({ kind: "host", payload: serializedPayload });
+        state.placeholders.push(placeholder);
+        return placeholder;
+      }
+      if (state.hostIndices === null || !state.hostIndices.has(value)) {
+        throw dataCloneError("Unsupported object type");
+      }
+    }
+    if (state.hostIndices !== null && state.hostIndices.has(value)) {
+      const placeholder = {};
+      state.seen.set(value, placeholder);
+      state.entries.push({ kind: "hostObject", index: state.hostIndices.get(value) });
+      state.placeholders.push(placeholder);
+      return placeholder;
     }
     const copy = {};
     state.seen.set(value, copy);

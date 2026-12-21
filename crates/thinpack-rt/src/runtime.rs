@@ -350,23 +350,45 @@ fn hook_parts(fs: &ModuleFs, assets: &Assets) -> thinpack_loader::HookRuntimePar
 }
 
 #[cfg(feature = "node-worker-threads")]
+fn worker_eval_module_specifier() -> String {
+    // Node's getEvalModuleUrl names eval modules file://<cwd>/[evalN]
+    // (`lib/internal/process/execution.js`); each worker isolate starts at 1.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let base =
+        thinpack_core::file_url(&cwd).map_or_else(|| "file:///".to_owned(), |url| url.to_string());
+    if base.ends_with('/') {
+        format!("{base}[eval1]")
+    } else {
+        format!("{base}/[eval1]")
+    }
+}
+
+#[cfg(feature = "node-worker-threads")]
 fn run_worker(
     spec: thinpack_core::worker::WorkerSpec,
     fs: ModuleFs,
     assets: Assets,
 ) -> Result<(), Error> {
     let context = spec.context();
-    let (input, entry) = match spec.entry {
+    let (input, entry, module_eval) = match spec.entry {
         WorkerEntry::File(path) => {
             let esm = thinpack_loader::is_esm(&path, &fs);
-            (Main::File(path.clone()), Some((path, esm)))
+            (Main::File(path.clone()), Some((path, esm)), None)
         }
-        WorkerEntry::Eval(source) => (Main::WorkerEval(source), None),
+        WorkerEntry::Eval(source) => (Main::WorkerEval(source), None, None),
+        WorkerEntry::ModuleEval(source) => (Main::WorkerEval(source.clone()), None, Some(source)),
     };
 
     event_loop(registry::needs_io())?.block_on(async move {
         let mut runtime = isolate_runtime(input, &fs, assets, false, None, Some(context))?;
-        execute(&mut runtime, entry).await
+        if let Some(source) = module_eval {
+            let specifier = worker_eval_module_specifier();
+            runtime.run_esm_source(&specifier, &source).await?;
+            runtime.execute_script("<finish>", "__thinpack_finish()")?;
+            Ok(())
+        } else {
+            execute(&mut runtime, entry).await
+        }
     })
 }
 

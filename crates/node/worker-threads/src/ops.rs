@@ -10,6 +10,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_worker_exit(),
     op_worker_context(),
     op_worker_data(),
+    op_worker_environment_data(),
     op_worker_env(),
     op_port_send(),
     op_port_take(),
@@ -28,23 +29,31 @@ fn op_worker_channel() -> OpValue {
 }
 
 #[op2]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the op ABI passes worker spawn fields positionally"
+)]
 fn op_worker_spawn(
     #[string] script: String,
     #[string] eval_source: Option<String>,
+    eval_module: bool,
     #[serde] argv: Vec<String>,
     #[buffer(copy)] data: Vec<u8>,
+    #[buffer(copy)] environment_data: Vec<u8>,
     #[string] env: String,
     parent_port: u32,
     parent_peer: u32,
 ) -> Result<u32, JsErrorBox> {
-    let entry = eval_source.map_or_else(
-        || WorkerEntry::File(PathBuf::from(&script)),
-        WorkerEntry::Eval,
-    );
+    let entry = match eval_source {
+        Some(source) if eval_module => WorkerEntry::ModuleEval(source),
+        Some(source) => WorkerEntry::Eval(source),
+        None => WorkerEntry::File(PathBuf::from(&script)),
+    };
     let spec = WorkerSpec {
         entry,
         argv: std::iter::once(script).chain(argv).collect(),
         data,
+        environment_data,
         env,
         parent_port,
         parent_peer,
@@ -95,6 +104,16 @@ fn op_worker_data(state: &mut OpState) -> Vec<u8> {
     state
         .try_borrow_mut::<WorkerContext>()
         .map_or_else(Vec::new, |context| std::mem::take(&mut context.data))
+}
+
+#[op2]
+#[buffer]
+fn op_worker_environment_data(state: &mut OpState) -> Vec<u8> {
+    state
+        .try_borrow_mut::<WorkerContext>()
+        .map_or_else(Vec::new, |context| {
+            std::mem::take(&mut context.environment_data)
+        })
 }
 
 #[op2]

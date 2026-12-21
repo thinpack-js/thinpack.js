@@ -267,19 +267,15 @@ implementations that account for them.
 ## Worker threads
 
 - Workers in a packed executable see the `/app` virtual file system, but a
-  relative worker path still resolves against the host working directory, like
-  the unpacked runtime; load virtual files by absolute `/app/...` path, which
-  stays in the payload's path space on every platform
+  relative worker filename resolves against the host working directory, as it
+  does when unpacked; load payload files by absolute `/app/...` path or file
+  URL, which stay in the payload's path space on every platform
   (`crates/node/worker-threads/src/worker_threads.js`).
-- `markAsUncloneable` marks the object in a `WeakSet` that the JS `structuredClone`
-  consults, so cloning a marked value throws `DataCloneError`. `worker_threads`
-  `postMessage` and `core.serialize` do not consult it: they go through the engine
-  serializer, so a marked value still transfers there
-  (`crates/thinpack-rt/src/bootstrap/structured_clone.js`,
-  `crates/node/worker-threads/src/worker_threads.js`).
-- `getEnvironmentData`/`setEnvironmentData` still throw `ERR_NOT_IMPLEMENTED`;
-  real environment data needs cross-thread state
-  (`crates/node/worker-threads/src/worker_threads.js`).
+- Eval workers parse ES modules when `{ eval: true, type: 'module' }` is given.
+  Node also detects ESM syntax in eval source without `type`; here a module
+  source without `type` still parses as CommonJS
+  (`crates/node/worker-threads/src/worker_threads.js`,
+  `crates/thinpack-rt/src/runtime.rs`).
 
 ## Inspector
 

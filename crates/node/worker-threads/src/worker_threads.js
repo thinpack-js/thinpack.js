@@ -1,22 +1,50 @@
 (() => {
   const { EventEmitter } = require("node:events");
-  const { posix, resolve } = require("node:path");
+  const { isAbsolute, posix, resolve } = require("node:path");
   const process = require("node:process");
   const { codes } = require("node:thinpack/internal/errors");
   const { toPathIfFileURL } = require("node:thinpack/internal/url");
+  const {
+    privateSymbols: { untransferable_object_private_symbol },
+  } = require("node:thinpack/internal/binding/util");
 
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const brand = core.hostObjectBrand;
   const notImplemented = (name) => new codes.ERR_NOT_IMPLEMENTED(`worker_threads.${name}`);
+  const dataCloneError = (message) =>
+    new globalThis.__thinpack_dom_exception(message, "DataCloneError");
   const deserializers = {
     MessagePort: (value) => new MessagePort(value.port, value.peer),
   };
 
-  const transferBuffers = (transferList) =>
-    transferList === undefined
-      ? undefined
-      : transferList.filter((item) => item instanceof ArrayBuffer);
+  // Node's message serializer accepts only transferable values in a transfer
+  // list (`src/node_messaging.cc`): ArrayBuffers and MessagePorts. Reject
+  // invalid and duplicate entries before serialization can detach anything.
+  const validateTransferList = (transferList, name = "transferList") => {
+    if (transferList === undefined) return undefined;
+    if (!Array.isArray(transferList)) {
+      throw new codes.ERR_INVALID_ARG_TYPE(name, ["Array"], transferList);
+    }
+    const buffers = [];
+    const seen = new Set();
+    for (const item of transferList) {
+      if (item instanceof ArrayBuffer) {
+        if (seen.has(item)) {
+          throw dataCloneError("Transfer list contains duplicate ArrayBuffer");
+        }
+        seen.add(item);
+        buffers.push(item);
+      } else if (item instanceof MessagePort) {
+        if (item._isClosed()) {
+          throw dataCloneError("MessagePort in transfer list is already detached");
+        }
+      } else {
+        throw dataCloneError("Found invalid value in transferList.");
+      }
+    }
+    return buffers;
+  };
 
   // Packed payload paths are POSIX absolute paths. Win32 `path.resolve` rebases
   // them onto the current drive (`/app/main.js` -> `C:\app\main.js`), a path the
@@ -71,13 +99,19 @@
       }
       ops.op_port_send(
         this.#peer,
-        core.serialize(value, { transferredArrayBuffers: transferBuffers(transferList) }),
+        core.serialize(value, {
+          transferredArrayBuffers: validateTransferList(transferList),
+        }),
       );
     }
     _take() {
       if (this.#closed) return undefined;
       const bytes = ops.op_port_take(this.#port);
       return bytes.length === 0 ? undefined : core.deserialize(bytes, { deserializers });
+    }
+
+    _isClosed() {
+      return this.#closed;
     }
 
     start() {
@@ -159,6 +193,11 @@
   const workerData = isMainThread
     ? null
     : core.deserialize(ops.op_worker_data(), { deserializers });
+  // Node keeps environment data in a per-realm SafeMap and sends a cloned
+  // snapshot in the worker's LOAD_SCRIPT message (`lib/internal/worker.js`).
+  const environmentData = isMainThread
+    ? new Map()
+    : core.deserialize(ops.op_worker_environment_data());
 
   class Worker extends EventEmitter {
     #id;
@@ -185,6 +224,15 @@
         if (typeof filename !== "string") {
           throw new codes.ERR_INVALID_ARG_TYPE("filename", ["string", "URL"], filename);
         }
+        // Node's Worker constructor accepts absolute paths and paths starting
+        // with "./" or "../" (`lib/internal/worker.js`).
+        if (
+          !filename.startsWith("/") &&
+          !isAbsolute(filename) &&
+          !/^\.\.?[\\/]/.test(filename)
+        ) {
+          throw new codes.ERR_WORKER_PATH(filename);
+        }
       }
       let argv = [];
       if (options.argv) {
@@ -193,10 +241,15 @@
         }
         argv = options.argv.map((value) => String(value));
       }
+      const isModule = isEval && options.type === "module";
       const script = isEval ? "[worker eval]" : scriptPath(filename);
       const env = JSON.stringify(process.env);
+      const workerEnvironment = core.serialize(environmentData);
       const data = core.serialize(options.workerData, {
-        transferredArrayBuffers: transferBuffers(options.transferList),
+        transferredArrayBuffers: validateTransferList(
+          options.transferList,
+          "options.transferList",
+        ),
       });
       const [port, parent] = ops.op_worker_channel();
       this.#parent = parent;
@@ -204,8 +257,10 @@
       this.#id = ops.op_worker_spawn(
         script,
         isEval ? filename : null,
+        isModule,
         argv,
         data,
+        workerEnvironment,
         env,
         parent,
         port,
@@ -246,6 +301,7 @@
         this.#port.close();
         if (failure !== null) {
           const error = new Error(failure.message);
+          error.name = failure.name;
           if (failure.code !== null) error.code = failure.code;
           this.emit("error", error);
         }
@@ -255,12 +311,11 @@
     }
 
     postMessage(value, transferList) {
-      if (transferList !== undefined && !Array.isArray(transferList)) {
-        throw new codes.ERR_INVALID_ARG_TYPE("transferList", ["Array"], transferList);
-      }
       ops.op_port_send(
         this.#parent,
-        core.serialize(value, { transferredArrayBuffers: transferBuffers(transferList) }),
+        core.serialize(value, {
+          transferredArrayBuffers: validateTransferList(transferList),
+        }),
       );
     }
 
@@ -305,15 +360,32 @@
     SHARE_ENV: Symbol("SHARE_ENV"),
     markAsUncloneable(value) {
       if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-        throw new TypeError("The argument 'value' must be an object");
+        return;
       }
       globalThis.__thinpack_uncloneable.add(value);
     },
-    getEnvironmentData() {
-      throw notImplemented("getEnvironmentData");
+    markAsUntransferable(value) {
+      if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+        return;
+      }
+      value[untransferable_object_private_symbol] = true;
+      globalThis.__thinpack_untransferable.add(value);
     },
-    setEnvironmentData() {
-      throw notImplemented("setEnvironmentData");
+    isMarkedAsUntransferable(value) {
+      if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+        return false;
+      }
+      return (
+        globalThis.__thinpack_untransferable.has(value) ||
+        value[untransferable_object_private_symbol] === true
+      );
+    },
+    getEnvironmentData(key) {
+      return environmentData.get(key);
+    },
+    setEnvironmentData(key, value) {
+      if (value === undefined) environmentData.delete(key);
+      else environmentData.set(key, value);
     },
     receiveMessageOnPort,
     MessageChannel,

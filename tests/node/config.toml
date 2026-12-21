@@ -1352,6 +1352,22 @@ timeout_ms = 5000
 module = "worker_threads"
 timeout_ms = 10000
 
+[tests."parallel/test-thinpack-worker-uncloneable.js"]
+module = "worker_threads"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-worker-environment-data.js"]
+module = "worker_threads"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-worker-esm-eval.js"]
+module = "worker_threads"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-worker-path.js"]
+module = "worker_threads"
+timeout_ms = 5000
+
 [tests."parallel/test-thinpack-messageport-peer-close.js"]
 module = "worker_threads"
 timeout_ms = 5000

@@ -746,6 +746,20 @@
           this.code = "ERR_PARSE_ARGS_UNKNOWN_OPTION";
         }
       },
+      // Same diagnostic as Node's ERR_WORKER_PATH (`lib/internal/errors.js`).
+      ERR_WORKER_PATH: class extends TypeError {
+        constructor(filename) {
+          const value = String(filename);
+          super(
+            "The worker script or module filename must be an absolute path or a " +
+              "relative path starting with './' or '../'." +
+              (value.startsWith("file://") ? " Wrap file:// URLs with `new URL`." : "") +
+              (value.startsWith("data:text/javascript") ? " Wrap data: URLs with `new URL`." : "") +
+              ` Received "${value}"`,
+          );
+          this.code = "ERR_WORKER_PATH";
+        }
+      },
       ERR_WORKER_UNSUPPORTED_OPERATION: class extends TypeError {
         constructor(operation) {
           super(`${operation} is not supported in workers`);

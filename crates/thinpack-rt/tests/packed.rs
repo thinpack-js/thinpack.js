@@ -4621,6 +4621,233 @@ console.log('node scheme only builtins ok');
         error: None,
     },
     PackedTest {
+        name: "packed::worker-uncloneable",
+        directory: "worker-uncloneable",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const {
+  MessageChannel,
+  Worker,
+  markAsUncloneable,
+  markAsUntransferable,
+} = require('node:worker_threads');
+
+const dataCloneError = { name: 'DataCloneError', code: 25 };
+assert.equal(markAsUncloneable(null), undefined);
+assert.equal(markAsUncloneable(1), undefined);
+const marked = {};
+markAsUncloneable(marked);
+assert.throws(() => structuredClone(marked), dataCloneError);
+const { port1, port2 } = new MessageChannel();
+assert.throws(() => port1.postMessage(marked), dataCloneError);
+assert.throws(() => port1.postMessage({ nested: [marked] }), dataCloneError);
+assert.throws(() => port1.postMessage({}, [marked]), dataCloneError);
+assert.throws(() => new Worker('1', { eval: true, workerData: marked }), dataCloneError);
+const untransferable = new ArrayBuffer(4);
+markAsUntransferable(untransferable);
+assert.throws(() => port1.postMessage(1, [untransferable]), dataCloneError);
+const markedArray = [1, 2];
+markAsUncloneable(markedArray);
+assert.deepEqual(structuredClone(markedArray), [1, 2]);
+
+const worker = new Worker(
+  `require('node:worker_threads').parentPort.on('message', () => {});`,
+  { eval: true },
+);
+assert.throws(() => worker.postMessage(marked), dataCloneError);
+worker.terminate().then(() => {
+  port1.close();
+  port2.close();
+  console.log('worker uncloneable ok');
+}, (error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::worker-environment-data",
+        directory: "worker-environment-data",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const {
+  Worker,
+  getEnvironmentData,
+  markAsUncloneable,
+  setEnvironmentData,
+} = require('node:worker_threads');
+
+setEnvironmentData('packed-env', { value: 3 });
+setEnvironmentData(42, 'number-key');
+setEnvironmentData('deleted', 'gone');
+setEnvironmentData('deleted', undefined);
+assert.equal(getEnvironmentData('missing'), undefined);
+
+const worker = new Worker(`
+  const assert = require('node:assert/strict');
+  const {
+    Worker,
+    getEnvironmentData,
+    parentPort,
+    setEnvironmentData,
+  } = require('node:worker_threads');
+  const first = getEnvironmentData('packed-env');
+  assert.deepEqual(first, { value: 3 });
+  assert.equal(getEnvironmentData(42), 'number-key');
+  assert.equal(getEnvironmentData('deleted'), undefined);
+  assert.equal(getEnvironmentData('packed-env'), first);
+  first.value = 9;
+  assert.equal(getEnvironmentData('packed-env').value, 9);
+  setEnvironmentData('from-worker', 'yes');
+  const nested = new Worker(\`
+    const { parentPort, getEnvironmentData } = require('node:worker_threads');
+    parentPort.postMessage([getEnvironmentData('packed-env'), getEnvironmentData('from-worker')]);
+  \`, { eval: true });
+  nested.once('error', (error) => { throw error; });
+  nested.once('message', (message) => parentPort.postMessage(message));
+`, { eval: true });
+setEnvironmentData('packed-env', { value: 4 });
+
+worker.once('error', (error) => {
+  console.error(error);
+  process.exit(1);
+});
+worker.once('message', (message) => {
+  assert.deepEqual(message, [{ value: 9 }, 'yes']);
+  assert.deepEqual(getEnvironmentData('packed-env'), { value: 4 });
+  const marked = {};
+  markAsUncloneable(marked);
+  setEnvironmentData('marked-env', marked);
+  assert.throws(() => new Worker('1', { eval: true }), { name: 'DataCloneError', code: 25 });
+  setEnvironmentData('marked-env', undefined);
+  console.log('worker environment data ok');
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::worker-esm-eval",
+        directory: "worker-esm-eval",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const { Worker } = require('node:worker_threads');
+
+const collect = (worker) => new Promise((resolve) => {
+  const events = [];
+  worker.on('message', (message) => events.push(['message', message]));
+  worker.on('error', (error) => events.push(['error', error.name, error.code ?? null, error.message]));
+  worker.on('exit', (code) => {
+    events.push(['exit', code]);
+    resolve({ code, events });
+  });
+});
+
+(async () => {
+  const source = `
+    import { parentPort, workerData } from 'node:worker_threads';
+    import { helper } from '/app/helper.mjs';
+    const awaited = await Promise.resolve('tla');
+    parentPort.postMessage({
+      awaited,
+      helper,
+      workerData,
+      url: import.meta.url,
+      dirname: import.meta.dirname,
+      argv1: process.argv[1],
+      cjs: [typeof __filename, typeof __dirname, typeof require],
+    });
+  `;
+  const basic = await collect(new Worker(source, {
+    eval: true,
+    type: 'module',
+    workerData: { value: 7 },
+    argv: ['extra'],
+  }));
+  assert.equal(basic.code, 0);
+  assert.deepEqual(basic.events.map(([kind]) => kind), ['message', 'exit']);
+  const message = basic.events[0][1];
+  assert.equal(message.awaited, 'tla');
+  assert.equal(message.helper, 'from-helper');
+  assert.deepEqual(message.workerData, { value: 7 });
+  assert.equal(message.argv1, '[worker eval]');
+  assert.deepEqual(message.cjs, ['undefined', 'undefined', 'undefined']);
+  assert.equal(message.dirname, process.cwd());
+  assert.ok(message.url.startsWith('file://'));
+  assert.ok(message.url.endsWith('/[eval1]'));
+
+  const failure = await collect(new Worker(
+    `import { parentPort } from 'node:worker_threads'; throw new Error('module boom');`,
+    { eval: true, type: 'module' },
+  ));
+  assert.equal(failure.code, 1);
+  assert.equal(failure.events.length, 2);
+  assert.equal(failure.events[0][0], 'error');
+  assert.equal(failure.events[0][1], 'Error');
+  assert.match(failure.events[0][3], /module boom/);
+  assert.deepEqual(failure.events[1], ['exit', 1]);
+
+  const syntax = await collect(new Worker('import {;', { eval: true, type: 'module' }));
+  assert.equal(syntax.code, 1);
+  assert.equal(syntax.events[0][0], 'error');
+  assert.equal(syntax.events[0][1], 'SyntaxError');
+  console.log('worker esm eval ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/helper.mjs",
+                "export const helper = 'from-helper';
+",
+            ),
+        ],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::worker-path-validation",
+        directory: "worker-path-validation",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { Worker } = require('node:worker_threads');
+
+for (const filename of ['worker.js', '', '.', '..', 'data:text/javascript,1']) {
+  assert.throws(
+    () => new Worker(filename),
+    { name: 'TypeError', code: 'ERR_WORKER_PATH' },
+  );
+}
+assert.throws(
+  () => new Worker(new URL('https://example.com/worker.js')),
+  { name: 'TypeError', code: 'ERR_INVALID_URL_SCHEME' },
+);
+console.log('worker path validation ok');
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::worker-message-terminate-lifecycle",
         directory: "worker-message-terminate-lifecycle",
         entry: "/app/main.js",

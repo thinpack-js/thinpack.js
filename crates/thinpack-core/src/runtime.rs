@@ -92,6 +92,23 @@ impl Runtime {
     pub async fn run_esm_file(&mut self, path: &Path) -> Result<(), Error> {
         let specifier = esm_specifier(path)?;
         self.core.precompile_host_module(specifier.as_str())?;
+        self.run_esm_entry(specifier.as_str()).await
+    }
+
+    /// Registers an in-memory ES module under `specifier` and evaluates it as
+    /// the entry point. Used by module-mode worker eval entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source cannot be registered or compiled, or
+    /// when evaluation fails in the entry point.
+    pub async fn run_esm_source(&mut self, specifier: &str, source: &str) -> Result<(), Error> {
+        self.core.register_module(specifier, source)?;
+        self.core.precompile_host_module(specifier)?;
+        self.run_esm_entry(specifier).await
+    }
+
+    async fn run_esm_entry(&mut self, specifier: &str) -> Result<(), Error> {
         // Node catches a main-module evaluation failure and reports it as an
         // uncaught exception (`triggerUncaughtException(error, true)`), so an
         // `unhandledRejection` listener can never mark it handled. Import the
@@ -103,7 +120,7 @@ impl Runtime {
              const fatal = globalThis.process?._fatalException;\n  \
              if (fatal === undefined || !fatal(error, true)) {{\n    \
              globalThis.__thinpack.core.reportUnhandledException(error);\n  }}\n}});\n",
-            js_string_literal(specifier.as_str())
+            js_string_literal(specifier)
         );
         self.execute_script("<thinpack:esm-main>", &entry_script)?;
         self.run_event_loop().await
@@ -438,6 +455,34 @@ if (error !== null || result !== 42) {
             .evaluate_named("<check>", "globalThis.__esm_ran")
             .expect("check module evaluation");
         assert_eq!(value, OpValue::Number(1.0));
+    }
+
+    #[test]
+    fn run_esm_source_evaluates_in_memory_module() {
+        let loader = Rc::new(MapLoader {
+            sources: HashMap::new(),
+        });
+        let mut runtime = runtime_with_loader(Vec::new(), loader);
+        block_on(runtime.run_esm_source(
+            "file:///virtual/[eval1]",
+            "globalThis.__source_url = import.meta.url; \
+             globalThis.__source_tla = await Promise.resolve(42);",
+        ))
+        .expect("run in-memory module");
+        assert_eq!(
+            runtime
+                .core_mut()
+                .evaluate_named("<check-url>", "globalThis.__source_url")
+                .expect("check module url"),
+            OpValue::Text("file:///virtual/[eval1]".to_owned())
+        );
+        assert_eq!(
+            runtime
+                .core_mut()
+                .evaluate_named("<check-tla>", "globalThis.__source_tla")
+                .expect("check top-level await"),
+            OpValue::Number(42.0)
+        );
     }
 
     #[test]
