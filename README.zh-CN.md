@@ -50,12 +50,12 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 
 ## 对比
 
-体积数据来自 v0.7.1 基线；启动时间、内存和 `tsc` 耗时来自
+体积数据来自当前体积基线；启动时间、内存和 `tsc` 耗时来自
 [基准测试文档（英文）](docs/benchmarks.md) 中的 v0.5 15 项工作负载测试。两组数据均在 Linux x86_64
 上使用 [`tests/apps/`](tests/apps) 中的固定测试样例测得。体积、启动时间、内存和 `tsc`
 耗时均越低越好。`@yao-pkg/pkg` 仅用于生态对比，本仓库未对其进行测量。
 
-| | Thinpack 0.7.1 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
+| | Thinpack 0.8.0 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | 运行时 | QuickJS-NG（解释器） | Bun（JavaScriptCore） | Node.js（V8） | Node.js（V8；修补版或官方 SEA） |
 | Hello / `tsc` 体积 | **2.20 / 4.55 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | 完整 Node 二进制（本仓库未测量） |

@@ -1,21 +1,21 @@
-## What's new in 0.7.1
+## What's new in 0.8.0
 
-- **More Node.js CLI packages work out of the box.** The Node-API bridge now covers buffer and typed-array calls, UTF-16 strings, async-work cancellation, handle scopes, and threadsafe-function lifecycle, so native addons such as Rollup's platform binding can load. The analyzer follows package-relative static helper paths, required CLI factory wrappers, `fileURLToPath(new URL(...))` config assets, template-literal paths, and `require('import-lazy')(require)` deferred requires.
-- **Expanded runtime compatibility.** Added `child_process` advanced IPC serialization, `perf_hooks` histograms and `timerify`, `process.binding('natives')` and `process.binding('constants')`, `timers/promises.scheduler`, `util.aborted`, `net.BlockList`, `node:buffer`/`node:process` ESM named exports, `process.sourceMapsEnabled`, stdout/stderr `cork`/`uncork`, `node:module` source-map APIs, and `node:v8` `Serializer`/`Deserializer`.
-- **ESM, standard library, and WebAssembly fixes.** Dynamic imports now handle already-evaluated modules and graphs with top-level await, including pre-evaluation link validation; `/v` regular expressions preserve group prefixes before literal punctuation; and the bundled WAMR library patch enables host `WebAssembly.Table.grow` for wasm-bindgen modules.
-- **Smaller, faster packed executables.** The CommonJS lexer now provides the minimal C++ allocation symbols it needs directly, removing the `libstdc++` shared-library dependency from Linux packed executables. Hello startup drops about 6%, and the Linux link-kit archive shrinks by about 0.75 MB.
+- **Runtime compatibility across real Node.js CLIs and apps.** Fixed `require(esm)` interop for literal `'module.exports'` exports (c8/yargs), `process` identity and EventEmitter compatibility (axios and environment detection), `util.promisify(dns.lookup)`, Unix `process` signal listeners for graceful shutdown, RSA and Ed25519 signing, `vm` timeout enforcement, missing `http2` server classes used by Hono's Node adapter, `worker_threads` `{ eval: true }` workers and message draining before exit, dual-stack default `listen` addresses, `fetch` `Content-Encoding: deflate` decoding, and a fail-fast guard against packed `tsx` self-re-execution loops.
+- **Safer, more predictable packing.** `node:fs` now routes `/app/**` lexically to the payload mount (missing reads return `ENOENT`, writes return `EROFS`) instead of falling through to the host filesystem. Cwd-relative static asset paths emit a warning instead of packing the wrong file. The resolver stops cyclic `package.json` `main`/`imports` lookups and validates `imports` targets against package boundaries. `child_process` rejects NUL bytes, honors an explicit empty `env`, and ignores stdin `EPIPE` after a child exits.
+- **Hardened payloads and native staging.** Solid Brotli payloads use length-prefixed frames with bounded decompression (payload format version 7; legacy version 6 payloads remain readable). Empty cache environment variables are ignored, `node_modules` package entries get the correct project root, and Node-API/WAMR temporary staging uses private directories with owner-only files and TOCTOU-resistant loading.
+- **Documentation.** Rewrote the English and Chinese README opener with a measured comparison table, corrected documentation links, and refreshed the GitHub Actions example.
 
-## Upgrading from 0.7.0
+## Upgrading from 0.7.x
 
-Upgrade the CLI and its adjacent link kit together. No CLI flag changes are required. Dynamic optional packages or platform-specific native addons that cannot be discovered statically (for example `standard` configs or the Rollup platform addon) still need `--include`/`--with`; `npm-check` needs `--allow-missing babel-runtime` while its unused ES5 branch is analyzed.
+Upgrade the CLI and its adjacent link kit together. New artifacts use payload format version 7; the new runtime still reads version 6 artifacts, but older runtimes cannot read new artifacts. No CLI flag changes are required. Packed executables treat Node CLI options (`--require`, `--import`, `--loader`) as app arguments, and repeated self-re-execution chains fail fast instead of spawning without bound. Windows signal delivery remains unimplemented.
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/v0.7.1/scripts/install.sh | THINPACK_VERSION=v0.7.1 sh
+curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/v0.8.0/scripts/install.sh | THINPACK_VERSION=v0.8.0 sh
 thinpack pack hello.js -o hello
 ```
 
 For manual downloads, verify the archive against `SHA256SUMS` and keep the extracted CLI and link kit together.
 
-[Full changelog](https://github.com/thinpack-js/thinpack.js/compare/v0.7.0...v0.7.1)
+[Full changelog](https://github.com/thinpack-js/thinpack.js/compare/v0.7.1...v0.8.0)
