@@ -2,6 +2,7 @@
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const { codes, opErrorParts } = require("node:thinpack/internal/errors");
+  const { customPromisifyArgs } = require("node:thinpack/internal/util");
 
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
 
@@ -57,6 +58,15 @@
     };
   };
 
+  const defineCustomPromisifyArgs = (fn, names) => {
+    Object.defineProperty(fn, customPromisifyArgs, {
+      __proto__: null,
+      value: names,
+      enumerable: false,
+    });
+    return fn;
+  };
+
   const lookup = (hostname, options, callback) => {
     if (typeof options === "function") {
       callback = options;
@@ -78,6 +88,7 @@
       })
       .catch((error) => callback(dnsError(error, hostname)));
   };
+  defineCustomPromisifyArgs(lookup, ["address", "family"]);
 
   const queryError = (error, hostname, rrtype) => {
     const [code, detail] = opErrorParts(error);
@@ -263,6 +274,9 @@
     },
     resolveAny: unsupported("resolveAny"),
     resolveSrv: unsupported("resolveSrv"),
-    lookupService: unsupported("lookupService"),
+    lookupService: defineCustomPromisifyArgs(
+      unsupported("lookupService"),
+      ["hostname", "service"],
+    ),
   };
 })();

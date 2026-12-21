@@ -468,6 +468,10 @@
     return bindingConstants;
   };
 
+  // Node's process is an EventEmitter instance whose constructor is named
+  // `process`; this prototype carries that constructor identity.
+  const processPrototype = (function process() {}).prototype;
+
   const process = {
     argv,
     argv0,
@@ -970,6 +974,13 @@
     },
   };
 
+  Object.setPrototypeOf(process, processPrototype);
+  Object.defineProperty(process, Symbol.toStringTag, {
+    value: "process",
+    writable: true,
+    enumerable: false,
+    configurable: false,
+  });
   Object.defineProperty(process, "exitCode", {
     get: () => exitCode,
     set: (value) => {
@@ -1067,6 +1078,22 @@
       return value;
     },
   });
+  // Node's process is an EventEmitter instance. When the events builtin is in
+  // the template, replace the fallback emitter methods with a real EventEmitter
+  // and put EventEmitter.prototype in the prototype chain. The fallback above
+  // keeps process working in templates that omit events.
+  if (globalThis.__thinpack_builtin_modules.includes("node:events")) {
+    const EventEmitter = globalThis.__thinpack_require__("node:events");
+    Object.setPrototypeOf(processPrototype, EventEmitter.prototype);
+    for (const method of [
+      "on", "addListener", "prependListener", "once", "prependOnceListener",
+      "off", "removeListener", "removeAllListeners", "emit", "listeners",
+      "listenerCount", "getMaxListeners", "setMaxListeners",
+    ]) {
+      delete process[method];
+    }
+    EventEmitter.call(process);
+  }
   __thinpack_on_finish(restoreTerminal);
   __thinpack_on_finish(() => {
     if (exiting) return;

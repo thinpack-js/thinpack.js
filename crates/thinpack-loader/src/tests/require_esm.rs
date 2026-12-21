@@ -93,6 +93,66 @@ if (globalThis.__esmEvals !== 1) throw new Error('import evaluated the module tw
 }
 
 #[test]
+fn require_esm_honors_module_exports_export() {
+    let directory = fixture("module-exports");
+    let lib = write(
+        &directory,
+        "lib.mjs",
+        "const fn = (x) => x + 1;\n\
+         fn.answer = 42;\n\
+         export default fn;\n\
+         export { fn as 'module.exports' };\n",
+    );
+    let value = write(
+        &directory,
+        "value.mjs",
+        "const value = { answer: 9 };\nexport { value as 'module.exports' };\n",
+    );
+    let plain = write(
+        &directory,
+        "plain.mjs",
+        "export const value = 7;\nexport default 1;\n",
+    );
+    let lib_path = path_literal(&lib);
+    let value_path = path_literal(&value);
+    let plain_path = path_literal(&plain);
+    let mut runtime = runtime();
+    runtime
+        .execute_script(
+            "<require-esm-module-exports>",
+            &format!(
+                r"
+const lib = require({lib_path});
+if (typeof lib !== 'function' || lib.answer !== 42 || lib(1) !== 2) {{
+  throw new Error('module.exports export was not returned directly');
+}}
+if (require({lib_path}) !== lib) throw new Error('module.exports export was not cached');
+if (require.cache[{lib_path}].exports !== lib) {{
+  throw new Error('require.cache did not store the module.exports value');
+}}
+
+const value = require({value_path});
+if (typeof value !== 'object' || value.answer !== 9) {{
+  throw new Error('non-default module.exports export was not returned');
+}}
+if (require.cache[{value_path}].exports !== value) {{
+  throw new Error('require.cache did not store the non-default module.exports value');
+}}
+
+const plain = require({plain_path});
+if (typeof plain !== 'object' || plain.value !== 7 || plain.default !== 1) {{
+  throw new Error('normal ES module did not return its namespace');
+}}
+if (require.cache[{plain_path}].exports !== plain) {{
+  throw new Error('require.cache did not store the namespace');
+}}
+"
+            ),
+        )
+        .expect("require ES modules with and without a module.exports export");
+}
+
+#[test]
 fn require_esm_reports_tla_and_caches_evaluation_failures() {
     let directory = fixture("errors");
     let tla = write(

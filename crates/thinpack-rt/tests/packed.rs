@@ -321,6 +321,45 @@ console.log('dns flags ok');
         error: None,
     },
     PackedTest {
+        name: "packed::dns-promisify",
+        directory: "dns-promisify",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const dns = require('node:dns');
+const { promisify } = require('node:util');
+
+const symbols = Object.getOwnPropertySymbols(dns.lookup);
+assert.equal(symbols.length, 1);
+assert.equal(String(symbols[0]), 'Symbol(customPromisifyArgs)');
+const descriptor = Object.getOwnPropertyDescriptor(dns.lookup, symbols[0]);
+assert.deepEqual(descriptor.value, ['address', 'family']);
+assert.equal(descriptor.enumerable, false);
+assert.equal(descriptor.writable, false);
+assert.equal(descriptor.configurable, false);
+
+const lookupServiceSymbols = Object.getOwnPropertySymbols(dns.lookupService);
+assert.equal(lookupServiceSymbols.length, 1);
+assert.equal(String(lookupServiceSymbols[0]), 'Symbol(customPromisifyArgs)');
+assert.deepEqual(
+  Object.getOwnPropertyDescriptor(dns.lookupService, lookupServiceSymbols[0]).value,
+  ['hostname', 'service'],
+);
+
+promisify(dns.lookup)('localhost', { family: 4 }).then((result) => {
+  assert.equal(typeof result, 'object');
+  assert.equal(typeof result.address, 'string');
+  assert.equal(result.family, 4);
+  console.log('dns promisify ok');
+});
+",
+        )],
+        capabilities: &["assert", "dns", "util"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::lexical-scope-lookup-semantics",
         directory: "lexical-scope-lookup-semantics",
         entry: "/app/main.js",
@@ -2891,6 +2930,37 @@ setTimeout(() => {
 ",
         )],
         capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-identity",
+        directory: "process-identity",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const EventEmitter = require('node:events');
+
+assert.equal(Object.prototype.toString.call(process), '[object process]');
+assert.equal(process.constructor.name, 'process');
+assert.ok(process instanceof EventEmitter);
+assert.ok(process instanceof process.constructor);
+assert.equal(Object.getPrototypeOf(process).constructor, process.constructor);
+assert.equal(Object.getPrototypeOf(Object.getPrototypeOf(process)), EventEmitter.prototype);
+assert.equal(process.emit('missing'), false);
+
+const calls = [];
+const listener = (value) => calls.push(value);
+process.on('custom', listener);
+assert.equal(process.emit('custom', 7), true);
+assert.deepEqual(calls, [7]);
+process.removeListener('custom', listener);
+assert.equal(process.emit('custom', 8), false);
+console.log('process identity ok');
+",
+        )],
+        capabilities: &["assert", "events"],
         error: None,
     },
     // An `unhandledRejection` listener must not see a main-module evaluation

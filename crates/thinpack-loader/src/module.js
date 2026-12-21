@@ -407,15 +407,20 @@
       }
       throw error;
     }
+    // Node's require(esm) convention: an explicit `module.exports` export names
+    // the CommonJS value directly; otherwise require returns the namespace.
+    const exports = Object.hasOwn(namespace, "module.exports")
+      ? namespace["module.exports"]
+      : namespace;
     const module = {
       id: filename,
       filename,
-      exports: namespace,
+      exports,
       loaded: true,
       parent: parent ? cache[parent] ?? null : null,
     };
     cache[filename] = module;
-    return namespace;
+    return exports;
   };
   let mainModule = null;
 

@@ -54,6 +54,8 @@
   const SymbolDispose = Symbol.dispose ?? Symbol("Symbol.dispose");
   const customInspectSymbol = Symbol.for("nodejs.util.inspect.custom");
   const kCustomPromisifiedSymbol = Symbol.for("nodejs.util.promisify.custom");
+  // Shared with builtins such as dns.lookup and fs.read so util.promisify can
+  // build the named result object from a multi-value callback.
   const kCustomPromisifyArgsSymbol = Symbol("customPromisifyArgs");
   const connectionRefused = ["ECONNREFUSED", "connection refused"];
   const systemErrors = new Map([
@@ -443,6 +445,7 @@
     normalizeEncoding,
     convertProcessSignalToExitCode,
     customInspectSymbol,
+    customPromisifyArgs: kCustomPromisifyArgsSymbol,
     defineLazyProperties,
     deprecate,
     getLazy,
