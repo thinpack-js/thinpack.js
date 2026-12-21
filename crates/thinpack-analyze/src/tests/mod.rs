@@ -1,6 +1,7 @@
 mod assets;
 mod capabilities;
 mod determinism;
+mod discovery;
 mod native_addons;
 mod resolution;
 
@@ -72,6 +73,19 @@ impl FileSystem for MemoryFs {
             .entry(path.to_path_buf())
             .or_default() += 1;
         Ok(contents.clone())
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        if !self.directories.contains(path) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        let mut entries = BTreeSet::new();
+        for candidate in self.files.keys().chain(self.directories.iter()) {
+            if candidate.parent() == Some(path) && candidate != path {
+                entries.insert(candidate.clone());
+            }
+        }
+        Ok(entries.into_iter().collect())
     }
 
     fn format_override(&self, path: &Path) -> Option<Format> {

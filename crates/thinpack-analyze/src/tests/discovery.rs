@@ -1,0 +1,465 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::{analyze, analyze_roots_with_directories};
+
+use super::{MemoryDirectories, MemoryFs};
+
+fn yargs_package() -> [(&'static str, &'static str); 2] {
+    [
+        (
+            "/app/node_modules/yargs/package.json",
+            r#"{"name":"yargs","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/yargs/index.js",
+            "module.exports = { commandDir() {} };\n",
+        ),
+    ]
+}
+
+#[test]
+fn yargs_command_dir_includes_computed_command_modules() {
+    let mut fixtures = yargs_package().to_vec();
+    fixtures.extend([
+        (
+            "/app/main.cjs",
+            "const yargs = require('yargs');\nyargs.commandDir('./cmds');\n",
+        ),
+        (
+            "/app/cmds/hello.cjs",
+            "module.exports = { command: 'hello' };\n",
+        ),
+        (
+            "/app/cmds/nested/deep.js",
+            "module.exports = { command: 'deep' };\n",
+        ),
+        ("/app/cmds/README.md", "not a command\n"),
+    ]);
+    let fs = MemoryFs::new(&fixtures);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    for path in ["/app/cmds/hello.cjs", "/app/cmds/nested/deep.js"] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "{path} was not packed: {:?}",
+            analysis.files
+        );
+    }
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/cmds/README.md")),
+        "non-module command documentation was packed: {:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn compiled_typescript_yargs_factory_chain_records_command_dir() {
+    let mut fixtures = yargs_package().to_vec();
+    fixtures.extend([
+        (
+            "/app/main.cjs",
+            "var __importDefault = (this && this.__importDefault) || function (mod) {\n\
+               return (mod && mod.__esModule) ? mod : { 'default': mod };\n\
+             };\n\
+             const yargs_1 = __importDefault(require('yargs'));\n\
+             const helpers_1 = { hideBin: () => [] };\n\
+             (0, yargs_1.default)(helpers_1.hideBin(process.argv))\n\
+               .usage('usage')\n\
+               .commandDir('commands')\n\
+               .strict();\n",
+        ),
+        (
+            "/app/commands/run.js",
+            "module.exports = { command: 'run' };\n",
+        ),
+    ]);
+    let fs = MemoryFs::new(&fixtures);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/commands/run.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn yargs_builder_parameter_command_dir_is_followed() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('./commands/space.js');\n"),
+        (
+            "/app/commands/space.js",
+            "exports.builder = function (yargs) {\n\
+               return yargs.usage('space').commandDir('../space_cmds');\n\
+             };\n",
+        ),
+        (
+            "/app/space_cmds/list.js",
+            "module.exports = { command: 'list' };\n",
+        ),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/space_cmds/list.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn esm_yargs_and_node_gyp_build_imports_are_followed() {
+    let addon = "/app/node_modules/widget/prebuilds/linux-x64/node.napi.node".to_owned();
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"type":"module"}"#),
+        (
+            "/app/main.mjs",
+            "import yargs from 'yargs';\n\
+             import load from 'node-gyp-build';\n\
+             yargs.commandDir('cmds');\n\
+             load('/app/node_modules/widget');\n",
+        ),
+        (
+            "/app/node_modules/yargs/package.json",
+            r#"{"name":"yargs","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/yargs/index.js",
+            "module.exports = { commandDir() {} };\n",
+        ),
+        (
+            "/app/node_modules/node-gyp-build/package.json",
+            r#"{"name":"node-gyp-build","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/node-gyp-build/index.js",
+            "module.exports = (dir) => dir;\n",
+        ),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","main":"index.js"}"#,
+        ),
+        ("/app/node_modules/widget/index.js", "module.exports = 1;\n"),
+        ("/app/cmds/list.js", "export default { command: 'list' };\n"),
+        (addon.as_str(), "fake addon"),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.mjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from("/app/cmds/list.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(
+        analysis.files.contains(&PathBuf::from(&addon)),
+        "{addon} was not packed: {:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn unrelated_command_dir_is_left_alone() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const scanner = { commandDir() {} };\nscanner.commandDir('cmds');\n",
+        ),
+        ("/app/cmds/plugin.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/cmds/plugin.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn require_directory_includes_modules_and_json_defaults() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/require-directory/package.json",
+            r#"{"name":"require-directory","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/require-directory/index.js",
+            "module.exports = (module, path) => ({});\n",
+        ),
+        (
+            "/app/main.cjs",
+            "const requireDirectory = require('require-directory');\nmodule.exports = requireDirectory(module, './routes');\n",
+        ),
+        ("/app/routes/home.js", "module.exports = 1;\n"),
+        ("/app/routes/config.json", "{\"value\":2}\n"),
+        ("/app/routes/NOTES.md", "docs\n"),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    for path in ["/app/routes/home.js", "/app/routes/config.json"] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "{path} was not packed: {:?}",
+            analysis.files
+        );
+    }
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/routes/NOTES.md")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_missing_command_dir_warns_with_its_path() {
+    let mut fixtures = yargs_package().to_vec();
+    fixtures.push((
+        "/app/main.cjs",
+        "require('yargs').commandDir('./missing');\n",
+    ));
+    let fs = MemoryFs::new(&fixtures);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.static_dirs.is_empty(),
+        "{:?}",
+        analysis.static_dirs
+    );
+    let warning = analysis
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("commandDir"))
+        .unwrap_or_else(|| panic!("expected commandDir warning: {:?}", analysis.warnings));
+    assert!(!warning.strict, "{warning:?}");
+    assert!(warning.message.contains("/app/missing"), "{warning:?}");
+}
+
+fn node_gyp_build_fixture(binding: &str, prebuild_files: &[(&str, &str)]) -> MemoryFs {
+    let mut fixtures = vec![
+        ("/app/main.cjs", "require('widget');\n"),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","main":"index.cjs"}"#,
+        ),
+        ("/app/node_modules/widget/index.cjs", binding),
+        (
+            "/app/node_modules/node-gyp-build/package.json",
+            r#"{"name":"node-gyp-build","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/node-gyp-build/index.js",
+            "module.exports = (dir) => dir;\nmodule.exports.path = (dir) => dir;\n",
+        ),
+    ];
+    for file in prebuild_files {
+        fixtures.push(*file);
+    }
+    MemoryFs::new(&fixtures)
+}
+
+#[test]
+fn node_gyp_build_includes_all_prebuild_tuple_directories() {
+    let sources = [
+        (
+            "/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node",
+            "node-glibc",
+        ),
+        (
+            "/app/node_modules/widget/prebuilds/linux-x64/node.napi.musl.node",
+            "node-musl",
+        ),
+        (
+            "/app/node_modules/widget/prebuilds/darwin-x64+arm64/node.napi.node",
+            "node-universal",
+        ),
+        (
+            "/app/node_modules/widget/prebuilds/win32-x64/node.napi.node",
+            "node-windows",
+        ),
+    ];
+    let fs = node_gyp_build_fixture(
+        "module.exports = require('node-gyp-build')(__dirname);\n",
+        &sources,
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    for (path, _) in sources {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "{path} was not packed: {:?}",
+            analysis.files
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn compiled_typescript_node_gyp_build_binding_includes_prebuilds() {
+    let addon = "/app/node_modules/usb/prebuilds/linux-x64/node.napi.node".to_owned();
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('usb');\n"),
+        (
+            "/app/node_modules/usb/package.json",
+            r#"{"name":"usb","main":"dist/usb/bindings.js"}"#,
+        ),
+        (
+            "/app/node_modules/usb/dist/usb/bindings.js",
+            "var __importDefault = (this && this.__importDefault) || function (mod) {\n\
+               return (mod && mod.__esModule) ? mod : { 'default': mod };\n\
+             };\n\
+             const path_1 = require('path');\n\
+             const node_gyp_build_1 = __importDefault(require('node-gyp-build'));\n\
+             const usb = (0, node_gyp_build_1.default)(process.env.NODE_USB_PATH || (0, path_1.join)(__dirname, '..', '..'));\n\
+             module.exports = usb;\n",
+        ),
+        (
+            "/app/node_modules/node-gyp-build/package.json",
+            r#"{"name":"node-gyp-build","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/node-gyp-build/index.js",
+            "module.exports = (dir) => dir;\n",
+        ),
+        (addon.as_str(), "fake usb addon"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from(&addon)),
+        "{addon} was not packed: {:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn node_gyp_build_includes_build_release_addons() {
+    let fs = node_gyp_build_fixture(
+        "module.exports = require('node-gyp-build')(__dirname);\n",
+        &[
+            (
+                "/app/node_modules/widget/build/Release/widget.node",
+                "release addon",
+            ),
+            (
+                "/app/node_modules/widget/build/Release/widget.a",
+                "static library",
+            ),
+        ],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from(
+            "/app/node_modules/widget/build/Release/widget.node"
+        )),
+        "{:?}",
+        analysis.files
+    );
+    assert!(
+        !analysis.files.contains(&PathBuf::from(
+            "/app/node_modules/widget/build/Release/widget.a"
+        )),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn missing_node_gyp_build_addon_warns_with_the_expected_prebuild_path() {
+    let fs = node_gyp_build_fixture(
+        "module.exports = require('node-gyp-build')(__dirname);\n",
+        &[],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let warning = analysis
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("node-gyp-build"))
+        .unwrap_or_else(|| panic!("expected node-gyp-build warning: {:?}", analysis.warnings));
+    assert!(!warning.strict, "{warning:?}");
+    assert!(
+        warning
+            .message
+            .contains("/app/node_modules/widget/prebuilds"),
+        "{warning:?}"
+    );
+}
+
+#[test]
+fn a_dynamic_node_gyp_build_directory_is_not_guessed_or_warned() {
+    let fs = node_gyp_build_fixture(
+        "const load = require('node-gyp-build');\nmodule.exports = load(process.argv[2]);\n",
+        &[],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        !analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("node-gyp-build")),
+        "{:?}",
+        analysis.warnings
+    );
+}

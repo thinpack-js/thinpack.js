@@ -2706,6 +2706,142 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
     }
 
     #[test]
+    fn yargs_command_dir_is_packed_without_include() {
+        let directory = TempDir::new("yargs-command-dir");
+        let project = directory.path().join("project");
+        let package = project.join("node_modules/tool");
+        fs::create_dir_all(package.join("commands")).expect("create tool commands directory");
+        fs::create_dir_all(project.join("node_modules/yargs")).expect("create yargs directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "require('tool');\n").expect("write entry");
+        fs::write(
+            project.join("node_modules/yargs/package.json"),
+            r#"{ "name": "yargs", "main": "index.js" }"#,
+        )
+        .expect("write yargs manifest");
+        fs::write(
+            project.join("node_modules/yargs/index.js"),
+            "module.exports = { commandDir() {} };\n",
+        )
+        .expect("write yargs stub");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "tool", "main": "cli.js" }"#,
+        )
+        .expect("write tool manifest");
+        fs::write(
+            package.join("cli.js"),
+            "const yargs = require('yargs');\nyargs.commandDir('commands');\n",
+        )
+        .expect("write tool entry");
+        fs::write(
+            package.join("commands/list.js"),
+            "module.exports = { command: 'list' };\n",
+        )
+        .expect("write command module");
+        fs::write(package.join("commands/NOTES.md"), "docs\n").expect("write command notes");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let paths: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"/app/node_modules/tool/commands/list.js"),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.contains(&"/app/node_modules/tool/commands/NOTES.md"),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn node_gyp_build_packs_prebuild_tuple_directories() {
+        let directory = TempDir::new("node-gyp-build-prebuild");
+        let project = directory.path().join("project");
+        let package = project.join("node_modules/widget");
+        let matching = package.join("prebuilds/linux-x64");
+        let other = package.join("prebuilds/win32-x64");
+        fs::create_dir_all(&matching).expect("create prebuild directory");
+        fs::create_dir_all(&other).expect("create other prebuild directory");
+        fs::create_dir_all(project.join("node_modules/node-gyp-build"))
+            .expect("create node-gyp-build directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "require('widget');\n").expect("write entry");
+        fs::write(
+            project.join("node_modules/node-gyp-build/package.json"),
+            r#"{ "name": "node-gyp-build", "main": "index.js" }"#,
+        )
+        .expect("write node-gyp-build manifest");
+        fs::write(
+            project.join("node_modules/node-gyp-build/index.js"),
+            "module.exports = (dir) => dir;\n",
+        )
+        .expect("write node-gyp-build stub");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "widget", "main": "index.cjs" }"#,
+        )
+        .expect("write widget manifest");
+        fs::write(
+            package.join("index.cjs"),
+            "module.exports = require('node-gyp-build')(__dirname);\n",
+        )
+        .expect("write widget entry");
+        fs::write(matching.join("node.napi.glibc.node"), b"matching prebuild")
+            .expect("write matching prebuild");
+        fs::write(other.join("node.napi.node"), b"other prebuild").expect("write other prebuild");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        assert!(!stderr.contains("node-gyp-build"), "{stderr}");
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let paths: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node"),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&"/app/node_modules/widget/prebuilds/win32-x64/node.napi.node"),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
     fn a_type_script_umd_factory_wrapper_packs_its_factory_requires() {
         let directory = TempDir::new("typescript-umd-factory");
         let project = directory.path().join("project");

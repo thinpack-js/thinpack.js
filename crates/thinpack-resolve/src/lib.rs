@@ -41,6 +41,19 @@ pub trait FileSystem: Sync {
     /// Returns the underlying [`io::Error`] when the path cannot be read.
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
 
+    /// The direct children of `path`, as paths rooted the same way as `path`.
+    /// Order is unspecified.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`io::Error`] when the directory cannot be read.
+    fn read_dir(&self, _path: &Path) -> io::Result<Vec<PathBuf>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "directory listing is not supported by this file system",
+        ))
+    }
+
     /// The module format recorded in the payload for this file, when packing
     /// detected one (a typeless `.js` written as an ES module).
     fn format_override(&self, _path: &Path) -> Option<Format> {
@@ -68,6 +81,10 @@ impl<T: FileSystem + ?Sized> FileSystem for &T {
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         (*self).read(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        (*self).read_dir(path)
     }
 
     fn format_override(&self, path: &Path) -> Option<Format> {
@@ -101,6 +118,12 @@ impl FileSystem for HostFs {
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        std::fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect()
     }
 }
 

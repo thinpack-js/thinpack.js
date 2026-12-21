@@ -707,6 +707,94 @@ fn is_relative_prefix(value: &str) -> bool {
     value.starts_with("./") || value.starts_with("../")
 }
 
+/// The package a value expression was loaded from.
+///
+/// Recognizes a direct `require("<package>")`, a stable binding or TypeScript /
+/// Babel default-interop wrapper around one, `.default` of that interop
+/// namespace, a sequence expression's result, and default, named, or namespace
+/// ESM imports. Call results other than `require` and interop wrappers are not
+/// module values.
+pub(crate) fn module_source<'a>(
+    expression: &'a Expression<'a>,
+    semantic: &Semantic<'a>,
+) -> Option<&'a str> {
+    module_source_with(expression, semantic, &mut FxHashSet::default())
+}
+
+fn module_source_with<'a>(
+    expression: &'a Expression<'a>,
+    semantic: &Semantic<'a>,
+    visiting: &mut FxHashSet<SymbolId>,
+) -> Option<&'a str> {
+    match expression.without_parentheses() {
+        Expression::CallExpression(call) => {
+            if is_runtime_require(&call.callee, semantic) {
+                let Expression::StringLiteral(literal) = call
+                    .arguments
+                    .first()?
+                    .as_expression()?
+                    .without_parentheses()
+                else {
+                    return None;
+                };
+                return literal.value.as_str();
+            }
+            if is_interop_helper(&call.callee) && call.arguments.len() == 1 {
+                return module_source_with(
+                    call.arguments.first()?.as_expression()?,
+                    semantic,
+                    visiting,
+                );
+            }
+            None
+        }
+        Expression::Identifier(identifier) => {
+            let symbol = referenced_symbol(identifier, semantic.scoping())?;
+            if !visiting.insert(symbol) {
+                return None;
+            }
+            let declaration = semantic.symbol_declaration(symbol);
+            let source = match declaration.kind() {
+                AstKind::ImportSpecifier(_)
+                | AstKind::ImportDefaultSpecifier(_)
+                | AstKind::ImportNamespaceSpecifier(_) => {
+                    match semantic.nodes().parent_kind(declaration.id()) {
+                        AstKind::ImportDeclaration(import) => import.source.value.as_str(),
+                        _ => None,
+                    }
+                }
+                _ => initializer(symbol, semantic)
+                    .and_then(|init| module_source_with(init, semantic, visiting)),
+            };
+            visiting.remove(&symbol);
+            source
+        }
+        Expression::StaticMemberExpression(member) if member.property.name == "default" => {
+            module_source_with(&member.object, semantic, visiting)
+        }
+        Expression::SequenceExpression(sequence) => {
+            module_source_with(sequence.expressions.last()?, semantic, visiting)
+        }
+        _ => None,
+    }
+}
+
+fn is_interop_helper(callee: &Expression<'_>) -> bool {
+    callee
+        .without_parentheses()
+        .get_identifier_reference()
+        .is_some_and(|identifier| {
+            matches!(
+                identifier.name.as_str(),
+                "__importDefault"
+                    | "__importStar"
+                    | "__toESM"
+                    | "_interopRequireDefault"
+                    | "_interopRequireWildcard"
+            )
+        })
+}
+
 /// The string an expression always produces, for the manifest and bin names a
 /// launcher reads out of a plain data object.
 ///

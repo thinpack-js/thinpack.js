@@ -131,6 +131,16 @@ adding files the analyzer cannot see. Every loaded dependency package also carri
 An optional module that cannot be parsed stays in the payload as raw data with a warning; if a
 required edge later reaches it, the parse error still fails the pack.
 
+Directories selected at run time by common package loaders are followed without `--include`:
+yargs `commandDir(...)` calls on a `yargs` value (including a command `builder(yargs)` parameter)
+and direct `require-directory(...)` calls pack the referenced command directory, resolving a
+relative directory against the calling module. For `node-gyp-build` calls, packing carries the
+`.node` files from `build/Release` (or `build/Debug`) and every `prebuilds/<platform>-<arch>`
+tuple directory, leaving non-`.node` build artifacts out. Keeping every tuple lets a
+cross-target pack carry the native prebuild its target selects. A statically named directory or
+prebuild tree with no `.node` files produces a warning naming the expected path; dynamically
+computed directories stay unanalyzed.
+
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other
 files and analyzes their imports. To check that a packed CLI is standalone, copy it and its

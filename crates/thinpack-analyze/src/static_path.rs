@@ -155,6 +155,26 @@ fn evaluate_with_options<'a>(
     }
 }
 
+/// Evaluate a path expression that the caller resolves against `base` when it
+/// is relative, as yargs `commandDir` and require-directory resolve their
+/// directory argument against the calling module. A cwd-dependent expression
+/// still stays unknown.
+pub(crate) fn evaluate_from_base<'a>(
+    expression: &'a Expression<'a>,
+    base: &Path,
+    semantic: &Semantic<'a>,
+    importer_url_stable: bool,
+    context: PathContext<'_>,
+) -> Option<PathBuf> {
+    let mut eval = PathEval::new(base, semantic, context);
+    let value = eval.path_value(expression, importer_url_stable)?;
+    match value {
+        PathValue::Rooted(path) if path.has_root() => Some(normalize(&path)),
+        PathValue::Relative(path) => Some(normalize(&base.join(path))),
+        PathValue::Rooted(_) | PathValue::CwdRelative => None,
+    }
+}
+
 /// Evaluate a path expression that is rooted in the file system rather than in
 /// the process working directory. A relative `path.resolve(...)` is rejected:
 /// Node would resolve it against `cwd`, which packing does not know.
@@ -479,7 +499,15 @@ impl<'a, 's> PathEval<'a, 's> {
         call: &CallExpression<'a>,
         importer_url_stable: bool,
     ) -> Option<PathValue> {
-        let callee_expression = call.callee.without_parentheses();
+        // TypeScript compiles `import { join } from 'path'` calls as
+        // `(0, path_1.join)(...)`; the sequence only discards `this`, which
+        // the path helpers do not use.
+        let callee_expression = match call.callee.without_parentheses() {
+            Expression::SequenceExpression(sequence) => {
+                sequence.expressions.last()?.without_parentheses()
+            }
+            expression => expression,
+        };
         let callee = match callee_expression {
             Expression::Identifier(identifier) => identifier.name.as_str(),
             Expression::StaticMemberExpression(member) => member.property.name.as_str(),

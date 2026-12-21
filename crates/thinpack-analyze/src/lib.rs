@@ -1,6 +1,7 @@
 mod cache;
 mod collector;
 mod constants;
+mod discovery;
 mod native_addon;
 mod path_calls;
 mod path_util;
@@ -67,6 +68,13 @@ impl StaticDir {
 
     pub(crate) fn modules() -> Self {
         Self::extensions(["js", "cjs", "mjs", "ts", "cts", "mts", "tsx"])
+    }
+
+    /// A directory `require-directory` scans: its default extensions include
+    /// JSON files as well as JavaScript modules, and its recursion reaches
+    /// nested directories.
+    pub(crate) fn require_directory() -> Self {
+        Self::extensions(["js", "cjs", "mjs", "json"])
     }
 
     pub(crate) fn package() -> Self {
