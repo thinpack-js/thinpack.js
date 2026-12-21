@@ -2788,3 +2788,80 @@ async fn queued_microtask_chain_compacts_and_preserves_order() {
         "3000|true"
     );
 }
+
+#[test]
+fn realm_run_enforces_timeout_and_restores_handler() {
+    let mut core = test_core(Extension::new("empty"));
+    let started = std::time::Instant::now();
+    let result = eval_text(
+        &mut core,
+        r#"
+        (() => {
+          const core = __thinpack.core;
+          const started = Date.now();
+          const [threw, error] = core.realmRun(
+            0,
+            "try { while (true) {} } catch (caught) { caught }",
+            "timeout.js",
+            0,
+            0,
+            50,
+          );
+          if (!threw) return "returned";
+          if (!(error instanceof Error)) return "not-error";
+          if (error.name !== "Error") return "name:" + error.name;
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") return "code:" + error.code;
+          if (error.message !== "Script execution timed out after 50ms") {
+            return "message:" + error.message;
+          }
+          if (Date.now() - started > 2000) return "too-slow";
+
+          const [threwAfter, valueAfter] = core.realmRun(
+            0,
+            "6 * 7",
+            "after-timeout.js",
+            0,
+            0,
+            0,
+          );
+          if (threwAfter || valueAfter !== 42) {
+            return "after-timeout:" + threwAfter + ":" + valueAfter;
+          }
+
+          const nestedStarted = Date.now();
+          const [nestedThrew, nestedError] = core.realmRun(
+            0,
+            `const core = __thinpack.core;
+             core.realmRun(
+               0,
+               "while (true) {}",
+               "inner.js",
+               0,
+               0,
+               5000,
+             );
+             "done"`,
+            "outer.js",
+            0,
+            0,
+            50,
+          );
+          if (!nestedThrew) return "nested-returned";
+          if (nestedError.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+            return "nested-code:" + nestedError.code;
+          }
+          if (nestedError.message !== "Script execution timed out after 50ms") {
+            return "nested-message:" + nestedError.message;
+          }
+          if (Date.now() - nestedStarted > 2000) return "nested-too-slow";
+          return "ok";
+        })()
+        "#,
+    );
+    assert_eq!(result, "ok");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timeout test took {:?}",
+        started.elapsed()
+    );
+}

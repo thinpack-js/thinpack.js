@@ -3,7 +3,8 @@
   const { ops } = core;
   const { Buffer } = require("node:buffer");
   const { EventEmitter } = require("node:events");
-  const { Duplex } = require("node:stream");
+  const Stream = require("node:stream");
+  const { Duplex, Readable } = Stream;
   const net = require("node:net");
   const { codes, opError, opErrorParts, UVException } = require("node:thinpack/internal/errors");
   const { parseAddress } = require("node:thinpack/internal/net/address");
@@ -1267,6 +1268,22 @@
     }
   }
 
+  // The compatibility API constructors are part of the module surface even
+  // though this implementation serves requests through the stream API. Node
+  // adapters such as @hono/node-server use them for `instanceof` checks.
+  class Http2ServerRequest extends Readable {
+    constructor() {
+      throw new codes.ERR_ILLEGAL_CONSTRUCTOR();
+    }
+    _read() {}
+  }
+
+  class Http2ServerResponse extends Stream {
+    constructor() {
+      throw new codes.ERR_ILLEGAL_CONSTRUCTOR();
+    }
+  }
+
   const createServer = (options, onRequest) => {
     if (typeof options === "function") {
       onRequest = options;
@@ -1301,6 +1318,8 @@
     ServerHttp2Session,
     Http2Server,
     Http2SecureServer,
+    Http2ServerRequest,
+    Http2ServerResponse,
     Http2Stream: ClientHttp2Stream,
     ClientHttp2Stream,
     ServerHttp2Stream,

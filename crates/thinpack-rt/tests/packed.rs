@@ -3410,6 +3410,85 @@ console.log('vm context ok');
         error: None,
     },
     PackedTest {
+        name: "packed::vm-timeout",
+        directory: "vm-timeout",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+const expectTimeout = (call, timeout) => {
+  const started = Date.now();
+  assert.throws(call, (error) => {
+    assert.equal(error.name, 'Error');
+    assert.equal(error.code, 'ERR_SCRIPT_EXECUTION_TIMEOUT');
+    assert.equal(error.message, `Script execution timed out after ${timeout}ms`);
+    return true;
+  });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, `timeout took too long: ${elapsed}ms`);
+};
+
+expectTimeout(() => vm.runInNewContext('while (true) {}', {}, { timeout: 40 }), 40);
+expectTimeout(() => vm.runInThisContext('while (true) {}', { timeout: 40 }), 40);
+const context = vm.createContext({});
+expectTimeout(() => vm.runInContext('while (true) {}', context, { timeout: 40 }), 40);
+expectTimeout(() => new vm.Script('while (true) {}').runInContext(context, { timeout: 40 }), 40);
+expectTimeout(() => new vm.Script('while (true) {}').runInNewContext({}, { timeout: 40 }), 40);
+expectTimeout(() => new vm.Script('while (true) {}').runInThisContext({ timeout: 40 }), 40);
+// An in-script catch cannot swallow the uncatchable interrupt; the wrapper
+// surfaces the Node-shaped timeout error instead.
+expectTimeout(
+  () => vm.runInNewContext(
+    'try { while (true) {} } catch (error) { error }',
+    {},
+    { timeout: 40 },
+  ),
+  40,
+);
+
+// The timeout error belongs to the target realm, and no interrupt handler or
+// stale deadline is left behind for the next script.
+let contextError;
+try {
+  vm.runInContext('while (true) {}', context, { timeout: 40 });
+} catch (error) {
+  contextError = error;
+}
+assert.equal(contextError instanceof Error, false);
+assert.equal(contextError instanceof vm.runInContext('Error', context), true);
+assert.equal(vm.runInNewContext('6 * 7'), 42);
+assert.equal(vm.runInContext('1 + 1', context), 2);
+assert.equal(vm.runInThisContext('2 ** 5'), 32);
+
+// A nested run cannot extend the outer deadline.
+const nested = vm.createContext({
+  recurse() {
+    return vm.runInContext('while (true) {}', vm.createContext({}), { timeout: 5000 });
+  },
+});
+expectTimeout(() => vm.runInContext('recurse()', nested, { timeout: 40 }), 40);
+
+assert.throws(
+  () => vm.runInNewContext('1', {}, { timeout: 0 }),
+  { code: 'ERR_OUT_OF_RANGE' },
+);
+assert.throws(
+  () => vm.runInNewContext('1', {}, { timeout: 1.5 }),
+  { code: 'ERR_OUT_OF_RANGE' },
+);
+assert.throws(
+  () => vm.runInNewContext('1', {}, { timeout: '5' }),
+  { code: 'ERR_INVALID_ARG_TYPE' },
+);
+console.log('vm timeout ok');
+",
+        )],
+        capabilities: &["assert", "vm"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::vm-compile-function",
         directory: "vm-compile-function",
         entry: "/app/main.js",
@@ -3636,6 +3715,81 @@ assert.ok(singleByte.every((byte) => byte === 0x5a));
 ",
         )],
         capabilities: &["assert", "buffer"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http2-exports",
+        directory: "http2-exports",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const http2 = require('node:http2');
+const Stream = require('node:stream');
+
+assert.equal(typeof http2.Http2ServerRequest, 'function');
+assert.equal(typeof http2.Http2ServerResponse, 'function');
+assert.equal(http2.Http2ServerRequest.name, 'Http2ServerRequest');
+assert.equal(http2.Http2ServerResponse.name, 'Http2ServerResponse');
+assert.ok(http2.Http2ServerRequest.prototype instanceof Stream.Readable);
+assert.ok(http2.Http2ServerResponse.prototype instanceof Stream);
+assert.equal(
+  Object.getPrototypeOf(http2.Http2ServerRequest.prototype),
+  Stream.Readable.prototype,
+);
+assert.equal(
+  Object.getPrototypeOf(http2.Http2ServerResponse.prototype),
+  Stream.prototype,
+);
+assert.equal({} instanceof http2.Http2ServerRequest, false);
+assert.equal({} instanceof http2.Http2ServerResponse, false);
+assert.throws(() => new http2.Http2ServerRequest(), {
+  code: 'ERR_ILLEGAL_CONSTRUCTOR',
+});
+assert.throws(() => new http2.Http2ServerResponse(), {
+  code: 'ERR_ILLEGAL_CONSTRUCTOR',
+});
+
+// Reproduces @hono/node-server's instanceof guard on HTTP/1 requests.
+const server = http.createServer((incoming, outgoing) => {
+  assert.equal(incoming instanceof http2.Http2ServerRequest, false);
+  assert.equal(typeof http2.Http2ServerResponse, 'function');
+  outgoing.statusCode = 200;
+  outgoing.setHeader('content-type', 'application/json');
+  outgoing.end(JSON.stringify({ ok: true }));
+});
+server.listen(0, '127.0.0.1', () => {
+  const request = http.get({
+    host: '127.0.0.1',
+    port: server.address().port,
+    path: '/ping',
+    headers: { Connection: 'close' },
+  }, (response) => {
+    let body = '';
+    response.setEncoding('utf8');
+    response.on('data', (chunk) => { body += chunk; });
+    response.on('end', () => {
+      try {
+        assert.equal(response.statusCode, 200);
+        assert.equal(body, '{"ok":true}');
+        console.log('http2 exports ok');
+      } catch (error) {
+        console.error(error);
+        process.exitCode = 1;
+      } finally {
+        server.close();
+      }
+    });
+  });
+  request.on('error', (error) => {
+    console.error(error);
+    process.exit(1);
+  });
+});
+"#,
+        )],
+        capabilities: &["assert", "http", "http2"],
         error: None,
     },
     PackedTest {

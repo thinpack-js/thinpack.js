@@ -7,6 +7,7 @@
     validateObject,
     validateString,
     validateStringArray,
+    validateUint32,
   } = require("node:thinpack/internal/validators");
 
   const contexts = new WeakMap();
@@ -24,13 +25,18 @@
       filename = DEFAULT_FILENAME,
       lineOffset = 0,
       columnOffset = 0,
+      timeout,
     } = optionsOf(options);
+    if (timeout !== undefined) {
+      validateUint32(timeout, "options.timeout", true);
+    }
     const [threw, result] = core.realmRun(
       id,
       String(code),
       String(filename),
       lineOffset | 0,
       columnOffset | 0,
+      timeout ?? 0,
     );
     if (threw) throw result;
     return result;

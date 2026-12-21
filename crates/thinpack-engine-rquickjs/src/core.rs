@@ -2,12 +2,13 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::fmt::Write as _;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{LazyLock, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Opt;
@@ -186,7 +187,11 @@ pub(crate) fn install_core_facade<'js>(
         "realmDestroy",
         realm_destroy_function(ctx, Rc::clone(realms))?,
     )?;
-    helpers.set("realmRun", realm_run_function(ctx, Rc::clone(realms))?)?;
+    let script_timeouts = Rc::new(ScriptTimeoutState::default());
+    helpers.set(
+        "realmRun",
+        realm_run_function(ctx, Rc::clone(realms), script_timeouts)?,
+    )?;
     helpers.set(
         "realmCompileFunction",
         realm_compile_function(ctx, realms.clone())?,
@@ -727,9 +732,117 @@ fn make_eval_result<'js>(
     Ok(out.into_value())
 }
 
+#[derive(Default)]
+struct ScriptTimeoutState {
+    active: RefCell<Vec<ScriptTimeout>>,
+}
+
+struct ScriptTimeout {
+    deadline: Instant,
+    timeout_ms: u32,
+}
+
+impl ScriptTimeoutState {
+    fn expired(&self, now: Instant) -> bool {
+        self.active
+            .try_borrow()
+            .is_ok_and(|active| active.iter().any(|entry| entry.deadline <= now))
+    }
+
+    fn expiring_timeout_ms(&self) -> Option<u32> {
+        let now = Instant::now();
+        self.active
+            .borrow()
+            .iter()
+            .filter(|entry| entry.deadline <= now)
+            .min_by_key(|entry| entry.deadline)
+            .map(|entry| entry.timeout_ms)
+    }
+}
+
+unsafe extern "C" fn script_timeout_interrupt(
+    _ctx: *mut qjs::JSContext,
+    opaque: *mut c_void,
+) -> c_int {
+    // SAFETY: `ScriptTimeoutGuard` keeps the pointed-to state alive and pins the
+    // interrupt handler only while `opaque` is valid.
+    let state = unsafe { &*opaque.cast::<ScriptTimeoutState>() };
+    c_int::from(state.expired(Instant::now()))
+}
+
+struct ScriptTimeoutGuard {
+    state: Rc<ScriptTimeoutState>,
+    runtime: *mut qjs::JSRuntime,
+    installed: bool,
+}
+
+impl ScriptTimeoutGuard {
+    fn start(ctx: &Ctx<'_>, state: &Rc<ScriptTimeoutState>, timeout_ms: u32) -> Self {
+        // SAFETY: `ctx` is live and `JS_GetRuntime` returns its owning runtime
+        // without transferring ownership.
+        let runtime = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let installed = {
+            let mut active = state.active.borrow_mut();
+            let installed = active.is_empty();
+            active.push(ScriptTimeout {
+                deadline,
+                timeout_ms,
+            });
+            installed
+        };
+        if installed {
+            let opaque = Rc::as_ptr(state).cast_mut().cast::<c_void>();
+            // SAFETY: `state` is owned by the closure for the lifetime of the
+            // runtime, and the handler is cleared by the outermost guard before
+            // that closure can be dropped.
+            unsafe {
+                qjs::JS_SetInterruptHandler(runtime, Some(script_timeout_interrupt), opaque);
+            }
+        }
+        Self {
+            state: Rc::clone(state),
+            runtime,
+            installed,
+        }
+    }
+
+    fn timed_out_ms(&self) -> Option<u32> {
+        self.state.expiring_timeout_ms()
+    }
+}
+
+impl Drop for ScriptTimeoutGuard {
+    fn drop(&mut self) {
+        let empty = {
+            let mut active = self.state.active.borrow_mut();
+            active.pop();
+            active.is_empty()
+        };
+        if self.installed && empty {
+            // SAFETY: `runtime` belongs to the runtime whose `realmRun` callback
+            // installed this guard, and the matching owned state is still alive.
+            unsafe {
+                qjs::JS_SetInterruptHandler(self.runtime, None, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+fn script_timeout_error<'js>(ctx: &Ctx<'js>, timeout_ms: u32) -> rquickjs::Result<Value<'js>> {
+    let exception = Exception::from_message(
+        ctx.clone(),
+        &format!("Script execution timed out after {timeout_ms}ms"),
+    )?;
+    let error = exception.as_object();
+    error.set("code", "ERR_SCRIPT_EXECUTION_TIMEOUT")?;
+    Ok(error.clone().into_value())
+}
+
 fn realm_run_function<'js>(
     ctx: &Ctx<'js>,
     realms: Rc<RefCell<RealmTable>>,
+    timeouts: Rc<ScriptTimeoutState>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -738,7 +851,8 @@ fn realm_run_function<'js>(
               source: String,
               filename: String,
               line_offset: i32,
-              column_offset: i32|
+              column_offset: i32,
+              timeout_ms: u32|
               -> rquickjs::Result<Value<'js>> {
             let target = target_realm_context(&call_ctx, &realms, id)?;
             let line_offset = usize::try_from(line_offset).unwrap_or(0);
@@ -757,11 +871,33 @@ fn realm_run_function<'js>(
             options.global = true;
             options.strict = false;
             options.filename = Some(filename);
-            match target.eval_with_options::<Value<'js>, _>(source, options) {
-                Ok(value) => make_eval_result(&call_ctx, false, value),
+            let timeout = if timeout_ms == 0 {
+                None
+            } else {
+                Some(ScriptTimeoutGuard::start(&call_ctx, &timeouts, timeout_ms))
+            };
+            let eval_result = target.eval_with_options::<Value<'js>, _>(source, options);
+            let timed_out_ms = timeout.as_ref().and_then(ScriptTimeoutGuard::timed_out_ms);
+            drop(timeout);
+            match eval_result {
+                Ok(value) => {
+                    if let Some(timeout_ms) = timed_out_ms {
+                        drop(value);
+                        let error = script_timeout_error(&target, timeout_ms)?;
+                        make_eval_result(&call_ctx, true, error)
+                    } else {
+                        make_eval_result(&call_ctx, false, value)
+                    }
+                }
                 Err(rquickjs::Error::Exception) => {
                     let thrown = target.catch();
-                    make_eval_result(&call_ctx, true, thrown)
+                    if let Some(timeout_ms) = timed_out_ms {
+                        drop(thrown);
+                        let error = script_timeout_error(&target, timeout_ms)?;
+                        make_eval_result(&call_ctx, true, error)
+                    } else {
+                        make_eval_result(&call_ctx, true, thrown)
+                    }
                 }
                 Err(error) => Err(error),
             }
