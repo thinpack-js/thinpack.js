@@ -13,6 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use thinpack_resolve::{FileSystem, Format, Resolver};
 
 use crate::collector::{CollectContext, collect_specifiers_isolated};
+use crate::path_util::PathValue;
 use crate::{Error, FileOutcome, WalkOutput, Warning, constants, path_calls, require, typescript};
 
 #[derive(Clone)]
@@ -67,7 +68,7 @@ struct CachedModule {
     dialect: OnceLock<Result<ParserDialect, Error>>,
     constants: OnceLock<Arc<constants::Properties>>,
     require_exports: OnceLock<FxHashSet<String>>,
-    path_calls: RwLock<FxHashMap<String, Option<PathBuf>>>,
+    path_calls: RwLock<FxHashMap<String, Option<PathValue>>>,
 }
 
 impl ModuleCache {
@@ -218,7 +219,7 @@ impl ModuleCache {
         fs: &dyn FileSystem,
         resolver: &Resolver<'_>,
         scratch: &ScratchAllocator,
-    ) -> Option<PathBuf> {
+    ) -> Option<PathValue> {
         let module = self.entry(path);
         if let Some(cached) = module.path_calls.read().unwrap().get(exported) {
             return cached.clone();

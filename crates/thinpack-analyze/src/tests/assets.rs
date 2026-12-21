@@ -61,6 +61,110 @@ fn records_assets_only_from_the_stable_module_directory() {
 }
 
 #[test]
+fn only_rooted_asset_paths_are_inferred_and_packed() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"name":"app","type":"commonjs"}"#),
+        (
+            "/app/src/main.js",
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             fs.readFileSync('data.txt');\n\
+             fs.readFileSync(path.resolve('other.txt'));\n\
+             fs.readFileSync(path.join('nested', 'relative.txt'));\n\
+             fs.readFileSync(path.join(__dirname, 'rooted.txt'));\n\
+             fs.readFileSync(path.resolve(__dirname, 'resolved.txt'));\n",
+        ),
+        ("/app/data.txt", "root-data\n"),
+        ("/app/other.txt", "root-other\n"),
+        ("/app/src/data.txt", "module-data\n"),
+        ("/app/src/other.txt", "module-other\n"),
+        ("/app/src/nested/relative.txt", "module-relative\n"),
+        ("/app/src/rooted.txt", "rooted\n"),
+        ("/app/src/resolved.txt", "resolved\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/src/main.js"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([
+            PathBuf::from("/app/src/rooted.txt"),
+            PathBuf::from("/app/src/resolved.txt"),
+        ])
+    );
+    assert_eq!(analysis.warnings.len(), 3, "{:?}", analysis.warnings);
+    for warning in &analysis.warnings {
+        assert!(!warning.strict, "{warning:?}");
+        assert!(
+            warning.message.contains("process working directory (cwd)"),
+            "{}",
+            warning.message
+        );
+    }
+    for expected in ["data.txt", "other.txt", "relative.txt"] {
+        assert!(
+            analysis
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains(expected)),
+            "missing warning for {expected}: {:?}",
+            analysis.warnings
+        );
+    }
+    let files = analysis
+        .payload_files(Path::new("/app"), &fs, |_| {})
+        .unwrap();
+    let paths = files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect::<BTreeSet<_>>();
+    for expected in ["/app/src/rooted.txt", "/app/src/resolved.txt"] {
+        assert!(paths.contains(expected), "{paths:?}");
+    }
+    for omitted in [
+        "/app/data.txt",
+        "/app/other.txt",
+        "/app/src/data.txt",
+        "/app/src/other.txt",
+        "/app/src/nested/relative.txt",
+    ] {
+        assert!(!paths.contains(omitted), "{paths:?}");
+    }
+}
+
+#[test]
+fn cwd_relative_path_helpers_are_not_anchored_at_the_helper_module() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { readFileSync } from 'node:fs';\n\
+             import { join } from 'node:path';\n\
+             import { getJoinedDir, getResolvedDir } from './config.mjs';\n\
+             readFileSync(join(getJoinedDir(), 'joined.html'));\n\
+             readFileSync(join(getResolvedDir(), 'resolved.html'));\n",
+        ),
+        (
+            "/app/config.mjs",
+            "import { join, resolve } from 'node:path';\n\
+             export function getJoinedDir() { return join('assets'); }\n\
+             export function getResolvedDir() { return resolve('assets'); }\n",
+        ),
+        ("/app/config/assets/joined.html", "wrong\n"),
+        ("/app/config/assets/resolved.html", "wrong\n"),
+        ("/app/assets/joined.html", "root\n"),
+        ("/app/assets/resolved.html", "root\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+    assert_eq!(analysis.warnings.len(), 2, "{:?}", analysis.warnings);
+    for warning in &analysis.warnings {
+        assert!(
+            warning.message.contains("process working directory (cwd)"),
+            "{}",
+            warning.message
+        );
+    }
+}
+
+#[test]
 fn records_assets_named_by_relative_module_urls() {
     let fs = MemoryFs::new(&[
         (

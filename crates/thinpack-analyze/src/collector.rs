@@ -985,7 +985,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// `__dirname`. This is the `errorhandler` case: a runtime asset that no import
     /// reaches. A direct read keeps its receiver-independent behavior; the promise
     /// API and same-file function inference need a proven `fs` binding.
-    fn static_asset(&mut self, call: &CallExpression<'_>) {
+    fn static_asset(&mut self, call: &CallExpression<'a>) {
         let fs_call = self.is_fs_call(
             call,
             &["readFile", "readFileSync", "createReadStream"],
@@ -1030,9 +1030,10 @@ impl<'a> SpecifierCollector<'a, '_> {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let properties = static_path::unresolved_member_properties(argument, base, self.semantic);
         let mut found = false;
+        let mut unrooted = false;
         for property in properties {
             for value in self.constant_values(&property) {
-                if let Some(path) = static_path::evaluate_with_member(
+                match static_path::evaluate_with_member(
                     argument,
                     base,
                     self.semantic,
@@ -1040,9 +1041,14 @@ impl<'a> SpecifierCollector<'a, '_> {
                     &value,
                     self.path_context(),
                 ) {
-                    found |= record(self, path);
+                    static_path::PathEvaluation::Rooted(path) => found |= record(self, path),
+                    static_path::PathEvaluation::Unrooted => unrooted = true,
+                    static_path::PathEvaluation::Unknown => {}
                 }
             }
+        }
+        if unrooted {
+            self.warn_working_directory_asset(argument);
         }
         found
     }
@@ -1094,7 +1100,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// The paths a read reaches through a stable same-file function. Each direct
     /// call supplies the literal arguments for one evaluation, so alternatives
     /// stay distinct instead of becoming a guessed union.
-    fn function_asset_paths(&self, node_id: NodeId, argument: &'a Expression<'a>) -> Vec<PathBuf> {
+    fn function_asset_paths(&mut self, node_id: NodeId, argument: &Expression<'a>) -> Vec<PathBuf> {
         let Some((symbol, parameters, scope)) = self.enclosing_function(node_id) else {
             return Vec::new();
         };
@@ -1103,19 +1109,32 @@ impl<'a> SpecifierCollector<'a, '_> {
         };
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let context = self.path_context();
-        calls
+        let importer_url_stable = self.importer_url_is_stable();
+        let mut unrooted = false;
+        let paths = calls
             .into_iter()
             .filter_map(|bindings| {
-                static_path::evaluate_with_bindings(
+                match static_path::evaluate_with_bindings(
                     argument,
                     base,
                     self.semantic,
                     &bindings,
-                    self.importer_url_is_stable(),
+                    importer_url_stable,
                     context,
-                )
+                ) {
+                    static_path::PathEvaluation::Rooted(path) => Some(path),
+                    static_path::PathEvaluation::Unrooted => {
+                        unrooted = true;
+                        None
+                    }
+                    static_path::PathEvaluation::Unknown => None,
+                }
             })
-            .collect()
+            .collect();
+        if unrooted {
+            self.warn_working_directory_asset(argument);
+        }
+        paths
     }
 
     /// The nearest function and its stable binding, if that function is declared
@@ -1179,6 +1198,26 @@ impl<'a> SpecifierCollector<'a, '_> {
                 strict: false,
             });
         }
+    }
+
+    /// Warn about a statically known asset path that Node resolves against
+    /// `process.cwd()`. Packing does not know the runtime working directory, so
+    /// anchoring it at the module directory would silently pack the wrong file.
+    fn warn_working_directory_asset(&mut self, expression: &Expression<'_>) {
+        let span = expression.span();
+        let source = self.program.source_text;
+        let snippet = source
+            .get(span.start as usize..span.end as usize)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let path = snippet.map_or_else(String::new, |text| format!(" `{text}`"));
+        self.warnings.push(Warning {
+            message: format!(
+                "{}: static asset path{path} is relative to the process working directory (cwd) and cannot be analyzed; add it with --include <path> (relative to the project root)",
+                self.path.display()
+            ),
+            strict: false,
+        });
     }
 
     /// Record a require of one constant path expression rooted away from `cwd`,
@@ -1266,6 +1305,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                         &value,
                         self.path_context(),
                     )
+                    .rooted()
                 {
                     let specifier = path_specifier(&candidate);
                     // A constant is a name-matched guess; only a resolvable
@@ -1571,14 +1611,19 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !self.is_module_path_expression(expression, 0) {
             return;
         }
-        let Some(path) = static_path::evaluate(
+        let path = match static_path::evaluate(
             expression,
             base,
             self.semantic,
             self.importer_url_is_stable(),
             self.path_context(),
-        ) else {
-            return;
+        ) {
+            static_path::PathEvaluation::Rooted(path) => path,
+            static_path::PathEvaluation::Unrooted => {
+                self.warn_working_directory_asset(expression);
+                return;
+            }
+            static_path::PathEvaluation::Unknown => return,
         };
         if path == base || path == root || !path.starts_with(root) {
             return;
@@ -1613,14 +1658,19 @@ impl<'a> SpecifierCollector<'a, '_> {
             .unwrap_or_else(|| Path::new("/"))
             .to_path_buf();
         let root = self.package_fallback_root().unwrap_or_else(|| base.clone());
-        let Some(path) = static_path::evaluate(
+        let path = match static_path::evaluate(
             argument,
             &base,
             self.semantic,
             self.importer_url_is_stable(),
             self.path_context(),
-        ) else {
-            return;
+        ) {
+            static_path::PathEvaluation::Rooted(path) => path,
+            static_path::PathEvaluation::Unrooted => {
+                self.warn_working_directory_asset(argument);
+                return;
+            }
+            static_path::PathEvaluation::Unknown => return,
         };
         if path == self.path
             || path == root
@@ -1784,15 +1834,23 @@ impl<'a> SpecifierCollector<'a, '_> {
             )
     }
 
-    fn static_path_argument(&self, call: &CallExpression<'_>) -> Option<PathBuf> {
+    fn static_path_argument(&mut self, call: &CallExpression<'_>) -> Option<PathBuf> {
         let expression = call.arguments.first().and_then(Argument::as_expression)?;
-        static_path::evaluate(
+        let evaluation = static_path::evaluate(
             expression,
             self.path.parent().unwrap_or_else(|| Path::new("/")),
             self.semantic,
             self.importer_url_is_stable(),
             self.path_context(),
-        )
+        );
+        match evaluation {
+            static_path::PathEvaluation::Rooted(path) => Some(path),
+            static_path::PathEvaluation::Unrooted => {
+                self.warn_working_directory_asset(expression);
+                None
+            }
+            static_path::PathEvaluation::Unknown => None,
+        }
     }
 }
 

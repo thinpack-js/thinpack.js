@@ -40,20 +40,41 @@ impl PathContext<'_> {
     };
 }
 
+/// The result of evaluating an expression as a static file system path.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PathEvaluation {
+    /// A path rooted away from the process working directory.
+    Rooted(PathBuf),
+    /// A statically known path that Node resolves against `process.cwd()`.
+    Unrooted,
+    /// The expression is not statically known.
+    Unknown,
+}
+
+impl PathEvaluation {
+    pub(crate) fn rooted(self) -> Option<PathBuf> {
+        match self {
+            Self::Rooted(path) => Some(path),
+            Self::Unrooted | Self::Unknown => None,
+        }
+    }
+}
+
 /// Evaluate a path expression rooted at `__dirname` (`path.join`, `path.resolve`,
 /// `join`, `resolve`, `__dirname + "..."`, or a relative `new URL`). Only literal
 /// segments and bindings assigned once to one of them are accepted, so arbitrary
 /// dynamic paths are left alone.
 ///
-/// A relative result is anchored at `base`, the directory of the module that reads
-/// the asset.
+/// Only a rooted result names a file independent of the process working
+/// directory. A relative literal or a relative `path.resolve(...)` is reported as
+/// [`PathEvaluation::Unrooted`] instead of being anchored at the module directory.
 pub(crate) fn evaluate<'a>(
-    expression: &'a Expression<'a>,
+    expression: &Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     importer_url_stable: bool,
     context: PathContext<'_>,
-) -> Option<PathBuf> {
+) -> PathEvaluation {
     evaluate_with_options(
         expression,
         base,
@@ -69,13 +90,13 @@ pub(crate) fn evaluate<'a>(
 /// cannot prove the receiver of `options.BANNER`, but a literal property value
 /// collected from this module or a directly required module can stand in for it.
 pub(crate) fn evaluate_with_member<'a>(
-    expression: &'a Expression<'a>,
+    expression: &Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     property: &str,
     value: &str,
     context: PathContext<'_>,
-) -> Option<PathBuf> {
+) -> PathEvaluation {
     evaluate_with_options(
         expression,
         base,
@@ -91,13 +112,13 @@ pub(crate) fn evaluate_with_member<'a>(
 /// function the read belongs to. A bound expression replaces the declaration
 /// lookup for its symbol.
 pub(crate) fn evaluate_with_bindings<'a>(
-    expression: &'a Expression<'a>,
+    expression: &Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     bindings: &FxHashMap<SymbolId, &'a Expression<'a>>,
     importer_url_stable: bool,
     context: PathContext<'_>,
-) -> Option<PathBuf> {
+) -> PathEvaluation {
     evaluate_with_options(
         expression,
         base,
@@ -110,39 +131,40 @@ pub(crate) fn evaluate_with_bindings<'a>(
 }
 
 fn evaluate_with_options<'a>(
-    expression: &'a Expression<'a>,
+    expression: &Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     bindings: Option<&FxHashMap<SymbolId, &'a Expression<'a>>>,
     member: Option<Member<'_>>,
     importer_url_stable: bool,
     context: PathContext<'_>,
-) -> Option<PathBuf> {
+) -> PathEvaluation {
     let mut eval = PathEval {
         bindings,
         member,
         ..PathEval::new(base, semantic, context)
     };
-    let value = eval.path_value(expression, importer_url_stable)?;
-    Some(if value.path.is_absolute() {
-        normalize(&value.path)
-    } else {
-        normalize(&base.join(value.path))
-    })
+    let Some(value) = eval.path_value(expression, importer_url_stable) else {
+        return PathEvaluation::Unknown;
+    };
+    match value {
+        PathValue::Rooted(path) if path.has_root() => PathEvaluation::Rooted(normalize(&path)),
+        PathValue::Rooted(_) => PathEvaluation::Unknown,
+        PathValue::Relative(_) | PathValue::CwdRelative => PathEvaluation::Unrooted,
+    }
 }
 
 /// Evaluate a path expression that is rooted in the file system rather than in
-/// the process working directory. Unlike [`evaluate`], a relative
-/// `path.resolve(...)` is rejected: Node would resolve it against `cwd`, which
-/// packing does not know.
+/// the process working directory. A relative `path.resolve(...)` is rejected:
+/// Node would resolve it against `cwd`, which packing does not know.
 pub(crate) fn evaluate_rooted<'a>(
-    expression: &'a Expression<'a>,
+    expression: &Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     context: PathContext<'_>,
 ) -> Option<PathBuf> {
     let value = PathEval::new(base, semantic, context).path_value(expression, false)?;
-    (value.rooted && value.path.has_root()).then(|| normalize(&value.path))
+    value.rooted().filter(|path| path.has_root()).map(normalize)
 }
 
 /// The directory a computed module path selects from, when a literal prefix
@@ -211,16 +233,20 @@ pub(crate) fn module_directory<'a>(
     }
     if !arguments
         .first()
-        .is_some_and(|first| first.path == base || first.path.starts_with(base))
+        .and_then(PathValue::rooted)
+        .is_some_and(|first| first == base || first.starts_with(base))
     {
         return None;
     }
     let path = if callee == "join" {
         path_util::join(&arguments)
     } else {
-        path_util::resolve(&arguments, base)
+        path_util::resolve(&arguments)
     };
-    if path.path == base || base.starts_with(&path.path) {
+    let PathValue::Rooted(path) = path else {
+        return None;
+    };
+    if path == base || base.starts_with(&path) {
         return None;
     }
     let filter = match candidates(dynamic) {
@@ -228,7 +254,7 @@ pub(crate) fn module_directory<'a>(
         Candidates::Extension(extension) => Some(extension),
         Candidates::BelowDirectory => return None,
     };
-    Some((path.path, filter))
+    Some((path, filter))
 }
 
 /// ``require('./lib/grant/' + name)`` names a directory next to the module and
@@ -252,20 +278,23 @@ fn binary_directory<'a>(
         return Some((directory, Some(extension(expression)?)));
     }
     let value = eval.path_value(&binary.left, false)?;
-    if !value.rooted && !value.path.starts_with(".") {
-        return None;
-    }
+    let (path, rooted) = match value {
+        PathValue::Rooted(path) => (path, true),
+        PathValue::Relative(path) => {
+            if !path.starts_with(".") {
+                return None;
+            }
+            (path, false)
+        }
+        PathValue::CwdRelative => return None,
+    };
     // `'./plugins' + name` can name the sibling `plugins-extra`, not just an
     // entry of `./plugins`, so only a prefix that ends with a separator proves
     // the directory.
-    if !value.path.to_string_lossy().ends_with('/') {
+    if !path.to_string_lossy().ends_with('/') {
         return None;
     }
-    let directory = normalize(&if value.path.is_absolute() {
-        value.path
-    } else {
-        base.join(value.path)
-    });
+    let directory = normalize(&if rooted { path } else { base.join(path) });
     if directory == base || !directory.starts_with(base) {
         return None;
     }
@@ -326,12 +355,24 @@ fn extension<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
 }
 
 fn concatenate(left: PathValue, right: PathValue) -> PathValue {
-    let rooted = left.rooted || (left.path.as_os_str().is_empty() && right.rooted);
-    let mut path = left.path.into_os_string();
-    path.push(right.path);
-    PathValue {
-        path: PathBuf::from(path),
-        rooted,
+    let (left_path, left_rooted) = match left {
+        PathValue::Rooted(path) => (path, true),
+        PathValue::Relative(path) => (path, false),
+        PathValue::CwdRelative => return PathValue::CwdRelative,
+    };
+    let (right_path, right_rooted) = match right {
+        PathValue::Rooted(path) => (path, true),
+        PathValue::Relative(path) => (path, false),
+        PathValue::CwdRelative => return PathValue::CwdRelative,
+    };
+    let rooted = left_rooted || (left_path.as_os_str().is_empty() && right_rooted);
+    let mut path = left_path.into_os_string();
+    path.push(right_path);
+    let path = PathBuf::from(path);
+    if rooted {
+        PathValue::Rooted(path)
+    } else {
+        PathValue::Relative(path)
     }
 }
 
@@ -362,7 +403,7 @@ impl<'a, 's> PathEval<'a, 's> {
         }
     }
 
-    /// The path an expression evaluates to, before a relative result is anchored.
+    /// The path an expression evaluates to, including how it is anchored.
     fn path_value(
         &mut self,
         expression: &Expression<'a>,
@@ -370,10 +411,7 @@ impl<'a, 's> PathEval<'a, 's> {
     ) -> Option<PathValue> {
         match expression.without_parentheses() {
             Expression::Identifier(identifier) if identifier.name == "__dirname" => {
-                Some(PathValue {
-                    path: self.base.to_path_buf(),
-                    rooted: true,
-                })
+                Some(PathValue::Rooted(self.base.to_path_buf()))
             }
             // `const dir = __dirname + '/plugins'` is as predictable as the inline
             // expression, so follow a binding that is never reassigned.
@@ -392,10 +430,7 @@ impl<'a, 's> PathEval<'a, 's> {
             }
             Expression::StringLiteral(literal) => literal.value.as_str().map(PathValue::from_str),
             Expression::TemplateLiteral(template) => {
-                let mut value = PathValue {
-                    path: PathBuf::new(),
-                    rooted: false,
-                };
+                let mut value = PathValue::Relative(PathBuf::new());
                 for (index, quasi) in template.quasis.iter().enumerate() {
                     let text = quasi.value.cooked.as_ref()?.as_str()?;
                     value = concatenate(value, PathValue::from_str(text));
@@ -422,7 +457,7 @@ impl<'a, 's> PathEval<'a, 's> {
             }
             Expression::NewExpression(expression) => {
                 url_path(expression, self.base, self.semantic, importer_url_stable)
-                    .map(|path| PathValue { path, rooted: true })
+                    .map(PathValue::Rooted)
             }
             Expression::CallExpression(call) => self.call_value(call, importer_url_stable),
             _ => None,
@@ -452,7 +487,7 @@ impl<'a, 's> PathEval<'a, 's> {
             let path = resolver
                 .resolve_path_with_conditions(&specifier, &importer, conditions)
                 .ok()?;
-            return Some(PathValue { path, rooted: true });
+            return Some(PathValue::Rooted(path));
         }
         if callee == "dirname" {
             if call.arguments.len() != 1 {
@@ -460,18 +495,14 @@ impl<'a, 's> PathEval<'a, 's> {
             }
             let argument = call.arguments.first()?.as_expression()?;
             let value = self.path_value(argument, false)?;
-            let path = value.path.parent()?.to_path_buf();
-            return Some(PathValue {
-                path,
-                rooted: value.rooted,
-            });
+            return path_util::dirname(&value);
         }
         if callee != "join" && callee != "resolve" {
             if let Some(module) = self.context.module
-                && let Some(path) =
+                && let Some(value) =
                     crate::path_calls::imported_call(module, self.semantic, self.context, call)
             {
-                return Some(PathValue { path, rooted: true });
+                return Some(value);
             }
             return None;
         }
@@ -488,10 +519,7 @@ impl<'a, 's> PathEval<'a, 's> {
                             callee,
                             &["node:path", "path"],
                         ))
-                    .then(|| PathValue {
-                        path: self.base.to_path_buf(),
-                        rooted: true,
-                    });
+                    .then(|| PathValue::Rooted(self.base.to_path_buf()));
                 }
                 self.path_value(expression, false)
             })
@@ -499,7 +527,7 @@ impl<'a, 's> PathEval<'a, 's> {
         Some(if callee == "join" {
             path_util::join(&arguments)
         } else {
-            path_util::resolve(&arguments, self.base)
+            path_util::resolve(&arguments)
         })
     }
 }

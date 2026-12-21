@@ -7,7 +7,7 @@
 //! Every unproven expression becomes [`Value::Unknown`], so an environment
 //! override or a computed path never turns into a guessed payload file.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -43,7 +43,7 @@ impl Value {
 
     fn text(&self) -> Option<String> {
         match self {
-            Self::Path(value) => Some(value.path.to_string_lossy().into_owned()),
+            Self::Path(value) => value.path().map(|path| path.to_string_lossy().into_owned()),
             Self::Text(text) => Some(text.clone()),
             Self::Bool(value) => Some(value.to_string()),
             Self::Unknown => None,
@@ -52,7 +52,8 @@ impl Value {
 
     fn truthy(&self) -> Option<bool> {
         match self {
-            Self::Path(value) => Some(!value.path.as_os_str().is_empty()),
+            Self::Path(PathValue::CwdRelative) => Some(true),
+            Self::Path(value) => value.path().map(|path| !path.as_os_str().is_empty()),
             Self::Text(text) => Some(!text.is_empty()),
             Self::Bool(value) => Some(*value),
             Self::Unknown => None,
@@ -70,7 +71,7 @@ pub(crate) fn imported_call(
     semantic: &Semantic<'_>,
     context: PathContext<'_>,
     call: &CallExpression<'_>,
-) -> Option<PathBuf> {
+) -> Option<PathValue> {
     let (fs, resolver, modules, scratch) = (
         context.fs?,
         context.resolver?,
@@ -110,7 +111,7 @@ pub(crate) fn evaluate_exported(
     semantic: &Semantic<'_>,
     exported: &str,
     resolver: &Resolver<'_>,
-) -> Option<PathBuf> {
+) -> Option<PathValue> {
     let function = exported_function(program, semantic, exported)?;
     let mut evaluator = Evaluator {
         module: target,
@@ -122,15 +123,10 @@ pub(crate) fn evaluate_exported(
         depth: 0,
     };
     let value = evaluator.call_function(function, &[])?.path_value()?;
-    Some(if value.rooted {
-        normalize(&value.path)
-    } else {
-        normalize(
-            &target
-                .parent()
-                .unwrap_or_else(|| Path::new("/"))
-                .join(value.path),
-        )
+    Some(match value {
+        PathValue::Rooted(path) => PathValue::Rooted(normalize(&path)),
+        PathValue::Relative(path) => PathValue::Relative(normalize(&path)),
+        PathValue::CwdRelative => PathValue::CwdRelative,
     })
 }
 
@@ -390,18 +386,13 @@ impl<'a> Evaluator<'a, '_> {
             return Value::Unknown;
         }
         match identifier.name.as_str() {
-            "__dirname" => Value::Path(PathValue {
-                path: self
-                    .module
+            "__dirname" => Value::Path(PathValue::Rooted(
+                self.module
                     .parent()
                     .unwrap_or_else(|| Path::new("/"))
                     .to_path_buf(),
-                rooted: true,
-            }),
-            "__filename" => Value::Path(PathValue {
-                path: self.module.to_path_buf(),
-                rooted: true,
-            }),
+            )),
+            "__filename" => Value::Path(PathValue::Rooted(self.module.to_path_buf())),
             _ => Value::Unknown,
         }
     }
@@ -473,16 +464,8 @@ impl<'a> Evaluator<'a, '_> {
         let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return Value::Unknown;
         };
-        let Some(value) = self.expression(argument).path_value() else {
+        let Some(PathValue::Rooted(path)) = self.expression(argument).path_value() else {
             return Value::Unknown;
-        };
-        let path = if value.rooted {
-            value.path
-        } else {
-            self.module
-                .parent()
-                .unwrap_or_else(|| Path::new("/"))
-                .join(value.path)
         };
         let path = normalize(&path);
         Value::Bool(self.resolver.is_file(&path) || self.resolver.is_dir(&path))
@@ -497,10 +480,7 @@ impl<'a> Evaluator<'a, '_> {
                 if member.property.name == "url"
                     && matches!(&member.object, Expression::ImportMeta(_)) =>
             {
-                Value::Path(PathValue {
-                    path: self.module.to_path_buf(),
-                    rooted: true,
-                })
+                Value::Path(PathValue::Rooted(self.module.to_path_buf()))
             }
             _ => Value::Unknown,
         }
@@ -514,7 +494,7 @@ impl<'a> Evaluator<'a, '_> {
             };
             arguments.push(self.expression(argument));
         }
-        self.path_call(name, &arguments)
+        Self::path_call(name, &arguments)
     }
 
     fn local_call(
@@ -552,7 +532,7 @@ impl<'a> Evaluator<'a, '_> {
             .unwrap_or(Value::Unknown)
     }
 
-    fn path_call(&self, name: &str, arguments: &[Value]) -> Value {
+    fn path_call(name: &str, arguments: &[Value]) -> Value {
         match name {
             "join" => {
                 let Some(values) = arguments
@@ -572,8 +552,7 @@ impl<'a> Evaluator<'a, '_> {
                 else {
                     return Value::Unknown;
                 };
-                let base = self.module.parent().unwrap_or_else(|| Path::new("/"));
-                Value::Path(path_util::resolve(&values, base))
+                Value::Path(path_util::resolve(&values))
             }
             "dirname" => {
                 let [argument] = arguments else {
@@ -582,13 +561,7 @@ impl<'a> Evaluator<'a, '_> {
                 let Some(value) = argument.path_value() else {
                     return Value::Unknown;
                 };
-                let Some(parent) = value.path.parent() else {
-                    return Value::Unknown;
-                };
-                Value::Path(PathValue {
-                    path: parent.to_path_buf(),
-                    rooted: value.rooted,
-                })
+                path_util::dirname(&value).map_or(Value::Unknown, Value::Path)
             }
             "basename" => {
                 let Some(argument) = arguments.first() else {
@@ -597,7 +570,7 @@ impl<'a> Evaluator<'a, '_> {
                 let Some(value) = argument.path_value() else {
                     return Value::Unknown;
                 };
-                let Some(name) = value.path.file_name() else {
+                let Some(name) = value.path().and_then(Path::file_name) else {
                     return Value::Unknown;
                 };
                 Value::Text(name.to_string_lossy().into_owned())
@@ -611,10 +584,17 @@ impl<'a> Evaluator<'a, '_> {
             return Value::Unknown;
         }
         match operator {
-            BinaryOperator::Addition => match (left.text(), right.text()) {
-                (Some(left), Some(right)) => Value::Text(left + &right),
-                _ => Value::Unknown,
-            },
+            BinaryOperator::Addition => {
+                if matches!(left, Value::Path(PathValue::CwdRelative))
+                    || matches!(right, Value::Path(PathValue::CwdRelative))
+                {
+                    return Value::Path(PathValue::CwdRelative);
+                }
+                match (left.text(), right.text()) {
+                    (Some(left), Some(right)) => Value::Text(left + &right),
+                    _ => Value::Unknown,
+                }
+            }
             BinaryOperator::StrictEquality
             | BinaryOperator::Equality
             | BinaryOperator::StrictInequality
