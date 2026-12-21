@@ -2,7 +2,7 @@
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const { EventEmitter } = require("node:events");
-  const { Duplex, Readable, Writable } = require("node:stream");
+  const { Readable, Writable } = require("node:stream");
   const { codes, opError, opErrorParts } = require("node:thinpack/internal/errors");
 
   // Node's `lib/internal/constants.js`: `child_process` and `cluster` translate between the
@@ -162,6 +162,9 @@
     }
 
     #duplex(slot) {
+      // Extra stdio is rare; resolve `Duplex` on use so loading child_process does
+      // not deepen the nested stream -> buffer require chain.
+      const { Duplex } = require("node:stream");
       let finish;
       const done = new Promise((resolve) => { finish = resolve; });
       this.#drained.push(done);
