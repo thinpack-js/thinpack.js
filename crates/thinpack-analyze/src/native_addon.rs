@@ -2,8 +2,8 @@
 //!
 //! Thinpack only implements the Node-API host bridge. A `.node` library built
 //! against Node's legacy V8/NAN C++ API cannot resolve its host symbols at run
-//! time, so packing reports the unsupported import instead of letting `dlopen`
-//! fail inside the artifact.
+//! time, so packing rejects required addons and omits optional ones instead of
+//! letting `dlopen` abort the artifact.
 
 use object::{NameOrOrdinal, Object, ObjectSymbol};
 

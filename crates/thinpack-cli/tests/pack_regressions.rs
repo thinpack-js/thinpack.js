@@ -76,6 +76,24 @@ mod unix {
         (entry, root.to_path_buf())
     }
 
+    #[cfg(target_os = "linux")]
+    fn quickjs_runtime() -> PathBuf {
+        let current_exe = std::env::current_exe().expect("test executable path");
+        let test_target = current_exe
+            .ancestors()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "debug"))
+            .map(|dir| dir.join("thinpack-rt"));
+        let env_target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(|dir| PathBuf::from(dir).join("debug/thinpack-rt"));
+        let workspace_target =
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt"));
+        [test_target, env_target, workspace_target]
+            .into_iter()
+            .flatten()
+            .find(|path| path.is_file())
+            .expect("QuickJS runtime built by `cargo xtask lint`")
+    }
+
     #[test]
     fn required_legacy_v8_addon_fails_pack_with_its_path() {
         let directory = TempDir::new("legacy-v8-addon");
@@ -113,7 +131,7 @@ mod unix {
     }
 
     #[test]
-    fn guarded_legacy_addon_warns_but_packs_as_data() {
+    fn guarded_legacy_addon_warns_and_is_omitted_from_payload() {
         let directory = TempDir::new("guarded-legacy-addon");
         let (entry, root) =
             write_native_addon_fixture(&directory, "try { require('./legacy.node'); } catch {}\n");
@@ -138,17 +156,172 @@ mod unix {
         assert!(stderr.contains("legacy V8/NAN"), "{stderr}");
         assert!(stderr.contains("node_module_register"), "{stderr}");
         assert!(stderr.contains("optional or guarded"), "{stderr}");
+        assert!(stderr.contains("omitted from the payload"), "{stderr}");
+        assert!(stderr.contains("catchable"), "{stderr}");
 
         let pack = thinpack_pack::read_from_executable(&output)
             .expect("read packed executable")
             .expect("packed payload");
-        let record = pack
-            .manifest
-            .files
-            .iter()
-            .find(|file| file.path == "/app/legacy.node")
-            .expect("guarded addon is packed as data");
-        assert_eq!(pack.slice_of(record).as_deref(), Some(addon.as_slice()));
+        assert!(
+            !pack
+                .manifest
+                .files
+                .iter()
+                .any(|file| file.path == "/app/legacy.node"),
+            "guarded legacy addon must not be packed: {:?}",
+            pack.manifest
+                .files
+                .iter()
+                .map(|file| &file.path)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn explicitly_included_legacy_addon_fails_pack() {
+        let directory = TempDir::new("included-legacy-addon");
+        let (entry, root) = write_native_addon_fixture(&directory, "console.log('app');\n");
+        fs::write(
+            root.join("legacy.node"),
+            native_addon_object(&["addon_init"], &["node_module_register"]),
+        )
+        .expect("write legacy addon");
+        let output = root.join("packed-app");
+
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &root,
+            &entry,
+            &[
+                "--include",
+                "legacy.node",
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "packed an explicitly included legacy addon: {error}"
+        );
+        assert!(error.contains("legacy.node"), "{error}");
+        assert!(error.contains("legacy V8/NAN"), "{error}");
+        assert!(error.contains("node_module_register"), "{error}");
+        assert!(!output.exists(), "pack wrote an unsupported artifact");
+    }
+
+    #[test]
+    fn required_edge_promoted_legacy_addon_fails_pack() {
+        let directory = TempDir::new("promoted-legacy-addon");
+        let (entry, root) = write_native_addon_fixture(
+            &directory,
+            "try { require('./legacy.node'); } catch {}\nrequire('./other.cjs');\n",
+        );
+        fs::write(root.join("other.cjs"), "require('./legacy.node');\n").expect("write other");
+        fs::write(
+            root.join("legacy.node"),
+            native_addon_object(&["addon_init"], &["node_module_register"]),
+        )
+        .expect("write legacy addon");
+        let output = root.join("packed-app");
+
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "packed a legacy addon promoted by a required edge: {error}"
+        );
+        assert!(error.replace('\\', "/").contains("legacy.node"), "{error}");
+        assert!(error.contains("legacy V8/NAN"), "{error}");
+        assert!(!output.exists(), "pack wrote an unsupported artifact");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guarded_legacy_addon_omission_allows_catchable_fallback_in_packed_app() {
+        let directory = TempDir::new("guarded-legacy-addon-runtime");
+        let root = directory.path();
+        let entry = root.join("main.cjs");
+        fs::write(
+            root.join("package.json"),
+            r#"{ "name": "app", "type": "commonjs" }"#,
+        )
+        .expect("write package manifest");
+        fs::write(
+            &entry,
+            "let addon = 'fallback';\n\
+             try {\n\
+               addon = require('./legacy.node');\n\
+             } catch (error) {\n\
+               if (error.code !== 'MODULE_NOT_FOUND') throw error;\n\
+             }\n\
+             console.log(addon);\n",
+        )
+        .expect("write entry");
+        fs::write(
+            root.join("legacy.node"),
+            native_addon_object(&["addon_init"], &["node_module_register"]),
+        )
+        .expect("write legacy addon");
+        let quickjs = quickjs_runtime();
+        let cli = copy_cli(&directory);
+        let kit = root.join("link-kit");
+        fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
+        fs::create_dir_all(kit.join("lib")).expect("create fake kit library directory");
+        fs::write(kit.join("lib/libiwasm.so"), b"fake WAMR library")
+            .expect("write fake WAMR library");
+        let runtime_template = kit.join("runtime-template");
+        fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
+        fs::set_permissions(
+            &runtime_template,
+            fs::metadata(&quickjs)
+                .expect("QuickJS runtime metadata")
+                .permissions(),
+        )
+        .expect("preserve QuickJS runtime permissions");
+        let output = root.join("packed-app");
+        let output_arg = output.to_str().expect("output path is UTF-8");
+        let mut args = vec!["--output", output_arg];
+        for module in all_capability_names() {
+            args.push("--with");
+            args.push(module);
+        }
+
+        let packed = run_pack_raw(&cli, root, &entry, &args);
+        assert!(
+            packed.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&packed.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            !pack
+                .manifest
+                .files
+                .iter()
+                .any(|file| file.path == "/app/legacy.node")
+        );
+
+        let mut command = Command::new(&output);
+        command.current_dir(root);
+        let result = run_with_timeout(&mut command);
+        assert!(
+            result.status.success(),
+            "packed app failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            "fallback\n",
+            "require() must throw a catchable missing-module error"
+        );
     }
 
     #[test]
@@ -367,20 +540,7 @@ mod unix {
         let root = directory.path();
         let (entry, expected_assets) = write_parallel_host_asset_project(root, ASSET_COUNT);
 
-        let current_exe = std::env::current_exe().expect("test executable path");
-        let test_target = current_exe
-            .ancestors()
-            .find(|dir| dir.file_name().is_some_and(|name| name == "debug"))
-            .map(|dir| dir.join("thinpack-rt"));
-        let env_target = std::env::var_os("CARGO_TARGET_DIR")
-            .map(|dir| PathBuf::from(dir).join("debug/thinpack-rt"));
-        let workspace_target =
-            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt"));
-        let quickjs = [test_target, env_target, workspace_target]
-            .into_iter()
-            .flatten()
-            .find(|path| path.is_file())
-            .expect("QuickJS runtime built by `cargo xtask lint`");
+        let quickjs = quickjs_runtime();
         let cli = copy_cli(&directory);
         let kit = root.join("link-kit");
         fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));

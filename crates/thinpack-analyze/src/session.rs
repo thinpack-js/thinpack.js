@@ -204,7 +204,13 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 .into_values()
                 .flat_map(|module| module.warnings),
         );
-        Self::check_native_addons(self.fs, &files, &data_files, &required, &mut warnings)?;
+        Self::check_native_addons(
+            self.fs,
+            &mut files,
+            &mut data_files,
+            &required,
+            &mut warnings,
+        )?;
         warnings.sort();
         warnings.dedup();
         let mut manifests = self.resolver.manifests();
@@ -251,18 +257,20 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
 
     fn check_native_addons(
         fs: &dyn FileSystem,
-        files: &BTreeSet<PathBuf>,
-        data_files: &BTreeSet<PathBuf>,
+        files: &mut BTreeSet<PathBuf>,
+        data_files: &mut BTreeSet<PathBuf>,
         required: &BTreeSet<PathBuf>,
         warnings: &mut Vec<Warning>,
     ) -> Result<(), Error> {
-        let native_addons: BTreeSet<&PathBuf> = files
+        let native_addons: BTreeSet<PathBuf> = files
             .iter()
-            .chain(data_files)
+            .chain(data_files.iter())
             .filter(|path| is_native_addon(path))
+            .cloned()
             .collect();
+        let mut omitted = BTreeSet::new();
         for path in native_addons {
-            let bytes = fs.read(path).map_err(|error| Error::Read {
+            let bytes = fs.read(&path).map_err(|error| Error::Read {
                 path: path.clone(),
                 message: error.to_string(),
             })?;
@@ -270,19 +278,21 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 continue;
             };
             let message = native_addon::diagnostic_message(&symbol);
-            if required.contains(path) {
-                return Err(Error::Unsupported {
-                    path: path.clone(),
-                    message,
-                });
+            if required.contains(&path) {
+                return Err(Error::Unsupported { path, message });
             }
             warnings.push(Warning {
                 message: format!(
-                    "{}: {message}; the optional or guarded reference is packed as data and the app must handle the load failure",
+                    "{}: {message}; the optional or guarded addon is omitted from the payload so require() throws a catchable error and the app can use its fallback",
                     path.display()
                 ),
                 strict: false,
             });
+            omitted.insert(path);
+        }
+        if !omitted.is_empty() {
+            files.retain(|path| !omitted.contains(path));
+            data_files.retain(|path| !omitted.contains(path));
         }
         Ok(())
     }
