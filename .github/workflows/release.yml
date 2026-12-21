@@ -1,6 +1,7 @@
 name: Release
 
-# Every archive must pass native packing and execution with the extracted link kit.
+# Native runners build the host CLI and target kits. One Linux job cross-packs a smoke
+# executable for every target, and the native platforms only execute those artifacts.
 on:
   push:
     tags: ["v*"]
@@ -144,9 +145,86 @@ jobs:
             dist/*.release.toml
           if-no-files-found: error
 
+  cross:
+    name: Cross-pack all targets
+    needs: dist
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Cross-pack hello for every target
+        run: python3 scripts/link-kit/cross-pack.py dist cross
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: thinpack-cross-packed
+          path: cross
+          if-no-files-found: error
+
+  cross-smoke:
+    name: Test cross-packed ${{ matrix.target }}
+    needs: cross
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: hello-x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            binary: hello-aarch64-unknown-linux-gnu
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            binary: hello-x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            binary: hello-aarch64-unknown-linux-musl
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            binary: hello-aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: hello-x86_64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-gnullvm
+            binary: hello-x86_64-pc-windows-gnullvm.exe
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: thinpack-cross-packed
+          path: cross
+
+      - name: Run cross-packed executable
+        shell: bash
+        run: |
+          binary="cross/${{ matrix.binary }}"
+          chmod +x "$binary" 2>/dev/null || true
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            codesign --verify --strict "$binary"
+          fi
+          actual=$("$binary" | tr -d '\r')
+          expected=$(printf '%s\n' 'hello from a packed binary { answer: 42 }' 'microtask completed')
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'unexpected cross-packed output:\n%s\n' "$actual" >&2
+            exit 1
+          fi
+
   release:
     name: Publish
-    needs: dist
+    needs: [dist, cross-smoke]
     # Dispatching the workflow on a branch builds and verifies the whole matrix without
     # publishing anything, which is how the release itself is rehearsed.
     if: startsWith(github.ref, 'refs/tags/v')

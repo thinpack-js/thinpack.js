@@ -3989,7 +3989,7 @@ module.exports = function loadSystemModule(networkEnabled) {
             true,
             "aarch64-unknown-linux-gnu",
         );
-        let runtime = aarch64_elf_object();
+        let runtime = elf_object(object::Architecture::Aarch64);
         fs::write(kit.join("runtime-template"), &runtime).expect("write synthetic runtime");
         let args = [
             "--target",
@@ -4038,6 +4038,53 @@ module.exports = function loadSystemModule(networkEnabled) {
             fs::read_to_string(kit.join("link.log")).expect("linker log"),
             "bare\n",
             "a cached cross runtime must not invoke the host linker again"
+        );
+    }
+
+    #[test]
+    fn cross_pack_musl_kit_falls_back_to_host_lld() {
+        let directory = TempDir::new("cross-pack-musl-fallback");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        write_fake_host_linker(root);
+        let kit = root.join("musl-kit");
+        write_fake_kit_manifest_with_linker(
+            &kit,
+            &"3".repeat(64),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            "x86_64-unknown-linux-musl",
+            "gnu-ld",
+        );
+        fs::write(
+            kit.join("runtime-template"),
+            elf_object(object::Architecture::X86_64),
+        )
+        .expect("write synthetic runtime");
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &[
+                "--target",
+                "x86_64-unknown-linux-musl",
+                "--link-kit",
+                kit.to_str().expect("kit path is UTF-8"),
+                "--output",
+                "packed-musl",
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "cross musl pack failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(kit.join("link.log")).expect("linker log"),
+            "bare\n"
         );
     }
 
@@ -4797,6 +4844,26 @@ module.exports = function loadSystemModule(networkEnabled) {
         template_api: bool,
         target: &str,
     ) {
+        write_fake_kit_manifest_with_linker(
+            path,
+            id,
+            version,
+            backend,
+            template_api,
+            target,
+            "lld",
+        );
+    }
+
+    fn write_fake_kit_manifest_with_linker(
+        path: &Path,
+        id: &str,
+        version: &str,
+        backend: &str,
+        template_api: bool,
+        target: &str,
+        linker: &str,
+    ) {
         fs::create_dir_all(path).expect("create fake link kit directory");
         fs::write(path.join("link.args"), "").expect("write fake link arguments");
         let manifest_modules = all_capability_names()
@@ -4811,7 +4878,7 @@ module.exports = function loadSystemModule(networkEnabled) {
         };
         let abi = abi_for(target);
         let manifest = format!(
-            "{{\n  \"format\": 3,\n  \"target\": \"{target}\",\n  \"abi\": \"{abi}\",\n  \"backend\": \"{backend}\",\n  \"version\": \"{version}\",\n  \"template_api\": \"{api}\",\n  \"id\": \"{id}\",\n  \"modules\": [{manifest_modules}],\n  \"linker\": \"lld\"\n}}\n"
+            "{{\n  \"format\": 3,\n  \"target\": \"{target}\",\n  \"abi\": \"{abi}\",\n  \"backend\": \"{backend}\",\n  \"version\": \"{version}\",\n  \"template_api\": \"{api}\",\n  \"id\": \"{id}\",\n  \"modules\": [{manifest_modules}],\n  \"linker\": \"{linker}\"\n}}\n"
         );
         fs::write(path.join("kit.json"), manifest).expect("write fake kit manifest");
     }
@@ -4928,14 +4995,14 @@ fi
         }
     }
 
-    fn aarch64_elf_object() -> Vec<u8> {
+    fn elf_object(architecture: object::Architecture) -> Vec<u8> {
         use object::write::{Object, StandardSection};
-        use object::{Architecture, BinaryFormat, Endianness};
+        use object::{BinaryFormat, Endianness};
 
-        let mut object = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+        let mut object = Object::new(BinaryFormat::Elf, architecture, Endianness::Little);
         let text = object.section_id(StandardSection::Text);
         object.append_section_data(text, &[0xc3], 1);
-        object.write().expect("write synthetic AArch64 ELF")
+        object.write().expect("write synthetic ELF")
     }
 
     fn current_target() -> &'static str {

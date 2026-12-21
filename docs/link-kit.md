@@ -24,28 +24,31 @@ payload size. The default is `balanced`.
 
 ## Cross-compiling
 
-The host tool supports the GNU, Darwin, and COFF flavors of LLD, so the same host CLI can
-link any LLD target kit. Extract another target's archive and point `thinpack pack` at its
+The host tool supports the GNU, Darwin, and COFF link flavors, so the same Linux host CLI
+can link any target kit. Extract another target's archive and point `thinpack pack` at its
 `link-kit/` directory with `--link-kit <path>` and `--target <triple>`, or copy that kit to
 `<exe-dir>/link-kits/<triple>/` and pass only `--target`. `--link-kit` alone infers the
 target from `kit.json`. `run` and `warm-cache` remain host-only. Static musl kits bundle the
-target GNU `ld` in `host/` and are native-only.
+target GNU `ld` for native musl distributions and use `host/bin/lld` (GNU flavor) with
+their GNU-compatible `link.args` when cross-packing from another host.
 
 `kit.json` format 3 describes only target data: target, ABI, backend, version, template API,
 modules, linker flavor, ID, and SHA-256 checksums. `link-kit/link.args` uses relative paths
-and target inputs; `host/bin/lld` (or `host/bin/ld` for musl) is supplied separately by the
-CLI installation. Host runtime libraries live in `host/lib` (or beside `lld.exe` on
-Windows).
+and target inputs; `host/bin/lld` (or the static `host/bin/ld` in a native musl
+distribution) is supplied separately by the CLI installation. Host runtime libraries live
+in `host/lib` (or beside `lld.exe` on Windows).
 
 ## Build and verify the release archive
 
-The [Release workflow](../.github/workflows/release.yml) tests one archive per target and
-engine on a native runner. It verifies checksums, extracts the archive, and exercises
-`run`, `pack`, and `warm-cache` with build tools off PATH. It also installs and
-exercises the archive on Unix.
-Windows verification cold-packs Hello and an FS, SEA, and SQLite fixture with an empty
-PATH. It checks the DLL imports and runs each standalone executable after removing the
-loose sources. macOS verification checks that the embedded signature covers the payload.
+The [Release workflow](../.github/workflows/release.yml) builds one archive per target and
+engine on a native runner, then cross-packs a smoke executable for every target on one
+Linux runner (`scripts/link-kit/cross-pack.py`) and executes those artifacts on matching
+native runners. Native jobs also verify checksums, extract the archive, and exercise
+`run`, `pack`, and `warm-cache` with build tools off PATH, and install and exercise the
+archive on Unix. Windows verification cold-packs Hello and an FS, SEA, and SQLite fixture
+with an empty PATH, checks the DLL imports, and runs each standalone executable after
+removing the loose sources. macOS verification checks that the embedded signature covers
+the payload.
 
 For the GNU builds, use the Debian 12 builder on the target architecture:
 

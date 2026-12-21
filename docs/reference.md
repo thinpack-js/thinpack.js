@@ -82,14 +82,17 @@ thinpack pack app.js --target aarch64-apple-darwin \
   -o app-macos
 ```
 
-The Linux GNU, macOS, and Windows GNU PE target kits use LLD data that the bundled host
-LLD can link across platforms; static musl kits still use the target GNU ld and therefore
-remain native-only. Only `pack` accepts `--target` and `--link-kit`; `run` and `warm-cache`
-resolve host runtimes. Cross-packing uses the same payload analysis as native packing, and
-the target runtime provides its own `process.platform`, architecture and built-in modules.
-Platform-specific native addons and optional dependencies must be installed for the target
-in the project's `node_modules` tree (for example with npm's `--os`/`--cpu` or pnpm's
-`supportedArchitectures`); the analyzer packs files from that tree as-is.
+The bundled host LLD supports the GNU, Darwin, and COFF link formats, so one Linux host can
+cross-pack every target kit. Static musl kits use the bundled target GNU `ld` when run
+natively and their GNU-compatible link arguments with the host LLD when the host
+distribution is not musl. Only `pack` accepts `--target` and `--link-kit`; `run` and
+`warm-cache` resolve host runtimes. Cross-packing uses the same payload analysis as native
+packing, and the target runtime provides its own `process.platform`, architecture and
+built-in modules. Platform-specific native addons and optional dependencies must be
+installed for the target in the project's `node_modules` tree (for example with npm's
+`--os`/`--cpu` or pnpm's `supportedArchitectures`); the analyzer packs files from that
+tree as-is. The release workflow cross-packs a smoke executable for every target on Linux
+and runs those artifacts on their native platforms.
 
 The analyzer follows conditional `require` calls when both branches name modules. For module names
 supplied at runtime, use `--with` to include the required built-ins explicitly. `--strict` makes
@@ -555,9 +558,9 @@ limits are:
   `package.json` config is not interpreted; assets must be statically traceable
   from code (including `||`/`??` fallbacks rooted at `__dirname`) or added with
   `--include`/`--asset`.
-- Cross-target packing (`--target`) requires an LLD target link kit; static musl kits
-  remain native-only, `run` and `warm-cache` are host-only, and target-specific native
-  addons or optional dependencies must already be present in the host project tree.
+- Cross-target packing (`--target`) requires a compatible target link kit; `run` and
+  `warm-cache` are host-only, and target-specific native addons or optional dependencies
+  must already be present in the host project tree.
 - The artifact's `process.argv` is `[execPath, entryPath, ...args]`, matching
   Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the
   app. Node CLI options (`--require`, `--import`, `--loader`) are not runtime

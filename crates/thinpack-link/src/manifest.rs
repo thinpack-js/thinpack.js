@@ -56,10 +56,34 @@ impl Linker {
                 request.target_kit.display()
             )
         })?;
-        let executable = request.host_tool.join("bin").join(match self {
-            Self::Lld => format!("lld{}", std::env::consts::EXE_SUFFIX),
-            Self::GnuLd => format!("ld{}", std::env::consts::EXE_SUFFIX),
-        });
+        let lld = || {
+            request
+                .host_tool
+                .join("bin")
+                .join(format!("lld{}", std::env::consts::EXE_SUFFIX))
+        };
+        let (executable, flavor) = match self {
+            Self::Lld => {
+                let flavor = match request.target.platform {
+                    Platform::Darwin => "darwin",
+                    Platform::Gnu | Platform::Musl | Platform::GnuPe => "gnu",
+                };
+                (lld(), Some(flavor))
+            }
+            Self::GnuLd => {
+                let ld = request
+                    .host_tool
+                    .join("bin")
+                    .join(format!("ld{}", std::env::consts::EXE_SUFFIX));
+                if ld.is_file() {
+                    (ld, None)
+                } else {
+                    // A musl kit's GNU-ld-compatible link arguments also link with host LLD
+                    // when the distribution is running on a non-musl host.
+                    (lld(), Some("gnu"))
+                }
+            }
+        };
         if !executable.is_file() {
             return Err(format!(
                 "{}: missing host linker (install a complete Thinpack distribution)",
@@ -68,11 +92,6 @@ impl Linker {
         }
         let mut command = Command::new(&executable);
         command.current_dir(request.target_kit).env_clear();
-        let flavor = match (self, request.target.platform) {
-            (Self::Lld, Platform::Gnu | Platform::Musl | Platform::GnuPe) => Some("gnu"),
-            (Self::Lld, Platform::Darwin) => Some("darwin"),
-            (Self::GnuLd, _) => None,
-        };
         if let Some(flavor) = flavor {
             command.args(["-flavor", flavor]);
         }

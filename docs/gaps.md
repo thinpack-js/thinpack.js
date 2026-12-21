@@ -247,10 +247,11 @@ usage are documented in the [runtime reference](reference.md).
   `||`/`??` fallbacks rooted at `__dirname`) or when passed explicitly with
   `--include`/`--asset`.
 - Cross-target packing (`thinpack pack --target <triple> --link-kit <dir>`) uses
-  LLD target data with the host linker; static musl kits remain native-only, and
-  `run`/`warm-cache` are host-only. Target-specific `.node` addons and optional
-  dependencies must already be installed for the target in `node_modules`; the
-  analyzer does not filter packages by target `os`/`cpu` fields.
+  target kit data with the host linker; static musl kits fall back to host LLD when
+  their bundled GNU ld is not present. `run`/`warm-cache` are host-only, and
+  target-specific `.node` addons and optional dependencies must already be installed
+  for the target in `node_modules`; the analyzer does not filter packages by target
+  `os`/`cpu` fields.
 
 ## Networking
 

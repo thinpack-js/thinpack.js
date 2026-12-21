@@ -72,13 +72,12 @@ in [`tests/apps/`](tests/apps). Lower is better for size, startup, memory, and `
 | Node.js compatibility | Broad subset; gaps documented | High; some APIs differ | Full Node.js runtime | Full Node.js (standard or SEA mode) |
 | ESM, `import.meta`, TypeScript | Per-file boundaries preserved; strip-only `.ts`/`.mts`/`.cts` | Bundled; some CLIs need entry tweaks | Restricted in the measured CJS-blob setup | ESM transformed with `import.meta` polyfills; SEA mode for modern ESM |
 | Native addons | Node-API bridge (Linux verified); no legacy V8/NAN | Partial N-API | Node.js runtime support | Supported |
-| Cross-compiling | Yes with `--target` and a target link kit (LLD kits; musl native-only) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
+| Cross-compiling | Yes (`--target` with a target link kit) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
 
 Choose Thinpack for pure-JS/TS CLIs, linters, formatters, and code generators distributed
 as downloads where 2–10 MiB matters more than JIT speed. Choose another tool when your app
 needs legacy V8/NAN addons or native addons outside Linux (`@yao-pkg/pkg`), compute-heavy
-JavaScript or the fastest possible cold start (Bun `--compile` or Node.js SEA), or
-cross-compilation to static musl from a non-musl host (Bun `--compile` or `@yao-pkg/pkg`).
+JavaScript or the fastest possible cold start (Bun `--compile` or Node.js SEA).
 
 <p align="center">
   <a href="https://thinpack.dev/benchmarks">

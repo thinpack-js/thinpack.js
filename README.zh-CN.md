@@ -65,12 +65,11 @@ Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动�
 | Node.js 兼容性 | 覆盖广泛但仍有差距；已记录 | 较高；部分 API 有差异 | 完整 Node.js 运行时 | 完整 Node.js（标准模式或 SEA 模式） |
 | ESM、`import.meta`、TypeScript | 保留逐文件边界；仅 strip-only `.ts`/`.mts`/`.cts` | 打包合并；部分 CLI 需调整入口 | 本次测量的 CJS blob 方案受限 | ESM 会转译并 polyfill `import.meta`；SEA 模式支持现代 ESM |
 | 原生扩展 | Node-API 桥接（Linux 已验证）；不支持旧版 V8/NAN | 部分 N-API | 支持 Node.js 运行时扩展 | 支持 |
-| 交叉编译 | 支持：`--target` 加目标链接套件（LLD 套件；musl 仅原生） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
+| 交叉编译 | 支持：`--target` 加目标链接套件 | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
 
 适合 Thinpack 的场景：分发的纯 JS/TS 命令行工具、linter、格式化器和代码生成器，体积
 2–10 MiB 比 JIT 速度更重要。若依赖旧版 V8/NAN 原生扩展或非 Linux 原生扩展，请选
-`@yao-pkg/pkg`；若计算密集、追求最快冷启动，请选 Bun `--compile` 或 Node.js SEA；若需要从
-非 musl 主机交叉编译静态 musl 程序，请选 Bun `--compile` 或 `@yao-pkg/pkg`。
+`@yao-pkg/pkg`；若计算密集或追求最快冷启动，请选 Bun `--compile` 或 Node.js SEA。
 
 <p align="center">
   <a href="https://thinpack.dev/zh">

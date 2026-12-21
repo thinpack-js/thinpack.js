@@ -125,12 +125,6 @@ impl Kit {
             .validate(target, backend, VERSION, TEMPLATE_API)
             .map_err(anyhow::Error::msg)
             .with_context(|| path.display().to_string())?;
-        if Target::current() != Some(target) && matches!(manifest.linker, Linker::GnuLd) {
-            bail!(
-                "{}: musl link kits use GNU ld and require the native musl distribution",
-                path.display()
-            );
-        }
         Ok(Self {
             root,
             target,
