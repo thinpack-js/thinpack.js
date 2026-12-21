@@ -4625,25 +4625,21 @@ module.exports = function loadSystemModule(networkEnabled) {
         let entry = root.join("main.js");
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
         write_fake_host_linker(root);
-        let kit = root.join("link-kits/aarch64-apple-darwin");
+        let target = cross_darwin_target();
+        let kit = root.join("link-kits").join(target);
         write_fake_kit_manifest(
             &kit,
             &"e".repeat(64),
             env!("CARGO_PKG_VERSION"),
             "quickjs",
             true,
-            "aarch64-apple-darwin",
+            target,
         );
         let result = run_pack(
             &cli,
             root,
             &entry,
-            &[
-                "--target",
-                "aarch64-apple-darwin",
-                "--output",
-                "packed-macos",
-            ],
+            &["--target", target, "--output", "packed-macos"],
         );
         assert!(
             result.status.success(),
@@ -5618,6 +5614,16 @@ fi
             ("aarch64-unknown-linux-musl", object::Architecture::Aarch64)
         } else {
             ("x86_64-unknown-linux-musl", object::Architecture::X86_64)
+        }
+    }
+
+    fn cross_darwin_target() -> &'static str {
+        if thinpack_link::Target::current().map(|target| target.triple)
+            == Some("aarch64-apple-darwin")
+        {
+            "x86_64-apple-darwin"
+        } else {
+            "aarch64-apple-darwin"
         }
     }
 
