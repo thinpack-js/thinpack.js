@@ -2,9 +2,8 @@ use std::fmt;
 use std::io::Write as _;
 use std::process::Stdio as ProcessStdio;
 
-use std::os::fd::OwnedFd;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
 #[cfg(unix)]
@@ -272,10 +271,10 @@ impl Spawn {
             command.current_dir(cwd);
         }
 
-        let mut child_fds = Vec::new();
-        let mut extra_pipes = Vec::new();
         #[cfg(unix)]
-        {
+        let (child_fds, extra_pipes) = {
+            let mut child_fds = Vec::new();
+            let mut extra_pipes = Vec::new();
             let mut actions = Vec::new();
             if let Some(InheritedFd { source, target }) = inherit {
                 actions.push(FdAction::Map { source, target });
@@ -321,13 +320,13 @@ impl Spawn {
             if !actions.is_empty() {
                 install_fd_actions(&mut command, &actions);
             }
-        }
+            (child_fds, extra_pipes)
+        };
         #[cfg(not(unix))]
-        {
+        let (child_fds, extra_pipes): (ChildFds, Vec<(u32, ParentPipe)>) = {
             let _ = inherit;
-            let _ = &mut child_fds;
-            let _ = &mut extra_pipes;
-        }
+            ((), Vec::new())
+        };
         Ok(Prepared {
             command,
             child_fds,
@@ -339,9 +338,14 @@ impl Spawn {
 /// A prepared child command plus Unix extra stdio resources that must stay alive until spawn.
 struct Prepared {
     command: std::process::Command,
-    child_fds: Vec<OwnedFd>,
+    child_fds: ChildFds,
     extra_pipes: Vec<(u32, ParentPipe)>,
 }
+
+#[cfg(unix)]
+type ChildFds = Vec<OwnedFd>;
+#[cfg(not(unix))]
+type ChildFds = ();
 
 #[cfg(unix)]
 type ParentPipe = StdUnixStream;
@@ -570,7 +574,7 @@ pub fn spawn(
         })
         .collect::<Result<Vec<_>, ChildError>>()?;
     #[cfg(not(unix))]
-    let extra_pipes = {
+    let extra_pipes: Vec<table::ExtraPipe> = {
         let _ = extra_pipes;
         Vec::new()
     };
@@ -579,7 +583,10 @@ pub fn spawn(
     // kill a process the program is still waiting on.
     command.kill_on_drop(false);
     let child = command.spawn().map_err(ChildError::spawn)?;
+    #[cfg(unix)]
     drop(child_fds);
+    #[cfg(not(unix))]
+    let _ = child_fds;
     table::register(table::children(state), child, extra_pipes)
 }
 
@@ -623,7 +630,10 @@ pub fn run_to_completion(
         .prepare_command(stdio, None)
         .map_err(ChildError::spawn)?;
     let mut child = command.spawn().map_err(ChildError::spawn)?;
+    #[cfg(unix)]
     drop(child_fds);
+    #[cfg(not(unix))]
+    let _ = child_fds;
     let pid = child.id();
     #[cfg(unix)]
     let extra_readers: Vec<(u32, std::thread::JoinHandle<Vec<u8>>)> = {
@@ -639,7 +649,7 @@ pub fn run_to_completion(
         readers
     };
     #[cfg(not(unix))]
-    let extra_readers = {
+    let extra_readers: Vec<(u32, std::thread::JoinHandle<Vec<u8>>)> = {
         let _ = extra_pipes;
         Vec::new()
     };
@@ -676,8 +686,8 @@ pub fn run_to_completion(
         })
         .collect();
     #[cfg(not(unix))]
-    let extra = {
-        let _: Vec<()> = extra_readers;
+    let extra: Vec<(u32, Vec<u8>)> = {
+        let _ = extra_readers;
         Vec::new()
     };
     Ok(Completed {
