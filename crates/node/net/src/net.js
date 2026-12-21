@@ -231,7 +231,7 @@
       this.#attempt = (Socket.nextAttempt = (Socket.nextAttempt ?? 0) + 1);
       if (callback) this.once("connect", callback);
       if (options.timeout) {
-        this.setTimeout(options.timeout, () => this.destroy(new Error("Connect timeout")));
+        this.setTimeout(options.timeout);
       }
 
       const connecting = path === undefined
