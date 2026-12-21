@@ -20,8 +20,8 @@ pub(crate) const OPS: &[OpDecl] = &[
 #[op2]
 fn op_cluster_spawn(
     state: &OpState,
-    #[string] argv: &str,
-    #[string] env: &str,
+    #[serde] argv: Vec<String>,
+    #[serde] env: Option<Vec<String>>,
     #[string] cwd: &str,
     silent: bool,
     worker_id: u32,

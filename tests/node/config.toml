@@ -1393,6 +1393,14 @@ timeout_ms = 10000
 module = "net"
 timeout_ms = 10000
 
+[tests."parallel/test-thinpack-child-process-env.js"]
+module = "child_process"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-child-process-nul-bytes.js"]
+module = "child_process"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-child-process-spawn-sync-large-io.js"]
 module = "child_process"
 timeout_ms = 10000

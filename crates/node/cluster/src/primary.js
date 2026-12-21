@@ -116,6 +116,26 @@
     this.process.kill(signo || "SIGTERM");
   };
 
+  const envEntry = (key, value) => {
+    const name = `options.env['${key}']`;
+    if (key.includes("\0")) {
+      throw new codes.ERR_INVALID_ARG_VALUE(
+        name,
+        key,
+        "must be a string without null bytes",
+      );
+    }
+    const text = String(value);
+    if (text.includes("\0")) {
+      throw new codes.ERR_INVALID_ARG_VALUE(
+        name,
+        text,
+        "must be a string without null bytes",
+      );
+    }
+    return `${key}=${text}`;
+  };
+
   function createWorker(id, env) {
     const settings = cluster.settings;
     const args = [];
@@ -130,19 +150,19 @@
       if (overrides !== null && Object.prototype.propertyIsEnumerable.call(overrides, key)) {
         continue;
       }
-      if (value !== undefined) environment.push(`${key}=${value}`);
+      if (value !== undefined) environment.push(envEntry(key, value));
     }
     if (overrides !== null) {
       for (const [key, value] of Object.entries(overrides)) {
-        if (value !== undefined) environment.push(`${key}=${value}`);
+        if (value !== undefined) environment.push(envEntry(key, value));
       }
     }
 
     let payload;
     try {
       payload = globalThis.__thinpack.core.ops.op_cluster_spawn(
-        [process.execPath, ...args].join("\0"),
-        environment.join("\0"),
+        [process.execPath, ...args],
+        environment,
         settings.cwd ? String(settings.cwd) : "",
         settings.silent === true,
         id,

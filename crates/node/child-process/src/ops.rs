@@ -89,8 +89,8 @@ fn normalize(path: &Path) -> PathBuf {
 #[op2]
 fn op_child_spawn(
     state: &OpState,
-    #[string] argv: &str,
-    #[string] env: &str,
+    #[serde] argv: Vec<String>,
+    #[serde] env: Option<Vec<String>>,
     #[string] cwd: &str,
     #[string] stdio: &str,
     ipc: i32,
@@ -118,8 +118,8 @@ fn op_child_spawn(
 /// Runs a child to completion and returns `[code, signal, pid, stdout, stderr]`.
 #[op2]
 fn op_child_spawn_sync(
-    #[string] argv: &str,
-    #[string] env: &str,
+    #[serde] argv: Vec<String>,
+    #[serde] env: Option<Vec<String>>,
     #[string] cwd: &str,
     #[string] stdio: &str,
     #[buffer(copy)] input: Vec<u8>,

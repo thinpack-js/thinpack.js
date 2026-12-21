@@ -142,40 +142,76 @@ impl Stdio {
 
 /// One spawn request: the program, its arguments, environment and working directory.
 ///
-/// The values arrive from JavaScript `\0`-joined, which cannot be ambiguous: neither a
-/// path nor an `KEY=value` environment entry can contain a `\0`.
+/// Arguments and environment entries arrive from JavaScript as separate strings, so an
+/// embedded NUL byte cannot split one field into two. The parser still rejects NUL bytes
+/// because the operating system cannot pass them through `argv` or the environment.
 #[derive(Debug)]
 pub struct Spawn {
     program: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
-    /// The module supplied no environment, so the child inherits this process's. The flag is
-    /// fixed during parsing: `with_env` adds one variable to an inherited environment.
+    /// No environment was supplied, so the child inherits this process's. The flag is fixed
+    /// during parsing: `with_env` adds one variable to either an inherited or replaced
+    /// environment.
     inherit_env: bool,
     cwd: Option<String>,
 }
 
+fn check_no_null_bytes(value: &str, field: &str) -> Result<(), ChildError> {
+    if value.contains('\0') {
+        return Err(ChildError::new(
+            "ERR_INVALID_ARG_VALUE",
+            format!("{field} must not contain null bytes"),
+        ));
+    }
+    Ok(())
+}
+
 impl Spawn {
-    /// Splits the `\0`-joined fields the modules send over the wire.
+    /// Builds a request from the fields the modules send over the wire.
+    ///
+    /// `env` is `None` when the child inherits this process's environment. A supplied list,
+    /// even an empty one, replaces it; entries are `KEY=value` strings.
     ///
     /// # Errors
     ///
-    /// Returns `ERR_INVALID_ARG_VALUE` when the program name is empty.
-    pub fn parse(argv: &str, env: &str, cwd: &str) -> Result<Self, ChildError> {
-        let mut parts = argv.split('\0');
-        let program = parts.next().unwrap_or_default();
+    /// Returns `ERR_INVALID_ARG_VALUE` when the program name is empty or any field contains
+    /// a NUL byte.
+    pub fn parse(
+        argv: Vec<String>,
+        env: Option<Vec<String>>,
+        cwd: &str,
+    ) -> Result<Self, ChildError> {
+        let mut argv = argv.into_iter();
+        let program = argv.next().unwrap_or_default();
         if program.is_empty() {
             return Err(ChildError::new("ERR_INVALID_ARG_VALUE", "empty command"));
         }
+        check_no_null_bytes(&program, "command")?;
+        let mut command_args = Vec::new();
+        for arg in argv {
+            check_no_null_bytes(&arg, "argument")?;
+            command_args.push(arg);
+        }
+        let (env, inherit_env) = match env {
+            None => (Vec::new(), true),
+            Some(entries) => {
+                let mut env = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    check_no_null_bytes(&entry, "environment entry")?;
+                    if let Some((key, value)) = entry.split_once('=') {
+                        env.push((key.to_owned(), value.to_owned()));
+                    }
+                }
+                (env, false)
+            }
+        };
+        check_no_null_bytes(cwd, "cwd")?;
         Ok(Self {
-            program: program.to_owned(),
-            args: parts.map(str::to_owned).collect(),
-            env: env
-                .split('\0')
-                .filter_map(|entry| entry.split_once('='))
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                .collect(),
-            inherit_env: env.is_empty(),
+            program,
+            args: command_args,
+            env,
+            inherit_env,
             cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
         })
     }
@@ -190,9 +226,9 @@ impl Spawn {
 
     /// The command both spawn paths start from.
     ///
-    /// An empty environment inherits the parent's; a supplied one replaces it, matching the
-    /// `env` option both modules implement. Entries added by `with_env` are layered on
-    /// either.
+    /// A request without an environment inherits the parent's; a supplied one, even an
+    /// empty one, replaces it, matching the `env` option both modules implement. Entries
+    /// added by `with_env` are layered on either.
     fn command(
         &self,
         stdio: Stdio,
@@ -370,7 +406,9 @@ pub struct Completed {
 ///
 /// # Errors
 ///
-/// Returns the spawn failure, a failed stdin write, or a failed wait.
+/// Returns the spawn failure, a non-broken-pipe stdin write failure, or a failed wait. A
+/// child that closes stdin before consuming all input is not an error, matching Node's
+/// synchronous spawn.
 ///
 /// # Panics
 ///
@@ -404,7 +442,9 @@ pub fn run_to_completion(
         .map_err(|error| ChildError::io("ECHILD", error))?;
     if let Some(writer) = writer {
         let written = writer.join().expect("the stdin writer thread cannot panic");
-        if let Err(error) = written {
+        if let Err(error) = written
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
             return Err(ChildError::io("EPIPE", error));
         }
     }
@@ -451,4 +491,96 @@ const fn exit_signal(_status: std::process::ExitStatus) -> i32 {
     // Windows processes always terminate through their exit code; `TerminateProcess`
     // surfaces as a code, never as a signal number.
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use thinpack_ops::JsErrorBox;
+
+    use super::{Spawn, Stdio, run_to_completion};
+
+    fn error_code(error: crate::ChildError) -> String {
+        let boxed = JsErrorBox::from(error);
+        boxed
+            .get_message()
+            .split('\0')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn parse_rejects_nul_bytes_without_splitting_fields() {
+        let cases = [
+            (vec!["ec\0ho".to_owned()], None, ""),
+            (vec!["echo".to_owned(), "a\0b".to_owned()], None, ""),
+            (
+                vec!["echo".to_owned()],
+                Some(vec!["FOO=a\0b".to_owned()]),
+                "",
+            ),
+            (vec!["echo".to_owned()], None, "/tmp\0x"),
+        ];
+        for (argv, env, cwd) in cases {
+            let error = Spawn::parse(argv, env, cwd).expect_err("NUL must be rejected");
+            assert_eq!(error_code(error), "ERR_INVALID_ARG_VALUE");
+        }
+    }
+
+    #[test]
+    fn parse_distinguishes_inherited_and_explicit_environments() {
+        let inherited = Spawn::parse(vec!["echo".to_owned()], None, "").expect("inherit env");
+        assert!(inherited.inherit_env);
+        assert_eq!(inherited.env, Vec::<(String, String)>::new());
+
+        let cleared = Spawn::parse(vec!["echo".to_owned()], Some(Vec::new()), "")
+            .expect("explicit empty env");
+        assert!(!cleared.inherit_env);
+        assert_eq!(cleared.env, Vec::<(String, String)>::new());
+
+        let explicit = Spawn::parse(
+            vec!["echo".to_owned()],
+            Some(vec![
+                "FOO=bar".to_owned(),
+                "EMPTY=".to_owned(),
+                "A=B=C".to_owned(),
+            ]),
+            "",
+        )
+        .expect("explicit env");
+        assert!(!explicit.inherit_env);
+        assert_eq!(
+            explicit.env,
+            vec![
+                ("FOO".to_owned(), "bar".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+                ("A".to_owned(), "B=C".to_owned()),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    fn exit_command(code: i32) -> Vec<String> {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!("exit {code}"),
+        ]
+    }
+
+    #[cfg(windows)]
+    fn exit_command(code: i32) -> Vec<String> {
+        vec!["cmd".to_owned(), "/C".to_owned(), format!("exit {code}")]
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn run_to_completion_ignores_broken_pipe_from_stdin_writer() {
+        let request = Spawn::parse(exit_command(7), None, "").expect("valid request");
+        let completed = run_to_completion(&request, Stdio::PIPED, vec![b'x'; 1024 * 1024])
+            .expect("a child closing stdin early is not an error");
+        assert_eq!(completed.exited.code, Some(7));
+        assert_eq!(completed.stdout, Vec::<u8>::new());
+        assert_eq!(completed.stderr, Vec::<u8>::new());
+    }
 }
