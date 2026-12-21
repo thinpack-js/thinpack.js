@@ -15,12 +15,12 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 #[cfg(windows)]
 use rustc_hash::FxHashSet;
 use thinpack_core::spawn_blocking;
-use thinpack_core::uv::{UV_EBADF, UV_EFBIG, UV_EIO, UV_EROFS};
+use thinpack_core::uv::{UV_EBADF, UV_EFBIG, UV_EIO, UV_ENOENT, UV_EROFS};
 use thinpack_ops::{JsBuffer, JsErrorBox, OpState, op2};
 
 use crate::virtual_mount::VirtualMount;
 
-use super::{errno_error, fs_error, has_virtual_path, mount};
+use super::{errno_error, fs_error, is_virtual_path, mount, payload_mount};
 
 // Node's fs constants are the POSIX/Linux values on every platform (see
 // `thinpack-node-internals/src/constants.js`), so translate the flags with the
@@ -95,15 +95,19 @@ fn open(path: &str, flags: i32, mode: u32) -> io::Result<File> {
     options.open(path)
 }
 
+const fn opens_readonly(flags: i32) -> bool {
+    flags & O_ACCMODE == 0 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0
+}
+
 fn open_virtual(state: &OpState, path: &str, flags: i32) -> Option<Result<i32, JsErrorBox>> {
-    let mount = mount(state)?;
-    mount.stat(path)?;
-    let readonly = flags & O_ACCMODE == 0 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0;
-    Some(if readonly {
-        mount.open(path).ok_or_else(|| errno_error(UV_EIO))
-    } else {
-        Err(errno_error(UV_EROFS))
-    })
+    let mount = payload_mount(state, path)?;
+    if !opens_readonly(flags) {
+        return Some(Err(errno_error(UV_EROFS)));
+    }
+    Some(mount.stat(path).map_or_else(
+        || Err(errno_error(UV_ENOENT)),
+        |_| mount.open(path).ok_or_else(|| errno_error(UV_EIO)),
+    ))
 }
 
 #[cfg_attr(
@@ -346,9 +350,17 @@ pub(super) async fn op_fs_read_file_async(
     #[string] path: String,
     flags: i32,
 ) -> Result<Vec<u8>, JsErrorBox> {
-    let virtual_contents = mount(&state.borrow()).and_then(|mount| mount.read(&path));
-    if let Some(contents) = virtual_contents {
-        return Ok(contents);
+    let virtual_result = {
+        let state = state.borrow();
+        payload_mount(&state, &path).map(|mount| {
+            if !opens_readonly(flags) {
+                return Err(errno_error(UV_EROFS));
+            }
+            mount.read(&path).ok_or_else(|| errno_error(UV_ENOENT))
+        })
+    };
+    if let Some(result) = virtual_result {
+        return result;
     }
     spawn_blocking(move || {
         let file = open(&path, flags, 0o666).map_err(fs_error)?;
@@ -389,7 +401,7 @@ pub(super) async fn op_fs_write_file_async(
     mode: u32,
     #[buffer] data: JsBuffer,
 ) -> Result<(), JsErrorBox> {
-    if has_virtual_path(&state.borrow(), &path) {
+    if is_virtual_path(&state.borrow(), &path) {
         return Err(errno_error(UV_EROFS));
     }
     let data = data.into_vec();

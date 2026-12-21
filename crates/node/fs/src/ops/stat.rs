@@ -15,15 +15,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thinpack_core::spawn_blocking;
 #[cfg(unix)]
 use thinpack_core::uv::UV_EINVAL;
-use thinpack_core::uv::UV_EIO;
-#[cfg(windows)]
-use thinpack_core::uv::UV_ENOENT;
+use thinpack_core::uv::{UV_EIO, UV_ENOENT};
 use thinpack_ops::{JsErrorBox, OpState, op2};
 
 use crate::virtual_mount::{self, VirtualMount};
 
 use super::fd::borrowed;
-use super::{errno_error, fs_error, mount};
+use super::{errno_error, fs_error, mount, payload_mount};
 
 fn format_stats(fields: [u64; 10], times: [(i64, i64); 4]) -> String {
     let mut encoded = String::with_capacity(160);
@@ -137,8 +135,12 @@ async fn stat_async(
     path: String,
     follow_links: bool,
 ) -> Result<String, JsErrorBox> {
-    if let Some(stat) = mount(&state.borrow()).and_then(|mount| mount.stat(&path)) {
-        return Ok(virtual_mount::encode_stat(&stat));
+    {
+        let state = state.borrow();
+        if let Some(mount) = payload_mount(&state, &path) {
+            let stat = mount.stat(&path).ok_or_else(|| errno_error(UV_ENOENT))?;
+            return Ok(virtual_mount::encode_stat(&stat));
+        }
     }
     spawn_blocking(move || stat_path(&path, follow_links)).await?
 }
@@ -169,7 +171,8 @@ pub(super) async fn op_fs_fstat_async(
 #[op2]
 #[string]
 pub(super) fn op_fs_stat(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if let Some(stat) = mount(state).and_then(|mount| mount.stat(path)) {
+    if let Some(mount) = payload_mount(state, path) {
+        let stat = mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
         return Ok(virtual_mount::encode_stat(&stat));
     }
     stat_path(path, true)
@@ -178,7 +181,8 @@ pub(super) fn op_fs_stat(state: &OpState, #[string] path: &str) -> Result<String
 #[op2]
 #[string]
 pub(super) fn op_fs_lstat(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if let Some(stat) = mount(state).and_then(|mount| mount.stat(path)) {
+    if let Some(mount) = payload_mount(state, path) {
+        let stat = mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
         return Ok(virtual_mount::encode_stat(&stat));
     }
     stat_path(path, false)
@@ -202,15 +206,30 @@ pub(super) async fn op_fs_lstat_async(
     stat_async(&state, path, false).await
 }
 
+fn virtual_statfs() -> String {
+    let mut encoded = String::with_capacity(64);
+    for (index, field) in [0, 4096, 4096, 0, 0, 0, 0, 0].into_iter().enumerate() {
+        if index != 0 {
+            encoded.push('\0');
+        }
+        write!(encoded, "{field}").expect("writing into a String");
+    }
+    encoded
+}
+
 #[cfg(unix)]
 #[op2]
 #[string]
-pub(super) fn op_fs_statfs(#[string] path: &str) -> Result<String, JsErrorBox> {
+pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
+    if let Some(mount) = payload_mount(state, path) {
+        mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
+        return Ok(virtual_statfs());
+    }
     let path = CString::new(path).map_err(|_| errno_error(UV_EINVAL))?;
     // SAFETY: libc::statvfs is a plain C struct of integers, so all-zero is a valid value.
-    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is NUL-terminated and `stats` is a writable, correctly sized statvfs.
-    if unsafe { libc::statvfs(path.as_ptr(), &raw mut stats) } == -1 {
+    let mut filesystem: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `filesystem` is a writable, correctly sized statvfs.
+    if unsafe { libc::statvfs(path.as_ptr(), &raw mut filesystem) } == -1 {
         return Err(fs_error(io::Error::last_os_error()));
     }
     // Linux reports a filesystem magic here; the BSDs, including macOS, have no equivalent.
@@ -232,13 +251,13 @@ pub(super) fn op_fs_statfs(#[string] path: &str) -> Result<String, JsErrorBox> {
     write!(
         encoded,
         "{type_number}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
-        stats.f_bsize,
-        stats.f_frsize,
-        stats.f_blocks,
-        stats.f_bfree,
-        stats.f_bavail,
-        stats.f_files,
-        stats.f_ffree,
+        filesystem.f_bsize,
+        filesystem.f_frsize,
+        filesystem.f_blocks,
+        filesystem.f_bfree,
+        filesystem.f_bavail,
+        filesystem.f_files,
+        filesystem.f_ffree,
     )
     .expect("writing into a String");
     Ok(encoded)
@@ -247,9 +266,14 @@ pub(super) fn op_fs_statfs(#[string] path: &str) -> Result<String, JsErrorBox> {
 #[cfg(windows)]
 #[op2]
 #[string]
-pub(super) fn op_fs_statfs(#[string] path: &str) -> Result<String, JsErrorBox> {
+pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+
+    if let Some(mount) = payload_mount(state, path) {
+        mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
+        return Ok(virtual_statfs());
+    }
 
     // Query the filesystem root with GetDiskFreeSpaceW and retry once because
     // filters can transiently fail (libuv does the same).

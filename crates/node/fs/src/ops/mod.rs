@@ -3,8 +3,9 @@ mod path;
 mod stat;
 mod watch;
 
-use std::ffi::c_int;
+use std::ffi::{OsStr, c_int};
 use std::io;
+use std::path::{Component, Path};
 
 use thinpack_core::uv::io_error_to_uv;
 use thinpack_ops::{JsErrorBox, OpDecl, OpState};
@@ -88,6 +89,74 @@ pub(super) fn mount(state: &OpState) -> Option<&VirtualMount> {
     state.try_borrow::<VirtualMount>()
 }
 
-pub(super) fn has_virtual_path(state: &OpState, path: &str) -> bool {
-    mount(state).is_some_and(|mount| mount.stat(path).is_some())
+/// Whether `path` lexically names the payload mounted at `/app`.
+///
+/// Classification is component-aware and runs before any filesystem lookup:
+/// `..` cancels the directory before it, so `/app/../etc` is a host path while
+/// `/app/lib/../data.txt` stays in the payload. The original spelling is still
+/// handed to `VirtualMount`, whose resolver rejects `..` through directories
+/// the payload does not contain.
+pub(super) fn in_virtual_root(path: &str) -> bool {
+    let path = Path::new(path);
+    if !path.has_root() {
+        return false;
+    }
+    let mut components: Vec<&OsStr> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => return false,
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                components.pop();
+            }
+            Component::Normal(name) => components.push(name),
+        }
+    }
+    components
+        .first()
+        .is_some_and(|name| *name == OsStr::new("app"))
+}
+
+/// Returns the payload mount when `path` belongs to `/app` in a packed runtime.
+pub(super) fn payload_mount<'a>(state: &'a OpState, path: &str) -> Option<&'a VirtualMount> {
+    if !in_virtual_root(path) {
+        return None;
+    }
+    mount(state)
+}
+
+pub(super) fn is_virtual_path(state: &OpState, path: &str) -> bool {
+    payload_mount(state, path).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_virtual_root;
+
+    #[test]
+    fn virtual_root_classification_is_lexical() {
+        for path in [
+            "/app",
+            "/app/",
+            "/app/data.txt",
+            "/app/lib/../data.txt",
+            "/app/missing/../data.txt",
+            "/app/../app/data.txt",
+            "/../app/data.txt",
+        ] {
+            assert!(in_virtual_root(path), "{path} must belong to /app");
+        }
+        for path in [
+            "/",
+            "/app/..",
+            "/app/../etc",
+            "/app/../etc/passwd",
+            "/application",
+            "/etc/app",
+            "app/data.txt",
+            "./app/data.txt",
+        ] {
+            assert!(!in_virtual_root(path), "{path} must belong to the host");
+        }
+    }
 }

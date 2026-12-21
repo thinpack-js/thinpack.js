@@ -13,13 +13,15 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thinpack_core::spawn_blocking;
-use thinpack_core::uv::{UV_EEXIST, UV_EINVAL, UV_EIO, UV_EISDIR, UV_ENOTSUP, UV_EROFS};
+use thinpack_core::uv::{
+    UV_EEXIST, UV_EINVAL, UV_EIO, UV_EISDIR, UV_ENOENT, UV_ENOTDIR, UV_ENOTSUP, UV_EROFS,
+};
 use thinpack_ops::{JsErrorBox, OpState, op2};
 
 use crate::virtual_mount::{self, VirtualMount};
 
 use super::fd::borrowed;
-use super::{errno_error, fs_error, has_virtual_path, mount};
+use super::{errno_error, fs_error, is_virtual_path, payload_mount};
 
 const COPYFILE_EXCL: u32 = 1;
 const COPYFILE_FICLONE_FORCE: u32 = 4;
@@ -103,6 +105,21 @@ fn read_directory(path: &str, with_types: bool) -> Result<String, JsErrorBox> {
     Ok(encoded)
 }
 
+fn read_virtual_directory(
+    mount: &VirtualMount,
+    path: &str,
+    with_types: bool,
+) -> Result<String, JsErrorBox> {
+    if let Some(entries) = mount.entries(path) {
+        return Ok(virtual_mount::encode_entries(&entries, with_types));
+    }
+    Err(if mount.stat(path).is_some() {
+        errno_error(UV_ENOTDIR)
+    } else {
+        errno_error(UV_ENOENT)
+    })
+}
+
 #[op2]
 #[string]
 pub(super) fn op_fs_readdir(
@@ -110,8 +127,8 @@ pub(super) fn op_fs_readdir(
     #[string] path: &str,
     with_types: bool,
 ) -> Result<String, JsErrorBox> {
-    if let Some(entries) = mount(state).and_then(|mount| mount.entries(path)) {
-        return Ok(virtual_mount::encode_entries(&entries, with_types));
+    if let Some(mount) = payload_mount(state, path) {
+        return read_virtual_directory(mount, path, with_types);
     }
     read_directory(path, with_types)
 }
@@ -123,8 +140,12 @@ pub(super) async fn op_fs_readdir_async(
     #[string] path: String,
     with_types: bool,
 ) -> Result<String, JsErrorBox> {
-    if let Some(entries) = mount(&state.borrow()).and_then(|mount| mount.entries(&path)) {
-        return Ok(virtual_mount::encode_entries(&entries, with_types));
+    let virtual_result = {
+        let state = state.borrow();
+        payload_mount(&state, &path).map(|mount| read_virtual_directory(mount, &path, with_types))
+    };
+    if let Some(result) = virtual_result {
+        return result;
     }
     spawn_blocking(move || read_directory(&path, with_types)).await?
 }
@@ -179,11 +200,11 @@ fn mkdir_virtual(
     path: &str,
     recursive: bool,
 ) -> Option<Result<String, JsErrorBox>> {
-    let entry = mount(state)?.stat(path)?;
-    Some(if recursive && entry.is_dir {
-        Ok(String::new())
-    } else {
-        Err(errno_error(UV_EEXIST))
+    let mount = payload_mount(state, path)?;
+    Some(match mount.stat(path) {
+        Some(entry) if recursive && entry.is_dir => Ok(String::new()),
+        Some(_) => Err(errno_error(UV_EEXIST)),
+        None => Err(errno_error(UV_EROFS)),
     })
 }
 
@@ -226,7 +247,10 @@ pub(super) async fn op_fs_mkdir_async(
 }
 
 #[op2(nofast)]
-pub(super) fn op_fs_rmdir(#[string] path: &str) -> Result<(), JsErrorBox> {
+pub(super) fn op_fs_rmdir(state: &OpState, #[string] path: &str) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
     std::fs::remove_dir(path).map_err(fs_error)
 }
 
@@ -253,7 +277,7 @@ pub(super) fn op_fs_rm(
     #[string] path: &str,
     recursive: bool,
 ) -> Result<(), JsErrorBox> {
-    if has_virtual_path(state, path) {
+    if is_virtual_path(state, path) {
         return Err(errno_error(UV_EROFS));
     }
     remove(path, recursive)
@@ -265,22 +289,29 @@ pub(super) async fn op_fs_rm_async(
     #[string] path: String,
     recursive: bool,
 ) -> Result<(), JsErrorBox> {
-    if has_virtual_path(&state.borrow(), &path) {
+    if is_virtual_path(&state.borrow(), &path) {
         return Err(errno_error(UV_EROFS));
     }
     spawn_blocking(move || remove(&path, recursive)).await?
 }
 
 #[op2(nofast)]
-pub(super) fn op_fs_unlink(#[string] path: &str) -> Result<(), JsErrorBox> {
+pub(super) fn op_fs_unlink(state: &OpState, #[string] path: &str) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
     std::fs::remove_file(path).map_err(fs_error)
 }
 
 #[op2(nofast)]
 pub(super) fn op_fs_rename(
+    state: &OpState,
     #[string] old_path: &str,
     #[string] new_path: &str,
 ) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, old_path) || is_virtual_path(state, new_path) {
+        return Err(errno_error(UV_EROFS));
+    }
     std::fs::rename(old_path, new_path).map_err(fs_error)
 }
 
@@ -289,13 +320,16 @@ fn resolve_virtual_copy(
     source: &str,
     destination: &str,
 ) -> Result<Option<Vec<u8>>, JsErrorBox> {
-    let Some(mount) = mount(state) else {
-        return Ok(None);
-    };
-    if mount.stat(destination).is_some() {
+    if is_virtual_path(state, destination) {
         return Err(errno_error(UV_EROFS));
     }
-    Ok(mount.read(source))
+    let Some(mount) = payload_mount(state, source) else {
+        return Ok(None);
+    };
+    mount
+        .read(source)
+        .map(Some)
+        .ok_or_else(|| errno_error(UV_ENOENT))
 }
 
 fn copy_file(
@@ -370,7 +404,14 @@ fn chmod(path: &str, mode: u32) -> io::Result<()> {
 }
 
 #[op2(nofast)]
-pub(super) fn op_fs_chmod(#[string] path: &str, mode: u32) -> Result<(), JsErrorBox> {
+pub(super) fn op_fs_chmod(
+    state: &OpState,
+    #[string] path: &str,
+    mode: u32,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
     chmod(path, mode).map_err(fs_error)
 }
 
@@ -433,7 +474,15 @@ fn file_times(atime: f64, mtime: f64) -> Result<FileTimes, JsErrorBox> {
 }
 
 #[op2(nofast)]
-pub(super) fn op_fs_utimes(#[string] path: &str, atime: f64, mtime: f64) -> Result<(), JsErrorBox> {
+pub(super) fn op_fs_utimes(
+    state: &OpState,
+    #[string] path: &str,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
     std::fs::set_times(path, file_times(atime, mtime)?).map_err(fs_error)
 }
 
@@ -448,16 +497,27 @@ pub(super) fn op_fs_futimes(#[smi] fd: i32, atime: f64, mtime: f64) -> Result<()
 
 #[op2(fast)]
 pub(super) fn op_fs_lutimes(
+    state: &OpState,
     #[string] path: &str,
     atime: f64,
     mtime: f64,
 ) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
     std::fs::set_times_nofollow(path, file_times(atime, mtime)?).map_err(fs_error)
 }
 
 #[op2]
 #[string]
-pub(super) fn op_fs_readlink(#[string] path: &str) -> Result<String, JsErrorBox> {
+pub(super) fn op_fs_readlink(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
+    if let Some(mount) = payload_mount(state, path) {
+        return if mount.stat(path).is_some() {
+            Err(errno_error(UV_EINVAL))
+        } else {
+            Err(errno_error(UV_ENOENT))
+        };
+    }
     std::fs::read_link(path)
         .map(|target: PathBuf| target.to_string_lossy().into_owned())
         .map_err(fs_error)
@@ -469,8 +529,8 @@ fn symlink(target: &str, path: &str) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn symlink(target: &str, path: &str) -> io::Result<()> {
-    if Path::new(target).is_dir() {
+fn symlink(target: &str, path: &str, target_is_dir: bool) -> io::Result<()> {
+    if target_is_dir {
         std::os::windows::fs::symlink_dir(target, path)
     } else {
         std::os::windows::fs::symlink_file(target, path)
@@ -479,9 +539,22 @@ fn symlink(target: &str, path: &str) -> io::Result<()> {
 
 #[op2(nofast)]
 pub(super) fn op_fs_symlink(
+    state: &OpState,
     #[string] target: &str,
     #[string] path: &str,
 ) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    #[cfg(windows)]
+    {
+        let target_is_dir = payload_mount(state, target).map_or_else(
+            || Path::new(target).is_dir(),
+            |mount| mount.stat(target).is_some_and(|stat| stat.is_dir),
+        );
+        symlink(target, path, target_is_dir).map_err(fs_error)
+    }
+    #[cfg(not(windows))]
     symlink(target, path).map_err(fs_error)
 }
 
@@ -498,7 +571,10 @@ fn random_suffix() -> Result<String, getrandom::Error> {
 
 #[op2]
 #[string]
-pub(super) fn op_fs_mkdtemp(#[string] prefix: &str) -> Result<String, JsErrorBox> {
+pub(super) fn op_fs_mkdtemp(state: &OpState, #[string] prefix: &str) -> Result<String, JsErrorBox> {
+    if is_virtual_path(state, prefix) {
+        return Err(errno_error(UV_EROFS));
+    }
     for _ in 0..16 {
         let candidate = format!(
             "{prefix}{}",
@@ -541,8 +617,12 @@ fn realpath(path: &str) -> Result<String, JsErrorBox> {
 #[op2]
 #[string]
 pub(super) fn op_fs_realpath(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if has_virtual_path(state, path) {
-        return Ok(path.to_owned());
+    if let Some(mount) = payload_mount(state, path) {
+        return if mount.stat(path).is_some() {
+            Ok(path.to_owned())
+        } else {
+            Err(errno_error(UV_ENOENT))
+        };
     }
     realpath(path)
 }
@@ -553,14 +633,27 @@ pub(super) async fn op_fs_realpath_async(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
 ) -> Result<String, JsErrorBox> {
-    if has_virtual_path(&state.borrow(), &path) {
-        return Ok(path);
+    let virtual_result = {
+        let state = state.borrow();
+        payload_mount(&state, &path).map(|mount| {
+            if mount.stat(&path).is_some() {
+                Ok(path.clone())
+            } else {
+                Err(errno_error(UV_ENOENT))
+            }
+        })
+    };
+    if let Some(result) = virtual_result {
+        return result;
     }
     spawn_blocking(move || realpath(&path)).await?
 }
 
 fn access_virtual(state: &OpState, path: &str, mode: u32) -> Option<Result<(), JsErrorBox>> {
-    mount(state)?.stat(path)?;
+    let mount = payload_mount(state, path)?;
+    if mount.stat(path).is_none() {
+        return Some(Err(errno_error(UV_ENOENT)));
+    }
     let wants_write = mode & W_OK != 0;
     Some(if wants_write {
         Err(errno_error(UV_EROFS))
@@ -597,8 +690,9 @@ fn check_access(path: &str, mode: u32) -> Result<(), JsErrorBox> {
 pub(super) fn op_fs_access(
     state: &OpState,
     #[string] path: &str,
-    mode: u32,
+    mode: Option<u32>,
 ) -> Result<(), JsErrorBox> {
+    let mode = mode.unwrap_or(0);
     if let Some(result) = access_virtual(state, path, mode) {
         return result;
     }
@@ -607,14 +701,21 @@ pub(super) fn op_fs_access(
 
 #[op2(nofast)]
 pub(super) fn op_fs_exists(state: &OpState, #[string] path: &str) -> bool {
-    has_virtual_path(state, path) || Path::new(path).exists()
+    if let Some(mount) = payload_mount(state, path) {
+        return mount.stat(path).is_some();
+    }
+    Path::new(path).exists()
 }
 
 #[op2(fast)]
 pub(super) fn op_fs_link(
+    state: &OpState,
     #[string] existing: &str,
     #[string] new_path: &str,
 ) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, existing) || is_virtual_path(state, new_path) {
+        return Err(errno_error(UV_EROFS));
+    }
     std::fs::hard_link(existing, new_path).map_err(fs_error)
 }
 
@@ -631,10 +732,14 @@ const fn ownership(uid: i32, gid: i32) -> (u32, u32) {
 #[cfg(unix)]
 #[op2(fast)]
 pub(super) fn op_fs_chown(
+    state: &OpState,
     #[string] path: &str,
     #[smi] uid: i32,
     #[smi] gid: i32,
 ) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
     let (uid, gid) = ownership(uid, gid);
     std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(fs_error)
 }
@@ -642,10 +747,14 @@ pub(super) fn op_fs_chown(
 #[cfg(unix)]
 #[op2(fast)]
 pub(super) fn op_fs_lchown(
+    state: &OpState,
     #[string] path: &str,
     #[smi] uid: i32,
     #[smi] gid: i32,
 ) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
     let (uid, gid) = ownership(uid, gid);
     std::os::unix::fs::lchown(path, Some(uid), Some(gid)).map_err(fs_error)
 }
@@ -672,30 +781,41 @@ pub(super) fn op_fs_fchown(
 #[cfg(windows)]
 #[op2(fast)]
 pub(super) fn op_fs_chown(
-    #[string] _path: &str,
+    state: &OpState,
+    #[string] path: &str,
     #[smi] _uid: i32,
     #[smi] _gid: i32,
 ) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
     Err(errno_error(UV_ENOTSUP))
 }
 
 #[cfg(windows)]
 #[op2(fast)]
 pub(super) fn op_fs_lchown(
-    #[string] _path: &str,
+    state: &OpState,
+    #[string] path: &str,
     #[smi] _uid: i32,
     #[smi] _gid: i32,
 ) -> Result<(), JsErrorBox> {
+    if is_virtual_path(state, path) {
+        return Err(errno_error(UV_EROFS));
+    }
     Err(errno_error(UV_ENOTSUP))
 }
 
 #[cfg(windows)]
 #[op2(fast)]
 pub(super) fn op_fs_fchown(
-    #[smi] _fd: i32,
+    #[smi] fd: i32,
     #[smi] _uid: i32,
     #[smi] _gid: i32,
 ) -> Result<(), JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Err(errno_error(UV_EROFS));
+    }
     Err(errno_error(UV_ENOTSUP))
 }
 
@@ -704,15 +824,16 @@ mod tests {
     use std::borrow::Cow;
     use std::sync::Arc;
 
-    use thinpack_core::uv::{UV_EEXIST, UV_EROFS};
+    use thinpack_core::uv::{UV_EEXIST, UV_ENOENT, UV_ENOTDIR, UV_EROFS};
     use thinpack_core::{VirtualEntry, VirtualFiles, VirtualStat};
     use thinpack_ops::OpState;
 
     use crate::VirtualMount;
 
+    use super::super::payload_mount;
     use super::{
         W_OK, access_virtual, copy_file, mkdir_virtual, random_suffix, read_directory,
-        resolve_virtual_copy,
+        read_virtual_directory, resolve_virtual_copy,
     };
 
     #[derive(Debug)]
@@ -830,5 +951,46 @@ mod tests {
         assert_eq!(parts, ["copied.txt", "1"]);
 
         std::fs::remove_dir_all(&temp_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn missing_virtual_paths_are_answered_by_the_mount() {
+        let state = state_with_mount();
+        assert!(payload_mount(&state, "/app/missing").is_some());
+        assert!(payload_mount(&state, "/app/missing/../data.txt").is_some());
+        assert!(payload_mount(&state, "/app/../etc").is_none());
+        assert!(payload_mount(&state, "/etc/passwd").is_none());
+
+        let missing_access = access_virtual(&state, "/app/missing", 0)
+            .expect("the path is in the virtual root")
+            .expect_err("missing virtual path must fail");
+        assert_eq!(missing_access.get_message(), UV_ENOENT.to_string());
+
+        let missing_mkdir = mkdir_virtual(&state, "/app/new", true)
+            .expect("the path is in the virtual root")
+            .expect_err("creating in the payload must fail");
+        assert_eq!(missing_mkdir.get_message(), UV_EROFS.to_string());
+
+        let mount = payload_mount(&state, "/app/missing").expect("mount");
+        let missing_readdir = read_virtual_directory(mount, "/app/missing", false)
+            .expect_err("missing virtual directory must fail");
+        assert_eq!(missing_readdir.get_message(), UV_ENOENT.to_string());
+
+        let mount = payload_mount(&state, "/app/hello.txt").expect("mount");
+        let file_readdir = read_virtual_directory(mount, "/app/hello.txt", false)
+            .expect_err("a virtual file is not a directory");
+        assert_eq!(file_readdir.get_message(), UV_ENOTDIR.to_string());
+
+        let virtual_destination = resolve_virtual_copy(&state, "/app/hello.txt", "/app/new")
+            .expect_err("copying into the payload must fail");
+        assert_eq!(virtual_destination.get_message(), UV_EROFS.to_string());
+
+        let missing_source = resolve_virtual_copy(
+            &state,
+            "/app/missing",
+            "/tmp/thinpack-fs-unused-destination",
+        )
+        .expect_err("missing virtual source must fail");
+        assert_eq!(missing_source.get_message(), UV_ENOENT.to_string());
     }
 }

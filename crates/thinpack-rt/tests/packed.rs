@@ -766,6 +766,102 @@ console.log('fs parent segment ok');
         capabilities: &["assert", "fs"],
         error: None,
     },
+    // Paths under `/app` are classified lexically as payload paths even when
+    // the requested entry is absent, so they never fall through to host files.
+    PackedTest {
+        name: "packed::fs-virtual-root-boundary",
+        directory: "fs-virtual-root-boundary",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const missingCode = (run, code) => assert.throws(run, { code });
+
+assert.equal(fs.existsSync('/app/data.txt'), true);
+assert.equal(fs.existsSync('/app/missing'), false);
+assert.equal(fs.existsSync('/app/missing/../data.txt'), false);
+
+missingCode(() => fs.readFileSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.statSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.lstatSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.accessSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.readdirSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.readlinkSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.realpathSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.readFileSync('/app/missing/../data.txt'), 'ENOENT');
+assert.equal(fs.readFileSync('/app/sub/../data.txt', 'utf8'), 'payload\n');
+
+missingCode(() => fs.writeFileSync('/app/new.txt', 'nope'), 'EROFS');
+missingCode(() => fs.writeFileSync('/app/data.txt', 'nope'), 'EROFS');
+missingCode(() => fs.openSync('/app/new.txt', 'w'), 'EROFS');
+missingCode(() => fs.openSync('/app/data.txt', 'r+'), 'EROFS');
+missingCode(() => fs.appendFileSync('/app/data.txt', 'nope'), 'EROFS');
+missingCode(() => fs.mkdirSync('/app/newdir'), 'EROFS');
+missingCode(() => fs.mkdirSync('/app/newdir', { recursive: true }), 'EROFS');
+missingCode(() => fs.mkdirSync('/app/data.txt'), 'EEXIST');
+missingCode(() => fs.rmdirSync('/app/newdir'), 'EROFS');
+missingCode(() => fs.rmSync('/app/missing', { force: true }), 'EROFS');
+missingCode(() => fs.unlinkSync('/app/missing'), 'EROFS');
+missingCode(() => fs.chmodSync('/app/data.txt', 0o600), 'EROFS');
+missingCode(() => fs.utimesSync('/app/data.txt', 1, 1), 'EROFS');
+missingCode(() => fs.symlinkSync('/tmp', '/app/link'), 'EROFS');
+missingCode(() => fs.mkdtempSync('/app/tmp-'), 'EROFS');
+missingCode(() => fs.statfsSync('/app/missing'), 'ENOENT');
+assert.equal(typeof fs.statfsSync('/app').bsize, 'number');
+missingCode(() => fs.watch('/app/data.txt'), 'ENOTSUP');
+assert.equal(fs.existsSync('/app/new.txt'), false);
+
+const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thinpack-fs-boundary-'));
+try {
+  const hostFile = path.join(hostDir, 'host.txt');
+  fs.writeFileSync(hostFile, 'host\n');
+  assert.equal(fs.readFileSync(hostFile, 'utf8'), 'host\n');
+  assert.equal(fs.statSync(hostFile).size, 5);
+  const copied = path.join(hostDir, 'copied.txt');
+  fs.copyFileSync('/app/data.txt', copied);
+  assert.equal(fs.readFileSync(copied, 'utf8'), 'payload\n');
+  missingCode(() => fs.copyFileSync('/app/missing', copied), 'ENOENT');
+  missingCode(() => fs.copyFileSync('/app/data.txt', '/app/copied.txt'), 'EROFS');
+  missingCode(() => fs.linkSync('/app/data.txt', path.join(hostDir, 'hard')), 'EROFS');
+  missingCode(() => fs.linkSync(hostFile, '/app/hard'), 'EROFS');
+  missingCode(() => fs.renameSync('/app/data.txt', copied), 'EROFS');
+  missingCode(() => fs.renameSync(hostFile, '/app/moved.txt'), 'EROFS');
+  const renamed = path.join(hostDir, 'renamed.txt');
+  fs.renameSync(hostFile, renamed);
+  assert.equal(fs.existsSync(hostFile), false);
+  fs.mkdirSync(path.join(hostDir, 'subdir'));
+  fs.rmSync(path.join(hostDir, 'subdir'), { recursive: true });
+  fs.unlinkSync(renamed);
+
+  await assert.rejects(fs.promises.readFile('/app/missing'), { code: 'ENOENT' });
+  await assert.rejects(fs.promises.stat('/app/missing'), { code: 'ENOENT' });
+  await assert.rejects(fs.promises.writeFile('/app/new.txt', 'nope'), { code: 'EROFS' });
+  await assert.rejects(fs.promises.open('/app/data.txt', 'r+'), { code: 'EROFS' });
+  await assert.rejects(fs.promises.mkdir('/app/newdir'), { code: 'EROFS' });
+  await assert.rejects(fs.promises.rm('/app/missing', { force: true }), { code: 'EROFS' });
+  const hostAsync = path.join(hostDir, 'async.txt');
+  await fs.promises.writeFile(hostAsync, 'async\n');
+  assert.equal(await fs.promises.readFile(hostAsync, 'utf8'), 'async\n');
+  await fs.promises.rm(hostAsync);
+  assert.equal(fs.existsSync(hostAsync), false);
+} finally {
+  fs.rmSync(hostDir, { recursive: true, force: true });
+}
+console.log('fs virtual root boundary ok');
+",
+            ),
+            ("/app/data.txt", "payload\n"),
+            ("/app/sub/keep.txt", "keep\n"),
+        ],
+        capabilities: &["assert", "fs", "os"],
+        error: None,
+    },
     PackedTest {
         name: "packed::commonjs-esm-diagnostic",
         directory: "commonjs-esm-diagnostic",

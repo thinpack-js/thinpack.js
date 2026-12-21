@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
-use thinpack_core::uv::{UV_EINVAL, UV_ENOENT, UV_ENOSPC};
+use thinpack_core::uv::{UV_EINVAL, UV_ENOENT, UV_ENOSPC, UV_ENOTSUP};
 use thinpack_ops::{JsErrorBox, OpState, op2};
 use tokio::sync::{Mutex, mpsc};
 
-use super::{errno_error, fs_error};
+use super::{errno_error, fs_error, payload_mount};
 
 struct Watch {
     rx: Rc<Mutex<mpsc::UnboundedReceiver<String>>>,
@@ -39,6 +39,13 @@ pub(super) fn op_fs_watch_start(
     #[string] path: &str,
     recursive: bool,
 ) -> Result<u32, JsErrorBox> {
+    if let Some(mount) = payload_mount(state, path) {
+        return if mount.stat(path).is_some() {
+            Err(errno_error(UV_ENOTSUP))
+        } else {
+            Err(errno_error(UV_ENOENT))
+        };
+    }
     let watch = start_watch(path, recursive)?;
     let id = WATCHES.next();
     state.borrow::<WatchRegistry>().insert(id, watch);
