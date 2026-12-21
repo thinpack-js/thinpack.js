@@ -186,6 +186,28 @@ mod tests {
     }
 
     #[test]
+    fn events_and_stream_closures_include_async_hooks() {
+        for root in ["events", "stream"] {
+            let modules =
+                closure_excluding(&[root.to_owned()], &[]).expect("capability closure succeeds");
+            assert!(
+                modules.iter().any(|module| module.name == "async_hooks"),
+                "{root} closure omitted async_hooks"
+            );
+
+            let without_async_hooks =
+                closure_excluding(&[root.to_owned()], &["async_hooks".to_owned()])
+                    .expect("capability closure without async_hooks succeeds");
+            assert!(
+                !without_async_hooks
+                    .iter()
+                    .any(|module| module.name == "async_hooks"),
+                "{root} closure kept explicitly excluded async_hooks"
+            );
+        }
+    }
+
+    #[test]
     fn closure_excluding_prunes_excluded_branches() {
         let with_http =
             closure_excluding(&["https".to_owned()], &[]).expect("https closure succeeds");

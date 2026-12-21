@@ -97,8 +97,7 @@ deps = ["events"]
 [modules.events]
 js_only = true
 builtins = ["events"]
-deps = ["process"]
-optional_deps = ["async_hooks"]
+deps = ["async_hooks", "process"]
 
 [modules.net]
 builtins = ["net"]
@@ -209,7 +208,7 @@ deps = ["console", "events", "readline", "util", "vm"]
 [modules.stream]
 js_only = true
 builtins = ["stream", "stream/consumers", "stream/promises", "stream/web"]
-deps = ["buffer", "events", "string_decoder", "util"]
+deps = ["async_hooks", "buffer", "events", "string_decoder", "util"]
 optional_deps = ["zlib"]
 globals = [
     "ReadableStream",
