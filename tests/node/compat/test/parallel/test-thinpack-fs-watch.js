@@ -94,8 +94,9 @@ const waitForEvent = (watcher, predicate) =>
       fs.mkdirSync(sub, { recursive: true });
       const watcher = fs.watch(dir, { recursive: true });
       watchers.push(watcher);
+      const relativeFile = path.join('renamed-sub', 'file.txt');
       const event = waitForEvent(watcher,
-        (eventType, filename) => filename === 'renamed-sub/file.txt' &&
+        (eventType, filename) => filename === relativeFile &&
           (eventType === 'rename' || eventType === 'change'));
       await delay(100);
       fs.renameSync(sub, renamedSub);

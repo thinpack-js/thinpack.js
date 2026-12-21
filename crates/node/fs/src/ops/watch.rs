@@ -56,7 +56,9 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
     use notify::Watcher as _;
 
     let (tx, rx) = mpsc::unbounded_channel();
-    let watched_name = Path::new(path)
+    let watch_root = Path::new(path).to_path_buf();
+    let callback_root = watch_root.clone();
+    let watched_name = watch_root
         .file_name()
         .map_or_default(|name| name.to_string_lossy().into_owned());
 
@@ -67,7 +69,8 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
         let Some(kind) = event_kind(event.kind) else {
             return;
         };
-        let payload = encode_event_batch(kind, &event.paths, &watched_name);
+        let payload =
+            encode_event_batch(kind, &event.paths, &callback_root, recursive, &watched_name);
         if !payload.is_empty() {
             let _ = tx.send(payload);
         }
@@ -79,9 +82,7 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
     } else {
         notify::RecursiveMode::NonRecursive
     };
-    watcher
-        .watch(Path::new(path), mode)
-        .map_err(watcher_error)?;
+    watcher.watch(&watch_root, mode).map_err(watcher_error)?;
 
     Ok(Watch {
         rx: Rc::new(Mutex::new(rx)),
@@ -89,10 +90,26 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
     })
 }
 
-fn encode_event_batch(kind: &str, paths: &[PathBuf], watched_name: &str) -> String {
+fn event_name<'a>(changed: &'a Path, watch_root: &Path, recursive: bool) -> Option<&'a Path> {
+    if recursive
+        && let Ok(relative) = changed.strip_prefix(watch_root)
+        && !relative.as_os_str().is_empty()
+    {
+        return Some(relative);
+    }
+    changed.file_name().map(Path::new)
+}
+
+fn encode_event_batch(
+    kind: &str,
+    paths: &[PathBuf],
+    watch_root: &Path,
+    recursive: bool,
+    watched_name: &str,
+) -> String {
     let mut payload = String::new();
     for changed in paths {
-        let Some(name) = changed.file_name() else {
+        let Some(name) = event_name(changed, watch_root, recursive) else {
             continue;
         };
         if !payload.is_empty() {
@@ -197,19 +214,47 @@ mod tests {
 
     #[test]
     fn encode_event_batch_handles_multiple_paths_and_fallback() {
+        let root = PathBuf::from("/tmp/root");
         assert_eq!(
             encode_event_batch(
                 "rename",
-                &[PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")],
-                "tmp"
+                &[
+                    PathBuf::from("/tmp/root/a.txt"),
+                    PathBuf::from("/tmp/root/b.txt")
+                ],
+                &root,
+                false,
+                "root"
             ),
             "rename\0a.txt\0rename\0b.txt"
         );
         assert_eq!(
-            encode_event_batch("change", &[], "watched"),
+            encode_event_batch("change", &[], &root, false, "watched"),
             "change\0watched"
         );
-        assert_eq!(encode_event_batch("change", &[], ""), "");
+        assert_eq!(encode_event_batch("change", &[], &root, false, ""), "");
+    }
+
+    #[test]
+    fn encode_event_batch_keeps_relative_paths_for_recursive_watches() {
+        let root = PathBuf::from("/tmp/root");
+        assert_eq!(
+            encode_event_batch(
+                "rename",
+                &[
+                    PathBuf::from("/tmp/root/sub/file.txt"),
+                    PathBuf::from("/tmp/root/renamed/file.txt")
+                ],
+                &root,
+                true,
+                "root"
+            ),
+            "rename\0sub/file.txt\0rename\0renamed/file.txt"
+        );
+        assert_eq!(
+            encode_event_batch("rename", &[PathBuf::from("/tmp/root")], &root, true, "root"),
+            "rename\0root"
+        );
     }
 
     #[test]
