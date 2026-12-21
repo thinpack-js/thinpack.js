@@ -34,6 +34,7 @@
     _id = 0;
     #waiting = null;
     #drained = [];
+    #ipcDrained = null;
 
     constructor() {
       super();
@@ -73,6 +74,10 @@
         }
       }
       this.#wait();
+    }
+
+    _setIpcDrained(done) {
+      this.#ipcDrained = done;
     }
 
     kill(signal) {
@@ -204,10 +209,12 @@
       const [code, signal] = payload.split("\0").map(Number);
       this.exitCode = code >= 0 ? code : null;
       this.signalCode = signalName(signal);
-      // A process that exited cannot keep its IPC channel; close it before
-      // emitting `exit` so listeners see the same disconnected state Node's
-      // child_process presents (and cluster removes the dead worker first).
-      if (this.connected && this.channel !== null) {
+      // Let the IPC reader deliver frames already sent by the exiting child
+      // and observe EOF before reporting `exit`. Closing the channel here would
+      // discard its queued last message under load.
+      if (this.#ipcDrained !== null) {
+        await this.#ipcDrained;
+      } else if (this.connected && this.channel !== null) {
         this.channel.close();
       }
       this.emit("exit", this.exitCode, this.signalCode);

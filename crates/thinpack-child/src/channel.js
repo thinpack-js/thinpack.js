@@ -55,6 +55,7 @@
     } catch {
       // The peer may already have closed the channel; the disconnect event still fires.
     }
+    state.resolveDone();
     state.target.emit("disconnect");
   };
 
@@ -235,25 +236,33 @@
     finish(state);
   };
 
-  const stateOf = (kind, target, id, options = {}) => ({
-    kind,
-    target,
-    id,
-    fd: options.fd ?? -1,
-    advanced: options.advanced === true,
-    connected: true,
-    closed: false,
-    closing: false,
-    finished: false,
-    callbacks: new Map(),
-    pendingMessages: [],
-    seq: 0,
-    read: null,
-    refed: kind !== "child",
-    explicitRef: false,
-    pending: 0,
-    connect: options.connect ?? Promise.resolve(),
-  });
+  const stateOf = (kind, target, id, options = {}) => {
+    const state = {
+      kind,
+      target,
+      id,
+      fd: options.fd ?? -1,
+      advanced: options.advanced === true,
+      connected: true,
+      closed: false,
+      closing: false,
+      finished: false,
+      callbacks: new Map(),
+      pendingMessages: [],
+      seq: 0,
+      read: null,
+      refed: kind !== "child",
+      explicitRef: false,
+      pending: 0,
+      connect: options.connect ?? Promise.resolve(),
+      done: null,
+      resolveDone: null,
+    };
+    state.done = new Promise((resolve) => {
+      state.resolveDone = resolve;
+    });
+    return state;
+  };
 
   const install = (target, state) => {
     target.channel = {
@@ -278,6 +287,7 @@
       },
     };
     target.connected = true;
+    target._setIpcDrained?.(state.done);
     target.send = (message, sendHandle, options, callback) =>
       send(state, message, sendHandle, options, callback);
     target.disconnect = () => disconnect(state);
