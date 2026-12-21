@@ -681,6 +681,19 @@
       ERR_INVALID_URI,
       ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION,
       ERR_SINGLE_EXECUTABLE_APPLICATION_ASSET_NOT_FOUND,
+      ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING:
+        class ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING extends TypeError {
+          constructor() {
+            super("A dynamic import callback was not specified.");
+            this.code = "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING";
+          }
+        },
+      ERR_VM_MODULE_NOT_MODULE: class ERR_VM_MODULE_NOT_MODULE extends TypeError {
+        constructor() {
+          super("Provided module is not an instance of Module");
+          this.code = "ERR_VM_MODULE_NOT_MODULE";
+        }
+      },
       ERR_NOT_IMPLEMENTED: class ERR_NOT_IMPLEMENTED extends Error {
         constructor(feature) {
           super((feature || "This feature") + " is not implemented yet");

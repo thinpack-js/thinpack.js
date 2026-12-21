@@ -10,7 +10,7 @@ use rquickjs::function::This;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
-use rquickjs::{Ctx, Exception, Function, Module, Promise, Value, qjs};
+use rquickjs::{Ctx, Exception, Function, Module, Persistent, Promise, Value, qjs};
 use rustc_hash::{FxHashMap, FxHashSet};
 use thinpack_engine::{
     ExceptionInfo, ModuleError, ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ModuleStatus,
@@ -241,15 +241,60 @@ impl ModuleStore {
     }
 }
 
+/// Dynamic import behavior for a `vm.compileFunction` compilation, mirroring
+/// Deno's `vm_host_defined_options` callback-id cases (`-1` default loader,
+/// `0` missing callback, positive callback routes).
+///
+/// `QuickJS` reports only the importer filename to its dynamic import hook, so
+/// routes are keyed by compilation filename rather than attached to each
+/// compiled function.
+#[derive(Clone)]
+pub(crate) enum CompileImportRoute {
+    Missing,
+    DefaultLoader,
+    Callback {
+        callback: Persistent<Function<'static>>,
+        referrer: Persistent<Function<'static>>,
+    },
+}
+
+impl CompileImportRoute {
+    pub(crate) fn callback<'js>(
+        ctx: &Ctx<'js>,
+        callback: Function<'js>,
+        referrer: Function<'js>,
+    ) -> Self {
+        Self::Callback {
+            callback: Persistent::save(ctx, callback),
+            referrer: Persistent::save(ctx, referrer),
+        }
+    }
+}
+
 /// Resolves and loads registered or host-loaded module sources into `QuickJS`.
 #[derive(Clone)]
 pub(crate) struct RegisteredModules {
     pub(crate) modules: Rc<RefCell<ModuleStore>>,
     pub(crate) loader: Rc<RefCell<Option<Rc<dyn ModuleLoader>>>>,
     pub(crate) in_host_call: Rc<Cell<bool>>,
+    pub(crate) compile_callbacks: Rc<RefCell<FxHashMap<String, CompileImportRoute>>>,
 }
 
 impl RegisteredModules {
+    pub(crate) fn set_compile_import_route(&self, filename: &str, route: CompileImportRoute) {
+        self.compile_callbacks
+            .borrow_mut()
+            .insert(filename.to_owned(), route);
+    }
+
+    fn compile_import_callback(&self, basename: &str) -> Option<CompileImportRoute> {
+        self.compile_callbacks.borrow().get(basename).cloned()
+    }
+
+    pub(crate) fn clear_compile_import_callbacks(&self) {
+        self.compile_callbacks.borrow_mut().clear();
+    }
+
     fn host_loader(&self) -> Option<Rc<dyn ModuleLoader>> {
         self.loader.borrow().clone()
     }
@@ -2553,6 +2598,108 @@ fn reject_dynamic_import_js_error(
     }
 }
 
+fn import_attributes_value<'js>(
+    ctx: &Ctx<'js>,
+    attributes: qjs::JSValue,
+) -> rquickjs::Result<Value<'js>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `attributes` is borrowed for this callback; duplicating it gives
+    // an owned value tied to `ctx`.
+    let owned = unsafe { qjs::JS_DupValue(ctx_ptr, attributes) };
+    // SAFETY: `owned` is a fresh reference to a value in `ctx`.
+    let value = unsafe { Value::from_raw(ctx.clone(), owned) };
+    if !value.is_undefined() && !value.is_null() {
+        return Ok(value);
+    }
+    // SAFETY: `ctx_ptr` is live and `JS_NewObjectProto` returns an owned
+    // null-prototype object or an exception.
+    let raw = unsafe { qjs::JS_NewObjectProto(ctx_ptr, qjs::JS_NULL) };
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of `raw`.
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw) } == qjs::JS_TAG_EXCEPTION {
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: `raw` is an owned object returned by QuickJS.
+    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
+}
+
+fn reject_dynamic_import_missing_callback(
+    ctx: &Ctx<'_>,
+    ctx_ptr: *mut qjs::JSContext,
+    token: qjs::JSValue,
+) {
+    let _ = Exception::throw_type(ctx, "A dynamic import callback was not specified.");
+    let exception = ctx.catch();
+    if let Some(object) = exception.as_object() {
+        let _ = object.set("code", "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING");
+    }
+    // SAFETY: `exception` is an owned value in `ctx`; duplicate it so the raw
+    // reference passed to QuickJS survives `exception`'s drop.
+    let error = unsafe { qjs::JS_DupValue(ctx_ptr, exception.as_raw()) };
+    // SAFETY: `token` and `error` are owned and consumed by QuickJS.
+    unsafe { finish_dynamic_import_error(ctx_ptr, token, error) };
+}
+
+fn handle_compiled_function_import<'js>(
+    ctx: &Ctx<'js>,
+    ctx_ptr: *mut qjs::JSContext,
+    callback: Persistent<Function<'static>>,
+    referrer: Persistent<Function<'static>>,
+    specifier: &str,
+    token: qjs::JSValue,
+    attributes: qjs::JSValue,
+) {
+    let callback = match callback.restore(ctx) {
+        Ok(callback) => callback,
+        Err(error) => {
+            reject_dynamic_import_js_error(ctx_ptr, token, &error);
+            return;
+        }
+    };
+    let referrer = match referrer.restore(ctx) {
+        Ok(referrer) => referrer,
+        Err(error) => {
+            reject_dynamic_import_js_error(ctx_ptr, token, &error);
+            return;
+        }
+    };
+    let attributes = match import_attributes_value(ctx, attributes) {
+        Ok(attributes) => attributes,
+        Err(error) => {
+            reject_dynamic_import_js_error(ctx_ptr, token, &error);
+            return;
+        }
+    };
+    match callback.call::<_, Value<'js>>((specifier, referrer, attributes)) {
+        Ok(value) if value.is_promise() => {
+            // SAFETY: `value` is an owned promise in `ctx`; duplicate it so the
+            // raw reference passed to QuickJS survives `value`'s drop.
+            let promise = unsafe { qjs::JS_DupValue(ctx_ptr, value.as_raw()) };
+            // SAFETY: `token` and `promise` are owned and consumed by QuickJS.
+            unsafe {
+                qjs::JS_FinishDynamicImport(ctx_ptr, token, promise, qjs::JS_UNDEFINED);
+            }
+        }
+        Ok(_) => {
+            let _ = Exception::throw_type(
+                ctx,
+                "importModuleDynamically callback did not return a Promise",
+            );
+            // SAFETY: `throw_type` stored the TypeError as the pending exception.
+            let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
+            // SAFETY: `token` and `exception` are owned and consumed by QuickJS.
+            unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+        }
+        Err(rquickjs::Error::Exception) => {
+            // SAFETY: reading the pending exception clears it from `ctx` and
+            // transfers the owned reference to the caller.
+            let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
+            // SAFETY: `token` and `exception` are owned and consumed by QuickJS.
+            unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+        }
+        Err(error) => reject_dynamic_import_js_error(ctx_ptr, token, &error),
+    }
+}
+
 fn handle_dynamic_import<'js>(
     ctx: &Ctx<'js>,
     ctx_ptr: *mut qjs::JSContext,
@@ -2718,6 +2865,25 @@ pub(crate) unsafe extern "C" fn dynamic_import_hook(
     // SAFETY: `ctx_nonnull` is a live QuickJS context; `Ctx::from_raw` duplicates
     // its internal context reference for the callback's lifetime.
     let ctx = unsafe { Ctx::from_raw(ctx_nonnull) };
+    match registered.compile_import_callback(basename) {
+        Some(CompileImportRoute::Callback { callback, referrer }) => {
+            handle_compiled_function_import(
+                &ctx,
+                ctx_nonnull.as_ptr(),
+                callback,
+                referrer,
+                filename,
+                token,
+                attributes,
+            );
+            return;
+        }
+        Some(CompileImportRoute::Missing) => {
+            reject_dynamic_import_missing_callback(&ctx, ctx_nonnull.as_ptr(), token);
+            return;
+        }
+        Some(CompileImportRoute::DefaultLoader) | None => {}
+    }
     handle_dynamic_import(
         &ctx,
         ctx_nonnull.as_ptr(),

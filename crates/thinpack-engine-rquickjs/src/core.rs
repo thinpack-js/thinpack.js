@@ -21,7 +21,8 @@ use thinpack_engine::ExtensionFileSource;
 
 use crate::convert::{js_string_to_rust, wtf8_to_string};
 use crate::modules::{
-    ModuleStore, RegisteredModules, nul_terminated_source, rewrite_link_error_value,
+    CompileImportRoute, ModuleStore, RegisteredModules, nul_terminated_source,
+    rewrite_link_error_value,
 };
 
 const CORE_FACADE: ExtensionFileSource = ExtensionFileSource::new_compressed(
@@ -194,7 +195,7 @@ pub(crate) fn install_core_facade<'js>(
     )?;
     helpers.set(
         "realmCompileFunction",
-        realm_compile_function(ctx, realms.clone())?,
+        realm_compile_function(ctx, realms.clone(), registered.clone())?,
     )?;
     crate::structured_clone::install_helpers(ctx, &helpers)?;
     crate::wasm::install(ctx, wasm)?;
@@ -288,6 +289,30 @@ fn bytecode_cache_hash(specifier: &str, source: &str) -> u64 {
     fnv1a_update(hash, source.as_bytes())
 }
 
+// V8's `ScriptCompiler::CachedData` validates source identity itself. QuickJS
+// bytecode carries its own format version and checksum but no source metadata,
+// so prefix the existing repository bytecode cache hash (`bytecode_cache_hash`)
+// to reject compilation-input mismatches before deserializing.
+const VM_CACHE_HASH_LEN: usize = std::mem::size_of::<u64>();
+
+fn encode_vm_cached_data(hash: u64, payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.is_empty() {
+        return None;
+    }
+    let mut data = Vec::with_capacity(VM_CACHE_HASH_LEN + payload.len());
+    data.extend_from_slice(&hash.to_le_bytes());
+    data.extend_from_slice(payload);
+    Some(data)
+}
+
+fn decode_vm_cached_data(data: &[u8], hash: u64) -> Option<&[u8]> {
+    if data.len() <= VM_CACHE_HASH_LEN {
+        return None;
+    }
+    let stored_hash = u64::from_le_bytes(data[..VM_CACHE_HASH_LEN].try_into().ok()?);
+    (stored_hash == hash).then_some(&data[VM_CACHE_HASH_LEN..])
+}
+
 fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
     if !specifier.starts_with("file://") {
         return None;
@@ -308,8 +333,7 @@ fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
     )))
 }
 
-fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
-    let bytes = std::fs::read(path).ok()?;
+fn deserialize_bytecode_function(ctx: &Ctx<'_>, bytes: &[u8]) -> Option<qjs::JSValue> {
     if bytes.is_empty() {
         return None;
     }
@@ -340,40 +364,49 @@ fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
     Some(value)
 }
 
-fn write_cached_bytecode(ctx_ptr: *mut qjs::JSContext, path: &Path, compiled: qjs::JSValue) {
-    let Ok(flags) = c_int::try_from(qjs::JS_WRITE_OBJ_BYTECODE) else {
-        return;
-    };
+fn serialize_bytecode_function(
+    ctx_ptr: *mut qjs::JSContext,
+    compiled: qjs::JSValue,
+) -> Option<Vec<u8>> {
+    let flags = c_int::try_from(qjs::JS_WRITE_OBJ_BYTECODE).ok()?;
     let mut size = 0_u64;
     // SAFETY: `ctx_ptr` is the live context and `compiled` is a valid compiled function;
     // `JS_WriteObject` returns a `js_malloc`-owned buffer that is copied and freed below.
     let data = unsafe { qjs::JS_WriteObject(ctx_ptr, &raw mut size, compiled, flags) };
     if data.is_null() {
-        return;
+        return None;
     }
-    let Ok(size) = usize::try_from(size) else {
-        // SAFETY: `data` was allocated by `JS_WriteObject` and is freed exactly once here.
-        unsafe { qjs::js_free(ctx_ptr, data.cast()) };
+    let size = usize::try_from(size).ok();
+    // SAFETY: `data` points to `size` initialized bytes written by `JS_WriteObject`
+    // when the conversion succeeds.
+    let bytes = size.map(|size| unsafe { std::slice::from_raw_parts(data, size) }.to_vec());
+    // SAFETY: `data` was allocated by `JS_WriteObject` and is freed exactly once here.
+    unsafe { qjs::js_free(ctx_ptr, data.cast()) };
+    bytes
+}
+
+fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
+    let bytes = std::fs::read(path).ok()?;
+    deserialize_bytecode_function(ctx, &bytes)
+}
+
+fn write_cached_bytecode(ctx_ptr: *mut qjs::JSContext, path: &Path, compiled: qjs::JSValue) {
+    let Some(bytes) = serialize_bytecode_function(ctx_ptr, compiled) else {
         return;
     };
-    // SAFETY: `data` points to `size` initialized bytes written by `JS_WriteObject`.
-    let bytes = unsafe { std::slice::from_raw_parts(data, size) };
-    if let Err(error) = std::fs::write(path, bytes)
+    if let Err(error) = std::fs::write(path, &bytes)
         && error.kind() == std::io::ErrorKind::NotFound
         && let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_ok()
     {
-        let _ = std::fs::write(path, bytes);
+        let _ = std::fs::write(path, &bytes);
     }
-    // SAFETY: `data` was allocated by `JS_WriteObject` and is freed exactly once here.
-    unsafe { qjs::js_free(ctx_ptr, data.cast()) };
 }
 
-pub(crate) fn compile_script(
+fn compile_global_source(
     ctx: &Ctx<'_>,
-    filename: &CString,
-    specifier: &str,
     source: &str,
+    filename: &CString,
 ) -> rquickjs::Result<qjs::JSValue> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     let flags = c_int::try_from(qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY)
@@ -382,13 +415,6 @@ pub(crate) fn compile_script(
         .len()
         .try_into()
         .expect("source length fits QuickJS size_t");
-    let cache_path = bytecode_cache_path(specifier, source);
-    if let Some(cached) = cache_path
-        .as_ref()
-        .and_then(|path| read_cached_bytecode(ctx, path))
-    {
-        return Ok(cached);
-    }
     let bytes = nul_terminated_source(source);
     // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
     // and stays alive for the call, `filename` is NUL-terminated, and compile-only
@@ -406,8 +432,25 @@ pub(crate) fn compile_script(
     if unsafe { qjs::JS_VALUE_GET_NORM_TAG(compiled) } == qjs::JS_TAG_EXCEPTION {
         return Err(rquickjs::Error::Exception);
     }
+    Ok(compiled)
+}
+
+pub(crate) fn compile_script(
+    ctx: &Ctx<'_>,
+    filename: &CString,
+    specifier: &str,
+    source: &str,
+) -> rquickjs::Result<qjs::JSValue> {
+    let cache_path = bytecode_cache_path(specifier, source);
+    if let Some(cached) = cache_path
+        .as_ref()
+        .and_then(|path| read_cached_bytecode(ctx, path))
+    {
+        return Ok(cached);
+    }
+    let compiled = compile_global_source(ctx, source, filename)?;
     if let Some(path) = &cache_path {
-        write_cached_bytecode(ctx_ptr, path, compiled);
+        write_cached_bytecode(ctx.as_raw().as_ptr(), path, compiled);
     }
     Ok(compiled)
 }
@@ -905,9 +948,207 @@ fn realm_run_function<'js>(
     )
 }
 
+fn make_compile_result<'js>(
+    ctx: &Ctx<'js>,
+    threw: bool,
+    value: Value<'js>,
+    cached_data: Option<&[u8]>,
+    rejected: Option<bool>,
+) -> rquickjs::Result<Value<'js>> {
+    let out = Array::new(ctx.clone())?;
+    out.set(0, threw)?;
+    out.set(1, value)?;
+    let cached = match cached_data {
+        Some(bytes) => TypedArray::<u8>::new_copy(ctx.clone(), bytes)?.into_value(),
+        None => Value::new_null(ctx.clone()),
+    };
+    out.set(2, cached)?;
+    let rejected = rejected.map_or_else(
+        || Value::new_undefined(ctx.clone()),
+        |rejected| Value::new_bool(ctx.clone(), rejected),
+    );
+    out.set(3, rejected)?;
+    Ok(out.into_value())
+}
+
+fn build_compile_wrapper_source(
+    source: &str,
+    parameter_names: &[String],
+    line_offset: usize,
+    column_offset: usize,
+    extension_count: usize,
+) -> String {
+    let params_len: usize = parameter_names.iter().map(|name| name.len() + 1).sum();
+    let mut function_source = String::with_capacity(
+        source.len() + params_len + line_offset + column_offset + extension_count * 26 + 64,
+    );
+    if extension_count == 0 {
+        function_source.push_str("(function(");
+    } else {
+        function_source.push_str("(function(__thinpack_exts){return function(");
+    }
+    for (index, name) in parameter_names.iter().enumerate() {
+        if index > 0 {
+            function_source.push(',');
+        }
+        function_source.push_str(name);
+    }
+    function_source.push_str("){");
+    for index in 0..extension_count {
+        let _ = write!(function_source, "with(__thinpack_exts[{index}]){{");
+    }
+    function_source.extend(std::iter::repeat_n('\n', line_offset));
+    function_source.extend(std::iter::repeat_n(' ', column_offset));
+    function_source.push_str(source);
+    function_source.extend(std::iter::repeat_n('}', extension_count));
+    if extension_count == 0 {
+        function_source.push_str("})");
+    } else {
+        function_source.push_str("}})");
+    }
+    function_source
+}
+
+enum CompileImportDynamically<'js> {
+    Missing,
+    DefaultLoader,
+    Callback(Function<'js>),
+}
+
+struct CompileFunctionOptions<'js> {
+    line_offset: usize,
+    column_offset: usize,
+    cached_data: Option<Vec<u8>>,
+    produce_cached_data: bool,
+    import_module_dynamically: CompileImportDynamically<'js>,
+}
+
+fn parse_compile_function_options<'js>(
+    call_ctx: &Ctx<'js>,
+    compile_options: &Object<'js>,
+) -> rquickjs::Result<CompileFunctionOptions<'js>> {
+    let line_offset = usize::try_from(compile_options.get::<_, i32>("lineOffset")?).unwrap_or(0);
+    let column_offset =
+        usize::try_from(compile_options.get::<_, i32>("columnOffset")?).unwrap_or(0);
+    let cached_data = compile_options.get::<_, Value<'js>>("cachedData")?;
+    let cached_data = if cached_data.is_null() || cached_data.is_undefined() {
+        None
+    } else {
+        let view = TypedArray::<u8>::from_value(cached_data)?;
+        // SAFETY: the byte slice is copied before any JavaScript can run.
+        Some(unsafe { view.as_bytes() }.unwrap_or(&[]).to_vec())
+    };
+    let produce_cached_data = compile_options.get::<_, bool>("produceCachedData")?;
+    let import_module_dynamically_id =
+        compile_options.get::<_, i32>("importModuleDynamicallyId")?;
+    let import_module_dynamically =
+        compile_options.get::<_, Value<'js>>("importModuleDynamically")?;
+    let import_module_dynamically = match import_module_dynamically_id {
+        -1 => CompileImportDynamically::DefaultLoader,
+        id if id > 0 => {
+            let Some(function) = import_module_dynamically.as_function() else {
+                return Err(Exception::throw_type(
+                    call_ctx,
+                    "importModuleDynamically must be a function",
+                ));
+            };
+            CompileImportDynamically::Callback(function.clone())
+        }
+        _ => CompileImportDynamically::Missing,
+    };
+    Ok(CompileFunctionOptions {
+        line_offset,
+        column_offset,
+        cached_data,
+        produce_cached_data,
+        import_module_dynamically,
+    })
+}
+
+struct CompiledWrapper<'js> {
+    factory: Value<'js>,
+    produced: Option<Vec<u8>>,
+    rejected: Option<bool>,
+}
+
+enum CompileWrapperOutcome<'js> {
+    Compiled(CompiledWrapper<'js>),
+    Thrown(Value<'js>),
+}
+
+fn compile_wrapper_factory<'js>(
+    target: &Ctx<'js>,
+    function_source: &str,
+    filename: &CString,
+    cache_hash: u64,
+    cached_data: Option<&[u8]>,
+    produce_cached_data: bool,
+) -> rquickjs::Result<CompileWrapperOutcome<'js>> {
+    let mut rejected = cached_data.map(|_| true);
+    let mut compiled = None;
+    if let Some(cached) = cached_data
+        && let Some(payload) = decode_vm_cached_data(cached, cache_hash)
+        && let Some(value) = deserialize_bytecode_function(target, payload)
+    {
+        compiled = Some(value);
+        rejected = Some(false);
+    }
+    let compiled = match compiled {
+        Some(value) => value,
+        None => match compile_global_source(target, function_source, filename) {
+            Ok(value) => value,
+            Err(rquickjs::Error::Exception) => {
+                return Ok(CompileWrapperOutcome::Thrown(target.catch()));
+            }
+            Err(error) => return Err(error),
+        },
+    };
+    let produced = if produce_cached_data {
+        serialize_bytecode_function(target.as_raw().as_ptr(), compiled)
+            .and_then(|payload| encode_vm_cached_data(cache_hash, &payload))
+    } else {
+        None
+    };
+    match eval_compiled_script(target, compiled) {
+        Ok(factory) => Ok(CompileWrapperOutcome::Compiled(CompiledWrapper {
+            factory,
+            produced,
+            rejected,
+        })),
+        Err(rquickjs::Error::Exception) => Ok(CompileWrapperOutcome::Thrown(target.catch())),
+        Err(error) => Err(error),
+    }
+}
+
+fn apply_context_extensions<'js>(
+    target: &Ctx<'js>,
+    factory: Value<'js>,
+    extension_values: Vec<Value<'js>>,
+) -> rquickjs::Result<Result<Value<'js>, Value<'js>>> {
+    if extension_values.is_empty() {
+        return Ok(Ok(factory));
+    }
+    let Some(factory) = factory.into_function() else {
+        return Err(Exception::throw_internal(
+            target,
+            "failed to compile function factory",
+        ));
+    };
+    let extension_array = Array::new(target.clone())?;
+    for (index, extension) in extension_values.into_iter().enumerate() {
+        extension_array.set(index, extension)?;
+    }
+    match factory.call::<_, Value<'js>>((extension_array,)) {
+        Ok(function) => Ok(Ok(function)),
+        Err(rquickjs::Error::Exception) => Ok(Err(target.catch())),
+        Err(error) => Err(error),
+    }
+}
+
 fn realm_compile_function<'js>(
     ctx: &Ctx<'js>,
     realms: Rc<RefCell<RealmTable>>,
+    registered: RegisteredModules,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -917,11 +1158,16 @@ fn realm_compile_function<'js>(
               params: Array<'js>,
               extensions: Array<'js>,
               filename: String,
-              offsets: Array<'js>|
+              compile_options: Object<'js>|
               -> rquickjs::Result<Value<'js>> {
+            let CompileFunctionOptions {
+                line_offset,
+                column_offset,
+                cached_data,
+                produce_cached_data,
+                import_module_dynamically,
+            } = parse_compile_function_options(&call_ctx, &compile_options)?;
             let target = target_realm_context(&call_ctx, &realms, id)?;
-            let line_offset = usize::try_from(offsets.get::<i32>(0).unwrap_or(0)).unwrap_or(0);
-            let column_offset = usize::try_from(offsets.get::<i32>(1).unwrap_or(0)).unwrap_or(0);
             let mut parameter_names = Vec::with_capacity(params.len());
             for parameter in params.iter::<rquickjs::String<'js>>() {
                 parameter_names.push(js_string_to_rust(&parameter?)?);
@@ -929,69 +1175,58 @@ fn realm_compile_function<'js>(
             let extension_values = extensions
                 .iter::<Value<'js>>()
                 .collect::<rquickjs::Result<Vec<_>>>()?;
-            let extension_count = extension_values.len();
-            let params_len: usize = parameter_names.iter().map(|name| name.len() + 1).sum();
-            let mut function_source = String::with_capacity(
-                source.len() + params_len + line_offset + column_offset + extension_count * 26 + 64,
+            let function_source = build_compile_wrapper_source(
+                &source,
+                &parameter_names,
+                line_offset,
+                column_offset,
+                extension_values.len(),
             );
-            if extension_count == 0 {
-                function_source.push_str("(function(");
-            } else {
-                function_source.push_str("(function(__thinpack_exts){return function(");
-            }
-            for (index, name) in parameter_names.iter().enumerate() {
-                if index > 0 {
-                    function_source.push(',');
-                }
-                function_source.push_str(name);
-            }
-            function_source.push_str("){");
-            for index in 0..extension_count {
-                let _ = write!(function_source, "with(__thinpack_exts[{index}]){{");
-            }
-            function_source.extend(std::iter::repeat_n('\n', line_offset));
-            function_source.extend(std::iter::repeat_n(' ', column_offset));
-            function_source.push_str(&source);
-            function_source.extend(std::iter::repeat_n('}', extension_count));
-            if extension_count == 0 {
-                function_source.push_str("})");
-            } else {
-                function_source.push_str("}})");
-            }
-            let mut options = EvalOptions::default();
-            options.global = true;
-            options.strict = false;
-            options.filename = Some(filename);
-            let factory = match target.eval_with_options::<Value<'js>, _>(function_source, options)
-            {
-                Ok(value) => value,
-                Err(rquickjs::Error::Exception) => {
-                    let thrown = target.catch();
-                    return make_eval_result(&call_ctx, true, thrown);
-                }
-                Err(error) => return Err(error),
+            let Ok(filename_c) = CString::new(filename.as_str()) else {
+                return Err(Exception::throw_type(&call_ctx, "Invalid filename"));
             };
-            if extension_count == 0 {
-                return make_eval_result(&call_ctx, false, factory);
-            }
-            let Some(factory) = factory.into_function() else {
-                return Err(Exception::throw_internal(
-                    &call_ctx,
-                    "failed to compile function factory",
-                ));
-            };
-            let extension_array = Array::new(target.clone())?;
-            for (index, extension) in extension_values.into_iter().enumerate() {
-                extension_array.set(index, extension)?;
-            }
-            match factory.call::<_, Value<'js>>((extension_array,)) {
-                Ok(function) => make_eval_result(&call_ctx, false, function),
-                Err(rquickjs::Error::Exception) => {
-                    let thrown = target.catch();
-                    make_eval_result(&call_ctx, true, thrown)
+            let cache_hash = bytecode_cache_hash(&filename, &function_source);
+            let compiled = match compile_wrapper_factory(
+                &target,
+                &function_source,
+                &filename_c,
+                cache_hash,
+                cached_data.as_deref(),
+                produce_cached_data,
+            )? {
+                CompileWrapperOutcome::Compiled(compiled) => compiled,
+                CompileWrapperOutcome::Thrown(thrown) => {
+                    return make_compile_result(&call_ctx, true, thrown, None, None);
                 }
-                Err(error) => Err(error),
-            }
+            };
+            let function =
+                match apply_context_extensions(&target, compiled.factory, extension_values)? {
+                    Ok(function) => function,
+                    Err(thrown) => {
+                        return make_compile_result(&call_ctx, true, thrown, None, None);
+                    }
+                };
+            let route = match import_module_dynamically {
+                CompileImportDynamically::Missing => CompileImportRoute::Missing,
+                CompileImportDynamically::DefaultLoader => CompileImportRoute::DefaultLoader,
+                CompileImportDynamically::Callback(callback) => {
+                    let Some(referrer) = function.as_function() else {
+                        return Err(Exception::throw_internal(
+                            &call_ctx,
+                            "failed to register dynamic import callback",
+                        ));
+                    };
+                    CompileImportRoute::callback(&call_ctx, callback, referrer.clone())
+                }
+            };
+            registered.set_compile_import_route(&filename, route);
+            make_compile_result(
+                &call_ctx,
+                false,
+                function,
+                compiled.produced.as_deref(),
+                compiled.rejected,
+            )
         },
     )
 }

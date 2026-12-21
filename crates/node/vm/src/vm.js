@@ -3,6 +3,9 @@
   const { codes } = require("node:thinpack/internal/errors");
   const {
     validateArray,
+    validateBoolean,
+    validateBuffer,
+    validateFunction,
     validateInt32,
     validateObject,
     validateString,
@@ -231,6 +234,48 @@
     }
   }
 
+  const constants = Object.freeze({
+    USE_MAIN_CONTEXT_DEFAULT_LOADER: Symbol("vm_dynamic_import_main_context_default"),
+    DONT_CONTEXTIFY: Symbol("vm_context_no_contextify"),
+  });
+
+  // Mirrors Node's `getHostDefinedOptionId`/`importModuleDynamicallyWrap`
+  // (`lib/internal/vm.js`, `lib/internal/vm/module.js`) and Deno's
+  // `getImportModuleDynamicallyId` (`ext/node/polyfills/vm.js`).
+  const validateImportModuleDynamically = (value, name) => {
+    if (
+      value !== undefined &&
+      value !== constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+    ) {
+      validateFunction(value, name);
+    }
+  };
+
+  const getImportModuleDynamicallyId = (value, name) => {
+    validateImportModuleDynamically(value, name);
+    if (value === constants.USE_MAIN_CONTEXT_DEFAULT_LOADER) return -1;
+    if (value === undefined) return 0;
+    return 1;
+  };
+
+  const importModuleDynamicallyWrap = (importModuleDynamically) =>
+    async (specifier, referrer, attributes) => {
+      const namespace = await importModuleDynamically(
+        specifier,
+        referrer,
+        attributes,
+      );
+      // `vm.Module` is unimplemented, so accept a namespace-like object or
+      // function instead of requiring Node's `isModuleNamespaceObject`/Module.
+      if (
+        namespace === null ||
+        (typeof namespace !== "object" && typeof namespace !== "function")
+      ) {
+        throw new codes.ERR_VM_MODULE_NOT_MODULE();
+      }
+      return namespace;
+    };
+
   // Compiles the body in `parsingContext`'s realm, where its globals, built-ins
   // and thrown syntax errors belong; without one, the caller's realm is used.
   const compileFunction = (code, params = [], options = {}) => {
@@ -241,19 +286,19 @@
       filename = "",
       lineOffset = 0,
       columnOffset = 0,
+      cachedData,
+      produceCachedData = false,
       parsingContext,
       contextExtensions = [],
+      importModuleDynamically,
     } = options;
     validateString(filename, "options.filename");
-    validateInt32(lineOffset, "options.lineOffset");
     validateInt32(columnOffset, "options.columnOffset");
-    validateArray(contextExtensions, "options.contextExtensions");
-    for (let index = 0; index < contextExtensions.length; index++) {
-      validateObject(
-        contextExtensions[index],
-        `options.contextExtensions[${index}]`,
-      );
+    validateInt32(lineOffset, "options.lineOffset");
+    if (cachedData !== undefined) {
+      validateBuffer(cachedData, "options.cachedData");
     }
+    validateBoolean(produceCachedData, "options.produceCachedData");
 
     let id = 0;
     if (parsingContext !== undefined) {
@@ -268,22 +313,57 @@
         );
       }
     }
-    const [threw, result] = core.realmCompileFunction(
+    validateArray(contextExtensions, "options.contextExtensions");
+    for (let index = 0; index < contextExtensions.length; index++) {
+      validateObject(
+        contextExtensions[index],
+        `options.contextExtensions[${index}]`,
+      );
+    }
+
+    const importModuleDynamicallyId = getImportModuleDynamicallyId(
+      importModuleDynamically,
+      "options.importModuleDynamically",
+    );
+    const importCallback = importModuleDynamicallyId > 0
+      ? importModuleDynamicallyWrap(importModuleDynamically)
+      : null;
+    const cachedBytes = cachedData === undefined
+      ? null
+      : new Uint8Array(
+        cachedData.buffer,
+        cachedData.byteOffset,
+        cachedData.byteLength,
+      );
+    const [threw, result, produced, rejected] = core.realmCompileFunction(
       id,
       code,
       params,
       contextExtensions,
       filename,
-      [lineOffset | 0, columnOffset | 0],
+      {
+        lineOffset: lineOffset | 0,
+        columnOffset: columnOffset | 0,
+        cachedData: cachedBytes,
+        produceCachedData,
+        importModuleDynamicallyId,
+        importModuleDynamically: importCallback,
+      },
     );
     if (threw) throw result;
+    if (produced !== null && produced !== undefined) {
+      result.cachedDataProduced = true;
+      result.cachedData = Buffer.from(
+        produced.buffer,
+        produced.byteOffset,
+        produced.byteLength,
+      );
+    }
+    if (typeof rejected === "boolean") {
+      result.cachedDataRejected = rejected;
+    }
     return result;
   };
-
-  const constants = Object.freeze({
-    USE_MAIN_CONTEXT_DEFAULT_LOADER: Symbol("vm_dynamic_import_main_context_default"),
-    DONT_CONTEXTIFY: Symbol("vm_context_no_contextify"),
-  });
 
   module.exports = {
     constants,

@@ -464,6 +464,7 @@ fn reentrant_resolver_and_loader_guards_fail_cleanly() {
         modules: Rc::new(RefCell::new(crate::modules::ModuleStore::default())),
         loader: Rc::new(RefCell::new(Some(loader))),
         in_host_call: Rc::new(Cell::new(true)),
+        compile_callbacks: Rc::new(RefCell::new(rustc_hash::FxHashMap::default())),
     };
     let runtime = rquickjs::Runtime::new().expect("runtime");
     let context = rquickjs::Context::full(&runtime).expect("context");

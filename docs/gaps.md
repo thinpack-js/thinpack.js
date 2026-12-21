@@ -327,7 +327,17 @@ implementations that account for them.
   with no sandbox still returns one realm's global proxy. Getters/setters and nested
   object identity shared across the boundary are preserved, but external changes
   made while a context script is running are not observed (`crates/node/vm/src/vm.js`).
-- `vm.compileFunction` compiles in `parsingContext`'s realm, but `cachedData`,
-  `produceCachedData` and `importModuleDynamically` are accepted and ignored: a
-  dynamic `import()` inside the compiled function has no host callback
-  (`crates/node/vm/src/ops.rs`).
+- `vm.compileFunction` compiles in `parsingContext`'s realm and implements
+  `cachedData`/`produceCachedData` with QuickJS bytecode prefixed by the
+  repository bytecode cache hash, validated against the compilation inputs; a
+  mismatch sets `cachedDataRejected` and recompiles from source.
+  `importModuleDynamically` callbacks receive `(specifier, referrer, attributes)`
+  and may return a namespace-like object or a Promise for one instead of a
+  `vm.Module`, because `vm.Module` is not implemented. Without a callback,
+  `import()` rejects with `ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING`, matching
+  Node.js, while `USE_MAIN_CONTEXT_DEFAULT_LOADER` uses the engine loader.
+  QuickJS reports only the compilation filename to the dynamic import hook, so
+  callbacks are keyed by filename: functions compiled with the same filename
+  share the latest callback (or lack of one). `vm.Script` cached data remains
+  stubbed (`crates/node/vm/src/vm.js`,
+  `crates/thinpack-engine-rquickjs/src/core.rs`).

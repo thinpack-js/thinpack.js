@@ -422,6 +422,7 @@ impl Drop for RQuickJsRuntime {
         self.bridge.borrow_mut().clear();
         self.pending_rejections.borrow_mut().clear();
         self.callbacks.borrow_mut().clear();
+        self.registered.clear_compile_import_callbacks();
         if let Ok(mut wasm) = self.wasm.try_borrow_mut() {
             wasm.clear();
         }
@@ -490,6 +491,7 @@ impl EngineBackend for RQuickJsBackend {
             modules: Rc::clone(&modules),
             loader: Rc::clone(&module_loader),
             in_host_call: Rc::new(Cell::new(false)),
+            compile_callbacks: Rc::new(RefCell::new(rustc_hash::FxHashMap::default())),
         };
         runtime.set_loader(registered.clone(), registered.clone());
         let promise_hooks_active = Rc::new(Cell::new(false));

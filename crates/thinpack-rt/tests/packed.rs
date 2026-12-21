@@ -3966,6 +3966,262 @@ console.log('vm compileFunction options ok');
         error: None,
     },
     PackedTest {
+        name: "packed::vm-compile-function-cached-data",
+        directory: "vm-compile-function-cached-data",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r#"const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+const context = vm.createContext();
+vm.runInContext('var marker = "cached";', context);
+const extension = vm.runInContext('({ ext: 21 })', context);
+
+const first = vm.compileFunction(
+  'return [marker, ext * 2, filename]',
+  ['filename'],
+  {
+    filename: '/app/cached.js',
+    lineOffset: 3,
+    produceCachedData: true,
+    parsingContext: context,
+    contextExtensions: [extension],
+  },
+);
+assert.equal(first('/app/x.js').join('|'), 'cached|42|/app/x.js');
+assert.equal(first.cachedDataProduced, true);
+assert.equal(Object.prototype.hasOwnProperty.call(first, 'cachedDataRejected'), false);
+assert.ok(Buffer.isBuffer(first.cachedData));
+const cachedData = first.cachedData;
+
+const compileWithCache = (overrides = {}) =>
+  vm.compileFunction(
+    overrides.code ?? 'return [marker, ext * 2, filename]',
+    overrides.params ?? ['filename'],
+    {
+      filename: overrides.filename ?? '/app/cached.js',
+      lineOffset: 3,
+      cachedData: overrides.cachedData ?? cachedData,
+      parsingContext: context,
+      contextExtensions: [extension],
+      ...(overrides.extra ?? {}),
+    },
+  );
+
+const second = compileWithCache();
+assert.equal(second.cachedDataRejected, false);
+assert.equal(Object.prototype.hasOwnProperty.call(second, 'cachedDataProduced'), false);
+assert.equal(second('/app/y.js').join('|'), 'cached|42|/app/y.js');
+assert.equal(
+  Object.getPrototypeOf(second),
+  vm.runInContext('Function.prototype', context),
+);
+
+// A sliced view with a non-zero byteOffset is accepted.
+const padded = Buffer.concat([
+  Buffer.from([1, 2, 3]),
+  cachedData,
+  Buffer.from([4, 5]),
+]);
+const view = compileWithCache({
+  cachedData: padded.subarray(3, 3 + cachedData.length),
+});
+assert.equal(view.cachedDataRejected, false);
+const dataView = compileWithCache({
+  cachedData: new DataView(
+    padded.buffer,
+    padded.byteOffset + 3,
+    cachedData.length,
+  ),
+});
+assert.equal(dataView.cachedDataRejected, false);
+
+// Filename and line offset survive the cached bytecode.
+const thrower = vm.compileFunction('throw new Error("cached boom")', [], {
+  filename: '/app/cached-throw.js',
+  lineOffset: 5,
+  produceCachedData: true,
+  parsingContext: context,
+});
+const throwerCached = vm.compileFunction('throw new Error("cached boom")', [], {
+  filename: '/app/cached-throw.js',
+  lineOffset: 5,
+  cachedData: thrower.cachedData,
+  parsingContext: context,
+});
+assert.equal(throwerCached.cachedDataRejected, false);
+let cachedError;
+try {
+  throwerCached();
+} catch (error) {
+  cachedError = error;
+}
+assert.equal(cachedError instanceof Error, false);
+assert.equal(cachedError instanceof vm.runInContext('Error', context), true);
+assert.match(cachedError.stack, /\/app\/cached-throw\.js:6/);
+
+// A cached compilation requested with produceCachedData emits a fresh cache.
+const acceptedWithProduce = compileWithCache({
+  extra: { produceCachedData: true },
+});
+assert.equal(acceptedWithProduce.cachedDataRejected, false);
+assert.equal(acceptedWithProduce.cachedDataProduced, true);
+const acceptedRoundTrip = compileWithCache({
+  cachedData: acceptedWithProduce.cachedData,
+});
+assert.equal(acceptedRoundTrip.cachedDataRejected, false);
+
+// Mismatched compilation inputs and malformed caches are rejected and recompiled.
+const changedSource = compileWithCache({ code: 'return "fresh";' });
+assert.equal(changedSource.cachedDataRejected, true);
+assert.equal(changedSource(), 'fresh');
+const mismatches = [
+  compileWithCache({ filename: '/app/other.js' }),
+  compileWithCache({ params: ['other'] }),
+  compileWithCache({ extra: { contextExtensions: [extension, extension] } }),
+  compileWithCache({ cachedData: Buffer.from('not bytecode') }),
+  compileWithCache({ cachedData: Buffer.alloc(0) }),
+];
+for (const mismatched of mismatches) {
+  assert.equal(mismatched.cachedDataRejected, true);
+}
+
+// A rejected cache with produceCachedData emits a fresh usable cache.
+const rejectedWithProduce = compileWithCache({
+  cachedData: Buffer.from('bad cache'),
+  extra: { produceCachedData: true },
+});
+assert.equal(rejectedWithProduce.cachedDataRejected, true);
+assert.equal(rejectedWithProduce.cachedDataProduced, true);
+assert.ok(Buffer.isBuffer(rejectedWithProduce.cachedData));
+const roundTrip = compileWithCache({
+  cachedData: rejectedWithProduce.cachedData,
+});
+assert.equal(roundTrip.cachedDataRejected, false);
+assert.equal(roundTrip('/app/z.js').join('|'), 'cached|42|/app/z.js');
+
+assert.throws(
+  () => vm.compileFunction('1', [], { cachedData: 'not a buffer' }),
+  { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' },
+);
+assert.throws(
+  () => vm.compileFunction('1', [], { produceCachedData: 1 }),
+  { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' },
+);
+assert.throws(
+  () => vm.compileFunction('1', [], { importModuleDynamically: 1 }),
+  { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' },
+);
+console.log('vm compileFunction cached data ok');
+"#,
+        )],
+        capabilities: &["assert", "buffer", "vm"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::vm-compile-function-dynamic-import",
+        directory: "vm-compile-function-dynamic-import",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r#"const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+(async () => {
+  const context = vm.createContext();
+  let calls = 0;
+  let compiled;
+  compiled = vm.compileFunction(
+    'return import("virtual:thing", { with: { type: "json" } })',
+    [],
+    {
+      filename: '/app/vm-callback.js',
+      parsingContext: context,
+      importModuleDynamically: async (specifier, referrer, attributes) => {
+        calls += 1;
+        assert.equal(specifier, 'virtual:thing');
+        assert.equal(referrer, compiled);
+        assert.equal(attributes.type, 'json');
+        return { default: { answer: 42 }, named: 'value' };
+      },
+    },
+  );
+  const namespace = await compiled();
+  assert.equal(namespace.default.answer, 42);
+  assert.equal(namespace.named, 'value');
+  assert.equal(calls, 1);
+
+  const sync = vm.compileFunction('return import("sync:module")', [], {
+    importModuleDynamically: (specifier) => {
+      assert.equal(specifier, 'sync:module');
+      return { value: 7 };
+    },
+  });
+  assert.equal((await sync()).value, 7);
+
+  const failure = new Error('import rejected');
+  const rejecting = vm.compileFunction('return import("reject:module")', [], {
+    importModuleDynamically: () => Promise.reject(failure),
+  });
+  await assert.rejects(rejecting(), (error) => error === failure);
+
+  const throwing = vm.compileFunction('return import("throw:module")', [], {
+    importModuleDynamically: () => {
+      throw failure;
+    },
+  });
+  await assert.rejects(throwing(), (error) => error === failure);
+
+  const primitive = vm.compileFunction('return import("primitive:module")', [], {
+    importModuleDynamically: () => 42,
+  });
+  await assert.rejects(primitive(), {
+    name: 'TypeError',
+    code: 'ERR_VM_MODULE_NOT_MODULE',
+    message: 'Provided module is not an instance of Module',
+  });
+
+  const source = 'return import("cached:module")';
+  const cachedCompiled = vm.compileFunction(source, [], {
+    filename: '/app/vm-cached-callback.js',
+    importModuleDynamically: () => ({ fromCached: true }),
+    produceCachedData: true,
+  });
+  const restored = vm.compileFunction(source, [], {
+    filename: '/app/vm-cached-callback.js',
+    cachedData: cachedCompiled.cachedData,
+    importModuleDynamically: () => ({ restored: true }),
+  });
+  assert.equal(restored.cachedDataRejected, false);
+  assert.equal((await restored()).restored, true);
+
+  const missing = vm.compileFunction('return import("missing:callback")', [], {
+    filename: '/app/vm-missing-callback.js',
+    parsingContext: context,
+  });
+  await assert.rejects(missing(), (error) => {
+    assert.equal(error.name, 'TypeError');
+    assert.equal(error.code, 'ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING');
+    assert.equal(error.message, 'A dynamic import callback was not specified.');
+    return true;
+  });
+
+  const sentinel = vm.compileFunction('return 1', [], {
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  });
+  assert.equal(sentinel(), 1);
+  console.log('vm compileFunction dynamic import ok');
+})().catch((error) => {
+  console.log(String((error && error.stack) || error));
+  process.exit(1);
+});
+"#,
+        )],
+        capabilities: &["assert", "buffer", "vm"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::require-extensions",
         directory: "require-extensions",
         entry: "/app/main.js",
