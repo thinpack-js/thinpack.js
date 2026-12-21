@@ -905,16 +905,20 @@ pub(crate) fn new_trap(store: *mut RawStore, message: &str) -> *mut RawTrap {
 mod tests {
     use std::ffi::OsString;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
 
     #[cfg(unix)]
     use super::prepare_private_directory;
-    use super::{
-        embedded_library_directories_from, fallback_library_directory_in, write_embedded_library,
-    };
+    #[cfg(unix)]
+    use super::write_embedded_library;
+    use super::{embedded_library_directories_from, fallback_library_directory_in};
 
+    #[cfg(unix)]
     struct TestDirectory(PathBuf);
 
+    #[cfg(unix)]
     impl TestDirectory {
         fn new(label: &str) -> Self {
             use std::sync::atomic::{AtomicU32, Ordering};
@@ -934,6 +938,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TestDirectory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
