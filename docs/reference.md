@@ -91,8 +91,15 @@ is packed only when it is below the project root and not `node_modules`; a packa
 when `path.dirname(require.resolve("<package>"))` is assigned to an object property, because
 Node-RED scans its `@node-red/nodes` package tree that way. Other project package roots and
 arbitrary directories still need `--include`. `path.join`, `path.resolve`, string concatenation, and
-single-assignment bindings of them are evaluated. A `require` of one constant path built that way
-packs the named file. A computed `require`/`import` whose loaded binding has a
+single-assignment bindings of them are evaluated. A literal
+`new URL('./asset', import.meta.url)` is packed as data when it is held in a stable plain binding or
+an object property, even if a later runtime key selects which property is used; the `URL`
+constructor and `import.meta.url` must be unmodified. TypeScript-compiled
+`(0, path_1.join)(...)` and `(0, path_1.resolve)(...)` call forms are evaluated like direct path
+calls, including `const path_1 = require('path')` aliases. A `require` of one constant path built
+that way packs the named file. A chained `createRequire(import.meta.url).resolve('pkg/subpath')`
+follows the literal target like `require.resolve`, with the same `import.meta.url` stability
+requirement. A computed `require`/`import` whose loaded binding has a
 `path.join`/`path.resolve` call with a literal `__dirname` directory and one final computed
 segment, whose argument is a concatenation such as `'./plugins/' + name`, or whose argument is a
 template literal naming ``./commands/${command}.js``, makes that directory's matching files module

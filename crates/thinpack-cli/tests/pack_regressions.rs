@@ -2106,11 +2106,18 @@ import fs, { readFileSync as read } from 'node:fs';
 fs.readFileSync(new URL('./direct.json', import.meta.url), 'utf8');
 const aliased = new URL('./aliased.json', import.meta.url);
 read(aliased, 'utf8');
+const stored = {
+  direct: new URL('./stored.json', import.meta.url),
+};
+const plain = new URL('./plain.json', import.meta.url);
+console.log(stored.direct, plain);
 ",
         )
         .expect("write entry reading module URL assets");
         fs::write(cases.join("direct.json"), "{\"direct\":true}\n").expect("write direct asset");
         fs::write(cases.join("aliased.json"), "{\"aliased\":true}\n").expect("write aliased asset");
+        fs::write(cases.join("stored.json"), "{\"stored\":true}\n").expect("write stored asset");
+        fs::write(cases.join("plain.json"), "{\"plain\":true}\n").expect("write plain asset");
 
         fake_link_kit(
             &directory.path().join("link-kit"),
@@ -2138,7 +2145,95 @@ read(aliased, 'utf8');
             .iter()
             .map(|file| file.path.as_str())
             .collect::<Vec<_>>();
-        for expected in ["/app/cases/direct.json", "/app/cases/aliased.json"] {
+        for expected in [
+            "/app/cases/direct.json",
+            "/app/cases/aliased.json",
+            "/app/cases/stored.json",
+            "/app/cases/plain.json",
+        ] {
+            assert!(files.contains(&expected), "{expected} missing: {files:?}");
+        }
+    }
+
+    #[test]
+    fn chained_create_require_resolve_and_typescript_comma_paths_are_packed() {
+        let directory = TempDir::new("chained-resolve-ts-paths");
+        fs::write(
+            directory.path().join("package.json"),
+            r#"{ "name": "chained-resolve-ts-paths", "type": "module" }"#,
+        )
+        .expect("write package manifest");
+        let entry = directory.path().join("main.mjs");
+        fs::write(
+            &entry,
+            r"
+import { createRequire } from 'node:module';
+import 'pkg/lib/load.js';
+console.log(createRequire(import.meta.url).resolve('skills/bin/cli.mjs'));
+",
+        )
+        .expect("write entry");
+        fs::create_dir_all(directory.path().join("node_modules/pkg/lib"))
+            .expect("create package lib");
+        fs::write(
+            directory.path().join("node_modules/pkg/package.json"),
+            r#"{ "name": "pkg", "type": "commonjs" }"#,
+        )
+        .expect("write pkg manifest");
+        fs::write(
+            directory.path().join("node_modules/pkg/lib/load.js"),
+            r#""use strict";
+const fs_1 = __importDefault(require("fs"));
+const path_1 = require("path");
+function __importDefault(mod) { return mod && mod.__esModule ? mod : { default: mod }; }
+const FN = 'data.json';
+console.log(fs_1.default.readFileSync((0, path_1.join)(__dirname, '..', FN), 'utf8').trim());
+"#,
+        )
+        .expect("write TypeScript-compiled loader");
+        fs::write(directory.path().join("node_modules/pkg/data.json"), "{}\n")
+            .expect("write joined asset");
+        fs::create_dir_all(directory.path().join("node_modules/skills/bin"))
+            .expect("create skills bin");
+        fs::write(
+            directory.path().join("node_modules/skills/package.json"),
+            r#"{ "name": "skills" }"#,
+        )
+        .expect("write skills manifest");
+        fs::write(
+            directory.path().join("node_modules/skills/bin/cli.mjs"),
+            "export const cli = 1;\n",
+        )
+        .expect("write resolved cli target");
+        fake_link_kit(
+            &directory.path().join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            directory.path(),
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let files = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>();
+        for expected in [
+            "/app/node_modules/pkg/data.json",
+            "/app/node_modules/skills/bin/cli.mjs",
+        ] {
             assert!(files.contains(&expected), "{expected} missing: {files:?}");
         }
     }

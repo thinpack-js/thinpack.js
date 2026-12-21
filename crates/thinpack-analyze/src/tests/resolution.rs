@@ -1253,6 +1253,110 @@ fn follows_only_a_proven_direct_create_require_of_the_importer() {
 }
 
 #[test]
+fn follows_a_chained_create_require_resolve() {
+    for source in [
+        "import { createRequire } from 'module';\nconsole.log(createRequire(import.meta.url).resolve('skills/bin/cli.mjs'));\n",
+        "import { createRequire as cr } from 'node:module';\nconsole.log(cr(import.meta.url).resolve('skills/bin/cli.mjs'));\n",
+        "import { createRequire } from 'module';\nconst req = createRequire(import.meta.url);\nconsole.log(req.resolve('skills/bin/cli.mjs'));\n",
+    ] {
+        let fs = MemoryFs::new(&[
+            ("/app/main.mjs", source),
+            (
+                "/app/node_modules/skills/package.json",
+                r#"{"name":"skills"}"#,
+            ),
+            (
+                "/app/node_modules/skills/bin/cli.mjs",
+                "export const cli = 1;\n",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        let target = PathBuf::from("/app/node_modules/skills/bin/cli.mjs");
+        assert!(analysis.files.contains(&target), "{source}: {analysis:?}");
+        assert!(
+            analysis.warnings.is_empty(),
+            "{source}: {:?}",
+            analysis.warnings
+        );
+    }
+}
+
+#[test]
+fn only_a_proven_chained_create_require_resolve_of_the_importer_is_followed() {
+    let fixture = |source: &str| {
+        MemoryFs::new(&[
+            ("/app/main.mjs", source),
+            (
+                "/app/helper.js",
+                "module.exports.createRequire = () => () => {};\n",
+            ),
+            ("/app/other.js", ""),
+            (
+                "/app/node_modules/skills/package.json",
+                r#"{"name":"skills"}"#,
+            ),
+            (
+                "/app/node_modules/skills/bin/cli.mjs",
+                "export const cli = 1;\n",
+            ),
+        ])
+    };
+    for source in [
+        "function createRequire(name) { return require; }\ncreateRequire(import.meta.url).resolve('skills/bin/cli.mjs');\n",
+        "import { createRequire } from './helper.js';\ncreateRequire(import.meta.url).resolve('skills/bin/cli.mjs');\n",
+        "import { createRequire } from 'node:module';\ncreateRequire('/app/other.js').resolve('skills/bin/cli.mjs');\n",
+        "import { createRequire } from 'node:module';\ncreateRequire(import.meta['url']).resolve('skills/bin/cli.mjs');\n",
+    ] {
+        let analysis = analyze(Path::new("/app/main.mjs"), &fixture(source)).unwrap();
+        assert!(
+            !analysis
+                .files
+                .contains(&PathBuf::from("/app/node_modules/skills/bin/cli.mjs")),
+            "{source}: {analysis:?}"
+        );
+    }
+
+    let changed = analyze(
+        Path::new("/app/main.mjs"),
+        &fixture("import { createRequire } from 'node:module';\nimport.meta.url = '/app/other.js';\ncreateRequire(import.meta.url).resolve('skills/bin/cli.mjs');\n"),
+    )
+    .unwrap();
+    assert!(
+        !changed
+            .files
+            .contains(&PathBuf::from("/app/node_modules/skills/bin/cli.mjs"))
+            && changed.warnings.iter().any(|warning| warning.strict
+                && warning.message.contains("changed URL")
+                && warning
+                    .message
+                    .contains("createRequire(import.meta.url).resolve")),
+        "{changed:?}"
+    );
+
+    let dynamic = analyze(
+        Path::new("/app/main.mjs"),
+        &fixture("import { createRequire } from 'node:module';\ncreateRequire(import.meta.url).resolve(process.argv[2]);\n"),
+    )
+    .unwrap();
+    let strict_warnings = dynamic
+        .warnings
+        .iter()
+        .filter(|warning| warning.strict)
+        .collect::<Vec<_>>();
+    let [warning] = strict_warnings.as_slice() else {
+        panic!("expected one strict warning, got {:?}", dynamic.warnings);
+    };
+    assert!(
+        warning
+            .message
+            .contains("`createRequire(import.meta.url).resolve(...)`")
+            && warning.message.contains("--include"),
+        "{}",
+        warning.message
+    );
+}
+
+#[test]
 fn a_changed_importer_url_is_not_followed() {
     // A write or an escape makes every `import.meta.url` read unproven.
     for source in [

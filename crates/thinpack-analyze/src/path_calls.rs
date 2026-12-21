@@ -21,7 +21,7 @@ use thinpack_resolve::{Conditions, Resolver, normalize};
 
 use crate::path_util::{self, PathValue};
 use crate::require;
-use crate::static_path::PathContext;
+use crate::static_path::{self, PathContext};
 
 /// A value the path-helper evaluator can prove.
 #[derive(Clone, Debug)]
@@ -407,19 +407,21 @@ impl<'a> Evaluator<'a, '_> {
     }
 
     fn call(&mut self, call: &CallExpression<'a>) -> Value {
-        if let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() {
-            if member.property.name == "includes" {
+        let callee = static_path::call_callee(&call.callee);
+        let name = match callee {
+            Expression::Identifier(identifier) => identifier.name.as_str(),
+            Expression::StaticMemberExpression(member) if member.property.name == "includes" => {
                 return self.includes_call(member, call);
             }
-            return Value::Unknown;
-        }
-        let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
-            return Value::Unknown;
+            Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+            _ => return Value::Unknown,
         };
-        let name = identifier.name.as_str();
         if let Some(value) = self.builtin_call(name, call) {
             return value;
         }
+        let Expression::Identifier(identifier) = callee else {
+            return Value::Unknown;
+        };
         self.local_call(identifier, call)
     }
 
