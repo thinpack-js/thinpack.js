@@ -114,8 +114,9 @@ python3 tests/benchmarks/run.py \
 ```
 
 The generated `results.json` keeps every sample, runtime hash, and environment field;
-`results.md` is the table above. The rendered comparison graphic is
-[`docs/assets/benchmark-v0.5.svg`](assets/benchmark-v0.5.svg).
+`results.md` is the table above. The rendered comparison graphic with the current size
+baseline and this runtime suite is
+[`docs/assets/benchmark-v0.8.0.svg`](assets/benchmark-v0.8.0.svg).
 
 ## Analyzer fast-path and cold pack measurements
 

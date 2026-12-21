@@ -8,9 +8,15 @@ const { spawn, spawnSync } = require('node:child_process');
 process.env.THINPACK_CHILD_ENV_TEST = 'parent';
 const script = 'process.stdout.write(JSON.stringify(process.env))';
 
+const parseEnvText = (text) => {
+  const env = JSON.parse(text);
+  // macOS may add this platform text-encoding variable to any child process.
+  if (process.platform === 'darwin') delete env.__CF_USER_TEXT_ENCODING;
+  return env;
+};
 const parseEnv = (result) => {
   assert.equal(result.status, 0, result.stderr?.toString());
-  return JSON.parse(result.stdout);
+  return parseEnvText(result.stdout);
 };
 
 const inherited = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' });
@@ -43,21 +49,21 @@ const collect = (child) => new Promise((resolve, reject) => {
     stdio: ['ignore', 'pipe', 'pipe'],
   }));
   assert.equal(inheritedChild.code, 0, inheritedChild.stderr);
-  assert.equal(JSON.parse(inheritedChild.stdout).THINPACK_CHILD_ENV_TEST, 'parent');
+  assert.equal(parseEnvText(inheritedChild.stdout).THINPACK_CHILD_ENV_TEST, 'parent');
 
   const clearedChild = await collect(spawn(process.execPath, ['-e', script], {
     env: {},
     stdio: ['ignore', 'pipe', 'pipe'],
   }));
   assert.equal(clearedChild.code, 0, clearedChild.stderr);
-  assert.deepEqual(JSON.parse(clearedChild.stdout), {});
+  assert.deepEqual(parseEnvText(clearedChild.stdout), {});
 
   const undefinedChild = await collect(spawn(process.execPath, ['-e', script], {
     env: { THINPACK_CHILD_ENV_TEST: undefined },
     stdio: ['ignore', 'pipe', 'pipe'],
   }));
   assert.equal(undefinedChild.code, 0, undefinedChild.stderr);
-  assert.deepEqual(JSON.parse(undefinedChild.stdout), {});
+  assert.deepEqual(parseEnvText(undefinedChild.stdout), {});
 })().catch((error) => {
   console.error(error);
   process.exit(1);

@@ -81,7 +81,7 @@ cross-compilation from a single host (Bun `--compile` or `@yao-pkg/pkg`).
 
 <p align="center">
   <a href="https://thinpack.dev/benchmarks">
-    <img src="docs/assets/benchmark-v0.5.svg" alt="Thinpack.js v0.5 vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
+    <img src="docs/assets/benchmark-v0.8.0.svg" alt="Thinpack.js v0.8.0 vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
   </a>
 </p>
 

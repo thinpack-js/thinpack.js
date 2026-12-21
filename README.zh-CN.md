@@ -74,7 +74,7 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 
 <p align="center">
   <a href="https://thinpack.dev/zh">
-    <img src="docs/assets/benchmark-v0.5.svg" alt="Thinpack.js v0.5 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
+    <img src="docs/assets/benchmark-v0.8.0.svg" alt="Thinpack.js v0.8.0 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
   </a>
 </p>
 
