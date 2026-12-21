@@ -68,6 +68,7 @@ usage are documented in the [runtime reference](reference.md).
   `PluralRules`, `RelativeTimeFormat`, `Locale`, `DurationFormat`, `Segmenter`)
   are deterministic English approximations with Node's call/`new` rules and
   basic APIs rather than data-backed ICU output.
+
 ## Globals
 
 - `EventSource` is not implemented. It is hidden by default, matching Node's
