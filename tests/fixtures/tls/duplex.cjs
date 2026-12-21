@@ -427,11 +427,52 @@ const runThinpackLifetime = async (files) => {
   const duplexEcho = once(duplexClient, 'data');
   duplexClient.write('duplex-echo');
   assert.equal(String((await duplexEcho)[0]), 'duplex-echo');
+  const duplexServerClosed = once(duplexServer, 'close');
   const duplexClosed = once(duplexClient, 'close');
   duplexClient.end();
   await duplexClosed;
-  duplexServer.destroy();
+  await duplexServerClosed;
   assert.deepEqual(duplexServerErrors, []);
+
+  phase('lifetime: buffered close_notify');
+  const [bufferedServerTransport, bufferedClientTransport] = duplexPair();
+  const bufferedServer = new tls.TLSSocket(bufferedServerTransport, {
+    isServer: true,
+    secureContext: tls.createSecureContext({
+      key: files.key,
+      cert: files.cert,
+    }),
+  });
+  const bufferedErrors = [];
+  bufferedServer.on('error', (error) => bufferedErrors.push(error));
+  const bufferedServerSecure = once(bufferedServer, 'secure');
+  bufferedServer.on('data', (chunk) => bufferedServer.write(chunk));
+  bufferedServer.on('end', () => bufferedServer.end());
+  const bufferedClient = tls.connect({
+    socket: bufferedClientTransport,
+    ca: files.ca,
+    servername: 'localhost',
+  });
+  bufferedClient.on('error', (error) => bufferedErrors.push(error));
+  bufferedServer._start();
+  await once(bufferedClient, 'secureConnect');
+  await bufferedServerSecure;
+  const bufferedEcho = once(bufferedClient, 'data');
+  bufferedClient.write('buffered-close');
+  assert.equal(String((await bufferedEcho)[0]), 'buffered-close');
+  // Pause the transport's readable side while the raw pair closes so the
+  // peer's close_notify and EOF queue in the wrapper. They must still be
+  // delivered before the transport reports close.
+  const bufferedTransport = bufferedClient._handle._parentWrap;
+  const bufferedClosed = once(bufferedClient, 'close');
+  const bufferedServerClosed = once(bufferedServer, 'close');
+  bufferedTransport.pause();
+  bufferedClient.end();
+  await once(bufferedClientTransport, 'close');
+  bufferedTransport.resume();
+  await bufferedClosed;
+  await bufferedServerClosed;
+  assert.deepEqual(bufferedErrors, []);
 };
 
 const main = async (root = process.argv[2] ?? '/app') => {

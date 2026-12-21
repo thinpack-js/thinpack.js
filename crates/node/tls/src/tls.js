@@ -66,7 +66,21 @@
         this.push(null);
       });
       stream.once("close", () => {
-        if (!this.destroyed) this.destroy();
+        if (this.destroyed) return;
+        if (!this.#ended) {
+          this.destroy();
+          return;
+        }
+        // A clean `end` queued EOF on our readable side. Let buffered bytes
+        // and that EOF reach the consumer before closing, or a TLS peer's
+        // close_notify would be discarded and misread as an unclean EOF.
+        if (this.readableEnded) {
+          this.destroy();
+        } else {
+          this.once("end", () => {
+            if (!this.destroyed) this.destroy();
+          });
+        }
       });
       stream.on("error", (error) => {
         if (!this.destroyed) this.destroy(error);
