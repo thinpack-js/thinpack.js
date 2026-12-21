@@ -14,6 +14,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_port_send(),
     op_port_take(),
     op_port_wait(),
+    op_port_finish(),
     op_port_close(),
 ];
 
@@ -119,6 +120,11 @@ fn op_port_take(port: u32) -> Vec<u8> {
 #[buffer]
 async fn op_port_wait(port: u32) -> Vec<u8> {
     worker::wait(port).await.unwrap_or_default()
+}
+
+#[op2(fast)]
+fn op_port_finish(port: u32) {
+    worker::finish(port);
 }
 
 #[op2(fast)]

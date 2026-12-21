@@ -99,6 +99,7 @@
           // Node still fires `close` on this end.
           if (!this.#closed) {
             this.#closed = true;
+            ops.op_port_close(this.#port);
             this.emit("close");
           }
           break;
@@ -112,6 +113,18 @@
       this.#closed = true;
       ops.op_port_close(this.#port);
       this.emit("close");
+    }
+
+    _finishAfterDrain() {
+      if (this.#closed) return Promise.resolve();
+      if (!this.#started) {
+        this.close();
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        this.once("close", resolve);
+        ops.op_port_finish(this.#port);
+      });
     }
 
     ref() {
@@ -227,8 +240,9 @@
       const promise = ops.op_worker_exit(this.#id);
       this.#waiting = promise;
       if (this.#unrefed) core.unrefOpPromise(promise);
-      return promise.then(({ code, error: failure }) => {
+      return promise.then(async ({ code, error: failure }) => {
         this.#waiting = null;
+        await this.#port._finishAfterDrain();
         this.#port.close();
         if (failure !== null) {
           const error = new Error(failure.message);
