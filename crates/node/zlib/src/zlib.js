@@ -6,10 +6,6 @@
 
   const { ops } = globalThis.__thinpack.core;
   const wrap = (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  // minizlib temporarily replaces Buffer.concat while it calls `_processChunk`
-  // on Node's sync zlib handle, so keep a private reference for that path.
-  const concatBuffers = Buffer.concat;
-
   const levelOf = (options) => {
     if (typeof options === "number") return options;
     return options?.level ?? constants.Z_DEFAULT_COMPRESSION;
@@ -49,62 +45,220 @@
     promise.then((output) => callback(null, wrap(output)), (error) => callback(opError(error)));
   };
 
+  const kFlushFlag = Symbol("kFlushFlag");
+
+  const closedError = () => {
+    const error = new Error("Cannot write to a closed zlib stream");
+    error.code = "ERR_ZLIB_BINDING_CLOSED";
+    return error;
+  };
+
+  // Adapted from Node.js lib/zlib.js `ZlibBase` (`_transform`, `_flush`, `flush`, `kFlushFlag`,
+  // `_processChunk`) and `processCallback` backpressure handling, using native streaming state.
   class ZlibTransform extends Transform {
     #format;
     #parameters;
-    #chunks;
+    #chunkSize;
+    #flushFlag;
+    #defaultFullFlushFlag;
+    #streamId = null;
+    #closed = false;
+    #pendingOutput = [];
+    #pendingOffset = 0;
+    #pendingCallback = null;
 
     constructor(format, options) {
       super();
       this.#format = format;
       this.#parameters = parameters(format, options);
-      this.#chunks = [];
+      const chunkSize = options?.chunkSize ?? 16 * 1024;
+      this.#chunkSize = Number.isInteger(chunkSize) && chunkSize > 0 ? chunkSize : 16 * 1024;
+      this.#flushFlag = options?.flush ?? 0;
+      if (format === "brotli" || format === "unbrotli") {
+        this.#defaultFullFlushFlag = constants.BROTLI_OPERATION_FLUSH ?? 1;
+      } else if (format === "zstd" || format === "unzstd") {
+        this.#defaultFullFlushFlag = constants.ZSTD_e_flush ?? 1;
+      } else {
+        this.#defaultFullFlushFlag = constants.Z_FULL_FLUSH;
+      }
       // Node's zlib streams carry an internal sync handle; minizlib (used by
       // minipass-fetch and tar) calls `_processChunk` and expects a
-      // closeable `_handle` object. Buffer pieces are decoded synchronously
-      // at the final flush.
+      // closeable `_handle` object.
       this._handle = { close() {} };
     }
 
-    _transform(chunk, encoding, callback) {
-      this.#chunks.push(Buffer.from(chunk));
-      callback();
+    #ensureStream() {
+      if (this.#closed) throw closedError();
+      if (this.#streamId === null) {
+        try {
+          this.#streamId = ops.op_zlib_stream_create(this.#format, ...this.#parameters);
+        } catch (error) {
+          throw opError(error);
+        }
+      }
+      return this.#streamId;
+    }
+
+    #enqueueOutput(bytes, callback) {
+      const buffer = wrap(bytes);
+      if (buffer.length > 0) {
+        for (let offset = 0; offset < buffer.length; offset += this.#chunkSize) {
+          this.#pendingOutput.push(
+            buffer.subarray(offset, Math.min(offset + this.#chunkSize, buffer.length)),
+          );
+        }
+      }
+      this.#pendingCallback = callback;
+      this.#drainOutput();
+    }
+
+    #drainOutput() {
+      while (this.#pendingOffset < this.#pendingOutput.length) {
+        const chunk = this.#pendingOutput[this.#pendingOffset];
+        this.#pendingOffset += 1;
+        if (!this.push(chunk)) return;
+      }
+      this.#pendingOutput = [];
+      this.#pendingOffset = 0;
+      const callback = this.#pendingCallback;
+      if (callback !== null) {
+        this.#pendingCallback = null;
+        callback();
+      }
+    }
+
+    _read(size) {
+      super._read(size);
+      this.#drainOutput();
+    }
+
+    _transform(chunk, _encoding, callback) {
+      if (this.#closed) {
+        callback(closedError());
+        return;
+      }
+      const flushFlag = typeof chunk[kFlushFlag] === "number"
+        ? chunk[kFlushFlag]
+        : this.#flushFlag;
+      let promise;
+      try {
+        const id = this.#ensureStream();
+        promise = ops.op_zlib_stream_write_async(
+          id,
+          Buffer.from(chunk),
+          flushFlag,
+        );
+      } catch (error) {
+        callback(opError(error));
+        return;
+      }
+      promise.then(
+        (bytes) => {
+          try {
+            this.#enqueueOutput(bytes, () => callback());
+          } catch (error) {
+            callback(error);
+          }
+        },
+        (error) => callback(opError(error)),
+      );
     }
 
     _flush(callback) {
-      const input = Buffer.concat(this.#chunks);
-      this.#chunks.length = 0;
-      complete(ops.op_zlib_transform_async(this.#format, input, ...this.#parameters), callback);
+      let id;
+      try {
+        id = this.#ensureStream();
+      } catch (error) {
+        callback(opError(error));
+        return;
+      }
+      this.#streamId = null;
+      ops.op_zlib_stream_finish_async(id).then(
+        (bytes) => {
+          try {
+            this.#enqueueOutput(bytes, () => callback());
+          } catch (error) {
+            callback(error);
+          }
+        },
+        (error) => callback(opError(error)),
+      );
     }
 
-    _processChunk(chunk, _flushFlag) {
+    _destroy(error, callback) {
+      if (this.#streamId !== null) {
+        ops.op_zlib_stream_destroy(this.#streamId);
+        this.#streamId = null;
+      }
+      this.#pendingOutput = [];
+      this.#pendingOffset = 0;
+      const pending = this.#pendingCallback;
+      this.#pendingCallback = null;
+      this.#closed = true;
+      if (pending !== null) pending(error);
+      callback(error);
+    }
+
+    flush(kind, callback) {
+      if (typeof kind === "function" || (kind === undefined && !callback)) {
+        callback = kind;
+        kind = undefined;
+      }
+      if (kind === undefined) kind = this.#defaultFullFlushFlag;
+      if (this.writableFinished) {
+        if (typeof callback === "function") process.nextTick(callback);
+        return;
+      }
+      if (this.writableEnded) {
+        if (typeof callback === "function") this.once("end", callback);
+        return;
+      }
+      const chunk = Buffer.alloc(0);
+      chunk[kFlushFlag] = kind;
+      this.write(chunk, typeof callback === "function" ? callback : undefined);
+    }
+
+    _processChunk(chunk, flushFlag) {
+      if (this.#closed) throw closedError();
+      const id = this.#ensureStream();
       const data = chunk === undefined
         ? Buffer.alloc(0)
         : Buffer.isBuffer(chunk)
           ? chunk
           : Buffer.from(chunk);
-      if (data.length > 0) {
-        this.#chunks.push(data);
-        return Buffer.alloc(0);
-      }
-      if (this.#chunks.length === 0) return Buffer.alloc(0);
-      const input = concatBuffers(this.#chunks);
-      this.#chunks.length = 0;
+      const finish = flushFlag === constants.Z_FINISH
+        || ((this.#format === "brotli" || this.#format === "unbrotli")
+          && flushFlag === constants.BROTLI_OPERATION_FINISH);
       try {
-        return wrap(ops.op_zlib_transform(this.#format, input, ...this.#parameters));
+        if (finish) {
+          this.#streamId = null;
+          return wrap(ops.op_zlib_stream_finish(id));
+        }
+        const flush = flushFlag !== undefined && flushFlag !== constants.Z_NO_FLUSH ? 1 : 0;
+        return wrap(ops.op_zlib_stream_write(id, data, flush));
       } catch (error) {
         throw opError(error);
       }
     }
 
     close(callback) {
-      this.#chunks.length = 0;
+      if (this.#streamId !== null) {
+        ops.op_zlib_stream_destroy(this.#streamId);
+        this.#streamId = null;
+      }
+      this.#closed = true;
       if (typeof callback === "function") process.nextTick(callback);
       return this;
     }
 
     reset() {
-      this.#chunks.length = 0;
+      if (this.#streamId !== null) {
+        ops.op_zlib_stream_destroy(this.#streamId);
+        this.#streamId = null;
+      }
+      this.#pendingOutput = [];
+      this.#pendingOffset = 0;
+      this.#closed = false;
       return this;
     }
   }

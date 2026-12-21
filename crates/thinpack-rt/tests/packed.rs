@@ -5143,6 +5143,688 @@ console.log('perf hooks histogram ok');
         capabilities: &["assert", "perf_hooks"],
         error: None,
     },
+    PackedTest {
+        name: "packed::crypto-cipher-streaming",
+        directory: "crypto-cipher-streaming",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { Readable, Writable, pipeline } = require('node:stream');
+const { promisify } = require('node:util');
+const pipelineAsync = promisify(pipeline);
+
+function collect(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+(async () => {
+  const key = Buffer.alloc(16, 0x11);
+  const iv = Buffer.alloc(16, 0x22);
+  const plaintext = Buffer.from(
+    Array.from({ length: 101 }, (_, index) => (index * 31) & 0xff),
+  );
+
+  // CBC encryption flushes complete blocks from update() and pads in final().
+  const oneShot = crypto.createCipheriv('aes-128-cbc', key, iv);
+  const expected = Buffer.concat([oneShot.update(plaintext), oneShot.final()]);
+  const cipher = crypto.createCipheriv('aes-128-cbc', key, iv);
+  assert.equal(cipher.update(plaintext.subarray(0, 5)).length, 0);
+  const second = cipher.update(plaintext.subarray(5, 25));
+  assert.equal(second.length, 16);
+  assert.equal(cipher.update(Buffer.alloc(0)).length, 0);
+  const remainder = Buffer.concat([
+    second,
+    cipher.update(plaintext.subarray(25)),
+    cipher.final(),
+  ]);
+  assert.ok(remainder.equals(expected));
+
+  // CBC decryption holds the last complete block for unpadding.
+  const short = Buffer.alloc(22, 7);
+  const shortCipher = crypto.createCipheriv('aes-128-cbc', key, iv);
+  const shortCiphertext = Buffer.concat([shortCipher.update(short), shortCipher.final()]);
+  assert.equal(shortCiphertext.length, 32);
+  const decipher = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  assert.equal(decipher.update(shortCiphertext.subarray(0, 16)).length, 0);
+  const decryptedFirst = decipher.update(shortCiphertext.subarray(16));
+  assert.equal(decryptedFirst.length, 16);
+  const decryptedLast = decipher.final();
+  assert.equal(decryptedLast.length, 6);
+  assert.ok(Buffer.concat([decryptedFirst, decryptedLast]).equals(short));
+
+  // Disabled padding emits aligned blocks immediately and rejects leftovers.
+  const aligned = Buffer.alloc(32, 9);
+  const noPadEnc = crypto.createCipheriv('aes-128-cbc', key, iv);
+  noPadEnc.setAutoPadding(false);
+  const alignedFirst = noPadEnc.update(aligned.subarray(0, 17));
+  assert.equal(alignedFirst.length, 16);
+  const alignedRest = Buffer.concat([
+    alignedFirst,
+    noPadEnc.update(aligned.subarray(17)),
+    noPadEnc.final(),
+  ]);
+  assert.equal(alignedRest.length, 32);
+  const noPadDec = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  noPadDec.setAutoPadding(false);
+  const noPadPlain = Buffer.concat([
+    noPadDec.update(alignedRest.subarray(0, 16)),
+    noPadDec.update(alignedRest.subarray(16)),
+    noPadDec.final(),
+  ]);
+  assert.ok(noPadPlain.equals(aligned));
+  const badNoPad = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  badNoPad.setAutoPadding(false);
+  badNoPad.update(alignedRest.subarray(0, 31));
+  assert.throws(() => badNoPad.final(), { code: 'ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH' });
+
+  // CTR is a stream cipher and emits output for every update().
+  const ctr = crypto.createCipheriv('aes-128-ctr', key, iv);
+  assert.equal(ctr.update(plaintext.subarray(0, 5)).length, 5);
+  assert.equal(ctr.update(plaintext.subarray(5, 25)).length, 20);
+  const ctrCiphertext = Buffer.concat([
+    ctr.update(plaintext.subarray(25)),
+    ctr.final(),
+  ]);
+  const ctrFull = crypto.createCipheriv('aes-128-ctr', key, iv);
+  const ctrExpected = Buffer.concat([ctrFull.update(plaintext), ctrFull.final()]);
+  assert.equal(ctrCiphertext.length, 101 - 25);
+  assert.equal(ctrExpected.length, 101);
+
+  // GCM streams ciphertext per update and authenticates at final().
+  const gcmKey = Buffer.alloc(16, 0x33);
+  const gcmIv = Buffer.alloc(12, 0x44);
+  const gcm = crypto.createCipheriv('aes-128-gcm', gcmKey, gcmIv);
+  gcm.setAAD(Buffer.from('header'));
+  const gcmPart1 = gcm.update(plaintext.subarray(0, 37));
+  const gcmPart2 = gcm.update(plaintext.subarray(37));
+  assert.equal(gcmPart1.length, 37);
+  assert.equal(gcmPart2.length, plaintext.length - 37);
+  assert.equal(gcm.final().length, 0);
+  const tag = gcm.getAuthTag();
+  assert.equal(tag.length, 16);
+  const gcmOne = crypto.createCipheriv('aes-128-gcm', gcmKey, gcmIv);
+  gcmOne.setAAD(Buffer.from('header'));
+  const gcmExpected = Buffer.concat([gcmOne.update(plaintext), gcmOne.final()]);
+  assert.ok(gcmExpected.equals(Buffer.concat([gcmPart1, gcmPart2])));
+  assert.ok(gcmOne.getAuthTag().equals(tag));
+
+  const gcmDec = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+  gcmDec.setAAD(Buffer.from('header'));
+  const gcmDecPart = gcmDec.update(Buffer.concat([gcmPart1, gcmPart2]));
+  assert.ok(gcmDecPart.equals(plaintext));
+  gcmDec.setAuthTag(tag);
+  assert.equal(gcmDec.final().length, 0);
+
+  const gcmDec2 = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+  gcmDec2.setAAD(Buffer.from('header'));
+  gcmDec2.setAuthTag(tag);
+  const gcmDecOut = Buffer.concat([
+    gcmDec2.update(gcmPart1),
+    gcmDec2.update(gcmPart2),
+  ]);
+  assert.ok(gcmDecOut.equals(plaintext));
+  assert.equal(gcmDec2.final().length, 0);
+
+  const tamperedTag = Buffer.from(tag);
+  tamperedTag[0] ^= 1;
+  const badGcm = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+  badGcm.setAAD(Buffer.from('header'));
+  badGcm.update(Buffer.concat([gcmPart1, gcmPart2]));
+  badGcm.setAuthTag(tamperedTag);
+  assert.throws(() => badGcm.final(), { code: 'ERR_CRYPTO_INVALID_AUTH_TAG' });
+
+  const missingTag = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+  missingTag.setAAD(Buffer.from('header'));
+  missingTag.update(Buffer.concat([gcmPart1, gcmPart2]));
+  assert.throws(() => missingTag.final(), { code: 'ERR_CRYPTO_INVALID_AUTH_TAG' });
+
+  // State errors and padding failures.
+  let finalized = crypto.createCipheriv('aes-128-cbc', key, iv);
+  finalized.update(Buffer.alloc(16));
+  finalized.final();
+  assert.throws(() => finalized.update(Buffer.alloc(1)), /Trying to add data in unsupported state/);
+  assert.throws(() => finalized.final(), { code: 'ERR_CRYPTO_INVALID_STATE' });
+  assert.throws(() => finalized.getAuthTag(), { code: 'ERR_CRYPTO_INVALID_STATE' });
+
+  const wrongPadding = Buffer.from(shortCiphertext);
+  wrongPadding[wrongPadding.length - 1] ^= 1;
+  const badPadding = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  badPadding.update(wrongPadding);
+  assert.throws(() => badPadding.final());
+
+  // Transform streams encrypt/decrypt incrementally with empty writes.
+  const streamPlain = Buffer.alloc(128 * 1024);
+  for (let index = 0; index < streamPlain.length; index += 1) streamPlain[index] = index & 0xff;
+  const encryptStream = crypto.createCipheriv('aes-256-ctr', Buffer.alloc(32, 5), iv);
+  const encryptOutput = collect(encryptStream);
+  encryptStream.write(streamPlain.subarray(0, 32 * 1024));
+  await tick();
+  assert.ok(encryptStream.readableLength > 0 || encryptStream.readableFlowing);
+  encryptStream.write(Buffer.alloc(0));
+  for (let offset = 32 * 1024; offset < streamPlain.length; offset += 4096) {
+    encryptStream.write(streamPlain.subarray(offset, offset + 4096));
+  }
+  encryptStream.end();
+  const encrypted = await encryptOutput;
+  assert.equal(encrypted.length, streamPlain.length);
+
+  const decryptStream = crypto.createDecipheriv('aes-256-ctr', Buffer.alloc(32, 5), iv);
+  const decryptOutput = collect(decryptStream);
+  decryptStream.write(encrypted.subarray(0, 1000));
+  await tick();
+  decryptStream.write(Buffer.alloc(0));
+  for (let offset = 1000; offset < encrypted.length; offset += 2048) {
+    decryptStream.write(encrypted.subarray(offset, offset + 2048));
+  }
+  decryptStream.end();
+  const decrypted = await decryptOutput;
+  assert.ok(decrypted.equals(streamPlain));
+
+  // Empty plaintext through CBC encrypts and decrypts as one padding block.
+  const emptyEnc = crypto.createCipheriv('aes-128-cbc', key, iv);
+  const emptyEncOut = collect(emptyEnc);
+  emptyEnc.write(Buffer.alloc(0));
+  emptyEnc.end();
+  const paddingBlock = await emptyEncOut;
+  assert.equal(paddingBlock.length, 16);
+  const emptyDec = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  const emptyDecOut = collect(emptyDec);
+  emptyDec.end(paddingBlock);
+  assert.equal((await emptyDecOut).length, 0);
+
+  // Large gzip-style streaming pipeline over cipher streams preserves data.
+  const large = Buffer.alloc(512 * 1024);
+  for (let index = 0; index < large.length; index += 1) large[index] = (index * 17) & 0xff;
+  const chunks = [];
+  for (let offset = 0; offset < large.length; offset += 8192) {
+    chunks.push(large.subarray(offset, offset + 8192));
+  }
+  const encryptedLarge = await new Promise((resolve, reject) => {
+    const out = [];
+    const source = Readable.from(chunks);
+    const c = crypto.createCipheriv('aes-256-gcm', Buffer.alloc(32, 9), gcmIv);
+    c.on('data', (chunk) => out.push(Buffer.from(chunk)));
+    c.on('error', reject);
+    c.on('end', () => resolve({ body: Buffer.concat(out), tag: c.getAuthTag() }));
+    source.pipe(c);
+  });
+  assert.equal(encryptedLarge.body.length, large.length);
+  const decryptedLarge = await new Promise((resolve, reject) => {
+    const out = [];
+    const d = crypto.createDecipheriv('aes-256-gcm', Buffer.alloc(32, 9), gcmIv);
+    d.setAuthTag(encryptedLarge.tag);
+    d.on('data', (chunk) => out.push(Buffer.from(chunk)));
+    d.on('error', reject);
+    d.on('end', () => resolve(Buffer.concat(out)));
+    Readable.from([
+      encryptedLarge.body.subarray(0, 10000),
+      encryptedLarge.body.subarray(10000),
+    ]).pipe(d);
+  });
+  assert.ok(decryptedLarge.equals(large));
+
+  // Stream final errors are surfaced on the error event.
+  const authError = await new Promise((resolve) => {
+    const d = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+    d.setAAD(Buffer.from('header'));
+    d.on('error', (error) => resolve(error));
+    d.end(Buffer.concat([gcmPart1, gcmPart2]));
+  });
+  assert.equal(authError.code, 'ERR_CRYPTO_INVALID_AUTH_TAG');
+
+  console.log('crypto cipher streaming ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "crypto", "stream", "util"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::crypto-format-support",
+        directory: "crypto-format-support",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+
+const PSS_PRIVATE_PEM = `-----BEGIN PRIVATE KEY-----
+MIICpgIBADA8BgkqhkiG9w0BAQowL6APMA0GCWCGSAFlAwQCAgUAoRwwGgYJKoZI
+hvcNAQEIMA0GCWCGSAFlAwQCAgUABIICYTCCAl0CAQACgYEAzfIKAVjsji8/qQ4i
+Rgce99sgFK4b3aGQUiCBVVr6HPqmqJndl2zSqlRc4fgqEGPNmFe2mt2/hwcl7iOs
+ahGyZ4kRnDRKzBO2rE3OvbJLrBPJCr6Y3+NMAvkYBIhaTZ2ZvtmK0UGvB3mVMdom
+7G73sLcsd3WhbsugAkWHGKm/RfMCAwEAAQKBgDpJ+CT7ezCfFOCPXIn/d/dk8MaJ
+pN9s3AEyrAhxkHrlQohTzFEQfuuwpv1aFOXAqa8lnExm2M+p6UVmmWUIDzsWoAxb
+7/vPp8WyspjBgnv+p7Q/U2TdRsuWrmaQL1icHhiQOkj8tz6ZTEROJ+5FKtW+aoLC
+Ka/uMsT0pTaLleOBAkEA6x37g8cpb/7FJqSUG0AJSQVn3h/oUfOANcaOgnBJeAXv
+QokYRPa+Qn9fM4WPHw0nbsXlFQqcAJFfHq6eXqIQwQJBAOA8wsrs1QhyJXkc1oTE
+7MroCBTMUv3z5rueA2xHjOItDQriZ49CObj/osg/O0NXfBzoyNPvIvPfKKVVAQnC
+T7MCQAacoj0Tdbvbi0nJ6QxXIau3BjO96/eaBGn+unU6mSZR7GePmWofEjymflPh
+lqPF5+z6jbWoxbhSXj1rpbJ9lkECQQCbVnw6x0Xsy+ZZuDiDUUgYaBTxE3qKomO8
+pQIKCKb4J+1ZFO5Yt6/1EGJcBjGvvPMls70r1AWKm5U0s2Y8tHcxAkEAn8OmBZ76
+JoB9Lyd8N8dYQFmTYpOmsTK/CmjUzoNdkGNm0ztNaYUeo72UIbriJIRsikk8E+UB
+o9BkCJ9Muv2PHw==
+-----END PRIVATE KEY-----
+`;
+const PSS_PUBLIC_PEM = `-----BEGIN PUBLIC KEY-----
+MIHOMDwGCSqGSIb3DQEBCjAvoA8wDQYJYIZIAWUDBAICBQChHDAaBgkqhkiG9w0B
+AQgwDQYJYIZIAWUDBAICBQADgY0AMIGJAoGBAM3yCgFY7I4vP6kOIkYHHvfbIBSu
+G92hkFIggVVa+hz6pqiZ3Zds0qpUXOH4KhBjzZhXtprdv4cHJe4jrGoRsmeJEZw0
+SswTtqxNzr2yS6wTyQq+mN/jTAL5GASIWk2dmb7ZitFBrwd5lTHaJuxu97C3LHd1
+oW7LoAJFhxipv0XzAgMBAAE=
+-----END PUBLIC KEY-----
+`;
+const pssPrivate = crypto.createPrivateKey(PSS_PRIVATE_PEM);
+assert.equal(pssPrivate.asymmetricKeyType, 'rsa-pss');
+assert.deepEqual(pssPrivate.asymmetricKeyDetails, {
+  modulusLength: 1024,
+  publicExponent: 65537n,
+  hashAlgorithm: 'sha384',
+  mgf1HashAlgorithm: 'sha384',
+  saltLength: 20,
+});
+assert.equal(pssPrivate.export({ format: 'pem', type: 'pkcs8' }), PSS_PRIVATE_PEM);
+const pssPublic = crypto.createPublicKey(PSS_PUBLIC_PEM);
+assert.equal(pssPublic.asymmetricKeyType, 'rsa-pss');
+assert.deepEqual(pssPublic.asymmetricKeyDetails, {
+  modulusLength: 1024,
+  publicExponent: 65537n,
+  hashAlgorithm: 'sha384',
+  mgf1HashAlgorithm: 'sha384',
+  saltLength: 20,
+});
+assert.equal(pssPublic.export({ format: 'pem', type: 'spki' }), PSS_PUBLIC_PEM);
+const pssPrivateDer = pssPrivate.export({ format: 'der', type: 'pkcs8' });
+const pssPublicDer = pssPublic.export({ format: 'der', type: 'spki' });
+assert.ok(pssPrivateDer.includes(Buffer.from('06092a864886f70d01010a', 'hex')));
+assert.ok(pssPublicDer.includes(Buffer.from('06092a864886f70d01010a', 'hex')));
+assert.ok(crypto.createPrivateKey({
+  key: pssPrivateDer, format: 'der', type: 'pkcs8',
+}).export({ format: 'der', type: 'pkcs8' }).equals(pssPrivateDer));
+assert.ok(crypto.createPublicKey({
+  key: pssPublicDer, format: 'der', type: 'spki',
+}).export({ format: 'der', type: 'spki' }).equals(pssPublicDer));
+const pssData = Buffer.from('preserve rsa pss parameters');
+const generatedPss = crypto.generateKeyPairSync('rsa-pss', { modulusLength: 2048 });
+assert.deepEqual(generatedPss.privateKey.asymmetricKeyDetails, {
+  modulusLength: 2048,
+  publicExponent: 65537n,
+});
+for (const type of ['pkcs8', 'spki']) {
+  const key = type === 'pkcs8' ? generatedPss.privateKey : generatedPss.publicKey;
+  const der = key.export({ format: 'der', type });
+  assert.ok(der.includes(Buffer.from('06092a864886f70d01010a', 'hex')));
+  const imported = type === 'pkcs8'
+    ? crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' })
+    : crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+  assert.equal(imported.asymmetricKeyType, 'rsa-pss');
+  assert.ok(imported.export({ format: 'der', type }).equals(der));
+}
+const generatedPssSig = crypto.sign('sha256', pssData, generatedPss.privateKey);
+assert.equal(crypto.verify('sha256', pssData, generatedPss.publicKey, generatedPssSig), true);
+
+const ENCRYPTED_RSA_PKCS1 = `-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-256-CBC,836C05783564529CFFA5F957CD1F45AE
+
+O1jip6KhfHYZ6y50mdwTsbQsQ+2ePBAETj/c5LvrhoyOmtI75IQuYBbw5IXLi5rS
+CDagejO70oUIaOxW4OoozldxyO3QnS2m1QEzJB6RWIGY6qEXc8NgN032+DROcn6j
+Uj20pF7Oe/zyT33wMR+yJdVM8PkoPwBrnslCFPLUGJpwakzCQfCW8EgX3J90C2ZN
+xY+i+M3ODyNqRj25XK8Jy5xOUdU0/KWv7661fv+tiB4uNYqVGNjyOjWEEidVL9cn
+5uSUiIF7+DY7tV97LMOI4Wn3R8gHcNLOEm/R1cdnQwNnmhM+vAbzPKUMJJj22Tq0
+FTr/wJvhDNVYVZECSxVw9uPtIVuSqIvn8rIrQfzcbZxVbgS147AdBBIJhA2XEUpM
+T54nAU913JrrzOyl0Nv5rhnbIlahe4yce0rm8/YSVbWICZpEI2Y03nj5GzpKhuJy
+2BoX1++JuytYxFGjKyy4XBOmURbAAT+TJohSM/P9e8apZLLe5D67EKlm/J33tM5f
+rfZP+ziwHUCVM5slSuusDp5eUHrKxAkkFB/jl3ijBWb9xvwuoN/gHGRJHFbkFuWF
+1quI60mSxOiU4oPP2oViGDLlmhiCab5PlNKdNkcamsiw/Y1YIutwqr+qaGiBHtb5
+2tJR3QLEWd+Vh4CfnUzcAYuqWpgK3wliSwcqXFY2E+RwpZlnd7GMvaKXRDgO33LZ
+7AgIPBaqHJCJuGLX3jSI2Z/lTZ92i62066vsN0Yfrm38qdSdEgChYJdAH87z7/9C
+/+CFLgn3V1lUFa2RmkWlnWHb3kR+wNMqgs8CeygcG9o=
+-----END RSA PRIVATE KEY-----
+`;
+const ENCRYPTED_EC_SEC1 = `-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,9914C60D8C9B5ACBB5DFB9FFE0F4D0F4
+
+hjYfDpk5BbZ7I89RTxjPCrzajdZF8ipETcUxPaPAHow1JAHM5ZSITZInfzVjJe2R
+TLTds8rFigh4ltvZuPGNuKnlVhAU/91WLitN2XJEkw8zuOIjzx+0W+Urz5AixDmp
+yNriv/iTBasR4dTW1TGCSCDcLgn2xb+W6vbJqZI6Tc0=
+-----END EC PRIVATE KEY-----
+`;
+const legacyRsa = crypto.createPrivateKey({ key: ENCRYPTED_RSA_PKCS1, format: 'pem', passphrase: 'secret' });
+assert.equal(legacyRsa.asymmetricKeyType, 'rsa');
+assert.equal(legacyRsa.asymmetricKeyDetails.modulusLength, 1024);
+assert.throws(() => crypto.createPrivateKey({
+  key: ENCRYPTED_RSA_PKCS1, format: 'pem', passphrase: 'wrong',
+}));
+const legacyEc = crypto.createPrivateKey({ key: ENCRYPTED_EC_SEC1, format: 'pem', passphrase: 'secret' });
+assert.equal(legacyEc.asymmetricKeyType, 'ec');
+assert.equal(legacyEc.asymmetricKeyDetails.namedCurve, 'prime256v1');
+assert.throws(() => crypto.createPrivateKey({
+  key: ENCRYPTED_EC_SEC1, format: 'pem', passphrase: 'wrong',
+}));
+
+const rsaPair = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
+const rsaPkcs8 = rsaPair.privateKey.export({ format: 'der', type: 'pkcs8' });
+for (const [cipherName, type, key, label] of [
+  ['aes-128-cbc', 'pkcs1', rsaPair.privateKey, 'RSA PRIVATE KEY'],
+  ['aes-192-cbc', 'pkcs1', rsaPair.privateKey, 'RSA PRIVATE KEY'],
+  ['aes-256-cbc', 'pkcs1', rsaPair.privateKey, 'RSA PRIVATE KEY'],
+]) {
+  const pem = key.export({ format: 'pem', type, cipher: cipherName, passphrase: 'pass' });
+  assert.ok(pem.startsWith(`-----BEGIN ${label}-----\n`));
+  assert.ok(pem.includes('Proc-Type: 4,ENCRYPTED'));
+  assert.ok(pem.includes(`DEK-Info: ${cipherName.toUpperCase()},`));
+  const roundTrip = crypto.createPrivateKey({ key: pem, format: 'pem', passphrase: 'pass' });
+  assert.ok(roundTrip.export({ format: 'der', type: 'pkcs8' }).equals(rsaPkcs8));
+  assert.throws(() => crypto.createPrivateKey({ key: pem, format: 'pem', passphrase: 'nope' }));
+}
+assert.throws(() => rsaPair.privateKey.export({
+  format: 'pem', type: 'pkcs1', cipher: 'aes-256-ctr', passphrase: 'pass',
+}), { code: 'ERR_CRYPTO_UNKNOWN_CIPHER' });
+
+const ecPair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const ecPkcs8 = ecPair.privateKey.export({ format: 'der', type: 'pkcs8' });
+const encryptedSec1 = ecPair.privateKey.export({
+  format: 'pem', type: 'sec1', cipher: 'aes-256-cbc', passphrase: 'pass',
+});
+assert.ok(encryptedSec1.includes('DEK-Info: AES-256-CBC,'));
+const ecRoundTrip = crypto.createPrivateKey({ key: encryptedSec1, format: 'pem', passphrase: 'pass' });
+assert.ok(ecRoundTrip.export({ format: 'der', type: 'pkcs8' }).equals(ecPkcs8));
+assert.throws(() => crypto.createPrivateKey({
+  key: encryptedSec1, format: 'pem', passphrase: 'nope',
+}));
+
+for (const [curve, keyName] of [
+  ['prime256v1', 'prime256v1'],
+  ['secp384r1', 'secp384r1'],
+  ['secp521r1', 'secp521r1'],
+  ['secp256k1', 'secp256k1'],
+]) {
+  const pair = crypto.generateKeyPairSync('ec', { namedCurve: curve, paramEncoding: 'explicit' });
+  assert.equal(pair.privateKey.asymmetricKeyDetails.namedCurve, keyName);
+  assert.equal(pair.publicKey.asymmetricKeyDetails.namedCurve, keyName);
+  const pkcs8Der = pair.privateKey.export({ format: 'der', type: 'pkcs8' });
+  const spkiDer = pair.publicKey.export({ format: 'der', type: 'spki' });
+  const sec1Der = pair.privateKey.export({ format: 'der', type: 'sec1' });
+  for (const der of [pkcs8Der, spkiDer, sec1Der]) {
+    assert.ok(der.includes(Buffer.from('2a8648ce3d0101', 'hex')));
+  }
+  const importedPrivate = crypto.createPrivateKey({ key: pkcs8Der, format: 'der', type: 'pkcs8' });
+  const importedPublic = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+  assert.equal(importedPrivate.asymmetricKeyDetails.namedCurve, keyName);
+  assert.equal(importedPublic.asymmetricKeyDetails.namedCurve, keyName);
+  assert.ok(importedPrivate.export({ format: 'der', type: 'pkcs8' }).equals(pkcs8Der));
+  assert.ok(importedPublic.export({ format: 'der', type: 'spki' }).equals(spkiDer));
+  const importedSec1 = crypto.createPrivateKey({ key: sec1Der, format: 'der', type: 'sec1' });
+  assert.equal(importedSec1.asymmetricKeyDetails.namedCurve, keyName);
+  assert.equal(importedSec1.export({ format: 'pem', type: 'sec1' }).includes('BEGIN EC PRIVATE KEY'), true);
+  const jwk = importedPrivate.export({ format: 'jwk' });
+  assert.equal(jwk.kty, 'EC');
+  if (curve === 'prime256v1' || curve === 'secp384r1') {
+    const digest = curve === 'prime256v1' ? 'sha256' : 'sha384';
+    const message = Buffer.from('explicit parameter signing');
+    const signature = crypto.sign(digest, message, importedPrivate);
+    assert.equal(crypto.verify(digest, message, importedPublic, signature), true);
+  }
+}
+assert.throws(
+  () => crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1', paramEncoding: 'custom' }),
+  { code: 'ERR_INVALID_ARG_VALUE' },
+);
+assert.throws(
+  () => crypto.generateKeyPairSync('ec', { namedCurve: 'not-a-curve', paramEncoding: 'explicit' }),
+  { code: 'ERR_CRYPTO_INVALID_CURVE' },
+);
+
+console.log('crypto format support ok');
+",
+        )],
+        capabilities: &["assert", "crypto"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::zlib-streaming",
+        directory: "zlib-streaming",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const zlib = require('node:zlib');
+const { Readable, Writable, pipeline } = require('node:stream');
+const { promisify } = require('node:util');
+const pipelineAsync = promisify(pipeline);
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function collect(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+async function streamRoundTrip(compressFactory, decompressFactory, input, chunkSize = 4096) {
+  const compressor = compressFactory();
+  const compressedPromise = collect(compressor);
+  for (let offset = 0; offset < input.length; offset += chunkSize) {
+    compressor.write(input.subarray(offset, offset + chunkSize));
+    if (offset % (chunkSize * 8) === 0) await tick();
+  }
+  compressor.write(Buffer.alloc(0));
+  compressor.end();
+  const compressed = await compressedPromise;
+  assert.ok(compressed.length > 0);
+
+  const decompressor = decompressFactory();
+  const decompressedPromise = collect(decompressor);
+  for (let offset = 0; offset < compressed.length; offset += 7) {
+    decompressor.write(compressed.subarray(offset, offset + 7));
+  }
+  decompressor.end();
+  const decompressed = await decompressedPromise;
+  assert.ok(decompressed.equals(input));
+  return { compressed, decompressed };
+}
+
+(async () => {
+  // Incremental compression with an explicit sync flush emits before end.
+  const payload = Buffer.alloc(96 * 1024);
+  for (let index = 0; index < payload.length; index += 1) {
+    payload[index] = (index * 13 + (index >> 7)) & 0xff;
+  }
+  const gzip = zlib.createGzip({ flush: zlib.constants.Z_SYNC_FLUSH });
+  const gzipChunks = [];
+  let firstGzipChunk;
+  const firstGzipData = new Promise((resolve) => { firstGzipChunk = resolve; });
+  gzip.on('data', (chunk) => {
+    gzipChunks.push(Buffer.from(chunk));
+    firstGzipChunk();
+  });
+  gzip.write(payload.subarray(0, 32 * 1024));
+  await firstGzipData;
+  assert.ok(gzipChunks.length > 0, 'gzip should emit output before end');
+  gzip.end(Buffer.concat([payload.subarray(32 * 1024, 64 * 1024), payload.subarray(64 * 1024)]));
+  const compressed = await new Promise((resolve, reject) => {
+    gzip.on('end', () => resolve(Buffer.concat(gzipChunks)));
+    gzip.on('error', reject);
+  });
+  assert.ok(zlib.gunzipSync(compressed).equals(payload));
+
+  // Large single-write decompression streams 16 KiB chunks before end.
+  const decompressor = zlib.createGunzip();
+  const outChunks = [];
+  let secondChunk;
+  const secondChunkSeen = new Promise((resolve) => { secondChunk = resolve; });
+  decompressor.on('data', (chunk) => {
+    outChunks.push(Buffer.from(chunk));
+    if (outChunks.length >= 2) secondChunk();
+  });
+  decompressor.write(compressed);
+  await secondChunkSeen;
+  assert.ok(outChunks.length > 1, 'gunzip should chunk large output incrementally');
+  assert.ok(Buffer.concat(outChunks).length > 0);
+  decompressor.end();
+  const restored = await new Promise((resolve, reject) => {
+    decompressor.on('end', () => resolve(Buffer.concat(outChunks)));
+    decompressor.on('error', reject);
+  });
+  assert.ok(restored.equals(payload));
+
+  // Empty writes and empty streams still produce valid compressed data.
+  const emptyGzip = zlib.createGzip();
+  const emptyPromise = collect(emptyGzip);
+  emptyGzip.write(Buffer.alloc(0));
+  emptyGzip.write(Buffer.alloc(0));
+  emptyGzip.end();
+  const emptyCompressed = await emptyPromise;
+  assert.equal(zlib.gunzipSync(emptyCompressed).length, 0);
+
+  // Public flush() drives a flush through the transform pipeline.
+  const flushing = zlib.createGzip();
+  const flushChunks = [];
+  flushing.on('data', (chunk) => flushChunks.push(Buffer.from(chunk)));
+  flushing.write(Buffer.from('flushed streaming payload '.repeat(1000)));
+  await new Promise((resolve, reject) => {
+    flushing.on('error', reject);
+    flushing.flush(resolve);
+  });
+  assert.ok(flushChunks.length > 0, 'flush() should emit compressed output');
+  await new Promise((resolve, reject) => {
+    flushing.on('end', resolve);
+    flushing.on('error', reject);
+    flushing.end();
+  });
+  assert.equal(
+    zlib.gunzipSync(Buffer.concat(flushChunks)).toString(),
+    'flushed streaming payload '.repeat(1000),
+  );
+
+  // Output backpressure keeps the readable buffer bounded while paused.
+  const paused = zlib.createGunzip();
+  const pauseInput = zlib.gzipSync(Buffer.alloc(512 * 1024, 65));
+  paused.pause();
+  paused.write(pauseInput);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(paused.readableLength <= 128 * 1024, 'paused readable buffer should be bounded');
+  const pausedOutput = collect(paused);
+  paused.resume();
+  paused.end();
+  assert.equal((await pausedOutput).length, 512 * 1024);
+
+  const emptyPayload = Buffer.alloc(0);
+  await streamRoundTrip(() => zlib.createDeflate(), () => zlib.createInflate(), emptyPayload);
+  await streamRoundTrip(
+    () => zlib.createDeflateRaw(),
+    () => zlib.createInflateRaw(),
+    Buffer.from('deflate raw streaming payload '.repeat(1000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createGzip(),
+    () => zlib.createGunzip(),
+    Buffer.from('gzip streaming payload '.repeat(2000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createDeflate(),
+    () => zlib.createInflate(),
+    Buffer.from('deflate streaming payload '.repeat(2000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createGzip(),
+    () => zlib.createUnzip(),
+    Buffer.from('unzip streaming payload '.repeat(2000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }),
+    () => zlib.createBrotliDecompress(),
+    Buffer.from('brotli streaming payload '.repeat(1000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createZstdCompress(),
+    () => zlib.createZstdDecompress(),
+    Buffer.from('zstd streaming payload '.repeat(1000)),
+  );
+
+  // Backpressure with a slow consumer preserves every byte.
+  const large = Buffer.alloc(256 * 1024);
+  for (let index = 0; index < large.length; index += 1) large[index] = (index * 7) & 0xff;
+  const largeCompressed = zlib.gzipSync(large);
+  const slowInput = new Readable({
+    read() {},
+  });
+  const gunzip = zlib.createGunzip();
+  const received = [];
+  const slowSink = new Writable({
+    highWaterMark: 1024,
+    write(chunk, _encoding, callback) {
+      received.push(Buffer.from(chunk));
+      setImmediate(callback);
+    },
+  });
+  const pipelineDone = pipelineAsync(slowInput, gunzip, slowSink);
+  for (let offset = 0; offset < largeCompressed.length; offset += 64) {
+    slowInput.push(largeCompressed.subarray(offset, offset + 64));
+    if (offset % (64 * 8) === 0) await tick();
+  }
+  slowInput.push(null);
+  await pipelineDone;
+  assert.ok(Buffer.concat(received).equals(large));
+
+  // Errors are delivered as stream errors.
+  const badDataError = await new Promise((resolve) => {
+    const bad = zlib.createGunzip();
+    bad.on('error', (error) => resolve(error));
+    bad.on('data', () => {});
+    bad.end(Buffer.from('this is not a gzip stream'));
+  });
+  assert.ok(badDataError instanceof Error);
+
+  const truncatedError = await new Promise((resolve) => {
+    const truncated = zlib.createGunzip();
+    truncated.on('error', (error) => resolve(error));
+    truncated.on('data', () => {});
+    truncated.end(largeCompressed.subarray(0, largeCompressed.length - 8));
+  });
+  assert.ok(truncatedError instanceof Error);
+
+  // Sync _processChunk keeps working incrementally across small chunks.
+  const handle = new zlib.Gunzip();
+  const syncChunks = [];
+  for (let offset = 0; offset < largeCompressed.length; offset += 13) {
+    syncChunks.push(handle._processChunk(
+      largeCompressed.subarray(offset, offset + 13),
+      zlib.constants.Z_SYNC_FLUSH,
+    ));
+  }
+  assert.ok(Buffer.concat(syncChunks).equals(large));
+  handle.close();
+
+  console.log('zlib streaming ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "stream", "util", "zlib"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {

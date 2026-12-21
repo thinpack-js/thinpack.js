@@ -62,7 +62,7 @@ pub(super) fn export_private(key: &PrivateKey) -> Result<Jwk, JsErrorBox> {
                 }),
             })
         }
-        PrivateKey::Ec(key) => {
+        PrivateKey::Ec { key, .. } => {
             let (x, y) = encode_coordinates(&ec::public_key(key));
             Ok(Jwk::Ec {
                 crv: ec::curve(key).jwk_name().to_owned(),
@@ -94,7 +94,7 @@ pub(super) fn export_public(key: &PublicKey) -> Jwk {
                 private: None,
             }
         }
-        PublicKey::Ec(key) => {
+        PublicKey::Ec { key, .. } => {
             let (x, y) = encode_coordinates(key);
             Jwk::Ec {
                 crv: ec::public_curve(key).jwk_name().to_owned(),
@@ -147,12 +147,10 @@ fn private_key(jwk: Jwk) -> Result<PrivateKey, JsErrorBox> {
             d: Some(d),
         } => {
             let curve = curve(&crv)?;
-            Ok(PrivateKey::Ec(ec::from_jwk_private(
-                curve,
-                &decode(&x)?,
-                &decode(&y)?,
-                &decode(&d)?,
-            )?))
+            Ok(PrivateKey::Ec {
+                key: ec::from_jwk_private(curve, &decode(&x)?, &decode(&y)?, &decode(&d)?)?,
+                explicit: false,
+            })
         }
         Jwk::Okp { crv, x, d: Some(d) } => okp_private(&crv, &x, &d),
     }
@@ -166,11 +164,10 @@ fn public_key(jwk: Jwk) -> Result<PublicKey, JsErrorBox> {
         )?)),
         Jwk::Ec { crv, x, y, .. } => {
             let curve = curve(&crv)?;
-            Ok(PublicKey::Ec(ec::from_jwk_public(
-                curve,
-                &decode(&x)?,
-                &decode(&y)?,
-            )?))
+            Ok(PublicKey::Ec {
+                key: ec::from_jwk_public(curve, &decode(&x)?, &decode(&y)?)?,
+                explicit: false,
+            })
         }
         Jwk::Okp { crv, x, .. } => okp_public(&crv, &x),
     }

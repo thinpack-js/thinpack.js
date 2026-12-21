@@ -432,10 +432,11 @@ for adding a module.
   and runs normally. Blocks containing `var`, `return`, `break`, `continue`, `await`, `yield`,
   `with`, direct `eval`, `function` or `class` are left intact; a generated function whose unsafe
   blocks alone exceed the limit would still hit QuickJS's scope limit.
-- `crypto` key material covers RSA/RSA-PSS, EC (P-256/P-384/P-521/secp256k1), Ed25519 and
-  X25519, plus secret keys from `createSecretKey` for HMAC, ciphers and HKDF. DSA, DH,
-  Ed448 and X448 keys are rejected; encrypted PKCS#1/SEC1 PEM is not supported (PKCS#8
-  encryption is).
+- `crypto` key material covers RSA/RSA-PSS (preserving PSS PKCS#8/SPKI parameters), EC
+  (P-256/P-384/P-521/secp256k1, named or explicit parameters), Ed25519 and X25519, plus
+  secret keys from `createSecretKey` for HMAC, ciphers and HKDF. DSA, DH, Ed448 and X448
+  keys are rejected; encrypted PKCS#8, PKCS#1 and SEC1 PEM use AES-CBC (`aes-128-cbc`,
+  `aes-192-cbc`, `aes-256-cbc`).
 - `WebAssembly` dynamically loads an unmodified WAMR 2.4.6 shared library; no WAMR C code
   is linked into runtime templates. References to the `WebAssembly` global select the
   `wasm` capability (or pass `--with wasm`), and `thinpack pack` carries the link kit's

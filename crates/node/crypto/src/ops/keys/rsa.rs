@@ -1,14 +1,21 @@
 //! RSA key material: PKCS#1 and PKCS#8, SPKI, JWK components and generation.
+//!
+//! RSA-PSS parameters are parsed and emitted with the `pkcs1::RsaPssParams` RFC 8017 Appendix 2.3
+//! types rather than normalized to `rsaEncryption`.
 
 use std::fmt::Display;
 
-use der::asn1::ObjectIdentifier;
+use der::Encode as _;
+use der::Tagged as _;
+use der::asn1::{Any, BitString, ObjectIdentifier, OctetString};
 use getrandom::SysRng;
 use pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey, RsaPublicKeyRef};
-use rsa::pkcs8::{EncodePrivateKey as _, der::Decode as _, spki::EncodePublicKey as _};
+use rsa::pkcs8::{
+    EncodePrivateKey as _, PrivateKeyInfoOwned, der::Decode as _, spki::EncodePublicKey as _,
+};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{BoxedUint, PrivateKey, PublicKey};
-use spki::SubjectPublicKeyInfoRef;
+use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned, SubjectPublicKeyInfoRef};
 use thinpack_ops::JsErrorBox;
 
 use super::invalid_key;
@@ -22,12 +29,14 @@ const MAX_MODULUS_BITS: u16 = 16_384;
 
 pub(super) struct Private {
     pub(super) key: PrivateKey,
-    pub(super) pss: bool,
+    /// `None` for rsaEncryption; `Some(params)` for id-RSASSA-PSS, where an empty vector means
+    /// the `AlgorithmIdentifier` carried no parameters at all.
+    pub(super) pss: Option<Vec<u8>>,
 }
 
 pub(super) struct Public {
     pub(super) key: PublicKey,
-    pub(super) pss: bool,
+    pub(super) pss: Option<Vec<u8>>,
 }
 
 pub(super) fn generate(bits: u32, exponent: u32, pss: bool) -> Result<Private, JsErrorBox> {
@@ -36,24 +45,28 @@ pub(super) fn generate(bits: u32, exponent: u32, pss: bool) -> Result<Private, J
     let exponent = BoxedUint::from(exponent);
     let key = PrivateKey::new_with_exp(&mut SysRng, bits, exponent)
         .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_KEYGEN_FAILED", error))?;
-    finish(key, pss)
+    finish(key, pss.then(Vec::new))
 }
 
 /// Parse an unencrypted PKCS#8 `PrivateKeyInfo` whose algorithm OID is `rsaEncryption` or
-/// `id-RSASSA-PSS`. The stored form is always `rsaEncryption`, because the signing ops hand
-/// the DER to ring, which rejects the PSS identifier.
+/// `id-RSASSA-PSS`, preserving the PSS parameters verbatim for export.
 pub(super) fn parse_pkcs8_info(
     info: &pkcs8::PrivateKeyInfoRef<'_>,
     pss: bool,
 ) -> Result<Private, JsErrorBox> {
     let key = PrivateKey::from_pkcs1_der(info.private_key.as_bytes()).map_err(invalid_key)?;
+    let pss = if pss {
+        Some(pss_parameters(info.algorithm.parameters)?)
+    } else {
+        None
+    };
     finish(key, pss)
 }
 
 pub(super) fn parse_pkcs1_private(der: &[u8]) -> Option<Private> {
     PrivateKey::from_pkcs1_der(der)
         .ok()
-        .and_then(|key| finish(key, false).ok())
+        .and_then(|key| finish(key, None).ok())
 }
 
 pub(super) fn parse_spki_info(
@@ -61,13 +74,60 @@ pub(super) fn parse_spki_info(
     pss: bool,
 ) -> Result<Public, JsErrorBox> {
     let key = decode_public_der(info.subject_public_key.raw_bytes())?;
+    let pss = if pss {
+        Some(pss_parameters(info.algorithm.parameters)?)
+    } else {
+        None
+    };
     Ok(Public { key, pss })
+}
+
+fn pss_parameters(parameters: Option<der::asn1::AnyRef<'_>>) -> Result<Vec<u8>, JsErrorBox> {
+    match parameters {
+        None => Ok(Vec::new()),
+        Some(parameters) if parameters.tag() == der::Tag::Sequence => {
+            let der = parameters.to_der().map_err(invalid_key)?;
+            pkcs1::RsaPssParamsOwned::try_from(der.as_slice()).map_err(invalid_key)?;
+            Ok(der)
+        }
+        Some(_) => Err(invalid_key("invalid RSA-PSS parameters")),
+    }
+}
+
+/// Digest names matching OpenSSL's `asymmetricKeyDetails` reporting.
+pub(super) fn pss_details(
+    parameters: &[u8],
+) -> Option<(Option<&'static str>, Option<&'static str>, u32)> {
+    let params = pkcs1::RsaPssParamsOwned::try_from(parameters).ok()?;
+    let hash = digest_name(params.hash.oid);
+    let mgf_hash = params
+        .mask_gen
+        .parameters
+        .as_ref()
+        .and_then(|algorithm| digest_name(algorithm.oid));
+    Some((hash, mgf_hash, u32::from(params.salt_len)))
+}
+
+const fn digest_name(oid: ObjectIdentifier) -> Option<&'static str> {
+    const SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
+    const SHA224: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.4");
+    const SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+    const SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
+    const SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
+    match oid {
+        SHA1 => Some("sha1"),
+        SHA224 => Some("sha224"),
+        SHA256 => Some("sha256"),
+        SHA384 => Some("sha384"),
+        SHA512 => Some("sha512"),
+        _ => None,
+    }
 }
 
 pub(super) fn parse_pkcs1_public(der: &[u8]) -> Option<Public> {
     decode_public_der(der)
         .ok()
-        .map(|key| Public { key, pss: false })
+        .map(|key| Public { key, pss: None })
 }
 
 /// Decode the PKCS#1 `RSAPublicKey` by hand: `PublicKey::from_pkcs1_der` goes through
@@ -83,23 +143,66 @@ fn decode_public_der(der: &[u8]) -> Result<PublicKey, JsErrorBox> {
     .map_err(invalid_key)
 }
 
-fn finish(mut key: PrivateKey, pss: bool) -> Result<Private, JsErrorBox> {
+fn finish(mut key: PrivateKey, pss: Option<Vec<u8>>) -> Result<Private, JsErrorBox> {
     key.validate()
         .and_then(|()| key.precompute())
         .map_err(invalid_key)?;
     Ok(Private { key, pss })
 }
 
-pub(super) fn pkcs8_der(key: &PrivateKey) -> Result<Vec<u8>, JsErrorBox> {
-    key.to_pkcs8_der()
+fn pss_any(parameters: Option<&[u8]>) -> Result<Option<Any>, JsErrorBox> {
+    match parameters {
+        Some(bytes) if !bytes.is_empty() => Any::from_der(bytes).map(Some).map_err(invalid_key),
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn pkcs8_der(key: &Private) -> Result<Vec<u8>, JsErrorBox> {
+    if key.pss.is_some() {
+        let inner = pkcs1_private_der(&key.key)?;
+        let info = PrivateKeyInfoOwned::new(
+            AlgorithmIdentifierOwned {
+                oid: RSA_PSS,
+                parameters: pss_any(key.pss.as_deref())?,
+            },
+            OctetString::new(inner).map_err(invalid_key)?,
+        );
+        return info.to_der().map_err(invalid_key);
+    }
+    key.key
+        .to_pkcs8_der()
         .map(|document| document.as_bytes().to_vec())
         .map_err(invalid_key)
 }
 
-pub(super) fn spki_der(key: &PublicKey) -> Result<Vec<u8>, JsErrorBox> {
-    key.to_public_key_der()
+pub(super) fn spki_der(key: &Public) -> Result<Vec<u8>, JsErrorBox> {
+    if key.pss.is_some() {
+        let inner = pkcs1_public_der(&key.key)?;
+        let info = SubjectPublicKeyInfoOwned {
+            algorithm: AlgorithmIdentifierOwned {
+                oid: RSA_PSS,
+                parameters: pss_any(key.pss.as_deref())?,
+            },
+            subject_public_key: BitString::from_bytes(&inner).map_err(invalid_key)?,
+        };
+        return info.to_der().map_err(invalid_key);
+    }
+    key.key
+        .to_public_key_der()
         .map(|document| document.as_bytes().to_vec())
         .map_err(invalid_key)
+}
+
+/// Rewrite an id-RSASSA-PSS `PrivateKeyInfo` to the rsaEncryption form ring's parser requires.
+pub(super) fn ring_pkcs8_der(info: &pkcs8::PrivateKeyInfoRef<'_>) -> Result<Vec<u8>, JsErrorBox> {
+    let document = PrivateKeyInfoOwned::new(
+        AlgorithmIdentifierOwned {
+            oid: RSA_ENCRYPTION,
+            parameters: Some(Any::from_der(&[0x05, 0x00]).map_err(invalid_key)?),
+        },
+        OctetString::new(info.private_key.as_bytes().to_vec()).map_err(invalid_key)?,
+    );
+    document.to_der().map_err(invalid_key)
 }
 
 pub(super) fn pkcs1_private_der(key: &PrivateKey) -> Result<Vec<u8>, JsErrorBox> {
@@ -187,7 +290,7 @@ pub(super) fn from_jwk_private(
         ],
     )
     .map_err(invalid_jwk)?;
-    finish(key, false)
+    finish(key, None)
 }
 
 pub(super) fn from_jwk_public(modulus: &[u8], exponent: &[u8]) -> Result<Public, JsErrorBox> {
@@ -197,7 +300,7 @@ pub(super) fn from_jwk_public(modulus: &[u8], exponent: &[u8]) -> Result<Public,
         PublicKey::MIN_SIZE..=usize::from(MAX_MODULUS_BITS),
     )
     .map_err(invalid_jwk)?;
-    Ok(Public { key, pss: false })
+    Ok(Public { key, pss: None })
 }
 
 fn invalid_jwk(error: impl Display) -> JsErrorBox {

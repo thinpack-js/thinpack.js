@@ -157,7 +157,15 @@
     get asymmetricKeyDetails() {
       const data = keyData.get(this);
       if (data.type === "secret") return undefined;
-      const { namedCurve, modulusLength, divisorLength, publicExponent } = data;
+      const {
+        namedCurve,
+        modulusLength,
+        divisorLength,
+        publicExponent,
+        hashAlgorithm,
+        mgf1HashAlgorithm,
+        saltLength,
+      } = data;
       const details = {};
       if (namedCurve !== undefined) details.namedCurve = namedCurve;
       if (modulusLength !== undefined) details.modulusLength = modulusLength;
@@ -165,6 +173,9 @@
       if (publicExponent !== undefined) {
         details.publicExponent = BigInt(`0x${Buffer.from(publicExponent).toString("hex")}`);
       }
+      if (hashAlgorithm !== undefined) details.hashAlgorithm = hashAlgorithm;
+      if (mgf1HashAlgorithm !== undefined) details.mgf1HashAlgorithm = mgf1HashAlgorithm;
+      if (saltLength !== undefined) details.saltLength = saltLength;
       return details;
     }
 

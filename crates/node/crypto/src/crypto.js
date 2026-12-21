@@ -412,16 +412,26 @@
     for (const mode of ["gcm", "cbc", "ctr"]) CIPHERS.push(`aes-${bits}-${mode}`);
   }
 
-  // Deviation from Node: Cipheriv/Decipheriv buffer every update() and emit
-  // all output (plus the GCM tag) at final(), where the one-shot
-  // op_crypto_cipher runs over the accumulated data; the ops layer exposes
-  // no incremental cipher state for true streaming.
+  const cipherCall = (operation, ...args) => {
+    try {
+      return operation(...args);
+    } catch (error) {
+      throw opFailure(error);
+    }
+  };
+
+  const cipherOp = (operation, ...args) => wrapBytes(cipherCall(operation, ...args));
+
+  const invalidCipherState = (operation) => cipherFailure(
+    "ERR_CRYPTO_INVALID_STATE",
+    operation === undefined ? "Invalid state" : `Invalid state for operation ${operation}`,
+  );
+
+  // Mirrors Node.js lib/internal/crypto/cipher.js `CipherBase` update/final/setAAD/
+  // setAutoPadding/getAuthTag semantics, with a native streaming state machine.
   class Cipheriv extends Transform {
     #spec;
-    #key;
-    #iv;
-    #aad = [];
-    #chunks = [];
+    #stateId;
     #tag = null;
     #finalized = false;
     #autoPadding = true;
@@ -429,54 +439,83 @@
     constructor(algorithm, key, iv, options = {}) {
       super();
       this.#spec = cipherSpec(algorithm);
-      this.#key = prepareSecretKey(key);
-      this.#iv = decode(iv);
-      checkCipherParams(this.#spec, this.#key, this.#iv);
+      const keyBytes = prepareSecretKey(key);
+      const ivBytes = decode(iv);
+      checkCipherParams(this.#spec, keyBytes, ivBytes);
       if (options?.authTagLength !== undefined && options.authTagLength !== 16) {
         throw notImplemented("crypto.createCipheriv with authTagLength != 16");
       }
+      this.#stateId = cipherCall(
+        ops.op_crypto_cipher_create,
+        `aes-${this.#spec.bits}-${this.#spec.mode}`,
+        keyBytes,
+        ivBytes,
+        1,
+      );
     }
 
     _transform(chunk, encoding, callback) {
-      this.#chunks.push(Buffer.from(chunk));
-      callback();
-    }
-
-    _flush(callback) {
       try {
-        callback(null, this.final());
+        const result = this.update(chunk, encoding);
+        if (result.length > 0) this.push(result);
+        callback();
       } catch (error) {
         callback(error);
       }
     }
 
-    update(data, inputEncoding) {
-      this.#chunks.push(decode(data, inputEncoding));
-      return Buffer.alloc(0);
+    _flush(callback) {
+      try {
+        const result = this.final();
+        if (result.length > 0) this.push(result);
+        callback();
+      } catch (error) {
+        callback(error);
+      }
+    }
+
+    _destroy(error, callback) {
+      ops.op_crypto_cipher_destroy(this.#stateId);
+      callback(error);
+    }
+
+    update(data, inputEncoding, outputEncoding) {
+      if (this.#finalized) {
+        throw new Error("Trying to add data in unsupported state");
+      }
+      const result = cipherOp(
+        ops.op_crypto_cipher_update,
+        this.#stateId,
+        decode(data, inputEncoding),
+        this.#autoPadding ? 1 : 0,
+      );
+      return output(result, outputEncoding);
     }
 
     setAAD(data) {
-      this.#aad.push(decode(data));
+      if (this.#finalized) throw invalidCipherState("setAAD");
+      try {
+        ops.op_crypto_cipher_set_aad(this.#stateId, decode(data));
+      } catch (error) {
+        throw opFailure(error);
+      }
       return this;
     }
 
     setAutoPadding(value = true) {
+      if (this.#finalized) throw invalidCipherState("setAutoPadding");
       this.#autoPadding = Boolean(value);
       return this;
     }
 
     final(outputEncoding) {
-      if (this.#finalized) throw new Error("Cipher already finalized");
+      if (this.#finalized) throw invalidCipherState();
       this.#finalized = true;
-      const result = wrapBytes(ops.op_crypto_cipher(
-        `aes-${this.#spec.bits}-${this.#spec.mode}`,
-        this.#key,
-        this.#iv,
-        Buffer.concat(this.#aad),
-        Buffer.concat(this.#chunks),
-        1,
+      const result = cipherOp(
+        ops.op_crypto_cipher_final,
+        this.#stateId,
         this.#autoPadding ? 1 : 0,
-      ));
+      );
       let ciphertext = result;
       if (this.#spec.mode === "gcm") {
         this.#tag = result.subarray(result.length - 16);
@@ -486,84 +525,115 @@
     }
 
     getAuthTag() {
-      if (this.#tag === null) throw new Error("Auth tag is not available");
+      if (this.#spec.mode !== "gcm" || !this.#finalized || this.#tag === null) {
+        throw invalidCipherState("getAuthTag");
+      }
       return Buffer.from(this.#tag);
     }
   }
 
+  // Node.js lib/internal/crypto/cipher.js `Decipheriv` counterpart.
   class Decipheriv extends Transform {
     #spec;
-    #key;
-    #iv;
-    #aad = [];
-    #chunks = [];
-    #tag = null;
+    #stateId;
+    #tagSet = false;
     #finalized = false;
     #autoPadding = true;
 
     constructor(algorithm, key, iv, options = {}) {
       super();
       this.#spec = cipherSpec(algorithm);
-      this.#key = prepareSecretKey(key);
-      this.#iv = decode(iv);
-      checkCipherParams(this.#spec, this.#key, this.#iv);
+      const keyBytes = prepareSecretKey(key);
+      const ivBytes = decode(iv);
+      checkCipherParams(this.#spec, keyBytes, ivBytes);
       if (options?.authTagLength !== undefined && options.authTagLength !== 16) {
         throw notImplemented("crypto.createDecipheriv with authTagLength != 16");
       }
+      this.#stateId = cipherCall(
+        ops.op_crypto_cipher_create,
+        `aes-${this.#spec.bits}-${this.#spec.mode}`,
+        keyBytes,
+        ivBytes,
+        0,
+      );
     }
 
     _transform(chunk, encoding, callback) {
-      this.#chunks.push(Buffer.from(chunk));
-      callback();
-    }
-
-    _flush(callback) {
       try {
-        callback(null, this.final());
+        const result = this.update(chunk, encoding);
+        if (result.length > 0) this.push(result);
+        callback();
       } catch (error) {
         callback(error);
       }
     }
 
-    update(data, inputEncoding) {
-      this.#chunks.push(decode(data, inputEncoding));
-      return Buffer.alloc(0);
+    _flush(callback) {
+      try {
+        const result = this.final();
+        if (result.length > 0) this.push(result);
+        callback();
+      } catch (error) {
+        callback(error);
+      }
+    }
+
+    _destroy(error, callback) {
+      ops.op_crypto_cipher_destroy(this.#stateId);
+      callback(error);
+    }
+
+    update(data, inputEncoding, outputEncoding) {
+      if (this.#finalized) {
+        throw new Error("Trying to add data in unsupported state");
+      }
+      const result = cipherOp(
+        ops.op_crypto_cipher_update,
+        this.#stateId,
+        decode(data, inputEncoding),
+        this.#autoPadding ? 1 : 0,
+      );
+      return output(result, outputEncoding);
     }
 
     setAAD(data) {
-      this.#aad.push(decode(data));
+      if (this.#finalized) throw invalidCipherState("setAAD");
+      try {
+        ops.op_crypto_cipher_set_aad(this.#stateId, decode(data));
+      } catch (error) {
+        throw opFailure(error);
+      }
       return this;
     }
 
     setAuthTag(tag) {
-      this.#tag = decode(tag);
+      if (this.#finalized) throw invalidCipherState("setAuthTag");
+      try {
+        ops.op_crypto_cipher_set_tag(this.#stateId, decode(tag));
+      } catch (error) {
+        throw opFailure(error);
+      }
+      this.#tagSet = true;
       return this;
     }
 
     setAutoPadding(value = true) {
+      if (this.#finalized) throw invalidCipherState("setAutoPadding");
       this.#autoPadding = Boolean(value);
       return this;
     }
 
     final(outputEncoding) {
-      if (this.#finalized) throw new Error("Decipher already finalized");
+      if (this.#finalized) throw invalidCipherState();
       this.#finalized = true;
-      let data = Buffer.concat(this.#chunks);
-      if (this.#spec.mode === "gcm") {
-        if (this.#tag === null) {
-          throw cipherFailure("ERR_CRYPTO_INVALID_AUTH_TAG", "Auth tag is required");
-        }
-        data = Buffer.concat([data, this.#tag]);
+      if (this.#spec.mode === "gcm" && !this.#tagSet) {
+        throw cipherFailure("ERR_CRYPTO_INVALID_AUTH_TAG", "Auth tag is required");
       }
-      const result = wrapBytes(ops.op_crypto_cipher(
-        `aes-${this.#spec.bits}-${this.#spec.mode}`,
-        this.#key,
-        this.#iv,
-        Buffer.concat(this.#aad),
-        data,
-        0,
+      const result = cipherOp(
+        ops.op_crypto_cipher_final,
+        this.#stateId,
         this.#autoPadding ? 1 : 0,
-      ));
+      );
       return output(result, outputEncoding);
     }
   }

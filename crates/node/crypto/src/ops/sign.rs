@@ -19,6 +19,8 @@ fn sign_rsa(
 }
 
 fn sign(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let normalized = super::keys::normalize_private_key_der(key)?;
+    let key = normalized.as_deref().unwrap_or(key);
     let invalid =
         |error: ring::error::KeyRejected| JsErrorBox::coded("ERR_CRYPTO_INVALID_KEY", error);
     match algorithm {

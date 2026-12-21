@@ -108,11 +108,10 @@ implementations that account for them.
 
 ## Streams and codecs
 
-- `Cipheriv`/`Decipheriv` buffer all output until `final()`: the one-shot
-  cipher op has no incremental state machine, so `update()` returns empty
-  buffers and `final()` returns everything (`crates/node/crypto/src/crypto.js`).
-- `zlib` transform streams buffer input and compress or decompress it in one
-  operation at flush time (`crates/node/zlib/src/zlib.js`).
+- `Cipheriv` and `Decipheriv` stream incremental state (CBC/CTR/GCM), and
+  `zlib` transform streams feed chunks through native streaming state with
+  output chunking and backpressure (`crates/node/crypto/src/crypto.js`,
+  `crates/node/zlib/src/zlib.js`).
 
 ## Crypto
 
@@ -123,17 +122,18 @@ implementations that account for them.
   `ERR_CRYPTO_OPERATION_FAILED` instead of being fabricated; post-quantum key types are
   unsupported. Selecting the RSA-PSS hash, MGF1 hash or salt length, or selecting a DSA
   divisor length, throws `ERR_NOT_IMPLEMENTED` (`crates/node/crypto/src/keypair.js`).
-- An `rsa-pss` key is stored as RSA key material: a PSS-parameterized PKCS#8 import is
-  accepted and normalized, and export writes `rsaEncryption`. Signing selects RSA-PSS
-  padding from the key type; ECDSA signing covers P-256/SHA-256 and P-384/SHA-384
-  (`crates/node/crypto/src/ops/keys.rs`, `crates/node/crypto/src/crypto.js`).
-- EC key generation accepts `paramEncoding: 'explicit'` but always writes named-curve
-  parameters, and only P-256, P-384, P-521 and secp256k1 are available (P-192 and P-224
-  throw `ERR_CRYPTO_INVALID_CURVE`); `crates/node/crypto/src/ops/keys/ec.rs` carries the
+- An `rsa-pss` key preserves its PSS algorithm identifier and parameters on PKCS#8/SPKI
+  import and export, and exposes parsed hash/MGF1/salt details. Selecting RSA-PSS
+  restrictions during generation still throws `ERR_NOT_IMPLEMENTED`. Signing selects
+  RSA-PSS padding from the key type; ECDSA signing covers P-256/SHA-256 and
+  P-384/SHA-384 (`crates/node/crypto/src/ops/keys.rs`, `crates/node/crypto/src/crypto.js`).
+- EC key generation supports both named and `paramEncoding: 'explicit'` parameters for
+  P-256, P-384, P-521 and secp256k1 (P-192 and P-224 throw
+  `ERR_CRYPTO_INVALID_CURVE`); `crates/node/crypto/src/ops/keys/ec.rs` carries the
   curve table.
-- PKCS#8 encryption supports `aes-128-cbc`, `aes-192-cbc` and `aes-256-cbc`. Encrypting
-  PKCS#1 or SEC1 PEM needs OpenSSL's `DEK-Info` scheme and fails loudly instead
-  (`crates/node/crypto/src/ops/keys.rs`).
+- PKCS#8 encryption supports `aes-128-cbc`, `aes-192-cbc` and `aes-256-cbc`; PKCS#1 and
+  SEC1 PEM also support OpenSSL's `DEK-Info` (`Proc-Type: 4,ENCRYPTED`) encryption for
+  the same ciphers (`crates/node/crypto/src/ops/keys.rs`).
 
 ## File system
 

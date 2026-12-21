@@ -3914,6 +3914,7 @@ dependencies = [
  "der",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "ghash",
  "hmac",
  "k256",
  "md-5",

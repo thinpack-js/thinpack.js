@@ -76,14 +76,14 @@ impl KeyKind {
 
 enum PrivateKey {
     Rsa(rsa::Private),
-    Ec(ec::Private),
+    Ec { key: ec::Private, explicit: bool },
     Ed25519(ed25519_dalek::SigningKey),
     X25519(x25519_dalek::StaticSecret),
 }
 
 enum PublicKey {
     Rsa(rsa::Public),
-    Ec(ec::Public),
+    Ec { key: ec::Public, explicit: bool },
     Ed25519(ed25519_dalek::VerifyingKey),
     X25519(x25519_dalek::PublicKey),
 }
@@ -91,9 +91,9 @@ enum PublicKey {
 impl PrivateKey {
     const fn kind(&self) -> KeyKind {
         match self {
-            Self::Rsa(key) if key.pss => KeyKind::RsaPss,
+            Self::Rsa(key) if key.pss.is_some() => KeyKind::RsaPss,
             Self::Rsa(_) => KeyKind::Rsa,
-            Self::Ec(_) => KeyKind::Ec,
+            Self::Ec { .. } => KeyKind::Ec,
             Self::Ed25519(_) => KeyKind::Ed25519,
             Self::X25519(_) => KeyKind::X25519,
         }
@@ -101,16 +101,16 @@ impl PrivateKey {
 
     fn details(&self) -> KeyDetails {
         match self {
-            Self::Rsa(key) => KeyDetails::rsa(&key.key),
-            Self::Ec(key) => KeyDetails::ec(ec::curve(key)),
+            Self::Rsa(key) => KeyDetails::rsa(&key.key, key.pss.as_deref()),
+            Self::Ec { key, .. } => KeyDetails::ec(ec::curve(key)),
             Self::Ed25519(_) | Self::X25519(_) => KeyDetails::default(),
         }
     }
 
     fn to_pkcs8_der(&self) -> Result<Vec<u8>, JsErrorBox> {
         match self {
-            Self::Rsa(key) => rsa::pkcs8_der(&key.key),
-            Self::Ec(key) => ec::pkcs8_der(key),
+            Self::Rsa(key) => rsa::pkcs8_der(key),
+            Self::Ec { key, explicit } => ec::pkcs8_der(key, *explicit),
             Self::Ed25519(key) => okp::ed25519_private_der(key),
             Self::X25519(key) => okp::x25519_private_der(key),
         }
@@ -120,9 +120,12 @@ impl PrivateKey {
         match self {
             Self::Rsa(key) => PublicKey::Rsa(rsa::Public {
                 key: key.key.to_public_key(),
-                pss: key.pss,
+                pss: key.pss.clone(),
             }),
-            Self::Ec(key) => PublicKey::Ec(ec::public_key(key)),
+            Self::Ec { key, explicit } => PublicKey::Ec {
+                key: ec::public_key(key),
+                explicit: *explicit,
+            },
             Self::Ed25519(key) => PublicKey::Ed25519(key.verifying_key()),
             Self::X25519(key) => PublicKey::X25519(x25519_dalek::PublicKey::from(key)),
         }
@@ -132,9 +135,9 @@ impl PrivateKey {
 impl PublicKey {
     const fn kind(&self) -> KeyKind {
         match self {
-            Self::Rsa(key) if key.pss => KeyKind::RsaPss,
+            Self::Rsa(key) if key.pss.is_some() => KeyKind::RsaPss,
             Self::Rsa(_) => KeyKind::Rsa,
-            Self::Ec(_) => KeyKind::Ec,
+            Self::Ec { .. } => KeyKind::Ec,
             Self::Ed25519(_) => KeyKind::Ed25519,
             Self::X25519(_) => KeyKind::X25519,
         }
@@ -142,16 +145,16 @@ impl PublicKey {
 
     fn details(&self) -> KeyDetails {
         match self {
-            Self::Rsa(key) => KeyDetails::rsa(&key.key),
-            Self::Ec(key) => KeyDetails::ec(ec::public_curve(key)),
+            Self::Rsa(key) => KeyDetails::rsa(&key.key, key.pss.as_deref()),
+            Self::Ec { key, .. } => KeyDetails::ec(ec::public_curve(key)),
             Self::Ed25519(_) | Self::X25519(_) => KeyDetails::default(),
         }
     }
 
     fn to_spki_der(&self) -> Result<Vec<u8>, JsErrorBox> {
         match self {
-            Self::Rsa(key) => rsa::spki_der(&key.key),
-            Self::Ec(key) => ec::spki_der(key),
+            Self::Rsa(key) => rsa::spki_der(key),
+            Self::Ec { key, explicit } => ec::spki_der(key, *explicit),
             Self::Ed25519(key) => okp::ed25519_public_der(key),
             Self::X25519(key) => okp::x25519_public_der(key),
         }
@@ -176,15 +179,29 @@ struct KeyDetails {
     modulus_length: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     public_exponent: Option<JsBuffer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash_algorithm: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mgf1_hash_algorithm: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    salt_length: Option<u32>,
 }
 
 impl KeyDetails {
-    fn rsa(key: &impl ::rsa::traits::PublicKeyParts) -> Self {
-        Self {
+    fn rsa(key: &impl ::rsa::traits::PublicKeyParts, pss: Option<&[u8]>) -> Self {
+        let mut details = Self {
             modulus_length: Some(rsa::modulus_length(key)),
             public_exponent: Some(rsa::public_exponent(key).into()),
             ..Self::default()
+        };
+        if let Some(parameters) = pss.filter(|parameters| !parameters.is_empty())
+            && let Some((hash, mgf_hash, salt_length)) = rsa::pss_details(parameters)
+        {
+            details.hash_algorithm = hash;
+            details.mgf1_hash_algorithm = mgf_hash;
+            details.salt_length = Some(salt_length);
         }
+        details
     }
 
     const fn ec(curve: ec::Curve) -> Self {
@@ -192,6 +209,9 @@ impl KeyDetails {
             named_curve: Some(curve.key_name()),
             modulus_length: None,
             public_exponent: None,
+            hash_algorithm: None,
+            mgf1_hash_algorithm: None,
+            salt_length: None,
         }
     }
 }
@@ -230,16 +250,16 @@ fn generate(generation: KeyGeneration) -> Result<PrivateKey, JsErrorBox> {
             Ok(PrivateKey::Rsa(rsa::generate(bits, exponent, true)?))
         }
         KeyGeneration::Ec { curve, explicit } => {
-            // RustCrypto only emits named-curve parameters; `explicit` is accepted for API
-            // compatibility and ignored.
-            let _ = explicit;
             let curve = ec::Curve::from_name(&curve).ok_or_else(|| {
                 JsErrorBox::coded(
                     "ERR_CRYPTO_INVALID_CURVE",
                     format!("Invalid EC curve name: {curve}"),
                 )
             })?;
-            Ok(PrivateKey::Ec(ec::generate(curve)))
+            Ok(PrivateKey::Ec {
+                key: ec::generate(curve),
+                explicit,
+            })
         }
         KeyGeneration::Ed25519 => Ok(PrivateKey::Ed25519(okp::generate_ed25519())),
         KeyGeneration::X25519 => Ok(PrivateKey::X25519(okp::generate_x25519())),
@@ -301,7 +321,10 @@ fn parse_private_pkcs8(der: &[u8]) -> Result<PrivateKey, JsErrorBox> {
     match info.algorithm.oid {
         rsa::RSA_ENCRYPTION => rsa::parse_pkcs8_info(&info, false).map(PrivateKey::Rsa),
         rsa::RSA_PSS => rsa::parse_pkcs8_info(&info, true).map(PrivateKey::Rsa),
-        ec::ALGORITHM_OID => ec::parse_pkcs8_info(info).map(PrivateKey::Ec),
+        ec::ALGORITHM_OID => {
+            let (key, explicit) = ec::parse_pkcs8_info(info)?;
+            Ok(PrivateKey::Ec { key, explicit })
+        }
         okp::ED25519 => okp::ed25519_parse_private_info(&info).map(PrivateKey::Ed25519),
         okp::X25519 => okp::x25519_parse_private_info(&info).map(PrivateKey::X25519),
         _ => Err(invalid_key("unsupported private key")),
@@ -315,8 +338,8 @@ fn parse_private_der(der: &[u8], passphrase: &[u8]) -> Result<PrivateKey, JsErro
     if let Some(key) = rsa::parse_pkcs1_private(der) {
         return Ok(PrivateKey::Rsa(key));
     }
-    if let Some(key) = ec::parse_sec1(der) {
-        return Ok(PrivateKey::Ec(key));
+    if let Some((key, explicit)) = ec::parse_sec1(der) {
+        return Ok(PrivateKey::Ec { key, explicit });
     }
     parse_private_pkcs8(&pem::decrypt_pkcs8(der, passphrase)?)
 }
@@ -328,7 +351,18 @@ fn read_private(
     passphrase: &[u8],
 ) -> Result<PrivateKey, JsErrorBox> {
     if format == "pem" {
-        let (label, der) = pem::pem_block(key)?;
+        let block = pem::pem_block(key)?;
+        let label = block.label.as_str();
+        let der = if block.has_dek_info() {
+            if !matches!(label, "RSA PRIVATE KEY" | "EC PRIVATE KEY") {
+                return Err(invalid_key(format!(
+                    "encrypted PEM is not supported for `{label}`"
+                )));
+            }
+            pem::decrypt_legacy(&block, passphrase)?
+        } else {
+            block.der
+        };
         return match label {
             "PRIVATE KEY" => parse_private_pkcs8(&der),
             "ENCRYPTED PRIVATE KEY" => parse_private_pkcs8(&pem::decrypt_pkcs8(&der, passphrase)?),
@@ -336,7 +370,7 @@ fn read_private(
                 .map(PrivateKey::Rsa)
                 .ok_or_else(|| invalid_key("invalid RSA private key")),
             "EC PRIVATE KEY" => ec::parse_sec1(&der)
-                .map(PrivateKey::Ec)
+                .map(|(key, explicit)| PrivateKey::Ec { key, explicit })
                 .ok_or_else(|| invalid_key("invalid EC private key")),
             other => Err(invalid_key(format!(
                 "unsupported private key PEM label `{other}`"
@@ -356,7 +390,7 @@ fn read_private(
             .map(PrivateKey::Rsa)
             .ok_or_else(|| invalid_key("invalid RSA private key")),
         "sec1" => ec::parse_sec1(key)
-            .map(PrivateKey::Ec)
+            .map(|(key, explicit)| PrivateKey::Ec { key, explicit })
             .ok_or_else(|| invalid_key("invalid EC private key")),
         _ => parse_private_der(key, passphrase),
     }
@@ -367,7 +401,10 @@ fn parse_public_spki(der: &[u8]) -> Result<PublicKey, JsErrorBox> {
     match info.algorithm.oid {
         rsa::RSA_ENCRYPTION => rsa::parse_spki_info(&info, false).map(PublicKey::Rsa),
         rsa::RSA_PSS => rsa::parse_spki_info(&info, true).map(PublicKey::Rsa),
-        ec::ALGORITHM_OID => ec::parse_spki_info(&info).map(PublicKey::Ec),
+        ec::ALGORITHM_OID => {
+            let (key, explicit) = ec::parse_spki_info(&info)?;
+            Ok(PublicKey::Ec { key, explicit })
+        }
         okp::ED25519 => okp::ed25519_parse_public_info(&info).map(PublicKey::Ed25519),
         okp::X25519 => okp::x25519_parse_public_info(&info).map(PublicKey::X25519),
         _ => Err(invalid_key("unsupported public key")),
@@ -386,7 +423,12 @@ fn parse_public_der(der: &[u8]) -> Result<PublicKey, JsErrorBox> {
 
 fn read_public(format: &str, encoding: &str, key: &[u8]) -> Result<PublicKey, JsErrorBox> {
     if format == "pem" {
-        let (label, der) = pem::pem_block(key)?;
+        let block = pem::pem_block(key)?;
+        if block.has_dek_info() {
+            return Err(invalid_key("encrypted public key PEM is not supported"));
+        }
+        let label = block.label.as_str();
+        let der = block.der;
         return match label {
             "PUBLIC KEY" => parse_public_spki(&der),
             "RSA PUBLIC KEY" => rsa::parse_pkcs1_public(&der)
@@ -497,7 +539,7 @@ pub(super) fn op_crypto_export_jwk(
 fn is_canonical_private_pkcs8(der: &[u8]) -> Result<bool, JsErrorBox> {
     let info = pkcs8::PrivateKeyInfoRef::try_from(der).map_err(invalid_key)?;
     match info.algorithm.oid {
-        rsa::RSA_ENCRYPTION => Ok(true),
+        rsa::RSA_ENCRYPTION | rsa::RSA_PSS => Ok(true),
         okp::ED25519 | okp::X25519 => {
             if info.algorithm.parameters.is_some() {
                 Err(invalid_key("unsupported private key"))
@@ -506,14 +548,9 @@ fn is_canonical_private_pkcs8(der: &[u8]) -> Result<bool, JsErrorBox> {
             }
         }
         ec::ALGORITHM_OID => {
-            let oid = info.algorithm.parameters_oid().map_err(invalid_key)?;
-            if ec::Curve::from_oid(oid).is_some() {
-                Ok(true)
-            } else {
-                Err(invalid_key("unsupported EC curve"))
-            }
+            ec::parse_algorithm_parameters(info.algorithm.parameters)?;
+            Ok(true)
         }
-        rsa::RSA_PSS => Ok(false),
         _ => Err(invalid_key("unsupported private key")),
     }
 }
@@ -521,16 +558,11 @@ fn is_canonical_private_pkcs8(der: &[u8]) -> Result<bool, JsErrorBox> {
 fn is_canonical_public_spki(der: &[u8]) -> Result<bool, JsErrorBox> {
     let info = spki::SubjectPublicKeyInfoRef::try_from(der).map_err(invalid_key)?;
     match info.algorithm.oid {
-        rsa::RSA_ENCRYPTION | okp::ED25519 | okp::X25519 => Ok(true),
+        rsa::RSA_ENCRYPTION | rsa::RSA_PSS | okp::ED25519 | okp::X25519 => Ok(true),
         ec::ALGORITHM_OID => {
-            let oid = info.algorithm.parameters_oid().map_err(invalid_key)?;
-            if ec::Curve::from_oid(oid).is_some() {
-                Ok(true)
-            } else {
-                Err(invalid_key("unsupported EC curve"))
-            }
+            ec::parse_algorithm_parameters(info.algorithm.parameters)?;
+            Ok(true)
         }
-        rsa::RSA_PSS => Ok(false),
         _ => Err(invalid_key("unsupported public key")),
     }
 }
@@ -604,23 +636,21 @@ fn export_private(
             let PrivateKey::Rsa(key) = key else {
                 return Err(invalid_key("pkcs1 is only valid for RSA private keys"));
             };
-            if cipher.is_some() {
-                return Err(pem::legacy_cipher());
+            let der = rsa::pkcs1_private_der(&key.key)?;
+            if let Some(cipher) = cipher {
+                return pem::encrypt_legacy(format, "RSA PRIVATE KEY", &der, cipher, passphrase);
             }
-            pem::encode(
-                format,
-                "RSA PRIVATE KEY",
-                &rsa::pkcs1_private_der(&key.key)?,
-            )
+            pem::encode(format, "RSA PRIVATE KEY", &der)
         }
         "sec1" => {
-            let PrivateKey::Ec(key) = key else {
+            let PrivateKey::Ec { key, explicit } = key else {
                 return Err(invalid_key("sec1 is only valid for EC private keys"));
             };
-            if cipher.is_some() {
-                return Err(pem::legacy_cipher());
+            if let Some(cipher) = cipher {
+                let der = ec::sec1_der(key, *explicit)?;
+                return pem::encrypt_legacy(format, "EC PRIVATE KEY", &der, cipher, passphrase);
             }
-            pem::encode(format, "EC PRIVATE KEY", &ec::sec1_der(key)?)
+            pem::encode(format, "EC PRIVATE KEY", &ec::sec1_der(key, *explicit)?)
         }
         other => Err(invalid_key(format!(
             "unsupported private key encoding `{other}`"
@@ -640,6 +670,24 @@ fn export_public(key: &PublicKey, format: &str, encoding: &str) -> Result<Vec<u8
     }
 }
 
+/// PKCS#8 keys that ring's parser cannot read directly (PSS algorithm identifiers and explicit
+/// EC parameters) are rewritten to the equivalent canonical form before signing.
+pub(super) fn normalize_private_key_der(der: &[u8]) -> Result<Option<Vec<u8>>, JsErrorBox> {
+    let info = pkcs8::PrivateKeyInfoRef::try_from(der).map_err(invalid_key)?;
+    match info.algorithm.oid {
+        rsa::RSA_PSS => rsa::ring_pkcs8_der(&info).map(Some),
+        ec::ALGORITHM_OID => {
+            let (_, explicit) = ec::parse_algorithm_parameters(info.algorithm.parameters)?;
+            if !explicit {
+                return Ok(None);
+            }
+            let (key, _) = ec::parse_pkcs8_info(info)?;
+            ec::pkcs8_der(&key, false).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 fn derive_secret(private: &[u8], public: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
     let private = parse_private_pkcs8(private)?;
     let public = parse_public_spki(public)?;
@@ -654,7 +702,16 @@ fn derive_secret(private: &[u8], public: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
             }
             Ok(shared.to_bytes().to_vec())
         }
-        (PrivateKey::Ec(private), PublicKey::Ec(public)) => ec::diffie_hellman(private, public),
+        (
+            PrivateKey::Ec {
+                key: private,
+                explicit: _,
+            },
+            PublicKey::Ec {
+                key: public,
+                explicit: _,
+            },
+        ) => ec::diffie_hellman(private, public),
         _ => Err(JsErrorBox::coded(
             "ERR_CRYPTO_INCOMPATIBLE_KEY",
             "Incompatible key types for Diffie-Hellman",
