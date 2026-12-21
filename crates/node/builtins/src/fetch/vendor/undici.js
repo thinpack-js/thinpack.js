@@ -17,7 +17,8 @@
 //   the lazy chunks `node:thinpack/internal/undici/websocket`, `.../h1` and `.../h2`, which
 //   share this bundle's internal module instances through a hidden symbol-keyed dependency
 //   object. The core bundle is registered as `node:thinpack/internal/undici` and requires only
-//   `node:` builtins.
+//   `node:` builtins. `InflateStream._final` waits for its inner zlib stream to emit `end`
+//   because thinpack's zlib streams decode asynchronously when flushed.
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -3859,10 +3860,13 @@ var require_util2 = __commonJS({
           }
           _final(callback) {
             if (this._inflateStream) {
-              this._inflateStream.end();
+              const inflateStream = this._inflateStream;
               this._inflateStream = null;
+              inflateStream.once("end", callback);
+              inflateStream.end();
+            } else {
+              callback();
             }
-            callback();
           }
         };
       }

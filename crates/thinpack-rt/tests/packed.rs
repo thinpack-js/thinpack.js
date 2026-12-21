@@ -1774,6 +1774,63 @@ const assert = require('node:assert/strict');
         error: None,
     },
     PackedTest {
+        name: "packed::fetch-content-encoding",
+        directory: "fetch-content-encoding",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const zlib = require('node:zlib');
+
+const payload = JSON.stringify({
+  items: Array.from({ length: 256 }, (_, index) => ({ index, value: `item-${index}` })),
+});
+const routes = {
+  '/gzip': ['gzip', zlib.gzipSync(payload)],
+  '/deflate': ['deflate', zlib.deflateSync(payload)],
+  '/deflate-raw': ['deflate', zlib.deflateRawSync(payload)],
+  '/br': ['br', zlib.brotliCompressSync(payload)],
+  '/multi': ['deflate, gzip', zlib.gzipSync(zlib.deflateSync(payload))],
+};
+
+(async () => {
+  const server = http.createServer((request, response) => {
+    const [encoding, body] = routes[request.url];
+    response.writeHead(200, {
+      'content-type': 'application/json',
+      'content-encoding': encoding,
+    });
+    response.end(body);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    for (const path of Object.keys(routes)) {
+      const response = await fetch(base + path);
+      assert.equal(response.status, 200, path);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      assert.equal(bytes.length, Buffer.byteLength(payload), path);
+      assert.equal(bytes.toString(), payload, path);
+    }
+  } finally {
+    server.close();
+  }
+  console.log('fetch content encoding ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "fetch", "http", "zlib"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::fetch-http2-secure",
         directory: "fetch-http2-secure",
         entry: "/app/main.cjs",
