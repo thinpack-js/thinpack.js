@@ -57,7 +57,6 @@ const UNSUPPORTED_BUILTINS: &[&str] = &[
     "_tls_wrap",
     "inspector/promises",
     "sys",
-    "test/reporters",
     "trace_events",
     "wasi",
 ];

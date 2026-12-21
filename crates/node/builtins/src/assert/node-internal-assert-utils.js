@@ -164,7 +164,12 @@ function innerOk(fn, ...args) {
       messageArgs = ['No value argument passed to `assert.ok()`'];
     } else if (args.length === 1 || args[1] == null) {
       generatedMessage = true;
-      messageArgs = [getErrMessage(fn)];
+      // Ported from Deno's ext/node/polyfills/internal/assert/utils.ts:
+      // the source expression may be unavailable (QuickJS stacks do not
+      // carry the source line), so fall back to the default message instead
+      // of passing `undefined` as the message argument.
+      const source = getErrMessage(fn);
+      messageArgs = source === undefined ? [] : [source];
     } else {
       messageArgs = args.slice(1);
     }

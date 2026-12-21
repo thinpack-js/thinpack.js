@@ -320,6 +320,9 @@ ignore = "the ESM harness imports named exports from node:assert, which the runt
 [tests."parallel/test-node-test.mjs"]
 module = "test"
 
+[tests."parallel/test-thinpack-node-test-runner.js"]
+module = "test"
+
 [tests."parallel/test-events-customevent.js"]
 module = "events"
 ignore = "requires Node's internal event_target module"

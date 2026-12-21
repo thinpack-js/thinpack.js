@@ -115,14 +115,16 @@ log instead of hiding behind the total.
    passing should lose its `ignore` field.
 
 The `node:test` module implements registration (`test`/`it`/`describe`/`suite`
-with their `skip`/`todo`/`only` variants), hooks, nested subtests, per-test mock
-trackers with `mock.fn` and `mock.method`, and TAP output on stdout with a
-non-zero exit when a test fails. It does not implement `t.assert`, `t.plan`,
-`t.snapshot`, `t.waitFor`, `t.setTimeout`, `mock.timers`,
-`mock.getter`/`setter`/`property`, `run()` (which throws `ERR_NOT_IMPLEMENTED`
-instead of returning a `TestsStream`), the reporters, or the `--test` CLI;
-`docs/gaps.md` records the rest. `test-node-test.mjs` exercises the supported
-subset, and `packed::node-test-late-registration` in
+with their `skip`/`todo`/`only`/`expectFailure` variants), hooks, nested
+subtests, per-test mock trackers (`fn`, `method`, `getter`, `setter`, `property`
+and `timers`), test-context assertions, planning, snapshots, `waitFor` and
+`setTimeout`, suite/test timeout and concurrency, `run()` with a `TestsStream`,
+the `node:test/reporters` TAP/spec/dot reporters, and default TAP output on
+stdout with a non-zero exit when a test fails. It does not implement the
+`--test` CLI, child-process isolation, coverage, watch mode or the
+`junit`/`lcov`/`v8-serializer` reporters; `docs/gaps.md` records the rest.
+`test-node-test.mjs` and `test-thinpack-node-test-runner.js` exercise the
+supported subset, and `packed::node-test-late-registration` in
 `crates/thinpack-rt/tests/packed.rs` is an expected-failure case for a test
 registered after the first run. Other upstream tests remain listed with
 specific reasons, including runner features that are not covered yet, runtime

@@ -2376,6 +2376,60 @@ test('skipped sibling', () => {
         error: None,
     },
     PackedTest {
+        name: "packed::node-test-runner-api",
+        directory: "node-test-runner-api",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const { test, run } = require('node:test');
+const { tap } = require('node:test/reporters');
+
+test('packed context and mock trackers', async (t) => {
+  t.plan(4);
+  t.assert.ok(true);
+  const target = { _value: 1, get value() { return this._value; }, label: 'real' };
+  const getter = t.mock.getter(target, 'value');
+  t.assert.strictEqual(target.value, 1);
+  t.assert.strictEqual(getter.mock.callCount(), 1);
+  getter.mock.restore();
+  const property = t.mock.property(target, 'label', 'mocked');
+  t.assert.strictEqual(target.label, 'mocked');
+  property.mock.restore();
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fired = t.mock.fn();
+  setTimeout(fired, 10);
+  t.mock.timers.tick(10);
+  t.mock.timers.reset();
+  assert.strictEqual(fired.mock.callCount(), 1);
+
+  const stream = run({ files: ['/app/child.cjs'] });
+  let passed = 0;
+  let failed = 0;
+  stream.on('test:pass', () => passed++);
+  stream.on('test:fail', () => failed++);
+  const chunks = await stream.compose(tap).toArray();
+  assert.strictEqual(passed, 1);
+  assert.strictEqual(failed, 0);
+  assert.match(chunks.map((chunk) => chunk.toString()).join(''), /ok 1 - child pass/);
+});
+",
+            ),
+            (
+                "/app/child.cjs",
+                r"
+const { test } = require('node:test');
+test('child pass', (t) => { t.plan(1); t.assert.strictEqual(2 + 2, 4); });
+",
+            ),
+        ],
+        capabilities: &["test"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::child-process-ipc",
         directory: "child-process-ipc",
         entry: "/app/main.js",

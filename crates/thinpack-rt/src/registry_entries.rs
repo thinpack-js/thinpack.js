@@ -33,8 +33,6 @@ registrations! {
     THINPACK_LINK_MODULE_PATH: Some("path") => push thinpack_node_builtins::path,
     #[cfg(feature = "node-punycode")]
     THINPACK_LINK_MODULE_PUNYCODE: Some("punycode") => push thinpack_node_builtins::punycode,
-    #[cfg(feature = "node-test")]
-    THINPACK_LINK_MODULE_TEST: Some("test") => push thinpack_node_builtins::test,
     #[cfg(feature = "node-tty")]
     THINPACK_LINK_MODULE_TTY: Some("tty") => push thinpack_node_builtins::tty,
     #[cfg(feature = "node-util")]
@@ -85,6 +83,8 @@ registrations! {
     THINPACK_LINK_MODULE_CLUSTER: Some("cluster") => push thinpack_node_cluster,
     #[cfg(feature = "node-http")]
     THINPACK_LINK_MODULE_HTTP: Some("http") => push thinpack_node_builtins::http,
+    #[cfg(feature = "node-test")]
+    THINPACK_LINK_MODULE_TEST: Some("test") => push thinpack_node_builtins::test,
     #[cfg(feature = "node-tls")]
     THINPACK_LINK_MODULE_TLS: Some("tls") => push thinpack_node_tls,
     #[cfg(feature = "node-fetch")]

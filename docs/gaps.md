@@ -297,27 +297,41 @@ implementations that account for them.
 ## Test runner
 
 - `node:test` implements registration (`test`/`it`/`describe`/`suite` with the
-  `skip`/`todo`/`only` variants), hooks, nested subtests, per-test mock trackers
-  with `mock.fn`/`mock.method`, TAP output on stdout and `process.exitCode` on
-  failure. Everything else fails loudly rather than returning a fabricated
-  value: `run()` throws `ERR_NOT_IMPLEMENTED`, because its `TestsStream` result,
-  the reporters and the `--test` CLI are not implemented; a test context exposes
-  no `assert`, `plan`, `snapshot`, `waitFor` or `setTimeout`; and a mock tracker
-  has no `timers`, `getter`, `setter` or `property`
+  `skip`/`todo`/`only`/`expectFailure` variants), hooks, nested subtests,
+  per-test and module-level mock trackers (`fn`/`method`/`getter`/`setter`/
+  `property`/`timers`), test-context `assert` (including mock matchers and
+  `snapshot`/`fileSnapshot`), `plan`, `waitFor` and `setTimeout`, suite/test
+  `timeout` inheritance and `concurrency`, TAP output on stdout and
+  `process.exitCode` on failure. `run()` returns a `TestsStream` with structured
+  events; test files are loaded in-process (CommonJS and ESM via dynamic
+  import), and `node:test/reporters` provides the `tap`, `spec` and `dot`
+  reporters, selectable with `--test-reporter`/`NODE_OPTIONS` or the
+  `run({ reporter })` convenience option
   (`crates/node/builtins/src/test/node-test.js`,
-  `crates/node/builtins/src/test/node-test-runner.js`).
+  `crates/node/builtins/src/test/node-test-runner.js`,
+  `crates/node/builtins/src/test/node-test-reporters.js`,
+  `crates/node/builtins/src/test/node-test-mock.js`,
+  `crates/node/builtins/src/test/node-test-snapshot.js`).
+- The `--test` CLI, child-process isolation per file, `--test-only`, name/tag
+  filters, watch mode, coverage thresholds, global setup/teardown, rerun
+  failures and the `junit`/`lcov`/`v8-serializer` reporters are not implemented.
+  `run()` executes all files in the current process and caches ES module
+  imports, so loading the same ESM file twice in one process does not re-run its
+  top-level registrations.
 - Mocks follow Node's scoping: `t.mock` is reset when that test finishes, while
   the module-level `mock` tracker is only reset when the test calls `reset()` or
   `restoreAll()`, so a mock installed through it in `before()` survives the
-  suite's tests.
+  suite's tests. Mock timers follow the same scoping and restore the original
+  `globalThis`, `node:timers` and `node:timers/promises` descriptors on reset.
 - A test registered after the run has reported still runs: registrations are
   drained until stable and a later registration starts another drain, so a late
   test fails the process instead of being dropped. Root `before`/`after` hooks
   run once, around the first drain.
-- Options that only make sense with the missing parts are accepted and ignored:
-  a suite's `timeout` does not apply to its children (a hung child falls through
-  to the caller's timeout) and `concurrency` has no effect, because tests run
-  one at a time.
+- `t.assert.ok` reports the generated `AssertionError` without the source
+  expression line: QuickJS error stacks do not carry the source text and the
+  `node:thinpack/internal/errors/error_source` binding returns `undefined`
+  (Deno's fallback message is used instead). Snapshot updates follow Node's
+  `--test-update-snapshots` flag (or `run({ updateSnapshots: true })`).
 
 ## vm
 

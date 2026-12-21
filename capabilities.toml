@@ -278,8 +278,8 @@ deps = ["buffer"]
 
 [modules.test]
 js_only = true
-builtins = ["test"]
-deps = ["async_hooks"]
+builtins = ["test", "test/reporters"]
+deps = ["assert", "async_hooks", "fs", "stream", "url", "vm"]
 
 [modules.sqlite]
 builtins = ["sqlite"]
