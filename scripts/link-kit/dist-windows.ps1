@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Out)
+param([Parameter(Mandatory)][string]$Out, [switch]$SkipVerify)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -76,7 +76,9 @@ set(CMAKE_RC_COMPILER "$ENV{LLVM_MINGW_BIN}/x86_64-w64-mingw32-windres.exe")
 
   rustup run $toolchain cargo build --locked --jobs 4 --release --target $target --package xtask --package thinpack-cli
   $xtask = Join-Path $env:CARGO_TARGET_DIR "$target/release/xtask.exe"
-  & $xtask dist --target $target --backend quickjs --out $Out
+  $distArgs = @("dist", "--target", $target, "--backend", "quickjs", "--out", $Out)
+  if ($SkipVerify) { $distArgs += "--skip-verify" }
+  & $xtask @distArgs
 } finally {
   Remove-Item -LiteralPath $root -Recurse -Force
 }

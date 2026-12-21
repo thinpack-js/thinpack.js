@@ -17,6 +17,7 @@ fn windows_archive_keeps_the_published_asset_label() {
         backend: Backend::QuickJs,
         target: "x86_64-pc-windows-gnullvm".to_owned(),
         out: PathBuf::new(),
+        skip_verify: false,
     };
     assert_eq!(
         config.stem(),

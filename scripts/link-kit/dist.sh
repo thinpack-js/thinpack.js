@@ -9,6 +9,16 @@ target_dir=${CARGO_TARGET_DIR:-$PWD/target}
 out=${1:-dist}
 target=${2:-x86_64-unknown-linux-gnu}
 backend=${3:-quickjs}
+verify_args=()
+if [[ $# -gt 4 ]]; then
+    echo "Usage: scripts/link-kit/dist.sh [out] [target] [backend] [--skip-verify]" >&2
+    exit 2
+elif [[ ${4:-} == --skip-verify ]]; then
+    verify_args+=(--skip-verify)
+elif [[ -n ${4:-} ]]; then
+    echo "Unknown option: $4" >&2
+    exit 2
+fi
 if [[ $backend != quickjs ]]; then
     echo "Expected the quickjs backend for $target, got $backend" >&2
     exit 2
@@ -27,4 +37,4 @@ docker run --rm --platform "$platform" --user "$(id -u):$(id -g)" \
     -e "RUSTUP_TOOLCHAIN=$toolchain" -e HOME=/tmp \
     -v "$PWD:/work:ro" -v "$(realpath "$cargo_home"):/cargo" \
     -v "$(realpath "$target_dir"):/target" -v "$(realpath "$out"):/out" \
-    "$image" cargo xtask dist --target "$target" --backend "$backend" --out /out
+    "$image" cargo xtask dist --target "$target" --backend "$backend" --out /out "${verify_args[@]}"

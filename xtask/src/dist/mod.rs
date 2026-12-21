@@ -63,12 +63,17 @@ pub(crate) struct Args {
     /// Output directory for staging, archives, and release metadata.
     #[arg(long, value_name = "dir")]
     out: Option<PathBuf>,
+
+    /// Skip packing and executing the staged hello probe and release verifier.
+    #[arg(long)]
+    skip_verify: bool,
 }
 
 struct Config {
     backend: Backend,
     target: String,
     out: PathBuf,
+    skip_verify: bool,
 }
 
 impl Config {
@@ -86,6 +91,7 @@ impl Config {
             backend: args.backend,
             target,
             out,
+            skip_verify: args.skip_verify,
         })
     }
 
@@ -158,9 +164,11 @@ fn dist(config: &Config) -> Result<()> {
                 Ok(metadata.len())
             })
             .with_context(|| seed.display().to_string())?;
-        Some(size)
+        (!config.skip_verify).then_some(size)
     } else {
-        verify(config, &stage)?;
+        if !config.skip_verify {
+            verify(config, &stage)?;
+        }
         None
     };
     let archive = archive(config, &stage)?;

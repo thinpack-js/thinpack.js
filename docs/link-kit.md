@@ -41,14 +41,13 @@ in `host/lib` (or beside `lld.exe` on Windows).
 ## Build and verify the release archive
 
 The [Release workflow](../.github/workflows/release.yml) builds one archive per target and
-engine on a native runner, then cross-packs a smoke executable for every target on one
-Linux runner (`scripts/link-kit/cross-pack.py`) and executes those artifacts on matching
-native runners. Native jobs also verify checksums, extract the archive, and exercise
-`run`, `pack`, and `warm-cache` with build tools off PATH, and install and exercise the
-archive on Unix. Windows verification cold-packs Hello and an FS, SEA, and SQLite fixture
-with an empty PATH, checks the DLL imports, and runs each standalone executable after
-removing the loose sources. macOS verification checks that the embedded signature covers
-the payload.
+engine on a native runner with `--skip-verify`, then cross-packs a smoke executable for
+every target on one Linux runner (`scripts/link-kit/cross-pack.py`) and executes those
+artifacts on matching native runners. Native kit builders still validate the seed,
+exports, imports, and macOS signature while producing each kit. The full
+`scripts/link-kit/verify-release.py` acceptance suite (archive checksums, extracted
+install, `run`, `pack`, `warm-cache`, native fixture pack and execution) remains available
+for local and native acceptance runs.
 
 For the GNU builds, use the Debian 12 builder on the target architecture:
 

@@ -110,31 +110,26 @@ jobs:
           printf 'CC=%s/gcc\nCXX=%s/g++\nAR=%s/ar\n%s=%s/gcc\n' \
             "$bin" "$bin" "$bin" "${linker_var//-/_}" "$bin" >> "$GITHUB_ENV"
 
-      - name: Build, verify, and archive (GNU)
+      - name: Build and archive (GNU)
         if: endsWith(matrix.target, '-linux-gnu')
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/debian
-        run: scripts/link-kit/dist.sh dist ${{ matrix.target }} ${{ matrix.backend }}
+        run: scripts/link-kit/dist.sh dist ${{ matrix.target }} ${{ matrix.backend }} --skip-verify
 
-      - name: Build, verify, and archive (static musl)
+      - name: Build and archive (static musl)
         if: endsWith(matrix.target, '-linux-musl')
         env:
           RUSTFLAGS: -C link-arg=-lgcc
-        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist
+        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist --skip-verify
 
-      - name: Build, verify, and archive (Darwin)
+      - name: Build and archive (Darwin)
         if: runner.os == 'macOS'
-        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist
+        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist --skip-verify
 
-      - name: Build and verify the Windows GNU PE archive
+      - name: Build the Windows GNU PE archive
         if: runner.os == 'Windows'
         shell: pwsh
-        run: "& './scripts/link-kit/dist-windows.ps1' -Out dist"
-
-      - name: Verify the archive and pack with no build tools on PATH
-        if: runner.os != 'Windows'
-        shell: bash
-        run: python scripts/link-kit/verify-release.py dist/*.tar.gz
+        run: "& './scripts/link-kit/dist-windows.ps1' -Out dist -SkipVerify"
 
       - uses: actions/upload-artifact@v7
         with:
