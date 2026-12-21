@@ -208,6 +208,16 @@
     return value.slice(0, index) + result;
   };
 
+  class ERR_SOCKET_BAD_PORT extends RangeError {
+    constructor(name, port, allowZero = true) {
+      super(
+        name + " should be " + (allowZero ? ">=" : ">") +
+          " 0 and < 65536. Received " + describe(port) + ".",
+      );
+      this.code = "ERR_SOCKET_BAD_PORT";
+    }
+  }
+
   class ERR_OUT_OF_RANGE extends RangeError {
     constructor(name, range, value, replaceDefaultBoolean = false) {
       let message = replaceDefaultBoolean ? name :
@@ -877,6 +887,7 @@
       ERR_SOCKET_CLOSED,
       ERR_SOCKET_CLOSED_BEFORE_CONNECTION,
       ERR_OUT_OF_RANGE,
+      ERR_SOCKET_BAD_PORT,
       ERR_UNHANDLED_ERROR,
       ERR_UNKNOWN_SIGNAL,
     },

@@ -24,7 +24,7 @@
   const { Duplex } = require("node:stream");
   const { EventEmitter } = require("node:events");
   const { codes, opErrorParts } = require("node:thinpack/internal/errors");
-  const { BlockList } = require("node:thinpack/internal/blocklist");
+  const { BlockList, SocketAddress } = require("node:thinpack/internal/blocklist");
   const { isIP, isIPv4, isIPv6 } = require("node:thinpack/internal/net");
   const { UVException } = require("node:thinpack/internal/errors");
   const { parseAddress } = require("node:thinpack/internal/net/address");
@@ -740,6 +740,7 @@
     Stream: Socket,
     Server: ServerExport,
     BlockList,
+    SocketAddress,
     createServer: (options, connectionListener) => new Server(options, connectionListener),
     connect,
     createConnection: connect,

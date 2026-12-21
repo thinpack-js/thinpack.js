@@ -1439,6 +1439,10 @@ timeout_ms = 10000
 module = "net"
 timeout_ms = 10000
 
+[tests."parallel/test-thinpack-net-socket-address.js"]
+module = "net"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-child-process-env.js"]
 module = "child_process"
 timeout_ms = 10000

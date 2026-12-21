@@ -1,8 +1,20 @@
-// Shared `net.BlockList` base used by `node:net` and `node:dgram`.
-// Moved verbatim from `net.js` so both capabilities share one implementation.
+// Shared `net.SocketAddress` and `net.BlockList` implementation used by
+// `node:net` and `node:dgram` (the latter uses `BlockList` only).
 (() => {
   const { codes } = require("node:thinpack/internal/errors");
   const { isIPv4, isIPv6 } = require("node:thinpack/internal/net");
+  const {
+    validateArray,
+    validateInt32,
+    validateObject,
+    validatePort,
+    validateString,
+    validateUint32,
+  } = require("node:thinpack/internal/validators");
+
+  const kInspect = Symbol.for("nodejs.util.inspect.custom");
+  const inspect = (value, options) =>
+    require("node:thinpack/internal/util/inspect").inspect(value, options);
 
   const invalidAddress = () => {
     const error = new Error("Invalid socket address");
@@ -11,7 +23,9 @@
   };
   const normalizeFamily = (family) => {
     if (family === undefined) return "ipv4";
-    if (family === "ipv4" || family === "ipv6") return family;
+    validateString(family, "family");
+    const normalized = family.toLowerCase();
+    if (normalized === "ipv4" || normalized === "ipv6") return normalized;
     throw new codes.ERR_INVALID_ARG_VALUE("options.family", family);
   };
   const parseIPv4Value = (address) => {
@@ -58,7 +72,16 @@
   };
   const parseAddressValue = (address, family) =>
     family === "ipv6" ? parseIPv6Value(address) : parseIPv4Value(address);
+  const formatIPv4 = (value) =>
+    [24n, 16n, 8n, 0n]
+      .map((shift) => String((value >> shift) & 0xFFn))
+      .join(".");
   const formatIPv6 = (value) => {
+    const high = value >> 32n;
+    if (high === 0xFFFFn) return `::ffff:${formatIPv4(value & 0xFFFFFFFFn)}`;
+    if (high === 0n && ((value >> 16n) & 0xFFFFn) !== 0n) {
+      return `::${formatIPv4(value & 0xFFFFFFFFn)}`;
+    }
     const groups = [];
     for (let index = 7; index >= 0; index -= 1) {
       groups.push(Number((value >> BigInt(index * 16)) & 0xFFFFn).toString(16));
@@ -83,14 +106,202 @@
     const tail = groups.slice(bestStart + bestLength).join(":");
     return `${head}::${tail}`;
   };
-  const formatAddressValue = (value, family) => {
-    if (family === "ipv4") {
-      return [24n, 16n, 8n, 0n]
-        .map((shift) => String((value >> shift) & 0xFFn))
-        .join(".");
+  const formatAddressValue = (value, family) =>
+    family === "ipv4" ? formatIPv4(value) : formatIPv6(value);
+
+  // WHATWG URL's IPv4 host parser accepts decimal, octal and hexadecimal
+  // numbers and treats the final part as filling the remaining octets.
+  const parseIPv4Number = (input) => {
+    if (input === "") return null;
+    let radix = 10;
+    let digits = input;
+    if (digits.length >= 2 && digits[0] === "0" &&
+        (digits[1] === "x" || digits[1] === "X")) {
+      radix = 16;
+      digits = digits.slice(2);
+    } else if (digits.length >= 2 && digits[0] === "0") {
+      radix = 8;
+      digits = digits.slice(1);
     }
-    return formatIPv6(value);
+    if (digits === "") return 0;
+    if (radix === 16 && !/^[0-9a-fA-F]+$/.test(digits)) return null;
+    if (radix === 8 && !/^[0-7]+$/.test(digits)) return null;
+    if (radix === 10 && !/^[0-9]+$/.test(digits)) return null;
+    const value = Number.parseInt(digits, radix);
+    return Number.isSafeInteger(value) && value <= 0xFFFFFFFF ? value : null;
   };
+  const parseIPv4Host = (input) => {
+    if (input === "") return null;
+    let parts = input.split(".");
+    if (parts[parts.length - 1] === "") {
+      if (parts.length === 1) return null;
+      parts = parts.slice(0, -1);
+    }
+    if (parts.length === 0 || parts.length > 4) return null;
+    const numbers = [];
+    for (const part of parts) {
+      const value = parseIPv4Number(part);
+      if (value === null) return null;
+      numbers.push(value);
+    }
+    for (let index = 0; index < numbers.length - 1; index += 1) {
+      if (numbers[index] > 255) return null;
+    }
+    const last = numbers[numbers.length - 1];
+    if (last >= 256 ** (5 - numbers.length)) return null;
+    let value = last;
+    for (let index = 0; index < numbers.length - 1; index += 1) {
+      value += numbers[index] * 256 ** (3 - index);
+    }
+    return value;
+  };
+  const parseSocketAddress = (input) => {
+    validateString(input, "input");
+    let authority = input.replace(/[\u0000-\u0020]+$/u, "");
+    const end = authority.search(/[/?#\\]/);
+    if (end !== -1) authority = authority.slice(0, end);
+    if (authority.includes("@")) {
+      authority = authority.slice(authority.lastIndexOf("@") + 1);
+    }
+    if (authority === "") return undefined;
+    let host;
+    let port = 0;
+    const parsePort = (text) => {
+      if (text === "") return 0;
+      if (!/^[0-9]+$/.test(text)) return null;
+      const value = Number(text);
+      if (value > 65535) return null;
+      return value === 80 ? 0 : value;
+    };
+    if (authority[0] === "[") {
+      const close = authority.indexOf("]");
+      if (close === -1) return undefined;
+      host = authority.slice(1, close);
+      const rest = authority.slice(close + 1);
+      if (rest !== "") {
+        if (rest[0] !== ":") return undefined;
+        const parsed = parsePort(rest.slice(1));
+        if (parsed === null) return undefined;
+        port = parsed;
+      }
+      try {
+        return new SocketAddress({ address: host, port, family: "ipv6" });
+      } catch {
+        return undefined;
+      }
+    }
+    const colon = authority.indexOf(":");
+    if (colon !== -1) {
+      if (authority.indexOf(":", colon + 1) !== -1) return undefined;
+      host = authority.slice(0, colon);
+      const parsed = parsePort(authority.slice(colon + 1));
+      if (parsed === null) return undefined;
+      port = parsed;
+    } else {
+      host = authority;
+    }
+    const value = parseIPv4Host(host);
+    if (value === null) return undefined;
+    return new SocketAddress({
+      address: formatIPv4(BigInt(value)),
+      port,
+      family: "ipv4",
+    });
+  };
+
+  const socketAddresses = new WeakSet();
+  class SocketAddress {
+    #detail;
+
+    constructor(options = {}) {
+      validateObject(options, "options");
+      let { family = "ipv4" } = options;
+      const {
+        address = family === "ipv4" ? "127.0.0.1" : "::",
+        port = 0,
+        flowlabel = 0,
+      } = options;
+
+      if (typeof family?.toLowerCase === "function") {
+        family = family.toLowerCase();
+      }
+      let normalizedFamily;
+      switch (family) {
+        case "ipv4":
+          normalizedFamily = "ipv4";
+          break;
+        case "ipv6":
+          normalizedFamily = "ipv6";
+          break;
+        default:
+          throw new codes.ERR_INVALID_ARG_VALUE("options.family", options.family);
+      }
+
+      validateString(address, "options.address");
+      const validatedPort = validatePort(port, "options.port");
+      validateUint32(flowlabel, "options.flowlabel", false);
+
+      const value = parseAddressValue(address, normalizedFamily);
+      if (value === null) throw invalidAddress();
+      this.#detail = {
+        address: formatAddressValue(value, normalizedFamily),
+        port: validatedPort,
+        family: normalizedFamily,
+        flowlabel: normalizedFamily === "ipv6" ? flowlabel + 0 : 0,
+      };
+      socketAddresses.add(this);
+    }
+
+    static isSocketAddress(value) {
+      return socketAddresses.has(value);
+    }
+
+    static parse(input) {
+      return parseSocketAddress(input);
+    }
+
+    get address() {
+      return this.#detail.address;
+    }
+
+    get port() {
+      return this.#detail.port;
+    }
+
+    get family() {
+      return this.#detail.family;
+    }
+
+    get flowlabel() {
+      return this.#detail.flowlabel;
+    }
+
+    [kInspect](depth, options) {
+      if (depth < 0) return this;
+      const opts = {
+        ...options,
+        depth: options.depth == null ? null : options.depth - 1,
+      };
+      return `SocketAddress ${inspect(this.toJSON(), opts)}`;
+    }
+
+    toJSON() {
+      return {
+        address: this.address,
+        port: this.port,
+        family: this.family,
+        flowlabel: this.flowlabel,
+      };
+    }
+  }
+
+  const coerceSocketAddress = (address, family, name) => {
+    if (SocketAddress.isSocketAddress(address)) return address;
+    validateString(address, name);
+    validateString(family, "family");
+    return new SocketAddress({ address, family });
+  };
+
   const blockLists = new WeakSet();
   class BlockList {
     #rules = [];
@@ -111,61 +322,62 @@
       return this.#rules.length;
     }
 
-    addAddress(address, type) {
-      const family = normalizeFamily(type);
-      const value = parseAddressValue(address, family);
+    addAddress(address, family = "ipv4") {
+      const resolved = coerceSocketAddress(address, family, "address");
+      const resolvedFamily = resolved.family;
+      const value = parseAddressValue(resolved.address, resolvedFamily);
       if (value === null) throw invalidAddress();
-      const bits = family === "ipv4" ? 32 : 128;
+      const bits = resolvedFamily === "ipv4" ? 32 : 128;
       this.#rules.push({
         kind: "Address",
-        family,
+        family: resolvedFamily,
         start: value,
         end: value,
         prefix: bits,
-        text: `Address: ${family === "ipv4" ? "IPv4" : "IPv6"} ${formatAddressValue(value, family)}`,
+        text: `Address: ${resolvedFamily === "ipv4" ? "IPv4" : "IPv6"} ${formatAddressValue(value, resolvedFamily)}`,
       });
     }
 
-    addRange(start, end, type) {
-      const family = normalizeFamily(type);
-      const from = parseAddressValue(start, family);
-      const to = parseAddressValue(end, family);
+    addRange(start, end, family = "ipv4") {
+      const startAddress = coerceSocketAddress(start, family, "start");
+      const endAddress = coerceSocketAddress(end, family, "end");
+      if (startAddress.family !== endAddress.family) throw invalidAddress();
+      const resolvedFamily = startAddress.family;
+      const from = parseAddressValue(startAddress.address, resolvedFamily);
+      const to = parseAddressValue(endAddress.address, resolvedFamily);
       if (from === null || to === null) throw invalidAddress();
       if (from > to) {
-        throw new codes.ERR_INVALID_ARG_VALUE("range", `${start}-${end}`);
+        throw new codes.ERR_INVALID_ARG_VALUE("start", start, "must come before end");
       }
-      const bits = family === "ipv4" ? 32 : 128;
+      const bits = resolvedFamily === "ipv4" ? 32 : 128;
       this.#rules.push({
         kind: "Range",
-        family,
+        family: resolvedFamily,
         start: from,
         end: to,
         prefix: bits,
-        text: `Range: ${family === "ipv4" ? "IPv4" : "IPv6"} ${formatAddressValue(from, family)}-${formatAddressValue(to, family)}`,
+        text: `Range: ${resolvedFamily === "ipv4" ? "IPv4" : "IPv6"} ${formatAddressValue(from, resolvedFamily)}-${formatAddressValue(to, resolvedFamily)}`,
       });
     }
 
-    addSubnet(net, prefix, type) {
-      const family = normalizeFamily(type);
-      const bits = family === "ipv4" ? 32 : 128;
-      if (!Number.isInteger(prefix)) {
-        throw new codes.ERR_INVALID_ARG_TYPE("prefix", "number", prefix);
-      }
-      if (prefix < 0 || prefix > bits) {
-        throw new codes.ERR_OUT_OF_RANGE("prefix", `>= 0 && <= ${bits}`, prefix);
-      }
-      const value = parseAddressValue(net, family);
+    addSubnet(network, prefix, family = "ipv4") {
+      const resolved = coerceSocketAddress(network, family, "network");
+      const resolvedFamily = resolved.family;
+      const bits = resolvedFamily === "ipv4" ? 32 : 128;
+      validateInt32(prefix, "prefix", 0, bits);
+      prefix += 0;
+      const value = parseAddressValue(resolved.address, resolvedFamily);
       if (value === null) throw invalidAddress();
       const shift = BigInt(bits - prefix);
       const start = (value >> shift) << shift;
       const end = prefix === 0 ? (1n << BigInt(bits)) - 1n : start | ((1n << shift) - 1n);
       this.#rules.push({
         kind: "Subnet",
-        family,
+        family: resolvedFamily,
         start,
         end,
         prefix,
-        text: `Subnet: ${family === "ipv4" ? "IPv4" : "IPv6"} ${formatAddressValue(start, family)}/${prefix}`,
+        text: `Subnet: ${resolvedFamily === "ipv4" ? "IPv4" : "IPv6"} ${formatAddressValue(start, resolvedFamily)}/${prefix}`,
       });
     }
 
@@ -186,42 +398,53 @@
       for (const cidr of cidrs) this.addCIDR(cidr, type);
     }
 
-    addAddresses(addresses, type) {
-      for (const address of addresses) this.addAddress(address, type);
+    addAddresses(addresses, family = "ipv4") {
+      validateArray(addresses, "addresses");
+      validateString(family, "family");
+      for (const address of addresses) this.addAddress(address, family);
     }
 
-    removeAddress(address, type) {
-      const family = normalizeFamily(type);
-      const value = parseAddressValue(address, family);
+    removeAddress(address, family = "ipv4") {
+      const resolved = coerceSocketAddress(address, family, "address");
+      const resolvedFamily = resolved.family;
+      const value = parseAddressValue(resolved.address, resolvedFamily);
       if (value === null) throw invalidAddress();
       this.#rules = this.#rules.filter(
-        (rule) => !(rule.kind === "Address" && rule.family === family && rule.start === value),
+        (rule) =>
+          !(rule.kind === "Address" && rule.family === resolvedFamily &&
+            rule.start === value),
       );
     }
 
-    removeRange(start, end, type) {
-      const family = normalizeFamily(type);
-      const from = parseAddressValue(start, family);
-      const to = parseAddressValue(end, family);
+    removeRange(start, end, family = "ipv4") {
+      const startAddress = coerceSocketAddress(start, family, "start");
+      const endAddress = coerceSocketAddress(end, family, "end");
+      if (startAddress.family !== endAddress.family) throw invalidAddress();
+      const resolvedFamily = startAddress.family;
+      const from = parseAddressValue(startAddress.address, resolvedFamily);
+      const to = parseAddressValue(endAddress.address, resolvedFamily);
       if (from === null || to === null) throw invalidAddress();
       this.#rules = this.#rules.filter(
         (rule) =>
-          !(rule.kind === "Range" && rule.family === family &&
+          !(rule.kind === "Range" && rule.family === resolvedFamily &&
             rule.start === from && rule.end === to),
       );
     }
 
-    removeSubnet(net, prefix, type) {
-      const family = normalizeFamily(type);
-      const bits = family === "ipv4" ? 32 : 128;
-      const value = parseAddressValue(net, family);
+    removeSubnet(network, prefix, family = "ipv4") {
+      const resolved = coerceSocketAddress(network, family, "network");
+      const resolvedFamily = resolved.family;
+      const bits = resolvedFamily === "ipv4" ? 32 : 128;
+      validateInt32(prefix, "prefix", 0, bits);
+      prefix += 0;
+      const value = parseAddressValue(resolved.address, resolvedFamily);
       if (value === null) throw invalidAddress();
       const shift = BigInt(bits - prefix);
       const start = (value >> shift) << shift;
       const end = prefix === 0 ? (1n << BigInt(bits)) - 1n : start | ((1n << shift) - 1n);
       this.#rules = this.#rules.filter(
         (rule) =>
-          !(rule.kind === "Subnet" && rule.family === family &&
+          !(rule.kind === "Subnet" && rule.family === resolvedFamily &&
             rule.start === start && rule.end === end),
       );
     }
@@ -284,26 +507,50 @@
       }
     }
 
-    check(address, type) {
-      const family = normalizeFamily(type);
-      const value = parseAddressValue(address, family);
+    check(address, family = "ipv4") {
+      let resolvedFamily;
+      let resolvedAddress;
+      if (SocketAddress.isSocketAddress(address)) {
+        resolvedFamily = address.family;
+        resolvedAddress = address.address;
+      } else {
+        validateString(address, "address");
+        validateString(family, "family");
+        try {
+          const socketAddress = new SocketAddress({ address, family });
+          resolvedFamily = socketAddress.family;
+          resolvedAddress = socketAddress.address;
+        } catch {
+          return false;
+        }
+      }
+      const value = parseAddressValue(resolvedAddress, resolvedFamily);
       if (value === null) return false;
-      const mapped = family === "ipv6" && (value >> 32n) === 0xFFFFn
+      const mapped = resolvedFamily === "ipv6" && (value >> 32n) === 0xFFFFn
         ? value & 0xFFFFFFFFn
         : null;
       for (const rule of this.#rules) {
-        if (rule.family === family && value >= rule.start && value <= rule.end) {
+        if (rule.family === resolvedFamily && value >= rule.start && value <= rule.end) {
           return true;
         }
-        if (family === "ipv6" && rule.family === "ipv4" && mapped !== null) {
+        if (resolvedFamily === "ipv6" && rule.family === "ipv4" && mapped !== null) {
           if (mapped >= rule.start && mapped <= rule.end) return true;
         }
-        if (family === "ipv4" && rule.family === "ipv6") {
+        if (resolvedFamily === "ipv4" && rule.family === "ipv6") {
           const mappedValue = (0xFFFFn << 32n) | value;
           if (mappedValue >= rule.start && mappedValue <= rule.end) return true;
         }
       }
       return false;
+    }
+
+    [kInspect](depth, options) {
+      if (depth < 0) return this;
+      const opts = {
+        ...options,
+        depth: options.depth == null ? null : options.depth - 1,
+      };
+      return `BlockList ${inspect({ rules: this.rules }, opts)}`;
     }
   }
   BlockList.PRIVATE_RANGES = [
@@ -317,5 +564,5 @@
     "fc00::/7",
   ];
 
-  module.exports = { BlockList };
+  module.exports = { BlockList, SocketAddress };
 })();
