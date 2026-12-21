@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { Worker } = require('node:worker_threads');
 
 const collect = (worker) => new Promise((resolve) => {
@@ -47,11 +48,11 @@ const collect = (worker) => new Promise((resolve) => {
   assert.deepEqual(message.cjsGlobals, ['undefined', 'undefined', 'undefined']);
   assert.equal(message.dirname, process.cwd());
   assert.equal(message.filename, path.join(process.cwd(), '[eval1]'));
-  assert.equal(message.url, `file://${message.filename}`);
-  assert.equal(
-    message.resolved,
-    `file://${path.join(process.cwd(), 'worker-helper.mjs')}`,
-  );
+  // Node's getEvalModuleUrl() builds file://<cwd>/[evalN] with pathToFileURL.
+  const cwdUrl = pathToFileURL(process.cwd()).href;
+  const cwdPrefix = cwdUrl.endsWith('/') ? cwdUrl : `${cwdUrl}/`;
+  assert.equal(message.url, `${cwdPrefix}[eval1]`);
+  assert.equal(message.resolved, `${cwdPrefix}worker-helper.mjs`);
 
   const failure = await collect(new Worker(
     `import { parentPort } from 'node:worker_threads'; throw new Error('esm eval boom');`,
