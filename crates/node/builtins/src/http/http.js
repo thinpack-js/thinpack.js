@@ -3,8 +3,14 @@
   const { Readable, Writable } = require("node:stream");
   const { codes } = require("node:thinpack/internal/errors");
   const { Parser, ParseError, REQUEST, RESPONSE, decodeLatin1 } = require("node:thinpack/internal/llhttp");
+  const { validateInteger } = require("node:thinpack/internal/validators");
 
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
+
+  // Node treats non-finite or negative timeout properties as disabled rather than
+  // letting them poison a deadline calculation.
+  const timeoutValue = (value) =>
+    Number.isFinite(value) && value >= 0 ? value : 0;
 
   let dateSecond;
   let dateLine;
@@ -124,8 +130,22 @@
 
     _read() {}
 
+    _destroy(error, callback) {
+      if (!this.readableEnded || !this.complete) {
+        this.aborted = true;
+        this.emit("aborted");
+      }
+      if (this.aborted && this.socket !== null && !this.socket.destroyed) {
+        this.socket.destroy(error);
+      }
+      // Node only emits the error when a listener is attached.
+      if (error && this.listenerCount("error") === 0) callback();
+      else callback(error);
+    }
+
     setTimeout(milliseconds, callback) {
-      this.socket.setTimeout?.(milliseconds, callback);
+      if (callback) this.on("timeout", callback);
+      this.socket.setTimeout?.(milliseconds);
       return this;
     }
   }
@@ -175,6 +195,9 @@
     // A standalone response is keep-alive until the server applies the request's
     // connection policy.
     this._keepAlive = true;
+    this._keepAliveTimeout = 0;
+    this.shouldKeepAlive = true;
+    this.maxRequestsOnConnectionReached = false;
     this._hasBody = req?.method !== "HEAD";
     this._header = null;
     this._headerSent = false;
@@ -229,6 +252,29 @@
     this[kHeaders]?.delete(key);
   };
 
+  ServerResponse.prototype.setTimeout = function setTimeout(milliseconds, callback) {
+    if (callback) this.on("timeout", callback);
+    if (this.socket === null) {
+      this.once("socket", (socket) => socket.setTimeout(milliseconds));
+    } else {
+      this.socket.setTimeout(milliseconds);
+    }
+    return this;
+  };
+
+  ServerResponse.prototype.destroy = function destroy(error) {
+    // Writable's autoDestroy calls destroy() after 'finish', by which point a
+    // real server response has already detached from its keep-alive socket.
+    if (!this.writableFinished && this.socket !== null) this.socket.destroy(error);
+    // Node's OutgoingMessage records the error without emitting it on the
+    // response; the socket carries the error instead.
+    if (error !== undefined && error !== null) {
+      const state = this._writableState;
+      if (state && !state.errored) state.errored = error;
+    }
+    return Writable.prototype.destroy.call(this);
+  };
+
   ServerResponse.prototype.writeHead = function writeHead(statusCode, statusMessage, headers) {
     if (this._header !== null) throw headersSent("write");
     this.statusCode = statusCode;
@@ -273,6 +319,7 @@
     let transferEncoding;
     let trailer;
     let hasDate = false;
+    let hasKeepAlive = false;
     if (headers !== null && headers.size !== 0) {
       for (const entry of headers) {
         const name = entry[0];
@@ -289,6 +336,7 @@
           connection = value;
           continue;
         }
+        if (name === "keep-alive") hasKeepAlive = true;
         if (name === "trailer") trailer = value;
         else if (name === "date") hasDate = true;
         if (Array.isArray(value)) {
@@ -298,8 +346,10 @@
         }
       }
     }
-    if (connection !== undefined && String(connection).toLowerCase() === "close") {
-      this._keepAlive = false;
+    if (connection !== undefined) {
+      const closing = /(?:^|\W)close(?:$|\W)/i.test(String(connection));
+      this._keepAlive = !closing;
+      if (!closing) this.shouldKeepAlive = true;
     }
     // An implicit end() has a known body length. This framing is
     // serialization-only: getHeader never reports the inferred length.
@@ -323,9 +373,22 @@
       header += "Transfer-Encoding: chunked\r\n";
     }
     if (this.sendDate && !hasDate) header += date();
-    header += this._keepAlive
-      ? "Connection: keep-alive\r\n\r\n"
-      : "Connection: close\r\n\r\n";
+    if (this._keepAlive) {
+      if (this.maxRequestsOnConnectionReached) {
+        header += "Connection: close\r\n";
+      } else {
+        header += "Connection: keep-alive\r\n";
+        const keepAliveTimeout = timeoutValue(this._keepAliveTimeout);
+        if (!hasKeepAlive && connection === undefined && keepAliveTimeout > 0) {
+          const max = Math.trunc(Number(this._maxRequestsPerSocket));
+          header += `Keep-Alive: timeout=${Math.floor(keepAliveTimeout / 1000)}` +
+            (Number.isFinite(max) && max > 0 ? `, max=${max}` : "") + "\r\n";
+        }
+      }
+    } else {
+      header += "Connection: close\r\n";
+    }
+    header += "\r\n";
     this._header = header;
     this.headersSent = true;
   };
@@ -431,6 +494,10 @@
     if (!this._keepAlive) this.socket.end();
   };
 
+  const onServerResponseClose = function onServerResponseClose() {
+    if (this._httpMessage) this._httpMessage.destroy();
+  };
+
   ServerResponse.prototype.assignSocket = function assignSocket(socket) {
     if (socket._httpMessage) {
       const error = new Error("ServerResponse has an already assigned socket");
@@ -438,12 +505,14 @@
       throw error;
     }
     socket._httpMessage = this;
+    socket.on("close", onServerResponseClose);
     this.socket = socket;
     this.emit("socket", socket);
     if (this._header !== null) this._sendHead();
   };
 
   ServerResponse.prototype.detachSocket = function detachSocket(socket) {
+    socket.removeListener("close", onServerResponseClose);
     if (socket._httpMessage === this) socket._httpMessage = null;
     this.socket = null;
   };
@@ -538,10 +607,34 @@
       // Node's connection and message deadlines. The socket timeout is idle-based;
       // headers and request deadlines cover the request currently being parsed.
       this.timeout = 0;
-      this.keepAliveTimeout = options?.keepAliveTimeout ?? 5000;
-      this.keepAliveTimeoutBuffer = options?.keepAliveTimeoutBuffer ?? 1000;
-      this.requestTimeout = options?.requestTimeout ?? 300000;
-      this.headersTimeout = options?.headersTimeout ?? Math.min(60000, this.requestTimeout);
+      const requestTimeout = options?.requestTimeout;
+      if (requestTimeout !== undefined) validateInteger(requestTimeout, "requestTimeout", 0);
+      this.requestTimeout = requestTimeout ?? 300000;
+      const headersTimeout = options?.headersTimeout;
+      if (headersTimeout !== undefined) validateInteger(headersTimeout, "headersTimeout", 0);
+      this.headersTimeout = headersTimeout ?? Math.min(60000, this.requestTimeout);
+      if (this.requestTimeout > 0 && this.headersTimeout > 0 &&
+          this.headersTimeout > this.requestTimeout) {
+        throw new codes.ERR_OUT_OF_RANGE("headersTimeout", "<= requestTimeout", headersTimeout);
+      }
+      const keepAliveTimeout = options?.keepAliveTimeout;
+      if (keepAliveTimeout !== undefined) {
+        validateInteger(keepAliveTimeout, "keepAliveTimeout", 0);
+      }
+      this.keepAliveTimeout = keepAliveTimeout ?? 5000;
+      const keepAliveTimeoutBuffer = options?.keepAliveTimeoutBuffer;
+      if (keepAliveTimeoutBuffer !== undefined) {
+        validateInteger(keepAliveTimeoutBuffer, "keepAliveTimeoutBuffer", 0);
+      }
+      this.keepAliveTimeoutBuffer = keepAliveTimeoutBuffer ?? 1000;
+      const connectionsCheckingInterval = options?.connectionsCheckingInterval;
+      if (connectionsCheckingInterval !== undefined) {
+        validateInteger(connectionsCheckingInterval, "connectionsCheckingInterval", 0);
+      }
+      // Deadlines are enforced with direct timers, but Node exposes this setting and
+      // accepts it as a server option.
+      this.connectionsCheckingInterval = connectionsCheckingInterval ?? 30000;
+      this.maxRequestsPerSocket = 0;
       this.on("connection", (socket) => this.#connection(socket));
       if (requestListener) this.on("request", requestListener);
     }
@@ -569,6 +662,7 @@
       let requestDeadline = 0;
       let headersPending = false;
       let requestPending = false;
+      let requestsCount = 0;
       const pending = [];
 
       const clearRequestTimers = () => {
@@ -582,6 +676,21 @@
         }
         headersPending = false;
         requestPending = false;
+        headersDeadline = 0;
+        requestDeadline = 0;
+      };
+
+      // Start a fresh header/request deadline. The timer itself is armed after the
+      // parser returns so fast synchronous requests never allocate one.
+      const startRequestTimers = () => {
+        clearRequestTimers();
+        const now = Date.now();
+        const headerTimeout = timeoutValue(server.headersTimeout);
+        const bodyTimeout = timeoutValue(server.requestTimeout);
+        headersPending = headerTimeout > 0;
+        requestPending = bodyTimeout > 0;
+        if (headersPending) headersDeadline = now + headerTimeout;
+        if (requestPending) requestDeadline = now + bodyTimeout;
       };
 
       const requestTimedOut = () => {
@@ -615,13 +724,11 @@
         if (!armHeaders && !armRequest) return;
         const now = Date.now();
         if (armHeaders) {
-          if (headersDeadline === 0) headersDeadline = now + server.headersTimeout;
           const delay = headersDeadline - now;
           headersTimer = setTimeout(requestTimedOut, delay > 0 ? delay : 0);
           headersTimer.unref?.();
         }
         if (armRequest) {
-          if (requestDeadline === 0) requestDeadline = now + server.requestTimeout;
           const delay = requestDeadline - now;
           requestTimer = setTimeout(requestTimedOut, delay > 0 ? delay : 0);
           requestTimer.unref?.();
@@ -643,7 +750,8 @@
       const onIdleTimeout = () => {
         idleTimer = null;
         if (!idle || socket.destroyed) return;
-        const timeout = server.keepAliveTimeout + server.keepAliveTimeoutBuffer;
+        const timeout = timeoutValue(server.keepAliveTimeout) +
+          timeoutValue(server.keepAliveTimeoutBuffer);
         if (!(timeout > 0)) return;
         const now = Date.now();
         const deadline = idleSince + timeout;
@@ -657,14 +765,18 @@
       };
 
       const armIdleTimeout = () => {
+        const keepAliveTimeout = timeoutValue(server.keepAliveTimeout);
         if (idle || socket.destroyed || activeRequests !== 0 || pending.length !== 0 ||
-            socket._httpMessage !== null || !(server.keepAliveTimeout > 0)) {
+            socket._httpMessage !== null || !(keepAliveTimeout > 0)) {
           return;
         }
         idle = true;
         idleSince = Date.now();
-        if (server.timeout > 0) socket.setTimeout(0);
-        const deadline = idleSince + server.keepAliveTimeout + server.keepAliveTimeoutBuffer;
+        // Node replaces the socket timeout with the keep-alive deadline once a
+        // response finishes; the manual idle timer below owns that deadline here.
+        socket.setTimeout(0);
+        const timeout = keepAliveTimeout + timeoutValue(server.keepAliveTimeoutBuffer);
+        const deadline = idleSince + timeout;
         if (idleTimer === null || deadline < idleTimerAt) {
           clearIdleTimer();
           idleTimerAt = deadline;
@@ -679,11 +791,13 @@
         activeRequests += 1;
         if (!idle) return;
         idle = false;
-        if (server.timeout > 0) socket.setTimeout(server.timeout);
+        const serverTimeout = timeoutValue(server.timeout);
+        if (serverTimeout > 0) socket.setTimeout(serverTimeout);
       };
 
       socket.server = server;
-      if (server.timeout > 0) socket.setTimeout(server.timeout);
+      const serverTimeout = timeoutValue(server.timeout);
+      if (serverTimeout > 0) socket.setTimeout(serverTimeout);
       const onTimeout = () => socketOnTimeout(socket, request);
       socket.on("timeout", onTimeout);
 
@@ -692,7 +806,7 @@
         this.detachSocket(socket);
         if (!this._keepAlive) return;
         const next = pending.length !== 0 ? pending.shift() : undefined;
-        if (next !== undefined) next();
+        if (next !== undefined) next.start();
         else armIdleTimeout();
       };
 
@@ -707,15 +821,13 @@
           head.reset();
           request = null;
           startRequest();
-          headersDeadline = 0;
-          requestDeadline = 0;
-          headersPending = server.headersTimeout > 0;
-          requestPending = server.requestTimeout > 0;
+          startRequestTimers();
         },
         onHeaderField: (piece) => head.onField(piece),
         onHeaderValue: (piece) => head.onValue(piece),
         onHeadersComplete() {
           headersPending = false;
+          headersDeadline = 0;
           if (headersTimer !== null) {
             clearTimeout(headersTimer);
             headersTimer = null;
@@ -743,10 +855,34 @@
           const response = new ServerResponse(request);
           const keepAlive = parser.keepAlive;
           response._keepAlive = keepAlive;
+          response._keepAliveTimeout = server.keepAliveTimeout;
+          response._maxRequestsPerSocket = server.maxRequestsPerSocket;
+          response.shouldKeepAlive = keepAlive;
           request.shouldKeepAlive = keepAlive;
           request.res = response;
-          if (socket._httpMessage) {
-            pending.push(() => startResponse(request, response));
+          let dropRequest = false;
+          const maxRequests = typeof server.maxRequestsPerSocket === "number" &&
+            server.maxRequestsPerSocket > 0 ? server.maxRequestsPerSocket : 0;
+          if (request.httpVersion === "1.1" && maxRequests > 0) {
+            requestsCount += 1;
+            response.maxRequestsOnConnectionReached = maxRequests <= requestsCount;
+            dropRequest = maxRequests < requestsCount;
+          }
+          if (dropRequest) {
+            server.emit("dropRequest", request, socket);
+            const respondDropped = () => {
+              response.assignSocket(socket);
+              response.on("finish", onResponseFinish);
+              response.writeHead(503);
+              response.end();
+            };
+            if (socket._httpMessage) {
+              pending.push({ response, start: respondDropped });
+            } else {
+              respondDropped();
+            }
+          } else if (socket._httpMessage) {
+            pending.push({ response, start: () => startResponse(request, response) });
           } else {
             startResponse(request, response);
           }
@@ -754,16 +890,7 @@
         },
         onBody: (piece) => request.push(piece),
         onMessageComplete() {
-          headersPending = false;
-          requestPending = false;
-          if (headersTimer !== null) {
-            clearTimeout(headersTimer);
-            headersTimer = null;
-          }
-          if (requestTimer !== null) {
-            clearTimeout(requestTimer);
-            requestTimer = null;
-          }
+          clearRequestTimers();
           activeRequests -= 1;
           request.complete = true;
           if (!upgrade) request.push(null);
@@ -817,8 +944,13 @@
         clearRequestTimers();
         clearIdleTimer();
         parser.destroy();
+        for (const entry of pending) entry.response.destroy();
+        pending.length = 0;
       });
       socket.on("error", () => socket.destroy());
+      // A new connection has a header/request deadline even before its first byte.
+      startRequestTimers();
+      syncRequestTimers();
     }
 
     closeIdleConnections() {
@@ -1121,7 +1253,14 @@
     };
 
     const onEnd = () => {
-      if (response === null) return;
+      if (response === null) {
+        if (finished) return;
+        cleanup();
+        const error = new Error("socket hang up");
+        error.code = "ECONNRESET";
+        request.emit("error", error);
+        return;
+      }
       try {
         parser.finish();
       } catch (error) {

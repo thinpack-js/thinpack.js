@@ -85,10 +85,12 @@ implementations that account for them.
 
 ## HTTP
 
-- `server.timeout`, `headersTimeout`, `requestTimeout` and `keepAliveTimeout`
-  are enforced on ordinary connections. Header and request deadlines use direct
-  per-request timers rather than Node's sampled `connectionsCheckingInterval`,
-  and the advisory `Keep-Alive` header and `res.setTimeout` are still absent
+- `server.timeout`, `headersTimeout`, `requestTimeout`, `keepAliveTimeout`
+  and `maxRequestsPerSocket` are enforced on ordinary connections, with
+  `res.setTimeout`/`req.setTimeout`, the advisory `Keep-Alive` response header
+  (including `max`) and `dropRequest`. Header and request deadlines use direct
+  per-request timers rather than Node's sampled `connectionsCheckingInterval`;
+  that option is validated and stored but does not control sampling
   (`crates/node/builtins/src/http/http.js`, tracked in #212).
 
 ## TLS

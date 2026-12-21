@@ -1380,6 +1380,10 @@ timeout_ms = 5000
 module = "http"
 timeout_ms = 5000
 
+[tests."parallel/test-thinpack-http-server-timeouts.js"]
+module = "http"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-net-unix-stdio-pipe-destroy.js"]
 module = "net"
 timeout_ms = 5000
