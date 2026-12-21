@@ -342,9 +342,12 @@ thinpack pack main.js -o app
 
 To embed a `.node` addon explicitly as a `node:sea` asset, pass `--asset addon=addon.node`,
 read its bytes with `node:sea.getRawAsset('addon')`, write them to a temporary `.node`
-file, and `require` that file. Legacy V8/NAN addons, automatic native-library discovery,
-`napi_get_uv_event_loop`, the deprecated `napi_module_register` path and experimental
-Node-API entry points are unsupported; see [Compatibility gaps](gaps.md#native-addons).
+file, and `require` that file. Both symbol-based (`napi_register_module_v1`) and legacy
+`napi_module_register` registration are supported. Packing inspects `.node` symbol tables
+for ELF/Mach-O/PE: required legacy V8/NAN addons fail with a path-specific diagnostic, and
+optional/guarded references warn while remaining packed as data. Legacy V8/NAN addons,
+automatic native-library discovery, `napi_get_uv_event_loop` and experimental Node-API
+entry points are unsupported; see [Compatibility gaps](gaps.md#native-addons).
 Linux ELF, macOS and Windows QuickJS link kits export the canonical `napi_*` and
 `node_api_*` symbol list from `crates/thinpack-engine-rquickjs/napi-symbols.txt`
 (validated during kit builds). Linux runtime addon loading is exercised with real addons;
@@ -417,93 +420,150 @@ for adding a module.
 
 ## Known limits
 
-- No full Intl data, no Temporal, no inspector protocol, no native backtraces;
-  `Intl.Segmenter` and the core `Intl` constructors (`Collator`, `DateTimeFormat`,
-  `NumberFormat`, `ListFormat`, `PluralRules`, `RelativeTimeFormat`, `Locale`,
-  `DurationFormat`) are lazy deterministic fallbacks on QuickJS. They preserve
-  Node's call/`new` rules and basic APIs, but formatting and collation use
-  generic English/UTC approximations rather than locale data; `DateTimeFormat`
-  always emits the legacy numeric UTC format.
-- `fetch`, `WebSocket` and their types are Node's own undici, vendored from
-  `deps/undici/undici.js`, so they behave as Node does; `MessageEvent`, `CloseEvent`,
-  `EventError` and `reportError` are provided by the runtime's event implementation
-  (`EventSource` is absent by default and throws `ERR_NOT_IMPLEMENTED` when enabled).
-  `Blob` and `File` are present.
-  The bundle belongs to the `fetch` capability: `node:http` and undici's client share a
-  pure-JavaScript HTTP/1.1 parser in `node:thinpack/internal/llhttp`. A `fetch` or
-  `WebSocket` reference selects the same capability and bundle. Omitting it omits both
-  globals. [Compatibility gaps](gaps.md)
-- Node-API (N-API) addons can be packed and loaded from a host path or the payload through
-  the runtime bridge in `crates/thinpack-engine-rquickjs/src/napi`; see
-  [Native addons](#native-addons) and [Compatibility gaps](gaps.md#native-addons). Linux
-  runtime loading is verified with real addons; macOS and Windows link kits export the same
-  canonical symbol list but addon execution on those platforms has not been verified locally.
-  Legacy V8/NAN addons, automatic native-library discovery, `napi_get_uv_event_loop`, the
-  deprecated registration path and experimental N-API entry points still need Node.js or
-  `node:ffi`. Jest 30.2.0's defaults (`jest-environment-node`, `jest-circus/runner`) are packed
-  by the constant rule. An unpacked runtime loads the real `unrs-resolver` N-API binding; a
-  packed artifact uses the loader's Node-resolution fallback for that package because the
-  native binding resolves paths on the host file system rather than the virtual `/app` tree,
-  so a basic Jest suite runs in a detached artifact.
-- PM2 6.0.13 packages without extra flags; its terminal UI dependency references an undeclared
-  optional `pty.js`, which is a warning instead of a pack failure. This verifies packaging only;
-  daemon and terminal behavior have not been verified.
-- QuickJS stores a lexical scope id in 16 bits. AJV's standalone validator for a large schema
-  creates more than 65,535 scopes in one function, so the loader rewrites safe `if`/`else` blocks
-  in an over-limit function as arrow IIFEs. Serverless 3.40.0's generated validator then parses
-  and runs normally. Blocks containing `var`, `return`, `break`, `continue`, `await`, `yield`,
-  `with`, direct `eval`, `function` or `class` are left intact; a generated function whose unsafe
-  blocks alone exceed the limit would still hit QuickJS's scope limit.
-- `crypto` key material covers RSA/RSA-PSS (preserving PSS PKCS#8/SPKI parameters), EC
-  (P-256/P-384/P-521/secp256k1, named or explicit parameters), Ed25519 and X25519, plus
-  secret keys from `createSecretKey` for HMAC, ciphers and HKDF. DSA, DH, Ed448 and X448
-  keys are rejected; encrypted PKCS#8, PKCS#1 and SEC1 PEM use AES-CBC (`aes-128-cbc`,
-  `aes-192-cbc`, `aes-256-cbc`).
-- `WebAssembly` dynamically loads an unmodified WAMR 2.4.6 shared library; no WAMR C code
-  is linked into runtime templates. References to the `WebAssembly` global select the
-  `wasm` capability (or pass `--with wasm`), and `thinpack pack` carries the link kit's
-  WAMR library as a payload asset only for those apps. The packed runtime materializes it
-  to a per-user cache file and opens it lazily on first WebAssembly use; `thinpack run`
-  passes the kit library path internally. `THINPACK_WAMR_LIB`, a library next to the
-  executable, or the platform loader path also works. Static musl binaries cannot load a
-  shared library, so packing a WebAssembly app for musl reports that limitation; without a
-  compatible library, operations fail with a clear runtime-unavailable error. Upstream
-  wasm-c-api gaps are documented in `crates/thinpack-wasm/README.md` and
-  [Compatibility gaps](gaps.md).
-- The analyzer does not run ESM loader hooks. It determines formats from the file extension,
-  package scope and syntax on disk. A hook cannot make a module analyzable or add it to the
-  payload. To include a hook file inside the project, use `pack --include`. At runtime,
-  `module.register` hooks run in their own loader isolate, as Node's loader thread does, so
-  they may await I/O; the isolate has the app's capabilities and payload but its own globals.
-  `module.registerHooks` stays synchronous on the app's isolate, and `require()` (including
-  `require(esm)`) does not use the asynchronous hooks.
-- Runtime `require` hooks and custom module-path monkey-patching are not supported. Thinpack
-  resolves modules with Node's standard algorithm over the project tree and packed payload;
-  it does not replay `Module._resolveFilename`, `Module.wrap`, or `module.paths` mutations.
-  Packages that inject extra lookup paths or compile wrappers at run time (such as
-  `requizzle`'s `requirePaths` injection in JSDoc 4.0.5 with non-standard specifiers like
-  `jsdoc/name`) fail to pack or run; use a build that relies on standard module resolution.
-- `/app/**` comes from the payload: `fs` reads it, writes return `EROFS`, and modules under
-  it are the bundled ones; anything outside `/app` goes to the host file system, including a
-  module the app computes at run time (a project ESLint config, say), as it does under Node.
-- The payload is rooted at the detected project root: the entry's workspace root when its
-  `workspaces`/`pnpm-workspace.yaml` patterns include the entry's package, otherwise the
-  nearest non-`node_modules` `package.json` (or an installed package's own manifest), unless
-  `--root <path>` overrides it. A required dependency resolved above that root still fails the
-  pack with a diagnostic that suggests `--root`; an optional one is left out with a warning,
-  and the app must handle its absence. `--root` must be a directory containing the entry;
-  automatic workspace detection never climbs past the nearest workspace declaration that does
-  not include the package.
-- Resolution is lexical, i.e. Node's `--preserve-symlinks` semantics: the payload records the
-  path a symlink names, so `__dirname`, `require.resolve` and a linked package's own dependency
-  lookup see the link location rather than the real path. Run Node with `--preserve-symlinks`
-  when comparing a pnpm/workspace layout.
-- The artifact's `process.argv` is `[execPath, entryPath, ...args]`, where `entryPath` is
-  the payload entry (`/app/...`) or the resolved module path of a forked child, matching
-  Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the app. Node CLI
-  options (`--require`, `--import`, `--loader`) are not runtime flags, and a nested
-  self-execution through `process.execPath` carrying them fails fast
-  ([Compatibility gaps](gaps.md#child-processes)).
-- `require.extensions` handlers are invoked for required files (a custom handler replaces the
-  default compile/parse path); `require.main` and `require.cache` are available. See
-  [Compatibility gaps](gaps.md) for the recorded gaps.
+Thinpack is a QuickJS-based runtime for CLI and developer tools, not a drop-in
+Node.js replacement. The [compatibility gaps catalogue](gaps.md) records
+implementation-specific differences and their source locations. The main
+limits are:
+
+### Runtime and APIs
+
+- QuickJS-NG 0.18 is an interpreter: there is no JIT and no native
+  backtrace/source text. Its 16-bit lexical scope id is handled by rewriting
+  safe `if`/`else` blocks in over-limit functions as arrow IIFEs; unsafe blocks
+  left in a function still hit the limit. `Atomics.waitAsync` is a polling
+  compatibility layer, so a wake without a shared-memory value change is not
+  observed. `process.versions` exposes Node 26.13.1-compatible metadata, with
+  capability-gated fields omitted when the matching builtin is absent.
+- There is no full ICU data and no `Temporal`, no inspector protocol, and no
+  `EventSource` implementation (`EventSource` is hidden by default and throws
+  `ERR_NOT_IMPLEMENTED` when the experimental Node flag is requested).
+  `Intl.DateTimeFormat` uses Jiff/IANA time-zone rules for IANA and fixed-offset
+  zones, DST, host default time zone and `TZ`, and CLDR 48 English data for
+  requested components, `formatToParts`, `resolvedOptions`, hour cycles,
+  fractional seconds, date/time styles and `timeZoneName` short/long/offset/generic
+  styles. Non-English locales format with English patterns/names while preserving
+  the requested locale tag; `calendar`/`numberingSystem` remain `gregory`/`latn`;
+  `formatRange`/`formatRangeToParts`, the `dayPeriod` component option and
+  historical metazone changes are not implemented. Other `Intl` constructors are
+  deterministic English approximations with Node's call/`new` rules.
+- `fetch`, `WebSocket` and their types are Node's vendored undici; `node:http`
+  and undici share the pure-JavaScript HTTP/1.1 parser in
+  `node:thinpack/internal/llhttp`. `fetch`/`WebSocket` references select the
+  `fetch` capability. `MessageEvent`, `CloseEvent`, `ErrorEvent` and
+  `reportError` use the shared event implementation; `Blob`/`File` are present
+  with a JS reader. HTTP server timeouts use direct per-request timers instead
+  of Node's sampled `connectionsCheckingInterval`.
+- `crypto` covers RSA/RSA-PSS, EC (P-256/P-384/P-521/secp256k1, named or
+  explicit parameters), Ed25519 and X25519 plus secret keys for HMAC, ciphers
+  and HKDF. DSA, DH, Ed448 and X448 keys are rejected; RSA-PSS hash/MGF1/salt
+  selection during key generation is unsupported and imported PSS restrictions
+  are not enforced during signing; encrypted PKCS#8, PKCS#1 and SEC1 PEM use
+  AES-CBC (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`). Streaming
+  `Cipheriv`/`Decipheriv` and zlib/Brotli/zstd transforms are implemented, with
+  `finishFlush` variations not differentiated.
+- `WebAssembly` dynamically loads an unmodified WAMR 2.4.6 shared library
+  through the `wasm` capability; no WAMR C code is linked into runtime
+  templates. Packed runtimes materialize it in a private cache file; static
+  musl binaries cannot load it and packing WebAssembly apps for musl reports
+  that limitation. Upstream wasm-c-api gaps (host memory grow, imported
+  memories/tables, snapshotted imported globals, `v128`/`funcref` call
+  marshalling, generic compile errors, no trap stack frames) are documented in
+  `crates/thinpack-wasm/README.md` and [Compatibility gaps](gaps.md).
+- TLS works over byte-mode `Duplex` transports and Unix sockets on Unix.
+  Windows named-pipe/non-socket descriptors are unsupported; rustls sessions
+  are represented with Deno's synthetic buffer scheme rather than exposing real
+  resumption state; `default`/`system`/`bundled` CA queries share the native
+  root store instead of shipping a separate Mozilla bundle.
+- Node-API (`.node`) addons load from a host path or the packed payload through
+  the QuickJS bridge; both `napi_register_module_v1` and
+  `napi_module_register` registration are supported. Linux runtime loading is
+  verified with real addons (including `better-sqlite3`, `@swc/core`,
+  `unrs-resolver` and prebuilt `usb` addons); macOS and Windows link kits export
+  the same canonical symbol list but addon execution there has not been
+  verified locally. Legacy V8/NAN addons, automatic native-library discovery,
+  `napi_get_uv_event_loop`, experimental N-API entry points and static-musl
+  `dlopen` are unsupported; Node-API async contexts/callback scopes are not
+  wired to `async_hooks`, and `napi_fatal_exception` surfaces as a pending
+  exception on the next callback. A packed Jest run uses the loader's
+  pure-JavaScript `unrs-resolver` fallback because the native binding resolves
+  paths on the host file system rather than the virtual `/app` tree.
+- Unix `process` signals are delivered as Node's `(signal, number)` events;
+  Windows has no console control handler, so signal listeners are not invoked
+  by OS signals. `process.memoryUsage()` and `v8.getHeapStatistics()` expose
+  QuickJS heap data and tracked ArrayBuffer/SharedArrayBuffer storage, with
+  `heap_size_limit` derived from the configured memory limit or machine memory.
+  `domain` propagates timer/promise contexts but not EventEmitter domain
+  interception or `uncaughtExceptionCaptureCallback`. `async_hooks` destroy
+  drain can keep the process alive one extra turn. `dgram` cluster UDP handles
+  are not shared and Windows `bind({ fd })` reports `ENOTSUP`.
+
+### Packaging, modules, and processes
+
+- The analyzer does not execute ESM loader hooks; it determines formats from
+  extensions, package scope and syntax on disk, so hook-added modules must be
+  included with `pack --include`. At runtime `module.register` hooks run in
+  their own loader isolate, `module.registerHooks` stays synchronous on the app
+  isolate, and `require()` does not use asynchronous hooks.
+- Runtime `require` hooks and custom module-path monkey-patching are not
+  supported: Thinpack resolves modules with Node's standard algorithm over the
+  project tree and payload and does not replay `Module._resolveFilename`,
+  `Module.wrap`, or `module.paths` mutations. Packages injecting extra lookup
+  paths (such as `requizzle` in JSDoc 4.0.5) fail to pack or run.
+- `/app/**` comes from the payload: `fs` reads it, writes return `EROFS`, and
+  modules under it are the bundled ones; anything outside `/app` goes to the
+  host file system, including modules computed at run time.
+- The payload is rooted at the detected project root: the entry's workspace root
+  when its `workspaces`/`pnpm-workspace.yaml` patterns include the entry's
+  package, otherwise the nearest non-`node_modules` `package.json` (or an
+  installed package's own manifest), unless `--root <path>` overrides it. A
+  required dependency resolved above that root fails the pack with a
+  diagnostic suggesting `--root`; an optional one is omitted with a warning.
+  `--root` must be a directory containing the entry, and automatic workspace
+  detection never climbs past the nearest workspace declaration that does not
+  include the package.
+- Resolution is lexical (Node's `--preserve-symlinks` semantics): the payload
+  records the path a symlink names, so linked package lookups and
+  `require.resolve` see the link location. Run Node with `--preserve-symlinks`
+  when comparing a pnpm/workspace layout. Legacy `pkg`/`@yao-pkg/pkg`
+  `package.json` config is not interpreted; assets must be statically traceable
+  from code (including `||`/`??` fallbacks rooted at `__dirname`) or added with
+  `--include`/`--asset`.
+- The artifact's `process.argv` is `[execPath, entryPath, ...args]`, matching
+  Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the
+  app. Node CLI options (`--require`, `--import`, `--loader`) are not runtime
+  flags, and a nested self-execution through `process.execPath` carrying them
+  fails fast ([Compatibility gaps](gaps.md#child-processes)).
+- `child_process` and worker gaps are documented in
+  [Compatibility gaps](gaps.md#child-processes): Windows extra stdio slots and
+  loopback IPC do not interoperate with native Node peers, advanced IPC uses
+  the QuickJS serializer and interoperates only between Thinpack processes,
+  handle passing is unsupported, packed executables do not interpret Node CLI
+  flags, packed workers resolve relative filenames against the host cwd, and
+  eval workers parse module syntax without `type` as CommonJS.
+- `require.extensions` handlers are invoked for required files (a custom handler
+  replaces the default compile/parse path); `require.main` and `require.cache`
+  are available.
+
+### Tooling
+
+- `node:test` supports registration, hooks, subtests, mock trackers including
+  timers, test-context assertions/snapshots, `run()`/`TestsStream` and the
+  `tap`/`spec`/`dot` reporters, but not the `--test` CLI, per-file child
+  isolation, name/tag filters, watch mode, coverage thresholds, global
+  setup/teardown, rerun failures or `junit`/`lcov`/`v8-serializer` reporters.
+  `run()` executes files in-process and caches ESM imports, and `t.assert.ok`
+  omits the source-expression line because QuickJS error stacks lack source
+  text.
+- `repl.start()` provides an interactive readline loop and core dot-commands,
+  custom commands, multiline input, prompts and `replMode`, but not tab
+  completion, top-level `await`, history persistence, `.save`/`.load`, editor
+  mode, stack filtering or syntax highlighting.
+- `vm.createContext` copies sandbox descriptors and synchronizes at
+  `runInContext`/`compileFunction` boundaries rather than proxying live
+  property access; `vm.Module` is absent so `importModuleDynamically` callbacks
+  receive namespace-like objects, are keyed by compilation filename, and
+  `vm.Script` cached data remains stubbed (while `vm.compileFunction` supports
+  QuickJS bytecode cached data).
+- The compatibility suite ports Node.js tests unchanged and records known skips
+  in `tests/node/config.toml`; see [Compatibility gaps](gaps.md) for per-module
+  details and source locations.
