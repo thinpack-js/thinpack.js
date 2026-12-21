@@ -337,7 +337,13 @@ impl Selection {
         let metadata = TemplateMetadata::new(&output, &info, self.target.triple)?;
         metadata.write(&output)?;
         let metadata_path = output.with_file_name("meta.json");
-        fs::rename(&metadata_path, runtime.with_file_name("meta.json"))?;
+        let runtime_metadata = runtime.with_file_name("meta.json");
+        for path in [&runtime_metadata, &runtime] {
+            if fs::symlink_metadata(path).is_ok() {
+                fs::remove_file(path)?;
+            }
+        }
+        fs::rename(&metadata_path, &runtime_metadata)?;
         fs::rename(&output, &runtime)?;
         Ok(ResolvedTemplate {
             path: runtime,

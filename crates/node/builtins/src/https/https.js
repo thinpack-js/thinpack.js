@@ -140,8 +140,8 @@
       socket.on("session", (session) => {
         this._cacheSession(options._agentKey, session);
       });
-      socket.once("close", (error) => {
-        if (error) this._evictSession(options._agentKey);
+      socket.once("error", () => {
+        this._evictSession(options._agentKey);
       });
     }
     return socket;

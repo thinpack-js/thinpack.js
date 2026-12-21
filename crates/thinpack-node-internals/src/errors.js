@@ -117,6 +117,13 @@
     }
   }
 
+  class ERR_INVALID_PROTOCOL extends TypeError {
+    constructor(protocol, expected) {
+      super(`Protocol "${protocol}" not supported. Expected "${expected}"`);
+      this.code = "ERR_INVALID_PROTOCOL";
+    }
+  }
+
   class ERR_INVALID_BUFFER_SIZE extends RangeError {
     constructor(size) {
       super("Buffer size must be a multiple of " + size);
@@ -687,6 +694,7 @@
       ERR_INTERNAL_ASSERTION,
       ERR_INVALID_ARG_TYPE,
       ERR_INVALID_ARG_VALUE,
+      ERR_INVALID_PROTOCOL,
       ERR_INVALID_THIS,
       ERR_INVALID_URI,
       ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION,

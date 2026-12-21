@@ -157,7 +157,9 @@
   };
   const parseSocketAddress = (input) => {
     validateString(input, "input");
-    let authority = input.replace(/[\u0000-\u0020]+$/u, "");
+    let authority = input.replace(/[\t\n\r]/gu, "");
+    authority = authority.replace(/[\u0000-\u0020]+$/u, "");
+    while (authority.startsWith("//")) authority = authority.slice(2);
     const end = authority.search(/[/?#\\]/);
     if (end !== -1) authority = authority.slice(0, end);
     if (authority.includes("@")) {
@@ -177,6 +179,7 @@
       const close = authority.indexOf("]");
       if (close === -1) return undefined;
       host = authority.slice(1, close);
+      if (host.includes("%")) return undefined;
       const rest = authority.slice(close + 1);
       if (rest !== "") {
         if (rest[0] !== ":") return undefined;
@@ -199,6 +202,11 @@
       port = parsed;
     } else {
       host = authority;
+    }
+    try {
+      host = decodeURIComponent(host);
+    } catch {
+      return undefined;
     }
     const value = parseIPv4Host(host);
     if (value === null) return undefined;
@@ -322,20 +330,30 @@
       return this.#rules.length;
     }
 
-    addAddress(address, family = "ipv4") {
-      const resolved = coerceSocketAddress(address, family, "address");
+    #addResolvedAddress(resolved) {
       const resolvedFamily = resolved.family;
       const value = parseAddressValue(resolved.address, resolvedFamily);
       if (value === null) throw invalidAddress();
       const bits = resolvedFamily === "ipv4" ? 32 : 128;
+      const addressKey = resolvedFamily === "ipv4"
+        ? (0xFFFFn << 32n) | value
+        : value;
+      this.#rules = this.#rules.filter(
+        (rule) => !(rule.kind === "Address" && rule.addressKey === addressKey),
+      );
       this.#rules.push({
         kind: "Address",
         family: resolvedFamily,
         start: value,
         end: value,
         prefix: bits,
+        addressKey,
         text: `Address: ${resolvedFamily === "ipv4" ? "IPv4" : "IPv6"} ${formatAddressValue(value, resolvedFamily)}`,
       });
+    }
+
+    addAddress(address, family = "ipv4") {
+      this.#addResolvedAddress(coerceSocketAddress(address, family, "address"));
     }
 
     addRange(start, end, family = "ipv4") {
@@ -401,7 +419,19 @@
     addAddresses(addresses, family = "ipv4") {
       validateArray(addresses, "addresses");
       validateString(family, "family");
-      for (const address of addresses) this.addAddress(address, family);
+      const resolvedAddresses = [];
+      for (let index = 0; index < addresses.length; index += 1) {
+        const address = addresses[index];
+        if (SocketAddress.isSocketAddress(address)) {
+          resolvedAddresses.push(address);
+          continue;
+        }
+        validateString(address, `addresses[${index}]`);
+        resolvedAddresses.push(new SocketAddress({ address, family }));
+      }
+      for (const resolved of resolvedAddresses) {
+        this.#addResolvedAddress(resolved);
+      }
     }
 
     removeAddress(address, family = "ipv4") {
@@ -409,10 +439,11 @@
       const resolvedFamily = resolved.family;
       const value = parseAddressValue(resolved.address, resolvedFamily);
       if (value === null) throw invalidAddress();
+      const addressKey = resolvedFamily === "ipv4"
+        ? (0xFFFFn << 32n) | value
+        : value;
       this.#rules = this.#rules.filter(
-        (rule) =>
-          !(rule.kind === "Address" && rule.family === resolvedFamily &&
-            rule.start === value),
+        (rule) => !(rule.kind === "Address" && rule.addressKey === addressKey),
       );
     }
 

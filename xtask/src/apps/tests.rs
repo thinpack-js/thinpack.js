@@ -88,8 +88,8 @@ fn reads_the_summary_and_measures_a_payload() {
     };
     let payload = thinpack_pack::assemble(
         &manifest,
-        b"intentionally invalid Brotli",
-        thinpack_pack::Compression::ChunkedBrotli,
+        b"payload bytes",
+        thinpack_pack::Compression::None,
     )
     .expect("assemble");
     let binary = thinpack_pack::append_to_binary(b"stub-runtime", &payload).expect("append");

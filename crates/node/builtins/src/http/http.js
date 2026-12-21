@@ -1059,6 +1059,11 @@
         return;
       }
 
+      if (socket.readableLength > 0) {
+        socket.destroy();
+        return;
+      }
+
       const freeSockets = this.freeSockets[name] || [];
       const freeLen = freeSockets.length;
       let count = freeLen;
@@ -1113,14 +1118,19 @@
     const freeSockets = this.freeSockets[name];
     let socket;
     if (freeSockets) {
-      while (freeSockets.length && freeSockets[0].destroyed) freeSockets.shift();
-      socket = this.scheduling === "fifo" ? freeSockets.shift() : freeSockets.pop();
+      while (freeSockets.length) {
+        const candidate = this.scheduling === "fifo"
+          ? freeSockets.shift()
+          : freeSockets.pop();
+        if (candidate.destroyed || !candidate.writable ||
+            candidate.readableLength > 0) {
+          candidate.destroy();
+          continue;
+        }
+        socket = candidate;
+        break;
+      }
       if (!freeSockets.length) delete this.freeSockets[name];
-    }
-
-    if (socket && (socket.destroyed || !socket.writable)) {
-      socket.destroy();
-      socket = null;
     }
 
     const freeLen = freeSockets ? freeSockets.length : 0;
@@ -1377,6 +1387,10 @@
       this.#options = requestOptions;
 
       const protocol = requestOptions.protocol || defaultAgent.protocol;
+      const expectedProtocol = agent?.protocol || defaultAgent.protocol;
+      if (protocol !== expectedProtocol) {
+        throw new codes.ERR_INVALID_PROTOCOL(protocol, expectedProtocol);
+      }
       this.#secure = Boolean(
         secure || protocol === "https:" || agent?.protocol === "https:",
       );
@@ -1542,7 +1556,8 @@
       this.emit("socket", socket);
       if (this.destroyed) return;
       if (socket.connecting === true) {
-        socket.once("connect", () => this.#maybeSend());
+        socket.once(socket.encrypted === true ? "secureConnect" : "connect",
+          () => this.#maybeSend());
       } else {
         this.#maybeSend();
       }
@@ -1572,8 +1587,11 @@
           socket.setTimeout(milliseconds);
         }
       };
-      if (socket.connecting === true) socket.once("connect", apply);
-      else apply();
+      if (socket.connecting === true) {
+        socket.once(socket.encrypted === true ? "secureConnect" : "connect", apply);
+      } else {
+        apply();
+      }
     }
 
     #maybeSend() {

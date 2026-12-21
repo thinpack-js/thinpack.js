@@ -148,6 +148,9 @@ pub(crate) fn write(
             let signed = input.with_file_name("app");
             selection.link_macho(&input, &signed)?;
             selection.validate_binary(&signed)?;
+            if fs::symlink_metadata(&output).is_ok() {
+                fs::remove_file(&output)?;
+            }
             fs::rename(signed, &output)?;
             Ok((payload.len() as u64, fs::metadata(output)?.len()))
         }

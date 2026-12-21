@@ -440,7 +440,7 @@ pub fn assemble(
     blob: &[u8],
     compression: Compression,
 ) -> Result<Vec<u8>, Error> {
-    check_payload_blob_len(blob.len(), compression)?;
+    check_payload_blob_len(blob, compression)?;
     let mut payload = Vec::with_capacity(64 + blob.len());
     push_payload_prefix(&mut payload, manifest, blob.len(), compression)?;
     payload.extend_from_slice(blob);
@@ -448,10 +448,21 @@ pub fn assemble(
 }
 
 #[cfg(feature = "encode")]
-fn check_payload_blob_len(blob_len: usize, compression: Compression) -> Result<(), Error> {
+fn check_payload_blob_len(blob: &[u8], compression: Compression) -> Result<(), Error> {
     match compression {
-        Compression::None => check_blob_len(blob_len),
-        Compression::Brotli | Compression::ChunkedBrotli => Ok(()),
+        Compression::None => check_blob_len(blob.len()),
+        Compression::Brotli => {
+            let declared = blob.get(..8).map_or(0, |bytes| {
+                u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
+            });
+            check_blob_len_u64(declared)
+        }
+        Compression::ChunkedBrotli => {
+            let declared = blob.get(4..12).map_or(0, |bytes| {
+                u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
+            });
+            check_blob_len_u64(declared)
+        }
     }
 }
 
@@ -492,7 +503,7 @@ pub fn write_artifact(
     compression: Compression,
     output: &Path,
 ) -> Result<ArtifactSize, Error> {
-    check_payload_blob_len(blob.len(), compression)?;
+    check_payload_blob_len(blob, compression)?;
     let mut prefix = Vec::new();
     push_payload_prefix(&mut prefix, manifest, blob.len(), compression)?;
     let payload_len = prefix
@@ -1038,7 +1049,7 @@ mod tests {
     fn manifest_read_ignores_the_blob() {
         let manifest = manifest();
         let blob = b"unread blob";
-        let payload = assemble(&manifest, blob, Compression::Brotli).unwrap();
+        let payload = assemble(&manifest, blob, Compression::None).unwrap();
         let location = PayloadLocation {
             start: 0,
             len: payload.len() as u64,
@@ -1193,22 +1204,27 @@ mod tests {
 
     #[cfg(feature = "encode")]
     #[test]
-    fn uncompressed_writer_paths_reject_blobs_over_the_limit() {
-        let limit = usize::try_from(MAX_BLOB_LEN).expect("payload limit fits usize");
-        assert!(check_payload_blob_len(limit, Compression::None).is_ok());
-        let error = check_payload_blob_len(limit + 1, Compression::None)
-            .expect_err("oversized raw payload must be rejected")
+    fn compressed_frames_over_the_limit_are_rejected_by_header() {
+        let limit = MAX_BLOB_LEN;
+        assert!(check_payload_blob_len(&[], Compression::None).is_ok());
+
+        let over_brotli = (limit + 1).to_le_bytes();
+        let error = check_payload_blob_len(&over_brotli, Compression::Brotli)
+            .expect_err("oversized solid Brotli header must be rejected")
             .to_string();
-        assert_eq!(
-            error,
-            format!(
-                "payload blob length {} exceeds the {MAX_BLOB_LEN} byte (256 MiB) limit",
-                limit + 1
-            )
-        );
-        // Compressed blobs are bounded by their compressors, not by their
-        // encoded length (Brotli overhead can make the frame slightly larger).
-        assert!(check_payload_blob_len(limit + 1, Compression::Brotli).is_ok());
-        assert!(check_payload_blob_len(limit + 1, Compression::ChunkedBrotli).is_ok());
+        assert!(error.contains("exceeds"), "{error}");
+        assert!(check_payload_blob_len(&limit.to_le_bytes(), Compression::Brotli).is_ok());
+
+        let mut over_chunked = Vec::new();
+        over_chunked.extend_from_slice(&(128 * 1024u32).to_le_bytes());
+        over_chunked.extend_from_slice(&(limit + 1).to_le_bytes());
+        over_chunked.extend_from_slice(&0u32.to_le_bytes());
+        let error = check_payload_blob_len(&over_chunked, Compression::ChunkedBrotli)
+            .expect_err("oversized chunked header must be rejected")
+            .to_string();
+        assert!(error.contains("exceeds"), "{error}");
+        let mut ok_chunked = over_chunked.clone();
+        ok_chunked[4..12].copy_from_slice(&limit.to_le_bytes());
+        assert!(check_payload_blob_len(&ok_chunked, Compression::ChunkedBrotli).is_ok());
     }
 }

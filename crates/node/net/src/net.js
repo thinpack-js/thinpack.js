@@ -139,6 +139,7 @@
       super({ ...options, allowHalfOpen: options.allowHalfOpen ?? false });
       this.connecting = false;
       this.encrypted = false;
+      this.timeout = 0;
       this.remoteAddress = undefined;
       this.remotePort = undefined;
       this.remoteFamily = undefined;
@@ -450,6 +451,7 @@
         this.#timeout = null;
         this.#timeoutDuration = milliseconds;
       }
+      this.timeout = milliseconds;
       if (callback) {
         if (milliseconds > 0) this.once("timeout", callback);
         else this.removeListener("timeout", callback);

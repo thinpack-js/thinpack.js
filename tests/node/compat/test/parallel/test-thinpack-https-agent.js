@@ -89,6 +89,14 @@ const request = (mod, options) => new Promise((resolve, reject) => {
   assert.throws(() => new http.Agent({ maxTotalSockets: '1' }), {
     code: 'ERR_INVALID_ARG_TYPE',
   });
+  assert.throws(() => http.request({ protocol: 'https:' }), {
+    code: 'ERR_INVALID_PROTOCOL',
+    name: 'TypeError',
+  });
+  assert.throws(() => https.request({ protocol: 'http:' }), {
+    code: 'ERR_INVALID_PROTOCOL',
+    name: 'TypeError',
+  });
 
   // Wrapping https.globalAgent.createConnection (cacheable-lookup's install)
   // takes effect for real requests and restores cleanly.

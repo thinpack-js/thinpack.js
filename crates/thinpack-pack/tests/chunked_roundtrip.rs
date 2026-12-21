@@ -123,14 +123,22 @@ fn solid_brotli_rejects_declared_length_mismatches_without_unbounded_output() {
 
     let mut oversized = framed.clone();
     oversized[..8].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert_solid_brotli_rejected(
-        directory.path(),
+    let error = assemble(&manifest, &oversized, Compression::Brotli)
+        .expect_err("oversized Brotli header must be rejected before writing")
+        .to_string();
+    assert!(error.contains("exceeds the"), "{error}");
+    let output_path = directory.path().join("packed-oversized");
+    let error = write_artifact(
         &template_path,
         &manifest,
         &oversized,
-        "packed-oversized",
-        "exceeds the",
-    );
+        Compression::Brotli,
+        &output_path,
+    )
+    .expect_err("oversized Brotli artifact must not be written")
+    .to_string();
+    assert!(error.contains("exceeds the"), "{error}");
+    assert!(!output_path.exists());
 
     assert_solid_brotli_rejected(
         directory.path(),

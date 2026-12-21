@@ -11,7 +11,7 @@ der = { version = "0.8", features = ["alloc", "derive", "oid", "pem"] }
 sha1 = "0.11"
 sha2 = "0.11"
 thinpack-ops.workspace = true
-x509-cert = { version = "0.3", features = ["pem"] }
+x509-cert = "0.3"
 
 [lints]
 workspace = true

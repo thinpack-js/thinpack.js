@@ -656,13 +656,19 @@ fn decode_pem_certificate(input: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     Ok(Some(der))
 }
 
+fn parse_der_certificate(der: &[u8]) -> Result<Certificate, Error> {
+    // OpenSSL accepts trailing bytes after a DER certificate; match Node's input handling.
+    let (certificate, _) = Certificate::from_der_partial(der)?;
+    Ok(certificate)
+}
+
 /// Parses a DER-encoded X.509 certificate and returns Node's certificate fields.
 ///
 /// # Errors
 ///
 /// Returns an error when the subject, issuer or public key cannot be decoded.
 pub fn parse_certificate(der: &[u8]) -> Result<CertificateInfo, Error> {
-    let certificate = Certificate::from_der(der)?;
+    let certificate = parse_der_certificate(der)?;
     let tbs = certificate.tbs_certificate();
     let spki = tbs.subject_public_key_info();
     let spki_der = spki.to_der()?;
@@ -744,7 +750,7 @@ pub fn parse_certificate_input(input: &[u8]) -> Result<CertificateInfo, Error> {
 ///
 /// Returns an error when the certificate or its public key cannot be decoded.
 pub fn certificate_spki_der(der: &[u8]) -> Result<Vec<u8>, Error> {
-    let certificate = Certificate::from_der(der)?;
+    let certificate = parse_der_certificate(der)?;
     Ok(certificate
         .tbs_certificate()
         .subject_public_key_info()
@@ -770,7 +776,7 @@ pub struct SignatureParts {
 ///
 /// Returns an error when the certificate or its signature fields cannot be decoded.
 pub fn signature_parts(der: &[u8]) -> Result<SignatureParts, Error> {
-    let certificate = Certificate::from_der(der)?;
+    let certificate = parse_der_certificate(der)?;
     let algorithm = certificate.signature_algorithm();
     let parameters = algorithm
         .parameters
@@ -950,7 +956,7 @@ fn host_matches(pattern: &str, subject: &str, flags: CheckFlags) -> bool {
 ///
 /// Returns an error when the certificate cannot be decoded.
 pub fn check_host(der: &[u8], name: &str, flags: CheckFlags) -> Result<Option<String>, Error> {
-    let certificate = Certificate::from_der(der)?;
+    let certificate = parse_der_certificate(der)?;
     let alt_names = subject_alt_name_entries(&certificate);
     let mut san_present = false;
     for entry in &alt_names {
@@ -981,7 +987,7 @@ pub fn check_host(der: &[u8], name: &str, flags: CheckFlags) -> Result<Option<St
 ///
 /// Returns an error when the certificate cannot be decoded.
 pub fn check_email(der: &[u8], email: &str, flags: CheckFlags) -> Result<bool, Error> {
-    let certificate = Certificate::from_der(der)?;
+    let certificate = parse_der_certificate(der)?;
     let alt_names = subject_alt_name_entries(&certificate);
     let mut san_present = false;
     for entry in &alt_names {
@@ -1030,7 +1036,7 @@ pub fn check_ip(der: &[u8], ip: &str) -> Result<CheckIpResult, Error> {
         IpAddr::V4(address) => address.octets().to_vec(),
         IpAddr::V6(address) => address.octets().to_vec(),
     };
-    let certificate = Certificate::from_der(der)?;
+    let certificate = parse_der_certificate(der)?;
     for entry in subject_alt_name_entries(&certificate) {
         if let AltNameEntry::Ip(bytes) = entry
             && bytes == expected
@@ -1048,8 +1054,8 @@ pub fn check_ip(der: &[u8], ip: &str) -> Result<CheckIpResult, Error> {
 ///
 /// Returns an error when either certificate cannot be decoded.
 pub fn check_issued(der: &[u8], other_der: &[u8]) -> Result<bool, Error> {
-    let certificate = Certificate::from_der(der)?;
-    let other = Certificate::from_der(other_der)?;
+    let certificate = parse_der_certificate(der)?;
+    let other = parse_der_certificate(other_der)?;
     let tbs = certificate.tbs_certificate();
     let other_tbs = other.tbs_certificate();
     if tbs.issuer().to_der()? != other_tbs.subject().to_der()? {

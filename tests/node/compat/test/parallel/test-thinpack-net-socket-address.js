@@ -235,4 +235,26 @@ assert.throws(() => batch.addAddress({ address: '10.0.0.1' }), {
   code: 'ERR_INVALID_ARG_TYPE',
 });
 
+// WHATWG host parsing details and canonical mixed-family BlockList addresses.
+assert.equal(SocketAddress.parse('%31.2.3.4').address, '1.2.3.4');
+assert.equal(SocketAddress.parse('\t127.0.0.1:80').address, '127.0.0.1');
+assert.equal(SocketAddress.parse('//1.2.3.4:80').address, '1.2.3.4');
+assert.equal(SocketAddress.parse('[::1%25eth0]:80'), undefined);
+assert.equal(SocketAddress.parse('[fe80::1%eth0]:80'), undefined);
+
+const mappedList = new BlockList();
+mappedList.addAddress('1.2.3.4', 'ipv4');
+mappedList.addAddress('::ffff:1.2.3.4', 'ipv6');
+assert.equal(mappedList.size, 1);
+assert.deepEqual(mappedList.rules, ['Address: IPv6 ::ffff:1.2.3.4']);
+mappedList.removeAddress('1.2.3.4', 'ipv4');
+assert.equal(mappedList.size, 0);
+
+const atomic = new BlockList();
+assert.throws(() => atomic.addAddresses(['1.2.3.4', 7], 'ipv4'), {
+  code: 'ERR_INVALID_ARG_TYPE',
+  message: /"addresses\[1\]"/,
+});
+assert.equal(atomic.size, 0);
+
 console.log('net socket address ok');

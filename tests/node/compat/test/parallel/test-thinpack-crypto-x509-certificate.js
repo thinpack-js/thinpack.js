@@ -170,6 +170,10 @@ assert.equal(
 );
 assert.equal(new crypto.X509Certificate(richDer).subject, rich.subject);
 assert.equal(
+  new crypto.X509Certificate(Buffer.concat([richDer, Buffer.from([0xde, 0xad])])).subject,
+  rich.subject,
+);
+assert.equal(
   new crypto.X509Certificate(new Uint8Array(richDer)).subject,
   rich.subject,
 );
