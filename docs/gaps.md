@@ -247,6 +247,17 @@ implementations that account for them.
   `serialization: 'advanced'` and non-JSON advanced IPC remain unsupported
   (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/runtime.rs`).
+- A packed executable treats every OS argument as an app argument and does not interpret
+  Node CLI options such as `--require`, `--import`, `--loader` or `--experimental-loader`.
+  A CLI that unconditionally re-executes `process.execPath` with those options (for
+  example packed `tsx`) cannot bootstrap its loader this way: `--version` and `--help`
+  terminate with an error instead of printing Node's version/help, and running a script
+  exits with a clear unsupported-options error. `child_process.spawn` marks self-executions
+  that carry those options; one generation is allowed because it may be the app's own
+  leading option, while a nested self-re-exec chain fails before the app runs instead of
+  recursively spawning processes
+  (`crates/node/child-process/src/child_process.js`,
+  `crates/thinpack-rt/src/runtime.rs`).
 
 ## Worker threads
 

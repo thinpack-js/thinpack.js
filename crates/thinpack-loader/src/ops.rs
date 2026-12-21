@@ -23,6 +23,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_thinpack_invocation(),
     op_thinpack_argv0(),
     op_thinpack_exec_argv(),
+    op_thinpack_self_exec_depth(),
     op_thinpack_is_main_isolate(),
     op_loader_is_packed(),
     op_require_target(),
@@ -73,6 +74,13 @@ fn op_thinpack_exec_argv(state: &OpState) -> Option<String> {
     state
         .try_borrow::<Invocation>()
         .map(|inv| inv.exec_argv.join("\0"))
+}
+
+#[op2(fast)]
+fn op_thinpack_self_exec_depth(state: &OpState) -> u32 {
+    state
+        .try_borrow::<Invocation>()
+        .map_or(0, |inv| inv.self_exec_depth)
 }
 
 #[op2(fast)]

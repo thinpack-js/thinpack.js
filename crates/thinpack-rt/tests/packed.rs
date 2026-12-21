@@ -25,6 +25,8 @@ const STARTUP_LIMIT: Duration = Duration::from_secs(1);
 const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
 const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
+const SELF_EXEC_GUARD_TEST_NAME: &str = "packed::self-exec-guard";
+const SELF_EXEC_GUARD_ERROR: &[&str] = &["nested self-re-exec", "Node CLI options"];
 
 struct PackedTest {
     name: &'static str,
@@ -2666,7 +2668,7 @@ process.on('message', (message) => {
                 "/app/main.cjs",
                 r"
 const assert = require('node:assert/strict');
-const { fork, spawnSync } = require('node:child_process');
+const { fork, spawn, spawnSync } = require('node:child_process');
 
 (async () => {
   const flags = process.allowedNodeEnvironmentFlags;
@@ -2961,6 +2963,73 @@ console.log('module compile ok');
             "import { env, pid } from 'node:process';\nif (env !== process.env) throw new Error('env mismatch');\nif (pid !== process.pid) throw new Error('pid mismatch');\nconsole.log('process exports ok');\n",
         )],
         capabilities: &[],
+        error: None,
+    },
+    PackedTest {
+        name: SELF_EXEC_GUARD_TEST_NAME,
+        directory: "self-exec-guard",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { fork, spawn, spawnSync } = require('node:child_process');
+
+const args = process.argv.slice(2);
+if (args.length === 2 && args[0] === '--require' && args[1] === 'app-owned') {
+  console.log('app-arg --require app-owned');
+} else if (args.length === 2 && args[0] === '--require' && args[1] === 'child-owned') {
+  console.log('child-arg ok');
+} else if (args.length === 1 && args[0] === '--self-arg-check') {
+  const child = spawnSync(process.execPath, ['--require', 'child-owned'], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /child-arg ok/);
+  console.log('self-arg ok');
+} else if (args.length === 1 && args[0] === '--fork-arg-check') {
+  const child = fork('/app/worker.cjs', ['--require', 'fork-owned'], { silent: true });
+  let output = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.on('close', (code) => {
+    assert.equal(code, 0);
+    assert.equal(output, 'fork --require fork-owned\n');
+    console.log('fork-arg ok');
+  });
+} else {
+  // A capped imitation of tsx: every generation prepends Node loader flags and
+  // re-executes process.execPath. The cap keeps a broken guard bounded.
+  if (args.filter((arg) => arg === '--require').length >= 4) {
+    console.error('RECURSION-LIMIT-REACHED');
+    process.exit(99);
+  }
+  const child = spawn(process.execPath, [
+    '--require',
+    '/app/preflight.cjs',
+    '--import',
+    'file:///app/loader.mjs',
+    ...args,
+  ], { stdio: 'inherit' });
+  child.on('error', (error) => {
+    console.error(error.message);
+    process.exit(1);
+  });
+  child.on('close', (code, signal) => {
+    process.exit(code ?? (signal ? 1 : 0));
+  });
+}
+",
+            ),
+            (
+                "/app/worker.cjs",
+                r"
+if (process.argv[2] === '--require' && process.argv[3] === 'fork-owned') {
+  console.log('fork --require fork-owned');
+}
+",
+            ),
+        ],
+        capabilities: &["assert", "child_process"],
         error: None,
     },
     PackedTest {
@@ -4933,6 +5002,9 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     if test.name == PROCESS_ARGV_TEST_NAME {
         return run_process_argv_test(&binary, directory.path());
     }
+    if test.name == SELF_EXEC_GUARD_TEST_NAME {
+        return run_self_exec_guard_test(&binary, directory.path());
+    }
     run_binary(&binary, directory.path(), test.error, None)
 }
 
@@ -4949,6 +5021,39 @@ fn run_process_argv_test(binary: &Path, directory: &Path) -> super::Outcome {
         }
     }
     super::Outcome::Passed
+}
+
+fn run_self_exec_guard_test(binary: &Path, directory: &Path) -> super::Outcome {
+    let runs: [(&str, &[&str], Option<&str>); 3] = [
+        (
+            "direct --require argument",
+            &["--require", "app-owned"],
+            Some("app-arg --require app-owned"),
+        ),
+        (
+            "one self-spawn with an app-owned --require",
+            &["--self-arg-check"],
+            Some("self-arg ok"),
+        ),
+        (
+            "fork with an app-owned --require",
+            &["--fork-arg-check"],
+            Some("fork-arg ok"),
+        ),
+    ];
+    for (name, args, expected_stdout) in runs {
+        if let super::Outcome::Failed(report) =
+            run_binary_with_args(binary, directory, args, None, expected_stdout)
+        {
+            return super::Outcome::Failed(format!("{name} run failed:\n{report}"));
+        }
+    }
+    match run_binary_with_args(binary, directory, &[], Some(SELF_EXEC_GUARD_ERROR), None) {
+        super::Outcome::Passed => super::Outcome::Passed,
+        super::Outcome::Failed(report) => {
+            super::Outcome::Failed(format!("nested self-exec run failed:\n{report}"))
+        }
+    }
 }
 
 fn cache_stamps(directory: &Path) -> io::Result<Vec<(PathBuf, std::time::SystemTime)>> {

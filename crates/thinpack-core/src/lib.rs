@@ -40,6 +40,9 @@ pub struct Invocation {
     pub argv0: Option<String>,
     /// The child's `process.execArgv` entries for a forked packed child.
     pub exec_argv: Vec<String>,
+    /// How many self-executions through `process.execPath` carried Node CLI
+    /// options. A repeated chain is stopped before the app runs.
+    pub self_exec_depth: u32,
 }
 
 impl Invocation {
@@ -49,6 +52,7 @@ impl Invocation {
             script: script.into(),
             argv0: None,
             exec_argv: Vec::new(),
+            self_exec_depth: 0,
         }
     }
 }

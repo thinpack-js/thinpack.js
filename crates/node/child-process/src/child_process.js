@@ -8,7 +8,15 @@
   } = require("node:thinpack/internal/child_process");
   const ipc = require("node:thinpack/internal/child_process/channel");
   const NODE_QUERY_ENV = "THINPACK_INTERNAL_NODE_QUERY";
+  const SELF_EXEC_ENV = "THINPACK_INTERNAL_SELF_EXEC";
   const IPC_ADVANCED_ENV = "THINPACK_INTERNAL_IPC_ADVANCED";
+  const NODE_PRELOAD_OPTIONS = new Set([
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+  ]);
 
   const validateArgumentNullCheck = (
     value,
@@ -56,13 +64,44 @@
       ? "--v8-options"
       : null;
 
-  const withNodeQuery = (options, query) =>
-    query === null
-      ? options
-      : {
-        ...options,
-        env: { ...(options.env || process.env), [NODE_QUERY_ENV]: query },
-      };
+  const hasNodePreloadOption = (args) => {
+    for (const value of args) {
+      const arg = String(value);
+      if (arg === "--") break;
+      const equals = arg.indexOf("=");
+      const name = equals === -1 ? arg : arg.slice(0, equals);
+      if (NODE_PRELOAD_OPTIONS.has(name)) return true;
+    }
+    return false;
+  };
+
+  // A packed executable does not interpret Node CLI options. A tool such as tsx
+  // re-executes `process.execPath` with `--require`/`--import` on every run; if
+  // those arguments simply reach the app again, each generation spawns another.
+  // Mark a self-execution carrying those options so the runtime can stop a
+  // repeated chain before the app runs. One level is still allowed because an
+  // app may pass its own `--require` option to itself.
+  const selfExecDepth = (command, args, options) => {
+    if (
+      options.shell ||
+      !ops.op_loader_is_packed() ||
+      String(command) !== process.execPath ||
+      (options.env ?? process.env).THINPACK_INTERNAL_FORK_ENTRY !== undefined
+    ) {
+      return null;
+    }
+    const depth = Number(ops.op_thinpack_self_exec_depth?.() ?? 0);
+    const next = hasNodePreloadOption(args) ? depth + 1 : depth;
+    return next > 0 ? next : null;
+  };
+
+  const withInternalEnv = (options, query, depth) => {
+    if (query === null && depth === null) return options;
+    const env = { ...(options.env ?? process.env) };
+    if (query !== null) env[NODE_QUERY_ENV] = query;
+    if (depth !== null) env[SELF_EXEC_ENV] = String(depth);
+    return { ...options, env };
+  };
 
   // Node's `shell` spawn option: run the command line through the platform
   // shell. String shells use `-c` on POSIX; Windows follows cmd.exe's `/d /s /c`.
@@ -281,10 +320,11 @@
     validateSpawnOptions(normalizedOptions);
     const [program, programArgs] = shellCommand(file, normalizedArgv, normalizedOptions);
     const query = nodeQuery(command, normalizedArgs, normalizedOptions);
+    const depth = selfExecDepth(command, normalizedArgs, normalizedOptions);
     const child = new ChildProcess(
       program,
       programArgs,
-      withNodeQuery(normalizedOptions, query),
+      withInternalEnv(normalizedOptions, query, depth),
     );
     child.start();
     return child;
@@ -466,11 +506,9 @@
     const [program, programArgs] = shellCommand(fileText, normalizedArgs, options);
     const argv = [program, ...programArgs];
     const query = nodeQuery(file, normalizedArgs, options);
-    const sourceEnv = options.env || process.env;
-    const env = query === null
-      ? sourceEnv
-      : { ...sourceEnv, [NODE_QUERY_ENV]: query };
-    const envArg = envEntries(env);
+    const depth = selfExecDepth(file, normalizedArgs, options);
+    const spawnOptions = withInternalEnv(options, query, depth);
+    const envArg = envEntries(spawnOptions.env || process.env);
     let payload;
     try {
       payload = ops.op_child_spawn_sync(
