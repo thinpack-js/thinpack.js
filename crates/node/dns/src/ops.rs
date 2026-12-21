@@ -21,19 +21,14 @@ use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 // (EAI_NODATA/EAI_NONAME become ENOTFOUND, everything else keeps its EAI_*
 // name).
 const EAI_AGAIN: i32 = -3001;
-#[cfg(unix)]
 const EAI_BADFLAGS: i32 = -3002;
 const EAI_FAIL: i32 = -3004;
-#[cfg(unix)]
 const EAI_FAMILY: i32 = -3005;
-#[cfg(unix)]
 const EAI_MEMORY: i32 = -3006;
 #[cfg(windows)]
 const EAI_NODATA: i32 = -3007;
 const EAI_NONAME: i32 = -3008;
-#[cfg(unix)]
 const EAI_SERVICE: i32 = -3010;
-#[cfg(unix)]
 const EAI_SOCKTYPE: i32 = -3011;
 
 const MAX_CACHED_RESOLVERS: usize = 32;
@@ -76,26 +71,53 @@ const fn eai_to_uv(code: i32) -> i32 {
     }
 }
 
-/// Windows getaddrinfo failures arrive as WSA error codes; the four below are
-/// the ones libuv translates (win/getaddrinfo.c). Errors without a code (see
-/// the unix note above) keep the previous ENOTFOUND result.
+/// Mirrors libuv's `uv__getaddrinfo_translate_error` in
+/// `src/win/getaddrinfo.c`: Winsock error codes become libuv's stable EAI_*
+/// numbers. WSANO_DATA keeps the existing ENOTFOUND mapping used by the JS
+/// layer, and unknown codes fall back to EAI_NONAME like the unix path.
 #[cfg(windows)]
 #[expect(
     clippy::match_same_arms,
     reason = "explicitly lists WSAHOST_NOT_FOUND alongside the fallback arm"
 )]
-const fn wsa_to_uv(code: Option<i32>) -> i32 {
+const fn wsa_to_uv(code: i32) -> i32 {
     use windows_sys::Win32::Networking::WinSock::{
-        WSAHOST_NOT_FOUND, WSANO_DATA, WSANO_RECOVERY, WSATRY_AGAIN,
+        WSA_NOT_ENOUGH_MEMORY, WSAEAFNOSUPPORT, WSAEINVAL, WSAESOCKTNOSUPPORT, WSAHOST_NOT_FOUND,
+        WSANO_DATA, WSANO_RECOVERY, WSATRY_AGAIN, WSATYPE_NOT_FOUND,
     };
 
     match code {
-        Some(WSAHOST_NOT_FOUND) => EAI_NONAME,
-        Some(WSATRY_AGAIN) => EAI_AGAIN,
-        Some(WSANO_RECOVERY) => EAI_FAIL,
-        Some(WSANO_DATA) => EAI_NODATA,
+        WSATRY_AGAIN => EAI_AGAIN,
+        WSAEINVAL => EAI_BADFLAGS,
+        WSANO_RECOVERY => EAI_FAIL,
+        WSAEAFNOSUPPORT => EAI_FAMILY,
+        WSA_NOT_ENOUGH_MEMORY => EAI_MEMORY,
+        WSAHOST_NOT_FOUND => EAI_NONAME,
+        WSATYPE_NOT_FOUND => EAI_SERVICE,
+        WSAESOCKTNOSUPPORT => EAI_SOCKTYPE,
+        WSANO_DATA => EAI_NODATA,
         _ => EAI_NONAME,
     }
+}
+
+/// Starts Winsock once, matching libuv's `uv__once_init` / `uv__winsock_init`
+/// on Windows. Direct `GetAddrInfoW` callers do not touch Rust's `std::net`
+/// startup path, so without this every lookup fails with WSANOTINITIALISED.
+#[cfg(windows)]
+fn init_winsock() {
+    use std::sync::Once;
+
+    use windows_sys::Win32::Networking::WinSock::{WSADATA, WSAStartup};
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // SAFETY: `WSADATA` is a plain C output struct; an all-zero value is a
+        // valid buffer WSAStartup fills in. Winsock is reference counted, so
+        // calling this before `std::net` also starts Winsock is supported.
+        let mut data: WSADATA = unsafe { std::mem::zeroed() };
+        // 2.2 is the highest Winsock version and matches libuv's MAKEWORD(2, 2).
+        let _ = unsafe { WSAStartup(0x0202, &raw mut data) };
+    });
 }
 
 /// Calls getaddrinfo directly, the way libuv's `uv_getaddrinfo` does:
@@ -161,26 +183,31 @@ fn getaddrinfo_addresses(hostname: &str, family: u8, flags: i32) -> Result<Vec<I
     Ok(addresses)
 }
 
-/// Windows counterpart of the unix `getaddrinfo_addresses`; Winsock returns its
-/// own WSA error codes, mapped to libuv's stable EAI_* numbers.
+/// Windows counterpart of the unix `getaddrinfo_addresses`. Mirrors libuv's
+/// `uv_getaddrinfo` in `src/win/getaddrinfo.c`: use the Unicode
+/// `GetAddrInfoW` API after ensuring Winsock is initialized, and translate its
+/// WSA error codes to libuv's stable EAI_* numbers.
 #[cfg(windows)]
 fn getaddrinfo_addresses(hostname: &str, family: u8, flags: i32) -> Result<Vec<IpAddr>, i32> {
-    use std::ffi::CString;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::ptr;
 
     use windows_sys::Win32::Networking::WinSock::{
-        ADDRINFOA, AF_INET, AF_INET6, SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6, freeaddrinfo,
-        getaddrinfo,
+        ADDRINFOW, AF_INET, AF_INET6, FreeAddrInfoW, GetAddrInfoW, SOCK_STREAM, SOCKADDR_IN,
+        SOCKADDR_IN6,
     };
 
-    let Ok(name) = CString::new(hostname) else {
+    // A hostname cannot contain a NUL byte; report it as unresolvable.
+    if hostname.contains('\0') {
         return Err(EAI_NONAME);
-    };
-    // SAFETY: `ADDRINFOA` is a plain C struct of pointers and integers, so an
+    }
+    init_winsock();
+
+    let name: Vec<u16> = hostname.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `ADDRINFOW` is a plain C struct of pointers and integers, so an
     // all-zero value is a valid (empty) hints record that is fully assigned
     // before use.
-    let mut hints: ADDRINFOA = unsafe { std::mem::zeroed() };
+    let mut hints: ADDRINFOW = unsafe { std::mem::zeroed() };
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = flags;
     if family == 4 {
@@ -188,28 +215,22 @@ fn getaddrinfo_addresses(hostname: &str, family: u8, flags: i32) -> Result<Vec<I
     } else if family == 6 {
         hints.ai_family = i32::from(AF_INET6);
     }
-    let mut head: *mut ADDRINFOA = ptr::null_mut();
-    // SAFETY: `hints` is fully initialized and outlives the call, and `head`
-    // is a valid out-parameter. On success Winsock stores a heap-allocated
-    // linked list in `head` that is freed exactly once by `freeaddrinfo`
-    // below.
-    let status = unsafe {
-        getaddrinfo(
-            name.as_ptr().cast(),
-            ptr::null(),
-            &raw const hints,
-            &raw mut head,
-        )
-    };
+    let mut head: *mut ADDRINFOW = ptr::null_mut();
+    // SAFETY: `name` and `hints` are fully initialized and outlive the call,
+    // and `head` is a valid out-parameter. On success Winsock stores a
+    // heap-allocated linked list in `head` freed exactly once by
+    // `FreeAddrInfoW` below.
+    let status =
+        unsafe { GetAddrInfoW(name.as_ptr(), ptr::null(), &raw const hints, &raw mut head) };
     if status != 0 {
-        return Err(wsa_to_uv(Some(status)));
+        return Err(wsa_to_uv(status));
     }
 
     let mut addresses = Vec::new();
     let mut entry = head;
     while !entry.is_null() {
-        // SAFETY: `entry` walks the list getaddrinfo returned, whose nodes
-        // and `ai_addr` sockaddrs stay valid until `freeaddrinfo` below; each
+        // SAFETY: `entry` walks the list GetAddrInfoW returned, whose nodes
+        // and `ai_addr` sockaddrs stay valid until `FreeAddrInfoW` below; each
         // sockaddr is read through the type its `ai_family` selects.
         let info = unsafe { &*entry };
         if info.ai_family == i32::from(AF_INET) {
@@ -227,9 +248,9 @@ fn getaddrinfo_addresses(hostname: &str, family: u8, flags: i32) -> Result<Vec<I
         }
         entry = info.ai_next;
     }
-    // SAFETY: `head` is the list getaddrinfo produced; it is released exactly
+    // SAFETY: `head` is the list GetAddrInfoW produced; it is released exactly
     // once here and not used afterwards.
-    unsafe { freeaddrinfo(head) };
+    unsafe { FreeAddrInfoW(head) };
     Ok(addresses)
 }
 
