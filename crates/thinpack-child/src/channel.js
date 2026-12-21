@@ -2,7 +2,10 @@
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const { codes, opError } = require("node:thinpack/internal/errors");
-  const ADVANCED_ENV = "THINPACK_INTERNAL_IPC_ADVANCED";
+
+  // Framing follows Node.js lib/internal/child_process/serialization.js (MIT):
+  // newline-delimited JSON (`json.parseChannelMessages`), or 4-byte big-endian
+  // length-prefixed serialized frames (`advanced.parseChannelMessages`).
 
   const ipcError = (code, message) => {
     const error = new Error(message);
@@ -59,10 +62,13 @@
     if (state.closing && state.pending === 0) finish(state);
   };
 
-  const write = (state, frame, callback) => {
+  const write = (state, payload, callback) => {
     state.pending += 1;
     return state.connect
-      .then(() => ops.op_child_channel_write(state.id, frame))
+      .then(() =>
+        state.advanced
+          ? ops.op_child_channel_write_bytes(state.id, payload)
+          : ops.op_child_channel_write(state.id, payload))
       .then(
         () => {
           state.pending -= 1;
@@ -78,6 +84,19 @@
           drain(state);
         },
       );
+  };
+
+  const serializeMessage = (state, message) => {
+    if (state.advanced) {
+      // The runtime's existing v8-compatible serializer supplies the payload; Rust adds
+      // Node's 4-byte big-endian length prefix when writing the channel.
+      return Buffer.from(core.serialize(message));
+    }
+    const frame = JSON.stringify(message);
+    if (frame === undefined) {
+      throw ipcError("ERR_INVALID_ARG_TYPE", "message must be serializable");
+    }
+    return frame;
   };
 
   const send = (state, message, sendHandle, options, callback) => {
@@ -97,16 +116,19 @@
       else queueMicrotask(() => state.target.emit("error", error));
       return false;
     }
-    let frame;
-    if (state.advanced) {
-      frame = "~" + Buffer.from(core.serialize(message)).toString("base64");
-    } else {
-      frame = JSON.stringify(message);
-      if (frame === undefined) {
-        throw ipcError("ERR_INVALID_ARG_TYPE", "message must be serializable");
-      }
+    if (
+      typeof message !== "string" &&
+      typeof message !== "object" &&
+      typeof message !== "number" &&
+      typeof message !== "boolean"
+    ) {
+      throw new codes.ERR_INVALID_ARG_TYPE(
+        "message",
+        ["string", "object", "number", "boolean"],
+        message,
+      );
     }
-    write(state, frame, callback);
+    write(state, serializeMessage(state, message), callback);
     return true;
   };
 
@@ -125,8 +147,8 @@
       state.kind === "child" &&
       (message.act === "queryServer" || message.act === "exitedAfterDisconnect");
     if (expectsReply && callback !== undefined) state.callbacks.set(seq, callback);
-    const frame = JSON.stringify({ cmd: "NODE_CLUSTER", ...message, seq });
-    write(state, frame, (error) => {
+    const frame = { cmd: "NODE_CLUSTER", ...message, seq };
+    write(state, serializeMessage(state, frame), (error) => {
       if (error !== null) {
         state.callbacks.delete(seq);
         callback?.(error);
@@ -156,9 +178,7 @@
   const dispatch = (state, frame) => {
     let message;
     try {
-      message = frame.startsWith("~")
-        ? core.deserialize(Buffer.from(frame.slice(1), "base64"))
-        : JSON.parse(frame);
+      message = state.advanced ? core.deserialize(frame) : JSON.parse(frame);
     } catch {
       return;
     }
@@ -197,7 +217,9 @@
     while (!state.finished) {
       let frame;
       try {
-        state.read = ops.op_child_channel_read(state.id);
+        state.read = state.advanced
+          ? ops.op_child_channel_read_bytes(state.id)
+          : ops.op_child_channel_read(state.id);
         if (!state.refed) core.unrefOpPromise(state.read);
         frame = await state.read;
       } catch {
@@ -207,7 +229,7 @@
         break;
       }
       state.read = null;
-      if (frame === "") break;
+      if (frame.length === 0) break;
       dispatch(state, frame);
     }
     finish(state);
@@ -295,7 +317,7 @@
 
     const port = Number(process.env.NODE_CHANNEL_PORT);
     const fd = Number(process.env.NODE_CHANNEL_FD);
-    const advanced = process.env[ADVANCED_ENV] === "1";
+    const advanced = process.env.NODE_CHANNEL_SERIALIZATION_MODE === "advanced";
     let channelFd = -1;
     let id;
     // Windows uses a loopback port because the runtime does not pass handles; unix uses
@@ -313,7 +335,6 @@
     delete process.env.NODE_CHANNEL_FD;
     delete process.env.NODE_CHANNEL_PORT;
     delete process.env.NODE_CHANNEL_SERIALIZATION_MODE;
-    delete process.env[ADVANCED_ENV];
 
     childState = install(
       process,

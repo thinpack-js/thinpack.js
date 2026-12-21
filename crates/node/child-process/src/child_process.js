@@ -9,7 +9,6 @@
   const ipc = require("node:thinpack/internal/child_process/channel");
   const NODE_QUERY_ENV = "THINPACK_INTERNAL_NODE_QUERY";
   const SELF_EXEC_ENV = "THINPACK_INTERNAL_SELF_EXEC";
-  const IPC_ADVANCED_ENV = "THINPACK_INTERNAL_IPC_ADVANCED";
   const NODE_PRELOAD_OPTIONS = new Set([
     "-r",
     "--require",
@@ -183,10 +182,11 @@
     return error;
   };
 
-  // Node's `stdio` option, narrowed to the connections this runtime supports. A standard
-  // slot is piped, inherited, ignored, or an explicit descriptor moved to that slot; one
-  // further slot may be `'ipc'`. Slots beyond stderr may only be ignored or `'ipc'`, since
-  // the runtime exposes no `child.stdio` array for extra pipes.
+  // Node's `stdio` option, following `getValidStdio` in Node's
+  // `lib/internal/child_process.js`: standard slots plus any extra slots beyond stderr.
+  // Extra pipes, descriptors and inheritance are Unix-only; on Windows only
+  // ignored/omitted extra slots and the single IPC slot are available, and anything else
+  // throws loudly.
   const stdioOf = (options, sync = false) => {
     const value = options.stdio ?? "pipe";
     let entries;
@@ -204,6 +204,7 @@
     }
     while (entries.length < 3) entries.push(undefined);
 
+    const windows = process.platform === "win32";
     const streams = [];
     let ipcSlot = -1;
     const useIpc = (index) => {
@@ -212,12 +213,23 @@
       }
       ipcSlot = index;
     };
-    for (let index = 0; index < 3; index += 1) {
-      let entry = entries[index] ?? "pipe";
+    for (let index = 0; index < entries.length; index += 1) {
+      let entry = entries[index] ?? (index < 3 ? "pipe" : "ignore");
       // Node accepts a stream object carrying an integer `fd` in a stdio
       // slot; callers such as nodemon pass `process.stdout`/`process.stderr`.
       if (entry !== null && typeof entry === "object" && typeof entry.fd === "number") {
         entry = entry.fd;
+      }
+      if (
+        windows &&
+        index >= 3 &&
+        entry !== "ignore" &&
+        entry !== "ipc"
+      ) {
+        throw stdioError(
+          "ERR_NOT_IMPLEMENTED",
+          `stdio slot ${index} is only supported on unix`,
+        );
       }
       if (entry === "pipe" || entry === "overlapped") {
         streams.push("pipe");
@@ -236,15 +248,6 @@
       } else {
         throw new codes.ERR_INVALID_ARG_VALUE("stdio", entry);
       }
-    }
-    for (let index = 3; index < entries.length; index += 1) {
-      const entry = entries[index] ?? "ignore";
-      if (entry === "ignore") continue;
-      if (entry === "ipc") {
-        useIpc(index);
-        continue;
-      }
-      throw new codes.ERR_INVALID_ARG_VALUE("stdio", entry);
     }
     if (sync && ipcSlot !== -1) {
       throw stdioError("ERR_IPC_SYNC_FORK", "IPC cannot be used with synchronous forks");
@@ -273,11 +276,7 @@
         throw new codes.ERR_INVALID_ARG_VALUE("options.serialization", serialization);
       }
       const advanced = serialization === "advanced" && ipcSlot !== -1;
-      let env = this.#options.env || process.env;
-      if (advanced) {
-        // The channel bootstrap removes this before running user code.
-        env = { ...env, [IPC_ADVANCED_ENV]: "1" };
-      }
+      const env = this.#options.env || process.env;
       const argv = [this.spawnfile, ...this.spawnargs.slice(1)];
       const envArg = envEntries(env);
       let spawned;
@@ -288,17 +287,14 @@
           this.#options.cwd ? String(this.#options.cwd) : "",
           streams.join("\0"),
           ipcSlot,
+          advanced ? "advanced" : "json",
         );
       } catch (error) {
         queueMicrotask(() => this.emit("error", spawnError(error, this.spawnfile)));
         return;
       }
       const [id, pid, channel, fd] = spawned;
-      this._attach(id, pid, {
-        stdin: streams[0] === "pipe",
-        stdout: streams[1] === "pipe",
-        stderr: streams[2] === "pipe",
-      });
+      this._attach(id, pid, streams.map((stream) => stream === "pipe"));
       if (channel >= 0) {
         ipc.attach(this, channel, {
           fd,
@@ -521,21 +517,25 @@
     } catch (error) {
       return { error: spawnError(error, String(file)), status: null, signal: null, stdout: null, stderr: null };
     }
-    const [status, signalCode, pid, stdoutBytes, stderrBytes] = payload;
+    const [status, signalCode, pid, stdoutBytes, stderrBytes, extraBytes] = payload;
     const signal = signalName(signalCode);
-    const stdout = streams[1] === "pipe"
-      ? Buffer.from(stdoutBytes.buffer, stdoutBytes.byteOffset, stdoutBytes.byteLength)
-      : null;
-    const stderr = streams[2] === "pipe"
-      ? Buffer.from(stderrBytes.buffer, stderrBytes.byteOffset, stderrBytes.byteLength)
-      : null;
+    const toBuffer = (bytes) =>
+      Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const stdout = streams[1] === "pipe" ? toBuffer(stdoutBytes) : null;
+    const stderr = streams[2] === "pipe" ? toBuffer(stderrBytes) : null;
     const encoding = options.encoding;
+    const encode = (buffer) => buffer && encoding ? buffer.toString(encoding) : buffer;
+    const output = [null, stdout, stderr];
+    while (output.length < streams.length) output.push(null);
+    for (const [slot, bytes] of extraBytes) {
+      output[slot] = encode(toBuffer(bytes));
+    }
     return {
       status: status >= 0 ? status : null,
       signal,
-      stdout: stdout && encoding ? stdout.toString(encoding) : stdout,
-      stderr: stderr && encoding ? stderr.toString(encoding) : stderr,
-      output: [null, stdout, stderr],
+      stdout: encode(stdout),
+      stderr: encode(stderr),
+      output,
       pid,
       error: undefined,
     };

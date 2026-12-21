@@ -2,13 +2,18 @@ use std::fmt;
 use std::io::Write as _;
 use std::process::Stdio as ProcessStdio;
 
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as StdUnixStream;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 
 use crate::ChildError;
 use crate::table;
 
-/// How one standard stream of a spawned child is connected.
+/// How one stdio slot of a spawned child is connected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stream {
     Piped,
@@ -78,7 +83,7 @@ impl Stream {
             Self::Inherit => ProcessStdio::inherit(),
             Self::Ignore => ProcessStdio::null(),
             #[cfg(unix)]
-            Self::Descriptor(fd) => duplicate_stdio(fd)?,
+            Self::Descriptor(fd) => ProcessStdio::from(duplicate_fd(fd)?),
             #[cfg(windows)]
             Self::Descriptor(fd) => duplicate_standard_stream(fd)?,
             #[cfg(not(any(unix, windows)))]
@@ -92,21 +97,23 @@ impl Stream {
     }
 }
 
-/// How a child's three standard streams are connected.
+/// How a child's standard streams and any extra stdio slots are connected.
 ///
-/// A cluster worker picks one policy for all three (`silent: true` pipes, the default
-/// inherits); `node:child_process` picks one per stream from its `stdio` option.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A cluster worker picks one policy for all three standard streams (`silent: true` pipes,
+/// the default inherits); `node:child_process` picks one per slot from its `stdio` option.
+/// Slots beyond stderr are Unix-only: Windows has no inherited descriptor mapping for them.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stdio {
     stdin: Stream,
     stdout: Stream,
     stderr: Stream,
+    extra: Vec<Stream>,
 }
 
 impl Stdio {
-    /// Every stream piped, the default of both modules.
+    /// Every standard stream piped, the default of both modules.
     pub const PIPED: Self = Self::all(Stream::Piped);
-    /// Every stream inherited from the parent.
+    /// Every standard stream inherited from the parent.
     pub const INHERITED: Self = Self::all(Stream::Inherit);
 
     const fn all(stream: Stream) -> Self {
@@ -114,29 +121,46 @@ impl Stdio {
             stdin: stream,
             stdout: stream,
             stderr: stream,
+            extra: Vec::new(),
         }
     }
 
-    /// Parses the three `\0`-joined `pipe`/`inherit`/`ignore`/`fd:N` words the modules send.
+    /// Parses the `\0`-joined `pipe`/`inherit`/`ignore`/`fd:N` words the modules send.
+    /// The first three words are stdin, stdout and stderr; any further words are extra slots
+    /// starting at descriptor 3.
     ///
     /// # Errors
     ///
-    /// Returns `ERR_INVALID_ARG_VALUE` for an unknown word or a count other than three;
-    /// on Windows explicit descriptors are limited to the three standard handles.
+    /// Returns `ERR_INVALID_ARG_VALUE` for an unknown word or fewer than three words; on
+    /// Windows explicit descriptors are limited to the three standard handles and extra
+    /// slots may only be ignored (`ERR_NOT_IMPLEMENTED` otherwise).
     pub fn parse(spec: &str) -> Result<Self, ChildError> {
         let mut words = spec.split('\0');
-        let stdio = Self {
-            stdin: Stream::parse(words.next())?,
-            stdout: Stream::parse(words.next())?,
-            stderr: Stream::parse(words.next())?,
-        };
-        if words.next().is_some() {
-            return Err(ChildError::new(
-                "ERR_INVALID_ARG_VALUE",
-                "stdio names more than three streams",
-            ));
+        let stdin = Stream::parse(words.next())?;
+        let stdout = Stream::parse(words.next())?;
+        let stderr = Stream::parse(words.next())?;
+        let extra = words
+            .enumerate()
+            .map(|(index, word)| Stream::parse(Some(word)).map(|stream| (index, stream)))
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(not(unix))]
+        for (index, stream) in &extra {
+            if !matches!(stream, Stream::Ignore) {
+                return Err(ChildError::new(
+                    "ERR_NOT_IMPLEMENTED",
+                    format!(
+                        "stdio slot {} is only supported on unix",
+                        index.saturating_add(3)
+                    ),
+                ));
+            }
         }
-        Ok(stdio)
+        Ok(Self {
+            stdin,
+            stdout,
+            stderr,
+            extra: extra.into_iter().map(|(_, stream)| stream).collect(),
+        })
     }
 }
 
@@ -224,23 +248,22 @@ impl Spawn {
         self
     }
 
-    /// The command both spawn paths start from.
+    /// Builds the command both spawn paths start from, with extra Unix pipes/descriptors.
     ///
     /// A request without an environment inherits the parent's; a supplied one, even an
     /// empty one, replaces it, matching the `env` option both modules implement. Entries
     /// added by `with_env` are layered on either.
-    fn command(
+    fn prepare_command(
         &self,
-        stdio: Stdio,
+        stdio: &Stdio,
         inherit: Option<InheritedFd>,
-    ) -> std::io::Result<std::process::Command> {
+    ) -> std::io::Result<Prepared> {
         let mut command = std::process::Command::new(&self.program);
         command
             .args(&self.args)
             .stdin(stdio.stdin.process()?)
             .stdout(stdio.stdout.process()?)
             .stderr(stdio.stderr.process()?);
-        inherit_fd(&mut command, inherit);
         if !self.inherit_env {
             command.env_clear();
         }
@@ -248,8 +271,91 @@ impl Spawn {
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
         }
-        Ok(command)
+
+        let mut child_fds = Vec::new();
+        let mut extra_pipes = Vec::new();
+        #[cfg(unix)]
+        {
+            let mut actions = Vec::new();
+            if let Some(InheritedFd { source, target }) = inherit {
+                actions.push(FdAction::Map { source, target });
+            }
+            for (index, stream) in stdio.extra.iter().enumerate() {
+                let slot = index.saturating_add(3);
+                let target = i32::try_from(slot).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "stdio descriptor number is too large",
+                    )
+                })?;
+                let slot = u32::try_from(slot).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "stdio descriptor number is too large",
+                    )
+                })?;
+                match *stream {
+                    Stream::Piped => {
+                        let (parent, child) = socket_pair()?;
+                        let source = child.as_raw_fd();
+                        child_fds.push(child);
+                        actions.push(FdAction::Map { source, target });
+                        extra_pipes.push((slot, parent));
+                    }
+                    Stream::Descriptor(fd) => {
+                        let duplicate = duplicate_fd(fd)?;
+                        let source = duplicate.as_raw_fd();
+                        child_fds.push(duplicate);
+                        actions.push(FdAction::Map { source, target });
+                    }
+                    Stream::Inherit => actions.push(FdAction::Inherit { target }),
+                    Stream::Ignore => {
+                        // The inherited IPC mapping, when present, replaces this slot's null
+                        // stream, so do not close its target after installing the channel.
+                        if inherit.is_none_or(|ipc| ipc.target != target) {
+                            actions.push(FdAction::Close { target });
+                        }
+                    }
+                }
+            }
+            if !actions.is_empty() {
+                install_fd_actions(&mut command, &actions);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = inherit;
+            let _ = &mut child_fds;
+            let _ = &mut extra_pipes;
+        }
+        Ok(Prepared {
+            command,
+            child_fds,
+            extra_pipes,
+        })
     }
+}
+
+/// A prepared child command plus Unix extra stdio resources that must stay alive until spawn.
+struct Prepared {
+    command: std::process::Command,
+    child_fds: Vec<OwnedFd>,
+    extra_pipes: Vec<(u32, ParentPipe)>,
+}
+
+#[cfg(unix)]
+type ParentPipe = StdUnixStream;
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct ParentPipe;
+
+/// A child-side descriptor operation run between fork and exec.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum FdAction {
+    Map { source: RawFd, target: RawFd },
+    Inherit { target: RawFd },
+    Close { target: RawFd },
 }
 
 /// A spawned process and the table entry that owns it.
@@ -272,39 +378,112 @@ pub struct InheritedFd {
     pub target: i32,
 }
 
-/// Duplicate before spawning so redirecting one stream cannot change another's source.
+/// Duplicate a parent descriptor with close-on-exec before spawning so redirecting another
+/// stdio slot cannot change its source.
 #[cfg(unix)]
-fn duplicate_stdio(fd: i32) -> std::io::Result<ProcessStdio> {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
-
+fn duplicate_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
     // SAFETY: fcntl checks the descriptor and returns a newly owned duplicate.
     let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if duplicate == -1 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: the successful fcntl returned an open descriptor not owned elsewhere.
-    Ok(ProcessStdio::from(unsafe {
-        OwnedFd::from_raw_fd(duplicate)
-    }))
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
 
-/// Makes the child keep `fd` open, as `fd.target`, across `exec`.
+/// Creates a Unix-domain stream socket pair whose ends are both close-on-exec.
+///
+/// Matches libuv/Node's extra `stdio` pipe: slots beyond stderr are socketpairs so the
+/// parent end is a bidirectional stream (`child.stdio[n]`) like Node's `Socket`.
 #[cfg(unix)]
-fn inherit_fd(command: &mut std::process::Command, fd: Option<InheritedFd>) {
-    let Some(InheritedFd { source, target }) = fd else {
-        return;
-    };
-    // SAFETY: the hook runs in the child between fork and exec, where `dup2` and `fcntl` are
-    // async-signal-safe and only touch descriptors, which is what `pre_exec` requires.
+fn socket_pair() -> std::io::Result<(StdUnixStream, OwnedFd)> {
+    let mut descriptors: [libc::c_int; 2] = [0; 2];
+    // SAFETY: `socketpair` writes two newly opened descriptors into the array.
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM,
+            0,
+            descriptors.as_mut_ptr(),
+        )
+    } == -1
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors are open and unowned before this point.
+    let parent = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+    // SAFETY: the second descriptor is likewise open and not owned elsewhere.
+    let child = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+    for fd in [&parent, &child] {
+        // SAFETY: `fd` owns an open descriptor, so `fcntl` only reads its flags.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        if flags == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is open and `flags` came from `F_GETFD` above.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((StdUnixStream::from(parent), child))
+}
+
+/// Installs the extra stdio mappings in the child between fork and exec.
+///
+/// Sources are duplicated above every target descriptor first, so swapping or overlapping
+/// slot numbers cannot clobber a source before it has been moved.
+#[cfg(unix)]
+fn install_fd_actions(command: &mut std::process::Command, actions: &[FdAction]) {
+    let max_fd = actions.iter().fold(3, |max, action| match *action {
+        FdAction::Map { source, target } => max.max(source).max(target),
+        FdAction::Inherit { target } | FdAction::Close { target } => max.max(target),
+    });
+    let minimum = max_fd.saturating_add(1);
+    let actions = actions.to_vec();
+    let mut temporaries = vec![-1; actions.len()];
+    // SAFETY: the hook runs in the child between fork and exec, where `fcntl`, `dup2` and
+    // `close` are async-signal-safe and only touch descriptors, which is what `pre_exec`
+    // requires. The vectors are allocated before fork and only mutated in place.
     unsafe {
         command.pre_exec(move || {
-            if source == target {
-                // Already in place: only the close-on-exec flag stands in the way.
-                if libc::fcntl(target, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
+            for (index, action) in actions.iter().enumerate() {
+                if let FdAction::Map { source, target } = *action
+                    && source != target
+                {
+                    let duplicate = libc::fcntl(source, libc::F_DUPFD_CLOEXEC, minimum);
+                    if duplicate == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    temporaries[index] = duplicate;
                 }
-            } else if libc::dup2(source, target) == -1 {
-                return Err(std::io::Error::last_os_error());
+            }
+            for (index, action) in actions.iter().enumerate() {
+                match *action {
+                    FdAction::Map { source, target } => {
+                        if source == target {
+                            if libc::fcntl(target, libc::F_SETFD, 0) == -1 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        } else {
+                            let temporary = temporaries[index];
+                            if libc::dup2(temporary, target) == -1 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            libc::close(temporary);
+                        }
+                    }
+                    FdAction::Inherit { target } => {
+                        let flags = libc::fcntl(target, libc::F_GETFD);
+                        if flags != -1
+                            && libc::fcntl(target, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    FdAction::Close { target } => {
+                        libc::close(target);
+                    }
+                }
             }
             Ok(())
         });
@@ -363,11 +542,6 @@ fn duplicate_standard_stream(fd: i32) -> std::io::Result<ProcessStdio> {
     Ok(ProcessStdio::from(handle))
 }
 
-/// Windows has no descriptor inheritance to set up: a cluster worker's channel is a loopback
-/// socket it connects to itself.
-#[cfg(not(unix))]
-const fn inherit_fd(_command: &mut std::process::Command, _fd: Option<InheritedFd>) {}
-
 /// Spawns the child and registers it in the table.
 ///
 /// # Errors
@@ -376,16 +550,37 @@ const fn inherit_fd(_command: &mut std::process::Command, _fd: Option<InheritedF
 pub fn spawn(
     state: &thinpack_engine::OpState,
     request: &Spawn,
-    stdio: Stdio,
+    stdio: &Stdio,
     inherit: Option<InheritedFd>,
 ) -> Result<Spawned, ChildError> {
-    let command = request.command(stdio, inherit).map_err(ChildError::spawn)?;
+    let Prepared {
+        command,
+        child_fds,
+        extra_pipes,
+    } = request
+        .prepare_command(stdio, inherit)
+        .map_err(ChildError::spawn)?;
+    #[cfg(unix)]
+    let extra_pipes = extra_pipes
+        .into_iter()
+        .map(|(slot, stream)| {
+            stream.set_nonblocking(true).map_err(ChildError::spawn)?;
+            let stream = tokio::net::UnixStream::from_std(stream).map_err(ChildError::spawn)?;
+            Ok(table::ExtraPipe { slot, stream })
+        })
+        .collect::<Result<Vec<_>, ChildError>>()?;
+    #[cfg(not(unix))]
+    let extra_pipes = {
+        let _ = extra_pipes;
+        Vec::new()
+    };
     let mut command = tokio::process::Command::from(command);
     // The table owns the child, not the op call that spawned it: dropping the future must not
     // kill a process the program is still waiting on.
     command.kill_on_drop(false);
     let child = command.spawn().map_err(ChildError::spawn)?;
-    table::register(table::children(state), child)
+    drop(child_fds);
+    table::register(table::children(state), child, extra_pipes)
 }
 
 /// A child that already exited, with everything it wrote.
@@ -395,6 +590,8 @@ pub struct Completed {
     pub pid: u32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Captured output of extra piped slots, keyed by descriptor number.
+    pub extra: Vec<(u32, Vec<u8>)>,
 }
 
 /// Runs a child to completion with the requested stream connections, writing `input` to
@@ -415,15 +612,37 @@ pub struct Completed {
 /// Panics if the stdin writer thread panics, which it does not: it only writes to the pipe.
 pub fn run_to_completion(
     request: &Spawn,
-    stdio: Stdio,
+    stdio: &Stdio,
     input: Vec<u8>,
 ) -> Result<Completed, ChildError> {
-    let mut child = request
-        .command(stdio, None)
-        .map_err(ChildError::spawn)?
-        .spawn()
+    let Prepared {
+        mut command,
+        child_fds,
+        extra_pipes,
+    } = request
+        .prepare_command(stdio, None)
         .map_err(ChildError::spawn)?;
+    let mut child = command.spawn().map_err(ChildError::spawn)?;
+    drop(child_fds);
     let pid = child.id();
+    #[cfg(unix)]
+    let extra_readers: Vec<(u32, std::thread::JoinHandle<Vec<u8>>)> = {
+        let mut readers = Vec::new();
+        for (slot, mut stream) in extra_pipes {
+            let reader = std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut stream, &mut buffer);
+                buffer
+            });
+            readers.push((slot, reader));
+        }
+        readers
+    };
+    #[cfg(not(unix))]
+    let extra_readers = {
+        let _ = extra_pipes;
+        Vec::new()
+    };
     let input_pipe = child.stdin.take();
     // Writing stdin in-line would deadlock with a child that fills an output pipe while the
     // parent is still writing, so non-empty input is written from a side thread while the
@@ -448,11 +667,25 @@ pub fn run_to_completion(
             return Err(ChildError::io("EPIPE", error));
         }
     }
+    #[cfg(unix)]
+    let extra = extra_readers
+        .into_iter()
+        .map(|(slot, reader)| {
+            let buffer = reader.join().unwrap_or_default();
+            (slot, buffer)
+        })
+        .collect();
+    #[cfg(not(unix))]
+    let extra = {
+        let _: Vec<()> = extra_readers;
+        Vec::new()
+    };
     Ok(Completed {
         exited: Exited::new(output.status),
         pid,
         stdout: output.stdout,
         stderr: output.stderr,
+        extra,
     })
 }
 
@@ -577,10 +810,27 @@ mod tests {
     #[test]
     fn run_to_completion_ignores_broken_pipe_from_stdin_writer() {
         let request = Spawn::parse(exit_command(7), None, "").expect("valid request");
-        let completed = run_to_completion(&request, Stdio::PIPED, vec![b'x'; 1024 * 1024])
+        let completed = run_to_completion(&request, &Stdio::PIPED, vec![b'x'; 1024 * 1024])
             .expect("a child closing stdin early is not an error");
         assert_eq!(completed.exited.code, Some(7));
         assert_eq!(completed.stdout, Vec::<u8>::new());
         assert_eq!(completed.stderr, Vec::<u8>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_accepts_extra_stdio_slots() {
+        let stdio = Stdio::parse("pipe\0ignore\0inherit\0pipe\0fd:9")
+            .expect("extra unix slots are supported");
+        assert_eq!(
+            stdio.extra,
+            vec![super::Stream::Piped, super::Stream::Descriptor(9)]
+        );
+    }
+
+    #[test]
+    fn parse_rejects_unknown_extra_stdio_words() {
+        let error = Stdio::parse("pipe\0pipe\0pipe\0wat").expect_err("unknown slot");
+        assert_eq!(error_code(error), "ERR_INVALID_ARG_VALUE");
     }
 }

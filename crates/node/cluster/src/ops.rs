@@ -32,7 +32,8 @@ fn op_cluster_spawn(
     } else {
         Stdio::INHERITED
     };
-    let spawned = thinpack_child::channel::spawn_with_channel(state, request, stdio, CHANNEL_FD)?;
+    let spawned =
+        thinpack_child::channel::spawn_with_channel(state, request, &stdio, CHANNEL_FD, "json")?;
     Ok(OpValue::Array(vec![
         OpValue::Number(f64::from(spawned.spawned.id)),
         OpValue::Number(f64::from(spawned.spawned.pid)),

@@ -232,24 +232,33 @@ implementations that account for them.
 ## Child processes
 
 - `child_process.spawn` accepts `'pipe'`, `'inherit'`, `'ignore'`, `null`/`undefined`, a
-  numeric parent descriptor in a standard slot, and one `'ipc'` entry in any slot.
-  `'overlapped'` is treated as `'pipe'`. Slots beyond stderr may only be ignored or the
-  single IPC slot; extra pipes and descriptors are rejected instead of silently dropped
-  (`crates/node/child-process/src/child_process.js`).
+  numeric parent descriptor in a standard slot, and one `'ipc'` entry in any slot; a
+  stream object with an integer `fd` is treated as that descriptor. `'overlapped'` is
+  treated as `'pipe'`. On unix, slots beyond stderr also support `'pipe'`, `'inherit'`
+  and explicit parent descriptors: extra pipes are bidirectional Unix-domain streams
+  exposed in `child.stdio[slot]` as `Duplex` objects, and `spawnSync` captures extra piped
+  output in `result.output[slot]`. On Windows, extra slots may only be ignored/omitted or
+  the single IPC slot; extra pipes, descriptors and inheritance throw
+  `ERR_NOT_IMPLEMENTED` (`crates/node/child-process/src/child_process.js`,
+  `crates/thinpack-child/src/spawn.rs`).
 - The IPC channel uses Node's newline-delimited JSON on unix, so a packed parent can talk
   to a native Node child and a native Node parent can talk to a packed child.
-  `serialization: 'advanced'` with an IPC slot throws `ERR_NOT_IMPLEMENTED`, handle
-  passing is unsupported, and explicit descriptor slots are unix-only. On Windows the
-  channel is a loopback TCP connection rather than an inherited handle, so it connects
-  packed processes but not a native Node peer (`crates/thinpack-child/src/channel.js`,
-  `crates/thinpack-child/src/channel.rs`).
-- `child_process.fork` supports JSON IPC, the default inherited or `silent`/`stdio`
-  pipes, explicit stdio stream objects with an integer `fd`, `cwd`, `env`, `argv0`, and
-  `execArgv`. A forked packed child runs the resolved module path in the same executable
-  (payload or host paths, CommonJS or ESM) with Node's `process.argv` shape and removes
-  the runtime's internal environment variables before user code. `options.execArgv` is
-  exposed in the child's `process.execArgv` but runtime flags are not interpreted;
-  `serialization: 'advanced'` and non-JSON advanced IPC remain unsupported
+  `serialization: 'advanced'` uses the runtime's existing v8-compatible structured
+  serializer and preserves the JSON mode. Its framing follows Node's
+  `lib/internal/child_process/serialization.js` (4-byte big-endian length-prefixed
+  frames), while the payload uses Thinpack's QuickJS-backed serializer, so advanced IPC
+  is only interoperable between Thinpack processes. Handle passing is unsupported
+  (`ERR_INVALID_HANDLE_TYPE`), and explicit descriptor slots are unix-only.
+  On Windows the channel is a loopback TCP connection rather than an inherited handle, so
+  it connects packed processes but not a native Node peer
+  (`crates/thinpack-child/src/channel.js`, `crates/thinpack-child/src/channel.rs`).
+- `child_process.fork` supports JSON and `serialization: 'advanced'` IPC, the default
+  inherited or `silent`/`stdio` pipes, explicit stdio stream objects with an integer `fd`,
+  extra unix stdio slots, `cwd`, `env`, `argv0`, and `execArgv`. A forked packed child runs
+  the resolved module path in the same executable (payload or host paths, CommonJS or
+  ESM) with Node's `process.argv` shape and removes the runtime's internal environment
+  variables before user code. `options.execArgv` is exposed in the child's
+  `process.execArgv` but runtime flags are not interpreted
   (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/runtime.rs`).
 - A packed executable treats every OS argument as an app argument and does not interpret
@@ -289,10 +298,14 @@ implementations that account for them.
 
 ## REPL
 
-- `repl` is a capability stub so packages that eagerly require it (for example
-  `ts-node`) load; `repl.start()` throws `ERR_NOT_IMPLEMENTED` because an
-  interactive REPL server is not implemented yet
-  (`crates/node/builtins/src/repl/repl.js`).
+- `repl.start()` runs an interactive readline loop that evaluates input in a `vm`
+  context (or the global object with `useGlobal: true`) and supports the default
+  `.break`, `.clear`, `.exit` and `.help` commands, custom `defineCommand` commands,
+  multiline recoverable input, `prompt`, `input`/`output`, `writer`, `ignoreUndefined`,
+  `replMode` and custom `eval` callbacks (`crates/node/builtins/src/repl/repl.js`).
+- It is intentionally minimal: tab completion, top-level `await`, history file
+  persistence (`setupHistory` only invokes its callback), `.save`/`.load`, editor mode,
+  error stack filtering and syntax highlighting are not implemented.
 
 ## Test runner
 

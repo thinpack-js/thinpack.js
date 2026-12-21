@@ -1,8 +1,10 @@
 //! The IPC channel shared by `node:child_process` and `node:cluster`.
 //!
 //! Node builds both on the same primitive: a pipe (a socketpair on unix, a named pipe on
-//! Windows) whose messages are newline-delimited JSON. The shared layer owns that pipe and
-//! its table, keyed by a channel id that is independent of the spawned-process table entry:
+//! Windows) whose messages are either newline-delimited JSON or, in `'advanced'` mode,
+//! four-byte big-endian length-prefixed serialized frames, as in Node's
+//! `lib/internal/child_process/serialization.js`. The shared layer owns that pipe and its
+//! table, keyed by a channel id that is independent of the spawned-process table entry:
 //! one process can be a channel child and the parent of other channel children at the same
 //! time, and the two sides must not share an id namespace.
 
@@ -62,6 +64,32 @@ fn frame_bytes(frame: &str) -> Vec<u8> {
     bytes
 }
 
+fn advanced_frame_bytes(payload: &[u8]) -> Result<Vec<u8>, ChildError> {
+    let length = u32::try_from(payload.len())
+        .map_err(|_| ChildError::new("E2BIG", "the IPC message is larger than 4 GiB"))?;
+    let capacity = payload
+        .len()
+        .checked_add(4)
+        .ok_or_else(|| ChildError::new("E2BIG", "the IPC message is larger than 4 GiB"))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(&length.to_be_bytes());
+    bytes.extend_from_slice(payload);
+    Ok(bytes)
+}
+
+/// Validates the `NODE_CHANNEL_SERIALIZATION_MODE` value exactly as Node's IPC bootstrap
+/// consumes it.
+fn serialization_mode(mode: &str) -> Result<&'static str, ChildError> {
+    match mode {
+        "json" => Ok("json"),
+        "advanced" => Ok("advanced"),
+        other => Err(ChildError::new(
+            "ERR_INVALID_ARG_VALUE",
+            format!("options.serialization must be 'json' or 'advanced', got {other:?}"),
+        )),
+    }
+}
+
 fn clear_channel_env() {
     // SAFETY: a channel child calls this once during startup, before user code can spawn
     // children. These variables belong to the bootstrap and are not read afterward.
@@ -80,24 +108,57 @@ struct FrameBuffer {
 }
 
 impl FrameBuffer {
-    fn take(&mut self) -> Option<Result<String, ChildError>> {
+    fn take_json(&mut self) -> Option<Result<String, ChildError>> {
         if let Some(length) = memchr::memchr(b'\n', &self.bytes[self.scanned..]) {
             let index = self.scanned + length;
             let frame = std::str::from_utf8(&self.bytes[self.start..index])
                 .map(str::to_owned)
                 .map_err(|_| ChildError::new("EINVAL", "the channel frame is not UTF-8"));
-            self.start = index + 1;
-            self.scanned = self.start;
-            if self.start >= self.bytes.len() - self.start {
-                self.bytes.copy_within(self.start.., 0);
-                self.bytes.truncate(self.bytes.len() - self.start);
-                self.start = 0;
-                self.scanned = 0;
-            }
+            self.advance(index + 1);
             Some(frame)
         } else {
             self.scanned = self.bytes.len();
             None
+        }
+    }
+
+    /// Reads one Node `'advanced'` IPC frame: a big-endian uint32 payload length followed by
+    /// the serialized bytes (`lib/internal/child_process/serialization.js`).
+    fn take_advanced(&mut self) -> Option<Result<Vec<u8>, ChildError>> {
+        let available = &self.bytes[self.start..];
+        if available.len() < 4 {
+            return None;
+        }
+        let length = u32::from_be_bytes([available[0], available[1], available[2], available[3]]);
+        let Ok(length) = usize::try_from(length) else {
+            return Some(Err(ChildError::new(
+                "E2BIG",
+                "the IPC frame length does not fit in memory",
+            )));
+        };
+        let Some(total) = length.checked_add(4) else {
+            return Some(Err(ChildError::new(
+                "E2BIG",
+                "the IPC frame length does not fit in memory",
+            )));
+        };
+        if available.len() < total {
+            return None;
+        }
+        let frame = available[4..total].to_vec();
+        self.advance(self.start + total);
+        Some(Ok(frame))
+    }
+
+    fn advance(&mut self, start: usize) {
+        self.start = start;
+        self.scanned = start;
+        if self.start >= self.bytes.len() - self.start {
+            let remaining = self.bytes.len() - self.start;
+            self.bytes.copy_within(self.start.., 0);
+            self.bytes.truncate(remaining);
+            self.start = 0;
+            self.scanned = 0;
         }
     }
 
@@ -125,7 +186,7 @@ mod unix {
 
     use super::{
         CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, clear_channel_env,
-        io_error, lock_channels,
+        io_error, lock_channels, serialization_mode,
     };
     use crate::{ChildError, InheritedFd, Spawn, Spawned, Stdio};
 
@@ -167,13 +228,16 @@ mod unix {
     ///
     /// # Errors
     ///
-    /// Returns the spawn failure, or the socketpair failure when one cannot be created.
+    /// Returns the spawn failure, an unknown serialization mode, or the socketpair failure
+    /// when one cannot be created.
     pub fn spawn_with_channel(
         state: &OpState,
         request: Spawn,
-        stdio: Stdio,
+        stdio: &Stdio,
         target: i32,
+        serialization: &str,
     ) -> Result<SpawnedChannel, ChildError> {
+        let serialization = serialization_mode(serialization)?;
         let (parent, child_end) = std::os::unix::net::UnixStream::pair().map_err(io_error)?;
         parent.set_nonblocking(true).map_err(io_error)?;
         let source = child_end.as_raw_fd();
@@ -181,7 +245,7 @@ mod unix {
 
         let request = request
             .with_env("NODE_CHANNEL_FD", target)
-            .with_env("NODE_CHANNEL_SERIALIZATION_MODE", "json");
+            .with_env("NODE_CHANNEL_SERIALIZATION_MODE", serialization);
         let inherited = InheritedFd { source, target };
         let spawned: Spawned = crate::spawn(state, &request, stdio, Some(inherited))?;
         drop(child_end);
@@ -242,18 +306,21 @@ mod unix {
         ))
     }
 
-    pub(super) async fn read_frame(entry: &ChannelEntry) -> Result<String, ChildError> {
+    async fn read_loop<T>(
+        entry: &ChannelEntry,
+        take: fn(&mut FrameBuffer) -> Option<Result<T, ChildError>>,
+    ) -> Result<Option<T>, ChildError> {
         let mut pending = entry.read.lock().await;
         loop {
-            if let Some(frame) = pending.take() {
-                return frame;
+            if let Some(frame) = take(&mut pending) {
+                return frame.map(Some);
             }
             entry.stream.readable().await.map_err(io_error)?;
             pending.bytes.reserve(CHANNEL_CHUNK);
             match entry.stream.try_read_buf(&mut pending.bytes) {
                 Ok(0) => {
                     if pending.is_empty() {
-                        return Ok(String::new());
+                        return Ok(None);
                     }
                     return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
                 }
@@ -262,6 +329,18 @@ mod unix {
                 Err(error) => return Err(io_error(error)),
             }
         }
+    }
+
+    pub(super) async fn read_frame(entry: &ChannelEntry) -> Result<String, ChildError> {
+        Ok(read_loop(entry, FrameBuffer::take_json)
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub(super) async fn read_advanced_frame(entry: &ChannelEntry) -> Result<Vec<u8>, ChildError> {
+        Ok(read_loop(entry, FrameBuffer::take_advanced)
+            .await?
+            .unwrap_or_default())
     }
 
     pub(super) async fn write_frame(entry: &ChannelEntry, bytes: &[u8]) -> Result<(), ChildError> {
@@ -356,7 +435,7 @@ mod windows {
 
     use super::{
         CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, clear_channel_env,
-        io_error, lock_channels,
+        io_error, lock_channels, serialization_mode,
     };
     use crate::{ChildError, Spawn, Stdio};
 
@@ -413,13 +492,15 @@ mod windows {
     ///
     /// # Errors
     ///
-    /// Returns the listener or spawn failure.
+    /// Returns the listener or spawn failure, or an unknown serialization mode.
     pub fn spawn_with_channel(
         state: &OpState,
         request: Spawn,
-        stdio: Stdio,
+        stdio: &Stdio,
         _target: i32,
+        serialization: &str,
     ) -> Result<SpawnedChannel, ChildError> {
+        let serialization = serialization_mode(serialization)?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(io_error)?;
         listener.set_nonblocking(true).map_err(io_error)?;
         let port = listener.local_addr().map_err(io_error)?.port();
@@ -428,7 +509,7 @@ mod windows {
 
         let request = request
             .with_env("NODE_CHANNEL_PORT", port)
-            .with_env("NODE_CHANNEL_SERIALIZATION_MODE", "json");
+            .with_env("NODE_CHANNEL_SERIALIZATION_MODE", serialization);
         let spawned = crate::spawn(state, &request, stdio, None)?;
         state
             .borrow::<Arc<Channels>>()
@@ -503,12 +584,15 @@ mod windows {
         insert(state, stream)
     }
 
-    pub(super) async fn read_frame(entry: &ChannelEntry) -> Result<String, ChildError> {
+    async fn read_loop<T>(
+        entry: &ChannelEntry,
+        take: fn(&mut FrameBuffer) -> Option<Result<T, ChildError>>,
+    ) -> Result<Option<T>, ChildError> {
         let mut guard = entry.read.lock().await;
         let (stream, pending) = &mut *guard;
         loop {
-            if let Some(frame) = pending.take() {
-                return frame;
+            if let Some(frame) = take(pending) {
+                return frame.map(Some);
             }
             pending.bytes.reserve(CHANNEL_CHUNK);
             let count = stream
@@ -517,11 +601,23 @@ mod windows {
                 .map_err(io_error)?;
             if count == 0 {
                 if pending.is_empty() {
-                    return Ok(String::new());
+                    return Ok(None);
                 }
                 return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
             }
         }
+    }
+
+    pub(super) async fn read_frame(entry: &ChannelEntry) -> Result<String, ChildError> {
+        Ok(read_loop(entry, FrameBuffer::take_json)
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub(super) async fn read_advanced_frame(entry: &ChannelEntry) -> Result<Vec<u8>, ChildError> {
+        Ok(read_loop(entry, FrameBuffer::take_advanced)
+            .await?
+            .unwrap_or_default())
     }
 
     pub(super) async fn write_frame(entry: &ChannelEntry, bytes: &[u8]) -> Result<(), ChildError> {
@@ -583,7 +679,9 @@ pub(crate) const OPS: &[OpDecl] = &[
     #[cfg(windows)]
     windows::op_child_channel_adopt_port(),
     op_child_channel_read(),
+    op_child_channel_read_bytes(),
     op_child_channel_write(),
+    op_child_channel_write_bytes(),
     op_child_channel_write_sync(),
     op_child_channel_close(),
 ];
@@ -596,14 +694,34 @@ async fn op_child_channel_read(state: Rc<RefCell<OpState>>, id: u32) -> Result<S
 }
 
 #[op2(async(lazy), fast)]
+#[buffer]
+async fn op_child_channel_read_bytes(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+) -> Result<Vec<u8>, ChildError> {
+    let entry = channel_of(platform::channel_table(&state.borrow()), id)?;
+    platform::read_advanced_frame(&entry).await
+}
+
+#[op2(async(lazy), fast)]
 async fn op_child_channel_write(
     state: Rc<RefCell<OpState>>,
     id: u32,
-    #[string] mut frame: String,
+    #[string] frame: String,
 ) -> Result<(), ChildError> {
     let entry = channel_of(platform::channel_table(&state.borrow()), id)?;
-    frame.push('\n');
-    let bytes = frame.into_bytes();
+    let bytes = frame_bytes(&frame);
+    platform::write_frame(&entry, &bytes).await
+}
+
+#[op2(async(lazy), fast)]
+async fn op_child_channel_write_bytes(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+    #[buffer(copy)] payload: Vec<u8>,
+) -> Result<(), ChildError> {
+    let entry = channel_of(platform::channel_table(&state.borrow()), id)?;
+    let bytes = advanced_frame_bytes(&payload)?;
     platform::write_frame(&entry, &bytes).await
 }
 
@@ -635,15 +753,15 @@ mod tests {
         let mut buf = FrameBuffer::default();
         buf.bytes.extend_from_slice(b"{\"a\":1}\n{\"b\":");
         assert_eq!(
-            buf.take().expect("first frame").expect("valid utf8"),
+            buf.take_json().expect("first frame").expect("valid utf8"),
             "{\"a\":1}"
         );
-        assert!(buf.take().is_none());
+        assert!(buf.take_json().is_none());
         assert!(!buf.is_empty());
 
         buf.bytes.extend_from_slice(b"2}\n");
         assert_eq!(
-            buf.take().expect("second frame").expect("valid utf8"),
+            buf.take_json().expect("second frame").expect("valid utf8"),
             "{\"b\":2}"
         );
         assert!(buf.is_empty());
@@ -654,8 +772,31 @@ mod tests {
     fn frame_buffer_rejects_invalid_utf8_and_advances() {
         let mut buf = FrameBuffer::default();
         buf.bytes.extend_from_slice(b"\xff\xfe\nok\n");
-        assert!(buf.take().expect("bad frame").is_err());
-        assert_eq!(buf.take().expect("next frame").expect("valid utf8"), "ok");
+        assert!(buf.take_json().expect("bad frame").is_err());
+        assert_eq!(
+            buf.take_json().expect("next frame").expect("valid utf8"),
+            "ok"
+        );
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn frame_buffer_extracts_length_prefixed_advanced_frames() {
+        let mut buf = FrameBuffer::default();
+        buf.bytes.extend_from_slice(&[0, 0, 0, 3, 1, 2, 3, 0, 0]);
+        assert_eq!(
+            buf.take_advanced().expect("first frame").expect("valid"),
+            vec![1, 2, 3]
+        );
+        assert!(buf.take_advanced().is_none());
+        assert!(!buf.is_empty());
+
+        buf.bytes.extend_from_slice(&[0, 2, 9, 8]);
+        assert_eq!(
+            buf.take_advanced().expect("second frame").expect("valid"),
+            vec![9, 8]
+        );
+        assert!(buf.is_empty());
+        assert_eq!(buf.bytes, b"");
     }
 }

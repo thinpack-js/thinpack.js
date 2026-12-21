@@ -2761,7 +2761,7 @@ const { fork } = require('node:child_process');
     child.once('error', reject);
   });
   assert.equal(code, 0);
-  assert.equal(process.env.THINPACK_INTERNAL_IPC_ADVANCED, undefined);
+  assert.equal(process.env.NODE_CHANNEL_SERIALIZATION_MODE, undefined);
   console.log('child process advanced ipc ok');
 })().catch((error) => {
   console.error(error);
@@ -2787,13 +2787,168 @@ process.on('message', (message) => {
     message.circular.self === message.circular &&
     Object.hasOwn(message, 'missing') &&
     message.missing === undefined &&
-    process.env.THINPACK_INTERNAL_IPC_ADVANCED === undefined;
+    process.env.NODE_CHANNEL_SERIALIZATION_MODE === undefined;
   process.send({ ok, echo: message }, () => process.disconnect());
 });
 ",
             ),
         ],
         capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::child-process-advanced-spawn",
+        directory: "child-process-advanced-spawn",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+
+if (process.argv[2] === 'advanced-child') {
+  process.on('message', (message) => {
+    const ok = message.big === 9876543210123456789n &&
+      message.map instanceof Map &&
+      message.map.get('k') === 'v' &&
+      message.bytes instanceof Uint8Array &&
+      message.bytes[2] === 9 &&
+      process.env.NODE_CHANNEL_SERIALIZATION_MODE === undefined;
+    process.send(
+      { ok, back: new Map([['n', 7]]), big: 55n },
+      () => process.disconnect(),
+    );
+  });
+} else {
+  (async () => {
+    assert.throws(
+      () => spawn(process.execPath, ['advanced-child'], { serialization: 'bad' }),
+      (error) => error.code === 'ERR_INVALID_ARG_VALUE',
+    );
+    const child = spawn(process.execPath, ['advanced-child'], {
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      serialization: 'advanced',
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const message = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('message', resolve);
+      child.send({
+        big: 9876543210123456789n,
+        map: new Map([['k', 'v']]),
+        bytes: new Uint8Array([7, 8, 9]),
+      });
+    });
+    assert.equal(message.ok, true);
+    assert.equal(message.big, 55n);
+    assert.equal(message.back.get('n'), 7);
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(code, 0, stderr);
+    console.log('child process advanced spawn ok');
+  })().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+",
+        )],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::child-process-extra-stdio",
+        directory: "child-process-extra-stdio",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { spawn, spawnSync } = require('node:child_process');
+
+const mode = process.argv[2];
+if (mode === 'extra-child') {
+  fs.writeSync(3, 'pipe-out');
+  const buffer = Buffer.alloc(32);
+  const bytes = fs.readSync(4, buffer, 0, buffer.length, null);
+  fs.writeSync(3, '|' + buffer.toString('utf8', 0, bytes));
+  process.exit(0);
+}
+if (mode === 'fd-child') {
+  fs.writeSync(3, 'fd-out');
+  process.exit(0);
+}
+if (mode === 'sync-child') {
+  fs.writeSync(3, 'sync-out');
+  process.exit(0);
+}
+
+if (process.platform === 'win32') {
+  assert.throws(
+    () => spawn(process.execPath, ['extra-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+    }),
+    (error) => error.code === 'ERR_NOT_IMPLEMENTED',
+  );
+  assert.throws(
+    () => spawn(process.execPath, ['fd-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', 1],
+    }),
+    (error) => error.code === 'ERR_NOT_IMPLEMENTED',
+  );
+  console.log('child_process extra stdio windows guard ok');
+} else {
+  (async () => {
+    const child = spawn(process.execPath, ['extra-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+    });
+    assert.equal(child.stdio.length, 5);
+    assert.equal(child.stdio[0], null);
+    assert.equal(child.stdin, null);
+    assert.equal(child.stdio[3].readable, true);
+    assert.equal(child.stdio[3].writable, true);
+    const chunks = [];
+    child.stdio[3].on('data', (chunk) => chunks.push(chunk));
+    child.stdio[4].end('pipe-in');
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(code, 0);
+    assert.equal(Buffer.concat(chunks).toString('utf8'), 'pipe-out|pipe-in');
+
+    const fd = fs.openSync('extra-fd.txt', 'w');
+    const fdChild = spawn(process.execPath, ['fd-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', fd],
+    });
+    const fdCode = await new Promise((resolve, reject) => {
+      fdChild.once('error', reject);
+      fdChild.once('close', resolve);
+    });
+    fs.closeSync(fd);
+    assert.equal(fdCode, 0);
+    assert.equal(fs.readFileSync('extra-fd.txt', 'utf8'), 'fd-out');
+
+    const sync = spawnSync(process.execPath, ['sync-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+    });
+    assert.equal(sync.status, 0, sync.error?.message);
+    assert.equal(sync.output.length, 4);
+    assert.equal(sync.output[3].toString('utf8'), 'sync-out');
+    console.log('child_process extra stdio ok');
+  })().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+",
+        )],
+        capabilities: &["assert", "child_process", "fs"],
         error: None,
     },
     PackedTest {
@@ -3434,6 +3589,7 @@ setTimeout(() => console.log('stdio event emitter ok'), 20);
             "/app/main.js",
             r"
 const assert = require('node:assert/strict');
+const { PassThrough } = require('node:stream');
 const repl = require('repl');
 const nodeRepl = require('node:repl');
 assert.equal(repl, nodeRepl);
@@ -3447,17 +3603,116 @@ const recoverable = new repl.Recoverable(cause);
 assert.ok(recoverable instanceof SyntaxError);
 assert.equal(recoverable.err, cause);
 assert.equal(typeof repl.writer({ value: 1 }), 'string');
-assert.equal(typeof repl.isValidSyntax('1 + 1'), 'boolean');
-const server = new repl.REPLServer();
-assert.equal(typeof server.defineCommand, 'function');
-server.defineCommand('hello', { help: 'say hello', action() {} });
-assert.equal(typeof server.commands.hello.action, 'function');
-assert.equal(server.close(), server);
-assert.throws(() => repl.start({}), (error) => error.code === 'ERR_NOT_IMPLEMENTED');
-console.log('repl stub ok');
+assert.equal(repl.isValidSyntax('1 + 1'), true);
+assert.equal(repl.isValidSyntax('function f() {'), false);
+
+const input = new PassThrough();
+let text = '';
+const output = { write(chunk) { text += chunk; } };
+const server = repl.start({ input, output, terminal: false, prompt: 'R> ' });
+server.context.answer = 41;
+server.defineCommand('hello', {
+  help: 'say hello',
+  action(name) {
+    this.output.write(`hello ${name}\n`);
+    this.displayPrompt();
+  },
+});
+server.on('exit', () => {
+  assert.match(text, /R> 42\n/);
+  assert.match(text, /\.hello\s+say hello/);
+  assert.match(text, /hello world\n/);
+  assert.match(text, /R> 7\n/);
+  console.log('repl module ok');
+  assert.equal(server.close(), server);
+});
+input.write('answer + 1\n');
+input.write('function f() {\n');
+input.write('return 7;\n');
+input.write('}\n');
+input.write('f()\n');
+input.write('.help\n');
+input.write('.hello world\n');
+input.write('.exit\n');
+input.end();
 ",
         )],
-        capabilities: &["assert", "repl"],
+        capabilities: &["assert", "repl", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::repl-interactive",
+        directory: "repl-interactive",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { PassThrough } = require('node:stream');
+const repl = require('node:repl');
+
+const run = (options, lines) => new Promise((resolve) => {
+  const input = new PassThrough();
+  let text = '';
+  const output = { write(chunk) { text += chunk; } };
+  const server = repl.start({ input, output, terminal: false, ...options });
+  server.on('exit', () => resolve({ server, text }));
+  for (const line of lines) input.write(`${line}\n`);
+  input.end();
+});
+
+(async () => {
+  const custom = await run({
+    prompt: 'C> ',
+    writer: (value) => `<<${String(value)}>>`,
+  }, ['2 + 3', '.exit']);
+  assert.match(custom.text, /C> <<5>>\n/);
+
+  const seen = [];
+  const customEval = await run({
+    prompt: 'E> ',
+    eval(code, context, file, callback) {
+      seen.push({ code, file, context });
+      callback(null, code.trim() === 'custom' ? 123 : 456);
+    },
+  }, ['first', 'custom', '.exit']);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].file, '<repl>');
+  assert.equal(seen[0].context.foo, undefined);
+  assert.match(customEval.text, /E> 456\n/);
+  assert.match(customEval.text, /E> 123\n/);
+
+  const ignored = await run({ prompt: 'I> ', ignoreUndefined: true }, [
+    'undefined',
+    'void 0',
+    '40 + 2',
+    '.exit',
+  ]);
+  assert.equal(ignored.text.includes('undefined\n'), false, ignored.text);
+  assert.match(ignored.text, /42\n/);
+  assert.equal(typeof ignored.server.context.require, 'function');
+  assert.equal(typeof ignored.server.context.module, 'object');
+
+  const globalRepl = await run({ prompt: 'G> ', useGlobal: true }, [
+    'globalThis.replMarker = 41',
+    'replMarker + 1',
+    '.exit',
+  ]);
+  assert.equal(globalRepl.server.context, globalThis);
+  assert.equal(globalThis.replMarker, 41);
+  assert.match(globalRepl.text, /G> 42\n/);
+
+  const cleared = await run({}, ['saved = 1', '.clear', 'typeof saved', '.exit']);
+  assert.match(cleared.text, /Clearing context\.\.\./);
+  assert.match(cleared.text, /'undefined'/);
+  console.log('repl interactive ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "repl", "stream"],
         error: None,
     },
     PackedTest {

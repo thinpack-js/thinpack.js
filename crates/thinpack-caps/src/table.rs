@@ -394,7 +394,7 @@ pub const MODULES: &[Module] = &[
         name: BUILTIN_MODULES[29].name,
         feature: "node-repl",
         builtins: BUILTIN_MODULES[29].builtins,
-        deps: &["events", "readline", "util"],
+        deps: &["console", "events", "readline", "util", "vm"],
         globals: &[],
         layers: &[],
         registration_order: 31,

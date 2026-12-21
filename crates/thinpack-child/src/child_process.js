@@ -2,7 +2,7 @@
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const { EventEmitter } = require("node:events");
-  const { Readable, Writable } = require("node:stream");
+  const { Duplex, Readable, Writable } = require("node:stream");
   const { codes, opError, opErrorParts } = require("node:thinpack/internal/errors");
 
   // Node's `lib/internal/constants.js`: `child_process` and `cluster` translate between the
@@ -46,17 +46,32 @@
       this.stdin = null;
       this.stdout = null;
       this.stderr = null;
+      this.stdio = [];
     }
 
     /// Binds this object to a spawned entry: starts the stdio pumps and the exit reporting.
-    /// `stdio` names the streams that were spawned as pipes; inherited and ignored streams
-    /// keep their `null` stream properties, as in Node.
-    _attach(id, pid, stdio) {
+    /// `pipes` marks every stdio slot spawned as `'pipe'`; other slots keep `null` in
+    /// `stdio`, as in Node. Extra piped slots are bidirectional streams.
+    _attach(id, pid, pipes) {
       this._id = id;
       this.pid = pid;
-      if (stdio.stdin) this.stdin = this.#writable();
-      if (stdio.stdout) this.stdout = this.#readable(1);
-      if (stdio.stderr) this.stderr = this.#readable(2);
+      this.stdio = [];
+      for (let slot = 0; slot < pipes.length; slot += 1) {
+        if (!pipes[slot]) {
+          this.stdio.push(null);
+        } else if (slot === 0) {
+          this.stdin = this.#writable(0);
+          this.stdio.push(this.stdin);
+        } else if (slot === 1) {
+          this.stdout = this.#readable(1);
+          this.stdio.push(this.stdout);
+        } else if (slot === 2) {
+          this.stderr = this.#readable(2);
+          this.stdio.push(this.stderr);
+        } else {
+          this.stdio.push(this.#duplex(slot));
+        }
+      }
       this.#wait();
     }
 
@@ -89,16 +104,13 @@
       return this;
     }
 
-    #readable(which) {
-      let finish;
+    #readPump(slot, stream, finish) {
       let reading = false;
       let ended = false;
-      const done = new Promise((resolve) => { finish = resolve; });
-      this.#drained.push(done);
       const pump = () => {
         if (reading || ended) return;
         reading = true;
-        ops.op_child_read(this._id, which).then(
+        ops.op_child_read(this._id, slot).then(
           (chunk) => {
             if (chunk.length === 0) {
               ended = true;
@@ -117,27 +129,62 @@
           },
         );
       };
-      const stream = new Readable({ read: pump });
+      return pump;
+    }
+
+    #readable(slot) {
+      let finish;
+      const done = new Promise((resolve) => { finish = resolve; });
+      this.#drained.push(done);
+      let pump;
+      const stream = new Readable({ read: () => pump() });
+      pump = this.#readPump(slot, stream, finish);
       stream.once("close", pump);
       pump();
       return stream;
     }
 
-    #writable() {
+    #writable(slot) {
       return new Writable({
         write: (chunk, encoding, callback) => {
-          ops.op_child_write(this._id, chunk).then(
+          ops.op_child_write(this._id, slot, chunk).then(
             () => callback(),
             (error) => callback(opError(error)),
           );
         },
         final: (callback) => {
-          ops.op_child_close_stdin(this._id).then(
+          ops.op_child_close_write(this._id, slot).then(
             () => callback(),
             (error) => callback(opError(error)),
           );
         },
       });
+    }
+
+    #duplex(slot) {
+      let finish;
+      const done = new Promise((resolve) => { finish = resolve; });
+      this.#drained.push(done);
+      let pump;
+      const stream = new Duplex({
+        read: () => pump(),
+        write: (chunk, encoding, callback) => {
+          ops.op_child_write(this._id, slot, chunk).then(
+            () => callback(),
+            (error) => callback(opError(error)),
+          );
+        },
+        final: (callback) => {
+          ops.op_child_close_write(this._id, slot).then(
+            () => callback(),
+            (error) => callback(opError(error)),
+          );
+        },
+      });
+      pump = this.#readPump(slot, stream, finish);
+      stream.once("close", pump);
+      pump();
+      return stream;
     }
 
     async #wait() {
@@ -163,7 +210,7 @@
       this.emit("exit", this.exitCode, this.signalCode);
       // Drain untouched pipes so they can close even when no one reads them.
       process.nextTick(() => {
-        for (const stream of [this.stdout, this.stderr]) {
+        for (const stream of this.stdio) {
           if (stream?.readableFlowing === null) stream.resume();
         }
       });

@@ -204,7 +204,7 @@ deps = ["events"]
 [modules.repl]
 js_only = true
 builtins = ["repl"]
-deps = ["events", "readline", "util"]
+deps = ["console", "events", "readline", "util", "vm"]
 
 [modules.stream]
 js_only = true

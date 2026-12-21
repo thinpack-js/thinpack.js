@@ -94,11 +94,12 @@ fn op_child_spawn(
     #[string] cwd: &str,
     #[string] stdio: &str,
     ipc: i32,
+    #[string] serialization: &str,
 ) -> Result<OpValue, ChildError> {
     let request = Spawn::parse(argv, env, cwd)?;
     let stdio = Stdio::parse(stdio)?;
     if ipc < 0 {
-        let spawned = thinpack_child::spawn(state, &request, stdio, None)?;
+        let spawned = thinpack_child::spawn(state, &request, &stdio, None)?;
         return Ok(OpValue::Array(vec![
             OpValue::Number(f64::from(spawned.id)),
             OpValue::Number(f64::from(spawned.pid)),
@@ -106,7 +107,8 @@ fn op_child_spawn(
             OpValue::Number(-1.0),
         ]));
     }
-    let spawned = thinpack_child::channel::spawn_with_channel(state, request, stdio, ipc)?;
+    let spawned =
+        thinpack_child::channel::spawn_with_channel(state, request, &stdio, ipc, serialization)?;
     Ok(OpValue::Array(vec![
         OpValue::Number(f64::from(spawned.spawned.id)),
         OpValue::Number(f64::from(spawned.spawned.pid)),
@@ -115,7 +117,8 @@ fn op_child_spawn(
     ]))
 }
 
-/// Runs a child to completion and returns `[code, signal, pid, stdout, stderr]`.
+/// Runs a child to completion and returns `[code, signal, pid, stdout, stderr, extra]`,
+/// where `extra` pairs each captured extra pipe's descriptor number with its bytes.
 #[op2]
 fn op_child_spawn_sync(
     #[serde] argv: Vec<String>,
@@ -126,7 +129,17 @@ fn op_child_spawn_sync(
 ) -> Result<OpValue, ChildError> {
     let request = Spawn::parse(argv, env, cwd)?;
     let stdio = Stdio::parse(stdio)?;
-    let completed = run_to_completion(&request, stdio, input)?;
+    let completed = run_to_completion(&request, &stdio, input)?;
+    let extra = completed
+        .extra
+        .into_iter()
+        .map(|(slot, bytes)| {
+            OpValue::Array(vec![
+                OpValue::Number(f64::from(slot)),
+                OpValue::Bytes(bytes),
+            ])
+        })
+        .collect();
 
     Ok(OpValue::Array(vec![
         OpValue::Number(f64::from(completed.exited.code.unwrap_or(-1))),
@@ -134,5 +147,6 @@ fn op_child_spawn_sync(
         OpValue::Number(f64::from(completed.pid)),
         OpValue::Bytes(completed.stdout),
         OpValue::Bytes(completed.stderr),
+        OpValue::Array(extra),
     ]))
 }

@@ -9,7 +9,7 @@
       super();
       this.spawnfile = process.execPath;
       this.spawnargs = [process.execPath];
-      this._attach(id, pid, { stdin: silent, stdout: silent, stderr: silent });
+      this._attach(id, pid, [silent, silent, silent]);
       // The channel handshake runs after the worker connects; on unix it resolves at once.
       // Reads and writes wait on it, while `cluster.fork` keeps its synchronous return
       // because construction never blocks.
