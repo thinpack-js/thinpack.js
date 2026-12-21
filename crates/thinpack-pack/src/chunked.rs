@@ -3,6 +3,8 @@ use std::io::Read;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+#[cfg(feature = "encode")]
+use crate::check_blob_len;
 use crate::{Error, MAX_BLOB_LEN, Reader};
 
 #[cfg(feature = "encode")]
@@ -169,19 +171,31 @@ impl ChunkedBlob {
 ///
 /// # Panics
 ///
-/// Panics if the Brotli encoder fails to write to an in-memory buffer.
+/// Panics if `blob` exceeds [`MAX_BLOB_LEN`] bytes or the Brotli encoder fails
+/// to write to an in-memory buffer. Call [`try_compress_brotli`] for a fallible
+/// size check.
 #[cfg(feature = "encode")]
 #[must_use]
 pub fn compress_brotli(blob: &[u8], quality: u32) -> Vec<u8> {
+    try_compress_brotli(blob, quality).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Compresses a solid Brotli stream like [`compress_brotli`], rejecting blobs
+/// larger than [`MAX_BLOB_LEN`] before compressing.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when `blob` exceeds [`MAX_BLOB_LEN`] bytes.
+#[cfg(feature = "encode")]
+pub fn try_compress_brotli(blob: &[u8], quality: u32) -> Result<Vec<u8>, Error> {
+    check_blob_len(blob.len())?;
+    let length = u64::try_from(blob.len())
+        .map_err(|_| Error::Invalid("blob length is too large".to_owned()))?;
     let compressed = compress(blob, quality, 22);
     let mut framed = Vec::with_capacity(SOLID_HEADER_LEN + compressed.len());
-    framed.extend_from_slice(
-        &u64::try_from(blob.len())
-            .expect("blob length fits in u64")
-            .to_le_bytes(),
-    );
+    framed.extend_from_slice(&length.to_le_bytes());
     framed.extend_from_slice(&compressed);
-    framed
+    Ok(framed)
 }
 
 #[cfg(feature = "encode")]
@@ -204,12 +218,31 @@ fn compress(blob: &[u8], quality: u32, lgwin: i32) -> Vec<u8> {
 ///
 /// # Panics
 ///
-/// Panics if the chunk count exceeds the format's limit or Brotli encoding fails.
+/// Panics if `blob` exceeds [`MAX_BLOB_LEN`] bytes, the chunk count exceeds the
+/// format's limit, or Brotli encoding fails. Call [`try_compress_chunked`] for
+/// a fallible size check.
 #[cfg(feature = "encode")]
 #[must_use]
 pub fn compress_chunked(blob: &[u8], quality: u32) -> Vec<u8> {
+    try_compress_chunked(blob, quality).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Encodes independently compressed 128 KiB chunks like [`compress_chunked`],
+/// rejecting blobs larger than [`MAX_BLOB_LEN`] before compressing.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when `blob` exceeds [`MAX_BLOB_LEN`] bytes.
+#[cfg(feature = "encode")]
+pub fn try_compress_chunked(blob: &[u8], quality: u32) -> Result<Vec<u8>, Error> {
+    check_blob_len(blob.len())?;
+    let length = u64::try_from(blob.len())
+        .map_err(|_| Error::Invalid("blob length is too large".to_owned()))?;
     let count = blob.len().div_ceil(CHUNK_SIZE);
-    let count_field = u32::try_from(count).expect("chunk count fits in u32");
+    let count_field =
+        u32::try_from(count).map_err(|_| Error::Invalid("blob has too many chunks".to_owned()))?;
+    let chunk_size = u32::try_from(CHUNK_SIZE)
+        .map_err(|_| Error::Invalid("chunk size is too large".to_owned()))?;
     let chunks: Vec<Vec<u8>> = if blob.is_empty() {
         Vec::new()
     } else if blob.len() <= CHUNK_SIZE {
@@ -224,22 +257,16 @@ pub fn compress_chunked(blob: &[u8], quality: u32) -> Vec<u8> {
 
     let compressed_len = chunks.iter().map(Vec::len).sum::<usize>();
     let mut framed = Vec::with_capacity(HEADER_LEN + chunks.len() * 4 + compressed_len);
-    framed.extend_from_slice(
-        &u32::try_from(CHUNK_SIZE)
-            .expect("chunk size fits in u32")
-            .to_le_bytes(),
-    );
-    framed.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    framed.extend_from_slice(&chunk_size.to_le_bytes());
+    framed.extend_from_slice(&length.to_le_bytes());
     framed.extend_from_slice(&count_field.to_le_bytes());
     for chunk in &chunks {
-        framed.extend_from_slice(
-            &u32::try_from(chunk.len())
-                .expect("compressed chunk length fits in u32")
-                .to_le_bytes(),
-        );
+        let chunk_len = u32::try_from(chunk.len())
+            .map_err(|_| Error::Invalid("compressed chunk is too large".to_owned()))?;
+        framed.extend_from_slice(&chunk_len.to_le_bytes());
     }
     for chunk in chunks {
         framed.extend_from_slice(&chunk);
     }
-    framed
+    Ok(framed)
 }

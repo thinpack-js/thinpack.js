@@ -6,6 +6,13 @@ This page lists observable differences from Node.js and the platform or
 implementation limits behind them. Fixed gaps are removed; API coverage and
 usage are documented in the [runtime reference](reference.md).
 
+## Packaging
+
+- A packed payload is limited to 256 MiB (268,435,456 bytes) of uncompressed
+  file and asset data. `thinpack pack` and the direct pack APIs reject larger
+  payloads before compression or output creation instead of emitting an
+  artifact the runtime cannot load (`crates/thinpack-pack/src/lib.rs`).
+
 ## Engine
 
 - Thinpack uses unmodified QuickJS-NG 0.18 as an interpreter: there is no JIT

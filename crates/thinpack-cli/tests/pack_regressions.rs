@@ -3558,6 +3558,57 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
+    fn oversized_payloads_are_rejected_before_compression_in_every_mode() {
+        let directory = TempDir::new("oversized-payload");
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write app entry");
+        let oversized_len = thinpack_pack::MAX_BLOB_LEN + 1;
+        let asset = root.join("oversized.bin");
+        let file = fs::File::create(&asset).expect("create sparse asset");
+        file.set_len(oversized_len).expect("size sparse asset");
+        drop(file);
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+        let output = root.join("packed-app");
+        let output_arg = output.to_str().expect("packed output path is UTF-8");
+
+        for mode in ["fast", "balanced", "max"] {
+            let packed = run_pack(
+                cli,
+                root,
+                &entry,
+                &[
+                    "--compression",
+                    mode,
+                    "--asset",
+                    "oversized=oversized.bin",
+                    "--output",
+                    output_arg,
+                ],
+            );
+            let stderr = String::from_utf8_lossy(&packed.stderr);
+            assert!(
+                !packed.status.success(),
+                "{mode}: packed oversized payload: {stderr}"
+            );
+            assert!(stderr.contains("payload blob length"), "{mode}: {stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "payload blob length {oversized_len} exceeds the {} byte (256 MiB) limit",
+                    thinpack_pack::MAX_BLOB_LEN
+                )),
+                "{mode}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("compressing"),
+                "{mode}: compressed before rejecting: {stderr}"
+            );
+            assert!(!output.exists(), "{mode}: wrote broken output");
+        }
+    }
+
+    #[test]
     fn minimal_esm_is_packed_without_node_module() {
         let directory = TempDir::new("esm-without-node-module");
         let entry = directory.path().join("main.mjs");

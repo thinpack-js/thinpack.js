@@ -16,7 +16,7 @@ mod chunked;
 
 use chunked::ChunkedBlob;
 #[cfg(feature = "encode")]
-pub use chunked::{compress_brotli, compress_chunked};
+pub use chunked::{compress_brotli, compress_chunked, try_compress_brotli, try_compress_chunked};
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"THINPACK");
 
@@ -26,10 +26,30 @@ pub const FORMAT_VERSION: u32 = 7;
 /// readable so existing artifacts remain usable.
 const LEGACY_FORMAT_VERSION: u32 = 6;
 
-/// Upper bound on a decompressed payload blob. Solid Brotli frames also carry
-/// their exact uncompressed length; this caps legacy streams and rejects
-/// declared lengths that would exhaust memory.
-const MAX_BLOB_LEN: u64 = 256 * 1024 * 1024;
+/// Maximum uncompressed payload blob length accepted by writers and readers.
+///
+/// Solid Brotli frames also carry their exact uncompressed length; this caps
+/// legacy streams and rejects declared lengths that would exhaust memory.
+pub const MAX_BLOB_LEN: u64 = 256 * 1024 * 1024;
+
+/// Checks that an uncompressed payload blob of `length` bytes fits the
+/// payload format.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when `length` exceeds [`MAX_BLOB_LEN`].
+pub fn check_blob_len(length: usize) -> Result<(), Error> {
+    check_blob_len_u64(u64::try_from(length).unwrap_or(u64::MAX))
+}
+
+fn check_blob_len_u64(length: u64) -> Result<(), Error> {
+    if length > MAX_BLOB_LEN {
+        return Err(Error::Invalid(format!(
+            "payload blob length {length} exceeds the {MAX_BLOB_LEN} byte (256 MiB) limit"
+        )));
+    }
+    Ok(())
+}
 
 /// Runtime API level used when selecting templates with the same package version.
 /// Level 2 adds support for chunked Brotli payloads.
@@ -313,7 +333,10 @@ impl Pack {
     pub fn read(payload: &[u8]) -> Result<Self, Error> {
         let (compression, manifest_bytes, blob_bytes) = split_payload(payload)?;
         let blob = match compression {
-            PayloadCompression::None => PackBlob::Solid(blob_bytes.to_vec()),
+            PayloadCompression::None => {
+                check_blob_len(blob_bytes.len())?;
+                PackBlob::Solid(blob_bytes.to_vec())
+            }
             PayloadCompression::Brotli => {
                 let (declared_len, compressed) = split_brotli_frame(blob_bytes)?;
                 PackBlob::Solid(decompress_brotli(compressed, Some(declared_len))?)
@@ -409,17 +432,27 @@ pub struct ArtifactSize {
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when the blob or the encoded manifest does not fit
-/// the payload format.
+/// the payload format, including an uncompressed [`Compression::None`] blob
+/// larger than [`MAX_BLOB_LEN`].
 #[cfg(feature = "encode")]
 pub fn assemble(
     manifest: &Manifest,
     blob: &[u8],
     compression: Compression,
 ) -> Result<Vec<u8>, Error> {
+    check_payload_blob_len(blob.len(), compression)?;
     let mut payload = Vec::with_capacity(64 + blob.len());
     push_payload_prefix(&mut payload, manifest, blob.len(), compression)?;
     payload.extend_from_slice(blob);
     Ok(payload)
+}
+
+#[cfg(feature = "encode")]
+fn check_payload_blob_len(blob_len: usize, compression: Compression) -> Result<(), Error> {
+    match compression {
+        Compression::None => check_blob_len(blob_len),
+        Compression::Brotli | Compression::ChunkedBrotli => Ok(()),
+    }
 }
 
 /// # Errors
@@ -449,7 +482,8 @@ pub fn append_to_binary(runtime: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when the manifest or blob does not fit the payload
-/// format, or when a file cannot be opened, read, resized or written.
+/// format, an uncompressed [`Compression::None`] blob exceeds [`MAX_BLOB_LEN`],
+/// or when a file cannot be opened, read, resized or written.
 #[cfg(feature = "encode")]
 pub fn write_artifact(
     template: &Path,
@@ -458,6 +492,7 @@ pub fn write_artifact(
     compression: Compression,
     output: &Path,
 ) -> Result<ArtifactSize, Error> {
+    check_payload_blob_len(blob.len(), compression)?;
     let mut prefix = Vec::new();
     push_payload_prefix(&mut prefix, manifest, blob.len(), compression)?;
     let payload_len = prefix
@@ -615,6 +650,7 @@ fn read_payload_from_reader(
         .map_err(|_| Error::Invalid("payload is too large for this platform".to_owned()))?;
     let blob = match compression {
         PayloadCompression::None => {
+            check_blob_len_u64(blob_len)?;
             let mut bytes = vec![0; blob_len_usize];
             file.read_exact(&mut bytes).map_err(io_error)?;
             PackBlob::Solid(bytes)
@@ -657,7 +693,7 @@ fn decompress_brotli(compressed: impl Read, declared_len: Option<u64>) -> Result
     let limit = declared_len.unwrap_or(MAX_BLOB_LEN);
     if limit > MAX_BLOB_LEN {
         return Err(Error::Invalid(format!(
-            "brotli blob length {limit} exceeds the {MAX_BLOB_LEN} byte limit"
+            "brotli blob length {limit} exceeds the {MAX_BLOB_LEN} byte (256 MiB) limit"
         )));
     }
     let expected = usize::try_from(limit)
@@ -676,7 +712,7 @@ fn decompress_brotli(compressed: impl Read, declared_len: Option<u64>) -> Result
         }
     } else if output.len() > expected {
         return Err(Error::Invalid(format!(
-            "brotli blob exceeds the {MAX_BLOB_LEN} byte limit"
+            "brotli blob exceeds the {MAX_BLOB_LEN} byte (256 MiB) limit"
         )));
     }
     Ok(output)
@@ -1137,5 +1173,42 @@ mod tests {
             index: 0,
         };
         assert!(reader.string().is_err());
+    }
+
+    #[test]
+    fn blob_length_limit_boundary_is_exact() {
+        let limit = usize::try_from(MAX_BLOB_LEN).expect("payload limit fits usize");
+        assert!(check_blob_len(limit).is_ok());
+        let error = check_blob_len(limit + 1)
+            .expect_err("length over the payload limit must be rejected")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "payload blob length {} exceeds the {MAX_BLOB_LEN} byte (256 MiB) limit",
+                limit + 1
+            )
+        );
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn uncompressed_writer_paths_reject_blobs_over_the_limit() {
+        let limit = usize::try_from(MAX_BLOB_LEN).expect("payload limit fits usize");
+        assert!(check_payload_blob_len(limit, Compression::None).is_ok());
+        let error = check_payload_blob_len(limit + 1, Compression::None)
+            .expect_err("oversized raw payload must be rejected")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "payload blob length {} exceeds the {MAX_BLOB_LEN} byte (256 MiB) limit",
+                limit + 1
+            )
+        );
+        // Compressed blobs are bounded by their compressors, not by their
+        // encoded length (Brotli overhead can make the frame slightly larger).
+        assert!(check_payload_blob_len(limit + 1, Compression::Brotli).is_ok());
+        assert!(check_payload_blob_len(limit + 1, Compression::ChunkedBrotli).is_ok());
     }
 }
