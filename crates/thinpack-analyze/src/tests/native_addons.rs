@@ -117,7 +117,10 @@ fn legacy_v8_nan_addons_are_rejected_on_every_object_format() {
             ),
             "{name}: {error:?}"
         );
-        assert!(message.contains("/app/addon.node"), "{name}: {message}");
+        assert!(
+            message.replace('\\', "/").contains("/app/addon.node"),
+            "{name}: {message}"
+        );
         assert!(message.contains("legacy V8/NAN"), "{name}: {message}");
         assert!(message.contains(expected), "{name}: {message}");
         assert!(message.contains("Node.js"), "{name}: {message}");
@@ -152,7 +155,13 @@ fn optional_legacy_addon_only_warns_and_stays_packed_as_data() {
         panic!("expected one warning, got {:?}", analysis.warnings);
     };
     assert!(!warning.strict, "{warning:?}");
-    assert!(warning.message.contains("/app/addon.node"), "{warning:?}");
+    assert!(
+        warning
+            .message
+            .replace('\\', "/")
+            .contains("/app/addon.node"),
+        "{warning:?}"
+    );
     assert!(warning.message.contains("legacy V8/NAN"), "{warning:?}");
     assert!(
         warning.message.contains("node_module_register"),
@@ -200,6 +209,7 @@ fn optional_dependency_addon_only_warns() {
     assert!(
         warning
             .message
+            .replace('\\', "/")
             .contains("/app/node_modules/native-addon/build/addon.node"),
         "{warning:?}"
     );

@@ -100,7 +100,12 @@ mod unix {
         );
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success(), "packed a legacy addon: {error}");
-        assert!(error.contains("build/Release/cpufeatures.node"), "{error}");
+        assert!(
+            error
+                .replace('\\', "/")
+                .contains("build/Release/cpufeatures.node"),
+            "{error}"
+        );
         assert!(error.contains("legacy V8/NAN"), "{error}");
         assert!(error.contains("node_module_register"), "{error}");
         assert!(error.contains("node:ffi"), "{error}");
