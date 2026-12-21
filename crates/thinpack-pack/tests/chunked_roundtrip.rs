@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use thinpack_pack::{
-    AssetRecord, Backend, Compression, FileRecord, Manifest, Pack, Template, assemble,
-    compress_brotli, compress_chunked, read_from_executable, read_manifest_from_executable,
-    write_artifact,
+    AssetRecord, Backend, Compression, FileRecord, Manifest, Pack, Template, append_to_binary,
+    assemble, compress_brotli, compress_chunked, read_from_executable,
+    read_manifest_from_executable, write_artifact,
 };
 
 const CHUNK_SIZE: usize = 128 * 1024;
@@ -87,6 +87,133 @@ fn packed_payloads_read_selected_ranges_with_each_compression_mode() {
             &compress_chunked(&bytes, quality),
         );
     }
+}
+
+#[test]
+fn solid_brotli_rejects_declared_length_mismatches_without_unbounded_output() {
+    let directory = TempDir::new();
+    let template_path = directory.path().join("runtime-template");
+    fs::write(&template_path, b"thinpack runtime template").expect("write runtime template");
+    let manifest = fixture_manifest();
+    let data = vec![b'x'; 256 * 1024];
+    let framed = compress_brotli(&data, 1);
+
+    // A compressed bomb whose declared length stops the decoder after 33 bytes.
+    let mut short = framed.clone();
+    short[..8].copy_from_slice(&32u64.to_le_bytes());
+    assert_solid_brotli_rejected(
+        directory.path(),
+        &template_path,
+        &manifest,
+        &short,
+        "packed-short",
+        "does not match declared length",
+    );
+
+    let mut long = framed.clone();
+    long[..8].copy_from_slice(&u64::try_from(data.len() + 1).unwrap().to_le_bytes());
+    assert_solid_brotli_rejected(
+        directory.path(),
+        &template_path,
+        &manifest,
+        &long,
+        "packed-long",
+        "does not match declared length",
+    );
+
+    let mut oversized = framed.clone();
+    oversized[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_solid_brotli_rejected(
+        directory.path(),
+        &template_path,
+        &manifest,
+        &oversized,
+        "packed-oversized",
+        "exceeds the",
+    );
+
+    assert_solid_brotli_rejected(
+        directory.path(),
+        &template_path,
+        &manifest,
+        &framed[..4],
+        "packed-truncated",
+        "unexpected end of brotli payload",
+    );
+}
+
+fn assert_solid_brotli_rejected(
+    directory: &Path,
+    template_path: &Path,
+    manifest: &Manifest,
+    blob: &[u8],
+    name: &str,
+    expected: &str,
+) {
+    let payload = assemble(manifest, blob, Compression::Brotli).expect("assemble payload");
+    let error = Pack::read(&payload)
+        .expect_err("accepted malformed solid Brotli payload")
+        .to_string();
+    assert!(error.contains(expected), "{name}: {error}");
+
+    let output_path = directory.join(name);
+    write_artifact(
+        template_path,
+        manifest,
+        blob,
+        Compression::Brotli,
+        &output_path,
+    )
+    .expect("write packed executable");
+    let error = read_from_executable(&output_path)
+        .expect_err("accepted malformed solid Brotli executable")
+        .to_string();
+    assert!(error.contains(expected), "{name}: {error}");
+}
+
+#[test]
+fn legacy_solid_brotli_payloads_remain_readable() {
+    let directory = TempDir::new();
+    let manifest = fixture_manifest();
+    let bytes = vec![b'z'; 4096];
+    let mut framed = compress_brotli(&bytes, 4);
+    let compressed = framed.split_off(8);
+    let manifest_bytes = manifest.encode().expect("encode fixture manifest");
+    let mut payload = Vec::new();
+    payload.push(1); // legacy un-prefixed solid Brotli
+    payload.extend_from_slice(
+        &u32::try_from(manifest_bytes.len())
+            .expect("manifest length fits in u32")
+            .to_le_bytes(),
+    );
+    payload.extend_from_slice(&manifest_bytes);
+    payload.extend_from_slice(
+        &u32::try_from(compressed.len())
+            .expect("compressed length fits in u32")
+            .to_le_bytes(),
+    );
+    payload.extend_from_slice(&compressed);
+
+    let pack = Pack::read(&payload).expect("decode legacy solid Brotli payload");
+    assert_eq!(pack.blob_len(), bytes.len());
+    assert_eq!(
+        pack.read_range(0..bytes.len()).as_deref(),
+        Some(bytes.as_slice())
+    );
+
+    let mut binary = append_to_binary(b"thinpack runtime template", &payload)
+        .expect("append legacy payload to runtime");
+    let trailer = binary.len() - thinpack_pack::TRAILER_LEN;
+    binary[trailer + 16..trailer + 20].copy_from_slice(&6u32.to_le_bytes());
+    let artifact = directory.path().join("packed-legacy");
+    fs::write(&artifact, binary).expect("write legacy artifact");
+    let pack = read_from_executable(&artifact)
+        .expect("read legacy artifact")
+        .expect("legacy artifact has a payload");
+    assert_eq!(
+        pack.read_range(0..bytes.len()).as_deref(),
+        Some(bytes.as_slice())
+    );
 }
 
 fn check_artifact(

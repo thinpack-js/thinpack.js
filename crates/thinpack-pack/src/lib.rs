@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 #[cfg(feature = "encode")]
@@ -19,7 +20,16 @@ pub use chunked::{compress_brotli, compress_chunked};
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"THINPACK");
 
-pub const FORMAT_VERSION: u32 = 6;
+pub const FORMAT_VERSION: u32 = 7;
+
+/// Payload format version 6 used un-prefixed solid Brotli streams and is still
+/// readable so existing artifacts remain usable.
+const LEGACY_FORMAT_VERSION: u32 = 6;
+
+/// Upper bound on a decompressed payload blob. Solid Brotli frames also carry
+/// their exact uncompressed length; this caps legacy streams and rejects
+/// declared lengths that would exhaust memory.
+const MAX_BLOB_LEN: u64 = 256 * 1024 * 1024;
 
 /// Runtime API level used when selecting templates with the same package version.
 /// Level 2 adds support for chunked Brotli payloads.
@@ -38,16 +48,27 @@ pub const WASM_LIBRARY_ASSET: &str = "__thinpack/wasm/wamr";
 #[repr(u8)]
 pub enum Compression {
     None = 0,
-    Brotli = 1,
+    /// Solid Brotli stream prefixed with its uncompressed length.
+    /// The value differs from the legacy un-prefixed stream (1).
+    Brotli = 3,
     ChunkedBrotli = 2,
 }
 
-impl Compression {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PayloadCompression {
+    None,
+    Brotli,
+    LegacyBrotli,
+    ChunkedBrotli,
+}
+
+impl PayloadCompression {
     fn from_byte(byte: u8) -> Result<Self, Error> {
         match byte {
             0 => Ok(Self::None),
-            1 => Ok(Self::Brotli),
+            1 => Ok(Self::LegacyBrotli),
             2 => Ok(Self::ChunkedBrotli),
+            3 => Ok(Self::Brotli),
             other => Err(Error::Invalid(format!("unknown compression {other}"))),
         }
     }
@@ -290,16 +311,17 @@ impl Pack {
     /// carries trailing data, or the manifest, solid Brotli stream or chunk
     /// table is invalid. Chunk contents are validated when read.
     pub fn read(payload: &[u8]) -> Result<Self, Error> {
-        let (compression, manifest_bytes, mut blob_bytes) = split_payload(payload)?;
+        let (compression, manifest_bytes, blob_bytes) = split_payload(payload)?;
         let blob = match compression {
-            Compression::None => PackBlob::Solid(blob_bytes.to_vec()),
-            Compression::Brotli => {
-                let mut output = Vec::new();
-                brotli_decompressor::BrotliDecompress(&mut blob_bytes, &mut output)
-                    .map_err(|error| Error::Invalid(format!("brotli: {error}")))?;
-                PackBlob::Solid(output)
+            PayloadCompression::None => PackBlob::Solid(blob_bytes.to_vec()),
+            PayloadCompression::Brotli => {
+                let (declared_len, compressed) = split_brotli_frame(blob_bytes)?;
+                PackBlob::Solid(decompress_brotli(compressed, Some(declared_len))?)
             }
-            Compression::ChunkedBrotli => PackBlob::Chunked(ChunkedBlob::read(blob_bytes)?),
+            PayloadCompression::LegacyBrotli => {
+                PackBlob::Solid(decompress_brotli(blob_bytes, None)?)
+            }
+            PayloadCompression::ChunkedBrotli => PackBlob::Chunked(ChunkedBlob::read(blob_bytes)?),
         };
 
         Ok(Self {
@@ -381,6 +403,9 @@ pub struct ArtifactSize {
     pub total: u64,
 }
 
+/// Assembles a payload from a manifest and its encoded blob. A
+/// [`Compression::Brotli`] blob must be a framed stream from [`compress_brotli`].
+///
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when the blob or the encoded manifest does not fit
@@ -415,7 +440,8 @@ pub fn append_to_binary(runtime: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error
 }
 
 /// Writes a runtime template, its payload and the trailer to `output` without
-/// buffering either file.
+/// buffering either file. A [`Compression::Brotli`] blob must be a framed
+/// stream from [`compress_brotli`].
 ///
 /// `output` may name the template itself, including through a symbolic or hard
 /// link. In that case the existing template bytes are kept in place.
@@ -536,7 +562,7 @@ fn read_payload_header(
     file: &mut (impl Read + Seek),
     payload: PayloadLocation,
     path: &Path,
-) -> Result<(Compression, Manifest, u64), Error> {
+) -> Result<(PayloadCompression, Manifest, u64), Error> {
     let io_error = |error| executable_error(path, &error);
     let mut header = [0; 5];
     if payload.len < (header.len() + 4) as u64 {
@@ -545,7 +571,7 @@ fn read_payload_header(
     file.seek(SeekFrom::Start(payload.start))
         .and_then(|_| file.read_exact(&mut header))
         .map_err(io_error)?;
-    let compression = Compression::from_byte(header[0])?;
+    let compression = PayloadCompression::from_byte(header[0])?;
     let manifest_len = u32::from_le_bytes(header[1..].try_into().expect("4 bytes"));
     let blob_length_offset = header.len() as u64 + u64::from(manifest_len);
     let blob_offset = blob_length_offset + 4;
@@ -588,23 +614,72 @@ fn read_payload_from_reader(
     let blob_len_usize = usize::try_from(blob_len)
         .map_err(|_| Error::Invalid("payload is too large for this platform".to_owned()))?;
     let blob = match compression {
-        Compression::None => {
+        PayloadCompression::None => {
             let mut bytes = vec![0; blob_len_usize];
             file.read_exact(&mut bytes).map_err(io_error)?;
             PackBlob::Solid(bytes)
         }
-        Compression::Brotli => {
-            let mut reader = BufReader::with_capacity(64 * 1024, file.take(blob_len));
-            let mut output = Vec::new();
-            brotli_decompressor::BrotliDecompress(&mut reader, &mut output)
-                .map_err(|error| Error::Invalid(format!("brotli: {error}")))?;
-            PackBlob::Solid(output)
+        PayloadCompression::Brotli => {
+            if blob_len < chunked::SOLID_HEADER_LEN as u64 {
+                return Err(Error::Invalid(
+                    "unexpected end of brotli payload".to_owned(),
+                ));
+            }
+            let mut length = [0; chunked::SOLID_HEADER_LEN];
+            file.read_exact(&mut length).map_err(io_error)?;
+            let declared_len = u64::from_le_bytes(length);
+            let compressed_len = blob_len - chunked::SOLID_HEADER_LEN as u64;
+            let mut reader = BufReader::with_capacity(64 * 1024, file.take(compressed_len));
+            PackBlob::Solid(decompress_brotli(&mut reader, Some(declared_len))?)
         }
-        Compression::ChunkedBrotli => {
+        PayloadCompression::LegacyBrotli => {
+            let mut reader = BufReader::with_capacity(64 * 1024, file.take(blob_len));
+            PackBlob::Solid(decompress_brotli(&mut reader, None)?)
+        }
+        PayloadCompression::ChunkedBrotli => {
             PackBlob::Chunked(ChunkedBlob::read_from(file, blob_len_usize, io_error)?)
         }
     };
     Ok(Pack { manifest, blob })
+}
+
+fn split_brotli_frame(blob: &[u8]) -> Result<(u64, &[u8]), Error> {
+    let Some((length, compressed)) = blob.split_at_checked(chunked::SOLID_HEADER_LEN) else {
+        return Err(Error::Invalid(
+            "unexpected end of brotli payload".to_owned(),
+        ));
+    };
+    let length = u64::from_le_bytes(length.try_into().expect("8 bytes"));
+    Ok((length, compressed))
+}
+
+fn decompress_brotli(compressed: impl Read, declared_len: Option<u64>) -> Result<Vec<u8>, Error> {
+    let limit = declared_len.unwrap_or(MAX_BLOB_LEN);
+    if limit > MAX_BLOB_LEN {
+        return Err(Error::Invalid(format!(
+            "brotli blob length {limit} exceeds the {MAX_BLOB_LEN} byte limit"
+        )));
+    }
+    let expected = usize::try_from(limit)
+        .map_err(|_| Error::Invalid("brotli blob is too large for this platform".to_owned()))?;
+    let mut output = Vec::new();
+    brotli_decompressor::Decompressor::new(compressed, 4096)
+        .take(limit + 1)
+        .read_to_end(&mut output)
+        .map_err(|error| Error::Invalid(format!("brotli: {error}")))?;
+    if let Some(declared_len) = declared_len {
+        if output.len() != expected {
+            return Err(Error::Invalid(format!(
+                "brotli blob length {} does not match declared length {declared_len}",
+                output.len()
+            )));
+        }
+    } else if output.len() > expected {
+        return Err(Error::Invalid(format!(
+            "brotli blob exceeds the {MAX_BLOB_LEN} byte limit"
+        )));
+    }
+    Ok(output)
 }
 
 #[derive(Clone, Copy)]
@@ -684,12 +759,12 @@ fn macho_payload_location(
     Ok(Some(PayloadLocation { start, len }))
 }
 
-fn split_payload(payload: &[u8]) -> Result<(Compression, &[u8], &[u8]), Error> {
+fn split_payload(payload: &[u8]) -> Result<(PayloadCompression, &[u8], &[u8]), Error> {
     let mut reader = Reader {
         bytes: payload,
         index: 0,
     };
-    let compression = Compression::from_byte(reader.byte()?)?;
+    let compression = PayloadCompression::from_byte(reader.byte()?)?;
     let manifest_len = reader.u32()? as usize;
     let manifest_bytes = reader.take(manifest_len)?;
     let blob_len = reader.u32()? as usize;
@@ -708,28 +783,39 @@ pub fn trailer_payload_len(trailer: &[u8]) -> Option<u64> {
     let length = u64::from_le_bytes(trailer[0..8].try_into().ok()?);
     let magic = u64::from_le_bytes(trailer[8..16].try_into().ok()?);
     let version = u32::from_le_bytes(trailer[16..20].try_into().ok()?);
-    (magic == MAGIC && version == FORMAT_VERSION).then_some(length)
+    (magic == MAGIC && (LEGACY_FORMAT_VERSION..=FORMAT_VERSION).contains(&version))
+        .then_some(length)
 }
 
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when none of `THINPACK_CACHE`, `XDG_CACHE_HOME` and
-/// `HOME` is set.
+/// `HOME` is set to a non-empty path.
 pub fn cache_root() -> Result<PathBuf, Error> {
-    if let Some(root) = std::env::var_os("THINPACK_CACHE") {
-        return Ok(PathBuf::from(root));
+    cache_root_from(|name| std::env::var_os(name))
+}
+
+fn cache_root_from(lookup: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, Error> {
+    if let Some(root) = non_empty_path(lookup("THINPACK_CACHE")) {
+        return Ok(root);
     }
-    if let Some(root) = std::env::var_os("XDG_CACHE_HOME") {
-        return Ok(PathBuf::from(root).join("thinpack"));
+    if let Some(root) = non_empty_path(lookup("XDG_CACHE_HOME")) {
+        return Ok(root.join("thinpack"));
     }
     #[cfg(windows)]
-    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
-        return Ok(PathBuf::from(root).join("thinpack").join("cache"));
+    if let Some(root) = non_empty_path(lookup("LOCALAPPDATA")) {
+        return Ok(root.join("thinpack").join("cache"));
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| {
-        Error::Invalid("none of THINPACK_CACHE, XDG_CACHE_HOME, HOME is set".to_owned())
+    let home = non_empty_path(lookup("HOME")).ok_or_else(|| {
+        Error::Invalid(
+            "none of THINPACK_CACHE, XDG_CACHE_HOME, HOME is set to a non-empty path".to_owned(),
+        )
     })?;
-    Ok(PathBuf::from(home).join(".cache/thinpack"))
+    Ok(home.join(".cache/thinpack"))
+}
+
+fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
 #[derive(Debug)]
@@ -974,6 +1060,49 @@ mod tests {
         assert_eq!(trailer_payload_len(trailer), Some(payload.len() as u64));
         assert!(trailer_payload_len(b"short").is_none());
         assert!(trailer_payload_len(&[0u8; TRAILER_LEN]).is_none());
+
+        let mut legacy = trailer.to_vec();
+        legacy[16..20].copy_from_slice(&LEGACY_FORMAT_VERSION.to_le_bytes());
+        assert_eq!(trailer_payload_len(&legacy), Some(payload.len() as u64));
+    }
+
+    #[test]
+    fn cache_root_ignores_empty_environment_paths() {
+        fn cache_root_with(variables: &[(&str, &str)]) -> Result<PathBuf, Error> {
+            cache_root_from(|name| {
+                variables
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            })
+        }
+
+        assert_eq!(
+            cache_root_with(&[
+                ("THINPACK_CACHE", ""),
+                ("XDG_CACHE_HOME", "/xdg"),
+                ("HOME", "/home"),
+            ])
+            .unwrap(),
+            PathBuf::from("/xdg/thinpack")
+        );
+        assert_eq!(
+            cache_root_with(&[
+                ("THINPACK_CACHE", ""),
+                ("XDG_CACHE_HOME", ""),
+                ("HOME", "/home"),
+            ])
+            .unwrap(),
+            PathBuf::from("/home/.cache/thinpack")
+        );
+        assert_eq!(
+            cache_root_with(&[("THINPACK_CACHE", "/cache"), ("HOME", "/home")]).unwrap(),
+            PathBuf::from("/cache")
+        );
+        assert!(
+            cache_root_with(&[("THINPACK_CACHE", ""), ("XDG_CACHE_HOME", ""), ("HOME", ""),])
+                .is_err()
+        );
     }
 
     #[cfg(feature = "encode")]

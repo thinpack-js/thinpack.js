@@ -407,7 +407,7 @@ impl PackSummary {
         file.seek(SeekFrom::Start(payload_start))
             .and_then(|_| file.read_exact(&mut header))
             .with_context(|| artifact.display().to_string())?;
-        if header[0] > 2 {
+        if header[0] > 3 {
             bail!("{}: unknown compression {}", artifact.display(), header[0]);
         }
         let manifest_len = u32::from_le_bytes(header[1..].try_into().expect("4 bytes"));

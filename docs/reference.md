@@ -137,6 +137,9 @@ thinpack pack node_modules/@earendil-works/pi-coding-agent/dist/cli.js -o pi-pac
 ./pi-packed --export session.jsonl export.html
 ```
 
+When there is no enclosing project `package.json`, the nearest package manifest under
+`node_modules` is the project root, so package-relative imports are packed under `/app`.
+
 If an older or modified bundle computes the directory in a way the analyzer cannot prove,
 the six files can still be supplied with `--include "$export_dir/template.html"`,
 `template.css`, `template.js` and `vendor/{marked,marked-cjk-friendly,highlight}.min.js`.

@@ -920,6 +920,55 @@ mod unix {
     }
 
     #[test]
+    fn a_node_modules_package_bin_packs_with_its_package_as_project_root() {
+        let directory = TempDir::new("node-modules-package-root");
+        let root = directory.path();
+        let package = root.join("node_modules/tool");
+        fs::create_dir_all(package.join("bin")).expect("create package bin directory");
+        fs::create_dir_all(package.join("lib")).expect("create package lib directory");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "tool", "bin": { "tool": "./bin/tool.js" } }"#,
+        )
+        .expect("write package manifest");
+        let entry = package.join("bin/tool.js");
+        fs::write(
+            &entry,
+            "const value = require('../lib/x.js');\nconsole.log(value);\n",
+        )
+        .expect("write package bin");
+        fs::write(package.join("lib/x.js"), "module.exports = 'from-lib';\n")
+            .expect("write package library module");
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = root.join("packed-app");
+
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert_eq!(pack.manifest.entry, "/app/bin/tool.js");
+        let files: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(files.contains(&"/app/bin/tool.js"), "{files:?}");
+        assert!(files.contains(&"/app/lib/x.js"), "{files:?}");
+    }
+
+    #[test]
     fn a_package_manifest_resolved_for_its_version_packs_no_bins() {
         let directory = TempDir::new("manifest-version");
         fs::write(

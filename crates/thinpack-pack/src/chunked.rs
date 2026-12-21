@@ -3,12 +3,13 @@ use std::io::Read;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use crate::{Error, Reader};
+use crate::{Error, MAX_BLOB_LEN, Reader};
 
 #[cfg(feature = "encode")]
 pub(crate) const CHUNK_SIZE: usize = 128 * 1024;
 
 const HEADER_LEN: usize = 16;
+pub(crate) const SOLID_HEADER_LEN: usize = 8;
 
 #[derive(Debug)]
 pub(crate) struct ChunkedBlob {
@@ -28,10 +29,15 @@ fn parse_header(header: &[u8]) -> Result<(usize, usize, usize), Error> {
         bytes: header,
         index: 0,
     };
-    let chunk_size = reader.u32()? as usize;
-    let len = usize::try_from(reader.u64()?).map_err(|_| invalid_table())?;
-    let count = reader.u32()? as usize;
-    if chunk_size == 0 || count != len.div_ceil(chunk_size) {
+    let chunk_size = u64::from(reader.u32()?);
+    let len = reader.u64()?;
+    let count = usize::try_from(reader.u32()?).map_err(|_| invalid_table())?;
+    if chunk_size == 0 || chunk_size > MAX_BLOB_LEN || len > MAX_BLOB_LEN {
+        return Err(invalid_table());
+    }
+    let chunk_size = usize::try_from(chunk_size).map_err(|_| invalid_table())?;
+    let len = usize::try_from(len).map_err(|_| invalid_table())?;
+    if count != len.div_ceil(chunk_size) {
         return Err(invalid_table());
     }
     Ok((chunk_size, len, count))
@@ -141,7 +147,7 @@ impl ChunkedBlob {
         let expected = (self.len - index * self.chunk_size).min(self.chunk_size);
         let bytes = self.decoded[index].get_or_init(|| {
             let compressed = &self.bytes[self.chunks[index].clone()];
-            let mut output = Vec::with_capacity(expected.saturating_add(1));
+            let mut output = Vec::new();
             let decoded = brotli_decompressor::Decompressor::new(compressed, 4096)
                 .take(expected as u64 + 1)
                 .read_to_end(&mut output);
@@ -156,7 +162,8 @@ impl ChunkedBlob {
     }
 }
 
-/// Compresses a solid Brotli stream using a 22-bit window.
+/// Compresses a solid Brotli stream using a 22-bit window, prefixed with the
+/// uncompressed length so readers can bound decompression.
 ///
 /// Quality is capped at Brotli's maximum of 11.
 ///
@@ -166,7 +173,15 @@ impl ChunkedBlob {
 #[cfg(feature = "encode")]
 #[must_use]
 pub fn compress_brotli(blob: &[u8], quality: u32) -> Vec<u8> {
-    compress(blob, quality, 22)
+    let compressed = compress(blob, quality, 22);
+    let mut framed = Vec::with_capacity(SOLID_HEADER_LEN + compressed.len());
+    framed.extend_from_slice(
+        &u64::try_from(blob.len())
+            .expect("blob length fits in u64")
+            .to_le_bytes(),
+    );
+    framed.extend_from_slice(&compressed);
+    framed
 }
 
 #[cfg(feature = "encode")]
