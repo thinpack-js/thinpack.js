@@ -331,9 +331,9 @@ thinpack pack dist/cli.js -o my-cli
 
 ### Native addons
 
-On Linux, a `.node` file resolved by `require` or `import` is packed as data without
-parsing. The runtime loads the host file when it exists outside `/app`, or the payload
-bytes (staged in a private temporary file for `dlopen`), and bridges Node-API calls onto
+A `.node` file resolved by `require` or `import` is packed as data without parsing.
+The runtime loads the host file when it exists outside `/app`, or the payload bytes
+(staged in a private temporary file for `dlopen`), and bridges Node-API calls onto
 QuickJS. No extra flag is needed for a project or dependency `.node` file:
 
 ```sh
@@ -342,13 +342,16 @@ thinpack pack main.js -o app
 
 To embed a `.node` addon explicitly as a `node:sea` asset, pass `--asset addon=addon.node`,
 read its bytes with `node:sea.getRawAsset('addon')`, write them to a temporary `.node`
-file, and `require` that file. Legacy V8/NAN addons, automatic native-library discovery and
-Node-API families not implemented by the bridge are unsupported; see
-[Compatibility gaps](gaps.md#native-addons). Linux ELF link kits export the required
-`napi_*` symbols; macOS and Windows loading is not yet verified. In a packed executable
-Jest uses the loader's `unrs-resolver` JavaScript fallback because the native binding
-resolves paths against the host file system, while an unpacked runtime loads the real
-binding.
+file, and `require` that file. Legacy V8/NAN addons, automatic native-library discovery,
+`napi_get_uv_event_loop`, the deprecated `napi_module_register` path and experimental
+Node-API entry points are unsupported; see [Compatibility gaps](gaps.md#native-addons).
+Linux ELF, macOS and Windows QuickJS link kits export the canonical `napi_*` and
+`node_api_*` symbol list from `crates/thinpack-engine-rquickjs/napi-symbols.txt`
+(validated during kit builds). Linux runtime addon loading is exercised with real addons;
+macOS and Windows export configuration is build-validated, while native addon execution
+there is not verified locally. In a packed executable Jest uses the loader's
+`unrs-resolver` JavaScript fallback because the native binding resolves paths against the
+host file system, while an unpacked runtime loads the real binding.
 
 ## Built-in modules
 
@@ -428,15 +431,18 @@ for adding a module.
   pure-JavaScript HTTP/1.1 parser in `node:thinpack/internal/llhttp`. A `fetch` or
   `WebSocket` reference selects the same capability and bundle. Omitting it omits both
   globals. [Compatibility gaps](gaps.md)
-- Linux Node-API (N-API) addons can be packed and loaded from a host path or the payload through
-  the runtime bridge in `crates/thinpack-engine-rquickjs/src/napi.rs`; see
-  [Native addons](#native-addons) and [Compatibility gaps](gaps.md#native-addons). Legacy
-  V8/NAN addons, automatic native-library discovery and unsupported N-API entry points still
-  need Node.js or `node:ffi`. Jest 30.2.0's defaults (`jest-environment-node`,
-  `jest-circus/runner`) are packed by the constant rule. An unpacked runtime loads the real
-  `unrs-resolver` N-API binding; a packed artifact uses the loader's Node-resolution fallback
-  for that package because the native binding resolves paths on the host file system rather than
-  the virtual `/app` tree, so a basic Jest suite runs in a detached artifact.
+- Node-API (N-API) addons can be packed and loaded from a host path or the payload through
+  the runtime bridge in `crates/thinpack-engine-rquickjs/src/napi`; see
+  [Native addons](#native-addons) and [Compatibility gaps](gaps.md#native-addons). Linux
+  runtime loading is verified with real addons; macOS and Windows link kits export the same
+  canonical symbol list but addon execution on those platforms has not been verified locally.
+  Legacy V8/NAN addons, automatic native-library discovery, `napi_get_uv_event_loop`, the
+  deprecated registration path and experimental N-API entry points still need Node.js or
+  `node:ffi`. Jest 30.2.0's defaults (`jest-environment-node`, `jest-circus/runner`) are packed
+  by the constant rule. An unpacked runtime loads the real `unrs-resolver` N-API binding; a
+  packed artifact uses the loader's Node-resolution fallback for that package because the
+  native binding resolves paths on the host file system rather than the virtual `/app` tree,
+  so a basic Jest suite runs in a detached artifact.
 - PM2 6.0.13 packages without extra flags; its terminal UI dependency references an undeclared
   optional `pty.js`, which is a warning instead of a pack failure. This verifies packaging only;
   daemon and terminal behavior have not been verified.

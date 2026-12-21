@@ -1,18 +1,36 @@
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
 
 use rquickjs::qjs;
 
 use super::env::{
-    HandleSlot, NAPI_AUTO_LENGTH, NapiEnv, OwnedValue, c_bytes, napi_call, qjs_len, require_out,
+    HandleSlot, NAPI_AUTO_LENGTH, NAPI_INVALID_ARG, NAPI_OK, NAPI_STRING_EXPECTED, NapiEnv,
+    NapiExtendedErrorInfo, OwnedValue, c_bytes, napi_call, qjs_len, require_out, require_string,
     write_out,
 };
 
-fn create_error_with_message(
+fn error_type_name(kind: &str) -> Option<&'static CStr> {
+    match kind {
+        "TypeError" => Some(c"TypeError"),
+        "RangeError" => Some(c"RangeError"),
+        "SyntaxError" => Some(c"SyntaxError"),
+        _ => None,
+    }
+}
+
+fn create_error_value(
     env: &NapiEnv,
+    kind: &str,
     code: Option<qjs::JSValue>,
     message: qjs::JSValue,
 ) -> Result<qjs::JSValue, i32> {
     let error = OwnedValue::new(env, env.check_owned(unsafe { qjs::JS_NewError(env.ctx) })?);
+    if let Some(name) = error_type_name(kind)
+        && let Some(prototype) = type_prototype(env, name.as_ptr())
+    {
+        let prototype = OwnedValue::new(env, prototype);
+        let rc = unsafe { qjs::JS_SetPrototype(env.ctx, error.raw(), prototype.raw()) };
+        env.check_rc(rc)?;
+    }
     let message = unsafe { qjs::JS_DupValue(env.ctx, message) };
     let rc = unsafe { qjs::JS_SetPropertyStr(env.ctx, error.raw(), c"message".as_ptr(), message) };
     env.check_rc(rc)?;
@@ -23,6 +41,33 @@ fn create_error_with_message(
         env.check_rc(rc)?;
     }
     Ok(error.into_raw())
+}
+
+fn create_error_from_handles(
+    env: *mut NapiEnv,
+    kind: &str,
+    code: *mut HandleSlot,
+    message: *mut HandleSlot,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let message = require_string(message)?;
+        let code = if code.is_null() {
+            None
+        } else {
+            let value = NapiEnv::value(code)?;
+            let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) };
+            if tag == qjs::JS_TAG_UNDEFINED || tag == qjs::JS_TAG_NULL {
+                None
+            } else if tag == qjs::JS_TAG_STRING || tag == qjs::JS_TAG_STRING_ROPE {
+                Some(value)
+            } else {
+                return Err(NAPI_STRING_EXPECTED);
+            }
+        };
+        let error = create_error_value(env, kind, code, message)?;
+        env.result_handle(result, error)
+    })
 }
 
 fn type_prototype(env: &NapiEnv, name: *const c_char) -> Option<qjs::JSValue> {
@@ -58,7 +103,7 @@ fn type_prototype(env: &NapiEnv, name: *const c_char) -> Option<qjs::JSValue> {
     Some(prototype)
 }
 
-fn throw_error_internal(
+pub(super) fn throw_error_internal(
     env: &NapiEnv,
     kind: &str,
     code: Option<&[u8]>,
@@ -79,35 +124,11 @@ fn throw_error_internal(
             qjs::JS_NewStringLen(env.ctx, message.as_ptr().cast(), qjs_len(message.len()))
         })?,
     );
-    let error = OwnedValue::new(env, env.check_owned(unsafe { qjs::JS_NewError(env.ctx) })?);
-    if kind != "Error" {
-        let name = if kind == "TypeError" {
-            c"TypeError".as_ptr()
-        } else {
-            c"RangeError".as_ptr()
-        };
-        if let Some(prototype) = type_prototype(env, name) {
-            let prototype = OwnedValue::new(env, prototype);
-            let rc = unsafe { qjs::JS_SetPrototype(env.ctx, error.raw(), prototype.raw()) };
-            env.check_rc(rc)?;
-        }
-    }
-    let rc = unsafe {
-        qjs::JS_SetPropertyStr(
-            env.ctx,
-            error.raw(),
-            c"message".as_ptr(),
-            message.into_raw(),
-        )
-    };
-    env.check_rc(rc)?;
-    if let Some(code) = code {
-        let rc = unsafe {
-            qjs::JS_SetPropertyStr(env.ctx, error.raw(), c"code".as_ptr(), code.into_raw())
-        };
-        env.check_rc(rc)?;
-    }
-    env.set_pending_exception(error.into_raw());
+    let error = create_error_value(env, kind, code.as_ref().map(OwnedValue::raw), message.raw())?;
+    // `create_error_value` duplicates message/code; release the temporary strings.
+    drop(code);
+    drop(message);
+    env.set_pending_exception(error);
     Ok(())
 }
 
@@ -172,17 +193,99 @@ pub(crate) extern "C" fn napi_create_error(
     message: *mut HandleSlot,
     result: *mut *mut HandleSlot,
 ) -> i32 {
+    create_error_from_handles(env, "Error", code, message, result)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_create_type_error(
+    env: *mut NapiEnv,
+    code: *mut HandleSlot,
+    message: *mut HandleSlot,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    create_error_from_handles(env, "TypeError", code, message, result)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_create_range_error(
+    env: *mut NapiEnv,
+    code: *mut HandleSlot,
+    message: *mut HandleSlot,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    create_error_from_handles(env, "RangeError", code, message, result)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn node_api_create_syntax_error(
+    env: *mut NapiEnv,
+    code: *mut HandleSlot,
+    message: *mut HandleSlot,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    create_error_from_handles(env, "SyntaxError", code, message, result)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn node_api_throw_syntax_error(
+    env: *mut NapiEnv,
+    code: *const c_char,
+    message: *const c_char,
+) -> i32 {
+    throw_c_error(env, "SyntaxError", code, message)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_last_error_info(
+    env: *mut NapiEnv,
+    result: *mut *const NapiExtendedErrorInfo,
+) -> i32 {
+    let Some(env) = super::env::env_from_pointer(env) else {
+        return NAPI_INVALID_ARG;
+    };
+    if result.is_null() {
+        env.record_status(NAPI_INVALID_ARG);
+        return NAPI_INVALID_ARG;
+    }
+    let pointer = env.prepare_last_error_info();
+    unsafe {
+        *result = pointer;
+    }
+    NAPI_OK
+}
+
+const fn fatal_bytes<'a>(pointer: *const c_char, length: usize) -> &'a [u8] {
+    if pointer.is_null() {
+        return &[];
+    }
+    let length = if length == NAPI_AUTO_LENGTH {
+        unsafe { CStr::from_ptr(pointer) }.to_bytes().len()
+    } else {
+        length
+    };
+    unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_fatal_error(
+    location: *const c_char,
+    location_len: usize,
+    message: *const c_char,
+    message_len: usize,
+) {
+    let location = String::from_utf8_lossy(fatal_bytes(location, location_len));
+    let message = String::from_utf8_lossy(fatal_bytes(message, message_len));
+    eprintln!("Node-API fatal error: {location}: {message}");
+    std::process::abort();
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_fatal_exception(env: *mut NapiEnv, error: *mut HandleSlot) -> i32 {
     napi_call(env, |env| {
-        let message_raw = NapiEnv::value(message)?;
-        let code_raw = if code.is_null() {
-            None
-        } else {
-            let value = NapiEnv::value(code)?;
-            let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) };
-            (tag != qjs::JS_TAG_UNDEFINED && tag != qjs::JS_TAG_NULL).then_some(value)
-        };
-        let error = create_error_with_message(env, code_raw, message_raw)?;
-        env.result_handle(result, error)
+        let raw = NapiEnv::value(error)?;
+        let duplicate = unsafe { qjs::JS_DupValue(env.ctx, raw) };
+        env.set_pending_exception(duplicate);
+        Ok(())
     })
 }
 

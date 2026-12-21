@@ -10,6 +10,8 @@ import subprocess as sp
 import sys
 import tempfile
 
+from symbols import check_napi_exports, napi_symbols
+
 
 ROOT = Path(__file__).resolve().parents[2]
 RUST_TARGET = "x86_64-pc-windows-gnullvm"
@@ -135,6 +137,11 @@ def relocate(args, cwd, inputs, directories, selection=None):
             if flag == "-m":
                 machine = value
             output.extend([arg] if equals else [arg, value])
+        elif arg.startswith(("/export:", "-export:")):
+            name = arg.split(":", 1)[1]
+            if name not in set(napi_symbols()):
+                raise ValueError(f"unexpected COFF export {arg!r}")
+            output.append(arg)
         elif arg in FLAGS or re.fullmatch(r"-O[0-3]|-l:?[\w.+-]+", arg):
             output.append(arg)
         elif not arg.startswith(("-", "@")):
@@ -314,6 +321,7 @@ def build(output, xtask):
         sp.run([tool, selection, *args, "-o", seed, f"{TRACE}{trace.as_posix()}"],
                cwd=kit, env=clean, check=True)
         check_trace(trace, expected | {selection.resolve(strict=True)})
+        check_napi_exports(xtask, seed)
         print(f"PASS GNU PE seed opened exactly {len(expected)} staged inputs plus its selection")
         modules = tomllib.loads((ROOT / "capabilities.toml").read_text(encoding="utf-8"))["modules"]
         manifest_env = {**clean, "THINPACK_KIT_TARGET": RUST_TARGET, "THINPACK_KIT_BACKEND": "quickjs"}

@@ -127,3 +127,81 @@ pub(crate) fn pe_imports(path: &Path) -> Result<()> {
     println!("{}", serde_json::to_string(&libraries)?);
     Ok(())
 }
+
+/// Read the canonical list of Node-API symbols exported by the runtime bridge.
+pub(crate) fn expected_napi_exports() -> Result<Vec<String>> {
+    let path = crate::repo_root().join("crates/thinpack-engine-rquickjs/napi-symbols.txt");
+    let contents = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    Ok(contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Read exported Node-API symbols from an ELF, Mach-O, or PE image.
+pub(crate) fn napi_exports(path: &Path) -> Result<Vec<String>> {
+    let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+    let file = object::File::parse(bytes.as_slice())
+        .with_context(|| format!("cannot parse {}", path.display()))?;
+    let mut names = Vec::new();
+    for export in file.exports()? {
+        let export = export?;
+        let Some(name) = export.name().into_name() else {
+            continue;
+        };
+        let name = std::str::from_utf8(name)?;
+        let name = name.strip_prefix('_').unwrap_or(name);
+        if name.starts_with("napi_") || name.starts_with("node_api_") {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
+pub(crate) fn validate_napi_exports(path: &Path) -> Result<()> {
+    let expected = expected_napi_exports()?;
+    let actual: HashSet<String> = napi_exports(path)?.into_iter().collect();
+    let missing: Vec<&str> = expected
+        .iter()
+        .map(String::as_str)
+        .filter(|symbol| !actual.contains(*symbol))
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "{} is missing Node-API exports: {}",
+            path.display(),
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn napi_exports_command(path: &Path) -> Result<()> {
+    for symbol in napi_exports(path)? {
+        println!("{symbol}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expected_napi_exports;
+
+    #[test]
+    fn canonical_napi_exports_include_new_families() {
+        let symbols = expected_napi_exports().expect("canonical symbol list");
+        for name in [
+            "napi_get_last_error_info",
+            "napi_add_finalizer",
+            "napi_create_external",
+            "napi_create_external_arraybuffer",
+            "node_api_get_module_file_name",
+        ] {
+            assert!(symbols.iter().any(|symbol| symbol == name), "{name}");
+        }
+    }
+}

@@ -47,6 +47,9 @@ enum Command {
     /// Inspect PE DLL imports as JSON.
     #[command(hide = true)]
     PeImports { path: PathBuf },
+    /// Print Node-API symbols exported by a linked runtime or executable.
+    #[command(hide = true)]
+    NapiExports { path: PathBuf },
 }
 
 /// The workspace root: the parent directory of the `xtask` package.
@@ -96,6 +99,7 @@ fn main() -> ExitCode {
         } => write_selection(&target, &output, &modules),
         Command::MachoImports { path } => kit::macho_imports(&path),
         Command::PeImports { path } => kit::pe_imports(&path),
+        Command::NapiExports { path } => kit::napi_exports_command(&path),
     };
 
     match result {
@@ -154,6 +158,10 @@ mod tests {
         assert!(matches!(
             parse(&["pe-imports", "app.exe"]).unwrap().command,
             Command::PeImports { .. }
+        ));
+        assert!(matches!(
+            parse(&["napi-exports", "app"]).unwrap().command,
+            Command::NapiExports { .. }
         ));
     }
 

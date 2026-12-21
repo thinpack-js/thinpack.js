@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 use super::env::{
     CallbackInfo, HandleSlot, NAPI_FUNCTION_EXPECTED, NAPI_INVALID_ARG, NAPI_STATIC, NapiCallback,
-    NapiEnv, NapiPropertyDescriptor, OwnedValue, c_bytes, napi_call, require_out,
+    NapiEnv, NapiPropertyDescriptor, OwnedValue, c_bytes, napi_call, require_out, write_out,
 };
 use super::objects::{define_property, descriptor_slice};
 
@@ -378,5 +378,31 @@ pub(crate) extern "C" fn napi_get_new_target(
             *result = handle;
         }
         Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_instanceof(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    constructor: *mut HandleSlot,
+    result: *mut bool,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = NapiEnv::value(object)?;
+        let constructor = NapiEnv::value(constructor)?;
+        require_out(result)?;
+        if !unsafe { qjs::JS_IsFunction(env.ctx, constructor) } {
+            super::errors::throw_error_internal(
+                env,
+                "TypeError",
+                Some(b"ERR_NAPI_CONS_FUNCTION"),
+                b"Constructor must be a function",
+            )?;
+            return Err(NAPI_FUNCTION_EXPECTED);
+        }
+        let rc = unsafe { qjs::JS_IsInstanceOf(env.ctx, object, constructor) };
+        env.check_rc(rc)?;
+        write_out(result, rc != 0)
     })
 }

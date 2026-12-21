@@ -1,12 +1,14 @@
 use std::cell::RefCell;
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::marker::PhantomData;
+use std::ptr;
 use std::rc::Weak;
 
 use rquickjs::qjs;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::buffers::ExternalBufferState;
+use super::external::FinalizerState;
 use super::functions::release_env_functions;
 use super::threadsafe::ThreadsafeFunction;
 
@@ -14,12 +16,58 @@ pub(super) const NAPI_OK: i32 = 0;
 pub(super) const NAPI_INVALID_ARG: i32 = 1;
 pub(super) const NAPI_OBJECT_EXPECTED: i32 = 2;
 pub(super) const NAPI_STRING_EXPECTED: i32 = 3;
+#[expect(
+    dead_code,
+    reason = "Node-API status code used in status table diagnostics"
+)]
+pub(super) const NAPI_NAME_EXPECTED: i32 = 4;
 pub(super) const NAPI_FUNCTION_EXPECTED: i32 = 5;
 pub(super) const NAPI_NUMBER_EXPECTED: i32 = 6;
 pub(super) const NAPI_BOOLEAN_EXPECTED: i32 = 7;
 pub(super) const NAPI_ARRAY_EXPECTED: i32 = 8;
 pub(super) const NAPI_GENERIC_FAILURE: i32 = 9;
 pub(super) const NAPI_PENDING_EXCEPTION: i32 = 10;
+#[expect(
+    dead_code,
+    reason = "Node-API status code used in status table diagnostics"
+)]
+pub(super) const NAPI_CANCELLED: i32 = 11;
+pub(super) const NAPI_ESCAPE_CALLED_TWICE: i32 = 12;
+pub(super) const NAPI_HANDLE_SCOPE_MISMATCH: i32 = 13;
+pub(super) const NAPI_CALLBACK_SCOPE_MISMATCH: i32 = 14;
+#[expect(
+    dead_code,
+    reason = "Node-API status code used in status table diagnostics"
+)]
+pub(super) const NAPI_QUEUE_FULL: i32 = 15;
+#[expect(
+    dead_code,
+    reason = "Node-API status code used in status table diagnostics"
+)]
+pub(super) const NAPI_CLOSING: i32 = 16;
+pub(super) const NAPI_BIGINT_EXPECTED: i32 = 17;
+pub(super) const NAPI_DATE_EXPECTED: i32 = 18;
+pub(super) const NAPI_ARRAYBUFFER_EXPECTED: i32 = 19;
+#[expect(
+    dead_code,
+    reason = "Node-API status code used in status table diagnostics"
+)]
+pub(super) const NAPI_DETACHABLE_ARRAYBUFFER_EXPECTED: i32 = 20;
+#[expect(
+    dead_code,
+    reason = "Node-API status code used in status table diagnostics"
+)]
+pub(super) const NAPI_WOULD_DEADLOCK: i32 = 21;
+#[expect(
+    dead_code,
+    reason = "Node-API status code used in status table diagnostics"
+)]
+pub(super) const NAPI_NO_EXTERNAL_BUFFERS_ALLOWED: i32 = 22;
+#[expect(
+    dead_code,
+    reason = "Node-API status code used in status table diagnostics"
+)]
+pub(super) const NAPI_CANNOT_RUN_JS: i32 = 23;
 
 pub(super) const NAPI_UNDEFINED: i32 = 0;
 pub(super) const NAPI_NULL: i32 = 1;
@@ -29,7 +77,79 @@ pub(super) const NAPI_STRING: i32 = 4;
 pub(super) const NAPI_SYMBOL: i32 = 5;
 pub(super) const NAPI_OBJECT: i32 = 6;
 pub(super) const NAPI_FUNCTION: i32 = 7;
+pub(super) const NAPI_EXTERNAL: i32 = 8;
 pub(super) const NAPI_BIGINT: i32 = 9;
+
+// Mirrors Node.js src/js_native_api_v8.cc error_messages and napi_get_last_error_info.
+static ERROR_MESSAGES: [&CStr; 24] = [
+    c"",
+    c"Invalid argument",
+    c"An object was expected",
+    c"A string was expected",
+    c"A string or symbol was expected",
+    c"A function was expected",
+    c"A number was expected",
+    c"A boolean was expected",
+    c"An array was expected",
+    c"Unknown failure",
+    c"An exception is pending",
+    c"The async work item was cancelled",
+    c"napi_escape_handle already called on scope",
+    c"Invalid handle scope usage",
+    c"Invalid callback scope usage",
+    c"Thread-safe function queue is full",
+    c"Thread-safe function handle is closing",
+    c"A bigint was expected",
+    c"A date was expected",
+    c"An arraybuffer was expected",
+    c"A detachable arraybuffer was expected",
+    c"Main thread would deadlock",
+    c"External buffers are not allowed",
+    c"Cannot run JavaScript",
+];
+
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct NapiExtendedErrorInfo {
+    pub(super) error_message: *const c_char,
+    pub(super) engine_reserved: *mut c_void,
+    pub(super) engine_error_code: u32,
+    pub(super) error_code: i32,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct NapiNodeVersion {
+    pub(super) major: u32,
+    pub(super) minor: u32,
+    pub(super) patch: u32,
+    pub(super) release: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NapiTypeTag {
+    pub(super) lower: u64,
+    pub(super) upper: u64,
+}
+
+pub(super) struct InstanceData {
+    pub(super) data: *mut c_void,
+    pub(super) finalize: NapiFinalize,
+    pub(super) hint: *mut c_void,
+}
+
+pub(super) type NapiAsyncCleanupHook = Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>;
+
+pub(super) struct AsyncCleanupHookEntry {
+    pub(super) env: *mut NapiEnv,
+    pub(super) hook: NapiAsyncCleanupHook,
+    pub(super) arg: *mut c_void,
+}
+
+pub(super) struct AsyncContextState {
+    pub(super) _env: *mut NapiEnv,
+}
 
 pub(super) const NAPI_WRITABLE: u32 = 1 << 0;
 pub(super) const NAPI_ENUMERABLE: u32 = 1 << 1;
@@ -110,6 +230,13 @@ pub(super) struct EnvState {
     pub(super) function_ids: Vec<u32>,
     pub(super) threadsafe_functions: FxHashMap<usize, Box<ThreadsafeFunction>>,
     pub(super) external_buffers: Vec<Weak<RefCell<ExternalBufferState>>>,
+    pub(super) finalizers: Vec<Weak<RefCell<FinalizerState>>>,
+    pub(super) instance_data: Option<InstanceData>,
+    pub(super) external_memory: i64,
+    pub(super) async_cleanup_hooks: FxHashMap<usize, Box<AsyncCleanupHookEntry>>,
+    pub(super) async_contexts: FxHashMap<usize, Box<AsyncContextState>>,
+    pub(super) callback_scopes: usize,
+    pub(super) escaped_scopes: FxHashSet<usize>,
 }
 
 pub(crate) struct NapiHandleScope {
@@ -121,20 +248,163 @@ pub(crate) struct NapiEnv {
     pub(super) state: RefCell<EnvState>,
     wrap_symbol: qjs::JSValue,
     pub(super) wrap_atom: qjs::JSAtom,
+    tag_symbol: qjs::JSValue,
+    pub(super) tag_atom: qjs::JSAtom,
+    finalizers_symbol: qjs::JSValue,
+    pub(super) finalizers_atom: qjs::JSAtom,
+    pub(super) value_class: qjs::JSClassID,
+    filename: CString,
+    last_error: RefCell<NapiExtendedErrorInfo>,
+    node_version: NapiNodeVersion,
+}
+
+fn make_hidden_key(
+    ctx: *mut qjs::JSContext,
+    description: &CStr,
+) -> Result<(qjs::JSValue, qjs::JSAtom), ()> {
+    let symbol = unsafe { qjs::JS_NewSymbol(ctx, description.as_ptr(), false) };
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(symbol) } == qjs::JS_TAG_EXCEPTION {
+        return Err(());
+    }
+    let atom = unsafe { qjs::JS_ValueToAtom(ctx, symbol) };
+    if atom == 0 {
+        unsafe { qjs::JS_FreeValue(ctx, symbol) };
+        return Err(());
+    }
+    Ok((symbol, atom))
+}
+
+// Node's node_api_get_module_file_name returns the file:// URL produced by
+// node::url::FromFilePath (src/node_api.cc); keep the same URL shape here.
+fn module_file_url(filename: &str) -> String {
+    if let Ok(url) = url::Url::from_file_path(filename) {
+        return url.into();
+    }
+    if filename.starts_with('/')
+        && let Ok(url) = url::Url::parse(&format!("file://{filename}"))
+    {
+        return url.into();
+    }
+    filename.to_owned()
 }
 
 impl NapiEnv {
-    pub(super) fn new(
-        ctx: *mut qjs::JSContext,
-        wrap_symbol: qjs::JSValue,
-        wrap_atom: qjs::JSAtom,
-    ) -> Self {
-        Self {
+    pub(super) fn new(ctx: *mut qjs::JSContext, filename: &str) -> Result<Self, ()> {
+        let (wrap_symbol, wrap_atom) = make_hidden_key(ctx, c"thinpack.napi.wrap")?;
+        let Ok((tag_symbol, tag_atom)) = make_hidden_key(ctx, c"thinpack.napi.type_tag") else {
+            unsafe {
+                qjs::JS_FreeValue(ctx, wrap_symbol);
+                qjs::JS_FreeAtom(ctx, wrap_atom);
+            }
+            return Err(());
+        };
+        let Ok((finalizers_symbol, finalizers_atom)) =
+            make_hidden_key(ctx, c"thinpack.napi.finalizers")
+        else {
+            unsafe {
+                qjs::JS_FreeValue(ctx, wrap_symbol);
+                qjs::JS_FreeAtom(ctx, wrap_atom);
+                qjs::JS_FreeValue(ctx, tag_symbol);
+                qjs::JS_FreeAtom(ctx, tag_atom);
+            }
+            return Err(());
+        };
+        let Ok(value_class) = super::external::register_value_class(ctx) else {
+            unsafe {
+                qjs::JS_FreeValue(ctx, wrap_symbol);
+                qjs::JS_FreeAtom(ctx, wrap_atom);
+                qjs::JS_FreeValue(ctx, tag_symbol);
+                qjs::JS_FreeAtom(ctx, tag_atom);
+                qjs::JS_FreeValue(ctx, finalizers_symbol);
+                qjs::JS_FreeAtom(ctx, finalizers_atom);
+            }
+            return Err(());
+        };
+        let filename = CString::new(module_file_url(filename)).map_err(|_| ())?;
+        Ok(Self {
             ctx,
             state: RefCell::new(EnvState::default()),
             wrap_symbol,
             wrap_atom,
+            tag_symbol,
+            tag_atom,
+            finalizers_symbol,
+            finalizers_atom,
+            value_class,
+            filename,
+            last_error: RefCell::new(NapiExtendedErrorInfo {
+                error_message: ptr::null(),
+                engine_reserved: ptr::null_mut(),
+                engine_error_code: 0,
+                error_code: NAPI_OK,
+            }),
+            node_version: NapiNodeVersion {
+                major: 26,
+                minor: 13,
+                patch: 1,
+                release: c"node".as_ptr(),
+            },
+        })
+    }
+
+    pub(super) fn record_status(&self, status: i32) {
+        let mut error = self.last_error.borrow_mut();
+        error.error_message = ptr::null();
+        error.engine_reserved = ptr::null_mut();
+        error.engine_error_code = 0;
+        error.error_code = status;
+    }
+
+    pub(super) fn prepare_last_error_info(&self) -> *const NapiExtendedErrorInfo {
+        {
+            let mut error = self.last_error.borrow_mut();
+            let max_code = i32::try_from(ERROR_MESSAGES.len()).unwrap_or(i32::MAX);
+            let code = if (0..max_code).contains(&error.error_code) {
+                error.error_code
+            } else {
+                NAPI_GENERIC_FAILURE
+            };
+            error.error_code = code;
+            if code == NAPI_OK {
+                error.error_message = ptr::null();
+                error.engine_reserved = ptr::null_mut();
+                error.engine_error_code = 0;
+            } else {
+                error.error_message = ERROR_MESSAGES[usize::try_from(code).unwrap_or(0)].as_ptr();
+            }
         }
+        let error = self.last_error.borrow();
+        ptr::from_ref(&*error)
+    }
+
+    pub(super) fn module_filename(&self) -> *const c_char {
+        self.filename.as_ptr()
+    }
+
+    pub(super) const fn node_version(&self) -> &NapiNodeVersion {
+        &self.node_version
+    }
+
+    pub(super) fn adjust_external_memory(&self, change: i64) -> i64 {
+        let mut state = self.state.borrow_mut();
+        state.external_memory = state.external_memory.saturating_add(change);
+        state.external_memory
+    }
+
+    pub(super) fn make_escaped_handle(&self, value: qjs::JSValue) -> *mut HandleSlot {
+        let duplicate = unsafe { qjs::JS_DupValue(self.ctx, value) };
+        let handle = Box::into_raw(Box::new(HandleSlot { value: duplicate }));
+        let mut state = self.state.borrow_mut();
+        let Some(mark) = state.scope_marks.last().copied() else {
+            state.handles.push(handle);
+            return handle;
+        };
+        let insert_at = mark.min(state.handles.len());
+        state.handles.insert(insert_at, handle);
+        if let Some(current) = state.scope_marks.last_mut() {
+            *current += 1;
+        }
+        handle
     }
 
     pub(super) const fn ptr(&self) -> *mut Self {
@@ -148,11 +418,11 @@ impl NapiEnv {
         state.scope_marks.push(mark);
     }
 
-    pub(super) fn pop_scope(&self) {
+    pub(super) fn pop_scope(&self) -> bool {
         let dropped = {
             let mut state = self.state.borrow_mut();
             let Some(mark) = state.scope_marks.pop() else {
-                return;
+                return false;
             };
             state.handles.split_off(mark)
         };
@@ -163,6 +433,7 @@ impl NapiEnv {
                 drop(Box::from_raw(handle));
             }
         }
+        true
     }
 
     pub(super) fn make_handle(&self, value: qjs::JSValue) -> *mut HandleSlot {
@@ -235,12 +506,59 @@ impl NapiEnv {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "environment teardown must order cleanup hooks, instance data, finalizers, references, and handles"
+    )]
     pub(super) fn destroy(&self) {
         let hooks = std::mem::take(&mut self.state.borrow_mut().cleanup_hooks);
         for (hook, arg) in hooks.into_iter().rev() {
             if let Some(hook) = hook {
                 unsafe { hook(arg) };
             }
+        }
+        let env_ptr = self.ptr();
+        let hook_handles: Vec<usize> = self
+            .state
+            .borrow()
+            .async_cleanup_hooks
+            .keys()
+            .copied()
+            .collect();
+        for key in hook_handles {
+            let Some((hook, arg)) = self
+                .state
+                .borrow()
+                .async_cleanup_hooks
+                .get(&key)
+                .map(|entry| (entry.hook, entry.arg))
+            else {
+                continue;
+            };
+            if let Some(hook) = hook {
+                // Keep the entry registered while the hook runs so it can
+                // call `napi_remove_async_cleanup_hook` on its own handle.
+                let handle = key as *mut c_void;
+                unsafe { hook(handle, arg) };
+            }
+        }
+        let remaining: Vec<Box<AsyncCleanupHookEntry>> = self
+            .state
+            .borrow_mut()
+            .async_cleanup_hooks
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for mut entry in remaining {
+            // Keep handles valid for addons that call
+            // `napi_remove_async_cleanup_hook` after teardown has begun.
+            entry.env = ptr::null_mut();
+            let _ = Box::into_raw(entry);
+        }
+        if let Some(instance_data) = self.state.borrow_mut().instance_data.take()
+            && let Some(finalize) = instance_data.finalize
+        {
+            unsafe { finalize(env_ptr, instance_data.data, instance_data.hint) };
         }
         let wraps = self
             .state
@@ -249,10 +567,15 @@ impl NapiEnv {
             .drain()
             .map(|(_, wrap)| wrap)
             .collect::<Vec<_>>();
-        let env_ptr = self.ptr();
         for wrap in wraps {
             if let Some(finalize) = wrap.finalize {
                 unsafe { finalize(env_ptr, wrap.native, wrap.hint) };
+            }
+        }
+        let finalizers = std::mem::take(&mut self.state.borrow_mut().finalizers);
+        for finalizer in finalizers {
+            if let Some(finalizer) = finalizer.upgrade() {
+                finalizer.borrow_mut().finalize();
             }
         }
         let references = self
@@ -279,6 +602,9 @@ impl NapiEnv {
             }
         }
         self.state.borrow_mut().async_works.clear();
+        self.state.borrow_mut().async_contexts.clear();
+        self.state.borrow_mut().callback_scopes = 0;
+        self.state.borrow_mut().escaped_scopes.clear();
         let threadsafe_functions =
             std::mem::take(&mut self.state.borrow_mut().threadsafe_functions);
         for (_, tsfn) in threadsafe_functions {
@@ -306,6 +632,10 @@ impl NapiEnv {
         unsafe {
             qjs::JS_FreeValue(self.ctx, self.wrap_symbol);
             qjs::JS_FreeAtom(self.ctx, self.wrap_atom);
+            qjs::JS_FreeValue(self.ctx, self.tag_symbol);
+            qjs::JS_FreeAtom(self.ctx, self.tag_atom);
+            qjs::JS_FreeValue(self.ctx, self.finalizers_symbol);
+            qjs::JS_FreeAtom(self.ctx, self.finalizers_atom);
         }
         let function_ids = std::mem::take(&mut self.state.borrow_mut().function_ids);
         release_env_functions(self.ctx, function_ids);
@@ -410,8 +740,14 @@ pub(super) fn napi_call(env: *mut NapiEnv, body: impl FnOnce(&NapiEnv) -> Result
         return NAPI_INVALID_ARG;
     };
     match body(env) {
-        Ok(()) => NAPI_OK,
-        Err(status) => status,
+        Ok(()) => {
+            env.record_status(NAPI_OK);
+            NAPI_OK
+        }
+        Err(status) => {
+            env.record_status(status);
+            status
+        }
     }
 }
 
@@ -502,7 +838,143 @@ pub(crate) extern "C" fn napi_close_handle_scope(
         if scope.env != env.ptr() {
             return Err(NAPI_INVALID_ARG);
         }
-        env.pop_scope();
+        if env.pop_scope() {
+            Ok(())
+        } else {
+            Err(NAPI_HANDLE_SCOPE_MISMATCH)
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn node_api_get_module_file_name(
+    env: *mut NapiEnv,
+    result: *mut *const c_char,
+) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        write_out(result, env.module_filename())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_node_version(
+    env: *mut NapiEnv,
+    result: *mut *const NapiNodeVersion,
+) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        write_out(result, ptr::from_ref(env.node_version()))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_adjust_external_memory(
+    env: *mut NapiEnv,
+    change_in_bytes: i64,
+    result: *mut i64,
+) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        write_out(result, env.adjust_external_memory(change_in_bytes))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_set_instance_data(
+    env: *mut NapiEnv,
+    data: *mut c_void,
+    finalize_cb: NapiFinalize,
+    finalize_hint: *mut c_void,
+) -> i32 {
+    napi_call(env, |env| {
+        env.state.borrow_mut().instance_data = Some(InstanceData {
+            data,
+            finalize: finalize_cb,
+            hint: finalize_hint,
+        });
         Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_instance_data(
+    env: *mut NapiEnv,
+    result: *mut *mut c_void,
+) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        let data = env
+            .state
+            .borrow()
+            .instance_data
+            .as_ref()
+            .map_or(ptr::null_mut(), |instance| instance.data);
+        write_out(result, data)
+    })
+}
+
+pub(crate) struct NapiEscapableHandleScope {
+    env: *mut NapiEnv,
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_open_escapable_handle_scope(
+    env: *mut NapiEnv,
+    result: *mut *mut NapiEscapableHandleScope,
+) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        env.push_scope();
+        let scope = Box::into_raw(Box::new(NapiEscapableHandleScope { env: env.ptr() }));
+        write_out(result, scope)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_close_escapable_handle_scope(
+    env: *mut NapiEnv,
+    scope: *mut NapiEscapableHandleScope,
+) -> i32 {
+    napi_call(env, |env| {
+        if scope.is_null() {
+            return Err(NAPI_INVALID_ARG);
+        }
+        let key = scope as usize;
+        let scope = unsafe { Box::from_raw(scope) };
+        if scope.env != env.ptr() {
+            return Err(NAPI_INVALID_ARG);
+        }
+        env.state.borrow_mut().escaped_scopes.remove(&key);
+        if env.pop_scope() {
+            Ok(())
+        } else {
+            Err(NAPI_HANDLE_SCOPE_MISMATCH)
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_escape_handle(
+    env: *mut NapiEnv,
+    scope: *mut NapiEscapableHandleScope,
+    escapee: *mut HandleSlot,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        if scope.is_null() {
+            return Err(NAPI_INVALID_ARG);
+        }
+        let scope = unsafe { &*scope };
+        if scope.env != env.ptr() {
+            return Err(NAPI_INVALID_ARG);
+        }
+        let key = ptr::from_ref(scope) as usize;
+        if !env.state.borrow_mut().escaped_scopes.insert(key) {
+            return Err(NAPI_ESCAPE_CALLED_TWICE);
+        }
+        let raw = NapiEnv::value(escapee)?;
+        require_out(result)?;
+        write_out(result, env.make_escaped_handle(raw))
     })
 }

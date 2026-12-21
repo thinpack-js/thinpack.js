@@ -10,6 +10,7 @@ import sys
 import tomllib
 
 from manifest import finish
+from symbols import check_napi_exports, napi_symbols
 from wamr import build as build_wamr
 
 TARGET = os.environ["THINPACK_KIT_TARGET"]
@@ -39,7 +40,7 @@ FLAGS = [
     "--lto-O2", "-mllvm", "-enable-merge-functions",
     # Node-API native addons resolve these entry points from the host executable
     # when dlopen loads the .node shared library.
-    "--export-dynamic-symbol=napi_*",
+    *[f"--export-dynamic-symbol={symbol}" for symbol in napi_symbols()],
 ]
 
 
@@ -325,6 +326,7 @@ def build_gnu(args, stage, kit, seed, modules):
     (kit / "link.args").write_text("\n".join(link_args) + "\n")
     build_wamr(kit, TARGET)
 
+    check_napi_exports(os.environ["THINPACK_KIT_XTASK"], probe)
     finish(kit, modules, probe, "glibc-2.36", "lld", syslibs)
     shutil.copy2(probe, output)
 

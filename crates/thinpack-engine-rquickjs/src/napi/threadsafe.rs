@@ -130,6 +130,7 @@ pub(crate) extern "C" fn napi_call_threadsafe_function(
     let (call_js, context, has_callback, callback) = {
         let state = env.state.borrow();
         let Some(tsfn) = state.threadsafe_functions.get(&(func as usize)) else {
+            env.record_status(NAPI_INVALID_ARG);
             return NAPI_INVALID_ARG;
         };
         (tsfn.call_js, tsfn.context, tsfn.has_callback, tsfn.callback)
@@ -157,6 +158,7 @@ pub(crate) extern "C" fn napi_call_threadsafe_function(
         }
     }
     env.pop_scope();
+    env.record_status(NAPI_OK);
     NAPI_OK
 }
 
@@ -215,4 +217,97 @@ pub(crate) extern "C" fn napi_release_threadsafe_function(func: *mut c_void, mod
         tsfn.destroy(env);
     }
     NAPI_OK
+}
+
+fn tsfn_env_and_state(func: *mut c_void) -> Option<(&'static NapiEnv, *mut NapiEnv)> {
+    if func.is_null() {
+        return None;
+    }
+    // SAFETY: the addon must keep a live threadsafe-function pointer until it
+    // releases it; this reads only the immutable env back-pointer.
+    let env_ptr = unsafe { (*func.cast::<ThreadsafeFunction>()).env };
+    let env_ptr = tsfn_env(env_ptr)?;
+    let env = env_from_pointer(env_ptr)?;
+    Some((env, env_ptr))
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_threadsafe_function_context(
+    func: *mut c_void,
+    result: *mut *mut c_void,
+) -> i32 {
+    let Some((env, _)) = tsfn_env_and_state(func) else {
+        return NAPI_INVALID_ARG;
+    };
+    let status = (|| {
+        if result.is_null() {
+            return Err(NAPI_INVALID_ARG);
+        }
+        let state = env.state.borrow();
+        let Some(tsfn) = state.threadsafe_functions.get(&(func as usize)) else {
+            return Err(NAPI_INVALID_ARG);
+        };
+        unsafe {
+            *result = tsfn.context;
+        }
+        Ok(())
+    })();
+    match status {
+        Ok(()) => {
+            env.record_status(NAPI_OK);
+            NAPI_OK
+        }
+        Err(code) => {
+            env.record_status(code);
+            code
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_acquire_threadsafe_function(func: *mut c_void) -> i32 {
+    let Some((env, _)) = tsfn_env_and_state(func) else {
+        return NAPI_INVALID_ARG;
+    };
+    let status = {
+        let mut state = env.state.borrow_mut();
+        if let Some(tsfn) = state.threadsafe_functions.get_mut(&(func as usize)) {
+            tsfn.thread_count = tsfn.thread_count.saturating_add(1);
+            Ok(())
+        } else {
+            Err(NAPI_INVALID_ARG)
+        }
+    };
+    match status {
+        Ok(()) => {
+            env.record_status(NAPI_OK);
+            NAPI_OK
+        }
+        Err(code) => {
+            env.record_status(code);
+            code
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_ref_threadsafe_function(
+    env_ptr: *mut NapiEnv,
+    func: *mut c_void,
+) -> i32 {
+    napi_call(env_ptr, |env| {
+        if func.is_null() {
+            return Err(NAPI_INVALID_ARG);
+        }
+        if env
+            .state
+            .borrow()
+            .threadsafe_functions
+            .contains_key(&(func as usize))
+        {
+            Ok(())
+        } else {
+            Err(NAPI_INVALID_ARG)
+        }
+    })
 }

@@ -145,26 +145,51 @@ implementations that account for them.
 
 ## Native addons
 
-- Linux Node-API addons (`.node`) are loaded from a host path or from the packed
-  payload. Packing carries a `.node` file as data; at run time the loader extracts its
-  bytes to a private temporary file, opens it with `dlopen`, and calls
-  `napi_register_module_v1` while the runtime's exported `napi_*` entry points bridge
-  calls onto QuickJS (`crates/thinpack-resolve/src/lib.rs`,
-  `crates/thinpack-engine-rquickjs/src/napi.rs`). The bridge covers the entry points
-  used by `unrs-resolver` 1.13.0 and common scalar, property, class, class-wrap,
-  callback, reference, promise, async-work, error and environment-cleanup APIs. A small
-  addon tested from a host file and as a packed payload matches Node, including its
-  cleanup hook and async promise result; the real `unrs-resolver` binding's sync and
+- Node-API addons (`.node`) are loaded from a host path or from the packed payload.
+  Packing carries a `.node` file as data; at run time the loader extracts its bytes to a
+  private temporary file, opens it with `dlopen`, and calls `napi_register_module_v1`
+  while the runtime's exported `napi_*` and `node_api_*` entry points bridge calls onto
+  QuickJS (`crates/thinpack-resolve/src/lib.rs`,
+  `crates/thinpack-engine-rquickjs/src/napi`). The bridge covers the entry points
+  used by `unrs-resolver` 1.13.0 and the common Node-API families: scalar, property,
+  class, class-wrap, callback, reference, promise, async-work, error and
+  environment-cleanup APIs; last-error info; buffers, typed arrays, `ArrayBuffer`,
+  data views and external array buffers; external values, type tags and object
+  finalizers (`napi_add_finalizer`); threadsafe functions; escapable handle scopes;
+  dates, BigInt, symbols, UTF-16 strings and property-name enumeration; instance data,
+  external-memory accounting, async contexts, callback scopes, `napi_make_callback`,
+  async cleanup hooks and the `node_api_*` additions (module file name URL, syntax
+  errors, `Symbol.for`, property keys, external strings, buffer from ArrayBuffer). A
+  small addon tested from a host file and as a packed payload matches Node, including
+  its cleanup hook and async promise result; the real `unrs-resolver` binding's sync and
   async resolution match Node in an unpacked runtime.
-- Legacy V8/NAN addons, automatic native-library discovery, and Node-API families not
-  exported by the bridge (`napi_get_last_error_info`, buffers/typed arrays, external
-  values, threadsafe functions and module-filename lookup among them) are not supported:
-  a missing imported symbol fails the shared-library load. Only the Linux ELF link kit
-  currently exports the `napi_*` dynamic symbols; macOS and Windows loading is
-  unverified. In a packed executable Jest still uses the loader's pure-JavaScript
-  `unrs-resolver` fallback: the real binding resolves paths against the host file system
-  and cannot see the virtual `/app` tree, whereas an unpacked runtime loads the real
-  `.node` binding (`crates/thinpack-loader/src/module.js`).
+- A small Node-API addon probe plus real `better-sqlite3` 13.2.0 (including BigInt,
+  `Uint8Array`, type tags and finalizers) loads and matches Node in the Linux runtime;
+  the `@swc/core` 1.16.32 carrier also loads and exposes its native exports there.
+- Still unsupported: legacy V8/NAN addons, automatic native-library discovery,
+  `napi_get_uv_event_loop` (there is no libuv loop to return), the deprecated
+  `napi_module_register` registration path (only symbol-based
+  `napi_register_module_v1` registration is supported), and experimental N-API
+  entry points such as `node_api_post_finalizer`, shared ArrayBuffer helpers,
+  `node_api_create_object_with_properties` and `node_api_set_prototype`. A missing
+  imported symbol fails the shared-library load loudly instead of returning a stub.
+- Every QuickJS link kind exports the canonical symbol list in
+  `crates/thinpack-engine-rquickjs/napi-symbols.txt`: Linux ELF link kits pass
+  `--export-dynamic-symbol` per symbol, macOS link kits pass `-exported_symbol`, and
+  Windows GNU PE kits pass COFF `/export` options captured from `thinpack-rt/build.rs`.
+  Non-link-kit runtime builds receive the same flags from `build.rs`, and the link-kit
+  builders plus `xtask napi-exports` validate that all listed symbols are present. Static
+  musl executables cannot `dlopen` shared libraries, so Node-API addons are unsupported
+  on that distribution. Linux runtime loading is exercised locally; macOS and Windows
+  link-kit export configuration is build-validated, while native addon execution on
+  those platforms still requires platform verification. Node-API async contexts and
+  callback scopes are tracked for API validation but are not wired to `async_hooks`, and
+  `napi_fatal_exception` surfaces as a pending exception on the next callback instead of
+  Node's fatal-exception teardown.
+- In a packed executable Jest still uses the loader's pure-JavaScript `unrs-resolver`
+  fallback: the real binding resolves paths against the host file system and cannot see
+  the virtual `/app` tree, whereas an unpacked runtime loads the real `.node` binding
+  (`crates/thinpack-loader/src/module.js`).
 
 ## Module resolution
 

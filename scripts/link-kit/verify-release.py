@@ -13,6 +13,8 @@ import tarfile
 import tempfile
 import tomllib
 
+from symbols import napi_symbols
+
 
 ROOT = Path(__file__).resolve().parents[2]
 APP = """
@@ -64,6 +66,20 @@ def platform_checks(runtimes, target):
         if (int(section[2]) + int(section[1], 16) > int(signature[1]) or
                 int(signature[1]) + int(signature[2]) != runtimes[-1].stat().st_size):
             raise ValueError("Mach-O payload is outside the signed image")
+
+
+def check_linked_napi_exports(path, target):
+    if target.endswith("-musl"):
+        return
+    if target.endswith("-darwin"):
+        output = sp.check_output(["/usr/bin/nm", "-gU", str(path)], text=True)
+        names = {line.split()[-1].removeprefix("_") for line in output.splitlines() if line.strip()}
+    else:
+        output = sp.check_output(["nm", "-D", "--defined-only", str(path)], text=True)
+        names = {line.split()[-1] for line in output.splitlines() if len(line.split()) >= 3}
+    missing = set(napi_symbols()) - names
+    if missing:
+        raise ValueError(f"{path}: missing Node-API exports {sorted(missing)}")
 
 
 def runtime_capabilities(runtime, env):
@@ -171,6 +187,7 @@ def detached(distribution, workspace, target, backend):
         raise ValueError("thinpack run did not execute the source")
     run_runtime = verify_cached_runtime(run_cache, backend, version, run_expected,
                                         run_env, "run")
+    check_linked_napi_exports(run_runtime, target)
     runtime_files.append(run_runtime)
 
     pack_env, pack_cache = fresh_env("pack")
@@ -190,6 +207,7 @@ def detached(distribution, workspace, target, backend):
     else:
         packed_runtime = verify_cached_runtime(pack_cache, backend, version, app_expected,
                                                pack_env, "pack")
+        check_linked_napi_exports(packed_runtime, target)
         runtime_files.append(packed_runtime)
 
     marker = workspace / "app executed.marker"
@@ -213,6 +231,7 @@ def detached(distribution, workspace, target, backend):
         raise ValueError("cold warm-cache did not create QuickJS bytecode cache files")
     warm_runtime = verify_cached_runtime(warm_cache, backend, version, app_expected,
                                          warm_env, "warm-cache")
+    check_linked_napi_exports(warm_runtime, target)
     runtime_files.append(warm_runtime)
 
     rejected = workspace / "rejected"

@@ -12,6 +12,7 @@ import sys
 import tomllib
 
 from manifest import file_hash
+from symbols import napi_symbols
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +54,14 @@ def check_pe(readobj, path, system, kit_dlls=()):
     print(f"{path.name}: {path.stat().st_size} B, SHA-256 {file_hash(path)}, imports {sorted(imports)}",
           flush=True)
     return imports
+
+
+def check_napi_exports(readobj, path):
+    output = run(readobj, "--coff-exports", path)
+    names = set(re.findall(r"^\s*Name: (\S+)\s*$", output, re.M))
+    missing = set(napi_symbols()) - names
+    if missing:
+        raise ValueError(f"{path}: missing Node-API exports {sorted(missing)}")
 
 
 def capabilities(exe, env, cwd):
@@ -145,6 +154,7 @@ def accept_windows_examples(cli, mode, env, readobj, system, empty):
             required, {"inspector"},
         )
         imports = check_pe(readobj, runtime, system)
+        check_napi_exports(readobj, runtime)
         artifact = standalone(artifact)
         output = run(artifact, env=env, cwd=empty)
         if not all(text in output for text in expected_output):
@@ -249,6 +259,7 @@ def accept(distribution, work, readobj, seed_size=None):
     if not set(manifest["modules"]) >= capabilities(hello_runtime, env, hello):
         raise ValueError("selected hello runtime exceeds the kit capability manifest")
     hello_imports = check_pe(readobj, hello_runtime, system)
+    check_napi_exports(readobj, hello_runtime)
     hello_exe = standalone(hello_exe)
     greeting, microtask = run(hello_exe, env=env, cwd=empty).splitlines()
     if "answer: 42" not in greeting or microtask != "microtask completed":
@@ -286,6 +297,7 @@ def accept(distribution, work, readobj, seed_size=None):
     if not capabilities(app_runtime, env, app) <= set(manifest["modules"]):
         raise ValueError("selected app runtime exceeds the kit capability manifest")
     app_imports = check_pe(readobj, app_runtime, system)
+    check_napi_exports(readobj, app_runtime)
     (app / "message.txt").unlink()
     (app / "asset.bin").unlink()
     app_exe = standalone(app_exe)
@@ -303,6 +315,7 @@ def accept(distribution, work, readobj, seed_size=None):
         raise ValueError("cold QuickJS warm-cache did not create bytecode cache files")
     warm_runtime = cached_runtime(app / "warm cache", capabilities(app_runtime, env, app),
                                   version, warm_env, empty, "warm-cache")
+    check_napi_exports(readobj, warm_runtime)
     warm_imports = check_pe(readobj, warm_runtime, system)
     if warm_imports != app_imports:
         raise ValueError("warm-cache linked different PE imports from pack")

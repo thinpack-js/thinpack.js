@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 
 from manifest import finish
+from symbols import check_napi_exports, napi_symbols
 from wamr import build as build_wamr
 
 
@@ -183,11 +184,14 @@ def darwin_kit(lld, argv, stage, kit, selection, target, xtask):
     ))
     portable.extend(darwin_interfaces(interfaces, target, kit))
 
+    for symbol in napi_symbols():
+        portable.extend(["-exported_symbol", f"_{symbol}"])
     detached = stage / "detached"
     run(kit / "bin/rust-lld", "-flavor", "darwin", selection, *portable,
         "-adhoc_codesign", "-o", detached, cwd=kit,
         env={"DYLD_LIBRARY_PATH": str(kit / "lib")})
     run("/usr/bin/codesign", "--verify", "--strict", detached)
+    check_napi_exports(xtask, detached)
     return [*portable, "-S", "-x"], detached, output, [library[0] for library in interfaces[0]]
 
 

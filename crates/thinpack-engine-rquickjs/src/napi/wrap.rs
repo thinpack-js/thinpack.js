@@ -61,6 +61,23 @@ fn unwrap_object(
     Ok(())
 }
 
+pub(super) fn create_reference_slot(
+    env: &NapiEnv,
+    value: qjs::JSValue,
+    refcount: u32,
+) -> *mut RefSlot {
+    let mut reference = Box::new(RefSlot {
+        value: unsafe { qjs::JS_DupValue(env.ctx, value) },
+        refcount,
+    });
+    let pointer = (&raw mut *reference).cast::<RefSlot>();
+    env.state
+        .borrow_mut()
+        .references
+        .insert(pointer as usize, reference);
+    pointer
+}
+
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn napi_create_reference(
     env: *mut NapiEnv,
@@ -71,15 +88,7 @@ pub(crate) extern "C" fn napi_create_reference(
     napi_call(env, |env| {
         require_out(result)?;
         let raw = NapiEnv::value(value)?;
-        let mut reference = Box::new(RefSlot {
-            value: unsafe { qjs::JS_DupValue(env.ctx, raw) },
-            refcount: initial_refcount,
-        });
-        let pointer = (&raw mut *reference).cast::<RefSlot>();
-        env.state
-            .borrow_mut()
-            .references
-            .insert(pointer as usize, reference);
+        let pointer = create_reference_slot(env, raw, initial_refcount);
         write_out(result, pointer)
     })
 }

@@ -314,6 +314,9 @@ fn verify(config: &Config, stage: &Path) -> Result<()> {
     if cache.join("link-kits").is_dir() != caches_runtime_on_pack {
         bail!("the staged CLI did not follow the expected runtime cache policy");
     }
+    if !config.target.contains("-musl") {
+        crate::kit::validate_napi_exports(&artifact)?;
+    }
     let stdout = build::run_output(
         &mut Command::new(&artifact),
         &artifact.display().to_string(),

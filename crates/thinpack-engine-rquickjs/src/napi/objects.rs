@@ -499,3 +499,204 @@ pub(crate) extern "C" fn napi_define_properties(
         Ok(())
     })
 }
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_object_freeze(env: *mut NapiEnv, object: *mut HandleSlot) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let rc = unsafe { qjs::JS_FreezeObject(env.ctx, object) };
+        env.check_rc(rc)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_object_seal(env: *mut NapiEnv, object: *mut HandleSlot) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let rc = unsafe { qjs::JS_SealObject(env.ctx, object) };
+        env.check_rc(rc)
+    })
+}
+
+const NAPI_KEY_INCLUDE_PROTOTYPES: c_int = 0;
+const NAPI_KEY_OWN_ONLY: c_int = 1;
+const NAPI_KEY_WRITABLE: u32 = 1;
+const NAPI_KEY_ENUMERABLE: u32 = 1 << 1;
+const NAPI_KEY_CONFIGURABLE: u32 = 1 << 2;
+const NAPI_KEY_SKIP_STRINGS: u32 = 1 << 3;
+const NAPI_KEY_SKIP_SYMBOLS: u32 = 1 << 4;
+const NAPI_KEY_KEEP_NUMBERS: c_int = 0;
+const NAPI_KEY_NUMBERS_TO_STRINGS: c_int = 1;
+
+fn canonical_number_key(text: &str) -> Option<u32> {
+    if text == "0" {
+        return Some(0);
+    }
+    if text.is_empty() || text.starts_with('0') || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value = text.parse::<u32>().ok()?;
+    (value != u32::MAX).then_some(value)
+}
+
+fn keep_number_key(env: &NapiEnv, raw: qjs::JSValue) -> Result<Option<qjs::JSValue>, i32> {
+    let mut length = 0_u64;
+    let pointer = unsafe { qjs::JS_ToCStringLen2(env.ctx, &raw mut length, raw, false) };
+    if pointer.is_null() {
+        return Err(env.capture_exception());
+    }
+    let bytes = unsafe {
+        std::slice::from_raw_parts(pointer.cast::<u8>(), usize::try_from(length).unwrap_or(0))
+    };
+    let number = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(canonical_number_key);
+    unsafe {
+        qjs::JS_FreeCString(env.ctx, pointer);
+    }
+    Ok(number.map(|value| {
+        i32::try_from(value).map_or_else(
+            |_| qjs::JS_NewFloat64(f64::from(value)),
+            |value| qjs::JS_MKVAL(qjs::JS_TAG_INT, value),
+        )
+    }))
+}
+
+// Applies Node's napi_get_all_property_names filters (js_native_api_v8.cc)
+// to each own property returned by QuickJS.
+fn property_name_value(
+    env: &NapiEnv,
+    object: qjs::JSValue,
+    atom: qjs::JSAtom,
+    key_filter: u32,
+    key_conversion: c_int,
+) -> Result<Option<qjs::JSValue>, i32> {
+    let key = OwnedValue::new(
+        env,
+        env.check_owned(unsafe { qjs::JS_AtomToValue(env.ctx, atom) })?,
+    );
+    let is_symbol = unsafe { qjs::JS_VALUE_GET_NORM_TAG(key.raw()) } == qjs::JS_TAG_SYMBOL;
+    if (is_symbol && key_filter & NAPI_KEY_SKIP_SYMBOLS != 0)
+        || (!is_symbol && key_filter & NAPI_KEY_SKIP_STRINGS != 0)
+    {
+        return Ok(None);
+    }
+    let mut descriptor = qjs::JSPropertyDescriptor {
+        flags: 0,
+        value: qjs::JS_UNDEFINED,
+        getter: qjs::JS_UNDEFINED,
+        setter: qjs::JS_UNDEFINED,
+    };
+    let has = unsafe { qjs::JS_GetOwnProperty(env.ctx, &raw mut descriptor, object, atom) };
+    env.check_rc(has)?;
+    let descriptor_flags = descriptor.flags;
+    unsafe {
+        qjs::JS_FreeValue(env.ctx, descriptor.value);
+        qjs::JS_FreeValue(env.ctx, descriptor.getter);
+        qjs::JS_FreeValue(env.ctx, descriptor.setter);
+    }
+    if has == 0 {
+        return Ok(None);
+    }
+    if key_filter & NAPI_KEY_ENUMERABLE != 0 && descriptor_flags & PROP_ENUMERABLE == 0 {
+        return Ok(None);
+    }
+    if key_filter & NAPI_KEY_WRITABLE != 0 && descriptor_flags & PROP_WRITABLE == 0 {
+        return Ok(None);
+    }
+    if key_filter & NAPI_KEY_CONFIGURABLE != 0 && descriptor_flags & PROP_CONFIGURABLE == 0 {
+        return Ok(None);
+    }
+    let output = if !is_symbol && key_conversion == NAPI_KEY_KEEP_NUMBERS {
+        keep_number_key(env, key.raw())?
+            .unwrap_or_else(|| unsafe { qjs::JS_DupValue(env.ctx, key.raw()) })
+    } else {
+        unsafe { qjs::JS_DupValue(env.ctx, key.raw()) }
+    };
+    Ok(Some(output))
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_get_all_property_names(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    key_mode: c_int,
+    key_filter: u32,
+    key_conversion: c_int,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let root = require_object(object)?;
+        require_out(result)?;
+        if key_mode != NAPI_KEY_INCLUDE_PROTOTYPES && key_mode != NAPI_KEY_OWN_ONLY {
+            return Err(NAPI_INVALID_ARG);
+        }
+        if key_conversion != NAPI_KEY_KEEP_NUMBERS && key_conversion != NAPI_KEY_NUMBERS_TO_STRINGS
+        {
+            return Err(NAPI_INVALID_ARG);
+        }
+        let array = OwnedValue::new(env, env.check_owned(unsafe { qjs::JS_NewArray(env.ctx) })?);
+        let mut current = OwnedValue::new(env, unsafe { qjs::JS_DupValue(env.ctx, root) });
+        let mut visited = FxHashSet::default();
+        let mut seen_atoms = FxHashSet::default();
+        let mut index = 0_u32;
+        loop {
+            let pointer = unsafe { qjs::JS_VALUE_GET_PTR(current.raw()) } as usize;
+            if !visited.insert(pointer) {
+                break;
+            }
+            let mut table: *mut qjs::JSPropertyEnum = ptr::null_mut();
+            let mut length = 0_u32;
+            let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK | qjs::JS_GPN_SET_ENUM)
+                .cast_signed();
+            let rc = unsafe {
+                qjs::JS_GetOwnPropertyNames(
+                    env.ctx,
+                    &raw mut table,
+                    &raw mut length,
+                    current.raw(),
+                    flags,
+                )
+            };
+            env.check_rc(rc)?;
+            let property_enum = PropertyEnumGuard {
+                ctx: env.ctx,
+                table,
+                length,
+                _marker: std::marker::PhantomData,
+            };
+            for position in 0..property_enum.length as usize {
+                let entry = unsafe { &*property_enum.table.add(position) };
+                let atom = entry.atom;
+                if atom == env.wrap_atom || atom == env.tag_atom || atom == env.finalizers_atom {
+                    continue;
+                }
+                if !seen_atoms.insert(atom) {
+                    continue;
+                }
+                let Some(output) =
+                    property_name_value(env, current.raw(), atom, key_filter, key_conversion)?
+                else {
+                    continue;
+                };
+                let rc = unsafe { qjs::JS_SetPropertyUint32(env.ctx, array.raw(), index, output) };
+                env.check_rc(rc)?;
+                index = index.checked_add(1).ok_or(NAPI_GENERIC_FAILURE)?;
+            }
+            drop(property_enum);
+            if key_mode == NAPI_KEY_OWN_ONLY {
+                break;
+            }
+            let prototype =
+                env.check_owned(unsafe { qjs::JS_GetPrototype(env.ctx, current.raw()) })?;
+            if unsafe { qjs::JS_VALUE_GET_TAG(prototype) } != qjs::JS_TAG_OBJECT {
+                unsafe {
+                    qjs::JS_FreeValue(env.ctx, prototype);
+                }
+                break;
+            }
+            current = OwnedValue::new(env, prototype);
+        }
+        env.result_handle(result, array.into_raw())
+    })
+}

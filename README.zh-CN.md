@@ -64,7 +64,7 @@ Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动�
 | `tsc` 墙钟耗时 | 3.34 s | 0.43 s | 0.44 s | 未测量 |
 | Node.js 兼容性 | 覆盖广泛但仍有差距；已记录 | 较高；部分 API 有差异 | 完整 Node.js 运行时 | 完整 Node.js（标准模式或 SEA 模式） |
 | ESM、`import.meta`、TypeScript | 保留逐文件边界；仅 strip-only `.ts`/`.mts`/`.cts` | 打包合并；部分 CLI 需调整入口 | 本次测量的 CJS blob 方案受限 | ESM 会转译并 polyfill `import.meta`；SEA 模式支持现代 ESM |
-| 原生扩展 | Linux N-API 桥接；不支持旧版 V8/NAN | 部分 N-API | 支持 Node.js 运行时扩展 | 支持 |
+| 原生扩展 | Node-API 桥接（Linux 已验证）；不支持旧版 V8/NAN | 部分 N-API | 支持 Node.js 运行时扩展 | 支持 |
 | 交叉编译 | 不支持；需在各目标平台打包（CI 矩阵） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
 
 适合 Thinpack 的场景：分发的纯 JS/TS 命令行工具、linter、格式化器和代码生成器，体积
@@ -82,7 +82,7 @@ Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动�
 
 使用 Linux x64 GNU QuickJS 发布包中的链接套件，单行 hello 示例打包后为 **2.22 MiB**（2,326,625 字节），包含运行时。固定版本、纯 JavaScript 实现的 TypeScript 5.9.3 命令行工具（`tsc`）打包后为 **4.62 MiB**；依赖外部平台二进制（例如 `typescript@7.x` 的原生包装器）的 npm 命令行工具无法作为自包含 JavaScript 可执行文件打包。在 15 项工作负载测试中，Thinpack 的中位峰值内存比 Node.js 低约 6 倍，启动速度比 Node.js 26 快 2.7 倍；但计算密集型工作负载更慢（`tsc` 耗时 3.34 秒，Node.js 为 0.44 秒；进程内工作几何平均慢 1.35 倍）。[基准测试与测量方法（英文）](docs/benchmarks.md)
 
-Thinpack 支持许多 Node.js API，但不能完全替代 Node.js。它支持从宿主机路径或打包载荷加载 Linux Node-API（N-API）原生扩展；不支持旧版 V8/NAN 扩展，也不会自动发现原生库。额外资源文件、目录或运行时才确定路径的本地导入，可以用 `--include <path>` 加入包内，路径相对于项目根目录（例如 `--include node_modules/some-package`）。在工作区项目中，项目根目录是工作区根目录，因此提升到根目录的依赖也会被打包；也可以用 `--root <path>` 显式指定。打包已安装软件包的命令行入口时，可以直接传入其 bin 脚本：`thinpack pack node_modules/<pkg>/bin/<cli> -o <out>`。选择包的配置文件（例如 Babel 的 `.babelrc`）也需要一并加入包内；包内副本位于 `/app` 下，而不是当前目录。参见 [Babel 示例（英文）](docs/reference.md#commands)。分发前，请在每个目标平台上验证常用命令。
+Thinpack 支持许多 Node.js API，但不能完全替代 Node.js。它支持从宿主机路径或打包载荷加载 Node-API（N-API）原生扩展（Linux 运行时加载已验证，macOS/Windows 链接套件会导出桥接符号）；不支持旧版 V8/NAN 扩展，也不会自动发现原生库。额外资源文件、目录或运行时才确定路径的本地导入，可以用 `--include <path>` 加入包内，路径相对于项目根目录（例如 `--include node_modules/some-package`）。在工作区项目中，项目根目录是工作区根目录，因此提升到根目录的依赖也会被打包；也可以用 `--root <path>` 显式指定。打包已安装软件包的命令行入口时，可以直接传入其 bin 脚本：`thinpack pack node_modules/<pkg>/bin/<cli> -o <out>`。选择包的配置文件（例如 Babel 的 `.babelrc`）也需要一并加入包内；包内副本位于 `/app` 下，而不是当前目录。参见 [Babel 示例（英文）](docs/reference.md#commands)。分发前，请在每个目标平台上验证常用命令。
 
 - [官网、交互式基准对比与架构说明](https://thinpack.dev/zh)
 - [用 GitHub Actions 发布你的应用（英文）](docs/github-actions.md)

@@ -28,6 +28,7 @@ mod async_work;
 mod buffers;
 mod env;
 mod errors;
+mod external;
 mod functions;
 mod objects;
 mod threadsafe;
@@ -139,7 +140,7 @@ impl NativeAddonState {
                 return Err(failed(format!("not a Node-API addon: {error}")));
             }
         };
-        let env_ptr = Self::prepare_env(state, ctx, library, temp_path)?;
+        let env_ptr = Self::prepare_env(state, ctx, library, temp_path, filename)?;
         // `RefCell<NativeAddonState>` is NOT borrowed during addon registration so
         // an addon's `napi_register_module_v1` may re-entrantly load another addon.
         Self::invoke_register(ctx, env_ptr, register)
@@ -150,9 +151,10 @@ impl NativeAddonState {
         ctx: &Ctx<'_>,
         library: Library,
         temp_path: Option<PathBuf>,
+        filename: &str,
     ) -> rquickjs::Result<*mut NapiEnv> {
         let mut guard = state.borrow_mut();
-        let env_ptr = match guard.create_env(ctx) {
+        let env_ptr = match guard.create_env(ctx, filename) {
             Ok(env_ptr) => env_ptr,
             Err(error) => {
                 drop(guard);
@@ -184,7 +186,7 @@ impl NativeAddonState {
         let exports_value = unsafe { qjs::JS_NewObject(ctx_ptr) };
         if unsafe { qjs::JS_VALUE_GET_NORM_TAG(exports_value) } == qjs::JS_TAG_EXCEPTION {
             let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
-            env.pop_scope();
+            let _ = env.pop_scope();
             unsafe {
                 qjs::JS_Throw(ctx_ptr, exception);
             }
@@ -193,7 +195,7 @@ impl NativeAddonState {
         let exports = env.make_handle(exports_value);
         let result = unsafe { register(env_ptr, exports) };
         if let Some(exception) = env.take_pending_exception() {
-            env.pop_scope();
+            let _ = env.pop_scope();
             unsafe {
                 qjs::JS_Throw(ctx_ptr, exception);
             }
@@ -206,7 +208,7 @@ impl NativeAddonState {
         };
         let raw = unsafe { (*value_raw).value };
         let owned = unsafe { qjs::JS_DupValue(ctx_ptr, raw) };
-        env.pop_scope();
+        let _ = env.pop_scope();
         // SAFETY: `owned` is a value owned by this context and stays alive until
         // wrapped in a `Value` tied to the same `ctx` lifetime.
         let value = unsafe { Value::from_raw(ctx.clone(), owned) };
@@ -293,21 +295,18 @@ impl NativeAddonState {
         Ok((library, Some(path)))
     }
 
-    fn create_env(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<*mut NapiEnv> {
+    fn create_env(&mut self, ctx: &Ctx<'_>, filename: &str) -> rquickjs::Result<*mut NapiEnv> {
         let ctx_ptr = ctx.as_raw().as_ptr();
-        let symbol = unsafe { qjs::JS_NewSymbol(ctx_ptr, c"thinpack.napi.wrap".as_ptr(), false) };
-        if unsafe { qjs::JS_VALUE_GET_NORM_TAG(symbol) } == qjs::JS_TAG_EXCEPTION {
-            return Err(rquickjs::Error::Exception);
-        }
-        let atom = unsafe { qjs::JS_ValueToAtom(ctx_ptr, symbol) };
-        if atom == 0 {
-            unsafe {
-                qjs::JS_FreeValue(ctx_ptr, symbol);
+        let Ok(env) = NapiEnv::new(ctx_ptr, filename) else {
+            if unsafe { qjs::JS_HasException(ctx_ptr) } {
+                return Err(rquickjs::Error::Exception);
             }
-            return Err(rquickjs::Error::Exception);
-        }
-        self.envs
-            .push(Box::new(NapiEnv::new(ctx_ptr, symbol, atom)));
+            return Err(Exception::throw_message(
+                ctx,
+                "cannot create Node-API environment",
+            ));
+        };
+        self.envs.push(Box::new(env));
         let env = self.envs.last_mut().expect("pushed NapiEnv");
         Ok(ptr::from_mut(env.as_mut()))
     }
@@ -370,7 +369,9 @@ mod tests {
         let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
         context.with(|ctx| {
             let mut state = NativeAddonState::default();
-            let env = state.create_env(&ctx).expect("Node-API environment");
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
             let mut function = ptr::null_mut();
             assert_eq!(
                 napi_create_function(
@@ -439,7 +440,9 @@ mod tests {
         let arg = (&raw const counter).cast_mut().cast::<c_void>();
         context.with(|ctx| {
             let mut state = NativeAddonState::default();
-            let env = state.create_env(&ctx).expect("Node-API environment");
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
             assert_eq!(
                 napi_add_env_cleanup_hook(env, Some(cleanup_a), arg),
                 NAPI_OK
@@ -479,7 +482,9 @@ mod tests {
         let data = (&raw const finalized).cast_mut().cast::<c_void>();
         context.with(|ctx| {
             let mut state = NativeAddonState::default();
-            let env = state.create_env(&ctx).expect("Node-API environment");
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
 
             let mut object = ptr::null_mut();
             assert_eq!(napi_create_object(env, &raw mut object), NAPI_OK);
@@ -535,7 +540,9 @@ mod tests {
         let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
         context.with(|ctx| {
             let mut state = NativeAddonState::default();
-            let env = state.create_env(&ctx).expect("Node-API environment");
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
 
             // "h" (1 byte) + "é" (2 bytes) + "😀" (4 bytes) = 7 UTF-8 bytes, 3 chars.
             let text = "h\u{00e9}\u{1f600}";
@@ -631,7 +638,9 @@ mod tests {
         let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
         context.with(|ctx| {
             let mut state = NativeAddonState::default();
-            let env = state.create_env(&ctx).expect("Node-API environment");
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
 
             let source = [1_u8, 2, 3, 4];
             let mut copied_data = ptr::null_mut();
@@ -726,7 +735,9 @@ mod tests {
         let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
         context.with(|ctx| {
             let mut state = NativeAddonState::default();
-            let env = state.create_env(&ctx).expect("Node-API environment");
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
 
             let units = [0x0048_u16, 0x00E9, 0xD83D, 0xDE00, 0];
             let mut utf16 = ptr::null_mut();
@@ -828,7 +839,9 @@ mod tests {
         let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
         context.with(|ctx| {
             let mut state = NativeAddonState::default();
-            let env = state.create_env(&ctx).expect("Node-API environment");
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
 
             let external_finalized = AtomicUsize::new(0);
             let mut external_data = vec![5_u8, 6, 7];
@@ -885,8 +898,6 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        use rquickjs::qjs;
-
         thread_local! {
             static ACTIVE_STATE: RefCell<Option<Rc<RefCell<NativeAddonState>>>> =
                 const { RefCell::new(None) };
@@ -904,13 +915,9 @@ mod tests {
                 let mut guard = state.borrow_mut();
                 let ctx_ptr = unsafe { (*env).ctx };
                 for _ in 0..8 {
-                    let symbol = unsafe {
-                        qjs::JS_NewSymbol(ctx_ptr, c"thinpack.napi.wrap".as_ptr(), false)
-                    };
-                    let atom = unsafe { qjs::JS_ValueToAtom(ctx_ptr, symbol) };
-                    guard
-                        .envs
-                        .push(Box::new(NapiEnv::new(ctx_ptr, symbol, atom)));
+                    let env = NapiEnv::new(ctx_ptr, "/app/reentrant.node")
+                        .expect("reentrant Node-API environment");
+                    guard.envs.push(Box::new(env));
                 }
             });
             let mut value = ptr::null_mut();
@@ -928,7 +935,7 @@ mod tests {
             let state = Rc::new(RefCell::new(NativeAddonState::default()));
             let env_ptr = state
                 .borrow_mut()
-                .create_env(&ctx)
+                .create_env(&ctx, "/app/test.node")
                 .expect("Node-API environment");
             ACTIVE_STATE.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&state)));
             let exports = NativeAddonState::invoke_register(&ctx, env_ptr, reentrant_register)
@@ -942,6 +949,1058 @@ mod tests {
             assert_eq!(answer, 99);
             assert_eq!(state.borrow().envs.len(), 9);
             state.borrow_mut().clear();
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one cohesive Node-API bridge scenario verifies async contexts, threadsafe functions, and cleanup hooks"
+    )]
+    fn async_context_threadsafe_helpers_and_async_cleanup_hooks_roundtrip() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::async_work::{
+            NapiCallbackScope, napi_add_async_cleanup_hook, napi_async_destroy, napi_async_init,
+            napi_close_callback_scope, napi_make_callback, napi_open_callback_scope,
+            napi_remove_async_cleanup_hook,
+        };
+        use super::env::{NAPI_AUTO_LENGTH, NAPI_FUNCTION_EXPECTED, NAPI_OK, NapiEnv};
+        use super::functions::napi_create_function;
+        use super::threadsafe::{
+            NapiThreadsafeCallJs, napi_acquire_threadsafe_function, napi_call_threadsafe_function,
+            napi_create_threadsafe_function, napi_get_threadsafe_function_context,
+            napi_ref_threadsafe_function, napi_release_threadsafe_function,
+        };
+        use super::values::{napi_create_int32, napi_create_string_utf8};
+
+        unsafe extern "C" fn cleanup_hook(_handle: *mut c_void, arg: *mut c_void) {
+            let counter = unsafe { &*arg.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        unsafe extern "C" fn tsfn_call(
+            _env: *mut NapiEnv,
+            _callback: *mut HandleSlot,
+            _context: *mut c_void,
+            _data: *mut c_void,
+        ) {
+        }
+
+        unsafe extern "C" fn tsfn_finalize(
+            _env: *mut NapiEnv,
+            data: *mut c_void,
+            _hint: *mut c_void,
+        ) {
+            let counter = unsafe { &*data.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        unsafe extern "C" fn callback(
+            _env: *mut NapiEnv,
+            _info: *mut super::env::CallbackInfo,
+        ) -> *mut HandleSlot {
+            ptr::null_mut()
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+
+            let mut resource_name = ptr::null_mut();
+            assert_eq!(
+                napi_create_string_utf8(
+                    env,
+                    c"test.resource".as_ptr(),
+                    NAPI_AUTO_LENGTH,
+                    &raw mut resource_name,
+                ),
+                NAPI_OK
+            );
+            let mut async_context = ptr::null_mut();
+            assert_eq!(
+                napi_async_init(env, ptr::null_mut(), resource_name, &raw mut async_context),
+                NAPI_OK
+            );
+            let mut scope: *mut NapiCallbackScope = ptr::null_mut();
+            assert_eq!(
+                napi_open_callback_scope(env, ptr::null_mut(), async_context, &raw mut scope),
+                NAPI_OK
+            );
+            assert_eq!(napi_close_callback_scope(env, scope), NAPI_OK);
+
+            let mut callback_function = ptr::null_mut();
+            assert_eq!(
+                napi_create_function(
+                    env,
+                    c"callback".as_ptr(),
+                    NAPI_AUTO_LENGTH,
+                    Some(callback),
+                    ptr::null_mut(),
+                    &raw mut callback_function,
+                ),
+                NAPI_OK
+            );
+            let mut global = ptr::null_mut();
+            assert_eq!(
+                super::values::napi_get_global(env, &raw mut global),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_make_callback(
+                    env,
+                    async_context,
+                    global,
+                    callback_function,
+                    0,
+                    ptr::null(),
+                    ptr::null_mut(),
+                ),
+                NAPI_OK
+            );
+
+            let mut number = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 7, &raw mut number), NAPI_OK);
+            let argument = number;
+            let mut result = ptr::null_mut();
+            assert_eq!(
+                napi_make_callback(
+                    env,
+                    async_context,
+                    global,
+                    callback_function,
+                    1,
+                    &raw const argument,
+                    &raw mut result,
+                ),
+                NAPI_OK
+            );
+            assert!(!result.is_null());
+            assert_eq!(
+                napi_make_callback(
+                    env,
+                    ptr::null_mut(),
+                    global,
+                    number,
+                    0,
+                    ptr::null(),
+                    ptr::null_mut(),
+                ),
+                NAPI_FUNCTION_EXPECTED
+            );
+            assert_eq!(napi_async_destroy(env, async_context), NAPI_OK);
+
+            let threadsafe_finalized = AtomicUsize::new(0);
+            let mut tsfn = ptr::null_mut();
+            let context_value = 0x1234_usize as *mut c_void;
+            let call_js: NapiThreadsafeCallJs = Some(tsfn_call);
+            assert_eq!(
+                napi_create_threadsafe_function(
+                    env,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    1,
+                    (&raw const threadsafe_finalized).cast_mut().cast(),
+                    Some(tsfn_finalize),
+                    context_value,
+                    call_js,
+                    &raw mut tsfn,
+                ),
+                NAPI_OK
+            );
+            let mut read_context = ptr::null_mut();
+            assert_eq!(
+                napi_get_threadsafe_function_context(tsfn, &raw mut read_context),
+                NAPI_OK
+            );
+            assert_eq!(read_context, context_value);
+            assert_eq!(napi_acquire_threadsafe_function(tsfn), NAPI_OK);
+            assert_eq!(napi_ref_threadsafe_function(env, tsfn), NAPI_OK);
+            assert_eq!(
+                napi_call_threadsafe_function(tsfn, ptr::null_mut(), 0),
+                NAPI_OK
+            );
+            assert_eq!(napi_release_threadsafe_function(tsfn, 0), NAPI_OK);
+            assert_eq!(threadsafe_finalized.load(Ordering::Relaxed), 0);
+            assert_eq!(napi_release_threadsafe_function(tsfn, 0), NAPI_OK);
+            assert_eq!(threadsafe_finalized.load(Ordering::Relaxed), 1);
+
+            let hook_calls = AtomicUsize::new(0);
+            let hook_arg = (&raw const hook_calls).cast_mut().cast::<c_void>();
+            let mut remove_handle = ptr::null_mut();
+            assert_eq!(
+                napi_add_async_cleanup_hook(
+                    env,
+                    Some(cleanup_hook),
+                    hook_arg,
+                    &raw mut remove_handle
+                ),
+                NAPI_OK
+            );
+            assert!(!remove_handle.is_null());
+            let mut second_handle = ptr::null_mut();
+            assert_eq!(
+                napi_add_async_cleanup_hook(
+                    env,
+                    Some(cleanup_hook),
+                    hook_arg,
+                    &raw mut second_handle
+                ),
+                NAPI_OK
+            );
+            assert_eq!(napi_remove_async_cleanup_hook(remove_handle), NAPI_OK);
+            state.clear();
+            assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(napi_remove_async_cleanup_hook(second_handle), NAPI_OK);
+        });
+    }
+
+    #[test]
+    fn exported_napi_symbols_match_linker_list() {
+        use std::collections::BTreeSet;
+        use std::fs;
+        use std::path::Path;
+
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/napi");
+        let mut exported = BTreeSet::new();
+        for entry in fs::read_dir(&directory).expect("read napi sources") {
+            let path = entry.expect("directory entry").path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = fs::read_to_string(&path).expect("read napi source");
+            for line in source.lines() {
+                let Some(position) = line.find("extern \"C\" fn ") else {
+                    continue;
+                };
+                let rest = &line[position + "extern \"C\" fn ".len()..];
+                let name: String = rest
+                    .chars()
+                    .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+                    .collect();
+                if name.starts_with("napi_") || name.starts_with("node_api_") {
+                    exported.insert(name);
+                }
+            }
+        }
+        let list =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("napi-symbols.txt"))
+                .expect("read canonical Node-API symbol list");
+        let listed: BTreeSet<String> = list
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(exported, listed);
+    }
+
+    #[test]
+    fn last_error_module_version_instance_data_and_external_memory_roundtrip() {
+        use std::ffi::{CStr, c_void};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::env::{NAPI_NUMBER_EXPECTED, NAPI_OK, NapiEnv, NapiExtendedErrorInfo};
+        use super::env::{
+            napi_adjust_external_memory, napi_get_instance_data, napi_get_node_version,
+            napi_set_instance_data, node_api_get_module_file_name,
+        };
+        use super::errors::napi_get_last_error_info;
+        use super::values::{napi_create_string_utf8, napi_get_undefined, napi_get_value_int32};
+
+        unsafe extern "C" fn instance_finalize(
+            _env: *mut NapiEnv,
+            data: *mut c_void,
+            _hint: *mut c_void,
+        ) {
+            let counter = unsafe { &*data.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+
+            let mut filename = ptr::null();
+            assert_eq!(
+                node_api_get_module_file_name(env, &raw mut filename),
+                NAPI_OK
+            );
+            assert_eq!(
+                unsafe { CStr::from_ptr(filename) }
+                    .to_str()
+                    .expect("utf8 filename"),
+                "file:///app/test.node"
+            );
+
+            let mut version = ptr::null();
+            assert_eq!(napi_get_node_version(env, &raw mut version), NAPI_OK);
+            let version = unsafe { &*version };
+            assert_eq!((version.major, version.minor, version.patch), (26, 13, 1));
+            assert_eq!(
+                unsafe { CStr::from_ptr(version.release) }
+                    .to_str()
+                    .expect("release"),
+                "node"
+            );
+
+            let mut memory = 0_i64;
+            assert_eq!(
+                napi_adjust_external_memory(env, 100, &raw mut memory),
+                NAPI_OK
+            );
+            assert_eq!(memory, 100);
+            assert_eq!(
+                napi_adjust_external_memory(env, -40, &raw mut memory),
+                NAPI_OK
+            );
+            assert_eq!(memory, 60);
+
+            let finalized = AtomicUsize::new(0);
+            let data = (&raw const finalized).cast_mut().cast::<c_void>();
+            assert_eq!(
+                napi_set_instance_data(env, data, Some(instance_finalize), ptr::null_mut(),),
+                NAPI_OK
+            );
+            let mut read_data = ptr::null_mut();
+            assert_eq!(napi_get_instance_data(env, &raw mut read_data), NAPI_OK);
+            assert_eq!(read_data, data);
+
+            let mut number_string = ptr::null_mut();
+            assert_eq!(
+                napi_create_string_utf8(
+                    env,
+                    c"not a number".as_ptr(),
+                    NAPI_AUTO_LENGTH,
+                    &raw mut number_string
+                ),
+                NAPI_OK
+            );
+            let mut number = 0_i32;
+            assert_eq!(
+                napi_get_value_int32(env, number_string, &raw mut number),
+                NAPI_NUMBER_EXPECTED
+            );
+            let mut info_ptr: *const NapiExtendedErrorInfo = ptr::null();
+            assert_eq!(napi_get_last_error_info(env, &raw mut info_ptr), NAPI_OK);
+            let info = unsafe { &*info_ptr };
+            assert_eq!(info.error_code, NAPI_NUMBER_EXPECTED);
+            assert_eq!(
+                unsafe { CStr::from_ptr(info.error_message) }
+                    .to_str()
+                    .expect("error message"),
+                "A number was expected"
+            );
+
+            let mut value = ptr::null_mut();
+            assert_eq!(napi_get_undefined(env, &raw mut value), NAPI_OK);
+            assert_eq!(napi_get_last_error_info(env, &raw mut info_ptr), NAPI_OK);
+            let info = unsafe { &*info_ptr };
+            assert_eq!(info.error_code, NAPI_OK);
+            assert!(info.error_message.is_null());
+
+            state.clear();
+            assert_eq!(finalized.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one cohesive Node-API bridge scenario verifies the family end to end"
+    )]
+    fn buffers_typed_arrays_dataviews_and_external_arraybuffers_roundtrip() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::buffers::{
+            napi_create_arraybuffer, napi_create_buffer, napi_create_dataview,
+            napi_create_external_arraybuffer, napi_create_typedarray, napi_detach_arraybuffer,
+            napi_get_arraybuffer_info, napi_get_dataview_info, napi_get_typedarray_info,
+            napi_is_arraybuffer, napi_is_buffer, napi_is_dataview, napi_is_detached_arraybuffer,
+            napi_is_typedarray, node_api_create_buffer_from_arraybuffer,
+        };
+        use super::env::{NAPI_INVALID_ARG, NAPI_OK, NAPI_PENDING_EXCEPTION};
+        use super::errors::napi_get_and_clear_last_exception;
+
+        unsafe extern "C" fn finalize_counter(
+            _env: *mut NapiEnv,
+            _data: *mut c_void,
+            hint: *mut c_void,
+        ) {
+            let counter = unsafe { &*hint.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+
+            let mut arraybuffer = ptr::null_mut();
+            let mut data = ptr::null_mut();
+            assert_eq!(
+                napi_create_arraybuffer(env, 8, &raw mut data, &raw mut arraybuffer),
+                NAPI_OK
+            );
+            assert!(!data.is_null());
+            let mut is_arraybuffer = false;
+            assert_eq!(
+                napi_is_arraybuffer(env, arraybuffer, &raw mut is_arraybuffer),
+                NAPI_OK
+            );
+            assert!(is_arraybuffer);
+            let mut read_data = ptr::null_mut();
+            let mut length = 0_usize;
+            assert_eq!(
+                napi_get_arraybuffer_info(env, arraybuffer, &raw mut read_data, &raw mut length),
+                NAPI_OK
+            );
+            assert_eq!(read_data, data);
+            assert_eq!(length, 8);
+
+            let mut typedarray = ptr::null_mut();
+            assert_eq!(
+                napi_create_typedarray(env, 4, 4, arraybuffer, 0, &raw mut typedarray),
+                NAPI_OK
+            );
+            let mut is_typedarray = false;
+            assert_eq!(
+                napi_is_typedarray(env, typedarray, &raw mut is_typedarray),
+                NAPI_OK
+            );
+            assert!(is_typedarray);
+            let mut ty = 0_i32;
+            let mut ta_length = 0_usize;
+            let mut ta_data = ptr::null_mut();
+            let mut ta_buffer = ptr::null_mut();
+            let mut ta_offset = 0_usize;
+            assert_eq!(
+                napi_get_typedarray_info(
+                    env,
+                    typedarray,
+                    &raw mut ty,
+                    &raw mut ta_length,
+                    &raw mut ta_data,
+                    &raw mut ta_buffer,
+                    &raw mut ta_offset,
+                ),
+                NAPI_OK
+            );
+            assert_eq!((ty, ta_length, ta_offset), (4, 4, 0));
+            assert_eq!(ta_data, data);
+            assert!(!ta_buffer.is_null());
+
+            let mut dataview = ptr::null_mut();
+            assert_eq!(
+                napi_create_dataview(env, 4, arraybuffer, 2, &raw mut dataview),
+                NAPI_OK
+            );
+            let mut is_dataview = false;
+            assert_eq!(
+                napi_is_dataview(env, dataview, &raw mut is_dataview),
+                NAPI_OK
+            );
+            assert!(is_dataview);
+            let mut view_length = 0_usize;
+            let mut view_data = ptr::null_mut();
+            let mut view_buffer = ptr::null_mut();
+            let mut view_offset = 0_usize;
+            assert_eq!(
+                napi_get_dataview_info(
+                    env,
+                    dataview,
+                    &raw mut view_length,
+                    &raw mut view_data,
+                    &raw mut view_buffer,
+                    &raw mut view_offset,
+                ),
+                NAPI_OK
+            );
+            assert_eq!((view_length, view_offset), (4, 2));
+            assert_eq!(view_data, unsafe { data.cast::<u8>().add(2).cast() });
+            assert!(!view_buffer.is_null());
+
+            let mut buffer = ptr::null_mut();
+            let mut buffer_data = ptr::null_mut();
+            assert_eq!(
+                napi_create_buffer(env, 4, &raw mut buffer_data, &raw mut buffer),
+                NAPI_OK
+            );
+            assert!(!buffer_data.is_null());
+            let mut is_buffer = false;
+            assert_eq!(
+                napi_is_buffer(env, buffer, &raw mut is_buffer),
+                NAPI_OK
+            );
+            assert!(is_buffer);
+            assert_eq!(
+                napi_is_buffer(env, typedarray, &raw mut is_buffer),
+                NAPI_OK
+            );
+            assert!(!is_buffer);
+
+            let mut view = ptr::null_mut();
+            assert_eq!(
+                node_api_create_buffer_from_arraybuffer(
+                    env,
+                    arraybuffer,
+                    2,
+                    4,
+                    &raw mut view,
+                ),
+                NAPI_OK
+            );
+            let mut view_bytes = ptr::null_mut();
+            let mut view_length = 0_usize;
+            assert_eq!(
+                super::buffers::napi_get_buffer_info(
+                    env,
+                    view,
+                    &raw mut view_bytes,
+                    &raw mut view_length,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(view_length, 4);
+            assert_eq!(
+                view_bytes,
+                unsafe { data.cast::<u8>().add(2).cast::<c_void>() }
+            );
+            let mut too_long = ptr::null_mut();
+            assert_eq!(
+                node_api_create_buffer_from_arraybuffer(
+                    env,
+                    arraybuffer,
+                    6,
+                    4,
+                    &raw mut too_long,
+                ),
+                NAPI_PENDING_EXCEPTION
+            );
+            let mut exception = ptr::null_mut();
+            assert_eq!(
+                napi_get_and_clear_last_exception(env, &raw mut exception),
+                NAPI_OK
+            );
+
+            let mut detached = false;
+            assert_eq!(
+                napi_detach_arraybuffer(env, arraybuffer),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_is_detached_arraybuffer(env, arraybuffer, &raw mut detached),
+                NAPI_OK
+            );
+            assert!(detached);
+            let mut other_detached = false;
+            assert_eq!(
+                napi_is_detached_arraybuffer(env, typedarray, &raw mut other_detached),
+                NAPI_OK
+            );
+            assert!(!other_detached);
+            let _ = NAPI_INVALID_ARG;
+
+            let finalized = AtomicUsize::new(0);
+            let mut external = ptr::null_mut();
+            let mut external_data = vec![1_u8, 2, 3];
+            assert_eq!(
+                napi_create_external_arraybuffer(
+                    env,
+                    external_data.as_mut_ptr().cast(),
+                    external_data.len(),
+                    Some(finalize_counter),
+                    (&raw const finalized).cast_mut().cast(),
+                    &raw mut external,
+                ),
+                NAPI_OK
+            );
+            let mut external_buffer = ptr::null_mut();
+            assert_eq!(
+                napi_get_arraybuffer_info(
+                    env,
+                    external,
+                    &raw mut external_buffer,
+                    &raw mut length,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(length, 3);
+            state.clear();
+            assert_eq!(finalized.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one cohesive Node-API bridge scenario verifies the family end to end"
+    )]
+    fn external_values_type_tags_finalizers_and_escapable_scopes_roundtrip() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::env::{
+            NAPI_ESCAPE_CALLED_TWICE, NAPI_EXTERNAL, NAPI_INVALID_ARG, NAPI_OBJECT_EXPECTED,
+            NAPI_OK, NapiEnv, NapiTypeTag,
+        };
+        use super::env::{
+            napi_close_escapable_handle_scope, napi_escape_handle, napi_open_escapable_handle_scope,
+        };
+        use super::external::{
+            napi_add_finalizer, napi_check_object_type_tag, napi_create_external,
+            napi_get_value_external, napi_type_tag_object,
+        };
+        use super::objects::{napi_create_object, napi_get_named_property};
+        use super::values::{napi_create_int32, napi_get_value_int32, napi_typeof};
+
+        unsafe extern "C" fn finalize_counter(
+            _env: *mut NapiEnv,
+            _data: *mut c_void,
+            hint: *mut c_void,
+        ) {
+            let counter = unsafe { &*hint.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+
+            let finalized = AtomicUsize::new(0);
+            let pointer = (&raw const finalized).cast_mut().cast::<c_void>();
+            let mut external = ptr::null_mut();
+            assert_eq!(
+                napi_create_external(
+                    env,
+                    pointer,
+                    Some(finalize_counter),
+                    pointer,
+                    &raw mut external,
+                ),
+                NAPI_OK
+            );
+            let mut ty = 0_i32;
+            assert_eq!(napi_typeof(env, external, &raw mut ty), NAPI_OK);
+            assert_eq!(ty, NAPI_EXTERNAL);
+            let mut read = ptr::null_mut();
+            assert_eq!(
+                napi_get_value_external(env, external, &raw mut read),
+                NAPI_OK
+            );
+            assert_eq!(read, pointer);
+            let mut object = ptr::null_mut();
+            assert_eq!(napi_create_object(env, &raw mut object), NAPI_OK);
+            assert_eq!(
+                napi_get_value_external(env, object, &raw mut read),
+                NAPI_INVALID_ARG
+            );
+
+            let tag = NapiTypeTag {
+                lower: 0x1122_3344_5566_7788,
+                upper: 0x99aa_bbcc_ddee_ff00,
+            };
+            assert_eq!(napi_type_tag_object(env, object, &raw const tag), NAPI_OK);
+            assert_eq!(
+                napi_type_tag_object(env, object, &raw const tag),
+                NAPI_INVALID_ARG
+            );
+            let mut matches = false;
+            assert_eq!(
+                napi_check_object_type_tag(env, object, &raw const tag, &raw mut matches),
+                NAPI_OK
+            );
+            assert!(matches);
+            let other = NapiTypeTag { lower: 1, upper: 2 };
+            assert_eq!(
+                napi_check_object_type_tag(env, object, &raw const other, &raw mut matches),
+                NAPI_OK
+            );
+            assert!(!matches);
+            let mut int = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 1, &raw mut int), NAPI_OK);
+            assert_eq!(
+                napi_check_object_type_tag(env, int, &raw const tag, &raw mut matches),
+                NAPI_OBJECT_EXPECTED
+            );
+
+            let first = AtomicUsize::new(0);
+            let second = AtomicUsize::new(0);
+            let first_ptr = (&raw const first).cast_mut().cast::<c_void>();
+            let second_ptr = (&raw const second).cast_mut().cast::<c_void>();
+            assert_eq!(
+                napi_add_finalizer(
+                    env,
+                    object,
+                    first_ptr,
+                    Some(finalize_counter),
+                    first_ptr,
+                    ptr::null_mut(),
+                ),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_add_finalizer(
+                    env,
+                    object,
+                    second_ptr,
+                    Some(finalize_counter),
+                    second_ptr,
+                    ptr::null_mut(),
+                ),
+                NAPI_OK
+            );
+
+            let object_value: rquickjs::Value<'_> =
+                ctx.eval("({ answer: 42 })").expect("object eval");
+            let object_handle = unsafe { (*env).make_handle_dup(object_value.as_raw()) };
+            let mut scope = ptr::null_mut();
+            assert_eq!(
+                napi_open_escapable_handle_scope(env, &raw mut scope),
+                NAPI_OK
+            );
+            let mut escaped = ptr::null_mut();
+            assert_eq!(
+                napi_escape_handle(env, scope, object_handle, &raw mut escaped),
+                NAPI_OK
+            );
+            let mut again = ptr::null_mut();
+            assert_eq!(
+                napi_escape_handle(env, scope, object_handle, &raw mut again),
+                NAPI_ESCAPE_CALLED_TWICE
+            );
+            assert_eq!(napi_close_escapable_handle_scope(env, scope), NAPI_OK);
+            let mut answer = ptr::null_mut();
+            assert_eq!(
+                napi_get_named_property(env, escaped, c"answer".as_ptr(), &raw mut answer),
+                NAPI_OK
+            );
+            let mut number = 0_i32;
+            assert_eq!(napi_get_value_int32(env, answer, &raw mut number), NAPI_OK);
+            assert_eq!(number, 42);
+
+            state.clear();
+            assert_eq!(finalized.load(Ordering::Relaxed), 1);
+            assert_eq!(first.load(Ordering::Relaxed), 1);
+            assert_eq!(second.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one cohesive Node-API bridge scenario verifies the family end to end"
+    )]
+    fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::async_work::{napi_create_promise, napi_is_promise};
+        use super::env::{NAPI_AUTO_LENGTH, NAPI_BIGINT_EXPECTED, NAPI_OK, NapiEnv};
+        use super::functions::napi_instanceof;
+        use super::objects::{
+            napi_get_all_property_names, napi_get_array_length, napi_get_element,
+            napi_object_freeze, napi_object_seal,
+        };
+        use super::values::{
+            napi_create_bigint_int64, napi_create_bigint_uint64, napi_create_bigint_words,
+            napi_create_date, napi_create_string_utf8, napi_create_symbol, napi_get_date_value,
+            napi_get_value_bigint_int64, napi_get_value_bigint_uint64, napi_get_value_bigint_words,
+            napi_get_value_string_utf16, napi_is_date, napi_strict_equals,
+            node_api_create_external_string_utf16, node_api_symbol_for,
+        };
+
+        unsafe extern "C" fn finalize_counter(
+            _env: *mut NapiEnv,
+            _data: *mut c_void,
+            hint: *mut c_void,
+        ) {
+            let counter = unsafe { &*hint.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+
+            let text = "H\u{e9}\u{1f600}";
+            let mut string = ptr::null_mut();
+            assert_eq!(
+                napi_create_string_utf8(
+                    env,
+                    text.as_ptr().cast(),
+                    text.len(),
+                    &raw mut string,
+                ),
+                NAPI_OK
+            );
+            let mut units = [0_u16; 8];
+            let mut unit_count = 0_usize;
+            assert_eq!(
+                napi_get_value_string_utf16(
+                    env,
+                    string,
+                    units.as_mut_ptr(),
+                    units.len(),
+                    &raw mut unit_count,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(unit_count, 4);
+            assert_eq!(&units[..4], &[0x48, 0xe9, 0xd83d, 0xde00]);
+            let mut query = 0_usize;
+            assert_eq!(
+                napi_get_value_string_utf16(
+                    env,
+                    string,
+                    ptr::null_mut(),
+                    0,
+                    &raw mut query,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(query, 4);
+
+            let mut date = ptr::null_mut();
+            assert_eq!(
+                napi_create_date(env, 12345.0, &raw mut date),
+                NAPI_OK
+            );
+            let mut is_date = false;
+            assert_eq!(napi_is_date(env, date, &raw mut is_date), NAPI_OK);
+            assert!(is_date);
+            let mut time = 0_f64;
+            assert_eq!(napi_get_date_value(env, date, &raw mut time), NAPI_OK);
+            assert_eq!(time, 12345.0);
+
+            let mut bigint = ptr::null_mut();
+            assert_eq!(
+                napi_create_bigint_int64(env, -42, &raw mut bigint),
+                NAPI_OK
+            );
+            let mut signed = 0_i64;
+            let mut lossless = false;
+            assert_eq!(
+                napi_get_value_bigint_int64(
+                    env,
+                    bigint,
+                    &raw mut signed,
+                    &raw mut lossless,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(signed, -42);
+            assert!(lossless);
+            assert_eq!(
+                napi_create_bigint_uint64(env, u64::MAX, &raw mut bigint),
+                NAPI_OK
+            );
+            let mut unsigned = 0_u64;
+            assert_eq!(
+                napi_get_value_bigint_uint64(
+                    env,
+                    bigint,
+                    &raw mut unsigned,
+                    &raw mut lossless,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(unsigned, u64::MAX);
+            assert!(lossless);
+            assert_eq!(
+                napi_get_value_bigint_int64(
+                    env,
+                    bigint,
+                    &raw mut signed,
+                    &raw mut lossless,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(signed, -1);
+            assert!(!lossless);
+
+            let words = [0x1122_3344_5566_7788_u64, 0x99aa_bbcc_ddee_ff00_u64];
+            assert_eq!(
+                napi_create_bigint_words(
+                    env,
+                    1,
+                    words.len(),
+                    words.as_ptr(),
+                    &raw mut bigint,
+                ),
+                NAPI_OK
+            );
+            let mut count = 2_usize;
+            let mut output = [0_u64; 2];
+            let mut sign = 0_i32;
+            assert_eq!(
+                napi_get_value_bigint_words(
+                    env,
+                    bigint,
+                    &raw mut sign,
+                    &raw mut count,
+                    output.as_mut_ptr(),
+                ),
+                NAPI_OK
+            );
+            assert_eq!(sign, 1);
+            assert_eq!(count, 2);
+            assert_eq!(output, words);
+            let mut query_count = 0_usize;
+            assert_eq!(
+                napi_get_value_bigint_words(
+                    env,
+                    bigint,
+                    ptr::null_mut(),
+                    &raw mut query_count,
+                    ptr::null_mut(),
+                ),
+                NAPI_OK
+            );
+            assert_eq!(query_count, 2);
+            let mut number = ptr::null_mut();
+            assert_eq!(
+                napi_create_bigint_int64(env, 1, &raw mut number),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_get_value_bigint_uint64(env, string, &raw mut unsigned, &raw mut lossless),
+                NAPI_BIGINT_EXPECTED
+            );
+            let _ = number;
+
+            let mut symbol = ptr::null_mut();
+            assert_eq!(napi_create_symbol(env, ptr::null_mut(), &raw mut symbol), NAPI_OK);
+            let mut other_symbol = ptr::null_mut();
+            assert_eq!(
+                node_api_symbol_for(env, c"key".as_ptr(), 3, &raw mut other_symbol),
+                NAPI_OK
+            );
+            let mut same_symbol = ptr::null_mut();
+            assert_eq!(
+                node_api_symbol_for(env, c"key".as_ptr(), 3, &raw mut same_symbol),
+                NAPI_OK
+            );
+            let mut equal = false;
+            assert_eq!(
+                napi_strict_equals(env, other_symbol, same_symbol, &raw mut equal),
+                NAPI_OK
+            );
+            assert!(equal);
+            assert_eq!(
+                napi_strict_equals(env, symbol, other_symbol, &raw mut equal),
+                NAPI_OK
+            );
+            assert!(!equal);
+
+            let mut promise = ptr::null_mut();
+            let mut deferred = ptr::null_mut();
+            assert_eq!(
+                napi_create_promise(env, &raw mut deferred, &raw mut promise),
+                NAPI_OK
+            );
+            let mut is_promise = false;
+            assert_eq!(
+                napi_is_promise(env, promise, &raw mut is_promise),
+                NAPI_OK
+            );
+            assert!(is_promise);
+            assert_eq!(
+                napi_is_promise(env, date, &raw mut is_promise),
+                NAPI_OK
+            );
+            assert!(!is_promise);
+
+            let finalized = AtomicUsize::new(0);
+            let hint = (&raw const finalized).cast_mut().cast::<c_void>();
+            let mut external_string = ptr::null_mut();
+            let mut copied = false;
+            let mut utf16 = [0x48_u16, 0x69, 0];
+            assert_eq!(
+                node_api_create_external_string_utf16(
+                    env,
+                    utf16.as_mut_ptr(),
+                    NAPI_AUTO_LENGTH,
+                    Some(finalize_counter),
+                    hint,
+                    &raw mut external_string,
+                    &raw mut copied,
+                ),
+                NAPI_OK
+            );
+            assert!(copied);
+            assert_eq!(finalized.load(Ordering::Relaxed), 1);
+
+            let frozen: rquickjs::Value<'_> = ctx.eval("({ a: 1 })").expect("object");
+            let frozen_handle = unsafe { (*env).make_handle_dup(frozen.as_raw()) };
+            assert_eq!(napi_object_freeze(env, frozen_handle), NAPI_OK);
+            assert_eq!(napi_object_seal(env, frozen_handle), NAPI_OK);
+            let constructor: rquickjs::Value<'_> =
+                ctx.eval("(function Foo() {})").expect("constructor");
+            let constructor_handle = unsafe { (*env).make_handle_dup(constructor.as_raw()) };
+            assert_eq!(
+                napi_instanceof(env, frozen_handle, constructor_handle, &raw mut equal),
+                NAPI_OK
+            );
+            assert!(!equal);
+
+            let object_value: rquickjs::Value<'_> = ctx
+                .eval("(() => { const o = { a: 1 }; Object.defineProperty(o, 'b', { value: 2, enumerable: false }); return o; })()")
+                .expect("object with properties");
+            let property_object = unsafe { (*env).make_handle_dup(object_value.as_raw()) };
+            let mut names = ptr::null_mut();
+            assert_eq!(
+                napi_get_all_property_names(env, property_object, 1, 0, 1, &raw mut names),
+                NAPI_OK
+            );
+            let mut names_length = 0_u32;
+            assert_eq!(
+                napi_get_array_length(env, names, &raw mut names_length),
+                NAPI_OK
+            );
+            assert_eq!(names_length, 2);
+            let mut first = ptr::null_mut();
+            assert_eq!(
+                napi_get_element(env, names, 0, &raw mut first),
+                NAPI_OK
+            );
+            let mut first_len = 0_usize;
+            let mut first_buf = [0_u8; 8];
+            assert_eq!(
+                super::values::napi_get_value_string_utf8(
+                    env,
+                    first,
+                    first_buf.as_mut_ptr().cast(),
+                    first_buf.len(),
+                    &raw mut first_len,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(&first_buf[..first_len], b"a");
+
+            state.clear();
         });
     }
 
