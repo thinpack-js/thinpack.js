@@ -16,9 +16,10 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::io::Write as _;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use libloading::Library;
 use rquickjs::{Ctx, Exception, Value, qjs};
@@ -60,6 +61,34 @@ impl fmt::Debug for NativeAddonState {
 
 type RegisterFn = unsafe extern "C" fn(*mut NapiEnv, *mut HandleSlot) -> *mut HandleSlot;
 
+#[cfg(unix)]
+fn random_suffix() -> Result<String, getrandom::Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)?;
+    let mut suffix = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        suffix.push(char::from(HEX[usize::from(byte >> 4)]));
+        suffix.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Ok(suffix)
+}
+
+#[cfg(unix)]
+struct StagedAddon {
+    path: PathBuf,
+    directory: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for StagedAddon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.directory);
+    }
+}
+
 impl NativeAddonState {
     pub(crate) fn clear(&mut self) {
         for env in self.envs.drain(..) {
@@ -73,7 +102,10 @@ impl NativeAddonState {
         }
     }
 
+    #[cfg(not(unix))]
     fn next_temp_path() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
         static NEXT_TEMP: AtomicU32 = AtomicU32::new(1);
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
@@ -181,6 +213,57 @@ impl NativeAddonState {
         Ok(value)
     }
 
+    #[cfg(unix)]
+    fn stage_unix_library_in(parent: &Path, bytes: &[u8]) -> Result<StagedAddon, String> {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+        for _ in 0..16 {
+            let suffix =
+                random_suffix().map_err(|error| format!("cannot stage native addon: {error}"))?;
+            let directory = parent.join(format!("thinpack-napi-{suffix}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("cannot stage native addon: {error}")),
+            }
+            let path = directory.join("addon.node");
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    let _ = std::fs::remove_dir(&directory);
+                    return Err(format!("cannot stage native addon: {error}"));
+                }
+            };
+            let staged = StagedAddon { path, directory };
+            if let Err(error) = file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .and_then(|()| file.write_all(bytes))
+            {
+                return Err(format!("cannot write native addon: {error}"));
+            }
+            drop(file);
+            return Ok(staged);
+        }
+        Err("cannot stage native addon: exhausted temporary directory names".to_owned())
+    }
+
+    #[cfg(unix)]
+    fn open_library(bytes: &[u8]) -> Result<(Library, Option<PathBuf>), String> {
+        let staged = Self::stage_unix_library_in(&std::env::temp_dir(), bytes)?;
+        // SAFETY: the file contains the caller-provided addon bytes and lives in
+        // a private temporary directory owned by this process.
+        let library = unsafe { Library::new(&staged.path) }
+            .map_err(|error| format!("cannot load native addon: {error}"))?;
+        drop(staged);
+        Ok((library, None))
+    }
+
+    #[cfg(not(unix))]
     fn open_library(bytes: &[u8]) -> Result<(Library, Option<PathBuf>), String> {
         let (path, mut file) = loop {
             let path = Self::next_temp_path();
@@ -198,11 +281,6 @@ impl NativeAddonState {
             return Err(format!("cannot write native addon: {error}"));
         }
         drop(file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-        }
         // SAFETY: the file contains the caller-provided addon bytes and the
         // path is a fresh temporary file owned by this runtime.
         let library = match unsafe { Library::new(&path) } {
@@ -212,15 +290,7 @@ impl NativeAddonState {
                 return Err(format!("cannot load native addon: {error}"));
             }
         };
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&path);
-            Ok((library, None))
-        }
-        #[cfg(not(unix))]
-        {
-            Ok((library, Some(path)))
-        }
+        Ok((library, Some(path)))
     }
 
     fn create_env(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<*mut NapiEnv> {
@@ -873,5 +943,41 @@ mod tests {
             assert_eq!(state.borrow().envs.len(), 9);
             state.borrow_mut().clear();
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_addon_staging_is_private_and_cleaned_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::AtomicU32;
+
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let parent = std::env::temp_dir().join(format!(
+            "thinpack-napi-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&parent).expect("create test parent");
+
+        let staged = NativeAddonState::stage_unix_library_in(&parent, b"addon-bytes")
+            .expect("stage native addon");
+        let directory_metadata =
+            std::fs::symlink_metadata(&staged.directory).expect("staged directory metadata");
+        assert!(directory_metadata.is_dir());
+        assert_eq!(directory_metadata.permissions().mode() & 0o777, 0o700);
+        let file_metadata = std::fs::symlink_metadata(&staged.path).expect("staged file metadata");
+        assert!(file_metadata.is_file());
+        assert_eq!(file_metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read(&staged.path).expect("read staged addon"),
+            b"addon-bytes"
+        );
+
+        let path = staged.path.clone();
+        let directory = staged.directory.clone();
+        drop(staged);
+        assert!(!path.exists());
+        assert!(!directory.exists());
+        std::fs::remove_dir(&parent).expect("remove test parent");
     }
 }

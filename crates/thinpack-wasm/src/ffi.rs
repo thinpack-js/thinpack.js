@@ -2,7 +2,7 @@
 //! WAMR shared library.
 
 use std::env;
-use std::ffi::{c_int, c_void};
+use std::ffi::{OsString, c_int, c_void};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::mem::size_of;
@@ -452,21 +452,69 @@ fn load_candidate(candidate: &Candidate) -> Result<Runtime, String> {
         CandidateLocation::Embedded(bytes) => {
             let path = materialize_embedded_library(bytes)
                 .map_err(|error| format!("failed to materialize embedded library: {error}"))?;
-            // SAFETY: the path is a freshly written content-addressed copy of
-            // the embedded library bytes, and the library stays loaded for the
-            // process lifetime.
-            unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
-                format!(
-                    "failed to open embedded library: {}",
-                    describe_load_error(&error)
-                )
-            })?
+            open_embedded_library(&path)?
         }
     };
     let api = WamrApi::resolve(&library)?;
     Ok(Runtime {
         _library: library,
         api,
+    })
+}
+
+#[cfg(unix)]
+fn open_embedded_library(path: &Path) -> Result<Library, String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| format!("failed to open embedded library: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect embedded library: {error}"))?;
+    if !metadata.is_file() || metadata.uid() != effective_uid() || metadata.mode() & 0o777 != 0o600
+    {
+        return Err("failed to open embedded library: unsafe cache file metadata".to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if Path::new("/proc/self/fd").is_dir() {
+        use std::os::fd::AsRawFd as _;
+
+        let descriptor_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        // SAFETY: the descriptor refers to the verified library file and stays
+        // open until `Library::new` returns; the library remains mapped for
+        // the process lifetime.
+        let result = unsafe { Library::new(descriptor_path) };
+        drop(file);
+        return result.map_err(|error| {
+            format!(
+                "failed to open embedded library: {}",
+                describe_load_error(&error)
+            )
+        });
+    }
+    drop(file);
+    // SAFETY: the path is a verified, freshly materialized copy of the embedded
+    // library bytes in a private directory and stays loaded for the process lifetime.
+    unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
+        format!(
+            "failed to open embedded library: {}",
+            describe_load_error(&error)
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn open_embedded_library(path: &Path) -> Result<Library, String> {
+    // SAFETY: the path is a freshly materialized copy of the embedded library
+    // bytes and stays loaded for the process lifetime.
+    unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
+        format!(
+            "failed to open embedded library: {}",
+            describe_load_error(&error)
+        )
     })
 }
 
@@ -516,18 +564,17 @@ fn library_candidates() -> Vec<Candidate> {
 fn materialize_embedded_library(bytes: &[u8]) -> Result<PathBuf, String> {
     let hash = fnv1a64(bytes);
     let file_name = format!("libiwasm-2.4.6-{hash:016x}.{}", library_extension());
+    let fallback = fallback_library_directory_in(&env::temp_dir());
     let mut failures = Vec::new();
     for directory in embedded_library_directories() {
-        if let Err(error) = fs::create_dir_all(&directory) {
+        let tighten_existing = directory != fallback;
+        if let Err(error) = prepare_private_directory(&directory, tighten_existing) {
             failures.push(format!("{}: {error}", directory.display()));
             continue;
         }
         let path = directory.join(&file_name);
-        if fs::read(&path).is_ok_and(|existing| existing == bytes) {
-            return Ok(path);
-        }
         match write_embedded_library(bytes, &directory, &path) {
-            Ok(()) => return Ok(path),
+            Ok(path) => return Ok(path),
             Err(error) => failures.push(format!("{}: {error}", path.display())),
         }
     }
@@ -537,48 +584,176 @@ fn materialize_embedded_library(bytes: &[u8]) -> Result<PathBuf, String> {
     ))
 }
 
-fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Result<()> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temporary = directory.join(format!(
-        ".thinpack-wamr-{}-{serial}.tmp",
-        std::process::id()
-    ));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        drop(file);
-        #[cfg(windows)]
-        let _ = fs::remove_file(path);
-        match fs::rename(&temporary, path) {
-            Ok(()) => Ok(()),
-            Err(_) if fs::read(path).is_ok_and(|existing| existing == bytes) => Ok(()),
-            Err(error) => Err(error),
-        }
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and always succeeds.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn prepare_private_directory(directory: &Path, tighten_existing: bool) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    create_parent_directories(directory)?;
+    let created = match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let metadata = fs::symlink_metadata(directory)?;
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a directory",
+        ));
     }
-    result
+    if metadata.uid() != effective_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory is not owned by the current user",
+        ));
+    }
+    if metadata.mode() & 0o777 == 0o700 {
+        return Ok(());
+    }
+    if !created && !tighten_existing {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory permissions are not private",
+        ));
+    }
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    let metadata = fs::symlink_metadata(directory)?;
+    if !metadata.file_type().is_dir()
+        || metadata.uid() != effective_uid()
+        || metadata.mode() & 0o777 != 0o700
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory permissions are not private",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn prepare_private_directory(directory: &Path, _tighten_existing: bool) -> io::Result<()> {
+    create_parent_directories(directory)?;
+    match fs::create_dir(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(directory)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a directory",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory is a reparse point",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn create_parent_directories(directory: &Path) -> io::Result<()> {
+    if let Some(parent) = directory
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Result<PathBuf> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temporary = directory.join(format!(
+            ".thinpack-wamr-{}-{serial}.{}",
+            std::process::id(),
+            library_extension()
+        ));
+        match create_private_file(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    };
+    let write_result = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.flush()
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(path);
+        if fs::rename(&temporary, path).is_ok() {
+            Ok(path.to_path_buf())
+        } else {
+            Ok(temporary)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&temporary, path).inspect_err(|_| {
+            let _ = fs::remove_file(&temporary);
+        })?;
+        Ok(path.to_path_buf())
+    }
 }
 
 fn embedded_library_directories() -> Vec<PathBuf> {
+    embedded_library_directories_from(|name| env::var_os(name), &env::temp_dir())
+}
+
+fn embedded_library_directories_from(
+    variable: impl Fn(&str) -> Option<OsString>,
+    temp_dir: &Path,
+) -> Vec<PathBuf> {
     let mut directories = Vec::new();
-    if let Some(root) = env::var_os("THINPACK_CACHE").filter(|value| !value.is_empty()) {
+    let non_empty = |name: &str| variable(name).filter(|value| !value.is_empty());
+    if let Some(root) = non_empty("THINPACK_CACHE") {
         directories.push(PathBuf::from(root).join("wasm"));
     }
-    if let Some(root) = env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
+    if let Some(root) = non_empty("XDG_CACHE_HOME") {
         directories.push(PathBuf::from(root).join("thinpack").join("wasm"));
     }
     #[cfg(windows)]
-    if let Some(root) = env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+    if let Some(root) = non_empty("LOCALAPPDATA") {
         directories.push(PathBuf::from(root).join("thinpack").join("wasm"));
     }
-    if let Some(root) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+    if let Some(root) = non_empty("HOME") {
         directories.push(
             PathBuf::from(root)
                 .join(".cache")
@@ -586,9 +761,20 @@ fn embedded_library_directories() -> Vec<PathBuf> {
                 .join("wasm"),
         );
     }
-    directories.push(env::temp_dir().join("thinpack-wasm"));
+    directories.push(fallback_library_directory_in(temp_dir));
     directories.dedup();
     directories
+}
+
+fn fallback_library_directory_in(temp_dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        temp_dir.join(format!("thinpack-wasm-{}", effective_uid()))
+    }
+    #[cfg(not(unix))]
+    {
+        temp_dir.join("thinpack-wasm")
+    }
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -713,4 +899,151 @@ pub(crate) fn new_trap(store: *mut RawStore, message: &str) -> *mut RawTrap {
     // SAFETY: `store` is a live store pointer and `wasm_trap_new` copies the
     // message bytes before returning.
     unsafe { wasm_trap_new(store, ptr::from_ref(&message_vec)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    #[cfg(unix)]
+    use super::prepare_private_directory;
+    use super::{
+        embedded_library_directories_from, fallback_library_directory_in, write_embedded_library,
+    };
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "thinpack-wasm-test-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).expect("create test directory");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn embedded_library_directories_follow_cache_precedence() {
+        let variables = |name: &str| match name {
+            "THINPACK_CACHE" => Some(OsString::from("/cache")),
+            "XDG_CACHE_HOME" => Some(OsString::from("/xdg")),
+            "HOME" => Some(OsString::from("/home/user")),
+            _ => None,
+        };
+        let temp = Path::new("/tmp");
+        assert_eq!(
+            embedded_library_directories_from(variables, temp),
+            vec![
+                Path::new("/cache").join("wasm"),
+                Path::new("/xdg").join("thinpack").join("wasm"),
+                Path::new("/home/user")
+                    .join(".cache")
+                    .join("thinpack")
+                    .join("wasm"),
+                fallback_library_directory_in(temp),
+            ]
+        );
+
+        let empty = |_: &str| Some(OsString::new());
+        assert_eq!(
+            embedded_library_directories_from(empty, temp),
+            vec![fallback_library_directory_in(temp)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directories_reject_symlinks_and_loose_existing_permissions() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = TestDirectory::new("private-dir");
+        let target = root.path().join("target");
+        fs::create_dir(&target).expect("create target");
+        let link = root.path().join("link");
+        symlink(&target, &link).expect("create symlink");
+        assert!(prepare_private_directory(&link, false).is_err());
+        assert!(prepare_private_directory(&link, true).is_err());
+
+        let loose = root.path().join("loose");
+        fs::create_dir(&loose).expect("create loose directory");
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).expect("set loose mode");
+        assert!(prepare_private_directory(&loose, false).is_err());
+        prepare_private_directory(&loose, true).expect("tighten owned cache directory");
+        let metadata = fs::symlink_metadata(&loose).expect("loose metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+
+        let fresh = root.path().join("fresh");
+        prepare_private_directory(&fresh, false).expect("create fresh private directory");
+        let metadata = fs::symlink_metadata(&fresh).expect("fresh metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_embedded_library_replaces_existing_paths_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = TestDirectory::new("write-library");
+        let directory = root.path();
+        let destination = directory.join("libiwasm.so");
+        fs::write(&destination, b"preexisting bytes").expect("write preexisting file");
+        let written =
+            write_embedded_library(b"trusted bytes", directory, &destination).expect("write");
+        assert_eq!(written, destination);
+        assert_eq!(
+            fs::read(&destination).expect("read destination"),
+            b"trusted bytes"
+        );
+        let metadata = fs::symlink_metadata(&destination).expect("destination metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+
+        let outside = directory.join("outside");
+        fs::write(&outside, b"outside bytes").expect("write outside file");
+        let link = directory.join("linked.so");
+        symlink(&outside, &link).expect("create symlink");
+        let written =
+            write_embedded_library(b"replacement bytes", directory, &link).expect("write symlink");
+        assert_eq!(written, link);
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link metadata")
+                .is_file()
+        );
+        assert_eq!(
+            fs::read(&link).expect("read replaced path"),
+            b"replacement bytes"
+        );
+        assert_eq!(
+            fs::read(&outside).expect("read outside file"),
+            b"outside bytes"
+        );
+        let leftover = fs::read_dir(directory)
+            .expect("read directory")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".thinpack-wamr-")
+            });
+        assert!(!leftover);
+    }
 }

@@ -3807,6 +3807,7 @@ dependencies = [
 name = "thinpack-engine-rquickjs"
 version = "0.7.1"
 dependencies = [
+ "getrandom 0.4.4",
  "libloading",
  "percent-encoding",
  "rquickjs",
@@ -4245,6 +4246,7 @@ dependencies = [
 name = "thinpack-wasm"
 version = "0.7.1"
 dependencies = [
+ "libc",
  "libloading",
  "rustc-hash",
  "smallvec",

@@ -17,9 +17,10 @@ The library is searched in this order:
 1. The path in `THINPACK_WAMR_LIB`.
 2. A library registered by the runtime with `install_embedded_library(bytes)`
    (packed apps that use WebAssembly) or `install_library_path(path)` (host
-   `thinpack run`). Embedded bytes are written to a content-addressed cache
-   file under `THINPACK_CACHE`/`XDG_CACHE_HOME`/`HOME`, or the temporary
-   directory, only when a WebAssembly operation first needs them.
+   `thinpack run`). Embedded bytes are written to a private content-addressed
+   cache file under `THINPACK_CACHE`/`XDG_CACHE_HOME`/`HOME`, or a private
+   per-user temporary directory, only when a WebAssembly operation first needs
+   them.
 3. Files next to the current executable: `libiwasm.so`, `libwamr.so`,
    versioned `.so.2` variants, `libiwasm.dylib`, `libwamr.dylib`, `iwasm.dll`,
    and related platform names.
