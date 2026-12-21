@@ -11,6 +11,8 @@ use std::process::ExitCode;
 
 use clap::Parser as _;
 use clap::error::ErrorKind;
+#[cfg(test)]
+use object as _;
 
 use crate::options::{Cli, Command};
 
