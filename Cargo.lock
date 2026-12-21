@@ -4060,11 +4060,13 @@ dependencies = [
 name = "thinpack-node-process"
 version = "0.7.1"
 dependencies = [
+ "errno",
  "libc",
  "thinpack-core",
  "thinpack-engine",
  "thinpack-js",
  "thinpack-ops",
+ "tokio",
  "windows-sys 0.101.0",
 ]
 

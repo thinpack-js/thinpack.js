@@ -1,9 +1,12 @@
 mod platform;
+mod signals;
 mod tty;
 
 use thinpack_core::Invocation;
 use thinpack_core::uv::io_error_to_uv;
 use thinpack_ops::{JsErrorBox, OpDecl, OpState, OpValue, op2};
+
+use signals::{op_process_signal_close, op_process_signal_open, op_process_signal_wait};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_process_argv(),
@@ -20,6 +23,9 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_process_resource_usage(),
     op_process_tty_size(),
     op_process_set_raw_mode(),
+    op_process_signal_open(),
+    op_process_signal_wait(),
+    op_process_signal_close(),
 ];
 
 #[op2]

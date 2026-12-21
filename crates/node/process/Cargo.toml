@@ -12,7 +12,9 @@ thinpack-js.workspace = true
 thinpack-ops.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+errno = "0.3"
 libc = "0.2"
+tokio = { workspace = true, features = ["sync"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [

@@ -16,6 +16,8 @@ mod stdin;
 mod warm_cache;
 
 #[cfg(unix)]
+mod signals;
+#[cfg(unix)]
 mod tty;
 
 // A packed test normally finishes in under a second, but a debug-build RSA key generation
@@ -4630,6 +4632,8 @@ pub(super) fn print_list(cli: &super::Cli) {
         }
     }
     #[cfg(unix)]
+    signals::print_list(cli);
+    #[cfg(unix)]
     tty::print_list(cli);
     stdin::print_list(cli);
     warm_cache::print_list(cli);
@@ -4647,6 +4651,10 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         .filter(|test| cli.matches(test.name))
         .collect();
     #[cfg(unix)]
+    let signal_count = signals::selected(cli).len();
+    #[cfg(not(unix))]
+    let signal_count = 0;
+    #[cfg(unix)]
     let tty_count = tty::selected(cli).len();
     #[cfg(not(unix))]
     let tty_count = 0;
@@ -4655,6 +4663,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     let test_count = selected.len()
         + startup.len()
         + stdin::selected(cli).len()
+        + signal_count
         + tty_count
         + warm_count
         + delegate_count;
@@ -4682,6 +4691,8 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
             &mut failed,
         );
     }
+    #[cfg(unix)]
+    run_signals(cli, &mut passed, &mut failed);
     #[cfg(unix)]
     for test in tty::selected(cli) {
         let started = Instant::now();
@@ -4725,6 +4736,14 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     }
     println!("packed test result: {passed} passed; {failed} failed");
     failed == 0
+}
+
+#[cfg(unix)]
+fn run_signals(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
+    for test in signals::selected(cli) {
+        let started = Instant::now();
+        report(test.name, signals::run_test(test), started, passed, failed);
+    }
 }
 
 fn report(

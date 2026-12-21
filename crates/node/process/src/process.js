@@ -314,11 +314,62 @@
   const processListeners = new Map();
   const emitProcessListeners = (event, ...args) => {
     const entries = processListeners.get(event) ?? [];
-    for (const listener of entries.slice()) listener(...args);
-    return entries.length > 0;
+    const hadListeners = entries.length > 0;
+    for (const listener of entries.slice()) listener.apply(process, args);
+    return hadListeners;
   };
+
+  // A signal listener owns a native watch token. Like Node's uv_signal
+  // wrapper the wait is unrefed, so listeners alone do not keep the process
+  // alive, and closing the last listener restores the signal's default action.
+  const signalWatchers = new Map();
+  const signalNumberForEvent = (event) => {
+    if (typeof event !== "string" || !event.startsWith("SIG")) return 0;
+    return loadSignals()[event] ?? 0;
+  };
+  const reportSignalException = (error) => {
+    // A listener exception is an uncaught exception, not a rejected internal
+    // wait promise; deferring it through the microtask reporter matches timer
+    // callback failures without inventing an unhandledRejection.
+    queueMicrotask(() => {
+      throw error;
+    });
+  };
+  const watchSignal = async (event, watcher) => {
+    while (watcher.active) {
+      const pending = ops.op_process_signal_wait(watcher.token);
+      core.unrefOpPromise(pending);
+      const received = await pending;
+      if (!watcher.active || received === 0) return;
+      try {
+        process.emit(event, event, received);
+      } catch (error) {
+        reportSignalException(error);
+      }
+    }
+  };
+  const startSignalWatch = (event) => {
+    if (signalWatchers.has(event)) return;
+    const signum = signalNumberForEvent(event);
+    if (signum === 0) return;
+    const token = ops.op_process_signal_open(signum);
+    if (token === 0) return;
+    const watcher = { token, active: true };
+    signalWatchers.set(event, watcher);
+    watchSignal(event, watcher);
+  };
+  const stopSignalWatch = (event) => {
+    const watcher = signalWatchers.get(event);
+    if (watcher === undefined) return;
+    if ((processListeners.get(event)?.length ?? 0) > 0) return;
+    signalWatchers.delete(event);
+    watcher.active = false;
+    ops.op_process_signal_close(watcher.token);
+  };
+
   const addProcessListener = (event, listener, prepend = false) => {
     emitProcessListeners("newListener", event, listener);
+    startSignalWatch(event);
     if (!processListeners.has(event)) processListeners.set(event, []);
     const entries = processListeners.get(event);
     if (prepend) entries.unshift(listener);
@@ -327,20 +378,29 @@
   };
   const removeProcessListener = (event, listener) => {
     const entries = processListeners.get(event);
-    if (entries !== undefined) {
-      const kept = entries.filter((entry) => entry !== listener);
-      if (kept.length === 0) processListeners.delete(event);
-      else processListeners.set(event, kept);
-      emitProcessListeners("removeListener", event, listener);
+    if (entries === undefined) return process;
+    let index = -1;
+    for (let position = entries.length - 1; position >= 0; position--) {
+      const entry = entries[position];
+      if (entry === listener || entry.listener === listener) {
+        index = position;
+        break;
+      }
     }
+    if (index === -1) return process;
+    entries.splice(index, 1);
+    if (entries.length === 0) processListeners.delete(event);
+    stopSignalWatch(event);
+    emitProcessListeners("removeListener", event, listener);
     return process;
   };
 
   const addOnceListener = (event, listener, prepend) => {
     const wrapper = (...args) => {
       removeProcessListener(event, wrapper);
-      listener(...args);
+      return listener(...args);
     };
+    wrapper.listener = listener;
     return addProcessListener(event, wrapper, prepend);
   };
   // Node's process is an EventEmitter, so an unset limit follows the live
@@ -528,6 +588,7 @@
         for (const [name, entries] of [...processListeners]) {
           if (name === "removeListener") continue;
           processListeners.delete(name);
+          stopSignalWatch(name);
           for (const listener of entries.slice()) {
             emitProcessListeners("removeListener", name, listener);
           }
@@ -537,6 +598,7 @@
         const entries = processListeners.get(event);
         if (entries !== undefined) {
           processListeners.delete(event);
+          stopSignalWatch(event);
           for (const listener of entries.slice()) {
             emitProcessListeners("removeListener", event, listener);
           }
@@ -545,7 +607,9 @@
       return process;
     },
     emit: (event, ...args) => emitProcessListeners(event, ...args),
-    listeners: (event) => (processListeners.get(event) ?? []).slice(),
+    listeners: (event) =>
+      (processListeners.get(event) ?? []).map((entry) => entry.listener ?? entry),
+    rawListeners: (event) => (processListeners.get(event) ?? []).slice(),
     listenerCount: (event) => (processListeners.get(event) ?? []).length,
     _maxListeners: undefined,
     getMaxListeners() {

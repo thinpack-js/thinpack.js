@@ -202,6 +202,11 @@ implementations that account for them.
 
 ## Process and platform
 
+- Unix `process` signal listeners (`process.on('SIGTERM', …)` and other catchable
+  signals) install a self-pipe handler and receive Node's `(signal, number)` event
+  arguments; on Windows no console control handler is installed, so listeners remain
+  plain event handlers and OS signals are not delivered
+  (`crates/node/process/src/ops/signals.rs`).
 - `process.memoryUsage()` reports resident set size and leaves the heap,
   external memory, and array buffer fields at zero. On Unix platforms other
   than Linux and macOS, `rss` is the high-water mark from `getrusage`
