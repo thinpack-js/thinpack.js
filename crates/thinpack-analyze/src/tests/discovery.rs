@@ -1,9 +1,33 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::{analyze, analyze_roots_with_directories};
+use crate::{TargetPlatform, analyze, analyze_for_target, analyze_roots_with_directories};
 
 use super::{MemoryDirectories, MemoryFs};
+
+fn analyze_roots_with_directories_for_target_for_test(
+    entry: &Path,
+    fs: &MemoryFs,
+    target: TargetPlatform,
+) -> Result<crate::Analysis, crate::Error> {
+    crate::analyze_roots_with_directories_for_target(
+        entry,
+        &[],
+        fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs },
+        target,
+    )
+}
+
+fn analyze_target(
+    entry: &Path,
+    fs: &MemoryFs,
+    target: TargetPlatform,
+) -> Result<crate::Analysis, crate::Error> {
+    analyze_for_target(entry, fs, target)
+}
 
 fn yargs_package() -> [(&'static str, &'static str); 2] {
     [
@@ -27,7 +51,7 @@ fn yargs_command_dir_includes_computed_command_modules() {
             "const yargs = require('yargs');\nyargs.commandDir('./cmds');\n",
         ),
         (
-            "/app/cmds/hello.cjs",
+            "/app/cmds/hello.js",
             "module.exports = { command: 'hello' };\n",
         ),
         (
@@ -35,6 +59,52 @@ fn yargs_command_dir_includes_computed_command_modules() {
             "module.exports = { command: 'deep' };\n",
         ),
         ("/app/cmds/README.md", "not a command\n"),
+    ]);
+    let fs = MemoryFs::new(&fixtures);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/cmds/hello.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/cmds/README.md")),
+        "non-module command documentation was packed: {:?}",
+        analysis.files
+    );
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/cmds/nested/deep.js")),
+        "nested command module was packed without recurse: {:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn yargs_command_dir_honors_literal_recurse_and_extensions() {
+    let mut fixtures = yargs_package().to_vec();
+    fixtures.extend([
+        (
+            "/app/main.cjs",
+            "const yargs = require('yargs');\nyargs.commandDir('./cmds', { recurse: true, extensions: ['js', 'cjs'] });\n",
+        ),
+        ("/app/cmds/hello.cjs", "module.exports = 1;\n"),
+        ("/app/cmds/nested/deep.js", "module.exports = 2;\n"),
+        ("/app/cmds/ignored.mjs", "module.exports = 3;\n"),
     ]);
     let fs = MemoryFs::new(&fixtures);
     let analysis = analyze_roots_with_directories(
@@ -56,11 +126,10 @@ fn yargs_command_dir_includes_computed_command_modules() {
     assert!(
         !analysis
             .files
-            .contains(&PathBuf::from("/app/cmds/README.md")),
-        "non-module command documentation was packed: {:?}",
+            .contains(&PathBuf::from("/app/cmds/ignored.mjs")),
+        "{:?}",
         analysis.files
     );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
 
 #[test]
@@ -141,6 +210,7 @@ fn yargs_builder_parameter_command_dir_is_followed() {
 #[test]
 fn esm_yargs_and_node_gyp_build_imports_are_followed() {
     let addon = "/app/node_modules/widget/prebuilds/linux-x64/node.napi.node".to_owned();
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
     let fs = MemoryFs::new(&[
         ("/app/package.json", r#"{"type":"module"}"#),
         (
@@ -174,13 +244,10 @@ fn esm_yargs_and_node_gyp_build_imports_are_followed() {
         ("/app/cmds/list.js", "export default { command: 'list' };\n"),
         (addon.as_str(), "fake addon"),
     ]);
-    let analysis = analyze_roots_with_directories(
+    let analysis = analyze_roots_with_directories_for_target_for_test(
         Path::new("/app/main.mjs"),
-        &[],
         &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
+        linux_x64_glibc,
     )
     .unwrap();
     assert!(
@@ -246,6 +313,9 @@ fn require_directory_includes_modules_and_json_defaults() {
         ),
         ("/app/routes/home.js", "module.exports = 1;\n"),
         ("/app/routes/config.json", "{\"value\":2}\n"),
+        ("/app/routes/UPPER.JS", "module.exports = 3;\n"),
+        ("/app/routes/ignored.cjs", "module.exports = 4;\n"),
+        ("/app/routes/nested/deep.json", "{\"value\":5}\n"),
         ("/app/routes/NOTES.md", "docs\n"),
     ]);
     let analysis = analyze_roots_with_directories(
@@ -257,7 +327,12 @@ fn require_directory_includes_modules_and_json_defaults() {
         &MemoryDirectories { fs: &fs },
     )
     .unwrap();
-    for path in ["/app/routes/home.js", "/app/routes/config.json"] {
+    for path in [
+        "/app/routes/home.js",
+        "/app/routes/config.json",
+        "/app/routes/UPPER.JS",
+        "/app/routes/nested/deep.json",
+    ] {
         assert!(
             analysis.files.contains(&PathBuf::from(path)),
             "{path} was not packed: {:?}",
@@ -271,7 +346,56 @@ fn require_directory_includes_modules_and_json_defaults() {
         "{:?}",
         analysis.files
     );
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/routes/ignored.cjs"))
+    );
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn require_directory_honors_literal_options() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/require-directory/package.json",
+            r#"{"name":"require-directory","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/require-directory/index.js",
+            "module.exports = (module, path) => ({});\n",
+        ),
+        (
+            "/app/main.cjs",
+            "const rd = require('require-directory');\nrd(module, './routes', { recurse: false, extensions: ['cjs'] });\n",
+        ),
+        ("/app/routes/one.cjs", "module.exports = 1;\n"),
+        ("/app/routes/two.js", "module.exports = 2;\n"),
+        ("/app/routes/nested/three.cjs", "module.exports = 3;\n"),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/routes/one.cjs")),
+        "{:?}",
+        analysis.files
+    );
+    for path in ["/app/routes/two.js", "/app/routes/nested/three.cjs"] {
+        assert!(
+            !analysis.files.contains(&PathBuf::from(path)),
+            "{path} was packed: {:?}",
+            analysis.files
+        );
+    }
 }
 
 #[test]
@@ -324,7 +448,8 @@ fn node_gyp_build_fixture(binding: &str, prebuild_files: &[(&str, &str)]) -> Mem
 }
 
 #[test]
-fn node_gyp_build_includes_all_prebuild_tuple_directories() {
+fn node_gyp_build_includes_only_the_target_prebuild_addon() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
     let sources = [
         (
             "/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node",
@@ -347,11 +472,16 @@ fn node_gyp_build_includes_all_prebuild_tuple_directories() {
         "module.exports = require('node-gyp-build')(__dirname);\n",
         &sources,
     );
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    for (path, _) in sources {
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from(sources[0].0)),
+        "{:?}",
+        analysis.files
+    );
+    for (path, _) in &sources[1..] {
         assert!(
-            analysis.files.contains(&PathBuf::from(path)),
-            "{path} was not packed: {:?}",
+            !analysis.files.contains(&PathBuf::from(path)),
+            "{path} was packed: {:?}",
             analysis.files
         );
     }
@@ -359,8 +489,42 @@ fn node_gyp_build_includes_all_prebuild_tuple_directories() {
 }
 
 #[test]
+fn node_gyp_build_prefers_a_compatible_build_addon() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let fs = node_gyp_build_fixture(
+        "module.exports = require('node-gyp-build')(__dirname);\n",
+        &[
+            (
+                "/app/node_modules/widget/build/Release/widget.node",
+                "release addon",
+            ),
+            (
+                "/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node",
+                "prebuild",
+            ),
+        ],
+    );
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from(
+            "/app/node_modules/widget/build/Release/widget.node"
+        )),
+        "{:?}",
+        analysis.files
+    );
+    assert!(
+        !analysis.files.contains(&PathBuf::from(
+            "/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node"
+        )),
+        "{:?}",
+        analysis.files
+    );
+}
+
+#[test]
 fn compiled_typescript_node_gyp_build_binding_includes_prebuilds() {
     let addon = "/app/node_modules/usb/prebuilds/linux-x64/node.napi.node".to_owned();
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
     let fs = MemoryFs::new(&[
         ("/app/main.cjs", "require('usb');\n"),
         (
@@ -387,7 +551,7 @@ fn compiled_typescript_node_gyp_build_binding_includes_prebuilds() {
         ),
         (addon.as_str(), "fake usb addon"),
     ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
     assert!(
         analysis.files.contains(&PathBuf::from(&addon)),
         "{addon} was not packed: {:?}",

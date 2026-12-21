@@ -338,6 +338,65 @@ fn records_assets_named_by_literal_module_urls_in_bindings_and_object_properties
 }
 
 #[test]
+fn unused_or_directory_module_urls_do_not_warn() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "const missing = new URL('./missing.txt', import.meta.url);\n\
+             const dir = new URL('./assets', import.meta.url);\n\
+             console.log(missing, dir);\n",
+        ),
+        ("/app/assets/file.txt", "data\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn chained_create_require_resolve_feeds_asset_reads() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import fs from 'node:fs';\n\
+             import { createRequire } from 'node:module';\n\
+             console.log(fs.readFileSync(createRequire(import.meta.url).resolve('./data.json'), 'utf8'));\n",
+        ),
+        ("/app/data.json", "{}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new("/app/data.json")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn unrelated_member_path_and_fs_calls_are_not_traced() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import fs from 'node:fs';\n\
+             import { join as customJoin } from './helper.mjs';\n\
+             const store = { join: (...parts) => parts.join('/') };\n\
+             fs.readFileSync(store.join(__dirname, 'store.txt'));\n\
+             fs.readFileSync(customJoin(__dirname, 'imported.txt'));\n",
+        ),
+        (
+            "/app/helper.mjs",
+            "export const join = (...parts) => parts.join('/');\n",
+        ),
+        ("/app/store.txt", "store\n"),
+        ("/app/imported.txt", "imported\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
 fn does_not_infer_assets_from_unproved_module_urls() {
     let source = |body: &str| {
         MemoryFs::new(&[

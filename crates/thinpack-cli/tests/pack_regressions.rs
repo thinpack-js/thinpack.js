@@ -3028,13 +3028,34 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
     }
 
     #[test]
-    fn node_gyp_build_packs_prebuild_tuple_directories() {
+    fn node_gyp_build_packs_only_the_matching_prebuild_tuple() {
         let directory = TempDir::new("node-gyp-build-prebuild");
         let project = directory.path().join("project");
         let package = project.join("node_modules/widget");
-        let matching = package.join("prebuilds/linux-x64");
-        let other = package.join("prebuilds/win32-x64");
-        fs::create_dir_all(&matching).expect("create prebuild directory");
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(target_os = "windows") {
+            "win32"
+        } else {
+            "linux"
+        };
+        let arch = if cfg!(target_arch = "x86_64") {
+            "x64"
+        } else if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            panic!("unsupported test architecture");
+        };
+        let matching = package.join(format!("prebuilds/{platform}-{arch}"));
+        let other = package.join(format!(
+            "prebuilds/{}-{arch}",
+            if platform == "win32" {
+                "linux"
+            } else {
+                "win32"
+            }
+        ));
+        fs::create_dir_all(&matching).expect("create matching prebuild directory");
         fs::create_dir_all(&other).expect("create other prebuild directory");
         fs::create_dir_all(project.join("node_modules/node-gyp-build"))
             .expect("create node-gyp-build directory");
@@ -3062,7 +3083,7 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             "module.exports = require('node-gyp-build')(__dirname);\n",
         )
         .expect("write widget entry");
-        fs::write(matching.join("node.napi.glibc.node"), b"matching prebuild")
+        fs::write(matching.join("node.napi.node"), b"matching prebuild")
             .expect("write matching prebuild");
         fs::write(other.join("node.napi.node"), b"other prebuild").expect("write other prebuild");
 
@@ -3086,12 +3107,16 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
             .iter()
             .map(|file| file.path.as_str())
             .collect();
+        let expected =
+            format!("/app/node_modules/widget/prebuilds/{platform}-{arch}/node.napi.node");
+        assert!(paths.contains(&expected.as_str()), "{paths:?}");
         assert!(
-            paths.contains(&"/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node"),
-            "{paths:?}"
-        );
-        assert!(
-            paths.contains(&"/app/node_modules/widget/prebuilds/win32-x64/node.napi.node"),
+            !paths
+                .iter()
+                .any(|path| path.contains("win32-") && platform != "win32")
+                && !paths
+                    .iter()
+                    .any(|path| path.contains("linux-") && platform != "linux"),
             "{paths:?}"
         );
     }
@@ -3802,7 +3827,7 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
-    fn events_and_stream_capabilities_include_async_hooks() {
+    fn events_and_stream_capabilities_omit_public_async_hooks() {
         let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
         for (name, source) in [
             (
@@ -3828,8 +3853,8 @@ module.exports = function loadSystemModule(networkEnabled) {
             );
             let output = String::from_utf8_lossy(&listed.stdout);
             assert!(
-                output.lines().any(|line| line.starts_with("async_hooks ")),
-                "{name}: closure omitted async_hooks:\n{output}"
+                !output.lines().any(|line| line.starts_with("async_hooks ")),
+                "{name}: closure pulled public async_hooks:\n{output}"
             );
 
             fake_link_kit(
@@ -3853,11 +3878,12 @@ module.exports = function loadSystemModule(networkEnabled) {
                 .expect("read packed executable")
                 .expect("packed payload");
             assert!(
-                pack.manifest
+                !pack
+                    .manifest
                     .capabilities
                     .iter()
                     .any(|capability| capability == "async_hooks"),
-                "{name}: manifest omitted async_hooks: {:?}",
+                "{name}: manifest pulled public async_hooks: {:?}",
                 pack.manifest.capabilities
             );
         }

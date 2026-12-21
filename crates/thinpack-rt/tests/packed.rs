@@ -3791,8 +3791,8 @@ setTimeout(() => {
         capabilities: &["assert"],
         error: None,
     },
-    // `events` loads `async_hooks` lazily for EventEmitterAsyncResource; the
-    // capability closure has to carry it without an explicit async_hooks root.
+    // `events` loads its internal async-hooks implementation lazily for
+    // EventEmitterAsyncResource without adding the public async_hooks capability.
     PackedTest {
         name: "packed::events-async-resource",
         directory: "events-async-resource",
@@ -3818,8 +3818,8 @@ console.log('events async resource ok');
         capabilities: &["assert", "events"],
         error: None,
     },
-    // `stream` binds finished callbacks through AsyncResource when an async
-    // context or hook is active, which lazily requires `async_hooks`.
+    // `stream` binds finished callbacks through its internal AsyncResource when
+    // an async context or hook is active, without requiring public async_hooks.
     PackedTest {
         name: "packed::stream-finished-async-context",
         directory: "stream-finished-async-context",

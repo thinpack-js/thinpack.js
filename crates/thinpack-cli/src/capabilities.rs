@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use thinpack_analyze::{
-    Analysis, DirectoryExpansion, StaticDir, StaticDirPolicy, analyze_roots_with_directories,
+    Analysis, DirectoryExpansion, StaticDir, StaticDirPolicy, TargetPlatform,
+    analyze_roots_with_directories_for_target,
 };
 use thinpack_caps::Module;
 use thinpack_resolve::{HostFs, Resolver, normalize};
@@ -31,13 +32,24 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
     include_roots.extend(discover_babel_config_packages(&root));
     let included = expand_includes(&root, &include_roots)?;
     let directories = ProjectDirectories { root: &root };
-    let mut analysis = analyze_roots_with_directories(
+    let target = if pack {
+        let target = crate::link_kit::resolve_target(options.target, options.link_kit.as_deref())?;
+        TargetPlatform::new(
+            target.node_platform(),
+            target.node_arch(),
+            target.node_libc(),
+        )
+    } else {
+        TargetPlatform::host()
+    };
+    let mut analysis = analyze_roots_with_directories_for_target(
         &entry,
         &included,
         &HostFs,
         &allow_missing,
         &options.conditions,
         &directories,
+        target,
     )?;
     if pack {
         // A module outside the root cannot be reached from the payload. Pack leaves

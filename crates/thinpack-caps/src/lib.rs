@@ -186,23 +186,13 @@ mod tests {
     }
 
     #[test]
-    fn events_and_stream_closures_include_async_hooks() {
+    fn events_and_stream_closures_do_not_add_public_async_hooks() {
         for root in ["events", "stream"] {
             let modules =
                 closure_excluding(&[root.to_owned()], &[]).expect("capability closure succeeds");
             assert!(
-                modules.iter().any(|module| module.name == "async_hooks"),
-                "{root} closure omitted async_hooks"
-            );
-
-            let without_async_hooks =
-                closure_excluding(&[root.to_owned()], &["async_hooks".to_owned()])
-                    .expect("capability closure without async_hooks succeeds");
-            assert!(
-                !without_async_hooks
-                    .iter()
-                    .any(|module| module.name == "async_hooks"),
-                "{root} closure kept explicitly excluded async_hooks"
+                !modules.iter().any(|module| module.name == "async_hooks"),
+                "{root} closure pulled the public async_hooks capability"
             );
         }
     }

@@ -109,7 +109,7 @@ function lazyEventEmitterAsyncResource() {
   if (EventEmitterAsyncResource === undefined) {
     const {
       AsyncResource,
-    } = require('async_hooks');
+    } = require('node:thinpack/internal/async_hooks');
 
     class EventEmitterReferencingAsyncResource extends AsyncResource {
       #eventEmitter;

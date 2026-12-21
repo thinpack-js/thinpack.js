@@ -214,6 +214,28 @@ fn guarded_resolve_only_legacy_addon_is_omitted_from_data_files() {
 }
 
 #[test]
+fn unguarded_resolve_only_legacy_addon_fails_pack() {
+    let mut fs = MemoryFs::new(&[("/app/main.js", "require.resolve('./addon.node');\n")]);
+    fs.insert_bytes(
+        "/app/addon.node",
+        &addon_object(
+            BinaryFormat::Elf,
+            Architecture::X86_64,
+            &["addon_init"],
+            &["node_module_register"],
+        ),
+    );
+    let error = analyze(Path::new("/app/main.js"), &fs).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.replace('\\', "/").contains("/app/addon.node"),
+        "{message}"
+    );
+    assert!(message.contains("legacy V8/NAN"), "{message}");
+    assert!(message.contains("node_module_register"), "{message}");
+}
+
+#[test]
 fn optional_dependency_addon_only_warns_and_is_omitted() {
     let mut fs = MemoryFs::new(&[
         (

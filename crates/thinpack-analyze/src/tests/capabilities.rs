@@ -214,6 +214,7 @@ fn local_require_parameters_need_a_wrapper_dependency_map() {
         "const entry = [function (require, module, exports) { require('child_process'); }, { child_process: undefined }];\n",
         "const wrapper = { load(require) { return require('path'); } };\nwrapper.load((id) => id);\n",
         "const modules = { 1: [function (require) { require('fs'); }, { fs: 2 }], 2: [function () {}, {}] };\n",
+        "const config = { handler: [function (require) { require('fs'); }, { fs: undefined }] };\n",
     ] {
         let fs = MemoryFs::new(&[("/app/main.js", source)]);
         let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();

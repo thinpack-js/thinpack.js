@@ -25,7 +25,7 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSyntax, ScratchAllocator};
 use crate::{
     ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, constants, discovery,
-    js_string, record_static_dir, require, static_path, worker,
+    js_string, prebuild, record_static_dir, require, static_path, worker,
 };
 
 static MODULE_LOAD_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -75,6 +75,7 @@ pub(crate) struct CollectContext<'a> {
     pub(crate) resolver: &'a Resolver<'a>,
     pub(crate) custom_conditions: &'a [String],
     pub(crate) modules: &'a ModuleCache,
+    pub(crate) target: crate::TargetPlatform,
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +109,7 @@ pub(crate) fn collect_specifiers_isolated(
         resolver,
         custom_conditions,
         modules,
+        target,
     } = context;
     let source = program.source_text;
     // Escaped identifiers and string literals can hide any of the trigger names.
@@ -213,6 +215,7 @@ pub(crate) fn collect_specifiers_isolated(
         fs,
         resolver,
         custom_conditions,
+        target,
     };
     collector.visit_program(&program);
     if full_nodes {
@@ -435,6 +438,86 @@ fn path_specifier(path: &Path) -> String {
     }
 }
 
+#[derive(Default)]
+struct DirectoryOptions {
+    recurse: Option<bool>,
+    extensions: Option<Vec<String>>,
+}
+
+fn directory_options(expression: Option<&Expression<'_>>) -> DirectoryOptions {
+    let Some(Expression::ObjectExpression(object)) =
+        expression.map(Expression::without_parentheses)
+    else {
+        return DirectoryOptions::default();
+    };
+    let mut options = DirectoryOptions::default();
+    for entry in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = entry else {
+            continue;
+        };
+        if property.key.is_computed() {
+            continue;
+        }
+        let Some(key) = require::property_key(&property.key) else {
+            continue;
+        };
+        match key {
+            "recurse" => {
+                if let Expression::BooleanLiteral(literal) = property.value.without_parentheses() {
+                    options.recurse = Some(literal.value);
+                }
+            }
+            "extensions" => {
+                options.extensions = string_array(&property.value).map(|extensions| {
+                    extensions
+                        .into_iter()
+                        .filter_map(|extension| {
+                            let extension = extension
+                                .strip_prefix('.')
+                                .unwrap_or(&extension)
+                                .to_ascii_lowercase();
+                            matches!(
+                                extension.as_str(),
+                                "js" | "cjs" | "mjs" | "json" | "ts" | "cts" | "mts" | "tsx"
+                            )
+                            .then_some(extension)
+                        })
+                        .collect()
+                });
+            }
+            _ => {}
+        }
+    }
+    options
+}
+
+fn string_array(expression: &Expression<'_>) -> Option<Vec<String>> {
+    let Expression::ArrayExpression(array) = expression.without_parentheses() else {
+        return None;
+    };
+    array
+        .elements
+        .iter()
+        .map(|element| {
+            let Expression::StringLiteral(literal) = element.as_expression()?.without_parentheses()
+            else {
+                return None;
+            };
+            literal.value.as_str().map(str::to_owned)
+        })
+        .collect()
+}
+
+fn path_matches_extensions(path: &Path, extensions: &[String]) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extensions
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+        })
+}
+
 /// Whether `call` reads an asset through `readFile`, `readFileSync`, or
 /// `createReadStream` on any receiver. Direct reads keep their long-standing
 /// receiver-independent behavior; only inference needs a proven `fs` binding.
@@ -555,6 +638,7 @@ struct SpecifierCollector<'a, 's> {
     fs: &'s dyn FileSystem,
     resolver: &'s Resolver<'s>,
     custom_conditions: &'s [String],
+    target: crate::TargetPlatform,
 }
 
 impl<'a> SpecifierCollector<'a, '_> {
@@ -1319,8 +1403,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         else {
             return;
         };
-        if path != self.path {
-            self.record_asset(path);
+        if path != self.path && self.resolver.is_file(&path) {
+            self.data_files.insert(path);
         }
     }
 
@@ -1931,8 +2015,8 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     /// yargs resolves a relative `commandDir` argument against the module that
-    /// called it, then require-directory loads every matching file in that
-    /// directory. Record that directory as computed module candidates.
+    /// called it and loads direct `.js` files by default. Literal options can
+    /// add extensions or recursion.
     fn record_yargs_command_dir(&mut self, call: &CallExpression<'a>) {
         if !discovery::is_yargs_command_dir(call, self.semantic) {
             return;
@@ -1950,12 +2034,18 @@ impl<'a> SpecifierCollector<'a, '_> {
         ) else {
             return;
         };
-        self.record_command_directory(directory, StaticDir::modules(), "yargs `commandDir(...)`");
+        let options = directory_options(call.arguments.get(1).and_then(Argument::as_expression));
+        let extensions = options.extensions.unwrap_or_else(|| vec!["js".to_owned()]);
+        self.record_command_directory(
+            directory,
+            &extensions,
+            options.recurse.unwrap_or(false),
+            "yargs `commandDir(...)`",
+        );
     }
 
-    /// Direct require-directory calls take the same relative directory as their
-    /// second argument, or the calling module's directory when no path is
-    /// passed.
+    /// Direct require-directory calls take a relative directory and optional
+    /// loader options; its defaults recurse and load `.js` and `.json` files.
     fn record_require_directory(&mut self, call: &CallExpression<'a>) {
         if !discovery::is_require_directory_call(call, self.semantic) {
             return;
@@ -1966,16 +2056,22 @@ impl<'a> SpecifierCollector<'a, '_> {
             .first()
             .and_then(Argument::as_expression)
             .filter(|argument| self.is_commonjs_module(argument));
-        let path_argument = call.arguments.get(1).and_then(Argument::as_expression);
-        let directory = match path_argument {
-            Some(argument)
-                if matches!(
+        let second = call.arguments.get(1).and_then(Argument::as_expression);
+        let (path_argument, options_argument) = if module_argument.is_some()
+            && second.is_some_and(|argument| {
+                matches!(
                     argument.without_parentheses(),
                     Expression::ObjectExpression(_)
-                ) =>
-            {
-                module_argument.map(|_| base.to_path_buf())
-            }
+                )
+            }) {
+            (None, second)
+        } else {
+            (
+                second,
+                call.arguments.get(2).and_then(Argument::as_expression),
+            )
+        };
+        let directory = match path_argument {
             Some(argument) => static_path::evaluate_from_base(
                 argument,
                 base,
@@ -1988,9 +2084,14 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(directory) = directory else {
             return;
         };
+        let options = directory_options(options_argument);
+        let extensions = options
+            .extensions
+            .unwrap_or_else(|| vec!["js".to_owned(), "json".to_owned()]);
         self.record_command_directory(
             directory,
-            StaticDir::require_directory(),
+            &extensions,
+            options.recurse.unwrap_or(true),
             "require-directory",
         );
     }
@@ -2007,7 +2108,8 @@ impl<'a> SpecifierCollector<'a, '_> {
     fn record_command_directory(
         &mut self,
         directory: PathBuf,
-        filter: StaticDir,
+        extensions: &[String],
+        recurse: bool,
         description: &str,
     ) {
         if !self.resolver.is_dir(&directory) {
@@ -2023,18 +2125,34 @@ impl<'a> SpecifierCollector<'a, '_> {
             }
             return;
         }
-        let dirs = if self.try_depth > 0 {
-            &mut self.guarded_dirs
-        } else {
-            &mut self.static_dirs
+        if recurse {
+            let dirs = if self.try_depth > 0 {
+                &mut self.guarded_dirs
+            } else {
+                &mut self.static_dirs
+            };
+            let filter =
+                StaticDir::extensions(extensions.iter().map(String::as_str)).case_insensitive();
+            record_static_dir(dirs, directory, filter);
+            return;
+        }
+        let Ok(entries) = self.fs.read_dir(&directory) else {
+            return;
         };
-        record_static_dir(dirs, directory, filter);
+        let optional = self.try_depth > 0;
+        let mut files: Vec<PathBuf> = entries
+            .into_iter()
+            .filter(|path| self.resolver.is_file(path) && path_matches_extensions(path, extensions))
+            .collect();
+        files.sort();
+        for path in files {
+            self.add(path_specifier(&path), false, optional, false);
+        }
     }
 
     /// `node-gyp-build` searches `build/Release`, `build/Debug`, and then
-    /// `prebuilds/<platform>-<arch>` tuple directories relative to its argument.
-    /// Pack the addon-bearing directories so both native and cross-target packs
-    /// carry the tuple the target runtime selects.
+    /// `prebuilds/<platform>-<arch>` for the target runtime. Pack only the
+    /// winning addon for this pack target and leave other platform binaries out.
     fn record_node_gyp_build(&mut self, call: &CallExpression<'a>) {
         if !discovery::is_node_gyp_build_call(call, self.semantic) {
             return;
@@ -2062,56 +2180,38 @@ impl<'a> SpecifierCollector<'a, '_> {
             return;
         }
         let optional = self.try_depth > 0;
-        let mut found = false;
-        let mut build_files = self.node_addon_files(&root.join("build/Release"));
-        if build_files.is_empty() {
-            build_files = self.node_addon_files(&root.join("build/Debug"));
-        }
-        for path in build_files {
-            self.add(path_specifier(&path), false, optional, false);
-            found = true;
-        }
-        let prebuilds = root.join("prebuilds");
-        if let Ok(entries) = self.fs.read_dir(&prebuilds) {
-            let mut directories: Vec<PathBuf> = entries
-                .into_iter()
-                .filter(|entry| self.resolver.is_dir(entry))
-                .collect();
-            directories.sort();
-            for directory in directories {
-                for path in self.node_addon_files(&directory) {
-                    self.add(path_specifier(&path), false, optional, false);
-                    found = true;
-                }
+        let mut selected = None;
+        for directory in [root.join("build/Release"), root.join("build/Debug")] {
+            if let Ok(entries) = self.fs.read_dir(&directory)
+                && let Some(path) = prebuild::select_build_addon(&entries, self.target, self.fs)
+            {
+                selected = Some(path);
+                break;
             }
         }
-        if !found && self.try_depth == 0 && self.conditional_depth == 0 {
+        let prebuilds = root.join("prebuilds");
+        if selected.is_none()
+            && let Ok(entries) = self.fs.read_dir(&prebuilds)
+            && let Some(directory) = prebuild::select_prebuild_directory(&entries, self.target)
+            && let Ok(files) = self.fs.read_dir(&directory)
+        {
+            selected = prebuild::select_prebuild_file(&files, self.target);
+        }
+        if let Some(path) = selected {
+            self.add(path_specifier(&path), false, optional, false);
+        } else if self.try_depth == 0 && self.conditional_depth == 0 {
+            let (platform, arch) = (self.target.os, self.target.arch);
+            let expected = prebuilds.join(format!("{platform}-{arch}"));
             self.warnings.push(Warning {
                 message: format!(
-                    "{}: node-gyp-build directory {} has no native addon in build/Release, build/Debug, or prebuilds; add {} with `--include <path>` or `--asset <path>`",
+                    "{}: node-gyp-build directory {} has no native addon for {platform}-{arch}; add {} with `--include <path>` or `--asset <path>`",
                     self.path.display(),
                     root.display(),
-                    prebuilds.display()
+                    expected.display()
                 ),
                 strict: false,
             });
         }
-    }
-
-    fn node_addon_files(&self, directory: &Path) -> Vec<PathBuf> {
-        let Ok(entries) = self.fs.read_dir(directory) else {
-            return Vec::new();
-        };
-        let mut files: Vec<PathBuf> = entries
-            .into_iter()
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "node")
-                    && self.resolver.is_file(path)
-            })
-            .collect();
-        files.sort();
-        files
     }
 
     /// Whether `call` invokes a requested operation through a proven `fs`

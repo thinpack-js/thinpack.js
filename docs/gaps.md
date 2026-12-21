@@ -210,10 +210,10 @@ usage are documented in the [runtime reference](reference.md).
 - Real Linux runtime checks cover `better-sqlite3` 13.2.0 (BigInt,
   `Uint8Array`, type tags, finalizers), the `@swc/core` 1.16.32 carrier,
   `unrs-resolver` 1.13.0 and prebuilt addons using either registration path,
-  including `usb` prebuilds discovered through node-gyp-build. Packing carries
-  the `build/Release`/`build/Debug` `.node` files and all
-  `prebuilds/<platform>-<arch>` tuples for node-gyp-build packages so
-  cross-target packs include the tuple the target runtime selects.
+  including `usb` prebuilds discovered through node-gyp-build. Packing selects
+  the compatible `build/Release`/`build/Debug` addon or the winning
+  `prebuilds/<platform>-<arch>` tag for the pack target, so cross-target packs
+  carry the addon the target runtime selects rather than every platform binary.
 - Still unsupported at runtime: legacy V8/NAN addons (required ones are
   rejected at pack time; guarded ones are omitted from the payload and fail
   with a catchable module-load error if loaded), `node-pre-gyp`-style downloads

@@ -63,7 +63,7 @@ function isRequest(stream) {
 const nop = () => {};
 
 function bindAsyncResource(fn, type) {
-  AsyncResource ??= require('async_hooks').AsyncResource;
+  AsyncResource ??= require('node:thinpack/internal/async_hooks').AsyncResource;
   const resource = new AsyncResource(type);
   return function(...args) {
     return resource.runInAsyncScope(fn, this, ...args);

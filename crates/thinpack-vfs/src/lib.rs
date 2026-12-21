@@ -222,6 +222,17 @@ impl FileSystem for Vfs {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
     }
 
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        let key = self
+            .key(path)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let entries = self
+            .children
+            .get(key.as_ref())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        Ok(entries.iter().map(|entry| key.join(&entry.name)).collect())
+    }
+
     fn format_override(&self, path: &Path) -> Option<Format> {
         self.formats.get(self.key(path)?.as_ref()).copied()
     }

@@ -48,9 +48,10 @@ pub(crate) fn module_wrapper_requires<'a>(
         let AstKind::ArrayExpression(entry) = node.kind() else {
             continue;
         };
-        if entry.elements.len() != 2
-            || !matches!(nodes.parent_kind(node.id()), AstKind::ObjectProperty(_))
-        {
+        let AstKind::ObjectProperty(property) = nodes.parent_kind(node.id()) else {
+            continue;
+        };
+        if entry.elements.len() != 2 || !is_module_table_key(&property.key) {
             continue;
         }
         let Some(first) = entry.elements[0].as_expression() else {
@@ -107,6 +108,17 @@ pub(crate) fn module_wrapper_requires<'a>(
         .collect();
     requires.extend(aliases);
     requires
+}
+
+/// Browserify's module table keys are numeric module IDs.
+fn is_module_table_key(key: &PropertyKey<'_>) -> bool {
+    match key {
+        PropertyKey::StaticNumericLiteral(_) => true,
+        PropertyKey::StaticStringLiteral(literal) => literal.value.as_str().is_some_and(|value| {
+            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+        }),
+        _ => false,
+    }
 }
 
 /// Whether a literal specifier called through a browserify-style module wrapper

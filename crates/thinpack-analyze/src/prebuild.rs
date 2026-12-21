@@ -1,0 +1,243 @@
+//! Target selection for `node-gyp-build` build and prebuild addons.
+//!
+//! A package can ship `build/Release`, `build/Debug`, and
+//! `prebuilds/<platform>-<arch>[/+<arch>...]/<tags>.node`. Packing selects the
+//! addon the packed executable can load for the requested target, matching
+//! `node-gyp-build`'s tuple and tag precedence instead of carrying every
+//! platform binary.
+
+use std::path::{Path, PathBuf};
+
+use object::{Architecture, BinaryFormat, Object as _};
+use thinpack_resolve::FileSystem;
+
+use crate::TargetPlatform;
+
+const NODE_MODULES_ABI: &str = "147";
+const NODE_UV_MAJOR: &str = "1";
+
+/// `node-gyp-build`'s tuple selection: matching platform and architecture,
+/// preferring fewer architectures and breaking ties lexicographically.
+pub(crate) fn select_prebuild_directory(
+    entries: &[PathBuf],
+    target: TargetPlatform,
+) -> Option<PathBuf> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.file_name()?.to_str()?;
+            let (platform, architectures) = name.split_once('-')?;
+            if platform != target.os || architectures.contains('-') {
+                return None;
+            }
+            let architectures: Vec<&str> = architectures.split('+').collect();
+            if architectures.is_empty()
+                || architectures.iter().any(|entry| entry.is_empty())
+                || !architectures.contains(&target.arch)
+            {
+                return None;
+            }
+            Some((architectures.len(), name, entry))
+        })
+        .min_by(|(left_count, left_name, _), (right_count, right_name, _)| {
+            left_count
+                .cmp(right_count)
+                .then_with(|| left_name.cmp(right_name))
+        })
+        .map(|(_, _, path)| path.clone())
+}
+
+#[derive(Debug)]
+struct Tags<'a> {
+    path: &'a Path,
+    runtime: Option<&'a str>,
+    abi: Option<&'a str>,
+    napi: bool,
+    uv: Option<&'a str>,
+    armv: Option<&'a str>,
+    libc: Option<&'a str>,
+    specificity: u8,
+}
+
+impl<'a> Tags<'a> {
+    fn parse(path: &'a Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?;
+        let mut parts = name.split('.');
+        if parts.next_back()? != "node" {
+            return None;
+        }
+        let mut tags = Self {
+            path,
+            runtime: None,
+            abi: None,
+            napi: false,
+            uv: None,
+            armv: None,
+            libc: None,
+            specificity: 0,
+        };
+        for tag in parts {
+            if matches!(tag, "node" | "electron" | "node-webkit") {
+                tags.runtime = Some(tag);
+            } else if tag == "napi" {
+                tags.napi = true;
+            } else if let Some(abi) = tag.strip_prefix("abi") {
+                tags.abi = Some(abi);
+            } else if let Some(uv) = tag.strip_prefix("uv") {
+                tags.uv = Some(uv);
+            } else if let Some(armv) = tag.strip_prefix("armv") {
+                tags.armv = Some(armv);
+            } else if matches!(tag, "glibc" | "musl") {
+                tags.libc = Some(tag);
+            } else {
+                continue;
+            }
+            tags.specificity += 1;
+        }
+        Some(tags)
+    }
+
+    fn matches(&self, target: TargetPlatform) -> bool {
+        if self.runtime.is_some_and(|runtime| runtime != "node") {
+            return false;
+        }
+        if self
+            .abi
+            .is_some_and(|abi| abi != NODE_MODULES_ABI && !self.napi)
+        {
+            return false;
+        }
+        if self.uv.is_some_and(|uv| uv != NODE_UV_MAJOR) {
+            return false;
+        }
+        let expected_armv = (target.arch == "arm64").then_some("8");
+        if self.armv.is_some_and(|armv| Some(armv) != expected_armv) {
+            return false;
+        }
+        if self.libc.is_some_and(|libc| Some(libc) != target.libc) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Select the single `.node` winner inside a matching prebuild tuple.
+pub(crate) fn select_prebuild_file(files: &[PathBuf], target: TargetPlatform) -> Option<PathBuf> {
+    files
+        .iter()
+        .filter_map(|path| Tags::parse(path))
+        .filter(|tags| tags.matches(target))
+        .min_by(|left, right| {
+            let left_runtime = left.runtime.is_some();
+            let right_runtime = right.runtime.is_some();
+            left_runtime
+                .cmp(&right_runtime)
+                .reverse()
+                .then_with(|| right.abi.is_some().cmp(&left.abi.is_some()))
+                .then_with(|| right.specificity.cmp(&left.specificity))
+                .then_with(|| left.path.cmp(right.path))
+        })
+        .map(|tags| tags.path.to_path_buf())
+}
+
+/// Select the first compatible `.node` in `build/Release` or `build/Debug`.
+pub(crate) fn select_build_addon(
+    entries: &[PathBuf],
+    target: TargetPlatform,
+    fs: &dyn FileSystem,
+) -> Option<PathBuf> {
+    let mut files: Vec<PathBuf> = entries
+        .iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "node")
+        })
+        .cloned()
+        .collect();
+    files.sort();
+    files.into_iter().find(|path| {
+        let Ok(bytes) = fs.read(path) else {
+            return false;
+        };
+        let Ok(file) = object::File::parse(bytes.as_slice()) else {
+            // A file the object parser does not understand is left to the
+            // addon diagnostics rather than silently dropping a possible addon.
+            return true;
+        };
+        expected_format(target).is_some_and(|format| file.format() == format)
+            && file.architecture() == expected_arch(target)
+    })
+}
+
+fn expected_format(target: TargetPlatform) -> Option<BinaryFormat> {
+    match target.os {
+        "linux" | "android" => Some(BinaryFormat::Elf),
+        "darwin" | "ios" => Some(BinaryFormat::MachO),
+        "win32" => Some(BinaryFormat::Pe),
+        _ => None,
+    }
+}
+
+fn expected_arch(target: TargetPlatform) -> Architecture {
+    match target.arch {
+        "x64" | "x86_64" => Architecture::X86_64,
+        "ia32" | "x86" => Architecture::I386,
+        "arm64" | "aarch64" => Architecture::Aarch64,
+        "arm" => Architecture::Arm,
+        _ => Architecture::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::TargetPlatform;
+
+    use super::{select_prebuild_directory, select_prebuild_file};
+
+    const LINUX_X64_GNU: TargetPlatform = TargetPlatform::new("linux", "x64", Some("glibc"));
+    const LINUX_ARM64_MUSL: TargetPlatform = TargetPlatform::new("linux", "arm64", Some("musl"));
+
+    #[test]
+    fn selects_the_matching_tuple_and_prefers_single_architecture() {
+        let entries = vec![
+            PathBuf::from("/pkg/prebuilds/linux-x64+arm64"),
+            PathBuf::from("/pkg/prebuilds/linux-x64"),
+            PathBuf::from("/pkg/prebuilds/win32-x64"),
+        ];
+        assert_eq!(
+            select_prebuild_directory(&entries, LINUX_X64_GNU),
+            Some(PathBuf::from("/pkg/prebuilds/linux-x64"))
+        );
+        assert_eq!(
+            select_prebuild_directory(&entries[..1], LINUX_X64_GNU),
+            Some(PathBuf::from("/pkg/prebuilds/linux-x64+arm64"))
+        );
+        assert_eq!(
+            select_prebuild_directory(&entries, LINUX_ARM64_MUSL),
+            Some(PathBuf::from("/pkg/prebuilds/linux-x64+arm64"))
+        );
+    }
+
+    #[test]
+    fn selects_the_most_specific_matching_tag_and_libc() {
+        let files = vec![
+            PathBuf::from("/pkg/prebuilds/linux-x64/node.napi.glibc.node"),
+            PathBuf::from("/pkg/prebuilds/linux-x64/node.napi.musl.node"),
+            PathBuf::from("/pkg/prebuilds/linux-x64/node.abi147.glibc.node"),
+        ];
+        assert_eq!(
+            select_prebuild_file(&files, LINUX_X64_GNU),
+            Some(PathBuf::from(
+                "/pkg/prebuilds/linux-x64/node.abi147.glibc.node"
+            ))
+        );
+        assert_eq!(
+            select_prebuild_file(&files, TargetPlatform::new("linux", "x64", Some("musl"))),
+            Some(PathBuf::from(
+                "/pkg/prebuilds/linux-x64/node.napi.musl.node"
+            ))
+        );
+    }
+}

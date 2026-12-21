@@ -125,6 +125,38 @@ impl Target {
         }
     }
 
+    /// Node's `process.platform` name for this target.
+    #[must_use]
+    pub const fn node_platform(self) -> &'static str {
+        match self.platform {
+            Platform::Gnu | Platform::Musl => "linux",
+            Platform::Darwin => "darwin",
+            Platform::GnuPe => "win32",
+        }
+    }
+
+    /// Node's `process.arch` name for this target.
+    #[must_use]
+    pub const fn node_arch(self) -> &'static str {
+        match self.architecture {
+            Architecture::X86_64 => "x64",
+            Architecture::Aarch64 => "arm64",
+            Architecture::I386 => "ia32",
+            Architecture::Arm => "arm",
+            _ => "unknown",
+        }
+    }
+
+    /// `node-gyp-build`'s libc selector for this target.
+    #[must_use]
+    pub const fn node_libc(self) -> Option<&'static str> {
+        match self.platform {
+            Platform::Gnu => Some("glibc"),
+            Platform::Musl => Some("musl"),
+            Platform::Darwin | Platform::GnuPe => None,
+        }
+    }
+
     #[must_use]
     pub const fn object_format(self) -> BinaryFormat {
         match self.platform {

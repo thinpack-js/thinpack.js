@@ -233,16 +233,18 @@ pub fn compress_chunked(blob: &[u8], quality: u32) -> Vec<u8> {
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when `blob` exceeds [`MAX_BLOB_LEN`] bytes.
+///
+/// # Panics
+///
+/// Panics only if the platform cannot represent a 256 MiB blob or its chunks
+/// in the format's 32-bit fields.
 #[cfg(feature = "encode")]
 pub fn try_compress_chunked(blob: &[u8], quality: u32) -> Result<Vec<u8>, Error> {
     check_blob_len(blob.len())?;
-    let length = u64::try_from(blob.len())
-        .map_err(|_| Error::Invalid("blob length is too large".to_owned()))?;
+    let length = u64::try_from(blob.len()).expect("MAX_BLOB_LEN fits in u64");
     let count = blob.len().div_ceil(CHUNK_SIZE);
-    let count_field =
-        u32::try_from(count).map_err(|_| Error::Invalid("blob has too many chunks".to_owned()))?;
-    let chunk_size = u32::try_from(CHUNK_SIZE)
-        .map_err(|_| Error::Invalid("chunk size is too large".to_owned()))?;
+    let count_field = u32::try_from(count).expect("MAX_BLOB_LEN bounds the chunk count");
+    let chunk_size = u32::try_from(CHUNK_SIZE).expect("CHUNK_SIZE fits in u32");
     let chunks: Vec<Vec<u8>> = if blob.is_empty() {
         Vec::new()
     } else if blob.len() <= CHUNK_SIZE {
@@ -261,8 +263,7 @@ pub fn try_compress_chunked(blob: &[u8], quality: u32) -> Result<Vec<u8>, Error>
     framed.extend_from_slice(&length.to_le_bytes());
     framed.extend_from_slice(&count_field.to_le_bytes());
     for chunk in &chunks {
-        let chunk_len = u32::try_from(chunk.len())
-            .map_err(|_| Error::Invalid("compressed chunk is too large".to_owned()))?;
+        let chunk_len = u32::try_from(chunk.len()).expect("compressed chunk fits in u32");
         framed.extend_from_slice(&chunk_len.to_le_bytes());
     }
     for chunk in chunks {

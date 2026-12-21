@@ -14,7 +14,10 @@ use thinpack_resolve::{FileSystem, Format, Resolver};
 
 use crate::collector::{CollectContext, collect_specifiers_isolated};
 use crate::path_util::PathValue;
-use crate::{Error, FileOutcome, WalkOutput, Warning, constants, path_calls, require, typescript};
+use crate::{
+    Error, FileOutcome, TargetPlatform, WalkOutput, Warning, constants, path_calls, require,
+    typescript,
+};
 
 #[derive(Clone)]
 pub(crate) enum ModuleSource {
@@ -91,6 +94,7 @@ impl ModuleCache {
         fs: &dyn FileSystem,
         resolver: &Resolver<'_>,
         custom_conditions: &[String],
+        target: TargetPlatform,
         arenas: &mut ParseArenas,
     ) -> Result<FileOutcome, Error> {
         arenas.parse.reset();
@@ -99,6 +103,7 @@ impl ModuleCache {
             fs,
             resolver,
             custom_conditions,
+            target,
             &arenas.parse,
             &arenas.scratch,
         );
@@ -106,12 +111,17 @@ impl ModuleCache {
         result
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries the parse arena and target context explicitly"
+    )]
     fn analyze_file_with(
         &self,
         path: &Path,
         fs: &dyn FileSystem,
         resolver: &Resolver<'_>,
         custom_conditions: &[String],
+        target: TargetPlatform,
         allocator: &Allocator,
         scratch: &ScratchAllocator,
     ) -> Result<FileOutcome, Error> {
@@ -142,6 +152,7 @@ impl ModuleCache {
                 resolver,
                 custom_conditions,
                 modules: self,
+                target,
             },
             scratch,
             &mut output,

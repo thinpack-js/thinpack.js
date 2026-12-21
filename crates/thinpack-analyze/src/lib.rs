@@ -6,6 +6,7 @@ mod native_addon;
 mod path_calls;
 mod path_util;
 mod payload;
+mod prebuild;
 mod require;
 mod session;
 mod static_path;
@@ -24,6 +25,60 @@ pub use payload::{PayloadFile, PayloadSource, virtual_path};
 
 use session::{AnalysisSession, NoStaticDirs};
 use thinpack_resolve::{FileSystem, Format};
+
+/// The Node platform identity used when selecting target-specific native assets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TargetPlatform {
+    /// Node's `process.platform` name (`linux`, `darwin`, `win32`).
+    pub os: &'static str,
+    /// Node's `process.arch` name (`x64`, `arm64`, ...).
+    pub arch: &'static str,
+    /// `node-gyp-build`'s libc tag (`glibc`, `musl`), when applicable.
+    pub libc: Option<&'static str>,
+}
+
+impl TargetPlatform {
+    #[must_use]
+    pub const fn new(os: &'static str, arch: &'static str, libc: Option<&'static str>) -> Self {
+        Self { os, arch, libc }
+    }
+
+    #[must_use]
+    pub const fn host() -> Self {
+        let os = if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(target_os = "windows") {
+            "win32"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(target_os = "freebsd") {
+            "freebsd"
+        } else {
+            "unknown"
+        };
+        let arch = if cfg!(target_arch = "x86_64") {
+            "x64"
+        } else if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else if cfg!(target_arch = "x86") {
+            "ia32"
+        } else if cfg!(target_arch = "arm") {
+            "arm"
+        } else {
+            "unknown"
+        };
+        let libc = if cfg!(target_os = "linux") {
+            if cfg!(target_env = "musl") {
+                Some("musl")
+            } else {
+                Some("glibc")
+            }
+        } else {
+            None
+        };
+        Self { os, arch, libc }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Warning {
@@ -47,6 +102,9 @@ pub struct StaticDir {
     /// A dependency package's shipped runtime files, excluding tests, docs, and
     /// declarations. Only a fallback scan carries this flag.
     pub(crate) runtime_package: bool,
+    /// Match extensions without regard to case, like `require-directory`'s
+    /// `/i` regex and yargs' loader.
+    pub(crate) case_insensitive: bool,
 }
 
 impl StaticDir {
@@ -55,6 +113,7 @@ impl StaticDir {
             enumerated: true,
             modules: None,
             runtime_package: false,
+            case_insensitive: false,
         }
     }
 
@@ -63,18 +122,17 @@ impl StaticDir {
             enumerated: false,
             modules: Some(extensions.into_iter().map(str::to_owned).collect()),
             runtime_package: false,
+            case_insensitive: false,
         }
+    }
+
+    pub(crate) const fn case_insensitive(mut self) -> Self {
+        self.case_insensitive = true;
+        self
     }
 
     pub(crate) fn modules() -> Self {
         Self::extensions(["js", "cjs", "mjs", "ts", "cts", "mts", "tsx"])
-    }
-
-    /// A directory `require-directory` scans: its default extensions include
-    /// JSON files as well as JavaScript modules, and its recursion reaches
-    /// nested directories.
-    pub(crate) fn require_directory() -> Self {
-        Self::extensions(["js", "cjs", "mjs", "json"])
     }
 
     pub(crate) fn package() -> Self {
@@ -96,12 +154,14 @@ impl StaticDir {
                     .collect(),
             ),
             runtime_package: true,
+            case_insensitive: false,
         }
     }
 
     pub(crate) fn merge(&mut self, other: &Self) {
         self.enumerated |= other.enumerated;
         self.runtime_package &= other.runtime_package;
+        self.case_insensitive |= other.case_insensitive;
         match (&mut self.modules, &other.modules) {
             (Some(left), Some(right)) => left.extend(right.iter().cloned()),
             (None, Some(right)) => self.modules = Some(right.clone()),
@@ -133,7 +193,15 @@ impl StaticDir {
         self.modules.as_ref().is_some_and(|extensions| {
             path.extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extensions.contains(extension))
+                .is_some_and(|extension| {
+                    extensions.iter().any(|candidate| {
+                        if self.case_insensitive {
+                            candidate.eq_ignore_ascii_case(extension)
+                        } else {
+                            candidate == extension
+                        }
+                    })
+                })
         })
     }
 
@@ -483,7 +551,63 @@ pub fn analyze_roots_with_directories(
     custom_conditions: &[String],
     policy: &impl StaticDirPolicy,
 ) -> Result<Analysis, Error> {
-    AnalysisSession::new(entry, roots, fs, allow_missing, custom_conditions, policy).analyze()
+    analyze_roots_with_directories_for_target(
+        entry,
+        roots,
+        fs,
+        allow_missing,
+        custom_conditions,
+        policy,
+        TargetPlatform::host(),
+    )
+}
+
+/// Analyze for an explicit target platform, selecting target-specific native
+/// build/prebuild inputs with that platform identity.
+///
+/// # Errors
+///
+/// Returns the same errors as [`analyze_roots_with_directories`].
+pub fn analyze_roots_with_directories_for_target(
+    entry: &Path,
+    roots: &[PathBuf],
+    fs: &impl FileSystem,
+    allow_missing: &BTreeSet<String>,
+    custom_conditions: &[String],
+    policy: &impl StaticDirPolicy,
+    target: TargetPlatform,
+) -> Result<Analysis, Error> {
+    AnalysisSession::new(
+        entry,
+        roots,
+        fs,
+        allow_missing,
+        custom_conditions,
+        policy,
+        target,
+    )
+    .analyze()
+}
+
+/// Analyze the entry for an explicit target platform.
+///
+/// # Errors
+///
+/// Returns the same errors as [`analyze`].
+pub fn analyze_for_target(
+    entry: &Path,
+    fs: &impl FileSystem,
+    target: TargetPlatform,
+) -> Result<Analysis, Error> {
+    analyze_roots_with_directories_for_target(
+        entry,
+        &[],
+        fs,
+        &BTreeSet::new(),
+        &[],
+        &NoStaticDirs,
+        target,
+    )
 }
 
 /// Whether `specifier` names a package rather than a relative, absolute, or

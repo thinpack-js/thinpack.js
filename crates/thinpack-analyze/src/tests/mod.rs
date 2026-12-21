@@ -163,10 +163,7 @@ fn walks_relative_and_builtin_requires() {
             PathBuf::from("/app/main.js")
         ]
     );
-    assert_eq!(
-        capabilities(&analysis),
-        vec!["async_hooks", "events", "path", "process"]
-    );
+    assert_eq!(capabilities(&analysis), vec!["events", "path", "process"]);
     assert_eq!(
         analysis.builtins["events"],
         BTreeSet::from([PathBuf::from("/app/lib/index.js")])
