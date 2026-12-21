@@ -108,8 +108,15 @@ jobs:
 
   windows-smoke:
     name: Runtime smokes (windows-latest)
+    # Building the Windows GNU PE release kit needs its own host toolchain and a
+    # full release build; windows-tests already covers runtime behavior on every
+    # PR. Run this release-kit smoke on main, dispatch, or a PR labelled
+    # `windows-smoke` (for link-kit or Windows packaging changes).
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'windows-smoke')
     runs-on: windows-2025
     timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-gnullvm
     steps:
       - uses: actions/checkout@v7
 
@@ -117,9 +124,28 @@ jobs:
         with:
           python-version: '3.12'
 
+      # The release profile uses full LTO; rebuilding its dependencies from
+      # scratch dominates the job. Keep the target directory between main runs
+      # keyed by the dependency graph and kit builder, while PRs only restore it.
+      - name: Restore Windows kit build cache
+        id: windows-kit-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: target-gnullvm
+          key: windows-gnullvm-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/link-kit/dist-windows.ps1') }}
+          restore-keys: |
+            windows-gnullvm-
+
       - name: Build and verify the Windows x64 release kit
         shell: pwsh
         run: "& './scripts/link-kit/dist-windows.ps1' -Out dist"
+
+      - name: Save Windows kit build cache
+        if: success() && github.ref == 'refs/heads/main' && steps.windows-kit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: target-gnullvm
+          key: windows-gnullvm-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/link-kit/dist-windows.ps1') }}
 
   windows-tests:
     name: Runtime tests (windows-latest)

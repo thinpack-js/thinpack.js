@@ -53,7 +53,9 @@ try {
   $env:CXXSTDLIB_x86_64_pc_windows_gnullvm = 'c++'
   $env:CXXSTDLIB_STATIC_x86_64_pc_windows_gnullvm = '1'
   $env:CARGO_INCREMENTAL = '0'
-  $env:CARGO_TARGET_DIR = Join-Path $root 'target'
+  if (-not $env:CARGO_TARGET_DIR) {
+    $env:CARGO_TARGET_DIR = Join-Path $root 'target'
+  }
   $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = $env:CC
   $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS = '-C link-self-contained=no -C target-feature=+crt-static'
 
