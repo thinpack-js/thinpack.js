@@ -1,6 +1,6 @@
 # Benchmarks
 
-[English quick start](../README.md) · [简体中文](../README.zh-CN.md) · [Usage and runtime reference](reference.md)
+[English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Usage and runtime reference](reference.md)
 
 ## Runtime binary size
 

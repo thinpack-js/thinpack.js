@@ -1,5 +1,7 @@
 # Release an app with GitHub Actions
 
+[English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Usage and runtime reference](reference.md)
+
 Use `thinpack-js/thinpack.js` as an action in your repository. Pin it to a reviewed
 commit SHA for reproducible CI. The action downloads the pinned Thinpack release, checks
 the archive against `SHA256SUMS`, and runs `thinpack pack` from the extracted QuickJS
@@ -20,7 +22,7 @@ static QuickJS release.
 ## Publish on a version tag
 
 Save as `.github/workflows/release.yml` in your app repo. This example pins both the
-action source and the CLI to the v0.5.0 release. Change `src/cli.js` and `my-cli`
+action source and the CLI to the v0.7.1 release. Change `src/cli.js` and `my-cli`
 to match your app. If it doesn't need an install step, remove `npm ci`.
 
 ```yaml
@@ -43,10 +45,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@4de2aed33d6c393a8a34f626e3c820f1886b31c5 # v0.5.0
+      - uses: thinpack-js/thinpack.js@0c8d41779642311c0d66109079c930571e2f8065 # v0.7.1
         id: pack
         with:
-          version: v0.5.0
+          version: v0.7.1
           entry: src/cli.js
           name: my-cli
       - name: Smoke-test the executable

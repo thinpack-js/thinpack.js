@@ -1,6 +1,6 @@
 # Usage and runtime reference
 
-[English quick start](../README.md) · [简体中文](../README.zh-CN.md) · [Benchmarks](benchmarks.md)
+[English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Benchmarks](benchmarks.md)
 
 ## Downloads and runtime choices
 

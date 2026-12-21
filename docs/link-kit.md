@@ -1,5 +1,7 @@
 # Link kits
 
+[English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Usage and runtime reference](reference.md)
+
 A distribution ships the `thinpack` executable and a link kit for its target and JavaScript
 engine. Keep the kit next to the executable when moving an unpacked archive. The Unix
 installer places them together and exposes the command through a symlink.

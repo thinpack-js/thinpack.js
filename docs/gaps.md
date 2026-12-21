@@ -1,5 +1,7 @@
 # Node compatibility gaps
 
+[English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Usage and runtime reference](reference.md) · [Benchmarks](benchmarks.md)
+
 This file records observable differences from Node.js and points to the
 implementations that account for them.
 
