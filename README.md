@@ -61,10 +61,10 @@ memory, and `tsc` timings are from the v0.5 15-workload suite in
 in [`tests/apps/`](tests/apps). Lower is better for size, startup, memory, and `tsc` time.
 `@yao-pkg/pkg` is included for ecosystem context and was not measured in this repository.
 
-| | Thinpack 0.8.0 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
+| | Thinpack 0.8.1 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | Runtime | QuickJS-NG (interpreter) | Bun (JavaScriptCore) | Node.js (V8) | Node.js (V8; patched or stock SEA) |
-| Hello / `tsc` size | **2.22 / 4.62 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | Full Node binary (not measured here) |
+| Hello / `tsc` size | **2.45 / 4.92 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | Full Node binary (not measured here) |
 | Hello wall time | 6.0 ms | 3.1 ms | 16.0 ms | not measured |
 | Median peak RSS (15 workloads) | **8.8 MiB** | 26.4 MiB | 52.5 MiB | not measured |
 | `tsc` wall time | 3.34 s | 0.43 s | 0.44 s | not measured |
@@ -81,15 +81,15 @@ cross-compilation from a single host (Bun `--compile` or `@yao-pkg/pkg`).
 
 <p align="center">
   <a href="https://thinpack.dev/benchmarks">
-    <img src="docs/assets/benchmark-v0.8.0.svg" alt="Thinpack.js v0.8.0 vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
+    <img src="docs/assets/benchmark-v0.8.1.svg" alt="Thinpack.js v0.8.1 vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
   </a>
 </p>
 
 ## Size and compatibility
 
 With the shipped Linux x64 GNU QuickJS kit, the single-line hello fixture packs to
-**2.22 MiB** (2,326,625 bytes), including the runtime. The pinned pure-JavaScript TypeScript
-5.9.3 CLI (`tsc`) packs to **4.62 MiB**; npm CLIs that delegate to external platform binaries,
+**2.45 MiB** (2,572,993 bytes), including the runtime. The pinned pure-JavaScript TypeScript
+5.9.3 CLI (`tsc`) packs to **4.92 MiB**; npm CLIs that delegate to external platform binaries,
 such as the `typescript@7.x` native wrapper, cannot be packed as self-contained JavaScript
 executables. Across a 15-workload suite Thinpack used about 6× less median peak memory and
 started 2.7× faster than Node.js 26; compute-heavy workloads are slower (`tsc` took 3.34 s
