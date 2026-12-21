@@ -316,7 +316,7 @@
   // expose an OpenSSL-style SSL_SESSION, so the Buffer encodes the destination
   // it was issued for.
   const sessionKey = (options) =>
-    `${options?.servername ?? options?.host ?? ""}:${options?.port ?? ""}`;
+    `${options?.servername || options?.host || ""}:${options?.port ?? ""}`;
 
   const tlsError = (error, syscall, path) => {
     const [code, detail] = opErrorParts(error);
@@ -547,7 +547,8 @@
         return;
       }
       const context = options.secureContext ?? {};
-      const servername = options.servername ?? options.host ?? options.hostname ?? "localhost";
+      const servername = options.servername || options.host ||
+        options.hostname || "localhost";
       this.servername = servername;
       this.connecting = true;
       this.secureConnecting = true;
@@ -888,12 +889,12 @@
       this.#tlsOptions = { ...this.#tlsOptions, ...options };
       if (options.session !== undefined) this.setSession(options.session);
       const connectionOptions = this.#tlsOptions;
-      const path = connectionOptions.path !== undefined
-        ? String(connectionOptions.path)
+      const path = typeof connectionOptions.path === "string"
+        ? connectionOptions.path
         : undefined;
       const port = Number(connectionOptions.port ?? 443);
       const host = connectionOptions.host ?? connectionOptions.hostname ?? "localhost";
-      const servername = connectionOptions.servername ?? host;
+      const servername = connectionOptions.servername || host;
       this.servername = servername;
       this.#configureIdentity(connectionOptions);
       const verifyHostname = this.#customCheck === null;
@@ -1139,13 +1140,18 @@
 
     setTimeout(milliseconds, callback) {
       if (this.#timeout) clearTimeout(this.#timeout);
-      this.#timeout = setTimeout(() => {
-        this.#timeout = null;
-        this.emit("timeout");
-        if (callback) callback();
-        else this.destroy(new Error("Timeout"));
-      }, milliseconds);
-      this.#timeout.unref?.();
+      this.#timeout = null;
+      if (callback) {
+        if (milliseconds > 0) this.once("timeout", callback);
+        else this.removeListener("timeout", callback);
+      }
+      if (milliseconds > 0) {
+        this.#timeout = setTimeout(() => {
+          this.#timeout = null;
+          this.emit("timeout");
+        }, milliseconds);
+        this.#timeout.unref?.();
+      }
       return this;
     }
 

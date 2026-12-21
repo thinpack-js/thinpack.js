@@ -1,9 +1,14 @@
 (() => {
   const net = require("node:net");
+  const { EventEmitter } = require("node:events");
   const { Readable, Writable } = require("node:stream");
   const { codes } = require("node:thinpack/internal/errors");
   const { Parser, ParseError, REQUEST, RESPONSE, decodeLatin1 } = require("node:thinpack/internal/llhttp");
-  const { validateInteger } = require("node:thinpack/internal/validators");
+  const {
+    validateInteger,
+    validateNumber,
+    validateOneOf,
+  } = require("node:thinpack/internal/validators");
 
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
 
@@ -964,46 +969,365 @@
     }
   }
 
-  class Agent {
-    #idle = new Map();
+  const kOnKeylog = Symbol("onkeylog");
+  const kRequestOptions = Symbol("requestOptions");
 
-    constructor(options = {}) {
-      this.options = options ?? {};
-      this.keepAlive = this.options.keepAlive ?? false;
-    }
-    take(origin) {
-      const list = this.#idle.get(origin);
-      const socket = list?.pop();
-      if (socket === undefined || socket.destroyed) return null;
-      socket.ref?.();
-      return socket;
-    }
+  const once = (fn) => {
+    let called = false;
+    return (...args) => {
+      if (called) return undefined;
+      called = true;
+      return fn(...args);
+    };
+  };
 
-    release(origin, socket) {
-      if (!this.keepAlive || socket.destroyed || !socket.writable) {
-        socket.destroy();
-        return;
-      }
-      let list = this.#idle.get(origin);
-      if (list === undefined) {
-        list = [];
-        this.#idle.set(origin, list);
-      }
-      // Node's agent unrefs idle keep-alive sockets so they do not keep a
-      // finished CLI process alive; a later request refs the socket again.
-      socket.unref?.();
-      list.push(socket);
-    }
+  const freeSocketErrorListener = function freeSocketErrorListener() {
+    this.destroy();
+    this.emit("agentRemove");
+  };
 
-    destroy() {
-      for (const list of this.#idle.values()) {
-        for (const socket of list) socket.destroy();
+  function maybeEnableKeylog(eventName) {
+    if (eventName !== "keylog") return;
+    this.removeListener("newListener", maybeEnableKeylog);
+    const agent = this;
+    this[kOnKeylog] = function onkeylog(keylog) {
+      agent.emit("keylog", keylog, this);
+    };
+    for (const buckets of [this.freeSockets, this.sockets]) {
+      for (const sockets of Object.values(buckets)) {
+        for (const socket of sockets) socket.on("keylog", this[kOnKeylog]);
       }
-      this.#idle.clear();
     }
   }
 
-  const globalAgent = new Agent({ keepAlive: true });
+  // Node's Agent is callable with or without `new` and owns the connection
+  // pool keyed by getName(). ClientRequest drives it through addRequest and
+  // onSocket; sockets are returned to it through the socket's "free" event.
+  function Agent(options) {
+    if (!(this instanceof Agent)) return new Agent(options);
+    EventEmitter.call(this);
+
+    this.options = { __proto__: null, ...options };
+    this.defaultPort = this.options.defaultPort || 80;
+    this.protocol = this.options.protocol || "http:";
+    if (this.options.noDelay === undefined) this.options.noDelay = true;
+    // Don't confuse net into treating the HTTP request path as a pipe path.
+    this.options.path = null;
+
+    this.requests = { __proto__: null };
+    this.sockets = { __proto__: null };
+    this.freeSockets = { __proto__: null };
+    this.keepAliveMsecs = this.options.keepAliveMsecs || 1000;
+    this.keepAlive = this.options.keepAlive || false;
+    this.maxSockets = this.options.maxSockets || Agent.defaultMaxSockets;
+    this.maxFreeSockets = this.options.maxFreeSockets || 256;
+    this.scheduling = this.options.scheduling || "lifo";
+    this.maxTotalSockets = this.options.maxTotalSockets;
+    this.totalSocketCount = 0;
+    this.agentKeepAliveTimeoutBuffer =
+      typeof this.options.agentKeepAliveTimeoutBuffer === "number" &&
+        this.options.agentKeepAliveTimeoutBuffer >= 0 &&
+        Number.isFinite(this.options.agentKeepAliveTimeoutBuffer)
+        ? this.options.agentKeepAliveTimeoutBuffer
+        : 1000;
+
+    validateOneOf(this.scheduling, "scheduling", ["fifo", "lifo"]);
+    if (this.maxTotalSockets !== undefined) {
+      validateNumber(this.maxTotalSockets, "maxTotalSockets", 1);
+    } else {
+      this.maxTotalSockets = Infinity;
+    }
+
+    this.on("free", (socket, options) => {
+      const name = this.getName(options);
+      if (!socket.writable) {
+        socket.destroy();
+        return;
+      }
+
+      const requests = this.requests[name];
+      if (requests?.length) {
+        const req = requests.shift();
+        setRequestSocket(this, req, socket);
+        if (requests.length === 0) delete this.requests[name];
+        return;
+      }
+
+      const req = socket._httpMessage;
+      if (!req || !req.shouldKeepAlive || !this.keepAlive) {
+        socket.destroy();
+        return;
+      }
+
+      const freeSockets = this.freeSockets[name] || [];
+      const freeLen = freeSockets.length;
+      let count = freeLen;
+      if (this.sockets[name]) count += this.sockets[name].length;
+      if (this.totalSocketCount > this.maxTotalSockets ||
+          count > this.maxSockets ||
+          freeLen >= this.maxFreeSockets ||
+          !this.keepSocketAlive(socket)) {
+        socket.destroy();
+        return;
+      }
+
+      this.freeSockets[name] = freeSockets;
+      socket._httpMessage = null;
+      this.removeSocket(socket, options);
+      socket.once("error", freeSocketErrorListener);
+      freeSockets.push(socket);
+    });
+    this.on("newListener", maybeEnableKeylog);
+  }
+  Object.setPrototypeOf(Agent.prototype, EventEmitter.prototype);
+  Object.setPrototypeOf(Agent, EventEmitter);
+  Agent.defaultMaxSockets = Infinity;
+
+  Agent.prototype.createConnection = function createConnection(...args) {
+    return net.createConnection(...args);
+  };
+
+  Agent.prototype.getName = function getName(options = {}) {
+    let name = options.host || "localhost";
+    name += ":";
+    if (options.port) name += options.port;
+    name += ":";
+    if (options.localAddress) name += options.localAddress;
+    if (options.family === 4 || options.family === 6) {
+      name += `:${options.family}`;
+    }
+    if (options.socketPath) name += `:${options.socketPath}`;
+    return name;
+  };
+
+  Agent.prototype.addRequest = function addRequest(req, options, port, localAddress) {
+    if (typeof options === "string") {
+      options = { __proto__: null, host: options, port, localAddress };
+    }
+    const requestOptions = { __proto__: null, ...options, ...this.options };
+    if (requestOptions.socketPath) requestOptions.path = requestOptions.socketPath;
+    normalizeServerName(requestOptions, req);
+
+    const name = this.getName(requestOptions);
+    if (!this.sockets[name]) this.sockets[name] = [];
+    const freeSockets = this.freeSockets[name];
+    let socket;
+    if (freeSockets) {
+      while (freeSockets.length && freeSockets[0].destroyed) freeSockets.shift();
+      socket = this.scheduling === "fifo" ? freeSockets.shift() : freeSockets.pop();
+      if (!freeSockets.length) delete this.freeSockets[name];
+    }
+
+    if (socket && (socket.destroyed || !socket.writable)) {
+      socket.destroy();
+      socket = null;
+    }
+
+    const freeLen = freeSockets ? freeSockets.length : 0;
+    const sockLen = freeLen + this.sockets[name].length;
+    if (socket) {
+      if (requestOptions.highWaterMark != null &&
+          socket.writableHighWaterMark !== requestOptions.highWaterMark) {
+        socket._writableState.highWaterMark = requestOptions.highWaterMark;
+      }
+      this.reuseSocket(socket, req);
+      setRequestSocket(this, req, socket);
+      this.sockets[name].push(socket);
+    } else if (sockLen < this.maxSockets &&
+               this.totalSocketCount < this.maxTotalSockets) {
+      this.createSocket(req, requestOptions, (error, newSocket) => {
+        if (error) {
+          req.onSocket(null, error);
+          return;
+        }
+        setRequestSocket(this, req, newSocket);
+      });
+    } else {
+      if (!this.requests[name]) this.requests[name] = [];
+      req[kRequestOptions] = requestOptions;
+      this.requests[name].push(req);
+    }
+  };
+
+  Agent.prototype.createSocket = function createSocket(req, options, callback) {
+    options = { __proto__: null, ...options, ...this.options };
+    if (options.socketPath) options.path = options.socketPath;
+    normalizeServerName(options, req);
+
+    const timeout = req.timeout || this.options.timeout || undefined;
+    if (timeout) options.timeout = timeout;
+
+    const name = this.getName(options);
+    options._agentKey = name;
+    options.encoding = null;
+
+    const oncreate = once((error, socket) => {
+      if (error) return callback(error);
+      if (!this.sockets[name]) this.sockets[name] = [];
+      this.sockets[name].push(socket);
+      this.totalSocketCount += 1;
+      installListeners(this, socket, options);
+      callback(null, socket);
+    });
+    if (this.keepAlive) {
+      options.keepAlive = this.keepAlive;
+      options.keepAliveInitialDelay = this.keepAliveMsecs;
+    }
+
+    const newSocket = this.createConnection(options, oncreate);
+    if (newSocket) oncreate(null, newSocket);
+  };
+
+  function normalizeServerName(options, req) {
+    if (!options.servername && options.servername !== "") {
+      options.servername = calculateServerName(options, req);
+    }
+  }
+
+  function calculateServerName(options, req) {
+    let servername = options.host;
+    const hostHeader = req.getHeader("host");
+    if (hostHeader) {
+      const header = String(hostHeader);
+      if (header.startsWith("[")) {
+        const index = header.indexOf("]");
+        servername = index === -1 ? header : header.slice(1, index);
+      } else {
+        servername = header.split(":", 1)[0];
+      }
+    }
+    if (net.isIP(servername)) servername = "";
+    return servername;
+  }
+
+  function installListeners(agent, socket, options) {
+    function onFree() {
+      agent.emit("free", socket, options);
+    }
+    socket.on("free", onFree);
+
+    function onClose() {
+      agent.totalSocketCount -= 1;
+      agent.removeSocket(socket, options);
+    }
+    socket.on("close", onClose);
+
+    function onTimeout() {
+      for (const sockets of Object.values(agent.freeSockets)) {
+        if (sockets.includes(socket)) {
+          socket.destroy();
+          return;
+        }
+      }
+    }
+    socket.on("timeout", onTimeout);
+
+    function onRemove() {
+      agent.totalSocketCount -= 1;
+      agent.removeSocket(socket, options);
+      socket.removeListener("close", onClose);
+      socket.removeListener("free", onFree);
+      socket.removeListener("timeout", onTimeout);
+      socket.removeListener("agentRemove", onRemove);
+    }
+    socket.on("agentRemove", onRemove);
+
+    if (agent[kOnKeylog]) socket.on("keylog", agent[kOnKeylog]);
+  }
+
+  Agent.prototype.removeSocket = function removeSocket(socket, options) {
+    const name = this.getName(options);
+    const sets = [this.sockets];
+    if (!socket.writable) sets.push(this.freeSockets);
+
+    for (const sockets of sets) {
+      if (sockets[name]) {
+        const index = sockets[name].indexOf(socket);
+        if (index !== -1) {
+          sockets[name].splice(index, 1);
+          if (sockets[name].length === 0) delete sockets[name];
+        }
+      }
+    }
+
+    let req;
+    if (this.requests[name]?.length) {
+      req = this.requests[name][0];
+    } else {
+      for (const origin of Object.keys(this.requests)) {
+        if (this.sockets[origin]?.length) break;
+        req = this.requests[origin][0];
+        options = req[kRequestOptions];
+        break;
+      }
+    }
+
+    if (req && options) {
+      req[kRequestOptions] = undefined;
+      this.createSocket(req, options, (error, newSocket) => {
+        if (error) {
+          req.onSocket(null, error);
+          return;
+        }
+        newSocket.emit("free");
+      });
+    }
+  };
+
+  Agent.prototype.keepSocketAlive = function keepSocketAlive(socket) {
+    socket.setKeepAlive(true, this.keepAliveMsecs);
+    socket.unref();
+
+    let agentTimeout = this.options.timeout || 0;
+    let canKeepSocketAlive = true;
+    if (socket._httpMessage?.res) {
+      const keepAliveHint = socket._httpMessage.res.headers["keep-alive"];
+      if (keepAliveHint) {
+        const hint = /^timeout=(\d+)/.exec(keepAliveHint)?.[1];
+        if (hint) {
+          let serverHintTimeout =
+            (Number.parseInt(hint, 10) * 1000) - this.agentKeepAliveTimeoutBuffer;
+          serverHintTimeout = serverHintTimeout > 0 ? serverHintTimeout : 0;
+          if (serverHintTimeout === 0) {
+            canKeepSocketAlive = false;
+          } else if (serverHintTimeout < agentTimeout) {
+            agentTimeout = serverHintTimeout;
+          }
+        }
+      }
+    }
+
+    if (socket.timeout !== agentTimeout) socket.setTimeout(agentTimeout);
+    return canKeepSocketAlive;
+  };
+
+  Agent.prototype.reuseSocket = function reuseSocket(socket, req) {
+    socket.removeListener("error", freeSocketErrorListener);
+    req.reusedSocket = true;
+    socket.ref();
+  };
+
+  Agent.prototype.destroy = function destroy() {
+    for (const set of [this.freeSockets, this.sockets]) {
+      for (const sockets of Object.values(set)) {
+        for (const socket of sockets) socket.destroy();
+      }
+    }
+  };
+
+  function setRequestSocket(agent, req, socket) {
+    req.onSocket(socket);
+    const agentTimeout = agent.options.timeout || 0;
+    if (req.timeout === undefined || req.timeout === agentTimeout) return;
+    socket.setTimeout(req.timeout);
+  }
+
+  let globalAgent = new Agent({
+    keepAlive: true,
+    scheduling: "lifo",
+    timeout: 5000,
+    proxyEnv: undefined,
+  });
 
   const urlToHttpOptions = (url) => ({
     protocol: url.protocol,
@@ -1016,6 +1340,7 @@
   const normalizeRequestOptions = (options) => {
     const copy = { ...options };
     copy.hostname ??= copy.host;
+    copy.host ??= copy.hostname;
     copy.path ??= "/";
     return copy;
   };
@@ -1025,25 +1350,70 @@
     #chunks = [];
     #headers = new Map();
     #secure;
+    #ended = false;
     #sent = false;
-    #agent;
-    #keepAlive = false;
-    #origin;
+    #timeoutMs = null;
+    #socketErrorListener = null;
+    #closed = false;
 
     constructor(options, callback, secure = false) {
       super({ autoDestroy: false });
-      this.#options = normalizeRequestOptions(options);
-      this.#secure = secure || this.#options.protocol === "https:";
-      this.#agent = options.agent === undefined || options.agent === false ? null : options.agent;
-      this.#keepAlive = Boolean(this.#agent?.keepAlive);
-      for (const [name, value] of Object.entries(this.#options.headers ?? {})) {
+      const requestOptions = normalizeRequestOptions(options ?? {});
+      const defaultAgent = requestOptions._defaultAgent || globalAgent;
+      let agent = requestOptions.agent;
+      if (agent === false) {
+        agent = new defaultAgent.constructor();
+      } else if (agent === null || agent === undefined) {
+        if (typeof requestOptions.createConnection !== "function") agent = defaultAgent;
+        else agent = null;
+      } else if (typeof agent.addRequest !== "function") {
+        throw new codes.ERR_INVALID_ARG_TYPE(
+          "options.agent",
+          ["Agent-like Object", "undefined", "false"],
+          agent,
+        );
+      }
+      this.agent = agent;
+      this.#options = requestOptions;
+
+      const protocol = requestOptions.protocol || defaultAgent.protocol;
+      this.#secure = Boolean(
+        secure || protocol === "https:" || agent?.protocol === "https:",
+      );
+      const defaultPort = requestOptions.defaultPort || agent?.defaultPort || 80;
+      requestOptions.port = requestOptions.port || defaultPort;
+      requestOptions.host = requestOptions.hostname || requestOptions.host || "localhost";
+      requestOptions.hostname ??= requestOptions.host;
+      requestOptions.path ??= "/";
+      requestOptions.method ??= "GET";
+
+      this.method = requestOptions.method;
+      this.path = requestOptions.path;
+      this.socketPath = requestOptions.socketPath;
+      for (const [name, value] of Object.entries(requestOptions.headers ?? {})) {
         this.#headers.set(String(name).toLowerCase(), value);
       }
-      this.method = this.#options.method ?? "GET";
-      this.path = this.#options.path;
       this.socket = null;
+      this.res = null;
       this.aborted = false;
+      this.reusedSocket = false;
+      if (requestOptions.timeout !== undefined) {
+        this.timeout = Number(requestOptions.timeout);
+        this.#timeoutMs = this.timeout;
+      }
+      if (agent) {
+        this.shouldKeepAlive = Boolean(
+          agent.keepAlive || Number.isFinite(agent.maxSockets),
+        );
+      } else {
+        this.shouldKeepAlive = false;
+      }
       if (callback) this.once("response", callback);
+      if (this.agent) {
+        this.agent.addRequest(this, requestOptions);
+      } else {
+        this.#directConnect();
+      }
     }
 
     setHeader(name, value) {
@@ -1063,6 +1433,10 @@
       return this.#headers.has(String(name).toLowerCase());
     }
 
+    onSocket(socket, error) {
+      process.nextTick(() => this.#onSocket(socket, error));
+    }
+
     _write(chunk, encoding, callback) {
       this.#chunks.push(Buffer.from(chunk));
       callback();
@@ -1070,7 +1444,8 @@
 
     _final(callback) {
       try {
-        this.#send();
+        this.#ended = true;
+        this.#maybeSend();
         callback();
       } catch (error) {
         callback(error);
@@ -1078,90 +1453,221 @@
     }
 
     abort() {
+      if (this.aborted) return;
+      this.aborted = true;
+      process.nextTick(() => this.emit("abort"));
       this.destroy();
     }
 
     setTimeout(milliseconds, callback) {
+      if (this.writableEnded) return this;
+      this.#ensureTimeoutListener();
       if (callback) this.once("timeout", callback);
-      const arm = (socket) => {
-        const apply = () => socket.setTimeout(milliseconds, () => this.emit("timeout"));
-        if (socket.connecting) socket.once("connect", apply);
-        else apply();
-      };
-      if (this.socket !== null) arm(this.socket);
-      else this.once("socket", arm);
+      this.#timeoutMs = milliseconds;
+      if (this.socket !== null) this.#applySocketTimeout(this.socket, milliseconds);
       return this;
     }
 
     destroy(error) {
+      if (this.destroyed) return this;
+      if (this.writableFinished && this.res?.complete) return this;
       this.socket?.destroy();
       return super.destroy(error);
     }
 
-    #send() {
-      if (this.#sent) return;
+    #directConnect() {
+      let connectionOptions = this.#options;
+      if (connectionOptions.path || connectionOptions.socketPath) {
+        connectionOptions = { ...this.#options };
+        if (connectionOptions.socketPath) {
+          connectionOptions.path = connectionOptions.socketPath;
+        } else {
+          connectionOptions.path = undefined;
+        }
+      }
+      const createConnection = connectionOptions.createConnection;
+      if (typeof createConnection !== "function") {
+        this.onSocket(net.connect(connectionOptions));
+        return;
+      }
+      let settled = false;
+      const oncreate = (error, socket) => {
+        if (settled) return;
+        settled = true;
+        if (error) {
+          process.nextTick(() => this.emit("error", error));
+        } else {
+          this.onSocket(socket);
+        }
+      };
+      try {
+        const socket = createConnection(connectionOptions, oncreate);
+        if (socket) oncreate(null, socket);
+      } catch (error) {
+        oncreate(error);
+      }
+    }
+
+    #onSocket(socket, error) {
+      if (error) {
+        if (socket && !socket.destroyed) socket.destroy();
+        if (!this.destroyed) this.emit("error", error);
+        return;
+      }
+      if (this.destroyed) {
+        if (socket && !socket.destroyed) socket.destroy();
+        return;
+      }
+      if (socket === null || socket === undefined) {
+        const hangup = new Error("socket hang up");
+        hangup.code = "ECONNRESET";
+        this.emit("error", hangup);
+        return;
+      }
+      this.socket = socket;
+      socket._httpMessage = this;
+      const onError = (socketError) => {
+        if (socket._httpMessage === this) this.emit("error", socketError);
+      };
+      this.#socketErrorListener = onError;
+      socket.on("error", onError);
+      if (this.timeout !== undefined ||
+          this.agent?.options?.timeout !== undefined ||
+          this.#timeoutMs !== null) {
+        this.#ensureTimeoutListener();
+      }
+      if (this.#timeoutMs !== null) {
+        this.#applySocketTimeout(socket, this.#timeoutMs);
+      }
+      this.emit("socket", socket);
+      if (this.destroyed) return;
+      if (socket.connecting === true) {
+        socket.once("connect", () => this.#maybeSend());
+      } else {
+        this.#maybeSend();
+      }
+    }
+
+    #ensureTimeoutListener() {
+      if (this.timeoutCb !== undefined) return;
+      this.timeoutCb = () => {
+        if (this.socket !== null && this.socket._httpMessage === this) {
+          this.emit("timeout");
+        }
+      };
+      if (this.socket !== null) {
+        this.socket.once("timeout", this.timeoutCb);
+      } else {
+        this.once("socket", (socket) => {
+          if (this.timeoutCb !== undefined && socket._httpMessage === this) {
+            socket.once("timeout", this.timeoutCb);
+          }
+        });
+      }
+    }
+
+    #applySocketTimeout(socket, milliseconds) {
+      const apply = () => {
+        if (!socket.destroyed && socket._httpMessage === this) {
+          socket.setTimeout(milliseconds);
+        }
+      };
+      if (socket.connecting === true) socket.once("connect", apply);
+      else apply();
+    }
+
+    #maybeSend() {
+      if (!this.#ended || this.socket === null || this.#sent || this.destroyed) return;
+      if (this.socket.connecting === true) return;
       this.#sent = true;
+      this.#writeRequest(this.socket);
+    }
+
+    #removeSocketListeners(socket) {
+      if (this.#socketErrorListener !== null) {
+        socket.removeListener("error", this.#socketErrorListener);
+        this.#socketErrorListener = null;
+      }
+      if (this.timeoutCb !== undefined) {
+        socket.removeListener("timeout", this.timeoutCb);
+        this.timeoutCb = undefined;
+      }
+    }
+
+    #releaseSocket(socket, keepAlive) {
+      this.#removeSocketListeners(socket);
+      const complete = () => {
+        if (this.#closed) return;
+        this.#closed = true;
+        this.destroyed = true;
+        this.emit("close");
+      };
+      if (keepAlive && this.agent) {
+        process.nextTick(() => {
+          complete();
+          if (!socket.destroyed) socket.emit("free");
+          else socket.destroy();
+        });
+      } else {
+        socket.destroy();
+        process.nextTick(complete);
+      }
+    }
+
+    #detachSocket(socket) {
+      this.#removeSocketListeners(socket);
+      if (socket._httpMessage === this) socket._httpMessage = null;
+      if (this.agent) socket.emit("agentRemove");
+    }
+
+    #writeRequest(socket) {
       const options = this.#options;
       const host = options.hostname ?? options.host ?? "localhost";
       const port = options.port === undefined || options.port === null || options.port === ""
         ? (this.#secure ? 443 : 80)
         : Number(options.port);
-      this.#origin = `${this.#secure ? "https" : "http"}://${host}:${port}`;
-      const reused = this.#agent?.take(this.#origin) ?? null;
-      const socket = reused ?? (typeof options.createConnection === "function"
-        ? options.createConnection({ ...options, port, host })
-        : net.connect(port, host));
-      this.socket = socket;
-      this.emit("socket", socket);
-      socket.on("error", (error) => this.emit("error", error));
-
-      const onConnect = () => {
-        const chunks = this.#chunks;
-        const body = chunks.length === 0 ? null
-          : chunks.length === 1 ? chunks[0]
-          : Buffer.concat(chunks);
-        const bodyLength = body === null ? 0 : body.length;
-        let hasHost = false;
-        let hasConnection = false;
-        let hasContentLength = false;
-        let hasTransferEncoding = false;
-        let head = this.method + " " + this.path + " HTTP/1.1\r\n";
-        for (const header of this.#headers) {
-          const name = header[0];
-          const value = header[1];
-          if (name === "host") hasHost = true;
-          else if (name === "connection") hasConnection = true;
-          else if (name === "content-length") hasContentLength = true;
-          else if (name === "transfer-encoding") hasTransferEncoding = true;
-          if (Array.isArray(value)) {
-            for (const item of value) head += name + ": " + item + "\r\n";
-          } else {
-            head += name + ": " + value + "\r\n";
-          }
-        }
-        if (!hasHost) head += "host: " + host + ":" + port + "\r\n";
-        if (!hasConnection) {
-          head += "connection: " + (this.#keepAlive ? "keep-alive" : "close") + "\r\n";
-        }
-        if (bodyLength > 0 && !hasContentLength && !hasTransferEncoding) {
-          head += "content-length: " + bodyLength + "\r\n";
-        }
-        head += "\r\n";
-        if (bodyLength > 0) {
-          socket.write(concatHeadAndChunk(head, body));
+      const chunks = this.#chunks;
+      const body = chunks.length === 0 ? null
+        : chunks.length === 1 ? chunks[0]
+        : Buffer.concat(chunks);
+      const bodyLength = body === null ? 0 : body.length;
+      let hasHost = false;
+      let hasConnection = false;
+      let hasContentLength = false;
+      let hasTransferEncoding = false;
+      let head = this.method + " " + this.path + " HTTP/1.1\r\n";
+      for (const header of this.#headers) {
+        const name = header[0];
+        const value = header[1];
+        if (name === "host") hasHost = true;
+        else if (name === "connection") hasConnection = true;
+        else if (name === "content-length") hasContentLength = true;
+        else if (name === "transfer-encoding") hasTransferEncoding = true;
+        if (Array.isArray(value)) {
+          for (const item of value) head += name + ": " + item + "\r\n";
         } else {
-          socket.write(head);
+          head += name + ": " + value + "\r\n";
         }
-        parseClientResponse(socket, this, this.path, {
-          keepAlive: this.#keepAlive,
-          release: (candidate) => this.#agent?.release(this.#origin, candidate),
-        });
-      };
-      if (reused !== null) {
-        onConnect();
-      } else {
-        socket.once(this.#secure ? "secureConnect" : "connect", onConnect);
       }
+      if (!hasHost) head += "host: " + host + ":" + port + "\r\n";
+      if (!hasConnection) {
+        head += "connection: " +
+          (this.shouldKeepAlive ? "keep-alive" : "close") + "\r\n";
+      }
+      if (bodyLength > 0 && !hasContentLength && !hasTransferEncoding) {
+        head += "content-length: " + bodyLength + "\r\n";
+      }
+      head += "\r\n";
+      if (bodyLength > 0) {
+        socket.write(concatHeadAndChunk(head, body));
+      } else {
+        socket.write(head);
+      }
+      parseClientResponse(socket, this, this.path, {
+        keepAlive: this.shouldKeepAlive,
+        release: (candidate, keepAlive) => this.#releaseSocket(candidate, keepAlive),
+        upgrade: (candidate) => this.#detachSocket(candidate),
+      });
     }
   }
 
@@ -1187,7 +1693,7 @@
       response.complete = true;
       response.push(null);
       cleanup();
-      if (keepAlive) options.release?.(socket);
+      options.release?.(socket, keepAlive);
     };
 
     const parser = new Parser(RESPONSE, {
@@ -1209,6 +1715,8 @@
         );
         message.statusCode = statusCode;
         message.statusMessage = parser.statusText;
+        message.req = request;
+        request.res = message;
         if (statusCode === 101) {
           response = message;
           return 2;
@@ -1216,6 +1724,7 @@
         // A 1xx answer is informational; the response being waited for follows it.
         if (statusCode < 200) return 0;
         keepAlive = keepAlive && shouldKeepAlive;
+        request.shouldKeepAlive = keepAlive;
         response = message;
         request.emit("response", message);
         return request.method === "HEAD" ? 1 : 0;
@@ -1249,6 +1758,7 @@
       if (rest === null) return;
       handedOver = true;
       cleanup();
+      options.upgrade?.(socket);
       request.emit("upgrade", response, socket, rest);
     };
 
@@ -1319,7 +1829,12 @@
     ServerResponse,
     Server,
     Agent,
-    globalAgent,
+    get globalAgent() {
+      return globalAgent;
+    },
+    set globalAgent(value) {
+      globalAgent = value;
+    },
     createServer,
     request,
     get,
