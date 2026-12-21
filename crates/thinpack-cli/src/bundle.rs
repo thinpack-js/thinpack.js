@@ -89,6 +89,7 @@ pub(crate) fn write(
     level: CompressionLevel,
     output: &Path,
 ) -> Result<(u64, u64)> {
+    thinpack_pack::check_blob_len(blob.len())?;
     let report_progress = blob.len() >= 1024 * 1024;
     if report_progress {
         let _ = writeln!(
@@ -101,15 +102,15 @@ pub(crate) fn write(
     let (compression, compressed) = match level {
         CompressionLevel::Fast => (
             Compression::ChunkedBrotli,
-            thinpack_pack::compress_chunked(blob, 2),
+            thinpack_pack::try_compress_chunked(blob, 2)?,
         ),
         CompressionLevel::Balanced => (
             Compression::ChunkedBrotli,
-            thinpack_pack::compress_chunked(blob, 10),
+            thinpack_pack::try_compress_chunked(blob, 10)?,
         ),
         CompressionLevel::Max => (
             Compression::Brotli,
-            thinpack_pack::compress_brotli(blob, 11),
+            thinpack_pack::try_compress_brotli(blob, 11)?,
         ),
     };
     if report_progress {
@@ -224,6 +225,9 @@ fn pack_blob(
             .len();
         total_len = total_len.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
     }
+    // Check after the asset loop and again after sizing files below, before
+    // reading files or allocating the payload buffer.
+    thinpack_pack::check_blob_len(total_len)?;
 
     let mut sized_files = Vec::with_capacity(files.len());
     for file in files {
@@ -246,6 +250,7 @@ fn pack_blob(
         };
         sized_files.push((file, stream));
     }
+    thinpack_pack::check_blob_len(total_len)?;
 
     let mut blob = Vec::with_capacity(total_len);
     let mut records = Vec::with_capacity(sized_files.len());
