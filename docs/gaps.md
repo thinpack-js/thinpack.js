@@ -179,10 +179,11 @@ usage are documented in the [runtime reference](reference.md).
 ## Native addons
 
 - Node-API addons (`.node`) load from a host path or from the packed payload.
-  Packing carries a `.node` file as data after inspecting its ELF/Mach-O/PE
-  symbols: a required legacy V8/NAN addon fails the pack with a path-specific
-  diagnostic, while optional/guarded legacy references warn and remain packed as
-  data (and still fail if loaded at runtime). At run time the loader extracts
+  Packing inspects a `.node` file's ELF/Mach-O/PE symbols before carrying it as
+  data: a required legacy V8/NAN addon fails the pack with a path-specific
+  diagnostic, while optional/guarded legacy references warn and are omitted from
+  the payload so loading one throws a catchable module error and the package can
+  use its fallback. At run time the loader extracts
   `.node` bytes to a private temporary file and calls the addon's registration
   entry (`napi_register_module_v1` or the legacy `napi_module_register`
   constructor flow) while the runtime's exported `napi_*` and `node_api_*`
@@ -202,13 +203,15 @@ usage are documented in the [runtime reference](reference.md).
   `unrs-resolver` 1.13.0 and prebuilt addons using either registration path,
   including `usb` prebuilds discovered through node-gyp-build.
 - Still unsupported at runtime: legacy V8/NAN addons (required ones are
-  rejected at pack time; guarded ones warn and fail if loaded), automatic
-  native-library discovery, `napi_get_uv_event_loop` (there is no libuv loop to
-  return), and experimental N-API entry points such as
-  `node_api_post_finalizer`, shared ArrayBuffer helpers,
-  `node_api_create_object_with_properties` and `node_api_set_prototype`.
-  Explicit `--asset` entries are not symbol-inspected. A missing imported symbol
-  fails the shared-library load loudly instead of returning a stub.
+  rejected at pack time; guarded ones are omitted from the payload and fail
+  with a catchable module-load error if loaded), automatic native-library
+  discovery, `napi_get_uv_event_loop` (there is no libuv loop to return), and
+  experimental N-API entry points such as `node_api_post_finalizer`, shared
+  ArrayBuffer helpers, `node_api_create_object_with_properties` and
+  `node_api_set_prototype`. Explicit `--include` entries are required and
+  follow the same pack-time rejection; explicit `--asset` entries are not
+  symbol-inspected. A missing imported symbol fails the shared-library load
+  loudly instead of returning a stub.
 - Every QuickJS link kind exports the canonical symbol list in
   `crates/thinpack-engine-rquickjs/napi-symbols.txt`: Linux ELF link kits pass
   `--export-dynamic-symbol`, macOS kits pass `-exported_symbol`, and Windows GNU

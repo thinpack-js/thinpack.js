@@ -129,7 +129,7 @@ fn legacy_v8_nan_addons_are_rejected_on_every_object_format() {
 }
 
 #[test]
-fn optional_legacy_addon_only_warns_and_stays_packed_as_data() {
+fn optional_legacy_addon_warns_and_is_omitted_from_payload() {
     let mut fs = MemoryFs::new(&[(
         "/app/main.js",
         "try { require('./addon.node'); } catch {}\n",
@@ -144,13 +144,21 @@ fn optional_legacy_addon_only_warns_and_stays_packed_as_data() {
         ),
     );
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
-    assert!(analysis.files.contains(&PathBuf::from("/app/addon.node")));
+    assert!(!analysis.files.contains(&PathBuf::from("/app/addon.node")));
     assert!(
         !analysis
             .required
             .contains(&PathBuf::from("/app/addon.node"))
     );
     assert!(!analysis.data_files.contains(Path::new("/app/addon.node")));
+    let payload = analysis
+        .payload_files(Path::new("/app"), &fs, |_| {})
+        .expect("payload files");
+    assert!(
+        !payload.iter().any(|file| file.path == "/app/addon.node"),
+        "{:?}",
+        payload.iter().map(|file| &file.path).collect::<Vec<_>>()
+    );
     let [warning] = analysis.warnings.as_slice() else {
         panic!("expected one warning, got {:?}", analysis.warnings);
     };
@@ -169,11 +177,44 @@ fn optional_legacy_addon_only_warns_and_stays_packed_as_data() {
     );
     assert!(warning.message.contains("optional"), "{warning:?}");
     assert!(warning.message.contains("guarded"), "{warning:?}");
+    assert!(warning.message.contains("omitted"), "{warning:?}");
+    assert!(warning.message.contains("catchable"), "{warning:?}");
     assert!(warning.message.contains("node:ffi"), "{warning:?}");
 }
 
 #[test]
-fn optional_dependency_addon_only_warns() {
+fn guarded_resolve_only_legacy_addon_is_omitted_from_data_files() {
+    let mut fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "try { require.resolve('./addon.node'); } catch {}\n",
+    )]);
+    fs.insert_bytes(
+        "/app/addon.node",
+        &addon_object(
+            BinaryFormat::Elf,
+            Architecture::X86_64,
+            &["addon_init"],
+            &["node_module_register"],
+        ),
+    );
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(!analysis.data_files.contains(Path::new("/app/addon.node")));
+    assert!(!analysis.files.contains(&PathBuf::from("/app/addon.node")));
+    let [warning] = analysis.warnings.as_slice() else {
+        panic!("expected one warning, got {:?}", analysis.warnings);
+    };
+    assert!(
+        warning
+            .message
+            .replace('\\', "/")
+            .contains("/app/addon.node"),
+        "{warning:?}"
+    );
+    assert!(warning.message.contains("omitted"), "{warning:?}");
+}
+
+#[test]
+fn optional_dependency_addon_only_warns_and_is_omitted() {
     let mut fs = MemoryFs::new(&[
         (
             "/app/package.json",
@@ -199,9 +240,10 @@ fn optional_dependency_addon_only_warns() {
         ),
     );
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
-    assert!(!analysis.required.contains(&PathBuf::from(
-        "/app/node_modules/native-addon/build/addon.node"
-    )));
+    let addon = PathBuf::from("/app/node_modules/native-addon/build/addon.node");
+    assert!(!analysis.required.contains(&addon));
+    assert!(!analysis.files.contains(&addon));
+    assert!(!analysis.data_files.contains(&addon));
     let [warning] = analysis.warnings.as_slice() else {
         panic!("expected one warning, got {:?}", analysis.warnings);
     };
@@ -214,6 +256,8 @@ fn optional_dependency_addon_only_warns() {
         "{warning:?}"
     );
     assert!(warning.message.contains("legacy V8/NAN"), "{warning:?}");
+    assert!(warning.message.contains("omitted"), "{warning:?}");
+    assert!(warning.message.contains("catchable"), "{warning:?}");
 }
 
 #[test]
@@ -235,7 +279,13 @@ fn a_required_edge_promotes_a_guarded_legacy_addon_to_an_error() {
         ),
     );
     let error = analyze(Path::new("/app/main.js"), &fs).unwrap_err();
-    assert!(matches!(error, Error::Unsupported { .. }), "{error:?}");
+    assert!(
+        matches!(
+            &error,
+            Error::Unsupported { path, .. } if path == Path::new("/app/addon.node")
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]

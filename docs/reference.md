@@ -363,7 +363,7 @@ thinpack pack dist/cli.js -o my-cli
 
 ### Native addons
 
-A `.node` file resolved by `require` or `import` is packed as data without parsing.
+A Node-API `.node` file resolved by `require` or `import` is packed as data without parsing.
 The runtime loads the host file when it exists outside `/app`, or the payload bytes
 (staged in a private temporary file for `dlopen`), and bridges Node-API calls onto
 QuickJS. No extra flag is needed for a project or dependency `.node` file:
@@ -377,7 +377,9 @@ read its bytes with `node:sea.getRawAsset('addon')`, write them to a temporary `
 file, and `require` that file. Both symbol-based (`napi_register_module_v1`) and legacy
 `napi_module_register` registration are supported. Packing inspects `.node` symbol tables
 for ELF/Mach-O/PE: required legacy V8/NAN addons fail with a path-specific diagnostic, and
-optional/guarded references warn while remaining packed as data. Legacy V8/NAN addons,
+optional/guarded references warn and are omitted from the payload so `require()` throws a
+catchable error and the package can use its fallback. Explicit `--include` entries are
+required and follow the same rejection. Legacy V8/NAN addons,
 automatic native-library discovery, `napi_get_uv_event_loop` and experimental Node-API
 entry points are unsupported; see [Compatibility gaps](gaps.md#native-addons).
 Linux ELF, macOS and Windows QuickJS link kits export the canonical `napi_*` and
