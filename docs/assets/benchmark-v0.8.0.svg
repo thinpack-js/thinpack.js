@@ -30,50 +30,50 @@
   <line x1="814.0" y1="162.0" x2="814.0" y2="412.0" stroke="#22314a" stroke-width="1" opacity="0.75"/>
   <text x="814.0" y="158.0" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.3" font-weight="500" text-anchor="middle">160</text>
   <text x="32.0" y="187.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">Hello World</text>
-  <rect x="176.0" y="170.0" width="8.8" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="190.8" y="176.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.20</text>
+  <rect x="176.0" y="170.0" width="8.9" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="190.9" y="176.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.22</text>
   <rect x="176.0" y="179.4" width="415.0" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="597.0" y="185.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">104.1</text>
   <rect x="176.0" y="188.8" width="572.2" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="754.2" y="194.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">143.5</text>
   <text x="32.0" y="222.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">js-yaml 5.5</text>
-  <rect x="176.0" y="205.0" width="10.3" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="192.3" y="211.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.58</text>
+  <rect x="176.0" y="205.0" width="10.4" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="192.4" y="211.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.61</text>
   <rect x="176.0" y="214.4" width="415.9" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="597.9" y="220.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">104.3</text>
   <rect x="176.0" y="223.8" width="573.0" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="755.0" y="229.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">143.7</text>
   <text x="32.0" y="257.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">terser 5.51</text>
-  <rect x="176.0" y="240.0" width="11.4" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="193.4" y="246.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.87</text>
+  <rect x="176.0" y="240.0" width="11.5" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="193.5" y="246.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.90</text>
   <rect x="176.0" y="249.4" width="420.2" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="602.2" y="255.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">105.4</text>
   <rect x="176.0" y="258.8" width="577.7" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="759.7" y="264.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">144.9</text>
   <text x="32.0" y="292.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">eslint 10.15</text>
-  <rect x="176.0" y="275.0" width="17.7" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="199.7" y="281.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">4.44</text>
+  <rect x="176.0" y="275.0" width="18.0" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="200.0" y="281.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">4.52</text>
   <rect x="176.0" y="284.4" width="427.2" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="609.2" y="290.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">107.1</text>
   <rect x="176.0" y="293.8" width="586.9" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="768.9" y="299.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">147.2</text>
   <text x="32.0" y="327.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">prettier 3.10</text>
-  <rect x="176.0" y="310.0" width="19.7" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="201.7" y="316.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">4.93</text>
+  <rect x="176.0" y="310.0" width="20.0" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="202.0" y="316.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">5.00</text>
   <rect x="176.0" y="319.4" width="438.8" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="620.8" y="325.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">110.0</text>
   <rect x="176.0" y="328.8" width="572.2" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="754.2" y="334.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">143.5</text>
   <text x="32.0" y="362.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">tsc / TS 5.9</text>
-  <rect x="176.0" y="345.0" width="18.1" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="200.1" y="351.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">4.55</text>
+  <rect x="176.0" y="345.0" width="18.4" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="200.4" y="351.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">4.62</text>
   <rect x="176.0" y="354.4" width="436.9" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="618.9" y="360.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">109.6</text>
   <rect x="176.0" y="363.8" width="596.9" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="778.9" y="369.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">149.7</text>
   <text x="32.0" y="397.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">pi 1.8</text>
-  <rect x="176.0" y="380.0" width="40.6" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="222.6" y="386.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">10.17</text>
+  <rect x="176.0" y="380.0" width="40.7" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="222.7" y="386.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">10.20</text>
   <rect x="176.0" y="389.4" width="462.2" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="644.2" y="395.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">115.9</text>
   <rect x="176.0" y="398.8" width="631.3" height="6.3" rx="2.5" fill="#94a3b8"/>

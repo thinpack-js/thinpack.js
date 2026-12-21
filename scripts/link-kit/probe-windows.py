@@ -245,7 +245,7 @@ def verify(cli, kit, seed, backend, xtask, env):
     image = packed.read_bytes()
     size, magic, version, reserved = struct.unpack_from("<Q8sII", image, len(image) - 24)
     prefix = runtime + bytes(-len(runtime) % 8)
-    if ((magic, version, reserved) != (b"THINPACK", 6, 0) or size == 0
+    if ((magic, version, reserved) != (b"THINPACK", 7, 0) or size == 0
             or len(image) != len(prefix) + size + 24 or not image.startswith(prefix)):
         raise ValueError("packed PE does not contain the expected payload overlay")
     print(f"PASS {backend}: payload overlay ({size} payload bytes, {len(image)} raw exe bytes)")

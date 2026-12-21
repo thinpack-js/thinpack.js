@@ -4,7 +4,7 @@
 
 <h1 align="center">thinpack.js</h1>
 
-<p align="center"><b>Pack a Node.js program into a single executable: Hello World in 2.20 MiB, TypeScript's <code>tsc</code> in 4.55 MiB — with no Node.js, Bun, or npm install needed to run it.</b></p>
+<p align="center"><b>Pack a Node.js program into a single executable: Hello World in 2.22 MiB, TypeScript's <code>tsc</code> in 4.62 MiB — with no Node.js, Bun, or npm install needed to run it.</b></p>
 
 <p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a> | <a href="https://thinpack.dev">Website &amp; Interactive Benchmarks</a></p>
 
@@ -16,8 +16,8 @@
 </p>
 
 <p align="center">
-  On Linux x86_64, <code>tsc</code> packs to 4.55 MiB versus 109.6 MiB with Bun 1.4.4 <code>--compile</code>
-  and 149.7 MiB with Node.js 26.12.0 SEA — about 24× and 33× smaller — while preserving per-file
+  On Linux x86_64, <code>tsc</code> packs to 4.62 MiB versus 109.6 MiB with Bun 1.4.4 <code>--compile</code>
+  and 149.7 MiB with Node.js 26.12.0 SEA — about 24× and 32× smaller — while preserving per-file
   ESM/CJS and <code>import.meta</code> semantics. Startup and memory are lower than Node.js;
   compute-heavy JavaScript is slower (QuickJS, no JIT). Thinpack ships pure-JS/TS CLIs and developer
   tools; it is <b>not</b> a drop-in Node.js replacement.
@@ -64,7 +64,7 @@ not measured in this repository.
 | | Thinpack 0.8.0 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | Runtime | QuickJS-NG (interpreter) | Bun (JavaScriptCore) | Node.js (V8) | Node.js (V8; patched or stock SEA) |
-| Hello / `tsc` size | **2.20 / 4.55 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | Full Node binary (not measured here) |
+| Hello / `tsc` size | **2.22 / 4.62 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | Full Node binary (not measured here) |
 | Hello wall time | 6.0 ms | 3.1 ms | 16.0 ms | not measured |
 | Median peak RSS (15 workloads) | **8.8 MiB** | 26.4 MiB | 52.5 MiB | not measured |
 | `tsc` wall time | 3.34 s | 0.43 s | 0.44 s | not measured |
@@ -88,8 +88,8 @@ cross-compilation from a single host (Bun `--compile` or `@yao-pkg/pkg`).
 ## Size and compatibility
 
 With the shipped Linux x64 GNU QuickJS kit, the single-line hello fixture packs to
-**2.20 MiB** (2,306,865 bytes), including the runtime. The pinned pure-JavaScript TypeScript
-5.9.3 CLI (`tsc`) packs to **4.55 MiB**; npm CLIs that delegate to external platform binaries,
+**2.22 MiB** (2,326,625 bytes), including the runtime. The pinned pure-JavaScript TypeScript
+5.9.3 CLI (`tsc`) packs to **4.62 MiB**; npm CLIs that delegate to external platform binaries,
 such as the `typescript@7.x` native wrapper, cannot be packed as self-contained JavaScript
 executables. Across a 15-workload suite Thinpack used about 6× less median peak memory and
 started 2.7× faster than Node.js 26; compute-heavy workloads are slower (`tsc` took 3.34 s
