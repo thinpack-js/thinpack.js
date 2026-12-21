@@ -3725,6 +3725,60 @@ setTimeout(() => {
         capabilities: &["assert"],
         error: None,
     },
+    // `events` loads `async_hooks` lazily for EventEmitterAsyncResource; the
+    // capability closure has to carry it without an explicit async_hooks root.
+    PackedTest {
+        name: "packed::events-async-resource",
+        directory: "events-async-resource",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { EventEmitterAsyncResource } = require('node:events');
+
+const resource = new EventEmitterAsyncResource('Issue532');
+let seen;
+resource.on('ping', (value) => { seen = value; });
+assert.equal(resource.emit('ping', 532), true);
+assert.equal(seen, 532);
+assert.equal(resource.asyncResource.eventEmitter, resource);
+assert.equal(typeof resource.asyncId, 'number');
+assert.equal(typeof resource.triggerAsyncId, 'number');
+resource.emitDestroy();
+console.log('events async resource ok');
+",
+        )],
+        capabilities: &["assert", "events"],
+        error: None,
+    },
+    // `stream` binds finished callbacks through AsyncResource when an async
+    // context or hook is active, which lazily requires `async_hooks`.
+    PackedTest {
+        name: "packed::stream-finished-async-context",
+        directory: "stream-finished-async-context",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const domain = require('node:domain');
+const { Readable, finished } = require('node:stream');
+
+const active = domain.create();
+active.run(() => {
+  const stream = Readable.from(['stream finished ok']);
+  finished(stream, (error) => {
+    assert.ifError(error);
+    console.log('stream finished async context ok');
+  });
+  stream.resume();
+});
+",
+        )],
+        capabilities: &["assert", "domain", "stream"],
+        error: None,
+    },
     PackedTest {
         name: "packed::stdio-writable-sink",
         directory: "stdio-writable-sink",

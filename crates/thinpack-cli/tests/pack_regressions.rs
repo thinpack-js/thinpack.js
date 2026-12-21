@@ -3571,6 +3571,68 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
+    fn events_and_stream_capabilities_include_async_hooks() {
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+        for (name, source) in [
+            (
+                "events",
+                "const { EventEmitterAsyncResource } = require('events');\n\
+                 new EventEmitterAsyncResource('test');\n",
+            ),
+            (
+                "stream",
+                "const { Readable, finished } = require('stream');\n\
+                 finished(Readable.from(['ok']), () => {});\n",
+            ),
+        ] {
+            let directory = TempDir::new(&format!("{name}-async-hooks-capability"));
+            let entry = directory.path().join("main.js");
+            fs::write(&entry, source).expect("write entry");
+
+            let listed = run_pack(cli, directory.path(), &entry, &["--list-capabilities"]);
+            assert!(
+                listed.status.success(),
+                "{name}: capability listing failed:\n{}",
+                String::from_utf8_lossy(&listed.stderr)
+            );
+            let output = String::from_utf8_lossy(&listed.stdout);
+            assert!(
+                output.lines().any(|line| line.starts_with("async_hooks ")),
+                "{name}: closure omitted async_hooks:\n{output}"
+            );
+
+            fake_link_kit(
+                &directory.path().join("link-kit"),
+                env!("CARGO_PKG_VERSION"),
+            );
+            let packed_output = directory.path().join("packed");
+            let packed_output_arg = packed_output.to_str().expect("output path is UTF-8");
+            let packed = run_pack(
+                cli,
+                directory.path(),
+                &entry,
+                &["--output", packed_output_arg],
+            );
+            assert!(
+                packed.status.success(),
+                "{name}: packing failed:\n{}",
+                String::from_utf8_lossy(&packed.stderr)
+            );
+            let pack = thinpack_pack::read_from_executable(&packed_output)
+                .expect("read packed executable")
+                .expect("packed payload");
+            assert!(
+                pack.manifest
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "async_hooks"),
+                "{name}: manifest omitted async_hooks: {:?}",
+                pack.manifest.capabilities
+            );
+        }
+    }
+
+    #[test]
     fn auto_detected_globals_are_listed_and_packed() {
         let directory = TempDir::new("auto-detected-globals");
         let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
