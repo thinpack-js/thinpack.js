@@ -407,9 +407,13 @@ const runThinpackLifetime = async (files) => {
     }),
   });
   const duplexServerErrors = [];
+  let duplexClientWriting = false;
   duplexServer.on('error', (error) => duplexServerErrors.push(error));
   const duplexServerSecure = once(duplexServer, 'secure');
-  duplexServer.on('data', (chunk) => duplexServer.write(chunk));
+  duplexServer.on('data', (chunk) => {
+    assert.equal(duplexClientWriting, false, 'TLS data arrived synchronously during write');
+    duplexServer.write(chunk);
+  });
   duplexServer.on('end', () => duplexServer.end());
   const duplexClient = tls.connect({
     socket: clientTransport,
@@ -425,7 +429,9 @@ const runThinpackLifetime = async (files) => {
   assert.ok(Buffer.isBuffer(duplexClient.getSession()));
   assert.ok(Buffer.isBuffer(duplexServer.getSession()));
   const duplexEcho = once(duplexClient, 'data');
+  duplexClientWriting = true;
   duplexClient.write('duplex-echo');
+  duplexClientWriting = false;
   assert.equal(String((await duplexEcho)[0]), 'duplex-echo');
   const duplexServerClosed = once(duplexServer, 'close');
   const duplexClosed = once(duplexClient, 'close');
@@ -468,10 +474,9 @@ const runThinpackLifetime = async (files) => {
   const bufferedServerClosed = once(bufferedServer, 'close');
   bufferedTransport.pause();
   bufferedClient.end();
-  await once(bufferedClientTransport, 'close');
+  await bufferedServerClosed;
   bufferedTransport.resume();
   await bufferedClosed;
-  await bufferedServerClosed;
   assert.deepEqual(bufferedErrors, []);
 };
 

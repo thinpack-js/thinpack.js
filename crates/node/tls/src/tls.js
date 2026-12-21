@@ -42,6 +42,10 @@
   class JSStreamSocket extends Socket {
     #stream;
     #ended = false;
+    #eofQueued = false;
+    #sourcePaused = false;
+    #flushPending = false;
+    #pendingData = [];
     #released = false;
 
     constructor(stream) {
@@ -53,17 +57,29 @@
       // `getpeername` on it because a generic Duplex has no peer address.
       this._handle = {};
       stream.pause();
+      // Deliver readable data and EOF from a fresh microtask, like a real
+      // socket. Forwarding them synchronously through an in-memory Duplex
+      // nests the peer's TLS processing and data handlers inside the writer's
+      // stack.
       stream.on("data", (chunk) => {
         if (typeof chunk === "string" || stream.readableObjectMode === true) {
           stream.pause();
           this.destroy(streamWrapError());
           return;
         }
-        if (!this.push(chunk)) stream.pause();
+        this.#pendingData.push(chunk);
+        if (this.#flushPending) {
+          if (!this.#sourcePaused) {
+            this.#sourcePaused = true;
+            stream.pause();
+          }
+        } else {
+          this.#scheduleDataFlush();
+        }
       });
       stream.once("end", () => {
         this.#ended = true;
-        this.push(null);
+        this.#scheduleDataFlush();
       });
       stream.once("close", () => {
         if (this.destroyed) return;
@@ -97,8 +113,43 @@
       return this;
     }
 
+    #scheduleDataFlush() {
+      if (this.#flushPending) return;
+      this.#flushPending = true;
+      queueMicrotask(() => {
+        this.#flushPending = false;
+        if (this.destroyed) {
+          this.#pendingData.length = 0;
+          return;
+        }
+        while (this.#pendingData.length > 0) {
+          if (!this.push(this.#pendingData.shift())) {
+            this.#sourcePaused = true;
+            this.#stream.pause();
+            return;
+          }
+        }
+        if (this.#ended) {
+          if (!this.#eofQueued) {
+            this.#eofQueued = true;
+            this.push(null);
+          }
+          return;
+        }
+        if (this.#sourcePaused) {
+          this.#sourcePaused = false;
+          this.#stream.resume();
+        }
+      });
+    }
+
     _read() {
-      if (!this.#ended) this.#stream.resume();
+      if (this.#pendingData.length > 0) {
+        this.#scheduleDataFlush();
+      } else if (!this.#ended) {
+        this.#sourcePaused = false;
+        this.#stream.resume();
+      }
     }
 
     _write(chunk, encoding, callback) {
@@ -114,6 +165,7 @@
     }
 
     _destroy(error, callback) {
+      this.#pendingData.length = 0;
       if (!this.#released) {
         this.#released = true;
         this.#stream.destroy(error);
@@ -673,7 +725,20 @@
         return;
       }
       this.#pumping = true;
-      this.#pumpOnce();
+      // Flush encrypted output from a fresh microtask, matching Deno's
+      // JSStreamSocket TLSWrap pump. A synchronous in-memory Duplex must not
+      // nest the peer's TLS processing and data handlers in the local stack.
+      queueMicrotask(() => {
+        if (this.destroyed) {
+          this.#pumping = false;
+          return;
+        }
+        if (this.#streamId === 0) {
+          this.#finishPump(new Error("Connection closed"));
+          return;
+        }
+        this.#pumpOnce();
+      });
     }
 
     #pumpOnce() {
@@ -759,33 +824,11 @@
         callback(tlsError(error, "shutdown", this.servername));
         return;
       }
-      this.#pump((error) => {
-        if (error) {
-          callback(error);
-          return;
-        }
-        this.#endTransport(callback);
-      });
-    }
-
-    // close_notify and every prior write have reached the transport before its
-    // write half is closed; the read half stays open for the peer's response.
-    #endTransport(callback) {
-      if (this.#transport === null || this.#transportReleased) {
-        callback();
-        return;
-      }
-      let called = false;
-      const done = (error) => {
-        if (called) return;
-        called = true;
-        callback(error);
-      };
-      try {
-        this.#transport.end(done);
-      } catch (error) {
-        done(error);
-      }
+      // Flush close_notify before completing the writable side. Do not end
+      // the underlying Duplex here: a half-open peer may still be reading the
+      // reply while the transport closes on destroy after both TLS directions
+      // have finished, matching Deno's JSStreamSocket TLSWrap wrapper.
+      this.#pump(callback);
     }
 
     #flushPending() {
