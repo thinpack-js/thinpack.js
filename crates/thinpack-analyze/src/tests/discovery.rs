@@ -294,7 +294,10 @@ fn a_missing_command_dir_warns_with_its_path() {
         .find(|warning| warning.message.contains("commandDir"))
         .unwrap_or_else(|| panic!("expected commandDir warning: {:?}", analysis.warnings));
     assert!(!warning.strict, "{warning:?}");
-    assert!(warning.message.contains("/app/missing"), "{warning:?}");
+    assert!(
+        warning.message.replace('\\', "/").contains("/app/missing"),
+        "{warning:?}"
+    );
 }
 
 fn node_gyp_build_fixture(binding: &str, prebuild_files: &[(&str, &str)]) -> MemoryFs {
@@ -442,6 +445,7 @@ fn missing_node_gyp_build_addon_warns_with_the_expected_prebuild_path() {
     assert!(
         warning
             .message
+            .replace('\\', "/")
             .contains("/app/node_modules/widget/prebuilds"),
         "{warning:?}"
     );

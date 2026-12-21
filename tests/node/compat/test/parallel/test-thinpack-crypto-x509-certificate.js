@@ -163,7 +163,9 @@ assert.equal(legacy.pubkey.length, 294);
 const fromString = new crypto.X509Certificate(richPem.toString('utf8'));
 assert.deepEqual(fromString.raw, richDer);
 assert.equal(
-  new crypto.X509Certificate(richPem.toString('utf8').replaceAll('\n', '\r\n')).subject,
+  new crypto.X509Certificate(
+    richPem.toString('utf8').replaceAll('\r\n', '\n').replaceAll('\n', '\r\n'),
+  ).subject,
   rich.subject,
 );
 assert.equal(new crypto.X509Certificate(richDer).subject, rich.subject);
