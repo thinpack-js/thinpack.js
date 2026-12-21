@@ -173,6 +173,26 @@ fn evaluate_with_options<'a>(
     }
 }
 
+/// Evaluate a path expression that the caller resolves against `base` when it
+/// is relative, as yargs `commandDir` and require-directory resolve their
+/// directory argument against the calling module. A cwd-dependent expression
+/// still stays unknown.
+pub(crate) fn evaluate_from_base<'a>(
+    expression: &'a Expression<'a>,
+    base: &Path,
+    semantic: &Semantic<'a>,
+    importer_url_stable: bool,
+    context: PathContext<'_>,
+) -> Option<PathBuf> {
+    let mut eval = PathEval::new(base, semantic, context);
+    let value = eval.path_value(expression, importer_url_stable)?;
+    match value {
+        PathValue::Rooted(path) if path.has_root() => Some(normalize(&path)),
+        PathValue::Relative(path) => Some(normalize(&base.join(path))),
+        PathValue::Rooted(_) | PathValue::CwdRelative => None,
+    }
+}
+
 /// Evaluate a path expression that is rooted in the file system rather than in
 /// the process working directory. A relative `path.resolve(...)` is rejected:
 /// Node would resolve it against `cwd`, which packing does not know.

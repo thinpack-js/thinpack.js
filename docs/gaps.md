@@ -210,15 +210,20 @@ usage are documented in the [runtime reference](reference.md).
 - Real Linux runtime checks cover `better-sqlite3` 13.2.0 (BigInt,
   `Uint8Array`, type tags, finalizers), the `@swc/core` 1.16.32 carrier,
   `unrs-resolver` 1.13.0 and prebuilt addons using either registration path,
-  including `usb` prebuilds discovered through node-gyp-build.
+  including `usb` prebuilds discovered through node-gyp-build. Packing carries
+  the `build/Release`/`build/Debug` `.node` files and all
+  `prebuilds/<platform>-<arch>` tuples for node-gyp-build packages so
+  cross-target packs include the tuple the target runtime selects.
 - Still unsupported at runtime: legacy V8/NAN addons (required ones are
   rejected at pack time; guarded ones are omitted from the payload and fail
-  with a catchable module-load error if loaded), automatic native-library
+  with a catchable module-load error if loaded), `node-pre-gyp`-style downloads
+  and custom native-loading paths outside node-gyp-build's build/prebuilds
+  layout (include them with `--include` or `--asset`), automatic native-library
   discovery, `napi_get_uv_event_loop` (there is no libuv loop to return), and
   experimental N-API entry points such as `node_api_post_finalizer`, shared
   ArrayBuffer helpers, `node_api_create_object_with_properties` and
-  `node_api_set_prototype`. Explicit `--include` entries are required and
-  follow the same pack-time rejection; explicit `--asset` entries are not
+  `node_api_set_prototype`. Explicit `--include` entries are required and follow
+  the same pack-time rejection; explicit `--asset` entries are not
   symbol-inspected. A missing imported symbol fails the shared-library load
   loudly instead of returning a stub.
 - Every QuickJS link kind exports the canonical symbol list in

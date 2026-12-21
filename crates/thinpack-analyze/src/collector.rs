@@ -24,13 +24,18 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 
 use crate::cache::{ModuleCache, ModuleSyntax, ScratchAllocator};
 use crate::{
-    ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, constants, js_string,
-    record_static_dir, require, static_path, worker,
+    ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, constants, discovery,
+    js_string, record_static_dir, require, static_path, worker,
 };
 
 static MODULE_LOAD_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
     AhoCorasick::new(["require", "import", "getBuiltinModule"])
         .expect("static module-load matcher builds")
+});
+
+static DISCOVERY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::new(["commandDir", "require-directory", "node-gyp-build"])
+        .expect("static package-discovery matcher builds")
 });
 
 static ASSET_CALL_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -72,13 +77,19 @@ pub(crate) struct CollectContext<'a> {
     pub(crate) modules: &'a ModuleCache,
 }
 
-fn needs_specifier_collection(
-    module_loads: bool,
-    asset_calls: bool,
+#[derive(Clone, Copy)]
+struct CallTriggers {
+    discovery: bool,
+    assets: bool,
     module_paths: bool,
-    source: &str,
-) -> bool {
-    module_loads || asset_calls || module_paths || CAPABILITY_GLOBAL_MATCHER.is_match(source)
+}
+
+fn needs_specifier_collection(module_loads: bool, triggers: CallTriggers, source: &str) -> bool {
+    module_loads
+        || triggers.assets
+        || triggers.module_paths
+        || triggers.discovery
+        || CAPABILITY_GLOBAL_MATCHER.is_match(source)
 }
 
 #[expect(
@@ -104,8 +115,14 @@ pub(crate) fn collect_specifiers_isolated(
     let module_loads = escaped || MODULE_LOAD_MATCHER.is_match(source);
     let asset_calls = escaped || ASSET_CALL_MATCHER.is_match(source);
     let module_paths = escaped || source.contains("__dirname") || source.contains("import.meta");
+    let discovery_calls = escaped || DISCOVERY_MATCHER.is_match(source);
+    let call_triggers = CallTriggers {
+        discovery: discovery_calls,
+        assets: asset_calls,
+        module_paths,
+    };
 
-    if !needs_specifier_collection(module_loads, asset_calls, module_paths, source) {
+    if !needs_specifier_collection(module_loads, call_triggers, source) {
         return StaticSpecifiers::collect(
             &program,
             detected,
@@ -115,7 +132,8 @@ pub(crate) fn collect_specifiers_isolated(
         );
     }
 
-    let full_nodes = needs_full_nodes(&program, escaped, asset_calls || module_paths);
+    let full_nodes =
+        discovery_calls || needs_full_nodes(&program, escaped, asset_calls || module_paths);
     let builder = SemanticBuilder::new();
     let builder = if full_nodes {
         builder.with_build_nodes(true)
@@ -178,8 +196,7 @@ pub(crate) fn collect_specifiers_isolated(
             (true, false) => ModuleLoads::Literal,
             (true, true) => ModuleLoads::Full,
         },
-        asset_calls,
-        module_paths,
+        call_triggers,
         worker_threads: false,
         worker_candidates: FxHashMap::default(),
         parameter_specifiers,
@@ -516,10 +533,7 @@ struct SpecifierCollector<'a, 's> {
     /// module URL.
     importer_url_stable: Cell<Option<bool>>,
     module_loads: ModuleLoads,
-    asset_calls: bool,
-    /// Whether the source names `__dirname` or `import.meta`, so call arguments
-    /// can carry a package-relative path used by an imported helper.
-    module_paths: bool,
+    call_triggers: CallTriggers,
     /// Whether this module loads `worker_threads`; a computed `__dirname` path to
     /// an existing JavaScript file may then be the worker it starts.
     worker_threads: bool,
@@ -1912,6 +1926,196 @@ impl<'a> SpecifierCollector<'a, '_> {
         .then_some(root)
     }
 
+    fn record_discovery_call(&mut self, call: &CallExpression<'a>) {
+        self.record_yargs_command_dir(call);
+        self.record_require_directory(call);
+        self.record_node_gyp_build(call);
+    }
+
+    /// yargs resolves a relative `commandDir` argument against the module that
+    /// called it, then require-directory loads every matching file in that
+    /// directory. Record that directory as computed module candidates.
+    fn record_yargs_command_dir(&mut self, call: &CallExpression<'a>) {
+        if !discovery::is_yargs_command_dir(call, self.semantic) {
+            return;
+        }
+        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let Some(directory) = static_path::evaluate_from_base(
+            argument,
+            base,
+            self.semantic,
+            self.importer_url_is_stable(),
+            self.path_context(),
+        ) else {
+            return;
+        };
+        self.record_command_directory(directory, StaticDir::modules(), "yargs `commandDir(...)`");
+    }
+
+    /// Direct require-directory calls take the same relative directory as their
+    /// second argument, or the calling module's directory when no path is
+    /// passed.
+    fn record_require_directory(&mut self, call: &CallExpression<'a>) {
+        if !discovery::is_require_directory_call(call, self.semantic) {
+            return;
+        }
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let module_argument = call
+            .arguments
+            .first()
+            .and_then(Argument::as_expression)
+            .filter(|argument| self.is_commonjs_module(argument));
+        let path_argument = call.arguments.get(1).and_then(Argument::as_expression);
+        let directory = match path_argument {
+            Some(argument)
+                if matches!(
+                    argument.without_parentheses(),
+                    Expression::ObjectExpression(_)
+                ) =>
+            {
+                module_argument.map(|_| base.to_path_buf())
+            }
+            Some(argument) => static_path::evaluate_from_base(
+                argument,
+                base,
+                self.semantic,
+                self.importer_url_is_stable(),
+                self.path_context(),
+            ),
+            None => module_argument.map(|_| base.to_path_buf()),
+        };
+        let Some(directory) = directory else {
+            return;
+        };
+        self.record_command_directory(
+            directory,
+            StaticDir::require_directory(),
+            "require-directory",
+        );
+    }
+
+    fn is_commonjs_module(&self, expression: &Expression<'_>) -> bool {
+        matches!(
+            expression.without_parentheses(),
+            Expression::Identifier(identifier)
+                if identifier.name == "module"
+                    && require::referenced_symbol(identifier, self.semantic.scoping()).is_none()
+        )
+    }
+
+    fn record_command_directory(
+        &mut self,
+        directory: PathBuf,
+        filter: StaticDir,
+        description: &str,
+    ) {
+        if !self.resolver.is_dir(&directory) {
+            if self.try_depth == 0 && self.conditional_depth == 0 {
+                self.warnings.push(Warning {
+                    message: format!(
+                        "{}: {description} directory {} does not exist; the app must handle the error",
+                        self.path.display(),
+                        directory.display()
+                    ),
+                    strict: false,
+                });
+            }
+            return;
+        }
+        let dirs = if self.try_depth > 0 {
+            &mut self.guarded_dirs
+        } else {
+            &mut self.static_dirs
+        };
+        record_static_dir(dirs, directory, filter);
+    }
+
+    /// `node-gyp-build` searches `build/Release`, `build/Debug`, and then
+    /// `prebuilds/<platform>-<arch>` tuple directories relative to its argument.
+    /// Pack the addon-bearing directories so both native and cross-target packs
+    /// carry the tuple the target runtime selects.
+    fn record_node_gyp_build(&mut self, call: &CallExpression<'a>) {
+        if !discovery::is_node_gyp_build_call(call, self.semantic) {
+            return;
+        }
+        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let Some(root) =
+            static_path::evaluate_rooted(argument, base, self.semantic, self.path_context())
+        else {
+            return;
+        };
+        if !self.resolver.is_dir(&root) {
+            if self.try_depth == 0 && self.conditional_depth == 0 {
+                self.warnings.push(Warning {
+                    message: format!(
+                        "{}: node-gyp-build directory {} does not exist; the app must handle the error or add it with `--include <path>`",
+                        self.path.display(),
+                        root.display()
+                    ),
+                    strict: false,
+                });
+            }
+            return;
+        }
+        let optional = self.try_depth > 0;
+        let mut found = false;
+        let mut build_files = self.node_addon_files(&root.join("build/Release"));
+        if build_files.is_empty() {
+            build_files = self.node_addon_files(&root.join("build/Debug"));
+        }
+        for path in build_files {
+            self.add(path_specifier(&path), false, optional, false);
+            found = true;
+        }
+        let prebuilds = root.join("prebuilds");
+        if let Ok(entries) = self.fs.read_dir(&prebuilds) {
+            let mut directories: Vec<PathBuf> = entries
+                .into_iter()
+                .filter(|entry| self.resolver.is_dir(entry))
+                .collect();
+            directories.sort();
+            for directory in directories {
+                for path in self.node_addon_files(&directory) {
+                    self.add(path_specifier(&path), false, optional, false);
+                    found = true;
+                }
+            }
+        }
+        if !found && self.try_depth == 0 && self.conditional_depth == 0 {
+            self.warnings.push(Warning {
+                message: format!(
+                    "{}: node-gyp-build directory {} has no native addon in build/Release, build/Debug, or prebuilds; add {} with `--include <path>` or `--asset <path>`",
+                    self.path.display(),
+                    root.display(),
+                    prebuilds.display()
+                ),
+                strict: false,
+            });
+        }
+    }
+
+    fn node_addon_files(&self, directory: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = self.fs.read_dir(directory) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries
+            .into_iter()
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "node")
+                    && self.resolver.is_file(path)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
     /// Whether `call` invokes a requested operation through a proven `fs`
     /// binding, including named imports and aliases.
     fn is_fs_call(&self, call: &CallExpression<'_>, direct: &[&str], promises: &[&str]) -> bool {
@@ -2061,13 +2265,16 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if self.asset_calls {
+        if self.call_triggers.assets {
             self.static_asset(call);
             self.static_directory(call);
         }
-        if self.module_paths {
+        if self.call_triggers.module_paths {
             self.static_argument_assets(call);
             self.static_file_url_asset(call);
+        }
+        if self.call_triggers.discovery {
+            self.record_discovery_call(call);
         }
         self.imported_require_builtin(call);
         match self.module_loads {
