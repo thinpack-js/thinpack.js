@@ -633,7 +633,14 @@ mod priority {
     }
 
     #[cfg(windows)]
-    pub(super) use windows::{get, set};
+    pub(super) fn get(pid: i32) -> Result<i32, JsErrorBox> {
+        windows::get(pid)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn set(pid: i32, priority: i32) -> Result<(), JsErrorBox> {
+        windows::set(pid, priority)
+    }
 
     #[cfg(not(any(unix, windows)))]
     pub(super) fn get(_pid: i32) -> Result<i32, JsErrorBox> {
