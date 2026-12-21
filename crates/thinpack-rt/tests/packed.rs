@@ -5161,7 +5161,9 @@ const STARTUP_TESTS: &[StartupTest] = &[
         name: "packed::large-lexical-scope-startup",
         directory: "large-lexical-scope-startup",
         source: large_scope_source,
-        limit: Some(Duration::from_secs(20)),
+        // QuickJS' quadratic function-scope parser takes ~8 s on Linux and can
+        // approach 20 s on shared macOS runners; keep a bounded guard with headroom.
+        limit: Some(Duration::from_secs(30)),
     },
     StartupTest {
         name: "packed::minified-cold-startup",
