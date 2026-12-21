@@ -901,20 +901,58 @@ pub(crate) fn resolve_import(
     conditions: Conditions<'_>,
 ) -> Option<String> {
     let map = imports.object_map()?;
-    let resolve =
-        |target: &ExportValue| resolve_target(target, conditions, |path| Some(path.to_owned()));
+    let resolve = |target: &ExportValue| resolve_target(target, conditions, parse_import_target);
     if let Some(target) = lookup_exact(map, specifier) {
         return resolve(target);
     }
-    lookup_star(map, specifier, &resolve)
+    // Revalidate the expanded target: a pattern's `*` must not smuggle `..`
+    // segments past the target check.
+    lookup_star(map, specifier, &resolve).and_then(|target| parse_import_target(&target))
+}
+
+fn parse_import_target(target: &str) -> Option<String> {
+    if target.starts_with("./") {
+        return strip_relative(target).map(|_| target.to_owned());
+    }
+    valid_external_import_target(target).then(|| target.to_owned())
+}
+
+fn valid_external_import_target(target: &str) -> bool {
+    !target.is_empty()
+        && !matches!(
+            target.as_bytes().first(),
+            Some(b'/' | b'\\' | b'.' | b'#' | b'%')
+        )
+        && !target.contains('\\')
+        && !has_url_scheme(target)
+        && !has_parent_segment(target)
+}
+
+fn has_url_scheme(target: &str) -> bool {
+    let Some((scheme, _)) = target.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
 fn strip_relative(target: &str) -> Option<String> {
     let relative = target.strip_prefix("./")?;
-    if relative.split('/').any(|segment| segment == "..") {
+    if has_parent_segment(relative) {
         return None;
     }
     Some(relative.to_owned())
+}
+
+fn has_parent_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(is_parent_segment)
+}
+
+fn is_parent_segment(segment: &str) -> bool {
+    ["..", ".%2e", "%2e.", "%2e%2e"]
+        .iter()
+        .any(|parent| segment.eq_ignore_ascii_case(parent))
 }
 
 pub(crate) fn package_type_in<P: Pass + ?Sized>(
@@ -1041,6 +1079,48 @@ mod tests {
     fn rejects_escaping_targets() {
         let value = exports(r#""../outside.js""#);
         assert_eq!(resolve_subpath(&value, "", Conditions::require()), None);
+    }
+
+    #[test]
+    fn rejects_escaping_imports_targets() {
+        let value = exports(
+            r##"{
+                "#abs": "/etc/hostname",
+                "#rel": "./../outside.js",
+                "#backslash": "./sub\\..\\outside.js",
+                "#up": "../outside.js",
+                "#drive": "C:\\outside.js",
+                "#unc": "\\\\server\\share\\outside.js",
+                "#url": "file:///etc/hostname",
+                "#alias": "#other",
+                "#ok": "./ok.js",
+                "#dep": "dep/sub"
+            }"##,
+        );
+        for specifier in [
+            "#abs",
+            "#rel",
+            "#backslash",
+            "#up",
+            "#drive",
+            "#unc",
+            "#url",
+            "#alias",
+        ] {
+            assert_eq!(
+                resolve_import(&value, specifier, Conditions::require()),
+                None,
+                "{specifier}"
+            );
+        }
+        assert_eq!(
+            resolve_import(&value, "#ok", Conditions::require()).as_deref(),
+            Some("./ok.js")
+        );
+        assert_eq!(
+            resolve_import(&value, "#dep", Conditions::require()).as_deref(),
+            Some("dep/sub")
+        );
     }
 
     #[test]

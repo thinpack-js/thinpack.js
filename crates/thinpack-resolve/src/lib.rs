@@ -460,10 +460,9 @@ fn resolve_package_import<P: Pass + ?Sized>(
         if target.starts_with("./") {
             return load_path(&normalize(&directory.join(target)), pass);
         }
-        if target.starts_with("../") {
-            return Err(Error::NotFound);
-        }
-        resolve_with(&target, &directory.join("index.js"), None, pass, conditions)
+        // Node resolves non-relative `imports` targets as package specifiers;
+        // it never follows them back through the package's `imports` map.
+        load_package(&target, &directory.join("index.js"), None, pass, conditions)
     })?
     .ok_or(Error::NotFound)?
 }
@@ -552,7 +551,7 @@ fn resolve_legacy_package<P: Pass + ?Sized>(
     pass: &P,
 ) -> Result<PathBuf, Error> {
     if subpath.is_empty() {
-        return load_package_entry(directory, main, pass)?.ok_or(Error::NotFound);
+        return load_package_entry(directory, main, pass).ok_or(Error::NotFound);
     }
 
     load_path(&normalize(&directory.join(subpath)), pass)
@@ -600,26 +599,28 @@ fn load_file_extensions<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathB
 fn load_directory<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Result<Option<PathBuf>, Error> {
     pass.with_package(&directory.join("package.json"), |manifest| {
         load_package_entry(directory, manifest.and_then(PackageJson::main), pass)
-    })?
+    })
 }
 
 fn load_package_entry<P: Pass + ?Sized>(
     directory: &Path,
     main: Option<&str>,
     pass: &P,
-) -> Result<Option<PathBuf>, Error> {
-    // `main` may carry `.` or `..` segments; normalize once before lookup.
+) -> Option<PathBuf> {
+    // Node's legacy main resolution does not consult nested `package.json`
+    // manifests: it tries `main` as a file (with extensions) and then as an
+    // index directory before falling back to the package's own index.
     if let Some(main) = main {
         let target = normalize(&directory.join(main));
         // Node treats `"main": "."` or `"./"` as the package directory itself;
-        // recursing into `load_directory` there would revisit the same manifest.
+        // skipping the main candidate keeps the index lookup below.
         if target != directory
-            && let Some(path) = load_file_or_directory(&target, pass)?
+            && let Some(path) = load_file(&target, pass).or_else(|| load_index(&target, pass))
         {
-            return Ok(Some(path));
+            return Some(path);
         }
     }
-    Ok(load_index(directory, pass))
+    load_index(directory, pass)
 }
 
 fn load_index<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Option<PathBuf> {
@@ -963,6 +964,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cyclic_package_main_directories_terminate_as_not_found() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            ("/app/node_modules/pkg/package.json", r#"{"main":"sub"}"#),
+            ("/app/node_modules/pkg/sub/package.json", r#"{"main":".."}"#),
+        ]);
+        assert_eq!(
+            resolve_from(&fs, "pkg", "/app/main.js"),
+            Err(Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn package_main_directory_uses_its_index_without_following_its_manifest() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            ("/app/node_modules/pkg/package.json", r#"{"main":"sub"}"#),
+            (
+                "/app/node_modules/pkg/sub/package.json",
+                r#"{"main":"other.js"}"#,
+            ),
+            ("/app/node_modules/pkg/sub/index.js", ""),
+            ("/app/node_modules/pkg/sub/other.js", ""),
+        ]);
+        assert_eq!(
+            resolve_from(&fs, "pkg", "/app/main.js").unwrap().path,
+            PathBuf::from("/app/node_modules/pkg/sub/index.js")
+        );
+    }
+
     struct CountingFs {
         inner: MemoryFs,
         package_reads: AtomicUsize,
@@ -1238,6 +1270,99 @@ mod tests {
         ]);
         let resolved = resolve_from(&fs, "#x", "/app/main.mjs").unwrap();
         assert_eq!(resolved.path, PathBuf::from("/app/x.js"));
+    }
+
+    #[test]
+    fn cyclic_package_imports_terminate_as_not_found() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            (
+                "/app/package.json",
+                r##"{"imports":{"#a":"#b","#b":"#a","#self":"#self"}}"##,
+            ),
+        ]);
+        for specifier in ["#a", "#b", "#self"] {
+            assert_eq!(
+                resolve_from(&fs, specifier, "/app/main.js"),
+                Err(Error::NotFound),
+                "{specifier}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_package_import_targets_outside_the_package() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            ("/app/ok.js", ""),
+            ("/app/src/x.js", ""),
+            ("/app/outside.js", ""),
+            ("/etc/hostname", ""),
+            (
+                "/app/node_modules/dep/package.json",
+                r#"{"main":"index.js"}"#,
+            ),
+            ("/app/node_modules/dep/index.js", ""),
+            (
+                "/app/package.json",
+                r##"{
+                    "imports": {
+                        "#abs": "/etc/hostname",
+                        "#rel": "./../outside.js",
+                        "#up": "../outside.js",
+                        "#back": "..\\outside.js",
+                        "#rel-back": "./sub\\..\\outside.js",
+                        "#drive": "C:\\outside.js",
+                        "#drive-slash": "C:/outside.js",
+                        "#unc": "\\\\server\\share\\outside.js",
+                        "#url": "file:///etc/hostname",
+                        "#escape": ["./../outside.js", "./ok.js"],
+                        "#ok": "./ok.js",
+                        "#dep": "dep",
+                        "#pattern/*": "./src/*.js"
+                    }
+                }"##,
+            ),
+        ]);
+        for specifier in [
+            "#abs",
+            "#rel",
+            "#up",
+            "#back",
+            "#rel-back",
+            "#drive",
+            "#drive-slash",
+            "#unc",
+            "#url",
+        ] {
+            assert_eq!(
+                resolve_from(&fs, specifier, "/app/main.js"),
+                Err(Error::NotFound),
+                "{specifier}"
+            );
+        }
+        assert_eq!(
+            resolve_from(&fs, "#escape", "/app/main.js").unwrap().path,
+            PathBuf::from("/app/ok.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "#ok", "/app/main.js").unwrap().path,
+            PathBuf::from("/app/ok.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "#dep", "/app/main.js").unwrap().path,
+            PathBuf::from("/app/node_modules/dep/index.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "#pattern/x", "/app/main.js")
+                .unwrap()
+                .path,
+            PathBuf::from("/app/src/x.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "#pattern/../outside", "/app/main.js"),
+            Err(Error::NotFound)
+        );
     }
 
     #[test]
