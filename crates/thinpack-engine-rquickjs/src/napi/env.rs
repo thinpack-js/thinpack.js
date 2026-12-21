@@ -555,11 +555,6 @@ impl NapiEnv {
             entry.env = ptr::null_mut();
             let _ = Box::into_raw(entry);
         }
-        if let Some(instance_data) = self.state.borrow_mut().instance_data.take()
-            && let Some(finalize) = instance_data.finalize
-        {
-            unsafe { finalize(env_ptr, instance_data.data, instance_data.hint) };
-        }
         let wraps = self
             .state
             .borrow_mut()
@@ -577,6 +572,15 @@ impl NapiEnv {
             if let Some(finalizer) = finalizer.upgrade() {
                 finalizer.borrow_mut().finalize();
             }
+        }
+        // Node runs `napi_set_instance_data` finalizers in the same tracked
+        // list as wrap finalizers; object destructors may still read instance
+        // data, so release it only after those callbacks have run.
+        let instance_data = self.state.borrow_mut().instance_data.take();
+        if let Some(instance_data) = instance_data
+            && let Some(finalize) = instance_data.finalize
+        {
+            unsafe { finalize(env_ptr, instance_data.data, instance_data.hint) };
         }
         let references = self
             .state

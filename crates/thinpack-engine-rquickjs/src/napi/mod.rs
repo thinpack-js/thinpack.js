@@ -5,15 +5,18 @@
 
 //! Node-API host bridge for dynamically loaded native addons.
 //!
-//! Native addons are shared libraries that export `napi_register_module_v1`
-//! and resolve `napi_*` entry points from the host executable. This module
-//! exports the subset of Node-API used by the runtime's supported addons and
-//! maps it onto the active `QuickJS` context. The addon bytes come from the
-//! runtime file system (host or packed payload), so a packed executable can
-//! load a native addon embedded in its payload without an external `.node`
-//! file. No WAMR or native-library auto-discovery is involved.
+//! Native addons are shared libraries that either export
+//! `napi_register_module_v1` (symbol-based registration) or call
+//! `napi_module_register` from a library constructor (the legacy
+//! `NAPI_MODULE`/`NAPI_MODULE_X` registration path). This module exports the
+//! subset of Node-API used by the runtime's supported addons and maps it onto
+//! the active `QuickJS` context. The addon bytes come from the runtime file
+//! system (host or packed payload), so a packed executable can load a native
+//! addon embedded in its payload without an external `.node` file. No WAMR or
+//! native-library auto-discovery is involved.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_char, c_void};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -45,6 +48,7 @@ pub(crate) struct NativeAddonState {
         reason = "N-API env pointers passed to addons must remain stable across growth"
     )]
     envs: Vec<Box<NapiEnv>>,
+    modules: Vec<NapiModule>,
     libraries: Vec<Library>,
     temp_files: Vec<StagedAddon>,
 }
@@ -54,6 +58,7 @@ impl fmt::Debug for NativeAddonState {
         formatter
             .debug_struct("NativeAddonState")
             .field("envs", &self.envs.len())
+            .field("modules", &self.modules.len())
             .field("libraries", &self.libraries.len())
             .field("temp_files", &self.temp_files.len())
             .finish()
@@ -61,6 +66,53 @@ impl fmt::Debug for NativeAddonState {
 }
 
 type RegisterFn = unsafe extern "C" fn(*mut NapiEnv, *mut HandleSlot) -> *mut HandleSlot;
+
+/// Node's `napi_module` registration record (`node_api.h`). The constructor of
+/// an addon built with the legacy `NAPI_MODULE` macro passes this struct to
+/// `napi_module_register` while `dlopen` is running.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NapiModule {
+    nm_version: i32,
+    nm_flags: u32,
+    nm_filename: *const c_char,
+    nm_register_func: Option<RegisterFn>,
+    nm_modname: *const c_char,
+    nm_priv: *mut c_void,
+    reserved: [*mut c_void; 4],
+}
+
+thread_local! {
+    static PENDING_NAPI_MODULE: Cell<Option<NapiModule>> = const { Cell::new(None) };
+}
+
+fn take_pending_napi_module() -> Option<NapiModule> {
+    PENDING_NAPI_MODULE.with(|pending| pending.replace(None))
+}
+
+fn legacy_register_function(module: NapiModule) -> Result<(NapiModule, RegisterFn), &'static str> {
+    let Some(register) = module.nm_register_func else {
+        return Err("Module has no declared entry point.");
+    };
+    Ok((module, register))
+}
+
+/// Registers a Node-API addon constructed with the legacy `NAPI_MODULE` macro.
+///
+/// Node's loader stashes the module on the thread that opened the shared
+/// library and consumes it immediately after `dlopen` returns; the addon
+/// constructor calls this function before any JavaScript runs.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn napi_module_register(module: *mut NapiModule) {
+    if module.is_null() {
+        return;
+    }
+    // SAFETY: Node-API addons pass a pointer to their static `napi_module`
+    // record. Copy it while the shared object is being loaded so registration
+    // does not depend on later stack or library state.
+    let module = unsafe { *module };
+    PENDING_NAPI_MODULE.with(|pending| pending.set(Some(module)));
+}
 
 struct StagedAddon {
     path: PathBuf,
@@ -98,6 +150,7 @@ impl NativeAddonState {
         }
         // Keep the shared objects mapped until every addon environment has run
         // its cleanup hooks and finalizers.
+        self.modules.clear();
         self.libraries.clear();
         self.temp_files.clear();
     }
@@ -111,23 +164,41 @@ impl NativeAddonState {
         let failed = |message: String| -> rquickjs::Error {
             Exception::throw_message(ctx, &format!("{filename}: {message}"))
         };
-        let (library, staged) = Self::open_library(bytes).map_err(failed)?;
-        let register_result = unsafe {
-            library
-                .get::<RegisterFn>(b"napi_register_module_v1\0")
-                .map(|symbol| *symbol)
-        };
-        let register = match register_result {
-            Ok(register) => register,
-            Err(error) => {
-                drop(library);
-                drop(staged);
-                return Err(failed(format!("not a Node-API addon: {error}")));
+        // A legacy addon registers itself from a library constructor while
+        // `dlopen` runs. Clear any stale registration, then consume the one
+        // made by this library after it opens.
+        let _ = take_pending_napi_module();
+        let opened = Self::open_library(bytes);
+        let pending = take_pending_napi_module();
+        let (library, staged) = opened.map_err(failed)?;
+        let (module, register) = if let Some(module) = pending {
+            match legacy_register_function(module) {
+                Ok((module, register)) => (Some(module), register),
+                Err(message) => {
+                    drop(library);
+                    drop(staged);
+                    return Err(failed(message.to_owned()));
+                }
             }
+        } else {
+            let register_result = unsafe {
+                library
+                    .get::<RegisterFn>(b"napi_register_module_v1\0")
+                    .map(|symbol| *symbol)
+            };
+            let register = match register_result {
+                Ok(register) => register,
+                Err(error) => {
+                    drop(library);
+                    drop(staged);
+                    return Err(failed(format!("not a Node-API addon: {error}")));
+                }
+            };
+            (None, register)
         };
-        let env_ptr = Self::prepare_env(state, ctx, library, staged, filename)?;
+        let env_ptr = Self::prepare_env(state, ctx, library, staged, module, filename)?;
         // `RefCell<NativeAddonState>` is NOT borrowed during addon registration so
-        // an addon's `napi_register_module_v1` may re-entrantly load another addon.
+        // an addon's registration callback may re-entrantly load another addon.
         Self::invoke_register(ctx, env_ptr, register)
     }
 
@@ -136,6 +207,7 @@ impl NativeAddonState {
         ctx: &Ctx<'_>,
         library: Library,
         staged: Option<StagedAddon>,
+        module: Option<NapiModule>,
         filename: &str,
     ) -> rquickjs::Result<*mut NapiEnv> {
         let mut guard = state.borrow_mut();
@@ -151,6 +223,9 @@ impl NativeAddonState {
         // Retain the shared library before running addon initialization so any wraps,
         // finalizers, or cleanup hooks installed before a throw stay backed by mapped
         // code until `clear()` runs teardown.
+        if let Some(module) = module {
+            guard.modules.push(module);
+        }
         if let Some(staged) = staged {
             guard.temp_files.push(staged);
         }
@@ -2021,5 +2096,179 @@ mod tests {
         assert!(!path.exists());
         assert!(!directory.exists());
         std::fs::remove_dir(&parent).expect("remove test parent");
+    }
+
+    #[test]
+    fn legacy_module_register_captures_module_and_invokes_register_function() {
+        use std::ffi::c_void;
+
+        use super::{
+            NapiModule, legacy_register_function, napi_module_register, take_pending_napi_module,
+        };
+
+        unsafe extern "C" fn legacy_register_callback(
+            env: *mut NapiEnv,
+            exports: *mut HandleSlot,
+        ) -> *mut HandleSlot {
+            let mut value = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 42, &raw mut value), NAPI_OK);
+            assert_eq!(
+                napi_set_named_property(env, exports, c"legacy".as_ptr(), value),
+                NAPI_OK
+            );
+            exports
+        }
+
+        let mut module = NapiModule {
+            nm_version: 1,
+            nm_flags: 0,
+            nm_filename: c"/app/legacy.node".as_ptr(),
+            nm_register_func: Some(legacy_register_callback),
+            nm_modname: c"legacy".as_ptr(),
+            nm_priv: ptr::null_mut(),
+            reserved: [ptr::null_mut(); 4],
+        };
+        // SAFETY: `module` is a valid `napi_module` for the duration of the call.
+        napi_module_register(&raw mut module);
+        let pending = take_pending_napi_module().expect("pending legacy module");
+        assert!(take_pending_napi_module().is_none());
+        assert_eq!(pending.nm_version, 1);
+        assert_eq!(pending.nm_flags, 0);
+        assert_eq!(pending.nm_filename, c"/app/legacy.node".as_ptr());
+        assert_eq!(pending.nm_modname, c"legacy".as_ptr());
+        assert_eq!(pending.nm_priv, ptr::null_mut::<c_void>());
+        let (_, register) =
+            legacy_register_function(pending).expect("legacy module has a register function");
+
+        // A null module or one without an entry point is rejected rather than
+        // leaving a stale pending registration behind.
+        // SAFETY: `napi_module_register` accepts a null module pointer.
+        napi_module_register(ptr::null_mut());
+        assert!(take_pending_napi_module().is_none());
+        let mut missing_entry = NapiModule {
+            nm_register_func: None,
+            ..module
+        };
+        // SAFETY: `missing_entry` is a valid `napi_module` for the call.
+        napi_module_register(&raw mut missing_entry);
+        let missing_entry = take_pending_napi_module().expect("pending module without entry");
+        assert_eq!(
+            legacy_register_function(missing_entry).expect_err("missing entry point"),
+            "Module has no declared entry point."
+        );
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/legacy.node")
+                .expect("Node-API environment");
+            let exports = NativeAddonState::invoke_register(&ctx, env, register)
+                .expect("legacy register function");
+            let legacy: i32 = exports
+                .as_object()
+                .expect("exports object")
+                .get("legacy")
+                .expect("legacy property");
+            assert_eq!(legacy, 42);
+            state.clear();
+        });
+    }
+
+    #[test]
+    fn instance_data_finalizer_can_delete_reference_during_teardown() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        use super::env::{NAPI_OK, NapiEnv, RefSlot, napi_set_instance_data};
+        use super::wrap::{napi_create_reference, napi_delete_reference};
+
+        struct FinalizerData {
+            reference: *mut RefSlot,
+            status: AtomicI32,
+        }
+
+        unsafe extern "C" fn finalize_reference(
+            env: *mut NapiEnv,
+            data: *mut c_void,
+            _hint: *mut c_void,
+        ) {
+            let data = unsafe { &*data.cast::<FinalizerData>() };
+            let status = napi_delete_reference(env, data.reference);
+            data.status.store(status, Ordering::Relaxed);
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+            let mut value = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 7, &raw mut value), NAPI_OK);
+            let mut reference = ptr::null_mut();
+            assert_eq!(
+                napi_create_reference(env, value, 1, &raw mut reference),
+                NAPI_OK
+            );
+            let data = Box::into_raw(Box::new(FinalizerData {
+                reference,
+                status: AtomicI32::new(-1),
+            }));
+            assert_eq!(
+                napi_set_instance_data(
+                    env,
+                    data.cast(),
+                    Some(finalize_reference),
+                    ptr::null_mut(),
+                ),
+                NAPI_OK
+            );
+            state.clear();
+            let data = unsafe { Box::from_raw(data) };
+            assert_eq!(data.status.load(Ordering::Relaxed), NAPI_OK);
+        });
+    }
+
+    #[test]
+    fn failed_load_clears_pending_registration_and_retains_nothing() {
+        use super::{NapiModule, napi_module_register, take_pending_napi_module};
+
+        unsafe extern "C" fn legacy_register_callback(
+            _env: *mut NapiEnv,
+            exports: *mut HandleSlot,
+        ) -> *mut HandleSlot {
+            exports
+        }
+
+        let mut module = NapiModule {
+            nm_version: 1,
+            nm_flags: 0,
+            nm_filename: c"/app/bad.node".as_ptr(),
+            nm_register_func: Some(legacy_register_callback),
+            nm_modname: c"bad".as_ptr(),
+            nm_priv: ptr::null_mut(),
+            reserved: [ptr::null_mut(); 4],
+        };
+        // SAFETY: `module` is a valid `napi_module` for the duration of the call.
+        napi_module_register(&raw mut module);
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let state = std::cell::RefCell::new(NativeAddonState::default());
+            let error =
+                NativeAddonState::load(&state, &ctx, "/app/bad.node", b"not a shared object");
+            assert!(error.is_err());
+            assert!(take_pending_napi_module().is_none());
+            let state = state.borrow();
+            assert!(state.envs.is_empty());
+            assert!(state.modules.is_empty());
+            assert!(state.libraries.is_empty());
+            assert!(state.temp_files.is_empty());
+        });
+        assert!(take_pending_napi_module().is_none());
     }
 }

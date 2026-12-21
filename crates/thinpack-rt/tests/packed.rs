@@ -6214,7 +6214,11 @@ const index = modules.indexOf('node:thinpack/internal/undici');
 assert.notEqual(index, -1);
 modules.splice(index, 1);
 assert.equal(process.versions.undici, undefined);
-assert.equal(process.versions.v8, '14.9.0');
+assert.equal(Object.hasOwn(process.versions, 'undici'), false);
+assert.equal(process.versions.modules, '147');
+assert.equal(process.versions.napi, '10');
+assert.equal(process.versions.uv, '1.52.1');
+assert.equal(process.versions.v8, '14.6.202.34-node.40');
 console.log('undici version omitted ok');
 ",
         )],
@@ -6229,11 +6233,176 @@ console.log('undici version omitted ok');
             "/app/main.js",
             r"
 const assert = require('node:assert/strict');
-assert.equal(process.versions.undici, '8.12.4');
+const expected = {
+  node: '26.13.1',
+  thinpack: '0.8.0',
+  acorn: '8.19.0',
+  ada: '4.0.0',
+  amaro: '1.1.11',
+  ares: '1.34.9',
+  brotli: '1.2.1',
+  cldr: '48.0',
+  icu: '78.3',
+  libffi: '3.8.0',
+  lief: '1.0.0',
+  llhttp: '9.4.4',
+  merve: '1.2.2',
+  modules: '147',
+  napi: '10',
+  nbytes: '0.1.4',
+  ncrypto: '0.0.1',
+  nghttp2: '1.70.0',
+  nghttp3: '',
+  ngtcp2: '',
+  openssl: '3.5.9',
+  simdjson: '5.0.3',
+  simdutf: '7.7.0',
+  sqlite: '3.54.1',
+  tz: '2026e',
+  undici: '8.12.4',
+  unicode: '17.0',
+  uv: '1.52.1',
+  uvwasi: '0.0.23',
+  v8: '14.6.202.34-node.40',
+  zlib: '1.3.2.1-motley-456ae73',
+  zstd: '1.5.7',
+};
+for (const [name, value] of Object.entries(expected)) {
+  assert.equal(process.versions[name], value, name);
+}
 console.log('undici version present ok');
 ",
         )],
         capabilities: &["assert", "fetch"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-versions-openssl-omitted",
+        directory: "process-versions-openssl-omitted",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+// Model a template compiled without the crypto capability.
+const modules = globalThis.__thinpack_builtin_modules;
+const index = modules.indexOf('node:crypto');
+assert.notEqual(index, -1);
+modules.splice(index, 1);
+assert.equal(process.versions.openssl, undefined);
+assert.equal(process.versions.ncrypto, undefined);
+assert.equal(Object.hasOwn(process.versions, 'openssl'), false);
+assert.equal(Object.hasOwn(process.versions, 'ncrypto'), false);
+// Capability-independent fields stay available.
+assert.equal(process.versions.modules, '147');
+assert.equal(process.versions.napi, '10');
+assert.equal(process.versions.uv, '1.52.1');
+assert.equal(process.versions.icu, '78.3');
+console.log('openssl version omitted ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-versions-optional-libs-omitted",
+        directory: "process-versions-optional-libs-omitted",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const modules = globalThis.__thinpack_builtin_modules;
+for (const builtin of [
+  'node:crypto',
+  'node:ffi',
+  'node:sqlite',
+  'node:thinpack/internal/undici',
+]) {
+  const index = modules.indexOf(builtin);
+  assert.notEqual(index, -1, builtin);
+  modules.splice(index, 1);
+}
+for (const name of ['openssl', 'ncrypto', 'libffi', 'sqlite', 'undici']) {
+  assert.equal(process.versions[name], undefined, name);
+  assert.equal(Object.hasOwn(process.versions, name), false, name);
+}
+assert.equal(process.versions.modules, '147');
+assert.equal(process.versions.napi, '10');
+assert.equal(process.versions.uv, '1.52.1');
+assert.equal(process.versions.zlib, '1.3.2.1-motley-456ae73');
+console.log('optional library versions omitted ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-versions-node-gyp-build-discovery",
+        directory: "process-versions-node-gyp-build-discovery",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+// Compute the target tags node-gyp-build@4 derives from process.versions and
+// select the matching N-API prebuild filename for usb@2.19.2.
+const abi = process.versions.modules;
+const uv = (process.versions.uv || '').split('.')[0];
+const platform = process.platform;
+const arch = process.arch;
+const libc = process.env.LIBC || 'glibc';
+const target = [
+  'platform=' + platform,
+  'arch=' + arch,
+  'runtime=node',
+  'abi=' + abi,
+  'uv=' + uv,
+  'libc=' + libc,
+  'node=' + process.versions.node,
+].join(' ');
+assert.match(target, /(?:^| )abi=147(?: |$)/);
+assert.match(target, /(?:^| )uv=1(?: |$)/);
+assert.doesNotMatch(target, /undefined/);
+const parseTags = (file) => {
+  const parts = file.split('.');
+  if (parts.pop() !== 'node') return null;
+  const tags = { file, specificity: 0 };
+  for (const tag of parts) {
+    if (tag === 'node' || tag === 'electron' || tag === 'node-webkit') tags.runtime = tag;
+    else if (tag === 'napi') tags.napi = true;
+    else if (tag.slice(0, 3) === 'abi') tags.abi = tag.slice(3);
+    else if (tag.slice(0, 2) === 'uv') tags.uv = tag.slice(2);
+    else if (tag.slice(0, 4) === 'armv') tags.armv = tag.slice(4);
+    else if (tag === 'glibc' || tag === 'musl') tags.libc = tag;
+    else continue;
+    tags.specificity++;
+  }
+  return tags;
+};
+const matches = (tags) => {
+  if (tags.runtime && tags.runtime !== 'node' && !(tags.runtime === 'node' && tags.napi)) {
+    return false;
+  }
+  if (tags.abi && tags.abi !== abi && !tags.napi) return false;
+  if (tags.uv && tags.uv !== uv) return false;
+  if (tags.libc && tags.libc !== libc) return false;
+  return true;
+};
+const files = ['node.napi.glibc.node', 'node.napi.musl.node'];
+const winner = files
+  .map(parseTags)
+  .filter((tags) => tags !== null && matches(tags))
+  .sort((left, right) => right.specificity - left.specificity)[0];
+assert.equal(
+  winner && winner.file,
+  libc === 'musl' ? 'node.napi.musl.node' : 'node.napi.glibc.node',
+  target,
+);
+console.log('node-gyp-build discovery ok');
+",
+        )],
+        capabilities: &["assert", "process"],
         error: None,
     },
     PackedTest {

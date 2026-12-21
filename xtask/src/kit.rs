@@ -199,6 +199,7 @@ mod tests {
             "napi_add_finalizer",
             "napi_create_external",
             "napi_create_external_arraybuffer",
+            "napi_module_register",
             "node_api_get_module_file_name",
         ] {
             assert!(symbols.iter().any(|symbol| symbol == name), "{name}");

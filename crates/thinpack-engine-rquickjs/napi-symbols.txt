@@ -110,6 +110,7 @@ napi_is_exception_pending
 napi_is_promise
 napi_is_typedarray
 napi_make_callback
+napi_module_register
 napi_new_instance
 napi_object_freeze
 napi_object_seal
