@@ -1,6 +1,7 @@
 mod cache;
 mod collector;
 mod constants;
+mod native_addon;
 mod path_calls;
 mod path_util;
 mod payload;
@@ -312,10 +313,10 @@ pub enum Error {
         path: PathBuf,
         message: String,
     },
-    /// The file is TypeScript that packing cannot turn into JavaScript: TypeScript
-    /// under `node_modules`, `.tsx`, or syntax Node's strip-only mode rejects
-    /// (enums, namespaces, parameter properties, and other constructs that need a
-    /// transform).
+    /// The file cannot be packed: TypeScript that packing cannot turn into
+    /// JavaScript (TypeScript under `node_modules`, `.tsx`, or syntax Node's
+    /// strip-only mode rejects), or a legacy V8/NAN native addon whose symbols
+    /// the runtime's Node-API bridge does not export.
     Unsupported {
         path: PathBuf,
         message: String,
@@ -393,9 +394,9 @@ impl std::error::Error for Error {}
 /// Returns [`Error::Read`] for unreadable or non-UTF-8 modules, [`Error::Parse`]
 /// when a module does not parse in the format it will be loaded in, [`Error::Format`]
 /// when that format is undecidable or contradicts the source, [`Error::Unsupported`]
-/// for TypeScript that cannot be stripped, [`Error::Resolve`] for unresolvable
-/// non-optional specifiers and [`Error::UnknownBuiltin`] for Node.js builtins that
-/// thinpack does not ship.
+/// for TypeScript that cannot be stripped or a required legacy V8/NAN native
+/// addon, [`Error::Resolve`] for unresolvable non-optional specifiers and
+/// [`Error::UnknownBuiltin`] for Node.js builtins that thinpack does not ship.
 pub fn analyze(entry: &Path, fs: &impl FileSystem) -> Result<Analysis, Error> {
     analyze_roots(entry, &[], fs)
 }

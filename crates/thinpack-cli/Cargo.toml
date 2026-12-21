@@ -29,5 +29,8 @@ walkdir.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+object = { workspace = true, features = ["elf", "write_std"] }
+
 [lints]
 workspace = true

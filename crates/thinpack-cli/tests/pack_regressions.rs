@@ -27,6 +27,166 @@ mod unix {
     // causing ETXTBSY when another test tries to run that executable.
     static EXECUTABLE_FIXTURES: Mutex<()> = Mutex::new(());
 
+    fn native_addon_object(defined: &[&str], imported: &[&str]) -> Vec<u8> {
+        use object::write::{Object, StandardSection, Symbol, SymbolSection};
+        use object::{
+            Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope,
+        };
+
+        let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+        let text = object.section_id(StandardSection::Text);
+        let offset = object.append_section_data(text, &[0xc3], 1);
+        for name in defined {
+            object.add_symbol(Symbol {
+                name: name.as_bytes().to_vec(),
+                value: offset,
+                size: 1,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Dynamic,
+                weak: false,
+                section: SymbolSection::Section(text),
+                flags: SymbolFlags::None,
+            });
+        }
+        for name in imported {
+            object.add_symbol(Symbol {
+                name: name.as_bytes().to_vec(),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Unknown,
+                weak: false,
+                section: SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            });
+        }
+        object.write().expect("write synthetic native addon")
+    }
+
+    fn write_native_addon_fixture(directory: &TempDir, source: &str) -> (PathBuf, PathBuf) {
+        let root = directory.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{ "name": "app", "type": "commonjs" }"#,
+        )
+        .expect("write package manifest");
+        let entry = root.join("main.cjs");
+        fs::write(&entry, source).expect("write entry");
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        (entry, root.to_path_buf())
+    }
+
+    #[test]
+    fn required_legacy_v8_addon_fails_pack_with_its_path() {
+        let directory = TempDir::new("legacy-v8-addon");
+        let (entry, root) = write_native_addon_fixture(
+            &directory,
+            "require('./build/Release/cpufeatures.node');\n",
+        );
+        let addon = root.join("build/Release/cpufeatures.node");
+        fs::create_dir_all(addon.parent().expect("addon directory")).expect("create addon dir");
+        fs::write(
+            &addon,
+            native_addon_object(&["addon_init"], &["node_module_register"]),
+        )
+        .expect("write legacy addon");
+        let output = root.join("packed-app");
+
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "packed a legacy addon: {error}");
+        assert!(error.contains("build/Release/cpufeatures.node"), "{error}");
+        assert!(error.contains("legacy V8/NAN"), "{error}");
+        assert!(error.contains("node_module_register"), "{error}");
+        assert!(error.contains("node:ffi"), "{error}");
+        assert!(!output.exists(), "pack wrote an unsupported artifact");
+    }
+
+    #[test]
+    fn guarded_legacy_addon_warns_but_packs_as_data() {
+        let directory = TempDir::new("guarded-legacy-addon");
+        let (entry, root) =
+            write_native_addon_fixture(&directory, "try { require('./legacy.node'); } catch {}\n");
+        let addon = native_addon_object(&["addon_init"], &["node_module_register"]);
+        fs::write(root.join("legacy.node"), &addon).expect("write legacy addon");
+        let output = root.join("packed-app");
+
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &root,
+            &entry,
+            &[
+                "--strict",
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed: {stderr}");
+        assert!(stderr.contains("warning:"), "{stderr}");
+        assert!(stderr.contains("legacy.node"), "{stderr}");
+        assert!(stderr.contains("legacy V8/NAN"), "{stderr}");
+        assert!(stderr.contains("node_module_register"), "{stderr}");
+        assert!(stderr.contains("optional or guarded"), "{stderr}");
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let record = pack
+            .manifest
+            .files
+            .iter()
+            .find(|file| file.path == "/app/legacy.node")
+            .expect("guarded addon is packed as data");
+        assert_eq!(pack.slice_of(record).as_deref(), Some(addon.as_slice()));
+    }
+
+    #[test]
+    fn node_api_addon_using_napi_module_register_packs_without_warning() {
+        let directory = TempDir::new("node-api-addon");
+        let (entry, root) = write_native_addon_fixture(&directory, "require('./addon.node');\n");
+        fs::write(
+            root.join("addon.node"),
+            native_addon_object(
+                &[
+                    "napi_register_module_v1",
+                    "node_api_module_get_api_version_v1",
+                ],
+                &["napi_module_register", "napi_create_object"],
+            ),
+        )
+        .expect("write Node-API addon");
+        let output = root.join("packed-app");
+
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &root,
+            &entry,
+            &[
+                "--strict",
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed: {stderr}");
+        assert!(!stderr.contains("legacy V8/NAN"), "{stderr}");
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            pack.manifest
+                .files
+                .iter()
+                .any(|file| file.path == "/app/addon.node")
+        );
+    }
+
     #[test]
     fn pack_preserves_entry_at_same_output_path() {
         let directory = TempDir::new("entry-output-collision");

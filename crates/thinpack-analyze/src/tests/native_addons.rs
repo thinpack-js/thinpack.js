@@ -1,0 +1,290 @@
+use std::path::{Path, PathBuf};
+
+use object::write::{Object, StandardSection, Symbol, SymbolSection};
+use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+
+use crate::{Error, analyze, analyze_roots};
+
+use super::MemoryFs;
+
+fn addon_object(
+    format: BinaryFormat,
+    architecture: Architecture,
+    defined: &[&str],
+    imported: &[&str],
+) -> Vec<u8> {
+    let mut object = Object::new(format, architecture, Endianness::Little);
+    let text = object.section_id(StandardSection::Text);
+    let offset = object.append_section_data(text, &[0xc3], 1);
+    for name in defined {
+        object.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value: offset,
+            size: 1,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Dynamic,
+            weak: false,
+            section: SymbolSection::Section(text),
+            flags: SymbolFlags::None,
+        });
+    }
+    for name in imported {
+        object.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Unknown,
+            weak: false,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+    }
+    object.write().expect("write synthetic native addon")
+}
+
+#[test]
+fn legacy_v8_nan_addons_are_rejected_on_every_object_format() {
+    let cases: &[(&str, BinaryFormat, &str, &str)] = &[
+        (
+            "elf node_module_register",
+            BinaryFormat::Elf,
+            "node_module_register",
+            "node_module_register",
+        ),
+        (
+            "macho node_module_register",
+            BinaryFormat::MachO,
+            "node_module_register",
+            "node_module_register",
+        ),
+        (
+            "coff node_module_register",
+            BinaryFormat::Coff,
+            "node_module_register",
+            "node_module_register",
+        ),
+        (
+            "elf node_module_init",
+            BinaryFormat::Elf,
+            "node_register_module_v137",
+            "node_register_module_v137",
+        ),
+        (
+            "elf v8 import",
+            BinaryFormat::Elf,
+            "_ZN2v87Isolate10GetCurrentEv",
+            "2v8",
+        ),
+        (
+            "macho v8 import",
+            BinaryFormat::MachO,
+            "_ZN2v87Isolate10GetCurrentEv",
+            "2v8",
+        ),
+        (
+            "coff v8 import",
+            BinaryFormat::Coff,
+            "?GetCurrent@Isolate@v8@@SAPEAV12@XZ",
+            "v8",
+        ),
+        (
+            "elf nan import",
+            BinaryFormat::Elf,
+            "_ZN3Nan12AsyncProgressEv",
+            "3Nan",
+        ),
+        (
+            "elf node c++ import",
+            BinaryFormat::Elf,
+            "_ZN4node12MakeCallbackEPN2v87IsolateE",
+            "4node",
+        ),
+    ];
+    for (name, format, symbol, expected) in cases {
+        let mut fs = MemoryFs::new(&[("/app/main.js", "require('./addon.node');\n")]);
+        fs.insert_bytes(
+            "/app/addon.node",
+            &addon_object(*format, Architecture::X86_64, &["addon_init"], &[symbol]),
+        );
+        let error = analyze(Path::new("/app/main.js"), &fs)
+            .expect_err(&format!("{name}: expected a legacy addon error"));
+        let message = error.to_string();
+        assert!(
+            matches!(
+                &error,
+                Error::Unsupported { path, .. } if path == Path::new("/app/addon.node")
+            ),
+            "{name}: {error:?}"
+        );
+        assert!(message.contains("/app/addon.node"), "{name}: {message}");
+        assert!(message.contains("legacy V8/NAN"), "{name}: {message}");
+        assert!(message.contains(expected), "{name}: {message}");
+        assert!(message.contains("Node.js"), "{name}: {message}");
+        assert!(message.contains("node:ffi"), "{name}: {message}");
+    }
+}
+
+#[test]
+fn optional_legacy_addon_only_warns_and_stays_packed_as_data() {
+    let mut fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "try { require('./addon.node'); } catch {}\n",
+    )]);
+    fs.insert_bytes(
+        "/app/addon.node",
+        &addon_object(
+            BinaryFormat::Elf,
+            Architecture::X86_64,
+            &["addon_init"],
+            &["node_module_register"],
+        ),
+    );
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(analysis.files.contains(&PathBuf::from("/app/addon.node")));
+    assert!(
+        !analysis
+            .required
+            .contains(&PathBuf::from("/app/addon.node"))
+    );
+    assert!(!analysis.data_files.contains(Path::new("/app/addon.node")));
+    let [warning] = analysis.warnings.as_slice() else {
+        panic!("expected one warning, got {:?}", analysis.warnings);
+    };
+    assert!(!warning.strict, "{warning:?}");
+    assert!(warning.message.contains("/app/addon.node"), "{warning:?}");
+    assert!(warning.message.contains("legacy V8/NAN"), "{warning:?}");
+    assert!(
+        warning.message.contains("node_module_register"),
+        "{warning:?}"
+    );
+    assert!(warning.message.contains("optional"), "{warning:?}");
+    assert!(warning.message.contains("guarded"), "{warning:?}");
+    assert!(warning.message.contains("node:ffi"), "{warning:?}");
+}
+
+#[test]
+fn optional_dependency_addon_only_warns() {
+    let mut fs = MemoryFs::new(&[
+        (
+            "/app/package.json",
+            r#"{"name":"app","optionalDependencies":{"native-addon":"1.0.0"}}"#,
+        ),
+        ("/app/main.js", "require('native-addon');\n"),
+        (
+            "/app/node_modules/native-addon/package.json",
+            r#"{"name":"native-addon","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/native-addon/index.js",
+            "module.exports = require('./build/addon.node');\n",
+        ),
+    ]);
+    fs.insert_bytes(
+        "/app/node_modules/native-addon/build/addon.node",
+        &addon_object(
+            BinaryFormat::Elf,
+            Architecture::X86_64,
+            &["addon_init"],
+            &["node_module_register"],
+        ),
+    );
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(!analysis.required.contains(&PathBuf::from(
+        "/app/node_modules/native-addon/build/addon.node"
+    )));
+    let [warning] = analysis.warnings.as_slice() else {
+        panic!("expected one warning, got {:?}", analysis.warnings);
+    };
+    assert!(!warning.strict, "{warning:?}");
+    assert!(
+        warning
+            .message
+            .contains("/app/node_modules/native-addon/build/addon.node"),
+        "{warning:?}"
+    );
+    assert!(warning.message.contains("legacy V8/NAN"), "{warning:?}");
+}
+
+#[test]
+fn a_required_edge_promotes_a_guarded_legacy_addon_to_an_error() {
+    let mut fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            "try { require('./addon.node'); } catch {}\nrequire('./other.js');\n",
+        ),
+        ("/app/other.js", "require('./addon.node');\n"),
+    ]);
+    fs.insert_bytes(
+        "/app/addon.node",
+        &addon_object(
+            BinaryFormat::Elf,
+            Architecture::X86_64,
+            &["addon_init"],
+            &["node_module_register"],
+        ),
+    );
+    let error = analyze(Path::new("/app/main.js"), &fs).unwrap_err();
+    assert!(matches!(error, Error::Unsupported { .. }), "{error:?}");
+}
+
+#[test]
+fn explicitly_included_legacy_addon_is_rejected() {
+    let mut fs = MemoryFs::new(&[("/app/main.js", "console.log('app');\n")]);
+    fs.insert_bytes(
+        "/app/addon.node",
+        &addon_object(
+            BinaryFormat::Elf,
+            Architecture::X86_64,
+            &["addon_init"],
+            &["node_module_register"],
+        ),
+    );
+    let error = analyze_roots(
+        Path::new("/app/main.js"),
+        &[PathBuf::from("/app/addon.node")],
+        &fs,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Unsupported { path, .. } if path == Path::new("/app/addon.node")
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn node_api_addons_are_not_rejected() {
+    for format in [BinaryFormat::Elf, BinaryFormat::MachO, BinaryFormat::Coff] {
+        let mut fs = MemoryFs::new(&[("/app/main.js", "require('./addon.node');\n")]);
+        fs.insert_bytes(
+            "/app/addon.node",
+            &addon_object(
+                format,
+                Architecture::X86_64,
+                &[
+                    "napi_register_module_v1",
+                    "node_api_module_get_api_version_v1",
+                ],
+                &[
+                    "napi_module_register",
+                    "napi_create_object",
+                    "napi_get_undefined",
+                ],
+            ),
+        );
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.files.contains(&PathBuf::from("/app/addon.node")),
+            "{format:?}: {:?}",
+            analysis.files
+        );
+        assert!(
+            analysis.warnings.is_empty(),
+            "{format:?}: {:?}",
+            analysis.warnings
+        );
+    }
+}

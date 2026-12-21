@@ -1,6 +1,7 @@
 mod assets;
 mod capabilities;
 mod determinism;
+mod native_addons;
 mod resolution;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +14,7 @@ use thinpack_resolve::{FileSystem, Format};
 use crate::{Analysis, DirectoryExpansion, Error, StaticDir, StaticDirPolicy, analyze};
 
 pub(super) struct MemoryFs {
-    pub(super) files: BTreeMap<PathBuf, String>,
+    pub(super) files: BTreeMap<PathBuf, Vec<u8>>,
     pub(super) directories: BTreeSet<PathBuf>,
     pub(super) reads: Mutex<BTreeMap<PathBuf, usize>>,
     pub(super) format_checks: Mutex<BTreeMap<PathBuf, usize>>,
@@ -28,17 +29,25 @@ impl MemoryFs {
             format_checks: Mutex::default(),
         };
         for (path, contents) in files {
-            let path = PathBuf::from(path);
-            let mut ancestor = path.parent();
-            while let Some(directory) = ancestor {
-                if !fs.directories.insert(directory.to_path_buf()) {
-                    break;
-                }
-                ancestor = directory.parent();
-            }
-            fs.files.insert(path, (*contents).to_owned());
+            fs.insert(path, contents.as_bytes().to_vec());
         }
         fs
+    }
+
+    pub(super) fn insert_bytes(&mut self, path: &str, contents: &[u8]) {
+        self.insert(path, contents.to_vec());
+    }
+
+    fn insert(&mut self, path: &str, contents: Vec<u8>) {
+        let path = PathBuf::from(path);
+        let mut ancestor = path.parent();
+        while let Some(directory) = ancestor {
+            if !self.directories.insert(directory.to_path_buf()) {
+                break;
+            }
+            ancestor = directory.parent();
+        }
+        self.files.insert(path, contents);
     }
 }
 
@@ -62,7 +71,7 @@ impl FileSystem for MemoryFs {
             .unwrap()
             .entry(path.to_path_buf())
             .or_default() += 1;
-        Ok(contents.clone().into_bytes())
+        Ok(contents.clone())
     }
 
     fn format_override(&self, path: &Path) -> Option<Format> {

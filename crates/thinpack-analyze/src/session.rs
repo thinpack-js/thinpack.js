@@ -14,7 +14,7 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSource, ParseArenas};
 use crate::{
     Analysis, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach, StaticDir,
-    StaticDirPolicy, Usage, WalkOutput, Warning, record_static_dir,
+    StaticDirPolicy, Usage, WalkOutput, Warning, native_addon, record_static_dir,
 };
 
 /// The root `package.json` of the dependency package containing `path`, when
@@ -204,6 +204,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 .into_values()
                 .flat_map(|module| module.warnings),
         );
+        Self::check_native_addons(self.fs, &files, &data_files, &required, &mut warnings)?;
         warnings.sort();
         warnings.dedup();
         let mut manifests = self.resolver.manifests();
@@ -246,6 +247,44 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             contents,
             warnings,
         })
+    }
+
+    fn check_native_addons(
+        fs: &dyn FileSystem,
+        files: &BTreeSet<PathBuf>,
+        data_files: &BTreeSet<PathBuf>,
+        required: &BTreeSet<PathBuf>,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<(), Error> {
+        let native_addons: BTreeSet<&PathBuf> = files
+            .iter()
+            .chain(data_files)
+            .filter(|path| is_native_addon(path))
+            .collect();
+        for path in native_addons {
+            let bytes = fs.read(path).map_err(|error| Error::Read {
+                path: path.clone(),
+                message: error.to_string(),
+            })?;
+            let Some(symbol) = native_addon::legacy_marker(&bytes) else {
+                continue;
+            };
+            let message = native_addon::diagnostic_message(&symbol);
+            if required.contains(path) {
+                return Err(Error::Unsupported {
+                    path: path.clone(),
+                    message,
+                });
+            }
+            warnings.push(Warning {
+                message: format!(
+                    "{}: {message}; the optional or guarded reference is packed as data and the app must handle the load failure",
+                    path.display()
+                ),
+                strict: false,
+            });
+        }
+        Ok(())
     }
 
     fn prepare_wave(
