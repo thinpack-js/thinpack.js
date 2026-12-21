@@ -29,6 +29,8 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `pack <entry> [-o <out>]` | analyze the module graph and write a single-file artifact |
 | `run <entry> [-- <args>...]` | run the entry with a linked runtime |
 | `--root <path>` | set the project root explicitly; it must be a directory containing the entry |
+| `--target <triple>` | pack for another supported target using that target's link kit |
+| `--link-kit <path>` | use an explicit target link kit directory for `pack` |
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
 | `templates` | list cached linked runtimes |
 | `capabilities` | list the module names accepted by this CLI |
@@ -54,15 +56,40 @@ the root explicitly, for example in a nonstandard layout or to pack a subdirecto
 of a workspace. The path must be a directory containing the entry; the payload,
 `--include` paths, and discovered directory scans stay confined to it.
 
-The installed kit sits beside the CLI executable and determines the engine.
-Thinpack follows installer symlinks to find it. The CLI checks the kit's
-version, target and runtime API, and reuses a runtime linked for the
-same kit ID and capability set. The packed runtime verifies the payload's
-version, backend and capability-set hash at startup.
+The installed target kit (`link-kit/`) and host linker tool (`host/`) sit beside the CLI
+executable and determine the engine. Thinpack follows installer symlinks to find them. The
+CLI checks the kit's version, target and runtime API, and reuses a runtime linked for the
+same kit ID and capability set. The packed runtime verifies the payload's version, backend
+and capability-set hash at startup.
 
 `$THINPACK_CACHE` and `$XDG_CACHE_HOME/thinpack` override the default cache directory.
 The default is `~/.cache/thinpack` on Unix and `%LOCALAPPDATA%\thinpack\cache` on
-Windows. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>`.
+Windows. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>` and their metadata
+records the target triple.
+
+## Cross-compiling
+
+`thinpack pack --target <triple>` builds an executable for another supported target. The
+host CLI uses its bundled `host/bin/lld` (or `host/bin/lld.exe`) to link the relocatable
+runtime inputs from a target kit; it never executes target binaries. Pass the target kit
+with `--link-kit <dir>`, or place it at `<exe-dir>/link-kits/<triple>/`. Without `--target`,
+`--link-kit` infers the target from `kit.json`. The adjacent `link-kit/` remains the default
+for the host target.
+
+```sh
+thinpack pack app.js --target aarch64-apple-darwin \
+  --link-kit /path/to/thinpack-aarch64-apple-darwin/link-kit \
+  -o app-macos
+```
+
+The Linux GNU, macOS, and Windows GNU PE target kits use LLD data that the bundled host
+LLD can link across platforms; static musl kits still use the target GNU ld and therefore
+remain native-only. Only `pack` accepts `--target` and `--link-kit`; `run` and `warm-cache`
+resolve host runtimes. Cross-packing uses the same payload analysis as native packing, and
+the target runtime provides its own `process.platform`, architecture and built-in modules.
+Platform-specific native addons and optional dependencies must be installed for the target
+in the project's `node_modules` tree (for example with npm's `--os`/`--cpu` or pnpm's
+`supportedArchitectures`); the analyzer packs files from that tree as-is.
 
 The analyzer follows conditional `require` calls when both branches name modules. For module names
 supplied at runtime, use `--with` to include the required built-ins explicitly. `--strict` makes
@@ -528,6 +555,9 @@ limits are:
   `package.json` config is not interpreted; assets must be statically traceable
   from code (including `||`/`??` fallbacks rooted at `__dirname`) or added with
   `--include`/`--asset`.
+- Cross-target packing (`--target`) requires an LLD target link kit; static musl kits
+  remain native-only, `run` and `warm-cache` are host-only, and target-specific native
+  addons or optional dependencies must already be present in the host project tree.
 - The artifact's `process.argv` is `[execPath, entryPath, ...args]`, matching
   Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the
   app. Node CLI options (`--require`, `--import`, `--loader`) are not runtime

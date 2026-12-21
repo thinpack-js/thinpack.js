@@ -42,7 +42,7 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 .\hello.exe
 ```
 
-两种方式都会输出 `Hello from Thinpack!`。把 `hello.js` 换成程序入口，在目标操作系统和 CPU 架构上打包。打包时保留已安装的运行时文件，分发时只需提供生成的可执行文件。
+两种方式都会输出 `Hello from Thinpack!`。把 `hello.js` 换成程序入口。默认针对当前宿主机打包；传入 `--target <triple>` 并提供目标平台的链接套件即可交叉打包到其他受支持平台（参见[交叉编译（英文）](docs/reference.md#cross-compiling)）。保留已安装的宿主链接器与链接套件，分发时只需提供生成的可执行文件。
 
 发布包包含与目标平台和 JavaScript 引擎匹配的[链接套件（英文）](docs/link-kit.md)。直接运行 `thinpack pack` 即可链接程序所需的内置模块。Linux GNU 发布包标明最低 glibc 版本。版本不足时，安装脚本会选择静态 QuickJS 发布包。
 
@@ -65,12 +65,12 @@ Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动�
 | Node.js 兼容性 | 覆盖广泛但仍有差距；已记录 | 较高；部分 API 有差异 | 完整 Node.js 运行时 | 完整 Node.js（标准模式或 SEA 模式） |
 | ESM、`import.meta`、TypeScript | 保留逐文件边界；仅 strip-only `.ts`/`.mts`/`.cts` | 打包合并；部分 CLI 需调整入口 | 本次测量的 CJS blob 方案受限 | ESM 会转译并 polyfill `import.meta`；SEA 模式支持现代 ESM |
 | 原生扩展 | Node-API 桥接（Linux 已验证）；不支持旧版 V8/NAN | 部分 N-API | 支持 Node.js 运行时扩展 | 支持 |
-| 交叉编译 | 不支持；需在各目标平台打包（CI 矩阵） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
+| 交叉编译 | 支持：`--target` 加目标链接套件（LLD 套件；musl 仅原生） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
 
 适合 Thinpack 的场景：分发的纯 JS/TS 命令行工具、linter、格式化器和代码生成器，体积
 2–10 MiB 比 JIT 速度更重要。若依赖旧版 V8/NAN 原生扩展或非 Linux 原生扩展，请选
 `@yao-pkg/pkg`；若计算密集、追求最快冷启动，请选 Bun `--compile` 或 Node.js SEA；若需要从
-单一主机交叉编译，请选 Bun `--compile` 或 `@yao-pkg/pkg`。
+非 musl 主机交叉编译静态 musl 程序，请选 Bun `--compile` 或 `@yao-pkg/pkg`。
 
 <p align="center">
   <a href="https://thinpack.dev/zh">

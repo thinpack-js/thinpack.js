@@ -43,9 +43,10 @@ On Windows x64, extract the [matching release archive](https://github.com/thinpa
 .\hello.exe
 ```
 
-Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry point. Pack on
-the target OS and architecture, keep Thinpack beside its link kit, and distribute the
-output executable.
+Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry point. By default
+Thinpack packs for the host; pass `--target <triple>` with a target link kit to cross-pack for
+another supported platform (see [Cross-compiling](docs/reference.md#cross-compiling)). Keep
+Thinpack beside its host linker tool and link kit, and distribute the output executable.
 
 A release includes a [link kit](docs/link-kit.md) for its target and JavaScript engine.
 Plain `thinpack pack` links the built-ins your app uses. Linux GNU releases specify a
@@ -71,13 +72,13 @@ in [`tests/apps/`](tests/apps). Lower is better for size, startup, memory, and `
 | Node.js compatibility | Broad subset; gaps documented | High; some APIs differ | Full Node.js runtime | Full Node.js (standard or SEA mode) |
 | ESM, `import.meta`, TypeScript | Per-file boundaries preserved; strip-only `.ts`/`.mts`/`.cts` | Bundled; some CLIs need entry tweaks | Restricted in the measured CJS-blob setup | ESM transformed with `import.meta` polyfills; SEA mode for modern ESM |
 | Native addons | Node-API bridge (Linux verified); no legacy V8/NAN | Partial N-API | Node.js runtime support | Supported |
-| Cross-compiling | No; pack on each target (CI matrix) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
+| Cross-compiling | Yes with `--target` and a target link kit (LLD kits; musl native-only) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
 
 Choose Thinpack for pure-JS/TS CLIs, linters, formatters, and code generators distributed
 as downloads where 2–10 MiB matters more than JIT speed. Choose another tool when your app
 needs legacy V8/NAN addons or native addons outside Linux (`@yao-pkg/pkg`), compute-heavy
 JavaScript or the fastest possible cold start (Bun `--compile` or Node.js SEA), or
-cross-compilation from a single host (Bun `--compile` or `@yao-pkg/pkg`).
+cross-compilation to static musl from a non-musl host (Bun `--compile` or `@yao-pkg/pkg`).
 
 <p align="center">
   <a href="https://thinpack.dev/benchmarks">

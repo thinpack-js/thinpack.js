@@ -2,9 +2,11 @@
 
 [English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Usage and runtime reference](reference.md)
 
-A distribution ships the `thinpack` executable and a link kit for its target and JavaScript
-engine. Keep the kit next to the executable when moving an unpacked archive. The Unix
-installer places them together and exposes the command through a symlink.
+A distribution ships the `thinpack` executable, a host linker tool (`host/`), and a target
+link kit (`link-kit/`) for its target and JavaScript engine. Keep both directories next to
+the executable when moving an unpacked archive. The Unix installer places them together and
+exposes the command through a symlink. The target kit is relocatable data; the host tool is
+the `lld` driver plus its host runtime libraries.
 
 ```sh
 thinpack run app.mjs
@@ -19,6 +21,21 @@ CLI caches linked runtimes by kit ID and capability set. On macOS, the linker
 lays out the app data in a Mach-O section and signs the final image. Use
 `--compression fast` to favor packing speed or `--compression max` to favor
 payload size. The default is `balanced`.
+
+## Cross-compiling
+
+The host tool supports the GNU, Darwin, and COFF flavors of LLD, so the same host CLI can
+link any LLD target kit. Extract another target's archive and point `thinpack pack` at its
+`link-kit/` directory with `--link-kit <path>` and `--target <triple>`, or copy that kit to
+`<exe-dir>/link-kits/<triple>/` and pass only `--target`. `--link-kit` alone infers the
+target from `kit.json`. `run` and `warm-cache` remain host-only. Static musl kits bundle the
+target GNU `ld` in `host/` and are native-only.
+
+`kit.json` format 3 describes only target data: target, ABI, backend, version, template API,
+modules, linker flavor, ID, and SHA-256 checksums. `link-kit/link.args` uses relative paths
+and target inputs; `host/bin/lld` (or `host/bin/ld` for musl) is supplied separately by the
+CLI installation. Host runtime libraries live in `host/lib` (or beside `lld.exe` on
+Windows).
 
 ## Build and verify the release archive
 
@@ -56,9 +73,9 @@ published `-x86_64-pc-windows-msvc.tar.gz` filename for compatibility. The relea
 manifest and `kit.json` record the build target. The extracted
 `link-kit/NOTICE` and `link-kit/licenses/` document the relink inputs.
 
-Windows consumers extract the archive and keep the kit beside `thinpack.exe`.
-Packing uses the bundled linker and requires Windows x64 with the system UCRT.
-The packed executable uses Windows system DLLs.
+Windows consumers extract the archive and keep `host/` and `link-kit/` beside
+`thinpack.exe`. Packing uses the bundled `host/bin/lld.exe` and requires Windows x64
+with the system UCRT. The packed executable uses Windows system DLLs.
 
 The kit also carries `lib/libiwasm.so` (or `.dylib` / `iwasm.dll`) plus WAMR and SIMDe
 licenses. Kit builders fetch and build the pinned upstream WAMR 2.4.6 and SIMDe 0.8.2
