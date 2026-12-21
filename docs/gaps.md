@@ -246,6 +246,11 @@ usage are documented in the [runtime reference](reference.md).
   Assets are packed when static analysis can trace their paths (including
   `||`/`??` fallbacks rooted at `__dirname`) or when passed explicitly with
   `--include`/`--asset`.
+- Built-in `require('...')` calls inside browserify-style module table wrappers
+  are followed only when the wrapper keeps its local `require` parameter and
+  the inline dependency map marks the literal as `undefined`. Minified wrappers
+  with renamed parameters or computed specifiers still need `--with` or
+  `--include`.
 
 ## Networking
 
