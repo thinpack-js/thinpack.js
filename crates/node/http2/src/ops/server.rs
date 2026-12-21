@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::io;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -6,6 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::Reason;
 use h2::server::Connection as ServerConnection;
+use thinpack_node_net::TakenStream;
 use thinpack_ops::{JsErrorBox, OpState, op2};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -20,10 +22,74 @@ use super::{
     new_session, next_stream_id, session_of,
 };
 
+enum ListenerKind {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+impl ListenerKind {
+    async fn accept(&self) -> io::Result<TakenStream> {
+        match self {
+            Self::Tcp(listener) => {
+                let (stream, _) = listener.accept().await?;
+                let _ = stream.set_nodelay(true);
+                Ok(TakenStream::Tcp(stream))
+            }
+            #[cfg(unix)]
+            Self::Unix(listener) => {
+                let (stream, _) = listener.accept().await?;
+                Ok(TakenStream::Unix(stream))
+            }
+        }
+    }
+}
+
+fn stream_info(stream: &TakenStream) -> SessionInfo {
+    match stream {
+        TakenStream::Tcp(tcp) => SessionInfo {
+            local: tcp
+                .local_addr()
+                .map_or_default(|address| address.to_string()),
+            remote: tcp
+                .peer_addr()
+                .map_or_default(|address| address.to_string()),
+        },
+        #[cfg(unix)]
+        TakenStream::Unix(unix) => SessionInfo {
+            local: unix
+                .local_addr()
+                .ok()
+                .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
+                .unwrap_or_default(),
+            remote: unix
+                .peer_addr()
+                .ok()
+                .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
+                .unwrap_or_default(),
+        },
+    }
+}
+
 pub(super) struct Listener {
-    tcp: TcpListener,
+    kind: ListenerKind,
     acceptor: Mutex<Option<Arc<thinpack_node_tls::ServerAcceptor>>>,
     notify: Arc<tokio::sync::Notify>,
+    path: Option<String>,
+}
+
+impl Listener {
+    fn cleanup(&self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 static LISTENERS: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
@@ -39,23 +105,22 @@ const BAD_PREFACE_REPLY: [u8; 26] = [
 
 fn register_listener(
     state: &Http2State,
-    listener: TcpListener,
+    kind: ListenerKind,
+    local: String,
     acceptor: Option<thinpack_node_tls::ServerAcceptor>,
-) -> Result<ListenerInfo, JsErrorBox> {
-    let local = listener
-        .local_addr()
-        .map(|address| address.to_string())
-        .map_err(io_error)?;
+    path: Option<String>,
+) -> ListenerInfo {
     let id = LISTENERS.next();
     state.listeners().insert(
         id,
         Arc::new(Listener {
-            tcp: listener,
+            kind,
             acceptor: Mutex::new(acceptor.map(Arc::new)),
             notify: Arc::new(tokio::sync::Notify::new()),
+            path,
         }),
     );
-    Ok(ListenerInfo { id, local })
+    ListenerInfo { id, local }
 }
 
 #[op2(async(lazy), fast)]
@@ -69,7 +134,14 @@ pub(super) async fn op_http2_listen(
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(io_error)?;
-    register_listener(&state, listener, None)
+    let local = listener.local_addr().map_err(io_error)?.to_string();
+    Ok(register_listener(
+        &state,
+        ListenerKind::Tcp(listener),
+        local,
+        None,
+        None,
+    ))
 }
 
 #[op2(async(lazy), fast)]
@@ -94,7 +166,86 @@ pub(super) async fn op_http2_listen_secure(
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(io_error)?;
-    register_listener(&state, listener, Some(acceptor))
+    let local = listener.local_addr().map_err(io_error)?.to_string();
+    Ok(register_listener(
+        &state,
+        ListenerKind::Tcp(listener),
+        local,
+        Some(acceptor),
+        None,
+    ))
+}
+
+#[cfg(unix)]
+#[op2(fast)]
+#[serde]
+pub(super) fn op_http2_listen_unix(
+    state: &OpState,
+    #[string] path: &str,
+) -> Result<ListenerInfo, JsErrorBox> {
+    let state = state.borrow::<Arc<Http2State>>();
+    let listener = tokio::net::UnixListener::bind(path).map_err(io_error)?;
+    Ok(register_listener(
+        state,
+        ListenerKind::Unix(listener),
+        path.to_owned(),
+        None,
+        Some(path.to_owned()),
+    ))
+}
+
+#[cfg(not(unix))]
+#[op2(fast)]
+#[serde]
+pub(super) fn op_http2_listen_unix(
+    _state: &OpState,
+    #[string] _path: &str,
+) -> Result<ListenerInfo, JsErrorBox> {
+    Err(JsErrorBox::coded(
+        "ERR_NOT_IMPLEMENTED",
+        "HTTP/2 over a Unix domain socket is only supported on Unix platforms",
+    ))
+}
+
+#[cfg(unix)]
+#[op2(fast)]
+#[serde]
+pub(super) fn op_http2_listen_secure_unix(
+    state: &OpState,
+    #[string] path: &str,
+    #[string] cert_pem: &str,
+    #[string] key_pem: &str,
+    #[string] ca_pem: &str,
+    request_cert: bool,
+) -> Result<ListenerInfo, JsErrorBox> {
+    let state = state.borrow::<Arc<Http2State>>();
+    let acceptor =
+        thinpack_node_tls::ServerAcceptor::new(cert_pem, key_pem, ca_pem, request_cert, ALPN_H2)?;
+    let listener = tokio::net::UnixListener::bind(path).map_err(io_error)?;
+    Ok(register_listener(
+        state,
+        ListenerKind::Unix(listener),
+        path.to_owned(),
+        Some(acceptor),
+        Some(path.to_owned()),
+    ))
+}
+
+#[cfg(not(unix))]
+#[op2(fast)]
+#[serde]
+pub(super) fn op_http2_listen_secure_unix(
+    _state: &OpState,
+    #[string] _path: &str,
+    #[string] _cert_pem: &str,
+    #[string] _key_pem: &str,
+    #[string] _ca_pem: &str,
+    _request_cert: bool,
+) -> Result<ListenerInfo, JsErrorBox> {
+    Err(JsErrorBox::coded(
+        "ERR_NOT_IMPLEMENTED",
+        "HTTP/2 over a Unix domain socket is only supported on Unix platforms",
+    ))
 }
 
 #[op2(fast)]
@@ -102,6 +253,7 @@ pub(super) fn op_http2_listener_close(state: &OpState, listener_id: u32) {
     let state = state.borrow::<Arc<Http2State>>();
     let listener = state.listeners().remove(&listener_id);
     if let Some(listener) = listener {
+        listener.cleanup();
         listener.notify.notify_waiters();
     }
 }
@@ -143,33 +295,28 @@ pub(super) async fn op_http2_accept_session(
         .cloned()
         .ok_or_else(|| JsErrorBox::coded("EBADF", "listener closed"))?;
     let accepted = tokio::select! {
-        accepted = listener.tcp.accept() => accepted,
+        accepted = listener.kind.accept() => accepted,
         () = listener.notify.notified() => {
             return Err(JsErrorBox::coded("ECANCELED", "listener closed"))
         }
     };
-    let (mut tcp, _peer) = accepted.map_err(io_error)?;
-    let _ = tcp.set_nodelay(true);
-    let info = SessionInfo {
-        local: tcp
-            .local_addr()
-            .map_or_default(|address| address.to_string()),
-        remote: tcp
-            .peer_addr()
-            .map_or_default(|address| address.to_string()),
-    };
+    let mut stream = accepted.map_err(io_error)?;
+    let info = stream_info(&stream);
     let acceptor = listener
         .acceptor
         .lock()
         .expect("http2 listener acceptor")
         .clone();
     if let Some(acceptor) = acceptor {
-        let tls = acceptor.accept(tcp).await?;
+        let tls = acceptor.accept(stream).await?;
         accept_session(&state, tls, info).await
-    } else if reject_bad_preface(&mut tcp).await? {
-        Err(invalid("Received bad client magic byte string"))
     } else {
-        accept_session(&state, tcp, info).await
+        if let TakenStream::Tcp(tcp) = &mut stream
+            && reject_bad_preface(tcp).await?
+        {
+            return Err(invalid("Received bad client magic byte string"));
+        }
+        accept_session(&state, stream, info).await
     }
 }
 

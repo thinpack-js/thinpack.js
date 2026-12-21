@@ -1,13 +1,14 @@
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::server::WebPkiClientVerifier;
+use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use thinpack_ops::JsErrorBox;
 
+use super::certificate::encode_pem;
 use super::tls_error;
 
 static CRYPTO_PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
@@ -20,14 +21,61 @@ static CRYPTO_PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
     }
 });
 
+static NATIVE_CERTS: LazyLock<Arc<Vec<Vec<u8>>>> = LazyLock::new(|| {
+    Arc::new(
+        rustls_native_certs::load_native_certs()
+            .certs
+            .into_iter()
+            .map(|certificate| certificate.as_ref().to_vec())
+            .collect(),
+    )
+});
+
+// Adapted from Deno's `parse_extra_ca_certs` in `ext/node/ops/tls.rs`: Node
+// appends the certificates named by NODE_EXTRA_CA_CERTS to the default store.
+static EXTRA_CERTS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+    let Ok(path) = std::env::var("NODE_EXTRA_CA_CERTS") else {
+        return Vec::new();
+    };
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    CertificateDer::pem_slice_iter(contents.as_bytes())
+        .filter_map(Result::ok)
+        .map(|certificate| certificate.as_ref().to_vec())
+        .collect()
+});
+
 static NATIVE_ROOTS: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    let certificates = NATIVE_CERTS
+        .iter()
+        .chain(EXTRA_CERTS.iter())
+        .map(|certificate| CertificateDer::from(certificate.clone()));
+    roots.add_parsable_certificates(certificates);
     Arc::new(roots)
 });
 
 fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::clone(&CRYPTO_PROVIDER)
+}
+
+/// PEM list for `tls.getCACertificates(type)`.
+///
+/// Mirrors Deno's `ext/node/ops/tls.rs::op_node_get_ca_certificates`: `system`
+/// and `bundled` use the runtime's native root store (no separate Mozilla
+/// bundle is shipped), `extra` reads `NODE_EXTRA_CA_CERTS`, and `default` is the
+/// trust store rustls actually uses.
+pub(super) fn native_certificates_pem(kind: &str) -> Vec<String> {
+    match kind {
+        "extra" => EXTRA_CERTS.iter().map(|der| encode_pem(der)).collect(),
+        "default" => NATIVE_CERTS
+            .iter()
+            .chain(EXTRA_CERTS.iter())
+            .map(|der| encode_pem(der))
+            .collect(),
+        _ => NATIVE_CERTS.iter().map(|der| encode_pem(der)).collect(),
+    }
 }
 
 #[derive(Debug)]
@@ -70,6 +118,58 @@ impl ServerCertVerifier for NoVerification {
     }
 }
 
+/// Verifies the certificate chain against the configured roots while leaving
+/// the hostname decision to JavaScript's `checkServerIdentity` hook, matching
+/// Node's split between OpenSSL chain verification and the JS identity check.
+#[derive(Debug)]
+struct ChainOnlyVerifier {
+    roots: Arc<RootCertStore>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for ChainOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let parsed = ParsedCertificate::try_from(end_entity)?;
+        rustls::client::verify_server_cert_signed_by_trust_anchor(
+            &parsed,
+            &self.roots,
+            intermediates,
+            now,
+            self.algorithms.all,
+        )?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
 fn parse_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, JsErrorBox> {
     CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
@@ -106,6 +206,7 @@ pub(super) fn client_config(
     key_pem: &str,
     alpn: &str,
     reject_unauthorized: bool,
+    verify_hostname: bool,
 ) -> Result<Arc<ClientConfig>, JsErrorBox> {
     const DEFAULT_CLIENT_ALPN: &str = "http/1.1";
     static DEFAULT_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
@@ -115,17 +216,25 @@ pub(super) fn client_config(
         && key_pem.is_empty()
         && alpn == DEFAULT_CLIENT_ALPN
         && reject_unauthorized
+        && verify_hostname
     {
         return DEFAULT_CONFIG
             .get_or_init(|| {
-                build_client_config("", "", "", DEFAULT_CLIENT_ALPN, true)
+                build_client_config("", "", "", DEFAULT_CLIENT_ALPN, true, true)
                     .map_err(|error| error.to_string())
             })
             .as_ref()
             .map(Arc::clone)
             .map_err(|error| JsErrorBox::new("Error", error.clone()));
     }
-    build_client_config(ca_pem, cert_pem, key_pem, alpn, reject_unauthorized)
+    build_client_config(
+        ca_pem,
+        cert_pem,
+        key_pem,
+        alpn,
+        reject_unauthorized,
+        verify_hostname,
+    )
 }
 
 fn build_client_config(
@@ -134,6 +243,7 @@ fn build_client_config(
     key_pem: &str,
     alpn: &str,
     reject_unauthorized: bool,
+    verify_hostname: bool,
 ) -> Result<Arc<ClientConfig>, JsErrorBox> {
     let builder = ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
@@ -145,7 +255,16 @@ fn build_client_config(
         } else {
             parse_root_store(ca_pem)?
         };
-        builder.with_root_certificates(roots)
+        if verify_hostname {
+            builder.with_root_certificates(roots)
+        } else {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(ChainOnlyVerifier {
+                    roots,
+                    algorithms: CRYPTO_PROVIDER.signature_verification_algorithms,
+                }))
+        }
     } else {
         builder
             .dangerous()

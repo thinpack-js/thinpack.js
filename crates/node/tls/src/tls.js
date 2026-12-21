@@ -2,7 +2,7 @@
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const { Duplex } = require("node:stream");
-  const { Socket } = require("node:net");
+  const { Socket, isIP } = require("node:net");
   const { EventEmitter } = require("node:events");
   const { codes, opErrorParts, UVException } = require("node:thinpack/internal/errors");
   const { parseAddress } = require("node:thinpack/internal/net/address");
@@ -122,8 +122,136 @@
       this.ca = options.ca;
       this.cert = options.cert;
       this.key = options.key;
+      this.requestCert = options.requestCert;
+      this.ALPNProtocols = options.ALPNProtocols;
     }
   }
+  // The legacy subject/issuer and certificate shapes follow Node's
+  // `lib/internal/tls/common.js::translatePeerCertificate` and Deno's
+  // `ext/node/polyfills/_tls_common.ts`. The field values come from Deno's
+  // `ext/node_crypto/x509.rs::Certificate::to_object`.
+  const toNameObject = (subject) => {
+    const object = Object.create(null);
+    if (subject) {
+      for (const key of Object.keys(subject)) object[key] = subject[key];
+    }
+    return object;
+  };
+  const toCertificateObject = (info) => {
+    let infoAccess;
+    if (info.infoAccess) {
+      infoAccess = Object.create(null);
+      for (const [key, values] of info.infoAccess) infoAccess[key] = values;
+    }
+    return {
+      subject: toNameObject(info.subject),
+      issuer: toNameObject(info.issuer),
+      subjectaltname: info.subjectaltname ?? undefined,
+      infoAccess,
+      ca: Boolean(info.ca),
+      modulus: info.modulus ?? undefined,
+      exponent: info.exponent ?? undefined,
+      pubkey: info.pubkey ? Buffer.from(info.pubkey) : undefined,
+      bits: info.bits ?? undefined,
+      valid_from: info.valid_from,
+      valid_to: info.valid_to,
+      fingerprint: info.fingerprint,
+      fingerprint256: info.fingerprint256,
+      fingerprint512: info.fingerprint512,
+      ext_key_usage: info.ext_key_usage?.length ? info.ext_key_usage : undefined,
+      serialNumber: info.serialNumber,
+      raw: Buffer.from(info.raw),
+      asn1Curve: info.asn1Curve ?? undefined,
+      nistCurve: info.nistCurve ?? undefined,
+    };
+  };
+
+  // Adapted from Deno `ext/node/polyfills/_tls_wrap.js`:
+  // `splitPEMCertificates`, `toLegacyCACertificates`,
+  // `sameDistinguishedName`, `completePeerCertificateChainFromCA` and
+  // `buildPeerLegacyCertificate`. Node builds this chain inside OpenSSL; the
+  // Deno port completes it against the configured CA list in JS.
+  const pemCertificatePattern = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+  const splitPEMCertificates = (value) => {
+    const text = typeof value === "string" ? value : String(value);
+    return text.match(pemCertificatePattern) ?? [];
+  };
+  const pemToDer = (pem) => Buffer.from(
+    pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""),
+    "base64",
+  );
+  const parseCertificateValue = (value) => {
+    if (typeof value === "string") {
+      const parsed = [];
+      for (const pem of splitPEMCertificates(value)) {
+        parsed.push(ops.op_tls_parse_certificate(pemToDer(pem)));
+      }
+      return parsed;
+    }
+    if (value instanceof Uint8Array) {
+      const bytes = Buffer.from(value);
+      const text = bytes.toString("utf8");
+      if (text.includes("-----BEGIN CERTIFICATE-----")) {
+        return parseCertificateValue(text);
+      }
+      return [ops.op_tls_parse_certificate(bytes)];
+    }
+    return [];
+  };
+  const toLegacyCACertificates = (ca) => {
+    if (!ca) return [];
+    const values = Array.isArray(ca) ? ca : [ca];
+    const certificates = [];
+    for (const value of values) {
+      for (const info of parseCertificateValue(value)) {
+        certificates.push(toCertificateObject(info));
+      }
+    }
+    return certificates;
+  };
+  const sameDistinguishedName = (left, right) =>
+    JSON.stringify(left) === JSON.stringify(right);
+  const completePeerCertificateChainFromCA = (lastCert, ca) => {
+    const caCerts = toLegacyCACertificates(ca);
+    let current = lastCert;
+    for (;;) {
+      if (!current?.issuer ||
+          sameDistinguishedName(current.subject, current.issuer)) {
+        return current;
+      }
+      const issuer = caCerts.find(
+        (certificate) => sameDistinguishedName(certificate.subject, current.issuer),
+      );
+      if (!issuer) return current;
+      current.issuerCertificate = issuer;
+      current = issuer;
+    }
+  };
+  const buildPeerLegacyCertificate = (chainInfos, ca) => {
+    if (!chainInfos || chainInfos.length === 0) return {};
+    const certificate = toCertificateObject(chainInfos[0]);
+    let current = certificate;
+    for (let index = 1; index < chainInfos.length; index += 1) {
+      const issuer = toCertificateObject(chainInfos[index]);
+      current.issuerCertificate = issuer;
+      current = issuer;
+    }
+    current = completePeerCertificateChainFromCA(current, ca);
+    if (current.subject && current.issuer &&
+        sameDistinguishedName(current.subject, current.issuer)) {
+      current.issuerCertificate = current;
+    }
+    return certificate;
+  };
+
+  // Synthetic session buffers adapted from Deno
+  // `ext/node/polyfills/_tls_wrap.js` (`SYNTHETIC_SESSION_PREFIXES` and
+  // `onConnectSecure`). rustls owns resumption state internally and does not
+  // expose an OpenSSL-style SSL_SESSION, so the Buffer encodes the destination
+  // it was issued for.
+  const sessionKey = (options) =>
+    `${options?.servername ?? options?.host ?? ""}:${options?.port ?? ""}`;
+
   const tlsError = (error, syscall, path) => {
     const [code, detail] = opErrorParts(error);
     if (detail === undefined) return error;
@@ -162,6 +290,14 @@
     #activeDone = null;
     #pumping = false;
     #transportReleased = false;
+    #customCheck = null;
+    #rejectUnauthorized = true;
+    #isServer = false;
+    #session = null;
+    #pendingSession = null;
+    #sessionReused = false;
+    #protocol = null;
+    #cipher = null;
 
     constructor(socketOrOptions = {}, tlsOptions) {
       const socket = isDuplex(socketOrOptions) ? socketOrOptions : undefined;
@@ -179,8 +315,13 @@
       this.connecting = false;
       this.secureConnecting = false;
       this.server = options.server;
+      this.#isServer = options.isServer === true;
       this.#tlsOptions = options;
-      if (socket !== undefined) this.#attach(socket);
+      if (options.session !== undefined) this.setSession(options.session);
+      if (socket !== undefined) {
+        this.#attach(socket);
+        if (this.#isServer) this.#startStream();
+      }
     }
 
     #attach(stream) {
@@ -196,14 +337,81 @@
       this._handle = new TlsStreamHandle(this.#transport);
     }
 
+    #configureIdentity(options) {
+      const hook = options.checkServerIdentity ?? module.exports.checkServerIdentity;
+      this.#customCheck = hook === checkServerIdentity ? null : hook;
+      this.#rejectUnauthorized = options.rejectUnauthorized !== false;
+    }
+
+    #identityFailure() {
+      if (this.#customCheck === null || this.#isServer) return undefined;
+      let failure;
+      try {
+        failure = this.#customCheck(this.servername, this.getPeerCertificate());
+      } catch (error) {
+        failure = error;
+      }
+      if (failure && this.#rejectUnauthorized !== false) {
+        return failure instanceof Error ? failure : new Error(String(failure));
+      }
+      return undefined;
+    }
+
+    #setNegotiated(protocol, cipherName, cipherStandard, cipherVersion) {
+      this.#protocol = protocol || null;
+      this.#cipher = cipherName
+        ? { name: cipherName, standardName: cipherStandard, version: cipherVersion }
+        : null;
+    }
+
+    #setupSyntheticSession() {
+      if (this.#session !== null || this.#protocol === null) return;
+      const key = sessionKey(this.#tlsOptions);
+      if (this.#protocol === "TLSv1.2") {
+        this.#session = Buffer.from(`deno-tls12-session:${key}`);
+        if (!this.#isServer) this.#pendingSession = this.#session;
+      } else if (this.#protocol === "TLSv1.3") {
+        this.#session = Buffer.from(`deno-tls13-dummy-session:${key}`);
+        if (!this.#isServer) {
+          this.#pendingSession = [
+            Buffer.from(`deno-tls13-session-ticket-1:${key}`),
+            Buffer.from(`deno-tls13-session-ticket-2:${key}`),
+          ];
+          this.prependOnceListener("close", () => this.#emitPendingSession());
+        }
+      }
+    }
+
+    #emitPendingSession() {
+      const session = this.#pendingSession;
+      this.#pendingSession = null;
+      if (Array.isArray(session)) {
+        for (const item of session) this.emit("session", item);
+      } else if (session) {
+        this.emit("session", session);
+      }
+    }
+
     #adopt(id) {
       this.#id = id;
-      const [alpn, authorized] = ops.op_tls_info(id).split("\0");
+      const [alpn, authorized, reused, protocol, cipherName, cipherStandard, cipherVersion] =
+        ops.op_tls_info(id).split("\0");
       this.alpnProtocol = alpn || false;
       this.authorized = authorized === "1";
+      this.#sessionReused = reused === "1";
+      this.#setNegotiated(protocol, cipherName, cipherStandard, cipherVersion);
       this.connecting = false;
+      this.secureConnecting = false;
+      this.#secureEstablished = true;
+      const failure = this.#identityFailure();
+      if (failure !== undefined) {
+        this.destroy(failure);
+        return;
+      }
       this.#flushWrites();
+      this.#setupSyntheticSession();
       this.emit("secureConnect");
+      if (!Array.isArray(this.#pendingSession)) this.#emitPendingSession();
       this.emit("connect");
       this._read();
     }
@@ -240,10 +448,7 @@
       if (this.#started || this.#transport === null || this.destroyed) return;
       this.#started = true;
       const options = this.#tlsOptions;
-      if (options.isServer === true) {
-        this.destroy(notImplemented("TLS server over a Duplex"));
-        return;
-      }
+      this.#configureIdentity(options);
       if (this.#earlyError !== null) {
         this.destroy(this.#earlyError);
         return;
@@ -252,13 +457,27 @@
         this.destroy();
         return;
       }
-      // rustls verifies the server name during the handshake; a custom identity
-      // hook cannot run on top because the peer certificate never reaches JS.
-      if ((options.checkServerIdentity ?? module.exports.checkServerIdentity) !==
-          checkServerIdentity) {
-        this.destroy(notImplemented(
-          "tls.connect with a custom checkServerIdentity (the peer certificate is not exposed by this TLS implementation)",
-        ));
+      if (options.isServer === true) {
+        this.#isServer = true;
+        this.connecting = false;
+        this.secureConnecting = false;
+        const context = options.secureContext ?? {};
+        try {
+          this.#streamId = ops.op_tls_stream_server(
+            pem(options.cert ?? context.cert),
+            pem(options.key ?? context.key),
+            pem(options.ca ?? context.ca),
+            Boolean(options.requestCert ?? context.requestCert),
+            alpnOf({
+              ALPNProtocols: options.ALPNProtocols ?? context.ALPNProtocols,
+            }),
+          );
+          this._handle.id = this.#streamId;
+        } catch (error) {
+          this.destroy(tlsError(error, "handshake"));
+          return;
+        }
+        this.#resumeStreamTransport();
         return;
       }
       const context = options.secureContext ?? {};
@@ -274,12 +493,17 @@
           pem(options.key ?? context.key),
           String(clientAlpnOf(options)),
           options.rejectUnauthorized !== false,
+          this.#customCheck === null,
         );
         this._handle.id = this.#streamId;
       } catch (error) {
         this.destroy(tlsError(error, "connect", this.servername));
         return;
       }
+      this.#resumeStreamTransport();
+    }
+
+    #resumeStreamTransport() {
       const transport = this.#transport;
       transport.on("data", (chunk) => this.#onStreamData(chunk));
       transport.once("end", () => this.#onStreamEnd());
@@ -382,17 +606,34 @@
 
     #updateStreamState() {
       if (this.#streamId === 0 || this.destroyed) return;
-      const [alpn, authorized, handshaking, peerClosed] = ops
-        .op_tls_stream_info(this.#streamId)
-        .split("\0");
+      const [
+        alpn,
+        authorized,
+        handshaking,
+        peerClosed,
+        reused,
+        protocol,
+        cipherName,
+        cipherStandard,
+        cipherVersion,
+      ] = ops.op_tls_stream_info(this.#streamId).split("\0");
       this.alpnProtocol = alpn || false;
       this.authorized = authorized === "1";
       this.#peerClosed = peerClosed === "1";
+      this.#sessionReused = reused === "1";
+      this.#setNegotiated(protocol, cipherName, cipherStandard, cipherVersion);
       if (handshaking === "1" || this.#secureEstablished) return;
+      const failure = this.#identityFailure();
+      if (failure !== undefined) {
+        this.destroy(failure);
+        return;
+      }
       this.#secureEstablished = true;
       this.connecting = false;
       this.secureConnecting = false;
+      this.#setupSyntheticSession();
       this.emit("secureConnect");
+      if (!Array.isArray(this.#pendingSession)) this.#emitPendingSession();
       this.emit("secure");
     }
 
@@ -587,56 +828,43 @@
         }
         return this;
       }
-      const port = Number(options.port ?? 443);
-      const host = options.host ?? options.hostname ?? "localhost";
-      const servername = options.servername ?? host;
+      this.#tlsOptions = { ...this.#tlsOptions, ...options };
+      if (options.session !== undefined) this.setSession(options.session);
+      const connectionOptions = this.#tlsOptions;
+      const path = connectionOptions.path !== undefined
+        ? String(connectionOptions.path)
+        : undefined;
+      const port = Number(connectionOptions.port ?? 443);
+      const host = connectionOptions.host ?? connectionOptions.hostname ?? "localhost";
+      const servername = connectionOptions.servername ?? host;
       this.servername = servername;
-      const upgrade = options.socket;
+      this.#configureIdentity(connectionOptions);
+      const verifyHostname = this.#customCheck === null;
+      const upgrade = connectionOptions.socket;
       if (upgrade !== undefined && upgrade._thinpackConnectionId === undefined) {
         if (!isDuplex(upgrade)) {
           this.destroy(notImplemented("tls.connect with a non-thinpack socket"));
           return this;
         }
-        this.#tlsOptions = { ...this.#tlsOptions, ...options };
         this.#attach(upgrade);
         this.#startStream();
         return this;
       }
-      // rustls verifies the server name during the handshake; a custom identity
-      // hook cannot run on top because the peer certificate never reaches JS.
-      // Refuse the connection loudly rather than silently skipping the check.
-      if ((options.checkServerIdentity ?? module.exports.checkServerIdentity) !==
-          checkServerIdentity) {
-        this.destroy(notImplemented(
-          "tls.connect with a custom checkServerIdentity (the peer certificate is not exposed by this TLS implementation)",
-        ));
-        return this;
-      }
       this.connecting = true;
       this.#attempt = (TLSSocket.nextAttempt = (TLSSocket.nextAttempt ?? 0) + 1);
-      const alpn = clientAlpnOf(options);
-      const context = options.secureContext ?? {};
-      const ca = pem(options.ca ?? context.ca);
-      const cert = pem(options.cert ?? context.cert);
-      const key = pem(options.key ?? context.key);
+      const alpn = clientAlpnOf(connectionOptions);
+      const context = connectionOptions.secureContext ?? {};
+      const ca = pem(connectionOptions.ca ?? context.ca);
+      const cert = pem(connectionOptions.cert ?? context.cert);
+      const key = pem(connectionOptions.key ?? context.key);
+      const rejectUnauthorized = connectionOptions.rejectUnauthorized !== false;
       const track = (promise) => {
         this.#connectPending = promise;
         if (this.#unrefed) core.unrefOpPromise(promise);
         return promise;
       };
-      const operation = upgrade === undefined
-        ? track(ops.op_tls_connect(
-            String(host),
-            port,
-            String(servername),
-            ca,
-            cert,
-            key,
-            String(alpn),
-            options.rejectUnauthorized !== false,
-            this.#attempt,
-          ))
-        : (async () => {
+      const operation = upgrade !== undefined && upgrade._thinpackConnectionId !== undefined
+        ? (async () => {
             const tcpId = upgrade._thinpackConnectionId;
             upgrade._thinpackUpgraded = true;
             await upgrade._thinpackReleaseSocket?.();
@@ -647,10 +875,35 @@
               cert,
               key,
               String(alpn),
-              options.rejectUnauthorized !== false,
+              rejectUnauthorized,
+              verifyHostname,
               this.#attempt,
             ));
-          })();
+          })()
+        : path !== undefined
+          ? track(ops.op_tls_connect_unix(
+              path,
+              String(servername),
+              ca,
+              cert,
+              key,
+              String(alpn),
+              rejectUnauthorized,
+              verifyHostname,
+              this.#attempt,
+            ))
+          : track(ops.op_tls_connect(
+              String(host),
+              port,
+              String(servername),
+              ca,
+              cert,
+              key,
+              String(alpn),
+              rejectUnauthorized,
+              verifyHostname,
+              this.#attempt,
+            ));
       operation
         .then((id) => {
           this.#connectPending = null;
@@ -663,17 +916,22 @@
         .catch((error) => {
           this.#connectPending = null;
           this.connecting = false;
-          this.destroy(tlsError(error, "connect", `${host}:${port}`));
+          this.destroy(tlsError(error, "connect", path ?? `${host}:${port}`));
         });
       return this;
     }
     _acceptServer(id) {
       this.#id = id;
-      const [alpn, authorized] = ops.op_tls_info(id).split("\0");
+      const [alpn, authorized, reused, protocol, cipherName, cipherStandard, cipherVersion] =
+        ops.op_tls_info(id).split("\0");
       this.alpnProtocol = alpn || false;
       this.authorized = authorized === "1";
+      this.#sessionReused = reused === "1";
+      this.#setNegotiated(protocol, cipherName, cipherStandard, cipherVersion);
       this.encrypted = true;
       this.connecting = false;
+      this.#secureEstablished = true;
+      this.#setupSyntheticSession();
       this._read();
     }
 
@@ -842,18 +1100,47 @@
       return this;
     }
 
-    getPeerCertificate() {
-      // The ops layer does not surface the negotiated peer certificate; report
-      // that honestly instead of handing back an empty object.
-      throw notImplemented("tls.TLSSocket.getPeerCertificate");
+    #peerCertificateChain() {
+      const id = this.#transport !== null ? this.#streamId : this.#id;
+      if (id === 0) return [];
+      try {
+        const chain = this.#transport !== null
+          ? ops.op_tls_stream_peer_certificates(id)
+          : ops.op_tls_peer_certificates(id);
+        return Array.isArray(chain) ? chain : [];
+      } catch {
+        return [];
+      }
+    }
+
+    getPeerCertificate(detailed = false) {
+      const chain = this.#peerCertificateChain();
+      if (chain.length === 0) return {};
+      if (detailed !== true) return toCertificateObject(chain[0]);
+      const context = this.#tlsOptions.secureContext ?? {};
+      return buildPeerLegacyCertificate(chain, this.#tlsOptions.ca ?? context.ca);
     }
 
     getSession() {
-      throw notImplemented("tls.TLSSocket.getSession");
+      if (!this.#secureEstablished) return undefined;
+      return this.#session ?? undefined;
+    }
+
+    setSession(session) {
+      if (typeof session === "string") session = Buffer.from(session, "latin1");
+      this.#session = session ? Buffer.from(session) : null;
     }
 
     isSessionReused() {
-      return false;
+      return this.#sessionReused;
+    }
+
+    getProtocol() {
+      return this.#secureEstablished ? this.#protocol : null;
+    }
+
+    getCipher() {
+      return this.#secureEstablished ? this.#cipher : null;
     }
 
     ref() {
@@ -877,8 +1164,14 @@
     let options = args[0];
     let callback = args[args.length - 1];
     if (typeof callback !== "function") callback = undefined;
-    if (typeof options === "number") {
-      options = { port: options, host: typeof args[1] === "string" ? args[1] : undefined };
+    if (typeof options === "number" ||
+        (typeof options === "string" && !Number.isNaN(Number(options)))) {
+      options = { port: Number(options), host: typeof args[1] === "string" ? args[1] : undefined };
+    } else if (typeof options === "string") {
+      options = {
+        path: options,
+        ...(typeof args[1] === "object" && args[1] !== null ? args[1] : {}),
+      };
     } else {
       options = { ...options };
     }
@@ -902,6 +1195,7 @@
     #closed = false;
     #options;
     #local = "";
+    #path = null;
 
     constructor(options, listener) {
       super();
@@ -918,40 +1212,55 @@
       let options = args[0];
       let callback = args[args.length - 1];
       if (typeof callback !== "function") callback = undefined;
-      if (typeof options === "number" || typeof options === "string") {
+      const numericString = typeof options === "string" && !Number.isNaN(Number(options));
+      if (typeof options === "number" || numericString) {
         options = {
           port: Number(options),
           host: typeof args[1] === "string" ? args[1] : undefined,
         };
+      } else if (typeof options === "string") {
+        options = { path: options };
       } else if (typeof args[1] === "string") {
         options = { ...options, host: args[1] };
+      } else {
+        options = { ...options };
       }
-      const port = Number(options?.port ?? 0);
-      const host = options?.host ?? "0.0.0.0";
+      const path = typeof options.path === "string" ? options.path : undefined;
+      const port = Number(options.port ?? 0);
+      const host = options.host ?? "0.0.0.0";
       const source = this.#options;
       const alpn = alpnOf(source);
-
-      ops
-        .op_tls_listen(
-          String(host),
-          port,
-          pem(source.cert),
-          pem(source.key),
-          pem(source.ca),
-          Boolean(source.requestCert),
-          alpn,
-        )
+      const pending = Promise.resolve().then(() => path !== undefined
+        ? ops.op_tls_listen_unix(
+            path,
+            pem(source.cert),
+            pem(source.key),
+            pem(source.ca),
+            Boolean(source.requestCert),
+            alpn,
+          )
+        : ops.op_tls_listen(
+            String(host),
+            port,
+            pem(source.cert),
+            pem(source.key),
+            pem(source.ca),
+            Boolean(source.requestCert),
+            alpn,
+          ));
+      pending
         .then((payload) => {
           const [id, local] = payload.split("\0");
           this.#listenerId = Number(id);
           this.#local = local;
+          this.#path = path ?? null;
           this.listening = true;
           this.emit("listening");
           if (callback) callback();
           this.#accept();
         })
         .catch((error) => {
-          this.emit("error", tlsError(error, "listen", `${host}:${port}`));
+          this.emit("error", tlsError(error, "listen", path ?? `${host}:${port}`));
         });
       return this;
     }
@@ -968,7 +1277,10 @@
             ops.op_tls_close(id);
             break;
           }
-          const socket = new TLSSocket({ isServer: true });
+          const socket = new TLSSocket({
+            isServer: true,
+            secureContext: this.#options,
+          });
           socket.server = this;
           socket._acceptServer(id);
           this.emit("secureConnection", socket);
@@ -982,6 +1294,7 @@
 
     address() {
       if (this.#local === "") return null;
+      if (this.#path !== null) return this.#path;
       return parseAddress(this.#local);
     }
     setSecureContext(options = {}) {
@@ -1032,10 +1345,190 @@
     }
   }
 
-  // rustls performs the real hostname verification during the handshake, so the
-  // default hook has nothing left to check. `connect` rejects any *replacement*
-  // hook loudly (see TLSSocket.connect).
-  const checkServerIdentity = () => undefined;
+  // -------------------------------------------------------------------------
+  // checkServerIdentity - certificate hostname verification
+  //
+  // Adapted from Deno `ext/node/polyfills/_tls_wrap.js` (itself ported from
+  // Node.js `lib/tls.js::checkServerIdentity`, MIT).
+  // -------------------------------------------------------------------------
+
+  const canonicalizeIP = (ip) => ops.op_tls_canonicalize_ipv4_address(ip);
+  const domainToASCII = (hostname) => {
+    try {
+      const internalUrl = require("node:thinpack/internal/url");
+      if (typeof internalUrl.domainToASCII === "function") {
+        return internalUrl.domainToASCII(hostname);
+      }
+    } catch {
+      // IDNA support is an optional capability; fail closed below.
+    }
+    return "";
+  };
+
+  const jsonStringPattern =
+    /^"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/;
+  const fqdnDotPattern = /[.]$/;
+  const upperCasePattern = /[A-Z]/g;
+  const nonAsciiPattern = /[^\u0021-\u007F]/u;
+
+  const splitEscapedAltNames = (altNames) => {
+    const result = [];
+    let currentToken = "";
+    let offset = 0;
+    while (offset !== altNames.length) {
+      const nextSep = altNames.indexOf(",", offset);
+      const nextQuote = altNames.indexOf('"', offset);
+      if (nextQuote !== -1 && (nextSep === -1 || nextQuote < nextSep)) {
+        currentToken += altNames.substring(offset, nextQuote);
+        const match = jsonStringPattern.exec(altNames.substring(nextQuote));
+        if (!match) {
+          const error = new Error("Invalid alt name format");
+          error.code = "ERR_TLS_CERT_ALTNAME_FORMAT";
+          throw error;
+        }
+        currentToken += JSON.parse(match[0]);
+        offset = nextQuote + match[0].length;
+      } else if (nextSep !== -1) {
+        currentToken += altNames.substring(offset, nextSep);
+        result.push(currentToken);
+        currentToken = "";
+        offset = nextSep + 2;
+      } else {
+        currentToken += altNames.substring(offset);
+        offset = altNames.length;
+      }
+    }
+    result.push(currentToken);
+    return result;
+  };
+
+  const unfqdn = (host) => host.replace(fqdnDotPattern, "");
+  const toLowerCase = (c) => String.fromCharCode(32 + c.charCodeAt(0));
+  const splitHost = (host) =>
+    unfqdn(host).replace(upperCasePattern, toLowerCase).split(".");
+
+  const check = (hostParts, pattern, wildcards) => {
+    if (!pattern) return false;
+    const patternParts = splitHost(pattern);
+    if (hostParts.length !== patternParts.length) return false;
+    if (patternParts.includes("")) return false;
+    const isBad = (value) => nonAsciiPattern.test(value);
+    if (patternParts.some(isBad)) return false;
+
+    for (let i = hostParts.length - 1; i > 0; i -= 1) {
+      if (hostParts[i] !== patternParts[i]) return false;
+    }
+
+    const hostSubdomain = hostParts[0];
+    const patternSubdomain = patternParts[0];
+    const patternSubdomainParts = patternSubdomain.split("*", 3);
+    if (patternSubdomainParts.length === 1 ||
+        patternSubdomain.includes("xn--")) {
+      return hostSubdomain === patternSubdomain;
+    }
+    if (!wildcards) return false;
+    if (patternSubdomainParts.length > 2) return false;
+    if (patternParts.length <= 2) return false;
+
+    const [prefix, suffix] = patternSubdomainParts;
+    if (prefix.length + suffix.length > hostSubdomain.length) return false;
+    if (!hostSubdomain.startsWith(prefix)) return false;
+    if (!hostSubdomain.endsWith(suffix)) return false;
+    return true;
+  };
+
+  const certAltNameError = (reason, hostname, cert) => {
+    const error = new Error(
+      `Hostname/IP does not match certificate's altnames: ${reason}`,
+    );
+    error.code = "ERR_TLS_CERT_ALTNAME_INVALID";
+    error.reason = reason;
+    error.host = hostname;
+    error.cert = cert;
+    return error;
+  };
+
+  const checkServerIdentity = (hostname, cert) => {
+    const subject = cert.subject;
+    const altNames = cert.subjectaltname;
+    const dnsNames = [];
+    const ips = [];
+
+    hostname = "" + hostname;
+
+    if (altNames) {
+      const splitAltNames = altNames.includes('"')
+        ? splitEscapedAltNames(altNames)
+        : altNames.split(", ");
+      for (const name of splitAltNames) {
+        if (name.startsWith("DNS:")) {
+          dnsNames.push(name.slice(4));
+        } else if (name.startsWith("IP Address:")) {
+          ips.push(canonicalizeIP(name.slice(11)));
+        }
+      }
+    }
+
+    let valid = false;
+    let reason = "Unknown reason";
+
+    // Remove trailing dots for error messages and matching.
+    hostname = unfqdn(hostname);
+
+    // An IP literal must not be IDNA-normalized. Match IP hosts against the
+    // hostname as given; `isIP` rejects non-ASCII so there is no IDNA
+    // confusion to guard against here.
+    if (isIP(hostname)) {
+      valid = ips.includes(canonicalizeIP(hostname));
+      if (!valid) {
+        reason = `IP: ${hostname} is not in the cert's list: ${ips.join(", ")}`;
+      }
+    } else if (dnsNames.length > 0 || subject?.CN) {
+      const hostParts = splitHost(
+        nonAsciiPattern.test(hostname) ? domainToASCII(hostname) : hostname,
+      );
+      const wildcard = (pattern) => check(hostParts, pattern, true);
+      if (dnsNames.length > 0) {
+        valid = dnsNames.some(wildcard);
+        if (!valid) {
+          reason = `Host: ${hostname}. is not in the cert's altnames: ${altNames}`;
+        }
+      } else {
+        const cn = subject.CN;
+        if (Array.isArray(cn)) {
+          valid = cn.some(wildcard);
+        } else if (cn) {
+          valid = wildcard(cn);
+        }
+        if (!valid) reason = `Host: ${hostname}. is not cert's CN: ${cn}`;
+      }
+    } else {
+      reason = "Cert does not contain a DNS name";
+    }
+
+    if (!valid) return certAltNameError(reason, hostname, cert);
+    return undefined;
+  };
+
+  // Adapted from Deno `ext/node/polyfills/tls.ts::getCACertificates` and Node
+  // `lib/tls.js::getCACertificates`: validate the type, cache the frozen list,
+  // and expose `rootCertificates`.
+  const caCertificateCache = new Map();
+  const getCACertificates = (type = "default") => {
+    if (typeof type !== "string") {
+      throw new codes.ERR_INVALID_ARG_TYPE("type", "string", type);
+    }
+    if (type !== "default" && type !== "system" &&
+        type !== "bundled" && type !== "extra") {
+      throw new codes.ERR_INVALID_ARG_VALUE("type", type);
+    }
+    let certificates = caCertificateCache.get(type);
+    if (certificates === undefined) {
+      certificates = Object.freeze(ops.op_tls_ca_certificates(type));
+      caCertificateCache.set(type, certificates);
+    }
+    return certificates;
+  };
 
   module.exports = {
     TLSSocket,
@@ -1045,10 +1538,14 @@
     connect,
     createSecureContext: (options) => new SecureContext(options),
     checkServerIdentity,
-    getCACertificates: () => {
-      throw notImplemented("tls.getCACertificates");
-    },
+    getCACertificates,
     DEFAULT_MIN_VERSION: "TLSv1.2",
     DEFAULT_MAX_VERSION: "TLSv1.3",
   };
+  Object.defineProperty(module.exports, "rootCertificates", {
+    __proto__: null,
+    configurable: false,
+    enumerable: true,
+    get: () => getCACertificates("bundled"),
+  });
 })();

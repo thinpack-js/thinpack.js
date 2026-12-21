@@ -23,19 +23,21 @@ pub(super) async fn op_http2_connect(
     tcp_id: u32,
 ) -> Result<u32, JsErrorBox> {
     let http2 = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
-    let tcp =
-        thinpack_node_net::take_stream(&state.borrow(), tcp_id).map_err(|error| match error {
+    let transport = thinpack_node_net::take_transport(&state.borrow(), tcp_id).map_err(
+        |error| match error {
             thinpack_node_net::TakeStreamError::NotFound => {
                 JsErrorBox::coded("EBADF", "unknown connection")
             }
             thinpack_node_net::TakeStreamError::Busy => {
                 JsErrorBox::coded("EBUSY", "connection is busy")
             }
-            thinpack_node_net::TakeStreamError::NotTcp => {
-                JsErrorBox::coded("ERR_NOT_IMPLEMENTED", "HTTP/2 over a Unix domain socket")
-            }
-        })?;
-    connect_session(&http2, tcp).await
+            thinpack_node_net::TakeStreamError::NotTcp => JsErrorBox::coded(
+                "ERR_NOT_IMPLEMENTED",
+                "HTTP/2 over a named pipe or descriptor",
+            ),
+        },
+    )?;
+    connect_session(&http2, transport).await
 }
 
 #[op2]

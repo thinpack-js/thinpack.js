@@ -14,7 +14,7 @@ use thinpack_core::uv::{UV_EBADF, io_error_to_uv};
 use thinpack_ops::{JsErrorBox, OpDecl};
 use tokio::sync::{Notify, oneshot};
 
-pub use connection::{TakeStreamError, take_stream};
+pub use connection::{TakeStreamError, TakenStream, take_transport};
 
 use connection::Connection;
 use listener::Listener;

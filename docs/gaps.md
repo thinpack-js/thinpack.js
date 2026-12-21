@@ -96,15 +96,39 @@ implementations that account for them.
 - Client TLS works over any byte-mode `Duplex` (`tls.connect({ socket })` and
   `new tls.TLSSocket(duplex)`), including an HTTP/2 CONNECT stream. A real
   `JSStreamSocket` adapter moves ciphertext, while CA, SNI and ALPN checks stay
-  in the existing rustls client configuration. TLS servers still require a
-  native TCP socket; serving TLS over a `Duplex` is not implemented.
-- rustls performs real hostname verification, but the peer certificate never
-  crosses into JavaScript: `getPeerCertificate()`, `getSession()` and
-  `getCACertificates()` throw `ERR_NOT_IMPLEMENTED` instead of inventing
-  objects, and a custom `checkServerIdentity` fails the connect with
-  `ERR_NOT_IMPLEMENTED` rather than being skipped silently. Surfacing the
-  certificate and invoking the hook is a tracked follow-up
-  (`crates/node/tls/src/tls.js`).
+  in the existing rustls client configuration. TLS servers also run over a
+  byte-mode `Duplex` through `new tls.TLSSocket(duplex, { isServer: true,
+  secureContext })`; ciphertext moves over the same adapter and rustls drives
+  the server handshake. Generic streams still must be byte-mode Duplexes.
+- On Unix platforms TLS servers and clients accept Unix-domain socket paths
+  (`listen(path)`, `listen({ path })`, `tls.connect({ path })`), and HTTP/2
+  servers and `http2.connect` through `net.connect(path)` accept them too.
+  Windows named-pipe listeners and non-socket descriptors still fail loudly
+  with `ERR_NOT_IMPLEMENTED` (`crates/node/tls/src/ops/socket.rs`,
+  `crates/node/http2/src/ops/server.rs`).
+- `tls.TLSSocket.getPeerCertificate()` returns Node's legacy certificate shape
+  parsed from the rustls peer chain: subject/issuer attributes, subjectAltName,
+  basic constraints `ca`, RSA `bits`/`modulus`/`exponent` or named-curve fields,
+  validity strings, SHA-1/256/512 fingerprints, serial number, public key and
+  `raw` DER buffers, and `issuerCertificate` links when detailed output is
+  requested. The root is appended from the configured CA list with the same
+  JavaScript chain-completion algorithm Deno uses. `tls.getCACertificates(type)`
+  accepts Node's `default`/`system`/`bundled`/`extra` strings, caches and
+  freezes the PEM arrays, and also exports `tls.rootCertificates`; `extra` reads
+  `NODE_EXTRA_CA_CERTS`, while `default`/`system`/`bundled` use the runtime's
+  native root store (no separate bundled root set is shipped).
+- `tls.TLSSocket.getSession()` returns an opaque `Buffer` using the synthetic
+  session scheme Deno uses on rustls (`ext/node/polyfills/_tls_wrap.js`), since
+  rustls owns resumption state internally and does not expose an
+  OpenSSL-style `SSL_SESSION`. `getProtocol()`/`getCipher()` report the
+  negotiated rustls values, `isSessionReused()` reflects rustls's handshake
+  kind, and `options.session`/`setSession()` store the synthetic buffer.
+- When `checkServerIdentity` is replaced, rustls still verifies the certificate
+  chain but leaves hostname matching to the hook, called as
+  `(servername, peerCertificate)` once the handshake completes. A returned
+  `Error` destroys the connection with that error intact when
+  `rejectUnauthorized` is true; the default hook keeps rustls's hostname check
+  (`crates/node/tls/src/ops/config.rs`, `crates/node/tls/src/tls.js`).
 
 ## Streams and codecs
 
@@ -225,9 +249,10 @@ implementations that account for them.
   subset. The active domain is not carried through timers or promises (no
   `AsyncLocalStorage`-backed store), so an async error is not routed to its domain
   (`crates/node/builtins/src/domain/domain.js`).
-- Passing a native Unix-domain socket to HTTP/2 or TLS fails with
-  `ERR_NOT_IMPLEMENTED` (`crates/node/http2/src/ops.rs`,
-  `crates/node/tls/src/ops.rs`).
+- HTTPS and HTTP/2 secure servers inherit the Unix-domain socket listener and
+  TLS-over-`Duplex` support above. HTTP/2 clients can connect over a Unix
+  socket either with `createConnection: () => net.connect(path)` or a
+  `tls.connect({ path })` secure connector.
 
 ## Child processes
 

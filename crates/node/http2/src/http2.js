@@ -572,9 +572,21 @@
       if (typeof creator === "function") {
         const socket = creator(this.authority, this.options);
         if (socket instanceof net.Socket) {
+          if (socket.connecting === true) {
+            return new Promise((resolve, reject) => {
+              socket.once("connect", () => resolve({ socket, tls: false }));
+              socket.once("error", reject);
+            });
+          }
           return Promise.resolve({ socket, tls: false });
         }
         if (socket && socket.encrypted === true && typeof socket._thinpackReleaseTls === "function") {
+          if (socket.connecting === true) {
+            return new Promise((resolve, reject) => {
+              socket.once("secureConnect", () => resolve({ socket, tls: true }));
+              socket.once("error", reject);
+            });
+          }
           return Promise.resolve({ socket, tls: true });
         }
         return Promise.reject(notImplemented("http2.connect with a non-thinpack socket"));
@@ -1119,6 +1131,7 @@
     #listenerId = 0;
     #closed = false;
     #local = "";
+    #path = null;
     #options;
 
     constructor(options, listener) {
@@ -1137,6 +1150,9 @@
     _thinpackListen(host, port) {
       return ops.op_http2_listen(host, port);
     }
+    _thinpackListenPath(path) {
+      return ops.op_http2_listen_unix(path);
+    }
     _thinpackSetSecureContext(cert, key, ca, requestCert) {
       if (this.#listenerId === 0) return;
       ops.op_http2_set_secure_context(this.#listenerId, cert, key, ca, requestCert);
@@ -1146,28 +1162,40 @@
       let options = args[0];
       let callback = args[args.length - 1];
       if (typeof callback !== "function") callback = undefined;
-      if (typeof options === "number" || typeof options === "string") {
+      const numericString = typeof options === "string" && !Number.isNaN(Number(options));
+      if (typeof options === "number" || numericString) {
         options = {
           port: Number(options),
           host: typeof args[1] === "string" ? args[1] : undefined,
         };
+      } else if (typeof options === "string") {
+        options = { path: options };
       } else if (typeof args[1] === "string") {
         options = { ...options, host: args[1] };
+      } else {
+        options = { ...options };
       }
       if (this.#listenerId !== 0) throw http2Error("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once");
 
-      const port = Number(options?.port ?? 0);
-      const host = options?.host ?? "0.0.0.0";
-      this._thinpackListen(String(host), port)
+      const path = typeof options.path === "string" ? options.path : undefined;
+      const port = Number(options.port ?? 0);
+      const host = options.host ?? "0.0.0.0";
+      const pending = Promise.resolve().then(() => path !== undefined
+        ? this._thinpackListenPath(path)
+        : this._thinpackListen(String(host), port));
+      pending
         .then((listener) => {
           this.#listenerId = listener.id;
           this.#local = listener.local;
+          this.#path = path ?? null;
           this.listening = true;
           this.emit("listening");
           if (callback) callback();
           this.#accept();
         })
-        .catch((error) => this.emit("error", serverError(error, "listen", `${host}:${port}`)));
+        .catch((error) => {
+          this.emit("error", serverError(error, "listen", path ?? `${host}:${port}`));
+        });
       return this;
     }
 
@@ -1195,6 +1223,7 @@
 
     address() {
       if (this.#local === "") return null;
+      if (this.#path !== null) return this.#path;
       return parseAddress(this.#local);
     }
 
@@ -1245,6 +1274,16 @@
       return ops.op_http2_listen_secure(
         host,
         port,
+        pem(options.cert),
+        pem(options.key),
+        pem(options.ca),
+        Boolean(options.requestCert),
+      );
+    }
+    _thinpackListenPath(path) {
+      const options = this.#secureOptions;
+      return ops.op_http2_listen_secure_unix(
+        path,
         pem(options.cert),
         pem(options.key),
         pem(options.ca),

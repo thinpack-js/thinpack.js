@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use thinpack_engine::{Extension, ExtensionFileSource};
 
-pub use ops::{TakeStreamError, take_stream};
+pub use ops::{TakeStreamError, TakenStream, take_transport};
 
 #[must_use]
 pub fn init() -> Extension {

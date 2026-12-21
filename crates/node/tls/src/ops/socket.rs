@@ -5,36 +5,118 @@ use std::sync::Arc;
 
 use rustls::ServerConfig;
 use rustls::pki_types::ServerName;
+use thinpack_node_net::TakenStream;
 use thinpack_ops::{JsErrorBox, OpState, op2};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use super::certificate::{self, CertificateInfo};
 use super::config::{client_config, server_config};
 use super::{CancelFlag, TlsState, TlsStream, handshake_error, io_error, tls_error};
 
 pub(super) struct ConnectionRead {
-    pub(super) reader: ReadHalf<TlsStream>,
+    pub(super) reader: ReadHalf<TlsStream<TakenStream>>,
     buffer: Vec<u8>,
 }
 
 pub(super) struct Connection {
     pub(super) read: tokio::sync::Mutex<ConnectionRead>,
-    pub(super) write: tokio::sync::Mutex<WriteHalf<TlsStream>>,
+    pub(super) write: tokio::sync::Mutex<WriteHalf<TlsStream<TakenStream>>>,
     read_cancel: CancelFlag,
     close_cancel: CancelFlag,
     alpn: String,
     authorized: bool,
+    reused: bool,
+    negotiated: String,
+    peer_certs: Vec<Vec<u8>>,
+}
+
+enum ListenerKind {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+impl ListenerKind {
+    async fn accept(&self) -> io::Result<TakenStream> {
+        match self {
+            Self::Tcp(listener) => {
+                let (stream, _) = listener.accept().await?;
+                let _ = stream.set_nodelay(true);
+                Ok(TakenStream::Tcp(stream))
+            }
+            #[cfg(unix)]
+            Self::Unix(listener) => {
+                let (stream, _) = listener.accept().await?;
+                Ok(TakenStream::Unix(stream))
+            }
+        }
+    }
+
+    fn local_address(&self) -> io::Result<String> {
+        match self {
+            Self::Tcp(listener) => listener.local_addr().map(|address| address.to_string()),
+            #[cfg(unix)]
+            Self::Unix(listener) => listener.local_addr().map(|address| {
+                address
+                    .as_pathname()
+                    .map_or_else(String::new, |path| path.display().to_string())
+            }),
+        }
+    }
 }
 
 pub(super) struct TlsListen {
-    listener: TcpListener,
+    listener: ListenerKind,
     config: RefCell<Arc<ServerConfig>>,
     cancel: CancelFlag,
+    path: Option<String>,
 }
 
-fn insert_connection(state: &TlsState, tls: TlsStream, alpn: String, authorized: bool) -> u32 {
+impl TlsListen {
+    fn cleanup(&self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for TlsListen {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn connection_snapshot(tls: &TlsStream<TakenStream>) -> (Vec<Vec<u8>>, bool, String) {
+    let common: &rustls::CommonState = match tls {
+        TlsStream::Client(stream) => stream.get_ref().1,
+        TlsStream::Server(stream) => stream.get_ref().1,
+    };
+    let peer = common
+        .peer_certificates()
+        .map_or_else(Vec::new, |certificates| {
+            certificates
+                .iter()
+                .map(|certificate| certificate.as_ref().to_vec())
+                .collect()
+        });
+    let reused = matches!(
+        common.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    );
+    let negotiated = super::negotiated_info(common);
+    (peer, reused, negotiated)
+}
+
+fn insert_connection(
+    state: &TlsState,
+    tls: TlsStream<TakenStream>,
+    alpn: String,
+    authorized: bool,
+) -> u32 {
+    let (peer_certs, reused, negotiated) = connection_snapshot(&tls);
     let (read, write) = tokio::io::split(tls);
     let id = state.next_connection_id();
     state.connections.borrow_mut().insert(
@@ -49,6 +131,9 @@ fn insert_connection(state: &TlsState, tls: TlsStream, alpn: String, authorized:
             close_cancel: CancelFlag::new(),
             alpn,
             authorized,
+            reused,
+            negotiated,
+            peer_certs,
         }),
     );
     id
@@ -79,8 +164,7 @@ pub(super) fn op_tls_cancel_read(state: &OpState, id: u32) {
     }
 }
 
-// Async stubs count parameters from the signature unless the JS arity is explicit.
-#[op2(async(lazy), fast, required(9))]
+#[op2(async(lazy), fast, required(10))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the op ABI passes tls.connect's option bag positionally"
@@ -95,13 +179,25 @@ pub(super) async fn op_tls_connect(
     #[string] key_pem: String,
     #[string] alpn: String,
     reject_unauthorized: bool,
+    verify_hostname: bool,
     attempt: u32,
 ) -> Result<u32, JsErrorBox> {
     let state = Rc::clone(state.borrow().borrow::<Rc<TlsState>>());
     let (sender, cancelled) = oneshot::channel();
     state.connect_cancels.borrow_mut().insert(attempt, sender);
     let result = tokio::select! {
-        result = connect_tls(&state, host, port, servername, ca_pem, cert_pem, key_pem, alpn, reject_unauthorized) => result,
+        result = connect_tls(
+            &state,
+            host,
+            port,
+            servername,
+            ca_pem,
+            cert_pem,
+            key_pem,
+            alpn,
+            reject_unauthorized,
+            verify_hostname,
+        ) => result,
         _ = cancelled => Err(tls_error("ECANCELED", "connect aborted")),
     };
     state.connect_cancels.borrow_mut().remove(&attempt);
@@ -122,24 +218,93 @@ async fn connect_tls(
     key_pem: String,
     alpn: String,
     reject_unauthorized: bool,
+    verify_hostname: bool,
 ) -> Result<u32, JsErrorBox> {
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(io_error)?;
+    let _ = tcp.set_nodelay(true);
     start_tls(
         state,
-        tcp,
+        TakenStream::Tcp(tcp),
         servername,
         ca_pem,
         cert_pem,
         key_pem,
         alpn,
         reject_unauthorized,
+        verify_hostname,
     )
     .await
 }
 
-#[op2(async(lazy), fast, required(8))]
+#[cfg(unix)]
+#[op2(async(lazy), fast, required(9))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the op ABI passes tls.connect's Unix option bag positionally"
+)]
+pub(super) async fn op_tls_connect_unix(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    #[string] servername: String,
+    #[string] ca_pem: String,
+    #[string] cert_pem: String,
+    #[string] key_pem: String,
+    #[string] alpn: String,
+    reject_unauthorized: bool,
+    verify_hostname: bool,
+    attempt: u32,
+) -> Result<u32, JsErrorBox> {
+    let state = Rc::clone(state.borrow().borrow::<Rc<TlsState>>());
+    let (sender, cancelled) = oneshot::channel();
+    state.connect_cancels.borrow_mut().insert(attempt, sender);
+    let result = tokio::select! {
+        result = async {
+            let stream = tokio::net::UnixStream::connect(&path).await.map_err(io_error)?;
+            start_tls(
+                &state,
+                TakenStream::Unix(stream),
+                servername,
+                ca_pem,
+                cert_pem,
+                key_pem,
+                alpn,
+                reject_unauthorized,
+                verify_hostname,
+            ).await
+        } => result,
+        _ = cancelled => Err(tls_error("ECANCELED", "connect aborted")),
+    };
+    state.connect_cancels.borrow_mut().remove(&attempt);
+    result
+}
+
+#[cfg(not(unix))]
+#[op2(async(lazy), fast, required(9))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the op ABI passes tls.connect's Unix option bag positionally"
+)]
+pub(super) async fn op_tls_connect_unix(
+    _state: Rc<RefCell<OpState>>,
+    #[string] _path: String,
+    #[string] _servername: String,
+    #[string] _ca_pem: String,
+    #[string] _cert_pem: String,
+    #[string] _key_pem: String,
+    #[string] _alpn: String,
+    _reject_unauthorized: bool,
+    _verify_hostname: bool,
+    _attempt: u32,
+) -> Result<u32, JsErrorBox> {
+    Err(JsErrorBox::coded(
+        "ERR_NOT_IMPLEMENTED",
+        "TLS over a Unix domain socket is only supported on Unix platforms",
+    ))
+}
+
+#[op2(async(lazy), fast, required(9))]
 #[expect(
     clippy::too_many_arguments,
     reason = "TLS connect options are passed positionally"
@@ -153,24 +318,39 @@ pub(super) async fn op_tls_connect_over(
     #[string] key_pem: String,
     #[string] alpn: String,
     reject_unauthorized: bool,
+    verify_hostname: bool,
     attempt: u32,
 ) -> Result<u32, JsErrorBox> {
     let tls_state = Rc::clone(state.borrow().borrow::<Rc<TlsState>>());
-    let tcp =
-        thinpack_node_net::take_stream(&state.borrow(), tcp_id).map_err(|error| match error {
-            thinpack_node_net::TakeStreamError::NotFound => {
-                tls_error("EBADF", "unknown connection")
-            }
-            thinpack_node_net::TakeStreamError::Busy => tls_error("EBUSY", "connection is busy"),
-            thinpack_node_net::TakeStreamError::NotTcp => {
-                tls_error("ERR_NOT_IMPLEMENTED", "TLS over a Unix domain socket")
-            }
-        })?;
+    let stream =
+        thinpack_node_net::take_transport(&state.borrow(), tcp_id).map_err(
+            |error| match error {
+                thinpack_node_net::TakeStreamError::NotFound => {
+                    tls_error("EBADF", "unknown connection")
+                }
+                thinpack_node_net::TakeStreamError::Busy => {
+                    tls_error("EBUSY", "connection is busy")
+                }
+                thinpack_node_net::TakeStreamError::NotTcp => {
+                    tls_error("ERR_NOT_IMPLEMENTED", "TLS over a named pipe or descriptor")
+                }
+            },
+        )?;
     let state = tls_state;
     let (sender, cancelled) = oneshot::channel();
     state.connect_cancels.borrow_mut().insert(attempt, sender);
     let result = tokio::select! {
-        result = start_tls(&state, tcp, servername, ca_pem, cert_pem, key_pem, alpn, reject_unauthorized) => result,
+        result = start_tls(
+            &state,
+            stream,
+            servername,
+            ca_pem,
+            cert_pem,
+            key_pem,
+            alpn,
+            reject_unauthorized,
+            verify_hostname,
+        ) => result,
         _ = cancelled => Err(tls_error("ECANCELED", "connect aborted")),
     };
     state.connect_cancels.borrow_mut().remove(&attempt);
@@ -183,23 +363,30 @@ pub(super) async fn op_tls_connect_over(
 )]
 async fn start_tls(
     state: &TlsState,
-    tcp: TcpStream,
+    stream: TakenStream,
     servername: String,
     ca_pem: String,
     cert_pem: String,
     key_pem: String,
     alpn: String,
     reject_unauthorized: bool,
+    verify_hostname: bool,
 ) -> Result<u32, JsErrorBox> {
-    let config = client_config(&ca_pem, &cert_pem, &key_pem, &alpn, reject_unauthorized)?;
+    let config = client_config(
+        &ca_pem,
+        &cert_pem,
+        &key_pem,
+        &alpn,
+        reject_unauthorized,
+        verify_hostname,
+    )?;
     let connector = TlsConnector::from(config);
-    let _ = tcp.set_nodelay(true);
 
     let dns_name = ServerName::try_from(servername.as_str())
         .map_err(|error| tls_error("ERR_TLS_INVALID_SERVERNAME", error))?
         .to_owned();
     let tls = connector
-        .connect(dns_name, tcp)
+        .connect(dns_name, stream)
         .await
         .map_err(handshake_error)?;
 
@@ -328,15 +515,61 @@ pub(super) fn op_tls_close(state: &OpState, id: u32) {
 pub(super) fn op_tls_info(state: &OpState, id: u32) -> String {
     let state = state.borrow::<Rc<TlsState>>();
     state.connections.borrow().get(&id).map_or_else(
-        || "\0".to_owned(),
+        || "\0\0\0".to_owned(),
         |connection| {
             format!(
-                "{}\0{}",
+                "{}\0{}\0{}\0{}",
                 connection.alpn,
-                if connection.authorized { "1" } else { "0" }
+                if connection.authorized { "1" } else { "0" },
+                if connection.reused { "1" } else { "0" },
+                connection.negotiated,
             )
         },
     )
+}
+
+#[op2]
+#[serde]
+pub(super) fn op_tls_peer_certificates(
+    state: &OpState,
+    id: u32,
+) -> Result<Vec<CertificateInfo>, JsErrorBox> {
+    let state = state.borrow::<Rc<TlsState>>();
+    let connection = state
+        .connections
+        .borrow()
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| tls_error("EBADF", "connection closed"))?;
+    connection
+        .peer_certs
+        .iter()
+        .map(|der| certificate::parse_certificate(der))
+        .collect()
+}
+
+#[op2]
+#[serde]
+pub(super) fn op_tls_parse_certificate(
+    #[buffer] der: &[u8],
+) -> Result<CertificateInfo, JsErrorBox> {
+    certificate::parse_certificate(der)
+}
+
+// Adapted from Deno `ext/node/ops/tls.rs::op_tls_canonicalize_ipv4_address`.
+#[op2]
+#[string]
+pub(super) fn op_tls_canonicalize_ipv4_address(#[string] hostname: &str) -> Option<String> {
+    hostname
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|address| address.to_string())
+}
+
+#[op2]
+#[serde]
+pub(super) fn op_tls_ca_certificates(_state: &OpState, #[string] kind: &str) -> Vec<String> {
+    super::config::native_certificates_pem(kind)
 }
 
 #[op2(async(lazy), fast)]
@@ -360,7 +593,8 @@ pub(super) async fn op_tls_listen(
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(io_error)?;
-    let address = listener.local_addr().map_err(io_error)?;
+    let listener = ListenerKind::Tcp(listener);
+    let local = listener.local_address().map_err(io_error)?;
     let id = state.next_listener_id();
     state.listeners.borrow_mut().insert(
         id,
@@ -368,9 +602,56 @@ pub(super) async fn op_tls_listen(
             listener,
             config: RefCell::new(config),
             cancel: CancelFlag::new(),
+            path: None,
         }),
     );
-    Ok(format!("{id}\0{address}"))
+    Ok(format!("{id}\0{local}"))
+}
+
+#[cfg(unix)]
+#[op2(fast)]
+#[string]
+pub(super) fn op_tls_listen_unix(
+    state: &OpState,
+    #[string] path: &str,
+    #[string] cert_pem: &str,
+    #[string] key_pem: &str,
+    #[string] ca_pem: &str,
+    request_cert: bool,
+    #[string] alpn: &str,
+) -> Result<String, JsErrorBox> {
+    let state = state.borrow::<Rc<TlsState>>();
+    let config = server_config(cert_pem, key_pem, ca_pem, request_cert, alpn)?;
+    let listener = tokio::net::UnixListener::bind(path).map_err(io_error)?;
+    let id = state.next_listener_id();
+    state.listeners.borrow_mut().insert(
+        id,
+        Rc::new(TlsListen {
+            listener: ListenerKind::Unix(listener),
+            config: RefCell::new(config),
+            cancel: CancelFlag::new(),
+            path: Some(path.to_owned()),
+        }),
+    );
+    Ok(format!("{id}\0{path}"))
+}
+
+#[cfg(not(unix))]
+#[op2(fast)]
+#[string]
+pub(super) fn op_tls_listen_unix(
+    _state: &OpState,
+    #[string] _path: &str,
+    #[string] _cert_pem: &str,
+    #[string] _key_pem: &str,
+    #[string] _ca_pem: &str,
+    _request_cert: bool,
+    #[string] _alpn: &str,
+) -> Result<String, JsErrorBox> {
+    Err(JsErrorBox::coded(
+        "ERR_NOT_IMPLEMENTED",
+        "TLS over a Unix domain socket is only supported on Unix platforms",
+    ))
 }
 
 #[op2(async(lazy), fast)]
@@ -395,12 +676,11 @@ pub(super) async fn op_tls_accept(
         () = &mut notified => return Err(tls_error("ECANCELED", "listener closed")),
         result = listener.listener.accept() => result,
     };
-    let (tcp, _peer) = accepted.map_err(io_error)?;
-    let _ = tcp.set_nodelay(true);
+    let stream = accepted.map_err(io_error)?;
 
     let config = Arc::clone(&listener.config.borrow());
     let acceptor = TlsAcceptor::from(config);
-    let tls = acceptor.accept(tcp).await.map_err(handshake_error)?;
+    let tls = acceptor.accept(stream).await.map_err(handshake_error)?;
 
     let negotiated = tls
         .get_ref()
@@ -439,5 +719,6 @@ pub(super) fn op_tls_listener_close(state: &OpState, listener_id: u32) {
     let Some(listener) = state.listeners.borrow_mut().remove(&listener_id) else {
         return;
     };
+    listener.cleanup();
     listener.cancel.cancel();
 }

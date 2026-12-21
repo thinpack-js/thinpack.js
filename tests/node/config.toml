@@ -1364,6 +1364,18 @@ timeout_ms = 5000
 module = "http2"
 timeout_ms = 5000
 
+[tests."parallel/test-thinpack-http2-unix.js"]
+module = "http2"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-tls-certificates.js"]
+module = "tls"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-tls-unix-duplex.js"]
+module = "tls"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-http-empty-response.js"]
 module = "http"
 timeout_ms = 5000

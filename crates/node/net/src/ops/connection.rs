@@ -1,8 +1,12 @@
 use std::cell::RefCell;
 use std::future::Future;
+use std::io::{self, IoSlice};
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll};
 
 use thinpack_ops::{JsErrorBox, OpState, op2};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -285,6 +289,78 @@ fn shutdown(state: &NetState, id: u32, how: i32) -> Result<(), JsErrorBox> {
     connection.stream.shutdown(how).map_err(io_error)
 }
 
+/// A native socket taken from the `net` table for TLS or HTTP/2 to drive.
+#[derive(Debug)]
+pub enum TakenStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl AsyncRead for TakenStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for TakenStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(stream) => stream.is_write_vectored(),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.is_write_vectored(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum TakeStreamError {
     NotFound,
@@ -292,15 +368,15 @@ pub enum TakeStreamError {
     NotTcp,
 }
 
-/// Takes the TCP stream out of the connection table, so TLS or HTTP/2 can take over
+/// Takes a native socket out of the connection table, so TLS or HTTP/2 can take over
 /// the socket directly without re-registering it on the Tokio reactor.
 ///
 /// # Errors
 ///
 /// Returns [`TakeStreamError::NotFound`] for an unknown id, [`TakeStreamError::Busy`]
 /// while another op still holds the connection, and [`TakeStreamError::NotTcp`] for a
-/// Unix socket or pipe.
-pub fn take_stream(state: &OpState, id: u32) -> Result<TcpStream, TakeStreamError> {
+/// platform transport that is not a TCP or Unix socket (a named pipe or descriptor).
+pub fn take_transport(state: &OpState, id: u32) -> Result<TakenStream, TakeStreamError> {
     let state = state.borrow::<Rc<NetState>>();
     let entry = state
         .connections
@@ -322,7 +398,9 @@ pub fn take_stream(state: &OpState, id: u32) -> Result<TcpStream, TakeStreamErro
         remote,
     } = connection;
     match stream {
-        Transport::Tcp(tcp) => Ok(tcp),
+        Transport::Tcp(tcp) => Ok(TakenStream::Tcp(tcp)),
+        #[cfg(unix)]
+        Transport::Stream(unix) => Ok(TakenStream::Unix(unix)),
         // NotTcp is a caller error, not a socket death: put the connection back
         // like the Busy branch so the handle stays owned and usable instead of
         // silently closing the fd under the JS socket that still references it.

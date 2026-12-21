@@ -5,8 +5,9 @@ use std::rc::Rc;
 use rustls::pki_types::ServerName;
 use thinpack_ops::{JsErrorBox, OpState, op2};
 
-use super::config::client_config;
-use super::{TlsState, handshake_error, io_error, rustls_failure, tls_error};
+use super::certificate::{self, CertificateInfo};
+use super::config::{client_config, server_config};
+use super::{TlsState, handshake_error, io_error, negotiated_info, rustls_failure, tls_error};
 
 /// How the peer's TLS read side ended. A `close_notify` is a clean half-close;
 /// a transport EOF without one is reported separately instead of being
@@ -18,12 +19,72 @@ enum PeerClose {
     Unclean,
 }
 
-/// A client TLS session whose ciphertext is moved by JavaScript over any byte
+enum StreamTls {
+    Client(Box<rustls::ClientConnection>),
+    Server(Box<rustls::ServerConnection>),
+}
+
+impl StreamTls {
+    fn read_tls(&mut self, input: &mut &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Client(connection) => connection.read_tls(input),
+            Self::Server(connection) => connection.read_tls(input),
+        }
+    }
+
+    fn process_new_packets(&mut self) -> Result<rustls::IoState, rustls::Error> {
+        match self {
+            Self::Client(connection) => connection.process_new_packets(),
+            Self::Server(connection) => connection.process_new_packets(),
+        }
+    }
+
+    fn reader(&mut self) -> rustls::Reader<'_> {
+        match self {
+            Self::Client(connection) => connection.reader(),
+            Self::Server(connection) => connection.reader(),
+        }
+    }
+
+    fn writer(&mut self) -> rustls::Writer<'_> {
+        match self {
+            Self::Client(connection) => connection.writer(),
+            Self::Server(connection) => connection.writer(),
+        }
+    }
+
+    fn write_tls(&mut self, output: &mut Vec<u8>) -> io::Result<usize> {
+        match self {
+            Self::Client(connection) => connection.write_tls(output),
+            Self::Server(connection) => connection.write_tls(output),
+        }
+    }
+
+    fn send_close_notify(&mut self) {
+        match self {
+            Self::Client(connection) => connection.send_close_notify(),
+            Self::Server(connection) => connection.send_close_notify(),
+        }
+    }
+
+    fn common(&self) -> &rustls::CommonState {
+        match self {
+            Self::Client(connection) => connection,
+            Self::Server(connection) => connection,
+        }
+    }
+
+    const fn is_server(&self) -> bool {
+        matches!(self, Self::Server(_))
+    }
+}
+
+/// A TLS session whose ciphertext is moved by JavaScript over any byte
 /// `Duplex`. Rust owns the protocol state; JS owns the transport and its write
 /// completions, so a TLS write callback fires only after the encrypted bytes
 /// have been accepted by the underlying stream.
 pub(super) struct StreamConnection {
-    connection: rustls::ClientConnection,
+    tls: StreamTls,
     plaintext: VecDeque<u8>,
     authorized: bool,
     peer_close: PeerClose,
@@ -40,7 +101,7 @@ pub(super) struct StreamConnection {
 fn stream_plaintext(stream: &mut StreamConnection) -> Result<(), JsErrorBox> {
     let mut buffer = [0u8; 16384];
     loop {
-        match stream.connection.reader().read(&mut buffer) {
+        match stream.tls.reader().read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => stream.plaintext.extend(&buffer[..read]),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -57,6 +118,10 @@ fn stream_plaintext(stream: &mut StreamConnection) -> Result<(), JsErrorBox> {
 }
 
 #[op2(fast)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the op ABI passes tls.connect's option bag positionally"
+)]
 pub(super) fn op_tls_stream_client(
     state: &OpState,
     #[string] servername: &str,
@@ -65,18 +130,52 @@ pub(super) fn op_tls_stream_client(
     #[string] key_pem: &str,
     #[string] alpn: &str,
     reject_unauthorized: bool,
+    verify_hostname: bool,
 ) -> Result<u32, JsErrorBox> {
     let state = state.borrow::<Rc<TlsState>>();
-    let config = client_config(ca_pem, cert_pem, key_pem, alpn, reject_unauthorized)?;
+    let config = client_config(
+        ca_pem,
+        cert_pem,
+        key_pem,
+        alpn,
+        reject_unauthorized,
+        verify_hostname,
+    )?;
     let name = ServerName::try_from(servername)
         .map_err(|error| tls_error("ERR_TLS_INVALID_SERVERNAME", error))?
         .to_owned();
     let connection = rustls::ClientConnection::new(config, name)
         .map_err(|error| tls_error("ERR_TLS_CONFIG", error))?;
     let stream = StreamConnection {
-        connection,
+        tls: StreamTls::Client(Box::new(connection)),
         plaintext: VecDeque::new(),
         authorized: reject_unauthorized,
+        peer_close: PeerClose::Open,
+        eof: false,
+        local_closed: false,
+    };
+    let id = state.next_stream_id();
+    state.streams.borrow_mut().insert(id, stream);
+    Ok(id)
+}
+
+#[op2(fast)]
+pub(super) fn op_tls_stream_server(
+    state: &OpState,
+    #[string] cert_pem: &str,
+    #[string] key_pem: &str,
+    #[string] ca_pem: &str,
+    request_cert: bool,
+    #[string] alpn: &str,
+) -> Result<u32, JsErrorBox> {
+    let state = state.borrow::<Rc<TlsState>>();
+    let config = server_config(cert_pem, key_pem, ca_pem, request_cert, alpn)?;
+    let connection = rustls::ServerConnection::new(config)
+        .map_err(|error| tls_error("ERR_TLS_CONFIG", error))?;
+    let stream = StreamConnection {
+        tls: StreamTls::Server(Box::new(connection)),
+        plaintext: VecDeque::new(),
+        authorized: true,
         peer_close: PeerClose::Open,
         eof: false,
         local_closed: false,
@@ -99,14 +198,11 @@ pub(super) fn op_tls_stream_feed(
         .ok_or_else(|| tls_error("EBADF", "connection closed"))?;
     let mut input = data;
     while !input.is_empty() {
-        let read = stream.connection.read_tls(&mut input).map_err(io_error)?;
+        let read = stream.tls.read_tls(&mut input).map_err(io_error)?;
         if read == 0 {
             return Err(tls_error("EIO", "TLS input was not consumed"));
         }
-        let io_state = stream
-            .connection
-            .process_new_packets()
-            .map_err(rustls_failure)?;
+        let io_state = stream.tls.process_new_packets().map_err(rustls_failure)?;
         if io_state.peer_has_closed() {
             stream.peer_close = PeerClose::Clean;
         }
@@ -127,11 +223,8 @@ pub(super) fn op_tls_stream_eof(state: &OpState, id: u32) -> Result<(), JsErrorB
     }
     stream.eof = true;
     let mut empty: &[u8] = &[];
-    stream.connection.read_tls(&mut empty).map_err(io_error)?;
-    let io_state = stream
-        .connection
-        .process_new_packets()
-        .map_err(rustls_failure)?;
+    stream.tls.read_tls(&mut empty).map_err(io_error)?;
+    let io_state = stream.tls.process_new_packets().map_err(rustls_failure)?;
     if io_state.peer_has_closed() {
         stream.peer_close = PeerClose::Clean;
     }
@@ -151,11 +244,7 @@ pub(super) fn op_tls_stream_write(
         .ok_or_else(|| tls_error("EBADF", "connection closed"))?;
     let mut input = data;
     while !input.is_empty() {
-        let written = stream
-            .connection
-            .writer()
-            .write(input)
-            .map_err(handshake_error)?;
+        let written = stream.tls.writer().write(input).map_err(handshake_error)?;
         if written == 0 {
             return Err(tls_error("ERR_TLS_WRITE", "the TLS send buffer is full"));
         }
@@ -195,7 +284,7 @@ pub(super) fn op_tls_stream_output(state: &OpState, id: u32) -> Result<Vec<u8>, 
         .get_mut(&id)
         .ok_or_else(|| tls_error("EBADF", "connection closed"))?;
     let mut output = Vec::new();
-    let count = stream.connection.write_tls(&mut output).map_err(io_error)?;
+    let count = stream.tls.write_tls(&mut output).map_err(io_error)?;
     output.truncate(count);
     Ok(output)
 }
@@ -208,7 +297,7 @@ pub(super) fn op_tls_stream_shutdown(state: &OpState, id: u32) -> Result<(), JsE
         .get_mut(&id)
         .ok_or_else(|| tls_error("EBADF", "connection closed"))?;
     if !stream.local_closed {
-        stream.connection.send_close_notify();
+        stream.tls.send_close_notify();
         stream.local_closed = true;
     }
     Ok(())
@@ -219,29 +308,57 @@ pub(super) fn op_tls_stream_shutdown(state: &OpState, id: u32) -> Result<(), JsE
 pub(super) fn op_tls_stream_info(state: &OpState, id: u32) -> String {
     let state = state.borrow::<Rc<TlsState>>();
     state.streams.borrow().get(&id).map_or_else(
-        || "\0\0\0".to_owned(),
+        || "\0\0\0\0\0".to_owned(),
         |stream| {
-            let alpn = stream
-                .connection
-                .alpn_protocol()
-                .map_or_else(String::new, |protocol| {
-                    String::from_utf8_lossy(protocol).into_owned()
-                });
-            let handshaking = stream.connection.is_handshaking();
+            let common = stream.tls.common();
+            let alpn = common.alpn_protocol().map_or_else(String::new, |protocol| {
+                String::from_utf8_lossy(protocol).into_owned()
+            });
+            let handshaking = common.is_handshaking();
+            let authorized = if stream.tls.is_server() {
+                common.peer_certificates().is_some()
+            } else {
+                stream.authorized
+            };
+            let reused = matches!(
+                common.handshake_kind(),
+                Some(rustls::HandshakeKind::Resumed)
+            );
+            let negotiated = negotiated_info(common);
             format!(
-                "{alpn}\0{}\0{}\0{}",
-                if !handshaking && stream.authorized {
-                    "1"
-                } else {
-                    "0"
-                },
+                "{alpn}\0{}\0{}\0{}\0{}\0{}",
+                if !handshaking && authorized { "1" } else { "0" },
                 if handshaking { "1" } else { "0" },
                 if stream.peer_close == PeerClose::Clean {
                     "1"
                 } else {
                     "0"
                 },
+                if reused { "1" } else { "0" },
+                negotiated,
             )
+        },
+    )
+}
+
+#[op2]
+#[serde]
+pub(super) fn op_tls_stream_peer_certificates(
+    state: &OpState,
+    id: u32,
+) -> Result<Vec<CertificateInfo>, JsErrorBox> {
+    let state = state.borrow::<Rc<TlsState>>();
+    let streams = state.streams.borrow();
+    let stream = streams
+        .get(&id)
+        .ok_or_else(|| tls_error("EBADF", "connection closed"))?;
+    stream.tls.common().peer_certificates().map_or_else(
+        || Ok(Vec::new()),
+        |certificates| {
+            certificates
+                .iter()
+                .map(|certificate| certificate::parse_certificate(certificate.as_ref()))
+                .collect()
         },
     )
 }

@@ -1,3 +1,4 @@
+mod certificate;
 mod config;
 mod socket;
 mod stream;
@@ -11,9 +12,9 @@ use std::task::{Context, Poll};
 
 use rustc_hash::FxHashMap;
 use thinpack_core::uv::io_error_to_uv;
+use thinpack_node_net::TakenStream;
 use thinpack_ops::{JsErrorBox, OpDecl, OpState};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, oneshot};
 use tokio_rustls::TlsAcceptor;
 
@@ -22,6 +23,7 @@ use stream::StreamConnection;
 
 pub(crate) const OPS: &[OpDecl] = &[
     socket::op_tls_connect(),
+    socket::op_tls_connect_unix(),
     socket::op_tls_connect_over(),
     socket::op_tls_cancel_connect(),
     socket::op_tls_cancel_read(),
@@ -30,11 +32,15 @@ pub(crate) const OPS: &[OpDecl] = &[
     socket::op_tls_shutdown(),
     socket::op_tls_close(),
     socket::op_tls_info(),
+    socket::op_tls_parse_certificate(),
+    socket::op_tls_canonicalize_ipv4_address(),
     socket::op_tls_listen(),
+    socket::op_tls_listen_unix(),
     socket::op_tls_accept(),
     socket::op_tls_set_secure_context(),
     socket::op_tls_listener_close(),
     stream::op_tls_stream_client(),
+    stream::op_tls_stream_server(),
     stream::op_tls_stream_feed(),
     stream::op_tls_stream_eof(),
     stream::op_tls_stream_write(),
@@ -42,17 +48,23 @@ pub(crate) const OPS: &[OpDecl] = &[
     stream::op_tls_stream_output(),
     stream::op_tls_stream_shutdown(),
     stream::op_tls_stream_info(),
+    stream::op_tls_stream_peer_certificates(),
     stream::op_tls_stream_close(),
+    socket::op_tls_peer_certificates(),
+    socket::op_tls_ca_certificates(),
 ];
 
-/// Concrete TLS stream over a Tokio TCP socket (client or server).
+/// Concrete TLS stream over a taken native socket (client or server).
 #[derive(Debug)]
-pub enum TlsStream {
-    Client(tokio_rustls::client::TlsStream<TcpStream>),
-    Server(tokio_rustls::server::TlsStream<TcpStream>),
+pub enum TlsStream<S = TakenStream> {
+    Client(tokio_rustls::client::TlsStream<S>),
+    Server(tokio_rustls::server::TlsStream<S>),
 }
 
-impl AsyncRead for TlsStream {
+impl<S> AsyncRead for TlsStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -65,7 +77,10 @@ impl AsyncRead for TlsStream {
     }
 }
 
-impl AsyncWrite for TlsStream {
+impl<S> AsyncWrite for TlsStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -144,6 +159,65 @@ impl CancelFlag {
     fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }
+}
+
+/// Map a rustls cipher suite to the OpenSSL and IANA names Node reports.
+///
+/// Adapted from Deno `ext/node/ops/tls_wrap.rs::cipher_suite_to_names` and
+/// `TLSWrap::get_protocol`.
+const fn cipher_suite_to_names(suite: rustls::CipherSuite) -> (&'static str, &'static str) {
+    use rustls::CipherSuite as CS;
+    match suite {
+        CS::TLS13_AES_128_GCM_SHA256 => ("TLS_AES_128_GCM_SHA256", "TLS_AES_128_GCM_SHA256"),
+        CS::TLS13_AES_256_GCM_SHA384 => ("TLS_AES_256_GCM_SHA384", "TLS_AES_256_GCM_SHA384"),
+        CS::TLS13_CHACHA20_POLY1305_SHA256 => (
+            "TLS_CHACHA20_POLY1305_SHA256",
+            "TLS_CHACHA20_POLY1305_SHA256",
+        ),
+        CS::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => (
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        ),
+        CS::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => (
+            "ECDHE-RSA-AES256-GCM-SHA384",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        ),
+        CS::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => (
+            "ECDHE-RSA-CHACHA20-POLY1305",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        ),
+        CS::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => (
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        ),
+        CS::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => (
+            "ECDHE-ECDSA-AES256-GCM-SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        ),
+        CS::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => (
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        ),
+        _ => ("unknown", "unknown"),
+    }
+}
+
+pub(super) fn protocol_name(common: &rustls::CommonState) -> &'static str {
+    match common.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        _ => "unknown",
+    }
+}
+
+/// Negotiated protocol/cipher fields appended to the info ops:
+/// `protocol\0name\0standardName\0version`.
+pub(super) fn negotiated_info(common: &rustls::CommonState) -> String {
+    let protocol = protocol_name(common);
+    let (name, standard_name) = common
+        .negotiated_cipher_suite()
+        .map_or(("", ""), |suite| cipher_suite_to_names(suite.suite()));
+    format!("{protocol}\0{name}\0{standard_name}\0{protocol}")
 }
 
 pub(crate) struct TlsState {
@@ -261,7 +335,7 @@ pub enum TakeError {
 ///
 /// Returns [`TakeError::NotFound`] for an unknown id and [`TakeError::Busy`] while
 /// another op still holds the connection.
-pub fn take_connection(state: &OpState, id: u32) -> Result<TlsStream, TakeError> {
+pub fn take_connection(state: &OpState, id: u32) -> Result<TlsStream<TakenStream>, TakeError> {
     let state = state.borrow::<Rc<TlsState>>();
     let entry = state
         .connections
@@ -312,15 +386,21 @@ impl ServerAcceptor {
         })
     }
 
-    /// Runs the server handshake on an accepted TCP stream.
+    /// Runs the server handshake on an accepted native stream.
     ///
     /// # Errors
     ///
     /// Returns the TLS error or IO error that ended the handshake, mapped to the same
     /// `code\0detail` shape the handshake ops report.
-    pub async fn accept(&self, tcp: TcpStream) -> Result<TlsStream, JsErrorBox> {
-        let _ = tcp.set_nodelay(true);
-        let tls = self.acceptor.accept(tcp).await.map_err(handshake_error)?;
+    pub async fn accept<S>(&self, stream: S) -> Result<TlsStream<S>, JsErrorBox>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let tls = self
+            .acceptor
+            .accept(stream)
+            .await
+            .map_err(handshake_error)?;
         Ok(TlsStream::Server(tls))
     }
 }

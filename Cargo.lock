@@ -4096,9 +4096,13 @@ dependencies = [
 name = "thinpack-node-tls"
 version = "0.8.0"
 dependencies = [
+ "base64ct",
+ "der",
  "rustc-hash",
  "rustls",
  "rustls-native-certs",
+ "sha1",
+ "sha2",
  "thinpack-core",
  "thinpack-engine",
  "thinpack-js",
@@ -4106,6 +4110,7 @@ dependencies = [
  "thinpack-ops",
  "tokio",
  "tokio-rustls",
+ "x509-cert",
 ]
 
 [[package]]

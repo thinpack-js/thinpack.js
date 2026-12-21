@@ -397,15 +397,41 @@ const runThinpackLifetime = async (files) => {
   await earlyClosedOnce;
   assert.equal(earlyCloseErrors, 0);
 
-  phase('lifetime: rejected server');
-  const rejectedServer = new tls.TLSSocket(new PassThrough(), { isServer: true });
-  const rejectedServerError = once(rejectedServer, 'error');
-  rejectedServer._start();
-  assert.equal((await rejectedServerError)[0].code, 'ERR_NOT_IMPLEMENTED');
-  const rejectedConnect = new tls.TLSSocket(new PassThrough());
-  const rejectedConnectError = once(rejectedConnect, 'error');
-  rejectedConnect.connect({ isServer: true, ca: files.ca, servername: 'localhost' });
-  assert.equal((await rejectedConnectError)[0].code, 'ERR_NOT_IMPLEMENTED');
+  phase('lifetime: duplex server');
+  const [serverTransport, clientTransport] = duplexPair();
+  const duplexServer = new tls.TLSSocket(serverTransport, {
+    isServer: true,
+    secureContext: tls.createSecureContext({
+      key: files.key,
+      cert: files.cert,
+    }),
+  });
+  const duplexServerErrors = [];
+  duplexServer.on('error', (error) => duplexServerErrors.push(error));
+  const duplexServerSecure = once(duplexServer, 'secure');
+  duplexServer.on('data', (chunk) => duplexServer.write(chunk));
+  duplexServer.on('end', () => duplexServer.end());
+  const duplexClient = tls.connect({
+    socket: clientTransport,
+    ca: files.ca,
+    servername: 'localhost',
+  });
+  duplexClient.on('error', () => {});
+  duplexServer._start();
+  await once(duplexClient, 'secureConnect');
+  await duplexServerSecure;
+  assert.equal(duplexClient.authorized, true);
+  assert.equal(duplexClient.getPeerCertificate().subject.CN, '127.0.0.1');
+  assert.ok(Buffer.isBuffer(duplexClient.getSession()));
+  assert.ok(Buffer.isBuffer(duplexServer.getSession()));
+  const duplexEcho = once(duplexClient, 'data');
+  duplexClient.write('duplex-echo');
+  assert.equal(String((await duplexEcho)[0]), 'duplex-echo');
+  const duplexClosed = once(duplexClient, 'close');
+  duplexClient.end();
+  await duplexClosed;
+  duplexServer.destroy();
+  assert.deepEqual(duplexServerErrors, []);
 };
 
 const main = async (root = process.argv[2] ?? '/app') => {

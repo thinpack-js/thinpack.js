@@ -15,6 +15,11 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "sync"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-native-certs = "0.8"
+base64ct.workspace = true
+der = { version = "0.8", features = ["alloc", "derive", "oid"] }
+sha1 = "0.11"
+sha2 = "0.11"
+x509-cert = "0.3"
 thinpack-node-net.workspace = true
 
 [lints]
