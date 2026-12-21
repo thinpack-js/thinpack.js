@@ -2,6 +2,7 @@
 """Cross-pack one smoke executable per release target from a Linux host archive."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -104,25 +105,35 @@ def binary_identity(path):
     return identity
 
 
+def pack_target(host_cli, assets, out, scratch, target):
+    root = extract(assets[target], scratch / target)
+    kit = root / "link-kit"
+    suffix = ".exe" if target.endswith("-windows-gnullvm") else ""
+    output = out / f"hello-{target}{suffix}"
+    cache = scratch / "cache" / target
+    env = {**os.environ, "THINPACK_CACHE": str(cache)}
+    sp.run(
+        [str(host_cli), "pack", str(ENTRY), "--target", target,
+         "--link-kit", str(kit), "-o", str(output)],
+        cwd=ROOT, env=env, check=True,
+    )
+    identity = binary_identity(output)
+    if identity != IDENTITIES[target]:
+        raise ValueError(f"{output}: identified as {identity}, expected {IDENTITIES[target]}")
+    output.chmod(0o755)
+    shutil.rmtree(root.parent)
+    print(f"PASS cross-pack {target}: {output.stat().st_size} B", flush=True)
+
+
 def pack(host_cli, assets, out, scratch):
-    for target in TARGETS:
-        root = extract(assets[target], scratch / target)
-        kit = root / "link-kit"
-        suffix = ".exe" if target.endswith("-windows-gnullvm") else ""
-        output = out / f"hello-{target}{suffix}"
-        cache = scratch / "cache" / target
-        env = {**os.environ, "THINPACK_CACHE": str(cache)}
-        sp.run(
-            [str(host_cli), "pack", str(ENTRY), "--target", target,
-             "--link-kit", str(kit), "-o", str(output)],
-            cwd=ROOT, env=env, check=True,
-        )
-        identity = binary_identity(output)
-        if identity != IDENTITIES[target]:
-            raise ValueError(f"{output}: identified as {identity}, expected {IDENTITIES[target]}")
-        output.chmod(0o755)
-        shutil.rmtree(root.parent)
-        print(f"PASS cross-pack {target}: {output.stat().st_size} B", flush=True)
+    workers = min(len(TARGETS), os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(pack_target, host_cli, assets, out, scratch, target)
+            for target in TARGETS
+        ]
+        for future in futures:
+            future.result()
 
 
 def main():

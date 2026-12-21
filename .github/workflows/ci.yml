@@ -92,20 +92,6 @@ jobs:
 
       - run: cargo test --workspace -- --test-threads 8
 
-  windows-tools:
-    name: Host tools (windows-latest)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-rust
-
-      # The runtime itself is covered by the windows-smoke and windows-tests
-      # jobs below; this job keeps a fast, engine-free check of the host
-      # tooling: analysis, resolution, the payload format and the CLI.
-      - run: cargo test -p thinpack-analyze -p thinpack-resolve -p thinpack-pack
-      - run: cargo build -p thinpack-cli --release
-
   windows-smoke:
     name: Runtime smokes (windows-latest)
     # Building the Windows GNU PE release kit needs its own host toolchain and a
@@ -155,8 +141,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
 
-      - name: Full runtime (all builtins)
-        run: cargo build -p thinpack-rt
-
+      # `cargo test` builds the `thinpack-rt` binary through CARGO_BIN_EXE for the
+      # node suite, so no separate runtime build is needed. Twice the runner core
+      # count keeps child-process tests moving like the Linux job.
       - name: Workspace tests
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --workspace --no-fail-fast -- --test-threads 8

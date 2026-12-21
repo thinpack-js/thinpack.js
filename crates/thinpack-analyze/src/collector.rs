@@ -9,8 +9,8 @@ use std::sync::LazyLock;
 use aho_corasick::AhoCorasick;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentOperator, BindingIdentifier, BindingPattern,
-    CallExpression, ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
+    Argument, AssignmentExpression, AssignmentOperator, BindingPattern, CallExpression,
+    ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
     FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
     ImportMeta, LogicalExpression, NewExpression, ObjectExpression, ObjectProperty,
     ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
@@ -392,8 +392,17 @@ impl<'a> VisitJs<'a> for NodeRequirements {
         self.full_nodes |= matches!(identifier.name.as_str(), "require" | "module");
     }
 
-    fn visit_binding_identifier(&mut self, identifier: &BindingIdentifier<'a>) {
-        self.full_nodes |= identifier.name == "require";
+    fn visit_formal_parameters(&mut self, parameters: &FormalParameters<'a>) {
+        if parameters.items.iter().any(|parameter| {
+            matches!(
+                &parameter.pattern,
+                BindingPattern::BindingIdentifier(binding) if binding.name == "require"
+            )
+        }) {
+            self.full_nodes = true;
+            return;
+        }
+        walk_js::walk_formal_parameters(self, parameters);
     }
 
     fn visit_import_expression(&mut self, expression: &ImportExpression<'a>) {
