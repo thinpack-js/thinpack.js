@@ -131,6 +131,112 @@ fn only_rooted_asset_paths_are_inferred_and_packed() {
 }
 
 #[test]
+fn unrelated_call_arguments_do_not_warn_as_cwd_relative_assets() {
+    for (path, source) in [
+        (
+            "/app/warn.cjs",
+            "console.log(__dirname);\n\
+             const rsZWJ = 'x';\n\
+             const re = RegExp('[' + rsZWJ + ']');\n\
+             console.log(re.source);\n\
+             console.log(Promise.resolve());\n\
+             console.log(['fill', 'padding'].join(' '));\n",
+        ),
+        (
+            "/app/warn.mjs",
+            "console.log(import.meta.url);\n\
+             const rsZWJ = 'x';\n\
+             const re = RegExp('[' + rsZWJ + ']');\n\
+             console.log(re.source);\n\
+             console.log(Promise.resolve());\n",
+        ),
+    ] {
+        let fs = MemoryFs::new(&[(path, source)]);
+        let analysis = analyze(Path::new(path), &fs).unwrap();
+        assert!(
+            analysis.warnings.is_empty(),
+            "{path}: {:?}",
+            analysis.warnings
+        );
+    }
+}
+
+#[test]
+fn helper_arguments_that_are_not_rooted_do_not_warn() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const path = require('node:path');\n\
+             const helper = require('./helper.cjs');\n\
+             console.log(__dirname);\n\
+             helper(path.resolve('data.txt'));\n\
+             helper(['fill', 'padding'].join(' '));\n",
+        ),
+        ("/app/helper.cjs", "module.exports = () => 1;\n"),
+        ("/app/data.txt", "data\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+}
+
+#[test]
+fn environment_fallback_paths_rooted_at_dirname_record_assets() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/pkg/precompiled/app.js",
+            r#"
+const n = r(9896), o = r(6928);
+const cert = process.env.SIGN_CERT || o.join(__dirname, "..", "server.crt");
+const key = process.env.SIGN_KEY || o.join(__dirname, "..", "server.key");
+const credentials = { key: n.readFileSync(key), cert: n.readFileSync(cert) };
+"#,
+        ),
+        ("/app/node_modules/pkg/server.crt", "cert\n"),
+        ("/app/node_modules/pkg/server.key", "key\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/node_modules/pkg/precompiled/app.js"), &fs).unwrap();
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+    for path in [
+        "/app/node_modules/pkg/server.crt",
+        "/app/node_modules/pkg/server.key",
+    ] {
+        assert!(
+            analysis.data_files.contains(Path::new(path)),
+            "missing {path}: {:?}",
+            analysis.data_files
+        );
+    }
+}
+
+#[test]
+fn genuine_cwd_relative_asset_reads_still_warn_beside_unrelated_arguments() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\n\
+             console.log(__dirname);\n\
+             const rsZWJ = 'x';\n\
+             RegExp('[' + rsZWJ + ']');\n\
+             Promise.resolve();\n\
+             fs.readFileSync('data.txt');\n",
+        ),
+        ("/app/data.txt", "data\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let [warning] = analysis.warnings.as_slice() else {
+        panic!("expected one warning, got {:?}", analysis.warnings);
+    };
+    assert!(
+        warning.message.contains("process working directory (cwd)"),
+        "{}",
+        warning.message
+    );
+    assert!(warning.message.contains("data.txt"), "{}", warning.message);
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+}
+
+#[test]
 fn cwd_relative_path_helpers_are_not_anchored_at_the_helper_module() {
     let fs = MemoryFs::new(&[
         (

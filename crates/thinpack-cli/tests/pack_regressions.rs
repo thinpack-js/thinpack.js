@@ -1826,6 +1826,103 @@ mod unix {
     }
 
     #[test]
+    fn unrelated_call_arguments_do_not_emit_static_asset_warnings() {
+        let directory = TempDir::new("unrelated-call-arguments");
+        let root = directory.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{ "name": "unrelated-call-arguments", "type": "commonjs" }"#,
+        )
+        .expect("write project manifest");
+        let entry = root.join("warn.js");
+        fs::write(
+            &entry,
+            "console.log(__dirname);\n\
+             const rsZWJ = 'x';\n\
+             const re = RegExp('[' + rsZWJ + ']');\n\
+             console.log(re.source);\n\
+             console.log(Promise.resolve());\n\
+             console.log(['fill', 'padding'].join(' '));\n",
+        )
+        .expect("write entry with unrelated calls");
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = root.join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!stderr.contains("static asset path"), "{stderr}");
+        assert!(
+            !stderr.contains("process working directory (cwd)"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn environment_fallback_assets_in_a_dependency_entry_are_packed() {
+        let directory = TempDir::new("dependency-env-fallback-assets");
+        let root = directory.path();
+        fs::write(root.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let package = root.join("node_modules/@unblockneteasemusic/server");
+        let entry = package.join("precompiled/app.js");
+        fs::create_dir_all(entry.parent().unwrap()).expect("create entry directory");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "@unblockneteasemusic/server", "version": "0.30.0", "main": "precompiled/app.js" }"#,
+        )
+        .expect("write dependency manifest");
+        fs::write(
+            &entry,
+            r#"const n = r(9896), o = r(6928);
+const cert = process.env.SIGN_CERT || o.join(__dirname, "..", "server.crt");
+const key = process.env.SIGN_KEY || o.join(__dirname, "..", "server.key");
+const credentials = { key: n.readFileSync(key), cert: n.readFileSync(cert) };
+console.log(credentials);
+"#,
+        )
+        .expect("write dependency entry");
+        fs::write(package.join("server.key"), "key\n").expect("write key");
+        fs::write(package.join("server.crt"), "cert\n").expect("write cert");
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = root.join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let files: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        for expected in [
+            "/app/node_modules/@unblockneteasemusic/server/server.key",
+            "/app/node_modules/@unblockneteasemusic/server/server.crt",
+        ] {
+            assert!(files.contains(&expected), "missing {expected}: {files:?}");
+        }
+    }
+
+    #[test]
     fn relative_module_url_assets_are_packed() {
         let directory = TempDir::new("module-url-assets");
         fs::write(

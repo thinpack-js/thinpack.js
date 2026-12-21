@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, BinaryExpression, BinaryOperator, CallExpression, Expression, NewExpression,
+    Argument, BinaryExpression, BinaryOperator, CallExpression, Expression, LogicalOperator,
+    NewExpression,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{Semantic, SymbolId};
@@ -446,6 +447,15 @@ impl<'a, 's> PathEval<'a, 's> {
                 let left = self.path_value(&binary.left, false)?;
                 let right = self.path_value(&binary.right, false)?;
                 Some(concatenate(left, right))
+            }
+            Expression::LogicalExpression(logical)
+                if matches!(
+                    logical.operator,
+                    LogicalOperator::Or | LogicalOperator::Coalesce
+                ) =>
+            {
+                self.path_value(&logical.left, false)
+                    .or_else(|| self.path_value(&logical.right, false))
             }
             Expression::StaticMemberExpression(member_expression) => {
                 let value = require::static_string(expression, self.semantic).or_else(|| {

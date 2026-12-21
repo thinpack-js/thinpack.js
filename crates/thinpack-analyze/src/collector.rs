@@ -1539,7 +1539,9 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// 'help') }` from pino-pretty and reads that directory through its own `fs`
     /// call, so the analyzer cannot see the asset otherwise. Only paths strictly
     /// below the module's directory (or, inside a dependency package, below that
-    /// package root) are considered.
+    /// package root) are considered, and speculative arguments that do not
+    /// evaluate to a rooted path stay quiet instead of being reported as cwd
+    /// assets.
     fn static_argument_assets(&mut self, call: &CallExpression<'_>) {
         if is_path_composition(call) {
             // Arguments of `path.join`/`path.resolve` are components of the
@@ -1605,6 +1607,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             }
             Expression::CallExpression(_)
             | Expression::BinaryExpression(_)
+            | Expression::LogicalExpression(_)
             | Expression::Identifier(_) => {}
             _ => return,
         }
@@ -1619,11 +1622,11 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.path_context(),
         ) {
             static_path::PathEvaluation::Rooted(path) => path,
-            static_path::PathEvaluation::Unrooted => {
-                self.warn_working_directory_asset(expression);
-                return;
-            }
-            static_path::PathEvaluation::Unknown => return,
+            // Argument scanning is speculative: any string concatenation or
+            // call with a path-like helper name evaluates to an unrooted path,
+            // so only a rooted result gives evidence of a shipped asset. Real
+            // asset reads report cwd-relative paths themselves.
+            static_path::PathEvaluation::Unrooted | static_path::PathEvaluation::Unknown => return,
         };
         if path == base || path == root || !path.starts_with(root) {
             return;
@@ -1683,14 +1686,20 @@ impl<'a> SpecifierCollector<'a, '_> {
         self.data_files.insert(path);
     }
 
-    /// A `URL` object is a path-like value but not evidence that another function
-    /// reads it as a file, so argument scanning follows only string path helpers.
+    /// Whether an argument has the shape of a string path helper result or a
+    /// binding to one. A `URL` object is a path-like value but not evidence that
+    /// another function reads it as a file, so argument scanning skips `new
+    /// URL(...)` bindings and leaves arbitrary call results to evaluation.
     fn is_module_path_expression(&self, expression: &Expression<'_>, depth: u8) -> bool {
         if depth > 8 {
             return false;
         }
         match expression.without_parentheses() {
             Expression::CallExpression(_) | Expression::BinaryExpression(_) => true,
+            Expression::LogicalExpression(logical) => {
+                self.is_module_path_expression(&logical.left, depth + 1)
+                    || self.is_module_path_expression(&logical.right, depth + 1)
+            }
             Expression::Identifier(identifier) => {
                 if identifier.name == "__dirname" || identifier.name == "import.meta" {
                     return true;
