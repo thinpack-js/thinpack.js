@@ -9,11 +9,11 @@ use std::sync::LazyLock;
 use aho_corasick::AhoCorasick;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, BindingPattern, CallExpression, ConditionalExpression,
-    ExportAllDeclaration, ExportFromDeclaration, Expression, FormalParameters, IdentifierReference,
-    IfStatement, ImportDeclaration, ImportExpression, ImportMeta, LogicalExpression, NewExpression,
-    ObjectProperty, ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression,
-    StringLiteral, TryStatement, VariableDeclarator,
+    Argument, AssignmentExpression, AssignmentOperator, BindingPattern, CallExpression,
+    ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
+    FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
+    ImportMeta, LogicalExpression, NewExpression, ObjectProperty, ObjectPropertyKind, Program,
+    PropertyKey, StaticMemberExpression, StringLiteral, TryStatement, VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -381,10 +381,10 @@ fn module_target<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
         return expression;
     };
     let is_path_to_file_url = matches!(
-        call.callee.without_parentheses(),
+        static_path::call_callee(&call.callee),
         Expression::Identifier(identifier) if identifier.name == "pathToFileURL"
     ) || matches!(
-        call.callee.without_parentheses(),
+        static_path::call_callee(&call.callee),
         Expression::StaticMemberExpression(member) if member.property.name == "pathToFileURL"
     );
     if is_path_to_file_url
@@ -442,10 +442,36 @@ enum ModuleLoads {
     Full,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent module edge properties"
+)]
+struct ModuleLoadTarget<'a> {
+    name: &'a str,
+    member: &'a str,
+    is_import: bool,
+    optional: bool,
+    resolve_only: bool,
+    package_local: bool,
+}
+
+impl<'a> ModuleLoadTarget<'a> {
+    const fn require(name: &'a str) -> Self {
+        Self {
+            name,
+            member: "",
+            is_import: false,
+            optional: false,
+            resolve_only: false,
+            package_local: true,
+        }
+    }
+}
+
 /// Whether the call itself only combines path components. Its arguments are
 /// inputs to a path expression, not paths handed to another function.
 fn is_path_composition(call: &CallExpression<'_>) -> bool {
-    let callee = match call.callee.without_parentheses() {
+    let callee = match static_path::call_callee(&call.callee) {
         Expression::Identifier(identifier) => identifier.name.as_str(),
         Expression::StaticMemberExpression(member) => member.property.name.as_str(),
         _ => return false,
@@ -766,49 +792,18 @@ impl<'a> SpecifierCollector<'a, '_> {
         }
     }
 
-    fn require_call(&mut self, call: &CallExpression<'_>) {
-        // (receiver or callee, member suffix, resolves as import, never throws in
-        // Node, only locates the target)
-        use require::ModuleLoadCallee;
-
-        let Some(target) = require::module_load_callee(&call.callee, self.semantic, |identifier| {
-            self.is_require_binding(identifier)
-        }) else {
+    fn require_call(&mut self, call: &CallExpression<'a>) {
+        let Some(target) = self.module_load_target(&call.callee) else {
             return;
         };
-        let (target, member, is_import, optional, resolve_only, package_local) = match target {
-            ModuleLoadCallee::Require(name) => (name, "", false, false, false, true),
-            ModuleLoadCallee::RequireResolve(name) => (name, ".resolve", false, false, true, true),
-            ModuleLoadCallee::ImportMetaResolve => {
-                ("import.meta", ".resolve", true, false, true, true)
-            }
-            ModuleLoadCallee::ModuleRequire => ("module", ".require", false, false, false, true),
-            ModuleLoadCallee::GetBuiltinModule => {
-                ("process", ".getBuiltinModule", false, true, false, false)
-            }
-            ModuleLoadCallee::CreateRequire => {
-                if !self.importer_url_is_stable() {
-                    self.warn_unanalyzed_load(
-                        &format!(
-                            "{}: `createRequire(import.meta.url)(...)` may use a changed URL because this module also uses `import.meta`",
-                            self.path.display()
-                        ),
-                        "add computed local files with `--include <path>` (relative to the project root)",
-                        true,
-                        true,
-                    );
-                    return;
-                }
-                (
-                    "createRequire(import.meta.url)",
-                    "",
-                    false,
-                    false,
-                    false,
-                    true,
-                )
-            }
-        };
+        let ModuleLoadTarget {
+            name: target,
+            member,
+            is_import,
+            optional,
+            resolve_only,
+            package_local,
+        } = target;
 
         let Some(argument) = call.arguments.first() else {
             return;
@@ -867,6 +862,75 @@ impl<'a> SpecifierCollector<'a, '_> {
                     }),
             );
         }
+    }
+
+    /// The module-load form of `callee`, its member suffix and whether it
+    /// resolves as an import, throws when missing, or only locates its target.
+    fn module_load_target(&mut self, callee: &Expression<'a>) -> Option<ModuleLoadTarget<'a>> {
+        use require::ModuleLoadCallee;
+
+        let target = require::module_load_callee(callee, self.semantic, |identifier| {
+            self.is_require_binding(identifier)
+        })?;
+        Some(match target {
+            ModuleLoadCallee::Require(name) => ModuleLoadTarget::require(name),
+            ModuleLoadCallee::RequireResolve(name) => ModuleLoadTarget {
+                member: ".resolve",
+                resolve_only: true,
+                ..ModuleLoadTarget::require(name)
+            },
+            ModuleLoadCallee::ImportMetaResolve => ModuleLoadTarget {
+                name: "import.meta",
+                member: ".resolve",
+                is_import: true,
+                resolve_only: true,
+                ..ModuleLoadTarget::require("import.meta")
+            },
+            ModuleLoadCallee::ModuleRequire => ModuleLoadTarget {
+                name: "module",
+                member: ".require",
+                ..ModuleLoadTarget::require("module")
+            },
+            ModuleLoadCallee::GetBuiltinModule => ModuleLoadTarget {
+                name: "process",
+                member: ".getBuiltinModule",
+                optional: true,
+                package_local: false,
+                ..ModuleLoadTarget::require("process")
+            },
+            ModuleLoadCallee::CreateRequire => {
+                if !self.stable_create_require("createRequire(import.meta.url)") {
+                    return None;
+                }
+                ModuleLoadTarget::require("createRequire(import.meta.url)")
+            }
+            ModuleLoadCallee::CreateRequireResolve => {
+                if !self.stable_create_require("createRequire(import.meta.url).resolve") {
+                    return None;
+                }
+                ModuleLoadTarget {
+                    member: ".resolve",
+                    resolve_only: true,
+                    ..ModuleLoadTarget::require("createRequire(import.meta.url)")
+                }
+            }
+        })
+    }
+
+    fn stable_create_require(&mut self, call: &str) -> bool {
+        if self.importer_url_is_stable() {
+            return true;
+        }
+        self.warn_unanalyzed_load(
+            &format!(
+                "{}: `{call}(...)` may use a changed URL because this module also uses `import.meta`",
+                self.path.display()
+            ),
+            "add computed local files with `--include <path>` (relative to the project root)",
+            true,
+            true,
+        );
+        false
     }
 
     fn record_factory_relative_path(&mut self, call: &CallExpression<'_>) {
@@ -1183,6 +1247,27 @@ impl<'a> SpecifierCollector<'a, '_> {
             }
         }
         None
+    }
+
+    /// Record a local file named by a literal `new URL('./asset', import.meta.url)`.
+    /// A URL kept in a plain binding or object property can be selected at run
+    /// time by a key the analyzer cannot see, as mudslide and baileys-core store
+    /// their WASM locations; the relative URL literal still proves the file.
+    /// Only a stable binding or a literal object property value is evaluated, so
+    /// a reassigned binding or an unproved URL constructor stays unknown.
+    fn record_module_url_asset(&mut self, expression: &Expression<'a>) {
+        let Expression::NewExpression(url) = expression.without_parentheses() else {
+            return;
+        };
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let Some(path) =
+            static_path::url_path(url, base, self.semantic, self.importer_url_is_stable())
+        else {
+            return;
+        };
+        if path != self.path {
+            self.record_asset(path);
+        }
     }
 
     fn record_asset(&mut self, path: PathBuf) {
@@ -1980,6 +2065,12 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         self.record_package_root(&assignment.right);
+        if self.module_paths
+            && assignment.operator == AssignmentOperator::Assign
+            && assignment.left.as_member_expression().is_some()
+        {
+            self.record_module_url_asset(&assignment.right);
+        }
         walk_js::walk_assignment_expression(self, assignment);
     }
 
@@ -1995,7 +2086,23 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                 }
             }
         }
+        if self.module_paths
+            && let Some(symbol) = declarator
+                .id
+                .get_binding_identifier()
+                .and_then(|identifier| identifier.symbol_id.get())
+            && let Some(init) = require::initializer(symbol, self.semantic)
+        {
+            self.record_module_url_asset(init);
+        }
         walk_js::walk_variable_declarator(self, declarator);
+    }
+
+    fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
+        if self.module_paths {
+            self.record_module_url_asset(&property.value);
+        }
+        walk_js::walk_object_property(self, property);
     }
 
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {

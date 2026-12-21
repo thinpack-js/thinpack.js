@@ -61,6 +61,24 @@ impl PathEvaluation {
     }
 }
 
+/// The callee a call invokes. TypeScript emits `(0, path_1.join)(...)` when it
+/// compiles an imported function call to `CommonJS`; the leading literal `0` is
+/// inert, so evaluate the final expression exactly like `path_1.join(...)`.
+/// Any other sequence keeps its side effects and stays unknown.
+pub(crate) fn call_callee<'a, 'b>(callee: &'b Expression<'a>) -> &'b Expression<'a> {
+    let callee = callee.without_parentheses();
+    if let Expression::SequenceExpression(sequence) = callee
+        && let [first, target] = sequence.expressions.as_slice()
+        && matches!(
+            first.without_parentheses(),
+            Expression::NumericLiteral(literal) if literal.value == 0.0
+        )
+    {
+        return target.without_parentheses();
+    }
+    callee
+}
+
 /// Evaluate a path expression rooted at `__dirname` (`path.join`, `path.resolve`,
 /// `join`, `resolve`, `__dirname + "..."`, or a relative `new URL`). Only literal
 /// segments and bindings assigned once to one of them are accepted, so arbitrary
@@ -213,7 +231,7 @@ pub(crate) fn module_directory<'a>(
     let Expression::CallExpression(call) = expression else {
         return None;
     };
-    let callee = match call.callee.without_parentheses() {
+    let callee = match call_callee(&call.callee) {
         Expression::Identifier(identifier) => identifier.name.as_str(),
         Expression::StaticMemberExpression(member) => member.property.name.as_str(),
         _ => return None,
@@ -479,7 +497,10 @@ impl<'a, 's> PathEval<'a, 's> {
         call: &CallExpression<'a>,
         importer_url_stable: bool,
     ) -> Option<PathValue> {
-        let callee_expression = call.callee.without_parentheses();
+        let callee_expression = call_callee(&call.callee);
+        if is_local_function_callee(callee_expression, self.semantic) {
+            return None;
+        }
         let callee = match callee_expression {
             Expression::Identifier(identifier) => identifier.name.as_str(),
             Expression::StaticMemberExpression(member) => member.property.name.as_str(),
@@ -524,7 +545,7 @@ impl<'a, 's> PathEval<'a, 's> {
                 if is_import_meta_dirname(expression) {
                     return (importer_url_stable
                         && require::named_import(
-                            &call.callee,
+                            callee_expression,
                             self.semantic,
                             callee,
                             &["node:path", "path"],
@@ -546,7 +567,7 @@ impl<'a, 's> PathEval<'a, 's> {
 ///
 /// The constructor has to be the unmodified global or the immutable named import
 /// from `url`, and this module's URL has to stay its own.
-fn url_path<'a>(
+pub(crate) fn url_path<'a>(
     expression: &NewExpression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
@@ -639,12 +660,13 @@ fn module_url_string<'a>(
             if call.arguments.len() != 1 {
                 return None;
             }
-            let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+            let callee = call_callee(&call.callee);
+            let Expression::Identifier(identifier) = callee else {
                 return None;
             };
-            let name = callee.name.as_str();
+            let name = identifier.name.as_str();
             if !matches!(name, "dirname" | "extname")
-                || !require::named_import(&call.callee, semantic, name, &["node:path", "path"])
+                || !require::named_import(callee, semantic, name, &["node:path", "path"])
             {
                 return None;
             }
@@ -693,6 +715,28 @@ fn relative_path(literal: &str, base: &Path) -> Option<PathBuf> {
 fn is_import_meta_dirname(expression: &Expression<'_>) -> bool {
     matches!(expression, Expression::StaticMemberExpression(member)
         if member.property.name == "dirname" && matches!(member.object, Expression::ImportMeta(_)))
+}
+
+/// A locally declared function named `join` or `resolve` is not Node's path
+/// helper. Imported bindings, `require('path')` namespaces, and callbacks keep
+/// their existing handling.
+fn is_local_function_callee(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let Expression::Identifier(identifier) = expression else {
+        return false;
+    };
+    let Some(symbol) = require::referenced_symbol(identifier, semantic.scoping()) else {
+        return false;
+    };
+    match semantic.symbol_declaration(symbol).kind() {
+        AstKind::Function(_) => true,
+        AstKind::VariableDeclarator(declarator) => declarator.init.as_ref().is_some_and(|init| {
+            matches!(
+                init.without_parentheses(),
+                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+            )
+        }),
+        _ => false,
+    }
 }
 
 /// The static member property names an expression reads through a receiver the

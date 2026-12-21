@@ -1492,6 +1492,7 @@ pub(crate) enum ModuleLoadCallee<'a> {
     Require(&'a str),
     RequireResolve(&'a str),
     CreateRequire,
+    CreateRequireResolve,
     ImportMetaResolve,
     ModuleRequire,
     GetBuiltinModule,
@@ -1512,6 +1513,12 @@ pub(crate) fn module_load_callee<'a>(
         Expression::StaticMemberExpression(member) => match &member.object {
             Expression::ImportMeta(_) if member.property.name == "resolve" => {
                 Some(ModuleLoadCallee::ImportMetaResolve)
+            }
+            Expression::CallExpression(call)
+                if member.property.name == "resolve"
+                    && is_importer_require_call(call, semantic) =>
+            {
+                Some(ModuleLoadCallee::CreateRequireResolve)
             }
             Expression::Identifier(object) => {
                 match (object.name.as_str(), member.property.name.as_str()) {

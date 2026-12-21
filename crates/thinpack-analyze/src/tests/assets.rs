@@ -300,6 +300,44 @@ fn records_assets_named_by_relative_module_urls() {
 }
 
 #[test]
+fn records_assets_named_by_literal_module_urls_in_bindings_and_object_properties() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import fs from 'node:fs';\n\
+             const alias = new URL('./alias.txt', import.meta.url);\n\
+             const loc = {\n\
+               simd: new URL('./data.txt', import.meta.url),\n\
+               nested: { nosimd: new URL('./nested.txt', import.meta.url) },\n\
+               alias,\n\
+             };\n\
+             const plain = new URL('./plain.txt', import.meta.url);\n\
+             const assigned = {};\n\
+             assigned.simd = new URL('./assigned.txt', import.meta.url);\n\
+             const resolve = (key) => loc[key];\n\
+             console.log(fs.readFileSync(resolve('simd'), 'utf8'), plain, loc.nested, assigned);\n",
+        ),
+        ("/app/data.txt", "data\n"),
+        ("/app/nested.txt", "nested\n"),
+        ("/app/alias.txt", "alias\n"),
+        ("/app/plain.txt", "plain\n"),
+        ("/app/assigned.txt", "assigned\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([
+            PathBuf::from("/app/data.txt"),
+            PathBuf::from("/app/nested.txt"),
+            PathBuf::from("/app/alias.txt"),
+            PathBuf::from("/app/plain.txt"),
+            PathBuf::from("/app/assigned.txt"),
+        ])
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
 fn does_not_infer_assets_from_unproved_module_urls() {
     let source = |body: &str| {
         MemoryFs::new(&[
@@ -316,10 +354,60 @@ fn does_not_infer_assets_from_unproved_module_urls() {
         "import fs from 'node:fs';\nimport.meta.url = '/app/other.json';\nconst data = new URL('./data.json', import.meta.url);\nfs.readFileSync(data);\n",
         "import fs from 'node:fs';\nconst name = process.argv[2];\nfs.readFileSync(new URL(name, import.meta.url));\n",
         "import fs from 'node:fs';\nfs.readFileSync(new URL('file:///app/data.json'));\n",
-        "const data = new URL('./data.json', import.meta.url);\nconsole.log(data);\n",
-        "import fs from 'node:fs';\nlet data = new URL('./data.json', import.meta.url);\ndata = new URL('./other.json', import.meta.url);\nfs.readFileSync(data);\n",
+        "import fs from 'node:fs';\nconst URL = class {};\nconst loc = { data: new URL('./data.json', import.meta.url) };\nfs.readFileSync(loc.data);\n",
+        "import fs from 'node:fs';\nglobalThis.URL = function () { return '/app/other.json'; };\nconst loc = { data: new URL('./data.json', import.meta.url) };\nfs.readFileSync(loc.data);\n",
+        "import fs from 'node:fs';\nURL = function () { return '/app/other.json'; };\nconst loc = { data: new URL('./data.json', import.meta.url) };\nfs.readFileSync(loc.data);\n",
+        "import fs from 'node:fs';\nimport.meta.url = '/app/other.json';\nconst loc = { data: new URL('./data.json', import.meta.url) };\nfs.readFileSync(loc.data);\n",
+        "import fs from 'node:fs';\nconst name = process.argv[2];\nconst loc = { data: new URL(name, import.meta.url) };\nfs.readFileSync(loc.data);\n",
+        "const loc = { data: new URL('file:///app/data.json') };\nconsole.log(loc);\n",
+        "import fs from 'node:fs';\nlet data = new URL('./data.json', import.meta.url);\ndata = new URL('./other.json', import.meta.url);\nconst loc = { data };\nfs.readFileSync(data);\n",
     ] {
         let analysis = analyze(Path::new("/app/main.mjs"), &source(body)).unwrap();
+        assert!(
+            analysis.data_files.is_empty(),
+            "{body}: {:?}",
+            analysis.data_files
+        );
+    }
+}
+
+#[test]
+fn records_assets_from_typescript_compiled_comma_path_calls() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/pkg/lib/load.js",
+            r#""use strict";
+const fs_1 = __importDefault(require("fs"));
+const path_1 = require("path");
+function __importDefault(mod) { return mod && mod.__esModule ? mod : { default: mod }; }
+const FN = 'data.json';
+console.log(fs_1.default.readFileSync((0, path_1.join)(__dirname, '..', FN), 'utf8').trim());
+console.log(fs_1.default.readFileSync((0, path_1.resolve)(__dirname, '..', 'resolved.json'), 'utf8').trim());
+"#,
+        ),
+        ("/app/node_modules/pkg/data.json", "{}\n"),
+        ("/app/node_modules/pkg/resolved.json", "{}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/node_modules/pkg/lib/load.js"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([
+            PathBuf::from("/app/node_modules/pkg/data.json"),
+            PathBuf::from("/app/node_modules/pkg/resolved.json"),
+        ])
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn does_not_treat_other_sequences_or_dynamic_arguments_as_static_assets() {
+    for body in [
+        "const fs = require('fs');\nconst path = require('path');\nfs.readFileSync((sideEffect(), path.join)(__dirname, 'data.json'));\n",
+        "const fs = require('fs');\nconst path = require('path');\nfs.readFileSync((1, path.join)(__dirname, 'data.json'));\n",
+        "const fs = require('fs');\nconst path = require('path');\nconst name = process.argv[2];\nfs.readFileSync((0, path.join)(__dirname, name));\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.cjs", body), ("/app/data.json", "{}\n")]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
         assert!(
             analysis.data_files.is_empty(),
             "{body}: {:?}",
