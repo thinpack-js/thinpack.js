@@ -10,11 +10,11 @@ use aho_corasick::AhoCorasick;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentOperator, BindingIdentifier, BindingPattern,
-    CallExpression, ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration,
-    Expression, FormalParameters, IdentifierReference, IfStatement, ImportDeclaration,
-    ImportExpression, ImportMeta, LogicalExpression, NewExpression, ObjectExpression,
-    ObjectProperty, ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression,
-    StringLiteral, TryStatement, VariableDeclarator,
+    CallExpression, ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
+    FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
+    ImportMeta, LogicalExpression, NewExpression, ObjectExpression, ObjectProperty,
+    ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -848,8 +848,6 @@ impl<'a> SpecifierCollector<'a, '_> {
     fn require_call(&mut self, call: &CallExpression<'a>) {
         let Some(target) = self.module_load_target(&call.callee) else {
             self.module_wrapper_require_call(call);
-            return;
-        };
             return;
         };
         let ModuleLoadTarget {
@@ -2314,7 +2312,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         self.record_package_root(&assignment.right);
-        if self.module_paths
+        if self.call_triggers.module_paths
             && assignment.operator == AssignmentOperator::Assign
             && assignment.left.as_member_expression().is_some()
         {
@@ -2335,7 +2333,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                 }
             }
         }
-        if self.module_paths
+        if self.call_triggers.module_paths
             && let Some(symbol) = declarator
                 .id
                 .get_binding_identifier()
@@ -2348,7 +2346,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
-        if self.module_paths {
+        if self.call_triggers.module_paths {
             self.record_module_url_asset(&property.value);
         }
         walk_js::walk_object_property(self, property);
