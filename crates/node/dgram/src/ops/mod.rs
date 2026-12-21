@@ -12,7 +12,7 @@ mod platform;
 
 use std::cell::{Cell, RefCell};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
@@ -36,7 +36,9 @@ const FLAG_IPV6_ONLY: u8 = 1 << 3;
 pub(crate) const OPS: &[OpDecl] = &[
     op_dgram_lookup(),
     op_dgram_bind(),
+    op_dgram_open_fd(),
     op_dgram_connect(),
+    op_dgram_connect_sync(),
     op_dgram_disconnect(),
     op_dgram_send(),
     op_dgram_recv(),
@@ -245,9 +247,9 @@ fn op_dgram_bind(
     #[smi] port: u16,
     flags: u8,
 ) -> Result<u32, JsErrorBox> {
-    let ip: IpAddr = address.parse().map_err(|_| invalid())?;
+    let address = socket_addr(address, port)?;
     let is_ipv6 = flags & FLAG_UDP6 != 0;
-    if ip.is_ipv6() != is_ipv6 {
+    if address.is_ipv6() != is_ipv6 {
         return Err(invalid());
     }
     let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
@@ -261,13 +263,38 @@ fn op_dgram_bind(
     if is_ipv6 && flags & FLAG_IPV6_ONLY != 0 {
         socket.set_only_v6(true).map_err(io_error)?;
     }
-    socket
-        .bind(&SocketAddr::new(ip, port).into())
-        .map_err(io_error)?;
+    socket.bind(&address.into()).map_err(io_error)?;
     socket.set_nonblocking(true).map_err(io_error)?;
 
     let socket: std::net::UdpSocket = socket.into();
     let socket = UdpSocket::from_std(socket).map_err(io_error)?;
+    Ok(state.borrow_mut::<DgramSockets>().insert(socket, is_ipv6))
+}
+
+/// Parses a numeric address, accepting an IPv6 zone identifier for the scope
+/// ID the way libuv's `uv_ip6_addr` does.
+fn parse_ip(address: &str) -> Result<(IpAddr, u32), JsErrorBox> {
+    if let Some((address, scope)) = address.split_once('%') {
+        let ip: Ipv6Addr = address.parse().map_err(|_| invalid())?;
+        return Ok((IpAddr::V6(ip), platform::scope_id(scope)?));
+    }
+    address.parse().map(|ip| (ip, 0)).map_err(|_| invalid())
+}
+
+fn socket_addr(address: &str, port: u16) -> Result<SocketAddr, JsErrorBox> {
+    let (ip, scope) = parse_ip(address)?;
+    Ok(match ip {
+        IpAddr::V4(ip) => SocketAddr::new(IpAddr::V4(ip), port),
+        IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope)),
+    })
+}
+
+#[op2(fast)]
+fn op_dgram_open_fd(state: &mut OpState, fd: i32) -> Result<u32, JsErrorBox> {
+    if fd <= 0 {
+        return Err(uv_error(UV_EBADF));
+    }
+    let (socket, is_ipv6) = platform::open_udp_fd(fd)?;
     Ok(state.borrow_mut::<DgramSockets>().insert(socket, is_ipv6))
 }
 
@@ -279,12 +306,20 @@ async fn op_dgram_connect(
     #[smi] port: u16,
 ) -> Result<(), JsErrorBox> {
     let socket = socket_in(&state, id)?;
-    let ip: IpAddr = address.parse().map_err(|_| invalid())?;
-    socket
-        .socket
-        .connect(SocketAddr::new(ip, port))
-        .await
-        .map_err(io_error)
+    let address = socket_addr(&address, port)?;
+    socket.socket.connect(address).await.map_err(io_error)
+}
+
+#[op2(fast)]
+fn op_dgram_connect_sync(
+    state: &OpState,
+    id: u32,
+    #[string] address: &str,
+    #[smi] port: u16,
+) -> Result<(), JsErrorBox> {
+    let socket = socket_of(state, id)?;
+    let address = socket_addr(address, port)?;
+    platform::connect(&socket.socket, address).map_err(io_error)
 }
 
 #[op2(fast)]
@@ -303,10 +338,10 @@ async fn op_dgram_send(
     let socket = socket_in(&state, id)?;
     let sent = match address {
         Some(address) => {
-            let ip: IpAddr = address.parse().map_err(|_| invalid())?;
+            let address = socket_addr(&address, port)?;
             socket
                 .socket
-                .send_to(&data, SocketAddr::new(ip, port))
+                .send_to(&data, address)
                 .await
                 .map_err(io_error)?
         }
@@ -360,4 +395,54 @@ fn op_dgram_remote_info(state: &OpState, id: u32) -> Result<SocketInfo, JsErrorB
         family: family_name(&remote.ip()),
         port: remote.port(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
+
+    use super::{parse_ip, socket_addr};
+
+    #[test]
+    fn address_parsing_carries_ipv6_zone_scope() {
+        let (ip, scope) = parse_ip("fe80::1%42").expect("zone identifier");
+        assert_eq!(ip, IpAddr::V6("fe80::1".parse::<Ipv6Addr>().expect("IPv6")));
+        assert_eq!(scope, 42);
+        assert_eq!(
+            socket_addr("fe80::1%42", 5353).expect("scoped address"),
+            SocketAddr::V6(SocketAddrV6::new(
+                "fe80::1".parse().expect("IPv6"),
+                5353,
+                0,
+                42,
+            ))
+        );
+        assert!(parse_ip("127.0.0.1%1").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_udp_fd_adopts_udp_and_rejects_other_sockets() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+
+        use super::platform;
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("TCP listener");
+        let error = platform::open_udp_fd(tcp.as_raw_fd()).expect_err("TCP is not UDP");
+        assert_eq!(error.get_message(), "ERR_INVALID_FD_TYPE\0TCP");
+        drop(tcp);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("Tokio runtime");
+        let _guard = runtime.enter();
+
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP socket");
+        let local = udp.local_addr().expect("local address");
+        let (socket, is_ipv6) =
+            platform::open_udp_fd(udp.into_raw_fd()).expect("UDP descriptor opens");
+        assert!(!is_ipv6);
+        assert_eq!(socket.local_addr().expect("adopted address"), local);
+    }
 }

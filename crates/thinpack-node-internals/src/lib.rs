@@ -63,6 +63,11 @@ const BUILTINS: &[ExtensionFileSource] = &[
         thinpack_js::js!("errors.js"),
     ),
     ExtensionFileSource::new_compressed(
+        "node:thinpack/internal/blocklist",
+        thinpack_js::js!("blocklist.js"),
+    ),
+    ExtensionFileSource::new_compressed("node:thinpack/internal/net", thinpack_js::js!("net.js")),
+    ExtensionFileSource::new_compressed(
         "node:thinpack/internal/options",
         thinpack_js::js!("options.js"),
     ),

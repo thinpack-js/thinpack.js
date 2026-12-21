@@ -364,6 +364,93 @@ promisify(dns.lookup)('localhost', { family: 4 }).then((result) => {
         error: None,
     },
     PackedTest {
+        name: "packed::dns-lookup-hints",
+        directory: "dns-lookup-hints",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const dns = require('node:dns');
+
+(async () => {
+  // Node short-circuits numeric literals before dispatching to getaddrinfo.
+  const numeric = await dns.promises.lookup('127.0.0.1', {
+    family: 6,
+    hints: dns.V4MAPPED,
+  });
+  assert.deepEqual(numeric, { address: '127.0.0.1', family: 4 });
+  const numericAll = await dns.promises.lookup('127.0.0.1', {
+    family: 6,
+    hints: dns.V4MAPPED | dns.ALL,
+    all: true,
+  });
+  assert.deepEqual(numericAll, [{ address: '127.0.0.1', family: 4 }]);
+  const numericCallback = await new Promise((resolve, reject) => {
+    dns.lookup(
+      '127.0.0.1',
+      { family: 6, hints: dns.V4MAPPED },
+      (error, address, family) => {
+        if (error) reject(error);
+        else resolve({ address, family });
+      },
+    );
+  });
+  assert.deepEqual(numericCallback, { address: '127.0.0.1', family: 4 });
+
+  // V4MAPPED | ALL turns IPv4 localhost answers into IPv4-mapped IPv6.
+  const ipv4 = await dns.promises.lookup('localhost', {
+    family: 4,
+    all: true,
+  });
+  assert.ok(ipv4.length > 0);
+  const mapped = await dns.promises.lookup('localhost', {
+    family: 6,
+    hints: dns.V4MAPPED | dns.ALL,
+    all: true,
+  });
+  assert.ok(mapped.length >= ipv4.length);
+  for (const entry of mapped) assert.equal(entry.family, 6);
+  for (const entry of ipv4) {
+    assert.ok(mapped.some((result) =>
+      result.address === `::ffff:${entry.address}` && result.family === 6));
+  }
+  const mappedSingle = await dns.promises.lookup('localhost', {
+    family: 6,
+    hints: dns.V4MAPPED | dns.ALL,
+  });
+  assert.equal(mappedSingle.family, 6);
+  const viaCallback = await new Promise((resolve, reject) => {
+    dns.lookup(
+      'localhost',
+      { family: 6, hints: dns.V4MAPPED | dns.ALL, all: true },
+      (error, addresses) => {
+        if (error) reject(error);
+        else resolve(addresses);
+      },
+    );
+  });
+  assert.deepEqual(viaCallback, mapped);
+
+  assert.throws(
+    () => dns.lookup('localhost', { hints: 1 << 30 }, () => {}),
+    { code: 'ERR_INVALID_ARG_VALUE' },
+  );
+  assert.throws(
+    () => dns.promises.lookup('localhost', { hints: 'V4MAPPED' }),
+    { code: 'ERR_INVALID_ARG_TYPE' },
+  );
+  console.log('dns hints ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "dns"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::lexical-scope-lookup-semantics",
         directory: "lexical-scope-lookup-semantics",
         entry: "/app/main.js",
@@ -3650,6 +3737,139 @@ server.bind(0, '127.0.0.1', () => {
 ",
         )],
         capabilities: &["assert", "dgram"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::dgram-sync-blocklist-diagnostics",
+        directory: "dgram-sync-blocklist-diagnostics",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const dgram = require('node:dgram');
+const dc = require('node:diagnostics_channel');
+const fs = require('node:fs');
+const { BlockList } = require('node:net');
+
+const nextTick = () => new Promise((resolve) => process.nextTick(resolve));
+const nextMessage = (socket) =>
+  new Promise((resolve) => socket.once('message', (message, rinfo) => resolve({ message, rinfo })));
+
+(async () => {
+  const published = [];
+  const onSocket = ({ socket }) => published.push(socket);
+  dc.subscribe('udp.socket', onSocket);
+  const receiver = dgram.createSocket('udp4');
+  dc.unsubscribe('udp.socket', onSocket);
+  assert.equal(published.length, 1);
+  assert.equal(published[0], receiver);
+
+  let listening = 0;
+  receiver.on('listening', () => { listening += 1; });
+  const address = receiver.bindSync({ port: 0, address: '127.0.0.1' });
+  assert.equal(address.address, '127.0.0.1');
+  assert.equal(address.family, 'IPv4');
+  assert.ok(address.port > 0);
+  assert.equal(listening, 0);
+  await nextTick();
+  assert.equal(listening, 1);
+  assert.throws(() => receiver.bindSync(), { code: 'ERR_SOCKET_ALREADY_BOUND' });
+  assert.throws(
+    () => dgram.createSocket('udp4').bindSync({ address: 'localhost' }),
+    { code: 'ERR_INVALID_ARG_VALUE' },
+  );
+  assert.throws(
+    () => dgram.createSocket({ type: 'udp4', sendBlockList: {} }),
+    { code: 'ERR_INVALID_ARG_TYPE' },
+  );
+
+  const fileFd = fs.openSync('/app/main.js', 'r');
+  const invalidFd = dgram.createSocket('udp4');
+  let fdError;
+  try {
+    invalidFd.bind({ fd: fileFd });
+  } catch (error) {
+    fdError = error;
+  }
+  assert.ok(fdError);
+  if (process.platform === 'win32') {
+    assert.equal(fdError.code, 'ENOTSUP');
+  } else {
+    assert.equal(fdError.code, 'ERR_INVALID_FD_TYPE');
+    assert.equal(fdError.name, 'TypeError');
+    assert.match(fdError.message, /^Unsupported fd type: /);
+  }
+  invalidFd.close();
+  fs.closeSync(fileFd);
+
+  const blocked = new BlockList();
+  blocked.addAddress('127.0.0.1', 'ipv4');
+  const blockedSender = dgram.createSocket({ type: 'udp4', sendBlockList: blocked });
+  blockedSender.bindSync({ port: 0, address: '127.0.0.1' });
+  const sendError = await new Promise((resolve) => {
+    blockedSender.send('blocked', address.port, '127.0.0.1', (error) => resolve(error));
+  });
+  assert.equal(sendError.code, 'ERR_IP_BLOCKED');
+  blockedSender.close();
+
+  const blockedConnect = dgram.createSocket({ type: 'udp4', sendBlockList: blocked });
+  assert.throws(
+    () => blockedConnect.connectSync(address.port, '127.0.0.1'),
+    { code: 'ERR_IP_BLOCKED' },
+  );
+  blockedConnect.close();
+
+  const filtered = dgram.createSocket({ type: 'udp4', receiveBlockList: blocked });
+  filtered.bindSync({ port: 0, address: '127.0.0.1' });
+  let filteredMessages = 0;
+  filtered.on('message', () => { filteredMessages += 1; });
+
+  const sender = dgram.createSocket('udp4');
+  sender.bindSync({ port: 0, address: '127.0.0.1' });
+  await new Promise((resolve, reject) => {
+    sender.send('dropped', filtered.address().port, '127.0.0.1', (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+
+  const received = nextMessage(receiver);
+  sender.send('visible', address.port, '127.0.0.1');
+  const { message, rinfo } = await received;
+  assert.equal(message.toString(), 'visible');
+  assert.equal(rinfo.address, '127.0.0.1');
+  assert.equal(rinfo.family, 'IPv4');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(filteredMessages, 0);
+
+  const connected = dgram.createSocket('udp4');
+  let connectEvents = 0;
+  connected.on('connect', () => { connectEvents += 1; });
+  assert.equal(connected.connectSync(address.port, '127.0.0.1'), undefined);
+  await nextTick();
+  await nextTick();
+  assert.equal(connectEvents, 1);
+  const connectedMessage = nextMessage(receiver);
+  connected.send('connected');
+  assert.equal((await connectedMessage).message.toString(), 'connected');
+  connected.disconnect();
+  connected.close();
+  assert.throws(
+    () => dgram.createSocket('udp4').connectSync(address.port, 'localhost'),
+    { code: 'ERR_INVALID_ARG_VALUE' },
+  );
+
+  sender.close();
+  filtered.close();
+  receiver.close(() => console.log('dgram extras ok'));
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "dgram", "diagnostics_channel", "fs", "net"],
         error: None,
     },
     PackedTest {

@@ -1,7 +1,9 @@
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use socket2::{SockRef, Socket};
+#[cfg(unix)]
+use thinpack_core::fd::{FdKind, fd_kind, set_nonblocking};
 use thinpack_ops::JsErrorBox;
 use tokio::net::UdpSocket;
 
@@ -118,6 +120,80 @@ pub(super) fn disconnect(socket: &UdpSocket) -> io::Result<()> {
     }
 }
 
+/// `connect(2)` on a UDP socket records the peer locally without waiting for
+/// network I/O, which is what `connectSync` calls directly.
+pub(super) fn connect(socket: &UdpSocket, address: SocketAddr) -> io::Result<()> {
+    let address = socket2::SockAddr::from(address);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        loop {
+            // SAFETY: `socket` owns an open descriptor and `address` is a valid
+            // `sockaddr` for its length; `connect` reports failure by return value.
+            let result = unsafe {
+                libc::connect(socket.as_raw_fd(), address.as_ptr().cast(), address.len())
+            };
+            if result == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+
+        use windows_sys::Win32::Networking::WinSock::connect;
+
+        let length = address.len();
+        // SAFETY: `socket` owns an open SOCKET and `address` is a valid sockaddr
+        // for `length` bytes; `connect` reports failure by return value.
+        let result = unsafe {
+            connect(
+                socket.as_raw_socket() as usize,
+                address.as_ptr().cast(),
+                length,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+/// Adopts an existing UDP descriptor, matching `uv_udp_open`: the descriptor
+/// becomes non-blocking and the returned socket owns it.
+#[cfg(unix)]
+pub(super) fn open_udp_fd(fd: i32) -> Result<(UdpSocket, bool), JsErrorBox> {
+    use std::os::fd::FromRawFd;
+
+    let kind = fd_kind(fd);
+    if !matches!(kind, FdKind::Udp) {
+        return Err(JsErrorBox::coded("ERR_INVALID_FD_TYPE", kind.name()));
+    }
+    set_nonblocking(fd).map_err(super::io_error)?;
+    // SAFETY: `fd` was verified to be a UDP socket above; `from_raw_fd` takes
+    // ownership so the descriptor closes exactly once with the socket.
+    let socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+    let is_ipv6 = socket.local_addr().map_err(super::io_error)?.is_ipv6();
+    let socket = UdpSocket::from_std(socket).map_err(super::io_error)?;
+    Ok((socket, is_ipv6))
+}
+
+#[cfg(windows)]
+pub(super) fn open_udp_fd(_fd: i32) -> Result<(UdpSocket, bool), JsErrorBox> {
+    Err(JsErrorBox::coded(
+        "ENOTSUP",
+        "socket handles are not supported on Windows yet",
+    ))
+}
+
 #[cfg(not(any(
     target_os = "dragonfly",
     target_os = "haiku",
@@ -174,15 +250,10 @@ pub(super) fn source_membership_socket(
     ))
 }
 
-/// Resolves the interface part of an IPv6 multicast address the way libuv's
-/// `uv_ip6_addr` does: a numeric scope is used directly, and a name is looked up with
+/// Resolves an IPv6 zone identifier the way libuv's `uv_ip6_addr` does: a
+/// numeric scope is used directly, and a name is looked up with
 /// `if_nametoindex` on Unix (Windows scopes are numeric).
-pub(super) fn interface_index(interface: &str) -> Result<u32, JsErrorBox> {
-    let Some((address, scope)) = interface.split_once('%') else {
-        interface.parse::<Ipv6Addr>().map_err(|_| invalid())?;
-        return Ok(0);
-    };
-    address.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+pub(super) fn scope_id(scope: &str) -> Result<u32, JsErrorBox> {
     if let Ok(index) = scope.parse::<u32>() {
         return Ok(index);
     }
@@ -198,4 +269,15 @@ pub(super) fn interface_index(interface: &str) -> Result<u32, JsErrorBox> {
     {
         Ok(0)
     }
+}
+
+/// Resolves the interface part of an IPv6 multicast address, which libuv's
+/// `setMulticastInterface` accepts as a bare address or an address with a zone.
+pub(super) fn interface_index(interface: &str) -> Result<u32, JsErrorBox> {
+    let Some((address, scope)) = interface.split_once('%') else {
+        interface.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+        return Ok(0);
+    };
+    address.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+    scope_id(scope)
 }

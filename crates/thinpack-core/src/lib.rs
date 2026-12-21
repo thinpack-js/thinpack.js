@@ -8,6 +8,8 @@ mod cancel;
 pub mod clock;
 mod counter;
 mod error;
+#[cfg(unix)]
+pub mod fd;
 pub mod io;
 mod isolate;
 mod js;

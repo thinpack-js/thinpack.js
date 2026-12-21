@@ -14,8 +14,6 @@ use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::{Resolver, ResolverBuilder, TokioResolver};
 use thinpack_ops::serde::Serialize;
 use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
-#[cfg(windows)]
-use tokio::net::lookup_host;
 
 // libuv-style getaddrinfo errno numbers (`UV__EAI_*` in libuv's errno.h), the
 // error contract of `op_dns_lookup`: the JS layer reports them as
@@ -102,12 +100,11 @@ const fn wsa_to_uv(code: Option<i32>) -> i32 {
 
 /// Calls getaddrinfo directly, the way libuv's `uv_getaddrinfo` does:
 /// `std::net::ToSocketAddrs` (and with it `tokio::net::lookup_host`) drops
-/// the platform's EAI_* code from its error, so the distinct codes Node
-/// reports (`EAI_AGAIN`, `EAI_FAIL`, ...) are only available from the raw call.
-/// Returns the addresses in getaddrinfo order, with the libuv-style errno on
-/// failure.
+/// the platform's EAI_* code from its error, and neither exposes the
+/// `AI_*` flags `dns.lookup` accepts. Returns the addresses in getaddrinfo
+/// order, with the libuv-style errno on failure.
 #[cfg(unix)]
-fn getaddrinfo_addresses(hostname: &str, family: u8) -> Result<Vec<IpAddr>, i32> {
+fn getaddrinfo_addresses(hostname: &str, family: u8, flags: i32) -> Result<Vec<IpAddr>, i32> {
     use std::ffi::CString;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::ptr;
@@ -121,6 +118,7 @@ fn getaddrinfo_addresses(hostname: &str, family: u8) -> Result<Vec<IpAddr>, i32>
     // assigned before use.
     let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
     hints.ai_socktype = libc::SOCK_STREAM;
+    hints.ai_flags = flags;
     if family == 4 {
         hints.ai_family = libc::AF_INET;
     } else if family == 6 {
@@ -163,6 +161,78 @@ fn getaddrinfo_addresses(hostname: &str, family: u8) -> Result<Vec<IpAddr>, i32>
     Ok(addresses)
 }
 
+/// Windows counterpart of the unix `getaddrinfo_addresses`; Winsock returns its
+/// own WSA error codes, mapped to libuv's stable EAI_* numbers.
+#[cfg(windows)]
+fn getaddrinfo_addresses(hostname: &str, family: u8, flags: i32) -> Result<Vec<IpAddr>, i32> {
+    use std::ffi::CString;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::ptr;
+
+    use windows_sys::Win32::Networking::WinSock::{
+        ADDRINFOA, AF_INET, AF_INET6, SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6, freeaddrinfo,
+        getaddrinfo,
+    };
+
+    let Ok(name) = CString::new(hostname) else {
+        return Err(EAI_NONAME);
+    };
+    // SAFETY: `ADDRINFOA` is a plain C struct of pointers and integers, so an
+    // all-zero value is a valid (empty) hints record that is fully assigned
+    // before use.
+    let mut hints: ADDRINFOA = unsafe { std::mem::zeroed() };
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = flags;
+    if family == 4 {
+        hints.ai_family = i32::from(AF_INET);
+    } else if family == 6 {
+        hints.ai_family = i32::from(AF_INET6);
+    }
+    let mut head: *mut ADDRINFOA = ptr::null_mut();
+    // SAFETY: `hints` is fully initialized and outlives the call, and `head`
+    // is a valid out-parameter. On success Winsock stores a heap-allocated
+    // linked list in `head` that is freed exactly once by `freeaddrinfo`
+    // below.
+    let status = unsafe {
+        getaddrinfo(
+            name.as_ptr().cast(),
+            ptr::null(),
+            &raw const hints,
+            &raw mut head,
+        )
+    };
+    if status != 0 {
+        return Err(wsa_to_uv(Some(status)));
+    }
+
+    let mut addresses = Vec::new();
+    let mut entry = head;
+    while !entry.is_null() {
+        // SAFETY: `entry` walks the list getaddrinfo returned, whose nodes
+        // and `ai_addr` sockaddrs stay valid until `freeaddrinfo` below; each
+        // sockaddr is read through the type its `ai_family` selects.
+        let info = unsafe { &*entry };
+        if info.ai_family == i32::from(AF_INET) {
+            // SAFETY: covered by the comment on the list walk above.
+            let address = unsafe { &*info.ai_addr.cast::<SOCKADDR_IN>() };
+            // SAFETY: `S_addr` is the network-order address word in memory.
+            let bytes = unsafe { address.sin_addr.S_un.S_addr }.to_ne_bytes();
+            addresses.push(IpAddr::V4(Ipv4Addr::from(bytes)));
+        } else if info.ai_family == i32::from(AF_INET6) {
+            // SAFETY: covered by the comment on the list walk above.
+            let address = unsafe { &*info.ai_addr.cast::<SOCKADDR_IN6>() };
+            // SAFETY: the `Byte` arm is the 16-byte network-order address.
+            let bytes = unsafe { address.sin6_addr.u.Byte };
+            addresses.push(IpAddr::V6(Ipv6Addr::from(bytes)));
+        }
+        entry = info.ai_next;
+    }
+    // SAFETY: `head` is the list getaddrinfo produced; it is released exactly
+    // once here and not used afterwards.
+    unsafe { freeaddrinfo(head) };
+    Ok(addresses)
+}
+
 /// `spawn_blocking` only fails when the task panics; `JoinError` has no JS
 /// representation, so surface it as an internal failure.
 #[cfg(unix)]
@@ -186,24 +256,26 @@ pub(crate) fn op_dns_flags() -> String {
 
 #[op2(async(lazy))]
 #[string]
-async fn op_dns_lookup(#[string] hostname: String, family: u8) -> Result<String, JsErrorBox> {
+async fn op_dns_lookup(
+    #[string] hostname: String,
+    family: u8,
+    #[smi] hints: i32,
+) -> Result<String, JsErrorBox> {
     // getaddrinfo can block on network I/O for seconds, so it runs off the
     // event loop on both platforms, like libuv does for `uv_getaddrinfo`.
     #[cfg(unix)]
     let addresses: Vec<IpAddr> = {
-        tokio::task::spawn_blocking(move || getaddrinfo_addresses(&hostname, family))
+        tokio::task::spawn_blocking(move || getaddrinfo_addresses(&hostname, family, hints))
             .await
             .map_err(|error| task_panic(&error))?
             .map_err(|errno| JsErrorBox::generic(errno.to_string()))?
     };
     #[cfg(windows)]
-    let addresses: Vec<IpAddr> = lookup_host((hostname.as_str(), 0))
-        .await
-        .map_err(|error: std::io::Error| {
-            JsErrorBox::generic(wsa_to_uv(error.raw_os_error()).to_string())
-        })?
-        .map(|address| address.ip())
-        .collect();
+    let addresses: Vec<IpAddr> =
+        tokio::task::spawn_blocking(move || getaddrinfo_addresses(&hostname, family, hints))
+            .await
+            .map_err(|error| JsErrorBox::coded("ERR_DNS_INTERNAL", error))?
+            .map_err(|errno| JsErrorBox::generic(errno.to_string()))?;
 
     format_lookup_addresses(&addresses, family)
 }
@@ -550,6 +622,24 @@ mod tests {
                 OpValue::Text("-all".to_owned()),
             ])
         );
+    }
+
+    #[test]
+    fn lookup_hints_forward_v4mapped_flags() {
+        let v4mapped = i32::try_from(super::AI_FLAGS[0]).expect("V4MAPPED fits in i32");
+        let all = i32::try_from(super::AI_FLAGS[2]).expect("ALL fits in i32");
+        let expected = vec![IpAddr::V6(Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001,
+        ))];
+
+        let mapped = super::getaddrinfo_addresses("127.0.0.1", 6, v4mapped)
+            .expect("V4MAPPED lookup for an IPv4 literal");
+        assert_eq!(mapped, expected);
+        assert!(super::getaddrinfo_addresses("127.0.0.1", 6, 0).is_err());
+
+        let all = super::getaddrinfo_addresses("127.0.0.1", 6, v4mapped | all)
+            .expect("V4MAPPED | ALL lookup for an IPv4 literal");
+        assert_eq!(all, expected);
     }
 
     #[test]

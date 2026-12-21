@@ -163,7 +163,7 @@ pub const MODULES: &[Module] = &[
         name: BUILTIN_MODULES[8].name,
         feature: "node-dgram",
         builtins: BUILTIN_MODULES[8].builtins,
-        deps: &["events"],
+        deps: &["events", "diagnostics_channel"],
         globals: &[],
         layers: &[],
         registration_order: 21,

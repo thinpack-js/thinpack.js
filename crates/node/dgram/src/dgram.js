@@ -27,6 +27,9 @@
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const { EventEmitter } = require("node:events");
+  const { BlockList } = require("node:thinpack/internal/blocklist");
+  const { isIP } = require("node:thinpack/internal/net");
+  const dc = require("node:diagnostics_channel");
   const {
     codes,
     ErrnoException,
@@ -34,9 +37,11 @@
     opErrorParts,
   } = require("node:thinpack/internal/errors");
   const {
+    isInt32,
     validateAbortSignal,
     validateFunction,
     validateNumber,
+    validateObject,
     validateString,
     validateUint32,
   } = require("node:thinpack/internal/validators");
@@ -45,6 +50,7 @@
     getSystemErrorMessage,
   } = require("node:thinpack/internal/util");
 
+  const udpSocketChannel = dc.channel("udp.socket");
   const kErrorMonitor = EventEmitter.errorMonitor;
   const kAsyncDispose = Symbol.asyncDispose ?? Symbol.for("nodejs.asyncDispose");
   const kState = Symbol("dgram state");
@@ -129,36 +135,6 @@
   // rather than rejecting an out-of-range value the way send() and connect() do.
   const bindPort = (port) => Number(port) & 0xFFFF;
 
-  const isIPv4 = (value) => {
-    const parts = value.split(".");
-    return parts.length === 4 && parts.every((part) =>
-      /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255
-    );
-  };
-
-  const isIPv6 = (value) => {
-    if (!value.includes(":")) return false;
-    const zone = value.indexOf("%");
-    const address = zone === -1 ? value : value.slice(0, zone);
-    const halves = address.split("::");
-    if (halves.length > 2) return false;
-    const groups = halves.flatMap((half) => half === "" ? [] : half.split(":"));
-    let size = groups.length;
-    for (let i = 0; i < groups.length; i++) {
-      const group = groups[i];
-      if (/^[\da-f]{1,4}$/i.test(group)) continue;
-      if (i !== groups.length - 1 || !address.endsWith(group) || !isIPv4(group)) return false;
-      size++;
-    }
-    return halves.length === 2 ? size < 8 : size === 8;
-  };
-
-  const isIP = (value) => {
-    if (typeof value !== "string") return 0;
-    if (isIPv4(value)) return 4;
-    return isIPv6(value) ? 6 : 0;
-  };
-
   const dnsError = (hostname) => {
     const error = new Error("getaddrinfo ENOTFOUND " + hostname);
     error.errno = -3008;
@@ -183,6 +159,20 @@
       return new ExceptionWithHostPort(errno, syscall, address, port);
     }
     return error;
+  };
+
+  const fdOpenError = (error) => {
+    const [code, detail] = opErrorParts(error);
+    if (detail === undefined) {
+      const errno = Number(code);
+      return Number.isInteger(errno) ? new ErrnoException(errno, "open") : error;
+    }
+    if (code === "ERR_INVALID_FD_TYPE") {
+      return new codes.ERR_INVALID_FD_TYPE(detail);
+    }
+    const failure = new Error(detail);
+    failure.code = code;
+    return failure;
   };
 
   const healthCheck = (socket) => {
@@ -234,12 +224,34 @@
     constructor(type, listener) {
       super();
       let options;
+      let receiveBlockList;
+      let sendBlockList;
       if (type !== null && typeof type === "object") {
         options = type;
         type = options.type;
         if (options.recvBufferSize) validateUint32(options.recvBufferSize, "options.recvBufferSize");
         if (options.sendBufferSize) validateUint32(options.sendBufferSize, "options.sendBufferSize");
         if (options.lookup !== undefined) validateFunction(options.lookup, "lookup");
+        if (options.receiveBlockList) {
+          if (!BlockList.isBlockList(options.receiveBlockList)) {
+            throw new codes.ERR_INVALID_ARG_TYPE(
+              "options.receiveBlockList",
+              "net.BlockList",
+              options.receiveBlockList,
+            );
+          }
+          receiveBlockList = options.receiveBlockList;
+        }
+        if (options.sendBlockList) {
+          if (!BlockList.isBlockList(options.sendBlockList)) {
+            throw new codes.ERR_INVALID_ARG_TYPE(
+              "options.sendBlockList",
+              "net.BlockList",
+              options.sendBlockList,
+            );
+          }
+          sendBlockList = options.sendBlockList;
+        }
       }
       if (type !== "udp4" && type !== "udp6") throw new ERR_SOCKET_BAD_TYPE();
 
@@ -252,6 +264,8 @@
         ipv6Only: Boolean(options?.ipv6Only),
         recvBufferSize: options?.recvBufferSize,
         sendBufferSize: options?.sendBufferSize,
+        receiveBlockList,
+        sendBlockList,
         id: 0,
         binding: undefined,
         bound: false,
@@ -278,6 +292,9 @@
           signal.addEventListener("abort", onAborted, { once: true });
           this.once("close", () => signal.removeEventListener("abort", onAborted));
         }
+      }
+      if (udpSocketChannel.hasSubscribers) {
+        udpSocketChannel.publish({ socket: this });
       }
     }
 
@@ -314,6 +331,34 @@
       return id;
     }
 
+    #bindFlags() {
+      const state = this[kState];
+      let flags = 0;
+      if (this.type === "udp6") flags |= 1;
+      if (state.reuseAddr) flags |= 2;
+      if (state.reusePort) flags |= 4;
+      if (state.ipv6Only) flags |= 8;
+      return flags;
+    }
+
+    #applyBufferSizes() {
+      const state = this[kState];
+      if (state.recvBufferSize) {
+        ops.op_dgram_set_buffer_size(state.id, state.recvBufferSize, RECV_BUFFER);
+      }
+      if (state.sendBufferSize) {
+        ops.op_dgram_set_buffer_size(state.id, state.sendBufferSize, SEND_BUFFER);
+      }
+    }
+
+    #adoptBind(id) {
+      const state = this[kState];
+      state.id = id;
+      state.bound = true;
+      this.#applyBufferSizes();
+      this.#startReceiving();
+    }
+
     #startReceiving() {
       this[kState].receiving = true;
       this.#pump();
@@ -329,10 +374,15 @@
       pending.then(({ data, address, port }) => {
         if (this[kState] !== state || state.id !== id) return;
         state.recv = undefined;
+        const family = isIP(address) === 6 ? "IPv6" : "IPv4";
+        if (state.receiveBlockList?.check(address, family.toLowerCase())) {
+          this.#pump();
+          return;
+        }
         const buffer = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
         this.emit("message", buffer, {
           address,
-          family: isIP(address) === 6 ? "IPv6" : "IPv4",
+          family,
           port,
           size: buffer.length,
         });
@@ -353,25 +403,29 @@
       let port = port_;
       let address = address_;
       let callback = callback_;
+      let fd = 0;
 
       const last = arguments[arguments.length - 1];
       if (typeof last === "function") callback = last;
 
       if (port !== null && typeof port === "object") {
-        if (Number.isInteger(port.fd) && port.fd > 0) {
-          throw new codes.ERR_NOT_IMPLEMENTED("dgram.Socket.bind({ fd })");
+        if (isInt32(port.fd) && port.fd > 0) {
+          fd = port.fd;
+        } else {
+          address = port.address;
+          port = port.port;
         }
-        address = port.address;
-        port = port.port;
       } else if (typeof address === "function") {
         address = undefined;
       }
-      if (typeof port === "function") {
-        port = undefined;
-        address = undefined;
-      }
-      if (address !== undefined && address !== null) {
-        validateString(address, "hostname");
+      if (!fd) {
+        if (typeof port === "function") {
+          port = undefined;
+          address = undefined;
+        }
+        if (address !== undefined && address !== null) {
+          validateString(address, "hostname");
+        }
       }
 
       if (typeof callback === "function") {
@@ -388,8 +442,54 @@
         this.on("listening", onListening);
       }
 
+      if (fd) {
+        let id;
+        try {
+          id = ops.op_dgram_open_fd(fd);
+        } catch (error) {
+          throw fdOpenError(error);
+        }
+        this.#adoptBind(id);
+        this.emit("listening");
+        return this;
+      }
+
       state.binding = this.#bind(port, address);
       return this;
+    }
+
+    bindSync(options = {}) {
+      healthCheck(this);
+      validateObject(options, "options");
+      const state = this[kState];
+      if (state.binding !== undefined || state.bound) throw new ERR_SOCKET_ALREADY_BOUND();
+
+      const port = validatePort(options.port ?? 0, "options.port");
+      let address = options.address;
+      if (!address) {
+        address = this.type === "udp4" ? "0.0.0.0" : "::";
+      } else {
+        validateString(address, "options.address");
+        if (isIP(address) === 0) {
+          throw new codes.ERR_INVALID_ARG_VALUE(
+            "options.address",
+            address,
+            "must be a numeric IP address; bindSync does not perform DNS resolution",
+          );
+        }
+      }
+
+      let id;
+      try {
+        id = ops.op_dgram_bind(address, port, this.#bindFlags());
+      } catch (error) {
+        throw socketError(error, "bind", address, port);
+      }
+      this.#adoptBind(id);
+      process.nextTick(() => {
+        if (this[kState] === state && state.handle) this.emit("listening");
+      });
+      return this.address();
     }
 
     async #bind(port, address) {
@@ -399,21 +499,8 @@
         if (address === null) address = undefined;
         ip = await this.#resolve(address, true);
         if (this[kState] !== state || !state.handle) return;
-        let flags = 0;
-        if (this.type === "udp6") flags |= 1;
-        if (state.reuseAddr) flags |= 2;
-        if (state.reusePort) flags |= 4;
-        if (state.ipv6Only) flags |= 8;
-        const id = ops.op_dgram_bind(ip, bindPort(port), flags);
-        state.id = id;
-        state.bound = true;
-        if (state.recvBufferSize) {
-          ops.op_dgram_set_buffer_size(id, state.recvBufferSize, RECV_BUFFER);
-        }
-        if (state.sendBufferSize) {
-          ops.op_dgram_set_buffer_size(id, state.sendBufferSize, SEND_BUFFER);
-        }
-        this.#startReceiving();
+        const id = ops.op_dgram_bind(ip, bindPort(port), this.#bindFlags());
+        this.#adoptBind(id);
         this.emit("listening");
       } catch (error) {
         state.binding = undefined;
@@ -463,6 +550,9 @@
         try {
           const ip = await this.#resolve(address, false);
           if (this[kState] !== state || !state.handle) return;
+          if (state.sendBlockList?.check(ip, `ipv${isIP(ip)}`)) {
+            throw new codes.ERR_IP_BLOCKED(ip);
+          }
           await ops.op_dgram_connect(state.id, ip, port);
         } catch (error) {
           failure = socketError(error, "connect", address, port);
@@ -488,6 +578,45 @@
         process.nextTick(() => this.emit("connect"));
       };
       run();
+    }
+
+    connectSync(port, address) {
+      healthCheck(this);
+      port = validatePort(port, "Port", false);
+      const state = this[kState];
+      if (state.connected || state.connecting) throw new ERR_SOCKET_DGRAM_IS_CONNECTED();
+
+      if (address == null || address === "") {
+        address = this.type === "udp4" ? "127.0.0.1" : "::1";
+      } else {
+        validateString(address, "address");
+        if (isIP(address) === 0) {
+          throw new codes.ERR_INVALID_ARG_VALUE(
+            "address",
+            address,
+            "must be a numeric IP address; connectSync does not perform DNS resolution",
+          );
+        }
+      }
+
+      if (!state.bound && state.binding === undefined) {
+        this.bindSync();
+      } else if (!state.bound) {
+        throw new ERR_SOCKET_ALREADY_BOUND();
+      }
+
+      if (state.sendBlockList?.check(address, `ipv${isIP(address)}`)) {
+        throw new codes.ERR_IP_BLOCKED(address);
+      }
+      try {
+        ops.op_dgram_connect_sync(state.id, address, port);
+      } catch (error) {
+        throw socketError(error, "connect", address, port);
+      }
+      state.connected = true;
+      process.nextTick(() => {
+        if (this[kState] === state && state.handle) this.emit("connect");
+      });
     }
 
     disconnect() {
@@ -583,6 +712,12 @@
             return;
           }
           if (this[kState] !== state || !state.handle) return;
+          if (ip && state.sendBlockList?.check(ip, `ipv${isIP(ip)}`)) {
+            if (callback) {
+              process.nextTick(callback, new codes.ERR_IP_BLOCKED(ip));
+            }
+            return;
+          }
         }
         state.sendQueueBytes += payload.length;
         state.sendQueueCount += 1;

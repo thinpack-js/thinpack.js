@@ -190,16 +190,11 @@ implementations that account for them.
 
 ## Networking
 
-- `dgram` implements the asynchronous socket API but not every surface Node ships around it:
-  `bind({ fd })`, the synchronous `bindSync`/`connectSync` methods, `receiveBlockList`/
-  `sendBlockList`, and the `udp.socket` diagnostics channel are absent rather than emulated.
-  Bound UDP handles are not shared between `cluster` workers, matching the cluster
-  handle-passing gap. IPv6 zone-indexed addresses are recognized for family validation but
-  the scope is not carried through the lookup, so link-local destinations need a plain
-  numeric address (`crates/node/dgram/src/dgram.js`, `crates/node/dgram/src/ops.rs`).
-- `dns.V4MAPPED`, `dns.ADDRCONFIG` and `dns.ALL` export the platform's `AI_*` values, but
-  `dns.lookup` and `dns.promises.lookup` accept and ignore `options.hints`: the resolver
-  does not forward them yet (`crates/node/dns/src/ops.rs`).
+- `dgram` implements the asynchronous and synchronous socket APIs, `bind({ fd })` on Unix,
+  block lists, and the `udp.socket` diagnostics channel. Bound UDP handles are not shared
+  between `cluster` workers, matching the cluster handle-passing gap, and `bind({ fd })`
+  reports `ENOTSUP` on Windows while socket handles are unsupported there
+  (`crates/node/dgram/src/dgram.js`, `crates/node/dgram/src/ops/mod.rs`).
 
 ## Process and platform
 

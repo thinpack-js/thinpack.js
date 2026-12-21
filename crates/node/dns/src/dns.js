@@ -2,12 +2,14 @@
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const { codes, opErrorParts } = require("node:thinpack/internal/errors");
+  const { isIP } = require("node:thinpack/internal/net");
   const { customPromisifyArgs } = require("node:thinpack/internal/util");
+  const { validateNumber } = require("node:thinpack/internal/validators");
 
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
 
-  // Node re-exports the platform's getaddrinfo flags. `lookup` does not
-  // forward `options.hints` yet (docs/gaps.md).
+  // Node re-exports the platform's getaddrinfo flags and forwards the ones
+  // `options.hints` selects to getaddrinfo.
   const [V4MAPPED, ADDRCONFIG, ALL] = ops
     .op_dns_flags()
     .split("\0")
@@ -48,15 +50,34 @@
     return failure;
   };
 
+  // Node validates `options.hints` against the platform `AI_*` flags it
+  // re-exports (lib/internal/dns/utils.js `validateHints`).
+  const validateHints = (hints) => {
+    if ((hints & ~(V4MAPPED | ADDRCONFIG | ALL)) !== 0) {
+      throw new codes.ERR_INVALID_ARG_VALUE("hints", hints);
+    }
+  };
+
   const normalizeOptions = (options) => {
     if (typeof options === "number") return { family: options };
     if (options == null) return {};
+    let hints = 0;
+    if (options.hints != null) {
+      validateNumber(options.hints, "options.hints");
+      hints = options.hints >>> 0;
+      validateHints(hints);
+    }
     return {
       family: options.family ?? 0,
       all: Boolean(options.all),
-      hints: options.hints,
+      hints,
     };
   };
+
+  const lookupAddresses = (hostname, { family = 0, hints = 0 } = {}) =>
+    ops
+      .op_dns_lookup(String(hostname), Number(family), hints)
+      .then(parseAddresses);
 
   const defineCustomPromisifyArgs = (fn, names) => {
     Object.defineProperty(fn, customPromisifyArgs, {
@@ -75,12 +96,23 @@
     if (typeof callback !== "function") {
       throw new codes.ERR_INVALID_ARG_TYPE("callback", "Function", callback);
     }
-    const { family = 0, all = false } = normalizeOptions(options);
-    ops
-      .op_dns_lookup(String(hostname), Number(family))
-      .then((result) => {
-        const addresses = parseAddresses(result);
-        if (all) {
+    const normalized = normalizeOptions(options);
+    const matchedFamily = isIP(hostname);
+    if (matchedFamily) {
+      if (normalized.all) {
+        process.nextTick(
+          callback,
+          null,
+          [{ address: hostname, family: matchedFamily }],
+        );
+      } else {
+        process.nextTick(callback, null, hostname, matchedFamily);
+      }
+      return;
+    }
+    lookupAddresses(hostname, normalized)
+      .then((addresses) => {
+        if (normalized.all) {
           callback(null, addresses);
         } else {
           callback(null, addresses[0].address, addresses[0].family);
@@ -204,13 +236,16 @@
     resolveTxt: (hostname) => query("", hostname, "TXT"),
     reverse: (address) => reverse("", address),
     lookup: (hostname, options) => {
-      const { family = 0, all = false } = normalizeOptions(options);
-      return ops
-        .op_dns_lookup(String(hostname), Number(family))
-        .then((result) => {
-          const addresses = parseAddresses(result);
-          return all ? addresses : addresses[0];
-        }, (error) => Promise.reject(dnsError(error, hostname)));
+      const normalized = normalizeOptions(options);
+      const matchedFamily = isIP(hostname);
+      if (matchedFamily) {
+        const result = { address: hostname, family: matchedFamily };
+        return Promise.resolve(normalized.all ? [result] : result);
+      }
+      return lookupAddresses(hostname, normalized).then(
+        (addresses) => (normalized.all ? addresses : addresses[0]),
+        (error) => Promise.reject(dnsError(error, hostname)),
+      );
     },
   };
 

@@ -687,6 +687,18 @@
           this.code = "ERR_NOT_IMPLEMENTED";
         }
       },
+      ERR_INVALID_FD_TYPE: class ERR_INVALID_FD_TYPE extends TypeError {
+        constructor(type) {
+          super("Unsupported fd type: " + type);
+          this.code = "ERR_INVALID_FD_TYPE";
+        }
+      },
+      ERR_IP_BLOCKED: class ERR_IP_BLOCKED extends Error {
+        constructor(ip) {
+          super(`IP(${ip}) is blocked by net.BlockList`);
+          this.code = "ERR_IP_BLOCKED";
+        }
+      },
       ERR_ARG_NOT_ITERABLE: class extends TypeError {
         constructor(name) {
           super(`The "${name}" argument must be iterable`);

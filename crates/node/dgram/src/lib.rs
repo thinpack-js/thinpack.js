@@ -13,7 +13,11 @@ pub fn init() -> Extension {
 
     Extension {
         name: "thinpack_node_dgram",
-        deps: &["thinpack_node_internals", "thinpack_node_events"],
+        deps: &[
+            "thinpack_node_internals",
+            "thinpack_node_events",
+            "thinpack_node_diagnostics_channel",
+        ],
         ops: Cow::Borrowed(ops::OPS),
         op_state_fn: Some(Box::new(|state| {
             state.put(ops::DgramSockets::default());

@@ -106,7 +106,7 @@ deps = ["stream", "events"]
 
 [modules.dgram]
 builtins = ["dgram"]
-deps = ["events"]
+deps = ["events", "diagnostics_channel"]
 
 [modules.diagnostics_channel]
 js_only = true
