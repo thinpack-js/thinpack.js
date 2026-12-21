@@ -2386,6 +2386,10 @@ test('skipped sibling', () => {
 const assert = require('node:assert/strict');
 const { test, run } = require('node:test');
 const { tap } = require('node:test/reporters');
+const { pathToFileURL, fileURLToPath } = require('node:url');
+
+assert.strictEqual(pathToFileURL('/app/child.cjs').href, 'file:///app/child.cjs');
+assert.strictEqual(fileURLToPath(pathToFileURL('/app/child.cjs')), '/app/child.cjs');
 
 test('packed context and mock trackers', async (t) => {
   t.plan(4);

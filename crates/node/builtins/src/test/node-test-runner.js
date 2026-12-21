@@ -28,7 +28,7 @@
 const { AsyncLocalStorage } = require('node:async_hooks');
 const assertLib = require('node:assert');
 const fs = require('node:fs');
-const path = require('node:path');
+const { isAbsolute, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { Readable } = require('node:stream');
 const { codes, AbortError } = require('node:thinpack/internal/errors');
@@ -1574,14 +1574,19 @@ function run() {
 async function executeRun(runner, options, stream) {
   const files = options.files ?? [];
   const cwd = options.cwd ?? process.cwd();
-  if (files.length > 0) runner.entryFile = path.resolve(cwd, files[0]);
+  // Match Node's isolation:'none' runner: absolute paths are passed through
+  // unchanged and relative paths resolve against cwd. Thinpack payload paths
+  // are POSIX `/app/...` paths on every platform, including Windows, where
+  // path.resolve would otherwise prepend the current drive letter.
+  const resolveFile = (file) => isAbsolute(file) ? file : resolve(cwd, file);
+  if (files.length > 0) runner.entryFile = resolveFile(files[0]);
   try {
     if (options.signal?.aborted) {
       await runner.execute();
       return;
     }
     for (let index = 0; index < files.length; index++) {
-      const resolved = path.resolve(cwd, files[index]);
+      const resolved = resolveFile(files[index]);
       const before = runner.root.children.length;
       const previousLoadRunner = activeLoadRunner;
       activeLoadRunner = runner;

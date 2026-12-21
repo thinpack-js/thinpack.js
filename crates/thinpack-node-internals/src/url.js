@@ -96,10 +96,7 @@
     const windows = options?.windows === true || process.platform === "win32";
     return windows ? getPathFromURLWin32(fileURL) : getPathFromURLPosix(fileURL);
   };
-  const pathToFileURL = (filepath) => {
-    const { resolve } = require("node:path");
-    let pathname = resolve(String(filepath)).replace(/\\/g, "/");
-    if (!pathname.startsWith("/")) pathname = "/" + pathname;
+  const toFileURL = (pathname) => {
     pathname = pathname
       .replace(/%/g, "%25")
       .replace(/\?/g, "%3F")
@@ -110,6 +107,30 @@
     const result = new URL("file://");
     result.pathname = pathname;
     return result;
+  };
+  // Inverse of isVirtualFileURL for payload paths. A drive-less POSIX `/app`
+  // path names the packed VFS on Windows too, where path.resolve/win32 would
+  // otherwise turn it into a `C:\app\...` host path (see
+  // `thinpack_vfs::ROOT` and `thinpack_core::file_url`).
+  const virtualPathname = (filepath) => {
+    const candidate = filepath.replace(/\\/g, "/");
+    if (!candidate.startsWith("/") || candidate.startsWith("//")) return null;
+    const { posix } = require("node:path");
+    const normalized = posix.resolve(candidate);
+    if (normalized === VIRTUAL_ROOT ||
+        normalized.startsWith(`${VIRTUAL_ROOT}/`)) {
+      return normalized;
+    }
+    return null;
+  };
+  const pathToFileURL = (filepath) => {
+    const input = String(filepath);
+    const virtualPath = virtualPathname(input);
+    if (virtualPath !== null) return toFileURL(virtualPath);
+    const { resolve } = require("node:path");
+    let pathname = resolve(input).replace(/\\/g, "/");
+    if (!pathname.startsWith("/")) pathname = "/" + pathname;
+    return toFileURL(pathname);
   };
   const toPathIfFileURL = (fileURLOrPath) =>
     isURL(fileURLOrPath) ? fileURLToPath(fileURLOrPath) : fileURLOrPath;
