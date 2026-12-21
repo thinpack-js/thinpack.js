@@ -179,6 +179,8 @@ fn resolve_required_file(
     parent: &str,
     search: Option<&[PathBuf]>,
 ) -> Result<Resolved, thinpack_resolve::Error> {
+    let normalized = normalize_packed_specifier(fs, specifier);
+    let specifier = normalized.as_ref();
     let parent_path = Path::new(parent);
     let resolved_parent;
     let parent_path = if parent_path.is_absolute() || parent.starts_with('/') || parent.is_empty() {
@@ -195,6 +197,43 @@ fn resolve_required_file(
         || thinpack_resolve::resolve_with_conditions(specifier, parent_path, fs, conditions),
         |paths| thinpack_resolve::resolve_from_paths(specifier, parent_path, paths, fs, conditions),
     )
+}
+
+/// Windows `path.resolve("/app/...")` prepends the current drive. In a packed
+/// runtime `/app` is the virtual payload root on every platform, so map those
+/// drive-rooted paths back to the drive-less `/app/...` namespace.
+fn windows_drive_rooted_app_path(specifier: &str) -> Option<String> {
+    let bytes = specifier.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+    let rest = specifier[2..].replace('\\', "/");
+    let prefix = rest.get(..4)?;
+    if prefix.eq_ignore_ascii_case("/app")
+        && (rest.len() == 4 || rest.as_bytes().get(4) == Some(&b'/'))
+    {
+        return Some(format!("/app{}", &rest[4..]));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn normalize_packed_specifier<'a>(fs: &ModuleFs, specifier: &'a str) -> Cow<'a, str> {
+    if matches!(fs, ModuleFs::Packed(_))
+        && let Some(path) = windows_drive_rooted_app_path(specifier)
+    {
+        return Cow::Owned(path);
+    }
+    Cow::Borrowed(specifier)
+}
+
+#[cfg(not(windows))]
+fn normalize_packed_specifier<'a>(_fs: &ModuleFs, specifier: &'a str) -> Cow<'a, str> {
+    Cow::Borrowed(specifier)
 }
 
 enum Builtin<'a> {
@@ -733,4 +772,24 @@ fn resolve_error(error: &thinpack_resolve::Error, fs: &ModuleFs) -> String {
 #[string]
 fn op_transform_large_scope_source(#[string] source: &str) -> String {
     crate::source_transform::transform_large_scopes(source).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_drive_rooted_app_path;
+
+    #[test]
+    fn windows_drive_rooted_virtual_app_paths_are_remapped() {
+        assert_eq!(
+            windows_drive_rooted_app_path(r"C:\app\cmds\hello.js").as_deref(),
+            Some("/app/cmds/hello.js")
+        );
+        assert_eq!(
+            windows_drive_rooted_app_path("d:/APP/main.js").as_deref(),
+            Some("/app/main.js")
+        );
+        assert_eq!(windows_drive_rooted_app_path(r"C:\application\x.js"), None);
+        assert_eq!(windows_drive_rooted_app_path(r"C:\tmp\app\x.js"), None);
+        assert_eq!(windows_drive_rooted_app_path("/app/main.js"), None);
+    }
 }
