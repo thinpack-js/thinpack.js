@@ -4081,6 +4081,17 @@ console.log('node scheme only builtins ok');
         error: None,
     },
     PackedTest {
+        name: "packed::worker-eval",
+        directory: "worker-eval",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            include_str!("../../../tests/node/compat/test/parallel/test-thinpack-worker-eval.js"),
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::worker-message-terminate-lifecycle",
         directory: "worker-message-terminate-lifecycle",
         entry: "/app/main.js",
@@ -4383,6 +4394,19 @@ console.log('buffer esm exports ok');
 ",
         )],
         capabilities: &["assert", "buffer"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::net-listen-default-address",
+        directory: "net-listen-default-address",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            include_str!(
+                "../../../tests/node/compat/test/parallel/test-thinpack-net-listen-default-address.js"
+            ),
+        )],
+        capabilities: &["assert", "net"],
         error: None,
     },
     PackedTest {

@@ -22,7 +22,8 @@
     : Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\"));
   const dirname = (filename) => {
     const slash = lastSeparator(filename);
-    return slash <= 0 ? "/" : filename.slice(0, slash);
+    if (slash < 0) return ".";
+    return slash === 0 ? "/" : filename.slice(0, slash);
   };
 
   const fail = (code, message) => {

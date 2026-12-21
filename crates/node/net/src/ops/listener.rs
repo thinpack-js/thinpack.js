@@ -1,10 +1,13 @@
 use std::cell::RefCell;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 
+use socket2::SockRef;
 use thinpack_ops::{JsErrorBox, OpState, op2};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::net::{TcpListener, TcpSocket};
 
 use super::connection::insert_connection;
 use super::transport::Transport;
@@ -19,7 +22,7 @@ pub(super) struct Listener {
 
 pub(super) enum ListenerInner {
     Tcp {
-        listener: tokio::net::TcpListener,
+        listener: TcpListener,
         local: String,
     },
     #[cfg(unix)]
@@ -106,15 +109,12 @@ pub(super) async fn op_net_listen(
     #[string] host: String,
     port: u16,
     reuse_port: bool,
+    ipv6_only: bool,
 ) -> Result<u32, JsErrorBox> {
     let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
-    let listener = if reuse_port {
-        bind_reuse_port(&host, port).await.map_err(io_error)?
-    } else {
-        tokio::net::TcpListener::bind((host.as_str(), port))
-            .await
-            .map_err(io_error)?
-    };
+    let listener = bind(&host, port, reuse_port, ipv6_only)
+        .await
+        .map_err(io_error)?;
     let local = listener
         .local_addr()
         .map_or_default(|address| address.to_string());
@@ -126,32 +126,52 @@ pub(super) async fn op_net_listen(
     Ok(id)
 }
 
-#[cfg(windows)]
-async fn bind_reuse_port(host: &str, port: u16) -> io::Result<tokio::net::TcpListener> {
-    // Winsock has no SO_REUSEPORT equivalent; plain bind matches Node's fallback.
-    tokio::net::TcpListener::bind((host, port)).await
-}
-
-#[cfg(unix)]
-async fn bind_reuse_port(host: &str, port: u16) -> io::Result<tokio::net::TcpListener> {
-    use tokio::net::TcpSocket;
+/// Binds a listening socket the way Node's `net.Server` does. An empty host
+/// selects the unspecified address: try dual-stack `::` first, then fall back
+/// to `0.0.0.0` when IPv6 is unavailable.
+async fn bind(host: &str, port: u16, reuse_port: bool, ipv6_only: bool) -> io::Result<TcpListener> {
+    if host.is_empty() {
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+        return bind_addr(v6, reuse_port, ipv6_only).or_else(|_| {
+            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+            bind_addr(v4, reuse_port, false)
+        });
+    }
 
     let mut last_error = None;
     for address in tokio::net::lookup_host((host, port)).await? {
-        let socket = if address.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        socket.set_reuseaddr(true)?;
-        socket.set_reuseport(true)?;
-        match socket.bind(address) {
-            Ok(()) => return socket.listen(511),
+        match bind_addr(address, reuse_port, ipv6_only) {
+            Ok(listener) => return Ok(listener),
             Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error
-        .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address to bind")))
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any address",
+        )
+    }))
+}
+
+fn bind_addr(address: SocketAddr, reuse_port: bool, ipv6_only: bool) -> io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    if address.is_ipv6() {
+        // Node leaves IPv6 listeners dual-stack unless `ipv6Only` is true,
+        // including on platforms where IPV6_V6ONLY defaults to enabled.
+        SockRef::from(&socket).set_only_v6(ipv6_only)?;
+    }
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    if reuse_port {
+        #[cfg(unix)]
+        socket.set_reuseport(true)?;
+    }
+    socket.bind(address)?;
+    socket.listen(511)
 }
 
 #[cfg(unix)]

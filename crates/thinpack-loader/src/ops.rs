@@ -173,6 +173,16 @@ fn resolve_required_file(
     search: Option<&[PathBuf]>,
 ) -> Result<Resolved, thinpack_resolve::Error> {
     let parent_path = Path::new(parent);
+    let resolved_parent;
+    let parent_path = if parent_path.is_absolute() || parent.starts_with('/') || parent.is_empty() {
+        parent_path
+    } else {
+        resolved_parent = std::env::current_dir().map_or_else(
+            |_| parent_path.to_path_buf(),
+            |directory| directory.join(parent_path),
+        );
+        &resolved_parent
+    };
     let conditions = fs.conditions(false);
     search.map_or_else(
         || thinpack_resolve::resolve_with_conditions(specifier, parent_path, fs, conditions),
@@ -250,14 +260,15 @@ fn op_module_lookup_paths(
     }
     let fs = op_state.borrow::<ModuleFs>();
     if is_relative_specifier(specifier) {
-        let path = fs.js_path(parent_directory(parent));
+        let directory = parent_directory(parent);
+        let path = fs.js_path(&directory);
         return format!("p\0{path}");
     }
     let mut reply = String::from("p");
     if !parent.is_empty() {
         let directory = parent_directory(parent);
-        let packed = fs.is_packed(directory);
-        for path in thinpack_resolve::node_module_paths(directory) {
+        let packed = fs.is_packed(&directory);
+        for path in thinpack_resolve::node_module_paths(&directory) {
             let path = path.display().to_string();
             // The lookup includes /node_modules above the /app mount.
             let path = if packed { posix_separators(path) } else { path };
@@ -284,11 +295,19 @@ fn is_relative_specifier(specifier: &str) -> bool {
             || (cfg!(windows) && bytes[1] == b'\\'))
 }
 
-fn parent_directory(parent: &str) -> &Path {
-    Path::new(parent)
+fn parent_directory(parent: &str) -> PathBuf {
+    let directory = Path::new(parent)
         .parent()
         .filter(|directory| !directory.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
+        .unwrap_or_else(|| Path::new("."));
+    if parent.starts_with('/') || !directory.is_relative() {
+        directory.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(
+            |_| directory.to_path_buf(),
+            |current| current.join(directory),
+        )
+    }
 }
 
 #[op2]
@@ -557,6 +576,11 @@ fn op_entry(state: Rc<RefCell<OpState>>) -> String {
                 .map_or_else(|_| "[eval]".into(), |directory| directory.join("[eval]"));
             let url = file_url(&filename).map_or_else(|| "thinpack:eval".to_owned(), String::from);
             format!("v\0{}\0{url}\0{source}", fs.js_path(&filename))
+        }
+        Main::WorkerEval(source) => {
+            // Node names eval workers `[worker eval]` in `__filename`, `__dirname`
+            // and stack traces; relative requests still resolve from the cwd.
+            format!("v\0[worker eval]\0[worker eval]\0{source}")
         }
     }
 }

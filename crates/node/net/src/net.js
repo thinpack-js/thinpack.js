@@ -586,22 +586,25 @@
         return this;
       }
       const port = Number(options.port ?? 0);
-      const host = options.host ?? "0.0.0.0";
+      // An omitted host selects the unspecified address: the native bind tries
+      // dual-stack `::` first and falls back to `0.0.0.0` when IPv6 is unavailable.
+      const host = options.host || "";
+      const ipv6Only = options.ipv6Only === true;
       // Node treats an explicit reusePort as an exclusive listener, which is exactly the
       // independent binding a cluster worker needs.
       if (options.reusePort === true) options.exclusive = true;
       if (options.exclusive !== true && Server[kClusterListen] !== undefined) {
         Server[kClusterListen](this, { address: host, port }, (bindPort) => {
-          this.#bindTcp(host, bindPort, true, callback);
+          this.#bindTcp(host, bindPort, true, ipv6Only, callback);
         });
         return this;
       }
-      this.#bindTcp(host, port, options.reusePort === true, callback);
+      this.#bindTcp(host, port, options.reusePort === true, ipv6Only, callback);
       return this;
     }
 
-    #bindTcp(host, port, reusePort, callback) {
-      op_net_listen(String(host), port, reusePort === true)
+    #bindTcp(host, port, reusePort, ipv6Only, callback) {
+      op_net_listen(String(host), port, reusePort === true, ipv6Only)
         .then((id) => this.#listening(id, callback))
         .catch((error) => this.emit("error", socketError(error, "listen", `${host}:${port}`)));
     }

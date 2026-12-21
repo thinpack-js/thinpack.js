@@ -148,8 +148,15 @@ pub fn close(id: PortId) {
 }
 
 #[derive(Debug)]
+pub enum WorkerEntry {
+    File(PathBuf),
+    Eval(String),
+}
+
+#[derive(Debug)]
 pub struct WorkerSpec {
-    pub script: PathBuf,
+    pub entry: WorkerEntry,
+    pub argv: Vec<String>,
     pub data: Vec<u8>,
     pub env: String,
     pub parent_port: PortId,
@@ -162,6 +169,7 @@ pub struct WorkerContext {
     pub thread_id: WorkerId,
     pub port: PortId,
     pub peer: PortId,
+    pub argv: Vec<String>,
     pub data: Vec<u8>,
     pub env: String,
 }
@@ -173,6 +181,7 @@ impl WorkerSpec {
             thread_id: self.thread_id,
             port: self.parent_port,
             peer: self.parent_peer,
+            argv: self.argv.clone(),
             data: self.data.clone(),
             env: self.env.clone(),
         }

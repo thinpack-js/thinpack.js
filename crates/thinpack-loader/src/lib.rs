@@ -37,6 +37,9 @@ fn missing_builtin_message(specifier: &str) -> String {
 pub enum Main {
     File(PathBuf),
     Eval(String),
+    /// A `worker_threads` eval entry, named `[worker eval]` like Node while
+    /// resolving relative requests from the working directory.
+    WorkerEval(String),
 }
 
 /// Where the module system finds the files it loads.

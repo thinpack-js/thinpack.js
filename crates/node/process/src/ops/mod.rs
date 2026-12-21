@@ -3,6 +3,7 @@ mod tty;
 
 use thinpack_core::Invocation;
 use thinpack_core::uv::io_error_to_uv;
+use thinpack_core::worker::WorkerContext;
 use thinpack_ops::{JsErrorBox, OpDecl, OpState, OpValue, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -27,6 +28,11 @@ pub(crate) const OPS: &[OpDecl] = &[
 pub(crate) fn op_process_argv(state: &OpState) -> String {
     let mut arguments = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
     let executable = arguments.next().unwrap_or_default();
+    if let Some(context) = state.try_borrow::<WorkerContext>() {
+        let mut argv = vec![executable];
+        argv.extend(context.argv.iter().cloned());
+        return argv.join("\0");
+    }
     let rest: Vec<String> = arguments.collect();
 
     // The host `thinpack-rt -e <code> [args]` form hides the eval source pair

@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use thinpack_core::worker::WorkerContext;
+use thinpack_core::worker::{WorkerContext, WorkerEntry};
 use thinpack_core::{
     Assets, BACKEND, BuiltinSources, Error, Invocation, IsMainIsolate, IsolateInputs, Runtime,
 };
@@ -196,7 +196,7 @@ pub(crate) fn run(
 
     let entry = match &input {
         Main::File(path) => Some((path.clone(), thinpack_loader::is_esm(path, &fs))),
-        Main::Eval(_) => None,
+        Main::Eval(_) | Main::WorkerEval(_) => None,
     };
     event_loop(registry::needs_io())?.block_on(async move {
         let mut runtime = isolate_runtime(input, &fs, assets, true, invocation, None)?;
@@ -333,19 +333,17 @@ fn run_worker(
     assets: Assets,
 ) -> Result<(), Error> {
     let context = spec.context();
-    let entry = spec.script;
-    let esm = thinpack_loader::is_esm(&entry, &fs);
+    let (input, entry) = match spec.entry {
+        WorkerEntry::File(path) => {
+            let esm = thinpack_loader::is_esm(&path, &fs);
+            (Main::File(path.clone()), Some((path, esm)))
+        }
+        WorkerEntry::Eval(source) => (Main::WorkerEval(source), None),
+    };
 
     event_loop(registry::needs_io())?.block_on(async move {
-        let mut runtime = isolate_runtime(
-            Main::File(entry.clone()),
-            &fs,
-            assets,
-            false,
-            None,
-            Some(context),
-        )?;
-        execute(&mut runtime, Some((entry, esm))).await
+        let mut runtime = isolate_runtime(input, &fs, assets, false, None, Some(context))?;
+        execute(&mut runtime, entry).await
     })
 }
 
