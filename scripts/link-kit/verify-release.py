@@ -155,6 +155,7 @@ def detached(distribution, workspace, target, backend):
     if installed_cli.with_name("thinpack-rt").exists():
         raise ValueError("release distribution unexpectedly ships a sibling runtime")
     kit = installed_cli.with_name("link-kit")
+    host = installed_cli.with_name("host")
     runtime_files = [installed_cli]
     lazy_quickjs_darwin = target.endswith("-darwin") and backend == "quickjs"
     expected_app = {"answer": 42, "greeting": "from fs", "hash": hashlib.sha256(b"from SEA").hexdigest()}
@@ -235,18 +236,20 @@ def detached(distribution, workspace, target, backend):
     runtime_files.append(warm_runtime)
 
     rejected = workspace / "rejected"
-    for removed in ("--template", "--link-kit"):
-        usage_rejection([cli, "pack", loose.name, removed, "unused", "-o", rejected],
-                        removed, workspace, run_env, rejected)
-        usage_rejection([cli, "run", loose.name, removed, "unused"], removed, workspace, run_env)
-        usage_rejection([cli, "warm-cache", output, removed, "unused"], removed, workspace, warm_env)
+    usage_rejection([cli, "pack", loose.name, "--template", "unused", "-o", rejected],
+                    "--template", workspace, run_env, rejected)
+    for unsupported in ("--link-kit", "--target"):
+        usage_rejection([cli, "run", loose.name, unsupported, "unused"], unsupported,
+                        workspace, run_env)
+        usage_rejection([cli, "warm-cache", output, unsupported, "unused"], unsupported,
+                        workspace, warm_env)
     for removed in ("--rebuild", "--source"):
         usage_rejection([cli, "pack", "app.cjs", removed], removed, workspace, pack_env)
 
     # Darwin checks the payload and signature of the final image in this list.
     runtime_files.append(output)
     if target.endswith("-musl"):
-        runtime_files.insert(0, kit / "bin/ld")
+        runtime_files.insert(0, host / "bin/ld")
     platform_checks(runtime_files, target)
 
     if backend == "quickjs":
@@ -322,6 +325,10 @@ def verify(archive, skip_install, windows_seed_size=None):
         extracted = workspace / "unpacked" / stem
         kit = extracted / "link-kit"
         manifest = json.loads((kit / "kit.json").read_text())
+        if manifest.get("format") != 3:
+            raise ValueError(f"unexpected link kit format {manifest.get('format')}")
+        if not (extracted / "host" / "bin").is_dir():
+            raise ValueError("release distribution is missing the host linker directory")
         if (manifest["target"], manifest["backend"]) != (target, backend):
             raise ValueError("the link kit and release manifest name different targets")
         if target == "x86_64-pc-windows-gnullvm":

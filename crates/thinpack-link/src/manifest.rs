@@ -28,63 +28,76 @@ pub enum Linker {
     GnuLd,
 }
 
+#[derive(Debug)]
+pub struct LinkRequest<'a> {
+    pub target_kit: &'a Path,
+    pub host_tool: &'a Path,
+    pub target: Target,
+    pub scratch: &'a Path,
+    pub selection: &'a Path,
+    pub payload: Option<&'a Path>,
+    pub output: &'a Path,
+}
+
 impl Linker {
-    /// Prepare the kit's native linker with its target-specific flags and environment.
+    /// Prepare the host linker for a target kit.
+    ///
+    /// The target kit owns the relocatable `link.args` and target inputs; the host tool owns
+    /// the executable LLD driver and its host runtime libraries. Keeping the two directories
+    /// separate lets one host LLD link ELF, Mach-O, and COFF kits for other platforms.
     ///
     /// # Errors
     ///
-    /// Returns an error if the kit's `link.args` cannot be read.
-    pub fn command(
-        self,
-        root: &Path,
-        target: Target,
-        scratch: &Path,
-        selection: &Path,
-        payload: Option<&Path>,
-        output: &Path,
-    ) -> Result<Command, String> {
-        let args = fs::read_to_string(root.join("link.args"))
-            .map_err(|error| format!("{}: cannot read link.args: {error}", root.display()))?;
-        let linker = match self {
-            Self::Lld if target.platform == Platform::GnuPe => root.join("bin/ld.lld.exe"),
-            Self::Lld => root.join("bin/rust-lld"),
-            Self::GnuLd => root.join("bin/ld"),
-        };
-        let mut command = Command::new(&linker);
-        command.current_dir(root).env_clear();
-        let flavor = match (self, target.platform) {
-            (Self::Lld, Platform::Gnu | Platform::Musl) => Some("gnu"),
+    /// Returns an error if the kit's `link.args` or host linker cannot be used.
+    pub fn command(self, request: &LinkRequest<'_>) -> Result<Command, String> {
+        let args = fs::read_to_string(request.target_kit.join("link.args")).map_err(|error| {
+            format!(
+                "{}: cannot read link.args: {error}",
+                request.target_kit.display()
+            )
+        })?;
+        let executable = request.host_tool.join("bin").join(match self {
+            Self::Lld => format!("lld{}", std::env::consts::EXE_SUFFIX),
+            Self::GnuLd => format!("ld{}", std::env::consts::EXE_SUFFIX),
+        });
+        if !executable.is_file() {
+            return Err(format!(
+                "{}: missing host linker (install a complete Thinpack distribution)",
+                executable.display()
+            ));
+        }
+        let mut command = Command::new(&executable);
+        command.current_dir(request.target_kit).env_clear();
+        let flavor = match (self, request.target.platform) {
+            (Self::Lld, Platform::Gnu | Platform::Musl | Platform::GnuPe) => Some("gnu"),
             (Self::Lld, Platform::Darwin) => Some("darwin"),
-            (Self::Lld, Platform::GnuPe) | (Self::GnuLd, _) => None,
+            (Self::GnuLd, _) => None,
         };
         if let Some(flavor) = flavor {
             command.args(["-flavor", flavor]);
         }
-        match target.platform {
-            Platform::Gnu => {
-                command.env("LD_LIBRARY_PATH", root.join("lib"));
+        #[cfg(target_os = "macos")]
+        command.env("DYLD_LIBRARY_PATH", request.host_tool.join("lib"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        command.env("LD_LIBRARY_PATH", request.host_tool.join("lib"));
+        if request.target.platform == Platform::GnuPe {
+            if let Some(system_root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", system_root);
             }
-            Platform::Darwin => {
-                command.env("DYLD_LIBRARY_PATH", root.join("lib"));
-            }
-            Platform::GnuPe => {
-                if let Some(system_root) = std::env::var_os("SystemRoot") {
-                    command.env("SystemRoot", system_root);
-                }
-                command.env("TEMP", scratch).env("TMP", scratch);
-            }
-            Platform::Musl => {}
+            command
+                .env("TEMP", request.scratch)
+                .env("TMP", request.scratch);
         }
-        command.arg(selection).args(args.lines());
-        if let Some(payload) = payload {
+        command.arg(request.selection).args(args.lines());
+        if let Some(payload) = request.payload {
             command
                 .args(["-sectcreate", MACHO_PAYLOAD_SEGMENT, MACHO_PAYLOAD_SECTION])
                 .arg(payload);
         }
-        if target.platform == Platform::Darwin {
+        if request.target.platform == Platform::Darwin {
             command.arg("-adhoc_codesign");
         }
-        command.arg("-o").arg(output);
+        command.arg("-o").arg(request.output);
         Ok(command)
     }
 }
@@ -99,6 +112,11 @@ impl KitManifest {
         let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
         serde_json::from_slice(&bytes)
             .map_err(|error| format!("{}: invalid link kit manifest: {error}", path.display()))
+    }
+
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
     }
 
     /// Check the kit's compatibility and return its backend.
@@ -143,15 +161,6 @@ impl KitManifest {
         }
         if target.platform != Platform::Musl && matches!(self.linker, Linker::GnuLd) {
             return Err(format!("unsupported link kit linker for {}", target.triple));
-        }
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        if let Some(minimum) = self.abi.strip_prefix("glibc-") {
-            let glibc = glibc_version();
-            if version_pair(glibc) < version_pair(minimum) {
-                return Err(format!(
-                    "link kit requires glibc {minimum} or later (host has {glibc})"
-                ));
-            }
         }
         let backend = Backend::parse(&self.backend)
             .filter(|backend| target.supports(*backend))
@@ -202,17 +211,6 @@ impl KitManifest {
 fn version_pair(version: &str) -> Option<(u32, u32)> {
     let mut parts = version.split('.');
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn glibc_version() -> &'static str {
-    unsafe extern "C" {
-        fn gnu_get_libc_version() -> *const std::ffi::c_char;
-    }
-    // SAFETY: glibc returns a NUL-terminated version string with static storage.
-    unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) }
-        .to_str()
-        .expect("glibc version is ASCII")
 }
 
 #[cfg(test)]

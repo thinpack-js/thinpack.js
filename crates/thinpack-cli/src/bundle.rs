@@ -4,9 +4,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-#[cfg(unix)]
-use anyhow::anyhow;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use rayon::prelude::*;
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
@@ -16,6 +14,7 @@ use thinpack_resolve::HostFs;
 use crate::link_kit::Selection;
 use crate::options::{AssetInput, CompressionLevel, Options};
 use crate::templates::{ResolvedTemplate, TemplateInfo};
+use thinpack_link::Target;
 
 /// Host files at or above this threshold stream directly into the payload blob
 /// rather than buffering in a temporary `Vec<u8>`.
@@ -26,29 +25,32 @@ const READ_BATCH: usize = 64;
 
 pub(crate) enum Runtime {
     Template(ResolvedTemplate),
-    #[cfg(unix)]
     MachO(Selection),
 }
 
 impl Runtime {
     pub(crate) fn resolve(
         options: &Options,
+        target: Target,
         required: &[&'static Module],
     ) -> Result<(Self, Option<PathBuf>)> {
-        let selected = Selection::open(options.backend, required)?;
+        let selected = Selection::open(
+            target,
+            options.backend,
+            options.link_kit.as_deref(),
+            required,
+        )?;
         let wasm_library = selected.wasm_library();
-        let cache = thinpack_pack::cache_root()?;
-        #[cfg(unix)]
         if selected.packs_macho() {
             return Ok((Self::MachO(selected), wasm_library));
         }
+        let cache = thinpack_pack::cache_root()?;
         Ok((selected.resolve(&cache).map(Self::Template)?, wasm_library))
     }
 
     pub(crate) const fn info(&self) -> &TemplateInfo {
         match self {
             Self::Template(template) => &template.info,
-            #[cfg(unix)]
             Self::MachO(selected) => &selected.info,
         }
     }
@@ -133,7 +135,6 @@ pub(crate) fn write(
             copy_permissions(&template.path, output)?;
             Ok((written.payload, written.total))
         }
-        #[cfg(unix)]
         Runtime::MachO(selection) => {
             let payload = thinpack_pack::assemble(manifest, &compressed, compression)?;
             let output = std::path::absolute(output)?;
@@ -183,12 +184,12 @@ pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn default_output(entry: &Path) -> PathBuf {
+pub(crate) fn default_output(entry: &Path, target: Target) -> PathBuf {
     let stem = entry.file_stem().map_or_else(
         || "app".to_owned(),
         |stem| stem.to_string_lossy().into_owned(),
     );
-    PathBuf::from(format!("{stem}{}", std::env::consts::EXE_SUFFIX))
+    PathBuf::from(format!("{stem}{}", target.executable_suffix()))
 }
 
 fn record_length(len: usize) -> Result<u32> {
@@ -367,14 +368,20 @@ mod tests {
 
     #[test]
     fn default_output_uses_stem_and_executable_suffix() {
-        let expected = format!("app{}", std::env::consts::EXE_SUFFIX);
+        let target = Target::current().expect("host target is supported");
+        let expected = format!("app{}", target.executable_suffix());
         assert_eq!(
-            default_output(Path::new("src/app.js")),
+            default_output(Path::new("src/app.js"), target),
             PathBuf::from(&expected)
         );
         assert_eq!(
-            default_output(Path::new("app.exe")),
+            default_output(Path::new("app.exe"), target),
             PathBuf::from(&expected)
+        );
+        let windows = Target::parse("x86_64-pc-windows-gnullvm").unwrap();
+        assert_eq!(
+            default_output(Path::new("src/app.js"), windows),
+            PathBuf::from("app.exe")
         );
     }
 

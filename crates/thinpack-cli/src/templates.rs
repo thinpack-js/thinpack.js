@@ -5,6 +5,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use thinpack_link::Target;
 use thinpack_pack::Backend;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -16,10 +17,11 @@ pub(crate) struct TemplateMetadata {
     backend: String,
     capabilities_hash: u64,
     capabilities: Vec<String>,
+    target: String,
 }
 
 impl TemplateMetadata {
-    pub(crate) fn new(binary: &Path, info: &TemplateInfo) -> Result<Self> {
+    pub(crate) fn new(binary: &Path, info: &TemplateInfo, target: &str) -> Result<Self> {
         let (len, modified) = Self::stamp(binary)?;
         Ok(Self {
             len,
@@ -29,6 +31,7 @@ impl TemplateMetadata {
             backend: info.backend.name().to_owned(),
             capabilities_hash: info.capabilities_hash,
             capabilities: info.capabilities.clone(),
+            target: target.to_owned(),
         })
     }
 
@@ -38,7 +41,7 @@ impl TemplateMetadata {
         Ok((metadata.len(), modified))
     }
 
-    fn read(binary: &Path) -> Option<TemplateInfo> {
+    fn read(binary: &Path) -> Option<(TemplateInfo, String)> {
         let metadata_path = binary.with_file_name("meta.json");
         if !crate::secure_cache::is_private_cache_file(&metadata_path) {
             return None;
@@ -50,12 +53,15 @@ impl TemplateMetadata {
         {
             return None;
         }
-        Some(TemplateInfo {
-            version: meta.version,
-            backend: Backend::parse(&meta.backend)?,
-            capabilities_hash: meta.capabilities_hash,
-            capabilities: meta.capabilities,
-        })
+        Some((
+            TemplateInfo {
+                version: meta.version,
+                backend: Backend::parse(&meta.backend)?,
+                capabilities_hash: meta.capabilities_hash,
+                capabilities: meta.capabilities,
+            },
+            meta.target,
+        ))
     }
 
     pub(crate) fn write(&self, binary: &Path) -> Result<()> {
@@ -70,30 +76,66 @@ impl TemplateMetadata {
     }
 }
 
+pub(crate) struct CachedTemplate {
+    pub info: TemplateInfo,
+    pub target: String,
+}
+
 pub(crate) fn inspect_cached(
     binary: &Path,
     expected: Option<&TemplateInfo>,
-) -> Result<TemplateInfo> {
+    expected_target: Option<&Target>,
+) -> Result<CachedTemplate> {
     if !crate::secure_cache::is_private_cache_file(binary) {
         bail!("{}: unsafe cached runtime file", binary.display());
     }
-    if let Some(info) = TemplateMetadata::read(binary)
-        && expected.is_none_or(|expected| info == *expected)
-    {
-        return Ok(info);
+    if let Some((info, target)) = TemplateMetadata::read(binary) {
+        if let Some(expected_target) = expected_target
+            && expected_target.triple != target
+        {
+            bail!(
+                "{}: cached runtime target is {target}, expected {}",
+                binary.display(),
+                expected_target.triple
+            );
+        }
+        if expected.is_none_or(|expected| *expected == info) {
+            return Ok(CachedTemplate { info, target });
+        }
+        if expected_target.is_some_and(|target| Target::current() != Some(*target)) {
+            bail!(
+                "{}: cached runtime metadata does not match",
+                binary.display()
+            );
+        }
+    }
+    if expected_target.is_some_and(|target| Target::current() != Some(*target)) {
+        bail!(
+            "{}: no cached metadata for cross-target runtime; relink it",
+            binary.display()
+        );
     }
     let info = inspect(binary)?;
-    if expected.is_none_or(|expected| info == *expected)
-        && let Ok(meta) = TemplateMetadata::new(binary, &info)
+    let target = expected_target
+        .map(|target| target.triple.to_owned())
+        .or_else(|| Target::current().map(|target| target.triple.to_owned()))
+        .ok_or_else(|| {
+            anyhow!(
+                "{}: unknown host target for cached runtime",
+                binary.display()
+            )
+        })?;
+    if expected.is_none_or(|expected| *expected == info)
+        && let Ok(meta) = TemplateMetadata::new(binary, &info, &target)
     {
         let _ = meta.write(binary);
     }
-    Ok(info)
+    Ok(CachedTemplate { info, target })
 }
 
 /// The name of a standalone linked runtime in the selected-runtime cache.
-pub(crate) fn runtime_binary() -> String {
-    format!("thinpack-rt{}", std::env::consts::EXE_SUFFIX)
+pub(crate) fn runtime_binary(target: Target) -> String {
+    format!("thinpack-rt{}", target.executable_suffix())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

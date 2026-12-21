@@ -26,7 +26,7 @@ console.log(child.stdout.trim());
 JS
 
 help=$(detached thinpack --help)
-case "$help" in *--rebuild*|*--source*|*--template*|*--link-kit*) exit 1 ;; esac
+case "$help" in *--rebuild*|*--source*|*--template*) exit 1 ;; esac
 detached thinpack pack hello.cjs -o hello
 test "$(detached "$scratch/hello")" = hello
 test -d cache/link-kits
@@ -55,14 +55,14 @@ reject thinpack "unexpected argument '--source'" --source checkout
 reject thinpack 'unknown backend `jsc`' --backend jsc
 reject thinpack 'unknown backend `v8`' --backend v8
 reject thinpack "unexpected argument '--template'" --template unused
-reject thinpack "unexpected argument '--link-kit'" --link-kit unused
+reject thinpack "unsupported target \`nope\`" --target nope
 mkdir -p incompatible
 invalid_cli="$scratch/incompatible/thinpack"
 cp "$dist/thinpack" "$invalid_cli"
 reject "$invalid_cli" 'cannot open link kit'
 mkdir -p incompatible/link-kit
 reject "$invalid_cli" 'kit.json'
-sed 's/"format": 2/"format": 99/' "$kit/kit.json" > incompatible/link-kit/kit.json
+sed 's/"format": 3/"format": 99/' "$kit/kit.json" > incompatible/link-kit/kit.json
 reject "$invalid_cli" 'unsupported link kit format 99'
 sed 's/^  "version": "[^"]*"/  "version": "0.0.0"/' "$kit/kit.json" > incompatible/link-kit/kit.json
 reject "$invalid_cli" 'link kit is Thinpack 0.0.0'

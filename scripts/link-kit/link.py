@@ -229,6 +229,13 @@ def collect_native(inputs, stage, kit):
     return explicit_objects
 
 
+def host_dirs(stage):
+    host = stage / "host"
+    for directory in ("bin", "lib"):
+        (host / directory).mkdir(parents=True, exist_ok=True)
+    return host
+
+
 def build_musl(args, stage, kit, seed, modules):
     cc = os.environ["CC"]
     configured = sp.check_output([cc, "-print-prog-name=ld"], text=True).strip()
@@ -238,7 +245,9 @@ def build_musl(args, stage, kit, seed, modules):
     tool = Path(linker).resolve()
     if "INTERP" in sp.check_output(["readelf", "-lW", tool], text=True):
         raise ValueError(f"musl kit linker is dynamic: {tool}")
-    shutil.copy2(tool, kit / "bin/ld")
+    (kit / "inputs").mkdir(parents=True, exist_ok=True)
+    host = host_dirs(stage)
+    shutil.copy2(tool, host / "bin/ld")
     search = [Path(args[i + 1]) for i, arg in enumerate(args) if arg == "-L"]
     inputs = {}
     def store(path):
@@ -276,7 +285,7 @@ def build_musl(args, stage, kit, seed, modules):
             link_args.append(arg)
     (kit / "link.args").write_text("\n".join(link_args) + "\n")
     probe = stage / "seed"
-    sp.run([kit / "bin/ld", seed, *link_args, "-o", probe], cwd=kit, check=True)
+    sp.run([host / "bin/ld", seed, *link_args, "-o", probe], cwd=kit, check=True)
     if "INTERP" in sp.check_output(["readelf", "-lW", probe], text=True):
         raise ValueError("the musl seed executable is dynamically linked")
     # Static musl binaries have no dynamic loader, so there is no shared WAMR
@@ -290,9 +299,12 @@ def build_gnu(args, stage, kit, seed, modules):
     lld = rust / f"lib/rustlib/{TARGET}/bin/rust-lld"
     llvm = next((rust / "lib").glob("libLLVM.so.*"))
     inputs, libraries, output = rust_inputs(args)
-    shutil.copy2(lld, kit / "bin/rust-lld")
-    shutil.copyfile(llvm, kit / "lib" / llvm.name)
-    shutil.copyfile(compiler_file("libz.so.1"), kit / "lib/libz.so.1")
+    for directory in ("inputs", "sysroot"):
+        (kit / directory).mkdir(parents=True, exist_ok=True)
+    host = host_dirs(stage)
+    shutil.copy2(lld, host / "bin/lld")
+    shutil.copyfile(llvm, host / "lib" / llvm.name)
+    shutil.copyfile(compiler_file("libz.so.1"), host / "lib/libz.so.1")
 
     crt_start = ["Scrt1.o", "crti.o", "crtbeginS.o"]
     crt_end = ["crtendS.o", "crtn.o"]
@@ -337,8 +349,7 @@ def build(args):
     modules = tomllib.loads((source / "capabilities.toml").read_text())["modules"]
     seed = compile_seed(stage)
     kit = stage / "kit"
-    for directory in ["bin", "lib", "inputs", "sysroot"]:
-        (kit / directory).mkdir(parents=True, exist_ok=True)
+    kit.mkdir()
     builder = build_musl if MUSL else build_gnu
     builder(args, stage, kit, seed, modules)
 

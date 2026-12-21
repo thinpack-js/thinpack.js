@@ -106,7 +106,7 @@ class Notice:
         text = f"""Thinpack Windows x64 QuickJS link kit
 Actual target: x86_64-pc-windows-gnullvm (GNU PE and system UCRT).
 
-LLVM-MinGW 20261117 (LLVM 23.1.6) supplies ld.lld.exe, libLLVM-23.dll,
+LLVM-MinGW 20261117 (LLVM 23.1.6) supplies the host lld.exe driver (from ld.lld.exe), libLLVM-23.dll,
 libc++.dll, libunwind.dll, LLVM runtime objects, and the MinGW-w64 startup,
 compatibility, and system DLL import archives. Its libmsvcrt.a is the byte-identical
 alias for the MinGW-w64 UCRT archive. The kit carries open-source MinGW-w64

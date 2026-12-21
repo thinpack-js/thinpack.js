@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use thinpack_link::Target;
 use thinpack_pack::Backend;
 
 /// Pack a JavaScript/TypeScript entry's module graph and needed built-ins into a single executable.
@@ -103,6 +104,14 @@ pub(crate) struct PackArgs {
     #[arg(long, value_name = "path")]
     pub include: Vec<PathBuf>,
 
+    /// Target platform triple (defaults to the host).
+    #[arg(long, value_name = "triple", value_parser = parse_target)]
+    pub target: Option<Target>,
+
+    /// Link kit directory for the target (defaults to the adjacent kit or link-kits/<triple>).
+    #[arg(long, value_name = "path")]
+    pub link_kit: Option<PathBuf>,
+
     /// Print the derived capability set and exit.
     #[arg(long)]
     pub list_capabilities: bool,
@@ -140,6 +149,8 @@ pub(crate) struct Options {
     pub conditions: Vec<String>,
     pub list_capabilities: bool,
     pub compression: CompressionLevel,
+    pub target: Option<Target>,
+    pub link_kit: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -178,6 +189,8 @@ impl CommonArgs {
             conditions,
             list_capabilities: false,
             compression: CompressionLevel::Balanced,
+            target: None,
+            link_kit: None,
         }
     }
 }
@@ -191,6 +204,8 @@ impl PackArgs {
         options.compression = self.compression;
         options.include = self.include;
         options.list_capabilities = self.list_capabilities;
+        options.target = self.target;
+        options.link_kit = self.link_kit;
         options
     }
 }
@@ -226,6 +241,17 @@ fn parse_asset(value: &str) -> Result<AssetInput, String> {
 
 fn parse_backend(value: &str) -> Result<Backend, String> {
     Backend::parse(value).ok_or_else(|| format!("unknown backend `{value}`; expected quickjs"))
+}
+
+fn parse_target(value: &str) -> Result<Target, String> {
+    Target::parse(value).ok_or_else(|| {
+        let supported = Target::ALL
+            .iter()
+            .map(|target| target.triple)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("unsupported target `{value}`; expected one of {supported}")
+    })
 }
 
 fn parse_module_list(value: &str) -> Result<ModuleList, String> {
@@ -277,6 +303,8 @@ mod tests {
         let options = args.into_options();
         assert_eq!(options.entry, PathBuf::from("app.js"));
         assert_eq!(options.output, Some(PathBuf::from("out.bin")));
+        assert_eq!(options.target, None);
+        assert_eq!(options.link_kit, None);
         assert_eq!(options.root, Some(PathBuf::from("packages/app")));
         assert_eq!(
             options.assets,
@@ -290,6 +318,37 @@ mod tests {
         assert_eq!(options.compression, CompressionLevel::Max);
         assert_eq!(options.backend, Some(Backend::QuickJs));
         assert!(options.strict);
+    }
+
+    #[test]
+    fn pack_parses_target_and_link_kit_options() {
+        let cli = parse(&[
+            "pack",
+            "app.js",
+            "--target",
+            "aarch64-apple-darwin",
+            "--link-kit",
+            "kits/macos",
+        ])
+        .expect("parse cross target");
+        let Command::Pack(args) = cli.command else {
+            panic!("expected pack subcommand");
+        };
+        let options = args.into_options();
+        assert_eq!(
+            options.target.map(|target| target.triple),
+            Some("aarch64-apple-darwin")
+        );
+        assert_eq!(options.link_kit, Some(PathBuf::from("kits/macos")));
+
+        let err =
+            parse(&["pack", "app.js", "--target", "unknown-target"]).expect_err("unknown target");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("unsupported target `unknown-target`"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("x86_64-unknown-linux-gnu"), "{rendered}");
     }
 
     #[test]

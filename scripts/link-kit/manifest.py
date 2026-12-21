@@ -26,7 +26,7 @@ def finish(kit, modules, probe, abi, linker, libraries, *, env=None):
     checksums = "\n".join(f"{file_hash(path)}  {path.relative_to(kit).as_posix()}" for path in
                           sorted(kit.rglob("*")) if path.is_file()) + "\n"
     manifest = {
-        "format": 2,
+        "format": 3,
         "target": settings["THINPACK_KIT_TARGET"],
         "abi": abi,
         "backend": fields["backend"],

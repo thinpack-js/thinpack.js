@@ -63,6 +63,7 @@ def build(output, target, backend, xtask):
             "-C", f"link-arg=--thinpack-kit-stage={scratch}", env=env,
         )
         shutil.move(Path(scratch) / "kit", output / "link-kit")
+        shutil.move(Path(scratch) / "host", output / "host")
 
 
 def arguments(args):
@@ -82,25 +83,28 @@ def capture(args):
     sysroot = Path(os.environ["THINPACK_KIT_SYSROOT"])
     kit = stage / "kit"
     kit.mkdir()
-    for directory in ("bin", "inputs", "lib", "licenses"):
+    for directory in ("inputs", "lib", "licenses"):
         (kit / directory).mkdir()
+    host = stage / "host"
+    (host / "bin").mkdir(parents=True)
+    (host / "lib").mkdir()
     rust_docs = sysroot / "share/doc/rust"
     shutil.copytree(rust_docs / "licenses", kit / "licenses/rust")
     for notice in rust_docs.glob("COPYRIGHT*"):
         shutil.copyfile(notice, kit / "licenses" / notice.name)
 
     lld = sysroot / "lib/rustlib" / target / "bin/rust-lld"
-    shutil.copy2(lld, kit / "bin/rust-lld")
+    shutil.copy2(lld, host / "bin/lld")
     for library in (sysroot / "lib").glob("*LLVM*.dylib"):
         if library.is_file():
-            shutil.copyfile(library, kit / "lib" / library.name)
+            shutil.copyfile(library, host / "lib" / library.name)
 
     selection = stage / "seed.o"
     run(xtask, "link-selection", target, selection, env=without_capture())
     argv = list(arguments(args))
     if argv[:1] == ["-flavor"]:
         del argv[:2]
-    packed_args, probe, output, libraries = darwin_kit(lld, argv, stage, kit, selection, target, xtask)
+    packed_args, probe, output, libraries = darwin_kit(argv, stage, kit, host, selection, target, xtask)
 
     if any("\n" in arg or "\r" in arg for arg in packed_args):
         raise ValueError("link kit arguments cannot contain newlines")
@@ -129,7 +133,7 @@ class Inputs:
         return self.paths[source]
 
 
-def darwin_kit(lld, argv, stage, kit, selection, target, xtask):
+def darwin_kit(argv, stage, kit, host, selection, target, xtask):
     args = enumerate(argv)
     portable = []
     inputs = Inputs(kit)
@@ -187,9 +191,9 @@ def darwin_kit(lld, argv, stage, kit, selection, target, xtask):
     for symbol in napi_symbols():
         portable.extend(["-exported_symbol", f"_{symbol}"])
     detached = stage / "detached"
-    run(kit / "bin/rust-lld", "-flavor", "darwin", selection, *portable,
+    run(host / "bin/lld", "-flavor", "darwin", selection, *portable,
         "-adhoc_codesign", "-o", detached, cwd=kit,
-        env={"DYLD_LIBRARY_PATH": str(kit / "lib")})
+        env={"DYLD_LIBRARY_PATH": str(host / "lib")})
     run("/usr/bin/codesign", "--verify", "--strict", detached)
     check_napi_exports(xtask, detached)
     return [*portable, "-S", "-x"], detached, output, [library[0] for library in interfaces[0]]

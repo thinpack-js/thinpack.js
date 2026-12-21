@@ -9,7 +9,7 @@ use crate::build;
 use super::elf::{
     glibc_requirement_from_bytes, parse_glibc_requirement, parse_version, version_text,
 };
-use super::{Config, HashingWriter, kit_files};
+use super::{Config, HashingWriter, distribution_files};
 
 #[test]
 fn windows_archive_keeps_the_published_asset_label() {
@@ -77,19 +77,19 @@ fn hashing_writer_matches_streaming_sha256_file() {
 }
 
 #[test]
-fn kit_files_lists_sorted_regular_files_and_rejects_symlinks() {
+fn distribution_files_lists_sorted_regular_files_and_rejects_symlinks() {
     let dir = tempfile::tempdir().unwrap();
     let stage = dir.path();
-    fs::create_dir_all(stage.join("link-kit/bin")).unwrap();
     fs::create_dir_all(stage.join("link-kit/lib")).unwrap();
+    fs::create_dir_all(stage.join("host/bin")).unwrap();
     fs::write(stage.join("link-kit/kit.json"), "{}").unwrap();
     fs::write(stage.join("link-kit/lib/a.a"), "lib").unwrap();
-    fs::write(stage.join("link-kit/bin/lld"), "bin").unwrap();
+    fs::write(stage.join("host/bin/lld"), "bin").unwrap();
 
     assert_eq!(
-        kit_files(stage).unwrap(),
+        distribution_files(stage).unwrap(),
         vec![
-            PathBuf::from("link-kit/bin/lld"),
+            PathBuf::from("host/bin/lld"),
             PathBuf::from("link-kit/kit.json"),
             PathBuf::from("link-kit/lib/a.a"),
         ]
@@ -102,10 +102,10 @@ fn kit_files_lists_sorted_regular_files_and_rejects_symlinks() {
             stage.join("link-kit/extra-link"),
         )
         .unwrap();
-        let error = kit_files(stage)
-            .expect_err("symlinks in link-kit must fail")
+        let error = distribution_files(stage)
+            .expect_err("symlinks in the distribution must fail")
             .to_string();
-        assert!(error.contains("unexpected kit entry"), "{error}");
+        assert!(error.contains("unexpected distribution entry"), "{error}");
     }
 }
 
@@ -243,7 +243,7 @@ mod installer {
                 Compression::fast(),
             );
             let mut tar = Builder::new(encoder);
-            for file in ["thinpack", "link-kit/kit.json", "link-kit/bin/rust-lld"] {
+            for file in ["thinpack", "link-kit/kit.json", "host/bin/lld"] {
                 let mut header = Header::new_ustar();
                 header.set_entry_type(EntryType::Regular);
                 header.set_size(marker.len() as u64);

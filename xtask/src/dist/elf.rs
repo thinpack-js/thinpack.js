@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, anyhow, bail};
 use object::read::elf::{ElfFile, FileHeader};
 
-use super::{CLI, Config, KIT_DIR, kit_files};
+use super::{CLI, Config, HOST_DIR, KIT_DIR, distribution_files};
 
 const KIT_GLIBC_FLOOR: (u32, u32, u32) = (2, 36, 0);
 
@@ -15,8 +15,9 @@ pub(super) fn glibc_floor(config: &Config, stage: &Path) -> Result<Option<String
         return Ok(None);
     }
     let mut binaries = vec![PathBuf::from(config.file_name(CLI, true))];
-    binaries.extend(kit_files(stage)?.into_iter().filter(|file| {
-        file.starts_with(Path::new(KIT_DIR).join("bin"))
+    binaries.extend(distribution_files(stage)?.into_iter().filter(|file| {
+        file.starts_with(Path::new(HOST_DIR).join("bin"))
+            || file.starts_with(Path::new(HOST_DIR).join("lib"))
             || file.starts_with(Path::new(KIT_DIR).join("lib"))
     }));
 

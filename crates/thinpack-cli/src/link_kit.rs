@@ -5,15 +5,37 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use thinpack_caps::Module;
-use thinpack_link::{KitManifest, Linker, Platform, Target};
+use thinpack_link::{KitManifest, LinkRequest, Linker, Platform, Target};
 use thinpack_pack::{Backend, TEMPLATE_API};
 
 use crate::secure_cache;
 use crate::templates::{
-    ResolvedTemplate, TemplateInfo, TemplateMetadata, inspect, inspect_cached, runtime_binary,
+    CachedTemplate, ResolvedTemplate, TemplateInfo, TemplateMetadata, inspect, inspect_cached,
+    runtime_binary,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct HostTool {
+    root: PathBuf,
+}
+
+impl HostTool {
+    fn discover() -> Result<Self> {
+        let executable = std::env::current_exe()?.canonicalize()?;
+        let directory = executable
+            .parent()
+            .ok_or_else(|| anyhow!("thinpack executable has no parent directory"))?
+            .join("host");
+        let root = directory.canonicalize().with_context(|| {
+            format!(
+                "{}: cannot open host linker tool; install a complete Thinpack distribution",
+                directory.display()
+            )
+        })?;
+        Ok(Self { root })
+    }
+}
 
 struct Kit {
     root: PathBuf,
@@ -31,23 +53,86 @@ pub(crate) struct Selection {
     pub(crate) info: TemplateInfo,
 }
 
-impl Kit {
-    fn load(backend: Option<Backend>) -> Result<Self> {
-        let target = Target::current()
-            .ok_or_else(|| anyhow!("link kits do not support this executable target"))?;
-        let directory = std::env::current_exe()?
-            .canonicalize()?
-            .with_file_name("link-kit");
-        let root = directory
+fn host_target() -> Result<Target> {
+    Target::current().ok_or_else(|| anyhow!("link kits do not support this host target"))
+}
+
+fn install_hint(error: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("{error:#}\nInstall the matching Thinpack distribution.")
+}
+
+/// Resolve the target when `--target` is omitted: an explicit kit names its own target.
+pub(crate) fn resolve_target(requested: Option<Target>, kit: Option<&Path>) -> Result<Target> {
+    if let Some(target) = requested {
+        return Ok(target);
+    }
+    if let Some(root) = kit {
+        let manifest_path = root.join("kit.json");
+        let manifest = KitManifest::load(&manifest_path).map_err(anyhow::Error::msg)?;
+        return Target::parse(manifest.target()).ok_or_else(|| {
+            anyhow!(
+                "{}: unsupported link kit target {}",
+                manifest_path.display(),
+                manifest.target()
+            )
+        });
+    }
+    host_target()
+}
+
+fn locate_kit(target: Target, explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(root) = explicit {
+        return root
             .canonicalize()
-            .with_context(|| format!("{}: cannot open link kit", directory.display()))?;
+            .with_context(|| format!("{}: cannot open link kit", root.display()));
+    }
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let directory = executable
+        .parent()
+        .ok_or_else(|| anyhow!("thinpack executable has no parent directory"))?;
+    let preferred = if Target::current() == Some(target) {
+        directory.join("link-kit")
+    } else {
+        directory.join("link-kits").join(target.triple)
+    };
+    if preferred.join("kit.json").is_file() {
+        return preferred
+            .canonicalize()
+            .with_context(|| format!("{}: cannot open link kit", preferred.display()));
+    }
+    if Target::current() != Some(target) {
+        let adjacent = directory.join("link-kit");
+        if adjacent.join("kit.json").is_file()
+            && let Ok(manifest) = KitManifest::load(&adjacent.join("kit.json"))
+            && manifest.target() == target.triple
+        {
+            return adjacent
+                .canonicalize()
+                .with_context(|| format!("{}: cannot open link kit", adjacent.display()));
+        }
+    }
+    Err(anyhow!(
+        "{}: cannot open link kit for {}",
+        preferred.display(),
+        target.triple
+    ))
+}
+
+impl Kit {
+    fn load(target: Target, backend: Option<Backend>, explicit: Option<&Path>) -> Result<Self> {
+        let root = locate_kit(target, explicit)?;
         let path = root.join("kit.json");
         let manifest = KitManifest::load(&path).map_err(anyhow::Error::msg)?;
         let backend = manifest
             .validate(target, backend, VERSION, TEMPLATE_API)
             .map_err(anyhow::Error::msg)
             .with_context(|| path.display().to_string())?;
-
+        if Target::current() != Some(target) && matches!(manifest.linker, Linker::GnuLd) {
+            bail!(
+                "{}: musl link kits use GNU ld and require the native musl distribution",
+                path.display()
+            );
+        }
         Ok(Self {
             root,
             target,
@@ -88,16 +173,18 @@ impl Selection {
             &selection,
             thinpack_link::selection(self.target, &self.modules)?,
         )?;
+        let host = HostTool::discover()?;
         let mut command = self
             .linker
-            .command(
-                &self.root,
-                self.target,
-                scratch.path(),
-                &selection,
+            .command(&LinkRequest {
+                target_kit: &self.root,
+                host_tool: &host.root,
+                target: self.target,
+                scratch: scratch.path(),
+                selection: &selection,
                 payload,
                 output,
-            )
+            })
             .map_err(anyhow::Error::msg)?;
         let artifact = if payload.is_some() {
             "executable"
@@ -121,13 +208,13 @@ impl Selection {
         let started = Instant::now();
         let result = command.output().with_context(|| {
             format!(
-                "{}: cannot run kit linker",
+                "{}: cannot run host linker",
                 Path::new(command.get_program()).display()
             )
         })?;
         if !result.status.success() {
             bail!(
-                "{}: link kit failed ({}): {}{}",
+                "{}: host linker failed ({}): {}{}",
                 self.root.display(),
                 result.status,
                 String::from_utf8_lossy(&result.stderr).trim(),
@@ -143,18 +230,29 @@ impl Selection {
         Ok(())
     }
 
-    pub(crate) fn open(backend: Option<Backend>, required: &[&'static Module]) -> Result<Self> {
-        Kit::load(backend)
-            .map_err(|error| anyhow!("{error:#}\nInstall the matching Thinpack distribution."))?
-            .select(required)
+    pub(crate) fn open(
+        target: Target,
+        backend: Option<Backend>,
+        explicit_kit: Option<&Path>,
+        required: &[&'static Module],
+    ) -> Result<Self> {
+        let kit = Kit::load(target, backend, explicit_kit).map_err(install_hint)?;
+        kit.select(required)
     }
 
-    #[cfg(unix)]
+    pub(crate) fn open_host(
+        backend: Option<Backend>,
+        required: &[&'static Module],
+    ) -> Result<Self> {
+        Self::open(host_target()?, backend, None, required)
+    }
+
+    #[must_use]
     pub(crate) const fn packs_macho(&self) -> bool {
         matches!(self.target.platform, Platform::Darwin)
     }
 
-    /// The WAMR shared library bundled with this kit, or an explicit override.
+    /// The WAMR shared library bundled with this target kit, or an explicit override.
     pub(crate) fn wasm_library(&self) -> Option<PathBuf> {
         let names: &[&str] = match self.target.platform {
             Platform::Gnu => &["libiwasm.so"],
@@ -179,10 +277,10 @@ impl Selection {
         if !secure_cache::is_private_cache_file(runtime) {
             return None;
         }
-        let info = inspect_cached(runtime, Some(&self.info)).ok()?;
-        (info == self.info).then(|| ResolvedTemplate {
+        let cached = inspect_cached(runtime, Some(&self.info), Some(&self.target)).ok()?;
+        (cached.info == self.info).then(|| ResolvedTemplate {
             path: runtime.to_owned(),
-            info,
+            info: cached.info,
         })
     }
 
@@ -200,7 +298,7 @@ impl Selection {
 
     pub(crate) fn resolve(&self, root: &Path) -> Result<ResolvedTemplate> {
         let cache = self.prepare_cache_dir(root)?;
-        let runtime = cache.join(runtime_binary());
+        let runtime = cache.join(runtime_binary(self.target));
         if let Some(cached) = self.cached_runtime(&runtime) {
             return Ok(cached);
         }
@@ -224,18 +322,26 @@ impl Selection {
         }
 
         let staging = tempfile::tempdir_in(cache.canonicalize()?)?;
-        let output = staging.path().join(runtime_binary());
+        let output = staging.path().join(runtime_binary(self.target));
         self.link(None, &output, true)?;
-        let info = inspect(&output)?;
-        if info != self.info {
-            bail!(
-                "{}: linked runtime metadata does not match the selected {} closure ({})",
-                self.root.display(),
-                self.info.backend,
-                self.info.capabilities.join(", ")
-            );
-        }
-        let metadata = TemplateMetadata::new(&output, &info)?;
+        let info = if target_is_host(self.target) {
+            let info = inspect(&output)?;
+            if info != self.info {
+                bail!(
+                    "{}: linked runtime metadata does not match the selected {} closure ({})",
+                    self.root.display(),
+                    self.info.backend,
+                    self.info.capabilities.join(", ")
+                );
+            }
+            info
+        } else {
+            self.target
+                .validate_binary(&output)
+                .map_err(anyhow::Error::msg)?;
+            self.info.clone()
+        };
+        let metadata = TemplateMetadata::new(&output, &info, self.target.triple)?;
         fs::rename(output, &runtime)?;
         metadata.write(&runtime)?;
         Ok(ResolvedTemplate {
@@ -244,7 +350,6 @@ impl Selection {
         })
     }
 
-    #[cfg(unix)]
     pub(crate) fn link_macho(&self, payload: &Path, output: &Path) -> Result<()> {
         self.link(Some(payload), output, false)
     }
@@ -256,18 +361,28 @@ impl Selection {
     }
 }
 
+fn target_is_host(target: Target) -> bool {
+    Target::current() == Some(target)
+}
+
 fn cache_root(root: &Path) -> PathBuf {
     root.join("link-kits")
 }
 
 pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {
     let owned_root = root.to_path_buf();
-    cached_selections(root, hash).filter_map(move |selection| {
-        if !secure_cache::is_private_cache_descendant(&owned_root, &selection) {
-            return None;
+    cached_selections(root, hash).flat_map(move |selection| {
+        let root = owned_root.clone();
+        let mut runtimes = Vec::new();
+        if secure_cache::is_private_cache_descendant(&root, &selection) {
+            for name in ["thinpack-rt", "thinpack-rt.exe"] {
+                let runtime = selection.join(name);
+                if secure_cache::is_private_cache_file(&runtime) {
+                    runtimes.push(runtime);
+                }
+            }
         }
-        let runtime = selection.join(runtime_binary());
-        secure_cache::is_private_cache_file(&runtime).then_some(runtime)
+        runtimes.into_iter()
     })
 }
 
@@ -283,9 +398,10 @@ pub(crate) fn resolve_artifact(
             target.version
         );
     }
+    let host = host_target()?;
     let root = thinpack_pack::cache_root()?;
     for path in cached_runtimes(&root, Some(target.capabilities_hash)) {
-        if let Ok(info) = inspect_cached(&path, None)
+        if let Ok(CachedTemplate { info, .. }) = inspect_cached(&path, None, Some(&host))
             && info.matches_target(target)
             && manifest
                 .capabilities
@@ -303,7 +419,7 @@ pub(crate) fn resolve_artifact(
                 .ok_or_else(|| anyhow!("artifact requires unknown capability `{name}`"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let selection = Selection::open(Some(target.backend), &modules)?;
+    let selection = Selection::open(host, Some(target.backend), None, &modules)?;
     if !selection.info.matches_target(target) {
         bail!(
             "link kit selection has capabilities hash {:016x}; the artifact requires {:016x}",

@@ -16,6 +16,7 @@ from symbols import check_napi_exports, napi_symbols
 ROOT = Path(__file__).resolve().parents[2]
 RUST_TARGET = "x86_64-pc-windows-gnullvm"
 LINKER_FILES = {"ld.lld.exe", "libc++.dll", "libunwind.dll", "libllvm-23.dll"}
+HOST_LINKER = "lld.exe"
 TRACE = "--Xlink=/linkreprofullpathrsp:"
 OUTPUT = "thinpack-rt.exe"
 RESPONSE = "replay.rsp"
@@ -165,11 +166,11 @@ def relocate(args, cwd, inputs, directories, selection=None):
     return output
 
 
-def copy_linker(linker, llvm_bin, kit):
+def copy_linker(linker, llvm_bin, host):
     system = Path(os.environ["SystemRoot"]) / "System32"
     readobj = llvm_bin / "llvm-readobj.exe"
-    bin_dir = kit / "bin"
-    bin_dir.mkdir()
+    bin_dir = host / "bin"
+    bin_dir.mkdir(parents=True)
     pending = [linker]
     copied = set()
     while pending:
@@ -187,13 +188,14 @@ def copy_linker(linker, llvm_bin, kit):
                 pending.append(llvm_bin / dll)
             elif not dll.lower().startswith(("api-ms-", "ext-ms-")) and not (system / dll).is_file():
                 raise ValueError(f"unavailable linker host import {dll}")
-        shutil.copyfile(source, bin_dir / source.name)
+        destination = bin_dir / (HOST_LINKER if source == linker else source.name)
+        shutil.copyfile(source, destination)
         copied.add(source)
-        print(f"host {source.name}")
-    return bin_dir / linker.name
+        print(f"host {destination.name}")
+    return bin_dir / HOST_LINKER
 
 
-def stage_link(record, kit, env, selection=None, audit=None):
+def stage_link(record, kit, host, env, selection=None, audit=None):
     cwd = Path((record / "cwd.txt").read_text(encoding="utf-8"))
     llvm_bin = Path(env["LLVM_MINGW_BIN"]).resolve(strict=True)
     cargo_home = Path(env.get("CARGO_HOME", Path.home() / ".cargo")).resolve(strict=True)
@@ -234,7 +236,7 @@ def stage_link(record, kit, env, selection=None, audit=None):
 
     args = relocate(args, cwd, inputs, directories, selection)
     expected = {(kit / name).resolve(strict=True) for name in inputs.values()}
-    return copy_linker(linker, llvm_bin, kit), args, expected
+    return copy_linker(linker, llvm_bin, host), args, expected
 
 
 def detached_env(temp):
@@ -249,7 +251,8 @@ def check_trace(trace, expected):
 
 
 def replay(record, kit):
-    tool, args, expected = stage_link(record, kit, os.environ)
+    host = kit.with_name("host")
+    tool, args, expected = stage_link(record, kit, host, os.environ)
     response = sp.list2cmdline(args)
     (kit / RESPONSE).write_text(response + "\n", encoding="utf-8")
     print(f"{tool.name} @{RESPONSE}\n{response}")
@@ -308,9 +311,11 @@ def build(output, xtask):
         distribution = scratch / "distribution"
         distribution.mkdir()
         kit = distribution / "link-kit"
+        host = distribution / "host"
         notice = Notice()
-        tool, args, expected = stage_link(record, kit, env, selection.resolve(strict=True), notice.add)
-        if {path.name.lower() for path in tool.parent.iterdir()} != LINKER_FILES:
+        tool, args, expected = stage_link(record, kit, host, env, selection.resolve(strict=True), notice.add)
+        expected_host = (LINKER_FILES - {"ld.lld.exe"}) | {HOST_LINKER}
+        if {path.name.lower() for path in tool.parent.iterdir()} != expected_host:
             raise ValueError(f"unexpected LLVM-MinGW linker host closure in {tool.parent}")
         if any("\n" in arg or "\r" in arg for arg in args):
             raise ValueError("link kit arguments cannot contain newlines")
@@ -318,7 +323,7 @@ def build(output, xtask):
         seed = distribution / OUTPUT
         trace = scratch / "seed.rsp"
         clean = detached_env(scratch / "tmp")
-        sp.run([tool, selection, *args, "-o", seed, f"{TRACE}{trace.as_posix()}"],
+        sp.run([tool, "-flavor", "gnu", selection, *args, "-o", seed, f"{TRACE}{trace.as_posix()}"],
                cwd=kit, env=clean, check=True)
         check_trace(trace, expected | {selection.resolve(strict=True)})
         check_napi_exports(xtask, seed)

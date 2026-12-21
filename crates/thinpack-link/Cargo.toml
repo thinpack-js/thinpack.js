@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-object = { workspace = true, features = ["elf", "macho", "coff", "write_std"] }
+object = { workspace = true, features = ["read_core", "elf", "macho", "coff", "write_std"] }
 serde.workspace = true
 serde_json.workspace = true
 thinpack-caps.workspace = true

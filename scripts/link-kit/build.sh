@@ -71,3 +71,4 @@ rustup run "$toolchain" cargo rustc --locked -j4 --release --target "$target" -p
 
 (cd "$stage/kit" && sha256sum --check SHA256SUMS)
 mv "$stage/kit" "$output/link-kit"
+mv "$stage/host" "$output/host"

@@ -17,6 +17,7 @@ from symbols import napi_symbols
 
 ROOT = Path(__file__).resolve().parents[2]
 LINKER_DLLS = {"libc++.dll", "libunwind.dll", "libllvm-23.dll"}
+HOST_LINKER_FILES = LINKER_DLLS | {"lld.exe"}
 APP = """
 const fs = require('node:fs');
 const { getAsset } = require('node:sea');
@@ -123,18 +124,20 @@ def pack_case(cli, case, env, filename, source, required, excluded, assets=()):
 
 def retired_option_rejection(cli, mode, entry, packed, env):
     rejected_output = mode / "rejected.exe"
-    for flag in ("--template", "--link-kit"):
+    for flag in ("--template", "--link-kit", "--target"):
         commands = [
             [cli, "pack", entry.name, flag, "unused", "-o", rejected_output],
             [cli, "run", entry.name, flag, "unused"],
             [cli, "warm-cache", packed, flag, "unused"],
         ]
+        if flag in ("--link-kit", "--target"):
+            commands = commands[1:]
         for args in commands:
             result = sp.run(args, cwd=mode, env=env, capture_output=True, text=True, timeout=180)
             if result.returncode != 2 or f"unexpected argument '{flag}'" not in result.stderr:
-                raise ValueError(f"expected retired {flag} rejection, got exit {result.returncode}: {result.stderr}")
+                raise ValueError(f"expected {flag} rejection, got exit {result.returncode}: {result.stderr}")
         if rejected_output.exists():
-            raise ValueError(f"retired {flag} command created {rejected_output}")
+            raise ValueError(f"{flag} command created {rejected_output}")
 
 
 def accept_windows_examples(cli, mode, env, readobj, system, empty):
@@ -207,7 +210,7 @@ def accept(distribution, work, readobj, seed_size=None):
     # only depend on Windows system DLLs (not a winpthread/libgcc runtime DLL).
     check_pe(readobj, source_kit / "lib/iwasm.dll", system)
     manifest = json.loads((source_kit / "kit.json").read_text(encoding="utf-8"))
-    expected = (2, "x86_64-pc-windows-gnullvm", "gnu-pe-ucrt", "quickjs", "lld")
+    expected = (3, "x86_64-pc-windows-gnullvm", "gnu-pe-ucrt", "quickjs", "lld")
     if tuple(manifest[key] for key in ("format", "target", "abi", "backend", "linker")) != expected:
         raise ValueError(f"unexpected kit manifest {manifest}")
     catalog = set(tomllib.loads((ROOT / "capabilities.toml").read_text(encoding="utf-8"))["modules"])
@@ -238,11 +241,13 @@ def accept(distribution, work, readobj, seed_size=None):
     detached = work / "relocated distribution"
     kit = detached / "link-kit"
     shutil.copytree(source_kit, kit)
+    host = detached / "host"
+    shutil.copytree(distribution / "host", host)
     cli = detached / "thinpack.exe"
     shutil.copyfile(distribution / cli.name, cli)
     check_pe(readobj, cli, system)
-    bin_files = sorted((kit / "bin").iterdir())
-    if {path.name.lower() for path in bin_files} != LINKER_DLLS | {"ld.lld.exe"}:
+    bin_files = sorted((host / "bin").iterdir())
+    if {path.name.lower() for path in bin_files} != HOST_LINKER_FILES:
         raise ValueError(f"unexpected bundled linker host files {bin_files}")
     for path in bin_files:
         check_pe(readobj, path, system, LINKER_DLLS)
@@ -342,6 +347,6 @@ def accept(distribution, work, readobj, seed_size=None):
     manifest_path.write_text(json.dumps({**manifest, "abi": "msvc"}), encoding="utf-8")
     require_rejection(cli, denied, env, "unsupported link kit ABI msvc")
     shutil.copyfile(source_kit / manifest_path.name, manifest_path)
-    (kit / "bin" / "ld.lld.exe").unlink()
-    require_rejection(cli, denied, env, "cannot run kit linker")
+    (host / "bin" / "lld.exe").unlink()
+    require_rejection(cli, denied, env, "missing host linker")
     print("PASS detached default pack, ABI rejection, and missing-linker rejection", flush=True)

@@ -17,13 +17,15 @@ pub(crate) fn pack_command(mut options: Options) -> Result<()> {
         return Ok(());
     }
 
+    let target = link_kit::resolve_target(options.target, options.link_kit.as_deref())?;
     let output = options
         .output
         .take()
-        .unwrap_or_else(|| bundle::default_output(&analyzed.entry));
+        .unwrap_or_else(|| bundle::default_output(&analyzed.entry, target));
     bundle::check_output(&analyzed.entry, &output)?;
 
-    let (runtime, wasm_library) = bundle::Runtime::resolve(&options, &analyzed.capabilities)?;
+    let (runtime, wasm_library) =
+        bundle::Runtime::resolve(&options, target, &analyzed.capabilities)?;
     if analyzed
         .capabilities
         .iter()
@@ -83,7 +85,7 @@ pub(crate) fn warm_cache_command(packed: &Path) -> Result<i32> {
 
 pub(crate) fn run_command(options: &Options, rest: &[String]) -> Result<i32> {
     let analyzed = analyze_entry(options, false)?;
-    let selection = Selection::open(options.backend, &analyzed.capabilities)?;
+    let selection = Selection::open_host(options.backend, &analyzed.capabilities)?;
     let wasm_library = analyzed
         .capabilities
         .iter()
@@ -121,20 +123,27 @@ fn exit_code(status: ExitStatus) -> i32 {
 pub(crate) fn templates_command() -> Result<()> {
     let root = thinpack_pack::cache_root()?;
     let mut entries = link_kit::cached_runtimes(&root, None)
-        .filter_map(|path| Some((templates::inspect_cached(&path, None).ok()?, path)))
+        .filter_map(|path| {
+            let cached = templates::inspect_cached(&path, None, None).ok()?;
+            Some((cached, path))
+        })
         .collect::<Vec<_>>();
     if entries.is_empty() {
         println!("no templates cached yet");
         return Ok(());
     }
-    println!("{:<10} {:<8} {:>9}  path", "version", "backend", "modules");
+    println!(
+        "{:<10} {:<8} {:<28} {:>9}  path",
+        "version", "backend", "target", "modules"
+    );
     entries.sort_unstable_by(|left, right| left.1.cmp(&right.1));
-    for (info, path) in entries {
+    for (cached, path) in entries {
         println!(
-            "{:<10} {:<8} {:>9}  {}",
-            info.version,
-            info.backend,
-            info.capabilities.len(),
+            "{:<10} {:<8} {:<28} {:>9}  {}",
+            cached.info.version,
+            cached.info.backend,
+            cached.target,
+            cached.info.capabilities.len(),
             path.display()
         );
     }
