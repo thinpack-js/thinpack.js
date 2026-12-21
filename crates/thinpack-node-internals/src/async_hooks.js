@@ -24,6 +24,8 @@
   let lastStorageId = 0;
   let activeHookCount = 0;
   let activeAlsCount = 0;
+  let promiseHooksInstalled = false;
+  const promiseSettleCallbacks = new WeakMap();
   let executionId = ROOT_ASYNC_ID;
   let executionTriggerId = ROOT_TRIGGER_ASYNC_ID;
   let executionResource = ROOT_ASYNC_RESOURCE;
@@ -31,11 +33,69 @@
 
   const promiseScopes = new WeakMap();
   let promiseDepth = 0;
+  const destroyQueue = [];
+  let destroyHead = 0;
+  let destroyScheduled = false;
+  let drainingDestroyQueue = false;
+
+  function scheduleDestroyDrain() {
+    if (destroyScheduled || drainingDestroyQueue) return;
+    destroyScheduled = true;
+    // Use the engine's raw immediate so the drain itself does not create an
+    // async-hooks resource (which would keep rescheduling itself). Node uses
+    // an unrefed immediate in `AsyncWrap::EmitDestroy`; this runtime's
+    // unrefed immediates are skipped when no other handle is active, so keep
+    // the drain refed for one turn.
+    if (typeof core.queueImmediate === "function" && core.kRefed !== undefined) {
+      core.queueImmediate({
+        [core.kRefed]: true,
+        _destroyed: false,
+        _onImmediate: drainDestroyQueue,
+      });
+    } else {
+      queueMicrotask(drainDestroyQueue);
+    }
+  }
+
+  function drainDestroyQueue() {
+    drainingDestroyQueue = true;
+    try {
+      while (destroyHead < destroyQueue.length) {
+        const asyncId = destroyQueue[destroyHead++];
+        for (let i = 0; i < destroyHooks.length; i++) {
+          destroyHooks[i].callback(asyncId);
+        }
+      }
+    } finally {
+      drainingDestroyQueue = false;
+      if (destroyHead < destroyQueue.length) {
+        destroyQueue.splice(0, destroyHead);
+        destroyHead = 0;
+        destroyScheduled = false;
+        scheduleDestroyDrain();
+      } else {
+        destroyQueue.length = 0;
+        destroyHead = 0;
+        destroyScheduled = false;
+      }
+    }
+  }
+
+  function enqueueDestroy(asyncId) {
+    if (destroyHooks.length === 0 || typeof asyncId !== "number" || asyncId <= 0) {
+      return;
+    }
+    destroyQueue.push(asyncId);
+    scheduleDestroyDrain();
+  }
+
+  // The destroy queue follows Node's `lib/internal/async_hooks.js`
+  // `emitDestroyScript` and `src/async_wrap.cc` `AsyncWrap::EmitDestroy` /
+  // `DestroyAsyncIdsCallback`: destroy hooks are drained on a later immediate
+  // turn rather than synchronously when the resource is released.
   const promiseFinalizer = typeof FinalizationRegistry === "function"
     ? new FinalizationRegistry((asyncId) => {
-      for (let i = 0; i < destroyHooks.length; i++) {
-        destroyHooks[i].callback(asyncId);
-      }
+      enqueueDestroy(asyncId);
     })
     : undefined;
 
@@ -96,8 +156,9 @@
         if (enabled) return hook;
         enabled = true;
         for (const entry of entries) hookLists[entry.name].push(entry);
-        if (entries.length !== 0 && activeHookCount++ === 0 && promiseDepth === 0) {
-          core.setPromiseHooks(promiseInit, promiseBefore, promiseAfter, promiseResolve);
+        if (entries.length !== 0) {
+          activeHookCount++;
+          syncPromiseHooks();
         }
         return hook;
       },
@@ -109,8 +170,9 @@
           const index = list.indexOf(entry);
           if (index !== -1) list.splice(index, 1);
         }
-        if (entries.length !== 0 && --activeHookCount === 0 && promiseDepth === 0) {
-          uninstallPromiseHooks();
+        if (entries.length !== 0) {
+          activeHookCount--;
+          syncPromiseHooks();
         }
         return hook;
       },
@@ -118,10 +180,43 @@
     return hook;
   }
 
+  function installPromiseHooks() {
+    if (promiseHooksInstalled) return;
+    promiseHooksInstalled = true;
+    core.setPromiseHooks(promiseInit, promiseBefore, promiseAfter, promiseResolve);
+  }
+
   function uninstallPromiseHooks() {
+    if (!promiseHooksInstalled) return;
+    promiseHooksInstalled = false;
     // The hidden core binding's setPromiseHooks accumulates callbacks. Its op
     // replaces them.
     core.setPromiseHooks(undefined, undefined, undefined, undefined);
+  }
+
+  function syncPromiseHooks() {
+    if (promiseDepth !== 0) return;
+    if (activeHookCount !== 0 || activeAlsCount !== 0) {
+      installPromiseHooks();
+    } else {
+      uninstallPromiseHooks();
+    }
+  }
+
+  // QuickJS has no V8-style continuation embedder data. AsyncLocalStorage and
+  // domain keep their store visible across a returned thenable by restoring the
+  // previous context when the promise settles; using the promiseResolve hook
+  // avoids attaching a handler that would swallow an unhandled rejection.
+  function whenPromiseSettles(promise, callback) {
+    const details = core.getPromiseDetails(promise);
+    if (details[0] !== 0) {
+      queueMicrotask(callback);
+      return;
+    }
+    const existing = promiseSettleCallbacks.get(promise);
+    if (existing !== undefined) existing.push(callback);
+    else promiseSettleCallbacks.set(promise, [callback]);
+    syncPromiseHooks();
   }
   function promiseInit(promise, parent) {
     const parentScope = promiseScopes.get(parent);
@@ -164,10 +259,15 @@
     executionResource = executionStack.pop();
     executionTriggerId = executionStack.pop();
     executionId = executionStack.pop();
-    if (--promiseDepth === 0 && activeHookCount === 0) uninstallPromiseHooks();
+    if (--promiseDepth === 0) syncPromiseHooks();
   }
 
   function promiseResolve(promise) {
+    const callbacks = promiseSettleCallbacks.get(promise);
+    if (callbacks !== undefined) {
+      promiseSettleCallbacks.delete(promise);
+      for (let i = 0; i < callbacks.length; i++) callbacks[i]();
+    }
     if (promiseResolveHooks.length === 0) return;
     const scope = promiseScopes.get(promise);
     if (scope === undefined) return;
@@ -208,6 +308,13 @@
     }
     try {
       return Reflect.apply(callback, thisArg, args);
+    } catch (error) {
+      const process = globalThis.process;
+      const handler = process?._handleDomainError;
+      if (typeof handler === "function" && handler(error) === true) {
+        return undefined;
+      }
+      throw error;
     } finally {
       for (let i = 0; i < afterHooks.length; i++) {
         afterHooks[i].callback(scope.asyncId);
@@ -222,9 +329,7 @@
   function destroyScope(scope) {
     if (scope === undefined || scope.destroyed) return;
     scope.destroyed = true;
-    for (let i = 0; i < destroyHooks.length; i++) {
-      destroyHooks[i].callback(scope.asyncId);
-    }
+    enqueueDestroy(scope.asyncId);
   }
 
   class AsyncResource {
@@ -302,6 +407,7 @@
       if (this.#id !== undefined) return;
       this.#id = lastStorageId++;
       activeAlsCount++;
+      syncPromiseHooks();
     }
 
     run(store, callback, ...args) {
@@ -323,7 +429,7 @@
         typeof result.then === "function";
       if (isThenable) {
         const restore = () => core.setAsyncContext(previousContext);
-        core.rawPromiseThen(Promise.resolve(result), restore, restore);
+        whenPromiseSettles(Promise.resolve(result), restore);
       } else {
         core.setAsyncContext(previousContext);
       }
@@ -359,6 +465,7 @@
         delete mapping[id];
         core.setAsyncContext(mapping);
       }
+      syncPromiseHooks();
     }
   }
 

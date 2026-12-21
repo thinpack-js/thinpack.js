@@ -5887,6 +5887,295 @@ console.log('perf hooks histogram ok');
         error: None,
     },
     PackedTest {
+        name: "packed::process-versions-undici-omitted",
+        directory: "process-versions-undici-omitted",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+// The packed test template has every capability compiled in; remove the fetch
+// builtin from the capability list to model a template built without fetch.
+const modules = globalThis.__thinpack_builtin_modules;
+const index = modules.indexOf('node:thinpack/internal/undici');
+assert.notEqual(index, -1);
+modules.splice(index, 1);
+assert.equal(process.versions.undici, undefined);
+assert.equal(process.versions.v8, '14.9.0');
+console.log('undici version omitted ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-versions-undici-present",
+        directory: "process-versions-undici-present",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+assert.equal(process.versions.undici, '8.12.4');
+console.log('undici version present ok');
+",
+        )],
+        capabilities: &["assert", "fetch"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-memory-usage",
+        directory: "process-memory-usage",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const before = process.memoryUsage();
+for (const key of ['rss', 'heapTotal', 'heapUsed', 'external', 'arrayBuffers']) {
+  assert.equal(typeof before[key], 'number', key);
+  assert.ok(Number.isFinite(before[key]) && before[key] >= 0, key);
+}
+assert.ok(before.rss > 0);
+assert.ok(before.heapTotal > 0);
+assert.ok(before.heapUsed > 0);
+assert.ok(process.memoryUsage.rss() > 0);
+const arrayBuffer = new ArrayBuffer(1024 * 1024);
+const typed = new Uint8Array(1024 * 1024);
+const buffer = Buffer.alloc(1024 * 1024);
+const after = process.memoryUsage();
+assert.ok(after.arrayBuffers - before.arrayBuffers >= 3 * 1024 * 1024);
+assert.ok(after.external - before.external >= 3 * 1024 * 1024);
+assert.ok(after.heapUsed >= before.heapUsed);
+const shared = new SharedArrayBuffer(1024 * 1024);
+const withShared = process.memoryUsage();
+assert.ok(withShared.arrayBuffers - after.arrayBuffers >= 1024 * 1024);
+assert.equal(withShared.external, after.external);
+assert.ok(arrayBuffer.byteLength === 1024 * 1024 && typed.length === 1024 * 1024 &&
+  buffer.length === 1024 * 1024 && shared.byteLength === 1024 * 1024);
+console.log('memory usage ok');
+",
+        )],
+        capabilities: &["assert", "buffer"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::v8-heap-statistics",
+        directory: "v8-heap-statistics",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const v8 = require('node:v8');
+const stats = v8.getHeapStatistics();
+assert.deepEqual(Object.keys(stats), [
+  'total_heap_size',
+  'total_heap_size_executable',
+  'total_physical_size',
+  'total_available_size',
+  'used_heap_size',
+  'heap_size_limit',
+  'malloced_memory',
+  'peak_malloced_memory',
+  'does_zap_garbage',
+  'number_of_native_contexts',
+  'number_of_detached_contexts',
+  'total_global_handles_size',
+  'used_global_handles_size',
+  'external_memory',
+  'total_allocated_bytes',
+]);
+for (const value of Object.values(stats)) {
+  assert.equal(typeof value, 'number');
+  assert.ok(Number.isFinite(value) && value >= 0);
+}
+assert.ok(stats.total_heap_size > 0);
+assert.ok(stats.used_heap_size > 0);
+assert.ok(stats.heap_size_limit > 0);
+assert.ok(stats.heap_size_limit >= stats.used_heap_size);
+assert.ok(stats.total_available_size >= 0);
+assert.equal(stats.external_memory, process.memoryUsage().external);
+console.log('v8 heap statistics ok');
+",
+        )],
+        capabilities: &["assert", "v8"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::os-process-priority",
+        directory: "os-process-priority",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const os = require('node:os');
+assert.deepEqual(os.constants.priority, {
+  PRIORITY_LOW: 19,
+  PRIORITY_BELOW_NORMAL: 10,
+  PRIORITY_NORMAL: 0,
+  PRIORITY_ABOVE_NORMAL: -7,
+  PRIORITY_HIGH: -14,
+  PRIORITY_HIGHEST: -20,
+});
+const { PRIORITY_LOW } = os.constants.priority;
+const current = os.getPriority();
+assert.ok(Number.isInteger(current) && current >= -20 && current <= 19);
+assert.equal(os.getPriority(process.pid), current);
+assert.throws(() => os.getPriority(null), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_ARG_TYPE',
+});
+assert.throws(() => os.getPriority(3.14), {
+  name: 'RangeError',
+  code: 'ERR_OUT_OF_RANGE',
+});
+assert.throws(() => os.setPriority(0, 'foo'), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_ARG_TYPE',
+});
+assert.throws(() => os.setPriority(0, 20), {
+  name: 'RangeError',
+  code: 'ERR_OUT_OF_RANGE',
+});
+assert.throws(() => os.setPriority(0, -21), {
+  name: 'RangeError',
+  code: 'ERR_OUT_OF_RANGE',
+});
+try {
+  os.getPriority(-1);
+  assert.fail('expected getPriority(-1) to throw');
+} catch (error) {
+  assert.equal(error.name, 'SystemError');
+  assert.equal(error.code, 'ERR_SYSTEM_ERROR');
+  assert.equal(error.syscall, 'uv_os_getpriority');
+  assert.equal(error.info.code, 'ESRCH');
+}
+os.setPriority(PRIORITY_LOW);
+assert.equal(os.getPriority(), PRIORITY_LOW);
+os.setPriority(process.pid, PRIORITY_LOW);
+assert.equal(os.getPriority(process.pid), PRIORITY_LOW);
+console.log('os priority ok');
+",
+        )],
+        capabilities: &["assert", "os"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::domain-async",
+        directory: "domain-async",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const domain = require('node:domain');
+const d = domain.create();
+const errors = [];
+let timerSawDomain = false;
+let promiseSawDomain = false;
+let asyncSawDomain = false;
+d.on('error', (error) => {
+  errors.push(error.message);
+  assert.equal(error.domain, d);
+  assert.equal(error.domainThrown, true);
+  assert.equal(process.domain, null);
+});
+d.run(() => {
+  setTimeout(() => {
+    timerSawDomain = process.domain === d;
+    throw new Error('timer boom');
+  }, 1);
+});
+d.run(() => {
+  Promise.resolve().then(() => {
+    promiseSawDomain = process.domain === d;
+    throw new Error('promise boom');
+  });
+});
+d.run(() => {
+  Promise.reject(new Error('rejection boom'));
+});
+d.run(async () => {
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  asyncSawDomain = process.domain === d;
+  throw new Error('async boom');
+});
+setTimeout(() => {
+  assert.equal(timerSawDomain, true);
+  assert.equal(promiseSawDomain, true);
+  assert.equal(asyncSawDomain, true);
+  assert.ok(errors.includes('timer boom'));
+  assert.ok(errors.includes('promise boom'));
+  assert.ok(errors.includes('rejection boom'));
+  assert.ok(errors.includes('async boom'));
+  assert.equal(process.domain, null);
+  console.log('domain async ok');
+}, 60);
+",
+        )],
+        capabilities: &["assert", "domain"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::async-hooks-destroy-deferred",
+        directory: "async-hooks-destroy-deferred",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { AsyncResource, createHook } = require('node:async_hooks');
+const order = [];
+let sync = true;
+let resourceDestroyed = false;
+let timerDestroyed = false;
+const timerIds = new WeakMap();
+let resource;
+const hook = createHook({
+  init(asyncId, type, _triggerAsyncId, handle) {
+    if (type === 'Timeout') timerIds.set(handle, asyncId);
+  },
+  destroy(asyncId) {
+    if (resource !== undefined && asyncId === resource.asyncId()) {
+      assert.equal(sync, false);
+      resourceDestroyed = true;
+      order.push('resource');
+    }
+    if (asyncId === timerIds.get(timer)) {
+      assert.equal(sync, false);
+      timerDestroyed = true;
+      order.push('timer');
+    }
+  },
+}).enable();
+const timer = setTimeout(() => {}, 1000);
+const timerId = timerIds.get(timer);
+assert.equal(typeof timerId, 'number');
+resource = new AsyncResource('DeferredDestroy');
+resource.emitDestroy();
+clearTimeout(timer);
+assert.equal(resourceDestroyed, false);
+assert.equal(timerDestroyed, false);
+sync = false;
+queueMicrotask(() => order.push('microtask'));
+Promise.resolve().then(() => order.push('promise'));
+setImmediate(() => {
+  assert.equal(resourceDestroyed, true);
+  assert.equal(timerDestroyed, true);
+  assert.ok(order.indexOf('microtask') < order.indexOf('resource'));
+  assert.ok(order.indexOf('promise') < order.indexOf('resource'));
+  assert.ok(order.includes('timer'));
+  hook.disable();
+  console.log('async hooks destroy deferred ok');
+});
+",
+        )],
+        capabilities: &["assert", "async_hooks"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::crypto-cipher-streaming",
         directory: "crypto-cipher-streaming",
         entry: "/app/main.js",

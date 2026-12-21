@@ -579,6 +579,7 @@ fn memory_usage_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
             object.set("heapTotal", stats.malloc_size)?;
             object.set("heapUsed", stats.memory_used_size)?;
             object.set("external", stats.binary_object_size)?;
+            object.set("mallocLimit", stats.malloc_limit)?;
             Ok(object.into_value())
         },
     )

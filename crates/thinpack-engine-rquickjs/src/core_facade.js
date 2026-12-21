@@ -628,6 +628,9 @@
     const bytes = engineCore.coreEncodeStructuredClone(envelope);
     for (const buffer of parsed.transferList) {
       engineCore.coreDetachArrayBuffer(buffer);
+      if (typeof engineCore.markArrayBufferDetached === "function") {
+        engineCore.markArrayBufferDetached(buffer);
+      }
     }
     return bytes;
   });
@@ -678,7 +681,17 @@
   });
   hidden(core, "getPromiseDetails", (promise) =>
     engineCore.coreGetPromiseDetails(promise));
-  hidden(core, "memoryUsage", () => engineCore.coreMemoryUsage());
+  hidden(core, "memoryUsage", () => {
+    const usage = engineCore.coreMemoryUsage();
+    if (typeof engineCore.arrayBufferUsage === "function") {
+      const tracked = engineCore.arrayBufferUsage();
+      // Keep QuickJS's binary-object bytes in `external` alongside the
+      // non-shared ArrayBuffer storage tracked by the bootstrap facade.
+      usage.external += tracked.external;
+      usage.arrayBuffers = tracked.arrayBuffers;
+    }
+    return usage;
+  });
   hidden(core, "hostObjectBrand", hostObjectBrand);
   hidden(core, "getAsyncContext", () => asyncContext);
   hidden(core, "setAsyncContext", (value) => {

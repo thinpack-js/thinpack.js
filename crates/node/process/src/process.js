@@ -273,14 +273,17 @@
   };
   hrtime.bigint = monotonicNanoseconds;
 
+  // Node's `lib/internal/process/per_thread.js` `memoryUsage` shape: rss,
+  // heapTotal, heapUsed, external and arrayBuffers. The engine supplies the
+  // heap/array-buffer figures and the process layer keeps rss from the OS.
   const memoryUsage = () => {
-    const { heapTotal, heapUsed, external } = core.memoryUsage();
+    const { heapTotal, heapUsed, external, arrayBuffers } = core.memoryUsage();
     return {
       rss: ops.op_process_rss(),
       heapTotal,
       heapUsed,
       external,
-      arrayBuffers: external,
+      arrayBuffers,
     };
   };
   memoryUsage.rss = () => ops.op_process_rss();
@@ -546,7 +549,6 @@
     versions: {
       node: "26.13.1",
       thinpack: "0.8.0",
-      undici: "8.12.4",
       v8: "14.9.0",
     },
     release: { name: "node" },
@@ -1074,9 +1076,18 @@
   // `uncaughtExceptionMonitor` first, then `uncaughtException`. A listener
   // handles it; otherwise the `exit` event runs and the runtime's fatal report
   // follows.
+  const handleActiveDomainError = (error) => {
+    const handler = process._handleDomainError;
+    return typeof handler === "function" && handler(error) === true;
+  };
+  const handleDomainError = (error, domain) => {
+    const handler = process._handleDomainError;
+    return typeof handler === "function" && handler(error, domain) === true;
+  };
   process._fatalException = (error, fromPromise) => {
     const origin = fromPromise ? "unhandledRejection" : "uncaughtException";
     process.emit("uncaughtExceptionMonitor", error, origin);
+    if (handleActiveDomainError(error)) return true;
     if (process.emit("uncaughtException", error, origin)) return true;
     try {
       if (!exiting) {
@@ -1095,6 +1106,9 @@
   // `UnhandledPromiseRejection` with an engine-side rendering that runs no user code.
   // That wrapper is out of reach here, so such a reason keeps the runtime's report.
   core.setUnhandledPromiseRejectionHandler((promise, reason) => {
+    const domain = promise?.domain ??
+      (reason !== null && typeof reason === "object" ? reason.domain : undefined);
+    if (domain !== undefined && handleDomainError(reason, domain)) return true;
     let handled;
     try {
       handled = process.emit("unhandledRejection", reason, promise);
@@ -1136,6 +1150,25 @@
         ? "3.5.9"
         : undefined;
       Object.defineProperty(process.versions, "openssl", {
+        value,
+        enumerable: true,
+      });
+      return value;
+    },
+  });
+  // The vendored undici bundle belongs to the fetch capability, so a build that
+  // omits fetch must not advertise its version. Mirrors Node's
+  // `process.versions` capability state in `lib/internal/process/per_thread.js`.
+  Object.defineProperty(process.versions, "undici", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      const value = globalThis.__thinpack_builtin_modules.includes(
+        "node:thinpack/internal/undici",
+      )
+        ? "8.12.4"
+        : undefined;
+      Object.defineProperty(process.versions, "undici", {
         value,
         enumerable: true,
       });

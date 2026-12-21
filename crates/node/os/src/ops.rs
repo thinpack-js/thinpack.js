@@ -14,6 +14,8 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_os_network_interfaces(),
     op_os_homedir(),
     op_os_tmpdir(),
+    op_os_get_priority(),
+    op_os_set_priority(),
 ];
 
 #[expect(
@@ -424,6 +426,226 @@ pub(crate) fn op_os_tmpdir() -> String {
     std::env::temp_dir().to_string_lossy().into_owned()
 }
 
+#[op2]
+pub(crate) fn op_os_get_priority(#[smi] pid: i32) -> Result<i32, JsErrorBox> {
+    priority::get(pid)
+}
+
+#[op2]
+pub(crate) fn op_os_set_priority(#[smi] pid: i32, #[smi] priority: i32) -> Result<(), JsErrorBox> {
+    priority::set(pid, priority)
+}
+
+// Reference: Deno `ext/node/ops/os/priority.rs` (`get_priority`/`set_priority`)
+// and libuv `src/unix/core.c` `uv_os_getpriority`/`uv_os_setpriority` plus
+// `src/win/util.c` equivalents.
+mod priority {
+    use thinpack_ops::JsErrorBox;
+
+    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "haiku",
+        target_os = "nto",
+    ))]
+    type Who = libc::c_int;
+
+    #[cfg(unix)]
+    #[cfg(not(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "haiku",
+        target_os = "nto",
+    )))]
+    type Who = libc::id_t;
+
+    #[cfg(unix)]
+    const fn who(pid: i32) -> Who {
+        #[cfg(any(
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "illumos",
+            target_os = "solaris",
+            target_os = "haiku",
+            target_os = "nto",
+        ))]
+        {
+            pid
+        }
+        #[cfg(not(any(
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "illumos",
+            target_os = "solaris",
+            target_os = "haiku",
+            target_os = "nto",
+        )))]
+        {
+            pid.cast_unsigned()
+        }
+    }
+
+    #[cfg(unix)]
+    fn priority_error(errno: i32) -> JsErrorBox {
+        let error =
+            std::io::Error::from_raw_os_error(if errno == 0 { libc::EINVAL } else { errno });
+        JsErrorBox::generic(thinpack_core::uv::io_error_to_uv(&error).to_string())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn get(pid: i32) -> Result<i32, JsErrorBox> {
+        errno::set_errno(errno::Errno(0));
+        // SAFETY: `getpriority` takes plain integers and reports failure through
+        // its return value and `errno`.
+        let result = unsafe { libc::getpriority(libc::PRIO_PROCESS, who(pid)) };
+        if result == -1 {
+            let err = errno::errno().0;
+            if err != 0 {
+                return Err(priority_error(err));
+            }
+        }
+        Ok(result)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn set(pid: i32, priority: i32) -> Result<(), JsErrorBox> {
+        // SAFETY: `setpriority` takes plain integers and reports failure through
+        // its return value and `errno`.
+        let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, who(pid), priority) };
+        if result != 0 {
+            return Err(priority_error(errno::errno().0));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use thinpack_core::uv::{UV_ESRCH, io_error_to_uv};
+        use thinpack_ops::JsErrorBox;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
+            GetPriorityClass, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+            OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_INFORMATION, REALTIME_PRIORITY_CLASS, SetPriorityClass,
+        };
+
+        const PRIORITY_LOW: i32 = 19;
+        const PRIORITY_BELOW_NORMAL: i32 = 10;
+        const PRIORITY_NORMAL: i32 = 0;
+        const PRIORITY_ABOVE_NORMAL: i32 = -7;
+        const PRIORITY_HIGH: i32 = -14;
+        const PRIORITY_HIGHEST: i32 = -20;
+
+        fn win32_error(code: u32) -> i32 {
+            if code == ERROR_INVALID_PARAMETER {
+                return UV_ESRCH;
+            }
+            io_error_to_uv(&std::io::Error::from_raw_os_error(code.cast_signed()))
+        }
+
+        fn open(pid: i32, access: u32) -> Result<(HANDLE, bool), i32> {
+            if pid == 0 {
+                // SAFETY: `GetCurrentProcess` takes no arguments and returns a
+                // pseudo-handle that must not be closed.
+                return Ok((unsafe { GetCurrentProcess() }, false));
+            }
+            // SAFETY: plain Win32 call; a non-null handle is closed by the caller.
+            let handle = unsafe { OpenProcess(access, 0, pid.cast_unsigned()) };
+            if handle.is_null() {
+                // SAFETY: `GetLastError` reads the calling thread's last error.
+                return Err(win32_error(unsafe { GetLastError() }));
+            }
+            Ok((handle, true))
+        }
+
+        fn close(handle: HANDLE, owned: bool) {
+            if owned {
+                // SAFETY: `handle` was opened by `OpenProcess` and not closed yet.
+                unsafe { CloseHandle(handle) };
+            }
+        }
+
+        pub(super) fn get(pid: i32) -> Result<i32, JsErrorBox> {
+            let (handle, owned) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                .map_err(|errno| JsErrorBox::generic(errno.to_string()))?;
+            // SAFETY: `handle` is a valid process handle from `open`.
+            let class = unsafe { GetPriorityClass(handle) };
+            if class == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's last error.
+                let errno = win32_error(unsafe { GetLastError() });
+                close(handle, owned);
+                return Err(JsErrorBox::generic(errno.to_string()));
+            }
+            close(handle, owned);
+            let priority = match class {
+                REALTIME_PRIORITY_CLASS => PRIORITY_HIGHEST,
+                HIGH_PRIORITY_CLASS => PRIORITY_HIGH,
+                ABOVE_NORMAL_PRIORITY_CLASS => PRIORITY_ABOVE_NORMAL,
+                NORMAL_PRIORITY_CLASS => PRIORITY_NORMAL,
+                BELOW_NORMAL_PRIORITY_CLASS => PRIORITY_BELOW_NORMAL,
+                _ => PRIORITY_LOW,
+            };
+            Ok(priority)
+        }
+
+        pub(super) fn set(pid: i32, priority: i32) -> Result<(), JsErrorBox> {
+            if !(PRIORITY_HIGHEST..=PRIORITY_LOW).contains(&priority) {
+                return Err(JsErrorBox::generic(
+                    thinpack_core::uv::UV_EINVAL.to_string(),
+                ));
+            }
+            let class: PROCESS_CREATION_FLAGS = if priority < PRIORITY_HIGH {
+                REALTIME_PRIORITY_CLASS
+            } else if priority < PRIORITY_ABOVE_NORMAL {
+                HIGH_PRIORITY_CLASS
+            } else if priority < PRIORITY_NORMAL {
+                ABOVE_NORMAL_PRIORITY_CLASS
+            } else if priority < PRIORITY_BELOW_NORMAL {
+                NORMAL_PRIORITY_CLASS
+            } else if priority < PRIORITY_LOW {
+                BELOW_NORMAL_PRIORITY_CLASS
+            } else {
+                IDLE_PRIORITY_CLASS
+            };
+            let (handle, owned) = open(pid, PROCESS_SET_INFORMATION)
+                .map_err(|errno| JsErrorBox::generic(errno.to_string()))?;
+            // SAFETY: `handle` is a valid process handle from `open`.
+            let ok = unsafe { SetPriorityClass(handle, class) };
+            let result = if ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's last error.
+                Err(JsErrorBox::generic(
+                    win32_error(unsafe { GetLastError() }).to_string(),
+                ))
+            } else {
+                Ok(())
+            };
+            close(handle, owned);
+            result
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) use windows::{get, set};
+
+    #[cfg(not(any(unix, windows)))]
+    pub(super) fn get(_pid: i32) -> Result<i32, JsErrorBox> {
+        Err(JsErrorBox::coded("ERR_NOT_IMPLEMENTED", "os.getPriority"))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(super) fn set(_pid: i32, _priority: i32) -> Result<(), JsErrorBox> {
+        Err(JsErrorBox::coded("ERR_NOT_IMPLEMENTED", "os.setPriority"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use thinpack_ops::OpValue;
@@ -454,6 +676,12 @@ mod tests {
             assert!(matches!(chunk[0], OpValue::Text(_)));
             assert!(chunk[1..].iter().all(|v| matches!(v, OpValue::Number(_))));
         }
+    }
+
+    #[test]
+    fn current_process_priority_is_in_libuv_range() {
+        let priority = super::priority::get(0).expect("current process priority");
+        assert!((-20..=19).contains(&priority));
     }
 
     #[cfg(target_os = "linux")]

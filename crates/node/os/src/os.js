@@ -2,6 +2,19 @@
   const core = globalThis.__thinpack.core;
   const { ops } = core;
   const { codes } = require("node:thinpack/internal/errors");
+  const { validateInt32 } = require("node:thinpack/internal/validators");
+  const systemError = (error, syscall) => {
+    const errno = Number(error.message);
+    if (!Number.isInteger(errno) || errno >= 0) return error;
+    const { getSystemErrorName, getSystemErrorMessage } =
+      require("node:thinpack/internal/util");
+    return new codes.ERR_SYSTEM_ERROR({
+      errno,
+      code: getSystemErrorName(errno),
+      message: getSystemErrorMessage(errno),
+      syscall,
+    });
+  };
   const homedir = () => {
     const environment = process.platform === "win32"
       ? process.env.USERPROFILE
@@ -84,19 +97,11 @@
       try {
         raw = ops.op_os_network_interfaces();
       } catch (error) {
-        // The op sends negative errno. Node's Linux binding reports the raw
-        // positive errno from getifaddrs for this syscall.
-        const errno = -Number(error.message);
-        if (process.platform !== "linux" || !Number.isInteger(errno) || errno <= 0) {
-          throw error;
-        }
-        const { getSystemErrorName, getSystemErrorMessage } = require("node:thinpack/internal/util");
-        throw new codes.ERR_SYSTEM_ERROR({
-          errno,
-          code: getSystemErrorName(errno),
-          message: getSystemErrorMessage(errno),
-          syscall: "uv_interface_addresses",
-        });
+        // The op sends the negative libuv errno; Node's Linux binding reports
+        // the raw getifaddrs failure through ERR_SYSTEM_ERROR.
+        const failure = systemError(error, "uv_interface_addresses");
+        if (process.platform !== "linux" || failure === error) throw error;
+        throw failure;
       }
       const result = {};
       for (const entry of raw.split("\n")) {
@@ -120,13 +125,32 @@
     machine: () => MACHINE,
     availableParallelism: () => ops.op_os_available_parallelism(),
     constants,
-    // `os.constants.priority` is not implemented; the priority accessors are
-    // loud instead of reporting fabricated values.
-    getPriority: () => {
-      throw new codes.ERR_NOT_IMPLEMENTED("os.getPriority");
+    // Mirrors Node's `lib/os.js` `getPriority`/`setPriority` validation and the
+    // libuv `uv_os_getpriority`/`uv_os_setpriority` system-error shape.
+    getPriority: (pid) => {
+      if (pid === undefined) {
+        pid = 0;
+      } else {
+        validateInt32(pid, "pid");
+      }
+      try {
+        return ops.op_os_get_priority(pid | 0);
+      } catch (error) {
+        throw systemError(error, "uv_os_getpriority");
+      }
     },
-    setPriority: () => {
-      throw new codes.ERR_NOT_IMPLEMENTED("os.setPriority");
+    setPriority: (pid, priority) => {
+      if (priority === undefined) {
+        priority = pid;
+        pid = 0;
+      }
+      validateInt32(pid, "pid");
+      validateInt32(priority, "priority", -20, 19);
+      try {
+        ops.op_os_set_priority(pid | 0, priority | 0);
+      } catch (error) {
+        throw systemError(error, "uv_os_setpriority");
+      }
     },
   };
 

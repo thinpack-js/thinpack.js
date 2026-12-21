@@ -394,7 +394,6 @@ module = "os"
 
 [tests."parallel/test-os-process-priority.js"]
 module = "os"
-ignore = "os.constants.priority, os.getPriority and os.setPriority are not implemented"
 
 [tests."parallel/test-os-userinfo-handles-getter-errors.js"]
 module = "os"

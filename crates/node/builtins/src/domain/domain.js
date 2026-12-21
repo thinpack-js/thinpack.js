@@ -1,19 +1,57 @@
-// Node's deprecated `domain` module, reduced to the synchronous subset PM2 and
-// older Serverless builds use. It follows Node's lib/domain.js and Deno's
-// ext/node/polyfills/domain.ts for add/remove/bind/intercept/run/enter/exit;
-// async context propagation needs an AsyncHook-backed store and is not part of
-// this subset.
+// Node's deprecated `domain` module. The synchronous methods follow Node's
+// `lib/domain.js` and Deno's `ext/node/polyfills/domain.ts` (`Domain`,
+// `create`, `run`, `bind`, `intercept`, `enter`, `exit`, error annotation).
+// The active domain lives in an AsyncLocalStorage-style store so timers,
+// promises and other async resources created inside a domain run under it;
+// this runtime's QuickJS promise hooks do not emit before/after callbacks, so
+// the store replaces Node's async_hooks pairing for async propagation.
 const { EventEmitter } = require('node:events');
+const core = globalThis.__thinpack.core;
+const {
+  AsyncLocalStorage,
+  createHook,
+} = require('node:thinpack/internal/async_hooks');
 
-const stack = [];
-let active = null;
+const domainStorage = new AsyncLocalStorage();
+const entered = [];
 
-process.domain = null;
 process.emitWarning(
   'The `domain` module is deprecated and should not be used.',
   'DeprecationWarning',
   'DEP0032',
 );
+
+Object.defineProperty(process, 'domain', {
+  configurable: true,
+  enumerable: true,
+  get() {
+    const domain = domainStorage.getStore();
+    return domain === undefined ? null : domain;
+  },
+  set(value) {
+    domainStorage.enterWith(value === null ? undefined : value);
+  },
+});
+
+const asyncHook = createHook({
+  init(_asyncId, _type, _triggerAsyncId, resource) {
+    const domain = domainStorage.getStore();
+    if (domain === undefined || domain === null) return;
+    if (resource !== null &&
+        (typeof resource === 'object' || typeof resource === 'function')) {
+      try {
+        Object.defineProperty(resource, 'domain', {
+          configurable: true,
+          enumerable: false,
+          value: domain,
+          writable: true,
+        });
+      } catch {
+        // Frozen resources cannot carry the tag; the store still routes errors.
+      }
+    }
+  },
+});
 
 function emitError(error) {
   this.emit('error', error);
@@ -33,6 +71,11 @@ function annotate(error, domain, { thrown, bound }) {
 
 class Domain extends EventEmitter {
   members = [];
+
+  constructor() {
+    super();
+    asyncHook.enable();
+  }
 
   add(emitter) {
     if (emitter.domain === this) return;
@@ -54,18 +97,32 @@ class Domain extends EventEmitter {
 
   bind(fn) {
     const domain = this;
-    return function bound(...args) {
-      domain.enter();
-      try {
-        const result = Reflect.apply(fn, this, args);
-        domain.exit();
-        return result;
-      } catch (error) {
-        domain.exit();
-        annotate(error, domain, { thrown: false, bound: fn });
-        Reflect.apply(emitError, domain, [error]);
+    const bound = function bound(...args) {
+      let failure;
+      let threw = false;
+      const result = domainStorage.run(domain, () => {
+        try {
+          return Reflect.apply(fn, this, args);
+        } catch (error) {
+          threw = true;
+          failure = error;
+          return undefined;
+        }
+      });
+      if (threw) {
+        annotate(failure, domain, { thrown: false, bound: fn });
+        Reflect.apply(emitError, domain, [failure]);
+        return undefined;
       }
+      return result;
     };
+    Object.defineProperty(bound, 'domain', {
+      configurable: true,
+      enumerable: false,
+      value: this,
+      writable: true,
+    });
+    return bound;
   }
 
   intercept(fn) {
@@ -81,32 +138,70 @@ class Domain extends EventEmitter {
   }
 
   run(fn, ...args) {
-    this.enter();
-    try {
-      const result = Reflect.apply(fn, this, args);
-      this.exit();
-      return result;
-    } catch (error) {
-      this.exit();
-      annotate(error, this, { thrown: true });
-      Reflect.apply(emitError, this, [error]);
+    const domain = this;
+    let failure;
+    let threw = false;
+    const result = domainStorage.run(domain, () => {
+      try {
+        return Reflect.apply(fn, domain, args);
+      } catch (error) {
+        threw = true;
+        failure = error;
+        return undefined;
+      }
+    });
+    if (threw) {
+      annotate(failure, domain, { thrown: true });
+      Reflect.apply(emitError, domain, [failure]);
       return undefined;
     }
+    return result;
   }
 
   enter() {
-    active = this;
-    process.domain = this;
-    stack.push(this);
+    const previousContext = core.getAsyncContext();
+    entered.push({ domain: this, previousContext });
+    domainStorage.enterWith(this);
     return this;
   }
 
   exit() {
-    const index = stack.lastIndexOf(this);
-    if (index !== -1) stack.splice(index);
-    active = stack.length === 0 ? null : stack[stack.length - 1];
-    process.domain = active;
+    let index = -1;
+    for (let position = entered.length - 1; position >= 0; position--) {
+      if (entered[position].domain === this) {
+        index = position;
+        break;
+      }
+    }
+    if (index !== -1) {
+      const entry = entered[index];
+      entered.splice(index);
+      core.setAsyncContext(entry.previousContext);
+      return this;
+    }
+    if (domainStorage.getStore() === this) {
+      domainStorage.enterWith(undefined);
+    }
     return this;
+  }
+
+  _errorHandler(error) {
+    if ((typeof error === 'object' && error !== null) ||
+        typeof error === 'function') {
+      annotate(error, this, { thrown: true });
+    }
+    const previousContext = core.getAsyncContext();
+    const hadDomain = domainStorage.getStore() !== undefined;
+    if (hadDomain) domainStorage.enterWith(undefined);
+    try {
+      if (this.listenerCount('error') > 0) {
+        this.emit('error', error);
+        return true;
+      }
+      return false;
+    } finally {
+      if (hadDomain) core.setAsyncContext(previousContext);
+    }
   }
 
   dispose() {
@@ -119,8 +214,36 @@ function create() {
   return new Domain();
 }
 
-module.exports = {
+Object.defineProperty(process, '_handleDomainError', {
+  configurable: true,
+  writable: true,
+  enumerable: false,
+  value(error, domain) {
+    const target = arguments.length > 1 ? domain : domainStorage.getStore();
+    if (target === undefined || target === null ||
+        typeof target._errorHandler !== 'function') {
+      return false;
+    }
+    return target._errorHandler(error) === true;
+  },
+});
+
+const exported = {
   Domain,
   create,
   createDomain: create,
 };
+
+Object.defineProperty(exported, 'active', {
+  configurable: true,
+  enumerable: true,
+  get() {
+    const domain = domainStorage.getStore();
+    return domain === undefined ? null : domain;
+  },
+  set(value) {
+    domainStorage.enterWith(value === null ? undefined : value);
+  },
+});
+
+module.exports = exported;

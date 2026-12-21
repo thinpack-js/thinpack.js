@@ -78,10 +78,10 @@ implementations that account for them.
 
 ## Async hooks
 
-- `destroy` hooks run synchronously where a resource is released:
-  `AsyncResource.emitDestroy()` before it returns, and timers/immediates before
-  their queued microtasks. Node defers them to a later tick; the runtime has no
-  deferred destroy queue (`crates/thinpack-node-internals/src/async_hooks.js`).
+- `destroy` hooks are drained on a deferred immediate turn, matching Node's
+  queued destroy behavior. The drain keeps the process alive for that turn even
+  when no other handle is active, whereas Node's queue uses an unrefed
+  immediate (`crates/thinpack-node-internals/src/async_hooks.js`).
 
 ## HTTP
 
@@ -195,22 +195,24 @@ implementations that account for them.
   arguments; on Windows no console control handler is installed, so listeners remain
   plain event handlers and OS signals are not delivered
   (`crates/node/process/src/ops/signals.rs`).
-- `process.memoryUsage()` reports resident set size and leaves the heap,
-  external memory, and array buffer fields at zero. On Unix platforms other
+- `process.memoryUsage()` reports `rss`, QuickJS heap totals and used bytes,
+  `external` (QuickJS binary-object bytes plus tracked non-shared ArrayBuffer
+  storage), and `arrayBuffers` (tracked ArrayBuffer and SharedArrayBuffer
+  storage). QuickJS folds ArrayBuffer backing stores into `heapUsed`; the engine
+  facade tracks buffers created through the realm's ArrayBuffer, typed-array and
+  SharedArrayBuffer constructors for the separate fields. On Unix platforms other
   than Linux and macOS, `rss` is the high-water mark from `getrusage`
-  (`crates/node/process/src/ops.rs`).
-- `v8.getHeapStatistics()` returns real usage where the engine reports it, but
-  `heap_size_limit` stays zero: QuickJS does not expose a limit
+  (`crates/thinpack-engine-rquickjs/src/bootstrap.js`,
+  `crates/node/process/src/process.js`).
+- `v8.getHeapStatistics()` returns real usage where the engine reports it.
+  `heap_size_limit` is the runtime's configured QuickJS memory limit when one is
+  set, and otherwise the machine's total memory because the QuickJS heap has no
+  fixed ceiling; `total_available_size` is that limit minus `used_heap_size`
   (`crates/node/builtins/src/v8/v8.js`).
-- `os.getPriority`/`os.setPriority` throw `ERR_NOT_IMPLEMENTED`; a real
-  implementation needs the platform priority mapping plus
-  `os.constants.priority` (`crates/node/os/src/os.js`).
-- `process.versions.undici` reports the vendored bundle's version even in a build
-  that omits the `fetch` capability
-  (`crates/node/process/src/process.js`).
-- `domain` implements the synchronous `create/run/bind/intercept/add/remove/enter/exit`
-  subset. The active domain is not carried through timers or promises (no
-  `AsyncLocalStorage`-backed store), so an async error is not routed to its domain
+- `domain` carries the active domain through timers and promises with an
+  AsyncLocalStorage-style store, so timer and promise errors reach the domain's
+  `error` handler. EventEmitter `domain` interception and
+  `uncaughtExceptionCaptureCallback` integration are still absent
   (`crates/node/builtins/src/domain/domain.js`).
 - Passing a native Unix-domain socket to HTTP/2 or TLS fails with
   `ERR_NOT_IMPLEMENTED` (`crates/node/http2/src/ops.rs`,

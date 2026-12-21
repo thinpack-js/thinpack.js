@@ -4064,12 +4064,15 @@ name = "thinpack-node-os"
 version = "0.8.0"
 dependencies = [
  "dirs",
+ "errno",
  "libc",
  "netif",
  "sysinfo",
+ "thinpack-core",
  "thinpack-engine",
  "thinpack-js",
  "thinpack-ops",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

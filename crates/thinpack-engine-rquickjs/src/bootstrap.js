@@ -639,4 +639,162 @@
   Object.defineProperty(globalThis, "RegExp", {
     value: ThinpackRegExp, writable: true, enumerable: false, configurable: true,
   });
+
+  // Track live ArrayBuffer/SharedArrayBuffer storage for `process.memoryUsage`
+  // and `v8.getHeapStatistics`. Node gets these from V8's ArrayBuffer backing
+  // store accounting; QuickJS's `JS_ComputeMemoryUsage` folds that storage into
+  // `memory_used_size`, so the engine facade counts the buffers created through
+  // the realm's constructors and releases them through the finalizer.
+  const NativeArrayBuffer = globalThis.ArrayBuffer;
+  const NativeSharedArrayBuffer = globalThis.SharedArrayBuffer;
+  const WeakMapCtor = WeakMap;
+  const ReflectConstruct = Reflect.construct;
+  const ReflectApply = Reflect.apply;
+  const bufferRecords = new WeakMapCtor();
+  let arrayBufferBytes = 0;
+  let sharedArrayBufferBytes = 0;
+  const bufferFinalizer = typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry((record) => {
+      if (record.shared) {
+        sharedArrayBufferBytes = Math.max(0, sharedArrayBufferBytes - record.bytes);
+      } else {
+        arrayBufferBytes = Math.max(0, arrayBufferBytes - record.bytes);
+      }
+    })
+    : undefined;
+  const updateBufferRecord = (record, bytes) => {
+    if (bytes === record.bytes) return;
+    const delta = bytes - record.bytes;
+    if (record.shared) sharedArrayBufferBytes += delta;
+    else arrayBufferBytes += delta;
+    record.bytes = bytes;
+  };
+  const trackBuffer = (buffer) => {
+    if (buffer === null || (typeof buffer !== "object" && typeof buffer !== "function")) {
+      return;
+    }
+    const bytes = Number(buffer.byteLength) || 0;
+    const existing = bufferRecords.get(buffer);
+    if (existing !== undefined) {
+      updateBufferRecord(existing, bytes);
+      return;
+    }
+    if (bytes === 0) return;
+    const shared = NativeSharedArrayBuffer !== undefined &&
+      buffer instanceof NativeSharedArrayBuffer;
+    const record = { bytes, shared };
+    bufferRecords.set(buffer, record);
+    bufferFinalizer?.register(buffer, record);
+    if (shared) sharedArrayBufferBytes += bytes;
+    else arrayBufferBytes += bytes;
+  };
+  const markBufferDetached = (buffer) => {
+    const record = bufferRecords.get(buffer);
+    if (record !== undefined) updateBufferRecord(record, 0);
+  };
+  const wrapBufferConstructor = (name, NativeCtor) => {
+    if (typeof NativeCtor !== "function") return;
+    const Wrapped = new Proxy(NativeCtor, {
+      construct(target, args, newTarget) {
+        const result = ReflectConstruct(
+          target,
+          args,
+          newTarget === Wrapped ? target : newTarget,
+        );
+        trackBuffer(result);
+        return result;
+      },
+    });
+    Object.defineProperty(NativeCtor.prototype, "constructor", {
+      value: Wrapped, writable: true, enumerable: false, configurable: true,
+    });
+    Object.defineProperty(globalThis, name, {
+      value: Wrapped, writable: true, enumerable: false, configurable: true,
+    });
+  };
+  const wrapTypedArrayConstructor = (name) => {
+    const NativeCtor = globalThis[name];
+    if (typeof NativeCtor !== "function") return;
+    const Wrapped = new Proxy(NativeCtor, {
+      construct(target, args, newTarget) {
+        const result = ReflectConstruct(
+          target,
+          args,
+          newTarget === Wrapped ? target : newTarget,
+        );
+        trackBuffer(result.buffer);
+        return result;
+      },
+      apply(target, thisArg, args) {
+        const result = ReflectApply(target, thisArg, args);
+        trackBuffer(result.buffer);
+        return result;
+      },
+    });
+    Object.defineProperty(NativeCtor.prototype, "constructor", {
+      value: Wrapped, writable: true, enumerable: false, configurable: true,
+    });
+    Object.defineProperty(globalThis, name, {
+      value: Wrapped, writable: true, enumerable: false, configurable: true,
+    });
+  };
+  const wrapBufferMethod = (proto, name, after) => {
+    if (proto === undefined || proto === null) return;
+    const original = proto[name];
+    if (typeof original !== "function") return;
+    const wrapped = new Proxy(original, {
+      apply(target, thisArg, args) {
+        const result = ReflectApply(target, thisArg, args);
+        after(thisArg, result);
+        return result;
+      },
+    });
+    Object.defineProperty(proto, name, {
+      value: wrapped, writable: true, enumerable: false, configurable: true,
+    });
+  };
+
+  wrapBufferConstructor("ArrayBuffer", NativeArrayBuffer);
+  wrapBufferConstructor("SharedArrayBuffer", NativeSharedArrayBuffer);
+  for (const name of [
+    "Int8Array", "Uint8Array", "Uint8ClampedArray",
+    "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+    "Float16Array", "Float32Array", "Float64Array",
+    "BigInt64Array", "BigUint64Array",
+  ]) {
+    wrapTypedArrayConstructor(name);
+  }
+  const arrayBufferPrototype = NativeArrayBuffer.prototype;
+  wrapBufferMethod(arrayBufferPrototype, "slice", (_buffer, result) => {
+    trackBuffer(result);
+  });
+  wrapBufferMethod(arrayBufferPrototype, "resize", (buffer) => {
+    trackBuffer(buffer);
+  });
+  wrapBufferMethod(arrayBufferPrototype, "transfer", (buffer, result) => {
+    markBufferDetached(buffer);
+    trackBuffer(result);
+  });
+  wrapBufferMethod(arrayBufferPrototype, "transferToFixedLength", (buffer, result) => {
+    markBufferDetached(buffer);
+    trackBuffer(result);
+  });
+  const sharedArrayBufferPrototype = NativeSharedArrayBuffer?.prototype;
+  wrapBufferMethod(sharedArrayBufferPrototype, "slice", (_buffer, result) => {
+    trackBuffer(result);
+  });
+  wrapBufferMethod(sharedArrayBufferPrototype, "grow", (buffer) => {
+    trackBuffer(buffer);
+  });
+  const typedArrayPrototype = Object.getPrototypeOf(globalThis.Uint8Array.prototype);
+  for (const name of ["slice", "map", "filter", "toReversed", "toSorted", "with", "toSpliced"]) {
+    wrapBufferMethod(typedArrayPrototype, name, (_array, result) => {
+      if (result !== null && typeof result === "object") trackBuffer(result.buffer);
+    });
+  }
+  hidden(core, "arrayBufferUsage", () => ({
+    external: arrayBufferBytes,
+    arrayBuffers: arrayBufferBytes + sharedArrayBufferBytes,
+  }));
+  hidden(core, "markArrayBufferDetached", markBufferDetached);
 })();

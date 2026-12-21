@@ -117,14 +117,36 @@
       setDeserializeMainFunction() {},
     },
     getHeapStatistics: () => {
-      // QuickJS reports heap usage via `JS_ComputeMemoryUsage`.
-      // The engine binding exposes no heap limit.
-      const { heapTotal, heapUsed, external } = core.memoryUsage();
+      // Field order and names follow Node's `v8.getHeapStatistics()` and Deno's
+      // `ext/node/polyfills/v8.ts` `getHeapStatistics`. QuickJS reports heap
+      // usage via `JS_ComputeMemoryUsage`; when the runtime has an explicit
+      // memory limit use it, otherwise the heap is bounded only by the machine's
+      // memory.
+      const { heapTotal, heapUsed, physicalTotal, external, mallocLimit } =
+        core.memoryUsage();
+      let heapSizeLimit = mallocLimit > 0 ? mallocLimit : 0;
+      if (heapSizeLimit === 0) {
+        const total = typeof core.ops.op_process_total_memory === "function"
+          ? core.ops.op_process_total_memory()
+          : 0;
+        heapSizeLimit = total > 0 ? total : 4 * 1024 * 1024 * 1024;
+      }
       return {
         total_heap_size: heapTotal,
+        total_heap_size_executable: 0,
+        total_physical_size: physicalTotal ?? heapTotal,
+        total_available_size: Math.max(0, heapSizeLimit - heapUsed),
         used_heap_size: heapUsed,
+        heap_size_limit: heapSizeLimit,
+        malloced_memory: external,
+        peak_malloced_memory: 0,
+        does_zap_garbage: 0,
+        number_of_native_contexts: 1,
+        number_of_detached_contexts: 0,
+        total_global_handles_size: 0,
+        used_global_handles_size: 0,
         external_memory: external,
-        heap_size_limit: 0,
+        total_allocated_bytes: heapUsed,
       };
     },
     getHeapSpaceStatistics: () => [],

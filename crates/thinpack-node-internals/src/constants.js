@@ -79,7 +79,15 @@ module.exports = {
   os: {
     errno: parseConstants(globalThis.__thinpack.core.ops.op_binding_errnos()),
     signals: parseConstants(globalThis.__thinpack.core.ops.op_binding_signals()),
-
+    // libuv `include/uv.h` UV_PRIORITY_* constants (Node `os.constants.priority`).
+    priority: {
+      PRIORITY_LOW: 19,
+      PRIORITY_BELOW_NORMAL: 10,
+      PRIORITY_NORMAL: 0,
+      PRIORITY_ABOVE_NORMAL: -7,
+      PRIORITY_HIGH: -14,
+      PRIORITY_HIGHEST: -20,
+    },
   },
   fs: {
     UV_FS_SYMLINK_DIR: 1,

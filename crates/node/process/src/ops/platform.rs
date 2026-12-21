@@ -83,6 +83,20 @@ mod unix {
         pages.saturating_mul(*PAGE_SIZE)
     }
 
+    pub(crate) fn total_memory() -> u64 {
+        // SAFETY: `sysconf` takes plain integers and returns the configured
+        // value or -1 without dereferencing pointers.
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        // SAFETY: same as above.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let pages = u64::try_from(pages).ok().filter(|&value| value > 0);
+        let page_size = u64::try_from(page_size).ok().filter(|&value| value > 0);
+        match (pages, page_size) {
+            (Some(pages), Some(page_size)) => pages.saturating_mul(page_size),
+            _ => 0,
+        }
+    }
+
     #[cfg(all(not(target_os = "linux"), target_vendor = "apple"))]
     #[expect(
         deprecated,
@@ -243,6 +257,22 @@ mod windows {
         })
     }
 
+    pub(crate) fn total_memory() -> u64 {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        // SAFETY: `MEMORYSTATUSEX` is a plain-data struct for which all-zero is
+        // a valid value before `dwLength` is set.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = u32::try_from(size_of::<MEMORYSTATUSEX>()).expect("struct fits in u32");
+        // SAFETY: `GlobalMemoryStatusEx` writes into the supplied, correctly
+        // sized struct.
+        if unsafe { GlobalMemoryStatusEx(&raw mut status) } == 0 {
+            0
+        } else {
+            status.ullTotalPhys
+        }
+    }
+
     /// User and kernel CPU time in microseconds, from `GetProcessTimes`.
     fn cpu_times() -> (u64, u64) {
         let mut creation = MaybeUninit::<FILETIME>::zeroed();
@@ -304,7 +334,7 @@ use unix as imp;
 #[cfg(windows)]
 use windows as imp;
 
-pub(super) use imp::{cpu_usage, ids, resource_usage, rss, umask};
+pub(super) use imp::{cpu_usage, ids, resource_usage, rss, total_memory, umask};
 
 #[cfg(test)]
 mod tests {

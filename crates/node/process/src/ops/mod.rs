@@ -20,6 +20,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_process_umask(),
     op_process_ids(),
     op_process_rss(),
+    op_process_total_memory(),
     op_process_cpu_usage(),
     op_process_resource_usage(),
     op_process_tty_size(),
@@ -126,6 +127,11 @@ pub(crate) fn op_process_ids() -> OpValue {
 #[op2(fast)]
 pub(crate) fn op_process_rss() -> u64 {
     platform::rss()
+}
+
+#[op2(fast)]
+pub(crate) fn op_process_total_memory() -> u64 {
+    platform::total_memory()
 }
 
 #[op2]

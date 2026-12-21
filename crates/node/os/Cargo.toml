@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 thinpack-js.workspace = true
+thinpack-core.workspace = true
 thinpack-engine.workspace = true
 thinpack-ops.workspace = true
 
@@ -16,8 +17,15 @@ netif = "0.1.6"
 [lints]
 workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
+errno = "0.3"
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
