@@ -3340,8 +3340,7 @@ if (cluster.isPrimary) {
 } else {
   assert.equal(cluster.isWorker, true);
   assert.equal(process.argv[1], '/app/main.cjs');
-  process.send('worker-ok');
-  process.disconnect();
+  process.send('worker-ok', () => process.disconnect());
 }
 ",
         )],
