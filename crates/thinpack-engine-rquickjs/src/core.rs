@@ -316,7 +316,12 @@ fn decode_vm_cached_data(data: &[u8], hash: u64) -> Option<&[u8]> {
 }
 
 fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
-    if !specifier.starts_with("file://") {
+    // Script names are filesystem paths for CommonJS modules (host absolute
+    // paths and the portable `/app` payload root) and file URLs for ESM/scripts.
+    if !specifier.starts_with("file://")
+        && !specifier.starts_with('/')
+        && !Path::new(specifier).is_absolute()
+    {
         return None;
     }
     if std::env::var_os("THINPACK_NO_BC_CACHE").is_some() {

@@ -421,7 +421,12 @@
       let match = /\((.*):\d+:\d+\)\s*$/.exec(line);
       if (match === null) match = /^\s*at\s+(.*):\d+:\d+\s*$/.exec(line);
       if (match === null) continue;
-      if (match[1].startsWith("file:")) return match[1];
+      const file = match[1];
+      if (file.startsWith("file:") || file.startsWith("/") ||
+          /^[A-Za-z]:[\\/]/.test(file) ||
+          file === "[eval]" || file === "[worker eval]") {
+        return file;
+      }
     }
     return null;
   };

@@ -31,7 +31,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_require_source_bytes(),
     op_transform_large_scope_source(),
     op_entry(),
-    op_module_file_url(),
     op_builtin_modules(),
     op_require_resolve(),
     op_require_resolve_paths(),
@@ -580,10 +579,12 @@ fn op_entry(state: Rc<RefCell<OpState>>) -> String {
             |url| format!("f\0{}\0{url}\0", fs.js_path(path)),
         ),
         Main::Eval(source) => {
+            // Node names CommonJS `-e` scripts `[eval]` in `__filename` and stack
+            // frames; relative requests still resolve from the cwd.
             let filename = std::env::current_dir()
                 .map_or_else(|_| "[eval]".into(), |directory| directory.join("[eval]"));
             let url = file_url(&filename).map_or_else(|| "thinpack:eval".to_owned(), String::from);
-            format!("v\0{}\0{url}\0{source}", fs.js_path(&filename))
+            format!("v\0[eval]\0{url}\0{source}")
         }
         Main::WorkerEval(source) => {
             // Node names eval workers `[worker eval]` in `__filename`, `__dirname`
@@ -591,13 +592,6 @@ fn op_entry(state: Rc<RefCell<OpState>>) -> String {
             format!("v\0[worker eval]\0[worker eval]\0{source}")
         }
     }
-}
-
-/// The stack origin for source compiled from memory by `Module.prototype._compile`.
-#[op2]
-#[string]
-fn op_module_file_url(#[string] filename: &str) -> String {
-    file_url(Path::new(filename)).map_or_else(|| "thinpack:compile".to_owned(), String::from)
 }
 
 fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {

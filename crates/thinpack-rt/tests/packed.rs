@@ -1016,6 +1016,105 @@ console.log(readFileSync);
         ]),
     },
     PackedTest {
+        name: "packed::commonjs-callsite-paths",
+        directory: "commonjs-callsite-paths",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { captureCallerFrame, getCallerFile } = require('./lib/caller.js');
+
+const frame = captureCallerFrame();
+assert.equal(frame.getFileName(), '/app/lib/caller.js');
+assert.equal(String(frame).includes('file:///'), false);
+
+const callerFile = getCallerFile();
+assert.equal(callerFile, '/app/main.js');
+
+// yargs.commandDir/get-caller-file derives the command directory from the
+// caller frame and resolves it. A file:// URL becomes a relative `file:/app`
+// path under cwd instead of the payload directory.
+const commandDir = path.resolve(path.dirname(callerFile), 'cmds');
+assert.equal(commandDir.startsWith('file:'), false);
+assert.equal(require(path.join(commandDir, 'hello.js')).command, 'hello');
+
+(async () => {
+  const esm = await import('./esm.mjs');
+  assert.equal(esm.esmFileName, 'file:///app/esm.mjs');
+  assert.equal(esm.default, 'esm-default');
+  let esmError;
+  try { esm.fail(); } catch (error) { esmError = error; }
+  assert.match(esmError.stack, /file:\/\/\/app\/esm\.mjs:\d+/);
+
+  // A Function-constructed dynamic import resolves relative to the CommonJS
+  // module that created it, preserving Node's eval behavior for path frames.
+  const dynamicImport = new Function('specifier', 'return import(specifier)');
+  assert.equal((await dynamicImport('./esm.mjs')).default, 'esm-default');
+  console.log('commonjs callsite paths ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/lib/caller.js",
+                r"
+const getStack = () => {
+  const previous = Error.prepareStackTrace;
+  try {
+    Error.prepareStackTrace = (_, frames) => frames;
+    return new Error('probe').stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+};
+
+exports.captureCallerFrame = () => {
+  const frame = getStack().find((entry) => entry.getFileName() === __filename);
+  if (!frame) throw new Error('missing caller frame');
+  return frame;
+};
+
+// Mirrors get-caller-file used by yargs.commandDir.
+exports.getCallerFile = () => {
+  const frame = getStack().find((entry) => {
+    const file = entry.getFileName();
+    return file !== undefined && file !== __filename && file.startsWith('/');
+  });
+  return frame?.getFileName();
+};
+",
+            ),
+            ("/app/cmds/hello.js", "exports.command = 'hello';\n"),
+            (
+                "/app/esm.mjs",
+                r"
+const capture = () => {
+  const previous = Error.prepareStackTrace;
+  try {
+    Error.prepareStackTrace = (_, frames) => frames;
+    return new Error('probe').stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+};
+const frame = capture().find((entry) => (entry.getFileName() ?? '').endsWith('/esm.mjs'));
+export const esmFileName = frame.getFileName();
+export function fail() {
+  throw new Error('esm boom');
+}
+export default 'esm-default';
+",
+            ),
+        ],
+        capabilities: &["assert", "path"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-link-error",
         directory: "esm-link-error",
         entry: "/app/main.mjs",

@@ -73,15 +73,17 @@
 
   // Compiles and runs one CommonJS source in an existing module record. Loading a
   // file and compiling caller-owned source share this half; callers own caching
-  // and formats. Source arrives unwrapped; this adds the one wrapper.
-  const execute = (module, id, url, source, stack) => {
+  // and formats. Source arrives unwrapped; this adds the one wrapper. Node
+  // compiles CommonJS scripts under their filesystem path, so stack frames keep
+  // plain paths while ES modules retain their file URLs.
+  const execute = (module, id, source, stack) => {
     const rewritten =
       source.length > 65536 ? ops.op_transform_large_scope_source(source) : "";
     const code =
       "(function (exports, require, module, __filename, __dirname) {" +
       (rewritten || source) +
       "\n})";
-    const [factory, error] = globalThis.__thinpack.core.evalContext(code, url);
+    const [factory, error] = globalThis.__thinpack.core.evalContext(code, id);
     if (error) {
       throw error.isCompileError ? compileFailure(error.thrown, id) : error.thrown;
     }
@@ -114,7 +116,6 @@
     return execute(
       module,
       id,
-      ops.op_module_file_url(id),
       source,
       pending === undefined ? [] : pending.stack,
     );
@@ -196,7 +197,7 @@
       } else if (kind === "j" || handler === defaultJson) {
         module.exports = JSON.parse(source);
       } else {
-        execute(module, id, url, source, stack);
+        execute(module, id, source, stack);
       }
     } catch (failure) {
       delete cache[id];

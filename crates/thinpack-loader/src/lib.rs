@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use thinpack_core::{BuiltinSources, file_url};
+use thinpack_core::BuiltinSources;
 use thinpack_engine::{Extension, ExtensionFileSource};
 use thinpack_resolve::{FileSystem, HostFs};
 use thinpack_vfs::Vfs;
@@ -136,9 +136,11 @@ const fn posix_separators(path: String) -> String {
 ///
 /// The loader's JavaScript wrapper must build the same `(eval flags, source,
 /// resource name)` key, so both paths turn a hashbang into a line comment once.
+/// `CommonJS` scripts use their filesystem path as the engine script name, so
+/// stack frames report paths like Node's loader does.
 #[must_use]
 pub fn commonjs_script(path: &Path, source: &str) -> Option<(String, String)> {
-    let name = String::from(file_url(path)?);
+    let name = path.to_str()?.to_owned();
     let source = strip_hashbang(source);
     let source = source_transform::transform_source(&source);
     Some((
@@ -247,8 +249,8 @@ mod tests {
             Path::new("/app/main.js"),
             "#!/usr/bin/env node\nconsole.log(1);\n",
         )
-        .expect("the path becomes a file URL");
-        assert_eq!(name, "file:///app/main.js");
+        .expect("the path becomes the engine script name");
+        assert_eq!(name, "/app/main.js");
         assert!(
             script.starts_with("(function (exports, require, module, __filename, __dirname) {//")
         );

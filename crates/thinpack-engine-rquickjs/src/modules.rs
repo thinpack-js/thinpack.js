@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
@@ -1070,6 +1071,53 @@ fn file_url_path(url: &Url) -> Option<PathBuf> {
             PathBuf::from(decoded.as_ref())
         })
     })
+}
+
+/// Converts a `CommonJS` script filename into the file URL the ESM loader uses as
+/// its referrer, matching Node's loader boundary. ES module names are already
+/// URLs; eval scripts resolve relative to the cwd.
+fn script_referrer_url(referrer: &str) -> Cow<'_, str> {
+    let path = if referrer == "[eval]" || referrer == "[worker eval]" {
+        let Ok(cwd) = std::env::current_dir() else {
+            return Cow::Borrowed(referrer);
+        };
+        cwd.join(referrer)
+    } else if referrer.starts_with('/') || Path::new(referrer).is_absolute() {
+        PathBuf::from(referrer)
+    } else {
+        return Cow::Borrowed(referrer);
+    };
+    file_url_from_path(&path).map_or_else(
+        || Cow::Borrowed(referrer),
+        |url| Cow::Owned(url.to_string()),
+    )
+}
+
+fn file_url_from_path(path: &Path) -> Option<Url> {
+    Url::from_file_path(path)
+        .ok()
+        .or_else(|| virtual_file_url(path))
+}
+
+#[cfg(windows)]
+fn virtual_file_url(path: &Path) -> Option<Url> {
+    if !matches!(
+        path.components().next(),
+        Some(std::path::Component::RootDir)
+    ) {
+        return None;
+    }
+    // Use a drive to encode the path for Windows and then restore the portable URL.
+    let mut prefixed = std::ffi::OsString::from("C:");
+    prefixed.push(path.as_os_str());
+    let url = Url::from_file_path(Path::new(&prefixed)).ok()?;
+    let encoded_path = url.path().strip_prefix("/C:")?;
+    Url::parse(&format!("file://{encoded_path}")).ok()
+}
+
+#[cfg(not(windows))]
+const fn virtual_file_url(_path: &Path) -> Option<Url> {
+    None
 }
 
 fn wrap_declared_module<'js>(
@@ -2884,11 +2932,12 @@ pub(crate) unsafe extern "C" fn dynamic_import_hook(
         }
         Some(CompileImportRoute::DefaultLoader) | None => {}
     }
+    let basename = script_referrer_url(basename);
     handle_dynamic_import(
         &ctx,
         ctx_nonnull.as_ptr(),
         registered,
-        basename,
+        &basename,
         filename,
         token,
         attributes,
