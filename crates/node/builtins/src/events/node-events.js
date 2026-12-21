@@ -94,6 +94,8 @@ const kEmitting = Symbol('events.emitting');
 const kMaxEventTargetListeners = Symbol.for('nodejs.event_target.max_listeners');
 const kMaxEventTargetListenersWarned =
   Symbol.for('nodejs.event_target.max_listeners_warned');
+const kDefaultMaxListeners =
+  Symbol.for('nodejs.event_target.default_max_listeners');
 const kWatermarkData = SymbolFor('nodejs.watermarkData');
 
 let EventEmitterAsyncResource;
@@ -262,8 +264,17 @@ EventEmitter.prototype._maxListeners = undefined;
 
 // By default EventEmitters will print a warning if more than 10 listeners are
 // added to it. This is a useful default which helps finding memory leaks.
+// EventTarget reads EventEmitter.defaultMaxListeners through this shared
+// symbol because node:events is an optional capability while EventTarget is
+// always present.
 let defaultMaxListeners = 10;
 let isEventTarget;
+globalThis[kDefaultMaxListeners] = defaultMaxListeners;
+
+function setDefaultMaxListeners(value) {
+  defaultMaxListeners = value;
+  globalThis[kDefaultMaxListeners] = value;
+}
 
 function checkListener(listener) {
   validateFunction(listener, 'listener');
@@ -277,7 +288,7 @@ ObjectDefineProperty(EventEmitter, 'defaultMaxListeners', {
   },
   set: function(arg) {
     validateNumber(arg, 'defaultMaxListeners', 0);
-    defaultMaxListeners = arg;
+    setDefaultMaxListeners(arg);
   },
 });
 
@@ -308,7 +319,7 @@ EventEmitter.setMaxListeners =
   function(n = defaultMaxListeners, ...eventTargets) {
     validateNumber(n, 'setMaxListeners', 0);
     if (eventTargets.length === 0) {
-      defaultMaxListeners = n;
+      setDefaultMaxListeners(n);
     } else {
       if (isEventTarget === undefined)
         isEventTarget = require('node:thinpack/internal/event_target').isEventTarget;

@@ -101,6 +101,7 @@
       const parts = this.parts;
       let index = 0;
       let offset = 0;
+      let wakeup;
       return {
         pull(callback) {
           while (index < parts.length) {
@@ -119,20 +120,30 @@
                 (buffer) => callback(1, buffer),
                 () => callback(-1),
               );
-              return;
+              return 2;
             }
             const chunk = offset === 0 ? part : part.subarray(offset);
             index += 1;
             offset = 0;
             callback(1, chunk);
-            return;
+            return 1;
           }
           callback(0);
+          return 0;
         },
-        // Node's reader is C++ and can answer STATUS_BLOCK until bytes arrive, so blob.js
-        // registers a callback for that case. File parts resolve their pull asynchronously
-        // through the fs ops and memory parts always answer synchronously.
-        setWakeup() {},
+        // Node's Blob::Reader::SetWakeup stores a callback (or clears it with
+        // undefined) and Blob::Reader::NotifyPull invokes it only when a pull
+        // was blocked on a non-idempotent source. File parts resolve their pull
+        // asynchronously through the fs ops and report STATUS_BLOCK until the
+        // data arrives; memory parts always answer synchronously.
+        setWakeup(callback) {
+          if (callback !== undefined && typeof callback !== "function") {
+            throw new TypeError(
+              "The \"wakeup\" argument must be of type function or undefined",
+            );
+          }
+          wakeup = callback;
+        },
       };
     }
 

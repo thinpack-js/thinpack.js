@@ -6,10 +6,12 @@
 // Patched: `lazyllhttp` uses the JavaScript parser from `node:thinpack/internal/llhttp`; the
 //   embedded WebAssembly llhttp payloads are omitted because this runtime links no WebAssembly
 //   runtime. Undici-only exports that thinpack does not expose as globals (EventSource, proxy
-//   agents, Dispatcher convenience methods, CloseEvent/ErrorEvent/MessageEvent/
-//   createFastMessageEvent, getGlobalDispatcher/setGlobalDispatcher) are trimmed together with
+//   agents, Dispatcher convenience methods, createFastMessageEvent,
+//   getGlobalDispatcher/setGlobalDispatcher) are trimmed together with
 //   the modules that become unreachable, and the module exports only fetch, Headers, Request,
-//   Response and FormData. Because Response is exported lazily, request.js initializes
+//   Response and FormData. MessageEvent, CloseEvent and ErrorEvent live in the runtime's
+//   event implementation and are shared with the WebSocket chunk. Because Response is
+//   exported lazily, request.js initializes
 //   response.js before constructing its shared RequestInit converter, so BodyInit exists
 //   when a body option is converted. HTTP/2 is advertised over ALPN only when the
 //   optional `http2` capability is present, so fetch falls back to HTTP/1.1 when it

@@ -56,25 +56,26 @@ implementations that account for them.
   Node's vendored undici bundle (`crates/node/builtins/src/fetch/vendor/undici.js`).
   A reference to any of these globals selects the `fetch` capability. Undici
   handles the absence of its optional `http2` and `sqlite` dependencies.
-  - `EventSource` is exported by that bundle but absent here: Node gates the global behind
-    `--experimental-eventsource` and deletes it otherwise, and this runtime has no equivalent
-    switch, so the global is never installed.
-  - `MessageEvent`, `CloseEvent` and `ErrorEvent` are likewise exported by the bundle and
-    exposed by Node by default, but thinpack defines none of them, so `new MessageEvent('x')`
-    is a `ReferenceError`.
-  - `reportError` throws its argument from a microtask, which reaches the same
-    uncaught-exception path; Node first dispatches a cancelable `ErrorEvent` on `globalThis`,
-    and that global does not exist here
-    (`crates/thinpack-rt/src/bootstrap/report_error.js`).
+  - `EventSource` is not installed by default, matching Node's deletion of the global
+    unless `--experimental-eventsource` is enabled. This runtime does not parse Node
+    CLI flags; when the flag is present in `NODE_OPTIONS` or `process.execArgv` the
+    fetch startup installs a placeholder constructor that throws `ERR_NOT_IMPLEMENTED`,
+    because the SSE client itself is not implemented.
+  - `MessageEvent`, `CloseEvent` and `ErrorEvent` are exposed from the shared event
+    implementation (`crates/thinpack-rt/src/bootstrap/event_globals.js`), and WebSocket
+    events use the same classes. `reportError` dispatches a cancelable `ErrorEvent` on
+    `globalThis`, which implements `EventTarget`, and sends an uncanceled error through
+    the uncaught-exception flow.
   - Everything undici builds on is still this runtime's implementation, so the entries below
     for `net`, `tls`, `zlib` and the streams apply to it too.
-- `Blob` parts are read through a JS reader (`crates/node/builtins/src/buffer/binding_blob.js`). Node's
-  reader is C++ and can answer `STATUS_BLOCK`; these parts are already in memory and always
-  answer synchronously, so `setWakeup` accepts Node's callback and never invokes it.
+- `Blob` parts are read through a JS reader (`crates/node/builtins/src/buffer/binding_blob.js`).
+  Node's reader is C++ and can answer `STATUS_BLOCK`; these parts are already in memory and
+  always answer synchronously, so `setWakeup` stores and validates Node's callback but never
+  needs to invoke it, matching Node's memory-backed reader.
 - `EventTarget`, `CustomEvent` and `AbortSignal` share one listener table, so
   `events.getEventListeners()` sees the same listeners and `AbortSignal` dispatches real
-  `Event`s. Node's max-listener warning and weak-listener cleanup are not implemented
-  (`crates/thinpack-rt/src/bootstrap/event_globals.js`).
+  `Event`s. Max-listener warnings, weak-listener cleanup and global-scope event listeners
+  follow Node (`crates/thinpack-rt/src/bootstrap/event_globals.js`).
 
 ## Async hooks
 

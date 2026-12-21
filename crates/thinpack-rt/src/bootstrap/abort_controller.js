@@ -18,6 +18,22 @@
   const kReason = Symbol("kReason");
   const kSignal = Symbol("kSignal");
   const kDontThrow = Symbol("kDontThrow");
+  const kInspect = Symbol.for("nodejs.util.inspect.custom");
+
+  let inspectValue;
+  const inspect = (value, options) => {
+    inspectValue ??= require("node:thinpack/internal/util/inspect").inspect;
+    return inspectValue(value, options);
+  };
+
+  function customInspect(self, value, depth, options) {
+    if (depth < 0) return self;
+    const opts = {
+      ...options,
+      depth: options?.depth == null ? null : options.depth - 1,
+    };
+    return `${self.constructor.name} ${inspect(value, opts)}`;
+  }
 
   const abortError = () =>
     new DOMException("This operation was aborted", "AbortError");
@@ -72,6 +88,10 @@
 
     throwIfAborted() {
       if (this[kAborted]) throw this[kReason];
+    }
+
+    [kInspect](depth, options) {
+      return customInspect(this, { aborted: this.aborted }, depth, options);
     }
 
     static abort(reason = abortError()) {
@@ -146,6 +166,10 @@
     abort(reason = abortError()) {
       this[kSignal] ??= new AbortSignal(kDontThrow);
       abortSignal(this[kSignal], reason);
+    }
+
+    [kInspect](depth, options) {
+      return customInspect(this, { signal: this.signal }, depth, options);
     }
   }
 

@@ -22,6 +22,35 @@
     });
   };
 
+  const loadEventImpl = () =>
+    globalThis.__thinpack_require__("node:thinpack/internal/event_impl");
+
+  // globalThis implements EventTarget so reportError and error handlers work
+  // from the global scope, as on a web worker global.
+  for (const name of ["addEventListener", "removeEventListener", "dispatchEvent"]) {
+    defineGlobal(name, function (...args) {
+      return loadEventImpl().EventTarget.prototype[name].apply(globalThis, args);
+    });
+  }
+  let globalErrorHandlerInstalled = false;
+  const installGlobalErrorHandler = () => {
+    if (globalErrorHandlerInstalled) return;
+    globalErrorHandlerInstalled = true;
+    loadEventImpl().defineEventHandler(globalThis, "error", "error", true);
+  };
+  Object.defineProperty(globalThis, "onerror", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      installGlobalErrorHandler();
+      return globalThis.onerror;
+    },
+    set(value) {
+      installGlobalErrorHandler();
+      globalThis.onerror = value;
+    },
+  });
+
   // DOMException
   const domCodes = {
     INDEX_SIZE_ERR: 1, DOMSTRING_SIZE_ERR: 2, HIERARCHY_REQUEST_ERR: 3,
@@ -166,18 +195,25 @@
     defineGlobal("global", globalThis);
   }
 
-  // Node dispatches a cancelable `ErrorEvent` on `globalThis` first and reports the
-  // exception unless a listener handles it; there is no `ErrorEvent` global here, so
-  // throwing from a microtask lands in the uncaught-exception path instead.
-  defineGlobal("reportError", (error) => {
-    queueMicrotask(() => {
-      throw error;
-    });
+  // reportError lives with the event implementation (ported from Deno's
+  // ext/web/02_event.js); this lazy wrapper keeps the bootstrap entry point
+  // available before the event module loads.
+  defineGlobal("reportError", function reportError(error) {
+    const impl = loadEventImpl();
+    return impl.reportError.apply(this, arguments);
   });
 
-  // Lazy globals: Event, CustomEvent, EventTarget, AbortController, AbortSignal,
-  // TextEncoder, TextDecoder, and fallback Intl.
-  for (const name of ["Event", "CustomEvent", "EventTarget"]) {
+  // Lazy globals: Event, CustomEvent, MessageEvent, CloseEvent, ErrorEvent,
+  // EventTarget, AbortController, AbortSignal, TextEncoder, TextDecoder, and
+  // fallback Intl.
+  for (const name of [
+    "Event",
+    "CustomEvent",
+    "MessageEvent",
+    "CloseEvent",
+    "ErrorEvent",
+    "EventTarget",
+  ]) {
     defineLazyGlobal(name, () => globalThis.__thinpack_require__("node:thinpack/internal/event_impl")[name]);
   }
   for (const name of ["AbortController", "AbortSignal"]) {

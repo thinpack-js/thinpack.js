@@ -422,8 +422,10 @@ for adding a module.
   generic English/UTC approximations rather than locale data; `DateTimeFormat`
   always emits the legacy numeric UTC format.
 - `fetch`, `WebSocket` and their types are Node's own undici, vendored from
-  `deps/undici/undici.js`, so they behave as Node does; `EventSource`, `MessageEvent`,
-  `CloseEvent` and `ErrorEvent` are absent. `Blob`, `File` and `reportError` are present.
+  `deps/undici/undici.js`, so they behave as Node does; `MessageEvent`, `CloseEvent`,
+  `EventError` and `reportError` are provided by the runtime's event implementation
+  (`EventSource` is absent by default and throws `ERR_NOT_IMPLEMENTED` when enabled).
+  `Blob` and `File` are present.
   The bundle belongs to the `fetch` capability: `node:http` and undici's client share a
   pure-JavaScript HTTP/1.1 parser in `node:thinpack/internal/llhttp`. A `fetch` or
   `WebSocket` reference selects the same capability and bundle. Omitting it omits both

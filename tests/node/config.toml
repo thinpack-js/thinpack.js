@@ -352,7 +352,7 @@ module = "events"
 
 [tests."parallel/test-eventsource.js"]
 module = "events"
-ignore = "the EventSource global is not implemented"
+ignore = "the EventSource SSE client is not implemented; the experimental flag only installs an ERR_NOT_IMPLEMENTED placeholder"
 
 [tests."parallel/test-eventtarget-brandcheck.js"]
 module = "events"
@@ -1437,6 +1437,25 @@ module = "util"
 
 [tests."parallel/test-thinpack-event-target.js"]
 module = "events"
+
+[tests."parallel/test-thinpack-event-target-dispatch.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-event-target-warnings.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-web-event-globals.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-report-error.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-eventsource-gate.js"]
+module = "events"
+env = { NODE_OPTIONS = "--experimental-eventsource" }
+
+[tests."parallel/test-thinpack-blob-wakeup.js"]
+module = "buffer"
 
 [tests."parallel/test-thinpack-sqlite-resource-lifecycle.mjs"]
 module = "sqlite"

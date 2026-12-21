@@ -28,4 +28,33 @@
       },
     });
   }
+
+  // Node only exposes EventSource with --experimental-eventsource and deletes
+  // the global otherwise. The SSE client itself is not implemented here, so
+  // the flag gets a constructor that fails loudly instead of a silent absence.
+  const flags = [
+    ...(globalThis.process?.execArgv ?? []),
+    ...String(globalThis.process?.env?.NODE_OPTIONS ?? "").split(/\s+/),
+  ];
+  if (flags.includes("--experimental-eventsource")) {
+    class EventSource {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 2;
+
+      constructor() {
+        const error = new Error(
+          "EventSource is not implemented in this runtime",
+        );
+        error.code = "ERR_NOT_IMPLEMENTED";
+        throw error;
+      }
+    }
+    Object.defineProperty(globalThis, "EventSource", {
+      value: EventSource,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
 })();
