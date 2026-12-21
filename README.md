@@ -55,11 +55,11 @@ On a cache miss, the first pack can spend around a minute linking, even for Hell
 
 ## How it compares
 
-Sizes are from the current size baseline; startup, memory, and `tsc` timings are from the
-v0.5 15-workload suite in [Benchmarks](docs/benchmarks.md). Both were measured on Linux
-x86_64 with the pinned fixtures in [`tests/apps/`](tests/apps). Lower is better for size,
-startup, memory, and `tsc` time. `@yao-pkg/pkg` is included for ecosystem context and was
-not measured in this repository.
+Thinpack sizes are from the current size baseline; Bun/Node SEA sizes and all startup,
+memory, and `tsc` timings are from the v0.5 15-workload suite in
+[Benchmarks](docs/benchmarks.md). All were measured on Linux x86_64 with the pinned fixtures
+in [`tests/apps/`](tests/apps). Lower is better for size, startup, memory, and `tsc` time.
+`@yao-pkg/pkg` is included for ecosystem context and was not measured in this repository.
 
 | | Thinpack 0.8.0 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |

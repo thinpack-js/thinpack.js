@@ -50,8 +50,8 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 
 ## 对比
 
-体积数据来自当前体积基线；启动时间、内存和 `tsc` 耗时来自
-[基准测试文档（英文）](docs/benchmarks.md) 中的 v0.5 15 项工作负载测试。两组数据均在 Linux x86_64
+Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动时间、内存和 `tsc` 耗时来自
+[基准测试文档（英文）](docs/benchmarks.md) 中的 v0.5 15 项工作负载测试。所有数据均在 Linux x86_64
 上使用 [`tests/apps/`](tests/apps) 中的固定测试样例测得。体积、启动时间、内存和 `tsc`
 耗时均越低越好。`@yao-pkg/pkg` 仅用于生态对比，本仓库未对其进行测量。
 

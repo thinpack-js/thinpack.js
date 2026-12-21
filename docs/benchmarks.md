@@ -29,6 +29,26 @@ cargo xtask apps
 Use `cargo xtask apps --dist <unpacked-release-directory>` to measure a separately
 extracted archive. [Fixture and baseline instructions](../tests/apps/README.md)
 
+## 0.8.0 app sizes
+
+The current Size workflow baseline for Linux x86_64 with the GNU QuickJS release kit and the
+pinned fixtures in `tests/apps/`. Sizes are MiB with `gzip -9` in parentheses; full byte
+counts live in [`tests/apps/baseline.toml`](../tests/apps/baseline.toml).
+
+| App | Thinpack 0.8.0 | gzip |
+| --- | ---: | ---: |
+| Hello World | 2.22 | 1.18 |
+| `js-yaml@5.5.0` | 2.61 | 1.45 |
+| `terser@5.51.3` | 2.90 | 1.69 |
+| `eslint@10.15.0` | 4.52 | 2.80 |
+| `prettier@3.10.1` | 5.00 | 3.36 |
+| `tsc` (`typescript@5.9.3`) | 4.62 | 2.98 |
+| `pi-coding-agent@1.8.0` | 10.20 | 6.97 |
+
+The v0.5 comparison below records the cross-runtime size and performance suite; its
+Thinpack sizes predate this baseline. The startup, memory, and `tsc` timing figures below
+remain the current runtime suite.
+
 ## v0.5 compared with Node.js and Bun
 
 These are fresh `v0.5.0` measurements on Linux x86_64 (Intel Core i5-13600KF, 20 logical

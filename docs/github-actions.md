@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@67ce0c4b6270b8b1ab57a5487db6204889437785 # v0.8.0
+      - uses: thinpack-js/thinpack.js@53ed6c40408fab4b4be2c100d2e8a298c8f70022 # v0.8.0
         id: pack
         with:
           version: v0.8.0
