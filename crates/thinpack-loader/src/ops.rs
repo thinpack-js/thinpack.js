@@ -202,6 +202,7 @@ fn resolve_required_file(
 /// Windows `path.resolve("/app/...")` prepends the current drive. In a packed
 /// runtime `/app` is the virtual payload root on every platform, so map those
 /// drive-rooted paths back to the drive-less `/app/...` namespace.
+#[cfg(any(windows, test))]
 fn windows_drive_rooted_app_path(specifier: &str) -> Option<String> {
     let bytes = specifier.as_bytes();
     if bytes.len() < 4
