@@ -2,8 +2,9 @@
 // the internal block list (upstream `lib/internal/net.js`).
 (() => {
   const isIPv4 = (value) =>
-    /^(\d{1,3}\.){3}\d{1,3}$/.test(value) &&
-    value.split(".").every((part) => Number(part) <= 255);
+    /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)$/.test(
+      value,
+    );
 
   const isIPv6 = (value) => {
     if (typeof value !== "string") return false;

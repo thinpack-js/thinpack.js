@@ -6263,6 +6263,19 @@ console.log('buffer esm exports ok');
         error: None,
     },
     PackedTest {
+        name: "packed::net-socket-address",
+        directory: "net-socket-address",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            include_str!(
+                "../../../tests/node/compat/test/parallel/test-thinpack-net-socket-address.js"
+            ),
+        )],
+        capabilities: &["assert", "net", "util"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::net-block-list",
         directory: "net-block-list",
         entry: "/app/main.cjs",
