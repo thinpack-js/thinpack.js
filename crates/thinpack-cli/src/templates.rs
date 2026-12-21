@@ -115,6 +115,15 @@ pub(crate) fn inspect_cached(
             binary.display()
         );
     }
+    if let Some(target) = Target::current()
+        && target.binary_target_matches(binary) == Some(false)
+    {
+        bail!(
+            "{}: cached runtime is not a {} executable",
+            binary.display(),
+            target.triple
+        );
+    }
     let info = inspect(binary)?;
     let target = expected_target
         .map(|target| target.triple.to_owned())

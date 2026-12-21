@@ -75,7 +75,7 @@ impl Linker {
                     .host_tool
                     .join("bin")
                     .join(format!("ld{}", std::env::consts::EXE_SUFFIX));
-                if ld.is_file() {
+                if Target::current() == Some(request.target) {
                     (ld, None)
                 } else {
                     // A musl kit's GNU-ld-compatible link arguments also link with host LLD
@@ -99,14 +99,12 @@ impl Linker {
         command.env("DYLD_LIBRARY_PATH", request.host_tool.join("lib"));
         #[cfg(all(unix, not(target_os = "macos")))]
         command.env("LD_LIBRARY_PATH", request.host_tool.join("lib"));
-        if request.target.platform == Platform::GnuPe {
-            if let Some(system_root) = std::env::var_os("SystemRoot") {
-                command.env("SystemRoot", system_root);
-            }
-            command
-                .env("TEMP", request.scratch)
-                .env("TMP", request.scratch);
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
         }
+        command
+            .env("TEMP", request.scratch)
+            .env("TMP", request.scratch);
         command.arg(request.selection).args(args.lines());
         if let Some(payload) = request.payload {
             command
@@ -181,6 +179,17 @@ impl KitManifest {
         if target.platform != Platform::Musl && matches!(self.linker, Linker::GnuLd) {
             return Err(format!("unsupported link kit linker for {}", target.triple));
         }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if Target::current() == Some(target)
+            && let Some(minimum) = self.abi.strip_prefix("glibc-")
+        {
+            let glibc = glibc_version();
+            if version_pair(glibc) < version_pair(minimum) {
+                return Err(format!(
+                    "link kit requires glibc {minimum} or later (host has {glibc})"
+                ));
+            }
+        }
         let backend = Backend::parse(&self.backend)
             .filter(|backend| target.supports(*backend))
             .ok_or_else(|| {
@@ -230,6 +239,17 @@ impl KitManifest {
 fn version_pair(version: &str) -> Option<(u32, u32)> {
     let mut parts = version.split('.');
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn glibc_version() -> &'static str {
+    unsafe extern "C" {
+        fn gnu_get_libc_version() -> *const std::ffi::c_char;
+    }
+    // SAFETY: glibc returns a NUL-terminated version string with static storage.
+    unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) }
+        .to_str()
+        .expect("glibc version is ASCII")
 }
 
 #[cfg(test)]

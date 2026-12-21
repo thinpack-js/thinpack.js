@@ -146,6 +146,7 @@ pub(crate) fn write(
             fs::write(&input, &payload)?;
             let signed = input.with_file_name("app");
             selection.link_macho(&input, &signed)?;
+            selection.validate_binary(&signed)?;
             fs::rename(signed, &output)?;
             Ok((payload.len() as u64, fs::metadata(output)?.len()))
         }
@@ -367,20 +368,23 @@ mod tests {
     }
 
     #[test]
-    fn default_output_uses_stem_and_executable_suffix() {
-        let target = Target::current().expect("host target is supported");
-        let expected = format!("app{}", target.executable_suffix());
+    fn default_output_uses_stem_and_target_executable_suffix() {
+        let unix = Target::parse("x86_64-unknown-linux-gnu").unwrap();
         assert_eq!(
-            default_output(Path::new("src/app.js"), target),
-            PathBuf::from(&expected)
+            default_output(Path::new("src/app.js"), unix),
+            PathBuf::from("app")
         );
         assert_eq!(
-            default_output(Path::new("app.exe"), target),
-            PathBuf::from(&expected)
+            default_output(Path::new("app.exe"), unix),
+            PathBuf::from("app")
         );
         let windows = Target::parse("x86_64-pc-windows-gnullvm").unwrap();
         assert_eq!(
             default_output(Path::new("src/app.js"), windows),
+            PathBuf::from("app.exe")
+        );
+        assert_eq!(
+            default_output(Path::new("app.exe"), windows),
             PathBuf::from("app.exe")
         );
     }

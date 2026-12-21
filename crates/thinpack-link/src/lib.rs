@@ -31,46 +31,44 @@ pub struct Target {
     pub architecture: Architecture,
 }
 
-const ALL_TARGETS: [Target; 7] = [
-    Target::new(
-        "x86_64-unknown-linux-gnu",
-        Platform::Gnu,
-        Architecture::X86_64,
-    ),
-    Target::new(
-        "aarch64-unknown-linux-gnu",
-        Platform::Gnu,
-        Architecture::Aarch64,
-    ),
-    Target::new(
-        "x86_64-unknown-linux-musl",
-        Platform::Musl,
-        Architecture::X86_64,
-    ),
-    Target::new(
-        "aarch64-unknown-linux-musl",
-        Platform::Musl,
-        Architecture::Aarch64,
-    ),
-    Target::new(
-        "x86_64-apple-darwin",
-        Platform::Darwin,
-        Architecture::X86_64,
-    ),
-    Target::new(
-        "aarch64-apple-darwin",
-        Platform::Darwin,
-        Architecture::Aarch64,
-    ),
-    Target::new(
-        "x86_64-pc-windows-gnullvm",
-        Platform::GnuPe,
-        Architecture::X86_64,
-    ),
-];
-
 impl Target {
-    pub const ALL: [Self; 7] = ALL_TARGETS;
+    pub const ALL: [Self; 7] = [
+        Self::new(
+            "x86_64-unknown-linux-gnu",
+            Platform::Gnu,
+            Architecture::X86_64,
+        ),
+        Self::new(
+            "aarch64-unknown-linux-gnu",
+            Platform::Gnu,
+            Architecture::Aarch64,
+        ),
+        Self::new(
+            "x86_64-unknown-linux-musl",
+            Platform::Musl,
+            Architecture::X86_64,
+        ),
+        Self::new(
+            "aarch64-unknown-linux-musl",
+            Platform::Musl,
+            Architecture::Aarch64,
+        ),
+        Self::new(
+            "x86_64-apple-darwin",
+            Platform::Darwin,
+            Architecture::X86_64,
+        ),
+        Self::new(
+            "aarch64-apple-darwin",
+            Platform::Darwin,
+            Architecture::Aarch64,
+        ),
+        Self::new(
+            "x86_64-pc-windows-gnullvm",
+            Platform::GnuPe,
+            Architecture::X86_64,
+        ),
+    ];
 
     const fn new(triple: &'static str, platform: Platform, architecture: Architecture) -> Self {
         Self {
@@ -82,9 +80,7 @@ impl Target {
 
     #[must_use]
     pub fn parse(triple: &str) -> Option<Self> {
-        ALL_TARGETS
-            .into_iter()
-            .find(|target| target.triple == triple)
+        Self::ALL.into_iter().find(|target| target.triple == triple)
     }
 
     #[must_use]
@@ -109,7 +105,7 @@ impl Target {
         } else {
             return None;
         };
-        ALL_TARGETS
+        Self::ALL
             .into_iter()
             .find(|target| target.platform == platform && target.architecture == architecture)
     }
@@ -170,6 +166,16 @@ impl Target {
             ));
         }
         Ok(())
+    }
+
+    /// Whether `path` parses as an executable for this target's object format and architecture.
+    ///
+    /// Returns `None` when the file is not a recognized object (for example a test script).
+    #[must_use]
+    pub fn binary_target_matches(self, path: &Path) -> Option<bool> {
+        let bytes = fs::read(path).ok()?;
+        let file = object::File::parse(bytes.as_slice()).ok()?;
+        Some(file.format() == self.executable_format() && file.architecture() == self.architecture)
     }
 }
 
@@ -254,9 +260,11 @@ pub fn selection(target: Target, modules: &[&Module]) -> Result<Vec<u8>, object:
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
 
-    use super::{ALL_TARGETS, Target, selection};
+    use super::{Target, selection};
 
     #[test]
     fn pe_targets_use_coff_inputs_and_pe_executables() {
@@ -269,16 +277,27 @@ mod tests {
     #[test]
     fn validate_binary_checks_the_requested_object_format_and_architecture() {
         let executable = std::env::current_exe().expect("locate test binary");
-        let host = Target::current().expect("test host is a supported target");
+        let bytes = fs::read(&executable).expect("read test binary");
+        let object = object::File::parse(bytes.as_slice()).expect("parse test binary");
+        let format = object.format();
+        let architecture = object.architecture();
+        let host = Target::ALL
+            .into_iter()
+            .find(|target| {
+                target.executable_format() == format && target.architecture == architecture
+            })
+            .expect("test binary matches a supported target");
         host.validate_binary(&executable)
-            .expect("host test binary matches its target");
+            .expect("test binary matches its target");
         let other = Target::ALL
             .into_iter()
-            .find(|target| *target != host)
+            .find(|target| {
+                target.executable_format() != format || target.architecture != architecture
+            })
             .expect("another target exists");
         let error = other
             .validate_binary(&executable)
-            .expect_err("another target must not match the host test binary");
+            .expect_err("another target must not match the test binary");
         assert!(error.contains("expected"), "{error}");
     }
 
@@ -315,7 +334,7 @@ mod tests {
             .expect("child layer");
         assert!(process_pos < child_layer_pos);
 
-        for target in ALL_TARGETS {
+        for target in Target::ALL {
             let bytes = selection(target, &modules).expect("encode registry");
             let object = object::File::parse(bytes.as_slice()).expect("read native object");
             assert_eq!(object.architecture(), target.architecture);

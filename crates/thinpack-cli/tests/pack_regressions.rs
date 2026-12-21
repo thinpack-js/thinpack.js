@@ -3981,19 +3981,20 @@ module.exports = function loadSystemModule(networkEnabled) {
         write_fake_host_linker(root);
         let kit = root.join("arm-kit");
         let kit_id = "2".repeat(64);
+        let (target, architecture) = cross_elf_target();
         write_fake_kit_manifest(
             &kit,
             &kit_id,
             env!("CARGO_PKG_VERSION"),
             "quickjs",
             true,
-            "aarch64-unknown-linux-gnu",
+            target,
         );
-        let runtime = elf_object(object::Architecture::Aarch64);
+        let runtime = elf_object(architecture);
         fs::write(kit.join("runtime-template"), &runtime).expect("write synthetic runtime");
         let args = [
             "--target",
-            "aarch64-unknown-linux-gnu",
+            target,
             "--link-kit",
             kit.to_str().expect("kit path is UTF-8"),
             "--output",
@@ -4026,7 +4027,7 @@ module.exports = function loadSystemModule(networkEnabled) {
             &fs::read(cached.with_file_name("meta.json")).expect("read cache metadata"),
         )
         .expect("decode cache metadata");
-        assert_eq!(metadata["target"], "aarch64-unknown-linux-gnu");
+        assert_eq!(metadata["target"], target);
 
         let second = run_pack(&cli, root, &entry, &args);
         assert!(
@@ -4050,27 +4051,25 @@ module.exports = function loadSystemModule(networkEnabled) {
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
         write_fake_host_linker(root);
         let kit = root.join("musl-kit");
+        let (target, architecture) = cross_musl_target();
         write_fake_kit_manifest_with_linker(
             &kit,
             &"3".repeat(64),
             env!("CARGO_PKG_VERSION"),
             "quickjs",
             true,
-            "x86_64-unknown-linux-musl",
+            target,
             "gnu-ld",
         );
-        fs::write(
-            kit.join("runtime-template"),
-            elf_object(object::Architecture::X86_64),
-        )
-        .expect("write synthetic runtime");
+        fs::write(kit.join("runtime-template"), elf_object(architecture))
+            .expect("write synthetic runtime");
         let result = run_pack(
             &cli,
             root,
             &entry,
             &[
                 "--target",
-                "x86_64-unknown-linux-musl",
+                target,
                 "--link-kit",
                 kit.to_str().expect("kit path is UTF-8"),
                 "--output",
@@ -4125,6 +4124,44 @@ module.exports = function loadSystemModule(networkEnabled) {
             fs::read_to_string(kit.join("link.log")).expect("linker log"),
             "payload\n"
         );
+    }
+
+    #[test]
+    fn cross_pack_rejects_malformed_macho_output() {
+        let directory = TempDir::new("cross-pack-malformed-macho");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        write_fake_host_linker(root);
+        let kit = root.join("macos-kit");
+        write_fake_kit_manifest(
+            &kit,
+            &"7".repeat(64),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            "aarch64-apple-darwin",
+        );
+        fs::remove_file(kit.join("macho-header")).expect("remove fake Mach-O header");
+        let output = root.join("packed-macos");
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &[
+                "--target",
+                "aarch64-apple-darwin",
+                "--link-kit",
+                kit.to_str().expect("kit path is UTF-8"),
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("cannot parse linked binary"), "{stderr}");
+        assert!(!output.exists(), "wrote an unvalidated cross artifact");
     }
 
     #[test]
@@ -4881,6 +4918,9 @@ module.exports = function loadSystemModule(networkEnabled) {
             "{{\n  \"format\": 3,\n  \"target\": \"{target}\",\n  \"abi\": \"{abi}\",\n  \"backend\": \"{backend}\",\n  \"version\": \"{version}\",\n  \"template_api\": \"{api}\",\n  \"id\": \"{id}\",\n  \"modules\": [{manifest_modules}],\n  \"linker\": \"{linker}\"\n}}\n"
         );
         fs::write(path.join("kit.json"), manifest).expect("write fake kit manifest");
+        if let Some(header) = macho_header(target) {
+            fs::write(path.join("macho-header"), header).expect("write fake Mach-O header");
+        }
     }
 
     fn write_fake_host_linker(cli_directory: &Path) {
@@ -4945,7 +4985,11 @@ if [ -n "$payload" ]; then
   /bin/cat "$payload" > "$kit/observed-payload"
   payload_size=$(/usr/bin/wc -c < "$payload")
   {
-    printf 'fake Mach-O image'
+    if [ -f "$kit/macho-header" ]; then
+      /bin/cat "$kit/macho-header"
+    else
+      printf 'fake Mach-O image'
+    fi
     /bin/cat "$payload"
     printf '%b' "$(printf '\\%03o\\%03o\\%03o\\%03o\\%03o\\%03o\\%03o\\%03o' \
       "$((payload_size & 255))" "$(((payload_size >> 8) & 255))" \
@@ -4984,7 +5028,11 @@ done
 [ -n "$output" ] || exit 4
 if [ -n "$payload" ]; then
   printf 'payload\n' >> "$kit/link.log"
-  /bin/cat "$payload" > "$output"
+  if [ -f "$kit/macho-header" ]; then
+    /bin/cat "$kit/macho-header" > "$output"
+  else
+    /bin/cat "$payload" > "$output"
+  fi
 else
   printf 'bare\n' >> "$kit/link.log"
   /bin/cp "$kit/runtime-template" "$output"
@@ -5003,6 +5051,44 @@ fi
         let text = object.section_id(StandardSection::Text);
         object.append_section_data(text, &[0xc3], 1);
         object.write().expect("write synthetic ELF")
+    }
+
+    fn macho_header(target: &str) -> Option<Vec<u8>> {
+        let cputype: u32 = match target {
+            "x86_64-apple-darwin" => 0x0100_0007,
+            "aarch64-apple-darwin" => 0x0100_000C,
+            _ => return None,
+        };
+        let mut header = Vec::with_capacity(32);
+        header.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        header.extend_from_slice(&cputype.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&2u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        Some(header)
+    }
+
+    fn cross_elf_target() -> (&'static str, object::Architecture) {
+        if thinpack_link::Target::current().map(|target| target.triple)
+            == Some("aarch64-unknown-linux-gnu")
+        {
+            ("x86_64-unknown-linux-gnu", object::Architecture::X86_64)
+        } else {
+            ("aarch64-unknown-linux-gnu", object::Architecture::Aarch64)
+        }
+    }
+
+    fn cross_musl_target() -> (&'static str, object::Architecture) {
+        if thinpack_link::Target::current().map(|target| target.triple)
+            == Some("x86_64-unknown-linux-musl")
+        {
+            ("aarch64-unknown-linux-musl", object::Architecture::Aarch64)
+        } else {
+            ("x86_64-unknown-linux-musl", object::Architecture::X86_64)
+        }
     }
 
     fn current_target() -> &'static str {
@@ -5163,6 +5249,9 @@ fi
             thinpack_pack::TEMPLATE_API,
         );
         write_executable_fixture(&path.join("runtime-template"), &runtime);
+        if let Some(header) = macho_header(target) {
+            fs::write(path.join("macho-header"), header).expect("write fake Mach-O header");
+        }
         write_fake_host_linker(path.parent().expect("kit has a parent directory"));
     }
 

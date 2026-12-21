@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -334,8 +335,10 @@ impl Selection {
             self.info.clone()
         };
         let metadata = TemplateMetadata::new(&output, &info, self.target.triple)?;
-        fs::rename(output, &runtime)?;
-        metadata.write(&runtime)?;
+        metadata.write(&output)?;
+        let metadata_path = output.with_file_name("meta.json");
+        fs::rename(&metadata_path, runtime.with_file_name("meta.json"))?;
+        fs::rename(&output, &runtime)?;
         Ok(ResolvedTemplate {
             path: runtime,
             info,
@@ -344,6 +347,12 @@ impl Selection {
 
     pub(crate) fn link_macho(&self, payload: &Path, output: &Path) -> Result<()> {
         self.link(Some(payload), output, false)
+    }
+
+    pub(crate) fn validate_binary(&self, path: &Path) -> Result<()> {
+        self.target
+            .validate_binary(path)
+            .map_err(anyhow::Error::msg)
     }
 
     fn cache_dir(&self, root: &Path) -> PathBuf {
@@ -367,7 +376,8 @@ pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<I
         let root = owned_root.clone();
         let mut runtimes = Vec::new();
         if secure_cache::is_private_cache_descendant(&root, &selection) {
-            for name in ["thinpack-rt", "thinpack-rt.exe"] {
+            let names: BTreeSet<_> = Target::ALL.into_iter().map(runtime_binary).collect();
+            for name in names {
                 let runtime = selection.join(name);
                 if secure_cache::is_private_cache_file(&runtime) {
                     runtimes.push(runtime);
@@ -391,6 +401,13 @@ pub(crate) fn resolve_artifact(
         );
     }
     let host = host_target()?;
+    if host.binary_target_matches(packed) == Some(false) {
+        bail!(
+            "{} targets a different platform than {}",
+            packed.display(),
+            host.triple
+        );
+    }
     let root = thinpack_pack::cache_root()?;
     for path in cached_runtimes(&root, Some(target.capabilities_hash)) {
         if let Ok(CachedTemplate { info, .. }) = inspect_cached(&path, None, Some(&host))
