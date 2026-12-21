@@ -20,12 +20,14 @@ harness = false
 [dependencies]
 thinpack-js.workspace = true
 thinpack-core.workspace = true
+thinpack-ops.workspace = true
 thinpack-engine.workspace = true
 thinpack-caps.workspace = true
 thinpack-loader.workspace = true
 thinpack-resolve.workspace = true
 thinpack-pack.workspace = true
 thinpack-vfs.workspace = true
+jiff.workspace = true
 thinpack-node-internals.workspace = true
 thinpack-glob = { workspace = true, optional = true }
 thinpack-node-builtins = { workspace = true, default-features = false, optional = true }

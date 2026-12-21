@@ -20,12 +20,17 @@ pub(crate) fn init() -> Extension {
             "node:thinpack/internal/intl_fallback",
             thinpack_js::js!("bootstrap/intl_fallback.js"),
         ),
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/intl_cldr",
+            thinpack_js::js!("bootstrap/intl_cldr.js"),
+        ),
     ];
 
     Extension {
         name: "thinpack_bootstrap",
         js_files: Cow::Borrowed(JS),
         lazy_loaded_js_files: Cow::Borrowed(LAZY),
+        ops: Cow::Borrowed(crate::intl::OPS),
         ..Default::default()
     }
 }

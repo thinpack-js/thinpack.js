@@ -21,6 +21,8 @@ mod bootstrap;
 
 mod cache;
 
+mod intl;
+
 mod registry;
 
 mod runtime;

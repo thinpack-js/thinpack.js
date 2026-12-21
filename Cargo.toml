@@ -80,6 +80,7 @@ crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 glob = "0.3"
 hmac = "0.13"
+jiff = "1.1.1"
 libffi = "=5.1.0"
 libloading = "0.8.9"
 memchr = "2"

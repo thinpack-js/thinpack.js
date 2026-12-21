@@ -1563,6 +1563,9 @@ module = "dgram"
 [tests."parallel/test-thinpack-intl-fallback.js"]
 module = "intl"
 
+[tests."parallel/test-thinpack-intl-datetimeformat.js"]
+module = "intl"
+
 [tests."parallel/test-thinpack-atomics-wait-async.js"]
 module = "worker_threads"
 
