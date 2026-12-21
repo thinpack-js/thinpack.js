@@ -4,7 +4,9 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+#[cfg(unix)]
+use anyhow::anyhow;
+use anyhow::{Context as _, Result, bail};
 use rayon::prelude::*;
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
