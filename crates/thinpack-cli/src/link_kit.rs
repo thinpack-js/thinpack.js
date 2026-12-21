@@ -95,21 +95,19 @@ fn locate_kit(target: Target, explicit: Option<&Path>) -> Result<PathBuf> {
     } else {
         directory.join("link-kits").join(target.triple)
     };
-    if preferred.join("kit.json").is_file() {
+    if Target::current() == Some(target) || preferred.is_dir() {
         return preferred
             .canonicalize()
             .with_context(|| format!("{}: cannot open link kit", preferred.display()));
     }
-    if Target::current() != Some(target) {
-        let adjacent = directory.join("link-kit");
-        if adjacent.join("kit.json").is_file()
-            && let Ok(manifest) = KitManifest::load(&adjacent.join("kit.json"))
-            && manifest.target() == target.triple
-        {
-            return adjacent
-                .canonicalize()
-                .with_context(|| format!("{}: cannot open link kit", adjacent.display()));
-        }
+    let adjacent = directory.join("link-kit");
+    if adjacent.is_dir()
+        && let Ok(manifest) = KitManifest::load(&adjacent.join("kit.json"))
+        && manifest.target() == target.triple
+    {
+        return adjacent
+            .canonicalize()
+            .with_context(|| format!("{}: cannot open link kit", adjacent.display()));
     }
     Err(anyhow!(
         "{}: cannot open link kit for {}",
