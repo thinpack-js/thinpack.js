@@ -118,9 +118,9 @@ def list_capabilities(cli, entry, env, cwd):
 def usage_rejection(args, flag, cwd, env, output=None):
     result = sp.run(args, cwd=cwd, text=True, capture_output=True, env=env)
     if result.returncode != 2 or f"unexpected argument '{flag}'" not in result.stderr:
-        raise ValueError(f"expected retired {flag} rejection, got exit {result.returncode}: {result.stderr}")
+        raise ValueError(f"expected {flag} rejection, got exit {result.returncode}: {result.stderr}")
     if output is not None and output.exists():
-        raise ValueError(f"retired {flag} command created {output}")
+        raise ValueError(f"{flag} rejection created {output}")
 
 
 def packed_regressions(cli, workspace, env):

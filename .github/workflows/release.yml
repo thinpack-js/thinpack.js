@@ -1,7 +1,8 @@
 name: Release
 
-# Native runners build the host CLI and target kits. One Linux job cross-packs a smoke
-# executable for every target, and the native platforms only execute those artifacts.
+# Native runners build the host CLI and target kits and smoke-test each native archive.
+# One Linux job cross-packs a smoke executable for every target, and the native platforms
+# execute those artifacts without running the full release acceptance suite.
 on:
   push:
     tags: ["v*"]
@@ -130,6 +131,42 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: "& './scripts/link-kit/dist-windows.ps1' -Out dist -SkipVerify"
+
+      - name: Smoke test the native archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$scratch"
+          bundle=$(find "$scratch" -mindepth 1 -maxdepth 1 -type d)
+          export THINPACK_CACHE="$scratch/cache"
+          "$bundle/thinpack" --version
+          "$bundle/thinpack" pack examples/hello.js -o "$scratch/hello"
+          output=$("$scratch/hello")
+          grep -Fq 'answer: 42' <<<"$output"
+          grep -Fq 'microtask completed' <<<"$output"
+
+      - name: Smoke test the native archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP 'thinpack-native-smoke'
+          New-Item -ItemType Directory -Force $scratch | Out-Null
+          $archive = Get-ChildItem -Path dist -Filter '*.tar.gz' | Select-Object -First 1
+          tar -xzf $archive.FullName -C $scratch
+          $bundle = Get-ChildItem -Path $scratch -Directory | Select-Object -First 1
+          $thinpack = Join-Path $bundle.FullName 'thinpack.exe'
+          & $thinpack --version
+          if ($LASTEXITCODE -ne 0) { throw 'thinpack --version failed' }
+          $env:THINPACK_CACHE = Join-Path $scratch 'cache'
+          $hello = Join-Path $scratch 'hello.exe'
+          & $thinpack pack examples/hello.js -o $hello
+          if ($LASTEXITCODE -ne 0) { throw 'thinpack pack failed' }
+          $output = (& $hello) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $output -notmatch 'answer: 42' -or $output -notmatch 'microtask completed') {
+            throw "unexpected hello output: $output"
+          }
 
       - uses: actions/upload-artifact@v7
         with:

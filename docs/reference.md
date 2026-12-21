@@ -70,11 +70,11 @@ records the target triple.
 ## Cross-compiling
 
 `thinpack pack --target <triple>` builds an executable for another supported target. The
-host CLI uses its bundled `host/bin/lld` (or `host/bin/lld.exe`) to link the relocatable
-runtime inputs from a target kit; it never executes target binaries. Pass the target kit
-with `--link-kit <dir>`, or place it at `<exe-dir>/link-kits/<triple>/`. Without `--target`,
-`--link-kit` infers the target from `kit.json`. The adjacent `link-kit/` remains the default
-for the host target.
+host CLI uses its bundled `host/bin/lld` (or `host/bin/lld.exe` on Windows) to link the
+relocatable runtime inputs from a target kit; it never executes target binaries. Pass the
+target kit with `--link-kit <dir>`, or place it at `<exe-dir>/link-kits/<triple>/`. Without
+`--target`, `--link-kit` infers the target from `kit.json`. The adjacent `link-kit/` remains
+the default for the host target.
 
 ```sh
 thinpack pack app.js --target aarch64-apple-darwin \
@@ -82,11 +82,13 @@ thinpack pack app.js --target aarch64-apple-darwin \
   -o app-macos
 ```
 
-The bundled host LLD supports the GNU, Darwin, and COFF link formats, so one Linux host can
-cross-pack every target kit. Static musl kits use the bundled target GNU `ld` when run
-natively and their GNU-compatible link arguments with the host LLD when the host
-distribution is not musl. Only `pack` accepts `--target` and `--link-kit`; `run` and
-`warm-cache` resolve host runtimes. Cross-packing uses the same payload analysis as native
+The bundled host LLD supports the GNU, Darwin, and COFF link formats, so a Linux GNU host
+distribution that ships `host/bin/lld` can cross-pack every target kit. Static musl
+distributions ship only the static `host/bin/ld` linker: they link musl apps natively and
+cannot cross-pack. On hosts with `host/bin/lld`, musl kits use their GNU-compatible link
+arguments with that host LLD (GNU flavor); on a native musl host they use `host/bin/ld`.
+Only `pack` accepts `--target` and `--link-kit`; `run` and `warm-cache` resolve host
+runtimes. Cross-packing uses the same payload analysis as native
 packing, and the target runtime provides its own `process.platform`, architecture and
 built-in modules. Platform-specific native addons and optional dependencies must be
 installed for the target in the project's `node_modules` tree (for example with npm's

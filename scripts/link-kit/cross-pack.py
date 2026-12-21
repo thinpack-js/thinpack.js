@@ -2,6 +2,7 @@
 """Cross-pack one smoke executable per release target from a Linux host archive."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -35,11 +36,29 @@ IDENTITIES = {
 ENTRY = ROOT / "examples" / "hello.js"
 
 
+def verify_archive(archive):
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    sums = archive.with_name(archive.name + ".sha256")
+    expected = sums.read_text(encoding="utf-8").split()
+    if expected != [digest, archive.name]:
+        raise ValueError(f"{archive}: checksum does not match {sums.name}")
+
+
 def release_assets(directory):
     assets = {}
     for fragment in sorted(directory.glob("*.release.toml")):
         for asset in tomllib.loads(fragment.read_text(encoding="utf-8")).get("asset", []):
-            assets[asset["target"]] = directory / asset["archive"]
+            target = asset["target"]
+            if target not in TARGETS:
+                raise ValueError(f"{fragment}: unexpected release target {target}")
+            if target in assets:
+                raise ValueError(f"{fragment}: duplicate release target {target}")
+            if asset["backend"] != "quickjs":
+                raise ValueError(f"{fragment}: unexpected backend {asset['backend']} for {target}")
+            archive = directory / asset["archive"]
+            verify_archive(archive)
+            assets[target] = archive
     missing = [target for target in TARGETS if target not in assets]
     if missing:
         raise ValueError(f"release metadata is missing targets: {', '.join(missing)}")
@@ -86,7 +105,6 @@ def binary_identity(path):
 
 
 def pack(host_cli, assets, out, scratch):
-    expected_outputs = []
     for target in TARGETS:
         root = extract(assets[target], scratch / target)
         kit = root / "link-kit"
@@ -103,10 +121,8 @@ def pack(host_cli, assets, out, scratch):
         if identity != IDENTITIES[target]:
             raise ValueError(f"{output}: identified as {identity}, expected {IDENTITIES[target]}")
         output.chmod(0o755)
-        expected_outputs.append(output)
         shutil.rmtree(root.parent)
         print(f"PASS cross-pack {target}: {output.stat().st_size} B", flush=True)
-    return expected_outputs
 
 
 def main():

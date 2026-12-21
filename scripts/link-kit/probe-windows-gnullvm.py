@@ -257,7 +257,7 @@ def replay(record, kit):
     (kit / RESPONSE).write_text(response + "\n", encoding="utf-8")
     print(f"{tool.name} @{RESPONSE}\n{response}")
     env = detached_env(kit / "tmp")
-    sp.run([tool, f"@{RESPONSE}"], cwd=kit, env=env, check=True)
+    sp.run([tool, "-flavor", "gnu", f"@{RESPONSE}"], cwd=kit, env=env, check=True)
     check_trace(kit / "opened.rsp", expected)
     print(f"PASS relocated GNU PE link opened exactly {len(expected)} staged inputs")
 

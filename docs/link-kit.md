@@ -6,7 +6,8 @@ A distribution ships the `thinpack` executable, a host linker tool (`host/`), an
 link kit (`link-kit/`) for its target and JavaScript engine. Keep both directories next to
 the executable when moving an unpacked archive. The Unix installer places them together and
 exposes the command through a symlink. The target kit is relocatable data; the host tool is
-the `lld` driver plus its host runtime libraries.
+the `lld` driver plus its host runtime libraries, or the static GNU `ld` in a native musl
+distribution.
 
 ```sh
 thinpack run app.mjs
@@ -24,27 +25,29 @@ payload size. The default is `balanced`.
 
 ## Cross-compiling
 
-The host tool supports the GNU, Darwin, and COFF link flavors, so the same Linux host CLI
-can link any target kit. Extract another target's archive and point `thinpack pack` at its
-`link-kit/` directory with `--link-kit <path>` and `--target <triple>`, or copy that kit to
-`<exe-dir>/link-kits/<triple>/` and pass only `--target`. `--link-kit` alone infers the
-target from `kit.json`. `run` and `warm-cache` remain host-only. Static musl kits bundle the
-target GNU `ld` for native musl distributions and use `host/bin/lld` (GNU flavor) with
-their GNU-compatible `link.args` when cross-packing from another host.
+The host tool supports the GNU, Darwin, and COFF link flavors, so a Linux GNU host CLI
+with `host/bin/lld` can link any target kit. Extract another target's archive and point
+`thinpack pack` at its `link-kit/` directory with `--link-kit <path>` and `--target
+<triple>`, or copy that kit to `<exe-dir>/link-kits/<triple>/` and pass only `--target`.
+`--link-kit` alone infers the target from `kit.json`. `run` and `warm-cache` remain
+host-only. Native musl distributions ship only `host/bin/ld`, so they link musl targets
+natively and cannot cross-pack; musl kits cross-pack from hosts with `host/bin/lld` (GNU
+flavor) using their GNU-compatible `link.args`.
 
 `kit.json` format 3 describes only target data: target, ABI, backend, version, template API,
-modules, linker flavor, ID, and SHA-256 checksums. `link-kit/link.args` uses relative paths
-and target inputs; `host/bin/lld` (or the static `host/bin/ld` in a native musl
-distribution) is supplied separately by the CLI installation. Host runtime libraries live
-in `host/lib` (or beside `lld.exe` on Windows).
+modules, linker flavor, and ID. `link-kit/SHA256SUMS` covers the kit files. `link-kit/link.args`
+uses relative paths and target inputs; `host/bin/lld` (or the static `host/bin/ld` in a
+native musl distribution) is supplied separately by the CLI installation. Host runtime
+libraries live in `host/lib` (or beside `lld.exe` on Windows).
 
 ## Build and verify the release archive
 
 The [Release workflow](../.github/workflows/release.yml) builds one archive per target and
-engine on a native runner with `--skip-verify`, then cross-packs a smoke executable for
-every target on one Linux runner (`scripts/link-kit/cross-pack.py`) and executes those
-artifacts on matching native runners. Native kit builders still validate the seed,
-exports, imports, and macOS signature while producing each kit. The full
+engine on a native runner with `--skip-verify`, smoke-tests each native archive, then
+cross-packs a smoke executable for every target on one Linux runner
+(`scripts/link-kit/cross-pack.py`) and executes those artifacts on matching native runners.
+Native kit builders still validate the seed, exports, imports, and macOS signature while
+producing each kit. The full
 `scripts/link-kit/verify-release.py` acceptance suite (archive checksums, extracted
 install, `run`, `pack`, `warm-cache`, native fixture pack and execution) remains available
 for local and native acceptance runs.

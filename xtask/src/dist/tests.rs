@@ -207,11 +207,19 @@ mod installer {
         /// Publishes one archive per `(target, min_glibc)` with its checksums and the
         /// `[[asset]]` tables concatenated the way the release job merges the fragments.
         fn publish(&self, assets: &[(&str, Option<&str>)]) {
+            self.publish_layout(assets, false);
+        }
+
+        fn publish_legacy_layout(&self, assets: &[(&str, Option<&str>)]) {
+            self.publish_layout(assets, true);
+        }
+
+        fn publish_layout(&self, assets: &[(&str, Option<&str>)], legacy: bool) {
             let mut manifest = String::new();
             let mut sums = String::new();
             for (target, min_glibc) in assets {
                 let archive = format!("thinpack-{VERSION}-{target}.tar.gz");
-                self.archive(&archive, target);
+                self.archive(&archive, target, legacy);
                 let digest = build::sha256_file(&self.assets.join(&archive)).expect("digest");
                 let _ = writeln!(sums, "{digest}  {archive}");
                 manifest.push_str(
@@ -237,14 +245,19 @@ mod installer {
         }
 
         /// The CLI contains the target name so the installed file identifies the archive.
-        fn archive(&self, archive: &str, marker: &str) {
+        fn archive(&self, archive: &str, marker: &str, legacy: bool) {
             let stem = archive.strip_suffix(".tar.gz").expect("archive suffix");
             let encoder = GzEncoder::new(
                 File::create(self.assets.join(archive)).expect("create the archive"),
                 Compression::fast(),
             );
             let mut tar = Builder::new(encoder);
-            for file in ["thinpack", "link-kit/kit.json", "host/bin/lld"] {
+            let files: &[&str] = if legacy {
+                &["thinpack", "link-kit/kit.json", "link-kit/bin/rust-lld"]
+            } else {
+                &["thinpack", "link-kit/kit.json", "host/bin/lld"]
+            };
+            for file in files {
                 let mut header = Header::new_ustar();
                 header.set_entry_type(EntryType::Regular);
                 header.set_size(marker.len() as u64);
@@ -328,6 +341,13 @@ mod installer {
         let mac = Mirror::new(MACOS_HOST);
         mac.publish(&[(DARWIN, None)]);
         assert_eq!(mac.installed(true), DARWIN);
+    }
+
+    #[test]
+    fn legacy_link_kit_layouts_still_install() {
+        let release = Mirror::new(GLIBC_HOST);
+        release.publish_legacy_layout(&[(GNU, Some("2.39"))]);
+        assert_eq!(release.installed(false), GNU);
     }
 
     #[test]

@@ -182,7 +182,8 @@ def darwin_kit(argv, stage, kit, host, selection, target, xtask):
         if path.exists() or (path.is_absolute() and (sdk / path.relative_to(path.anchor)).is_dir()):
             continue
         del seed_args[start:end]
-    run(lld, "-flavor", "darwin", selection, *seed_args)
+    run(host / "bin/lld", "-flavor", "darwin", selection, *seed_args,
+        env={"DYLD_LIBRARY_PATH": str(host / "lib")})
     interfaces = json.loads(sp.check_output(
         [xtask, "macho-imports", probe], env=without_capture(), text=True,
     ))
