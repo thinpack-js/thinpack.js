@@ -232,7 +232,7 @@ fn normalize_packed_specifier<'a>(fs: &ModuleFs, specifier: &'a str) -> Cow<'a, 
 }
 
 #[cfg(not(windows))]
-fn normalize_packed_specifier<'a>(_fs: &ModuleFs, specifier: &'a str) -> Cow<'a, str> {
+const fn normalize_packed_specifier<'a>(_fs: &ModuleFs, specifier: &'a str) -> Cow<'a, str> {
     Cow::Borrowed(specifier)
 }
 
