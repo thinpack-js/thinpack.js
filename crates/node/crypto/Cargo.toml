@@ -23,13 +23,14 @@ cipher = { version = "0.5", features = ["alloc", "block-padding"] }
 scrypt = "0.12"
 
 der = { version = "0.8", features = ["oid", "pem"] }
+thinpack-node-x509.workspace = true
 ghash = "0.6"
 ed25519-dalek = { version = "3", features = ["pkcs8", "rand_core"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 k256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
 p384 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
-p521 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
+p521 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "std"] }
 pkcs1 = "0.8"
 pkcs5 = { version = "0.8", features = ["alloc", "pbes2"] }
 pkcs8 = { version = "0.11", features = ["encryption"] }
@@ -37,7 +38,6 @@ rsa = "0.10"
 sec1 = "0.8"
 spki = "0.8"
 x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
-x509-cert = { version = "0.3", features = ["pem"] }
 
 [lints]
 workspace = true

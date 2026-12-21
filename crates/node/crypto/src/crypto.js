@@ -5,6 +5,11 @@
   const { Transform } = require("node:stream");
   const LazyTransform = require("node:thinpack/internal/streams/lazy_transform");
   const { codes, opError, opErrorParts } = require("node:thinpack/internal/errors");
+  const {
+    validateBoolean,
+    validateObject,
+    validateString,
+  } = require("node:thinpack/internal/validators");
 
   const {
     KeyObject,
@@ -999,33 +1004,247 @@
     return randomIntSync(min, max);
   };
 
+  const x509State = new WeakMap();
+
+  const callX509Op = (operation, ...args) => {
+    try {
+      return operation(...args);
+    } catch (error) {
+      throw opError(error);
+    }
+  };
+
+  const x509StateOf = (certificate) => {
+    const state = x509State.get(certificate);
+    if (state === undefined) {
+      throw new codes.ERR_INVALID_THIS("X509Certificate");
+    }
+    return state;
+  };
+
+  const x509InvalidName = () => {
+    const error = new TypeError("Invalid name");
+    error.code = "ERR_INVALID_ARG_VALUE";
+    return error;
+  };
+
+  const x509NormalizeName = (value, name) => {
+    validateString(value, name);
+    let normalized = value;
+    if (normalized.length > 1 && normalized.endsWith("\u0000")) {
+      normalized = normalized.slice(0, -1);
+    }
+    if (normalized.includes("\u0000")) {
+      throw x509InvalidName();
+    }
+    return normalized;
+  };
+
+  const x509Flags = (options = {}) => {
+    validateObject(options, "options");
+    const subject = options.subject === undefined ? "default" : options.subject;
+    validateString(subject, "options.subject");
+    const wildcards = options.wildcards === undefined ? true : options.wildcards;
+    validateBoolean(wildcards, "options.wildcards");
+    const partialWildcards = options.partialWildcards === undefined
+      ? true
+      : options.partialWildcards;
+    validateBoolean(partialWildcards, "options.partialWildcards");
+    const multiLabelWildcards = options.multiLabelWildcards === undefined
+      ? false
+      : options.multiLabelWildcards;
+    validateBoolean(multiLabelWildcards, "options.multiLabelWildcards");
+    const singleLabelSubdomains = options.singleLabelSubdomains === undefined
+      ? false
+      : options.singleLabelSubdomains;
+    validateBoolean(singleLabelSubdomains, "options.singleLabelSubdomains");
+    if (subject !== "default" && subject !== "always" && subject !== "never") {
+      throw new codes.ERR_INVALID_ARG_VALUE("options.subject", subject);
+    }
+    return {
+      subject,
+      // Must match CheckFlags bit values in thinpack-node-x509.
+      options: (wildcards ? 0 : 1) |
+        (partialWildcards ? 0 : 2) |
+        (multiLabelWildcards ? 4 : 0) |
+        (singleLabelSubdomains ? 8 : 0),
+    };
+  };
+
+  const x509ToNameObject = (name) => {
+    const object = Object.create(null);
+    if (name) {
+      for (const key of Object.keys(name)) object[key] = name[key];
+    }
+    return object;
+  };
+
+  const x509LegacyObject = (info) => {
+    let infoAccess;
+    if (info.infoAccess) {
+      infoAccess = Object.create(null);
+      for (const [key, values] of info.infoAccess) infoAccess[key] = values;
+    }
+    return {
+      subject: x509ToNameObject(info.subject),
+      issuer: x509ToNameObject(info.issuer),
+      subjectaltname: info.subjectaltname ?? undefined,
+      infoAccess,
+      ca: Boolean(info.ca),
+      modulus: info.modulus ?? undefined,
+      exponent: info.exponent ?? undefined,
+      pubkey: info.pubkey ? Buffer.from(info.pubkey) : undefined,
+      bits: info.bits ?? undefined,
+      valid_from: info.valid_from,
+      valid_to: info.valid_to,
+      fingerprint: info.fingerprint,
+      fingerprint256: info.fingerprint256,
+      fingerprint512: info.fingerprint512,
+      ext_key_usage: info.ext_key_usage?.length ? info.ext_key_usage : undefined,
+      serialNumber: info.serialNumber,
+      raw: Buffer.from(info.raw),
+      asn1Curve: info.asn1Curve ?? undefined,
+      nistCurve: info.nistCurve ?? undefined,
+    };
+  };
+
   class X509Certificate {
     constructor(buffer) {
-      if (buffer === undefined || buffer === null) {
-        throw new codes.ERR_INVALID_ARG_TYPE("buffer", ["Buffer", "string"], buffer);
+      if (typeof buffer === "string") {
+        buffer = Buffer.from(buffer);
+      } else if (!ArrayBuffer.isView(buffer)) {
+        throw new codes.ERR_INVALID_ARG_TYPE(
+          "buffer",
+          ["string", "Buffer", "TypedArray", "DataView"],
+          buffer,
+        );
       }
-      this.raw = decode(buffer);
+      const input = Buffer.from(
+        buffer.buffer,
+        buffer.byteOffset,
+        buffer.byteLength,
+      );
+      const info = callX509Op(ops.op_crypto_x509_certificate, input);
+      x509State.set(this, {
+        info,
+        der: Buffer.from(info.raw),
+        spki: Buffer.from(info.spki),
+        pem: undefined,
+        publicKey: undefined,
+      });
+    }
+
+    get subject() { return x509StateOf(this).info.subjectText; }
+    get subjectAltName() { return x509StateOf(this).info.subjectAltName ?? undefined; }
+    get issuer() { return x509StateOf(this).info.issuerText; }
+    get issuerCertificate() {
+      x509StateOf(this);
+      return undefined;
+    }
+
+    get infoAccess() { return x509StateOf(this).info.infoAccessText ?? undefined; }
+    get validFrom() { return x509StateOf(this).info.valid_from; }
+    get validTo() { return x509StateOf(this).info.valid_to; }
+    get validFromDate() { return new Date(x509StateOf(this).info.validFromUnix * 1000); }
+    get validToDate() { return new Date(x509StateOf(this).info.validToUnix * 1000); }
+    get fingerprint() { return x509StateOf(this).info.fingerprint; }
+    get fingerprint256() { return x509StateOf(this).info.fingerprint256; }
+    get fingerprint512() { return x509StateOf(this).info.fingerprint512; }
+    get keyUsage() { return x509StateOf(this).info.keyUsage ?? undefined; }
+    get serialNumber() { return x509StateOf(this).info.serialNumber; }
+    get signatureAlgorithm() { return x509StateOf(this).info.signatureAlgorithm ?? undefined; }
+    get signatureAlgorithmOid() { return x509StateOf(this).info.signatureAlgorithmOid; }
+    get ca() { return x509StateOf(this).info.ca; }
+    get raw() { return x509StateOf(this).der; }
+
+    get publicKey() {
+      const state = x509StateOf(this);
+      if (state.publicKey === undefined) {
+        state.publicKey = createPublicKey({
+          key: state.spki,
+          format: "der",
+          type: "spki",
+        });
+      }
+      return state.publicKey;
     }
 
     toString() {
-      const body = this.raw.toString("base64").match(/.{1,64}/g).join("\n");
-      return `-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`;
+      const state = x509StateOf(this);
+      if (state.pem === undefined) {
+        const body = state.der.toString("base64").match(/.{1,64}/g).join("\n");
+        state.pem = `-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`;
+      }
+      return state.pem;
     }
 
-    get subject() { throw notImplemented("X509Certificate.subject"); }
-    get issuer() { throw notImplemented("X509Certificate.issuer"); }
-    get validFrom() { throw notImplemented("X509Certificate.validFrom"); }
-    get validTo() { throw notImplemented("X509Certificate.validTo"); }
-    get serialNumber() { throw notImplemented("X509Certificate.serialNumber"); }
-    get fingerprint() { throw notImplemented("X509Certificate.fingerprint"); }
-    get fingerprint256() { throw notImplemented("X509Certificate.fingerprint256"); }
-    get publicKey() { throw notImplemented("X509Certificate.publicKey"); }
+    toJSON() {
+      return this.toString();
+    }
 
-    checkHost() { throw notImplemented("X509Certificate.checkHost"); }
-    checkIP() { throw notImplemented("X509Certificate.checkIP"); }
-    checkEmail() { throw notImplemented("X509Certificate.checkEmail"); }
-    verify() { throw notImplemented("X509Certificate.verify"); }
-    toLegacyObject() { throw notImplemented("X509Certificate.toLegacyObject"); }
+    checkHost(name, options) {
+      const state = x509StateOf(this);
+      const normalized = x509NormalizeName(name, "name");
+      const flags = x509Flags(options);
+      return callX509Op(ops.op_crypto_x509_check_host, state.der, normalized, flags)
+        ?? undefined;
+    }
+
+    checkEmail(email, options) {
+      const state = x509StateOf(this);
+      const normalized = x509NormalizeName(email, "email");
+      const flags = x509Flags(options);
+      return callX509Op(ops.op_crypto_x509_check_email, state.der, normalized, flags)
+        ? email
+        : undefined;
+    }
+
+    checkIP(ip, options) {
+      const state = x509StateOf(this);
+      validateString(ip, "ip");
+      x509Flags(options);
+      const status = callX509Op(ops.op_crypto_x509_check_ip, state.der, ip);
+      if (status === 2) throw x509InvalidName();
+      return status === 1 ? ip : undefined;
+    }
+
+    checkIssued(otherCert) {
+      const state = x509StateOf(this);
+      const otherState = otherCert !== null && typeof otherCert === "object"
+        ? x509State.get(otherCert)
+        : undefined;
+      if (otherState === undefined) {
+        throw new codes.ERR_INVALID_ARG_TYPE("otherCert", "X509Certificate", otherCert);
+      }
+      return callX509Op(ops.op_crypto_x509_check_issued, state.der, otherState.der);
+    }
+
+    checkPrivateKey(pkey) {
+      const state = x509StateOf(this);
+      if (!(pkey instanceof KeyObject)) {
+        throw new codes.ERR_INVALID_ARG_TYPE("pkey", "KeyObject", pkey);
+      }
+      if (pkey.type !== "private") {
+        throw new codes.ERR_INVALID_ARG_VALUE("pkey", pkey);
+      }
+      const publicDer = Buffer.from(keyDer(createPublicKey(pkey)));
+      return publicDer.equals(state.spki);
+    }
+
+    verify(pkey) {
+      const state = x509StateOf(this);
+      if (!(pkey instanceof KeyObject)) {
+        throw new codes.ERR_INVALID_ARG_TYPE("pkey", "KeyObject", pkey);
+      }
+      if (pkey.type !== "public") {
+        throw new codes.ERR_INVALID_ARG_VALUE("pkey", pkey);
+      }
+      return callX509Op(ops.op_crypto_x509_verify, state.der, keyDer(pkey));
+    }
+
+    toLegacyObject() {
+      return x509LegacyObject(x509StateOf(this).info);
+    }
   }
 
   module.exports = {

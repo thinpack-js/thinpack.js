@@ -1601,6 +1601,72 @@ for (const [type, options] of [
         error: None,
     },
     PackedTest {
+        name: "packed::crypto-x509-certificate",
+        directory: "crypto-x509-certificate",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+
+const x509 = new crypto.X509Certificate(fs.readFileSync('/app/cert.pem'));
+const subject = [
+  'C=US',
+  'ST=California',
+  'L=San Francisco',
+  'O=Example Org',
+  'OU=Test Unit',
+  'CN=rich.example.com',
+  'emailAddress=admin@example.com',
+].join('\n');
+assert.equal(x509.subject, subject);
+assert.equal(x509.issuer, subject);
+assert.equal(x509.validFrom, 'Dec 21 15:36:43 2026 GMT');
+assert.equal(x509.validTo, 'Dec 21 15:36:43 2027 GMT');
+assert.equal(x509.serialNumber, '80A1B2');
+assert.equal(
+  x509.fingerprint256,
+  'AB:09:F7:96:56:8A:E5:B9:1E:47:EE:37:BE:78:F4:14:A9:59:33:48:F7:' +
+  '81:E8:B9:A3:FC:92:DC:D5:26:C9:2A',
+);
+assert.equal(x509.ca, true);
+assert.equal(
+  x509.infoAccess,
+  'OCSP - URI:http://ocsp.example.com/ocsp\n' +
+  'CA Issuers - URI:http://example.com/ca.crt',
+);
+assert.deepEqual(x509.keyUsage, ['1.3.6.1.5.5.7.3.1', '1.3.6.1.5.5.7.3.2']);
+assert.equal(
+  x509.subjectAltName,
+  'DNS:rich.example.com, DNS:*.rich.example.com, IP Address:127.0.0.1, ' +
+  'IP Address:2001:DB8:0:0:0:0:0:1, email:admin@example.com, ' +
+  'email:other@example.com, URI:https://rich.example.com/',
+);
+assert.equal(x509.publicKey.type, 'public');
+assert.equal(x509.publicKey.asymmetricKeyType, 'rsa');
+assert.equal(x509.checkHost('sub.rich.example.com'), '*.rich.example.com');
+assert.equal(x509.checkEmail('admin@example.com'), 'admin@example.com');
+assert.equal(x509.checkIP('2001:db8::1'), '2001:db8::1');
+assert.equal(x509.checkIssued(x509), true);
+assert.equal(x509.verify(x509.publicKey), true);
+assert.equal(x509.raw[0], 0x30);
+assert.ok(x509.toString().startsWith('-----BEGIN CERTIFICATE-----\n'));
+assert.equal(x509.toLegacyObject().subject.CN, 'rich.example.com');
+console.log('crypto X509Certificate packed ok');
+",
+            ),
+            (
+                "/app/cert.pem",
+                include_str!("../../../tests/fixtures/crypto/rich.pem"),
+            ),
+        ],
+        capabilities: &["assert", "crypto", "fs"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::crypto-signing-algorithms",
         directory: "crypto-signing-algorithms",
         entry: "/app/main.js",

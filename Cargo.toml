@@ -129,6 +129,7 @@ thinpack-node-cluster = { path = "crates/node/cluster" }
 thinpack-node-vm = { path = "crates/node/vm" }
 thinpack-node-os = { path = "crates/node/os" }
 thinpack-node-crypto = { path = "crates/node/crypto" }
+thinpack-node-x509 = { path = "crates/node/x509" }
 thinpack-node-url = { path = "crates/node/url" }
 thinpack-node-sea = { path = "crates/node/sea" }
 thinpack-node-ffi = { path = "crates/node/ffi" }

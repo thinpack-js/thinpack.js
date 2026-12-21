@@ -10,8 +10,6 @@
 
 use std::fmt::Display;
 
-use der::Decode as _;
-use der::Encode as _;
 use thinpack_ops::serde::{Deserialize, Serialize};
 use thinpack_ops::{JsBuffer, JsErrorBox, op2};
 
@@ -451,12 +449,7 @@ fn read_public(format: &str, encoding: &str, key: &[u8]) -> Result<PublicKey, Js
 }
 
 fn parse_certificate(der: &[u8]) -> Result<PublicKey, JsErrorBox> {
-    let certificate = x509_cert::Certificate::from_der(der).map_err(invalid_key)?;
-    let spki = certificate
-        .tbs_certificate()
-        .subject_public_key_info()
-        .to_der()
-        .map_err(invalid_key)?;
+    let spki = thinpack_node_x509::certificate_spki_der(der).map_err(invalid_key)?;
     parse_public_spki(&spki)
 }
 
