@@ -23,7 +23,13 @@ mod tty;
 // A packed test normally finishes in under a second, but a debug-build RSA key generation
 // can spend several seconds searching for primes.
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
-const STARTUP_LIMIT: Duration = Duration::from_secs(1);
+// Windows CI runs the large minified fixture on shared runners where process
+// startup and file I/O are slower; keep a bounded guard below the ~6 s
+// quadratic-parser regression this test exists to catch.
+#[cfg(windows)]
+const MINIFIED_STARTUP_LIMIT: Duration = Duration::from_secs(3);
+#[cfg(not(windows))]
+const MINIFIED_STARTUP_LIMIT: Duration = Duration::from_secs(1);
 const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
 const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
@@ -5424,7 +5430,7 @@ const STARTUP_TESTS: &[StartupTest] = &[
         name: "packed::minified-cold-startup",
         directory: "minified-cold-startup",
         source: minified_source,
-        limit: Some(STARTUP_LIMIT),
+        limit: Some(MINIFIED_STARTUP_LIMIT),
     },
 ];
 
