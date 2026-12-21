@@ -1332,6 +1332,18 @@ module = "tty"
 
 # --- thinpack runtime regressions ---
 
+[tests."parallel/test-thinpack-fs-rm-retries.js"]
+module = "fs"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fs-watch.js"]
+module = "fs"
+timeout_ms = 15000
+
+[tests."parallel/test-thinpack-fs-open-as-blob.js"]
+module = "fs"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-async-local-storage.js"]
 module = "async_hooks"
 

@@ -3666,6 +3666,40 @@ server.bind(0, '127.0.0.1', () => {
         error: None,
     },
     PackedTest {
+        name: "packed::fs-open-as-blob",
+        directory: "fs-open-as-blob",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"const assert = require('node:assert/strict');
+const { Blob } = require('node:buffer');
+const fs = require('node:fs');
+(async () => {
+  const blob = fs.openAsBlobSync('/app/data.txt', { type: 'text/plain' });
+  assert.ok(blob instanceof Blob);
+  assert.equal(blob.size, 8);
+  assert.equal(blob.type, 'text/plain');
+  assert.equal(await blob.text(), 'payload\n');
+  assert.equal(await fs.openAsBlob('/app/data.txt').then((value) => value.text()), 'payload\n');
+  assert.throws(() => fs.openAsBlobSync('/app/missing'), {
+    code: 'ENOENT',
+    syscall: 'stat',
+    path: '/app/missing',
+  });
+  console.log('packed fs openAsBlob ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+            ),
+            ("/app/data.txt", "payload\n"),
+        ],
+        capabilities: &["assert", "buffer", "fs"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::fs-watch",
         directory: "fs-watch",
         entry: "/app/main.js",

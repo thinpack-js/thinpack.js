@@ -12,11 +12,18 @@
   const kFSStatWatcherAddOrCleanRef = Symbol("kFSStatWatcherAddOrCleanRef");
   const ENOENT = globalThis.process?.platform === "win32" ? -4058 : -2;
 
+  const watchError = (errno, path) => {
+    const error = new UVException({ errno, syscall: "watch", path });
+    error.filename = path;
+    return error;
+  };
+
   class FSWatcher extends EventEmitter {
     #id = null;
     #pending = null;
     #encoding = "utf8";
     #closed = false;
+    #started = false;
     #persistent = true;
     #queue = [];
     #head = 0;
@@ -30,25 +37,18 @@
       validateIgnoreOption(ignore, "options.ignore");
       this.#ignoreMatcher = createIgnoreMatcher(ignore);
       this.#encoding = encoding;
-      const fs = require("node:fs");
       const pathString = String(path);
-      if (!fs.existsSync(path)) {
-        // Like Node's watcher when the FSEvent handle fails to start, a missing
-        // entry with `throwIfNoEntry: false` leaves the watcher inert instead of
-        // throwing.
-        if (throwIfNoEntry === false) return this;
-        throw new UVException({ errno: ENOENT, syscall: "watch", path: pathString });
-      }
       try {
         this.#id = ops.op_fs_watch_start(pathString, Boolean(recursive));
       } catch (error) {
         if (error?.name !== "FsError") throw error;
         const errno = Number(error.message);
-        if (throwIfNoEntry === false && (errno === -2 || errno === -4058)) {
+        if (!throwIfNoEntry && errno === ENOENT) {
           return this;
         }
-        throw new UVException({ errno, syscall: "watch", path: pathString });
+        throw watchError(errno, pathString);
       }
+      this.#started = true;
       this.#persistent = persistent;
       this.#drain();
       return this;
@@ -129,15 +129,17 @@
       return this;
     }
 
+    // Mirrors Node's FSWatcher.close(): a watcher that never initialized is a
+    // no-op, and an initialized watcher emits close on the next tick.
     close() {
-      if (this.#closed) return;
+      if (this.#closed || !this.#started) return;
       this.#closed = true;
       if (this.#id !== null) {
         ops.op_fs_watch_close(this.#id);
         this.#id = null;
       }
       this.#flush();
-      this.emit("close");
+      process.nextTick(() => this.emit("close"));
     }
 
     ref() {
@@ -250,23 +252,15 @@
       this.#timer?.unref();
     }
   }
-  let minimatchModule;
+  let createMatcher;
   const createIgnoreMatcher = (ignore) => {
     if (ignore === undefined) return null;
     const entries = Array.isArray(ignore) ? ignore : [ignore];
     const matchers = entries.map((entry) => {
       if (typeof entry === "string") {
-        minimatchModule ??= require("node:thinpack/internal/deps/minimatch/index");
-        const pattern = new minimatchModule.Minimatch(entry, {
-          __proto__: null,
-          nocase: false,
-          windowsPathsNoEscape: true,
-          nonegate: true,
-          nocomment: true,
-          optimizationLevel: 2,
-          platform: process.platform,
-          matchBase: true,
-        });
+        // Node matches ignore patterns with its glob engine's match-base flag.
+        createMatcher ??= require("node:thinpack/internal/path/glob").createMatcher;
+        const pattern = createMatcher(entry, { matchBase: true });
         return (filename) => pattern.match(filename);
       }
       if (entry instanceof RegExp) {

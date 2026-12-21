@@ -2,6 +2,7 @@
   const { ops } = globalThis.__thinpack.core;
   const { Buffer } = require("node:buffer");
   const { UVException, codes } = require("node:thinpack/internal/errors");
+  const { setTimeout } = require("node:timers");
 
   const kSep = "\0";
   const ENOENT = -2;
@@ -11,6 +12,10 @@
 
   const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
   const kUsePromises = Symbol("kUsePromises");
+  // Node's rm retries (src/node_file.cc RmSync and lib/internal/fs/rimraf.js)
+  // loop on these transient failures with an escalating retryDelay.
+  const rmRetryCodes = new Set(["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM"]);
+  let rmWaitArray = null;
   class FsError extends Error {
     constructor(message) {
       super(message);
@@ -50,6 +55,47 @@
     } catch (error) {
       if (error.name !== "FsError") throw error;
       throw new UVException({ errno: Number(error.message), syscall, path, dest });
+    }
+  };
+
+  const sleepSync = (ms) => {
+    if (ms <= 0) return;
+    rmWaitArray ??= new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(rmWaitArray, 0, 0, ms);
+  };
+
+  const sleep = (ms) =>
+    ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+
+  const rmRetryable = (error) => rmRetryCodes.has(error?.code);
+
+  const rmSyncWithRetries = (path, maxRetries, recursive, retryDelay) => {
+    let retries = 0;
+    for (;;) {
+      try {
+        return call("rm", path, undefined, () =>
+          ops.op_fs_rm(toPath(path), Boolean(recursive)));
+      } catch (error) {
+        if (error?.code === "ENOENT") return;
+        if (!rmRetryable(error) || retries >= maxRetries) throw error;
+        retries += 1;
+        sleepSync(retries * retryDelay);
+      }
+    }
+  };
+
+  const rmAsyncWithRetries = async (path, maxRetries, recursive, retryDelay) => {
+    let retries = 0;
+    for (;;) {
+      try {
+        return await callAsync("rm", path, undefined, () =>
+          ops.op_fs_rm_async(toPath(path), Boolean(recursive)));
+      } catch (error) {
+        if (error?.code === "ENOENT") return;
+        if (!rmRetryable(error) || retries >= maxRetries) throw error;
+        retries += 1;
+        await sleep(retries * retryDelay);
+      }
     }
   };
 
@@ -381,15 +427,20 @@
       return mode(req, () => call("rmdir", path, undefined, () => ops.op_fs_rmdir(toPath(path))));
     },
 
-    rm(path, recursive, req) {
-      return runOp(req, "op_fs_rm", "rm", path, undefined, toPath(path), Boolean(recursive));
+    rm(path, maxRetries, recursive, retryDelay, req) {
+      if (req === undefined) {
+        return rmSyncWithRetries(path, maxRetries ?? 0, recursive, retryDelay ?? 100);
+      }
+      const result = rmAsyncWithRetries(
+        path, maxRetries ?? 0, recursive, retryDelay ?? 100);
+      if (req === kUsePromises) return result;
+      result.then(() => req.oncomplete(null), req.oncomplete);
+      return undefined;
     },
 
     rmSync(path, maxRetries, recursive, retryDelay) {
-      // `maxRetries`/`retryDelay` are accepted for signature parity but not honored:
-      // the retryable rm failures Node loops over (EBUSY, EMFILE, ENFILE, ENOSPC)
-      // surface directly instead.
-      call("rm", path, undefined, () => ops.op_fs_rm(toPath(path), Boolean(recursive)));
+      return rmSyncWithRetries(
+        path, maxRetries ?? 0, recursive, retryDelay ?? 100);
     },
 
     unlink(path, req) {

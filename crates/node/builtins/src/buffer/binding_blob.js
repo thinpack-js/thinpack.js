@@ -1,10 +1,94 @@
 (() => {
+  // Pure-JS counterpart of Node's src/node_blob.cc BlobFromFilePath and
+  // src/dataqueue/queue.cc FdEntry: file parts are stat'd when the blob is
+  // opened, then opened and read lazily in chunks, rejecting reads after the
+  // file's size or modification time changes.
+  const kFileChunkSize = 64 * 1024;
+
   const toBytes = (part) => {
     if (part instanceof Uint8Array) return part;
     if (ArrayBuffer.isView(part)) {
       return new Uint8Array(part.buffer, part.byteOffset, part.byteLength);
     }
     return new Uint8Array(part);
+  };
+
+  let fsModule;
+  const lazyFs = () => {
+    fsModule ??= require("node:fs");
+    return fsModule;
+  };
+
+  const toPathString = (path) => {
+    if (typeof path === "string") return path;
+    const { Buffer } = require("node:buffer");
+    return Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString("utf8");
+  };
+
+  class FilePart {
+    constructor(path, start, length, size, mtimeNs) {
+      this.path = path;
+      this.start = start;
+      this.length = length;
+      this.size = size;
+      this.mtimeNs = mtimeNs;
+    }
+
+    slice(start, end) {
+      return new FilePart(
+        this.path,
+        this.start + start,
+        end - start,
+        this.size,
+        this.mtimeNs,
+      );
+    }
+  }
+
+  const partLength = (part) =>
+    part instanceof FilePart ? part.length : part.byteLength;
+
+  const isModified = (stats, part) =>
+    stats.size !== part.size || stats.mtimeNs !== part.mtimeNs;
+
+  const readFilePart = async (part, relativeOffset, length) => {
+    const ops = globalThis.__thinpack.core.ops;
+    const fs = lazyFs();
+    const fd = await ops.op_fs_open_async(part.path, 0, 0);
+    try {
+      if (isModified(fs.fstatSync(fd, { bigint: true }), part)) {
+        throw new Error("file modified");
+      }
+      const chunks = [];
+      let read = 0;
+      while (read < length) {
+        const chunk = await ops.op_fs_read_async(
+          fd,
+          length - read,
+          part.start + relativeOffset + read,
+        );
+        if (chunk.byteLength === 0) break;
+        chunks.push(chunk);
+        read += chunk.byteLength;
+      }
+      if (read !== length || isModified(fs.fstatSync(fd, { bigint: true }), part)) {
+        throw new Error("file modified");
+      }
+      if (chunks.length === 1) return chunks[0];
+      const output = new Uint8Array(read);
+      let offset = 0;
+      for (const chunk of chunks) {
+        output.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return output;
+    } finally {
+      try {
+        ops.op_fs_close(fd);
+      } catch {
+        // Keep the original read error if closing the descriptor fails.
+      }
+    }
   };
 
   class BlobData {
@@ -16,36 +100,57 @@
     getReader() {
       const parts = this.parts;
       let index = 0;
+      let offset = 0;
       return {
         pull(callback) {
-          if (index >= parts.length) {
-            callback(0);
+          while (index < parts.length) {
+            const part = parts[index];
+            const length = partLength(part);
+            if (offset >= length) {
+              index += 1;
+              offset = 0;
+              continue;
+            }
+            if (part instanceof FilePart) {
+              const relativeOffset = offset;
+              const chunkLength = Math.min(kFileChunkSize, length - offset);
+              offset += chunkLength;
+              readFilePart(part, relativeOffset, chunkLength).then(
+                (buffer) => callback(1, buffer),
+                () => callback(-1),
+              );
+              return;
+            }
+            const chunk = offset === 0 ? part : part.subarray(offset);
+            index += 1;
+            offset = 0;
+            callback(1, chunk);
             return;
           }
-          callback(1, parts[index]);
-          index += 1;
+          callback(0);
         },
         // Node's reader is C++ and can answer STATUS_BLOCK until bytes arrive, so blob.js
-        // registers a callback for that case. These parts are already in memory and `pull`
-        // always answers synchronously, so the callback is accepted and never invoked.
+        // registers a callback for that case. File parts resolve their pull asynchronously
+        // through the fs ops and memory parts always answer synchronously.
         setWakeup() {},
       };
     }
 
     slice(start, end) {
-      const sliced = new Uint8Array(end - start);
+      const parts = [];
       let offset = 0;
       for (const part of this.parts) {
-        if (offset >= end) break;
-        const partEnd = offset + part.length;
-        if (partEnd > start) {
-          const first = Math.max(start, offset);
-          const last = Math.min(end, partEnd);
-          sliced.set(part.subarray(first - offset, last - offset), first - start);
+        const length = partLength(part);
+        const partEnd = offset + length;
+        if (partEnd > start && offset < end) {
+          const first = Math.max(start, offset) - offset;
+          const last = Math.min(end, partEnd) - offset;
+          parts.push(part.slice(first, last));
         }
         offset = partEnd;
+        if (offset >= end) break;
       }
-      return new BlobData([sliced], sliced.length);
+      return new BlobData(parts, Math.max(end - start, 0));
     }
   }
 
@@ -76,7 +181,13 @@
     }
     return joined.buffer;
   };
-  const createBlobFromFilePath = () => undefined;
+  const createBlobFromFilePath = (path) => {
+    const pathString = toPathString(path);
+    const stats = lazyFs().statSync(path, { bigint: true });
+    const length = Number(stats.size);
+    const part = new FilePart(pathString, 0, length, stats.size, stats.mtimeNs);
+    return [new BlobData([part], length), length];
+  };
   const getDataObject = () => undefined;
 
   module.exports = {

@@ -140,16 +140,6 @@ implementations that account for them.
 - `readdir` returns entries sorted by byte order rather than the directory
   order Node reports; deterministic, but observable
   (`crates/node/fs/src/ops.rs`).
-- `fs.openAsBlob` reads the file eagerly into memory; Node keeps the blob
-  file-backed and reads lazily (`crates/node/fs/src/node-fs.js`).
-- A rename of a directory watched by `fs.watch` does not re-arm the watcher.
-  Closing a watcher that never started because the path was missing and
-  `throwIfNoEntry` was false still emits `close` (`crates/node/fs/src/fs_watchers.js`).
-  The `ignore` patterns use the same matcher as `path.matchesGlob`
-  (`crates/thinpack-glob/src/lib.rs`).
-- `rmSync` ignores `maxRetries`/`retryDelay`; the retryable failures Node loops
-  over (EBUSY, EMFILE, …) surface directly
-  (`crates/node/fs/src/binding_fs.js`).
 
 ## Native addons
 
