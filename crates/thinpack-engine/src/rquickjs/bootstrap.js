@@ -1,6 +1,5 @@
 
 (() => {
-  const stubs = new Map();
   const timerCallbacks = new Map();
   const promiseIdSymbol = Symbol("thinpack.promiseId");
   const timerIdSymbol = Symbol("thinpack.timerId");
@@ -125,31 +124,6 @@
     return error;
   };
   const core = {
-    createPromise(id) {
-      let resolve;
-      let reject;
-      const promise = new PromiseCtor((res, rej) => {
-        resolve = res;
-        reject = rej;
-      });
-      hidden(promise, promiseIdSymbol, id);
-      stubs.set(id, { resolve, reject });
-      return promise;
-    },
-    resolvePromise(id, value) {
-      const stub = stubs.get(id);
-      if (stub === undefined) return false;
-      stubs.delete(id);
-      stub.resolve(value);
-      return true;
-    },
-    rejectPromise(id, name, message, properties) {
-      const stub = stubs.get(id);
-      if (stub === undefined) return false;
-      stubs.delete(id);
-      stub.reject(makeError(name, message, properties));
-      return true;
-    },
     moduleEvaluated() {},
     moduleRejected() {},
     trackModule(specifier, promise) {
@@ -212,6 +186,7 @@
     },
   };
   hidden(globalThis, "__engineCore", core);
+  core.promiseIdSymbol = promiseIdSymbol;
 
   const promiseIdOf = (promise) => {
     if (promise === null ||

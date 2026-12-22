@@ -5,6 +5,8 @@
 //! these ops supply the IANA transition rules and default time-zone lookup from
 //! Jiff (which reads the host zoneinfo database and honors `TZ`).
 
+use std::cell::RefCell;
+
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
 use thinpack_ops::{JsErrorBox, OpDecl, op2};
@@ -12,6 +14,10 @@ use thinpack_ops::{JsErrorBox, OpDecl, op2};
 pub(crate) const OPS: &[OpDecl] = &[op_intl_default_time_zone(), op_intl_time_zone_offset()];
 
 const UNKNOWN_TIME_ZONE: &str = "Etc/Unknown";
+
+thread_local! {
+    static LAST_TIME_ZONE: RefCell<Option<(String, TimeZone)>> = const { RefCell::new(None) };
+}
 
 /// Parses the fixed-offset identifiers accepted by ECMA-402 (`+09:00`,
 /// `+0930`, `+09`) into seconds east of UTC.
@@ -120,13 +126,31 @@ pub(crate) fn op_intl_default_time_zone(
     }
 }
 
-/// Returns `offsetSeconds\0dstFlag` for `time_zone` at `epoch_ms`.
+fn with_resolved_time_zone<R>(name: &str, f: impl FnOnce(&TimeZone) -> R) -> Result<R, JsErrorBox> {
+    LAST_TIME_ZONE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if let Some((cached_name, zone)) = guard.as_ref()
+            && cached_name == name
+        {
+            return Ok(f(zone));
+        }
+        let zone = resolve_time_zone(name)?;
+        let result = f(&zone);
+        *guard = Some((name.to_owned(), zone));
+        Ok(result)
+    })
+}
+
+/// Returns `(offset_seconds << 1) | dst` (via `offset * 2 + dst` so negative
+/// offsets decode cleanly with `packed >> 1` and `(packed & 1) === 1` in JS).
+///
+/// `jiff::tz::Offset` is bounded to `±93_599` seconds, so the packed value
+/// stays well within `i32`.
 #[op2]
-#[string]
 pub(crate) fn op_intl_time_zone_offset(
     #[string] time_zone: &str,
     epoch_ms: f64,
-) -> Result<String, JsErrorBox> {
+) -> Result<i32, JsErrorBox> {
     let truncated = epoch_ms.trunc();
     if !truncated.is_finite() || truncated.abs() > 8_640_000_000_000_000.0 {
         return Err(JsErrorBox::range_error("Invalid time value"));
@@ -138,11 +162,12 @@ pub(crate) fn op_intl_time_zone_offset(
     let millis = truncated as i64;
     let timestamp = Timestamp::from_millisecond(millis)
         .map_err(|_| JsErrorBox::range_error("Invalid time value"))?;
-    let zone = resolve_time_zone(time_zone)?;
-    let info = zone.to_offset_info(timestamp);
-    let offset = info.offset().seconds();
-    let dst = u8::from(info.dst().is_dst());
-    Ok(format!("{offset}\0{dst}"))
+    with_resolved_time_zone(time_zone, |zone| {
+        let info = zone.to_offset_info(timestamp);
+        let offset = info.offset().seconds();
+        let dst = i32::from(info.dst().is_dst());
+        offset * 2 + dst
+    })
 }
 
 #[cfg(test)]

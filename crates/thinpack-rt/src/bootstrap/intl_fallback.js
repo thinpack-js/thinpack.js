@@ -234,11 +234,10 @@
     intlOps().op_intl_default_time_zone(tzEnv, hasProcessEnv);
 
   const opZoneOffset = (zone, timestampMs) => {
-    const raw = intlOps().op_intl_time_zone_offset(zone, timestampMs);
-    const separator = raw.indexOf("\0");
+    const packed = intlOps().op_intl_time_zone_offset(zone, timestampMs);
     return {
-      offset: Number(raw.slice(0, separator)),
-      dst: raw.slice(separator + 1) === "1",
+      offset: packed >> 1,
+      dst: (packed & 1) === 1,
     };
   };
 

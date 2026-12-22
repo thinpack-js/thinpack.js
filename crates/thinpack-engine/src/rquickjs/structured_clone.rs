@@ -22,7 +22,8 @@ const WIRE_VERSION: u8 = 1;
 const WIRE_HEADER_LENGTH: usize = 4 + 1 + 4 + 4;
 
 const WRITE_FLAGS: u32 = qjs::JS_WRITE_OBJ_SAB | qjs::JS_WRITE_OBJ_REFERENCE;
-const READ_FLAGS: u32 = qjs::JS_READ_OBJ_SAB | qjs::JS_READ_OBJ_REFERENCE;
+const READ_FLAGS_BASE: u32 = qjs::JS_READ_OBJ_REFERENCE;
+const READ_FLAGS_SAB: u32 = qjs::JS_READ_OBJ_SAB | qjs::JS_READ_OBJ_REFERENCE;
 
 #[derive(Debug)]
 struct PinEntry {
@@ -103,6 +104,7 @@ pub(crate) fn install_helpers<'js>(
     ctx: &Ctx<'js>,
     helpers: &rquickjs::Object<'js>,
 ) -> rquickjs::Result<()> {
+    let sab_class_id = lookup_sab_class_id(ctx);
     helpers.set("coreEncodeStructuredClone", encode_function(ctx)?)?;
     helpers.set("coreDecodeStructuredClone", decode_function(ctx)?)?;
     helpers.set(
@@ -111,9 +113,30 @@ pub(crate) fn install_helpers<'js>(
     )?;
     helpers.set(
         "coreValidateSharedArrayBuffer",
-        validate_shared_array_buffer_function(ctx)?,
+        validate_shared_array_buffer_function(ctx, sab_class_id)?,
     )?;
     helpers.set("coreDetachArrayBuffer", detach_array_buffer_function(ctx)?)
+}
+
+fn lookup_sab_class_id(ctx: &Ctx<'_>) -> Option<qjs::JSClassID> {
+    let probe: Value<'_> = match ctx
+        .eval("(typeof SharedArrayBuffer === 'function') ? new SharedArrayBuffer(0) : null")
+    {
+        Ok(value) => value,
+        Err(error) => {
+            if matches!(error, rquickjs::Error::Exception) {
+                let _ = ctx.catch();
+            }
+            return None;
+        }
+    };
+    if !probe.is_object() {
+        return None;
+    }
+    // SAFETY: `probe` is a live `SharedArrayBuffer` object in `ctx`;
+    // `JS_GetClassID` only reads its class id.
+    let class_id = unsafe { qjs::JS_GetClassID(probe.as_raw()) };
+    (class_id != qjs::JS_INVALID_CLASS_ID).then_some(class_id)
 }
 
 fn encode_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
@@ -262,7 +285,12 @@ fn decode_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
                         return Err(throw_invalid_wire(&call_ctx, detail));
                     }
                 };
-                let flags = c_int::try_from(READ_FLAGS)
+                let read_flags = if pin_id == 0 {
+                    READ_FLAGS_BASE
+                } else {
+                    READ_FLAGS_SAB
+                };
+                let flags = c_int::try_from(read_flags)
                     .expect("QuickJS read flags are small positive constants");
                 let ctx_ptr = call_ctx.as_raw().as_ptr();
                 let mut sab_tab = MaybeUninit::<qjs::JSSABTab>::uninit();
@@ -338,10 +366,16 @@ fn finish_decode_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>
     )
 }
 
-fn validate_shared_array_buffer_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+fn validate_shared_array_buffer_function<'js>(
+    ctx: &Ctx<'js>,
+    sab_class_id: Option<qjs::JSClassID>,
+) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
         move |call_ctx: Ctx<'js>, value: Value<'js>, pin_id: f64| -> rquickjs::Result<bool> {
+            let Some(sab_class_id) = sab_class_id else {
+                return Ok(false);
+            };
             let Some(pin_id) = js_u32_from_f64(pin_id) else {
                 return Ok(false);
             };
@@ -352,25 +386,7 @@ fn validate_shared_array_buffer_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
             let raw = value.as_raw();
             // SAFETY: `raw` is a live value in `call_ctx`; `JS_GetClassID` only
             // reads its class id.
-            let class_id = unsafe { qjs::JS_GetClassID(raw) };
-            // SAFETY: `ctx_ptr` is the live context belonging to this call;
-            // `JS_GetRuntime` returns its owning runtime without transferring ownership.
-            let runtime = unsafe { qjs::JS_GetRuntime(ctx_ptr) };
-            // SAFETY: `runtime` is live and `class_id` came from a value in it;
-            // `JS_GetClassName` returns an owned atom reference (or null) that is
-            // released below with `JS_FreeAtom`.
-            let class_atom = unsafe { qjs::JS_GetClassName(runtime, class_id) };
-            let shared_array_buffer_atom =
-                u32::try_from(i64::from(qjs::JS_ATOM_SharedArrayBuffer)).unwrap_or(u32::MAX);
-            let is_shared_array_buffer = class_atom == shared_array_buffer_atom;
-            if class_atom != 0 {
-                // SAFETY: the atom reference returned by `JS_GetClassName` is owned
-                // by this call, so freeing it releases only that reference.
-                unsafe {
-                    qjs::JS_FreeAtom(ctx_ptr, class_atom);
-                }
-            }
-            if !is_shared_array_buffer {
+            if unsafe { qjs::JS_GetClassID(raw) } != sab_class_id {
                 return Ok(false);
             }
             let mut size: qjs::size_t = 0;

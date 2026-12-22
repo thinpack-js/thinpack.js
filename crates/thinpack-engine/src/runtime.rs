@@ -14,7 +14,7 @@ use crate::loader::ModuleLoader;
 use crate::module::{ModuleId, ModuleRegistry, ModuleStatus, Registration};
 use crate::op_state::OpState;
 use crate::qjs_backend::RQuickJsRuntime;
-use crate::state::{CoreState, SettledOp, SettledValue};
+use crate::state::CoreState;
 use crate::value::{OpId, OpValue, PromiseId};
 
 /// Result of invoking an op from the engine-facing binding.
@@ -504,37 +504,9 @@ impl RuntimeCore {
     }
 
     fn flush_settlements(&self) -> Result<(), CoreError> {
-        while let Some(SettledOp {
-            promise_id,
-            value,
-            host,
-        }) = self.state.borrow_mut().queued_settlements.pop_front()
-        {
-            match value {
-                SettledValue::Value(OpValue::Error(error)) => self
-                    .runtime
-                    .reject_promise(promise_id, &error)
-                    .map_err(CoreError::Backend)?,
-                SettledValue::Value(value) => self
-                    .runtime
-                    .resolve_promise(promise_id, value)
-                    .map_err(CoreError::Backend)?,
-                SettledValue::Direct(output) => {
-                    if host {
-                        let result = self.runtime.resolve_direct_host_output(output);
-                        self.state
-                            .borrow_mut()
-                            .host_results
-                            .insert(promise_id, result);
-                    } else {
-                        self.runtime
-                            .resolve_direct_promise(promise_id, output)
-                            .map_err(CoreError::Backend)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.runtime
+            .flush_settlements(&self.state)
+            .map_err(CoreError::Backend)
     }
 
     fn finish_backend_call<T>(&self, result: Result<T, CoreError>) -> Result<T, CoreError> {

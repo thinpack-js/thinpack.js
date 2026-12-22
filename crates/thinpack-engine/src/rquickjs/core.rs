@@ -7,22 +7,21 @@ use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::ptr::NonNull;
+use std::rc::{Rc, Weak};
 use std::sync::{LazyLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::source::ExtensionFileSource;
-use rquickjs::context::EvalOptions;
 use rquickjs::function::Opt;
-use rquickjs::promise::PromiseHookType;
 use rquickjs::{
-    Array, Ctx, Exception, Filter, Function, Object, Persistent, Runtime, TypedArray, Value, qjs,
+    Array, Ctx, Exception, Function, Object, Persistent, Runtime, TypedArray, Value, qjs,
 };
 use rustc_hash::FxHashMap;
 
 use thinpack_napi::wtf8_to_string;
 
-use super::convert::js_string_to_rust;
+use super::convert::{js_string_to_rust, value_into_raw};
 use super::modules::{
     CompileImportRoute, ModuleStore, RegisteredModules, nul_terminated_source,
     rewrite_link_error_value,
@@ -43,7 +42,27 @@ fn core_facade_source() -> &'static str {
     &SOURCE
 }
 
-static BYTECODE_CACHE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+enum EnvBytecodeCache {
+    Disabled,
+    Unset,
+    Dir(PathBuf),
+}
+
+struct BytecodeCacheState {
+    override_dir: Option<PathBuf>,
+    resolved_env: Option<EnvBytecodeCache>,
+}
+
+impl BytecodeCacheState {
+    const fn new() -> Self {
+        Self {
+            override_dir: None,
+            resolved_env: None,
+        }
+    }
+}
+
+static BYTECODE_CACHE_STATE: RwLock<BytecodeCacheState> = RwLock::new(BytecodeCacheState::new());
 
 /// Configures the directory used to cache compiled script bytecode (`.qbc`).
 ///
@@ -51,10 +70,11 @@ static BYTECODE_CACHE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// `THINPACK_BC_CACHE_DIR` environment variable if set. Setting
 /// `THINPACK_NO_BC_CACHE` disables bytecode caching regardless of this setting.
 pub fn set_bytecode_cache_dir(dir: Option<PathBuf>) {
-    let mut guard = BYTECODE_CACHE_DIR
+    let mut guard = BYTECODE_CACHE_STATE
         .write()
         .unwrap_or_else(PoisonError::into_inner);
-    *guard = dir;
+    guard.override_dir = dir;
+    guard.resolved_env = None;
 }
 
 #[derive(Default)]
@@ -86,53 +106,164 @@ impl PromiseHooksState {
     }
 }
 
-pub(crate) fn install_promise_hook(
-    runtime: &Runtime,
+struct PromiseHookData {
+    rt: *mut qjs::JSRuntime,
     modules: Rc<RefCell<ModuleStore>>,
+    has_pending_modules: Rc<Cell<bool>>,
     state: Rc<RefCell<PromiseHooksState>>,
-    active: Rc<Cell<bool>>,
+    user_hooks_active: Rc<Cell<bool>>,
+    attached: Cell<bool>,
+}
+
+impl PromiseHookData {
+    fn sync(&self) {
+        let should_attach = self.user_hooks_active.get() || self.has_pending_modules.get();
+        if should_attach == self.attached.get() {
+            return;
+        }
+        self.attached.set(should_attach);
+        if should_attach {
+            let opaque = std::ptr::from_ref(self).cast_mut().cast::<c_void>();
+            // SAFETY: `self.rt` stays live until `RQuickJsRuntime::drop` calls
+            // `detach()`, and `self` lives at a stable heap address in the `Rc`
+            // owned by `RQuickJsRuntime`.
+            unsafe {
+                qjs::JS_SetPromiseHook(self.rt, Some(raw_promise_hook), opaque);
+            }
+        } else {
+            // SAFETY: `self.rt` stays live until `RQuickJsRuntime::drop` finishes.
+            unsafe {
+                qjs::JS_SetPromiseHook(self.rt, None, std::ptr::null_mut());
+            }
+        }
+    }
+
+    fn detach(&self) {
+        if !self.attached.replace(false) {
+            return;
+        }
+        // SAFETY: `self.rt` is still live when `detach()` is invoked.
+        unsafe {
+            qjs::JS_SetPromiseHook(self.rt, None, std::ptr::null_mut());
+        }
+    }
+}
+
+pub(crate) struct PromiseHookController {
+    data: Rc<PromiseHookData>,
+}
+
+impl PromiseHookController {
+    pub(crate) fn new(
+        rt: *mut qjs::JSRuntime,
+        modules: Rc<RefCell<ModuleStore>>,
+        state: Rc<RefCell<PromiseHooksState>>,
+        user_hooks_active: Rc<Cell<bool>>,
+    ) -> Self {
+        let has_pending_modules = modules.borrow().has_pending_promises_flag();
+        Self {
+            data: Rc::new(PromiseHookData {
+                rt,
+                modules,
+                has_pending_modules,
+                state,
+                user_hooks_active,
+                attached: Cell::new(false),
+            }),
+        }
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakPromiseHookController {
+        WeakPromiseHookController {
+            data: Rc::downgrade(&self.data),
+        }
+    }
+
+    pub(crate) fn detach(&self) {
+        self.data.detach();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakPromiseHookController {
+    data: Weak<PromiseHookData>,
+}
+
+impl WeakPromiseHookController {
+    pub(crate) fn sync(&self) {
+        if let Some(data) = self.data.upgrade() {
+            data.sync();
+        }
+    }
+}
+
+unsafe extern "C" fn raw_promise_hook(
+    ctx_ptr: *mut qjs::JSContext,
+    kind: qjs::JSPromiseHookType,
+    promise: qjs::JSValue,
+    parent_promise: qjs::JSValue,
+    opaque: *mut c_void,
 ) {
-    let has_pending_modules = modules.borrow().has_pending_promises_flag();
-    runtime.set_promise_hook(Some(Box::new(move |ctx, kind, promise, parent| {
-        if kind == PromiseHookType::Resolve && has_pending_modules.get() {
-            // SAFETY: `promise` is a live JS promise value and the pointer is
-            // used only as an identity key in the runtime's promise map.
-            let pointer = unsafe { qjs::JS_VALUE_GET_PTR(promise.as_raw()) }
-                .cast::<std::ffi::c_void>() as usize;
-            if let Ok(mut store) = modules.try_borrow_mut() {
-                store.promise_fulfilled(pointer);
-            }
+    if opaque.is_null() {
+        return;
+    }
+    // SAFETY: `opaque` points to the heap-allocated `PromiseHookData` owned by
+    // `RQuickJsRuntime::promise_hook` for as long as the hook is attached.
+    let data = unsafe { &*opaque.cast::<PromiseHookData>() };
+    if kind == qjs::JSPromiseHookType_JS_PROMISE_HOOK_RESOLVE && data.has_pending_modules.get() {
+        // SAFETY: `promise` is a live JS promise value and the pointer is used
+        // only as an identity key in the runtime's pending promise map.
+        let pointer = unsafe { qjs::JS_VALUE_GET_PTR(promise) }.cast::<c_void>() as usize;
+        if let Ok(mut store) = data.modules.try_borrow_mut() {
+            store.promise_fulfilled(pointer);
         }
-        if !active.get() {
+        if !data.has_pending_modules.get() && !data.user_hooks_active.get() {
+            data.detach();
             return;
         }
-        let persistent = {
-            let Ok(hooks) = state.try_borrow() else {
-                return;
-            };
-            match kind {
-                PromiseHookType::Init => hooks.init.clone(),
-                PromiseHookType::Before => hooks.before.clone(),
-                PromiseHookType::After => hooks.after.clone(),
-                PromiseHookType::Resolve => hooks.resolve.clone(),
-            }
-        };
-        let Some(persistent) = persistent else {
+    }
+    if !data.user_hooks_active.get() {
+        return;
+    }
+    let Some(ctx_nn) = NonNull::new(ctx_ptr) else {
+        return;
+    };
+    let persistent = {
+        let Ok(hooks) = data.state.try_borrow() else {
             return;
         };
-        let Ok(function) = persistent.restore(&ctx) else {
-            return;
-        };
-        let result: rquickjs::Result<Value<'_>> = match kind {
-            PromiseHookType::Init => function.call((promise, parent)),
-            PromiseHookType::Before | PromiseHookType::After | PromiseHookType::Resolve => {
-                function.call((promise,))
-            }
-        };
-        if matches!(result, Err(rquickjs::Error::Exception)) {
-            let _ = ctx.catch();
+        match kind {
+            qjs::JSPromiseHookType_JS_PROMISE_HOOK_INIT => hooks.init.clone(),
+            qjs::JSPromiseHookType_JS_PROMISE_HOOK_BEFORE => hooks.before.clone(),
+            qjs::JSPromiseHookType_JS_PROMISE_HOOK_AFTER => hooks.after.clone(),
+            qjs::JSPromiseHookType_JS_PROMISE_HOOK_RESOLVE => hooks.resolve.clone(),
+            _ => None,
         }
-    })));
+    };
+    let Some(persistent) = persistent else {
+        return;
+    };
+    // SAFETY: QuickJS holds the runtime lock during promise hooks;
+    // `Ctx::from_raw` duplicates the context refcount and drops it on exit.
+    let ctx = unsafe { Ctx::from_raw(ctx_nn) };
+    let Ok(function) = persistent.restore(&ctx) else {
+        return;
+    };
+    // SAFETY: `promise` is a live borrowed JSValue; duplicating transfers an
+    // owned reference to `Value` for the duration of the callback.
+    let promise_val = unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(ctx_ptr, promise)) };
+    let result: rquickjs::Result<Value<'_>> = if kind == qjs::JSPromiseHookType_JS_PROMISE_HOOK_INIT
+    {
+        // SAFETY: `parent_promise` is a live borrowed JSValue (or `JS_UNDEFINED`).
+        let parent_val =
+            unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(ctx_ptr, parent_promise)) };
+        function.call((promise_val, parent_val))
+    } else {
+        function.call((promise_val,))
+    };
+    if matches!(result, Err(rquickjs::Error::Exception)) {
+        let _ = ctx.catch();
+    }
 }
 
 #[expect(
@@ -147,6 +278,7 @@ pub(crate) fn install_core_facade<'js>(
     runtime: &Runtime,
     promise_hooks: &Rc<RefCell<PromiseHooksState>>,
     promise_hooks_active: &Rc<Cell<bool>>,
+    promise_hook: WeakPromiseHookController,
     wasm: &Rc<RefCell<super::wasm::WasmState>>,
     napi: &Rc<RefCell<thinpack_napi::NativeAddonState>>,
 ) -> rquickjs::Result<()> {
@@ -182,6 +314,7 @@ pub(crate) fn install_core_facade<'js>(
             ctx,
             Rc::clone(promise_hooks),
             Rc::clone(promise_hooks_active),
+            promise_hook,
         )?,
     )?;
     super::host::install_callback_helpers(ctx, &helpers, Rc::clone(callbacks))?;
@@ -286,7 +419,7 @@ fn eval_context_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
                 }
                 _ => "<evalContext>".to_owned(),
             };
-            eval_context_source(&call_ctx, &source_text, &specifier)
+            eval_context_source(&call_ctx, source_text, &specifier)
         },
     )
 }
@@ -332,6 +465,13 @@ fn decode_vm_cached_data(data: &[u8], hash: u64) -> Option<&[u8]> {
     (stored_hash == hash).then_some(&data[VM_CACHE_HASH_LEN..])
 }
 
+fn join_bytecode_cache_path(directory: &Path, specifier: &str, source: &str) -> PathBuf {
+    directory.join(format!(
+        "{:016x}.qbc",
+        bytecode_cache_hash(specifier, source)
+    ))
+}
+
 fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
     // Script names are filesystem paths for CommonJS modules (host absolute
     // paths and the portable `/app` payload root) and file URLs for ESM/scripts.
@@ -341,20 +481,53 @@ fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    if std::env::var_os("THINPACK_NO_BC_CACHE").is_some() {
-        return None;
-    }
-    let directory = {
-        let guard = BYTECODE_CACHE_DIR
+    let resolve_cached = |guard: &BytecodeCacheState| -> Option<Option<PathBuf>> {
+        let env = guard.resolved_env.as_ref()?;
+        Some(match env {
+            EnvBytecodeCache::Disabled => None,
+            EnvBytecodeCache::Dir(dir) => {
+                let target = guard.override_dir.as_deref().unwrap_or(dir);
+                Some(join_bytecode_cache_path(target, specifier, source))
+            }
+            EnvBytecodeCache::Unset => guard
+                .override_dir
+                .as_deref()
+                .map(|dir| join_bytecode_cache_path(dir, specifier, source)),
+        })
+    };
+    {
+        let guard = BYTECODE_CACHE_STATE
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.clone()
+        if let Some(resolved) = resolve_cached(&guard) {
+            return resolved;
+        }
     }
-    .or_else(|| std::env::var_os("THINPACK_BC_CACHE_DIR").map(PathBuf::from))?;
-    Some(directory.join(format!(
-        "{:016x}.qbc",
-        bytecode_cache_hash(specifier, source)
-    )))
+    let mut guard = BYTECODE_CACHE_STATE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(resolved) = resolve_cached(&guard) {
+        return resolved;
+    }
+    let env = if std::env::var_os("THINPACK_NO_BC_CACHE").is_some() {
+        EnvBytecodeCache::Disabled
+    } else if guard.override_dir.is_some() {
+        EnvBytecodeCache::Unset
+    } else if let Some(dir) = std::env::var_os("THINPACK_BC_CACHE_DIR") {
+        EnvBytecodeCache::Dir(PathBuf::from(dir))
+    } else {
+        EnvBytecodeCache::Unset
+    };
+    let result = match &env {
+        EnvBytecodeCache::Disabled => None,
+        EnvBytecodeCache::Dir(dir) => Some(join_bytecode_cache_path(dir, specifier, source)),
+        EnvBytecodeCache::Unset => guard
+            .override_dir
+            .as_deref()
+            .map(|dir| join_bytecode_cache_path(dir, specifier, source)),
+    };
+    guard.resolved_env = Some(env);
+    result
 }
 
 fn deserialize_bytecode_function(ctx: &Ctx<'_>, bytes: &[u8]) -> Option<qjs::JSValue> {
@@ -507,19 +680,20 @@ fn write_private_cache_file(directory: &Path, path: &Path, bytes: &[u8]) -> std:
     ))
 }
 
-fn compile_global_source(
+fn compile_global_source_nul(
     ctx: &Ctx<'_>,
-    source: &str,
+    bytes: &[u8],
     filename: &CString,
 ) -> rquickjs::Result<qjs::JSValue> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     let flags = c_int::try_from(qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY)
         .expect("QuickJS eval flags fit in c_int");
-    let source_len = source
+    let source_len = bytes
         .len()
+        .checked_sub(1)
+        .expect("NUL-terminated source includes trailing byte")
         .try_into()
         .expect("source length fits QuickJS size_t");
-    let bytes = nul_terminated_source(source);
     // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
     // and stays alive for the call, `filename` is NUL-terminated, and compile-only
     // `JS_Eval` copies the source into bytecode before returning.
@@ -539,6 +713,47 @@ fn compile_global_source(
     Ok(compiled)
 }
 
+fn compile_global_source_owned(
+    ctx: &Ctx<'_>,
+    mut source: String,
+    filename: &CString,
+) -> rquickjs::Result<qjs::JSValue> {
+    source.push('\0');
+    compile_global_source_nul(ctx, source.as_bytes(), filename)
+}
+
+fn eval_global_source_owned<'js>(
+    ctx: &Ctx<'js>,
+    mut source: String,
+    filename: &CString,
+) -> rquickjs::Result<Value<'js>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    let flags = c_int::try_from(qjs::JS_EVAL_TYPE_GLOBAL).expect("QuickJS eval flags fit in c_int");
+    let source_len = source
+        .len()
+        .try_into()
+        .expect("source length fits QuickJS size_t");
+    source.push('\0');
+    // SAFETY: `ctx_ptr` is live, `source` is NUL-terminated for the duration of
+    // the call, `filename` is NUL-terminated, and `JS_Eval` returns an owned
+    // value or `JS_EXCEPTION`.
+    let result = unsafe {
+        qjs::JS_Eval(
+            ctx_ptr,
+            source.as_ptr().cast::<c_char>(),
+            source_len,
+            filename.as_ptr(),
+            flags,
+        )
+    };
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of `result`.
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(result) } == qjs::JS_TAG_EXCEPTION {
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: `result` is an owned non-exception `JSValue` belonging to `ctx`.
+    Ok(unsafe { Value::from_raw(ctx.clone(), result) })
+}
+
 pub(crate) fn compile_script(
     ctx: &Ctx<'_>,
     filename: &CString,
@@ -552,7 +767,28 @@ pub(crate) fn compile_script(
     {
         return Ok(cached);
     }
-    let compiled = compile_global_source(ctx, source, filename)?;
+    let bytes = nul_terminated_source(source);
+    let compiled = compile_global_source_nul(ctx, &bytes, filename)?;
+    if let Some(path) = &cache_path {
+        write_cached_bytecode(ctx.as_raw().as_ptr(), path, compiled);
+    }
+    Ok(compiled)
+}
+
+fn compile_script_owned(
+    ctx: &Ctx<'_>,
+    filename: &CString,
+    specifier: &str,
+    source: String,
+) -> rquickjs::Result<qjs::JSValue> {
+    let cache_path = bytecode_cache_path(specifier, &source);
+    if let Some(cached) = cache_path
+        .as_ref()
+        .and_then(|path| read_cached_bytecode(ctx, path))
+    {
+        return Ok(cached);
+    }
+    let compiled = compile_global_source_owned(ctx, source, filename)?;
     if let Some(path) = &cache_path {
         write_cached_bytecode(ctx.as_raw().as_ptr(), path, compiled);
     }
@@ -579,12 +815,12 @@ pub(crate) fn eval_compiled_script<'js>(
 
 fn eval_context_source<'js>(
     ctx: &Ctx<'js>,
-    source: &str,
+    source: String,
     specifier: &str,
 ) -> rquickjs::Result<Value<'js>> {
     let filename = CString::new(specifier)
         .map_err(|_| Exception::throw_type(ctx, "Invalid script specifier"))?;
-    let compiled = match compile_script(ctx, &filename, specifier, source) {
+    let compiled = match compile_script_owned(ctx, &filename, specifier, source) {
         Ok(compiled) => compiled,
         Err(rquickjs::Error::Exception) => {
             let thrown = ctx.catch();
@@ -698,6 +934,24 @@ fn report_unhandled_exception_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<
     )
 }
 
+struct PropertyEnumGuard {
+    ctx_ptr: *mut qjs::JSContext,
+    tab: *mut qjs::JSPropertyEnum,
+    len: u32,
+}
+
+impl Drop for PropertyEnumGuard {
+    fn drop(&mut self) {
+        if !self.tab.is_null() {
+            // SAFETY: `tab` and `len` were returned by `JS_GetOwnPropertyNames`
+            // on `self.ctx_ptr` and are freed exactly once here.
+            unsafe {
+                qjs::JS_FreePropertyEnum(self.ctx_ptr, self.tab, self.len);
+            }
+        }
+    }
+}
+
 fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -705,25 +959,84 @@ fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
               value: Value<'js>,
               filter_flags: u32|
               -> rquickjs::Result<Value<'js>> {
-            let Some(object) = value.as_object() else {
+            if !value.is_object() {
                 return Err(Exception::throw_type(&call_ctx, "object expected"));
-            };
-            let mut filter = Filter::new().string();
-            if filter_flags & 2 != 0 {
-                filter = filter.enum_only();
             }
+            let ctx_ptr = call_ctx.as_raw().as_ptr();
+            let mut raw_flags = qjs::JS_GPN_STRING_MASK;
+            if filter_flags & 2 != 0 {
+                raw_flags |= qjs::JS_GPN_ENUM_ONLY;
+            }
+            let flags = c_int::try_from(raw_flags).expect("JS_GPN flags fit in c_int");
+            let mut tab: *mut qjs::JSPropertyEnum = std::ptr::null_mut();
+            let mut len: u32 = 0;
+            // SAFETY: `ctx_ptr` is live and `value` is an object in `call_ctx`;
+            // `JS_GetOwnPropertyNames` initializes `tab` and `len` on success.
+            if unsafe {
+                qjs::JS_GetOwnPropertyNames(
+                    ctx_ptr,
+                    &raw mut tab,
+                    &raw mut len,
+                    value.as_raw(),
+                    flags,
+                )
+            } < 0
+            {
+                return Err(rquickjs::Error::Exception);
+            }
+            let _guard = PropertyEnumGuard { ctx_ptr, tab, len };
             let keys = Array::new(call_ctx.clone())?;
-            let mut index = 0_usize;
-            for key in object.own_keys::<rquickjs::String<'js>>(filter) {
-                let key = key?;
-                let cstring = key.clone().to_cstring()?;
-                if is_array_index(cstring.as_bytes()) {
+            if len == 0 || tab.is_null() {
+                return Ok(keys.into_value());
+            }
+            let keys_raw = keys.as_raw();
+            let prop_flags =
+                c_int::try_from(qjs::JS_PROP_C_W_E).expect("JS_PROP_C_W_E fits in c_int");
+            let count = usize::try_from(len).expect("u32 property count fits usize");
+            // SAFETY: `tab` is non-null and initialized with `count` entries by
+            // `JS_GetOwnPropertyNames`; `_guard` keeps it alive for this loop.
+            let entries = unsafe { std::slice::from_raw_parts(tab, count) };
+            let mut index = 0_u32;
+            for entry in entries {
+                let mut cstr_len: qjs::size_t = 0;
+                // SAFETY: `entry.atom` is owned by `tab` until `_guard` drops.
+                let cstr =
+                    unsafe { qjs::JS_AtomToCStringLen(ctx_ptr, &raw mut cstr_len, entry.atom) };
+                if cstr.is_null() {
+                    return Err(rquickjs::Error::Exception);
+                }
+                let byte_len = usize::try_from(cstr_len).expect("QuickJS string length fits usize");
+                // SAFETY: `cstr` points to `byte_len` initialized bytes until `JS_FreeCString`.
+                let bytes = unsafe { std::slice::from_raw_parts(cstr.cast::<u8>(), byte_len) };
+                if is_array_index(bytes) {
+                    // SAFETY: `cstr` was returned by `JS_AtomToCStringLen` on `ctx_ptr`.
+                    unsafe { qjs::JS_FreeCString(ctx_ptr, cstr) };
                     continue;
                 }
-                if std::str::from_utf8(cstring.as_bytes()).is_ok() {
-                    keys.set(index, key)?;
+                let js_key = if std::str::from_utf8(bytes).is_ok() {
+                    // SAFETY: `cstr` is no longer needed once UTF-8 validity is checked.
+                    unsafe { qjs::JS_FreeCString(ctx_ptr, cstr) };
+                    // SAFETY: `entry.atom` is live; `JS_AtomToString` returns an owned JSValue.
+                    let key_val = unsafe { qjs::JS_AtomToString(ctx_ptr, entry.atom) };
+                    // SAFETY: `JS_IsException` only reads the tag of `key_val`.
+                    if unsafe { qjs::JS_IsException(key_val) } {
+                        return Err(rquickjs::Error::Exception);
+                    }
+                    key_val
                 } else {
-                    keys.set(index, wtf8_to_string(cstring.as_bytes()))?;
+                    let text = wtf8_to_string(bytes);
+                    // SAFETY: `cstr` was decoded into `text` and is no longer needed.
+                    unsafe { qjs::JS_FreeCString(ctx_ptr, cstr) };
+                    let key = rquickjs::String::from_str(call_ctx.clone(), &text)?;
+                    value_into_raw(&call_ctx, key.into_value())
+                };
+                // SAFETY: `keys_raw` is a live `Array` in `call_ctx`;
+                // `JS_DefinePropertyValueUint32` consumes `js_key` on both paths.
+                if unsafe {
+                    qjs::JS_DefinePropertyValueUint32(ctx_ptr, keys_raw, index, js_key, prop_flags)
+                } < 0
+                {
+                    return Err(rquickjs::Error::Exception);
                 }
                 index += 1;
             }
@@ -733,19 +1046,27 @@ fn get_own_non_index_properties_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
 }
 
 fn is_array_index(key: &[u8]) -> bool {
-    if !matches!(key.first(), Some(b'0'..=b'9')) || (key.len() > 1 && key[0] == b'0') {
+    let Some(&first) = key.first() else {
+        return false;
+    };
+    if !first.is_ascii_digit() || (key.len() > 1 && first == b'0') || key.len() > 10 {
         return false;
     }
-    std::str::from_utf8(key)
-        .ok()
-        .and_then(|text| text.parse::<u32>().ok())
-        .is_some_and(|index| index != u32::MAX)
+    let mut value = 0_u64;
+    for &byte in key {
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        value = value * 10 + u64::from(byte - b'0');
+    }
+    value < u64::from(u32::MAX)
 }
 
 fn set_promise_hooks_function<'js>(
     ctx: &Ctx<'js>,
     state: Rc<RefCell<PromiseHooksState>>,
     active: Rc<Cell<bool>>,
+    promise_hook: WeakPromiseHookController,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -770,6 +1091,8 @@ fn set_promise_hooks_function<'js>(
                     || hooks.after.is_some()
                     || hooks.resolve.is_some(),
             );
+            drop(hooks);
+            promise_hook.sync();
             Ok(())
         },
     )
@@ -1015,16 +1338,13 @@ fn realm_run_function<'js>(
                 adjusted.push_str(&source);
                 adjusted
             };
-            let mut options = EvalOptions::default();
-            options.global = true;
-            options.strict = false;
-            options.filename = Some(filename);
+            let filename_c = CString::new(filename)?;
             let timeout = if timeout_ms == 0 {
                 None
             } else {
                 Some(ScriptTimeoutGuard::start(&call_ctx, &timeouts, timeout_ms))
             };
-            let eval_result = target.eval_with_options::<Value<'js>, _>(source, options);
+            let eval_result = eval_global_source_owned(&target, source, &filename_c);
             let timed_out_ms = timeout.as_ref().and_then(ScriptTimeoutGuard::timed_out_ms);
             drop(timeout);
             match eval_result {
@@ -1183,7 +1503,7 @@ enum CompileWrapperOutcome<'js> {
 
 fn compile_wrapper_factory<'js>(
     target: &Ctx<'js>,
-    function_source: &str,
+    function_source: String,
     filename: &CString,
     cache_hash: u64,
     cached_data: Option<&[u8]>,
@@ -1200,7 +1520,7 @@ fn compile_wrapper_factory<'js>(
     }
     let compiled = match compiled {
         Some(value) => value,
-        None => match compile_global_source(target, function_source, filename) {
+        None => match compile_global_source_owned(target, function_source, filename) {
             Ok(value) => value,
             Err(rquickjs::Error::Exception) => {
                 return Ok(CompileWrapperOutcome::Thrown(target.catch()));
@@ -1293,7 +1613,7 @@ fn realm_compile_function<'js>(
             let cache_hash = bytecode_cache_hash(&filename, &function_source);
             let compiled = match compile_wrapper_factory(
                 &target,
-                &function_source,
+                function_source,
                 &filename_c,
                 cache_hash,
                 cached_data.as_deref(),

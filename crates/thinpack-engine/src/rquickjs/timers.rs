@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use rquickjs::{Ctx, Exception, Function};
+use rquickjs::{Ctx, Exception, Function, qjs};
 use rustc_hash::FxHashMap;
 
 use super::convert::engine_helpers;
@@ -239,13 +239,32 @@ fn invoke_timer_in_ctx(
     id: u32,
     repeating: bool,
 ) -> Result<bool, RQuickJsError> {
-    let invoke = bridge
-        .borrow()
-        .invoke_timer(ctx)
-        .map_err(|error| map_engine_error(ctx, error))?;
-    invoke
-        .call::<_, bool>((id, repeating))
-        .map_err(|error| map_engine_error(ctx, error))
+    let func = bridge.borrow().invoke_timer_raw();
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    let mut args = [
+        qjs::JS_NewFloat64(f64::from(id)),
+        if repeating {
+            qjs::JS_TRUE
+        } else {
+            qjs::JS_FALSE
+        },
+    ];
+    // SAFETY: `func` is kept alive by `BridgeHelpers` for the runtime's
+    // lifetime (and `bridge` is no longer borrowed); both entries in `args` are
+    // non-refcounted numeric/boolean primitives.
+    let res = unsafe { qjs::JS_Call(ctx_ptr, func, qjs::JS_UNDEFINED, 2, args.as_mut_ptr()) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(res) } {
+        return Err(map_engine_error(ctx, rquickjs::Error::Exception));
+    }
+    // SAFETY: `ctx_ptr` is live and `res` is an owned non-exception JSValue.
+    let ok = unsafe { qjs::JS_ToBool(ctx_ptr, res) };
+    // SAFETY: `res` is owned by this function and released once here.
+    unsafe { qjs::JS_FreeValue(ctx_ptr, res) };
+    if ok < 0 {
+        return Err(map_engine_error(ctx, rquickjs::Error::Exception));
+    }
+    Ok(ok != 0)
 }
 
 pub(crate) fn fire_timer(

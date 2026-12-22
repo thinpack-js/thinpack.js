@@ -404,7 +404,9 @@
     const copy = {};
     state.seen.set(value, copy);
     for (const key of objectKeys(value)) {
-      defineOwn(copy, key, cloneForSerialize(value[key], state));
+      const cloned = cloneForSerialize(value[key], state);
+      if (key === "__proto__") defineOwn(copy, key, cloned);
+      else copy[key] = cloned;
     }
     return copy;
   };
@@ -577,7 +579,9 @@
     const copy = {};
     state.memo.set(value, copy);
     for (const key of objectKeys(value)) {
-      defineOwn(copy, key, resolveDeserialized(value[key], state));
+      const resolved = resolveDeserialized(value[key], state);
+      if (key === "__proto__") defineOwn(copy, key, resolved);
+      else copy[key] = resolved;
     }
     return copy;
   };
@@ -648,12 +652,14 @@
           "could not deserialize value: invalid structured clone payload",
         );
       }
-      validateDecoded(
-        decoded,
-        new SetCtor(),
-        pinId,
-        parsed.forStorage,
-      );
+      if (pinId !== 0) {
+        validateDecoded(
+          decoded,
+          new SetCtor(),
+          pinId,
+          parsed.forStorage,
+        );
+      }
       if (decoded.placeholders.length === 0) {
         return decoded.root;
       }

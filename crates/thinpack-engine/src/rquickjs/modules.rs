@@ -16,6 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use url::Url;
 
 use super::convert::{engine_helpers, error_property_arguments};
+use super::core::WeakPromiseHookController;
 use super::error::{RQuickJsError, exception_details, map_engine_error, owns_string_property};
 use crate::error::JsError;
 use crate::loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource};
@@ -67,6 +68,8 @@ pub(crate) struct ModuleStore {
     pending_promises: FxHashMap<usize, PendingModulePromise>,
     /// Fast-path flag mirrored in the promise hook to skip lookups when empty.
     has_pending_promises: Rc<Cell<bool>>,
+    /// Weak handle to sync raw `JS_SetPromiseHook` attachment on empty transitions.
+    promise_hook: Option<WeakPromiseHookController>,
     /// Graphs currently being linked/evaluated synchronously by this backend.
     eval_graphs: Vec<Rc<FxHashSet<String>>>,
     /// Source text facades created for Node's `require(esm)` default interop,
@@ -136,6 +139,16 @@ impl ModuleStore {
         Rc::clone(&self.has_pending_promises)
     }
 
+    pub(crate) fn set_promise_hook(&mut self, hook: WeakPromiseHookController) {
+        self.promise_hook = Some(hook);
+    }
+
+    fn sync_promise_hook(&self) {
+        if let Some(hook) = &self.promise_hook {
+            hook.sync();
+        }
+    }
+
     fn set_graph_evaluated(&mut self, graph: &FxHashSet<String>) {
         for specifier in graph {
             self.set_status(specifier, ModuleStatus::Evaluated);
@@ -156,22 +169,33 @@ impl ModuleStore {
         root: String,
         graph: Rc<FxHashSet<String>>,
     ) {
+        let was_empty = self.pending_promises.is_empty();
         self.pending_promises
             .insert(pointer, PendingModulePromise { root, graph });
-        self.has_pending_promises.set(true);
+        if was_empty {
+            self.has_pending_promises.set(true);
+            self.sync_promise_hook();
+        }
     }
 
     fn remove_pending_promises_for(&mut self, root: &str) {
+        if self.pending_promises.is_empty() {
+            return;
+        }
         self.pending_promises
             .retain(|_, pending| pending.root != root);
-        self.has_pending_promises
-            .set(!self.pending_promises.is_empty());
+        if self.pending_promises.is_empty() {
+            self.has_pending_promises.set(false);
+            self.sync_promise_hook();
+        }
     }
 
     pub(crate) fn promise_fulfilled(&mut self, pointer: usize) {
         if let Some(pending) = self.pending_promises.remove(&pointer) {
-            self.has_pending_promises
-                .set(!self.pending_promises.is_empty());
+            if self.pending_promises.is_empty() {
+                self.has_pending_promises.set(false);
+                self.sync_promise_hook();
+            }
             self.set_graph_evaluated(&pending.graph);
         }
     }

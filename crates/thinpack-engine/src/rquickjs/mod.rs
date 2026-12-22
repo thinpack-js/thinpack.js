@@ -203,17 +203,17 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use rquickjs::{Ctx, Function, Object, Persistent, Runtime, Value, qjs};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::JsError;
-use crate::extension::{DirectOpOutput, OpHandler};
+use crate::extension::OpHandler;
 use crate::host::HostCallbacks;
 use crate::loader::ModuleLoader;
 use crate::module::ModuleStatus;
 use crate::runtime::OpOutcome;
 use crate::source::ExtensionFileSource;
-use crate::state::CoreState;
+use crate::state::{CoreState, SettledOp, SettledValue};
 use crate::value::{OpValue, PromiseId};
 
 #[cfg(test)]
@@ -263,8 +263,8 @@ use self::modules::{
     precompile_module_in_ctx,
 };
 use self::ops::{
-    commit_op_functions, install_promise_bridge, invoke_direct_host_in_ctx, prepare_op_functions,
-    register_trampoline_class, reject_promise_in_ctx, resolve_direct_host_output_in_ctx,
+    PendingJsPromise, commit_op_functions, install_promise_bridge, invoke_direct_host_in_ctx,
+    prepare_op_functions, reject_promise_in_ctx, resolve_direct_host_output_in_ctx,
     resolve_direct_promise_in_ctx, resolve_promise_in_ctx,
 };
 use self::timers::{TimerStore, fire_timer, install_timer_bridge};
@@ -285,79 +285,85 @@ fn bootstrap_source() -> &'static str {
 
 #[derive(Default)]
 pub(crate) struct BridgeHelpers {
-    create_promise: Option<Persistent<Function<'static>>>,
-    resolve_promise: Option<Persistent<Function<'static>>>,
-    reject_promise: Option<Persistent<Function<'static>>>,
-    invoke_timer: Option<Persistent<Function<'static>>>,
+    rt: Option<*mut qjs::JSRuntime>,
+    promise_id_atom: Option<qjs::JSAtom>,
+    invoke_timer: Option<qjs::JSValue>,
     make_error: Option<Persistent<Function<'static>>>,
     big_int_from_string: Option<Persistent<Function<'static>>>,
     notify_unhandled_rejection: Option<Persistent<Function<'static>>>,
     notify_handled_rejection: Option<Persistent<Function<'static>>>,
-    pub(crate) pending_js_promises: RefCell<FxHashSet<PromiseId>>,
+    pub(crate) pending_js_promises: RefCell<FxHashMap<PromiseId, PendingJsPromise>>,
+}
+
+impl Drop for BridgeHelpers {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl BridgeHelpers {
     fn load<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
+        let ctx_ptr = ctx.as_raw().as_ptr();
+        // SAFETY: `ctx_ptr` is live and belongs to a single `JSRuntime`.
+        let rt = unsafe { qjs::JS_GetRuntime(ctx_ptr) };
+        let mut loaded = Self::default();
+        loaded.rt = Some(rt);
         let helpers: Object<'js> = engine_helpers(ctx)?;
+        let promise_id_symbol: Value<'js> = helpers.get("promiseIdSymbol")?;
+        helpers.remove("promiseIdSymbol")?;
+        // SAFETY: `ctx_ptr` is live and `promise_id_symbol` is a live symbol value;
+        // `JS_ValueToAtom` duplicates its reference and returns an owned `JSAtom`.
+        let atom = unsafe { qjs::JS_ValueToAtom(ctx_ptr, promise_id_symbol.as_raw()) };
+        if atom == qjs::JS_ATOM_NULL {
+            return Err(rquickjs::Error::Exception);
+        }
+        loaded.promise_id_atom = Some(atom);
+        let invoke_timer: Function<'js> = helpers.get("invokeTimer")?;
+        loaded.invoke_timer = Some(value_into_raw(ctx, invoke_timer.into_value()));
         let save_fn = |name: &str| -> rquickjs::Result<Persistent<Function<'static>>> {
             let func: Function<'js> = helpers.get(name)?;
             Ok(Persistent::save(ctx, func))
         };
-        Ok(Self {
-            create_promise: Some(save_fn("createPromise")?),
-            resolve_promise: Some(save_fn("resolvePromise")?),
-            reject_promise: Some(save_fn("rejectPromise")?),
-            invoke_timer: Some(save_fn("invokeTimer")?),
-            make_error: Some(save_fn("makeError")?),
-            big_int_from_string: Some(save_fn("bigIntFromString")?),
-            notify_unhandled_rejection: Some(save_fn("notifyUnhandledRejection")?),
-            notify_handled_rejection: Some(save_fn("notifyHandledRejection")?),
-            pending_js_promises: RefCell::default(),
-        })
+        loaded.make_error = Some(save_fn("makeError")?);
+        loaded.big_int_from_string = Some(save_fn("bigIntFromString")?);
+        loaded.notify_unhandled_rejection = Some(save_fn("notifyUnhandledRejection")?);
+        loaded.notify_handled_rejection = Some(save_fn("notifyHandledRejection")?);
+        Ok(loaded)
     }
 
     fn clear(&mut self) {
-        self.create_promise = None;
-        self.resolve_promise = None;
-        self.reject_promise = None;
-        self.invoke_timer = None;
+        if let Some(rt) = self.rt.take() {
+            for (_, entry) in self.pending_js_promises.get_mut().drain() {
+                // SAFETY: `rt` is still live when `BridgeHelpers::clear` runs
+                // (called from `RQuickJsRuntime::drop` or on partial load error).
+                unsafe { entry.free_rt(rt) };
+            }
+            if let Some(atom) = self.promise_id_atom.take() {
+                // SAFETY: `rt` is live and `atom` is uniquely owned by `self`.
+                unsafe { qjs::JS_FreeAtomRT(rt, atom) };
+            }
+            if let Some(invoke_timer) = self.invoke_timer.take() {
+                // SAFETY: `rt` is live and `invoke_timer` is uniquely owned by `self`.
+                unsafe { qjs::JS_FreeValueRT(rt, invoke_timer) };
+            }
+        } else {
+            self.pending_js_promises.get_mut().clear();
+            self.promise_id_atom = None;
+            self.invoke_timer = None;
+        }
         self.make_error = None;
         self.big_int_from_string = None;
         self.notify_unhandled_rejection = None;
         self.notify_handled_rejection = None;
-        self.pending_js_promises.borrow_mut().clear();
     }
 
-    pub(crate) fn create_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
-        self.create_promise
-            .as_ref()
-            .expect("createPromise helper is installed")
-            .clone()
-            .restore(ctx)
+    pub(crate) const fn promise_id_atom(&self) -> qjs::JSAtom {
+        self.promise_id_atom
+            .expect("promiseIdSymbol atom is installed")
     }
 
-    pub(crate) fn resolve_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
-        self.resolve_promise
-            .as_ref()
-            .expect("resolvePromise helper is installed")
-            .clone()
-            .restore(ctx)
-    }
-
-    pub(crate) fn reject_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
-        self.reject_promise
-            .as_ref()
-            .expect("rejectPromise helper is installed")
-            .clone()
-            .restore(ctx)
-    }
-
-    pub(crate) fn invoke_timer<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
-        self.invoke_timer
-            .as_ref()
-            .expect("invokeTimer helper is installed")
-            .clone()
-            .restore(ctx)
+    pub(crate) const fn invoke_timer_raw(&self) -> qjs::JSValue {
+        self.invoke_timer.expect("invokeTimer helper is installed")
     }
 
     pub(crate) fn make_error<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
@@ -456,16 +462,17 @@ pub(crate) struct RQuickJsRuntime {
     host: Rc<host::RQuickJsHost>,
     realms: Rc<RefCell<core::RealmTable>>,
     promise_hooks: Rc<RefCell<core::PromiseHooksState>>,
+    promise_hook: core::PromiseHookController,
     wasm: Rc<RefCell<wasm::WasmState>>,
     napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
-    op_trampoline_class_id: qjs::JSClassID,
     #[cfg(test)]
     fail_install_after: Cell<Option<usize>>,
 }
 
 impl Drop for RQuickJsRuntime {
     fn drop(&mut self) {
+        self.promise_hook.detach();
         self.context.with(|ctx| remove_view_getters(&ctx));
         self.bridge.borrow_mut().clear();
         self.pending_rejections.borrow_mut().clear();
@@ -524,19 +531,26 @@ impl RQuickJsRuntime {
         };
         runtime.set_loader(registered.clone(), registered.clone());
         let promise_hooks_active = Rc::new(Cell::new(false));
-        core::install_promise_hook(
-            &runtime,
-            Rc::clone(&modules),
-            Rc::clone(&promise_hooks),
-            Rc::clone(&promise_hooks_active),
-        );
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
+        let promise_hook = context.with(|ctx| {
+            // SAFETY: `ctx` is live and belongs to a single `JSRuntime`.
+            let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+            core::PromiseHookController::new(
+                rt_ptr,
+                Rc::clone(&modules),
+                Rc::clone(&promise_hooks),
+                Rc::clone(&promise_hooks_active),
+            )
+        });
+        modules
+            .borrow_mut()
+            .set_promise_hook(promise_hook.downgrade());
         let dynamic_import_state = Box::new(registered.clone());
         let dynamic_import_opaque = (&raw const *dynamic_import_state)
             .cast_mut()
             .cast::<std::ffi::c_void>();
-        let (loaded_bridge, op_trampoline_class_id) = context.with(|ctx| {
-            let install = || -> rquickjs::Result<(BridgeHelpers, qjs::JSClassID)> {
+        let loaded_bridge = context.with(|ctx| {
+            let install = || -> rquickjs::Result<BridgeHelpers> {
                 // SAFETY: `ctx` is live and `dynamic_import_opaque` points to a
                 // heap allocation owned by `RQuickJsRuntime` for the runtime's
                 // entire lifetime.
@@ -550,7 +564,6 @@ impl RQuickJsRuntime {
                 }
                 sab::install_shared_array_buffer_hooks(&ctx);
                 install_view_getters(&ctx)?;
-                let op_trampoline_class_id = register_trampoline_class(&ctx)?;
                 ctx.eval::<(), _>(bootstrap_source())?;
                 install_promise_bridge(&ctx, &dispatcher)?;
                 install_module_hooks(&ctx, &modules)?;
@@ -563,10 +576,11 @@ impl RQuickJsRuntime {
                     &runtime,
                     &promise_hooks,
                     &promise_hooks_active,
+                    promise_hook.downgrade(),
                     &wasm_state,
                     &napi_state,
                 )?;
-                Ok((BridgeHelpers::load(&ctx)?, op_trampoline_class_id))
+                BridgeHelpers::load(&ctx)
             };
             install().map_err(|error| map_engine_error(&ctx, error))
         })?;
@@ -583,10 +597,10 @@ impl RQuickJsRuntime {
             host: host_handle,
             realms,
             promise_hooks,
+            promise_hook,
             wasm: wasm_state,
             napi: napi_state,
             bridge,
-            op_trampoline_class_id,
             _dynamic_import_state: dynamic_import_state,
             #[cfg(test)]
             fail_install_after: Cell::new(None),
@@ -605,9 +619,8 @@ impl RQuickJsRuntime {
 
     pub(crate) fn install_ops(&self, bindings: &[InstalledOp]) -> Result<(), RQuickJsError> {
         self.context.with(|ctx| {
-            let prepared =
-                prepare_op_functions(&ctx, self.op_trampoline_class_id, bindings, &self.bridge)
-                    .map_err(|error| map_engine_error(&ctx, error))?;
+            let prepared = prepare_op_functions(&ctx, bindings, &self.bridge)
+                .map_err(|error| map_engine_error(&ctx, error))?;
             #[cfg(test)]
             if let Some(index) = self.fail_install_after.get()
                 && index < prepared.len()
@@ -707,44 +720,41 @@ impl RQuickJsRuntime {
             .set_main_module(specifier);
     }
 
-    pub(crate) fn resolve_promise(
+    pub(crate) fn flush_settlements(
         &self,
-        promise: PromiseId,
-        value: OpValue,
+        state: &RefCell<CoreState>,
     ) -> Result<(), RQuickJsError> {
+        if state.borrow().queued_settlements.is_empty() {
+            return Ok(());
+        }
         self.context.with(|ctx| {
-            resolve_promise_in_ctx(&ctx, &self.bridge, promise, value)
-                .map_err(|error| map_engine_error(&ctx, error))
-        })
-    }
-
-    pub(crate) fn resolve_direct_promise(
-        &self,
-        promise: PromiseId,
-        output: Result<DirectOpOutput, JsError>,
-    ) -> Result<(), RQuickJsError> {
-        self.context.with(|ctx| {
-            resolve_direct_promise_in_ctx(&ctx, &self.bridge, promise, output)
-                .map_err(|error| map_engine_error(&ctx, error))
-        })
-    }
-
-    pub(crate) fn resolve_direct_host_output(
-        &self,
-        output: Result<DirectOpOutput, JsError>,
-    ) -> Result<OpValue, JsError> {
-        self.context
-            .with(|ctx| resolve_direct_host_output_in_ctx(&ctx, output))
-    }
-
-    pub(crate) fn reject_promise(
-        &self,
-        promise: PromiseId,
-        error: &JsError,
-    ) -> Result<(), RQuickJsError> {
-        self.context.with(|ctx| {
-            reject_promise_in_ctx(&ctx, &self.bridge, promise, error)
-                .map_err(|error| map_engine_error(&ctx, error))
+            while let Some(SettledOp {
+                promise_id,
+                value,
+                host,
+            }) = state.borrow_mut().queued_settlements.pop_front()
+            {
+                match value {
+                    SettledValue::Value(OpValue::Error(error)) => {
+                        reject_promise_in_ctx(&ctx, &self.bridge, promise_id, &error)
+                            .map_err(|error| map_engine_error(&ctx, error))?;
+                    }
+                    SettledValue::Value(value) => {
+                        resolve_promise_in_ctx(&ctx, &self.bridge, promise_id, value)
+                            .map_err(|error| map_engine_error(&ctx, error))?;
+                    }
+                    SettledValue::Direct(output) => {
+                        if host {
+                            let result = resolve_direct_host_output_in_ctx(&ctx, output);
+                            state.borrow_mut().host_results.insert(promise_id, result);
+                        } else {
+                            resolve_direct_promise_in_ctx(&ctx, &self.bridge, promise_id, output)
+                                .map_err(|error| map_engine_error(&ctx, error))?;
+                        }
+                    }
+                }
+            }
+            Ok(())
         })
     }
 
