@@ -16,6 +16,30 @@
     }
   }
 
+  const protocolEvent = (name) => () => { throw notImplemented(name); };
+  const Network = {
+    requestWillBeSent: protocolEvent("Network.requestWillBeSent"),
+    responseReceived: protocolEvent("Network.responseReceived"),
+    loadingFinished: protocolEvent("Network.loadingFinished"),
+    loadingFailed: protocolEvent("Network.loadingFailed"),
+    dataSent: protocolEvent("Network.dataSent"),
+    dataReceived: protocolEvent("Network.dataReceived"),
+    webSocketCreated: protocolEvent("Network.webSocketCreated"),
+    webSocketClosed: protocolEvent("Network.webSocketClosed"),
+    webSocketHandshakeResponseReceived:
+      protocolEvent("Network.webSocketHandshakeResponseReceived"),
+  };
+  const NetworkResources = {
+    put: protocolEvent("NetworkResources.put"),
+  };
+  const DOMStorage = {
+    domStorageItemAdded: protocolEvent("DOMStorage.domStorageItemAdded"),
+    domStorageItemRemoved: protocolEvent("DOMStorage.domStorageItemRemoved"),
+    domStorageItemUpdated: protocolEvent("DOMStorage.domStorageItemUpdated"),
+    domStorageItemsCleared: protocolEvent("DOMStorage.domStorageItemsCleared"),
+    registerStorage: protocolEvent("DOMStorage.registerStorage"),
+  };
+
   module.exports = {
     Session,
     console,
@@ -23,5 +47,8 @@
     close() {},
     url: () => undefined,
     waitForDebugger() {},
+    Network,
+    NetworkResources,
+    DOMStorage,
   };
 })();

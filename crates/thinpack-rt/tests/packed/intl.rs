@@ -13,6 +13,7 @@ pub(super) struct IntlTest {
 
 const EXPLICIT_NAME: &str = "packed::intl-datetimeformat-explicit";
 const DEFAULT_NAME: &str = "packed::intl-datetimeformat-default-timezone";
+const DISPLAY_NAMES_NAME: &str = "packed::intl-displaynames-collator";
 
 const TESTS: &[IntlTest] = &[
     IntlTest {
@@ -22,6 +23,10 @@ const TESTS: &[IntlTest] = &[
     IntlTest {
         name: DEFAULT_NAME,
         directory: "intl-datetimeformat-default-timezone",
+    },
+    IntlTest {
+        name: DISPLAY_NAMES_NAME,
+        directory: "intl-displaynames-collator",
     },
 ];
 
@@ -138,6 +143,68 @@ assert.equal(
 console.log('explicit ok');
 ";
 
+const DISPLAY_NAMES_SOURCE: &str = r"
+const assert = require('node:assert/strict');
+
+// #623: librarium constructs DisplayNames with a required type and fallback none.
+assert.equal(typeof Intl.DisplayNames, 'function');
+const languageNames = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' });
+assert.equal(languageNames.of('en'), 'English');
+assert.equal(languageNames.of('fr'), 'French');
+assert.equal(languageNames.of('fr-CA'), 'Canadian French');
+assert.equal(languageNames.of('xx'), undefined);
+assert.deepEqual(languageNames.resolvedOptions(), {
+  locale: 'en', style: 'long', type: 'language', fallback: 'none', languageDisplay: 'dialect',
+});
+assert.equal(
+  new Intl.DisplayNames(['en'], { type: 'language', languageDisplay: 'standard' }).of('en-US'),
+  'English (United States)',
+);
+assert.equal(
+  new Intl.DisplayNames(['en'], { type: 'language', style: 'short' }).of('en-US'),
+  'US English',
+);
+assert.equal(new Intl.DisplayNames(['en'], { type: 'region' }).of('US'), 'United States');
+assert.equal(new Intl.DisplayNames(['en'], { type: 'region', style: 'short' }).of('GB'), 'UK');
+assert.equal(new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' }).of('XX'), undefined);
+assert.equal(new Intl.DisplayNames(['en'], { type: 'script' }).of('Latn'), 'Latin');
+assert.equal(new Intl.DisplayNames(['en'], { type: 'currency' }).of('usd'), 'US Dollar');
+assert.equal(new Intl.DisplayNames(['en'], { type: 'calendar' }).of('gregory'), 'Gregorian Calendar');
+assert.equal(
+  new Intl.DisplayNames(['en'], { type: 'dateTimeField', style: 'short' }).of('year'),
+  'yr.',
+);
+assert.deepEqual(
+  new Intl.DisplayNames(['en'], { type: 'currency' }).resolvedOptions(),
+  { locale: 'en', style: 'long', type: 'currency', fallback: 'code' },
+);
+assert.throws(() => new Intl.DisplayNames(['en'], {}), TypeError);
+assert.throws(() => new Intl.DisplayNames(['en'], { type: 'bogus' }), RangeError);
+assert.throws(() => Intl.DisplayNames('en', { type: 'language' }), TypeError);
+assert.throws(() => new Intl.DisplayNames(['en'], { type: 'language', fallback: 'bogus' }), RangeError);
+assert.throws(() => languageNames.of('en_US'), RangeError);
+
+// #624: socket detaches Collator.prototype.compare.
+const { compare } = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+assert.equal(compare('a2', 'a10'), -1);
+assert.equal(compare('a', 'b'), -1);
+const collator = new Intl.Collator('en', { numeric: true });
+assert.equal(collator.compare, collator.compare);
+assert.equal(collator.compare('2', '10'), -1);
+assert.equal(collator.compare.name, '');
+assert.equal(collator.compare.length, 2);
+assert.throws(() => Intl.Collator.prototype.compare, TypeError);
+
+// Other standard Intl bound-function getters behave the same when detached.
+const { format: formatDate } = new Intl.DateTimeFormat('en-US', {
+  year: 'numeric', timeZone: 'UTC',
+});
+assert.equal(formatDate(new Date(0)), '1970');
+const { format: formatNumber } = new Intl.NumberFormat('en');
+assert.equal(formatNumber(42), '42');
+console.log('displaynames collator ok');
+";
+
 const DEFAULT_SOURCE: &str = r"
 const assert = require('node:assert/strict');
 const instant = new Date('2026-12-21T12:34:56.000Z');
@@ -172,6 +239,11 @@ pub(super) fn run_test(test: &IntlTest) -> Outcome {
     let result = match test.name {
         EXPLICIT_NAME => run_explicit(test.directory),
         DEFAULT_NAME => run_default(test.directory),
+        DISPLAY_NAMES_NAME => run_source(
+            test.directory,
+            DISPLAY_NAMES_SOURCE,
+            "displaynames collator ok",
+        ),
         _ => Err(format!("unknown intl test: {}", test.name)),
     };
     match result {
@@ -190,14 +262,18 @@ fn build(directory: &str, source: &str) -> Result<(TempDir, std::path::PathBuf),
 }
 
 fn run_explicit(directory: &str) -> Result<(), String> {
-    let (_temp, binary) = build(directory, EXPLICIT_SOURCE)?;
+    run_source(directory, EXPLICIT_SOURCE, "explicit ok")
+}
+
+fn run_source(directory: &str, source: &str, expected: &str) -> Result<(), String> {
+    let (_temp, binary) = build(directory, source)?;
     let mut command = Command::new(&binary);
     command.current_dir(
         binary
             .parent()
             .ok_or("packed executable has no parent directory")?,
     );
-    match run_command(command, None, Some("explicit ok"), None) {
+    match run_command(command, None, Some(expected), None) {
         Outcome::Passed => Ok(()),
         Outcome::Failed(report) => Err(report),
     }

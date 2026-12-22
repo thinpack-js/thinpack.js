@@ -1462,6 +1462,111 @@ assert.equal(globalThis.dependencyEvaluated, undefined);
         error: None,
     },
     PackedTest {
+        name: "packed::import-meta-main",
+        directory: "import-meta-main",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import { depMain, nestedMain } from './dep.mjs';
+
+assert.equal(typeof import.meta.main, 'boolean');
+assert.equal(import.meta.main, true);
+assert.equal(depMain, false);
+assert.equal(nestedMain, false);
+const dynamic = await import('./dynamic.mjs');
+assert.equal(dynamic.main, false);
+console.log('import meta main ok');
+",
+            ),
+            (
+                "/app/dep.mjs",
+                r"
+import { main as nestedMain } from './nested.mjs';
+export const depMain = import.meta.main;
+export { nestedMain };
+",
+            ),
+            ("/app/nested.mjs", "export const main = import.meta.main;\n"),
+            (
+                "/app/dynamic.mjs",
+                "export const main = import.meta.main;\n",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::import-meta-main-cjs",
+        directory: "import-meta-main-cjs",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+
+const required = require('./dep.mjs');
+assert.equal(required.main, false);
+import('./dep.mjs').then((module) => {
+  assert.equal(module.main, false);
+  console.log('import meta cjs entry ok');
+}).catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            ("/app/dep.mjs", "export const main = import.meta.main;\n"),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::import-meta-resolve",
+        directory: "import-meta-resolve",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+
+assert.equal(import.meta.resolve('./dep.mjs'), new URL('./dep.mjs', import.meta.url).href);
+assert.equal(import.meta.resolve('./missing.mjs'), new URL('./missing.mjs', import.meta.url).href);
+assert.equal(import.meta.resolve('/abs.js'), new URL('/abs.js', import.meta.url).href);
+assert.equal(import.meta.resolve('https://example.com/a.js'), 'https://example.com/a.js');
+assert.equal(import.meta.resolve('node:fs'), 'node:fs');
+assert.equal(import.meta.resolve('fs'), 'node:fs');
+assert.equal(import.meta.resolve('pkg'), 'file:///app/node_modules/pkg/index.js');
+assert.equal(import.meta.resolve('pkg/sub'), 'file:///app/node_modules/pkg/sub.js');
+assert.equal(import.meta.resolve('pkg/package.json'), 'file:///app/node_modules/pkg/package.json');
+assert.throws(
+  () => import.meta.resolve('pkg/private'),
+  (error) => error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED',
+);
+assert.throws(
+  () => import.meta.resolve('missing-pkg'),
+  (error) => error.code === 'ERR_MODULE_NOT_FOUND',
+);
+console.log('import meta resolve ok');
+",
+            ),
+            ("/app/dep.mjs", "export {};\n"),
+            (
+                "/app/node_modules/pkg/package.json",
+                r#"{"name":"pkg","exports":{".":"./index.js","./sub":"./sub.js","./package.json":"./package.json"}}"#,
+            ),
+            ("/app/node_modules/pkg/index.js", "export default 1;\n"),
+            ("/app/node_modules/pkg/sub.js", "export default 2;\n"),
+            ("/app/node_modules/pkg/private.js", "export default 3;\n"),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-hook-awaits-io",
         directory: "esm-hook-awaits-io",
         entry: "/app/main.mjs",
@@ -1994,6 +2099,277 @@ assert.throws(
 );
 assert.throws(() => crypto.createSecretKey(42), { code: 'ERR_INVALID_ARG_TYPE' });
 assert.throws(() => key.export({ format: 'pem' }), { code: 'ERR_INVALID_ARG_VALUE' });
+",
+        )],
+        capabilities: &["assert", "crypto"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::crypto-rsa-cipher-and-blake2",
+        directory: "crypto-rsa-cipher-and-blake2",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import {
+  constants,
+  createHash,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  getHashes,
+  hash as oneShotHash,
+  privateDecrypt,
+  privateEncrypt,
+  publicDecrypt,
+  publicEncrypt,
+  sign,
+  verify,
+} from 'node:crypto';
+
+for (const name of [
+  'privateEncrypt', 'publicDecrypt', 'publicEncrypt', 'privateDecrypt',
+]) {
+  assert.equal(typeof {
+    privateEncrypt, publicDecrypt, publicEncrypt, privateDecrypt,
+  }[name], 'function', name);
+}
+assert.equal(constants.RSA_PKCS1_PADDING, 1);
+assert.equal(constants.RSA_NO_PADDING, 3);
+assert.equal(constants.RSA_PKCS1_OAEP_PADDING, 4);
+
+const privatePem = `-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCX3lP00fKrbDyn
+p/aww1zCKVLPyzucWr/0+ij3tcMav2EuuAy0X+7IjycYX9u4aKaa+7V6MzDsL8bJ
+94bF3Je113CZ5PPctDIA9d40xBmUHmLwwMboHCXutYIwnZfOsLFjZPgI5aykzxti
+DOQ0JufiA82r5Jcpt6v0y56SkquQyT2xdYGI8Cnj9VI5NsTGmDH+HllRZ0rp4HjA
+OzP2h25mRTZ/P6kM3hxYYsxvamr/DIv8Q1Iuh9TyQo7oa/c+SCijVajCuvI9p7tt
+kxlb9bHDtwDUEP/iRIuy25pb672Qap54cG5PIF34UZXSdD49S05R96mNTb4NnwVI
+Ob2VCfT7AgMBAAECggEASG2cfcSJJu8qaE0HLlslyGW73GURK2ruZG/QDP9PKtj+
+CLF3QakE8PqwywOgfuzOFFkaPkreuK26cUUPLhsb8XnrdkHGecoolOOtk1240zbA
+uhA+bKFMB/HhwrzOEyGaoAwd7ORYd4tchGEgjqzFZzmoI6QT4a36oPdhS4cOsrBC
+xKj3CY6l82yQoEnwI3J4RaUk1aIdIUi8mqeJuQFIVZggCjHPge0OP4BVAtwFSKOW
+J+Byke/R+Abbm8zut7kSzZZ1RFxOKr/JGli2h5skUh/jcrhbtr37afA1E2Kdj82X
+gLjjqdZPKd//+DjTSiLf2Rel5Pu/+N/tQ9/lopkpIQKBgQDRcPegiHKjE5EUH1cv
+TlFTyA+Rvti29GZkSJtJ+5uC2zHGYkemQzb/vjwbBw5Cf3XAmFDs3Zc+pQ/JytIo
+zfDEkPl+YZJ7S4h1QfuUo1emxjl2RRUGuTK9nfeVxDVE1fDxeM/akPCwwifsxWsZ
+igTzdK/ZCwHkCl3oagTsRaWa2wKBgQC5oPdlgjLXSBWMGuR/sSvxoD2mdK6rpqK5
+/LEAIIhWJPbt+pxR7VJ4FQAsNhLkeXjFA62j+6s1swMxqvtW5Gtv5Lpwp++psrk5
+nPJVD9EVPycC8UXGXJxzDF0DSiFXqe7mkDU3Wf/ie0C690iEiMO1HMDXpmpcn1e3
+shxyT91YYQKBgQDJMwrPzwTBoJRojksFCOmb4L8ENiCecV7Dy/RSOEGGjefdOqC2
+GjAFssyu8jJCs4t9P1XOlnkrFwp5wjvuMxiu3M6xGC7N/xvR+VcjzV7wudCNy4ON
+d/BEtDIaT+kUfan/bx3OTBrM01fjXyup1ys2bcxYZvikB0l7cg3UpHuYrQKBgQC0
+qSN+SJwAh+hophey6xTQodq+cRs6dgAzsOn3LLJj3K/yZxDSb33u3sl/PdVfRZWz
+cOQDD8HOjn3STg01wTOK//owAFGxP/8jQktbW/xqiD8IjxcQejvNgL/ZnsEal4mq
+HbmdOFtg6gHStS5/xrdqQiSw/QbRREdTweYLnwzWoQKBgQCvlj88DTFKMZJkIrrO
+kiOwyY6cp73LJ80YBY3swGW5efUtMtVATV4H08euTK13Tr0v0WD6waBpO6PFLmjz
+F8wHXjpdV/CFbzH81s9Y+E0v0d+mWZSUvQOPHhr59+pqhNSBeNvmnQY8afDZ9BBa
+vPTVNeWw9fheH4XJ8ES6vvxDvA==
+-----END PRIVATE KEY-----`;
+const publicPem = `-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAl95T9NHyq2w8p6f2sMNc
+wilSz8s7nFq/9Poo97XDGr9hLrgMtF/uyI8nGF/buGimmvu1ejMw7C/GyfeGxdyX
+tddwmeTz3LQyAPXeNMQZlB5i8MDG6Bwl7rWCMJ2XzrCxY2T4COWspM8bYgzkNCbn
+4gPNq+SXKber9MuekpKrkMk9sXWBiPAp4/VSOTbExpgx/h5ZUWdK6eB4wDsz9odu
+ZkU2fz+pDN4cWGLMb2pq/wyL/ENSLofU8kKO6Gv3Pkgoo1WowrryPae7bZMZW/Wx
+w7cA1BD/4kSLstuaW+u9kGqeeHBuTyBd+FGV0nQ+PUtOUfepjU2+DZ8FSDm9lQn0
++wIDAQAB
+-----END PUBLIC KEY-----`;
+
+const message = Buffer.from('thinpack rsa compatibility vector');
+const privateKey = createPrivateKey(privatePem);
+const publicKey = createPublicKey(publicPem);
+const encrypted = privateEncrypt(privateKey, message);
+assert.equal(
+  encrypted.toString('base64'),
+  'VQ1pg+lVCfQVytkA7qm/oDUA1AlXWi16DXb9c8TcTX7TpeNF17wojXjFVaLVnavt4ag2UQ8jx139nr2d2vhbb6k61PjNTKZ9Ux8g8wgF3trPCpo+L4gQozitCjfb/+Qsb+PPtU+Ih4lhNTJgFCE5Hups5WMQX/pRhD3NHnSs+/dSO6j6IsHAGO8VYFPvYYxRTnWyOXCSmZc0/60rjqyZzlANSiZYM0bB2HsBmmqBAVpq2mjrPrbYnhN5NsURN7cfu2HdVztYVeDcOkGnaWz28pEEMpiIdgGhNlzGa5m9/que+bWWYGK5kxklxG2ySZI8xlA/f0EtJHoVWhr/4YGa9Q==',
+);
+assert.deepEqual(publicDecrypt(publicKey, encrypted), message);
+assert.deepEqual(publicDecrypt(privateKey, encrypted), message);
+assert.deepEqual(
+  publicDecrypt(publicKey, privateEncrypt(
+    { key: privateKey, padding: constants.RSA_PKCS1_PADDING },
+    message,
+  )),
+  message,
+);
+
+// Ciphertexts produced by Node for the same key.
+const nodePkcs1 = 'LhnY9o6dTnEna+TxN6aRGZt25YrJm1VfOP/f33OcvnPR7sdttOMKnxlJwyZAHymSicm8cLCda5l5hAeMYZ5RPDtZBF/05wM6vLIVPXRrb6ZBGXLFxuqJyDiWGx4BV0V4EjNZTbAr1WVV3KfDPE4djOPN1bZMRqbxvQPAut4G1ldj5lHsxxSriiYvEgoHGwkMPveyrWV+zFc0LeRTBxWQxi84ALVKggK9e7FYHQQX2Pu+A5kILjFgD2ojzvcGi2tKiAfsxL8m6BDbP14IxvO4M/fLfwXPS4g+APN90um+wH6sICI2lJjOQf2+EXr28ru2NuNC4qQjoVzcQqF1PXZ0yg==';
+const nodeOaep = 'XMvBjUvi/CxKVywpRVg3ttzCi2V9dkH59f6rLB5xuuJ2TYZMA3PWkrONteiydDikRkvPJcfgx5WpUWg6I3mtaBtMG2vXB4EgUme/vlHrzud4R2qqQSgI3uBSiE+wqg8U8HLds3GmQ7srNE/yCXNBgLrhtYE++qVuDPsHH47yciDNf9JUnWgMYG95lop58fC43R+mCTWmYNEF6Uvv5vzX39uYKUGnlVYHeL9CYxwcHl0Mt2HqxolJsmFWAGj8LELy+WGc/wI6ocDurVgTcvYmv8lGl298O/utJ8CsO70vuI6ZVpmt8VqNjO6sjKv4FsfstgzZe1UcloYMyvreXQBVEg==';
+assert.deepEqual(
+  privateDecrypt({ key: privateKey, padding: constants.RSA_PKCS1_PADDING }, Buffer.from(nodePkcs1, 'base64')),
+  message,
+);
+assert.deepEqual(privateDecrypt(privateKey, Buffer.from(nodeOaep, 'base64')), message);
+assert.deepEqual(
+  privateDecrypt({
+    key: privateKey,
+    oaepHash: 'sha256',
+    mgf1Hash: 'sha1',
+  }, Buffer.from(
+    'lghP/4NvvZMcdHMDHzx8Cx1UJStL1E7WKqBxVLzCyzhH5gtWRKOZCmjzKVS5DwWmwUpY/v48+N3lj03rC22Lv5bi0J2teUDmWh5x5g6jgwN+vaeFt9pDS2oGBsPsnQ4/nn/o49LuoHYzJKmBhiyQfcaUoact8h3TrZ8I/HNSBPuj2H4udG0r/ii9xhI2hIRaWmCsGJJ+lvOzid5EnQ2zZTBpNlBv9SDD2BNyKK0Vn0JDdyKpHiVGr10+uO12Vh3xbgUhjH1JgqTRJqASbSd8nNEFL1446WFqNedfv+XdR1OrnntQ4F4od7yIoV50ZhSDsgPxXU7htRtsHVpWuCs7uQ==',
+    'base64',
+  )),
+  message,
+);
+assert.deepEqual(
+  privateDecrypt({
+    key: privateKey,
+    oaepHash: 'blake2b512',
+  }, Buffer.from(
+    'ZsqKCTK7X8qDs8Fd1MpEYwG6EsTpbdSRbN56//YuEvsefBjeemwzct3cva+wasfBZMxjkWHxxCeRorYGO290lmxLqF10f6yFwERhktIUNufKrKA6HPKXmT0pAB08G4iLpRLnOWPU3YOk8+xdZ9poXDjYN3bq9hXHDEsU1i+y2aIFlLbVVN/FT8NyiK1nSTl+TzJjcZHVDXLQB3i7ECJKibPX6esxb/hRePZGR7ZGwQtHEbLJBsxP8hPlCsfbbkxenEP5VqLYvyQZJFqsMZP5QJsGVuLuKihxiS/HW5p5vxSBWZMDr1RjjHwOd1VsVBA24hU9TnCDgsD6CAGdVGb8+g==',
+    'base64',
+  )),
+  message,
+);
+
+// Roundtrips in every padding mode.
+assert.deepEqual(
+  privateDecrypt(
+    { key: privateKey, padding: constants.RSA_PKCS1_PADDING },
+    publicEncrypt({ key: publicKey, padding: constants.RSA_PKCS1_PADDING }, message),
+  ),
+  message,
+);
+assert.deepEqual(
+  privateDecrypt(
+    { key: privateKey, oaepHash: 'sha256', mgf1Hash: 'sha512', oaepLabel: 'label' },
+    publicEncrypt(
+      { key: publicKey, oaepHash: 'sha256', mgf1Hash: 'sha512', oaepLabel: 'label' },
+      message,
+    ),
+  ),
+  message,
+);
+const modulusBytes = 256;
+const block = Buffer.concat([
+  Buffer.from([0, 1]),
+  Buffer.alloc(modulusBytes - 3 - message.length, 0xff),
+  Buffer.from([0]),
+  message,
+]);
+const noPadPrivate = privateEncrypt(
+  { key: privateKey, padding: constants.RSA_NO_PADDING },
+  block,
+);
+assert.deepEqual(publicDecrypt(
+  { key: publicKey, padding: constants.RSA_NO_PADDING },
+  noPadPrivate,
+), block);
+const noPadPublic = publicEncrypt(
+  { key: publicKey, padding: constants.RSA_NO_PADDING },
+  block,
+);
+assert.deepEqual(privateDecrypt(
+  { key: privateKey, padding: constants.RSA_NO_PADDING },
+  noPadPublic,
+), block);
+
+assert.deepEqual(
+  privateEncrypt({
+    key: privateKey.export({ type: 'pkcs1', format: 'der' }),
+    format: 'der',
+    type: 'pkcs1',
+  }, message),
+  encrypted,
+);
+assert.deepEqual(
+  publicDecrypt({
+    key: publicKey.export({ type: 'pkcs1', format: 'der' }),
+    format: 'der',
+    type: 'pkcs1',
+  }, encrypted),
+  message,
+);
+
+assert.throws(() => privateEncrypt(publicKey, message), {
+  code: 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE',
+});
+assert.throws(() => privateDecrypt(publicKey, encrypted), {
+  code: 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE',
+});
+assert.throws(
+  () => publicEncrypt({ key: publicKey, padding: 999 }, message),
+  { code: 'ERR_OSSL_RSA_UNKNOWN_PADDING_TYPE' },
+);
+assert.throws(
+  () => privateEncrypt({
+    key: privateKey,
+    padding: constants.RSA_PKCS1_OAEP_PADDING,
+  }, message),
+  { code: 'ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE' },
+);
+assert.throws(
+  () => privateDecrypt({ key: privateKey, oaepHash: 'nope' }, Buffer.alloc(modulusBytes)),
+  { code: 'ERR_OSSL_EVP_INVALID_DIGEST' },
+);
+assert.throws(
+  () => publicEncrypt(publicKey, Buffer.alloc(215)),
+  { code: 'ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE' },
+);
+assert.throws(
+  () => privateDecrypt(privateKey, Buffer.alloc(10)),
+  { code: 'ERR_OSSL_RSA_OAEP_DECODING_ERROR' },
+);
+const tampered = Buffer.from(encrypted);
+tampered[modulusBytes - 1] ^= 1;
+assert.throws(() => publicDecrypt(publicKey, tampered), {
+  code: 'ERR_OSSL_RSA_INVALID_PADDING',
+});
+
+// BLAKE2 hashes and HMACs match Node's OpenSSL vectors.
+const blake2bAbc =
+  'ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d' +
+  '17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923';
+assert.equal(createHash('blake2b512').update('abc').digest('hex'), blake2bAbc);
+assert.equal(createHash('blake2b-512').update('abc').digest('hex'), blake2bAbc);
+assert.equal(createHash('BLAKE2B512').update('abc').digest('hex'), blake2bAbc);
+assert.equal(oneShotHash('blake2b512', 'abc'), blake2bAbc);
+assert.equal(
+  createHash('blake2b512').digest('hex'),
+  '786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419' +
+  'd25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce',
+);
+assert.equal(
+  createHash('blake2s256').update('abc').digest('hex'),
+  '508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982',
+);
+assert.equal(
+  createHash('blake2s-256').update('abc').digest('hex'),
+  '508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982',
+);
+assert.equal(
+  createHmac('blake2b512', 'key').update('abc').digest('hex'),
+  '05cc4815438d5cfe68fff446b8df57828cc96189de4b4e928e3f06d815d64e5b' +
+  'c15124a02ffd39859b3e2476da03bc0235ca86df623af2a5631779809e9fd04a',
+);
+assert.equal(
+  createHmac('blake2s256', 'key').update('abc').digest('hex'),
+  '0018bfddc0c878b3e270c6e59b35af01e164a42d89499c9447a90b58a4d60eb3',
+);
+assert.equal(
+  createHash('blake2b512', { outputLength: 64 }).update('abc').digest('hex'),
+  blake2bAbc,
+);
+assert.throws(
+  () => createHash('blake2b512', { outputLength: 32 }).update('abc').digest(),
+  { code: 'ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH' },
+);
+for (const name of ['blake2b512', 'blake2b-512', 'blake2s256', 'blake2s-256']) {
+  assert.ok(getHashes().includes(name), name);
+}
+
+// Minisign-style ED signature verification hashes the message with BLAKE2b-512.
+const ed = generateKeyPairSync('ed25519');
+const digest = createHash('blake2b512').update('checksums').digest();
+const signature = sign(null, digest, ed.privateKey);
+assert.equal(verify(null, digest, ed.publicKey, signature), true);
+assert.equal(verify(null, Buffer.from('other'), ed.publicKey, signature), false);
+
+console.log('crypto rsa cipher and blake2 ok');
 ",
         )],
         capabilities: &["assert", "crypto"],
@@ -5507,6 +5883,157 @@ assert.ok(singleByte.every((byte) => byte === 0x5a));
         error: None,
     },
     PackedTest {
+        name: "packed::textdecoder-legacy-encodings",
+        directory: "textdecoder-legacy-encodings",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+
+const aliases = [
+  ['shift_jis', 'shift_jis'],
+  ['SHIFT-JIS', 'shift_jis'],
+  ['ms932', 'shift_jis'],
+  ['windows-31j', 'shift_jis'],
+  ['sjis', 'shift_jis'],
+  ['euc-jp', 'euc-jp'],
+  ['euc-kr', 'euc-kr'],
+  ['windows-949', 'euc-kr'],
+  ['gbk', 'gbk'],
+  ['gb2312', 'gbk'],
+  ['gb18030', 'gb18030'],
+  ['big5', 'big5'],
+  ['big5-hkscs', 'big5'],
+  ['iso-2022-jp', 'iso-2022-jp'],
+  ['csiso2022jp', 'iso-2022-jp'],
+  ['ibm866', 'ibm866'],
+  ['cp866', 'ibm866'],
+  ['koi8-r', 'koi8-r'],
+  ['koi8-u', 'koi8-u'],
+  ['macintosh', 'macintosh'],
+  ['x-mac-roman', 'macintosh'],
+  ['x-mac-cyrillic', 'x-mac-cyrillic'],
+  ['windows-874', 'windows-874'],
+  ['tis-620', 'windows-874'],
+  ['windows-1250', 'windows-1250'],
+  ['windows-1251', 'windows-1251'],
+  ['windows-1252', 'windows-1252'],
+  ['latin1', 'windows-1252'],
+  ['ascii', 'windows-1252'],
+  ['iso-8859-1', 'windows-1252'],
+  ['iso-8859-2', 'iso-8859-2'],
+  ['iso-8859-6', 'iso-8859-6'],
+  ['iso-8859-8-i', 'iso-8859-8-i'],
+  ['logical', 'iso-8859-8-i'],
+  ['x-user-defined', 'x-user-defined'],
+  ['utf-16be', 'utf-16be'],
+  ['unicodefffe', 'utf-16be'],
+  ['utf-16', 'utf-16le'],
+  ['ucs-2', 'utf-16le'],
+  ['unicode', 'utf-16le'],
+  ['  UTF-8\n', 'utf-8'],
+];
+for (const [label, encoding] of aliases) {
+  assert.equal(new TextDecoder(label).encoding, encoding, label);
+}
+for (const label of ['replacement', 'iso-2022-cn', 'hz-gb-2312', 'utf-32', 'windo\u212as-1252']) {
+  assert.throws(() => new TextDecoder(label), {
+    name: 'RangeError',
+    code: 'ERR_ENCODING_NOT_SUPPORTED',
+  });
+}
+
+const decode = (encoding, bytes, options) =>
+  new TextDecoder(encoding, options).decode(Uint8Array.from(bytes));
+const assertInvalidData = (callback) => assert.throws(
+  callback,
+  (error) =>
+    error instanceof TypeError &&
+    error.code === 'ERR_ENCODING_INVALID_ENCODED_DATA',
+);
+
+assert.equal(
+  decode('shift_jis', [0x82, 0xb1, 0x82, 0xf1, 0x82, 0xc9, 0x82, 0xbf, 0x82, 0xcd]),
+  'こんにちは',
+);
+assert.equal(decode('euc-jp', [0xc6, 0xfc, 0xcb, 0xdc, 0xb8, 0xec]), '日本語');
+assert.equal(decode('euc-jp', [0x8f, 0xa2, 0xaf]), '˘');
+assert.equal(decode('big5', [0xa4, 0xa4, 0xa4, 0xe5, 0xb4, 0xfa, 0xb8, 0xd5]), '中文測試');
+assert.equal(decode('big5', [0x87, 0x40]), '\uf266');
+assert.equal(decode('euc-kr', [0xc7, 0xd1, 0xb1, 0xdb]), '한글');
+assert.equal(decode('euc-kr', [0x81, 0x41]), '\u0081A');
+assert.equal(decode('gbk', [0xd6, 0xd0, 0xce, 0xc4]), '中文');
+assert.equal(
+  decode('gb18030', [0xd6, 0xd0, 0xce, 0xc4, 0x94, 0x39, 0xfc, 0x36]),
+  '中文😀',
+);
+assert.equal(decode('gb18030', [0x90, 0x30, 0x81, 0x30]), String.fromCodePoint(0x10000));
+assert.equal(decode('gb18030', [0x84, 0x31, 0x95, 0x33]), '\ufeff');
+assert.equal(
+  decode('iso-2022-jp', [0x1b, 0x24, 0x42, 0x24, 0x22, 0x24, 0x24, 0x24, 0x26, 0x1b, 0x28, 0x42]),
+  'あいう',
+);
+assert.equal(decode('windows-874', [0xc0, 0xd2, 0xc9, 0xd2, 0xe4, 0xb7, 0xc2]), 'ภาษาไทย');
+assert.equal(decode('windows-1255', [0xf9, 0xec, 0xe5, 0xed]), 'שלום');
+assert.equal(decode('iso-8859-7', [0xc5, 0xeb, 0xeb, 0xe7, 0xed, 0xe9, 0xea, 0xdc]), 'Ελληνικά');
+assert.equal(decode('koi8-r', [0xf0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4]), 'Привет');
+assert.equal(decode('x-mac-cyrillic', [0x8f, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]), 'Привет');
+assert.equal(decode('macintosh', [0x63, 0x61, 0x66, 0x8e]), 'café');
+assert.equal(decode('ibm866', [0x8f, 0xe0, 0xa8, 0xa2, 0xa5, 0xe2]), 'Привет');
+assert.equal(decode('x-user-defined', [0x41, 0x80, 0xff]), 'A\uf780\uf7ff');
+assert.equal(decode('utf-16be', [0xfe, 0xff, 0x00, 0x41]), 'A');
+assert.equal(
+  decode('utf-16be', [0xfe, 0xff, 0x00, 0x41], { ignoreBOM: true }),
+  '\ufeffA',
+);
+assert.equal(decode('unicodefffe', [0x00, 0x41, 0x00, 0x42]), 'AB');
+
+assert.equal(decode('shift_jis', [0x82, 0x40]), '\ufffd');
+assert.equal(decode('shift_jis', [0x81, 0x7f]), '\ufffd\u001a');
+assert.equal(decode('iso-2022-jp', [0x1b, 0x24, 0x4a]), '\ufffd$J');
+assert.equal(decode('gb18030', [0x81, 0x30, 0x41]), '\ufffd0A');
+
+assertInvalidData(() => decode('shift_jis', [0x82, 0x40], { fatal: true }));
+assertInvalidData(() => decode('euc-jp', [0x8e, 0x41], { fatal: true }));
+assertInvalidData(() => decode('euc-kr', [0xff], { fatal: true }));
+assertInvalidData(() => decode('big5', [0x81, 0x7f], { fatal: true }));
+assertInvalidData(() => decode('gbk', [0xff], { fatal: true }));
+assertInvalidData(() => decode('gb18030', [0x81, 0x30, 0x81], { fatal: true }));
+assertInvalidData(() => decode('iso-2022-jp', [0x80], { fatal: true }));
+assertInvalidData(() => decode('iso-8859-6', [0xa1], { fatal: true }));
+assert.equal(decode('x-user-defined', [0xff], { fatal: true }), '\uf7ff');
+
+const sjis = new TextDecoder('shift_jis');
+assert.equal(sjis.decode(Uint8Array.of(0x82), { stream: true }), '');
+assert.equal(sjis.decode(Uint8Array.of(0xb1)), 'こ');
+const sjisFatal = new TextDecoder('shift_jis', { fatal: true });
+assert.equal(sjisFatal.decode(Uint8Array.of(0x82), { stream: true }), '');
+assertInvalidData(() => sjisFatal.decode());
+
+const iso = new TextDecoder('iso-2022-jp');
+assert.deepEqual([
+  iso.decode(Uint8Array.of(0x1b, 0x24), { stream: true }),
+  iso.decode(Uint8Array.of(0x42, 0x24), { stream: true }),
+  iso.decode(Uint8Array.of(0x22, 0x1b, 0x28), { stream: true }),
+  iso.decode(Uint8Array.of(0x42)),
+], ['', '', 'あ', '']);
+
+const gb = new TextDecoder('gb18030');
+assert.deepEqual([
+  gb.decode(Uint8Array.of(0x94), { stream: true }),
+  gb.decode(Uint8Array.of(0x39), { stream: true }),
+  gb.decode(Uint8Array.of(0xfc), { stream: true }),
+  gb.decode(Uint8Array.of(0x36)),
+], ['', '', '', '😀']);
+
+console.log('legacy textdecoder ok');
+",
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::http2-exports",
         directory: "http2-exports",
         entry: "/app/main.js",
@@ -8841,6 +9368,250 @@ console.log('sea default ok');
 ",
         )],
         capabilities: &["assert", "sea"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http-node26-exports",
+        directory: "http-node26-exports",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r#"
+import assert from 'node:assert/strict';
+import http, {
+  CloseEvent,
+  MessageEvent,
+  setGlobalProxyFromEnv,
+  setMaxIdleHTTPParsers,
+  validateHeaderName,
+  validateHeaderValue,
+  isValidHeaderName,
+  isValidHeaderValue,
+  WebSocket,
+  websocketMask,
+  websocketUnmask,
+} from 'node:http';
+
+for (const name of [
+  'validateHeaderName',
+  'validateHeaderValue',
+  'isValidHeaderName',
+  'isValidHeaderValue',
+  'setMaxIdleHTTPParsers',
+  'setGlobalProxyFromEnv',
+  'websocketMask',
+  'websocketUnmask',
+]) {
+  assert.equal(typeof http[name], 'function', name);
+}
+assert.equal(validateHeaderName, http.validateHeaderName);
+assert.equal(validateHeaderValue, http.validateHeaderValue);
+assert.equal(isValidHeaderName, http.isValidHeaderName);
+assert.equal(isValidHeaderValue, http.isValidHeaderValue);
+assert.equal(setMaxIdleHTTPParsers, http.setMaxIdleHTTPParsers);
+assert.equal(setGlobalProxyFromEnv, http.setGlobalProxyFromEnv);
+assert.equal(websocketMask, http.websocketMask);
+assert.equal(websocketUnmask, http.websocketUnmask);
+
+validateHeaderName('X-Test');
+assert.equal(isValidHeaderName('x-test'), true);
+assert.equal(isValidHeaderName('bad name'), false);
+assert.equal(isValidHeaderName(''), false);
+assert.equal(isValidHeaderName(12), false);
+assert.throws(() => validateHeaderName('bad name'), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_HTTP_TOKEN',
+  message: 'Header name must be a valid HTTP token ["bad name"]',
+});
+assert.throws(() => validateHeaderName('bad name', 'Custom'), {
+  code: 'ERR_INVALID_HTTP_TOKEN',
+  message: 'Custom must be a valid HTTP token ["bad name"]',
+});
+
+validateHeaderValue('X-Test', 'value');
+assert.equal(isValidHeaderValue('value'), true);
+assert.equal(isValidHeaderValue('bad\nvalue'), false);
+assert.equal(isValidHeaderValue('bad\x00value'), false);
+assert.equal(isValidHeaderValue('bad\x01value', { httpValidation: 'relaxed' }), true);
+assert.equal(isValidHeaderValue(undefined), false);
+assert.equal(isValidHeaderValue(null), true);
+assert.throws(() => validateHeaderValue('X-Test', undefined), {
+  name: 'TypeError',
+  code: 'ERR_HTTP_INVALID_HEADER_VALUE',
+  message: 'Invalid value "undefined" for header "X-Test"',
+});
+assert.throws(() => validateHeaderValue('X-Test', 'bad\nvalue'), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_CHAR',
+  message: 'Invalid character in header content ["X-Test"]',
+});
+assert.throws(() => isValidHeaderValue('a', { httpValidation: 'bad' }), {
+  code: 'ERR_INVALID_ARG_VALUE',
+});
+
+setMaxIdleHTTPParsers(1);
+assert.throws(() => setMaxIdleHTTPParsers(0), { code: 'ERR_OUT_OF_RANGE' });
+assert.throws(() => setMaxIdleHTTPParsers('1'), { code: 'ERR_INVALID_ARG_TYPE' });
+
+const key = Buffer.from([1, 2, 3, 4]);
+const source = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
+const masked = Buffer.alloc(4);
+assert.equal(websocketMask(source, key, masked, 0, 4), undefined);
+assert.deepEqual([...masked], [0xdf, 0xaf, 0xbd, 0xeb]);
+assert.equal(websocketUnmask(masked, key), undefined);
+assert.deepEqual([...masked], [...source]);
+assert.equal(websocketMask(source, key, masked, 2, 2), undefined);
+assert.deepEqual([...masked], [0xde, 0xad, 0xdf, 0xaf]);
+assert.throws(() => websocketMask(source, Buffer.alloc(3), masked, 0, 4), {
+  code: 'ERR_INVALID_ARG_VALUE',
+});
+assert.throws(() => websocketUnmask(masked, 1), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => websocketMask(source, key, masked, 0, 5), {
+  code: 'ERR_OUT_OF_RANGE',
+});
+
+assert.equal(Object.hasOwn(http, 'WebSocket'), true);
+assert.equal(Object.hasOwn(http, 'CloseEvent'), true);
+assert.equal(Object.hasOwn(http, 'MessageEvent'), true);
+assert.equal(CloseEvent, http.CloseEvent);
+assert.equal(MessageEvent, http.MessageEvent);
+assert.equal(WebSocket, http.WebSocket);
+assert.equal(typeof CloseEvent, 'function');
+assert.equal(typeof MessageEvent, 'function');
+assert.equal(typeof WebSocket, 'function');
+assert.equal(WebSocket, globalThis.WebSocket);
+assert.equal(CloseEvent, globalThis.CloseEvent);
+assert.equal(MessageEvent, globalThis.MessageEvent);
+
+assert.equal(typeof setGlobalProxyFromEnv({}), 'function');
+const originalAgent = http.globalAgent;
+const restore = setGlobalProxyFromEnv({ http_proxy: 'http://127.0.0.1:8080' });
+assert.equal(typeof restore, 'function');
+assert.notEqual(http.globalAgent, originalAgent);
+assert.equal(http.globalAgent.options.proxyEnv.http_proxy, 'http://127.0.0.1:8080');
+restore();
+assert.equal(http.globalAgent, originalAgent);
+assert.throws(() => setGlobalProxyFromEnv(null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => setGlobalProxyFromEnv({ http_proxy: 'not a url' }), {
+  code: 'ERR_PROXY_INVALID_CONFIG',
+});
+assert.throws(() => setGlobalProxyFromEnv({ http_proxy: 'http://x\r\nInjected: 1' }), {
+  code: 'ERR_PROXY_INVALID_CONFIG',
+});
+console.log('http node26 exports ok');
+"#,
+        )],
+        capabilities: &["assert", "http"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::net-ready-state",
+        directory: "net-ready-state",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const net = require('node:net');
+
+(async () => {
+  const server = net.createServer({ allowHalfOpen: true }, (peer) => {
+    assert.equal(peer.readyState, 'open');
+    peer.on('data', () => {});
+    peer.on('end', () => {
+      assert.equal(peer.readyState, 'writeOnly');
+      peer.end('bye\n');
+      assert.equal(peer.readyState, 'closed');
+    });
+    peer.on('finish', () => assert.equal(peer.readyState, 'closed'));
+    peer.on('close', () => assert.equal(peer.readyState, 'closed'));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const client = net.connect({
+    port: server.address().port,
+    host: '127.0.0.1',
+    allowHalfOpen: true,
+  });
+  assert.equal(client.readyState, 'opening');
+  await new Promise((resolve, reject) => {
+    client.once('connect', resolve);
+    client.once('error', reject);
+  });
+  assert.equal(client.readyState, 'open');
+  const chunks = [];
+  client.on('data', (chunk) => chunks.push(chunk));
+  let finished = false;
+  client.on('finish', () => {
+    finished = true;
+    assert.equal(client.readyState, 'readOnly');
+  });
+  client.end('ping\n');
+  assert.equal(client.readyState, 'readOnly');
+  await new Promise((resolve) => client.once('end', resolve));
+  assert.equal(finished, true);
+  assert.equal(Buffer.concat(chunks).toString(), 'bye\n');
+  assert.equal(client.readyState, 'closed');
+  client.destroy();
+  assert.equal(client.readyState, 'closed');
+  await new Promise((resolve) => server.close(resolve));
+  console.log('net ready state ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "net"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::inspector-promises",
+        directory: "inspector-promises",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import inspectorPromises, {
+  DOMStorage,
+  Network,
+  NetworkResources,
+  Session,
+  close,
+  console as inspectorConsole,
+  open,
+  url,
+  waitForDebugger,
+} from 'node:inspector/promises';
+import { Session as InspectorSession } from 'node:inspector';
+
+assert.equal(typeof inspectorPromises.Session, 'function');
+assert.equal(typeof Session, 'function');
+assert.equal(typeof InspectorSession, 'function');
+assert.equal(typeof inspectorConsole.log, 'function');
+assert.equal(typeof open, 'function');
+assert.equal(typeof close, 'function');
+assert.equal(typeof url, 'function');
+assert.equal(typeof waitForDebugger, 'function');
+assert.equal(typeof Network.requestWillBeSent, 'function');
+assert.equal(typeof NetworkResources.put, 'function');
+assert.equal(typeof DOMStorage.registerStorage, 'function');
+assert.equal(globalThis.__thinpack_builtin_modules.includes('node:inspector/promises'), true);
+
+const session = new Session();
+assert.throws(() => session.connect(), { code: 'ERR_NOT_IMPLEMENTED' });
+const pending = session.post('Runtime.evaluate');
+assert.ok(pending instanceof Promise);
+await assert.rejects(pending, { code: 'ERR_NOT_IMPLEMENTED' });
+assert.throws(() => open(), { code: 'ERR_NOT_IMPLEMENTED' });
+assert.throws(() => Network.requestWillBeSent({}), { code: 'ERR_NOT_IMPLEMENTED' });
+console.log('inspector promises ok');
+",
+        )],
+        capabilities: &["assert", "inspector"],
         error: None,
     },
 ];

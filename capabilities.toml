@@ -74,7 +74,7 @@ ambient = true
 
 [modules.inspector]
 js_only = true
-builtins = ["inspector"]
+builtins = ["inspector", "inspector/promises"]
 deps = []
 
 [modules.module]

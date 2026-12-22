@@ -24,6 +24,10 @@ pub(crate) fn init() -> Extension {
             "node:thinpack/internal/intl_cldr",
             thinpack_js::js!("bootstrap/intl_cldr.js"),
         ),
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/intl_display_names",
+            thinpack_js::js!("bootstrap/intl_display_names.js"),
+        ),
     ];
 
     let mut extension = Extension {

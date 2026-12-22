@@ -453,6 +453,28 @@ fn parse_certificate(der: &[u8]) -> Result<PublicKey, JsErrorBox> {
     parse_public_spki(&spki)
 }
 
+/// RSA encryption/decryption ops only need the key material and whether the key carries PSS
+/// restrictions, which OpenSSL refuses for these operations.
+pub(super) fn rsa_private_key(der: &[u8]) -> Result<(::rsa::PrivateKey, bool), JsErrorBox> {
+    match parse_private_pkcs8(der)? {
+        PrivateKey::Rsa(key) => Ok((key.key, key.pss.is_some())),
+        _ => Err(JsErrorBox::coded(
+            "ERR_CRYPTO_OPERATION_FAILED",
+            "RSA operation requires an RSA key",
+        )),
+    }
+}
+
+pub(super) fn rsa_public_key(der: &[u8]) -> Result<(::rsa::PublicKey, bool), JsErrorBox> {
+    match parse_public_spki(der)? {
+        PublicKey::Rsa(key) => Ok((key.key, key.pss.is_some())),
+        _ => Err(JsErrorBox::coded(
+            "ERR_CRYPTO_OPERATION_FAILED",
+            "RSA operation requires an RSA key",
+        )),
+    }
+}
+
 #[op2]
 #[serde]
 pub(super) fn op_crypto_import_key(

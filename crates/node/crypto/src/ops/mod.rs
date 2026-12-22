@@ -1,7 +1,9 @@
+mod blake2;
 mod cipher;
 mod hash;
 mod kdf;
 mod keys;
+mod rsa_cipher;
 mod sign;
 mod x509;
 
@@ -22,6 +24,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     sign::op_crypto_verify_async(),
     sign::op_crypto_sign(),
     sign::op_crypto_sign_async(),
+    rsa_cipher::op_crypto_rsa_cipher(),
     cipher::op_crypto_cipher(),
     cipher::op_crypto_cipher_async(),
     cipher::op_crypto_cipher_create(),
