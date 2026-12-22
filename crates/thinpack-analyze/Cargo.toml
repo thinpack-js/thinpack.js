@@ -15,13 +15,13 @@ serde_json = { workspace = true }
 thinpack-caps = { workspace = true }
 thinpack-resolve = { workspace = true }
 thinpack-ts-strip = { workspace = true }
-oxc_allocator = "0.162"
-oxc_ast = "0.162"
-oxc_ast_visit = "0.162"
-oxc_parser = "0.162"
-oxc_semantic = "0.162"
-oxc_span = "0.162"
-oxc_str = "0.162"
+oxc_allocator = "0.163"
+oxc_ast = "0.163"
+oxc_ast_visit = "0.163"
+oxc_parser = "0.163"
+oxc_semantic = "0.163"
+oxc_span = "0.163"
+oxc_str = "0.163"
 
 [dev-dependencies]
 object = { workspace = true, features = ["elf", "macho", "coff", "write_std"] }
