@@ -8,8 +8,8 @@ profile = "small"
 [apps.eslint]
 package = "eslint"
 version = "10.15.0"
-bytes = 5170363
-gzip_bytes = 3160183
+bytes = 5205003
+gzip_bytes = 3179028
 payload_bytes = 773651
 files = 639
 capabilities = 20
@@ -17,8 +17,8 @@ capabilities = 20
 [apps.js-yaml]
 package = "js-yaml"
 version = "5.5.0"
-bytes = 2978258
-gzip_bytes = 1647994
+bytes = 3002226
+gzip_bytes = 1659707
 payload_bytes = 56058
 files = 10
 capabilities = 14
@@ -26,8 +26,8 @@ capabilities = 14
 [apps.pi]
 package = "@earendil-works/pi-coding-agent"
 version = "1.8.0"
-bytes = 11436575
-gzip_bytes = 7812640
+bytes = 11499847
+gzip_bytes = 7843020
 payload_bytes = 3783087
 files = 2403
 capabilities = 36
@@ -35,8 +35,8 @@ capabilities = 36
 [apps.prettier]
 package = "prettier"
 version = "3.10.1"
-bytes = 5664358
-gzip_bytes = 3741746
+bytes = 5693254
+gzip_bytes = 3757400
 payload_bytes = 1381990
 files = 21
 capabilities = 21
@@ -44,8 +44,8 @@ capabilities = 21
 [apps.terser]
 package = "terser"
 version = "5.51.3"
-bytes = 3295326
-gzip_bytes = 1906252
+bytes = 3325646
+gzip_bytes = 1923047
 payload_bytes = 261854
 files = 37
 capabilities = 14
@@ -53,8 +53,8 @@ capabilities = 14
 [apps.tsc]
 package = "typescript"
 version = "5.9.3"
-bytes = 5265890
-gzip_bytes = 3347205
+bytes = 5290730
+gzip_bytes = 3361235
 payload_bytes = 1010674
 files = 105
 capabilities = 18
