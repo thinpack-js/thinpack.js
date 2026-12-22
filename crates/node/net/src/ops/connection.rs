@@ -197,6 +197,27 @@ macro_rules! try_write_prefix {
     }};
 }
 
+fn try_write_connection(connection: &Connection, data: &[u8]) -> Result<usize, JsErrorBox> {
+    Ok(match &connection.stream {
+        Transport::Tcp(stream) => try_write_prefix!(stream, data),
+        #[cfg(unix)]
+        Transport::Stream(stream) => try_write_prefix!(stream, data),
+        Transport::Pipe(_) => 0,
+    })
+}
+
+#[op2]
+pub(super) fn op_net_try_write(
+    state: &OpState,
+    id: u32,
+    #[buffer] data: &[u8],
+) -> Result<u32, JsErrorBox> {
+    let state = state.borrow::<Rc<NetState>>();
+    let connection = connection_of(state, id)?;
+    let written = try_write_connection(&connection, data)?;
+    Ok(u32::try_from(written).unwrap_or(u32::MAX))
+}
+
 #[op2(async)]
 pub(super) async fn op_net_write(
     state: Rc<RefCell<OpState>>,
@@ -205,12 +226,7 @@ pub(super) async fn op_net_write(
 ) -> Result<u32, JsErrorBox> {
     let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
     let connection = connection_of(&state, id)?;
-    let offset = match &connection.stream {
-        Transport::Tcp(stream) => try_write_prefix!(stream, data),
-        #[cfg(unix)]
-        Transport::Stream(stream) => try_write_prefix!(stream, data),
-        Transport::Pipe(_) => 0,
-    };
+    let offset = try_write_connection(&connection, &data)?;
     if offset < data.len() {
         connection
             .stream

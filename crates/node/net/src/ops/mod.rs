@@ -34,6 +34,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     connection::op_net_cancel_read(),
     connection::op_net_cancel_connect(),
     connection::op_net_read(),
+    connection::op_net_try_write(),
     connection::op_net_write(),
     connection::op_net_shutdown(),
     connection::op_net_close(),

@@ -22,15 +22,7 @@
       const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
       return isSharedBuffer(bytes.buffer) ? bytes.slice() : bytes;
     }
-    return Buffer.from(data);
-  };
-
-  const toBuffer = (data) => {
-    if (typeof data === "string") return Buffer.from(data);
-    if (ArrayBuffer.isView(data)) {
-      const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-      return isSharedBuffer(data.buffer) ? Buffer.from(buf) : buf;
-    }
+    if (isSharedBuffer(data)) return new Uint8Array(data).slice();
     return Buffer.from(data);
   };
 
@@ -343,7 +335,7 @@
   }
 
   const sync = (format, data, options) => {
-    const input = toBuffer(data);
+    const input = toNativeBytes(data);
     try {
       return wrap(ops.op_zlib_transform(format, input, ...parameters(format, options)));
     } catch (error) {
@@ -356,13 +348,27 @@
       callback = options;
       options = {};
     }
-    const run = async () => ops.op_zlib_transform_async(format, toBuffer(data), ...parameters(format, options));
-    complete(run(), callback);
+    if (typeof callback !== "function") {
+      throw new TypeError("The \"callback\" argument must be of type function");
+    }
+    const input = toNativeBytes(data);
+    let promise;
+    try {
+      promise = ops.op_zlib_transform_async(
+        format,
+        input,
+        ...parameters(format, options),
+      );
+    } catch (error) {
+      queueMicrotask(() => callback(opError(error)));
+      return;
+    }
+    complete(promise, callback);
   };
 
   const stream = (Ctor) => (options) => new Ctor(options);
 
-  const crc32 = (data, value = 0) => ops.op_zlib_crc32(toBuffer(data), Number(value) >>> 0);
+  const crc32 = (data, value = 0) => ops.op_zlib_crc32(toNativeBytes(data), Number(value) >>> 0);
 
   module.exports = {
     constants,

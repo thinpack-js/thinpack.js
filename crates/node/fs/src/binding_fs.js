@@ -25,10 +25,19 @@
   globalThis.__thinpack.core.registerErrorClass("FsError", FsError);
   const promise = (run) => Promise.resolve().then(run);
 
-  const toPath = (value) =>
-    typeof value === "string"
-      ? value
-      : Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("utf8");
+  const isSharedBuffer = (buffer) =>
+    typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+
+  const toPath = (value) => {
+    if (typeof value === "string") return value;
+    if (value instanceof Uint8Array && !isSharedBuffer(value.buffer)) {
+      return value.byteLength === 0 ? "" : ops.op_binding_utf8_decode(value, false);
+    }
+    const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return view.byteLength === 0
+      ? ""
+      : ops.op_binding_utf8_decode(isSharedBuffer(view.buffer) ? view.slice() : view, false);
+  };
 
   const bytes = (buffer) =>
     new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);

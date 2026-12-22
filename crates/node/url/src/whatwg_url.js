@@ -1,16 +1,33 @@
 (() => {
   const { ops } = globalThis.__thinpack.core;
-  const HREF = 0;
-  const PROTOCOL = 1;
-  const USERNAME = 2;
-  const PASSWORD = 3;
-  const HOST = 4;
-  const HOSTNAME = 5;
-  const PORT = 6;
-  const PATHNAME = 7;
-  const SEARCH = 8;
-  const HASH = 9;
-  const ORIGIN = 10;
+  const SCHEME_END = 0;
+  const USER_START = 1;
+  const USER_END = 2;
+  const PASS_START = 3;
+  const PASS_END = 4;
+  const HOST_START = 5;
+  const HOST_END = 6;
+  const PORT_END = 7;
+  const PATH_START = 8;
+  const PATH_END = 9;
+  const QUERY_START = 10;
+  const QUERY_END = 11;
+  const HASH_START = 12;
+  const HASH_END = 13;
+  const ORIGIN_KIND = 14;
+  const ORIGIN_END = 15;
+  const OFFSET_COUNT = 16;
+
+  const ORIGIN_OPAQUE = 0;
+  const ORIGIN_HREF_PREFIX = 1;
+  const ORIGIN_SCHEME_HOST = 2;
+  const ORIGIN_BLOB_PREFIX = 3;
+  const ORIGIN_SUFFIX = 4;
+
+  const URL_OFFSETS = new Uint32Array(OFFSET_COUNT);
+
+  const sliceOrEmpty = (text, start, end) =>
+    start === end ? "" : text.slice(start, end);
 
   const IteratorPrototype = Object.getPrototypeOf(
     Object.getPrototypeOf([][Symbol.iterator]()),
@@ -419,47 +436,67 @@
     const source = toUSVString(input);
     const baseString = base === undefined ? undefined : toUSVString(base);
     if (baseString === "") return null;
-    const raw = ops.op_url_parse(source, baseString ?? "");
-    return raw === "" ? null : raw.split("\0");
+    const raw = ops.op_url_parse(source, baseString ?? "", URL_OFFSETS);
+    return raw === "" ? null : raw;
   };
 
   class URL {
-    #fields;
+    #href;
+    #offsets;
+    #origin;
     #params;
 
     static {
       setURLSearchParamsModified = (url) => {
         const raw = ops.op_url_apply(
-          url.#fields[HREF],
+          url.#href,
           "search",
           url.#params.toString(),
+          url.#offsets,
         );
-        if (raw !== "") url.#fields = raw.split("\0");
+        url.#applyResult(raw, url.#offsets);
       };
     }
 
     constructor(input, base = undefined) {
       if (arguments.length === 0) throw missingArgs("url");
-      const fields = components(input, base);
-      if (fields === null) throw invalidUrl(input, base);
-      this.#fields = fields;
+      const raw = components(input, base);
+      if (raw === null) throw invalidUrl(input, base);
+      this.#offsets = URL_OFFSETS.slice();
+      this.#applyResult(raw, this.#offsets);
     }
-    #setPart(name, value) {
-      const raw = ops.op_url_apply(this.#fields[HREF], name, `${value}`);
+
+    #applyResult(raw, offsets) {
       if (raw === "") return false;
-      this.#fields = raw.split("\0");
+      if (offsets[ORIGIN_KIND] === ORIGIN_SUFFIX) {
+        const split = offsets[ORIGIN_END];
+        this.#href = raw.slice(0, split);
+        this.#origin = raw.slice(split + 1);
+      } else {
+        this.#href = raw;
+        this.#origin = undefined;
+      }
       return true;
     }
+
+    #setPart(name, value) {
+      const raw = ops.op_url_apply(this.#href, name, `${value}`, this.#offsets);
+      return this.#applyResult(raw, this.#offsets);
+    }
+
     #setQuery(name, value) {
       if (!this.#setPart(name, value)) return false;
       if (this.#params !== undefined) {
-        setURLSearchParams(this.#params, this.#fields[SEARCH]);
+        setURLSearchParams(
+          this.#params,
+          sliceOrEmpty(this.#href, this.#offsets[QUERY_START], this.#offsets[QUERY_END]),
+        );
       }
       return true;
     }
 
     get href() {
-      return this.#fields[HREF];
+      return this.#href;
     }
 
     set href(value) {
@@ -467,11 +504,20 @@
     }
 
     get origin() {
-      return this.#fields[ORIGIN];
+      const o = this.#offsets;
+      const kind = o[ORIGIN_KIND];
+      if (kind === ORIGIN_OPAQUE) return "null";
+      if (kind === ORIGIN_HREF_PREFIX) return this.#href.slice(0, o[ORIGIN_END]);
+      if (kind === ORIGIN_SCHEME_HOST) {
+        return this.#href.slice(0, o[SCHEME_END] + 1) + "//" +
+          this.#href.slice(o[HOST_START], o[PORT_END]);
+      }
+      if (kind === ORIGIN_BLOB_PREFIX) return this.#href.slice(5, o[ORIGIN_END]);
+      return this.#origin;
     }
 
     get protocol() {
-      return this.#fields[PROTOCOL];
+      return this.#href.slice(0, this.#offsets[SCHEME_END] + 1);
     }
 
     set protocol(value) {
@@ -479,7 +525,7 @@
     }
 
     get username() {
-      return this.#fields[USERNAME];
+      return sliceOrEmpty(this.#href, this.#offsets[USER_START], this.#offsets[USER_END]);
     }
 
     set username(value) {
@@ -487,7 +533,7 @@
     }
 
     get password() {
-      return this.#fields[PASSWORD];
+      return sliceOrEmpty(this.#href, this.#offsets[PASS_START], this.#offsets[PASS_END]);
     }
 
     set password(value) {
@@ -495,7 +541,7 @@
     }
 
     get host() {
-      return this.#fields[HOST];
+      return sliceOrEmpty(this.#href, this.#offsets[HOST_START], this.#offsets[PORT_END]);
     }
 
     set host(value) {
@@ -503,7 +549,7 @@
     }
 
     get hostname() {
-      return this.#fields[HOSTNAME];
+      return sliceOrEmpty(this.#href, this.#offsets[HOST_START], this.#offsets[HOST_END]);
     }
 
     set hostname(value) {
@@ -511,7 +557,8 @@
     }
 
     get port() {
-      return this.#fields[PORT];
+      const o = this.#offsets;
+      return o[PORT_END] > o[HOST_END] ? this.#href.slice(o[HOST_END] + 1, o[PORT_END]) : "";
     }
 
     set port(value) {
@@ -519,7 +566,7 @@
     }
 
     get pathname() {
-      return this.#fields[PATHNAME];
+      return sliceOrEmpty(this.#href, this.#offsets[PATH_START], this.#offsets[PATH_END]);
     }
 
     set pathname(value) {
@@ -527,7 +574,7 @@
     }
 
     get search() {
-      return this.#fields[SEARCH];
+      return sliceOrEmpty(this.#href, this.#offsets[QUERY_START], this.#offsets[QUERY_END]);
     }
 
     set search(value) {
@@ -536,14 +583,16 @@
 
     get searchParams() {
       if (this.#params === undefined) {
-        this.#params = new URLSearchParams(this.#fields[SEARCH]);
+        this.#params = new URLSearchParams(
+          sliceOrEmpty(this.#href, this.#offsets[QUERY_START], this.#offsets[QUERY_END]),
+        );
         setURLSearchParamsContext(this.#params, this);
       }
       return this.#params;
     }
 
     get hash() {
-      return this.#fields[HASH];
+      return sliceOrEmpty(this.#href, this.#offsets[HASH_START], this.#offsets[HASH_END]);
     }
 
     set hash(value) {
@@ -551,11 +600,11 @@
     }
 
     toString() {
-      return this.#fields[HREF];
+      return this.#href;
     }
 
     toJSON() {
-      return this.#fields[HREF];
+      return this.#href;
     }
 
     static canParse(input, base = undefined) {

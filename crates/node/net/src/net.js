@@ -18,6 +18,7 @@
     op_net_set_keep_alive,
     op_net_set_no_delay,
     op_net_shutdown,
+    op_net_try_write,
     op_net_write,
   } = core.ops;
   const { refOpPromise, unrefOpPromise } = core;
@@ -361,8 +362,21 @@
 
     #writeNow(chunk, callback) {
       if (this.#timeoutDuration > 0) this.#refreshTimeout();
+      let written;
+      try {
+        written = op_net_try_write(this.#id, chunk);
+      } catch (error) {
+        callback(socketError(error, "write", this.remoteAddress));
+        return;
+      }
+      this.bytesWritten += written;
+      if (written === chunk.byteLength) {
+        callback();
+        return;
+      }
       this.#writeCallback = callback;
-      op_net_write(this.#id, chunk).then(this.#writeSuccess, this.#writeFailure);
+      op_net_write(this.#id, written === 0 ? chunk : chunk.subarray(written))
+        .then(this.#writeSuccess, this.#writeFailure);
     }
 
     _final(callback) {
