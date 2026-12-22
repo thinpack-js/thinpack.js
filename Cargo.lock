@@ -3827,10 +3827,12 @@ dependencies = [
  "libc",
  "memchr",
  "rustc-hash",
+ "tempfile",
  "thinpack-core",
  "thinpack-engine",
  "thinpack-js",
  "thinpack-ops",
+ "thinpack-vfs",
  "tokio",
  "windows-sys 0.101.0",
 ]

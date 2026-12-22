@@ -1953,6 +1953,45 @@ process.on('exit', () => {
         error: None,
     },
     PackedTest {
+        name: "packed::crypto-random-bytes-alias",
+        directory: "crypto-random-bytes-alias",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+
+const initial = Object.getOwnPropertyDescriptor(crypto, 'pseudoRandomBytes');
+assert.equal(typeof initial.get, 'function');
+assert.equal(typeof initial.set, 'function');
+assert.equal(initial.enumerable, false);
+assert.equal(initial.configurable, true);
+assert.equal(typeof crypto.pseudoRandomBytes, 'function');
+assert.equal(crypto.pseudoRandomBytes, crypto.randomBytes);
+assert.equal(Object.keys(crypto).includes('pseudoRandomBytes'), false);
+const bytes = crypto.pseudoRandomBytes(16);
+assert.ok(Buffer.isBuffer(bytes));
+assert.equal(bytes.length, 16);
+const own = Object.getOwnPropertyDescriptor(crypto, 'pseudoRandomBytes');
+assert.equal(own.enumerable, false);
+assert.equal(own.writable, true);
+assert.equal(own.value, crypto.randomBytes);
+crypto.pseudoRandomBytes(8, (error, value) => {
+  assert.equal(error, null);
+  assert.ok(Buffer.isBuffer(value));
+  assert.equal(value.length, 8);
+  const replacement = () => 'replaced';
+  crypto.pseudoRandomBytes = replacement;
+  assert.equal(crypto.pseudoRandomBytes, replacement);
+  console.log('crypto pseudoRandomBytes alias ok');
+});
+",
+        )],
+        capabilities: &["assert", "crypto"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::ffi-dlopen",
         directory: "ffi-dlopen",
         entry: "/app/main.js",
@@ -3028,6 +3067,54 @@ const { spawn, spawnSync } = require('node:child_process');
 });
 ",
         )],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::child-process-payload-executable",
+        directory: "child-process-payload-executable",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+
+if (process.platform === 'win32') {
+  console.log('child_process payload executable ok');
+} else {
+  const tool = '/app/bin/echo-tool';
+  const sync = spawnSync(tool, ['alpha', 'two words'], { encoding: 'utf8' });
+  assert.equal(sync.status, 0, sync.stderr);
+  assert.equal(sync.stdout, 'tool:alpha:two words');
+  assert.equal(execFileSync(tool, ['beta'], { encoding: 'utf8' }), 'tool:beta:');
+  // A second spawn reuses the staged file for the same payload path.
+  assert.equal(execFileSync(tool, ['gamma'], { encoding: 'utf8' }), 'tool:gamma:');
+  const child = spawn(tool, ['delta'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.on('error', (error) => {
+    console.error(error);
+    process.exit(1);
+  });
+  child.on('close', (code) => {
+    assert.equal(code, 0, stderr);
+    assert.equal(stdout, 'tool:delta:');
+    console.log('child_process payload executable ok');
+  });
+}
+",
+            ),
+            (
+                "/app/bin/echo-tool",
+                "#!/bin/sh\nprintf 'tool:%s:%s' \"$1\" \"$2\"\n",
+            ),
+        ],
         capabilities: &["assert", "child_process"],
         error: None,
     },

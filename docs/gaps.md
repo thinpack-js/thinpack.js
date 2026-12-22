@@ -356,6 +356,15 @@ usage are documented in the [runtime reference](reference.md).
   runtime flags are not interpreted
   (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/runtime.rs`).
+- A packed executable file referenced directly as the command by `spawn`,
+  `spawnSync`, `execFile` or `execFileSync` (an absolute `/app/...` path) is
+  staged once to a private temporary file with owner execute permission and then
+  spawned from there, so binaries shipped in the payload such as `node-jq`'s
+  `jq` or platform-specific CLI binaries work. Native binaries keep the payload
+  path as `argv[0]` on Unix; script interpreters see the staged path. Payload
+  mode bits are not preserved. Shell command lines (`options.shell`, `exec` and
+  `execSync`) are not rewritten and still resolve `/app` on the host
+  (`crates/thinpack-child/src/payload.rs`).
 - A packed executable treats every OS argument as an app argument and does not
   interpret Node CLI options such as `--require`, `--import`, `--loader` or
   `--experimental-loader`. A CLI that unconditionally re-executes
