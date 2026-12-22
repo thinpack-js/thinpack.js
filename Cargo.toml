@@ -164,6 +164,33 @@ opt-level = 3
 [profile.release.package.oxc_semantic]
 opt-level = 3
 
+[profile.release.package.oxc_allocator]
+opt-level = 3
+
+[profile.release.package.oxc_ast]
+opt-level = 3
+
+[profile.release.package.oxc_ast_visit]
+opt-level = 3
+
+[profile.release.package.oxc_span]
+opt-level = 3
+
+[profile.release.package.oxc_str]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.glob]
+opt-level = 3
+
+[profile.release.package.rayon]
+opt-level = 3
+
+[profile.release.package.thinpack-link]
+opt-level = 3
+
 [profile.release.package.swc_ecma_parser]
 opt-level = 3
 

@@ -149,10 +149,13 @@ impl ChunkedBlob {
         let expected = (self.len - index * self.chunk_size).min(self.chunk_size);
         let bytes = self.decoded[index].get_or_init(|| {
             let compressed = &self.bytes[self.chunks[index].clone()];
-            let mut output = Vec::new();
-            let decoded = brotli_decompressor::Decompressor::new(compressed, 4096)
-                .take(expected as u64 + 1)
-                .read_to_end(&mut output);
+            let mut output = Vec::with_capacity(expected.min(4 * 1024 * 1024));
+            let decoded = brotli_decompressor::Decompressor::new(
+                compressed,
+                compressed.len().clamp(4096, 65536),
+            )
+            .take(expected as u64 + 1)
+            .read_to_end(&mut output);
             if decoded.is_ok() && output.len() == expected {
                 output.into_boxed_slice()
             } else {
@@ -200,7 +203,7 @@ pub fn try_compress_brotli(blob: &[u8], quality: u32) -> Result<Vec<u8>, Error> 
 
 #[cfg(feature = "encode")]
 fn compress(blob: &[u8], quality: u32, lgwin: i32) -> Vec<u8> {
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity((blob.len() / 2).clamp(256, 4 * 1024 * 1024));
     brotli::enc::BrotliCompress(
         &mut std::io::Cursor::new(blob),
         &mut output,

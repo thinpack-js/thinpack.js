@@ -760,8 +760,8 @@ fn decompress_brotli(compressed: impl Read, declared_len: Option<u64>) -> Result
     }
     let expected = usize::try_from(limit)
         .map_err(|_| Error::Invalid("brotli blob is too large for this platform".to_owned()))?;
-    let mut output = Vec::new();
-    brotli_decompressor::Decompressor::new(compressed, 4096)
+    let mut output = Vec::with_capacity(declared_len.map_or(0, |_| expected.min(4 * 1024 * 1024)));
+    brotli_decompressor::Decompressor::new(compressed, 65536)
         .take(limit + 1)
         .read_to_end(&mut output)
         .map_err(|error| Error::Invalid(format!("brotli: {error}")))?;

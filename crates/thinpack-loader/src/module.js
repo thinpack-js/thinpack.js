@@ -5,7 +5,8 @@
   // cache entries must not re-evaluate a builtin (and re-register its bindings).
   const builtinRecords = Object.create(null);
   const builtinCache = new Map();
-  const packedTargetCache = ops.op_loader_is_packed() ? new Map() : null;
+  const isPacked = ops.op_loader_is_packed();
+  const packedTargetCache = isPacked ? new Map() : null;
   const split = (raw) => {
     const first = raw.indexOf("\0");
     const second = raw.indexOf("\0", first + 1);
@@ -40,8 +41,13 @@
     return error;
   };
 
-  const report = (stack) =>
-    stack.length === 0 ? "" : "\nRequire stack:\n" + stack.map((entry) => "- " + entry).join("\n");
+  const report = (stack) => {
+    if (stack === null) return "";
+    const entries = [];
+    for (let node = stack; node !== null; node = node.prev) entries.push("- " + node.id);
+    entries.reverse();
+    return "\nRequire stack:\n" + entries.join("\n");
+  };
 
   // A CommonJS file that contains ESM syntax fails in the compiler, and the
   // engine's message alone names neither the file nor the format it was read
@@ -64,7 +70,7 @@
   // the wrapper's `require`; a built-in Module instance keeps its own method.
   const bindModuleRequire = (module, id, stack) => {
     if (typeof module.require === "function") return;
-    const moduleStack = stack.concat(id);
+    const moduleStack = { id, prev: stack };
     Object.defineProperty(module, "require", {
       value: function require(specifier) {
         return load(specifier, id, moduleStack);
@@ -100,7 +106,7 @@
     return factory.call(
       exports,
       exports,
-      makeRequire(id, stack.concat(id)),
+      makeRequire(id, { id, prev: stack }),
       module,
       id,
       dirname(id),
@@ -122,7 +128,7 @@
       module,
       id,
       source,
-      pending === undefined ? [] : pending.stack,
+      pending === undefined ? null : pending.stack,
     );
   };
 
@@ -264,8 +270,8 @@
   let unrsResolverFallback;
   const loadUnrsResolverFallback = () => {
     if (unrsResolverFallback !== undefined) return unrsResolverFallback;
-    const path = load("node:path", "", []);
-    const { createRequire } = load("node:module", "", []);
+    const path = load("node:path", "", null);
+    const { createRequire } = load("node:module", "", null);
     const resolveFrom = (directory, request) => {
       const base = path.join(directory, "__thinpack_resolve__.js");
       return createRequire(base).resolve(request);
@@ -358,9 +364,15 @@
     return unrsResolverFallback;
   };
 
-  const load = (specifier, parent, stack, isMain = false) => {
-    const request = String(specifier);
-    if (request === "unrs-resolver" && ops.op_loader_is_packed()) {
+  const cacheLocal = (localCache, request, kind, id) => {
+    if (localCache === null || kind !== "f" || localCache.size >= 16384) return;
+    const record = cache[id];
+    if (record !== undefined) localCache.set(request, { id, record });
+  };
+
+  const load = (specifier, parent, stack, isMain = false, localCache = null) => {
+    const request = typeof specifier === "string" ? specifier : String(specifier);
+    if (isPacked && request === "unrs-resolver") {
       return loadUnrsResolverFallback();
     }
     const builtin = builtinCache.get(request);
@@ -377,12 +389,16 @@
       const target = packedTargetCache.get(key);
       if (target !== undefined) {
         const cached = cache[target.id];
-        if (cached !== undefined) return cached.exports;
+        if (cached !== undefined) {
+          cacheLocal(localCache, request, target.kind, target.id);
+          return cached.exports;
+        }
         // A cache eviction re-runs the extension handler. A failing handler
         // leaves the next request to resolve normally.
         packedTargetCache.delete(key);
         const exports = loadTarget(target, parent, stack, isMain);
         packedTargetCache.set(key, target);
+        cacheLocal(localCache, request, target.kind, target.id);
         return exports;
       }
     }
@@ -400,6 +416,7 @@
     if (key !== null && id.startsWith("/app/") && packedTargetCache.size < 16384) {
       packedTargetCache.set(key, target);
     }
+    cacheLocal(localCache, request, kind, id);
     return exports;
   };
   const requireEsm = (filename, url, parent) => {
@@ -469,8 +486,23 @@
       specifier.startsWith("..\\"));
 
   const makeRequire = (filename, stack) => {
+    // Only absolute parents ignore `process.chdir()` when resolving relative
+    // requests; `[eval]`, `[worker eval]`, and relative `createRequire` bases
+    // must keep resolving through `op_require_target`.
+    const isAbsoluteParent = filename[0] === "/" ||
+      (filename.length >= 3 && filename.charCodeAt(1) === 58 &&
+        (filename.charCodeAt(2) === 92 || filename.charCodeAt(2) === 47));
+    const localCache = isAbsoluteParent ? new Map() : null;
     const require = function require(specifier) {
-      return load(specifier, filename, stack);
+      if (localCache !== null && typeof specifier === "string") {
+        const entry = localCache.get(specifier);
+        if (entry !== undefined) {
+          const record = cache[entry.id];
+          if (record === entry.record) return record.exports;
+          localCache.delete(specifier);
+        }
+      }
+      return load(specifier, filename, stack, false, localCache);
     };
     const resolve = (specifier, options) => {
       const paths = options !== null && typeof options === "object"
@@ -527,7 +559,7 @@
 
   const runMainFile = (request) => {
     try {
-      load(String(request), "", [], true);
+      load(String(request), "", null, true);
     } catch (error) {
       // Node reports a top-level throw from the CommonJS main module through the
       // process listeners before the runtime gives up on it.
@@ -542,8 +574,8 @@
       throw fail(id, url);
     }
     if (kind === "v") {
-      if (cache[id] === undefined) evaluate("v", id, url, source, []);
-      const require = makeRequire(id, [id]);
+      if (cache[id] === undefined) evaluate("v", id, url, source, null);
+      const require = makeRequire(id, { id, prev: null });
       Object.defineProperty(globalThis, "require", {
         value: require,
         configurable: true,
@@ -569,7 +601,7 @@
     configurable: true,
   });
   Object.defineProperty(globalThis, "__thinpack_create_require__", {
-    value: (filename) => makeRequire(String(filename), []),
+    value: (filename) => makeRequire(String(filename), null),
   });
   Object.defineProperty(globalThis, "__thinpack_module_lookup_paths__", {
     value: lookupPaths,
@@ -584,7 +616,7 @@
     },
   });
   Object.defineProperty(globalThis, "__thinpack_require__", {
-    value: (specifier) => load(specifier, "", []),
+    value: (specifier) => load(specifier, "", null),
   });
   // The ESM facade needs the builtin's real named exports, the way Node reads
   // `Object.keys(module.exports)`; a static scan cannot follow the alias assignments
@@ -600,7 +632,7 @@
   });
   Object.defineProperty(globalThis, "__thinpack_builtin_exports__", {
     value: (specifier) => {
-      const exports = load(specifier, "", []);
+      const exports = load(specifier, "", null);
       const names = Object.keys(exports).filter(
         (name) => Object.getOwnPropertyDescriptor(exports, name)?.get === undefined,
       );
@@ -620,7 +652,7 @@
     value: (id, url) => loadTarget(
       { kind: id.endsWith(".node") ? "n" : "f", id, url },
       null,
-      [],
+      null,
       false,
     ),
   });
@@ -628,7 +660,7 @@
     value: (id, url, source) => {
       const cached = cache[id];
       if (cached !== undefined) return cached.exports;
-      return evaluate("v", id, url, source, [id]);
+      return evaluate("v", id, url, source, { id, prev: null });
     },
   });
   // `Module.prototype._compile` compiles source the caller already has, under the

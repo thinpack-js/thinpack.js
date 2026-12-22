@@ -165,10 +165,16 @@ impl Vfs {
     /// `missing` directory to enter. A path that leaves the mount is not
     /// resolved either; only the payload is walked.
     fn key<'a>(&self, path: &'a Path) -> Option<Cow<'a, Path>> {
-        // Only `..` can change which payload path a caller means.
+        // Only `..` can change which payload path a caller means; scan raw
+        // bytes first and fall through to `components()` only when `..` occurs.
         if !path
-            .components()
-            .any(|segment| segment == Component::ParentDir)
+            .as_os_str()
+            .as_encoded_bytes()
+            .windows(2)
+            .any(|pair| pair == b"..")
+            || !path
+                .components()
+                .any(|segment| segment == Component::ParentDir)
         {
             return Some(Cow::Borrowed(path));
         }
