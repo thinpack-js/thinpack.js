@@ -379,7 +379,8 @@ parser's own diagnostic. The runtime keeps the same check for modules that reach
 TypeScript follows the same format rules: `.mts` and `.cts` fix the format, and `.ts` reads the
 package scope like `.js`. Packing strips the types with Node's strip-only pass (the SWC engine
 behind `amaro`), so the executable carries JavaScript and links no TypeScript parser unless the
-`module` capability is selected for `module.stripTypeScriptTypes`. Only
+`ts_strip` capability is selected for `module.stripTypeScriptTypes` (a static reference selects it;
+dynamic access can request it with `--with ts_strip`). Only
 erasable syntax is accepted: `enum`, `namespace`, parameter properties, `import x = require()`,
 `export =` and `.tsx` fail at pack time, as they do in Node without
 `--experimental-transform-types`. TypeScript under `node_modules` is not stripped either: Node

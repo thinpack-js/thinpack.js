@@ -168,7 +168,15 @@
     validateOneOf(mode, "options.mode", ["strip"]);
     validateString(sourceUrl, "options.sourceUrl");
     validateOneOf(sourceMap, "options.sourceMap", [false, undefined]);
-    const stripped = ops.op_module_strip_typescript_types(code, sourceUrl);
+    const strip = ops.op_module_strip_typescript_types;
+    if (typeof strip !== "function") {
+      const error = new Error(
+        "module.stripTypeScriptTypes requires the ts_strip capability; re-pack with --with ts_strip",
+      );
+      error.code = "ERR_UNKNOWN_BUILTIN_MODULE";
+      throw error;
+    }
+    const stripped = strip(code, sourceUrl);
     return sourceUrl === "" ? stripped : stripped + "\n\n//# sourceURL=" + sourceUrl;
   };
 

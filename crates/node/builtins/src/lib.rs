@@ -106,6 +106,8 @@ pub mod string_decoder;
 pub mod test;
 #[cfg(feature = "timers")]
 pub mod timers;
+#[cfg(feature = "ts-strip")]
+pub mod ts_strip;
 #[cfg(feature = "tty")]
 pub mod tty;
 #[cfg(feature = "util")]

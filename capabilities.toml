@@ -79,6 +79,14 @@ js_only = true
 builtins = ["module"]
 deps = ["path"]
 
+# Runtime half of node:module's stripTypeScriptTypes; selected only when that
+# API is referenced so SWC is not linked into every module-capability runtime.
+[modules.ts_strip]
+js_only = true
+builtins = []
+deps = []
+globals = ["stripTypeScriptTypes"]
+
 [modules.os]
 builtins = ["os"]
 deps = ["process"]

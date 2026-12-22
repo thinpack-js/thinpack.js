@@ -8267,7 +8267,7 @@ console.log('module named exports ok');
             ),
             ("/app/fixture.cjs", "module.exports = 42;\n"),
         ],
-        capabilities: &["assert", "module"],
+        capabilities: &["assert", "module", "ts_strip"],
         error: None,
     },
 ];

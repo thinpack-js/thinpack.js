@@ -106,8 +106,9 @@ usage are documented in the [runtime reference](reference.md).
   only by `import type` does not have to resolve. Node resolves static
   specifiers before stripping and can fail there.
 - `node:module` exposes `stripTypeScriptTypes` with the same strip-only pass
-  (linked when the `module` capability is selected), so runtime callers accept
-  the same erasable syntax and reject transform-only syntax like Node 26.
+  (linked when the `ts_strip` capability is selected by a static reference or
+  `--with ts_strip`), so runtime callers accept the same erasable syntax and
+  reject transform-only syntax like Node 26.
 - The runtime does not strip TypeScript outside the payload: a packed app that
   requires a host `.ts` file gets `ERR_UNKNOWN_FILE_EXTENSION` instead of a
   parse error from the engine, unless a `require.extensions` handler for that

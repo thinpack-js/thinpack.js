@@ -872,9 +872,16 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     fn add_global_reference(&mut self, identifier: &IdentifierReference<'_>) {
+        if identifier.name == "stripTypeScriptTypes" {
+            self.select_ts_strip();
+        }
         if identifier.is_global_reference(self.semantic.scoping()) {
             self.add_global(identifier.name.as_str());
         }
+    }
+
+    fn select_ts_strip(&mut self) {
+        self.global_modules.insert("ts_strip".to_owned());
     }
 
     fn is_require_binding(&self, identifier: &IdentifierReference<'_>) -> bool {
@@ -2848,6 +2855,17 @@ fn sibling_declaration(
 impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     fn visit_import_declaration(&mut self, declaration: &ImportDeclaration<'a>) {
         self.add_specifier(js_string(declaration.source.value), true);
+        if declaration.specifiers.as_ref().is_some_and(|specifiers| {
+            specifiers.iter().any(|specifier| {
+                matches!(
+                    specifier,
+                    oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(specifier)
+                        if specifier.imported.name() == "stripTypeScriptTypes"
+                )
+            })
+        }) {
+            self.select_ts_strip();
+        }
         walk_js::walk_import_declaration(self, declaration);
     }
 
@@ -2938,6 +2956,9 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
+        if member.property.name == "stripTypeScriptTypes" {
+            self.select_ts_strip();
+        }
         if let Expression::Identifier(object) = &member.object
             && object.name == "globalThis"
             && object.is_global_reference(self.semantic.scoping())
@@ -2945,6 +2966,13 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             self.add_global(member.property.name.as_str());
         }
         walk_js::walk_static_member_expression(self, member);
+    }
+
+    fn visit_binding_property(&mut self, property: &oxc_ast::ast::BindingProperty<'a>) {
+        if require::property_key(&property.key) == Some("stripTypeScriptTypes") {
+            self.select_ts_strip();
+        }
+        walk_js::walk_binding_property(self, property);
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {

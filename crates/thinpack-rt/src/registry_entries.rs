@@ -19,6 +19,8 @@ registrations! {
     THINPACK_LINK_MODULE_SQLITE: Some("sqlite") => push thinpack_node_sqlite,
     #[cfg(feature = "node-timers")]
     THINPACK_LINK_MODULE_TIMERS: Some("timers") => push thinpack_node_builtins::timers,
+    #[cfg(feature = "node-ts-strip")]
+    THINPACK_LINK_MODULE_TS_STRIP: Some("ts_strip") => push thinpack_node_builtins::ts_strip,
     #[cfg(feature = "node-wasm")]
     THINPACK_LINK_MODULE_WASM: Some("wasm") => push thinpack_node_builtins::wasm,
     #[cfg(feature = "node-buffer")]

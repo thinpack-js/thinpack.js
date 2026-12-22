@@ -5,6 +5,33 @@ use crate::{Analysis, Error, analyze};
 use super::{MemoryFs, capabilities};
 
 #[test]
+fn strip_typescript_types_selects_its_runtime_capability() {
+    for source in [
+        "import { stripTypeScriptTypes } from 'node:module';\nstripTypeScriptTypes('let x: number = 1;');\n",
+        "const Module = require('node:module');\nModule.stripTypeScriptTypes('let x: number = 1;');\n",
+        "const { stripTypeScriptTypes: strip } = require('node:module');\nstrip('let x: number = 1;');\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        let capabilities = capabilities(&analysis);
+        assert!(
+            capabilities.iter().any(|name| name == "ts_strip"),
+            "{source} did not select ts_strip: {capabilities:?}"
+        );
+    }
+    let fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "const Module = require('node:module');\nModule._findPath('x', []);\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    let capabilities = capabilities(&analysis);
+    assert!(
+        !capabilities.iter().any(|name| name == "ts_strip"),
+        "unrelated module use selected ts_strip: {capabilities:?}"
+    );
+}
+
+#[test]
 fn detects_websocket_global() {
     let fs = MemoryFs::new(&[("/app/main.js", "new WebSocket('ws://127.0.0.1:1');\n")]);
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
