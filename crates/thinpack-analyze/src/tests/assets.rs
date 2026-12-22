@@ -2704,3 +2704,110 @@ module.exports = () => {
     );
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
+
+#[test]
+fn records_assets_through_process_get_builtin_module_fs_and_path() {
+    let sources = [
+        "import fs from 'node:fs';\nconst path = process.getBuiltinModule('node:path');\nfs.readFileSync(path.join(import.meta.dirname, 'data.txt'), 'utf8');\n",
+        "import path from 'node:path';\nconst fs = process.getBuiltinModule('node:fs');\nfs.readFileSync(path.join(import.meta.dirname, 'data.txt'), 'utf8');\n",
+        "const fs = process.getBuiltinModule('node:fs');\nconst path = process.getBuiltinModule('node:path');\nfs.readFileSync(path.join(import.meta.dirname, 'data.txt'), 'utf8');\n",
+        "const { readFileSync } = process.getBuiltinModule('node:fs');\nconst { join } = process.getBuiltinModule('node:path');\nreadFileSync(join(import.meta.dirname, 'data.txt'), 'utf8');\n",
+    ];
+    for source in sources {
+        let fs = MemoryFs::new(&[("/app/main.mjs", source), ("/app/data.txt", "data\n")]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(
+            analysis.data_files.contains(Path::new("/app/data.txt")),
+            "{source}: {:?}",
+            analysis.data_files
+        );
+        assert!(
+            analysis.warnings.is_empty(),
+            "{source}: {:?}",
+            analysis.warnings
+        );
+    }
+}
+
+#[test]
+fn records_a_module_url_href_asset_and_rejects_an_unstable_url() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "const wasmUrl = new URL('./assets/mod.wasm', import.meta.url).href;\nconsole.log(wasmUrl);\n",
+        ),
+        ("/app/assets/mod.wasm", "wasm\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/assets/mod.wasm")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "URL = globalThis.URL;\nconst wasmUrl = new URL('./assets/mod.wasm', import.meta.url).href;\nconsole.log(wasmUrl);\n",
+        ),
+        ("/app/assets/mod.wasm", "wasm\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/assets/mod.wasm")),
+        "{:?}",
+        analysis.data_files
+    );
+
+    for invalid in [
+        "const URL = class {};\nconst wasmUrl = new URL('./assets/mod.wasm', import.meta.url).href;\n",
+        "URL = function () {};\nconst wasmUrl = new URL('./assets/mod.wasm', import.meta.url).href;\n",
+        "import.meta.url = '/app/other.js';\nconst wasmUrl = new URL('./assets/mod.wasm', import.meta.url).href;\n",
+    ] {
+        let fs = MemoryFs::new(&[
+            ("/app/main.mjs", invalid),
+            ("/app/assets/mod.wasm", "wasm\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(
+            !analysis
+                .data_files
+                .contains(Path::new("/app/assets/mod.wasm")),
+            "{invalid}: {:?}",
+            analysis.data_files
+        );
+    }
+}
+
+#[test]
+fn follows_a_dynamic_import_of_a_literal_module_url() {
+    for source in [
+        "await import(new URL('./cli.js', import.meta.url).href);\n",
+        "await import(new URL('./cli.js', import.meta.url));\n",
+    ] {
+        let fs = MemoryFs::new(&[
+            ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+            ("/app/bin.js", source),
+            ("/app/cli.js", "import './dep.js';\nexport default 1;\n"),
+            ("/app/dep.js", "export const dep = 1;\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/bin.js"), &fs).unwrap();
+        for path in ["/app/cli.js", "/app/dep.js"] {
+            assert!(
+                analysis.files.contains(&PathBuf::from(path)),
+                "{source}: missing {path}: {:?}",
+                analysis.files
+            );
+        }
+        assert!(
+            analysis.warnings.is_empty(),
+            "{source}: {:?}",
+            analysis.warnings
+        );
+    }
+}

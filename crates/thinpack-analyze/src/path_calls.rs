@@ -335,6 +335,10 @@ impl<'a> Evaluator<'a, '_> {
                 .and_then(|quasi| quasi.value.cooked)
                 .and_then(oxc_str::JSStr::as_str)
                 .map_or(Value::Unknown, |value| Value::Text(value.to_owned())),
+            Expression::TaggedTemplateExpression(_) => {
+                require::static_string(expression, self.semantic)
+                    .map_or(Value::Unknown, Value::Text)
+            }
             Expression::Identifier(identifier) => self.identifier(identifier),
             Expression::StaticMemberExpression(member) => self.member(member),
             Expression::CallExpression(call) => self.call(call),

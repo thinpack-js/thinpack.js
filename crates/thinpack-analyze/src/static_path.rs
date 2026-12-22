@@ -342,7 +342,7 @@ pub(crate) fn module_directory<'a>(
         _ => return None,
     };
     if callee == "concat" {
-        return concat_directory(call, base);
+        return concat_directory(call, base, semantic);
     }
     if callee != "join" && callee != "resolve" {
         return None;
@@ -443,6 +443,7 @@ fn binary_directory<'a>(
 fn concat_directory<'a>(
     call: &'a CallExpression<'a>,
     base: &Path,
+    semantic: &Semantic<'a>,
 ) -> Option<(PathBuf, Option<&'a str>)> {
     let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
         return None;
@@ -450,14 +451,14 @@ fn concat_directory<'a>(
     if member.property.name != "concat" {
         return None;
     }
-    let mut prefix = String::from(literal_string(&member.object)?);
+    let mut prefix = String::from(literal_string(&member.object, semantic)?);
     let mut suffix = String::new();
     let mut suffix_literal = None;
     let mut suffix_parts = 0;
     let mut dynamic = false;
     for argument in &call.arguments {
         let expression = argument.as_expression()?;
-        if let Some(text) = literal_string(expression) {
+        if let Some(text) = literal_string(expression, semantic) {
             if dynamic {
                 suffix.push_str(text);
                 suffix_literal = Some(text);
@@ -496,7 +497,7 @@ fn relative_directory(prefix: &str, base: &Path) -> Option<PathBuf> {
     (directory != base && !base.starts_with(&directory)).then_some(directory)
 }
 
-fn literal_string<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
+fn literal_string<'a>(expression: &'a Expression<'a>, semantic: &Semantic<'a>) -> Option<&'a str> {
     match expression.without_parentheses() {
         Expression::StringLiteral(literal) => literal.value.as_str(),
         Expression::TemplateLiteral(template) if template.expressions.is_empty() => template
@@ -505,6 +506,12 @@ fn literal_string<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
             .value
             .cooked
             .and_then(oxc_str::JSStr::as_str),
+        Expression::TaggedTemplateExpression(tagged)
+            if require::is_string_raw_tag(&tagged.tag, semantic)
+                && tagged.quasi.expressions.is_empty() =>
+        {
+            Some(tagged.quasi.quasis.first()?.value.raw.as_str())
+        }
         _ => None,
     }
 }
@@ -673,6 +680,21 @@ fn path_helper_call<'a>(call: &CallExpression<'a>, semantic: &Semantic<'a>) -> O
     receiver_ok.then_some(helper)
 }
 
+/// Whether `call` invokes the named `path` helper through a proven binding or
+/// namespace.
+pub(crate) fn is_path_helper_call(
+    call: &CallExpression<'_>,
+    semantic: &Semantic<'_>,
+    expected: &str,
+) -> bool {
+    matches!(
+        (path_helper_call(call, semantic), expected),
+        (Some(PathHelper::Dirname), "dirname")
+            | (Some(PathHelper::Join), "join")
+            | (Some(PathHelper::Resolve), "resolve")
+    )
+}
+
 fn append_literal_segments(path: &mut PathBuf, literal: &str) -> Option<()> {
     if literal.starts_with('/') || literal.starts_with('\\') {
         return None;
@@ -743,6 +765,10 @@ impl<'a, 's> PathEval<'a, 's> {
                 }
                 Some(value)
             }
+            Expression::TaggedTemplateExpression(_) => {
+                require::static_string(expression, self.semantic)
+                    .map(|value| PathValue::from_str(&value))
+            }
             Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
                 // String concatenation, so an absolute right operand never resets.
                 let left = self.path_value(&binary.left, importer_url_stable)?;
@@ -766,6 +792,13 @@ impl<'a, 's> PathEval<'a, 's> {
                 }
             }
             Expression::StaticMemberExpression(member_expression) => {
+                if member_expression.property.name == "href"
+                    && let Expression::NewExpression(url) =
+                        member_expression.object.without_parentheses()
+                    && let Some(path) = url_path(url, self.base, self.semantic, importer_url_stable)
+                {
+                    return Some(PathValue::Rooted(path));
+                }
                 if let Some(value) = require::static_string(expression, self.semantic) {
                     return Some(PathValue::from_str(&value));
                 }
@@ -946,7 +979,7 @@ impl<'a, 's> PathEval<'a, 's> {
                 let mut tail: Option<RelativePathTail> = None;
                 for argument in &call.arguments {
                     let value = argument.as_expression()?.without_parentheses();
-                    if let Some(literal) = literal_string(value) {
+                    if let Some(literal) = literal_string(value, self.semantic) {
                         append_literal_segments(&mut tail.as_mut()?.suffix, literal)?;
                     } else {
                         let inner = self.relative_tail(value)?;
@@ -1069,6 +1102,26 @@ pub(crate) fn url_path<'a>(
         return None;
     }
     relative_url_path(&expression.arguments, base)
+}
+
+/// The local path a literal module URL expression names: a relative
+/// `new URL(<literal>, import.meta.url)` or its `.href` string.
+pub(crate) fn module_url_path<'a>(
+    expression: &'a Expression<'a>,
+    base: &Path,
+    semantic: &Semantic<'a>,
+    importer_url_stable: bool,
+) -> Option<PathBuf> {
+    match expression.without_parentheses() {
+        Expression::NewExpression(url) => url_path(url, base, semantic, importer_url_stable),
+        Expression::StaticMemberExpression(member) if member.property.name == "href" => {
+            let Expression::NewExpression(url) = member.object.without_parentheses() else {
+                return None;
+            };
+            url_path(url, base, semantic, importer_url_stable)
+        }
+        _ => None,
+    }
 }
 
 /// The path named by a relative URL literal based at `import.meta.url`.

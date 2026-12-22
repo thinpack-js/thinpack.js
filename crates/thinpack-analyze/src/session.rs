@@ -463,15 +463,6 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             let direct_optional = usage.optional
                 || is_dependency_metadata(specifier, *is_import)
                 || thinpack_resolve::is_optional_dependency(specifier, &optional_dependencies);
-            if record_builtin(
-                specifier,
-                direct_optional,
-                path,
-                &mut self.builtins,
-                &mut self.output.warnings,
-            )? {
-                continue;
-            }
             // Every file under an optional edge is optional, however the file itself
             // reaches its dependencies. Required targets are visited first, so a file
             // also reachable by a required edge still fails the pack. A deferred
@@ -479,6 +470,15 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             // missing transitive dependency in the loaded subtree only fails if
             // that path runs.
             let optional_edge = optional_subtree || direct_optional;
+            if record_builtin(
+                specifier,
+                optional_edge,
+                path,
+                &mut self.builtins,
+                &mut self.output.warnings,
+            )? {
+                continue;
+            }
             let target_optional =
                 optional_edge || (usage.deferred && *is_import && !usage.resolve_only);
             let conditions = Conditions::with_custom(*is_import, self.custom_conditions);
@@ -517,6 +517,13 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                     && let Some(bins) = parsed.bin_selections.get(specifier)
                 {
                     self.include_selected_bins(&resolved, bins, optional_edge)?;
+                } else if thinpack_resolve::is_javascript(&resolved)
+                    && !specifier.starts_with('.')
+                    && !Path::new(specifier).is_absolute()
+                    && let Some(bins) = parsed.bin_selections.get(specifier)
+                    && let Some(manifest) = self.package_manifest_path(&resolved)
+                {
+                    self.include_selected_bins(&manifest, bins, optional_edge)?;
                 }
                 if thinpack_resolve::is_javascript(&resolved) {
                     if optional_edge {
