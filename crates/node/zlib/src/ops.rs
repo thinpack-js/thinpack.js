@@ -143,8 +143,26 @@ fn compress(format: &str, data: &[u8], level: i32) -> Result<Vec<u8>, JsErrorBox
     }
 }
 
+const MAX_GZIP_PREALLOC: usize = 4 * 1024 * 1024;
+
+fn gzip_capacity(data: &[u8]) -> usize {
+    let Some(trailer) = data.last_chunk::<4>().filter(|_| data.len() >= 18) else {
+        return data.len();
+    };
+    let isize = u32::from_le_bytes(*trailer);
+    usize::try_from(isize)
+        .unwrap_or(data.len())
+        .min(MAX_GZIP_PREALLOC)
+        .max(data.len())
+}
+
 fn decompress(format: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
-    let mut output = Vec::with_capacity(data.len());
+    let capacity = if format == "gzip" {
+        gzip_capacity(data)
+    } else {
+        data.len()
+    };
+    let mut output = Vec::with_capacity(capacity);
     let result = match format {
         "gzip" => read_gzip(data, &mut output),
         "deflate" => ZlibReadDecoder::new(data)

@@ -11,10 +11,25 @@
     return options?.level ?? constants.Z_DEFAULT_COMPRESSION;
   };
 
+  const isSharedBuffer = (buffer) =>
+    typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+
+  const toNativeBytes = (data) => {
+    if (data instanceof Uint8Array && !isSharedBuffer(data.buffer)) {
+      return data;
+    }
+    if (ArrayBuffer.isView(data)) {
+      const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      return isSharedBuffer(bytes.buffer) ? bytes.slice() : bytes;
+    }
+    return Buffer.from(data);
+  };
+
   const toBuffer = (data) => {
     if (typeof data === "string") return Buffer.from(data);
     if (ArrayBuffer.isView(data)) {
-      return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      return isSharedBuffer(data.buffer) ? Buffer.from(buf) : buf;
     }
     return Buffer.from(data);
   };
@@ -145,7 +160,7 @@
         const id = this.#ensureStream();
         promise = ops.op_zlib_stream_write_async(
           id,
-          Buffer.from(chunk),
+          toNativeBytes(chunk),
           flushFlag,
         );
       } catch (error) {
@@ -223,9 +238,7 @@
       const id = this.#ensureStream();
       const data = chunk === undefined
         ? Buffer.alloc(0)
-        : Buffer.isBuffer(chunk)
-          ? chunk
-          : Buffer.from(chunk);
+        : toNativeBytes(chunk);
       const finish = flushFlag === constants.Z_FINISH
         || ((this.#format === "brotli" || this.#format === "unbrotli")
           && flushFlag === constants.BROTLI_OPERATION_FINISH);

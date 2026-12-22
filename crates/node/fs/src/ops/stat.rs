@@ -12,82 +12,166 @@ use std::rc::Rc;
 #[cfg(windows)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use thinpack_core::spawn_blocking;
-#[cfg(unix)]
-use thinpack_core::uv::UV_EINVAL;
-use thinpack_core::uv::{UV_EIO, UV_ENOENT};
+use thinpack_core::uv::{UV_EINVAL, UV_EIO, UV_ENOENT};
+use thinpack_core::{VirtualStat, spawn_blocking};
 use thinpack_ops::{JsErrorBox, OpState, op2};
 
-use crate::virtual_mount::{self, VirtualMount};
+use crate::virtual_mount::VirtualMount;
 
 use super::fd::borrowed;
 use super::{errno_error, fs_error, mount, payload_mount};
 
-fn format_stats(fields: [u64; 10], times: [(i64, i64); 4]) -> String {
-    let mut encoded = String::with_capacity(160);
-    for field in fields {
-        write!(encoded, "{field}\0").expect("writing into a String");
-    }
-    for (index, (seconds, nanos)) in times.into_iter().enumerate() {
-        if index != 0 {
-            encoded.push('\0');
-        }
-        write!(encoded, "{seconds}\0{nanos}").expect("writing into a String");
-    }
-    encoded
+const STAT_FIELD_COUNT: usize = 18;
+const STAT_BYTE_LEN: usize = STAT_FIELD_COUNT * 8;
+const S_IFREG: u64 = 0o100_000;
+const S_IFDIR: u64 = 0o040_000;
+const PAYLOAD_MODE: u64 = 0o755;
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "JavaScript Stats stores IEEE-754 f64 values in Float64Array, matching Node's stat binding"
+)]
+const fn u64_to_f64(value: u64) -> f64 {
+    value as f64
 }
 
-#[cfg(unix)]
-fn encode_stats(metadata: &Metadata) -> String {
-    let fields = [
-        metadata.dev(),
-        u64::from(metadata.mode()),
-        metadata.nlink(),
-        u64::from(metadata.uid()),
-        u64::from(metadata.gid()),
-        metadata.rdev(),
-        metadata.blksize(),
-        metadata.ino(),
-        metadata.len(),
-        metadata.blocks(),
-    ];
-    let changed = (metadata.ctime(), metadata.ctime_nsec());
-    let times = [
-        (metadata.atime(), metadata.atime_nsec()),
-        (metadata.mtime(), metadata.mtime_nsec()),
-        changed,
-        changed,
-    ];
-    format_stats(fields, times)
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "JavaScript Stats stores IEEE-754 f64 timestamps in Float64Array, matching Node's stat binding"
+)]
+const fn i64_to_f64(value: i64) -> f64 {
+    value as f64
 }
 
-#[cfg(windows)]
-fn encode_stats(metadata: &Metadata) -> String {
-    let len = metadata.len();
-    let file_type = metadata.file_type();
-    let mut mode: u64 = if file_type.is_dir() {
-        0o040755
-    } else if file_type.is_symlink() {
-        0o120777
+fn write_u64_slot(buf: &mut [u8; STAT_BYTE_LEN], index: usize, value: u64, bigint: bool) {
+    let bytes = if bigint {
+        value.to_ne_bytes()
     } else {
-        0o100644
+        u64_to_f64(value).to_ne_bytes()
     };
-    if metadata.permissions().readonly() {
-        mode &= !0o222;
+    buf[index * 8..index * 8 + 8].copy_from_slice(&bytes);
+}
+
+fn write_i64_slot(buf: &mut [u8; STAT_BYTE_LEN], index: usize, value: i64, bigint: bool) {
+    let bytes = if bigint {
+        value.to_ne_bytes()
+    } else {
+        i64_to_f64(value).to_ne_bytes()
+    };
+    buf[index * 8..index * 8 + 8].copy_from_slice(&bytes);
+}
+
+struct StatFields {
+    ints: [u64; 10],
+    times: [(i64, i64); 4],
+}
+
+impl StatFields {
+    const fn from_virtual(stat: &VirtualStat) -> Self {
+        // Payload files are staged with owner-execute permission before spawning and
+        // virtual `access` already accepts `X_OK`. Reporting execute bits keeps
+        // launchers that probe `stat` mode from trying to `chmod` the read-only mount.
+        let mode = if stat.is_dir {
+            S_IFDIR | PAYLOAD_MODE
+        } else {
+            S_IFREG | PAYLOAD_MODE
+        };
+        Self {
+            ints: [
+                0,
+                mode,
+                1,
+                0,
+                0,
+                0,
+                4096,
+                0,
+                stat.len,
+                stat.len.div_ceil(512),
+            ],
+            times: [(0, 0); 4],
+        }
     }
-    let (atime, atime_nsec) = unix_time(metadata.accessed());
-    let (mtime, mtime_nsec) = unix_time(metadata.modified());
-    let (ctime, ctime_nsec) = unix_time(metadata.created());
-    // The Windows metadata helpers that expose volume/file ids are unstable;
-    // Node's stats tolerate zero for dev/ino and one link.
-    let fields = [0, mode, 1, 0, 0, 0, 0, 0, len, len / 512];
-    let times = [
-        (atime, atime_nsec),
-        (mtime, mtime_nsec),
-        (ctime, ctime_nsec),
-        (ctime, ctime_nsec),
-    ];
-    format_stats(fields, times)
+
+    #[cfg(unix)]
+    fn from_metadata(metadata: &Metadata) -> Self {
+        let changed = (metadata.ctime(), metadata.ctime_nsec());
+        Self {
+            ints: [
+                metadata.dev(),
+                u64::from(metadata.mode()),
+                metadata.nlink(),
+                u64::from(metadata.uid()),
+                u64::from(metadata.gid()),
+                metadata.rdev(),
+                metadata.blksize(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.blocks(),
+            ],
+            times: [
+                (metadata.atime(), metadata.atime_nsec()),
+                (metadata.mtime(), metadata.mtime_nsec()),
+                changed,
+                changed,
+            ],
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_metadata(metadata: &Metadata) -> Self {
+        let len = metadata.len();
+        let file_type = metadata.file_type();
+        let mut mode: u64 = if file_type.is_dir() {
+            0o040755
+        } else if file_type.is_symlink() {
+            0o120777
+        } else {
+            0o100644
+        };
+        if metadata.permissions().readonly() {
+            mode &= !0o222;
+        }
+        let (atime, atime_nsec) = unix_time(metadata.accessed());
+        let (mtime, mtime_nsec) = unix_time(metadata.modified());
+        let (ctime, ctime_nsec) = unix_time(metadata.created());
+        // The Windows metadata helpers that expose volume/file ids are unstable;
+        // Node's stats tolerate zero for dev/ino and one link.
+        Self {
+            ints: [0, mode, 1, 0, 0, 0, 0, 0, len, len / 512],
+            times: [
+                (atime, atime_nsec),
+                (mtime, mtime_nsec),
+                (ctime, ctime_nsec),
+                (ctime, ctime_nsec),
+            ],
+        }
+    }
+
+    fn write_array(&self, target: &mut [u8; STAT_BYTE_LEN], bigint: bool) {
+        for (index, field) in self.ints.into_iter().enumerate() {
+            write_u64_slot(target, index, field, bigint);
+        }
+        for (index, (seconds, nanos)) in self.times.into_iter().enumerate() {
+            let slot = 10 + index * 2;
+            write_i64_slot(target, slot, seconds, bigint);
+            write_i64_slot(target, slot + 1, nanos, bigint);
+        }
+    }
+
+    fn write_into(&self, out: &mut [u8], bigint: bool) -> Result<(), JsErrorBox> {
+        let target = out
+            .first_chunk_mut::<STAT_BYTE_LEN>()
+            .ok_or_else(|| errno_error(UV_EINVAL))?;
+        self.write_array(target, bigint);
+        Ok(())
+    }
+
+    fn to_bytes(&self, bigint: bool) -> Vec<u8> {
+        let mut out = [0_u8; STAT_BYTE_LEN];
+        self.write_array(&mut out, bigint);
+        out.to_vec()
+    }
 }
 
 #[cfg(windows)]
@@ -102,31 +186,31 @@ fn unix_time(time: io::Result<SystemTime>) -> (i64, i64) {
         })
 }
 
-fn stat_virtual_fd(state: &OpState, fd: i32) -> Result<String, JsErrorBox> {
+fn stat_virtual_fd(state: &OpState, fd: i32) -> Result<StatFields, JsErrorBox> {
     let len = mount(state)
         .and_then(|mount| mount.len(fd))
         .ok_or_else(|| errno_error(UV_EIO))?;
-    Ok(virtual_mount::encode_stat(&thinpack_core::VirtualStat {
+    Ok(StatFields::from_virtual(&VirtualStat {
         len,
         is_file: true,
         is_dir: false,
     }))
 }
 
-fn file_stats(file: &File) -> Result<String, JsErrorBox> {
+fn file_stats(file: &File) -> Result<StatFields, JsErrorBox> {
     file.metadata()
-        .map(|metadata| encode_stats(&metadata))
+        .map(|metadata| StatFields::from_metadata(&metadata))
         .map_err(fs_error)
 }
 
-fn stat_path(path: &str, follow_links: bool) -> Result<String, JsErrorBox> {
+fn stat_path(path: &str, follow_links: bool) -> Result<StatFields, JsErrorBox> {
     let metadata = if follow_links {
         std::fs::metadata(path)
     } else {
         std::fs::symlink_metadata(path)
     };
     metadata
-        .map(|metadata| encode_stats(&metadata))
+        .map(|metadata| StatFields::from_metadata(&metadata))
         .map_err(fs_error)
 }
 
@@ -134,76 +218,99 @@ async fn stat_async(
     state: &Rc<RefCell<OpState>>,
     path: String,
     follow_links: bool,
-) -> Result<String, JsErrorBox> {
+    bigint: bool,
+) -> Result<Vec<u8>, JsErrorBox> {
     {
         let state = state.borrow();
         if let Some(mount) = payload_mount(&state, &path) {
             let stat = mount.stat(&path).ok_or_else(|| errno_error(UV_ENOENT))?;
-            return Ok(virtual_mount::encode_stat(&stat));
+            return Ok(StatFields::from_virtual(&stat).to_bytes(bigint));
         }
     }
-    spawn_blocking(move || stat_path(&path, follow_links)).await?
+    spawn_blocking(move || stat_path(&path, follow_links).map(|fields| fields.to_bytes(bigint)))
+        .await?
 }
 
 #[op2]
-#[string]
-pub(super) fn op_fs_fstat(state: &OpState, fd: i32) -> Result<String, JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return stat_virtual_fd(state, fd);
-    }
-    let file = borrowed(fd)?;
-    file_stats(&file)
+pub(super) fn op_fs_fstat(
+    state: &OpState,
+    fd: i32,
+    bigint: bool,
+    #[buffer] out: &mut [u8],
+) -> Result<(), JsErrorBox> {
+    let fields = if VirtualMount::is_virtual_fd(fd) {
+        stat_virtual_fd(state, fd)?
+    } else {
+        let file = borrowed(fd)?;
+        file_stats(&file)?
+    };
+    fields.write_into(out, bigint)
 }
 
 #[op2(async(lazy))]
-#[string]
+#[buffer]
 pub(super) async fn op_fs_fstat_async(
     state: Rc<RefCell<OpState>>,
     fd: i32,
-) -> Result<String, JsErrorBox> {
+    bigint: bool,
+) -> Result<Vec<u8>, JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
-        return stat_virtual_fd(&state.borrow(), fd);
+        return Ok(stat_virtual_fd(&state.borrow(), fd)?.to_bytes(bigint));
     }
     let file = borrowed(fd)?.try_clone().map_err(fs_error)?;
-    spawn_blocking(move || file_stats(&file)).await?
+    spawn_blocking(move || file_stats(&file).map(|fields| fields.to_bytes(bigint))).await?
 }
 
 #[op2]
-#[string]
-pub(super) fn op_fs_stat(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if let Some(mount) = payload_mount(state, path) {
+pub(super) fn op_fs_stat(
+    state: &OpState,
+    #[string] path: &str,
+    bigint: bool,
+    #[buffer] out: &mut [u8],
+) -> Result<(), JsErrorBox> {
+    let fields = if let Some(mount) = payload_mount(state, path) {
         let stat = mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
-        return Ok(virtual_mount::encode_stat(&stat));
-    }
-    stat_path(path, true)
+        StatFields::from_virtual(&stat)
+    } else {
+        stat_path(path, true)?
+    };
+    fields.write_into(out, bigint)
 }
 
 #[op2]
-#[string]
-pub(super) fn op_fs_lstat(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if let Some(mount) = payload_mount(state, path) {
+pub(super) fn op_fs_lstat(
+    state: &OpState,
+    #[string] path: &str,
+    bigint: bool,
+    #[buffer] out: &mut [u8],
+) -> Result<(), JsErrorBox> {
+    let fields = if let Some(mount) = payload_mount(state, path) {
         let stat = mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
-        return Ok(virtual_mount::encode_stat(&stat));
-    }
-    stat_path(path, false)
+        StatFields::from_virtual(&stat)
+    } else {
+        stat_path(path, false)?
+    };
+    fields.write_into(out, bigint)
 }
 
 #[op2(async(lazy))]
-#[string]
+#[buffer]
 pub(super) async fn op_fs_stat_async(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
-) -> Result<String, JsErrorBox> {
-    stat_async(&state, path, true).await
+    bigint: bool,
+) -> Result<Vec<u8>, JsErrorBox> {
+    stat_async(&state, path, true, bigint).await
 }
 
 #[op2(async(lazy))]
-#[string]
+#[buffer]
 pub(super) async fn op_fs_lstat_async(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
-) -> Result<String, JsErrorBox> {
-    stat_async(&state, path, false).await
+    bigint: bool,
+) -> Result<Vec<u8>, JsErrorBox> {
+    stat_async(&state, path, false, bigint).await
 }
 
 fn virtual_statfs() -> String {
@@ -321,21 +428,53 @@ pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::format_stats;
+    use super::{STAT_BYTE_LEN, StatFields};
 
     #[test]
-    fn format_stats_encodes_eighteen_nul_separated_fields() {
-        let encoded = format_stats(
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-            [(11, 12), (13, 14), (15, 16), (-17, 18)],
-        );
-        let fields: Vec<&str> = encoded.split('\0').collect();
+    fn stat_fields_encode_eighteen_float_and_bigint_slots() {
+        let fields = StatFields {
+            ints: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            times: [(11, 12), (13, 14), (15, 16), (-17, 18)],
+        };
+
+        let floats = fields.to_bytes(false);
+        assert_eq!(floats.len(), STAT_BYTE_LEN);
+        let decoded_floats: Vec<u64> = floats
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&chunk| u64::from_ne_bytes(chunk))
+            .collect();
+        let expected_floats: [u64; 18] = [
+            1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+            16.0, -17.0, 18.0,
+        ]
+        .map(f64::to_bits);
+        assert_eq!(decoded_floats, expected_floats);
+
+        let bigints = fields.to_bytes(true);
+        assert_eq!(bigints.len(), STAT_BYTE_LEN);
+        let decoded_bigints: Vec<i64> = bigints
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&chunk| i64::from_ne_bytes(chunk))
+            .collect();
         assert_eq!(
-            fields,
+            decoded_bigints,
             [
-                "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
-                "16", "-17", "18",
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, -17, 18,
             ]
         );
+    }
+
+    #[test]
+    fn stat_fields_reject_short_buffer() {
+        let fields = StatFields {
+            ints: [0; 10],
+            times: [(0, 0); 4],
+        };
+        let mut short = [0_u8; STAT_BYTE_LEN - 1];
+        assert!(fields.write_into(&mut short, false).is_err());
     }
 }

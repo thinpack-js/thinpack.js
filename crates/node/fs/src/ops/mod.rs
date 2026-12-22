@@ -21,6 +21,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     fd::op_fs_read(),
     fd::op_fs_read_async(),
     fd::op_fs_read_all_utf8(),
+    fd::op_fs_read_file_utf8(),
     fd::op_fs_read_file_async(),
     fd::op_fs_read_fd_async(),
     fd::op_fs_write_file_async(),

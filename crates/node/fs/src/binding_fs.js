@@ -102,16 +102,14 @@
   const encodePath = (value, encoding) =>
     encoding === "buffer" ? Buffer.from(value) : value;
 
-  const decodeStats = (payload, bigint) => {
-    const fields = payload.split(kSep);
-    const stats = bigint
-      ? new BigInt64Array(fields.length)
-      : new Float64Array(fields.length);
-    for (let index = 0; index < fields.length; index += 1) {
-      stats[index] = bigint ? BigInt(fields[index]) : Number(fields[index]);
-    }
-    return stats;
-  };
+  const STAT_FIELD_COUNT = 18;
+  const STAT_VALUES = new Float64Array(STAT_FIELD_COUNT);
+  const STAT_VALUES_BIGINT = new BigInt64Array(STAT_FIELD_COUNT);
+
+  const wrapStats = (bytes, bigint) =>
+    bigint
+      ? new BigInt64Array(bytes.buffer, bytes.byteOffset, STAT_FIELD_COUNT)
+      : new Float64Array(bytes.buffer, bytes.byteOffset, STAT_FIELD_COUNT);
 
   const isNoEntry = (error) =>
     error.errno === ENOENT ||
@@ -245,19 +243,33 @@
   };
 
   const stat = (req, name, path, bigint, throwIfNoEntry) => {
+    const useBigInt = Boolean(bigint);
     const handleError = (error) => {
       if (throwIfNoEntry === false && isNoEntry(error)) return undefined;
       throw error;
     };
-    const decode = (value) => decodeStats(value, bigint);
-    return request(req, () => {
+    if (req === undefined) {
+      const out = useBigInt ? STAT_VALUES_BIGINT : STAT_VALUES;
       try {
-        return decode(call(name, path, undefined, () => ops["op_fs_" + name](toPath(path))));
+        ops["op_fs_" + name](toPath(path), useBigInt, out);
+        return out;
       } catch (error) {
-        return handleError(error);
+        return handleError(
+          error.name === "FsError"
+            ? new UVException({ errno: Number(error.message), syscall: name, path })
+            : error,
+        );
       }
-    }, () => callAsync(name, path, undefined, () =>
-      ops["op_fs_" + name + "_async"](toPath(path))).then(decode, handleError));
+    }
+    const result = callAsync(name, path, undefined, () =>
+      ops["op_fs_" + name + "_async"](toPath(path), useBigInt))
+      .then((output) => wrapStats(output, useBigInt), handleError);
+    if (req === kUsePromises) return result;
+    result.then(
+      (value) => req.oncomplete(null, value),
+      (error) => req.oncomplete(error),
+    );
+    return undefined;
   };
 
   function* walkDirectory(path, withFileTypes) {
@@ -337,15 +349,16 @@
       if (typeof pathOrFd === "number") {
         return call("read", undefined, undefined, () => ops.op_fs_read_all_utf8(pathOrFd));
       }
-      const fd = call("open", pathOrFd, undefined, () =>
-        ops.op_fs_open(toPath(pathOrFd), flags, 0o666));
       try {
-        return call("read", undefined, undefined, () => ops.op_fs_read_all_utf8(fd));
-      } finally {
-        try {
-          ops.op_fs_close(fd);
-        } catch {
-        }
+        return ops.op_fs_read_file_utf8(toPath(pathOrFd), flags);
+      } catch (error) {
+        if (error.name !== "FsError" && error.name !== "FsReadError") throw error;
+        const syscall = error.name === "FsReadError" ? "read" : "open";
+        throw new UVException({
+          errno: Number(error.message),
+          syscall,
+          path: syscall === "open" ? pathOrFd : undefined,
+        });
       }
     },
 
@@ -395,10 +408,26 @@
     },
 
     fstat(fd, bigint, req) {
-      const decode = (payload) => decodeStats(payload, bigint);
-      return request(req,
-        () => decode(call("fstat", undefined, undefined, () => ops.op_fs_fstat(fd))),
-        () => callAsync("fstat", undefined, undefined, () => ops.op_fs_fstat_async(fd)).then(decode));
+      const useBigInt = Boolean(bigint);
+      if (req === undefined) {
+        const out = useBigInt ? STAT_VALUES_BIGINT : STAT_VALUES;
+        try {
+          ops.op_fs_fstat(fd, useBigInt, out);
+          return out;
+        } catch (error) {
+          if (error.name !== "FsError") throw error;
+          throw new UVException({ errno: Number(error.message), syscall: "fstat" });
+        }
+      }
+      const result = callAsync("fstat", undefined, undefined, () =>
+        ops.op_fs_fstat_async(fd, useBigInt))
+        .then((output) => wrapStats(output, useBigInt));
+      if (req === kUsePromises) return result;
+      result.then(
+        (value) => req.oncomplete(null, value),
+        (error) => req.oncomplete(error),
+      );
+      return undefined;
     },
 
     stat(path, bigint, req, throwIfNoEntry) {

@@ -15,7 +15,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 #[cfg(windows)]
 use rustc_hash::FxHashSet;
 use thinpack_core::spawn_blocking;
-use thinpack_core::uv::{UV_EBADF, UV_EFBIG, UV_EIO, UV_ENOENT, UV_EROFS};
+use thinpack_core::uv::{UV_EBADF, UV_EFBIG, UV_EIO, UV_EISDIR, UV_ENOENT, UV_EROFS};
 use thinpack_ops::{JsBuffer, JsErrorBox, OpState, op2};
 
 use crate::virtual_mount::VirtualMount;
@@ -336,6 +336,31 @@ pub(super) async fn op_fs_read_async(
     .await?
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly as a Result::map_err adapter"
+)]
+fn fs_read_error(error: JsErrorBox) -> JsErrorBox {
+    JsErrorBox::new("FsReadError", error.get_message())
+}
+
+fn read_virtual_utf8(mount: &VirtualMount, path: &str, flags: i32) -> Result<String, JsErrorBox> {
+    if !opens_readonly(flags) {
+        return Err(errno_error(UV_EROFS));
+    }
+    let stat = mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
+    if !stat.is_file {
+        return Err(fs_read_error(errno_error(UV_EISDIR)));
+    }
+    if stat.len > MAX_UTF8_FILE_BYTES {
+        return Err(fs_read_error(errno_error(UV_EFBIG)));
+    }
+    let bytes = mount
+        .read(path)
+        .ok_or_else(|| fs_read_error(errno_error(UV_EIO)))?;
+    Ok(bytes_to_utf8_lossy(bytes))
+}
+
 #[op2]
 #[string]
 pub(super) fn op_fs_read_all_utf8(state: &OpState, fd: i32) -> Result<String, JsErrorBox> {
@@ -347,6 +372,20 @@ pub(super) fn op_fs_read_all_utf8(state: &OpState, fd: i32) -> Result<String, Js
     }
     let file = borrowed(fd)?;
     read_all_utf8(&file)
+}
+
+#[op2]
+#[string]
+pub(super) fn op_fs_read_file_utf8(
+    state: &OpState,
+    #[string] path: &str,
+    flags: i32,
+) -> Result<String, JsErrorBox> {
+    if let Some(mount) = payload_mount(state, path) {
+        return read_virtual_utf8(mount, path, flags);
+    }
+    let file = open(path, flags, 0o666).map_err(fs_error)?;
+    read_all_utf8(&file).map_err(fs_read_error)
 }
 
 #[op2(async(lazy))]

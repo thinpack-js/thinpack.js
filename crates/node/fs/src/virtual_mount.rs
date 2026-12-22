@@ -1,13 +1,10 @@
 use std::cell::{Cell, RefCell};
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use rustc_hash::FxHashMap;
 use thinpack_core::{VirtualEntry, VirtualFilesRef, VirtualStat};
 
 const FIRST_VIRTUAL_FD: i32 = 1 << 30;
-const S_IFREG: u64 = 0o100_000;
-const S_IFDIR: u64 = 0o040_000;
-const PAYLOAD_MODE: u64 = 0o755;
 
 pub struct VirtualMount {
     files: VirtualFilesRef,
@@ -111,40 +108,6 @@ impl VirtualMount {
         handle.position = handle.contents.len();
         Some(rest)
     }
-}
-
-pub(crate) fn encode_stat(stat: &VirtualStat) -> String {
-    // Payload files are staged with owner-execute permission before spawning and
-    // virtual `access` already accepts `X_OK`. Reporting execute bits keeps
-    // launchers that probe `stat` mode from trying to `chmod` the read-only mount.
-    let mode = if stat.is_dir {
-        S_IFDIR | PAYLOAD_MODE
-    } else {
-        S_IFREG | PAYLOAD_MODE
-    };
-    let fields: [u64; 10] = [
-        0,
-        mode,
-        1,
-        0,
-        0,
-        0,
-        4096,
-        0,
-        stat.len,
-        stat.len.div_ceil(512),
-    ];
-    let mut encoded = String::with_capacity(80);
-    for field in fields {
-        write!(encoded, "{field}\0").expect("writing into a String");
-    }
-    // Four time pairs, with birthtime at offsets 16/17.
-    encoded.push('0');
-    for _ in 0..7 {
-        encoded.push('\0');
-        encoded.push('0');
-    }
-    encoded
 }
 
 pub(crate) fn encode_entries(entries: &[VirtualEntry], with_types: bool) -> String {

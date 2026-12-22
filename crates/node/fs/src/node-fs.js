@@ -609,13 +609,17 @@ function tryReadSyncWithUserBuffer(fd, isUserFd, buffer, byteLengthName) {
  *   }} [options]
  * @returns {string | Buffer}
  */
+const kDefaultReadFileOptions = { flag: 'r' };
+const kDefaultBigIntOptions = { __proto__: null, bigint: false };
+const kDefaultStatSyncOptions = { __proto__: null, bigint: false, throwIfNoEntry: true };
+
 function readFileSync(path, options) {
   const h = vfsState.handlers;
   if (h !== null) {
     const result = h.readFileSync(path, options);
     if (result !== undefined) return result;
   }
-  options = getOptions(options, { flag: 'r' });
+  options = getOptions(options, kDefaultReadFileOptions);
   validateReadFileBufferOptions(options);
   const hasUserBuffer = options.buffer !== undefined;
 
@@ -2117,7 +2121,7 @@ function statfs(path, options = { __proto__: null, bigint: false }, callback) {
  * @param {{ bigint?: boolean; }} [options]
  * @returns {Stats | undefined}
  */
-function fstatSync(fd, options = { __proto__: null, bigint: false }) {
+function fstatSync(fd, options = kDefaultBigIntOptions) {
   const h = vfsState.handlers;
   if (h !== null) {
     const result = h.fstatSync(fd);
@@ -2140,7 +2144,7 @@ function fstatSync(fd, options = { __proto__: null, bigint: false }) {
  *   }} [options]
  * @returns {Stats | undefined}
  */
-function lstatSync(path, options = { __proto__: null, bigint: false, throwIfNoEntry: true }) {
+function lstatSync(path, options = kDefaultStatSyncOptions) {
   const h = vfsState.handlers;
   if (h !== null) {
     try {
@@ -2180,7 +2184,7 @@ function lstatSync(path, options = { __proto__: null, bigint: false, throwIfNoEn
  *   }} [options]
  * @returns {Stats}
  */
-function statSync(path, options = { __proto__: null, bigint: false, throwIfNoEntry: true }) {
+function statSync(path, options = kDefaultStatSyncOptions) {
   const h = vfsState.handlers;
   if (h !== null) {
     try {
