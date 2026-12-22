@@ -28,15 +28,14 @@ struct Staged {
 
 impl PayloadExecutables {
     fn stage(&self, files: &VirtualFilesRef, program: &str) -> Result<Option<String>, ChildError> {
-        let path = Path::new(program);
-        if !path.starts_with(thinpack_vfs::ROOT) {
+        let Some(virtual_path) = payload_program_path(program) else {
             return Ok(None);
-        }
-        let Some(contents) = files.read(program) else {
+        };
+        let Some(contents) = files.read(&virtual_path) else {
             return Ok(None);
         };
         let mut staged = self.staged.borrow_mut();
-        if let Some(existing) = staged.files.get(program) {
+        if let Some(existing) = staged.files.get(&virtual_path) {
             return Ok(Some(existing.to_string_lossy().into_owned()));
         }
         if staged.directory.is_none() {
@@ -54,11 +53,53 @@ impl PayloadExecutables {
             .to_path_buf();
         let index = staged.next;
         staged.next = staged.next.wrapping_add(1);
-        let target = directory.join(staged_file_name(program, index));
+        let target = directory.join(staged_file_name(&virtual_path, index));
         write_executable(&target, &contents).map_err(ChildError::spawn)?;
-        staged.files.insert(program.to_owned(), target.clone());
+        staged.files.insert(virtual_path, target.clone());
         Ok(Some(target.to_string_lossy().into_owned()))
     }
+}
+
+fn payload_program_path(program: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_payload_program_path(program)
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(program)
+            .starts_with(thinpack_vfs::ROOT)
+            .then(|| program.to_owned())
+    }
+}
+
+/// Normalizes Windows payload paths to the POSIX `/app/...` namespace.
+///
+/// `path.join('/app', ...)` yields a drive-less `\app\...` path and
+/// `path.resolve` adds the current drive; both still name the packed payload.
+#[cfg(any(windows, test))]
+fn windows_payload_program_path(program: &str) -> Option<String> {
+    let bytes = program.as_bytes();
+    let path = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &program[2..]
+    } else {
+        program
+    };
+    let rest = path.strip_prefix(['/', '\\'])?;
+    let mut segments = rest.split(['/', '\\']);
+    let root = segments.next()?;
+    if !root.eq_ignore_ascii_case(thinpack_vfs::ROOT.trim_start_matches('/')) {
+        return None;
+    }
+    let mut normalized = String::from(thinpack_vfs::ROOT);
+    for segment in segments {
+        if segment.is_empty() {
+            continue;
+        }
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    Some(normalized)
 }
 
 fn staged_file_name(program: &str, index: u32) -> String {
@@ -113,4 +154,46 @@ pub(crate) fn stage_program(state: &OpState, program: &str) -> Result<Option<Str
         return Ok(None);
     };
     executables.stage(files, program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{payload_program_path, staged_file_name, windows_payload_program_path};
+
+    #[test]
+    fn payload_program_paths_only_match_the_payload_root() {
+        assert_eq!(payload_program_path("/app"), Some("/app".to_owned()));
+        assert_eq!(
+            payload_program_path("/app/bin/tool.exe"),
+            Some("/app/bin/tool.exe".to_owned())
+        );
+        assert_eq!(payload_program_path("/application/tool"), None);
+        assert_eq!(payload_program_path("app/bin/tool"), None);
+    }
+
+    #[cfg(any(windows, test))]
+    #[test]
+    fn windows_payload_paths_normalize_drive_and_separators() {
+        assert_eq!(
+            windows_payload_program_path(r"C:\app\bin\jq.exe"),
+            Some("/app/bin/jq.exe".to_owned())
+        );
+        assert_eq!(
+            windows_payload_program_path(r"\app\bin\jq.exe"),
+            Some("/app/bin/jq.exe".to_owned())
+        );
+        assert_eq!(
+            windows_payload_program_path("/app/bin/jq.exe"),
+            Some("/app/bin/jq.exe".to_owned())
+        );
+        assert_eq!(windows_payload_program_path(r"C:\application\jq.exe"), None);
+        assert_eq!(windows_payload_program_path(r"C:\host\jq.exe"), None);
+        assert_eq!(windows_payload_program_path("app/bin/jq.exe"), None);
+    }
+
+    #[test]
+    fn staged_file_name_preserves_extensions_and_sanitizes_other_characters() {
+        assert_eq!(staged_file_name("/app/bin/jq.exe", 3), "3-jq.exe");
+        assert_eq!(staged_file_name("/app/bin/tool name", 0), "0-tool_name");
+    }
 }

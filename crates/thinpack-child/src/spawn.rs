@@ -172,7 +172,9 @@ impl Stdio {
 pub struct Spawn {
     program: String,
     /// The original program name exposed as the child's `argv[0]` when a payload
-    /// executable is staged to a temporary host path.
+    /// executable is staged to a temporary host path. Unix has an explicit
+    /// `argv[0]` override; Windows derives it from the command line instead.
+    #[cfg(unix)]
     arg0: Option<String>,
     args: Vec<String>,
     env: Vec<(String, String)>,
@@ -235,6 +237,7 @@ impl Spawn {
         check_no_null_bytes(cwd, "cwd")?;
         Ok(Self {
             program,
+            #[cfg(unix)]
             arg0: None,
             args: command_args,
             env,
@@ -252,6 +255,7 @@ impl Spawn {
         };
         Ok(Some(Self {
             program,
+            #[cfg(unix)]
             arg0: Some(self.program.clone()),
             args: self.args.clone(),
             env: self.env.clone(),
