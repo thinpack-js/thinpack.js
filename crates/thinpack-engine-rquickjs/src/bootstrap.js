@@ -308,6 +308,7 @@
   // from another QuickJS worker thread resolves it, and unref both timers.
   if (typeof Atomics.waitAsync !== "function") {
     const atomicsLoad = Atomics.load;
+    const dateNow = Date.now;
     const waitAsync = function waitAsync(typedArray, index, value, timeout = Infinity) {
       if (typedArray === null || typedArray === undefined ||
           !(typedArray.buffer instanceof SharedArrayBuffer)) {
@@ -343,18 +344,39 @@
           let settled = false;
           let timer = null;
           let poll = null;
+          let wait = 1;
+          const deadline = numberIsFinite(delay) ? dateNow() + delay : Infinity;
           const finish = (result) => {
             if (settled) return;
             settled = true;
             if (timer !== null) clearTimeout(timer);
-            if (poll !== null) clearInterval(poll);
+            if (poll !== null) clearTimeout(poll);
             resolve(result);
           };
-          poll = setInterval(() => {
-            if (atomicsLoad(typedArray, index) !== expected) finish("ok");
-          }, 1);
-          poll.unref();
-          if (Number.isFinite(delay)) {
+          const schedulePoll = () => {
+            if (settled) return;
+            let next = wait;
+            if (numberIsFinite(deadline)) {
+              const remaining = deadline - dateNow();
+              if (remaining <= 0) {
+                finish(atomicsLoad(typedArray, index) !== expected ? "ok" : "timed-out");
+                return;
+              }
+              if (next > remaining) next = remaining;
+            }
+            poll = setTimeout(() => {
+              poll = null;
+              if (atomicsLoad(typedArray, index) !== expected) {
+                finish("ok");
+                return;
+              }
+              if (wait < 16) wait *= 2;
+              schedulePoll();
+            }, next);
+            poll.unref();
+          };
+          schedulePoll();
+          if (numberIsFinite(delay)) {
             timer = setTimeout(() => finish("timed-out"), delay);
             timer.unref();
           }

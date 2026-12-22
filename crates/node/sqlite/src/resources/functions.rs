@@ -330,7 +330,7 @@ const fn flags_of(deterministic: bool, direct_only: bool) -> c_int {
     flags
 }
 
-#[op2(nofast)]
+#[op2]
 #[expect(
     clippy::too_many_arguments,
     reason = "op arity and order are fixed by the `node:sqlite` JavaScript API"

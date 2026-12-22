@@ -14,9 +14,9 @@ mod parse;
 /// Replaces a free function with a function of the same name and visibility returning
 /// `OpDecl`, keeping the original function body as a private nested item.
 ///
-/// Attribute arguments: `fast`, `nofast`, `async`, `async(lazy)`, `reentrant`, and
-/// `required(N)`. Both `fn` and `const fn` free functions are accepted; `#[buffer]
-/// &mut [u8]` arguments are supported on synchronous ops. Value attributes:
+/// Attribute arguments: `async`, `async(lazy)`, and `required(N)`. Both `fn` and
+/// `const fn` free functions are accepted; `#[buffer] &mut [u8]` arguments are
+/// supported on synchronous ops. Value attributes:
 /// `#[string]`, `#[number]`, `#[smi]`, `#[bigint]`, `#[buffer]`, `#[serde]`.
 ///
 /// # Errors

@@ -61,7 +61,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_ffi_close_callback(),
 ];
 
-#[op2(nofast)]
+#[op2]
 fn op_ffi_dlopen(
     state: &mut OpState,
     #[string] path: &str,
@@ -121,7 +121,7 @@ fn op_ffi_dlopen(
     ]))
 }
 
-#[op2(nofast)]
+#[op2]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "op2 shared OpState and OpValue parameters must be owned by value"
@@ -149,7 +149,7 @@ fn op_ffi_call(
     Ok(invoke_function(&function, &ffi_args))
 }
 
-#[op2(fast)]
+#[op2]
 fn op_ffi_close(state: &mut OpState, #[smi] library: u32) {
     state.borrow_mut::<FfiState>().close_library(library);
 }

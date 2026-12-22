@@ -10,7 +10,7 @@ use super::Resources;
 use crate::callbacks;
 use crate::errors::{error, errstr, rusqlite_error, sqlite_error};
 
-#[op2(nofast)]
+#[op2]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "op2 shared OpState parameter must be owned by value"

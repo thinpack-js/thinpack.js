@@ -385,7 +385,7 @@ mod unix {
         Ok(())
     }
 
-    #[op2(async(lazy), fast)]
+    #[op2(async(lazy))]
     pub(super) async fn op_child_channel_accept(
         _channel: u32,
         _child: u32,
@@ -393,7 +393,7 @@ mod unix {
         Ok(())
     }
 
-    #[op2(fast)]
+    #[op2]
     pub(super) fn op_child_channel_adopt(state: &OpState, fd: i32) -> Result<u32, ChildError> {
         adopt(state, fd)
     }
@@ -623,7 +623,7 @@ mod windows {
         stream.write_all(bytes).map_err(io_error)
     }
 
-    #[op2(async(lazy), fast)]
+    #[op2(async(lazy))]
     pub(super) async fn op_child_channel_accept(
         state: Rc<RefCell<OpState>>,
         channel: u32,
@@ -639,7 +639,7 @@ mod windows {
         accept(&channels, &children, channel).await
     }
 
-    #[op2(fast)]
+    #[op2]
     pub(super) fn op_child_channel_adopt_port(
         state: &OpState,
         port: u16,
@@ -674,14 +674,14 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_child_channel_close(),
 ];
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 async fn op_child_channel_read(state: Rc<RefCell<OpState>>, id: u32) -> Result<String, ChildError> {
     let entry = channel_of(platform::channel_table(&state.borrow()), id)?;
     platform::read_frame(&entry).await
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 async fn op_child_channel_read_bytes(
     state: Rc<RefCell<OpState>>,
@@ -691,7 +691,7 @@ async fn op_child_channel_read_bytes(
     platform::read_advanced_frame(&entry).await
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 async fn op_child_channel_write(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -702,7 +702,7 @@ async fn op_child_channel_write(
     platform::write_frame(&entry, &bytes).await
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 async fn op_child_channel_write_bytes(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -713,7 +713,7 @@ async fn op_child_channel_write_bytes(
     platform::write_frame(&entry, &bytes).await
 }
 
-#[op2(fast)]
+#[op2]
 fn op_child_channel_write_sync(
     state: &OpState,
     id: u32,
@@ -724,7 +724,7 @@ fn op_child_channel_write_sync(
     platform::write_frame_sync(&entry, &bytes)
 }
 
-#[op2(fast)]
+#[op2]
 fn op_child_channel_close(state: &OpState, id: u32) {
     let Some(entry) = lock_channels(platform::channel_table(state)).remove(&id) else {
         return;

@@ -153,7 +153,7 @@ pub(super) async fn op_http2_send_trailers(
     }
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 pub(super) async fn op_http2_next_event(
     state: Rc<RefCell<OpState>>,
@@ -191,7 +191,7 @@ pub(super) async fn op_http2_reset_stream(
     }
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_http2_close_session(state: &OpState, session_id: u32) {
     let state = state.borrow::<Arc<Http2State>>();
     let Some(session) = state.sessions().remove(&session_id) else {
@@ -218,7 +218,7 @@ pub(super) fn op_http2_session_info(
     Ok(session_of(state, session_id)?.info.clone())
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_http2_goaway(
     state: &OpState,
     session_id: u32,
@@ -254,7 +254,7 @@ pub(super) fn op_http2_goaway(
         .map_err(|_| invalid_session())
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 pub(super) async fn op_http2_session_event(
     state: Rc<RefCell<OpState>>,
@@ -266,7 +266,7 @@ pub(super) async fn op_http2_session_event(
     Ok(incoming.recv().await)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_http2_ping(
     state: Rc<RefCell<OpState>>,
     session_id: u32,

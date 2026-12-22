@@ -78,21 +78,21 @@ fn op_thinpack_exec_argv(state: &OpState) -> Option<String> {
         .map(|inv| inv.exec_argv.join("\0"))
 }
 
-#[op2(fast)]
+#[op2]
 fn op_thinpack_self_exec_depth(state: &OpState) -> u32 {
     state
         .try_borrow::<Invocation>()
         .map_or(0, |inv| inv.self_exec_depth)
 }
 
-#[op2(fast)]
+#[op2]
 fn op_thinpack_is_main_isolate(state: &OpState) -> bool {
     state
         .try_borrow::<IsMainIsolate>()
         .is_some_and(|main| main.0)
 }
 
-#[op2(fast)]
+#[op2]
 fn op_loader_is_packed(state: &OpState) -> bool {
     matches!(state.borrow::<ModuleFs>(), ModuleFs::Packed(_))
 }
@@ -544,7 +544,7 @@ fn op_require_target(
 }
 
 #[cfg(feature = "esm-hooks")]
-#[op2(fast)]
+#[op2]
 fn op_esm_async_active(state: Rc<RefCell<OpState>>) -> bool {
     state
         .borrow()
@@ -553,7 +553,7 @@ fn op_esm_async_active(state: Rc<RefCell<OpState>>) -> bool {
 }
 
 #[cfg(feature = "esm-hooks")]
-#[op2(fast)]
+#[op2]
 fn op_esm_set_sync_hooks_active(state: &OpState) {
     if let Some(loader) = state.try_borrow::<Rc<EsmLoader>>() {
         loader.activate_sync_hooks();

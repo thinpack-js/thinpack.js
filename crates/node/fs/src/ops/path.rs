@@ -133,7 +133,7 @@ pub(super) fn op_fs_readdir(
     read_directory(path, with_types)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 pub(super) async fn op_fs_readdir_async(
     state: Rc<RefCell<OpState>>,
@@ -232,7 +232,7 @@ pub(super) fn op_fs_mkdir(
     mkdir(path, mode, recursive)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 pub(super) async fn op_fs_mkdir_async(
     state: Rc<RefCell<OpState>>,
@@ -246,7 +246,7 @@ pub(super) async fn op_fs_mkdir_async(
     spawn_blocking(move || mkdir(&path, mode, recursive)).await?
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_rmdir(state: &OpState, #[string] path: &str) -> Result<(), JsErrorBox> {
     if is_virtual_path(state, path) {
         return Err(errno_error(UV_EROFS));
@@ -271,7 +271,7 @@ fn remove(path: &str, recursive: bool) -> Result<(), JsErrorBox> {
     result.map_err(fs_error)
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_rm(
     state: &OpState,
     #[string] path: &str,
@@ -283,7 +283,7 @@ pub(super) fn op_fs_rm(
     remove(path, recursive)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_fs_rm_async(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
@@ -295,7 +295,7 @@ pub(super) async fn op_fs_rm_async(
     spawn_blocking(move || remove(&path, recursive)).await?
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_unlink(state: &OpState, #[string] path: &str) -> Result<(), JsErrorBox> {
     if is_virtual_path(state, path) {
         return Err(errno_error(UV_EROFS));
@@ -303,7 +303,7 @@ pub(super) fn op_fs_unlink(state: &OpState, #[string] path: &str) -> Result<(), 
     std::fs::remove_file(path).map_err(fs_error)
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_rename(
     state: &OpState,
     #[string] old_path: &str,
@@ -362,7 +362,7 @@ fn copy_to(mut source: impl Read, destination: &str, mode: u32) -> Result<(), Js
         .map_err(fs_error)
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_copy_file(
     state: &OpState,
     #[string] source: &str,
@@ -373,7 +373,7 @@ pub(super) fn op_fs_copy_file(
     copy_file(source, destination, mode, virtual_contents)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_fs_copy_file_async(
     state: Rc<RefCell<OpState>>,
     #[string] source: String,
@@ -403,7 +403,7 @@ fn chmod(path: &str, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_chmod(
     state: &OpState,
     #[string] path: &str,
@@ -432,7 +432,7 @@ const fn fchmod_mode(mode: u32) -> libc::mode_t {
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_fchmod(#[smi] fd: i32, #[smi] mode: u32) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(UV_EROFS));
@@ -445,7 +445,7 @@ pub(super) fn op_fs_fchmod(#[smi] fd: i32, #[smi] mode: u32) -> Result<(), JsErr
 }
 
 #[cfg(windows)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_fchmod(#[smi] fd: i32, #[smi] mode: u32) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(UV_EROFS));
@@ -473,7 +473,7 @@ fn file_times(atime: f64, mtime: f64) -> Result<FileTimes, JsErrorBox> {
         .set_modified(system_time(mtime)?))
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_utimes(
     state: &OpState,
     #[string] path: &str,
@@ -486,7 +486,7 @@ pub(super) fn op_fs_utimes(
     std::fs::set_times(path, file_times(atime, mtime)?).map_err(fs_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_futimes(#[smi] fd: i32, atime: f64, mtime: f64) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(UV_EROFS));
@@ -495,7 +495,7 @@ pub(super) fn op_fs_futimes(#[smi] fd: i32, atime: f64, mtime: f64) -> Result<()
     file.set_times(file_times(atime, mtime)?).map_err(fs_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_lutimes(
     state: &OpState,
     #[string] path: &str,
@@ -537,7 +537,7 @@ fn symlink(target: &str, path: &str, target_is_dir: bool) -> io::Result<()> {
     }
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_symlink(
     state: &OpState,
     #[string] target: &str,
@@ -627,7 +627,7 @@ pub(super) fn op_fs_realpath(state: &OpState, #[string] path: &str) -> Result<St
     realpath(path)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 pub(super) async fn op_fs_realpath_async(
     state: Rc<RefCell<OpState>>,
@@ -686,7 +686,7 @@ fn check_access(path: &str, mode: u32) -> Result<(), JsErrorBox> {
     Ok(())
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_access(
     state: &OpState,
     #[string] path: &str,
@@ -699,7 +699,7 @@ pub(super) fn op_fs_access(
     check_access(path, mode)
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_exists(state: &OpState, #[string] path: &str) -> bool {
     if let Some(mount) = payload_mount(state, path) {
         return mount.stat(path).is_some();
@@ -707,7 +707,7 @@ pub(super) fn op_fs_exists(state: &OpState, #[string] path: &str) -> bool {
     Path::new(path).exists()
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_link(
     state: &OpState,
     #[string] existing: &str,
@@ -730,7 +730,7 @@ const fn ownership(uid: i32, gid: i32) -> (u32, u32) {
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_chown(
     state: &OpState,
     #[string] path: &str,
@@ -745,7 +745,7 @@ pub(super) fn op_fs_chown(
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_lchown(
     state: &OpState,
     #[string] path: &str,
@@ -760,7 +760,7 @@ pub(super) fn op_fs_lchown(
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_fchown(
     #[smi] fd: i32,
     #[smi] uid: i32,
@@ -779,7 +779,7 @@ pub(super) fn op_fs_fchown(
 }
 
 #[cfg(windows)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_chown(
     state: &OpState,
     #[string] path: &str,
@@ -793,7 +793,7 @@ pub(super) fn op_fs_chown(
 }
 
 #[cfg(windows)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_lchown(
     state: &OpState,
     #[string] path: &str,
@@ -807,7 +807,7 @@ pub(super) fn op_fs_lchown(
 }
 
 #[cfg(windows)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_fchown(
     #[smi] fd: i32,
     #[smi] _uid: i32,

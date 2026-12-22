@@ -117,7 +117,7 @@ fn stream_plaintext(stream: &mut StreamConnection) -> Result<(), JsErrorBox> {
     Ok(())
 }
 
-#[op2(fast)]
+#[op2]
 #[expect(
     clippy::too_many_arguments,
     reason = "the op ABI passes tls.connect's option bag positionally"
@@ -159,7 +159,7 @@ pub(super) fn op_tls_stream_client(
     Ok(id)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_stream_server(
     state: &OpState,
     #[string] cert_pem: &str,
@@ -185,7 +185,7 @@ pub(super) fn op_tls_stream_server(
     Ok(id)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_stream_feed(
     state: &OpState,
     id: u32,
@@ -211,7 +211,7 @@ pub(super) fn op_tls_stream_feed(
     Ok(())
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_stream_eof(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
     let state = state.borrow::<Rc<TlsState>>();
     let mut streams = state.streams.borrow_mut();
@@ -231,7 +231,7 @@ pub(super) fn op_tls_stream_eof(state: &OpState, id: u32) -> Result<(), JsErrorB
     stream_plaintext(stream)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_stream_write(
     state: &OpState,
     id: u32,
@@ -289,7 +289,7 @@ pub(super) fn op_tls_stream_output(state: &OpState, id: u32) -> Result<Vec<u8>, 
     Ok(output)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_stream_shutdown(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
     let state = state.borrow::<Rc<TlsState>>();
     let mut streams = state.streams.borrow_mut();
@@ -363,7 +363,7 @@ pub(super) fn op_tls_stream_peer_certificates(
     )
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_stream_close(state: &OpState, id: u32) {
     let state = state.borrow::<Rc<TlsState>>();
     let _ = state.streams.borrow_mut().remove(&id);

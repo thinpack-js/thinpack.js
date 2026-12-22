@@ -31,15 +31,15 @@ struct ResourceIds {
     counter: ResourceId,
 }
 
-#[thinpack_ops::op2(fast)]
+#[thinpack_ops::op2]
 fn op_mul(a: f64, b: f64) -> f64 {
     a * b
 }
-#[op2(fast)]
+#[op2]
 fn op_not(value: bool) -> bool {
     !value
 }
-#[op2(nofast, reentrant)]
+#[op2]
 #[number]
 fn op_numbers(#[smi] a: u32, #[number] b: usize) -> usize {
     a as usize + b
@@ -146,7 +146,7 @@ async fn op_async_double(value: u32) -> u32 {
     tokio::task::yield_now().await;
     cell.get() * 2
 }
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 async fn op_async_add(a: i32, b: i32) -> Result<i32, OpError> {
     tokio::time::sleep(Duration::from_millis(1)).await;
     a.checked_add(b)
@@ -164,7 +164,7 @@ async fn op_async_bigint(#[bigint] value: Option<i64>) -> Option<i64> {
     tokio::task::yield_now().await;
     value.map(|value| value + 1)
 }
-#[op2(fast)]
+#[op2]
 const fn op_const_len(#[buffer] data: &[u8]) -> usize {
     data.len()
 }
@@ -176,15 +176,15 @@ fn op_required_sum(a: u32, b: u32) -> u32 {
 fn op_required_len(#[string] name: &str) -> usize {
     name.len()
 }
-#[op2(reentrant)]
+#[op2]
 fn op_reentrant(value: u32) -> u32 {
     value + 1
 }
-#[op2(nofast)]
+#[op2]
 fn op_nofast(value: u32) -> u32 {
     value * 2
 }
-#[op2(async(lazy), fast, required(2))]
+#[op2(async(lazy), required(2))]
 async fn op_async_required_sum(a: u32, b: u32) -> u32 {
     tokio::task::yield_now().await;
     a + b

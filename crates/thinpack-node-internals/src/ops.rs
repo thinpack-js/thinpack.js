@@ -288,7 +288,7 @@ fn base64_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
 /// `Buffer#write` with `latin1` or `ascii`: Node writes the low byte of every
 /// UTF-16 code unit, so `\u20ac` becomes `0xac`. The JS side sends only
 /// well-formed strings here and slices `target` to the active write window.
-#[op2(nofast)]
+#[op2]
 #[number]
 pub(crate) fn op_binding_latin1_write(#[buffer] target: &mut [u8], #[string] value: &str) -> usize {
     latin1_write(target, value)
@@ -302,7 +302,7 @@ pub(crate) const fn op_binding_utf8_encode(#[string] value: String) -> Vec<u8> {
 }
 
 /// Bytes `value` occupies once encoded, counting unpaired surrogates as U+FFFD.
-#[op2(nofast)]
+#[op2]
 #[number]
 pub(crate) const fn op_binding_utf8_length(#[string] value: &str) -> usize {
     value.len()
@@ -310,7 +310,7 @@ pub(crate) const fn op_binding_utf8_length(#[string] value: &str) -> usize {
 
 /// Encodes `value` into `target`, never past `target.len()` bytes, and
 /// returns the bytes written. A character that does not fit is not split.
-#[op2(nofast)]
+#[op2]
 #[number]
 pub(crate) fn op_binding_utf8_write(#[buffer] target: &mut [u8], #[string] value: &str) -> usize {
     utf8_write(target, value)
@@ -352,7 +352,7 @@ pub(crate) fn op_binding_utf8_slice(
 }
 
 /// `Buffer.compare` ordering: the first differing byte decides, then the length.
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_compare(#[buffer] left: &[u8], #[buffer] right: &[u8]) -> i32 {
     match left.cmp(right) {
         Ordering::Less => -1,
@@ -365,7 +365,7 @@ pub(crate) fn op_binding_compare(#[buffer] left: &[u8], #[buffer] right: &[u8]) 
 /// `last` when `forward` is set, otherwise at `from, from - step, ..` down to
 /// zero. The JS side clamps `from` to `last` before walking backwards, because
 /// `Buffer#indexOf` searches before the start offset when `from` is past the end.
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_index_of(
     #[buffer] haystack: &[u8],
     #[buffer] needle: &[u8],
@@ -380,7 +380,7 @@ pub(crate) fn op_binding_index_of(
 /// First position of `value` (a byte) at `from, from + 1, ..` below `last` when
 /// `forward` is set, otherwise the last one at or below `from` that is also below
 /// `last`. Same clamping contract as [`op_binding_index_of`].
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_index_of_byte(
     #[buffer] haystack: &[u8],
     #[smi] value: u32,
@@ -392,7 +392,7 @@ pub(crate) fn op_binding_index_of_byte(
 }
 
 /// `Buffer#swap16`/`32`/`64`: reverse the bytes inside every `size`-byte group.
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_swap(#[buffer] bytes: &mut [u8], #[number] size: usize) {
     if size < 2 {
         return;
@@ -402,12 +402,12 @@ pub(crate) fn op_binding_swap(#[buffer] bytes: &mut [u8], #[number] size: usize)
     }
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) const fn op_binding_is_ascii(#[buffer] bytes: &[u8]) -> bool {
     bytes.is_ascii()
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) const fn op_binding_is_utf8(#[buffer] bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
 }
@@ -445,7 +445,7 @@ pub(crate) fn op_binding_hex_decode(
 }
 
 /// `Buffer.isLatin1`: every code unit is representable in Latin-1.
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_is_latin1(#[string] value: &str) -> bool {
     if value.is_ascii() {
         return true;
@@ -454,7 +454,7 @@ pub(crate) fn op_binding_is_latin1(#[string] value: &str) -> bool {
 }
 
 /// `Buffer#stringLength(input, 'utf8')`: the UTF-16 length of the decoded bytes.
-#[op2(fast)]
+#[op2]
 #[number]
 pub(crate) fn op_binding_string_length_utf8(#[buffer] bytes: &[u8]) -> usize {
     string_length_utf8(bytes)
@@ -778,7 +778,7 @@ pub(crate) fn op_text_decoder_decode(
 
 /// Releases an active streaming `TextDecoder` resource when JS resets after a
 /// non-decoding error (such as an invalid input argument).
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_text_decoder_close(state: &mut OpState, #[smi] handle: u32) {
     let _ = state.remove_resource(ResourceId(handle));
 }
@@ -879,7 +879,7 @@ fn matches_rule(addr: IpAddr, rule: &str) -> bool {
 }
 
 /// Returns `4` for IPv4, `6` for IPv6 (with optional Node zone ID), or `0`.
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_net_is_ip(#[string] value: &str) -> u8 {
     ip_version(value)
 }
@@ -907,7 +907,7 @@ pub(crate) fn op_net_normalize_subnet(
 }
 
 /// Compares two canonical IP addresses of the same family (`-1`, `0`, or `1`).
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_net_compare_ip(#[string] left: &str, #[string] right: &str, ipv6: bool) -> i32 {
     let (Some(left), Some(right)) = (parse_ip(left, ipv6), parse_ip(right, ipv6)) else {
         return 0;

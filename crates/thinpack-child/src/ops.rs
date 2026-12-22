@@ -13,7 +13,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_child_kill(),
 ];
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 async fn op_child_read(
     state: Rc<RefCell<OpState>>,
@@ -24,7 +24,7 @@ async fn op_child_read(
     table::read(&table, id, slot).await
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 async fn op_child_write(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -35,7 +35,7 @@ async fn op_child_write(
     table::write(&table, id, slot, &data).await
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 async fn op_child_close_write(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -45,14 +45,14 @@ async fn op_child_close_write(
     table::close_write(&table, id, slot).await
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 async fn op_child_wait(state: Rc<RefCell<OpState>>, id: u32) -> Result<String, ChildError> {
     let table = Arc::clone(table::children(&state.borrow()));
     table::wait(&table, id).await.map(|exited| exited.to_wire())
 }
 
-#[op2(fast)]
+#[op2]
 fn op_child_kill(state: &OpState, id: u32, signal: i32) -> Result<(), ChildError> {
     table::kill(state, id, signal)
 }

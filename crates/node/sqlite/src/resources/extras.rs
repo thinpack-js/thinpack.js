@@ -57,7 +57,7 @@ pub(super) fn op_sqlite_location(
     Ok((!path.is_empty()).then_some(path))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_limit(
     state: &OpState,
     #[smi] id: u32,
@@ -68,7 +68,7 @@ pub(super) fn op_sqlite_limit(
     connection.borrow().limit(kind).map_err(rusqlite_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_set_limit(
     state: &OpState,
     #[smi] id: u32,
@@ -104,7 +104,7 @@ pub(super) fn op_sqlite_serialize(
     Ok(data.to_vec().into_boxed_slice())
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_deserialize(
     state: &OpState,
     #[smi] id: u32,
@@ -126,7 +126,7 @@ pub(super) fn op_sqlite_deserialize(
         .map_err(rusqlite_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_enable_defensive(
     state: &OpState,
     #[smi] id: u32,
@@ -140,7 +140,7 @@ pub(super) fn op_sqlite_enable_defensive(
     Ok(())
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_enable_load_extension(
     state: &OpState,
     #[smi] id: u32,

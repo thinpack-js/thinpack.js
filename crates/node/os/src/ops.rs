@@ -165,19 +165,19 @@ pub(crate) fn op_os_hostname() -> String {
     hostname()
 }
 
-#[op2(fast)]
+#[op2]
 #[number]
 pub(crate) fn op_os_available_parallelism() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
-#[op2(fast)]
+#[op2]
 #[number]
 pub(crate) fn op_os_freemem() -> u64 {
     freemem()
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_os_uptime() -> f64 {
     uptime()
 }

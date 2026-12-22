@@ -52,7 +52,7 @@ fn connection_of(state: &NetState, id: u32) -> Result<Rc<Connection>, JsErrorBox
         .ok_or_else(bad_connection)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_cancel_connect(state: &OpState, attempt: u32) {
     let state = state.borrow::<Rc<NetState>>();
     if let Some(sender) = state.connect_cancels.borrow_mut().remove(&attempt) {
@@ -78,7 +78,7 @@ where
     result
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_connect(
     state: Rc<RefCell<OpState>>,
     #[string] host: String,
@@ -98,7 +98,7 @@ async fn connect_tcp(state: &NetState, host: String, port: u16) -> Result<u32, J
 }
 
 #[cfg(unix)]
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_connect_unix(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
@@ -115,7 +115,7 @@ async fn connect_unix(state: &NetState, path: String) -> Result<u32, JsErrorBox>
 }
 
 #[cfg(windows)]
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_connect_unix(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
@@ -139,7 +139,7 @@ fn connect_pipe(state: &NetState, path: &str) -> Result<u32, JsErrorBox> {
     ))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_cancel_read(state: &OpState, id: u32) {
     let state = state.borrow::<Rc<NetState>>();
     if let Some(connection) = state.connections.borrow().get(&id) {
@@ -147,7 +147,7 @@ pub(super) fn op_net_cancel_read(state: &OpState, id: u32) {
     }
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 pub(super) async fn op_net_read(
     state: Rc<RefCell<OpState>>,
@@ -182,7 +182,7 @@ pub(super) async fn op_net_read(
     Ok(buffer[..read].to_vec())
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_write(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -197,13 +197,13 @@ pub(super) async fn op_net_write(
     Ok(u32::try_from(data.len()).unwrap_or(u32::MAX))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_shutdown(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
     let state = state.borrow::<Rc<NetState>>();
     shutdown(state, id, 1)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_close(state: &OpState, id: u32) {
     let state = state.borrow::<Rc<NetState>>();
     #[cfg(windows)]
@@ -232,7 +232,7 @@ pub(super) fn op_net_info(state: &OpState, id: u32) -> String {
     )
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_set_no_delay(
     state: &OpState,
     id: u32,
@@ -245,7 +245,7 @@ pub(super) fn op_net_set_no_delay(
         .map_err(option_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_set_keep_alive(
     state: &OpState,
     id: u32,

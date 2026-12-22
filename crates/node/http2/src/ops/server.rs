@@ -73,7 +73,7 @@ fn register_listener(
     ListenerInfo { id, local }
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 pub(super) async fn op_http2_listen(
     state: Rc<RefCell<OpState>>,
@@ -94,7 +94,7 @@ pub(super) async fn op_http2_listen(
     ))
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 pub(super) async fn op_http2_listen_secure(
     state: Rc<RefCell<OpState>>,
@@ -127,7 +127,7 @@ pub(super) async fn op_http2_listen_secure(
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 #[serde]
 pub(super) fn op_http2_listen_unix(
     state: &OpState,
@@ -145,7 +145,7 @@ pub(super) fn op_http2_listen_unix(
 }
 
 #[cfg(not(unix))]
-#[op2(fast)]
+#[op2]
 #[serde]
 pub(super) fn op_http2_listen_unix(
     _state: &OpState,
@@ -158,7 +158,7 @@ pub(super) fn op_http2_listen_unix(
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 #[serde]
 pub(super) fn op_http2_listen_secure_unix(
     state: &OpState,
@@ -182,7 +182,7 @@ pub(super) fn op_http2_listen_secure_unix(
 }
 
 #[cfg(not(unix))]
-#[op2(fast)]
+#[op2]
 #[serde]
 pub(super) fn op_http2_listen_secure_unix(
     _state: &OpState,
@@ -198,7 +198,7 @@ pub(super) fn op_http2_listen_secure_unix(
     ))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_http2_listener_close(state: &OpState, listener_id: u32) {
     let state = state.borrow::<Arc<Http2State>>();
     let listener = state.listeners().remove(&listener_id);
@@ -208,7 +208,7 @@ pub(super) fn op_http2_listener_close(state: &OpState, listener_id: u32) {
     }
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_http2_set_secure_context(
     state: &OpState,
     listener_id: u32,
@@ -233,7 +233,7 @@ pub(super) fn op_http2_set_secure_context(
     Ok(())
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_http2_accept_session(
     state: Rc<RefCell<OpState>>,
     listener_id: u32,

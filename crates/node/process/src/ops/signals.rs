@@ -83,7 +83,7 @@ pub(crate) fn op_process_signal_open(
 }
 
 #[cfg(not(unix))]
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_process_signal_open(#[smi] _signal: i32) -> u32 {
     0
 }
@@ -111,7 +111,7 @@ pub(crate) async fn op_process_signal_wait(state: Rc<RefCell<OpState>>, #[smi] t
 }
 
 #[cfg(not(unix))]
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_process_signal_wait(#[smi] _token: u32) -> i32 {
     0
 }
@@ -119,7 +119,7 @@ pub(crate) fn op_process_signal_wait(#[smi] _token: u32) -> i32 {
 /// Stops a watch token and restores the previous OS action for its signal once
 /// the last token for that signal closes.
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_process_signal_close(state: &mut OpState, #[smi] token: u32) {
     if let Some(runtime) = state.get_mut::<SignalRuntime>() {
         runtime.close(token);
@@ -127,7 +127,7 @@ pub(crate) fn op_process_signal_close(state: &mut OpState, #[smi] token: u32) {
 }
 
 #[cfg(not(unix))]
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_process_signal_close(#[smi] _token: u32) {}
 
 #[cfg(unix)]

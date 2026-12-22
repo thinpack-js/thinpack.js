@@ -9,7 +9,7 @@ use super::{Authorizer, Resources};
 use crate::callbacks::{self, OwnedCallback};
 use crate::errors::connection_error;
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_sqlite_set_authorizer(
     state: &mut OpState,
     #[smi] id: u32,

@@ -266,7 +266,7 @@ fn close_fd(state: &OpState, fd: i32) -> Result<(), JsErrorBox> {
     Ok(())
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_fs_open(
     state: &OpState,
     #[string] path: &str,
@@ -279,7 +279,7 @@ pub(super) fn op_fs_open(
     into_fd(open(path, flags, mode).map_err(fs_error)?)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_fs_open_async(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
@@ -349,7 +349,7 @@ pub(super) fn op_fs_read_all_utf8(state: &OpState, fd: i32) -> Result<String, Js
     read_all_utf8(&file)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 pub(super) async fn op_fs_read_file_async(
     state: Rc<RefCell<OpState>>,

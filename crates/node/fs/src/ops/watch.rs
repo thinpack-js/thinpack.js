@@ -33,7 +33,7 @@ impl WatchRegistry {
 
 static WATCHES: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_watch_start(
     state: &OpState,
     #[string] path: &str,
@@ -158,7 +158,7 @@ fn watcher_error(error: notify::Error) -> JsErrorBox {
     }
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 pub(super) async fn op_fs_watch_wait(state: Rc<RefCell<OpState>>, #[smi] id: u32) -> String {
     let Some(rx) = state.borrow().borrow::<WatchRegistry>().receiver(id) else {
@@ -175,7 +175,7 @@ pub(super) async fn op_fs_watch_wait(state: Rc<RefCell<OpState>>, #[smi] id: u32
     payload
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_fs_watch_close(state: &OpState, #[smi] id: u32) {
     drop(state.borrow::<WatchRegistry>().remove(id));
 }

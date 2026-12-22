@@ -65,7 +65,7 @@ fn op_worker_spawn(
     worker::spawn(spec).map_err(|error| JsErrorBox::generic(error.to_string()))
 }
 
-#[op2(fast)]
+#[op2]
 fn op_worker_terminate(id: u32) {
     worker::terminate(id);
 }
@@ -77,7 +77,7 @@ struct WorkerExit {
     error: Option<worker::WorkerError>,
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 async fn op_worker_exit(id: u32) -> WorkerExit {
     let (code, error) = match worker::wait_outcome(id).await {
@@ -127,7 +127,7 @@ fn op_worker_env(state: &mut OpState) -> String {
         .map_or_else(String::new, |context| std::mem::take(&mut context.env))
 }
 
-#[op2(fast)]
+#[op2]
 fn op_port_send(destination: u32, #[buffer(copy)] data: Vec<u8>) {
     worker::send(destination, data);
 }
@@ -138,18 +138,18 @@ fn op_port_take(port: u32) -> Vec<u8> {
     worker::try_take(port).unwrap_or_default()
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 async fn op_port_wait(port: u32) -> Vec<u8> {
     worker::wait(port).await.unwrap_or_default()
 }
 
-#[op2(fast)]
+#[op2]
 fn op_port_finish(port: u32) {
     worker::finish(port);
 }
 
-#[op2(fast)]
+#[op2]
 fn op_port_close(port: u32) {
     worker::close(port);
 }

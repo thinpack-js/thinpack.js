@@ -17,12 +17,12 @@ fn write(is_err: bool, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_thinpack_io_write(#[string] text: &str, is_err: bool) -> Result<(), io::Error> {
     write(is_err, text.as_bytes())
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_thinpack_io_write_bytes(
     #[buffer] bytes: &[u8],
     is_err: bool,
@@ -30,7 +30,7 @@ pub(crate) fn op_thinpack_io_write_bytes(
     write(is_err, bytes)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 pub(crate) async fn op_thinpack_io_read_stdin() -> Result<Vec<u8>, io::Error> {
     use tokio::io::AsyncReadExt;
@@ -65,23 +65,23 @@ const fn is_tty(_fd: i32) -> bool {
     false
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_thinpack_io_isatty(#[smi] fd: i32) -> bool {
     is_tty(fd)
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_thinpack_monotonic_now_ms() -> f64 {
     crate::clock::monotonic_now_ms()
 }
 
-#[op2(fast)]
+#[op2]
 #[bigint]
 pub(crate) fn op_thinpack_monotonic_now_ns() -> u64 {
     crate::clock::monotonic_now_ns()
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_thinpack_time_origin_ms() -> f64 {
     crate::clock::time_origin_ms()
 }

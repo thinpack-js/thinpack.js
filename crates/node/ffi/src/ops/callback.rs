@@ -48,7 +48,7 @@ impl Drop for CallbackEntry {
     }
 }
 
-#[op2(nofast)]
+#[op2]
 #[bigint]
 pub(super) fn op_ffi_create_callback(
     state: &mut OpState,
@@ -115,7 +115,7 @@ fn create_callback(
     Ok(pointer)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_ffi_close_callback(state: &mut OpState, #[bigint] pointer: u64) {
     state.borrow_mut::<FfiState>().callbacks.remove(&pointer);
 }

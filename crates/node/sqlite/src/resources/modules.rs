@@ -242,7 +242,7 @@ unsafe extern "C" fn destroy_registration(data: *mut c_void) {
     drop(unsafe { Box::from_raw(data.cast::<Registration>()) });
 }
 
-#[op2(nofast)]
+#[op2]
 pub(super) fn op_sqlite_create_module(
     state: &OpState,
     #[smi] id: u32,

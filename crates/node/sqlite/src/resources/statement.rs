@@ -34,7 +34,7 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
-#[op2(nofast)]
+#[op2]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "op2 shared OpState parameter must be owned by value"
@@ -99,7 +99,7 @@ pub(super) fn op_sqlite_prepare(
         }))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_finalize(state: &mut OpState, #[smi] id: u32) -> Result<(), JsErrorBox> {
     state.borrow_mut::<Resources>().finalize_statement(id)
 }
@@ -113,13 +113,13 @@ pub(super) fn op_sqlite_parameter_names(
     Ok(state.borrow::<Resources>().statement(id)?.parameter_names())
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_clear_bindings(state: &OpState, #[smi] id: u32) -> Result<(), JsErrorBox> {
     state.borrow::<Resources>().statement(id)?.clear_bindings();
     Ok(())
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_bind_null(
     state: &OpState,
     #[smi] id: u32,
@@ -128,7 +128,7 @@ pub(super) fn op_sqlite_bind_null(
     state.borrow::<Resources>().statement(id)?.bind_null(index)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_bind_integer(
     state: &OpState,
     #[smi] id: u32,
@@ -141,7 +141,7 @@ pub(super) fn op_sqlite_bind_integer(
         .bind_integer(index, value)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_bind_real(
     state: &OpState,
     #[smi] id: u32,
@@ -154,7 +154,7 @@ pub(super) fn op_sqlite_bind_real(
         .bind_real(index, value)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_bind_text(
     state: &OpState,
     #[smi] id: u32,
@@ -167,7 +167,7 @@ pub(super) fn op_sqlite_bind_text(
         .bind_text(index, value)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_bind_blob(
     state: &OpState,
     #[smi] id: u32,
@@ -289,7 +289,7 @@ pub(super) fn op_sqlite_all(
     callbacks::finish(&state, failure).map(|()| OpValue::Array(rows))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_reset(state: &OpState, #[smi] id: u32) -> Result<(), JsErrorBox> {
     let statement = state.borrow::<Resources>().statement(id)?;
     // SAFETY: the statement is registered and not finalized while `Resources`
@@ -348,7 +348,7 @@ pub(super) fn op_sqlite_expanded_sql(
     Ok(sql)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_statement_status(
     state: &OpState,
     #[smi] id: u32,
@@ -360,7 +360,7 @@ pub(super) fn op_sqlite_statement_status(
     Ok(unsafe { ffi::sqlite3_stmt_status(statement.raw, counter, 0) })
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_statement_reset_status(
     state: &OpState,
     #[smi] id: u32,

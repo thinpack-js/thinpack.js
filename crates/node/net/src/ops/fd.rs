@@ -30,7 +30,7 @@ fn invalid_fd_type(kind: FdKind) -> JsErrorBox {
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_from_fd(state: &OpState, fd: i32) -> Result<u32, JsErrorBox> {
     let state = state.borrow::<Rc<NetState>>();
     let stream = match fd_kind(fd) {
@@ -66,7 +66,7 @@ pub(super) fn op_net_from_fd(state: &OpState, fd: i32) -> Result<u32, JsErrorBox
 }
 
 #[cfg(windows)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_from_fd(_fd: i32) -> Result<u32, JsErrorBox> {
     Err(JsErrorBox::coded(
         "ENOTSUP",
@@ -75,7 +75,7 @@ pub(super) fn op_net_from_fd(_fd: i32) -> Result<u32, JsErrorBox> {
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_listen_fd(state: &OpState, fd: i32) -> Result<u32, JsErrorBox> {
     let state = state.borrow::<Rc<NetState>>();
     let kind = fd_kind(fd);
@@ -120,7 +120,7 @@ pub(super) fn op_net_listen_fd(state: &OpState, fd: i32) -> Result<u32, JsErrorB
 }
 
 #[cfg(windows)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_listen_fd(_fd: i32) -> Result<u32, JsErrorBox> {
     Err(JsErrorBox::coded(
         "ENOTSUP",

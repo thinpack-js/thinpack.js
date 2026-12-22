@@ -6,7 +6,7 @@ use thinpack_ops::{JsErrorBox, OpState, op2};
 use super::platform;
 use super::{invalid, io_error, socket_of};
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_dgram_set_broadcast(
     state: &OpState,
     id: u32,
@@ -18,7 +18,7 @@ pub(super) fn op_dgram_set_broadcast(
         .map_err(io_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_dgram_set_ttl(
     state: &OpState,
     id: u32,
@@ -30,7 +30,7 @@ pub(super) fn op_dgram_set_ttl(
         .map_err(io_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_dgram_set_multicast_ttl(
     state: &OpState,
     id: u32,
@@ -59,7 +59,7 @@ fn ttl_value(value: i32, minimum: i32) -> Result<u32, JsErrorBox> {
     Ok(value as u32)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_dgram_set_multicast_loopback(
     state: &OpState,
     id: u32,
@@ -74,7 +74,7 @@ pub(super) fn op_dgram_set_multicast_loopback(
     }
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_dgram_set_multicast_interface(
     state: &OpState,
     id: u32,
@@ -203,7 +203,7 @@ fn source_membership(
         .map_err(io_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_dgram_get_buffer_size(
     state: &OpState,
     id: u32,
@@ -220,7 +220,7 @@ pub(super) fn op_dgram_get_buffer_size(
     u32::try_from(size).map_err(|_| invalid())
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_dgram_set_buffer_size(
     state: &OpState,
     id: u32,

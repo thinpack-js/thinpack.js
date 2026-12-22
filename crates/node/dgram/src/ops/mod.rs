@@ -183,7 +183,7 @@ struct Datagram {
     port: u16,
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 async fn op_dgram_lookup(#[string] host: String, family: u8) -> Result<String, JsErrorBox> {
     let mut addresses = tokio::net::lookup_host((host.as_str(), 0))
@@ -205,7 +205,7 @@ fn name_error() -> JsErrorBox {
     JsErrorBox::new("Error", "ENOTFOUND")
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_bind(
     state: &mut OpState,
     #[string] address: &str,
@@ -254,7 +254,7 @@ fn socket_addr(address: &str, port: u16) -> Result<SocketAddr, JsErrorBox> {
     })
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_open_fd(state: &mut OpState, fd: i32) -> Result<u32, JsErrorBox> {
     if fd <= 0 {
         return Err(uv_error(UV_EBADF));
@@ -263,7 +263,7 @@ fn op_dgram_open_fd(state: &mut OpState, fd: i32) -> Result<u32, JsErrorBox> {
     Ok(state.borrow_mut::<DgramSockets>().insert(socket, is_ipv6))
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 async fn op_dgram_connect(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -275,7 +275,7 @@ async fn op_dgram_connect(
     socket.socket.connect(address).await.map_err(io_error)
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_connect_sync(
     state: &OpState,
     id: u32,
@@ -287,7 +287,7 @@ fn op_dgram_connect_sync(
     platform::connect(&socket.socket, address).map_err(io_error)
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_disconnect(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
     platform::disconnect(&socket_of(state, id)?.socket).map_err(io_error)
 }
@@ -315,7 +315,7 @@ async fn op_dgram_send(
     Ok(u32::try_from(sent).unwrap_or(u32::MAX))
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 async fn op_dgram_recv(state: Rc<RefCell<OpState>>, id: u32) -> Result<Datagram, JsErrorBox> {
     let socket = socket_in(&state, id)?;
@@ -331,7 +331,7 @@ async fn op_dgram_recv(state: Rc<RefCell<OpState>>, id: u32) -> Result<Datagram,
     })
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_close(state: &mut OpState, id: u32) {
     if let Some(socket) = state.borrow_mut::<DgramSockets>().remove(id) {
         socket.cancel.cancel();

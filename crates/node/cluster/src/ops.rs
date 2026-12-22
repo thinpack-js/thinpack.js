@@ -37,7 +37,7 @@ fn op_cluster_spawn(
     ]))
 }
 
-#[op2(fast)]
+#[op2]
 fn op_cluster_allocate_port(#[string] host: &str) -> Result<u16, JsErrorBox> {
     let uv_error = |error: std::io::Error| JsErrorBox::coded(io_error_to_uv(&error), error);
     let bind = |host: &str| std::net::TcpListener::bind((host, 0));

@@ -191,7 +191,7 @@ impl Resources {
     }
 }
 
-#[op2(fast)]
+#[op2]
 #[expect(
     clippy::fn_params_excessive_bools,
     clippy::too_many_arguments,
@@ -245,12 +245,12 @@ fn op_sqlite_open(
     Ok(state.borrow_mut::<Resources>().add_connection(connection))
 }
 
-#[op2(fast)]
+#[op2]
 fn op_sqlite_close(state: &mut OpState, #[smi] id: u32) -> Result<(), JsErrorBox> {
     state.borrow_mut::<Resources>().close_connection(id)
 }
 
-#[op2(nofast)]
+#[op2]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "op2 shared OpState parameter must be owned by value"
@@ -306,7 +306,7 @@ fn op_sqlite_exec(
     callbacks::finish(&state, failure)
 }
 
-#[op2(fast)]
+#[op2]
 fn op_sqlite_is_autocommit(state: &OpState, #[smi] id: u32) -> Result<bool, JsErrorBox> {
     let connection = state.borrow::<Resources>().connection(id)?;
     Ok(connection.borrow().is_autocommit())

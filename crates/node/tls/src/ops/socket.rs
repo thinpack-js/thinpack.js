@@ -113,7 +113,7 @@ fn connection_of(state: &TlsState, id: u32) -> Result<Rc<Connection>, JsErrorBox
         .ok_or_else(|| tls_error("EBADF", "connection closed"))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_cancel_connect(state: &OpState, attempt: u32) {
     let state = state.borrow::<Rc<TlsState>>();
     if let Some(sender) = state.connect_cancels.borrow_mut().remove(&attempt) {
@@ -121,7 +121,7 @@ pub(super) fn op_tls_cancel_connect(state: &OpState, attempt: u32) {
     }
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_cancel_read(state: &OpState, id: u32) {
     let state = state.borrow::<Rc<TlsState>>();
     if let Some(connection) = state.connections.borrow().get(&id) {
@@ -129,7 +129,7 @@ pub(super) fn op_tls_cancel_read(state: &OpState, id: u32) {
     }
 }
 
-#[op2(async(lazy), fast, required(10))]
+#[op2(async(lazy), required(10))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the op ABI passes tls.connect's option bag positionally"
@@ -204,7 +204,7 @@ async fn connect_tls(
 }
 
 #[cfg(unix)]
-#[op2(async(lazy), fast, required(9))]
+#[op2(async(lazy), required(9))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the op ABI passes tls.connect's Unix option bag positionally"
@@ -246,7 +246,7 @@ pub(super) async fn op_tls_connect_unix(
 }
 
 #[cfg(not(unix))]
-#[op2(async(lazy), fast, required(9))]
+#[op2(async(lazy), required(9))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the op ABI passes tls.connect's Unix option bag positionally"
@@ -269,7 +269,7 @@ pub(super) async fn op_tls_connect_unix(
     ))
 }
 
-#[op2(async(lazy), fast, required(9))]
+#[op2(async(lazy), required(9))]
 #[expect(
     clippy::too_many_arguments,
     reason = "TLS connect options are passed positionally"
@@ -356,7 +356,7 @@ async fn start_tls(
     ))
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 pub(super) async fn op_tls_read(
     state: Rc<RefCell<OpState>>,
@@ -385,7 +385,7 @@ pub(super) async fn op_tls_read(
     Ok(buffer[..count].to_vec())
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_tls_write(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -406,7 +406,7 @@ pub(super) async fn op_tls_write(
     Ok(u32::try_from(data.len()).unwrap_or(u32::MAX))
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_tls_shutdown(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -425,7 +425,7 @@ pub(super) async fn op_tls_shutdown(
         .map_err(io_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_close(state: &OpState, id: u32) {
     let state = state.borrow::<Rc<TlsState>>();
     let Some(connection) = state.connections.borrow_mut().remove(&id) else {
@@ -497,7 +497,7 @@ pub(super) fn op_tls_ca_certificates(_state: &OpState, #[string] kind: &str) -> 
     super::config::native_certificates_pem(kind)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the op ABI passes tls.createServer's option bag positionally"
@@ -534,7 +534,7 @@ pub(super) async fn op_tls_listen(
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 #[string]
 pub(super) fn op_tls_listen_unix(
     state: &OpState,
@@ -562,7 +562,7 @@ pub(super) fn op_tls_listen_unix(
 }
 
 #[cfg(not(unix))]
-#[op2(fast)]
+#[op2]
 #[string]
 pub(super) fn op_tls_listen_unix(
     _state: &OpState,
@@ -579,7 +579,7 @@ pub(super) fn op_tls_listen_unix(
     ))
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_tls_accept(
     state: Rc<RefCell<OpState>>,
     listener_id: u32,
@@ -611,7 +611,7 @@ pub(super) async fn op_tls_accept(
     ))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_set_secure_context(
     state: &OpState,
     listener_id: u32,
@@ -628,7 +628,7 @@ pub(super) fn op_tls_set_secure_context(
     Ok(())
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_tls_listener_close(state: &OpState, listener_id: u32) {
     let state = state.borrow::<Rc<TlsState>>();
     let Some(listener) = state.listeners.borrow_mut().remove(&listener_id) else {

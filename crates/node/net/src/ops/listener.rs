@@ -103,7 +103,7 @@ impl Listener {
     }
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_listen(
     state: Rc<RefCell<OpState>>,
     #[string] host: String,
@@ -175,7 +175,7 @@ fn bind_addr(address: SocketAddr, reuse_port: bool, ipv6_only: bool) -> io::Resu
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_listen_unix(state: &OpState, #[string] path: &str) -> Result<u32, JsErrorBox> {
     let state = state.borrow::<Rc<NetState>>();
     let listener = tokio::net::UnixListener::bind(path).map_err(io_error)?;
@@ -192,7 +192,7 @@ pub(super) fn op_net_listen_unix(state: &OpState, #[string] path: &str) -> Resul
 }
 
 #[cfg(windows)]
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_listen_unix(state: &OpState, #[string] path: &str) -> Result<u32, JsErrorBox> {
     let state = state.borrow::<Rc<NetState>>();
     let server = ServerOptions::new().create(path).map_err(io_error)?;
@@ -207,7 +207,7 @@ pub(super) fn op_net_listen_unix(state: &OpState, #[string] path: &str) -> Resul
     Ok(id)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_accept(state: Rc<RefCell<OpState>>, id: u32) -> Result<u32, JsErrorBox> {
     let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
     let listener = state
@@ -223,7 +223,7 @@ pub(super) async fn op_net_accept(state: Rc<RefCell<OpState>>, id: u32) -> Resul
         .ok_or_else(|| cancelled("accept aborted"))?
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_close_listener(state: &OpState, id: u32) {
     let state = state.borrow::<Rc<NetState>>();
     let Some(listener) = state.listeners.borrow_mut().remove(&id) else {

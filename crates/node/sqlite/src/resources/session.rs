@@ -101,7 +101,7 @@ pub(super) fn op_sqlite_session_changeset(
     Ok(changeset.into_boxed_slice())
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_sqlite_session_close(
     state: &mut OpState,
     #[smi] id: u32,
@@ -117,7 +117,7 @@ pub(super) fn op_sqlite_session_close(
     Ok(())
 }
 
-#[op2(nofast)]
+#[op2]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "op2 shared OpState parameter must be owned by value"

@@ -44,7 +44,7 @@ impl ModuleLoader for NoopModuleLoader {
     }
 }
 
-#[op2(fast)]
+#[op2]
 fn op_mailbox_send(#[buffer(copy)] data: Vec<u8>) {
     *MAILBOX.lock().unwrap() = data;
 }
@@ -55,12 +55,12 @@ fn op_mailbox_take() -> Vec<u8> {
     std::mem::take(&mut *MAILBOX.lock().unwrap())
 }
 
-#[op2(fast)]
+#[op2]
 fn op_record(value: u32) {
     RECORDED.store(value, Ordering::SeqCst);
 }
 
-#[op2(fast)]
+#[op2]
 fn op_deliver(value: u32) {
     DELIVERED.store(value, Ordering::SeqCst);
 }

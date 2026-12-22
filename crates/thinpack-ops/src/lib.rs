@@ -20,12 +20,11 @@
 //!
 //! # Supported syntax
 //!
-//! `#[op2(...)]` accepts `fast`, `nofast`, `async`, `async(lazy)`, `reentrant`, and
-//! `required(N)`. `fast` conflicts with `nofast`/`reentrant`; `reentrant` is sync-only;
-//! `async` requires an `async fn` (defaulting to eager). `required(N)` requires a
-//! parenthesized non-negative integer no larger than the op's value-argument count and
-//! enforces that minimum at call time with a `TypeError` before argument conversions.
-//! Both `fn` and `const fn` ops are accepted.
+//! `#[op2(...)]` accepts `async`, `async(lazy)`, and `required(N)`. `async` requires
+//! an `async fn` (defaulting to eager). `required(N)` requires a parenthesized
+//! non-negative integer no larger than the op's value-argument count and enforces that
+//! minimum at call time with a `TypeError` before argument conversions. Both `fn` and
+//! `const fn` ops are accepted.
 //!
 //! Arguments and returns support:
 //!

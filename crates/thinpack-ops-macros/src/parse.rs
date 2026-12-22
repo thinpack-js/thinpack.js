@@ -93,7 +93,6 @@ fn ensure(ok: bool, span: Span, message: impl Into<String>) -> syn::Result<()> {
 }
 
 struct Flags {
-    reentrant: Option<Span>,
     async_flag: Option<(AsyncKind, Span)>,
     required: Option<(usize, Span)>,
 }
@@ -127,7 +126,6 @@ const RESULT_RETURN: &str = "`Result` only valid as return type";
 
 fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
     (|input: ParseStream<'_>| {
-        let (mut fast, mut nofast, mut reentrant) = (None, None, None);
         let (mut async_flag, mut required) = (None, None);
         while !input.is_empty() {
             let (name, span) = if input.peek(Token![async]) {
@@ -137,16 +135,7 @@ fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
                 let ident: Ident = input.parse()?;
                 (ident.to_string(), ident.span())
             };
-            if matches!(name.as_str(), "fast" | "nofast") && input.peek(syn::token::Paren) {
-                return fail(span, format!("`{name}` takes no arguments"));
-            }
             match name.as_str() {
-                "fast" if fast.is_some() => return fail(span, "duplicate `fast`"),
-                "fast" => fast = Some(span),
-                "nofast" if nofast.is_some() => return fail(span, "duplicate `nofast`"),
-                "nofast" => nofast = Some(span),
-                "reentrant" if reentrant.is_some() => return fail(span, "duplicate `reentrant`"),
-                "reentrant" => reentrant = Some(span),
                 "async" if async_flag.is_some() => {
                     return fail(span, "duplicate `async` attribute");
                 }
@@ -162,14 +151,7 @@ fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
                 input.parse::<Token![,]>()?;
             }
         }
-        if let (Some(_), Some(nofast)) = (fast, nofast) {
-            return fail(nofast, "`fast` conflicts with `nofast`");
-        }
-        if let (Some(_), Some(reentrant)) = (fast, reentrant) {
-            return fail(reentrant, "`reentrant` conflicts with `fast`");
-        }
         Ok(Flags {
-            reentrant,
             async_flag,
             required,
         })
@@ -230,11 +212,10 @@ pub(crate) fn parse_op(attr: TokenStream, item: TokenStream) -> syn::Result<Pars
         return fail(span, message);
     }
     let return_value = parse_output(&func, return_attr)?;
-    let async_kind = match (is_async, flags.async_flag, flags.reentrant) {
-        (true, _, Some(span)) => return fail(span, "`reentrant` only valid for sync ops"),
-        (true, flag, None) => Some(flag.map_or(AsyncKind::Eager, |(kind, _)| kind)),
-        (false, Some((_, span)), _) => return fail(span, "`async` requires an `async fn`"),
-        (false, None, _) => None,
+    let async_kind = match (is_async, flags.async_flag) {
+        (true, flag) => Some(flag.map_or(AsyncKind::Eager, |(kind, _)| kind)),
+        (false, Some((_, span))) => return fail(span, "`async` requires an `async fn`"),
+        (false, None) => None,
     };
     let name = func.sig.ident.clone();
     let visibility = func.vis.clone();
@@ -757,29 +738,13 @@ mod tests {
             mode("async(lazy)", "async fn op() {}"),
             Some(AsyncKind::Lazy)
         );
-        for attrs in [
-            "",
-            "fast",
-            "nofast",
-            "nofast, reentrant",
-            "reentrant",
-            "required(0)",
-        ] {
+        for attrs in ["", "required(0)"] {
             parse_with(attrs, "fn op(a: u32) {}").expect("sync attribute combination");
         }
-        for attrs in [
-            "async",
-            "async(lazy)",
-            "async(lazy), fast",
-            "fast, async(lazy)",
-            "async(lazy), fast, required(1)",
-        ] {
+        for attrs in ["async", "async(lazy)", "async(lazy), required(1)"] {
             parse_with(attrs, "async fn op(a: u32) {}").expect("async attribute combination");
         }
         for (attrs, source, needle) in [
-            ("fast, nofast", "fn op() {}", "conflict"),
-            ("fast, reentrant", "fn op() {}", "reentrant"),
-            ("async, reentrant", "async fn op() {}", "reentrant"),
             ("async", "fn op() {}", "requires an `async fn`"),
             ("async", "async fn op(state: &OpState) {}", "OpState"),
             ("", "fn op(state: Arc<Mutex<OpState>>) {}", "OpState"),
@@ -854,7 +819,7 @@ mod tests {
 
     #[test]
     fn parses_const_required_and_mutable_buffer_arguments() {
-        let parsed = parse_with("fast", "const fn op(a: u32) -> u32 { a + 1 }").expect("const op");
+        let parsed = parse_with("", "const fn op(a: u32) -> u32 { a + 1 }").expect("const op");
         assert!(
             parsed.function.sig.constness.is_some(),
             "const qualifier must be preserved on the inner function"
@@ -862,7 +827,7 @@ mod tests {
         assert_eq!(parsed.required, None);
 
         let parsed = parse_with(
-            "async(lazy), fast, required(2)",
+            "async(lazy), required(2)",
             "async fn op(state: Rc<RefCell<OpState>>, a: u32, b: u32) {}",
         )
         .expect("required async op");

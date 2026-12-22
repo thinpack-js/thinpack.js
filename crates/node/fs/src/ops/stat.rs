@@ -188,7 +188,7 @@ pub(super) fn op_fs_lstat(state: &OpState, #[string] path: &str) -> Result<Strin
     stat_path(path, false)
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 pub(super) async fn op_fs_stat_async(
     state: Rc<RefCell<OpState>>,
@@ -197,7 +197,7 @@ pub(super) async fn op_fs_stat_async(
     stat_async(&state, path, true).await
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 pub(super) async fn op_fs_lstat_async(
     state: Rc<RefCell<OpState>>,
