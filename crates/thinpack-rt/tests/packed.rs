@@ -1999,6 +1999,277 @@ assert.throws(() => key.export({ format: 'pem' }), { code: 'ERR_INVALID_ARG_VALU
         error: None,
     },
     PackedTest {
+        name: "packed::crypto-rsa-cipher-and-blake2",
+        directory: "crypto-rsa-cipher-and-blake2",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r#"
+import assert from 'node:assert/strict';
+import {
+  constants,
+  createHash,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  getHashes,
+  hash as oneShotHash,
+  privateDecrypt,
+  privateEncrypt,
+  publicDecrypt,
+  publicEncrypt,
+  sign,
+  verify,
+} from 'node:crypto';
+
+for (const name of [
+  'privateEncrypt', 'publicDecrypt', 'publicEncrypt', 'privateDecrypt',
+]) {
+  assert.equal(typeof {
+    privateEncrypt, publicDecrypt, publicEncrypt, privateDecrypt,
+  }[name], 'function', name);
+}
+assert.equal(constants.RSA_PKCS1_PADDING, 1);
+assert.equal(constants.RSA_NO_PADDING, 3);
+assert.equal(constants.RSA_PKCS1_OAEP_PADDING, 4);
+
+const privatePem = `-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCX3lP00fKrbDyn
+p/aww1zCKVLPyzucWr/0+ij3tcMav2EuuAy0X+7IjycYX9u4aKaa+7V6MzDsL8bJ
+94bF3Je113CZ5PPctDIA9d40xBmUHmLwwMboHCXutYIwnZfOsLFjZPgI5aykzxti
+DOQ0JufiA82r5Jcpt6v0y56SkquQyT2xdYGI8Cnj9VI5NsTGmDH+HllRZ0rp4HjA
+OzP2h25mRTZ/P6kM3hxYYsxvamr/DIv8Q1Iuh9TyQo7oa/c+SCijVajCuvI9p7tt
+kxlb9bHDtwDUEP/iRIuy25pb672Qap54cG5PIF34UZXSdD49S05R96mNTb4NnwVI
+Ob2VCfT7AgMBAAECggEASG2cfcSJJu8qaE0HLlslyGW73GURK2ruZG/QDP9PKtj+
+CLF3QakE8PqwywOgfuzOFFkaPkreuK26cUUPLhsb8XnrdkHGecoolOOtk1240zbA
+uhA+bKFMB/HhwrzOEyGaoAwd7ORYd4tchGEgjqzFZzmoI6QT4a36oPdhS4cOsrBC
+xKj3CY6l82yQoEnwI3J4RaUk1aIdIUi8mqeJuQFIVZggCjHPge0OP4BVAtwFSKOW
+J+Byke/R+Abbm8zut7kSzZZ1RFxOKr/JGli2h5skUh/jcrhbtr37afA1E2Kdj82X
+gLjjqdZPKd//+DjTSiLf2Rel5Pu/+N/tQ9/lopkpIQKBgQDRcPegiHKjE5EUH1cv
+TlFTyA+Rvti29GZkSJtJ+5uC2zHGYkemQzb/vjwbBw5Cf3XAmFDs3Zc+pQ/JytIo
+zfDEkPl+YZJ7S4h1QfuUo1emxjl2RRUGuTK9nfeVxDVE1fDxeM/akPCwwifsxWsZ
+igTzdK/ZCwHkCl3oagTsRaWa2wKBgQC5oPdlgjLXSBWMGuR/sSvxoD2mdK6rpqK5
+/LEAIIhWJPbt+pxR7VJ4FQAsNhLkeXjFA62j+6s1swMxqvtW5Gtv5Lpwp++psrk5
+nPJVD9EVPycC8UXGXJxzDF0DSiFXqe7mkDU3Wf/ie0C690iEiMO1HMDXpmpcn1e3
+shxyT91YYQKBgQDJMwrPzwTBoJRojksFCOmb4L8ENiCecV7Dy/RSOEGGjefdOqC2
+GjAFssyu8jJCs4t9P1XOlnkrFwp5wjvuMxiu3M6xGC7N/xvR+VcjzV7wudCNy4ON
+d/BEtDIaT+kUfan/bx3OTBrM01fjXyup1ys2bcxYZvikB0l7cg3UpHuYrQKBgQC0
+qSN+SJwAh+hophey6xTQodq+cRs6dgAzsOn3LLJj3K/yZxDSb33u3sl/PdVfRZWz
+cOQDD8HOjn3STg01wTOK//owAFGxP/8jQktbW/xqiD8IjxcQejvNgL/ZnsEal4mq
+HbmdOFtg6gHStS5/xrdqQiSw/QbRREdTweYLnwzWoQKBgQCvlj88DTFKMZJkIrrO
+kiOwyY6cp73LJ80YBY3swGW5efUtMtVATV4H08euTK13Tr0v0WD6waBpO6PFLmjz
+F8wHXjpdV/CFbzH81s9Y+E0v0d+mWZSUvQOPHhr59+pqhNSBeNvmnQY8afDZ9BBa
+vPTVNeWw9fheH4XJ8ES6vvxDvA==
+-----END PRIVATE KEY-----`;
+const publicPem = `-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAl95T9NHyq2w8p6f2sMNc
+wilSz8s7nFq/9Poo97XDGr9hLrgMtF/uyI8nGF/buGimmvu1ejMw7C/GyfeGxdyX
+tddwmeTz3LQyAPXeNMQZlB5i8MDG6Bwl7rWCMJ2XzrCxY2T4COWspM8bYgzkNCbn
+4gPNq+SXKber9MuekpKrkMk9sXWBiPAp4/VSOTbExpgx/h5ZUWdK6eB4wDsz9odu
+ZkU2fz+pDN4cWGLMb2pq/wyL/ENSLofU8kKO6Gv3Pkgoo1WowrryPae7bZMZW/Wx
+w7cA1BD/4kSLstuaW+u9kGqeeHBuTyBd+FGV0nQ+PUtOUfepjU2+DZ8FSDm9lQn0
++wIDAQAB
+-----END PUBLIC KEY-----`;
+
+const message = Buffer.from('thinpack rsa compatibility vector');
+const privateKey = createPrivateKey(privatePem);
+const publicKey = createPublicKey(publicPem);
+const encrypted = privateEncrypt(privateKey, message);
+assert.equal(
+  encrypted.toString('base64'),
+  'VQ1pg+lVCfQVytkA7qm/oDUA1AlXWi16DXb9c8TcTX7TpeNF17wojXjFVaLVnavt4ag2UQ8jx139nr2d2vhbb6k61PjNTKZ9Ux8g8wgF3trPCpo+L4gQozitCjfb/+Qsb+PPtU+Ih4lhNTJgFCE5Hups5WMQX/pRhD3NHnSs+/dSO6j6IsHAGO8VYFPvYYxRTnWyOXCSmZc0/60rjqyZzlANSiZYM0bB2HsBmmqBAVpq2mjrPrbYnhN5NsURN7cfu2HdVztYVeDcOkGnaWz28pEEMpiIdgGhNlzGa5m9/que+bWWYGK5kxklxG2ySZI8xlA/f0EtJHoVWhr/4YGa9Q==',
+);
+assert.deepEqual(publicDecrypt(publicKey, encrypted), message);
+assert.deepEqual(publicDecrypt(privateKey, encrypted), message);
+assert.deepEqual(
+  publicDecrypt(publicKey, privateEncrypt(
+    { key: privateKey, padding: constants.RSA_PKCS1_PADDING },
+    message,
+  )),
+  message,
+);
+
+// Ciphertexts produced by Node for the same key.
+const nodePkcs1 = 'LhnY9o6dTnEna+TxN6aRGZt25YrJm1VfOP/f33OcvnPR7sdttOMKnxlJwyZAHymSicm8cLCda5l5hAeMYZ5RPDtZBF/05wM6vLIVPXRrb6ZBGXLFxuqJyDiWGx4BV0V4EjNZTbAr1WVV3KfDPE4djOPN1bZMRqbxvQPAut4G1ldj5lHsxxSriiYvEgoHGwkMPveyrWV+zFc0LeRTBxWQxi84ALVKggK9e7FYHQQX2Pu+A5kILjFgD2ojzvcGi2tKiAfsxL8m6BDbP14IxvO4M/fLfwXPS4g+APN90um+wH6sICI2lJjOQf2+EXr28ru2NuNC4qQjoVzcQqF1PXZ0yg==';
+const nodeOaep = 'XMvBjUvi/CxKVywpRVg3ttzCi2V9dkH59f6rLB5xuuJ2TYZMA3PWkrONteiydDikRkvPJcfgx5WpUWg6I3mtaBtMG2vXB4EgUme/vlHrzud4R2qqQSgI3uBSiE+wqg8U8HLds3GmQ7srNE/yCXNBgLrhtYE++qVuDPsHH47yciDNf9JUnWgMYG95lop58fC43R+mCTWmYNEF6Uvv5vzX39uYKUGnlVYHeL9CYxwcHl0Mt2HqxolJsmFWAGj8LELy+WGc/wI6ocDurVgTcvYmv8lGl298O/utJ8CsO70vuI6ZVpmt8VqNjO6sjKv4FsfstgzZe1UcloYMyvreXQBVEg==';
+assert.deepEqual(
+  privateDecrypt({ key: privateKey, padding: constants.RSA_PKCS1_PADDING }, Buffer.from(nodePkcs1, 'base64')),
+  message,
+);
+assert.deepEqual(privateDecrypt(privateKey, Buffer.from(nodeOaep, 'base64')), message);
+assert.deepEqual(
+  privateDecrypt({
+    key: privateKey,
+    oaepHash: 'sha256',
+    mgf1Hash: 'sha1',
+  }, Buffer.from(
+    'lghP/4NvvZMcdHMDHzx8Cx1UJStL1E7WKqBxVLzCyzhH5gtWRKOZCmjzKVS5DwWmwUpY/v48+N3lj03rC22Lv5bi0J2teUDmWh5x5g6jgwN+vaeFt9pDS2oGBsPsnQ4/nn/o49LuoHYzJKmBhiyQfcaUoact8h3TrZ8I/HNSBPuj2H4udG0r/ii9xhI2hIRaWmCsGJJ+lvOzid5EnQ2zZTBpNlBv9SDD2BNyKK0Vn0JDdyKpHiVGr10+uO12Vh3xbgUhjH1JgqTRJqASbSd8nNEFL1446WFqNedfv+XdR1OrnntQ4F4od7yIoV50ZhSDsgPxXU7htRtsHVpWuCs7uQ==',
+    'base64',
+  )),
+  message,
+);
+assert.deepEqual(
+  privateDecrypt({
+    key: privateKey,
+    oaepHash: 'blake2b512',
+  }, Buffer.from(
+    'ZsqKCTK7X8qDs8Fd1MpEYwG6EsTpbdSRbN56//YuEvsefBjeemwzct3cva+wasfBZMxjkWHxxCeRorYGO290lmxLqF10f6yFwERhktIUNufKrKA6HPKXmT0pAB08G4iLpRLnOWPU3YOk8+xdZ9poXDjYN3bq9hXHDEsU1i+y2aIFlLbVVN/FT8NyiK1nSTl+TzJjcZHVDXLQB3i7ECJKibPX6esxb/hRePZGR7ZGwQtHEbLJBsxP8hPlCsfbbkxenEP5VqLYvyQZJFqsMZP5QJsGVuLuKihxiS/HW5p5vxSBWZMDr1RjjHwOd1VsVBA24hU9TnCDgsD6CAGdVGb8+g==',
+    'base64',
+  )),
+  message,
+);
+
+// Roundtrips in every padding mode.
+assert.deepEqual(
+  privateDecrypt(
+    { key: privateKey, padding: constants.RSA_PKCS1_PADDING },
+    publicEncrypt({ key: publicKey, padding: constants.RSA_PKCS1_PADDING }, message),
+  ),
+  message,
+);
+assert.deepEqual(
+  privateDecrypt(
+    { key: privateKey, oaepHash: 'sha256', mgf1Hash: 'sha512', oaepLabel: 'label' },
+    publicEncrypt(
+      { key: publicKey, oaepHash: 'sha256', mgf1Hash: 'sha512', oaepLabel: 'label' },
+      message,
+    ),
+  ),
+  message,
+);
+const modulusBytes = 256;
+const block = Buffer.concat([
+  Buffer.from([0, 1]),
+  Buffer.alloc(modulusBytes - 3 - message.length, 0xff),
+  Buffer.from([0]),
+  message,
+]);
+const noPadPrivate = privateEncrypt(
+  { key: privateKey, padding: constants.RSA_NO_PADDING },
+  block,
+);
+assert.deepEqual(publicDecrypt(
+  { key: publicKey, padding: constants.RSA_NO_PADDING },
+  noPadPrivate,
+), block);
+const noPadPublic = publicEncrypt(
+  { key: publicKey, padding: constants.RSA_NO_PADDING },
+  block,
+);
+assert.deepEqual(privateDecrypt(
+  { key: privateKey, padding: constants.RSA_NO_PADDING },
+  noPadPublic,
+), block);
+
+assert.deepEqual(
+  privateEncrypt({
+    key: privateKey.export({ type: 'pkcs1', format: 'der' }),
+    format: 'der',
+    type: 'pkcs1',
+  }, message),
+  encrypted,
+);
+assert.deepEqual(
+  publicDecrypt({
+    key: publicKey.export({ type: 'pkcs1', format: 'der' }),
+    format: 'der',
+    type: 'pkcs1',
+  }, encrypted),
+  message,
+);
+
+assert.throws(() => privateEncrypt(publicKey, message), {
+  code: 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE',
+});
+assert.throws(() => privateDecrypt(publicKey, encrypted), {
+  code: 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE',
+});
+assert.throws(
+  () => publicEncrypt({ key: publicKey, padding: 999 }, message),
+  { code: 'ERR_OSSL_RSA_UNKNOWN_PADDING_TYPE' },
+);
+assert.throws(
+  () => privateEncrypt({
+    key: privateKey,
+    padding: constants.RSA_PKCS1_OAEP_PADDING,
+  }, message),
+  { code: 'ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE' },
+);
+assert.throws(
+  () => privateDecrypt({ key: privateKey, oaepHash: 'nope' }, Buffer.alloc(modulusBytes)),
+  { code: 'ERR_OSSL_EVP_INVALID_DIGEST' },
+);
+assert.throws(
+  () => publicEncrypt(publicKey, Buffer.alloc(215)),
+  { code: 'ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE' },
+);
+assert.throws(
+  () => privateDecrypt(privateKey, Buffer.alloc(10)),
+  { code: 'ERR_OSSL_RSA_OAEP_DECODING_ERROR' },
+);
+const tampered = Buffer.from(encrypted);
+tampered[modulusBytes - 1] ^= 1;
+assert.throws(() => publicDecrypt(publicKey, tampered), {
+  code: 'ERR_OSSL_RSA_INVALID_PADDING',
+});
+
+// BLAKE2 hashes and HMACs match Node's OpenSSL vectors.
+const blake2bAbc =
+  'ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d' +
+  '17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923';
+assert.equal(createHash('blake2b512').update('abc').digest('hex'), blake2bAbc);
+assert.equal(createHash('blake2b-512').update('abc').digest('hex'), blake2bAbc);
+assert.equal(createHash('BLAKE2B512').update('abc').digest('hex'), blake2bAbc);
+assert.equal(oneShotHash('blake2b512', 'abc'), blake2bAbc);
+assert.equal(
+  createHash('blake2b512').digest('hex'),
+  '786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419' +
+  'd25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce',
+);
+assert.equal(
+  createHash('blake2s256').update('abc').digest('hex'),
+  '508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982',
+);
+assert.equal(
+  createHash('blake2s-256').update('abc').digest('hex'),
+  '508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982',
+);
+assert.equal(
+  createHmac('blake2b512', 'key').update('abc').digest('hex'),
+  '05cc4815438d5cfe68fff446b8df57828cc96189de4b4e928e3f06d815d64e5b' +
+  'c15124a02ffd39859b3e2476da03bc0235ca86df623af2a5631779809e9fd04a',
+);
+assert.equal(
+  createHmac('blake2s256', 'key').update('abc').digest('hex'),
+  '0018bfddc0c878b3e270c6e59b35af01e164a42d89499c9447a90b58a4d60eb3',
+);
+assert.equal(
+  createHash('blake2b512', { outputLength: 64 }).update('abc').digest('hex'),
+  blake2bAbc,
+);
+assert.throws(
+  () => createHash('blake2b512', { outputLength: 32 }).update('abc').digest(),
+  { code: 'ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH' },
+);
+for (const name of ['blake2b512', 'blake2b-512', 'blake2s256', 'blake2s-256']) {
+  assert.ok(getHashes().includes(name), name);
+}
+
+// Minisign-style ED signature verification hashes the message with BLAKE2b-512.
+const ed = generateKeyPairSync('ed25519');
+const digest = createHash('blake2b512').update('checksums').digest();
+const signature = sign(null, digest, ed.privateKey);
+assert.equal(verify(null, digest, ed.publicKey, signature), true);
+assert.equal(verify(null, Buffer.from('other'), ed.publicKey, signature), false);
+
+console.log('crypto rsa cipher and blake2 ok');
+"#,
+        )],
+        capabilities: &["assert", "crypto"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::crypto-secret-key-esm",
         directory: "crypto-secret-key-esm",
         entry: "/app/main.mjs",
