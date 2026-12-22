@@ -2004,7 +2004,7 @@ assert.throws(() => key.export({ format: 'pem' }), { code: 'ERR_INVALID_ARG_VALU
         entry: "/app/main.mjs",
         files: &[(
             "/app/main.mjs",
-            r#"
+            r"
 import assert from 'node:assert/strict';
 import {
   constants,
@@ -2264,7 +2264,7 @@ assert.equal(verify(null, digest, ed.publicKey, signature), true);
 assert.equal(verify(null, Buffer.from('other'), ed.publicKey, signature), false);
 
 console.log('crypto rsa cipher and blake2 ok');
-"#,
+",
         )],
         capabilities: &["assert", "crypto"],
         error: None,
