@@ -5,6 +5,8 @@
 //! implicit rejection on private decryption, type 1 padding carries private-key encryption, and
 //! OAEP uses independently selectable label and MGF1 hashes.
 
+use std::cmp::Ordering;
+
 use getrandom::SysRng;
 use rsa::hazmat::{rsa_decrypt_and_check, rsa_encrypt};
 use rsa::traits::PublicKeyParts as _;
@@ -187,7 +189,7 @@ fn mgf1_xor(output: &mut [u8], seed: &[u8], digest: &str) -> Result<(), JsErrorB
             *byte ^= mask;
         }
         offset += take;
-        counter = counter.checked_add(1).ok_or_else(|| invalid_digest())?;
+        counter = counter.checked_add(1).ok_or_else(invalid_digest)?;
     }
     Ok(())
 }
@@ -268,7 +270,7 @@ fn oaep_decrypt(
     if encoded[0] != 0 {
         return Err(oaep_decoding_error());
     }
-    let masked_seed = &encoded[1..1 + h_len];
+    let masked_seed = &encoded[1..=h_len];
     let masked_db = &encoded[1 + h_len..];
 
     let mut seed_mask = vec![0u8; h_len];
@@ -380,12 +382,10 @@ fn pkcs1_public_decrypt(key: &PublicKey, ciphertext: &[u8]) -> Result<Vec<u8>, J
 }
 
 fn exact_length(data: &[u8], k: usize) -> Result<(), JsErrorBox> {
-    if data.len() < k {
-        Err(data_too_small_for_key_size())
-    } else if data.len() > k {
-        Err(data_too_large())
-    } else {
-        Ok(())
+    match data.len().cmp(&k) {
+        Ordering::Less => Err(data_too_small_for_key_size()),
+        Ordering::Greater => Err(data_too_large()),
+        Ordering::Equal => Ok(()),
     }
 }
 

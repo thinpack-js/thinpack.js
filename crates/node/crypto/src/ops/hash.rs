@@ -24,11 +24,11 @@ fn hmac_algorithm(name: &str) -> Option<ring_hmac::Algorithm> {
     })
 }
 
-fn is_blake2b512(name: &str) -> bool {
+const fn is_blake2b512(name: &str) -> bool {
     name.eq_ignore_ascii_case("blake2b512") || name.eq_ignore_ascii_case("blake2b-512")
 }
 
-fn is_blake2s256(name: &str) -> bool {
+const fn is_blake2s256(name: &str) -> bool {
     name.eq_ignore_ascii_case("blake2s256") || name.eq_ignore_ascii_case("blake2s-256")
 }
 
@@ -148,6 +148,15 @@ pub(super) async fn op_crypto_hmac_async(
 mod tests {
     use super::{hash, hmac};
 
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+
+        bytes.iter().fold(String::new(), |mut output, byte| {
+            write!(&mut output, "{byte:02x}").expect("write to String");
+            output
+        })
+    }
+
     #[test]
     fn hmac_md5_matches_rfc2202_vector() {
         // RFC 2202 test case 2: key = "Jefe", data = "what do ya want for nothing?"
@@ -194,17 +203,13 @@ mod tests {
 
         let mac = hmac("blake2b512", b"key", b"abc").expect("hmac blake2b512");
         assert_eq!(
-            mac.iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
+            hex(&mac),
             "05cc4815438d5cfe68fff446b8df57828cc96189de4b4e928e3f06d815d64e5b\
              c15124a02ffd39859b3e2476da03bc0235ca86df623af2a5631779809e9fd04a"
         );
         let mac = hmac("blake2s-256", b"key", b"abc").expect("hmac blake2s256");
         assert_eq!(
-            mac.iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
+            hex(&mac),
             "0018bfddc0c878b3e270c6e59b35af01e164a42d89499c9447a90b58a4d60eb3"
         );
     }

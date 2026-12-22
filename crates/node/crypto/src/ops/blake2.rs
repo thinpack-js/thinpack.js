@@ -60,8 +60,8 @@ pub(super) fn blake2b512(data: &[u8]) -> [u8; 64] {
     }
 
     let mut out = [0u8; 64];
-    for (word, bytes) in h.iter().zip(out.chunks_exact_mut(8)) {
-        bytes.copy_from_slice(&word.to_le_bytes());
+    for (word, bytes) in h.iter().zip(out.as_chunks_mut::<8>().0) {
+        *bytes = word.to_le_bytes();
     }
     out
 }
@@ -86,25 +86,25 @@ pub(super) fn blake2s256(data: &[u8]) -> [u8; 32] {
     }
 
     let mut out = [0u8; 32];
-    for (word, bytes) in h.iter().zip(out.chunks_exact_mut(4)) {
-        bytes.copy_from_slice(&word.to_le_bytes());
+    for (word, bytes) in h.iter().zip(out.as_chunks_mut::<4>().0) {
+        *bytes = word.to_le_bytes();
     }
     out
 }
 
 fn compress_b(h: &mut [u64; 8], block: &[u8; 128], counter: u128, last: bool) {
     let mut m = [0u64; 16];
-    for (word, bytes) in m.iter_mut().zip(block.chunks_exact(8)) {
-        let mut array = [0u8; 8];
-        array.copy_from_slice(bytes);
-        *word = u64::from_le_bytes(array);
+    for (word, bytes) in m.iter_mut().zip(block.as_chunks::<8>().0) {
+        *word = u64::from_le_bytes(*bytes);
     }
 
     let mut v = [0u64; 16];
     v[..8].copy_from_slice(h);
     v[8..].copy_from_slice(&IV64);
-    v[12] ^= counter as u64;
-    v[13] ^= (counter >> 64) as u64;
+    let low = u64::try_from(counter & u128::from(u64::MAX)).expect("low 64 bits fit");
+    let high = u64::try_from(counter >> 64).expect("high 64 bits fit");
+    v[12] ^= low;
+    v[13] ^= high;
     if last {
         v[14] = !v[14];
     }
@@ -125,30 +125,38 @@ fn compress_b(h: &mut [u64; 8], block: &[u8; 128], counter: u128, last: bool) {
     }
 }
 
-fn mix_b(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
-    v[d] = (v[d] ^ v[a]).rotate_right(32);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(24);
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
-    v[d] = (v[d] ^ v[a]).rotate_right(16);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(63);
+const fn mix_b(
+    state: &mut [u64; 16],
+    a_index: usize,
+    b_index: usize,
+    c_index: usize,
+    d_index: usize,
+    x: u64,
+    y: u64,
+) {
+    state[a_index] = state[a_index].wrapping_add(state[b_index]).wrapping_add(x);
+    state[d_index] = (state[d_index] ^ state[a_index]).rotate_right(32);
+    state[c_index] = state[c_index].wrapping_add(state[d_index]);
+    state[b_index] = (state[b_index] ^ state[c_index]).rotate_right(24);
+    state[a_index] = state[a_index].wrapping_add(state[b_index]).wrapping_add(y);
+    state[d_index] = (state[d_index] ^ state[a_index]).rotate_right(16);
+    state[c_index] = state[c_index].wrapping_add(state[d_index]);
+    state[b_index] = (state[b_index] ^ state[c_index]).rotate_right(63);
 }
 
 fn compress_s(h: &mut [u32; 8], block: &[u8; 64], counter: u64, last: bool) {
     let mut m = [0u32; 16];
-    for (word, bytes) in m.iter_mut().zip(block.chunks_exact(4)) {
-        let mut array = [0u8; 4];
-        array.copy_from_slice(bytes);
-        *word = u32::from_le_bytes(array);
+    for (word, bytes) in m.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*bytes);
     }
 
     let mut v = [0u32; 16];
     v[..8].copy_from_slice(h);
     v[8..].copy_from_slice(&IV32);
-    v[12] ^= counter as u32;
-    v[13] ^= (counter >> 32) as u32;
+    let low = u32::try_from(counter & u64::from(u32::MAX)).expect("low 32 bits fit");
+    let high = u32::try_from(counter >> 32).expect("high 32 bits fit");
+    v[12] ^= low;
+    v[13] ^= high;
     if last {
         v[14] = !v[14];
     }
@@ -169,15 +177,23 @@ fn compress_s(h: &mut [u32; 8], block: &[u8; 64], counter: u64, last: bool) {
     }
 }
 
-fn mix_s(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
-    v[d] = (v[d] ^ v[a]).rotate_right(16);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(12);
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
-    v[d] = (v[d] ^ v[a]).rotate_right(8);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(7);
+const fn mix_s(
+    state: &mut [u32; 16],
+    a_index: usize,
+    b_index: usize,
+    c_index: usize,
+    d_index: usize,
+    x: u32,
+    y: u32,
+) {
+    state[a_index] = state[a_index].wrapping_add(state[b_index]).wrapping_add(x);
+    state[d_index] = (state[d_index] ^ state[a_index]).rotate_right(16);
+    state[c_index] = state[c_index].wrapping_add(state[d_index]);
+    state[b_index] = (state[b_index] ^ state[c_index]).rotate_right(12);
+    state[a_index] = state[a_index].wrapping_add(state[b_index]).wrapping_add(y);
+    state[d_index] = (state[d_index] ^ state[a_index]).rotate_right(8);
+    state[c_index] = state[c_index].wrapping_add(state[d_index]);
+    state[b_index] = (state[b_index] ^ state[c_index]).rotate_right(7);
 }
 
 #[cfg(test)]
@@ -185,7 +201,12 @@ mod tests {
     use super::{blake2b512, blake2s256};
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        use std::fmt::Write as _;
+
+        bytes.iter().fold(String::new(), |mut output, byte| {
+            write!(&mut output, "{byte:02x}").expect("write to String");
+            output
+        })
     }
 
     #[test]
