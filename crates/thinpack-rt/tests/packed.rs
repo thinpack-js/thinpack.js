@@ -3310,6 +3310,23 @@ if (process.platform === 'win32') {
   assert.equal(echoPayloadArg.status, 0, echoPayloadArg.stderr);
   assert.notEqual(echoPayloadArg.stdout, `tool:${payloadData}:`);
 
+  // Staged payload paths preserve their hierarchy and carry existing ancestor
+  // package.json manifests for package-root lookups.
+  const readVersion = '/app/bin/read-version';
+  const deepScript = '/app/node_modules/payload-pkg/lib/deep/script.js';
+  const deepVersion = spawnSync(readVersion, [deepScript], { encoding: 'utf8' });
+  assert.equal(deepVersion.status, 0, deepVersion.stderr);
+  assert.equal(
+    deepVersion.stdout.trim(),
+    JSON.stringify({ name: 'payload-pkg', version: '9.8.7' }),
+  );
+  const rootVersion = spawnSync(readVersion, [payloadData], { encoding: 'utf8' });
+  assert.equal(rootVersion.status, 0, rootVersion.stderr);
+  assert.equal(
+    rootVersion.stdout.trim(),
+    JSON.stringify({ name: 'root', version: '0.0.1' }),
+  );
+
   const child = spawn(tool, ['delta'], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
@@ -3349,7 +3366,20 @@ if (process.platform === 'win32') {
                 "#!/bin/sh\nprintf 'tool:%s:%s' \"$1\" \"$2\"\n",
             ),
             ("/app/bin/read-tool", "#!/bin/sh\ncat \"$1\"\n"),
+            (
+                "/app/bin/read-version",
+                "#!/bin/sh\ndir=$(dirname \"$1\")\nwhile [ \"$dir\" != \"/\" ] && [ ! -f \"$dir/package.json\" ]; do\n  dir=$(dirname \"$dir\")\ndone\ncat \"$dir/package.json\"\n",
+            ),
             ("/app/data/input.txt", "payload file argument\n"),
+            ("/app/package.json", r#"{"name":"root","version":"0.0.1"}"#),
+            (
+                "/app/node_modules/payload-pkg/package.json",
+                r#"{"name":"payload-pkg","version":"9.8.7"}"#,
+            ),
+            (
+                "/app/node_modules/payload-pkg/lib/deep/script.js",
+                "console.log('payload pkg script');\n",
+            ),
         ],
         capabilities: &["assert", "child_process", "fs"],
         error: None,

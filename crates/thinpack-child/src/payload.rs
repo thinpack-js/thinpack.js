@@ -2,7 +2,7 @@
 //! and any payload file arguments it receives.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 use thinpack_core::VirtualFilesRef;
@@ -13,8 +13,9 @@ use crate::ChildError;
 /// Payload files staged to a private temporary directory for this isolate.
 ///
 /// The payload is mounted at the virtual `/app` path, which the host kernel
-/// cannot execute and a native child cannot read. Each distinct file is
-/// written once and reused by later spawns.
+/// cannot execute and a native child cannot read. Each file is written once
+/// under the temporary directory at its payload-relative path
+/// (`<temp>/app/...`) and reused by later spawns.
 #[derive(Default)]
 pub(crate) struct StagedPayload {
     staged: RefCell<Staged>,
@@ -24,7 +25,6 @@ pub(crate) struct StagedPayload {
 struct Staged {
     directory: Option<tempfile::TempDir>,
     files: FxHashMap<String, PathBuf>,
-    next: u32,
 }
 
 impl StagedPayload {
@@ -35,11 +35,26 @@ impl StagedPayload {
         self.stage_file(files, &virtual_path)
     }
 
+    fn stage_argument(
+        &self,
+        files: &VirtualFilesRef,
+        virtual_path: &str,
+    ) -> Result<Option<String>, ChildError> {
+        let Some(staged) = self.stage_file(files, virtual_path)? else {
+            return Ok(None);
+        };
+        self.stage_ancestor_packages(files, virtual_path)?;
+        Ok(Some(staged))
+    }
+
     fn stage_file(
         &self,
         files: &VirtualFilesRef,
         virtual_path: &str,
     ) -> Result<Option<String>, ChildError> {
+        let Some(relative) = payload_relative_path(virtual_path) else {
+            return Ok(None);
+        };
         let Some(contents) = files.read(virtual_path) else {
             return Ok(None);
         };
@@ -54,18 +69,44 @@ impl StagedPayload {
                 .map_err(ChildError::spawn)?;
             staged.directory = Some(directory);
         }
-        let directory = staged
+        let root = staged
             .directory
             .as_ref()
             .expect("temporary payload directory was initialized")
-            .path()
-            .to_path_buf();
-        let index = staged.next;
-        staged.next = staged.next.wrapping_add(1);
-        let target = directory.join(staged_file_name(virtual_path, index));
+            .path();
+        let target = root.join(relative);
+        if !target.starts_with(root) {
+            return Ok(None);
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(ChildError::spawn)?;
+        }
         write_staged_file(&target, &contents).map_err(ChildError::spawn)?;
         staged.files.insert(virtual_path.to_owned(), target.clone());
         Ok(Some(target.to_string_lossy().into_owned()))
+    }
+
+    /// Materializes `package.json` manifests from every payload ancestor of
+    /// `virtual_path`, from its immediate parent up through `/app`, so a staged
+    /// script's package-root lookup sees the same package metadata.
+    fn stage_ancestor_packages(
+        &self,
+        files: &VirtualFilesRef,
+        virtual_path: &str,
+    ) -> Result<(), ChildError> {
+        let Some(segments) = payload_segments(virtual_path) else {
+            return Ok(());
+        };
+        for depth in (0..segments.len()).rev() {
+            let mut package_json = String::from(thinpack_vfs::ROOT);
+            for segment in &segments[..depth] {
+                package_json.push('/');
+                package_json.push_str(segment);
+            }
+            package_json.push_str("/package.json");
+            self.stage_file(files, &package_json)?;
+        }
+        Ok(())
     }
 }
 
@@ -111,23 +152,31 @@ fn windows_payload_path(argument: &str) -> Option<String> {
     Some(normalized)
 }
 
-fn staged_file_name(path: &str, index: u32) -> String {
-    let name = Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("program");
-    let sanitized: String = name
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("{index}-{sanitized}")
+/// Splits a payload path into single normal components below `/app`.
+///
+/// Rejecting `..`, prefixes, extra separators, and the root itself guarantees
+/// that joining the result under the temporary directory stays inside it.
+fn payload_segments(virtual_path: &str) -> Option<Vec<&str>> {
+    let rest = virtual_path
+        .strip_prefix(thinpack_vfs::ROOT)?
+        .strip_prefix('/')?;
+    let mut segments = Vec::new();
+    for raw in rest.split('/') {
+        let mut components = Path::new(raw).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(segment)), None) => segments.push(segment.to_str()?),
+            _ => return None,
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+fn payload_relative_path(virtual_path: &str) -> Option<PathBuf> {
+    let mut relative = PathBuf::from(thinpack_vfs::ROOT.trim_start_matches('/'));
+    for segment in payload_segments(virtual_path)? {
+        relative.push(segment);
+    }
+    Some(relative)
 }
 
 fn write_staged_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -169,7 +218,8 @@ pub(crate) fn stage_program(state: &OpState, program: &str) -> Result<Option<Str
 ///
 /// Arguments that are not existing payload files are returned unchanged so
 /// ordinary flags, host paths, and virtual paths with no host contents keep
-/// their exact spelling.
+/// their exact spelling. Existing ancestor `package.json` files are staged with
+/// each argument to preserve package-root lookups.
 pub(crate) fn stage_arguments(
     state: &OpState,
     arguments: &[String],
@@ -188,7 +238,7 @@ pub(crate) fn stage_arguments(
         };
         staged.push(
             executables
-                .stage_file(files, &virtual_path)?
+                .stage_argument(files, &virtual_path)?
                 .unwrap_or_else(|| argument.clone()),
         );
     }
@@ -197,7 +247,9 @@ pub(crate) fn stage_arguments(
 
 #[cfg(test)]
 mod tests {
-    use super::{payload_path, staged_file_name, windows_payload_path};
+    use std::path::PathBuf;
+
+    use super::{payload_path, payload_relative_path, windows_payload_path};
 
     #[test]
     fn payload_paths_only_match_the_payload_root() {
@@ -212,6 +264,21 @@ mod tests {
             payload_path("/app/data/input.txt"),
             Some("/app/data/input.txt".to_owned())
         );
+    }
+
+    #[test]
+    fn staged_relative_paths_stay_under_the_temporary_root() {
+        assert_eq!(
+            payload_relative_path("/app/bin/tool"),
+            Some(PathBuf::from("app").join("bin").join("tool"))
+        );
+        assert_eq!(payload_relative_path("/app"), None);
+        assert_eq!(payload_relative_path("/application/tool"), None);
+        assert_eq!(payload_relative_path("/app/../escape"), None);
+        assert_eq!(payload_relative_path("/app/bin/../../escape"), None);
+        assert_eq!(payload_relative_path("/app/bin/./tool"), None);
+        assert_eq!(payload_relative_path("/app//bin/tool"), None);
+        assert_eq!(payload_relative_path("/app/bin/"), None);
     }
 
     #[cfg(any(windows, test))]
@@ -232,11 +299,5 @@ mod tests {
         assert_eq!(windows_payload_path(r"C:\application\jq.exe"), None);
         assert_eq!(windows_payload_path(r"C:\host\jq.exe"), None);
         assert_eq!(windows_payload_path("app/bin/jq.exe"), None);
-    }
-
-    #[test]
-    fn staged_file_name_preserves_extensions_and_sanitizes_other_characters() {
-        assert_eq!(staged_file_name("/app/bin/jq.exe", 3), "3-jq.exe");
-        assert_eq!(staged_file_name("/app/bin/tool name", 0), "0-tool_name");
     }
 }

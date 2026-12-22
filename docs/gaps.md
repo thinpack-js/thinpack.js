@@ -373,23 +373,26 @@ usage are documented in the [runtime reference](reference.md).
   `crates/thinpack-rt/src/runtime.rs`).
 - A packed executable file referenced directly as the command by `spawn`,
   `spawnSync`, `execFile` or `execFileSync` (an absolute `/app/...` path) is
-  staged once to a private temporary file with owner execute permission and then
+  staged once to a private temporary tree with owner execute permission and then
   spawned from there, so binaries shipped in the payload such as `node-jq`'s
   `jq` or platform-specific CLI binaries work. Existing payload file arguments
-  passed to that staged executable are materialized to private temporary host
-  paths too, since native children cannot read the virtual `/app` tree; flags,
-  host paths, and non-file arguments keep their spelling. Staged script
-  arguments run from their temporary path, so relative reads of other payload
-  files resolve against that temp directory rather than `/app`. On Windows,
-  `\app\...` and drive-rooted `X:\app\...` spellings are normalized to
-  `/app/...`, and staged files keep the payload filename and extension (such as
-  `.exe`). Native binaries keep the payload path as `argv[0]` on Unix; script
-  interpreters see the staged path. Payload mode bits are not preserved:
-  virtual regular files report `0755` so launchers that probe `stat` mode skip
-  `chmod` on `/app`, while `chmod` on payload paths still fails with `EROFS`.
-  Shell command lines (`options.shell`, `exec` and `execSync`) are not rewritten
-  and still resolve `/app` on the host
-  (`crates/thinpack-child/src/payload.rs`).
+  passed to that staged executable are materialized under the same temporary
+  root at their payload-relative paths (`<temp>/app/...`) too, since native
+  children cannot read the virtual `/app` tree. Along with each argument,
+  existing ancestor `package.json` manifests from its parent directory up
+  through `/app` are staged at the corresponding temporary paths so
+  package-root lookups see the same metadata; flags, host paths, and non-file
+  arguments keep their spelling. Other relative payload files not passed as
+  arguments and not ancestor manifests are not materialized, so a staged script
+  that reads them by relative path does not find them. On Windows, `\app\...`
+  and drive-rooted `X:\app\...` spellings are normalized to `/app/...`, and
+  staged files keep the payload filename and extension (such as `.exe`). Native
+  binaries keep the payload path as `argv[0]` on Unix; script interpreters see
+  the staged path. Payload mode bits are not preserved: virtual regular files
+  report `0755` so launchers that probe `stat` mode skip `chmod` on `/app`,
+  while `chmod` on payload paths still fails with `EROFS`. Shell command lines
+  (`options.shell`, `exec` and `execSync`) are not rewritten and still resolve
+  `/app` on the host (`crates/thinpack-child/src/payload.rs`).
 - A packed executable treats OS arguments as app arguments except for Node's
   file-as-script dispatch: when the first argument (or the argument after a
   leading `--` option separator) names an existing JavaScript file in the
