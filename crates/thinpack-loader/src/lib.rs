@@ -111,7 +111,8 @@ impl ModuleFs {
     /// payload never records, so a packed module would report a filename the
     /// manifest does not contain and lose the `/app` root in `__dirname`. Host
     /// paths keep the platform's rendering, as they do in an unpacked runtime.
-    pub(crate) fn js_path(&self, path: &Path) -> String {
+    #[must_use]
+    pub fn js_path(&self, path: &Path) -> String {
         let rendered = path.display().to_string();
         match self {
             Self::Packed(_) if path.starts_with(thinpack_vfs::ROOT) => posix_separators(rendered),

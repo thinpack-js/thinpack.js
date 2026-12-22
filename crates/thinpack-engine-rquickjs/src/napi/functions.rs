@@ -60,7 +60,10 @@ pub(super) fn make_function(
         is_constructor,
         function_value: None,
     };
+    // Addons built by napi-rs 2 pass `strlen(name) + 1`, including the trailing
+    // NUL, in `length`. A JavaScript function name ends at the first NUL.
     let c_name = name
+        .map(|bytes| bytes.split(|&byte| byte == 0).next().unwrap_or_default())
         .filter(|bytes| !bytes.is_empty())
         .map(CString::new)
         .transpose()

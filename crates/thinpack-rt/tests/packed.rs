@@ -35,6 +35,7 @@ const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
 const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
 const SELF_EXEC_GUARD_TEST_NAME: &str = "packed::self-exec-guard";
+const SELF_SCRIPT_TEST_NAME: &str = "packed::self-spawn-script";
 const SELF_EXEC_GUARD_ERROR: &[&str] = &["nested self-re-exec", "Node CLI options"];
 
 struct PackedTest {
@@ -3726,6 +3727,85 @@ if (process.argv[2] === '--require' && process.argv[3] === 'fork-owned') {
             ),
         ],
         capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: SELF_SCRIPT_TEST_NAME,
+        directory: "self-spawn-script",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+
+if (process.argv.includes('--direct-arg')) {
+  console.log('MAIN_ARGS', process.argv.slice(2).join(' '));
+} else {
+  const sub = path.join(__dirname, 'sub.cjs');
+  const sync = spawnSync(process.argv[0], [sub, 'hello', 'two words'], { encoding: 'utf8' });
+  assert.equal(sync.status, 0, sync.stderr);
+  assert.equal(sync.stdout.trim(), 'SUB_RAN hello two words');
+
+  const collect = (args) => new Promise((resolve, reject) => {
+    const child = spawn(process.argv[0], args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+
+  (async () => {
+    const esm = await collect([path.join(__dirname, 'sub.mjs'), 'esm']);
+    assert.equal(esm.code, 0, esm.stderr);
+    assert.equal(esm.stdout.trim(), 'ESM_SUB esm');
+
+    fs.writeFileSync('host-sub.cjs', `
+      const assert = require('node:assert/strict');
+      const path = require('node:path');
+      assert.equal(path.isAbsolute(process.argv[1]), true);
+      assert.equal(path.basename(process.argv[1]), 'host-sub.cjs');
+      console.log('HOST_SUB', process.argv.slice(2).join(' '));
+    `);
+    const host = await collect(['./host-sub.cjs', 'host']);
+    assert.equal(host.code, 0, host.stderr);
+    assert.equal(host.stdout.trim(), 'HOST_SUB host');
+    console.log('self spawn script ok');
+  })().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+",
+            ),
+            (
+                "/app/sub.cjs",
+                r"
+const assert = require('node:assert/strict');
+assert.equal(process.argv[1], '/app/sub.cjs');
+assert.equal(__filename, '/app/sub.cjs');
+assert.equal(__dirname, '/app');
+assert.equal(require.main, module);
+console.log('SUB_RAN', process.argv.slice(2).join(' '));
+",
+            ),
+            (
+                "/app/sub.mjs",
+                r"
+import assert from 'node:assert/strict';
+assert.equal(process.argv[1], '/app/sub.mjs');
+console.log('ESM_SUB', process.argv.slice(2).join(' '));
+",
+            ),
+        ],
+        capabilities: &["assert", "child_process", "fs", "path"],
         error: None,
     },
     PackedTest {
@@ -8195,6 +8275,9 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     if test.name == SELF_EXEC_GUARD_TEST_NAME {
         return run_self_exec_guard_test(&binary, directory.path());
     }
+    if test.name == SELF_SCRIPT_TEST_NAME {
+        return run_self_script_test(&binary, directory.path());
+    }
     run_binary(&binary, directory.path(), test.error, None)
 }
 
@@ -8244,6 +8327,41 @@ fn run_self_exec_guard_test(binary: &Path, directory: &Path) -> super::Outcome {
             super::Outcome::Failed(format!("nested self-exec run failed:\n{report}"))
         }
     }
+}
+
+fn run_self_script_test(binary: &Path, directory: &Path) -> super::Outcome {
+    if let super::Outcome::Failed(report) =
+        run_binary_with_args(binary, directory, &[], None, Some("self spawn script ok"))
+    {
+        return super::Outcome::Failed(format!("self-spawn run failed:\n{report}"));
+    }
+    if let super::Outcome::Failed(report) = run_binary_with_args(
+        binary,
+        directory,
+        &["/app/sub.cjs", "direct"],
+        None,
+        Some("SUB_RAN direct"),
+    ) {
+        return super::Outcome::Failed(format!("direct payload script run failed:\n{report}"));
+    }
+    let host_script = directory.join("host-arg.cjs");
+    if let Err(error) = fs::write(&host_script, "console.log('HOST_SHOULD_NOT_RUN');\n") {
+        return super::Outcome::Failed(format!("cannot write host script: {error}"));
+    }
+    let Some(host_script) = host_script.to_str() else {
+        return super::Outcome::Failed("host script path is not UTF-8".to_owned());
+    };
+    let expected = format!("MAIN_ARGS {host_script} --direct-arg");
+    if let super::Outcome::Failed(report) = run_binary_with_args(
+        binary,
+        directory,
+        &[host_script, "--direct-arg"],
+        None,
+        Some(&expected),
+    ) {
+        return super::Outcome::Failed(format!("host script argument run failed:\n{report}"));
+    }
+    super::Outcome::Passed
 }
 
 fn cache_stamps(directory: &Path) -> io::Result<Vec<(PathBuf, std::time::SystemTime)>> {

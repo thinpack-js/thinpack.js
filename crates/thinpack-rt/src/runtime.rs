@@ -9,6 +9,7 @@ use thinpack_core::{
 };
 use thinpack_loader::{Main, ModuleFs};
 use thinpack_pack::Pack;
+use thinpack_resolve::FileSystem;
 use thinpack_vfs::Vfs;
 
 use crate::{bootstrap, registry};
@@ -61,19 +62,21 @@ const FORK_ARGV0_ENV: &str = "THINPACK_INTERNAL_FORK_ARGV0";
 const FORK_EXEC_ARGV_ENV: &str = "THINPACK_INTERNAL_FORK_EXEC_ARGV";
 const NODE_QUERY_ENV: &str = "THINPACK_INTERNAL_NODE_QUERY";
 const SELF_EXEC_ENV: &str = "THINPACK_INTERNAL_SELF_EXEC";
+const SELF_SCRIPT_ENV: &str = "THINPACK_INTERNAL_SELF_SCRIPT";
 /// One self-exec carrying Node CLI options is indistinguishable from an app's
 /// own leading `--require`/`--import` option; a second nested one is re-execution
 /// and is rejected before the app can spawn again.
 const SELF_EXEC_DEPTH_LIMIT: u32 = 2;
 
 pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
-    // `child_process.fork` asks the same executable to run a different module.
-    // Read the request before the pack is validated and remove it so user code
-    // never observes the runtime's internal variables.
+    // `child_process.fork` and script-target self-spawns ask the same executable
+    // to run a different module. Read the request before the pack is validated
+    // and remove it so user code never observes the runtime's internal variables.
     let fork_entry = std::env::var_os(FORK_ENTRY_ENV).map(PathBuf::from);
     let fork_argv0 = std::env::var(FORK_ARGV0_ENV).ok();
     let fork_exec_argv = std::env::var(FORK_EXEC_ARGV_ENV).ok();
     let node_query = std::env::var(NODE_QUERY_ENV).ok();
+    let self_script = std::env::var_os(SELF_SCRIPT_ENV).is_some();
     let self_exec_depth = std::env::var(SELF_EXEC_ENV)
         .ok()
         .and_then(|value| value.parse().ok())
@@ -85,6 +88,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         std::env::remove_var(FORK_EXEC_ARGV_ENV);
         std::env::remove_var(NODE_QUERY_ENV);
         std::env::remove_var(SELF_EXEC_ENV);
+        std::env::remove_var(SELF_SCRIPT_ENV);
     }
 
     if let Err(error) = validate_pack(pack) {
@@ -116,13 +120,37 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         thinpack_core::install_wasm_library(library.into_owned());
     }
 
+    let (fs, assets) = match packed_parts(pack) {
+        Ok(parts) => parts,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let (input, invocation) = fork_entry.map_or_else(
         || {
-            (
-                Main::File(PathBuf::from(&pack.manifest.entry)),
-                Invocation {
-                    self_exec_depth,
-                    ..Invocation::new(pack.manifest.entry.clone())
+            script_argument(&fs, self_script).map_or_else(
+                || {
+                    (
+                        Main::File(PathBuf::from(&pack.manifest.entry)),
+                        Invocation {
+                            self_exec_depth,
+                            ..Invocation::new(pack.manifest.entry.clone())
+                        },
+                    )
+                },
+                |script_path| {
+                    let script = fs.js_path(&script_path);
+                    (
+                        Main::File(script_path),
+                        Invocation {
+                            script,
+                            argv0: None,
+                            exec_argv: Vec::new(),
+                            self_exec_depth,
+                            script_from_argv: true,
+                        },
+                    )
                 },
             )
         },
@@ -136,17 +164,11 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
                     exec_argv: fork_exec_argv
                         .map_or_default(|value| value.split('\0').map(str::to_owned).collect()),
                     self_exec_depth,
+                    script_from_argv: false,
                 },
             )
         },
     );
-    let (fs, assets) = match packed_parts(pack) {
-        Ok(parts) => parts,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
-    };
     match run(input, fs, assets, Some(invocation)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -154,6 +176,79 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Resolves the first OS argument as a JavaScript script target, matching
+/// Node's `node script.js` file-as-script behavior.
+///
+/// Direct invocation only recognizes payload scripts (`/app/...`) so ordinary
+/// app arguments such as host `.js` files stay arguments. A self-spawn marked
+/// by `child_process` through `SELF_SCRIPT_ENV` may also name a host file.
+fn script_argument(fs: &ModuleFs, self_script: bool) -> Option<PathBuf> {
+    let argument = std::env::args_os().nth(1)?;
+    let argument = argument.to_str()?;
+    if argument.is_empty() || argument.starts_with('-') {
+        return None;
+    }
+    let candidate = payload_script_path(argument).or_else(|| {
+        if !self_script {
+            return None;
+        }
+        let path = Path::new(argument);
+        if path.is_absolute() {
+            return Some(thinpack_resolve::normalize(path));
+        }
+        std::env::current_dir()
+            .ok()
+            .map(|cwd| thinpack_resolve::normalize(&cwd.join(path)))
+    })?;
+    if !thinpack_resolve::is_javascript(&candidate) || !fs.is_file(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg(not(any(windows, test)))]
+fn payload_script_path(argument: &str) -> Option<PathBuf> {
+    let path = Path::new(argument);
+    if !path.starts_with(thinpack_vfs::ROOT) {
+        return None;
+    }
+    let normalized = thinpack_resolve::normalize(path);
+    normalized
+        .starts_with(thinpack_vfs::ROOT)
+        .then_some(normalized)
+}
+
+/// Normalizes Windows spellings of payload paths (`C:\app\...`, `\app\...`)
+/// to the POSIX `/app/...` namespace, like the payload executable staging path.
+#[cfg(any(windows, test))]
+fn payload_script_path(argument: &str) -> Option<PathBuf> {
+    let bytes = argument.as_bytes();
+    let path = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &argument[2..]
+    } else {
+        argument
+    };
+    let rest = path.strip_prefix(['/', '\\'])?;
+    let mut segments = rest.split(['/', '\\']);
+    let root = segments.next()?;
+    if !root.eq_ignore_ascii_case(thinpack_vfs::ROOT.trim_start_matches('/')) {
+        return None;
+    }
+    let mut normalized = PathBuf::from(thinpack_vfs::ROOT);
+    for segment in segments {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if !normalized.pop() || !normalized.starts_with(thinpack_vfs::ROOT) {
+                    return None;
+                }
+            }
+            segment => normalized.push(segment),
+        }
+    }
+    Some(normalized)
 }
 
 pub(crate) fn warm_from_executable(path: &Path) -> Result<usize, Box<dyn std::error::Error>> {

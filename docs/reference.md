@@ -607,10 +607,14 @@ limits are:
   `warm-cache` are host-only, and target-specific native addons or optional dependencies
   must already be present in the host project tree.
 - The artifact's `process.argv` is `[execPath, entryPath, ...args]`, matching
-  Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the
-  app. Node CLI options (`--require`, `--import`, `--loader`) are not runtime
-  flags, and a nested self-execution through `process.execPath` carrying them
-  fails fast ([Compatibility gaps](gaps.md#child-processes)).
+  Node's `[execPath, scriptPath, ...args]` shape. Arguments go to the app except
+  when the first one names an existing JavaScript file: a payload `/app/...`
+  script is executed as the main module, and a self-spawn through
+  `process.execPath` also accepts a host script path (so commander external
+  subcommands and wrapper launchers dispatch to their script). Node CLI options
+  (`--require`, `--import`, `--loader`) are still not runtime flags, and a
+  nested self-execution through `process.execPath` carrying them fails fast
+  ([Compatibility gaps](gaps.md#child-processes)).
 - `child_process` and worker gaps are documented in
   [Compatibility gaps](gaps.md#child-processes): Windows extra stdio slots and
   loopback IPC do not interoperate with native Node peers, advanced IPC uses

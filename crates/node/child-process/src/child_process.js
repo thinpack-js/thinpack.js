@@ -9,6 +9,7 @@
   const ipc = require("node:thinpack/internal/child_process/channel");
   const NODE_QUERY_ENV = "THINPACK_INTERNAL_NODE_QUERY";
   const SELF_EXEC_ENV = "THINPACK_INTERNAL_SELF_EXEC";
+  const SELF_SCRIPT_ENV = "THINPACK_INTERNAL_SELF_SCRIPT";
   const NODE_PRELOAD_OPTIONS = new Set([
     "-r",
     "--require",
@@ -94,11 +95,25 @@
     return next > 0 ? next : null;
   };
 
-  const withInternalEnv = (options, query, depth) => {
-    if (query === null && depth === null) return options;
+  // A packed executable can run a script target when a child spawns
+  // `process.execPath` with a JavaScript file path (commander's external
+  // subcommands, wrapper launchers). Mark those self-spawns so the runtime
+  // resolves the script on the payload or host while ordinary app arguments
+  // stay arguments.
+  const selfScript = (command, args, options) =>
+    !options.shell &&
+    ops.op_loader_is_packed() &&
+    String(command) === process.execPath &&
+    args.length > 0 &&
+    !String(args[0]).startsWith("-") &&
+    (options.env ?? process.env).THINPACK_INTERNAL_FORK_ENTRY === undefined;
+
+  const withInternalEnv = (options, query, depth, script) => {
+    if (query === null && depth === null && !script) return options;
     const env = { ...(options.env ?? process.env) };
     if (query !== null) env[NODE_QUERY_ENV] = query;
     if (depth !== null) env[SELF_EXEC_ENV] = String(depth);
+    if (script) env[SELF_SCRIPT_ENV] = "1";
     return { ...options, env };
   };
 
@@ -317,10 +332,11 @@
     const [program, programArgs] = shellCommand(file, normalizedArgv, normalizedOptions);
     const query = nodeQuery(command, normalizedArgs, normalizedOptions);
     const depth = selfExecDepth(command, normalizedArgs, normalizedOptions);
+    const script = selfScript(command, normalizedArgs, normalizedOptions);
     const child = new ChildProcess(
       program,
       programArgs,
-      withInternalEnv(normalizedOptions, query, depth),
+      withInternalEnv(normalizedOptions, query, depth, script),
     );
     child.start();
     return child;
@@ -503,7 +519,8 @@
     const argv = [program, ...programArgs];
     const query = nodeQuery(file, normalizedArgs, options);
     const depth = selfExecDepth(file, normalizedArgs, options);
-    const spawnOptions = withInternalEnv(options, query, depth);
+    const script = selfScript(file, normalizedArgs, options);
+    const spawnOptions = withInternalEnv(options, query, depth, script);
     const envArg = envEntries(spawnOptions.env || process.env);
     let payload;
     try {

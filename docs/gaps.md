@@ -376,15 +376,23 @@ usage are documented in the [runtime reference](reference.md).
   the staged path. Payload mode bits are not preserved. Shell command lines
   (`options.shell`, `exec` and `execSync`) are not rewritten and still resolve
   `/app` on the host (`crates/thinpack-child/src/payload.rs`).
-- A packed executable treats every OS argument as an app argument and does not
-  interpret Node CLI options such as `--require`, `--import`, `--loader` or
-  `--experimental-loader`. A CLI that unconditionally re-executes
-  `process.execPath` with those options (such as packed `tsx`) cannot bootstrap
-  its loader this way: `--version`/`--help` fail instead of printing Node's
-  version/help, and running a script exits with an unsupported-options error.
-  `child_process.spawn` marks self-executions carrying those options; one
-  generation is allowed, while a nested self-re-exec chain fails before the app
-  runs (`crates/node/child-process/src/child_process.js`,
+- A packed executable treats OS arguments as app arguments except for Node's
+  file-as-script dispatch: when the first argument is an existing JavaScript
+  file in the payload (`/app/...`), the runtime executes that script as the main
+  module with `process.argv = [execPath, scriptPath, ...args]`. A packed process
+  that spawns `process.execPath` with a JavaScript file argument (including
+  `child_process.spawn`, `spawnSync`, `execFile*` and commander external
+  subcommand launchers) is marked by `child_process` and may also dispatch to an
+  existing host script path; direct invocation with a host JavaScript path keeps
+  it as an app argument. Node CLI options such as `--require`, `--import`,
+  `--loader` or `--experimental-loader` are still not interpreted. A CLI that
+  unconditionally re-executes `process.execPath` with those options (such as
+  packed `tsx`) cannot bootstrap its loader this way: `--version`/`--help` fail
+  instead of printing Node's version/help, and running a script exits with an
+  unsupported-options error. `child_process.spawn` marks self-executions carrying
+  those options; one generation is allowed, while a nested self-re-exec chain
+  fails before the app runs
+  (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/runtime.rs`).
 
 ## Worker threads
