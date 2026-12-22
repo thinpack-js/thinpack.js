@@ -265,11 +265,11 @@ usage are documented in the [runtime reference](reference.md).
 - `/app/**` comes from the payload and is read-only; modules under it are the
   bundled ones. Anything outside `/app` is read from the host file system, just
   as under Node.
-- Legacy `pkg`/`@yao-pkg/pkg` `package.json` configuration (`pkg.assets`,
-  `pkg.scripts`, etc.) is not interpreted: Thinpack targets Node.js semantics.
-  Assets are packed when static analysis can trace their paths (including
-  `||`/`??` fallbacks rooted at `__dirname`) or when passed explicitly with
-  `--include`/`--asset`.
+- Legacy `pkg`/`@yao-pkg/pkg` `package.json` `pkg.assets` globs are expanded
+  relative to the declaring package root; other legacy `pkg` fields
+  (`pkg.scripts`, targets, etc.) are not interpreted. Assets are also packed
+  when static analysis can trace their paths (including `||`/`??` fallbacks
+  rooted at `__dirname`) or when passed explicitly with `--include`/`--asset`.
 - Cross-target packing (`thinpack pack --target <triple> --link-kit <dir>`) uses
   target kit data with the host linker (`host/bin/lld`); native musl distributions
   ship only `host/bin/ld` and cannot cross-pack. `run`/`warm-cache` are host-only,
@@ -281,6 +281,10 @@ usage are documented in the [runtime reference](reference.md).
   the inline dependency map marks the literal as `undefined`. Minified wrappers
   with renamed parameters or computed specifiers still need `--with` or
   `--include`.
+- The private `_http_common` builtin ships with `http` as a compatibility subset
+  exposing only `_checkIsHttpToken` and `_checkInvalidHeaderChar`; the other
+  private `_http_*`/`_tls_*` builtins remain unsupported
+  (`crates/node/builtins/src/http/http_common.js`).
 
 ## Networking
 
@@ -297,6 +301,11 @@ usage are documented in the [runtime reference](reference.md).
   `v8`, `icu`, `zlib`, `llhttp`, `cldr`, `tz` and others), while
   capability-gated fields (`openssl`/`ncrypto`, `undici`, `libffi`, `sqlite`)
   are omitted when the matching builtin is absent.
+- `process.binding()` exposes Node's legacy compatibility surface only for
+  `natives`, `constants` and the minimal `tty_wrap` handle (`TTY`, `isTTY`,
+  and the terminal-mode constants used by `tty`/`readline-sync`); other native
+  binding names are not emulated and throw `No such module: <name>`
+  (`crates/node/process/src/process.js`).
 - Unix `process` signal listeners (`process.on('SIGTERM', …)` and other
   catchable signals) install a self-pipe handler and receive Node's
   `(signal, number)` event arguments. On Windows no console control handler is
@@ -356,6 +365,17 @@ usage are documented in the [runtime reference](reference.md).
   runtime flags are not interpreted
   (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/runtime.rs`).
+- A packed executable file referenced directly as the command by `spawn`,
+  `spawnSync`, `execFile` or `execFileSync` (an absolute `/app/...` path) is
+  staged once to a private temporary file with owner execute permission and then
+  spawned from there, so binaries shipped in the payload such as `node-jq`'s
+  `jq` or platform-specific CLI binaries work. On Windows, `\app\...` and
+  drive-rooted `X:\app\...` spellings are normalized to `/app/...`, and the
+  staged file keeps the payload filename and extension (such as `.exe`). Native
+  binaries keep the payload path as `argv[0]` on Unix; script interpreters see
+  the staged path. Payload mode bits are not preserved. Shell command lines
+  (`options.shell`, `exec` and `execSync`) are not rewritten and still resolve
+  `/app` on the host (`crates/thinpack-child/src/payload.rs`).
 - A packed executable treats every OS argument as an app argument and does not
   interpret Node CLI options such as `--require`, `--import`, `--loader` or
   `--experimental-loader`. A CLI that unconditionally re-executes
@@ -379,6 +399,12 @@ usage are documented in the [runtime reference](reference.md).
   source without `type` still parses as CommonJS
   (`crates/node/worker-threads/src/worker_threads.js`,
   `crates/thinpack-rt/src/runtime.rs`).
+- `BroadcastChannel` is available from `node:worker_threads` and as a global
+  when the `worker_threads` capability is selected. Messages cross worker
+  isolates through the worker message queue and structured clone, so payloads
+  follow the engine's structured-clone limits
+  (`crates/node/worker-threads/src/worker_threads.js`,
+  `crates/thinpack-core/src/worker.rs`).
 
 ## Inspector
 

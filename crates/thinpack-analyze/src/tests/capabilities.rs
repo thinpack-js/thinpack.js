@@ -118,6 +118,34 @@ fn shadowed_fetch_globals_do_not_pull_fetch() {
 }
 
 #[test]
+fn detects_broadcast_channel_global() {
+    for source in [
+        "new BroadcastChannel('updates');\n",
+        "globalThis.BroadcastChannel;\n",
+        "const { BroadcastChannel } = globalThis;\nnew BroadcastChannel('updates');\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.global_modules.contains("worker_threads"),
+            "{source} did not select worker_threads: {:?}",
+            analysis.global_modules
+        );
+        assert!(
+            analysis.builtins.contains_key("worker_threads"),
+            "{source} did not include worker_threads: {:?}",
+            analysis.builtins
+        );
+    }
+    let shadowed = MemoryFs::new(&[(
+        "/app/main.js",
+        "function BroadcastChannel() {}\nnew BroadcastChannel();\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &shadowed).unwrap();
+    assert!(!analysis.global_modules.contains("worker_threads"));
+}
+
+#[test]
 fn detects_webassembly_global() {
     for source in [
         "new WebAssembly.Module(new Uint8Array());\n",
@@ -293,6 +321,24 @@ fn bare_unsupported_node_builtins_are_not_reported_as_missing_packages() {
         "{:?}",
         analysis.warnings
     );
+}
+
+#[test]
+fn http_common_selects_the_http_capability() {
+    let fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "const common = require('_http_common');\nrequire('node:_http_common');\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("_http_common"),
+        "{:?}",
+        analysis.builtins
+    );
+    let capabilities = capabilities(&analysis);
+    assert!(capabilities.iter().any(|name| name == "http"));
+    assert!(!capabilities.iter().any(|name| name == "fetch"));
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
 
 /// Analyze `/app/main.mjs` with a worker that imports a helper.

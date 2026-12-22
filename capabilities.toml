@@ -115,7 +115,7 @@ deps = []
 [modules.worker_threads]
 builtins = ["worker_threads"]
 deps = ["events", "path"]
-globals = ["MessageChannel", "MessagePort", "Worker"]
+globals = ["BroadcastChannel", "MessageChannel", "MessagePort", "Worker"]
 
 [modules.child_process]
 builtins = ["child_process"]
@@ -156,7 +156,7 @@ deps = ["stream", "net", "events"]
 
 [modules.http]
 js_only = true
-builtins = ["http"]
+builtins = ["_http_common", "http"]
 deps = ["stream", "net"]
 optional_deps = ["https", "crypto", "buffer"]
 

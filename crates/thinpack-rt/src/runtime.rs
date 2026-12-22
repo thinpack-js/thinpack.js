@@ -264,11 +264,15 @@ fn isolate_runtime(
     invocation: Option<Invocation>,
     worker: Option<WorkerContext>,
 ) -> Result<Runtime, Error> {
+    let files = payload_files(fs);
     let (extensions, builtins, loader) = isolate_parts(input, fs, &assets, true);
     Runtime::with_state_init(extensions, builtins, loader.clone(), move |state| {
         state.put(assets);
         state.put(IsMainIsolate(is_main));
         state.put(loader);
+        if let Some(files) = files {
+            state.put(files);
+        }
         if let Some(invocation) = invocation {
             state.put(invocation);
         }
@@ -298,12 +302,15 @@ type RuntimeParts = (
     Rc<thinpack_loader::EsmLoader>,
 );
 
-fn isolate_parts(main: Main, fs: &ModuleFs, assets: &Assets, allow_hooks: bool) -> RuntimeParts {
-    let files: Option<thinpack_core::VirtualFilesRef> = match fs {
+fn payload_files(fs: &ModuleFs) -> Option<thinpack_core::VirtualFilesRef> {
+    match fs {
         ModuleFs::Host => None,
         ModuleFs::Packed(vfs) => Some(vfs.clone()),
-    };
-    let isolate = IsolateInputs::new(files);
+    }
+}
+
+fn isolate_parts(main: Main, fs: &ModuleFs, assets: &Assets, allow_hooks: bool) -> RuntimeParts {
+    let isolate = IsolateInputs::new(payload_files(fs));
     let mut extensions = vec![
         thinpack_loader::init(main, fs.clone()),
         thinpack_core::io::init(),

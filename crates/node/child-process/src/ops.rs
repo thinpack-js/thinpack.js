@@ -121,6 +121,7 @@ fn op_child_spawn(
 /// where `extra` pairs each captured extra pipe's descriptor number with its bytes.
 #[op2]
 fn op_child_spawn_sync(
+    state: &OpState,
     #[serde] argv: Vec<String>,
     #[serde] env: Option<Vec<String>>,
     #[string] cwd: &str,
@@ -129,7 +130,7 @@ fn op_child_spawn_sync(
 ) -> Result<OpValue, ChildError> {
     let request = Spawn::parse(argv, env, cwd)?;
     let stdio = Stdio::parse(stdio)?;
-    let completed = run_to_completion(&request, &stdio, input)?;
+    let completed = run_to_completion(state, &request, &stdio, input)?;
     let extra = completed
         .extra
         .into_iter()

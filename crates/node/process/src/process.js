@@ -421,6 +421,7 @@
       if (typeof listener !== "function") {
         throw invalidArgument("listener", "function");
       }
+      emit("newListener", event, listener);
       const entries = listeners.get(event);
       if (entries === undefined) listeners.set(event, [listener]);
       else if (prepend) entries.unshift(listener);
@@ -436,6 +437,7 @@
       );
       if (kept.length === 0) listeners.delete(event);
       else listeners.set(event, kept);
+      emit("removeListener", event, listener);
       return target;
     };
     const once = (event, listener, prepend) => {
@@ -531,6 +533,70 @@
     return bindingConstants;
   };
 
+  let ttyWrapBinding;
+  const loadTtyWrapBinding = () => {
+    if (ttyWrapBinding !== undefined) return ttyWrapBinding;
+    // libuv's tty_wrap exposes a small handle object. readline-sync and older
+    // prompt libraries only need the constructor to exist and answer the few
+    // terminal calls below; the process layer owns the underlying modes.
+    const ttyMode = (mode) => {
+      if (mode === "io" || mode === 2) return "io";
+      if (mode === false || mode === 0) return "normal";
+      if (mode === "raw" || mode === "raw_vt" || mode === 3) return "raw";
+      return mode ? "raw" : "normal";
+    };
+    class TTY {
+      constructor(fd, readable) {
+        if (typeof fd !== "number" || !Number.isInteger(fd)) {
+          const error = new TypeError(
+            'The "fd" argument must be of type number',
+          );
+          error.code = "ERR_INVALID_ARG_TYPE";
+          throw error;
+        }
+        this.fd = fd;
+        this.readable = Boolean(readable);
+      }
+
+      setRawMode(mode) {
+        try {
+          ops.op_process_set_raw_mode(this.fd, ttyMode(mode));
+          return 0;
+        } catch (error) {
+          const errno = Number(error.message);
+          if (Number.isInteger(errno)) return errno;
+          throw error;
+        }
+      }
+
+      getWindowSize(out) {
+        const [columns, rows] = fields(ops.op_process_tty_size(this.fd)).map(Number);
+        out[0] = columns;
+        out[1] = rows;
+        return 0;
+      }
+
+      setBlocking() {
+        return 0;
+      }
+
+      close() {}
+    }
+    ttyWrapBinding = {
+      TTY,
+      isTTY: (fd) =>
+        typeof fd === "number" &&
+        Number.isInteger(fd) &&
+        fd >= 0 &&
+        fd <= 2147483647 &&
+        ops.op_thinpack_io_isatty(fd),
+      UV_TTY_MODE_NORMAL: 0,
+      UV_TTY_MODE_IO: 2,
+      UV_TTY_MODE_RAW_VT: 3,
+    };
+    return ttyWrapBinding;
+  };
+
   // Node's process is an EventEmitter instance whose constructor is named
   // `process`; this prototype carries that constructor identity.
   const processPrototype = (function process() {}).prototype;
@@ -543,6 +609,7 @@
     binding(name) {
       if (name === "natives") return loadNativeModuleTable();
       if (name === "constants") return loadBindingConstants();
+      if (name === "tty_wrap") return loadTtyWrapBinding();
       throw new Error(`No such module: ${name}`);
     },
     version: "v26.13.1",

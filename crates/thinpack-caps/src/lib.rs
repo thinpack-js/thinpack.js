@@ -49,7 +49,6 @@ pub fn module_of_builtin(builtin: &str) -> Option<&'static str> {
 const UNSUPPORTED_BUILTINS: &[&str] = &[
     "_http_agent",
     "_http_client",
-    "_http_common",
     "_http_incoming",
     "_http_outgoing",
     "_http_server",

@@ -631,38 +631,58 @@ pub(crate) struct ManifestCache {
     packages: RwLock<FxHashMap<PathBuf, CachedManifest>>,
 }
 
+struct LoadedManifest {
+    bytes: Option<Vec<u8>>,
+    package: Result<Option<Arc<PackageJson>>, Error>,
+}
+
 impl ManifestCache {
+    fn load<P: Pass + ?Sized>(&self, path: &Path, pass: &P) -> Result<LoadedManifest, Error> {
+        // Own the entry so a callback can resolve through this cache again,
+        // and never hold the map lock across file I/O or JSON parsing.
+        if let Some(cached) = self.packages.read().unwrap().get(path) {
+            return Ok(LoadedManifest {
+                bytes: cached.bytes.clone(),
+                package: cached.package.clone(),
+            });
+        }
+        let bytes = read_manifest(path, pass)?;
+        let package = bytes
+            .as_deref()
+            .map(|bytes| PackageJson::parse(path, bytes).map(Arc::new))
+            .transpose();
+        let cached = CachedManifest {
+            bytes: bytes.clone(),
+            package,
+        };
+        let loaded = LoadedManifest {
+            bytes,
+            package: cached.package.clone(),
+        };
+        self.packages
+            .write()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_insert(cached);
+        Ok(loaded)
+    }
+
     fn with_package<T, P: Pass + ?Sized>(
         &self,
         path: &Path,
         pass: &P,
         read: impl FnOnce(Option<&PackageJson>) -> T,
     ) -> Result<T, Error> {
-        // Own the handle so the callback can resolve through this cache again,
-        // and never hold the map lock across file I/O or JSON parsing.
-        let cached = self
-            .packages
-            .read()
-            .unwrap()
-            .get(path)
-            .map(|manifest| manifest.package.clone());
-        let package = if let Some(package) = cached {
-            package
-        } else {
-            let bytes = read_manifest(path, pass)?;
-            let package = bytes
-                .as_deref()
-                .map(|bytes| PackageJson::parse(path, bytes).map(Arc::new))
-                .transpose();
-            self.packages
-                .write()
-                .unwrap()
-                .entry(path.to_path_buf())
-                .or_insert_with(|| CachedManifest { bytes, package })
-                .package
-                .clone()
-        }?;
+        let package = self.load(path, pass)?.package?;
         Ok(read(package.as_deref()))
+    }
+
+    pub(crate) fn bytes<P: Pass + ?Sized>(
+        &self,
+        path: &Path,
+        pass: &P,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.load(path, pass)?.bytes)
     }
 
     pub(crate) fn manifests(&self) -> BTreeSet<PathBuf> {

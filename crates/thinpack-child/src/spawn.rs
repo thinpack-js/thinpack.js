@@ -171,6 +171,11 @@ impl Stdio {
 #[derive(Debug)]
 pub struct Spawn {
     program: String,
+    /// The original program name exposed as the child's `argv[0]` when a payload
+    /// executable is staged to a temporary host path. Unix has an explicit
+    /// `argv[0]` override; Windows derives it from the command line instead.
+    #[cfg(unix)]
+    arg0: Option<String>,
     args: Vec<String>,
     env: Vec<(String, String)>,
     /// No environment was supplied, so the child inherits this process's. The flag is fixed
@@ -232,11 +237,31 @@ impl Spawn {
         check_no_null_bytes(cwd, "cwd")?;
         Ok(Self {
             program,
+            #[cfg(unix)]
+            arg0: None,
             args: command_args,
             env,
             inherit_env,
             cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
         })
+    }
+
+    fn with_payload_program(
+        &self,
+        state: &thinpack_engine::OpState,
+    ) -> Result<Option<Self>, ChildError> {
+        let Some(program) = crate::payload::stage_program(state, &self.program)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            program,
+            #[cfg(unix)]
+            arg0: Some(self.program.clone()),
+            args: self.args.clone(),
+            env: self.env.clone(),
+            inherit_env: self.inherit_env,
+            cwd: self.cwd.clone(),
+        }))
     }
 
     /// Adds an entry the module supplies on top of the inherited environment, late enough to
@@ -258,6 +283,10 @@ impl Spawn {
         inherit: Option<InheritedFd>,
     ) -> std::io::Result<Prepared> {
         let mut command = std::process::Command::new(&self.program);
+        #[cfg(unix)]
+        if let Some(arg0) = &self.arg0 {
+            command.arg0(arg0);
+        }
         command
             .args(&self.args)
             .stdin(stdio.stdin.process()?)
@@ -557,6 +586,8 @@ pub fn spawn(
     stdio: &Stdio,
     inherit: Option<InheritedFd>,
 ) -> Result<Spawned, ChildError> {
+    let staged = request.with_payload_program(state)?;
+    let request = staged.as_ref().unwrap_or(request);
     let Prepared {
         command,
         child_fds,
@@ -618,10 +649,13 @@ pub struct Completed {
 ///
 /// Panics if the stdin writer thread panics, which it does not: it only writes to the pipe.
 pub fn run_to_completion(
+    state: &thinpack_engine::OpState,
     request: &Spawn,
     stdio: &Stdio,
     input: Vec<u8>,
 ) -> Result<Completed, ChildError> {
+    let staged = request.with_payload_program(state)?;
+    let request = staged.as_ref().unwrap_or(request);
     let Prepared {
         mut command,
         child_fds,
@@ -820,7 +854,8 @@ mod tests {
     #[test]
     fn run_to_completion_ignores_broken_pipe_from_stdin_writer() {
         let request = Spawn::parse(exit_command(7), None, "").expect("valid request");
-        let completed = run_to_completion(&request, &Stdio::PIPED, vec![b'x'; 1024 * 1024])
+        let state = thinpack_engine::OpState::new();
+        let completed = run_to_completion(&state, &request, &Stdio::PIPED, vec![b'x'; 1024 * 1024])
             .expect("a child closing stdin early is not an error");
         assert_eq!(completed.exited.code, Some(7));
         assert_eq!(completed.stdout, Vec::<u8>::new());

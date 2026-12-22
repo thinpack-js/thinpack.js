@@ -570,7 +570,10 @@ impl NapiEnv {
         let finalizers = std::mem::take(&mut self.state.borrow_mut().finalizers);
         for finalizer in finalizers {
             if let Some(finalizer) = finalizer.upgrade() {
-                finalizer.borrow_mut().finalize();
+                let invocation = finalizer.borrow_mut().take_finalize();
+                if let Some(invocation) = invocation {
+                    invocation.run();
+                }
             }
         }
         // Node runs `napi_set_instance_data` finalizers in the same tracked

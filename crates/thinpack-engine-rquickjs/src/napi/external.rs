@@ -17,22 +17,44 @@ use super::wrap::create_reference_slot;
 pub(super) struct FinalizerState {
     env: *mut NapiEnv,
     data: *mut c_void,
-    pub(super) finalize: NapiFinalize,
+    finalize: NapiFinalize,
     hint: *mut c_void,
     finalized: bool,
 }
 
+/// A claimed finalizer callback, run after the [`FinalizerState`] borrow is released.
+///
+/// A finalizer can release another reference to the same object, re-entering
+/// `value_finalizer` while the callback is still running. The state is marked
+/// finalized before the callback runs, so the recursive entry observes it and
+/// returns without invoking the callback again.
+pub(super) struct FinalizerInvocation {
+    env: *mut NapiEnv,
+    data: *mut c_void,
+    finalize: unsafe extern "C" fn(*mut NapiEnv, *mut c_void, *mut c_void),
+    hint: *mut c_void,
+}
+
+impl FinalizerInvocation {
+    pub(super) fn run(self) {
+        unsafe {
+            (self.finalize)(self.env, self.data, self.hint);
+        }
+    }
+}
+
 impl FinalizerState {
-    pub(super) fn finalize(&mut self) {
+    pub(super) fn take_finalize(&mut self) -> Option<FinalizerInvocation> {
         if self.finalized {
-            return;
+            return None;
         }
         self.finalized = true;
-        if let Some(finalize) = self.finalize {
-            unsafe {
-                finalize(self.env, self.data, self.hint);
-            }
-        }
+        self.finalize.take().map(|finalize| FinalizerInvocation {
+            env: self.env,
+            data: self.data,
+            finalize,
+            hint: self.hint,
+        })
     }
 }
 
@@ -68,7 +90,10 @@ unsafe extern "C" fn value_finalizer(_rt: *mut qjs::JSRuntime, value: qjs::JSVal
     // SAFETY: `opaque` was produced by `Rc::into_raw` in `new_value_object` and
     // is released exactly once here or after env destruction.
     let state = unsafe { Rc::from_raw(opaque.cast::<RefCell<FinalizerState>>()) };
-    state.borrow_mut().finalize();
+    let invocation = state.borrow_mut().take_finalize();
+    if let Some(invocation) = invocation {
+        invocation.run();
+    }
     drop(state);
 }
 

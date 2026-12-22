@@ -1966,6 +1966,45 @@ process.on('exit', () => {
         error: None,
     },
     PackedTest {
+        name: "packed::crypto-random-bytes-alias",
+        directory: "crypto-random-bytes-alias",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+
+const initial = Object.getOwnPropertyDescriptor(crypto, 'pseudoRandomBytes');
+assert.equal(typeof initial.get, 'function');
+assert.equal(typeof initial.set, 'function');
+assert.equal(initial.enumerable, false);
+assert.equal(initial.configurable, true);
+assert.equal(typeof crypto.pseudoRandomBytes, 'function');
+assert.equal(crypto.pseudoRandomBytes, crypto.randomBytes);
+assert.equal(Object.keys(crypto).includes('pseudoRandomBytes'), false);
+const bytes = crypto.pseudoRandomBytes(16);
+assert.ok(Buffer.isBuffer(bytes));
+assert.equal(bytes.length, 16);
+const own = Object.getOwnPropertyDescriptor(crypto, 'pseudoRandomBytes');
+assert.equal(own.enumerable, false);
+assert.equal(own.writable, true);
+assert.equal(own.value, crypto.randomBytes);
+crypto.pseudoRandomBytes(8, (error, value) => {
+  assert.equal(error, null);
+  assert.ok(Buffer.isBuffer(value));
+  assert.equal(value.length, 8);
+  const replacement = () => 'replaced';
+  crypto.pseudoRandomBytes = replacement;
+  assert.equal(crypto.pseudoRandomBytes, replacement);
+  console.log('crypto pseudoRandomBytes alias ok');
+});
+",
+        )],
+        capabilities: &["assert", "crypto"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::ffi-dlopen",
         directory: "ffi-dlopen",
         entry: "/app/main.js",
@@ -3041,6 +3080,54 @@ const { spawn, spawnSync } = require('node:child_process');
 });
 ",
         )],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::child-process-payload-executable",
+        directory: "child-process-payload-executable",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+
+if (process.platform === 'win32') {
+  console.log('child_process payload executable ok');
+} else {
+  const tool = '/app/bin/echo-tool';
+  const sync = spawnSync(tool, ['alpha', 'two words'], { encoding: 'utf8' });
+  assert.equal(sync.status, 0, sync.stderr);
+  assert.equal(sync.stdout, 'tool:alpha:two words');
+  assert.equal(execFileSync(tool, ['beta'], { encoding: 'utf8' }), 'tool:beta:');
+  // A second spawn reuses the staged file for the same payload path.
+  assert.equal(execFileSync(tool, ['gamma'], { encoding: 'utf8' }), 'tool:gamma:');
+  const child = spawn(tool, ['delta'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.on('error', (error) => {
+    console.error(error);
+    process.exit(1);
+  });
+  child.on('close', (code) => {
+    assert.equal(code, 0, stderr);
+    assert.equal(stdout, 'tool:delta:');
+    console.log('child_process payload executable ok');
+  });
+}
+",
+            ),
+            (
+                "/app/bin/echo-tool",
+                "#!/bin/sh\nprintf 'tool:%s:%s' \"$1\" \"$2\"\n",
+            ),
+        ],
         capabilities: &["assert", "child_process"],
         error: None,
     },
@@ -5571,6 +5658,79 @@ const http = require('node:http');
         error: None,
     },
     PackedTest {
+        name: "packed::http-common-header-validation",
+        directory: "http-common-header-validation",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const httpCommon = require('_http_common');
+const nodeHttpCommon = require('node:_http_common');
+assert.equal(httpCommon, nodeHttpCommon);
+
+const { _checkIsHttpToken, _checkInvalidHeaderChar } = httpCommon;
+assert.equal(typeof _checkIsHttpToken, 'function');
+assert.equal(typeof _checkInvalidHeaderChar, 'function');
+
+for (const token of [
+  'GET',
+  'content-type',
+  "!#$%&'*+-.^_`|~",
+  'a'.repeat(10),
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',
+]) {
+  assert.equal(_checkIsHttpToken(token), true, JSON.stringify(token));
+}
+for (const token of [
+  '',
+  'a b',
+  'a:b',
+  'a/b',
+  'a(b)',
+  'a\n',
+  'é',
+  '\u0100',
+  `${'a'.repeat(10)} `,
+]) {
+  assert.equal(_checkIsHttpToken(token), false, JSON.stringify(token));
+}
+
+assert.equal(_checkInvalidHeaderChar(''), false);
+assert.equal(_checkInvalidHeaderChar('text/plain; charset=utf-8'), false);
+assert.equal(_checkInvalidHeaderChar('tab\there'), false);
+assert.equal(_checkInvalidHeaderChar('\x80\xff'), false);
+for (const invalid of [
+  'bad\x00value',
+  'bad\nvalue',
+  'bad\rvalue',
+  'bad\x1fvalue',
+  'bad\x7fvalue',
+  'bad\u0100value',
+]) {
+  assert.equal(_checkInvalidHeaderChar(invalid), true, JSON.stringify(invalid));
+}
+
+assert.equal(_checkInvalidHeaderChar('bad\x1fvalue', true), false);
+assert.equal(_checkInvalidHeaderChar('bad\x7fvalue', true), false);
+assert.equal(_checkInvalidHeaderChar('bad\x00value', true), true);
+assert.equal(_checkInvalidHeaderChar('bad\nvalue', true), true);
+assert.equal(_checkInvalidHeaderChar('bad\rvalue', true), true);
+assert.equal(_checkInvalidHeaderChar('bad\u0100value', true), true);
+
+// pixl-request requires these helpers before sending headers.
+const validHeader = (name, value) =>
+  _checkIsHttpToken(name) && !_checkInvalidHeaderChar(value);
+assert.equal(validHeader('content-type', 'application/json'), true);
+assert.equal(validHeader('bad name', 'value'), false);
+assert.equal(validHeader('x-test', 'bad\r\nvalue'), false);
+console.log('http common header validation ok');
+"#,
+        )],
+        capabilities: &["assert", "http"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::https-global-agent-surface",
         directory: "https-global-agent-surface",
         entry: "/app/main.cjs",
@@ -7630,6 +7790,208 @@ async function streamRoundTrip(compressFactory, decompressFactory, input, chunkS
 ",
         )],
         capabilities: &["assert", "stream", "util", "zlib"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http-exports-and-https-isolation",
+        directory: "http-exports-and-https-isolation",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+
+assert.equal(typeof http.ClientRequest, 'function');
+assert.equal(typeof http.OutgoingMessage, 'function');
+assert.equal(Object.getPrototypeOf(http.ClientRequest), http.OutgoingMessage);
+assert.equal(Object.getPrototypeOf(http.ServerResponse), http.OutgoingMessage);
+assert.ok(http.ClientRequest.prototype instanceof http.OutgoingMessage);
+assert.ok(http.ServerResponse.prototype instanceof http.OutgoingMessage);
+assert.ok(http.OutgoingMessage.prototype instanceof require('node:stream'));
+const outgoing = new http.OutgoingMessage();
+outgoing.setHeader('X-Test', 'value');
+assert.equal(outgoing.getHeader('x-test'), 'value');
+assert.deepEqual({ ...outgoing.getHeaders() }, { 'x-test': 'value' });
+assert.equal(outgoing.headersSent, false);
+outgoing.destroy();
+
+(async () => {
+  const server = https.createServer({
+    key: fs.readFileSync('/app/server.key'),
+    cert: fs.readFileSync('/app/server.pem'),
+  }, (req, res) => res.end(req.url));
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const originalRequest = http.request;
+  const originalGet = http.get;
+  http.request = () => { throw new Error('patched http.request was called'); };
+  http.get = () => { throw new Error('patched http.get was called'); };
+  try {
+    assert.notEqual(https.get, http.get);
+    const port = server.address().port;
+    const body = await new Promise((resolve, reject) => {
+      const req = https.get({
+        host: '127.0.0.1',
+        port,
+        path: '/secure',
+        servername: 'localhost',
+        ca: fs.readFileSync('/app/ca.pem'),
+      }, (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { text += chunk; });
+        res.on('end', () => resolve(text));
+      });
+      req.on('error', reject);
+    });
+    assert.equal(body, '/secure');
+  } finally {
+    http.request = originalRequest;
+    http.get = originalGet;
+    await new Promise((resolve) => server.close(resolve));
+  }
+  console.log('packed http exports and https isolation ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+            ),
+            (
+                "/app/ca.pem",
+                include_str!("../../../tests/fixtures/tls/ca.pem"),
+            ),
+            (
+                "/app/server.pem",
+                include_str!("../../../tests/fixtures/tls/server.pem"),
+            ),
+            (
+                "/app/server.key",
+                include_str!("../../../tests/fixtures/tls/server.key"),
+            ),
+        ],
+        capabilities: &["assert", "fs", "http", "https", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::readline-keypress-and-tty-binding",
+        directory: "readline-keypress-and-tty-binding",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+const { PassThrough } = require('node:stream');
+
+assert.equal(typeof readline.emitKeypressEvents, 'function');
+const input = new PassThrough();
+const events = [];
+readline.emitKeypressEvents(input, { escapeCodeTimeout: 20 });
+input.on('keypress', (str, key) => {
+  events.push([str, key.name, key.ctrl, key.shift]);
+});
+input.write('\x1b[A');
+input.write('\r');
+input.write('\x03');
+input.write('a');
+input.write('A');
+input.write('\x1b[1;5C');
+
+const binding = process.binding('tty_wrap');
+assert.equal(typeof binding.TTY, 'function');
+assert.equal(typeof binding.isTTY, 'function');
+assert.equal(binding.UV_TTY_MODE_NORMAL, 0);
+assert.equal(binding.UV_TTY_MODE_IO, 2);
+assert.equal(binding.UV_TTY_MODE_RAW_VT, 3);
+assert.equal(binding.isTTY(-1), false);
+assert.equal(binding.isTTY(process.stdout.fd), Boolean(process.stdout.isTTY));
+const tty = new binding.TTY(process.stdout.fd, false);
+assert.equal(tty.setBlocking(true), 0);
+const size = [0, 0];
+assert.equal(tty.getWindowSize(size), 0);
+assert.equal(typeof tty.setRawMode(false), 'number');
+tty.close();
+
+setTimeout(() => {
+  assert.deepEqual(events, [
+    [undefined, 'up', false, false],
+    ['\r', 'return', false, false],
+    ['\x03', 'c', true, false],
+    ['a', 'a', false, false],
+    ['A', 'a', false, true],
+    [undefined, 'right', true, false],
+  ]);
+  console.log('packed readline keypress and tty binding ok');
+}, 20);
+",
+        )],
+        capabilities: &["assert", "process", "readline", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::broadcast-channel-global",
+        directory: "broadcast-channel-global",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { BroadcastChannel, Worker } = require('node:worker_threads');
+
+assert.equal(typeof BroadcastChannel, 'function');
+assert.equal(globalThis.BroadcastChannel, BroadcastChannel);
+assert.ok(BroadcastChannel.prototype instanceof EventTarget);
+
+(async () => {
+  const first = new BroadcastChannel('packed-broadcast');
+  const second = new BroadcastChannel('packed-broadcast');
+  const messages = [];
+  first.onmessage = () => messages.push('self');
+  second.onmessage = (event) => messages.push(event.data);
+  first.unref();
+  second.unref();
+  first.postMessage({ value: 42 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(messages, [{ value: 42 }]);
+  first.close();
+  second.close();
+
+  const main = new BroadcastChannel('packed-worker-broadcast');
+  main.unref();
+  const worker = new Worker(`
+    const { BroadcastChannel, parentPort } = require('node:worker_threads');
+    const channel = new BroadcastChannel('packed-worker-broadcast');
+    channel.onmessage = (event) => {
+      parentPort.postMessage(event.data);
+      channel.close();
+    };
+    parentPort.postMessage('ready');
+  `, { eval: true });
+  const reply = new Promise((resolve, reject) => {
+    worker.once('error', reject);
+    worker.on('message', (message) => {
+      if (message === 'ready') main.postMessage({ from: 'main' });
+      else resolve(message);
+    });
+  });
+  assert.deepEqual(await reply, { from: 'main' });
+  await worker.terminate();
+  main.close();
+  console.log('packed broadcast channel ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
         error: None,
     },
 ];

@@ -1247,6 +1247,38 @@
     }
   }
 
+  const getRandomBytesAlias = (key) => ({
+    enumerable: false,
+    configurable: true,
+    get() {
+      let value = randomBytes;
+      if (require("node:thinpack/internal/options").getOptionValue("--pending-deprecation")) {
+        value = require("node:thinpack/internal/util").deprecate(
+          randomBytes,
+          `crypto.${key} is deprecated.`,
+          "DEP0115",
+        );
+      }
+      Object.defineProperty(this, key, {
+        __proto__: null,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+        value,
+      });
+      return value;
+    },
+    set(value) {
+      Object.defineProperty(this, key, {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value,
+      });
+    },
+  });
+
   module.exports = {
     CryptoKey,
     Hash,
@@ -1566,4 +1598,10 @@
       throw notImplemented("getCrypto");
     },
   };
+
+  Object.defineProperty(
+    module.exports,
+    "pseudoRandomBytes",
+    getRandomBytesAlias("pseudoRandomBytes"),
+  );
 })();

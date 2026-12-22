@@ -15,6 +15,7 @@
 pub mod channel;
 mod error;
 mod ops;
+mod payload;
 mod spawn;
 mod table;
 
@@ -53,6 +54,7 @@ pub fn init() -> Extension {
         op_state_fn: Some(Box::new(|state| {
             state.put(Arc::new(table::ChildTable::default()));
             state.put(Arc::new(channel::Channels::default()));
+            state.put(payload::PayloadExecutables::default());
         })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
     }

@@ -3229,6 +3229,42 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
     }
 
     #[test]
+    fn a_bare_http_common_require_selects_the_http_builtin() {
+        let directory = TempDir::new("bare-http-common-builtin");
+        let project = directory.path().join("project");
+        fs::create_dir_all(&project).expect("create project directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(
+            &entry,
+            "const common = require('_http_common');\n\
+             const nodeCommon = require('node:_http_common');\n\
+             module.exports = [common, nodeCommon];\n",
+        )
+        .expect("write entry");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            pack.manifest.capabilities.iter().any(|name| name == "http"),
+            "{:?}",
+            pack.manifest.capabilities
+        );
+    }
+
+    #[test]
     fn a_bare_unsupported_node_builtin_does_not_suggest_allow_missing() {
         let directory = TempDir::new("bare-unsupported-builtin");
         let project = directory.path().join("project");

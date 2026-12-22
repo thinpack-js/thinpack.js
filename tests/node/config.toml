@@ -1355,8 +1355,19 @@ module = "async_hooks"
 [tests."parallel/test-thinpack-process-max-listeners.js"]
 module = "process"
 
+[tests."parallel/test-thinpack-process-binding-tty-wrap.js"]
+module = "process"
+
+[tests."parallel/test-thinpack-readline-emit-keypress-events.js"]
+module = "readline"
+timeout_ms = 5000
+
 [tests."parallel/test-thinpack-tty-color-methods.js"]
 module = "tty"
+
+[tests."parallel/test-thinpack-broadcast-channel.js"]
+module = "worker_threads"
+timeout_ms = 10000
 
 [tests."parallel/test-thinpack-worker-env-snapshot.js"]
 module = "worker_threads"
@@ -1414,6 +1425,10 @@ timeout_ms = 10000
 module = "http"
 timeout_ms = 5000
 
+[tests."parallel/test-thinpack-http-exports.js"]
+module = "http"
+timeout_ms = 5000
+
 [tests."parallel/test-thinpack-http-keepalive-trailers.js"]
 module = "http"
 timeout_ms = 5000
@@ -1431,6 +1446,10 @@ module = "http"
 timeout_ms = 10000
 
 [tests."parallel/test-thinpack-https-agent.js"]
+module = "https"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-https-request-isolation.js"]
 module = "https"
 timeout_ms = 10000
 

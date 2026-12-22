@@ -130,7 +130,34 @@ pub(crate) fn evaluate_with_member<'a>(
         base,
         semantic,
         None,
-        Some(Member { property, value }),
+        Some(Member {
+            property,
+            value: MemberValue::Text(value),
+        }),
+        false,
+        context,
+    )
+}
+
+/// [`evaluate`] with one static member read replaced by a rooted path, such as
+/// a package-root field assigned from `path.join(__dirname, '..')`.
+pub(crate) fn evaluate_with_path_member<'a>(
+    expression: &Expression<'a>,
+    base: &Path,
+    semantic: &Semantic<'a>,
+    property: &str,
+    path: &Path,
+    context: PathContext<'_>,
+) -> PathEvaluation {
+    evaluate_with_options(
+        expression,
+        base,
+        semantic,
+        None,
+        Some(Member {
+            property,
+            value: MemberValue::Path(path),
+        }),
         false,
         context,
     )
@@ -480,9 +507,15 @@ fn concatenate(left: PathValue, right: PathValue) -> PathValue {
 }
 
 #[derive(Clone, Copy)]
+enum MemberValue<'a> {
+    Text(&'a str),
+    Path(&'a Path),
+}
+
+#[derive(Clone, Copy)]
 struct Member<'a> {
     property: &'a str,
-    value: &'a str,
+    value: MemberValue<'a>,
 }
 
 struct PathEval<'a, 's> {
@@ -569,12 +602,17 @@ impl<'a, 's> PathEval<'a, 's> {
                 }
             }
             Expression::StaticMemberExpression(member_expression) => {
-                let value = require::static_string(expression, self.semantic).or_else(|| {
-                    let member = self.member?;
-                    (member_expression.property.name == member.property)
-                        .then(|| member.value.to_owned())
-                })?;
-                Some(PathValue::from_str(&value))
+                if let Some(value) = require::static_string(expression, self.semantic) {
+                    return Some(PathValue::from_str(&value));
+                }
+                let member = self.member?;
+                if member_expression.property.name != member.property {
+                    return None;
+                }
+                Some(match member.value {
+                    MemberValue::Text(value) => PathValue::from_str(value),
+                    MemberValue::Path(path) => PathValue::Rooted(path.to_path_buf()),
+                })
             }
             Expression::NewExpression(expression) => {
                 url_path(expression, self.base, self.semantic, importer_url_stable)

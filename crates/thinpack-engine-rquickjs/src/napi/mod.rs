@@ -1763,6 +1763,78 @@ mod tests {
     }
 
     #[test]
+    fn external_finalizer_can_release_reference_to_itself_during_teardown() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+        use super::env::{
+            NAPI_OK, NapiEnv, RefSlot, napi_close_handle_scope, napi_open_handle_scope,
+        };
+        use super::external::napi_create_external;
+        use super::wrap::{napi_create_reference, napi_delete_reference};
+
+        struct FinalizerData {
+            reference: *mut RefSlot,
+            calls: AtomicUsize,
+            status: AtomicI32,
+        }
+
+        unsafe extern "C" fn finalize_self_reference(
+            env: *mut NapiEnv,
+            data: *mut c_void,
+            _hint: *mut c_void,
+        ) {
+            let data = unsafe { &*data.cast::<FinalizerData>() };
+            data.calls.fetch_add(1, Ordering::Relaxed);
+            let status = napi_delete_reference(env, data.reference);
+            data.status.store(status, Ordering::Relaxed);
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+            let data = Box::into_raw(Box::new(FinalizerData {
+                reference: ptr::null_mut(),
+                calls: AtomicUsize::new(0),
+                status: AtomicI32::new(-1),
+            }));
+            let mut scope = ptr::null_mut();
+            assert_eq!(napi_open_handle_scope(env, &raw mut scope), NAPI_OK);
+            let mut external = ptr::null_mut();
+            assert_eq!(
+                napi_create_external(
+                    env,
+                    data.cast(),
+                    Some(finalize_self_reference),
+                    ptr::null_mut(),
+                    &raw mut external,
+                ),
+                NAPI_OK
+            );
+            let mut reference = ptr::null_mut();
+            assert_eq!(
+                napi_create_reference(env, external, 1, &raw mut reference),
+                NAPI_OK
+            );
+            unsafe {
+                (*data).reference = reference;
+            }
+            // Drop the creation handle so the reference is the only owner of the
+            // external value when teardown runs its finalizer.
+            assert_eq!(napi_close_handle_scope(env, scope), NAPI_OK);
+
+            state.clear();
+            let data = unsafe { Box::from_raw(data) };
+            assert_eq!(data.status.load(Ordering::Relaxed), NAPI_OK);
+            assert_eq!(data.calls.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "one cohesive Node-API bridge scenario verifies the family end to end"

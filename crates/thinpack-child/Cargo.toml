@@ -8,10 +8,12 @@ license.workspace = true
 [dependencies]
 memchr.workspace = true
 rustc-hash.workspace = true
+tempfile.workspace = true
 thinpack-js.workspace = true
 thinpack-core.workspace = true
 thinpack-engine.workspace = true
 thinpack-ops.workspace = true
+thinpack-vfs.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "sync"] }
 
 [lints]

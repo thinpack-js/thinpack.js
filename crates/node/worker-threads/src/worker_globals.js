@@ -1,5 +1,5 @@
 (() => {
-  for (const name of ["MessageChannel", "MessagePort", "Worker"]) {
+  for (const name of ["BroadcastChannel", "MessageChannel", "MessagePort", "Worker"]) {
     Object.defineProperty(globalThis, name, {
       configurable: true,
       enumerable: false,

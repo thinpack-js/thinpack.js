@@ -183,6 +183,23 @@ Other platform binaries and non-`.node` build artifacts stay out. A statically n
 or the expected prebuild path with no usable addon produces a warning; dynamically computed
 directories stay unanalyzed.
 
+Package manifests that declare runtime assets are followed automatically. Legacy
+`pkg.assets` / `@yao-pkg/pkg` glob patterns are expanded relative to the declaring package
+root (other legacy pkg fields such as `pkg.scripts` are not interpreted). An oclif package's
+`oclif.commands`, `oclif.helpClass`, `oclif.hooks`, and `oclif.plugins` entries carry the
+command modules, custom help, hooks, and plugin packages without `--include`. Explicit asset
+patterns can still pull in files the code never names; use `--allow-missing`/`--without` for
+unwanted optional capabilities.
+
+Literal pino transport targets such as `pino({ transport: { target: 'pino-pretty' } })` or
+`pino.transport({ targets: [{ target: 'pino-pretty' }] })` are packed as module edges even
+though pino resolves them through `createRequire` at run time; a literal target that is not
+installed produces a non-strict warning naming it. A deferred `require` or dynamic `import()`
+of a non-JavaScript file (for example a `.woff2` font inside a function that is not called at
+startup) is packed as data instead of being parsed as JavaScript. A relative dependency that
+cannot be resolved inside a function body or catch handler only warns, matching Node's lazy
+resolution; top-level missing relative dependencies still fail the pack.
+
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other
 files and analyzes their imports. To check that a packed CLI is standalone, copy it and its
@@ -421,6 +438,8 @@ On demand: `assert`, `async_hooks`, `child_process`, `constants`, `crypto`, `dgr
 `sea`, `sqlite`, `stream`, `string_decoder`, `test`, `tls`, `tty`, `util`, `v8`, `vm`,
 `worker_threads`, `zlib`.
 Subpaths (`fs/promises`, `stream/web`, `path/posix`, `util/types`, …) ship with their module.
+`_http_common` is a compatibility subset of Node.js' private builtin that ships with `http` and
+exposes `_checkIsHttpToken` and `_checkInvalidHeaderChar`.
 
 `http2` and `sqlite` are optional: a package probing for them does not fail the pack. A module
 that was not compiled in throws `ERR_UNKNOWN_BUILTIN_MODULE` on `require`, matching Node.
@@ -578,9 +597,11 @@ limits are:
 - Resolution is lexical (Node's `--preserve-symlinks` semantics): the payload
   records the path a symlink names, so linked package lookups and
   `require.resolve` see the link location. Run Node with `--preserve-symlinks`
-  when comparing a pnpm/workspace layout. Legacy `pkg`/`@yao-pkg/pkg`
-  `package.json` config is not interpreted; assets must be statically traceable
-  from code (including `||`/`??` fallbacks rooted at `__dirname`) or added with
+  when comparing a pnpm/workspace layout. Legacy `pkg.assets` /
+  `@yao-pkg/pkg` asset globs are honored relative to the declaring package root;
+  other legacy pkg fields (such as `pkg.scripts`) are not interpreted. Assets
+  that are not statically traceable (including `||`/`??` fallbacks rooted at
+  `__dirname`) or declared by `pkg.assets` can still be added with
   `--include`/`--asset`.
 - Cross-target packing (`--target`) requires a compatible target link kit; `run` and
   `warm-cache` are host-only, and target-specific native addons or optional dependencies
@@ -596,7 +617,9 @@ limits are:
   the QuickJS serializer and interoperates only between Thinpack processes,
   handle passing is unsupported, packed executables do not interpret Node CLI
   flags, packed workers resolve relative filenames against the host cwd, and
-  eval workers parse module syntax without `type` as CommonJS.
+  eval workers parse module syntax without `type` as CommonJS. Payload
+  executables referenced directly by absolute `/app/...` path are staged to a
+  private temporary file before spawning; shell command lines are not rewritten.
 - `require.extensions` handlers are invoked for required files (a custom handler
   replaces the default compile/parse path); `require.main` and `require.cache`
   are available.

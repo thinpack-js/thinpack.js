@@ -112,6 +112,24 @@ const VALUE_BYTE = new Uint8Array(256);
 for (let i = 32; i < 256; i += 1) VALUE_BYTE[i] = i === 127 ? 0 : 1;
 VALUE_BYTE[9] = 1;
 
+// Header validation helpers exposed through Node's private `_http_common`
+// builtin, which packages such as pixl-request require. Tokens share the
+// parser's RFC 7230 lookup table.
+const checkIsHttpToken = (value) => {
+  if (value.length === 0) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    if (!TOKEN[value.charCodeAt(i)]) return false;
+  }
+  return true;
+};
+
+// Strict field-value per RFC 7230 (default) and the Fetch rules Node.js uses
+// when `lenient` is true.
+const STRICT_HEADER_CHAR_REGEX = /[^\t\x20-\x7e\x80-\xff]/;
+const LENIENT_HEADER_CHAR_REGEX = /[\x00\x0a\x0d]|[^\x00-\xff]/;
+const checkInvalidHeaderChar = (value, lenient = false) =>
+  (lenient ? LENIENT_HEADER_CHAR_REGEX : STRICT_HEADER_CHAR_REGEX).test(value);
+
 const headerSizeError = (maxHeaderSize) =>
   new ParseError(`Parse Error: header size exceeds ${maxHeaderSize} bytes`);
 
@@ -970,4 +988,13 @@ function createLlhttp(env) {
   };
 }
 
-module.exports = { Parser, ParseError, REQUEST, RESPONSE, createLlhttp, decodeLatin1 };
+module.exports = {
+  Parser,
+  ParseError,
+  REQUEST,
+  RESPONSE,
+  createLlhttp,
+  decodeLatin1,
+  checkIsHttpToken,
+  checkInvalidHeaderChar,
+};
