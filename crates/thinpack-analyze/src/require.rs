@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, BinaryOperator, BindingPattern, CallExpression, Expression,
-    FormalParameters, IdentifierReference, LogicalOperator, ObjectExpression, ObjectPropertyKind,
-    PropertyKey, Statement, StaticMemberExpression, UnaryOperator,
+    Argument, AssignmentExpression, AssignmentOperator, BinaryOperator, BindingPattern,
+    CallExpression, Expression, FormalParameters, IdentifierReference, LogicalOperator,
+    ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StaticMemberExpression,
+    UnaryOperator,
 };
 use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -728,6 +729,12 @@ fn specifiers_with<'a>(
                 pending.push(PendingSpecifier::Expression(&branch.alternate));
                 pending.push(PendingSpecifier::Expression(&branch.consequent));
             }
+            Expression::BinaryExpression(binary)
+                if binary.operator == BinaryOperator::Addition
+                    && let Some(value) = static_string(expression, semantic) =>
+            {
+                add(value);
+            }
             Expression::Identifier(identifier) => {
                 let Some(symbol) = referenced_symbol(identifier, semantic.scoping()) else {
                     complete = false;
@@ -882,7 +889,7 @@ fn module_source_with<'a>(
                 };
                 return literal.value.as_str();
             }
-            if is_interop_helper(&call.callee) && call.arguments.len() == 1 {
+            if is_interop_helper(&call.callee) && !call.arguments.is_empty() {
                 return module_source_with(
                     call.arguments.first()?.as_expression()?,
                     semantic,
@@ -906,7 +913,7 @@ fn module_source_with<'a>(
                         _ => None,
                     }
                 }
-                _ => initializer(symbol, semantic)
+                _ => module_source_initializer(symbol, semantic)
                     .and_then(|init| module_source_with(init, semantic, visiting)),
             };
             visiting.remove(&symbol);
@@ -935,7 +942,69 @@ fn is_interop_helper(callee: &Expression<'_>) -> bool {
             | "__toESM"
             | "_interopRequireDefault"
             | "_interopRequireWildcard"
+            | "_interop_require_default"
+            | "_interop_require_wildcard"
     )
+}
+
+/// The initializer of a module-namespace binding, including the common
+/// `let path = require("path"); path = __toESM(path, 1);` shape emitted by
+/// bundlers, where every write wraps the binding itself in an interop helper
+/// instead of replacing the module value.
+fn module_source_initializer<'a>(
+    symbol: SymbolId,
+    semantic: &Semantic<'a>,
+) -> Option<&'a Expression<'a>> {
+    if let Some(init) = initializer(symbol, semantic) {
+        return Some(init);
+    }
+    let AstKind::VariableDeclarator(declaration) = semantic.symbol_declaration(symbol).kind()
+    else {
+        return None;
+    };
+    let scoping = semantic.scoping();
+    if declaration
+        .id
+        .get_binding_identifier()
+        .and_then(|identifier| identifier.symbol_id.get())
+        != Some(symbol)
+        || !scoping.symbol_redeclarations(symbol).is_empty()
+    {
+        return None;
+    }
+    let init = declaration.init.as_ref()?.without_parentheses();
+    let writes_preserve = semantic.symbol_references(symbol).all(|reference| {
+        if !reference.is_write() {
+            return true;
+        }
+        let AstKind::AssignmentExpression(assignment) =
+            semantic.nodes().parent_kind(reference.node_id())
+        else {
+            return false;
+        };
+        assignment.operator == AssignmentOperator::Assign
+            && is_interop_helper_wrapping(symbol, &assignment.right, semantic)
+    });
+    writes_preserve.then_some(init)
+}
+
+fn is_interop_helper_wrapping(
+    symbol: SymbolId,
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+) -> bool {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
+        return false;
+    };
+    if !is_interop_helper(&call.callee) {
+        return false;
+    }
+    call.arguments
+        .first()
+        .and_then(Argument::as_expression)
+        .and_then(|argument| argument.without_parentheses().get_identifier_reference())
+        .and_then(|identifier| referenced_symbol(identifier, semantic.scoping()))
+        == Some(symbol)
 }
 
 /// The string an expression always produces, for the manifest and bin names a
@@ -974,6 +1043,11 @@ fn static_string_with(
             Some(value)
         }
         Expression::StaticMemberExpression(member) => member_value(member, semantic, visiting),
+        Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+            let left = static_string_with(&binary.left, semantic, visiting)?;
+            let right = static_string_with(&binary.right, semantic, visiting)?;
+            Some(left + &right)
+        }
         _ => None,
     }
 }
@@ -1281,7 +1355,7 @@ fn references_only_member_reads(symbol: SymbolId, semantic: &Semantic<'_>) -> bo
         .all(|reference| is_member_read(reference, semantic))
 }
 
-fn is_exported(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
+pub(crate) fn is_exported(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
     let nodes = semantic.nodes();
     let declaration = semantic.symbol_declaration(symbol);
     match declaration.kind() {
@@ -1500,6 +1574,12 @@ fn is_create_require(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     };
     if member.property.name != "createRequire" {
         return false;
+    }
+    if matches!(
+        module_source(&member.object, semantic),
+        Some("node:module" | "module")
+    ) {
+        return true;
     }
     let Expression::AwaitExpression(awaited) = member.object.without_parentheses() else {
         return false;

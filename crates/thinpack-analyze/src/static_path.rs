@@ -1,7 +1,7 @@
 //! Evaluation of filesystem paths built from `__dirname` or a module URL.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -612,6 +612,81 @@ struct PathEval<'a, 's> {
     context: PathContext<'s>,
 }
 
+/// A path expression with an unknown base and literal trailing segments, such as
+/// `join(candidate, "proto")`. The base is the parameter the expression starts
+/// from, so callers can substitute a caller-supplied rooted directory.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RelativePathTail {
+    pub(crate) base: SymbolId,
+    pub(crate) suffix: PathBuf,
+}
+
+/// Extract the unknown-base parameter and literal suffix of a path helper call.
+pub(crate) fn relative_path_tail<'a>(
+    expression: &'a Expression<'a>,
+    semantic: &Semantic<'a>,
+) -> Option<RelativePathTail> {
+    let mut eval = PathEval::new(Path::new("/"), semantic, PathContext::EMPTY);
+    eval.relative_tail(expression)
+}
+
+enum PathHelper {
+    Dirname,
+    Join,
+    Resolve,
+}
+
+fn path_helper_call<'a>(call: &CallExpression<'a>, semantic: &Semantic<'a>) -> Option<PathHelper> {
+    let callee_expression = call_callee(&call.callee);
+    let (name, helper) = match callee_expression {
+        Expression::Identifier(identifier) => {
+            let name = identifier.name.as_str();
+            let helper = match name {
+                "dirname" => PathHelper::Dirname,
+                "join" => PathHelper::Join,
+                "resolve" => PathHelper::Resolve,
+                _ => return None,
+            };
+            (name, helper)
+        }
+        Expression::StaticMemberExpression(member) => {
+            let name = member.property.name.as_str();
+            let helper = match name {
+                "dirname" => PathHelper::Dirname,
+                "join" => PathHelper::Join,
+                "resolve" => PathHelper::Resolve,
+                _ => return None,
+            };
+            (name, helper)
+        }
+        _ => return None,
+    };
+    let receiver_ok = match callee_expression {
+        Expression::Identifier(_) => {
+            require::named_import(callee_expression, semantic, name, PATH_MODULES)
+        }
+        Expression::StaticMemberExpression(member) => {
+            is_path_helper_receiver(&member.object, semantic)
+        }
+        _ => false,
+    };
+    receiver_ok.then_some(helper)
+}
+
+fn append_literal_segments(path: &mut PathBuf, literal: &str) -> Option<()> {
+    if literal.starts_with('/') || literal.starts_with('\\') {
+        return None;
+    }
+    for component in Path::new(literal).components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
 impl<'a, 's> PathEval<'a, 's> {
     fn new(base: &'s Path, semantic: &'s Semantic<'a>, context: PathContext<'s>) -> Self {
         Self {
@@ -809,25 +884,8 @@ impl<'a, 's> PathEval<'a, 's> {
         call: &CallExpression<'a>,
         importer_url_stable: bool,
     ) -> Option<PathBuf> {
-        let callee_expression = call_callee(&call.callee);
-        let callee = match callee_expression {
-            Expression::Identifier(identifier) => identifier.name.as_str(),
-            Expression::StaticMemberExpression(member) => member.property.name.as_str(),
-            _ => return None,
-        };
-        if !matches!(callee, "join" | "resolve") {
-            return None;
-        }
-        let receiver_ok = match callee_expression {
-            Expression::Identifier(_) => {
-                require::named_import(callee_expression, self.semantic, callee, PATH_MODULES)
-            }
-            Expression::StaticMemberExpression(member) => {
-                is_path_helper_receiver(&member.object, self.semantic)
-            }
-            _ => false,
-        };
-        if !receiver_ok {
+        let helper = path_helper_call(call, self.semantic)?;
+        if !matches!(helper, PathHelper::Join | PathHelper::Resolve) {
             return None;
         }
         let (last, prefix) = call.arguments.split_last()?;
@@ -843,18 +901,65 @@ impl<'a, 's> PathEval<'a, 's> {
             .map(|argument| {
                 let expression = argument.as_expression()?.without_parentheses();
                 if is_import_meta_dirname(expression) {
-                    return (importer_url_stable && receiver_ok)
-                        .then(|| PathValue::Rooted(self.base.to_path_buf()));
+                    return importer_url_stable.then(|| PathValue::Rooted(self.base.to_path_buf()));
                 }
                 self.path_value(expression, false)
             })
             .collect::<Option<Vec<_>>>()?;
-        let value = if callee == "join" {
-            path_util::join(&arguments)
-        } else {
-            path_util::resolve(&arguments)
+        let value = match helper {
+            PathHelper::Join => path_util::join(&arguments),
+            PathHelper::Resolve => path_util::resolve(&arguments),
+            PathHelper::Dirname => return None,
         };
         value.rooted().filter(|path| path.has_root()).map(normalize)
+    }
+
+    fn relative_tail(&mut self, expression: &'a Expression<'a>) -> Option<RelativePathTail> {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => {
+                if matches!(identifier.name.as_str(), "__dirname" | "__filename") {
+                    return None;
+                }
+                let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
+                if !self.resolving.insert(symbol) {
+                    return None;
+                }
+                let result = match self.semantic.symbol_declaration(symbol).kind() {
+                    AstKind::VariableDeclarator(declaration) => declaration
+                        .init
+                        .as_ref()
+                        .and_then(|init| self.relative_tail(init)),
+                    kind if kind.as_formal_parameter().is_some() => Some(RelativePathTail {
+                        base: symbol,
+                        suffix: PathBuf::new(),
+                    }),
+                    _ => None,
+                };
+                self.resolving.remove(&symbol);
+                result
+            }
+            Expression::CallExpression(call) => {
+                let helper = path_helper_call(call, self.semantic)?;
+                if !matches!(helper, PathHelper::Join | PathHelper::Resolve) {
+                    return None;
+                }
+                let mut tail: Option<RelativePathTail> = None;
+                for argument in &call.arguments {
+                    let value = argument.as_expression()?.without_parentheses();
+                    if let Some(literal) = literal_string(value) {
+                        append_literal_segments(&mut tail.as_mut()?.suffix, literal)?;
+                    } else {
+                        let inner = self.relative_tail(value)?;
+                        if tail.is_some() {
+                            return None;
+                        }
+                        tail = Some(inner);
+                    }
+                }
+                tail
+            }
+            _ => None,
+        }
     }
 
     fn call_value(
@@ -887,11 +992,6 @@ impl<'a, 's> PathEval<'a, 's> {
             }
             return self.path_value(argument, importer_url_stable);
         }
-        let callee = match callee_expression {
-            Expression::Identifier(identifier) => identifier.name.as_str(),
-            Expression::StaticMemberExpression(member) => member.property.name.as_str(),
-            _ => return None,
-        };
         if let Expression::StaticMemberExpression(member) = callee_expression
             && member.property.name == "resolve"
         {
@@ -910,22 +1010,10 @@ impl<'a, 's> PathEval<'a, 's> {
                 return self.resolve_specifier_path(&specifier);
             }
         }
-        if !matches!(callee, "dirname" | "join" | "resolve") {
+        let Some(helper) = path_helper_call(call, self.semantic) else {
             return self.imported_path_call(call);
-        }
-        let receiver_ok = match callee_expression {
-            Expression::Identifier(_) => {
-                require::named_import(callee_expression, self.semantic, callee, PATH_MODULES)
-            }
-            Expression::StaticMemberExpression(member) => {
-                is_path_helper_receiver(&member.object, self.semantic)
-            }
-            _ => false,
         };
-        if !receiver_ok {
-            return self.imported_path_call(call);
-        }
-        if callee == "dirname" {
+        if matches!(helper, PathHelper::Dirname) {
             if call.arguments.len() != 1 {
                 return None;
             }
@@ -939,22 +1027,15 @@ impl<'a, 's> PathEval<'a, 's> {
             .map(|argument| {
                 let expression = argument.as_expression()?.without_parentheses();
                 if is_import_meta_dirname(expression) {
-                    return (importer_url_stable
-                        && require::named_import(
-                            callee_expression,
-                            self.semantic,
-                            callee,
-                            PATH_MODULES,
-                        ))
-                    .then(|| PathValue::Rooted(self.base.to_path_buf()));
+                    return importer_url_stable.then(|| PathValue::Rooted(self.base.to_path_buf()));
                 }
                 self.path_value(expression, importer_url_stable)
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(if callee == "join" {
-            path_util::join(&arguments)
-        } else {
-            path_util::resolve(&arguments)
+        Some(match helper {
+            PathHelper::Join => path_util::join(&arguments),
+            PathHelper::Resolve => path_util::resolve(&arguments),
+            PathHelper::Dirname => return None,
         })
     }
 

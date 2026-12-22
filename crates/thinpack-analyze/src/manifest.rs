@@ -9,13 +9,14 @@ use glob::{MatchOptions, Pattern};
 use serde_json::Value;
 use thinpack_resolve::{FileSystem, is_declaration, is_javascript};
 
-use crate::StaticDir;
+use crate::{StaticDir, TargetPlatform};
 
 /// The manifest fields discovery understands for one installed package.
 #[derive(Debug, Default)]
 pub(crate) struct PackageManifest {
     pub(crate) pkg_assets: Vec<String>,
     pub(crate) dependencies: BTreeSet<String>,
+    pub(crate) optional_dependencies: BTreeSet<String>,
     pub(crate) oclif: Option<OclifConfig>,
 }
 
@@ -40,6 +41,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<PackageManifest> {
         .and_then(|pkg| pkg.get("assets"))
         .map_or_default(asset_patterns);
     let dependencies = dependency_names(object);
+    let optional_dependencies = dependency_names_of(object, "optionalDependencies");
     let oclif = object
         .get("oclif")
         .and_then(Value::as_object)
@@ -47,8 +49,47 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<PackageManifest> {
     Some(PackageManifest {
         pkg_assets,
         dependencies,
+        optional_dependencies,
         oclif,
     })
+}
+
+fn dependency_names_of(object: &serde_json::Map<String, Value>, field: &str) -> BTreeSet<String> {
+    object
+        .get(field)
+        .and_then(Value::as_object)
+        .map_or_default(|dependencies| dependencies.keys().cloned().collect())
+}
+
+/// Whether an optional dependency's package name selects the target platform,
+/// such as `@scope/linux-x64` or `@scope/package-linux-x64-gnu`.
+pub(crate) fn optional_dependency_matches_target(name: &str, target: TargetPlatform) -> bool {
+    let tokens: Vec<&str> = name
+        .split(['/', '-', '_'])
+        .filter(|token| !token.is_empty())
+        .collect();
+    let targets_os_arch = tokens
+        .windows(2)
+        .any(|pair| pair[0] == target.os && pair[1] == target.arch);
+    if !targets_os_arch {
+        return false;
+    }
+    if target.os == "linux"
+        && let Some(libc) = target.libc
+        && tokens
+            .iter()
+            .any(|token| matches!(*token, "gnu" | "glibc" | "musl"))
+    {
+        let matches_libc = if libc == "musl" {
+            tokens.contains(&"musl")
+        } else {
+            tokens.iter().any(|token| matches!(*token, "gnu" | "glibc"))
+        };
+        if !matches_libc {
+            return false;
+        }
+    }
+    true
 }
 
 /// The package name and optional version a native addon resolver reads from an

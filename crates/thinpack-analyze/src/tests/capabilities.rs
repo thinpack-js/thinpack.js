@@ -610,3 +610,63 @@ fn a_rewritten_importer_url_leaves_no_worker_proof() {
     );
     assert!(worker_followed(&analysis), "{analysis:?}");
 }
+
+#[test]
+fn threads_worker_scripts_join_the_module_graph() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('@matrixai/demo');\n"),
+        (
+            "/app/node_modules/@matrixai/demo/package.json",
+            r#"{"name":"@matrixai/demo","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@matrixai/demo/index.js",
+            "module.exports = require('./dist/lib/workers/test-workers.js');\n",
+        ),
+        (
+            "/app/node_modules/@matrixai/demo/dist/lib/workers/test-workers.js",
+            r"const threads_1 = require('threads');
+async function testWorkers() {
+  const pool = threads_1.Pool(() => threads_1.spawn(new threads_1.Worker('./worker')), 1);
+  await pool.completed();
+}
+module.exports = testWorkers;
+",
+        ),
+        (
+            "/app/node_modules/@matrixai/demo/dist/lib/workers/worker.js",
+            r"const worker_1 = require('threads/worker');
+const helper = require('./worker-helper');
+worker_1.expose({ helloWorld() { return helper; } });
+",
+        ),
+        (
+            "/app/node_modules/@matrixai/demo/dist/lib/workers/worker-helper.js",
+            "module.exports = 'Hello Worker!';\n",
+        ),
+        (
+            "/app/node_modules/threads/package.json",
+            r#"{"name":"threads","main":"dist/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/threads/dist/index.js",
+            "exports.Pool = () => ({});\nexports.spawn = () => {};\nexports.Worker = class Worker {};\n",
+        ),
+        (
+            "/app/node_modules/threads/worker.js",
+            "exports.expose = () => {};\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    for path in [
+        "/app/node_modules/@matrixai/demo/dist/lib/workers/worker.js",
+        "/app/node_modules/@matrixai/demo/dist/lib/workers/worker-helper.js",
+    ] {
+        let path = PathBuf::from(path);
+        assert!(
+            analysis.files.contains(&path) && analysis.required.contains(&path),
+            "missing {path:?}: {analysis:?}"
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}

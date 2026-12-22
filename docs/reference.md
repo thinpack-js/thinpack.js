@@ -195,10 +195,22 @@ Literal pino transport targets such as `pino({ transport: { target: 'pino-pretty
 `pino.transport({ targets: [{ target: 'pino-pretty' }] })` are packed as module edges even
 though pino resolves them through `createRequire` at run time; a literal target that is not
 installed produces a non-strict warning naming it. A deferred `require` or dynamic `import()`
-of a non-JavaScript file (for example a `.woff2` font inside a function that is not called at
-startup) is packed as data instead of being parsed as JavaScript. A relative dependency that
-cannot be resolved inside a function body or catch handler only warns, matching Node's lazy
-resolution; top-level missing relative dependencies still fail the pack.
+of a non-JavaScript file (for example a `.woff2` font inside a function or concise arrow body
+that is not called at startup) is packed as data instead of being parsed as JavaScript. A
+deferred dynamic `import()` gives its target subtree optional reachability, so a missing
+dependency reached only through that lazy import warns instead of failing the pack. A
+dependency that cannot be resolved inside a function body or catch handler only warns,
+matching Node's lazy resolution; top-level missing dependencies still fail the pack.
+
+A bundled non-JavaScript helper file named by a rooted `path.join`/`path.resolve` binding
+(for example node-jq's `path.join(__dirname, '..', 'bin', 'jq')`) is carried as data even when
+another module spawns it. A filesystem `existsSync` probe of a literal suffix beneath a
+module-directory function parameter, such as `@apiscope/collector`'s search for its vendored
+`proto/opentelemetry` tree, includes the matching existing ancestor directory. A computed
+`require.resolve` inside an installed package that declares platform-specific
+`optionalDependencies` matching the pack target includes those packages automatically and
+warns non-strictly. `createRequire` aliases through a `module` namespace follow literal
+module loads, including statically concatenated sources such as `'u' + 'rl'`.
 
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other
@@ -329,10 +341,12 @@ merely pulls `worker_threads` into the closure, such as the `fetch` bundle, does
 A zero-argument same-file class method called as `new Worker(this.getWorkerPath())` is
 followed when its return expression is `new URL` over a template built from
 `import.meta.url`, `path.dirname`/`path.extname`, and stable literal bindings (npkill's
-worker script). A worker script selected by runtime state, or built from a path the
-analyzer cannot evaluate, can leave no static edge to follow; packing then emits no
-warning about it. Add it with `--include`; the file lands at the `/app` path the worker
-opens.
+worker script). A relative literal or rooted path passed to `new threads.Worker('./worker')`
+(or a `Worker` named import from `threads`) joins the module graph, following the caller
+module's directory as `threads` does at run time. A worker script selected by runtime state,
+or built from a path the analyzer cannot evaluate, can leave no static edge to follow;
+packing then emits no warning about it. Add it with `--include`; the file lands at the
+`/app` path the worker opens.
 
 A dependency's `package.json` loaded through `require` is metadata: a missing file is a
 warning, because version checks and feature detection own the failure. The app's own relative

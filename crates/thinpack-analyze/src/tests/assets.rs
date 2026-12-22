@@ -2356,3 +2356,180 @@ fn a_package_root_member_path_is_followed_for_assets() {
     );
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
+
+#[test]
+fn figlet_namespace_interop_alias_includes_every_font() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('figlet');\n"),
+        (
+            "/app/node_modules/figlet/package.json",
+            r#"{"name":"figlet","main":"./dist/node-figlet.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/figlet/dist/node-figlet.cjs",
+            r#"var __toESM = (mod, isNodeMode, target) => mod;
+let fs = require("fs");
+fs = __toESM(fs, 1);
+let path = require("path");
+path = __toESM(path, 1);
+let url = require("url");
+var moduleDirname = {}.url ? path.dirname((0, url.fileURLToPath)({}.url)) : __dirname;
+var fontPath = path.join(moduleDirname, "/../fonts/");
+var nodeFiglet = { defaults(options) { return options || { fontPath: './fonts' }; } };
+nodeFiglet.defaults({ fontPath });
+nodeFiglet.loadFontSync = function(font) {
+  return fs.readFileSync(path.join(nodeFiglet.defaults().fontPath, font + ".flf"), "utf8");
+};
+nodeFiglet.fontsSync = function() {
+  return fs.readdirSync(nodeFiglet.defaults().fontPath);
+};
+module.exports = nodeFiglet;
+"#,
+        ),
+        (
+            "/app/node_modules/figlet/fonts/Standard.flf",
+            "flf standard\n",
+        ),
+        ("/app/node_modules/figlet/fonts/Ghost.flf", "flf ghost\n"),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    let filter = analysis
+        .static_dirs
+        .get(Path::new("/app/node_modules/figlet/fonts"))
+        .unwrap_or_else(|| panic!("missing font directory: {:?}", analysis.static_dirs));
+    assert!(filter.is_enumerated());
+    for font in ["Standard.flf", "Ghost.flf"] {
+        assert!(
+            analysis.data_files.contains(&PathBuf::from(format!(
+                "/app/node_modules/figlet/fonts/{font}"
+            ))),
+            "missing {font}: {:?}",
+            analysis.data_files
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn fs_probe_finds_vendored_proto_tree_in_a_package_ancestor() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.mjs", "import '@apiscope/collector';\n"),
+        (
+            "/app/node_modules/@apiscope/collector/package.json",
+            r#"{"name":"@apiscope/collector","type":"module","main":"dist/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@apiscope/collector/dist/index.js",
+            r"import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+function findProtoRootDirectory(startDirectory) {
+  let candidate = startDirectory;
+  for (let depth = 0; depth < 6; depth += 1) {
+    const protoCandidate = join(candidate, 'proto');
+    if (existsSync(join(protoCandidate, 'opentelemetry'))) return protoCandidate;
+    const parent = dirname(candidate);
+    if (parent === candidate) break;
+    candidate = parent;
+  }
+  throw new Error('unable to locate the vendored otlp proto directory');
+}
+const protoRootDirectory = findProtoRootDirectory(dirname(fileURLToPath(import.meta.url)));
+export function loadTrace() {
+  return readFileSync(join(protoRootDirectory, 'opentelemetry', 'proto', 'trace', 'v1', 'trace.proto'), 'utf8');
+}
+",
+        ),
+        (
+            "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/collector/trace/v1/trace_service.proto",
+            "service TraceService {}\n",
+        ),
+        (
+            "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/trace/v1/trace.proto",
+            "message Span {}\n",
+        ),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.mjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    let proto_dir = Path::new("/app/node_modules/@apiscope/collector/proto/opentelemetry");
+    let filter = analysis
+        .static_dirs
+        .get(proto_dir)
+        .unwrap_or_else(|| panic!("missing proto directory: {:?}", analysis.static_dirs));
+    assert!(filter.is_enumerated());
+    for proto in [
+        "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/collector/trace/v1/trace_service.proto",
+        "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/trace/v1/trace.proto",
+    ] {
+        assert!(
+            analysis.data_files.contains(Path::new(proto)),
+            "missing {proto}: {:?}",
+            analysis.data_files
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_bundled_helper_binary_built_from_dirname_is_packed_as_data() {
+    let mut fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('node-jq');\n"),
+        (
+            "/app/node_modules/node-jq/package.json",
+            r#"{"name":"node-jq","main":"lib/jq.js"}"#,
+        ),
+        (
+            "/app/node_modules/node-jq/lib/command.js",
+            r#"function _interop_require_wildcard(obj, nodeInterop) { return obj; }
+const _nodepath = _interop_require_wildcard(require("node:path"), 1);
+const JQ_PATH = process.env.JQ_PATH ?? process.env.npm_config_jq_path ?? _nodepath.join(__dirname, '..', 'bin', 'jq');
+const commandFactory = () => ({ command: JQ_PATH, args: [] });
+module.exports = { commandFactory };
+"#,
+        ),
+        (
+            "/app/node_modules/node-jq/lib/exec.js",
+            r#"const cp = require("node:child_process");
+module.exports = (command, args) => cp.spawn(command, args);
+"#,
+        ),
+        (
+            "/app/node_modules/node-jq/lib/jq.js",
+            r"const { commandFactory } = require('./command');
+const exec = require('./exec');
+module.exports = () => {
+  const { command } = commandFactory();
+  return exec(command, []);
+};
+",
+        ),
+    ]);
+    fs.insert_bytes(
+        "/app/node_modules/node-jq/bin/jq",
+        &[0x7f, b'E', b'L', b'F', 0, 1, 2],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/node-jq/bin/jq")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}

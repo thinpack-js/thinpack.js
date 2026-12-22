@@ -474,8 +474,13 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             }
             // Every file under an optional edge is optional, however the file itself
             // reaches its dependencies. Required targets are visited first, so a file
-            // also reachable by a required edge still fails the pack.
+            // also reachable by a required edge still fails the pack. A deferred
+            // dynamic import inside a function or catch handler is lazy too: a
+            // missing transitive dependency in the loaded subtree only fails if
+            // that path runs.
             let optional_edge = optional_subtree || direct_optional;
+            let target_optional =
+                optional_edge || (usage.deferred && *is_import && !usage.resolve_only);
             let conditions = Conditions::with_custom(*is_import, self.custom_conditions);
             let Some(resolved) = resolve_dependency(
                 specifier,
@@ -525,7 +530,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                     }
                     self.output.data_files.insert(resolved);
                 }
-            } else if optional_edge {
+            } else if target_optional {
                 self.queue_optional(resolved);
             } else {
                 self.queue_required(resolved);
@@ -913,10 +918,6 @@ fn is_dependency_metadata(specifier: &str, is_import: bool) -> bool {
         && !Path::new(specifier).is_absolute()
 }
 
-fn is_relative_specifier(specifier: &str) -> bool {
-    matches!(specifier, "." | "..") || specifier.starts_with("./") || specifier.starts_with("../")
-}
-
 /// A dependency package that requires a bare package its own manifest does not
 /// declare. Node resolves such an import lazily, so the package's code may only
 /// reach it from an optional feature; warn like a conditional dependency instead
@@ -1000,24 +1001,20 @@ fn resolve_dependency(
             });
             Ok(None)
         }
-        Err(error)
-            if matches!(error, thinpack_resolve::Error::NotFound)
-                && usage.deferred
-                && is_relative_specifier(specifier) =>
-        {
+        Err(error) if usage.resolve_only && matches!(error, thinpack_resolve::Error::NotFound) => {
             warnings.push(Warning {
                 message: format!(
-                    "{}: deferred dependency `{specifier}` is missing ({error}); it is only resolved if that code path runs",
+                    "{}: resolve-only target `{specifier}` is missing ({error}); the reference is kept and fails at run time if reached",
                     from.display()
                 ),
                 strict: false,
             });
             Ok(None)
         }
-        Err(error) if usage.resolve_only && matches!(error, thinpack_resolve::Error::NotFound) => {
+        Err(error) if matches!(error, thinpack_resolve::Error::NotFound) && usage.deferred => {
             warnings.push(Warning {
                 message: format!(
-                    "{}: resolve-only target `{specifier}` is missing ({error}); the reference is kept and fails at run time if reached",
+                    "{}: deferred dependency `{specifier}` is missing ({error}); it is only resolved if that code path runs",
                     from.display()
                 ),
                 strict: false,

@@ -1967,3 +1967,198 @@ fn pino_literal_transport_targets_are_packed_or_warn_when_missing() {
         analysis.warnings
     );
 }
+
+#[test]
+fn follows_module_create_require_alias_and_concatenated_module_source() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('node-datachannel');\n"),
+        (
+            "/app/node_modules/node-datachannel/package.json",
+            r#"{"name":"node-datachannel","main":"lib/index.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/node-datachannel/lib/index.cjs",
+            r"var module$1 = require('module');
+const require$1 = module$1.createRequire((typeof document === 'undefined' ? require('u' + 'rl').pathToFileURL(__filename).href : ''));
+const addon = require$1('../build/Release/node_datachannel.node');
+module.exports = addon;
+",
+        ),
+        (
+            "/app/node_modules/node-datachannel/build/Release/node_datachannel.node",
+            "native addon\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let addon =
+        PathBuf::from("/app/node_modules/node-datachannel/build/Release/node_datachannel.node");
+    assert!(analysis.files.contains(&addon), "{:?}", analysis.files);
+    assert!(
+        analysis.builtins.contains_key("url"),
+        "{:?}",
+        analysis.builtins
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_deferred_bare_import_keeps_its_transitive_dependencies_optional() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.mjs", "import 'consumer';\n"),
+        (
+            "/app/node_modules/consumer/package.json",
+            r#"{"name":"consumer","type":"module","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/consumer/index.js",
+            "export async function load() { return import('lazy-sdk'); }\n",
+        ),
+        (
+            "/app/node_modules/lazy-sdk/package.json",
+            r#"{"name":"lazy-sdk","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/lazy-sdk/index.js",
+            "module.exports = require('missing-dep');\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    let lazy = PathBuf::from("/app/node_modules/lazy-sdk/index.js");
+    assert!(analysis.files.contains(&lazy), "{:?}", analysis.files);
+    assert!(!analysis.required.contains(&lazy), "{analysis:?}");
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning
+                    .message
+                    .contains("optional dependency `missing-dep` is missing")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+
+    let missing = MemoryFs::new(&[(
+        "/app/main.mjs",
+        "export async function load() { return import('missing-package'); }\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &missing).unwrap();
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning
+                    .message
+                    .contains("deferred dependency `missing-package` is missing")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
+#[test]
+fn a_deferred_require_in_an_arrow_expression_is_packed_as_data() {
+    let mut fs = MemoryFs::new(&[(
+        "/app/main.cjs",
+        "const getFontSources = () => ({ 'Handwriting': require('./handlee-regular.woff2') });\nmodule.exports = getFontSources;\n",
+    )]);
+    fs.insert_bytes("/app/handlee-regular.woff2", &[0, 0x9f, 0x92, 0x96]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let font = PathBuf::from("/app/handlee-regular.woff2");
+    assert!(
+        analysis.data_files.contains(&font),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(!analysis.files.contains(&font), "{:?}", analysis.files);
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn computed_platform_resolve_includes_matching_optional_platform_package() {
+    let mut fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/memex-cli/package.json",
+            r#"{"name":"memex-cli","bin":{"memex-cli":"bin.js"},"optionalDependencies":{"@memex-cli/darwin-arm64":"1.3.5","@memex-cli/linux-x64":"1.3.5","@memex-cli/win32-x64":"1.3.5"}}"#,
+        ),
+        (
+            "/app/node_modules/memex-cli/bin.js",
+            r#"#!/usr/bin/env node
+const { execFileSync } = require("child_process");
+const { join } = require("path");
+const PLATFORMS = {
+  "darwin-arm64": "@memex-cli/darwin-arm64",
+  "linux-x64": "@memex-cli/linux-x64",
+  "win32-x64": "@memex-cli/win32-x64",
+};
+function getPlatformPackage() {
+  const platform = process.platform;
+  const arch = process.arch;
+  const key = `${platform}-${arch}`;
+  return PLATFORMS[key];
+}
+function getBinaryPath() {
+  const pkg = getPlatformPackage();
+  const binaryName = process.platform === "win32" ? "memex-cli.exe" : "memex-cli";
+  try {
+    const pkgPath = require.resolve(`${pkg}/package.json`);
+    return join(pkgPath, "..", binaryName);
+  } catch (e) {
+    console.error(`Failed to find package ${pkg}`);
+    process.exit(1);
+  }
+}
+execFileSync(getBinaryPath(), process.argv.slice(2), { stdio: "inherit" });
+"#,
+        ),
+        (
+            "/app/node_modules/@memex-cli/linux-x64/package.json",
+            r#"{"name":"@memex-cli/linux-x64","os":["linux"],"cpu":["x64"]}"#,
+        ),
+        (
+            "/app/node_modules/@memex-cli/darwin-arm64/package.json",
+            r#"{"name":"@memex-cli/darwin-arm64","os":["darwin"],"cpu":["arm64"]}"#,
+        ),
+    ]);
+    fs.insert_bytes(
+        "/app/node_modules/@memex-cli/linux-x64/memex-cli",
+        &[0x7f, b'E', b'L', b'F', 0, 1, 2],
+    );
+    fs.insert_bytes(
+        "/app/node_modules/@memex-cli/darwin-arm64/memex-cli",
+        &[0xcf, 0xfa, 0xed, 0xfe, 0, 1, 2],
+    );
+    let target = crate::TargetPlatform::new("linux", "x64", Some("glibc"));
+    let analysis = crate::analyze_roots_with_directories_for_target(
+        Path::new("/app/node_modules/memex-cli/bin.js"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+        target,
+    )
+    .unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new(
+            "/app/node_modules/@memex-cli/linux-x64/memex-cli"
+        )),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        !analysis.data_files.contains(Path::new(
+            "/app/node_modules/@memex-cli/darwin-arm64/memex-cli"
+        )),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning.message.contains(
+                    "including matching platform optional package(s) @memex-cli/linux-x64",
+                )
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+}
