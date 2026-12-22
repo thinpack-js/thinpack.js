@@ -101,6 +101,8 @@ installed for the target in the project's `node_modules` tree (for example with 
 tree as-is. The release workflow cross-packs a smoke executable for every target on Linux
 and runs those artifacts on their native platforms.
 
+### Static analysis and asset detection
+
 The analyzer follows conditional `require` calls when both branches name modules. For module names
 supplied at runtime, use `--with` to include the required built-ins explicitly. `--strict` makes
 unresolved dynamic requests an error during packing. When a computed module load selects a literal
@@ -232,6 +234,8 @@ runtime inputs to a directory outside the build project with no `node_modules`.
 If a packed app reports `ENOENT` for a shipped resource at a computed path under `/app`,
 remove the `/app/` prefix and pass the remaining path to `--include`.
 
+### App recipes
+
 Pi 1.5.0 and 1.8.0 compute their HTML export directory through
 `getExportTemplateDir()`, which the analyzer evaluates across the static import from
 `config.js`. The default pack carries the six export template files and vendor scripts
@@ -333,6 +337,8 @@ target. An exported or reassigned wrapper keeps its warning, and a parameter rea
 outside the module stays unknown. Object-literal methods are not covered; use a function or
 a class method.
 
+### Workers and optional dependencies
+
 A worker started from a module-relative `new URL('./worker.js', import.meta.url)` is a
 static module edge when `Worker` is provably `worker_threads`'s constructor — a named or
 destructured import/require binding, or a member of a default or namespace `worker_threads`
@@ -381,6 +387,8 @@ The optionality of a guarded `require`/`import()` or an `optionalDependencies` e
 through the static dependencies it reaches: a missing module there becomes a warning, and the
 handled import fails at run time as it does under Node. A file also reached by a required edge
 is still required, so its missing dependencies fail the pack.
+
+### Bytecode cache
 
 QuickJS caches compiled module bytecode under `<cache-root>/bytecode`. Set
 `THINPACK_BC_CACHE_DIR` to use a different directory or `THINPACK_NO_BC_CACHE=1`
@@ -459,19 +467,29 @@ there is not verified locally. In a packed executable Jest uses the loader's
 `unrs-resolver` JavaScript fallback because the native binding resolves paths against the
 host file system, while an unpacked runtime loads the real binding.
 
-## Built-in modules
+## Built-in modules and capabilities
 
-Ambient (every linked runtime): `console`, `process`, `timers`, `buffer`, `url`, plus `util` because
-`console` formats through it.
+Ambient (every linked runtime): `console`, `process`, `timers`, `buffer`, `url`, plus their hard
+dependencies `util` and `querystring`.
 
-On demand: `assert`, `async_hooks`, `child_process`, `constants`, `crypto`, `dgram`,
-`diagnostics_channel`, `dns`, `events`, `fetch`, `ffi`, `fs`, `http`, `http2`, `https`,
-`inspector`, `module`, `net`, `os`, `path`, `perf_hooks`, `querystring`, `readline`, `repl`,
-`sea`, `sqlite`, `stream`, `string_decoder`, `test`, `tls`, `tty`, `util`, `v8`, `vm`,
-`worker_threads`, `zlib`.
+On-demand Node.js built-ins: `assert`, `async_hooks`, `child_process`, `cluster`, `constants`,
+`crypto`, `dgram`, `diagnostics_channel`, `dns`, `domain`, `events`, `ffi`, `fs`, `http`, `http2`,
+`https`, `inspector`, `module`, `net`, `os`, `path`, `perf_hooks`, `punycode`, `readline`, `repl`,
+`sea`, `sqlite`, `stream`, `string_decoder`, `test`, `tls`, `tty`, `v8`, `vm`, `worker_threads`,
+`zlib`.
 Subpaths (`fs/promises`, `stream/web`, `path/posix`, `util/types`, …) ship with their module.
 `_http_common` is a compatibility subset of Node.js' private builtin that ships with `http` and
 exposes `_checkIsHttpToken` and `_checkInvalidHeaderChar`.
+
+On-demand runtime capabilities (selected by global references or `--with`):
+
+- `fetch`: Node's vendored undici (`fetch`, `Headers`, `Request`, `Response`, `FormData`,
+  `WebSocket`).
+- `wasm`: `WebAssembly`, backed by a WAMR 2.4.6 shared library embedded in the payload and loaded
+  dynamically only when selected (0 bytes added to apps that do not use WebAssembly; unsupported on
+  static musl).
+- `ts_strip`: runtime SWC type-stripping for `module.stripTypeScriptTypes` (pack-time `.ts`/`.mts`/`.cts`
+  stripping requires no runtime SWC).
 
 `http2` and `sqlite` are optional: a package probing for them does not fail the pack. A module
 that was not compiled in throws `ERR_UNKNOWN_BUILTIN_MODULE` on `require`, matching Node.
@@ -480,16 +498,23 @@ that was not compiled in throws `ERR_UNKNOWN_BUILTIN_MODULE` on `require`, match
 
 ```text
 crates/
-  thinpack-core/     engine lifecycle, event loop, backend selection, shared stdio ops
+  thinpack-engine/   engine seam, Tokio event loop, and rquickjs backend (`src/rquickjs/`)
+  thinpack-ops/      op dispatch primitives and runtime state
+  thinpack-ops-macros/  `#[op2]` proc macro lowering directly to rquickjs
+  thinpack-core/     runtime bootstrap, isolate inputs, and shared stdio ops
   thinpack-caps/     capability table (generated from capabilities.toml, engine-free)
   thinpack-resolve/  Node resolution algorithm (over FileSystem, shared by compile and run time)
   thinpack-loader/   CJS and ESM module system
+  thinpack-cjs-lexer/  CommonJS static export lexer
+  thinpack-ts-strip/ strip-only TypeScript pass (SWC)
   thinpack-analyze/  oxc static analysis: module graph and capability closure
   thinpack-pack/     payload format, compression, and executable trailer
   thinpack-link/     kit manifest, native linker invocation, and registry selection objects
   thinpack-vfs/      virtual file system of an artifact (virtual root /app)
   thinpack-glob/     glob matching shared by fs and path
   thinpack-child/    spawned-process table, stdio pipes and IPC channel shared by child_process and cluster
+  thinpack-napi/     Node-API (`.node`) bridge onto QuickJS
+  thinpack-wasm/     optional dynamic WAMR 2.4.6 WebAssembly wrapper
   thinpack-js/       proc macro: brotli-compress the embedded JavaScript at build time
   thinpack-node-internals/  vendored Node internals: primordials, errors, inspect, encoding bindings
   thinpack-cli/      the thinpack CLI, links no JS engine
@@ -498,12 +523,13 @@ crates/
   node/<name>/       Node built-ins with Rust code
 ```
 
-The runtime uses `rquickjs` 0.15 with unmodified QuickJS-NG 0.18 sources. No
-QuickJS or WAMR C patches are carried. The engine seam lives in `thinpack-engine`
-with the `rquickjs` implementation in `thinpack-engine-rquickjs`; capability crates
-declare engine-neutral `thinpack_engine::Extension` values and never depend on a
-specific backend; `capabilities.toml` is the single source of module metadata, and
-`cargo xtask gen` generates the module table and the feature blocks.
+The runtime uses `rquickjs` 0.15 with unmodified QuickJS-NG 0.18 sources (no QuickJS C patches are
+carried). WebAssembly is not linked into runtime templates; link kits build WAMR 2.4.6 from pinned
+upstream sources with a single host-side `wasm_table_grow` patch
+(`scripts/link-kit/wamr/table-grow.patch`). `thinpack-engine` owns the engine seam and its
+`rquickjs` implementation (`crates/thinpack-engine/src/rquickjs/`); capability crates declare
+engine-neutral `thinpack_engine::Extension` values; `capabilities.toml` is the single source of
+module metadata, and `cargo xtask gen` generates the module table and the feature blocks.
 A capability that needs per-isolate state receives `thinpack_core::IsolateInputs` in its
 initializer; the packed FS mount and the FFI engine use that path.
 
@@ -568,14 +594,15 @@ limits are:
   AES-CBC (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`). Streaming
   `Cipheriv`/`Decipheriv` and zlib/Brotli/zstd transforms are implemented, with
   `finishFlush` variations not differentiated.
-- `WebAssembly` dynamically loads an unmodified WAMR 2.4.6 shared library
-  through the `wasm` capability; no WAMR C code is linked into runtime
-  templates. Packed runtimes materialize it in a private cache file; static
-  musl binaries cannot load it and packing WebAssembly apps for musl reports
-  that limitation. Upstream wasm-c-api gaps (host memory grow, imported
-  memories/tables, snapshotted imported globals, `v128`/`funcref` call
-  marshalling, generic compile errors, no trap stack frames) are documented in
-  `crates/thinpack-wasm/README.md` and [Compatibility gaps](gaps.md).
+- `WebAssembly` dynamically loads a WAMR 2.4.6 shared library (upstream sources
+  plus a minimal host-side `wasm_table_grow` patch) through the `wasm`
+  capability; no WAMR C code is linked into runtime templates. Packed runtimes
+  materialize it in a private cache file; static musl binaries cannot load it
+  and packing WebAssembly apps for musl reports that limitation. Upstream
+  wasm-c-api gaps (host memory grow, imported memories/tables, snapshotted
+  imported globals, `v128`/`funcref` call marshalling, generic compile errors,
+  no trap stack frames) are documented in `crates/thinpack-wasm/README.md` and
+  [Compatibility gaps](gaps.md).
 - TLS works over byte-mode `Duplex` transports and Unix sockets on Unix.
   Windows named-pipe/non-socket descriptors are unsupported; rustls sessions
   are represented with Deno's synthetic buffer scheme rather than exposing real
