@@ -72,7 +72,10 @@
 //!   Entry points outside the registered store evaluate through
 //!   `RuntimeCore::evaluate_host_module`, which resolves, loads and declares the entry
 //!   graph before evaluating it. `RuntimeCore::precompile_host_module` performs the same
-//!   resolve/load/declare step without evaluation.
+//!   resolve/load/declare step without evaluation. `import.meta.main` is `true` only for
+//!   the module marked by `RuntimeCore::set_main_module` and `false` for every other
+//!   module; `import.meta.resolve` resolves bare specifiers through the installed loader
+//!   and keeps URL, relative, and absolute resolution local.
 //! - Synchronous `require(esm)`: the hidden `__thinpack.core.requireEsm(specifier)`
 //!   helper resolves, loads, declares and evaluates an ES module graph through the same
 //!   `QuickJS` module cache as static/dynamic imports. It returns the CJS-facing
@@ -702,6 +705,19 @@ impl EngineBackend for RQuickJsBackend {
         loader: Rc<dyn ModuleLoader>,
     ) -> Result<(), Self::Error> {
         *runtime.registered.loader.borrow_mut() = Some(loader);
+        Ok(())
+    }
+
+    fn set_main_module(
+        &mut self,
+        runtime: &mut Self::Runtime,
+        specifier: &str,
+    ) -> Result<(), Self::Error> {
+        runtime
+            .registered
+            .modules
+            .borrow_mut()
+            .set_main_module(specifier);
         Ok(())
     }
 

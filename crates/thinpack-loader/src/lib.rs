@@ -238,6 +238,7 @@ pub fn run(runtime: &mut thinpack_core::Runtime) -> Result<(), thinpack_core::Er
 mod tests {
     #[cfg(feature = "esm-hooks")]
     mod hooks;
+    mod import_meta;
     mod require_cache;
     mod require_esm;
 

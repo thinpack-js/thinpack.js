@@ -709,10 +709,20 @@ pub(crate) fn resolve(
                     let url = is_path.then(|| parent_url.join(specifier).ok()).flatten();
                     return module_not_found(fs, specifier, url.as_ref(), Some(parent_url));
                 }
-                ModuleError::generic(format!(
+                let module_error = ModuleError::generic(format!(
                     "cannot resolve `{specifier}` from `{referrer}`: {}",
                     error.message(|path| fs.js_path(path))
-                ))
+                ));
+                match error {
+                    thinpack_resolve::Error::NotExported { .. } => {
+                        module_error.with_code("ERR_PACKAGE_PATH_NOT_EXPORTED")
+                    }
+                    thinpack_resolve::Error::InvalidPackage { .. } => {
+                        module_error.with_code("ERR_INVALID_PACKAGE_CONFIG")
+                    }
+                    thinpack_resolve::Error::Io { .. } => module_error.with_code("ERR_MODULE_READ"),
+                    thinpack_resolve::Error::NotFound => module_error,
+                }
             })?;
     let url = file_url(&resolved.path).ok_or_else(|| {
         ModuleError::generic(format!(

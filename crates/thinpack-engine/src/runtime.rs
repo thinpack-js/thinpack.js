@@ -279,6 +279,22 @@ impl<B: EngineBackend> RuntimeCore<B> {
             .map_err(CoreError::Backend)
     }
 
+    /// Marks `specifier` as the main entry module reported by `import.meta.main`.
+    ///
+    /// Backends that populate `import.meta.main` set it to `true` only for this
+    /// module and `false` for every other module. Call this before the entry module
+    /// is loaded or declared, since metadata is populated when a module is compiled.
+    /// Backends without `import.meta` metadata ignore the marker.
+    /// # Errors
+    /// Returns [`CoreError::Backend`] when the backend rejects the marker.
+    pub fn set_main_module(&mut self, specifier: &str) -> Result<(), CoreError<B::Error>> {
+        let result = self
+            .backend
+            .set_main_module(&mut self.runtime, specifier)
+            .map_err(CoreError::Backend);
+        self.finish_backend_call(result)
+    }
+
     /// Registers a module source under `specifier`, idempotently for identical source;
     /// conflicts fail and keep the original.
     ///

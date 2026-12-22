@@ -11,7 +11,7 @@ use rquickjs::function::This;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
-use rquickjs::{Ctx, Exception, Function, Module, Persistent, Promise, Value, qjs};
+use rquickjs::{Coerced, Ctx, Exception, Function, Module, Persistent, Promise, Value, qjs};
 use rustc_hash::{FxHashMap, FxHashSet};
 use thinpack_engine::{
     ExceptionInfo, ModuleError, ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ModuleStatus,
@@ -44,6 +44,8 @@ struct ModuleLinkInfo {
 pub(crate) struct ModuleStore {
     sources: FxHashMap<String, Rc<ModuleSource>>,
     statuses: FxHashMap<String, ModuleStatus>,
+    /// Main entry module specifier reported by `import.meta.main`.
+    main_module: Option<String>,
     /// `QuickJS` module definitions compiled in this context, keyed by module name.
     declared: FxHashMap<String, NonNull<qjs::JSModuleDef>>,
     /// Static import edges recorded by the resolver for active-cycle detection and
@@ -68,6 +70,10 @@ pub(crate) struct ModuleStore {
 }
 
 impl ModuleStore {
+    pub(crate) fn set_main_module(&mut self, specifier: &str) {
+        self.main_module = Some(specifier.to_owned());
+    }
+
     pub(crate) fn register_source(&mut self, specifier: &str, source: &str) {
         self.link_info.remove(specifier);
         self.top_level_await.remove(specifier);
@@ -459,7 +465,7 @@ impl Loader for RegisteredModules {
                 .store_loaded_source(name, Rc::clone(&module_source));
             (module_source, true)
         };
-        match declare_module_source(ctx, name, &source) {
+        match declare_module_source(ctx, name, &source, self) {
             Ok(ptr) => {
                 self.modules
                     .borrow_mut()
@@ -957,12 +963,13 @@ fn declare_module_source(
     ctx: &Ctx<'_>,
     name: &str,
     source: &ModuleSource,
+    registered: &RegisteredModules,
 ) -> rquickjs::Result<NonNull<qjs::JSModuleDef>> {
     match source.format {
-        ModuleFormat::JavaScript => declare_module_ptr(ctx, name, &source.code),
+        ModuleFormat::JavaScript => declare_module_ptr(ctx, name, &source.code, registered),
         ModuleFormat::Json => {
             let declaration = json_module_source(&source.code);
-            declare_module_ptr(ctx, name, &declaration)
+            declare_module_ptr(ctx, name, &declaration, registered)
         }
     }
 }
@@ -971,6 +978,7 @@ fn declare_module_ptr(
     ctx: &Ctx<'_>,
     name: &str,
     source: &str,
+    registered: &RegisteredModules,
 ) -> rquickjs::Result<NonNull<qjs::JSModuleDef>> {
     if let Some(line) = invalid_import_specifier_line(source) {
         let error = ModuleError::new(
@@ -1017,14 +1025,15 @@ fn declare_module_ptr(
     unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
     let ptr = ptr.ok_or(rquickjs::Error::Unknown)?;
     let ptr = NonNull::new(ptr).ok_or(rquickjs::Error::Unknown)?;
-    populate_import_meta(ctx, name, ptr)?;
+    populate_import_meta(ctx, name, ptr, registered)?;
     Ok(ptr)
 }
 
-fn populate_import_meta(
-    ctx: &Ctx<'_>,
+fn populate_import_meta<'js>(
+    ctx: &Ctx<'js>,
     name: &str,
     ptr: NonNull<qjs::JSModuleDef>,
+    registered: &RegisteredModules,
 ) -> rquickjs::Result<()> {
     // SAFETY: `ctx` and `ptr` are live in the same context; `JS_GetImportMeta`
     // returns the module's lazily-created import.meta object as an owned value.
@@ -1038,6 +1047,8 @@ fn populate_import_meta(
     let Some(meta) = value.into_object() else {
         return Ok(());
     };
+    let is_main = registered.modules.borrow().main_module.as_deref() == Some(name);
+    meta.set("main", is_main)?;
     meta.set("url", name)?;
     if let Ok(url) = Url::parse(name)
         && url.scheme() == "file"
@@ -1051,22 +1062,49 @@ fn populate_import_meta(
         }
     }
     let base = name.to_owned();
-    let resolve = Function::new(ctx.clone(), move |specifier: String| -> String {
-        if let Ok(url) = Url::parse(&specifier) {
-            return url.to_string();
-        }
-        if (specifier.starts_with("./")
-            || specifier.starts_with("../")
-            || specifier.starts_with('/'))
-            && let Ok(base) = Url::parse(&base)
-            && let Ok(url) = base.join(&specifier)
-        {
-            return url.to_string();
-        }
-        specifier
-    })?;
+    let resolver = registered.clone();
+    let resolve = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, specifier: Coerced<String>| -> rquickjs::Result<String> {
+            resolve_import_meta_specifier(&ctx, &resolver, &base, &specifier)
+        },
+    )?;
     meta.set("resolve", resolve)?;
     Ok(())
+}
+
+fn resolve_import_meta_specifier(
+    ctx: &Ctx<'_>,
+    registered: &RegisteredModules,
+    base: &str,
+    specifier: &str,
+) -> rquickjs::Result<String> {
+    if let Ok(url) = Url::parse(specifier) {
+        return Ok(url.to_string());
+    }
+    let is_path = matches!(specifier, "." | "..")
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with('/');
+    if is_path {
+        if let Ok(base) = Url::parse(base)
+            && let Ok(url) = base.join(specifier)
+        {
+            return Ok(url.to_string());
+        }
+        return Ok(specifier.to_owned());
+    }
+    let Some(loader) = registered.host_loader() else {
+        return Ok(specifier.to_owned());
+    };
+    let _guard = registered
+        .host_guard()
+        .map_err(|error| throw_module_error(ctx, &error))?;
+    let host = JsModuleHost { ctx };
+    let resolved = loader
+        .resolve(specifier, base, &host)
+        .map_err(|error| throw_module_error(ctx, &error))?;
+    Ok(resolved.specifier)
 }
 
 fn file_url_path(url: &Url) -> Option<PathBuf> {
@@ -2481,7 +2519,7 @@ fn ensure_dynamic_declared(
     {
         return Ok((canonical, ptr));
     }
-    match declare_module_source(ctx, &canonical, &source) {
+    match declare_module_source(ctx, &canonical, &source, registered) {
         Ok(ptr) => {
             let mut store = registered.modules.borrow_mut();
             store.declared.insert(canonical.clone(), ptr);
@@ -3027,7 +3065,7 @@ fn ensure_entry_declared(
     {
         return Ok((canonical, ptr));
     }
-    match declare_module_source(ctx, &canonical, &source) {
+    match declare_module_source(ctx, &canonical, &source, registered) {
         Ok(ptr) => {
             let mut store = registered.modules.borrow_mut();
             store.declared.insert(canonical.clone(), ptr);
@@ -3258,7 +3296,7 @@ fn require_esm_facade<'js>(
         store.store_source_once(&facade, source.clone());
         facade
     };
-    let ptr = match declare_module_source(ctx, &facade, &source) {
+    let ptr = match declare_module_source(ctx, &facade, &source, registered) {
         Ok(ptr) => ptr,
         Err(error) => {
             registered.modules.borrow_mut().forget_source(&facade);

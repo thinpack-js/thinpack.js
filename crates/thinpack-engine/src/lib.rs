@@ -28,7 +28,9 @@
 //!   resolutions/loads and leaves already registered or loaded sources untouched.
 //! - [`RuntimeCore::evaluate_host_module`] evaluates an entry specifier resolved by the
 //!   installed loader, while [`RuntimeCore::evaluate_module`] continues to require a
-//!   specifier present in the core registry.
+//!   specifier present in the core registry. [`RuntimeCore::set_main_module`] identifies
+//!   the entry module for backends that expose `import.meta.main`; other modules report
+//!   `false`.
 #![deny(missing_docs)]
 
 mod backend;

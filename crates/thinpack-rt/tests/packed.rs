@@ -1461,6 +1461,111 @@ assert.equal(globalThis.dependencyEvaluated, undefined);
         error: None,
     },
     PackedTest {
+        name: "packed::import-meta-main",
+        directory: "import-meta-main",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r#"
+import assert from 'node:assert/strict';
+import { depMain, nestedMain } from './dep.mjs';
+
+assert.equal(typeof import.meta.main, 'boolean');
+assert.equal(import.meta.main, true);
+assert.equal(depMain, false);
+assert.equal(nestedMain, false);
+const dynamic = await import('./dynamic.mjs');
+assert.equal(dynamic.main, false);
+console.log('import meta main ok');
+"#,
+            ),
+            (
+                "/app/dep.mjs",
+                r#"
+import { main as nestedMain } from './nested.mjs';
+export const depMain = import.meta.main;
+export { nestedMain };
+"#,
+            ),
+            ("/app/nested.mjs", "export const main = import.meta.main;\n"),
+            (
+                "/app/dynamic.mjs",
+                "export const main = import.meta.main;\n",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::import-meta-main-cjs",
+        directory: "import-meta-main-cjs",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r#"
+const assert = require('node:assert/strict');
+
+const required = require('./dep.mjs');
+assert.equal(required.main, false);
+import('./dep.mjs').then((module) => {
+  assert.equal(module.main, false);
+  console.log('import meta cjs entry ok');
+}).catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+"#,
+            ),
+            ("/app/dep.mjs", "export const main = import.meta.main;\n"),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::import-meta-resolve",
+        directory: "import-meta-resolve",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r#"
+import assert from 'node:assert/strict';
+
+assert.equal(import.meta.resolve('./dep.mjs'), new URL('./dep.mjs', import.meta.url).href);
+assert.equal(import.meta.resolve('./missing.mjs'), new URL('./missing.mjs', import.meta.url).href);
+assert.equal(import.meta.resolve('/abs.js'), new URL('/abs.js', import.meta.url).href);
+assert.equal(import.meta.resolve('https://example.com/a.js'), 'https://example.com/a.js');
+assert.equal(import.meta.resolve('node:fs'), 'node:fs');
+assert.equal(import.meta.resolve('fs'), 'node:fs');
+assert.equal(import.meta.resolve('pkg'), 'file:///app/node_modules/pkg/index.js');
+assert.equal(import.meta.resolve('pkg/sub'), 'file:///app/node_modules/pkg/sub.js');
+assert.equal(import.meta.resolve('pkg/package.json'), 'file:///app/node_modules/pkg/package.json');
+assert.throws(
+  () => import.meta.resolve('pkg/private'),
+  (error) => error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED',
+);
+assert.throws(
+  () => import.meta.resolve('missing-pkg'),
+  (error) => error.code === 'ERR_MODULE_NOT_FOUND',
+);
+console.log('import meta resolve ok');
+"#,
+            ),
+            ("/app/dep.mjs", "export {};\n"),
+            (
+                "/app/node_modules/pkg/package.json",
+                r#"{"name":"pkg","exports":{".":"./index.js","./sub":"./sub.js","./package.json":"./package.json"}}"#,
+            ),
+            ("/app/node_modules/pkg/index.js", "export default 1;\n"),
+            ("/app/node_modules/pkg/sub.js", "export default 2;\n"),
+            ("/app/node_modules/pkg/private.js", "export default 3;\n"),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-hook-awaits-io",
         directory: "esm-hook-awaits-io",
         entry: "/app/main.mjs",
