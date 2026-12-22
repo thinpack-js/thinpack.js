@@ -31,8 +31,7 @@ fn text(runtime: &mut Runtime, source: &str) -> String {
     }
 }
 
-#[test]
-fn import_meta_main_and_resolve_match_node() {
+fn import_meta_fixture() -> FixtureDir {
     let directory =
         std::env::temp_dir().join(format!("thinpack-import-meta-{}", std::process::id()));
     let _ = fs::remove_dir_all(&directory);
@@ -100,7 +99,12 @@ globalThis.__importMeta = {
 };
 "#,
     );
+    directory
+}
 
+#[test]
+fn import_meta_main_and_resolve_match_node() {
+    let directory = import_meta_fixture();
     let module_fs = ModuleFs::Host;
     let main = Main::Eval(String::new());
     let mut extensions = vec![init(main, module_fs.clone())];

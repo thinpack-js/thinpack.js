@@ -1467,7 +1467,7 @@ assert.equal(globalThis.dependencyEvaluated, undefined);
         files: &[
             (
                 "/app/main.mjs",
-                r#"
+                r"
 import assert from 'node:assert/strict';
 import { depMain, nestedMain } from './dep.mjs';
 
@@ -1478,15 +1478,15 @@ assert.equal(nestedMain, false);
 const dynamic = await import('./dynamic.mjs');
 assert.equal(dynamic.main, false);
 console.log('import meta main ok');
-"#,
+",
             ),
             (
                 "/app/dep.mjs",
-                r#"
+                r"
 import { main as nestedMain } from './nested.mjs';
 export const depMain = import.meta.main;
 export { nestedMain };
-"#,
+",
             ),
             ("/app/nested.mjs", "export const main = import.meta.main;\n"),
             (
@@ -1504,7 +1504,7 @@ export { nestedMain };
         files: &[
             (
                 "/app/main.cjs",
-                r#"
+                r"
 const assert = require('node:assert/strict');
 
 const required = require('./dep.mjs');
@@ -1516,7 +1516,7 @@ import('./dep.mjs').then((module) => {
   console.error(error);
   process.exit(1);
 });
-"#,
+",
             ),
             ("/app/dep.mjs", "export const main = import.meta.main;\n"),
         ],
@@ -1530,7 +1530,7 @@ import('./dep.mjs').then((module) => {
         files: &[
             (
                 "/app/main.mjs",
-                r#"
+                r"
 import assert from 'node:assert/strict';
 
 assert.equal(import.meta.resolve('./dep.mjs'), new URL('./dep.mjs', import.meta.url).href);
@@ -1551,7 +1551,7 @@ assert.throws(
   (error) => error.code === 'ERR_MODULE_NOT_FOUND',
 );
 console.log('import meta resolve ok');
-"#,
+",
             ),
             ("/app/dep.mjs", "export {};\n"),
             (
