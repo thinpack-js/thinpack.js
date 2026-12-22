@@ -140,13 +140,45 @@ fn solid_brotli_rejects_declared_length_mismatches_without_unbounded_output() {
     assert!(error.contains("exceeds the"), "{error}");
     assert!(!output_path.exists());
 
-    assert_solid_brotli_rejected(
-        directory.path(),
+    let error = assemble(&manifest, &framed[..4], Compression::Brotli)
+        .expect_err("truncated Brotli payload must not be assembled")
+        .to_string();
+    assert!(
+        error.contains("unexpected end of brotli payload"),
+        "{error}"
+    );
+    let error = write_artifact(
         &template_path,
         &manifest,
         &framed[..4],
-        "packed-truncated",
-        "unexpected end of brotli payload",
+        Compression::Brotli,
+        &output_path,
+    )
+    .expect_err("truncated Brotli artifact must not be written")
+    .to_string();
+    assert!(
+        error.contains("unexpected end of brotli payload"),
+        "{error}"
+    );
+    assert!(!output_path.exists());
+
+    let manifest_bytes = manifest.encode().expect("encode fixture manifest");
+    let mut raw_truncated = Vec::new();
+    raw_truncated.push(Compression::Brotli as u8);
+    raw_truncated.extend_from_slice(
+        &u32::try_from(manifest_bytes.len())
+            .expect("manifest length fits in u32")
+            .to_le_bytes(),
+    );
+    raw_truncated.extend_from_slice(&manifest_bytes);
+    raw_truncated.extend_from_slice(&4u32.to_le_bytes());
+    raw_truncated.extend_from_slice(&framed[..4]);
+    let error = Pack::read(&raw_truncated)
+        .expect_err("accepted truncated solid Brotli payload")
+        .to_string();
+    assert!(
+        error.contains("unexpected end of brotli payload"),
+        "{error}"
     );
 }
 

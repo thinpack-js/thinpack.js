@@ -980,9 +980,7 @@ mod tests {
     use std::ffi::OsString;
     #[cfg(unix)]
     use std::fs;
-    use std::path::Path;
-    #[cfg(unix)]
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[cfg(unix)]
     use super::prepare_private_directory;
