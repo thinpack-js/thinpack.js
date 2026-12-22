@@ -5560,7 +5560,7 @@ const aliases = [
 for (const [label, encoding] of aliases) {
   assert.equal(new TextDecoder(label).encoding, encoding, label);
 }
-for (const label of ['replacement', 'iso-2022-cn', 'hz-gb-2312', 'utf-32']) {
+for (const label of ['replacement', 'iso-2022-cn', 'hz-gb-2312', 'utf-32', 'windo\u212as-1252']) {
   assert.throws(() => new TextDecoder(label), {
     name: 'RangeError',
     code: 'ERR_ENCODING_NOT_SUPPORTED',

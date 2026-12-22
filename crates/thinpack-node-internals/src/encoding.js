@@ -54,8 +54,19 @@
     code === 0x0d ||
     code === 0x20;
 
+  const asciiLower = (value) => {
+    let lower = "";
+    for (let index = 0; index < value.length; index++) {
+      const code = value.charCodeAt(index);
+      lower += String.fromCharCode(
+        code >= 0x41 && code <= 0x5a ? code + 0x20 : code,
+      );
+    }
+    return lower;
+  };
+
   const normalizeLabel = (label) => {
-    const lower = label.toLowerCase();
+    const lower = asciiLower(label);
     let start = 0;
     let end = lower.length;
     while (start < end && isAsciiWhitespace(lower.charCodeAt(start))) start++;
