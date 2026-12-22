@@ -123,48 +123,7 @@ pub(super) fn disconnect(socket: &UdpSocket) -> io::Result<()> {
 /// `connect(2)` on a UDP socket records the peer locally without waiting for
 /// network I/O, which is what `connectSync` calls directly.
 pub(super) fn connect(socket: &UdpSocket, address: SocketAddr) -> io::Result<()> {
-    let address = socket2::SockAddr::from(address);
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-
-        loop {
-            // SAFETY: `socket` owns an open descriptor and `address` is a valid
-            // `sockaddr` for its length; `connect` reports failure by return value.
-            let result = unsafe {
-                libc::connect(socket.as_raw_fd(), address.as_ptr().cast(), address.len())
-            };
-            if result == 0 {
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINTR) {
-                return Err(error);
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawSocket;
-
-        use windows_sys::Win32::Networking::WinSock::connect;
-
-        let length = address.len();
-        // SAFETY: `socket` owns an open SOCKET and `address` is a valid sockaddr
-        // for `length` bytes; `connect` reports failure by return value.
-        let result = unsafe {
-            connect(
-                socket.as_raw_socket() as usize,
-                address.as_ptr().cast(),
-                length,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
+    SockRef::from(socket).connect(&address.into())
 }
 
 /// Adopts an existing UDP descriptor, matching `uv_udp_open`: the descriptor

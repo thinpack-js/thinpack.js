@@ -22,7 +22,6 @@
     const id = Number(process.env.NODE_UNIQUE_ID) | 0;
     channel.setup();
     delete process.env.NODE_UNIQUE_ID;
-    globalThis.__thinpack.core.ops.op_cluster_clear_env();
 
     worker = new Worker({ id, process, state: "online" });
     cluster.worker = worker;

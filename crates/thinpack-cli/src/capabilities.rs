@@ -342,20 +342,12 @@ fn apply_overrides(analysis: &Analysis, options: &Options) -> Result<Vec<&'stati
         roots.push(module_name.clone());
     }
 
-    let capabilities = thinpack_caps::closure(&roots).map_err(anyhow::Error::msg)?;
     for name in &options.without {
         if thinpack_caps::module(name).is_none() {
             return Err(unknown_module(name));
         }
-        if !capabilities.iter().any(|module| module.name == name) {
-            bail!("module `{name}` is not part of this build");
-        }
     }
-    if options.without.is_empty() {
-        Ok(capabilities)
-    } else {
-        thinpack_caps::closure_excluding(&roots, &options.without).map_err(anyhow::Error::msg)
-    }
+    thinpack_caps::closure_excluding(&roots, &options.without).map_err(anyhow::Error::msg)
 }
 
 fn unknown_module(name: &str) -> anyhow::Error {

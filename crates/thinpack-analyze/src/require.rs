@@ -801,16 +801,21 @@ pub(crate) fn late_import(
     }
     let (body, parameters) = arguments.split_last()?;
     let body = string_literal(body.as_expression()?)?;
-    let parameters = parameters
-        .iter()
-        .map(|argument| string_literal(argument.as_expression()?))
-        .collect::<Option<Vec<_>>>()?
-        .join(",");
     let body = body.trim();
-    parameters.split(',').map(str::trim).position(|parameter| {
-        let expected = format!("return import({parameter})");
-        body == expected || body.strip_suffix(';').is_some_and(|body| body == expected)
-    })
+    let body = body.strip_suffix(';').unwrap_or(body);
+    let target = body.strip_prefix("return import(")?.strip_suffix(')')?;
+    let mut index = 0;
+    let mut matched = None;
+    for argument in parameters {
+        let parameter = string_literal(argument.as_expression()?)?;
+        for name in parameter.split(',').map(str::trim) {
+            if matched.is_none() && name == target {
+                matched = Some(index);
+            }
+            index += 1;
+        }
+    }
+    matched
 }
 
 /// A stable binding created by a `Function`-built import factory.
@@ -1732,7 +1737,7 @@ fn references_only_member_reads(symbol: SymbolId, semantic: &Semantic<'_>) -> bo
 pub(crate) fn is_exported(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
     let nodes = semantic.nodes();
     let declaration = semantic.symbol_declaration(symbol);
-    match declaration.kind() {
+    let direct = match declaration.kind() {
         AstKind::VariableDeclarator(_) => {
             let variable = nodes.parent_id(declaration.id());
             matches!(nodes.kind(variable), AstKind::VariableDeclaration(_))
@@ -1743,7 +1748,24 @@ pub(crate) fn is_exported(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
             AstKind::ExportDeclaration(_) | AstKind::ExportDefaultDeclaration(_)
         ),
         _ => false,
-    }
+    };
+    direct
+        || semantic.symbol_references(symbol).any(|reference| {
+            if !reference.is_read() {
+                return false;
+            }
+            let parent = nodes.parent_id(reference.node_id());
+            match nodes.kind(parent) {
+                AstKind::ExportDefaultDeclaration(_) => true,
+                AstKind::ExportSpecifier(_) => {
+                    matches!(
+                        nodes.parent_kind(parent),
+                        AstKind::ExportNamedDeclaration(_)
+                    )
+                }
+                _ => false,
+            }
+        })
 }
 
 /// Every expression assigned to a binding: its initializer and each assignment.

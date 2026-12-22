@@ -165,35 +165,20 @@ pub(super) async fn op_net_read(
     if buffer.is_empty() {
         buffer.resize(65536, 0);
     }
-    if connection.read_cancel.take_cancelled() {
-        return Err(cancelled("read aborted"));
-    }
-    let notified = connection.read_cancel.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if connection.read_cancel.take_cancelled() {
-        return Err(cancelled("read aborted"));
-    }
-    let outcome = tokio::select! {
-        biased;
-        () = &mut notified => {
-            connection.read_cancel.clear();
-            None
+    let Some(result) = connection
+        .read_cancel
+        .race_once(connection.stream.read(&mut buffer))
+        .await
+    else {
+        // A Windows pipe shutdown cancels the pending read; report EOF so
+        // the JS pump sees `end` rather than an error.
+        #[cfg(windows)]
+        if state.take_pipe_eof(id) {
+            return Ok(Vec::new());
         }
-        result = connection.stream.read(&mut buffer) => Some(result),
+        return Err(cancelled("read aborted"));
     };
-    let read = match outcome {
-        Some(result) => result.map_err(io_error)?,
-        None => {
-            // A Windows pipe shutdown cancels the pending read; report EOF so
-            // the JS pump sees `end` rather than an error.
-            #[cfg(windows)]
-            if state.take_pipe_eof(id) {
-                return Ok(Vec::new());
-            }
-            return Err(cancelled("read aborted"));
-        }
-    };
+    let read = result.map_err(io_error)?;
     Ok(buffer[..read].to_vec())
 }
 
@@ -366,6 +351,21 @@ pub enum TakeStreamError {
     NotFound,
     Busy,
     NotTcp,
+}
+
+impl TakeStreamError {
+    /// Maps this error to a JS error with the matching code and message for `protocol`.
+    #[must_use]
+    pub fn into_js_error(self, protocol: &str) -> JsErrorBox {
+        match self {
+            Self::NotFound => JsErrorBox::coded("EBADF", "unknown connection"),
+            Self::Busy => JsErrorBox::coded("EBUSY", "connection is busy"),
+            Self::NotTcp => JsErrorBox::coded(
+                "ERR_NOT_IMPLEMENTED",
+                format!("{protocol} over a named pipe or descriptor"),
+            ),
+        }
+    }
 }
 
 /// Takes a native socket out of the connection table, so TLS or HTTP/2 can take over

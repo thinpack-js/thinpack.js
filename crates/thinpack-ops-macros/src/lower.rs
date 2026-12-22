@@ -36,7 +36,7 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
     let state = state_kind(parsed);
     let args = quote!(__args);
     let (conversions, call_args) = sync_arguments(parsed, &args);
-    let required = required_check_sync(parsed, &args);
+    let required = required_check(parsed, &args);
     let output = sync_output_tokens(parsed, &call_args);
     let params = match state {
         Some(StateKind::Shared) => {
@@ -93,25 +93,41 @@ fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) 
     } else {
         quote!(#args_ident: ::std::vec::Vec<::thinpack_ops::OpValue>)
     };
-    let (conversions, call_args) = async_arguments(parsed);
-    let args_setup = if has_value_args {
-        let required = required_check_async(parsed);
-        quote! {
-            #required
-            let mut __args = __args.into_iter();
-            #(#conversions)*
-            ::std::mem::drop(__args);
-        }
-    } else {
-        TokenStream::new()
-    };
+    let (conversions, captured, borrow_bindings, call_args) = async_arguments(parsed);
     let output = async_output_tokens(parsed, &call_args);
-    quote! {
-        fn #handler(#params) -> ::thinpack_ops::OpFuture {
+    let body = if has_value_args {
+        let required = required_check(parsed, &quote!(__args));
+        quote! {
+            let __parsed = (|| -> ::std::result::Result<_, ::thinpack_ops::OpError> {
+                #required
+                let mut __args = __args.into_iter();
+                #(#conversions)*
+                ::std::mem::drop(__args);
+                ::std::result::Result::Ok((#(#captured,)*))
+            })();
+            let (#(#captured,)*) = match __parsed {
+                ::std::result::Result::Ok(__parsed) => __parsed,
+                ::std::result::Result::Err(__error) => {
+                    return ::std::boxed::Box::pin(::std::future::ready(
+                        ::thinpack_ops::OpValue::error(__error),
+                    ));
+                }
+            };
             ::std::boxed::Box::pin(async move {
-                #args_setup
+                #(#borrow_bindings)*
                 #output
             })
+        }
+    } else {
+        quote! {
+            ::std::boxed::Box::pin(async move {
+                #output
+            })
+        }
+    };
+    quote! {
+        fn #handler(#params) -> ::thinpack_ops::OpFuture {
+            #body
         }
         #constructor(#name, #handler)
     }
@@ -132,7 +148,7 @@ fn with_mutable_mask(parsed: &ParsedOp, constructor: TokenStream) -> TokenStream
     }
 }
 
-fn required_check_sync(parsed: &ParsedOp, args: &TokenStream) -> TokenStream {
+fn required_check(parsed: &ParsedOp, args: &TokenStream) -> TokenStream {
     let Some(required) = parsed.required.filter(|required| *required > 0) else {
         return TokenStream::new();
     };
@@ -141,20 +157,6 @@ fn required_check_sync(parsed: &ParsedOp, args: &TokenStream) -> TokenStream {
             return ::std::result::Result::Err(::thinpack_ops::OpError::named(
                 "TypeError",
                 ::std::format!("expected at least {} arguments, got {}", #required, (#args).len()),
-            ));
-        }
-    }
-}
-
-fn required_check_async(parsed: &ParsedOp) -> TokenStream {
-    let Some(required) = parsed.required.filter(|required| *required > 0) else {
-        return TokenStream::new();
-    };
-    quote! {
-        if __args.len() < #required {
-            return ::thinpack_ops::OpValue::error(::thinpack_ops::OpError::named(
-                "TypeError",
-                ::std::format!("expected at least {} arguments, got {}", #required, __args.len()),
             ));
         }
     }
@@ -180,21 +182,34 @@ fn sync_arguments(parsed: &ParsedOp, args: &TokenStream) -> (Vec<TokenStream>, V
     (conversions, call_args)
 }
 
-fn async_arguments(parsed: &ParsedOp) -> (Vec<TokenStream>, Vec<TokenStream>) {
-    let (mut conversions, mut call_args) = (Vec::new(), Vec::new());
+fn async_arguments(
+    parsed: &ParsedOp,
+) -> (
+    Vec<TokenStream>,
+    Vec<Ident>,
+    Vec<TokenStream>,
+    Vec<TokenStream>,
+) {
+    let (mut conversions, mut captured, mut borrow_bindings, mut call_args) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut index = 0_usize;
     for input in &parsed.inputs {
         match input {
             OpInput::State { .. } => call_args.push(quote!(__state)),
             OpInput::Value(value) => {
                 let local = format_ident!("__arg{index}");
-                conversions.push(convert_async_argument(value, &local, index));
+                let (conversion, capture, borrow) = convert_async_argument(value, &local, index);
+                conversions.push(conversion);
+                captured.push(capture);
+                if let Some(binding) = borrow {
+                    borrow_bindings.push(binding);
+                }
                 call_args.push(quote!(#local));
                 index += 1;
             }
         }
     }
-    (conversions, call_args)
+    (conversions, captured, borrow_bindings, call_args)
 }
 
 fn is_borrowed_value(value: &ParsedValue) -> bool {
@@ -247,12 +262,16 @@ fn convert_sync_argument(
     }
 }
 
-fn convert_async_argument(value: &ParsedValue, local: &Ident, index: usize) -> TokenStream {
+fn convert_async_argument(
+    value: &ParsedValue,
+    local: &Ident,
+    index: usize,
+) -> (TokenStream, Ident, Option<TokenStream>) {
     let next_raw = quote!(__args.next().unwrap_or(::thinpack_ops::OpValue::Void));
     match &value.kind {
         ValueKind::Number { bigint: true } => {
             let ty = &value.ty;
-            if value.optional {
+            let conversion = if value.optional {
                 quote! {
                     let #local: ::std::option::Option<#ty> = {
                         let __raw = #next_raw;
@@ -260,12 +279,9 @@ fn convert_async_argument(value: &ParsedValue, local: &Ident, index: usize) -> T
                             ::thinpack_ops::OpValue::Void | ::thinpack_ops::OpValue::Null => {
                                 ::std::option::Option::None
                             }
-                            __value => match ::thinpack_ops::from_op_bigint::<#ty>(__value) {
-                                ::std::result::Result::Ok(__value) => ::std::option::Option::Some(__value),
-                                ::std::result::Result::Err(__error) => {
-                                    return ::thinpack_ops::OpValue::error(__error);
-                                }
-                            },
+                            __value => ::std::option::Option::Some(
+                                ::thinpack_ops::from_op_bigint::<#ty>(__value)?
+                            ),
                         }
                     };
                 }
@@ -273,53 +289,51 @@ fn convert_async_argument(value: &ParsedValue, local: &Ident, index: usize) -> T
                 quote! {
                     let #local: #ty = {
                         let __raw = #next_raw;
-                        match ::thinpack_ops::from_op_bigint::<#ty>(&__raw) {
-                            ::std::result::Result::Ok(__value) => __value,
-                            ::std::result::Result::Err(__error) => {
-                                return ::thinpack_ops::OpValue::error(__error);
-                            }
-                        }
+                        ::thinpack_ops::from_op_bigint::<#ty>(&__raw)?
                     };
                 }
-            }
+            };
+            (conversion, local.clone(), None)
         }
         ValueKind::Serde => {
             let target = target_type(value);
-            quote! {
+            let conversion = quote! {
                 let #local: #target = {
                     let __raw = #next_raw;
-                    match ::thinpack_ops::from_serde::<#target>(&__raw) {
-                        ::std::result::Result::Ok(__value) => __value,
-                        ::std::result::Result::Err(__error) => {
-                            return ::thinpack_ops::OpValue::error(__error);
-                        }
-                    }
+                    ::thinpack_ops::from_serde::<#target>(&__raw)?
                 };
-            }
+            };
+            (conversion, local.clone(), None)
         }
         _ if is_borrowed_value(value) => {
             let owner = format_ident!("__owner{index}");
             let target = target_type(value);
-            quote! {
-                let #owner = #next_raw;
-                let #local: #target = match ::thinpack_ops::FromOpValue::from_op_value(&#owner) {
-                    ::std::result::Result::Ok(__value) => __value,
-                    ::std::result::Result::Err(__error) => {
-                        return ::thinpack_ops::OpValue::error(__error);
-                    }
-                };
-            }
+            let (owned_ty, borrow_expr) = match (&value.kind, value.optional) {
+                (ValueKind::Str, true) => (
+                    quote!(::std::option::Option<::std::string::String>),
+                    quote!(#owner.as_deref()),
+                ),
+                (ValueKind::Str, false) => (quote!(::std::string::String), quote!(#owner.as_str())),
+                (_, true) => (
+                    quote!(::std::option::Option<::std::vec::Vec<u8>>),
+                    quote!(#owner.as_deref()),
+                ),
+                (_, false) => (quote!(::std::vec::Vec<u8>), quote!(#owner.as_slice())),
+            };
+            let conversion = quote! {
+                let #owner: #owned_ty =
+                    ::thinpack_ops::FromOwnedOpValue::from_owned_op_value(#next_raw)?;
+            };
+            let borrow = quote!(let #local: #target = #borrow_expr;);
+            (conversion, owner, Some(borrow))
         }
         _ => {
             let target = target_type(value);
-            quote! {
-                let #local: #target = match ::thinpack_ops::FromOwnedOpValue::from_owned_op_value(#next_raw) {
-                    ::std::result::Result::Ok(__value) => __value,
-                    ::std::result::Result::Err(__error) => {
-                        return ::thinpack_ops::OpValue::error(__error);
-                    }
-                };
-            }
+            let conversion = quote! {
+                let #local: #target =
+                    ::thinpack_ops::FromOwnedOpValue::from_owned_op_value(#next_raw)?;
+            };
+            (conversion, local.clone(), None)
         }
     }
 }
@@ -441,8 +455,11 @@ mod tests {
         assert!(expanded.contains("FromOwnedOpValue :: from_owned_op_value"));
         assert!(expanded.contains("into_iter"));
         assert!(expanded.contains("drop (__args)"));
+        assert!(expanded.contains(":: std :: future :: ready"));
         let drop_pos = expanded.find("drop (__args)").expect("drop");
+        let async_pos = expanded.find("async move").expect("async move");
         let await_pos = expanded.find(". await").expect("await");
+        assert!(drop_pos < async_pos, "args must drop before async move");
         assert!(drop_pos < await_pos, "args must drop before .await");
     }
 
@@ -454,8 +471,13 @@ mod tests {
         );
         assert!(borrowed.contains("__owner0"));
         assert!(borrowed.contains("__owner1"));
-        assert!(borrowed.contains("FromOpValue :: from_op_value (& __owner0)"));
-        assert!(borrowed.contains("drop (__args)"));
+        assert!(borrowed.contains("FromOwnedOpValue :: from_owned_op_value"));
+        assert!(borrowed.contains("__owner0 . as_str ()"));
+        assert!(borrowed.contains("__owner1 . as_slice ()"));
+        let drop_pos = borrowed.find("drop (__args)").expect("drop");
+        let async_pos = borrowed.find("async move").expect("async move");
+        assert!(drop_pos < async_pos, "args must drop before async move");
+        assert!(borrowed.contains(":: std :: future :: ready"));
 
         let zero = expand("async", "async fn op_zero() -> u32 { 1 }");
         assert!(zero.contains("_args :"));

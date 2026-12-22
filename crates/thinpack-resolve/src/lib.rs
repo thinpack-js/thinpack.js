@@ -447,6 +447,17 @@ pub fn resolve_from_paths(
     resolve_full(specifier, parent, Some(paths), &Live::new(fs), conditions)
 }
 
+/// Returns whether `specifier` is a relative module path (`.`, `..`, `./...`,
+/// `../...`, `.\...`, or `..\...`).
+#[must_use]
+pub fn is_relative_specifier(specifier: &str) -> bool {
+    matches!(specifier, "." | "..")
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with(".\\")
+        || specifier.starts_with("..\\")
+}
+
 /// Resolves `specifier` from one `Module._findPath` search-path entry.
 ///
 /// The directory itself contains the target: relative requests join it, bare
@@ -467,12 +478,7 @@ pub fn resolve_from_directory(
     let pass = Live::new(fs);
     let path = if Path::new(specifier).is_absolute() || specifier.starts_with('/') {
         load_path(&normalize(Path::new(specifier)), &pass)?
-    } else if matches!(specifier, "." | "..")
-        || specifier.starts_with("./")
-        || specifier.starts_with("../")
-        || specifier.starts_with(".\\")
-        || specifier.starts_with("..\\")
-    {
+    } else if is_relative_specifier(specifier) {
         load_path(&normalize(&directory.join(specifier)), &pass)?
     } else {
         load_package_at(directory, specifier, &pass, conditions)?
@@ -509,10 +515,7 @@ fn resolve_with<P: Pass + ?Sized>(
     if Path::new(specifier).is_absolute() || specifier.starts_with('/') {
         return load_path(&normalize(Path::new(specifier)), pass);
     }
-    if matches!(specifier, "." | "..")
-        || specifier.starts_with("./")
-        || specifier.starts_with("../")
-    {
+    if is_relative_specifier(specifier) {
         if let Some(paths) = search {
             for path in paths {
                 match load_path(&normalize(&path.join(specifier)), pass) {

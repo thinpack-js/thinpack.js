@@ -155,7 +155,8 @@ fn dist(config: &Config) -> Result<()> {
         stage_files(config, &stage, &built)?;
     }
     build::run_status(&mut kit_builder, "building the release link kit")?;
-    let glibc = elf::glibc_floor(config, &stage)?;
+    let files = distribution_files(&stage)?;
+    let glibc = elf::glibc_floor(config, &stage, &files)?;
     let windows_seed_size = if target.platform == Platform::GnuPe {
         let seed = stage.join("thinpack-rt.exe");
         let size = fs::metadata(&seed)
@@ -171,7 +172,7 @@ fn dist(config: &Config) -> Result<()> {
         }
         None
     };
-    let archive = archive(config, &stage)?;
+    let archive = archive(config, &stage, &files)?;
     let release = release_metadata(config, &archive.path, glibc)?;
 
     println!(
@@ -381,7 +382,7 @@ struct Archive {
     sha256: String,
 }
 
-fn archive(config: &Config, stage: &Path) -> Result<Archive> {
+fn archive(config: &Config, stage: &Path, files: &[PathBuf]) -> Result<Archive> {
     let stem = config.stem();
     let path = config.out.join(format!("{stem}.tar.gz"));
     fs::create_dir_all(&config.out).with_context(|| config.out.display().to_string())?;
@@ -394,9 +395,9 @@ fn archive(config: &Config, stage: &Path) -> Result<Archive> {
         let file = PathBuf::from(config.file_name(name, binary));
         append_file(&mut tar, stage, &stem, &file, binary)?;
     }
-    for file in distribution_files(stage)? {
+    for file in files {
         let executable = file.starts_with(Path::new(HOST_DIR).join("bin"));
-        append_file(&mut tar, stage, &stem, &file, executable)?;
+        append_file(&mut tar, stage, &stem, file, executable)?;
     }
     let hashing = tar
         .into_inner()

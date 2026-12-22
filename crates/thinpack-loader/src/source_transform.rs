@@ -47,20 +47,10 @@ pub(crate) fn transform_source_owned(source: String) -> String {
     }
 }
 
-/// Applies only the Unicode `/v` regex rewrite. `CommonJS` execution wraps the
-/// result through [`transform_large_scopes`] separately, so callers on that
-/// path avoid scanning scopes twice.
+/// Applies only the Unicode `/v` regex rewrite for callers that run
+/// [`transform_large_scopes`] separately.
 pub(crate) fn rewrite_source(source: &str) -> Cow<'_, str> {
     rewrite_unicode_sets_regexes(source).map_or(Cow::Borrowed(source), Cow::Owned)
-}
-
-/// Like [`rewrite_source`], reusing the caller's `String` allocation when no
-/// rewrite is needed.
-pub(crate) fn rewrite_source_owned(source: String) -> String {
-    match rewrite_source(&source) {
-        Cow::Borrowed(_) => source,
-        Cow::Owned(rewritten) => rewritten,
-    }
 }
 
 /// Rewrites `source` when one of its functions approaches `QuickJS`'s lexical
@@ -266,37 +256,38 @@ fn may_exceed_scope_limit(source: &str, scope_limit: u32) -> bool {
     let bytes = source.as_bytes();
     // Every lexical scope `Scanner` creates comes from a `{` block or one of
     // four keywords (`if`, `for`, `switch`, `catch`). Counting raw braces and
-    // word-boundary matches overestimates tokens inside strings and comments,
-    // so it stays an upper bound while skipping the full lexer for ordinary
-    // large modules.
+    // word-boundary matches in a single pass overestimates tokens inside
+    // strings and comments, so it stays an upper bound while skipping the full
+    // lexer for ordinary large modules.
     let mut upper_bound = 2u32;
-    let mut braces = 0u32;
-    for _ in memchr::memchr_iter(b'{', bytes) {
-        braces = braces.saturating_add(1);
-    }
-    if braces == 0 {
-        return false;
-    }
-    upper_bound = upper_bound.saturating_add(braces);
-    if upper_bound > scope_limit {
-        return true;
-    }
-    for keyword in [&b"if"[..], b"for", b"switch", b"catch"] {
-        for position in memchr::memmem::find_iter(bytes, keyword) {
-            if position > 0 && is_word_byte(bytes[position - 1]) {
-                continue;
-            }
-            if bytes
-                .get(position + keyword.len())
-                .is_some_and(|&byte| is_word_byte(byte))
-            {
-                continue;
-            }
+    let mut saw_brace = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'{' {
+            saw_brace = true;
             upper_bound = upper_bound.saturating_add(1);
             if upper_bound > scope_limit {
                 return true;
             }
+            index += 1;
+            continue;
         }
+        if is_word_byte(byte) {
+            let start = index;
+            index += 1;
+            while index < bytes.len() && is_word_byte(bytes[index]) {
+                index += 1;
+            }
+            if matches!(&bytes[start..index], b"if" | b"for" | b"switch" | b"catch") {
+                upper_bound = upper_bound.saturating_add(1);
+                if saw_brace && upper_bound > scope_limit {
+                    return true;
+                }
+            }
+            continue;
+        }
+        index += 1;
     }
     false
 }

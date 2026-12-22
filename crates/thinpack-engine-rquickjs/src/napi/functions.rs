@@ -26,20 +26,13 @@ struct FunctionEntry {
     callback: NapiCallback,
     data: *mut c_void,
     is_constructor: bool,
-    function_value: Option<qjs::JSValue>,
 }
 
-pub(super) fn release_env_functions(ctx: *mut qjs::JSContext, function_ids: Vec<u32>) {
+pub(super) fn release_env_functions(_ctx: *mut qjs::JSContext, function_ids: Vec<u32>) {
     FUNCTION_REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
         for id in function_ids {
-            if let Some(entry) = registry.remove(&id)
-                && let Some(value) = entry.function_value
-            {
-                unsafe {
-                    qjs::JS_FreeValue(ctx, value);
-                }
-            }
+            registry.remove(&id);
         }
     });
 }
@@ -53,12 +46,11 @@ pub(super) fn make_function(
 ) -> Result<qjs::JSValue, i32> {
     let callback = callback.ok_or(NAPI_INVALID_ARG)?;
     let id = NEXT_FUNCTION_ID.fetch_add(1, Ordering::Relaxed);
-    let mut entry = FunctionEntry {
+    let entry = FunctionEntry {
         env: env.ptr(),
         callback: Some(callback),
         data,
         is_constructor,
-        function_value: None,
     };
     // Addons built by napi-rs 2 pass `strlen(name) + 1`, including the trailing
     // NUL, in `length`. A JavaScript function name ends at the first NUL.
@@ -84,7 +76,6 @@ pub(super) fn make_function(
         unsafe {
             qjs::JS_SetConstructorBit(env.ctx, value, true);
         }
-        entry.function_value = Some(unsafe { qjs::JS_DupValue(env.ctx, value) });
     }
     FUNCTION_REGISTRY.with(|registry| {
         registry.borrow_mut().insert(id, entry);

@@ -73,6 +73,7 @@ struct GlobalRecord {
 struct TableRecord {
     table: Table,
     ty: TableType,
+    func_ids: RefCell<FxHashMap<u32, u32>>,
 }
 
 /// Per-runtime WebAssembly state shared by every realm in the runtime.
@@ -258,9 +259,10 @@ fn install_module_native<'js>(
     set_native(ctx, native, "validate", {
         let state = Rc::clone(state);
         move |call_ctx: Ctx<'js>, view: TypedArray<'js, u8>| -> rquickjs::Result<bool> {
-            let bytes = typed_array_bytes(&view);
             let store = ensure_store(&call_ctx, &state)?;
-            Ok(store.validate(&bytes))
+            // SAFETY: `store.validate` reads the slice synchronously without invoking JavaScript.
+            let bytes = unsafe { view.as_bytes() }.unwrap_or(&[]);
+            Ok(store.validate(bytes))
         }
     })?;
     set_native(ctx, native, "compile", {
@@ -411,12 +413,6 @@ fn install_global_native<'js>(
     })
 }
 
-fn typed_array_bytes(view: &TypedArray<'_, u8>) -> Vec<u8> {
-    // SAFETY: the byte slice is copied immediately and no JavaScript runs while
-    // the borrow is alive.
-    unsafe { view.as_bytes() }.unwrap_or(&[]).to_vec()
-}
-
 fn ensure_store(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmState>>) -> rquickjs::Result<Rc<WasmStore>> {
     let result = state.borrow_mut().ensure_store();
     result.map_err(|message| Exception::throw_message(ctx, &message))
@@ -428,15 +424,22 @@ fn compile_impl<'js>(
     view: &TypedArray<'js, u8>,
     operation: &str,
 ) -> rquickjs::Result<u32> {
-    let bytes = typed_array_bytes(view);
     let store = ensure_store(ctx, state)?;
-    let module = match store.compile(&bytes) {
-        Ok(module) => module,
+    let result = {
+        // SAFETY: `store.compile` and `Rc::from` read the slice synchronously
+        // without invoking JavaScript.
+        let bytes = unsafe { view.as_bytes() }.unwrap_or(&[]);
+        store
+            .compile(bytes)
+            .map(|module| (module, Rc::<[u8]>::from(bytes)))
+    };
+    let (module, bytes) = match result {
+        Ok(compiled) => compiled,
         Err(error) => return Err(map_compile_error(ctx, &error, operation)),
     };
     let record = Rc::new(ModuleRecord {
         module: Rc::new(module),
-        bytes: Rc::from(bytes),
+        bytes,
     });
     let mut state = state.borrow_mut();
     let id = state.alloc_id();
@@ -814,7 +817,14 @@ fn register_exports(
                 });
             }
             PendingExport::Table { name, table, ty } => {
-                state.tables.insert(id, Rc::new(TableRecord { table, ty }));
+                state.tables.insert(
+                    id,
+                    Rc::new(TableRecord {
+                        table,
+                        ty,
+                        func_ids: RefCell::default(),
+                    }),
+                );
                 descriptors.push(ExportDescriptor {
                     name,
                     kind: "table",
@@ -1258,24 +1268,41 @@ fn table_get_impl<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let record = lookup_record(ctx, state, |s| &s.tables, table_id, "table")?;
     match record.table.get(index) {
-        Ok(WasmValue::FuncRef(None) | WasmValue::ExternRef(None)) => {
+        Ok(WasmValue::FuncRef(None)) => {
+            record.func_ids.borrow_mut().remove(&index);
             Ok(Value::new_null(ctx.clone()))
         }
+        Ok(WasmValue::ExternRef(None)) => Ok(Value::new_null(ctx.clone())),
         Ok(WasmValue::FuncRef(Some(reference))) => {
-            let function = reference
-                .as_function()
-                .map_err(|error| map_table_error(ctx, &error))?;
-            let length = function.ty().params().len();
+            let cached = record
+                .func_ids
+                .borrow()
+                .get(&index)
+                .copied()
+                .and_then(|id| {
+                    state
+                        .borrow()
+                        .funcs
+                        .get(&id)
+                        .map(|function| (id, function.ty().params().len()))
+                });
+            let (id, length) = if let Some(cached) = cached {
+                cached
+            } else {
+                let function = reference
+                    .as_function()
+                    .map_err(|error| map_table_error(ctx, &error))?;
+                let length = function.ty().params().len();
+                let mut state = state.borrow_mut();
+                let id = state.alloc_id();
+                state.funcs.insert(id, Rc::new(function));
+                record.func_ids.borrow_mut().insert(index, id);
+                (id, length)
+            };
             let descriptor = Object::new(ctx.clone())?;
             descriptor.set("kind", "function")?;
             descriptor.set("functionName", format!("wasm-table-function[{index}]"))?;
             descriptor.set("length", length)?;
-            let id = {
-                let mut state = state.borrow_mut();
-                let id = state.alloc_id();
-                state.funcs.insert(id, Rc::new(function));
-                id
-            };
             descriptor.set("id", id)?;
             Ok(descriptor.into_value())
         }
@@ -1318,7 +1345,11 @@ fn table_set_impl<'js>(
     record
         .table
         .set(index, converted)
-        .map_err(|error| map_table_error(ctx, &error))
+        .map_err(|error| map_table_error(ctx, &error))?;
+    if matches!(record.ty.element, ValType::FuncRef) {
+        record.func_ids.borrow_mut().remove(&index);
+    }
+    Ok(())
 }
 
 fn table_grow_impl<'js>(

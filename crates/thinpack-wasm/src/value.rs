@@ -266,9 +266,7 @@ impl Value {
     }
 
     pub(crate) fn into_raw(self) -> Result<RawVal, Error> {
-        let raw = self.to_raw();
-        drop(self);
-        raw
+        self.to_raw()
     }
 
     pub(crate) fn from_raw(raw: &RawVal) -> Result<Self, Error> {

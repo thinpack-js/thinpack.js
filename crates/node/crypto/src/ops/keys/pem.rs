@@ -87,6 +87,13 @@ impl PemBlock {
 }
 
 pub(super) fn pem_block(bytes: &[u8]) -> Result<PemBlock, JsErrorBox> {
+    if let Ok((label, der)) = der::pem::decode_vec(bytes) {
+        return Ok(PemBlock {
+            label: label.to_owned(),
+            headers: Vec::new(),
+            der,
+        });
+    }
     let text =
         std::str::from_utf8(bytes).map_err(|error| invalid_key(format!("invalid PEM: {error}")))?;
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
@@ -208,7 +215,7 @@ pub(super) fn encrypt_legacy(
     Ok(format!(
         "{begin}\nProc-Type: 4,ENCRYPTED\nDEK-Info: {},{}\n\n{rest}",
         cipher.name(),
-        hex_upper(&iv)
+        thinpack_node_x509::format_hex(&iv)
     )
     .into_bytes())
 }
@@ -250,17 +257,6 @@ fn legacy_key(cipher: Cipher, passphrase: &[u8], salt: &[u8]) -> Vec<u8> {
     }
     key.truncate(cipher.key_len());
     key
-}
-
-/// Uppercase hex encoding written by OpenSSL `PEM_dek_info`.
-fn hex_upper(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        output.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    output
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, JsErrorBox> {

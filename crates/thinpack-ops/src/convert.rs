@@ -129,7 +129,14 @@ fn number_to_i64(value: &OpValue) -> Result<i64, OpError> {
     if !number.is_finite() || number.fract() != 0.0 {
         return Err(type_error("integer"));
     }
-    parse_safe_integer(number).ok_or_else(|| range_error("number out of safe integer range"))
+    if !(MIN_SAFE_F64..=MAX_SAFE_F64).contains(&number) {
+        return Err(range_error("number out of safe integer range"));
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "value is within the safe integer range"
+    )]
+    Ok(number as i64)
 }
 
 macro_rules! impl_ints {
@@ -146,11 +153,20 @@ macro_rules! impl_ints {
                 Self::from_op_value(&value)
             }
         }
+    )*};
+}
+impl_ints! {
+    i8 => "i8", i16 => "i16", i32 => "i32", i64 => "i64", isize => "isize",
+    u8 => "u8", u16 => "u16", u32 => "u32", u64 => "u64", usize => "usize",
+}
+
+macro_rules! impl_into_checked_ints {
+    ($($ty:ty => $name:literal, |$value:ident| $wide:expr);* $(;)?) => {$(
         impl IntoOpValue for $ty {
             fn into_op_value(self) -> Result<OpValue, OpError> {
-                let wide = i128::try_from(self)
-                    .map_err(|_| range_error(concat!("integer out of range for ", $name)))?;
-                let number = safe_i128_to_f64(wide).ok_or_else(|| {
+                let $value = self;
+                let wide: Option<i128> = $wide;
+                let number = wide.and_then(safe_i128_to_f64).ok_or_else(|| {
                     range_error(concat!(
                         $name,
                         " value is outside the JavaScript safe integer range"
@@ -161,9 +177,11 @@ macro_rules! impl_ints {
         }
     )*};
 }
-impl_ints! {
-    i8 => "i8", i16 => "i16", i32 => "i32", i64 => "i64", isize => "isize",
-    u8 => "u8", u16 => "u16", u32 => "u32", u64 => "u64", usize => "usize",
+impl_into_checked_ints! {
+    i64 => "i64", |v| Some(i128::from(v));
+    u64 => "u64", |v| Some(i128::from(v));
+    isize => "isize", |v| i128::try_from(v).ok();
+    usize => "usize", |v| i128::try_from(v).ok();
 }
 
 macro_rules! impl_from {
@@ -235,6 +253,12 @@ macro_rules! impl_into {
 }
 impl_into! {
     bool, |v| OpValue::Bool(v);
+    i8, |v| OpValue::Number(f64::from(v));
+    i16, |v| OpValue::Number(f64::from(v));
+    i32, |v| OpValue::Number(f64::from(v));
+    u8, |v| OpValue::Number(f64::from(v));
+    u16, |v| OpValue::Number(f64::from(v));
+    u32, |v| OpValue::Number(f64::from(v));
     f32, |v| OpValue::Number(f64::from(v));
     f64, |v| OpValue::Number(v);
     String, |v| OpValue::Text(v);

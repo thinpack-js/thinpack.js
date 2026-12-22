@@ -11,11 +11,12 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use rustc_hash::FxHashMap;
+use thinpack_core::CancelFlag;
 use thinpack_core::uv::io_error_to_uv;
 use thinpack_node_net::TakenStream;
 use thinpack_ops::{JsErrorBox, OpDecl, OpState};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
 use socket::{Connection, TlsListen};
@@ -122,42 +123,6 @@ where
             Self::Client(stream) => stream.is_write_vectored(),
             Self::Server(stream) => stream.is_write_vectored(),
         }
-    }
-}
-
-/// Single-threaded cancellation flag paired with a `Notify` waiter.
-struct CancelFlag {
-    cancelled: Cell<bool>,
-    notify: Notify,
-}
-
-impl CancelFlag {
-    const fn new() -> Self {
-        Self {
-            cancelled: Cell::new(false),
-            notify: Notify::const_new(),
-        }
-    }
-
-    fn cancel(&self) {
-        self.cancelled.set(true);
-        self.notify.notify_waiters();
-    }
-
-    const fn is_cancelled(&self) -> bool {
-        self.cancelled.get()
-    }
-
-    const fn take_cancelled(&self) -> bool {
-        self.cancelled.replace(false)
-    }
-
-    fn clear(&self) {
-        self.cancelled.set(false);
-    }
-
-    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
     }
 }
 

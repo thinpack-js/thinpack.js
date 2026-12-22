@@ -50,6 +50,8 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_esm_async_load(),
     #[cfg(feature = "esm-hooks")]
     op_esm_register(),
+    #[cfg(feature = "esm-hooks")]
+    op_esm_take_hook_data(),
 ];
 
 #[op2]
@@ -206,21 +208,10 @@ fn resolve_required_file(
 #[cfg(any(windows, test))]
 fn windows_drive_rooted_app_path(specifier: &str) -> Option<String> {
     let bytes = specifier.as_bytes();
-    if bytes.len() < 4
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || !matches!(bytes[2], b'\\' | b'/')
-    {
+    if bytes.first().is_none_or(|b| !b.is_ascii_alphabetic()) || bytes.get(1) != Some(&b':') {
         return None;
     }
-    let rest = specifier[2..].replace('\\', "/");
-    let prefix = rest.get(..4)?;
-    if prefix.eq_ignore_ascii_case("/app")
-        && (rest.len() == 4 || rest.as_bytes().get(4) == Some(&b'/'))
-    {
-        return Some(format!("/app{}", &rest[4..]));
-    }
-    None
+    thinpack_vfs::normalize_windows_payload_path(specifier, true)
 }
 
 #[cfg(windows)]
@@ -306,7 +297,7 @@ fn op_module_lookup_paths(
         return "n".to_owned();
     }
     let fs = op_state.borrow::<ModuleFs>();
-    if is_relative_specifier(specifier) {
+    if thinpack_resolve::is_relative_specifier(specifier) {
         let directory = parent_directory(parent);
         let path = fs.js_path(&directory);
         return format!("p\0{path}");
@@ -332,14 +323,6 @@ fn op_module_lookup_paths(
     } else {
         reply
     }
-}
-
-fn is_relative_specifier(specifier: &str) -> bool {
-    let bytes = specifier.as_bytes();
-    bytes.first() == Some(&b'.')
-        && (bytes.len() == 1
-            || matches!(bytes[1], b'.' | b'/')
-            || (cfg!(windows) && bytes[1] == b'\\'))
 }
 
 fn parent_directory(parent: &str) -> PathBuf {
@@ -626,6 +609,18 @@ fn op_esm_register(
 }
 
 #[cfg(feature = "esm-hooks")]
+pub(crate) struct PendingHookData(pub(crate) Vec<u8>);
+
+#[cfg(feature = "esm-hooks")]
+#[op2]
+#[buffer]
+fn op_esm_take_hook_data(state: &mut OpState) -> Vec<u8> {
+    state
+        .take::<PendingHookData>()
+        .map_or_else(Vec::new, |data| data.0)
+}
+
+#[cfg(feature = "esm-hooks")]
 fn loader(state: &Rc<RefCell<OpState>>) -> Result<Rc<EsmLoader>, HookError> {
     state
         .borrow()
@@ -708,7 +703,7 @@ fn op_require_source(
             .and_then(|loader| loader.take_cjs_source(url))
     {
         crate::strip_hashbang_in_place(&mut source);
-        return Ok(crate::source_transform::rewrite_source_owned(source));
+        return Ok(crate::source_transform::transform_source_owned(source));
     }
 
     let path = Url::parse(url)
@@ -739,7 +734,7 @@ fn op_require_source(
     Ok(if json {
         source
     } else {
-        crate::source_transform::rewrite_source_owned(source)
+        crate::source_transform::transform_source_owned(source)
     })
 }
 

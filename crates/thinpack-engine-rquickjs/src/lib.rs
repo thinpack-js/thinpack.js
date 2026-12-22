@@ -193,7 +193,6 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fmt;
 use std::rc::Rc;
@@ -201,6 +200,7 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use rquickjs::{Ctx, Function, Object, Persistent, Runtime, Value, qjs};
+use rustc_hash::{FxHashMap, FxHashSet};
 use thinpack_engine::{
     EngineBackend, ExceptionInfo, ExtensionFileSource, HostCallbacks, InstalledOp, ModuleLoader,
     ModuleStatus, OpDispatcher, OpError, OpValue, PromiseId,
@@ -236,7 +236,7 @@ pub fn install_wasm_library_path(path: std::path::PathBuf) {
 
 use crate::convert::{engine_helpers, js_value_to_op_value, map_conversion_error};
 use crate::error::{
-    PendingRejection, RejectionState, exception_details, flush_pending_rejections,
+    PendingRejections, RejectionState, exception_details, flush_pending_rejections,
     flush_pending_rejections_when_idle, map_engine_error, promise_key,
 };
 use crate::modules::{
@@ -272,6 +272,7 @@ pub(crate) struct BridgeHelpers {
     big_int_from_string: Option<Persistent<Function<'static>>>,
     notify_unhandled_rejection: Option<Persistent<Function<'static>>>,
     notify_handled_rejection: Option<Persistent<Function<'static>>>,
+    pub(crate) pending_js_promises: RefCell<FxHashSet<PromiseId>>,
 }
 
 impl BridgeHelpers {
@@ -289,6 +290,7 @@ impl BridgeHelpers {
             big_int_from_string: Some(save_fn("bigIntFromString")?),
             notify_unhandled_rejection: Some(save_fn("notifyUnhandledRejection")?),
             notify_handled_rejection: Some(save_fn("notifyHandledRejection")?),
+            pending_js_promises: RefCell::default(),
         })
     }
 
@@ -300,6 +302,7 @@ impl BridgeHelpers {
         self.big_int_from_string = None;
         self.notify_unhandled_rejection = None;
         self.notify_handled_rejection = None;
+        self.pending_js_promises.borrow_mut().clear();
     }
 
     pub(crate) fn resolve_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
@@ -411,7 +414,7 @@ pub struct RQuickJsRuntime {
     pub(crate) runtime: Runtime,
     pub(crate) context: rquickjs::Context,
     pub(crate) unhandled_rejections: Rc<RefCell<RejectionState>>,
-    pub(crate) pending_rejections: Rc<RefCell<VecDeque<PendingRejection>>>,
+    pub(crate) pending_rejections: Rc<RefCell<PendingRejections>>,
     registered: RegisteredModules,
     /// Owns the `RegisteredModules` value pointed to by the runtime's dynamic
     /// import hook opaque pointer.
@@ -478,8 +481,7 @@ impl EngineBackend for RQuickJsBackend {
     fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error> {
         let runtime = Runtime::new().map_err(RQuickJsError::Engine)?;
         let unhandled_rejections = Rc::new(RefCell::new(RejectionState::default()));
-        let pending_rejections: Rc<RefCell<VecDeque<PendingRejection>>> =
-            Rc::new(RefCell::new(VecDeque::new()));
+        let pending_rejections = Rc::new(RefCell::new(PendingRejections::default()));
         let bridge = Rc::new(RefCell::new(BridgeHelpers::default()));
         install_rejection_tracker(
             &runtime,
@@ -501,7 +503,7 @@ impl EngineBackend for RQuickJsBackend {
             modules: Rc::clone(&modules),
             loader: Rc::clone(&module_loader),
             in_host_call: Rc::new(Cell::new(false)),
-            compile_callbacks: Rc::new(RefCell::new(rustc_hash::FxHashMap::default())),
+            compile_callbacks: Rc::new(RefCell::new(FxHashMap::default())),
         };
         runtime.set_loader(registered.clone(), registered.clone());
         let promise_hooks_active = Rc::new(Cell::new(false));
@@ -581,7 +583,7 @@ impl EngineBackend for RQuickJsBackend {
         bindings: &[InstalledOp],
     ) -> Result<(), Self::Error> {
         runtime.context.with(|ctx| {
-            let prepared = prepare_op_functions(&ctx, bindings)
+            let prepared = prepare_op_functions(&ctx, bindings, &runtime.bridge)
                 .map_err(|error| map_engine_error(&ctx, error))?;
             #[cfg(test)]
             if let Some(index) = self.fail_install_after
@@ -803,7 +805,7 @@ impl EngineBackend for RQuickJsBackend {
 fn install_rejection_tracker(
     runtime: &Runtime,
     tracked: Rc<RefCell<RejectionState>>,
-    pending: Rc<RefCell<VecDeque<PendingRejection>>>,
+    pending: Rc<RefCell<PendingRejections>>,
     bridge: Rc<RefCell<BridgeHelpers>>,
 ) {
     runtime.set_host_promise_rejection_tracker(Some(Box::new(
@@ -812,17 +814,11 @@ fn install_rejection_tracker(
             if is_handled {
                 let was_unhandled = tracked.borrow_mut().mark_handled(key);
                 if was_unhandled {
-                    let removed = {
-                        let mut entries = pending.borrow_mut();
-                        entries
-                            .iter()
-                            .position(|entry| entry.key == key)
-                            .and_then(|index| entries.remove(index))
-                    };
+                    let removed = pending.borrow_mut().remove(key);
                     // A rejection handled before the end of the current turn was
                     // never reported as unhandled, so it does not emit a
                     // `rejectionHandled` event.
-                    if removed.is_none() {
+                    if !removed {
                         notify_handled_rejection(&ctx, &bridge, promise);
                     }
                 }
@@ -830,12 +826,12 @@ fn install_rejection_tracker(
                 let exception = exception_details(&reason);
                 tracked.borrow_mut().record_unhandled(key, exception);
                 let mut entries = pending.borrow_mut();
-                if !entries.iter().any(|entry| entry.key == key) {
-                    entries.push_back(PendingRejection {
+                if !entries.contains_key(key) {
+                    entries.insert(
                         key,
-                        promise: Persistent::save(&ctx, promise),
-                        reason: Persistent::save(&ctx, reason),
-                    });
+                        Persistent::save(&ctx, promise),
+                        Persistent::save(&ctx, reason),
+                    );
                 }
             }
         },

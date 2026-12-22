@@ -474,9 +474,7 @@
   class ERR_INTERNAL_ASSERTION extends Error {
     constructor(message) {
       const suffix = "This is caused by either a bug in Node.js " +
-        "or incorrect usage of Node.js internals.\n" +
-        "Please open an issue with this stack trace at " +
-        "https://github.com/nodejs/node/issues\n";
+        "or incorrect usage of Node.js internals.\n";
       super(message === undefined ? suffix : message + "\n" + suffix);
       this.code = "ERR_INTERNAL_ASSERTION";
     }
@@ -697,6 +695,20 @@
         this.code = "ERR_INVALID_STATE";
       }
     };
+  const fsCpError = (code, errno) =>
+    Object.defineProperty(
+      class extends Error {
+        constructor(options) {
+          super(typeof options === "object" && options !== null ? options.message : options);
+          this.code = code;
+          this.errno = errno;
+          this.syscall = "cp";
+        }
+      },
+      "name",
+      { value: code },
+    );
+
   const ERR_INVALID_STATE = invalidState(Error);
   ERR_INVALID_STATE.Error = ERR_INVALID_STATE;
   ERR_INVALID_STATE.TypeError = invalidState(TypeError);
@@ -854,70 +866,14 @@
           this.code = "ERR_WORKER_UNSUPPORTED_OPERATION";
         }
       },
-      ERR_FS_CP_EINVAL: class extends Error {
-        constructor(options) {
-          super(typeof options === "object" && options !== null ? options.message : options);
-          this.code = "ERR_FS_CP_EINVAL";
-          this.errno = -22;
-          this.syscall = "cp";
-        }
-      },
-      ERR_FS_CP_DIR_TO_NON_DIR: class extends Error {
-        constructor(options) {
-          super(typeof options === "object" && options !== null ? options.message : options);
-          this.code = "ERR_FS_CP_DIR_TO_NON_DIR";
-          this.errno = -20;
-          this.syscall = "cp";
-        }
-      },
-      ERR_FS_CP_NON_DIR_TO_DIR: class extends Error {
-        constructor(options) {
-          super(typeof options === "object" && options !== null ? options.message : options);
-          this.code = "ERR_FS_CP_NON_DIR_TO_DIR";
-          this.errno = -20;
-          this.syscall = "cp";
-        }
-      },
-      ERR_FS_CP_SOCKET: class extends Error {
-        constructor(options) {
-          super(typeof options === "object" && options !== null ? options.message : options);
-          this.code = "ERR_FS_CP_SOCKET";
-          this.errno = -22;
-          this.syscall = "cp";
-        }
-      },
-      ERR_FS_CP_FIFO_PIPE: class extends Error {
-        constructor(options) {
-          super(typeof options === "object" && options !== null ? options.message : options);
-          this.code = "ERR_FS_CP_FIFO_PIPE";
-          this.errno = -22;
-          this.syscall = "cp";
-        }
-      },
-      ERR_FS_CP_UNKNOWN: class extends Error {
-        constructor(options) {
-          super(typeof options === "object" && options !== null ? options.message : options);
-          this.code = "ERR_FS_CP_UNKNOWN";
-          this.errno = -22;
-          this.syscall = "cp";
-        }
-      },
-      ERR_FS_CP_EEXIST: class extends Error {
-        constructor(options) {
-          super(typeof options === "object" && options !== null ? options.message : options);
-          this.code = "ERR_FS_CP_EEXIST";
-          this.errno = -17;
-          this.syscall = "cp";
-        }
-      },
-      ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY: class extends Error {
-        constructor(options) {
-          super(typeof options === "object" && options !== null ? options.message : options);
-          this.code = "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY";
-          this.errno = -22;
-          this.syscall = "cp";
-        }
-      },
+      ERR_FS_CP_EINVAL: fsCpError("ERR_FS_CP_EINVAL", -22),
+      ERR_FS_CP_DIR_TO_NON_DIR: fsCpError("ERR_FS_CP_DIR_TO_NON_DIR", -20),
+      ERR_FS_CP_NON_DIR_TO_DIR: fsCpError("ERR_FS_CP_NON_DIR_TO_DIR", -20),
+      ERR_FS_CP_SOCKET: fsCpError("ERR_FS_CP_SOCKET", -22),
+      ERR_FS_CP_FIFO_PIPE: fsCpError("ERR_FS_CP_FIFO_PIPE", -22),
+      ERR_FS_CP_UNKNOWN: fsCpError("ERR_FS_CP_UNKNOWN", -22),
+      ERR_FS_CP_EEXIST: fsCpError("ERR_FS_CP_EEXIST", -17),
+      ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY: fsCpError("ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", -22),
       ERR_THROTTLED: class extends Error {
         constructor() {
           super("Throttled");

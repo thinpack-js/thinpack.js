@@ -80,12 +80,12 @@ struct WorkerExit {
 #[op2(async(lazy), fast)]
 #[serde]
 async fn op_worker_exit(id: u32) -> WorkerExit {
-    let code = u32::from(!worker::wait_exit(id).await);
-    // Reading the outcome releases the completed worker record in thinpack-core.
-    WorkerExit {
-        code,
-        error: worker::worker_error(id),
-    }
+    let (code, error) = match worker::wait_outcome(id).await {
+        Some(Ok(())) => (0, None),
+        Some(Err(error)) => (1, Some(error)),
+        None => (1, None),
+    };
+    WorkerExit { code, error }
 }
 
 #[op2]

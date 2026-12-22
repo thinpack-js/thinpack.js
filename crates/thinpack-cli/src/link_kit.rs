@@ -338,6 +338,7 @@ impl Selection {
         metadata.write(&output)?;
         let metadata_path = output.with_file_name("meta.json");
         let runtime_metadata = runtime.with_file_name("meta.json");
+        #[cfg(windows)]
         for path in [&runtime_metadata, &runtime] {
             if fs::symlink_metadata(path).is_ok() {
                 fs::remove_file(path)?;

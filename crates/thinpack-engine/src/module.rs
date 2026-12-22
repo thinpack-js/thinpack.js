@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use rustc_hash::FxHashMap;
 
 use crate::error::ExceptionInfo;
@@ -25,7 +27,7 @@ pub(crate) enum Registration {
 
 #[derive(Debug)]
 struct RegisteredModule {
-    specifier: String,
+    specifier: Rc<str>,
     source: Option<String>,
     evaluation_started: bool,
 }
@@ -34,7 +36,7 @@ struct RegisteredModule {
 #[derive(Debug, Default)]
 pub(crate) struct ModuleRegistry {
     modules: Vec<RegisteredModule>,
-    ids: FxHashMap<String, ModuleId>,
+    ids: FxHashMap<Rc<str>, ModuleId>,
 }
 
 impl ModuleRegistry {
@@ -57,22 +59,23 @@ impl ModuleRegistry {
         ModuleId(raw_id)
     }
 
-    pub(crate) fn insert(&mut self, id: ModuleId, specifier: String, source: String) {
+    pub(crate) fn insert(&mut self, id: ModuleId, specifier: &str, source: String) {
         self.insert_entry(id, specifier, Some(source), false);
     }
 
-    pub(crate) fn insert_host(&mut self, id: ModuleId, specifier: String) {
+    pub(crate) fn insert_host(&mut self, id: ModuleId, specifier: &str) {
         self.insert_entry(id, specifier, None, true);
     }
 
     fn insert_entry(
         &mut self,
         id: ModuleId,
-        specifier: String,
+        specifier: &str,
         source: Option<String>,
         evaluation_started: bool,
     ) {
-        self.ids.insert(specifier.clone(), id);
+        let specifier: Rc<str> = Rc::from(specifier);
+        self.ids.insert(Rc::clone(&specifier), id);
         self.modules.push(RegisteredModule {
             specifier,
             source,
@@ -91,7 +94,7 @@ impl ModuleRegistry {
     }
 
     pub(crate) fn specifier(&self, id: ModuleId) -> Option<&str> {
-        self.module(id).map(|module| module.specifier.as_str())
+        self.module(id).map(|module| &*module.specifier)
     }
 
     fn module(&self, id: ModuleId) -> Option<&RegisteredModule> {

@@ -10,11 +10,13 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 #[cfg(windows)]
 use rustc_hash::FxHashSet;
+use thinpack_core::CancelFlag;
 use thinpack_core::uv::{UV_EBADF, io_error_to_uv};
 use thinpack_ops::{JsErrorBox, OpDecl};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 
 pub use connection::{TakeStreamError, TakenStream, take_transport};
+pub use transport::{ListenerKind, stream_info};
 
 use connection::Connection;
 use listener::Listener;
@@ -39,42 +41,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     connection::op_net_set_no_delay(),
     connection::op_net_set_keep_alive(),
 ];
-
-/// Single-threaded cancellation flag paired with a `Notify` waiter.
-struct CancelFlag {
-    cancelled: Cell<bool>,
-    notify: Notify,
-}
-
-impl CancelFlag {
-    const fn new() -> Self {
-        Self {
-            cancelled: Cell::new(false),
-            notify: Notify::const_new(),
-        }
-    }
-
-    fn cancel(&self) {
-        self.cancelled.set(true);
-        self.notify.notify_waiters();
-    }
-
-    const fn is_cancelled(&self) -> bool {
-        self.cancelled.get()
-    }
-
-    const fn take_cancelled(&self) -> bool {
-        self.cancelled.replace(false)
-    }
-
-    fn clear(&self) {
-        self.cancelled.set(false);
-    }
-
-    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
-    }
-}
 
 pub(crate) struct NetState {
     next_connection_id: Cell<u32>,

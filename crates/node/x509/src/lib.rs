@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use base64ct::{Base64, Encoding as _};
 use der::asn1::{Any, ObjectIdentifier, Uint};
 use der::{Decode as _, Encode as _, Sequence, Tag, Tagged as _};
+use ring::digest::{Algorithm, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA512, digest};
 use thinpack_ops::JsBuffer;
 use thinpack_ops::serde::{Deserialize, Serialize, Serializer};
 use x509_cert::Certificate;
@@ -23,17 +24,41 @@ use x509_cert::time::Time;
 
 /// Certificate parsing or matching failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error(String);
+pub struct Error {
+    message: String,
+    is_pem: bool,
+}
 
 impl Error {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            is_pem: false,
+        }
+    }
+
+    fn pem(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            is_pem: true,
+        }
+    }
+
+    const fn into_pem(mut self) -> Self {
+        self.is_pem = true;
+        self
+    }
+
+    /// Returns whether the failure occurred after locating a PEM certificate boundary.
+    #[must_use]
+    pub const fn is_pem(&self) -> bool {
+        self.is_pem
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
@@ -41,7 +66,7 @@ impl std::error::Error for Error {}
 
 impl From<der::Error> for Error {
     fn from(error: der::Error) -> Self {
-        Self(error.to_string())
+        Self::new(error.to_string())
     }
 }
 
@@ -173,12 +198,10 @@ pub fn encode_pem(der: &[u8]) -> String {
     output
 }
 
-fn fingerprint<D: sha2::Digest + Default>(der: &[u8]) -> String {
-    let mut digest = D::default();
-    sha2::Digest::update(&mut digest, der);
-    let bytes = digest.finalize();
-    let mut output = String::with_capacity(bytes.len() * 3);
-    for (index, byte) in bytes.iter().enumerate() {
+fn fingerprint(algorithm: &'static Algorithm, der: &[u8]) -> String {
+    let bytes = digest(algorithm, der);
+    let mut output = String::with_capacity(bytes.as_ref().len() * 3);
+    for (index, byte) in bytes.as_ref().iter().enumerate() {
         if index != 0 {
             output.push(':');
         }
@@ -187,7 +210,9 @@ fn fingerprint<D: sha2::Digest + Default>(der: &[u8]) -> String {
     output
 }
 
-fn format_hex(bytes: &[u8]) -> String {
+/// Formats bytes as uppercase hexadecimal without separators.
+#[must_use]
+pub fn format_hex(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(output, "{byte:02X}");
@@ -232,31 +257,31 @@ fn attribute_value_to_string(value: &Any) -> Option<String> {
     }
 }
 
-fn attribute_short_name(oid: &str) -> String {
+fn attribute_short_name(oid: &str) -> &str {
     match oid {
-        "2.5.4.6" => "C".to_owned(),
-        "2.5.4.8" => "ST".to_owned(),
-        "2.5.4.7" => "L".to_owned(),
-        "2.5.4.10" => "O".to_owned(),
-        "2.5.4.11" => "OU".to_owned(),
-        "2.5.4.3" => "CN".to_owned(),
-        "1.2.840.113549.1.9.1" => "emailAddress".to_owned(),
-        "2.5.4.5" => "serialNumber".to_owned(),
-        "2.5.4.9" => "street".to_owned(),
-        "2.5.4.12" => "title".to_owned(),
-        "2.5.4.4" => "SN".to_owned(),
-        "2.5.4.42" => "GN".to_owned(),
-        "2.5.4.43" => "initials".to_owned(),
-        "2.5.4.65" => "pseudonym".to_owned(),
-        "2.5.4.46" => "dnQualifier".to_owned(),
-        "2.5.4.13" => "description".to_owned(),
-        "2.5.4.15" => "businessCategory".to_owned(),
-        "2.5.4.17" => "postalCode".to_owned(),
-        "2.5.4.41" => "name".to_owned(),
-        "2.5.4.97" => "organizationIdentifier".to_owned(),
-        "0.9.2342.19200300.100.1.25" => "DC".to_owned(),
-        "0.9.2342.19200300.100.1.1" => "UID".to_owned(),
-        other => other.to_owned(),
+        "2.5.4.6" => "C",
+        "2.5.4.8" => "ST",
+        "2.5.4.7" => "L",
+        "2.5.4.10" => "O",
+        "2.5.4.11" => "OU",
+        "2.5.4.3" => "CN",
+        "1.2.840.113549.1.9.1" => "emailAddress",
+        "2.5.4.5" => "serialNumber",
+        "2.5.4.9" => "street",
+        "2.5.4.12" => "title",
+        "2.5.4.4" => "SN",
+        "2.5.4.42" => "GN",
+        "2.5.4.43" => "initials",
+        "2.5.4.65" => "pseudonym",
+        "2.5.4.46" => "dnQualifier",
+        "2.5.4.13" => "description",
+        "2.5.4.15" => "businessCategory",
+        "2.5.4.17" => "postalCode",
+        "2.5.4.41" => "name",
+        "2.5.4.97" => "organizationIdentifier",
+        "0.9.2342.19200300.100.1.25" => "DC",
+        "0.9.2342.19200300.100.1.1" => "UID",
+        other => other,
     }
 }
 
@@ -264,18 +289,16 @@ fn attribute_short_name(oid: &str) -> String {
 // `ASN1_STRFLGS_ESC_2253 | ASN1_STRFLGS_ESC_CTRL | UTF8_CONVERT |
 // XN_FLAG_SEP_MULTILINE | XN_FLAG_FN_SN`).
 fn escape_dn_value(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    let last = chars.len().saturating_sub(1);
+    let last = value.len().saturating_sub(1);
     let mut output = String::with_capacity(value.len());
-    for (index, &ch) in chars.iter().enumerate() {
+    for (index, ch) in value.char_indices() {
         match ch {
             ',' | '+' | '"' | '\\' | '<' | '>' | ';' => {
                 output.push('\\');
                 output.push(ch);
             }
             ' ' if index == 0 || index == last => {
-                output.push('\\');
-                output.push(' ');
+                output.push_str("\\ ");
             }
             '#' if index == 0 => {
                 output.push_str("\\#");
@@ -628,33 +651,27 @@ fn extract_key_info(spki: &x509_cert::spki::SubjectPublicKeyInfoOwned, spki_der:
     }
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
 fn decode_pem_certificate(input: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
-    const END: &[u8] = b"-----END CERTIFICATE-----";
-    let Some(start) = find_subslice(input, BEGIN) else {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let Ok(text) = std::str::from_utf8(input) else {
         return Ok(None);
     };
-    let rest = &input[start + BEGIN.len()..];
-    let Some(end) = find_subslice(rest, END) else {
-        return Err(Error::new("invalid PEM: missing end certificate boundary"));
+    let Some(start) = text.find(BEGIN) else {
+        return Ok(None);
     };
-    // OpenSSL accepts any Base64 line width, while `der::pem` requires 64
-    // columns. Strip layout whitespace and decode the body directly.
-    let body: Vec<u8> = rest[..end]
-        .iter()
-        .copied()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
-    let body = std::str::from_utf8(&body)
-        .map_err(|_| Error::new("invalid PEM: PEM Base64 error: invalid Base64 encoding"))?;
-    let der = Base64::decode_vec(body)
-        .map_err(|error| Error::new(format!("invalid PEM: PEM Base64 error: {error}")))?;
+    let rest = &text[start + BEGIN.len()..];
+    let Some(end) = rest.find(END) else {
+        return Err(Error::pem("invalid PEM: missing end certificate boundary"));
+    };
+    let block = &text[start..start + BEGIN.len() + end + END.len()];
+    // OpenSSL accepts arbitrary Base64 line widths; `decode_vec` is locked to 64 columns.
+    let mut decoder = der::pem::Decoder::new_detect_wrap(block.as_bytes())
+        .map_err(|error| Error::pem(format!("invalid PEM: {error}")))?;
+    let mut der = Vec::with_capacity(decoder.remaining_len());
+    decoder
+        .decode_to_end(&mut der)
+        .map_err(|error| Error::pem(format!("invalid PEM: PEM Base64 error: {error}")))?;
     Ok(Some(der))
 }
 
@@ -711,9 +728,9 @@ pub fn parse_certificate(der: &[u8]) -> Result<CertificateInfo, Error> {
         valid_from: format_time(&validity.not_before),
         valid_to: format_time(&validity.not_after),
         serial_number: format_hex(serial),
-        fingerprint: fingerprint::<sha1::Sha1>(der),
-        fingerprint256: fingerprint::<sha2::Sha256>(der),
-        fingerprint512: fingerprint::<sha2::Sha512>(der),
+        fingerprint: fingerprint(&SHA1_FOR_LEGACY_USE_ONLY, der),
+        fingerprint256: fingerprint(&SHA256, der),
+        fingerprint512: fingerprint(&SHA512, der),
         subjectaltname: alt_name_text.clone(),
         info_access: info_access.legacy,
         ext_key_usage,
@@ -742,8 +759,10 @@ pub fn parse_certificate(der: &[u8]) -> Result<CertificateInfo, Error> {
 ///
 /// Returns an error when the PEM block or DER certificate is invalid.
 pub fn parse_certificate_input(input: &[u8]) -> Result<CertificateInfo, Error> {
-    decode_pem_certificate(input)?
-        .map_or_else(|| parse_certificate(input), |der| parse_certificate(&der))
+    decode_pem_certificate(input)?.map_or_else(
+        || parse_certificate(input),
+        |der| parse_certificate(&der).map_err(Error::into_pem),
+    )
 }
 
 /// Returns the DER-encoded `SubjectPublicKeyInfo` of a certificate's key.

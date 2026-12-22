@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rustls::ServerConfig;
 use rustls::pki_types::ServerName;
-use thinpack_node_net::TakenStream;
+use thinpack_node_net::{ListenerKind, TakenStream};
 use thinpack_ops::{JsErrorBox, OpState, op2};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -31,41 +31,6 @@ pub(super) struct Connection {
     reused: bool,
     negotiated: String,
     peer_certs: Vec<Vec<u8>>,
-}
-
-enum ListenerKind {
-    Tcp(TcpListener),
-    #[cfg(unix)]
-    Unix(tokio::net::UnixListener),
-}
-
-impl ListenerKind {
-    async fn accept(&self) -> io::Result<TakenStream> {
-        match self {
-            Self::Tcp(listener) => {
-                let (stream, _) = listener.accept().await?;
-                let _ = stream.set_nodelay(true);
-                Ok(TakenStream::Tcp(stream))
-            }
-            #[cfg(unix)]
-            Self::Unix(listener) => {
-                let (stream, _) = listener.accept().await?;
-                Ok(TakenStream::Unix(stream))
-            }
-        }
-    }
-
-    fn local_address(&self) -> io::Result<String> {
-        match self {
-            Self::Tcp(listener) => listener.local_addr().map(|address| address.to_string()),
-            #[cfg(unix)]
-            Self::Unix(listener) => listener.local_addr().map(|address| {
-                address
-                    .as_pathname()
-                    .map_or_else(String::new, |path| path.display().to_string())
-            }),
-        }
-    }
 }
 
 pub(super) struct TlsListen {
@@ -322,20 +287,8 @@ pub(super) async fn op_tls_connect_over(
     attempt: u32,
 ) -> Result<u32, JsErrorBox> {
     let tls_state = Rc::clone(state.borrow().borrow::<Rc<TlsState>>());
-    let stream =
-        thinpack_node_net::take_transport(&state.borrow(), tcp_id).map_err(
-            |error| match error {
-                thinpack_node_net::TakeStreamError::NotFound => {
-                    tls_error("EBADF", "unknown connection")
-                }
-                thinpack_node_net::TakeStreamError::Busy => {
-                    tls_error("EBUSY", "connection is busy")
-                }
-                thinpack_node_net::TakeStreamError::NotTcp => {
-                    tls_error("ERR_NOT_IMPLEMENTED", "TLS over a named pipe or descriptor")
-                }
-            },
-        )?;
+    let stream = thinpack_node_net::take_transport(&state.borrow(), tcp_id)
+        .map_err(|error| error.into_js_error("TLS"))?;
     let state = tls_state;
     let (sender, cancelled) = oneshot::channel();
     state.connect_cancels.borrow_mut().insert(attempt, sender);
@@ -419,24 +372,12 @@ pub(super) async fn op_tls_read(
     if buffer.is_empty() {
         buffer.resize(65536, 0);
     }
-    if connection.read_cancel.take_cancelled() {
-        return Err(tls_error("ECANCELED", "read aborted"));
-    }
-    let notified = connection.read_cancel.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if connection.read_cancel.take_cancelled() {
-        return Err(tls_error("ECANCELED", "read aborted"));
-    }
-    let result = tokio::select! {
-        biased;
-        () = &mut notified => {
-            connection.read_cancel.clear();
-            None
-        }
-        result = reader.read(buffer) => Some(result),
-    };
-    let count = match result.ok_or_else(|| tls_error("ECANCELED", "read aborted"))? {
+    let result = connection
+        .read_cancel
+        .race_once(reader.read(buffer))
+        .await
+        .ok_or_else(|| tls_error("ECANCELED", "read aborted"))?;
+    let count = match result {
         Ok(count) => count,
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => 0,
         Err(error) => return Err(io_error(error)),
@@ -456,20 +397,12 @@ pub(super) async fn op_tls_write(
         return Err(tls_error("EBADF", "connection closed"));
     }
     let mut write = connection.write.lock().await;
-    if connection.close_cancel.is_cancelled() {
-        return Err(tls_error("EBADF", "connection closed"));
-    }
-    let notified = connection.close_cancel.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if connection.close_cancel.is_cancelled() {
-        return Err(tls_error("EBADF", "connection closed"));
-    }
-    tokio::select! {
-        biased;
-        () = &mut notified => return Err(tls_error("EBADF", "connection closed")),
-        result = write.write_all(&data) => result.map_err(io_error)?,
-    }
+    connection
+        .close_cancel
+        .race(write.write_all(&data))
+        .await
+        .ok_or_else(|| tls_error("EBADF", "connection closed"))?
+        .map_err(io_error)?;
     Ok(u32::try_from(data.len()).unwrap_or(u32::MAX))
 }
 
@@ -484,20 +417,12 @@ pub(super) async fn op_tls_shutdown(
         return Err(tls_error("EBADF", "connection closed"));
     }
     let mut write = connection.write.lock().await;
-    if connection.close_cancel.is_cancelled() {
-        return Err(tls_error("EBADF", "connection closed"));
-    }
-    let notified = connection.close_cancel.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if connection.close_cancel.is_cancelled() {
-        return Err(tls_error("EBADF", "connection closed"));
-    }
-    tokio::select! {
-        biased;
-        () = &mut notified => Err(tls_error("EBADF", "connection closed")),
-        result = write.shutdown() => result.map_err(io_error),
-    }
+    connection
+        .close_cancel
+        .race(write.shutdown())
+        .await
+        .ok_or_else(|| tls_error("EBADF", "connection closed"))?
+        .map_err(io_error)
 }
 
 #[op2(fast)]
@@ -661,22 +586,12 @@ pub(super) async fn op_tls_accept(
 ) -> Result<u32, JsErrorBox> {
     let state = Rc::clone(state.borrow().borrow::<Rc<TlsState>>());
     let listener = state.listener(listener_id)?;
-    if listener.cancel.is_cancelled() {
-        return Err(tls_error("ECANCELED", "listener closed"));
-    }
-    let notified = listener.cancel.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if listener.cancel.is_cancelled() {
-        return Err(tls_error("ECANCELED", "listener closed"));
-    }
-
-    let accepted = tokio::select! {
-        biased;
-        () = &mut notified => return Err(tls_error("ECANCELED", "listener closed")),
-        result = listener.listener.accept() => result,
-    };
-    let stream = accepted.map_err(io_error)?;
+    let stream = listener
+        .cancel
+        .race(listener.listener.accept())
+        .await
+        .ok_or_else(|| tls_error("ECANCELED", "listener closed"))?
+        .map_err(io_error)?;
 
     let config = Arc::clone(&listener.config.borrow());
     let acceptor = TlsAcceptor::from(config);

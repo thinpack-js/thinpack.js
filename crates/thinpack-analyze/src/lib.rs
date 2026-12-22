@@ -247,24 +247,24 @@ fn runtime_package_dir_allowed(name: &str) -> bool {
     if name.starts_with('.') {
         return false;
     }
-    let name = name.to_ascii_lowercase();
-    !matches!(
-        name.as_str(),
-        "test"
-            | "tests"
-            | "__tests__"
-            | "spec"
-            | "specs"
-            | "fixture"
-            | "fixtures"
-            | "docs"
-            | "doc"
-            | "example"
-            | "examples"
-            | "benchmark"
-            | "benchmarks"
-            | "coverage"
-    )
+    ![
+        "test",
+        "tests",
+        "__tests__",
+        "spec",
+        "specs",
+        "fixture",
+        "fixtures",
+        "docs",
+        "doc",
+        "example",
+        "examples",
+        "benchmark",
+        "benchmarks",
+        "coverage",
+    ]
+    .iter()
+    .any(|blocked| name.eq_ignore_ascii_case(blocked))
 }
 
 fn runtime_package_file_allowed(path: &Path) -> bool {
@@ -274,27 +274,34 @@ fn runtime_package_file_allowed(path: &Path) -> bool {
     if name.starts_with('.') || thinpack_resolve::is_typescript(path) {
         return false;
     }
-    let name = name.to_ascii_lowercase();
-    let extension = Path::new(name.as_str())
-        .extension()
-        .and_then(|extension| extension.to_str());
-    if matches!(extension, Some("map" | "md" | "markdown" | "mdx")) {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if extension.is_some_and(|extension| {
+        ["map", "md", "markdown", "mdx"]
+            .iter()
+            .any(|blocked| extension.eq_ignore_ascii_case(blocked))
+    }) {
         return false;
     }
-    let stem = name
-        .rsplit_once('.')
-        .map_or(name.as_str(), |(stem, _)| stem);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let suffix = stem.rsplit('.').next().unwrap_or(stem);
-    if matches!(suffix, "test" | "spec") {
+    if suffix.eq_ignore_ascii_case("test") || suffix.eq_ignore_ascii_case("spec") {
         return false;
     }
-    !(name.starts_with("readme")
-        || name.starts_with("changelog")
-        || name.starts_with("changes")
-        || name.starts_with("history")
-        || name.starts_with("license")
-        || name.starts_with("licence")
-        || name.starts_with("notice"))
+    ![
+        "readme",
+        "changelog",
+        "changes",
+        "history",
+        "license",
+        "licence",
+        "notice",
+    ]
+    .iter()
+    .any(|prefix| {
+        name.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
 }
 
 pub(crate) fn record_static_dir(

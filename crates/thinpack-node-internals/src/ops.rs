@@ -22,8 +22,13 @@
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use thinpack_ops::{OpDecl, op2};
+use base64ct::{Base64, Base64UrlUnpadded, Encoding as _};
+use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding, REPLACEMENT};
+use ipnet::IpNet;
+use thinpack_engine::ResourceId;
+use thinpack_ops::{OpDecl, OpState, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_binding_ascii_slice(),
@@ -49,11 +54,17 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_utf8_write(),
     op_binding_utf8_write_into(),
     op_binding_signals(),
+    op_net_blocklist_check(),
+    op_net_canonical_ip(),
+    op_net_compare_ip(),
+    op_net_is_ip(),
+    op_net_normalize_subnet(),
+    op_text_decoder_close(),
+    op_text_decoder_decode(),
+    op_text_decoder_label(),
 ];
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 fn clamp_range(len: usize, start: usize, end: usize) -> (usize, usize) {
     let start = start.min(len);
@@ -237,48 +248,11 @@ fn string_length_utf8(bytes: &[u8]) -> usize {
 }
 
 fn base64_slice(bytes: &[u8], url: bool) -> String {
-    let digits = if url { BASE64_URL } else { BASE64 };
-    let capacity = if url {
-        (bytes.len() / 3) * 4
-            + match bytes.len() % 3 {
-                0 => 0,
-                1 => 2,
-                _ => 3,
-            }
+    if url {
+        Base64UrlUnpadded::encode_string(bytes)
     } else {
-        bytes.len().div_ceil(3) * 4
-    };
-    let mut out = Vec::with_capacity(capacity);
-    let (chunks, remainder) = bytes.as_chunks::<3>();
-    for &[first, second, third] in chunks {
-        let triple = (u32::from(first) << 16) | (u32::from(second) << 8) | u32::from(third);
-        out.push(digits[((triple >> 18) & 0x3f) as usize]);
-        out.push(digits[((triple >> 12) & 0x3f) as usize]);
-        out.push(digits[((triple >> 6) & 0x3f) as usize]);
-        out.push(digits[(triple & 0x3f) as usize]);
+        Base64::encode_string(bytes)
     }
-    match remainder {
-        [first] => {
-            let triple = u32::from(*first) << 16;
-            out.push(digits[((triple >> 18) & 0x3f) as usize]);
-            out.push(digits[((triple >> 12) & 0x3f) as usize]);
-            if !url {
-                out.push(b'=');
-                out.push(b'=');
-            }
-        }
-        [first, second] => {
-            let triple = (u32::from(*first) << 16) | (u32::from(*second) << 8);
-            out.push(digits[((triple >> 18) & 0x3f) as usize]);
-            out.push(digits[((triple >> 12) & 0x3f) as usize]);
-            out.push(digits[((triple >> 6) & 0x3f) as usize]);
-            if !url {
-                out.push(b'=');
-            }
-        }
-        _ => {}
-    }
-    String::from_utf8(out).expect("base64 digits are valid ASCII")
 }
 
 fn base64_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
@@ -670,6 +644,250 @@ fn format_constants(entries: &[(&'static str, i32)]) -> String {
     out
 }
 
+fn lookup_encoding(label: &str) -> Option<&'static Encoding> {
+    Encoding::for_label(label.as_bytes()).filter(|&encoding| encoding != REPLACEMENT)
+}
+
+fn new_decoder(encoding: &'static Encoding, ignore_bom: bool) -> Decoder {
+    if ignore_bom {
+        encoding.new_decoder_without_bom_handling()
+    } else {
+        encoding.new_decoder()
+    }
+}
+
+fn decode_bytes(decoder: &mut Decoder, bytes: &[u8], fatal: bool, last: bool) -> Option<String> {
+    let mut out = String::with_capacity(bytes.len().saturating_add(16));
+    let mut offset = 0;
+    loop {
+        let (done, read) = if fatal {
+            let (result, read) =
+                decoder.decode_to_string_without_replacement(&bytes[offset..], &mut out, last);
+            match result {
+                DecoderResult::InputEmpty => (true, read),
+                DecoderResult::OutputFull => (false, read),
+                DecoderResult::Malformed(_, _) => return None,
+            }
+        } else {
+            let (result, read, _) = decoder.decode_to_string(&bytes[offset..], &mut out, last);
+            (matches!(result, CoderResult::InputEmpty), read)
+        };
+        offset += read;
+        if done {
+            return Some(out);
+        }
+        let extra = decoder
+            .max_utf8_buffer_length(bytes.len() - offset)
+            .unwrap_or(16)
+            .max(16);
+        out.reserve(extra);
+    }
+}
+
+/// Resolves a WHATWG `TextDecoder` label to its lowercase canonical name,
+/// rejecting the `replacement` encoding to match Node.
+#[op2]
+#[string]
+pub(crate) fn op_text_decoder_label(#[string] label: &str) -> Option<String> {
+    lookup_encoding(label).map(|encoding| encoding.name().to_ascii_lowercase())
+}
+
+/// Decodes `bytes` using `encoding_rs`. Non-streaming calls avoid allocating an
+/// `OpState` slot; streaming calls keep a `Decoder` resource alive until `!stream`
+/// or a fatal decoding error.
+#[op2]
+#[serde]
+pub(crate) fn op_text_decoder_decode(
+    state: &mut OpState,
+    #[string] encoding: &str,
+    handle: Option<u32>,
+    #[buffer] bytes: &[u8],
+    fatal: bool,
+    ignore_bom: bool,
+    stream: bool,
+) -> Option<(Option<u32>, String)> {
+    let last = !stream;
+    if let Some(id) = handle {
+        let resource_id = ResourceId(id);
+        let decoded = if stream {
+            let decoder = state.get_resource_mut::<Decoder>(resource_id)?;
+            decode_bytes(decoder, bytes, fatal, false)
+        } else {
+            let mut decoder = state.take_resource::<Decoder>(resource_id)?;
+            decode_bytes(&mut decoder, bytes, fatal, true)
+        };
+        let Some(text) = decoded else {
+            if stream {
+                let _ = state.remove_resource(resource_id);
+            }
+            return None;
+        };
+        return Some((stream.then_some(id), text));
+    }
+
+    let enc = lookup_encoding(encoding)?;
+    let mut decoder = new_decoder(enc, ignore_bom);
+    let text = decode_bytes(&mut decoder, bytes, fatal, last)?;
+    let next_handle = stream.then(|| state.insert_resource(decoder).0);
+    Some((next_handle, text))
+}
+
+/// Releases an active streaming `TextDecoder` resource when JS resets after a
+/// non-decoding error (such as an invalid input argument).
+#[op2(fast)]
+pub(crate) fn op_text_decoder_close(state: &mut OpState, #[smi] handle: u32) {
+    let _ = state.remove_resource(ResourceId(handle));
+}
+
+fn parse_ipv6_with_zone(input: &str) -> Option<Ipv6Addr> {
+    let addr = match input.split_once('%') {
+        Some((addr, zone)) => {
+            if zone.is_empty()
+                || !zone
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
+            {
+                return None;
+            }
+            addr
+        }
+        None => input,
+    };
+    addr.parse::<Ipv6Addr>().ok()
+}
+
+fn parse_ip(input: &str, ipv6: bool) -> Option<IpAddr> {
+    if ipv6 {
+        parse_ipv6_with_zone(input).map(IpAddr::V6)
+    } else {
+        input.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+    }
+}
+
+fn ip_version(input: &str) -> u8 {
+    if input.parse::<Ipv4Addr>().is_ok() {
+        4
+    } else if parse_ipv6_with_zone(input).is_some() {
+        6
+    } else {
+        0
+    }
+}
+
+fn matches_range(addr: IpAddr, start: IpAddr, end: IpAddr) -> bool {
+    match (addr, start, end) {
+        (IpAddr::V4(ip), IpAddr::V4(s), IpAddr::V4(e)) => ip >= s && ip <= e,
+        (IpAddr::V6(ip), IpAddr::V6(s), IpAddr::V6(e)) => ip >= s && ip <= e,
+        (IpAddr::V6(ip), IpAddr::V4(s), IpAddr::V4(e)) => ip
+            .to_ipv4_mapped()
+            .is_some_and(|mapped| mapped >= s && mapped <= e),
+        (IpAddr::V4(ip), IpAddr::V6(s), IpAddr::V6(e)) => {
+            let mapped = ip.to_ipv6_mapped();
+            mapped >= s && mapped <= e
+        }
+        _ => false,
+    }
+}
+
+fn matches_subnet(addr: IpAddr, net: IpNet) -> bool {
+    match (addr, net) {
+        (IpAddr::V4(ip), IpNet::V4(subnet)) => subnet.contains(&ip),
+        (IpAddr::V6(ip), IpNet::V6(subnet)) => subnet.contains(&ip),
+        (IpAddr::V6(ip), IpNet::V4(subnet)) => ip
+            .to_ipv4_mapped()
+            .is_some_and(|mapped| subnet.contains(&mapped)),
+        (IpAddr::V4(ip), IpNet::V6(subnet)) => subnet.contains(&ip.to_ipv6_mapped()),
+    }
+}
+
+fn matches_rule(addr: IpAddr, rule: &str) -> bool {
+    if let Some(rest) = rule.strip_prefix("Address: ") {
+        let Some((family, value)) = rest.split_once(' ') else {
+            return false;
+        };
+        let Some(target) = parse_ip(value, family == "IPv6") else {
+            return false;
+        };
+        return matches_range(addr, target, target);
+    }
+    if let Some(rest) = rule.strip_prefix("Range: ") {
+        let Some((family, bounds)) = rest.split_once(' ') else {
+            return false;
+        };
+        let Some((start, end)) = bounds.split_once('-') else {
+            return false;
+        };
+        let ipv6 = family == "IPv6";
+        let (Some(start), Some(end)) = (parse_ip(start, ipv6), parse_ip(end, ipv6)) else {
+            return false;
+        };
+        return matches_range(addr, start, end);
+    }
+    if let Some(rest) = rule.strip_prefix("Subnet: ") {
+        let Some((_, cidr)) = rest.split_once(' ') else {
+            return false;
+        };
+        return cidr
+            .parse::<IpNet>()
+            .is_ok_and(|subnet| matches_subnet(addr, subnet));
+    }
+    false
+}
+
+/// Returns `4` for IPv4, `6` for IPv6 (with optional Node zone ID), or `0`.
+#[op2(fast)]
+pub(crate) fn op_net_is_ip(#[string] value: &str) -> u8 {
+    ip_version(value)
+}
+
+/// Parses and formats an IPv4 or IPv6 address (stripping any zone ID) into its
+/// canonical RFC 5952 string representation.
+#[op2]
+#[string]
+pub(crate) fn op_net_canonical_ip(#[string] value: &str, ipv6: bool) -> Option<String> {
+    parse_ip(value, ipv6).map(|addr| addr.to_string())
+}
+
+/// Normalizes a subnet/CIDR network and prefix length into canonical `addr/prefix`.
+#[op2]
+#[string]
+pub(crate) fn op_net_normalize_subnet(
+    #[string] network: &str,
+    #[smi] prefix: u8,
+    ipv6: bool,
+) -> Option<String> {
+    let addr = parse_ip(network, ipv6)?;
+    IpNet::new(addr, prefix)
+        .ok()
+        .map(|net| net.trunc().to_string())
+}
+
+/// Compares two canonical IP addresses of the same family (`-1`, `0`, or `1`).
+#[op2(fast)]
+pub(crate) fn op_net_compare_ip(#[string] left: &str, #[string] right: &str, ipv6: bool) -> i32 {
+    let (Some(left), Some(right)) = (parse_ip(left, ipv6), parse_ip(right, ipv6)) else {
+        return 0;
+    };
+    match left.cmp(&right) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+/// Checks whether `address` matches any rule line in `BlockList#rules`.
+#[op2]
+pub(crate) fn op_net_blocklist_check(
+    #[string] address: &str,
+    ipv6: bool,
+    #[serde] rules: Vec<String>,
+) -> bool {
+    let Some(addr) = parse_ip(address, ipv6) else {
+        return false;
+    };
+    rules.into_iter().any(|rule| matches_rule(addr, &rule))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -777,5 +995,351 @@ mod tests {
     fn format_constants_joins_with_newlines() {
         assert_eq!(format_constants(&[]), "");
         assert_eq!(format_constants(&[("A", 1), ("B", 22)]), "A=1\nB=22");
+    }
+
+    #[test]
+    fn text_decoder_resolves_labels_and_rejects_unsupported() {
+        use super::lookup_encoding;
+
+        let aliases: &[(&str, &str)] = &[
+            ("shift_jis", "shift_jis"),
+            ("SHIFT-JIS", "shift_jis"),
+            ("ms932", "shift_jis"),
+            ("windows-31j", "shift_jis"),
+            ("sjis", "shift_jis"),
+            ("euc-jp", "euc-jp"),
+            ("euc-kr", "euc-kr"),
+            ("windows-949", "euc-kr"),
+            ("gbk", "gbk"),
+            ("gb2312", "gbk"),
+            ("gb18030", "gb18030"),
+            ("big5", "big5"),
+            ("big5-hkscs", "big5"),
+            ("iso-2022-jp", "iso-2022-jp"),
+            ("csiso2022jp", "iso-2022-jp"),
+            ("ibm866", "ibm866"),
+            ("cp866", "ibm866"),
+            ("koi8-r", "koi8-r"),
+            ("koi8-u", "koi8-u"),
+            ("macintosh", "macintosh"),
+            ("x-mac-roman", "macintosh"),
+            ("x-mac-cyrillic", "x-mac-cyrillic"),
+            ("windows-874", "windows-874"),
+            ("tis-620", "windows-874"),
+            ("windows-1250", "windows-1250"),
+            ("windows-1251", "windows-1251"),
+            ("windows-1252", "windows-1252"),
+            ("latin1", "windows-1252"),
+            ("ascii", "windows-1252"),
+            ("iso-8859-1", "windows-1252"),
+            ("iso-8859-2", "iso-8859-2"),
+            ("iso-8859-6", "iso-8859-6"),
+            ("iso-8859-8-i", "iso-8859-8-i"),
+            ("logical", "iso-8859-8-i"),
+            ("x-user-defined", "x-user-defined"),
+            ("utf-16be", "utf-16be"),
+            ("unicodefffe", "utf-16be"),
+            ("utf-16", "utf-16le"),
+            ("ucs-2", "utf-16le"),
+            ("unicode", "utf-16le"),
+            ("  UTF-8\n", "utf-8"),
+        ];
+        for &(label, expected) in aliases {
+            assert_eq!(
+                lookup_encoding(label)
+                    .map(|e| e.name().to_ascii_lowercase())
+                    .as_deref(),
+                Some(expected),
+                "{label}"
+            );
+        }
+        assert_eq!(lookup_encoding("replacement"), None);
+        assert_eq!(lookup_encoding("iso-2022-cn"), None);
+        assert_eq!(lookup_encoding("hz-gb-2312"), None);
+        assert_eq!(lookup_encoding("utf-32"), None);
+        assert_eq!(lookup_encoding("windo\u{212a}s-1252"), None);
+    }
+
+    type DecodeCase = (
+        &'static str,
+        &'static [u8],
+        bool,
+        bool,
+        Option<&'static str>,
+    );
+
+    const DECODE_CASES: &[DecodeCase] = &[
+        ("utf-8", &[0xef, 0xbb, 0xbf, 0x41], false, false, Some("A")),
+        (
+            "utf-8",
+            &[0xef, 0xbb, 0xbf, 0x41],
+            false,
+            true,
+            Some("\u{feff}A"),
+        ),
+        ("utf-8", &[0xc3, 0x28], true, false, None),
+        (
+            "windows-1252",
+            &[0x80, 0x82, 0x91, 0x9f],
+            false,
+            false,
+            Some("€‚‘Ÿ"),
+        ),
+        (
+            "shift_jis",
+            &[0x81, 0x7f],
+            false,
+            false,
+            Some("\u{fffd}\u{007f}"),
+        ),
+        ("shift_jis", &[0x82, 0x40], false, false, Some("\u{fffd}@")),
+        ("shift_jis", &[0x82, 0x40], true, false, None),
+        ("euc-jp", &[0x8f, 0xa2, 0xaf], false, false, Some("˘")),
+        ("big5", &[0x87, 0x40], false, false, Some("䏰")),
+        ("euc-kr", &[0x81, 0x41], false, false, Some("갂")),
+        (
+            "gb18030",
+            &[0xd6, 0xd0, 0xce, 0xc4, 0x94, 0x39, 0xfc, 0x36],
+            false,
+            false,
+            Some("中文😀"),
+        ),
+        (
+            "gb18030",
+            &[0x84, 0x31, 0x95, 0x33],
+            false,
+            false,
+            Some("\u{feff}"),
+        ),
+        (
+            "gb18030",
+            &[0x81, 0x30, 0x41],
+            false,
+            false,
+            Some("\u{fffd}0A"),
+        ),
+        (
+            "gb18030",
+            &[0x90, 0x30, 0x81, 0x30],
+            false,
+            false,
+            Some("\u{10000}"),
+        ),
+        (
+            "iso-2022-jp",
+            &[0x1b, 0x24, 0x4a],
+            false,
+            false,
+            Some("\u{fffd}$J"),
+        ),
+        (
+            "iso-2022-jp",
+            &[
+                0x1b, 0x24, 0x42, 0x24, 0x22, 0x24, 0x24, 0x24, 0x26, 0x1b, 0x28, 0x42,
+            ],
+            false,
+            false,
+            Some("あいう"),
+        ),
+        (
+            "windows-874",
+            &[0xc0, 0xd2, 0xc9, 0xd2, 0xe4, 0xb7, 0xc2],
+            false,
+            false,
+            Some("ภาษาไทย"),
+        ),
+        (
+            "windows-1255",
+            &[0xf9, 0xec, 0xe5, 0xed],
+            false,
+            false,
+            Some("שלום"),
+        ),
+        (
+            "iso-8859-7",
+            &[0xc5, 0xeb, 0xeb, 0xe7, 0xed, 0xe9, 0xea, 0xdc],
+            false,
+            false,
+            Some("Ελληνικά"),
+        ),
+        (
+            "koi8-r",
+            &[0xf0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4],
+            false,
+            false,
+            Some("Привет"),
+        ),
+        (
+            "x-mac-cyrillic",
+            &[0x8f, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2],
+            false,
+            false,
+            Some("Привет"),
+        ),
+        (
+            "macintosh",
+            &[0x63, 0x61, 0x66, 0x8e],
+            false,
+            false,
+            Some("café"),
+        ),
+        (
+            "ibm866",
+            &[0x8f, 0xe0, 0xa8, 0xa2, 0xa5, 0xe2],
+            false,
+            false,
+            Some("Привет"),
+        ),
+        (
+            "x-user-defined",
+            &[0x41, 0x80, 0xff],
+            true,
+            false,
+            Some("A\u{f780}\u{f7ff}"),
+        ),
+        (
+            "utf-16be",
+            &[0xfe, 0xff, 0x00, 0x41],
+            false,
+            false,
+            Some("A"),
+        ),
+        (
+            "utf-16be",
+            &[0xfe, 0xff, 0x00, 0x41],
+            false,
+            true,
+            Some("\u{feff}A"),
+        ),
+        (
+            "unicodefffe",
+            &[0x00, 0x41, 0x00, 0x42],
+            false,
+            false,
+            Some("AB"),
+        ),
+        ("euc-jp", &[0x8e, 0x41], true, false, None),
+        ("euc-kr", &[0xff], true, false, None),
+        ("big5", &[0x81, 0x7f], true, false, None),
+        ("gbk", &[0xff], true, false, None),
+        ("gb18030", &[0x81, 0x30, 0x81], true, false, None),
+        ("iso-2022-jp", &[0x80], true, false, None),
+        ("iso-8859-6", &[0xa1], true, false, None),
+    ];
+
+    #[test]
+    fn text_decoder_decodes_legacy_and_streaming() {
+        use super::{decode_bytes, lookup_encoding, new_decoder};
+
+        let decode = |label: &str, bytes: &[u8], fatal: bool, ignore_bom: bool| {
+            let mut dec = new_decoder(lookup_encoding(label).unwrap(), ignore_bom);
+            decode_bytes(&mut dec, bytes, fatal, true)
+        };
+        for &(label, bytes, fatal, ignore_bom, expected) in DECODE_CASES {
+            assert_eq!(
+                decode(label, bytes, fatal, ignore_bom).as_deref(),
+                expected,
+                "{label} {bytes:02x?} fatal={fatal}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_decoder_streams_multibyte_sequences() {
+        use super::{decode_bytes, lookup_encoding, new_decoder};
+
+        let mut gb = new_decoder(lookup_encoding("gb18030").unwrap(), false);
+        assert_eq!(
+            decode_bytes(&mut gb, &[0x94], false, false).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            decode_bytes(&mut gb, &[0x39], false, false).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            decode_bytes(&mut gb, &[0xfc], false, false).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            decode_bytes(&mut gb, &[0x36], false, true).as_deref(),
+            Some("😀")
+        );
+
+        let mut sjis = new_decoder(lookup_encoding("shift_jis").unwrap(), false);
+        assert_eq!(
+            decode_bytes(&mut sjis, &[0x82], true, false).as_deref(),
+            Some("")
+        );
+        assert_eq!(decode_bytes(&mut sjis, &[], true, true), None);
+
+        let mut iso = new_decoder(lookup_encoding("iso-2022-jp").unwrap(), false);
+        assert_eq!(
+            decode_bytes(&mut iso, &[0x1b, 0x24], false, false).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            decode_bytes(&mut iso, &[0x42, 0x24], false, false).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            decode_bytes(&mut iso, &[0x22, 0x1b, 0x28], false, false).as_deref(),
+            Some("あ")
+        );
+        assert_eq!(
+            decode_bytes(&mut iso, &[0x42], false, true).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn net_ip_and_blocklist_helpers_match_node() {
+        use super::{ip_version, matches_rule, parse_ip};
+        use ipnet::IpNet;
+
+        assert_eq!(ip_version("127.0.0.1"), 4);
+        assert_eq!(ip_version("01.2.3.4"), 0);
+        assert_eq!(ip_version("::1"), 6);
+        assert_eq!(ip_version("fe80::1%eth0"), 6);
+        assert_eq!(ip_version("fe80::1%"), 0);
+        assert_eq!(ip_version("fe80::1%a%b"), 0);
+        assert_eq!(ip_version("bogus"), 0);
+
+        assert_eq!(
+            parse_ip("0:0:0:0:0:ffff:c000:0280", true)
+                .map(|ip| ip.to_string())
+                .as_deref(),
+            Some("::ffff:192.0.2.128")
+        );
+        assert_eq!(
+            parse_ip("fe80::1%eth0", true)
+                .map(|ip| ip.to_string())
+                .as_deref(),
+            Some("fe80::1")
+        );
+        assert_eq!(
+            "10.1.2.3/8".parse::<IpNet>().unwrap().trunc().to_string(),
+            "10.0.0.0/8"
+        );
+        assert!(matches_rule(
+            parse_ip("::ffff:10.1.2.3", true).unwrap(),
+            "Subnet: IPv4 10.0.0.0/8"
+        ));
+        assert!(!matches_rule(
+            parse_ip("10.1.2.3", false).unwrap(),
+            "Subnet: IPv6 fc00::/7"
+        ));
+        assert!(matches_rule(
+            parse_ip("1.2.3.4", false).unwrap(),
+            "Address: IPv6 ::ffff:1.2.3.4"
+        ));
+        assert!(matches_rule(
+            parse_ip("::ffff:1.2.3.4", true).unwrap(),
+            "Range: IPv4 1.2.3.0-1.2.3.9"
+        ));
+        assert!(matches_rule(
+            parse_ip("1.2.3.4", false).unwrap(),
+            "Range: IPv6 ::ffff:1.2.3.0-::ffff:1.2.3.9"
+        ));
     }
 }

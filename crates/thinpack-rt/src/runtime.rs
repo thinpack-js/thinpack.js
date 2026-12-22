@@ -265,31 +265,7 @@ fn payload_script_path(argument: &str) -> Option<PathBuf> {
 /// to the POSIX `/app/...` namespace, like the payload executable staging path.
 #[cfg(any(windows, test))]
 fn payload_script_path(argument: &str) -> Option<PathBuf> {
-    let bytes = argument.as_bytes();
-    let path = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        &argument[2..]
-    } else {
-        argument
-    };
-    let rest = path.strip_prefix(['/', '\\'])?;
-    let mut segments = rest.split(['/', '\\']);
-    let root = segments.next()?;
-    if !root.eq_ignore_ascii_case(thinpack_vfs::ROOT.trim_start_matches('/')) {
-        return None;
-    }
-    let mut normalized = PathBuf::from(thinpack_vfs::ROOT);
-    for segment in segments {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                if !normalized.pop() || !normalized.starts_with(thinpack_vfs::ROOT) {
-                    return None;
-                }
-            }
-            segment => normalized.push(segment),
-        }
-    }
-    Some(normalized)
+    thinpack_vfs::normalize_windows_payload_path(argument, true).map(PathBuf::from)
 }
 
 pub(crate) fn warm_from_executable(path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
@@ -325,7 +301,7 @@ pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>
 
     let compiled = scripts.len() + modules.len();
     event_loop(false)?.block_on(async move {
-        let mut runtime = isolate_runtime(input, &fs, assets, false, None, None)?;
+        let mut runtime = isolate_runtime(input, &fs, assets, false, false, None, None)?;
         for (name, source) in scripts {
             runtime.execute_script(&name, &source)?;
         }
@@ -358,7 +334,7 @@ pub(crate) fn run(
         Main::Eval(_) | Main::WorkerEval(_) => None,
     };
     event_loop(registry::needs_io())?.block_on(async move {
-        let mut runtime = isolate_runtime(input, &fs, assets, true, invocation, None)?;
+        let mut runtime = isolate_runtime(input, &fs, assets, true, true, invocation, None)?;
         execute(&mut runtime, entry).await
     })?;
     Ok(())
@@ -397,11 +373,12 @@ fn isolate_runtime(
     fs: &ModuleFs,
     assets: Assets,
     is_main: bool,
+    allow_hooks: bool,
     invocation: Option<Invocation>,
     worker: Option<WorkerContext>,
 ) -> Result<Runtime, Error> {
     let files = payload_files(fs);
-    let (extensions, builtins, loader) = isolate_parts(input, fs, &assets, true);
+    let (extensions, builtins, loader) = isolate_parts(input, fs, &assets, allow_hooks);
     Runtime::with_state_init(extensions, builtins, loader.clone(), move |state| {
         state.put(assets);
         state.put(IsMainIsolate(is_main));
@@ -512,8 +489,8 @@ fn run_worker(
     fs: ModuleFs,
     assets: Assets,
 ) -> Result<(), Error> {
-    let context = spec.context();
-    let (input, entry, module_eval) = match spec.entry {
+    let (entry, context) = spec.into_parts();
+    let (input, entry, module_eval) = match entry {
         WorkerEntry::File(path) => {
             let esm = thinpack_loader::is_esm(&path, &fs);
             (Main::File(path.clone()), Some((path, esm)), None)
@@ -523,7 +500,7 @@ fn run_worker(
     };
 
     event_loop(registry::needs_io())?.block_on(async move {
-        let mut runtime = isolate_runtime(input, &fs, assets, false, None, Some(context))?;
+        let mut runtime = isolate_runtime(input, &fs, assets, false, true, None, Some(context))?;
         if let Some(source) = module_eval {
             let specifier = worker_eval_module_specifier();
             runtime.run_esm_source(&specifier, &source).await?;

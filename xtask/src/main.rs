@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, anyhow};
-use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -70,21 +69,7 @@ fn main() -> ExitCode {
         return exit;
     }
 
-    let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(error) => {
-            let code = if matches!(
-                error.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(2)
-            };
-            let _ = error.print();
-            return code;
-        }
-    };
+    let cli = Cli::parse();
 
     let result = match cli.command {
         Command::Gen(args) => capabilities::run(&args),

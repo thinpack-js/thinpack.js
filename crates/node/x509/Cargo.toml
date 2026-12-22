@@ -7,9 +7,8 @@ license.workspace = true
 
 [dependencies]
 base64ct.workspace = true
-der = { version = "0.8", features = ["alloc", "derive", "oid"] }
-sha1 = "0.11"
-sha2 = "0.11"
+der = { version = "0.8", features = ["alloc", "derive", "oid", "pem"] }
+ring = "0.17"
 thinpack-ops.workspace = true
 x509-cert = "0.3"
 

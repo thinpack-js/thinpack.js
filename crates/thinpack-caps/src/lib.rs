@@ -3,7 +3,6 @@ mod table;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
-use table::BUILTIN_MODULES;
 pub use table::{LINK_LAYERS, MODULES, Module};
 
 #[must_use]
@@ -14,13 +13,10 @@ pub fn module(name: &str) -> Option<&'static Module> {
         .map(|index| &MODULES[index])
 }
 
-/// Builtins of a catalog module, whether or not the module is compiled in.
+/// Builtins of a catalog module.
 #[must_use]
 pub fn module_builtins(name: &str) -> Option<&'static [&'static str]> {
-    BUILTIN_MODULES
-        .binary_search_by_key(&name, |module| module.name)
-        .ok()
-        .map(|index| BUILTIN_MODULES[index].builtins)
+    module(name).map(|module| module.builtins)
 }
 
 /// Module that owns `builtin`, accepting the optional `node:` prefix.
@@ -30,20 +26,7 @@ pub fn module_builtins(name: &str) -> Option<&'static [&'static str]> {
 /// Node's rule that some builtins require the `node:` prefix.
 #[must_use]
 pub fn module_of_builtin(builtin: &str) -> Option<&'static str> {
-    static OWNERS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    let name = builtin.strip_prefix("node:").unwrap_or(builtin);
-    OWNERS
-        .get_or_init(|| {
-            let mut owners = HashMap::new();
-            for module in BUILTIN_MODULES {
-                for &builtin in module.builtins {
-                    owners.entry(builtin).or_insert(module.name);
-                }
-            }
-            owners
-        })
-        .get(name)
-        .copied()
+    module_for_builtin(builtin).map(|module| module.name)
 }
 
 /// Node.js core modules Thinpack knows about but does not provide as a
@@ -200,18 +183,13 @@ pub fn capabilities_hash(names: &[&str]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILTIN_MODULES, MODULES, capabilities_hash, closure_excluding, is_node_builtin, module,
-        module_builtins, module_for_builtin, module_for_specifier, module_of_specifier,
+        MODULES, capabilities_hash, closure_excluding, is_node_builtin, module, module_builtins,
+        module_for_builtin, module_for_specifier, module_of_specifier,
     };
 
     #[test]
     fn module_tables_are_strictly_sorted_for_binary_search() {
         assert!(MODULES.windows(2).all(|pair| pair[0].name < pair[1].name));
-        assert!(
-            BUILTIN_MODULES
-                .windows(2)
-                .all(|pair| pair[0].name < pair[1].name)
-        );
         for entry in MODULES {
             assert_eq!(module(entry.name).map(|m| m.name), Some(entry.name));
             assert_eq!(module_builtins(entry.name), Some(entry.builtins));

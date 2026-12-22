@@ -18,7 +18,7 @@ use flate2::write::{
     DeflateDecoder, DeflateEncoder, GzDecoder, GzEncoder, ZlibDecoder, ZlibEncoder,
 };
 use thinpack_engine::ResourceId;
-use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
+use thinpack_ops::{JsBuffer, JsErrorBox, OpDecl, OpState, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_zlib_transform(),
@@ -59,11 +59,12 @@ fn op_zlib_transform(
 #[buffer]
 async fn op_zlib_transform_async(
     #[string] format: String,
-    #[buffer(copy)] data: Vec<u8>,
+    #[buffer] data: JsBuffer,
     #[smi] level: i32,
     #[smi] window: i32,
     #[smi] mode: i32,
 ) -> Result<Vec<u8>, JsErrorBox> {
+    let data = data.into_vec();
     blocking(move || transform(&format, &data, level, window, mode)).await
 }
 
@@ -568,7 +569,7 @@ pub(super) fn op_zlib_stream_write(
 pub(super) async fn op_zlib_stream_write_async(
     state: Rc<RefCell<OpState>>,
     #[smi] id: u32,
-    #[buffer(copy)] data: Vec<u8>,
+    #[buffer] data: JsBuffer,
     #[smi] flush: u32,
 ) -> Result<Vec<u8>, JsErrorBox> {
     let stream = {
@@ -578,6 +579,7 @@ pub(super) async fn op_zlib_stream_write_async(
             .cloned()
     }
     .ok_or_else(stream_closed)?;
+    let data = data.into_vec();
     blocking(move || {
         let mut guard = lock_stream(&stream)?;
         guard.write(&data, flush != 0)

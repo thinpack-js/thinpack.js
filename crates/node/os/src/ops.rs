@@ -407,8 +407,10 @@ pub(crate) fn op_os_cpus() -> OpValue {
 #[string]
 pub(crate) fn op_os_network_interfaces() -> Result<String, JsErrorBox> {
     let interfaces = netif::up().map_err(|error| {
-        let errno = error.raw_os_error().unwrap_or(5);
-        JsErrorBox::new("Error", (-errno).to_string())
+        JsErrorBox::new(
+            "Error",
+            thinpack_core::uv::io_error_to_uv(&error).to_string(),
+        )
     })?;
     let mut out = String::new();
     for (index, interface) in interfaces.into_iter().enumerate() {

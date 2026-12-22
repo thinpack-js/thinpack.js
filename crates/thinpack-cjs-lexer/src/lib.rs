@@ -129,17 +129,10 @@ pub fn analyze(source: &str) -> Analysis {
         return Analysis::default();
     }
     let mut error = MerveErrorLoc { line: 0, column: 0 };
-    // A few token checks in the vendored lexer read one byte past `end`. A NUL
-    // sentinel keeps that read inside this allocation; without it, the same source
-    // can parse or fail depending on the bytes after the Rust buffer (the pinned
-    // `pi` app's `partial-json` copy failed when it landed next to non-NUL data).
-    let mut terminated = Vec::with_capacity(source.len() + 1);
-    terminated.extend_from_slice(source.as_bytes());
-    terminated.push(0);
     // SAFETY: the pointer/length pair describes `source` for the duration of the call,
-    // and `MerveHandle` frees the returned handle on drop (before `terminated` drops).
+    // and `MerveHandle` frees the returned handle on drop (before `source` drops).
     let handle = MerveHandle(unsafe {
-        merve_parse_commonjs(terminated.as_ptr().cast(), source.len(), &raw mut error)
+        merve_parse_commonjs(source.as_ptr().cast(), source.len(), &raw mut error)
     });
     // SAFETY: `handle.0` is either null or a live result owned by `handle`.
     if handle.0.is_null() || !unsafe { merve_is_valid(handle.0) } {
@@ -147,7 +140,7 @@ pub fn analyze(source: &str) -> Analysis {
     }
 
     let mut analysis = Analysis::default();
-    // SAFETY: `handle.0` is a valid analysis result and `terminated` stays live.
+    // SAFETY: `handle.0` is a valid analysis result and `source` stays live.
     let exports = unsafe { merve_get_exports_count(handle.0) };
     for index in 0..exports {
         // SAFETY: `index` is below the count just read, and the handle stays live.
@@ -155,7 +148,7 @@ pub fn analyze(source: &str) -> Analysis {
             analysis.exports.insert(name);
         }
     }
-    // SAFETY: `handle.0` is a valid analysis result and `terminated` stays live.
+    // SAFETY: `handle.0` is a valid analysis result and `source` stays live.
     let reexports = unsafe { merve_get_reexports_count(handle.0) };
     analysis.reexports.reserve(reexports);
     for index in 0..reexports {

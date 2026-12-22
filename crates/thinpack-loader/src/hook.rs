@@ -20,6 +20,7 @@ use thinpack_ops::OpState;
 
 use crate::EsmLoader;
 use crate::error::HookError;
+use crate::ops::PendingHookData;
 
 /// The pieces a hook isolate needs. The runtime is built on the hook thread because a
 /// runtime belongs to the thread that created it.
@@ -279,7 +280,7 @@ impl HookRuntime {
                 r#"
 (() => {
   const bridge = globalThis.__thinpack_hook_runtime__;
-  for (const name of ["add", "resolve", "load", "describe", "fromHex"]) {
+  for (const name of ["add", "resolve", "load", "describe"]) {
     if (bridge === undefined || typeof bridge[name] !== "function") {
       throw new Error(`the ESM loader hook bridge has no ${name} function`);
     }
@@ -294,23 +295,28 @@ impl HookRuntime {
     fn register(&mut self, url: &str, data: &[u8]) -> Result<(), HookError> {
         let _ = url::Url::parse(url).map_err(|error| HookError::new("Error", error.to_string()))?;
         let url = js_string_literal(url);
-        let data = js_string_literal(&hex_encode(data));
+        self.runtime
+            .core_mut()
+            .op_state_mut()
+            .put(PendingHookData(data.to_vec()));
         let script = format!(
             r"(async () => {{
   let reply;
   try {{
     const namespace = await import({url});
-    reply = await globalThis.__thinpack_hook_runtime__.add(
-      namespace,
-      globalThis.__thinpack_hook_runtime__.fromHex({data}),
-    );
+    reply = await globalThis.__thinpack_hook_runtime__.add(namespace);
   }} catch (error) {{
     reply = globalThis.__thinpack_hook_runtime__.describe(error);
   }}
   globalThis.__thinpack_hook_reply__ = reply;
 }})();"
         );
-        let reply = self.run_script("<thinpack:esm-hooks-register>", &script)?;
+        let result = self.run_script("<thinpack:esm-hooks-register>", &script);
+        self.runtime
+            .core_mut()
+            .op_state_mut()
+            .take::<PendingHookData>();
+        let reply = result?;
         if reply == "ok" {
             Ok(())
         } else {
@@ -414,16 +420,6 @@ impl HookRuntime {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = Vec::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        encoded.push(HEX[usize::from(byte >> 4)]);
-        encoded.push(HEX[usize::from(byte & 0x0f)]);
-    }
-    String::from_utf8(encoded).expect("hex digits are valid ASCII")
-}
-
 fn core_hook_error<E: EngineError>(error: &CoreError<E>) -> HookError {
     error.exception().map_or_else(
         || HookError::new("Error", error.to_string()),
@@ -469,16 +465,5 @@ fn describe_reply(reply: &str) -> HookError {
         message: message.to_owned(),
         code: (!code.is_empty()).then(|| code.to_owned()),
         stack: (!stack.is_empty()).then(|| stack.to_owned()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::hex_encode;
-
-    #[test]
-    fn hex_encode_formats_lowercase_pairs() {
-        assert_eq!(hex_encode(&[]), "");
-        assert_eq!(hex_encode(&[0x00, 0x0a, 0x5f, 0xff]), "000a5fff");
     }
 }

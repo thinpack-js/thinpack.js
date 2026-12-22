@@ -222,9 +222,19 @@ fn load_native_addon_function<'js>(
                 ));
             };
             let filename = filename.to_string()?;
-            // SAFETY: the byte slice is copied before any JavaScript can run.
-            let bytes = unsafe { bytes.as_bytes() }.unwrap_or(&[]).to_vec();
-            crate::napi::NativeAddonState::load(&state, &call_ctx, &filename, &bytes)
+            let (env_ptr, register) = {
+                // SAFETY: `bytes` is only read while staging the addon file before
+                // `dlopen`; no JavaScript runs while the slice is live, and the borrow
+                // ends before `invoke_register` runs addon code.
+                let slice = unsafe { bytes.as_bytes() }.unwrap_or(&[]);
+                crate::napi::NativeAddonState::open_and_prepare(
+                    &state, &call_ctx, &filename, slice,
+                )?
+            };
+            // `RefCell<NativeAddonState>` and `bytes` are NOT borrowed during addon
+            // registration so the addon may re-entrantly load another addon or mutate
+            // the backing buffer.
+            crate::napi::NativeAddonState::invoke_register(&call_ctx, env_ptr, register)
         },
     )
 }

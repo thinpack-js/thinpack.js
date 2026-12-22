@@ -6,20 +6,29 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, anyhow, bail};
 use object::read::elf::{ElfFile, FileHeader};
 
-use super::{CLI, Config, HOST_DIR, KIT_DIR, distribution_files};
+use super::{CLI, Config, HOST_DIR, KIT_DIR};
 
 const KIT_GLIBC_FLOOR: (u32, u32, u32) = (2, 36, 0);
 
-pub(super) fn glibc_floor(config: &Config, stage: &Path) -> Result<Option<String>> {
+pub(super) fn glibc_floor(
+    config: &Config,
+    stage: &Path,
+    files: &[PathBuf],
+) -> Result<Option<String>> {
     if !config.target.ends_with("-linux-gnu") {
         return Ok(None);
     }
     let mut binaries = vec![PathBuf::from(config.file_name(CLI, true))];
-    binaries.extend(distribution_files(stage)?.into_iter().filter(|file| {
-        file.starts_with(Path::new(HOST_DIR).join("bin"))
-            || file.starts_with(Path::new(HOST_DIR).join("lib"))
-            || file.starts_with(Path::new(KIT_DIR).join("lib"))
-    }));
+    binaries.extend(
+        files
+            .iter()
+            .filter(|file| {
+                file.starts_with(Path::new(HOST_DIR).join("bin"))
+                    || file.starts_with(Path::new(HOST_DIR).join("lib"))
+                    || file.starts_with(Path::new(KIT_DIR).join("lib"))
+            })
+            .cloned(),
+    );
 
     let mut floor = (0, 0, 0);
     for binary in binaries {

@@ -5,6 +5,8 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use rustc_hash::{FxBuildHasher, FxHashSet};
+
 use crate::backend::{CoreError, EngineBackend};
 use crate::dispatch::{InstalledOp, OpDispatcher, dispatch_with_origin};
 use crate::error::ExceptionInfo;
@@ -115,6 +117,20 @@ impl<B: EngineBackend> RuntimeCore<B> {
             op_state_fn,
             ..
         } = extension;
+        let ops = ops.into_owned();
+        let first_id = if ops.is_empty() {
+            None
+        } else {
+            let state = self.state.borrow();
+            let mut seen = FxHashSet::with_capacity_and_hasher(ops.len(), FxBuildHasher);
+            for op in &ops {
+                let name = op.name();
+                if state.op_ids.contains_key(name) || !seen.insert(name) {
+                    return Err(CoreError::DuplicateOp(name));
+                }
+            }
+            Some(u32::try_from(state.ops.len()).expect("op registry exceeded u32 ids"))
+        };
         let scripts = js_files
             .iter()
             .map(|file| {
@@ -123,20 +139,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
                     .map_err(CoreError::Source)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let ops = ops.into_owned();
-        if !ops.is_empty() {
-            let first_id = {
-                let state = self.state.borrow();
-                for (index, op) in ops.iter().enumerate() {
-                    let name = op.name();
-                    if state.op_ids.contains_key(name)
-                        || ops[..index].iter().any(|prev| prev.name() == name)
-                    {
-                        return Err(CoreError::DuplicateOp(name));
-                    }
-                }
-                u32::try_from(state.ops.len()).expect("op registry exceeded u32 ids")
-            };
+        if let Some(first_id) = first_id {
             let count = u32::try_from(ops.len()).expect("extension contains too many ops");
             let last_id = first_id
                 .checked_add(count - 1)
@@ -317,8 +320,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
         self.backend
             .register_module(&mut self.runtime, specifier, source)
             .map_err(CoreError::Backend)?;
-        self.modules
-            .insert(id, specifier.to_owned(), source.to_owned());
+        self.modules.insert(id, specifier, source.to_owned());
         Ok(id)
     }
 
@@ -335,12 +337,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
             .modules
             .evaluation(specifier)
             .ok_or_else(|| CoreError::UnknownModuleSpecifier(specifier.to_owned()))?;
-        if started {
-            return Ok(id);
-        }
-        self.start_module_evaluation(specifier)?;
-        self.modules.mark_evaluation_started(id);
-        Ok(id)
+        self.start_module_if_needed(specifier, id, started)
     }
 
     /// Evaluates an entry specifier resolved by the installed host [`ModuleLoader`].
@@ -364,16 +361,24 @@ impl<B: EngineBackend> RuntimeCore<B> {
         specifier: &str,
     ) -> Result<ModuleId, CoreError<B::Error>> {
         if let Some((id, started)) = self.modules.evaluation(specifier) {
-            if started {
-                return Ok(id);
-            }
-            self.start_module_evaluation(specifier)?;
-            self.modules.mark_evaluation_started(id);
-            return Ok(id);
+            return self.start_module_if_needed(specifier, id, started);
         }
         let id = self.modules.next_id();
         self.start_module_evaluation(specifier)?;
-        self.modules.insert_host(id, specifier.to_owned());
+        self.modules.insert_host(id, specifier);
+        Ok(id)
+    }
+
+    fn start_module_if_needed(
+        &mut self,
+        specifier: &str,
+        id: ModuleId,
+        started: bool,
+    ) -> Result<ModuleId, CoreError<B::Error>> {
+        if !started {
+            self.start_module_evaluation(specifier)?;
+            self.modules.mark_evaluation_started(id);
+        }
         Ok(id)
     }
 

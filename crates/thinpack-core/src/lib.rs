@@ -22,7 +22,7 @@ pub mod worker;
 pub use assets::Assets;
 pub use backend::{BACKEND, Backend};
 pub use builtins::BuiltinSources;
-pub use cancel::CancelTable;
+pub use cancel::{CancelFlag, CancelTable};
 pub use counter::IdCounter;
 pub use error::Error;
 pub use isolate::IsolateInputs;

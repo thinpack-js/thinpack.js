@@ -639,6 +639,9 @@ fn materialize_embedded_library(bytes: &[u8]) -> Result<PathBuf, String> {
             continue;
         }
         let path = directory.join(&file_name);
+        if cached_library_matches(&path, bytes.len()) {
+            return Ok(path);
+        }
         match write_embedded_library(bytes, &directory, &path) {
             Ok(path) => return Ok(path),
             Err(error) => failures.push(format!("{}: {error}", path.display())),
@@ -741,96 +744,81 @@ fn create_parent_directories(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+fn cached_library_matches(path: &Path, expected_len: usize) -> bool {
+    let Ok(expected_len) = u64::try_from(expected_len) else {
+        return false;
+    };
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_file() || metadata.len() != expected_len {
+        return false;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.uid() != effective_uid() || metadata.mode() & 0o777 != 0o600 {
+            return false;
+        }
     }
-    options.open(path)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Result<PathBuf> {
-    let mut temporary_file = None;
-    for _ in 0..16 {
-        let suffix = random_suffix()?;
-        let temporary = directory.join(format!(".thinpack-wamr-{suffix}.{}", library_extension()));
-        match create_private_file(&temporary) {
-            Ok(file) => {
-                temporary_file = Some((temporary, file));
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
+    let suffix = format!(".{}", library_extension());
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".thinpack-wamr-")
+        .suffix(&suffix)
+        .tempfile_in(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    let Some((temporary, mut file)) = temporary_file else {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "cannot allocate a temporary embedded library path",
-        ));
-    };
-    let write_result = (|| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(bytes)?;
-        file.flush()
-    })();
-    drop(file);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
+    temporary.write_all(bytes)?;
+    temporary.flush()?;
     #[cfg(windows)]
     {
-        let _ = fs::remove_file(path);
-        if fs::rename(&temporary, path).is_ok() {
-            Ok(path.to_path_buf())
-        } else {
-            Ok(temporary)
+        if cached_library_matches(path, bytes.len()) {
+            return Ok(path.to_path_buf());
         }
+        let _ = fs::remove_file(path);
     }
-    #[cfg(not(windows))]
-    {
-        fs::rename(&temporary, path).inspect_err(|_| {
-            let _ = fs::remove_file(&temporary);
-        })?;
-        Ok(path.to_path_buf())
-    }
+    temporary
+        .persist(path)
+        .map(|_| path.to_path_buf())
+        .map_err(|error| error.error)
 }
 
 fn embedded_library_directories() -> Vec<PathBuf> {
-    embedded_library_directories_from(|name| env::var_os(name), &env::temp_dir())
+    embedded_library_directories_from(
+        env::var_os("THINPACK_CACHE"),
+        dirs::cache_dir(),
+        &env::temp_dir(),
+    )
 }
 
 fn embedded_library_directories_from(
-    variable: impl Fn(&str) -> Option<OsString>,
+    thinpack_cache: Option<OsString>,
+    system_cache: Option<PathBuf>,
     temp_dir: &Path,
 ) -> Vec<PathBuf> {
     let mut directories = Vec::new();
-    let non_empty = |name: &str| variable(name).filter(|value| !value.is_empty());
-    if let Some(root) = non_empty("THINPACK_CACHE") {
+    if let Some(root) = thinpack_cache.filter(|value| !value.is_empty()) {
         directories.push(PathBuf::from(root).join("wasm"));
     }
-    if let Some(root) = non_empty("XDG_CACHE_HOME") {
-        directories.push(PathBuf::from(root).join("thinpack").join("wasm"));
-    }
-    #[cfg(windows)]
-    if let Some(root) = non_empty("LOCALAPPDATA") {
-        directories.push(PathBuf::from(root).join("thinpack").join("wasm"));
-    }
-    if let Some(root) = non_empty("HOME") {
-        directories.push(
-            PathBuf::from(root)
-                .join(".cache")
-                .join("thinpack")
-                .join("wasm"),
-        );
+    if let Some(root) = system_cache.filter(|path| !path.as_os_str().is_empty()) {
+        directories.push(root.join("thinpack").join("wasm"));
     }
     directories.push(fallback_library_directory_in(temp_dir));
     directories.dedup();
@@ -846,36 +834,21 @@ fn fallback_library_directory_in(temp_dir: &Path) -> PathBuf {
     {
         static NONCE: OnceLock<String> = OnceLock::new();
         let nonce = NONCE.get_or_init(|| {
-            random_suffix().unwrap_or_else(|_| {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                use std::time::{SystemTime, UNIX_EPOCH};
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
 
-                static FALLBACK_SERIAL: AtomicU64 = AtomicU64::new(0);
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |duration| duration.as_nanos());
-                format!(
-                    "{}-{nanos}-{}",
-                    std::process::id(),
-                    FALLBACK_SERIAL.fetch_add(1, Ordering::Relaxed)
-                )
-            })
+            static FALLBACK_SERIAL: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            format!(
+                "{}-{nanos}-{}",
+                std::process::id(),
+                FALLBACK_SERIAL.fetch_add(1, Ordering::Relaxed)
+            )
         });
         temp_dir.join(format!("thinpack-wasm-{nonce}"))
     }
-}
-
-fn random_suffix() -> io::Result<String> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    let mut suffix = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        suffix.push(char::from(HEX[usize::from(byte >> 4)]));
-        suffix.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    Ok(suffix)
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -1049,29 +1022,30 @@ mod tests {
 
     #[test]
     fn embedded_library_directories_follow_cache_precedence() {
-        let variables = |name: &str| match name {
-            "THINPACK_CACHE" => Some(OsString::from("/cache")),
-            "XDG_CACHE_HOME" => Some(OsString::from("/xdg")),
-            "HOME" => Some(OsString::from("/home/user")),
-            _ => None,
-        };
         let temp = Path::new("/tmp");
         assert_eq!(
-            embedded_library_directories_from(variables, temp),
+            embedded_library_directories_from(
+                Some(OsString::from("/cache")),
+                Some(PathBuf::from("/xdg")),
+                temp,
+            ),
             vec![
                 Path::new("/cache").join("wasm"),
                 Path::new("/xdg").join("thinpack").join("wasm"),
-                Path::new("/home/user")
-                    .join(".cache")
-                    .join("thinpack")
-                    .join("wasm"),
                 fallback_library_directory_in(temp),
             ]
         );
 
-        let empty = |_: &str| Some(OsString::new());
         assert_eq!(
-            embedded_library_directories_from(empty, temp),
+            embedded_library_directories_from(None, Some(PathBuf::from("/xdg")), temp),
+            vec![
+                Path::new("/xdg").join("thinpack").join("wasm"),
+                fallback_library_directory_in(temp),
+            ]
+        );
+
+        assert_eq!(
+            embedded_library_directories_from(Some(OsString::new()), Some(PathBuf::new()), temp),
             vec![fallback_library_directory_in(temp)]
         );
     }

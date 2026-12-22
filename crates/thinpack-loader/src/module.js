@@ -79,9 +79,11 @@
   // and formats. Source arrives unwrapped; this adds the one wrapper. Node
   // compiles CommonJS scripts under their filesystem path, so stack frames keep
   // plain paths while ES modules retain their file URLs.
-  const execute = (module, id, source, stack) => {
+  const execute = (module, id, source, stack, transformed = false) => {
     const rewritten =
-      source.length > 65536 ? ops.op_transform_large_scope_source(source) : "";
+      !transformed && source.length > 65536
+        ? ops.op_transform_large_scope_source(source)
+        : "";
     const code =
       "(function (exports, require, module, __filename, __dirname) {" +
       (rewritten || source) +
@@ -204,7 +206,7 @@
       } else if (kind === "j" || handler === defaultJson) {
         module.exports = JSON.parse(source);
       } else {
-        execute(module, id, source, stack);
+        execute(module, id, source, stack, kind === "f");
       }
     } catch (failure) {
       delete records[id];

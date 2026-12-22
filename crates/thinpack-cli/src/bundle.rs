@@ -137,22 +137,25 @@ pub(crate) fn write(
             Ok((written.payload, written.total))
         }
         Runtime::MachO(selection) => {
-            let payload = thinpack_pack::assemble(manifest, &compressed, compression)?;
             let output = std::path::absolute(output)?;
             let parent = output
                 .parent()
                 .ok_or_else(|| anyhow!("output has no parent directory"))?;
             let scratch = tempfile::tempdir_in(parent)?;
             let input = scratch.path().canonicalize()?.join("payload");
-            fs::write(&input, &payload)?;
+            let mut input_file = fs::File::create(&input)?;
+            let payload_len =
+                thinpack_pack::write_payload(manifest, &compressed, compression, &mut input_file)?;
+            drop(input_file);
             let signed = input.with_file_name("app");
             selection.link_macho(&input, &signed)?;
             selection.validate_binary(&signed)?;
+            #[cfg(windows)]
             if fs::symlink_metadata(&output).is_ok() {
                 fs::remove_file(&output)?;
             }
             fs::rename(signed, &output)?;
-            Ok((payload.len() as u64, fs::metadata(output)?.len()))
+            Ok((payload_len, fs::metadata(output)?.len()))
         }
     }
 }

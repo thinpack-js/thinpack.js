@@ -6,9 +6,10 @@
 //! `node-gyp-build`'s tuple and tag precedence instead of carrying every
 //! platform binary.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use object::{Architecture, BinaryFormat, Object as _};
+use object::{Architecture, BinaryFormat, Object as _, ReadCache, ReadRef};
 use thinpack_resolve::FileSystem;
 
 use crate::TargetPlatform;
@@ -249,14 +250,31 @@ pub(crate) fn select_bindings_addon(
 }
 
 fn addon_matches_target(path: &Path, target: TargetPlatform, fs: &dyn FileSystem) -> bool {
+    if let Ok(file) = File::open(path) {
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return false;
+        }
+        let cached = ReadCache::new(file);
+        let Ok(file) = object::File::parse(&cached) else {
+            // A file the object parser does not understand is left to the
+            // addon diagnostics rather than silently dropping a possible addon.
+            return true;
+        };
+        return object_matches_target(&file, target);
+    }
     let Ok(bytes) = fs.read(path) else {
         return false;
     };
     let Ok(file) = object::File::parse(bytes.as_slice()) else {
-        // A file the object parser does not understand is left to the
-        // addon diagnostics rather than silently dropping a possible addon.
         return true;
     };
+    object_matches_target(&file, target)
+}
+
+fn object_matches_target<'a, R: ReadRef<'a>>(
+    file: &object::File<'a, R>,
+    target: TargetPlatform,
+) -> bool {
     expected_format(target).is_some_and(|format| file.format() == format)
         && file.architecture() == expected_arch(target)
 }

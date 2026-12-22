@@ -63,9 +63,14 @@
     return error;
   };
 
+  const HISTOGRAM_EMPTY_MIN = 9223372036854776000;
+
   class RecordableHistogram {
     #values = [];
     #sorted = null;
+    #min = HISTOGRAM_EMPTY_MIN;
+    #max = 0;
+    #sum = 0;
     #highest;
 
     constructor(options = {}) {
@@ -89,6 +94,9 @@
         );
       }
       this.#values.push(value);
+      if (value < this.#min) this.#min = value;
+      if (value > this.#max) this.#max = value;
+      this.#sum += value;
       this.#sorted = null;
     }
 
@@ -110,6 +118,11 @@
         throw invalidArgument("histogram", "RecordableHistogram", other);
       }
       this.#values.push(...other.#values);
+      if (other.#values.length > 0) {
+        if (other.#min < this.#min) this.#min = other.#min;
+        if (other.#max > this.#max) this.#max = other.#max;
+        this.#sum += other.#sum;
+      }
       this.#sorted = null;
     }
 
@@ -121,18 +134,32 @@
       for (const value of other.#values) {
         removing.set(value, (removing.get(value) ?? 0) + 1);
       }
+      let min = HISTOGRAM_EMPTY_MIN;
+      let max = 0;
+      let sum = 0;
       this.#values = this.#values.filter((value) => {
         const count = removing.get(value) ?? 0;
-        if (count === 0) return true;
-        removing.set(value, count - 1);
-        return false;
+        if (count > 0) {
+          removing.set(value, count - 1);
+          return false;
+        }
+        if (value < min) min = value;
+        if (value > max) max = value;
+        sum += value;
+        return true;
       });
+      this.#min = min;
+      this.#max = max;
+      this.#sum = sum;
       this.#sorted = null;
     }
 
     reset() {
       this.#values = [];
       this.#sorted = null;
+      this.#min = HISTOGRAM_EMPTY_MIN;
+      this.#max = 0;
+      this.#sum = 0;
     }
 
     get count() {
@@ -140,21 +167,16 @@
     }
 
     get min() {
-      if (this.#values.length === 0) return 9223372036854776000;
-      return this.#sort()[0];
+      return this.#min;
     }
 
     get max() {
-      if (this.#values.length === 0) return 0;
-      const sorted = this.#sort();
-      return sorted[sorted.length - 1];
+      return this.#max;
     }
 
     get mean() {
       if (this.#values.length === 0) return NaN;
-      let sum = 0;
-      for (const value of this.#values) sum += value;
-      return sum / this.#values.length;
+      return this.#sum / this.#values.length;
     }
 
     get stddev() {

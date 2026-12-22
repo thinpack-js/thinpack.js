@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use rustc_hash::FxHashMap;
 use serde::Serialize;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::Error;
 
@@ -263,16 +263,17 @@ pub struct WorkerContext {
 
 impl WorkerSpec {
     #[must_use]
-    pub fn context(&self) -> WorkerContext {
-        WorkerContext {
+    pub fn into_parts(self) -> (WorkerEntry, WorkerContext) {
+        let context = WorkerContext {
             thread_id: self.thread_id,
             port: self.parent_port,
             peer: self.parent_peer,
-            argv: self.argv.clone(),
-            data: self.data.clone(),
-            environment_data: self.environment_data.clone(),
-            env: self.env.clone(),
-        }
+            argv: self.argv,
+            data: self.data,
+            environment_data: self.environment_data,
+            env: self.env,
+        };
+        (self.entry, context)
     }
 }
 
@@ -292,8 +293,7 @@ pub fn install_boot(boot: impl Fn(WorkerSpec) -> Result<(), Error> + Send + Sync
 
 struct WorkerState {
     parent_port: PortId,
-    outcome: OnceLock<Result<(), WorkerError>>,
-    done: Notify,
+    outcome: watch::Receiver<Option<Result<(), WorkerError>>>,
 }
 
 /// A worker failure, as the parent's `error` event observes it.
@@ -315,37 +315,22 @@ impl WorkerError {
 }
 
 impl WorkerState {
-    const fn new(parent_port: PortId) -> Self {
+    const fn new(
+        parent_port: PortId,
+        outcome: watch::Receiver<Option<Result<(), WorkerError>>>,
+    ) -> Self {
         Self {
             parent_port,
-            outcome: OnceLock::new(),
-            done: Notify::const_new(),
+            outcome,
         }
     }
 
-    fn finish(&self, outcome: Result<(), WorkerError>) {
-        let _ = self.outcome.set(outcome);
-        self.done.notify_waiters();
-    }
-
-    async fn done(&self) {
-        if self.outcome.get().is_some() {
-            return;
-        }
-        let mut notified = pin!(self.done.notified());
-        notified.as_mut().enable();
-        if self.outcome.get().is_some() {
-            return;
-        }
-        notified.await;
-    }
-
-    fn outcome(&self) -> Option<Result<(), WorkerError>> {
-        self.outcome.get().cloned()
-    }
-
-    fn succeeded(&self) -> bool {
-        matches!(self.outcome.get(), Some(Ok(())))
+    async fn wait(&self) -> Option<Result<(), WorkerError>> {
+        let mut rx = self.outcome.clone();
+        rx.wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.clone())
     }
 }
 
@@ -369,9 +354,9 @@ pub fn spawn(spec: WorkerSpec) -> Result<WorkerId, Error> {
         .get()
         .ok_or_else(|| Error::new("worker support is not installed"))?;
     let id = spec.thread_id;
-    let state = Arc::new(WorkerState::new(spec.parent_port));
+    let (done, outcome) = watch::channel(None);
+    let state = Arc::new(WorkerState::new(spec.parent_port, outcome));
 
-    let child = Arc::clone(&state);
     std::thread::Builder::new()
         .name(format!("thinpack-worker-{id}"))
         .spawn(move || {
@@ -379,7 +364,7 @@ pub fn spawn(spec: WorkerSpec) -> Result<WorkerId, Error> {
                 Ok(()) => Ok(()),
                 Err(error) => Err(WorkerError::new(&error)),
             };
-            child.finish(outcome);
+            let _ = done.send(Some(outcome));
         })
         .map_err(|error| Error::new(format!("cannot start worker thread: {error}")))?;
 
@@ -387,26 +372,15 @@ pub fn spawn(spec: WorkerSpec) -> Result<WorkerId, Error> {
     Ok(id)
 }
 
-/// Returns whether the worker finished without an error; `false` when the id
-/// is unknown.
-pub async fn wait_exit(id: WorkerId) -> bool {
-    let state = workers().get(&id).cloned();
-    match state {
-        Some(state) => {
-            state.done().await;
-            state.succeeded()
-        }
-        None => false,
-    }
-}
-
-/// Takes the reported failure and releases the completed worker record.
-#[must_use]
-pub fn worker_error(id: WorkerId) -> Option<WorkerError> {
-    let mut table = workers();
-    let outcome = table.get(&id)?.outcome()?;
-    table.remove(&id);
-    outcome.err()
+/// Waits for a worker to finish, returns its outcome, and releases its record.
+///
+/// Returns `None` when the id is unknown or the worker exited without reporting
+/// an outcome.
+pub async fn wait_outcome(id: WorkerId) -> Option<Result<(), WorkerError>> {
+    let state = workers().get(&id).cloned()?;
+    let outcome = state.wait().await;
+    workers().remove(&id);
+    outcome
 }
 
 pub fn terminate(id: WorkerId) {
@@ -421,9 +395,12 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
+    use tokio::sync::watch;
+
     use super::{
         WorkerEntry, WorkerError, WorkerSpec, WorkerState, broadcast_close, broadcast_open,
-        broadcast_post, channel, close, finish, peer, send, try_take, wait,
+        broadcast_post, channel, close, finish, next_thread_id, peer, send, try_take, wait,
+        wait_outcome, workers,
     };
 
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -541,7 +518,8 @@ mod tests {
             parent_peer: 11,
             thread_id: 12,
         };
-        let context = spec.context();
+        let (entry, context) = spec.into_parts();
+        assert!(matches!(entry, WorkerEntry::ModuleEval(_)));
         assert_eq!(context.thread_id, 12);
         assert_eq!(context.port, 10);
         assert_eq!(context.peer, 11);
@@ -553,27 +531,34 @@ mod tests {
 
     #[test]
     fn worker_state_wakes_waiters_and_records_outcome() {
-        let state = Arc::new(WorkerState::new(0));
+        let (done, outcome) = watch::channel(None);
+        let state = Arc::new(WorkerState::new(0, outcome));
         let waiter_a = Arc::clone(&state);
         let waiter_b = Arc::clone(&state);
-        let thread_a = std::thread::spawn(move || block_on(waiter_a.done()));
-        let thread_b = std::thread::spawn(move || block_on(waiter_b.done()));
-        state.finish(Ok(()));
-        thread_a.join().expect("waiter A");
-        thread_b.join().expect("waiter B");
-        assert!(state.succeeded());
+        let thread_a = std::thread::spawn(move || block_on(waiter_a.wait()));
+        let thread_b = std::thread::spawn(move || block_on(waiter_b.wait()));
+        let _ = done.send(Some(Ok(())));
+        assert!(matches!(thread_a.join().expect("waiter A"), Some(Ok(()))));
+        assert!(matches!(thread_b.join().expect("waiter B"), Some(Ok(()))));
 
-        let failed = WorkerState::new(0);
-        failed.finish(Err(WorkerError {
+        let (done, outcome) = watch::channel(None);
+        let id = next_thread_id();
+        workers().insert(id, Arc::new(WorkerState::new(0, outcome)));
+        let _ = done.send(Some(Err(WorkerError {
             name: "Error".to_owned(),
             message: "boom".to_owned(),
             code: Some("ERR_TEST".to_owned()),
-        }));
-        block_on(failed.done());
-        assert!(!failed.succeeded());
-        assert_eq!(
-            failed.outcome().and_then(Result::err).map(|e| e.message),
-            Some("boom".to_owned())
-        );
+        })));
+        let error = block_on(wait_outcome(id))
+            .and_then(Result::err)
+            .map(|e| e.message);
+        assert_eq!(error, Some("boom".to_owned()));
+        assert!(!workers().contains_key(&id));
+        assert!(block_on(wait_outcome(id)).is_none());
+
+        let (done, outcome) = watch::channel(None);
+        let abandoned = WorkerState::new(0, outcome);
+        drop(done);
+        assert!(block_on(abandoned.wait()).is_none());
     }
 }

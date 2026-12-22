@@ -440,7 +440,7 @@ fn parse_state_arg(ty: &Type, attr: Option<ValueAttr>) -> syn::Result<Option<Sta
         {
             Some(StateKind::Shared)
         }
-        _ if type_text(ty).contains("OpState") => {
+        _ if contains_op_state(ty) => {
             return fail(ty.span(), "unsupported `OpState` shape");
         }
         _ => None,
@@ -458,8 +458,54 @@ fn last_segment(ty: &Type) -> Option<&PathSegment> {
         _ => None,
     }
 }
-fn type_text(ty: &Type) -> String {
-    ty.to_token_stream().to_string().replace(' ', "")
+fn any_type_path(ty: &Type, predicate: &impl Fn(&syn::TypePath) -> bool) -> bool {
+    match ty {
+        Type::Path(path) => {
+            predicate(path)
+                || path
+                    .qself
+                    .as_ref()
+                    .is_some_and(|qself| any_type_path(&qself.ty, predicate))
+                || path.path.segments.iter().any(|segment| {
+                    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+                        return false;
+                    };
+                    args.args.iter().any(|arg| {
+                        matches!(arg, GenericArgument::Type(inner) if any_type_path(inner, predicate))
+                    })
+                })
+        }
+        Type::Reference(reference) => any_type_path(&reference.elem, predicate),
+        Type::Slice(slice) => any_type_path(&slice.elem, predicate),
+        Type::Array(array) => any_type_path(&array.elem, predicate),
+        Type::Paren(paren) => any_type_path(&paren.elem, predicate),
+        Type::Group(group) => any_type_path(&group.elem, predicate),
+        Type::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .any(|elem| any_type_path(elem, predicate)),
+        _ => false,
+    }
+}
+fn contains_op_state(ty: &Type) -> bool {
+    any_type_path(ty, &|path| {
+        path.path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "OpState")
+    })
+}
+fn contains_v8_path(ty: &Type) -> bool {
+    any_type_path(ty, &|path| {
+        let len = path.path.segments.len();
+        len > 1
+            && path
+                .path
+                .segments
+                .iter()
+                .take(len - 1)
+                .any(|segment| segment.ident == "v8")
+    })
 }
 fn type_arg<'a>(ty: &Type, segment: &'a PathSegment, count: usize) -> syn::Result<&'a Type> {
     if let PathArguments::AngleBracketed(args) = &segment.arguments
@@ -497,7 +543,7 @@ fn classify_base(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Re
         return classify_base(&paren.elem, attr, is_return);
     }
     let span = ty.span();
-    if type_text(ty).contains("v8::") {
+    if contains_v8_path(ty) {
         return fail(span, "V8 handle types unsupported");
     }
     if is_unit_type(ty) {
@@ -687,6 +733,12 @@ mod tests {
             parse_with("", "#[serde] fn op() -> Mode { todo!() }").expect("plain serde return");
         assert_eq!(parsed.return_value.kind, ReturnKind::Serde);
         assert!(!parsed.return_value.fallible);
+        let parsed = parse_with(
+            "",
+            "fn op(#[serde] config: MyOpStateConfig, #[serde] meta: my_v8::Config) {}",
+        )
+        .expect("segment matching must not reject user types containing OpState or v8");
+        assert_eq!(parsed.inputs.len(), 2);
         let parsed = parse_with(
             "",
             "#[buffer] fn op(#[buffer] data: JsBuffer) -> Option<JsBuffer> { todo!() }",

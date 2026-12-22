@@ -133,13 +133,8 @@
   const maskBytes = (source, output, offset, length, maskValue) => {
     const sourceBytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
     const outputBytes = new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
-    const mask0 = maskValue & 0xff;
-    const mask1 = (maskValue >>> 8) & 0xff;
-    const mask2 = (maskValue >>> 16) & 0xff;
-    const mask3 = (maskValue >>> 24) & 0xff;
-    const mask = [mask0, mask1, mask2, mask3];
     for (let index = 0; index < length; index += 1) {
-      outputBytes[offset + index] = sourceBytes[index] ^ mask[index & 3];
+      outputBytes[offset + index] = sourceBytes[index] ^ ((maskValue >>> ((index & 3) << 3)) & 0xff);
     }
   };
 

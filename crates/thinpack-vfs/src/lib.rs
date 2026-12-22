@@ -22,6 +22,53 @@ pub struct Vfs {
 /// file system, and both the `fs` module and the module loader split on it.
 pub const ROOT: &str = "/app";
 
+/// Normalizes Windows spellings of virtual `/app` paths (such as `C:\app\...`,
+/// `d:/APP/...`, or `\app\...`) to the POSIX `/app/...` namespace.
+///
+/// When `resolve_dot_segments` is `true`, `.` segments are dropped and `..`
+/// segments are resolved within `/app` (returning `None` if a `..` escapes
+/// `/app`). When `false`, `.` and `..` segments are preserved verbatim so
+/// callers that require strictly normal components can reject them.
+#[must_use]
+pub fn normalize_windows_payload_path(path: &str, resolve_dot_segments: bool) -> Option<String> {
+    let bytes = path.as_bytes();
+    let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &path[2..]
+    } else {
+        path
+    };
+    let rest = without_drive.strip_prefix(['/', '\\'])?;
+    let mut segments = rest.split(['/', '\\']);
+    let root = segments.next()?;
+    if !root.eq_ignore_ascii_case(ROOT.trim_start_matches('/')) {
+        return None;
+    }
+    let mut normalized = String::from(ROOT);
+    for segment in segments {
+        if segment.is_empty() {
+            continue;
+        }
+        if resolve_dot_segments {
+            match segment {
+                "." => continue,
+                ".." => {
+                    if normalized.len() == ROOT.len() {
+                        return None;
+                    }
+                    if let Some(slash) = normalized.rfind('/') {
+                        normalized.truncate(slash);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    Some(normalized)
+}
+
 /// The blob range a file record names, when it fits the blob.
 fn file_range(record: &thinpack_pack::FileRecord, blob_len: usize) -> Option<Range<usize>> {
     let start = usize::try_from(record.offset).ok()?;
@@ -343,5 +390,38 @@ mod tests {
     fn rejects_paths_outside_root() {
         let pack = build_pack(&[("/etc/passwd", b"nope")], &[]);
         assert!(Vfs::from_shared(pack).is_err());
+    }
+
+    #[test]
+    fn normalizes_windows_payload_paths() {
+        assert_eq!(
+            normalize_windows_payload_path(r"C:\app\cmds\hello.js", true).as_deref(),
+            Some("/app/cmds/hello.js")
+        );
+        assert_eq!(
+            normalize_windows_payload_path("d:/APP/./lib/../main.js", true).as_deref(),
+            Some("/app/main.js")
+        );
+        assert_eq!(
+            normalize_windows_payload_path(r"C:\app\..\escape.js", true),
+            None
+        );
+        assert_eq!(
+            normalize_windows_payload_path(r"\app\bin\..\jq.exe", false).as_deref(),
+            Some("/app/bin/../jq.exe")
+        );
+        assert_eq!(
+            normalize_windows_payload_path(r"C:\app\bin\.\jq.exe", false).as_deref(),
+            Some("/app/bin/./jq.exe")
+        );
+        assert_eq!(
+            normalize_windows_payload_path(r"C:\application\jq.exe", false),
+            None
+        );
+        assert_eq!(
+            normalize_windows_payload_path(r"C:\tmp\app\x.js", true),
+            None
+        );
+        assert_eq!(normalize_windows_payload_path("app/bin/jq.exe", true), None);
     }
 }

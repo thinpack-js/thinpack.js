@@ -6,9 +6,85 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use tokio::io::unix::AsyncFd;
 #[cfg(windows)]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use tokio::net::{TcpListener, TcpStream};
+
+use super::connection::TakenStream;
+
+/// Accepted TCP or Unix domain socket listener shared by TLS and HTTP/2.
+#[derive(Debug)]
+pub enum ListenerKind {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+impl ListenerKind {
+    /// Accepts the next inbound socket, disabling Nagle's algorithm on TCP.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error reported by the underlying listener.
+    pub async fn accept(&self) -> io::Result<TakenStream> {
+        match self {
+            Self::Tcp(listener) => {
+                let (stream, _) = listener.accept().await?;
+                let _ = stream.set_nodelay(true);
+                Ok(TakenStream::Tcp(stream))
+            }
+            #[cfg(unix)]
+            Self::Unix(listener) => {
+                let (stream, _) = listener.accept().await?;
+                Ok(TakenStream::Unix(stream))
+            }
+        }
+    }
+
+    /// Returns the formatted local address or Unix socket path.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error reported by `local_addr`.
+    pub fn local_address(&self) -> io::Result<String> {
+        match self {
+            Self::Tcp(listener) => listener.local_addr().map(|address| address.to_string()),
+            #[cfg(unix)]
+            Self::Unix(listener) => listener
+                .local_addr()
+                .map(|address| unix_socket_path(&address)),
+        }
+    }
+}
+
+/// Returns `(local, remote)` formatted addresses for a taken stream.
+#[must_use]
+pub fn stream_info(stream: &TakenStream) -> (String, String) {
+    match stream {
+        TakenStream::Tcp(stream) => tcp_addresses(stream),
+        #[cfg(unix)]
+        TakenStream::Unix(stream) => unix_addresses(stream),
+    }
+}
+
+fn tcp_addresses(stream: &TcpStream) -> (String, String) {
+    (
+        stream
+            .local_addr()
+            .map_or_default(|address| address.to_string()),
+        stream
+            .peer_addr()
+            .map_or_default(|address| address.to_string()),
+    )
+}
+
+#[cfg(unix)]
+fn unix_addresses(stream: &UnixStream) -> (String, String) {
+    (
+        path_name(stream.local_addr()),
+        path_name(stream.peer_addr()),
+    )
+}
 
 pub(super) enum Transport {
     Tcp(TcpStream),
@@ -110,19 +186,9 @@ impl Transport {
 
     pub(super) fn addresses(&self) -> (String, String) {
         match self {
-            Self::Tcp(stream) => (
-                stream
-                    .local_addr()
-                    .map_or_default(|address| address.to_string()),
-                stream
-                    .peer_addr()
-                    .map_or_default(|address| address.to_string()),
-            ),
+            Self::Tcp(stream) => tcp_addresses(stream),
             #[cfg(unix)]
-            Self::Stream(stream) => (
-                path_name(stream.local_addr()),
-                path_name(stream.peer_addr()),
-            ),
+            Self::Stream(stream) => unix_addresses(stream),
             #[cfg(unix)]
             Self::Pipe(_) => (String::new(), String::new()),
             #[cfg(windows)]
@@ -248,9 +314,16 @@ async fn pipe_write(fd: &AsyncFd<OwnedFd>, data: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+fn unix_socket_path(address: &tokio::net::unix::SocketAddr) -> String {
+    address
+        .as_pathname()
+        .map_or_else(String::new, |path| path.display().to_string())
+}
+
+#[cfg(unix)]
 pub(super) fn path_name(address: io::Result<tokio::net::unix::SocketAddr>) -> String {
     address
         .ok()
-        .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
-        .unwrap_or_default()
+        .as_ref()
+        .map_or_else(String::new, unix_socket_path)
 }

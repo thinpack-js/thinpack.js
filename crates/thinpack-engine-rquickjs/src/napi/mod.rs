@@ -65,7 +65,7 @@ impl fmt::Debug for NativeAddonState {
     }
 }
 
-type RegisterFn = unsafe extern "C" fn(*mut NapiEnv, *mut HandleSlot) -> *mut HandleSlot;
+pub(crate) type RegisterFn = unsafe extern "C" fn(*mut NapiEnv, *mut HandleSlot) -> *mut HandleSlot;
 
 /// Node's `napi_module` registration record (`node_api.h`). The constructor of
 /// an addon built with the legacy `NAPI_MODULE` macro passes this struct to
@@ -155,12 +155,12 @@ impl NativeAddonState {
         self.temp_files.clear();
     }
 
-    pub(crate) fn load<'js>(
+    pub(crate) fn open_and_prepare(
         state: &RefCell<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &Ctx<'_>,
         filename: &str,
         bytes: &[u8],
-    ) -> rquickjs::Result<Value<'js>> {
+    ) -> rquickjs::Result<(*mut NapiEnv, RegisterFn)> {
         let failed = |message: String| -> rquickjs::Error {
             Exception::throw_message(ctx, &format!("{filename}: {message}"))
         };
@@ -197,9 +197,7 @@ impl NativeAddonState {
             (None, register)
         };
         let env_ptr = Self::prepare_env(state, ctx, library, staged, module, filename)?;
-        // `RefCell<NativeAddonState>` is NOT borrowed during addon registration so
-        // an addon's registration callback may re-entrantly load another addon.
-        Self::invoke_register(ctx, env_ptr, register)
+        Ok((env_ptr, register))
     }
 
     fn prepare_env(
@@ -233,7 +231,7 @@ impl NativeAddonState {
         Ok(env_ptr)
     }
 
-    fn invoke_register<'js>(
+    pub(crate) fn invoke_register<'js>(
         ctx: &Ctx<'js>,
         env_ptr: *mut NapiEnv,
         register: RegisterFn,
@@ -2408,8 +2406,12 @@ mod tests {
         let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
         context.with(|ctx| {
             let state = std::cell::RefCell::new(NativeAddonState::default());
-            let error =
-                NativeAddonState::load(&state, &ctx, "/app/bad.node", b"not a shared object");
+            let error = NativeAddonState::open_and_prepare(
+                &state,
+                &ctx,
+                "/app/bad.node",
+                b"not a shared object",
+            );
             assert!(error.is_err());
             assert!(take_pending_napi_module().is_none());
             let state = state.borrow();

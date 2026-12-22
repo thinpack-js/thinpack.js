@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::ffi::c_char;
 
 use rquickjs::{Coerced, Ctx, Exception, FromJs, Object, Symbol, Value, qjs};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use thinpack_engine::{EngineError, ExceptionInfo};
 
 use crate::{RQuickJsRuntime, notify_unhandled_rejection};
@@ -40,36 +41,85 @@ impl EngineError for RQuickJsError {
 /// Currently unhandled promise rejections keyed by promise identity.
 #[derive(Default)]
 pub(crate) struct RejectionState {
-    entries: Vec<(u64, ExceptionInfo)>,
+    next_seq: u64,
+    entries: FxHashMap<u64, (u64, ExceptionInfo)>,
 }
 
 impl RejectionState {
     pub(crate) fn record_unhandled(&mut self, key: u64, exception: ExceptionInfo) {
-        if let Some((_, existing)) = self.entries.iter_mut().find(|(entry, _)| *entry == key) {
+        if let Some((_, existing)) = self.entries.get_mut(&key) {
             *existing = exception;
         } else {
-            self.entries.push((key, exception));
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.entries.insert(key, (seq, exception));
         }
     }
 
     pub(crate) fn mark_handled(&mut self, key: u64) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|(entry, _)| *entry != key);
-        self.entries.len() != before
+        self.entries.remove(&key).is_some()
     }
 
     pub(crate) fn snapshot(&self) -> Vec<ExceptionInfo> {
-        self.entries
-            .iter()
+        let mut entries: Vec<_> = self.entries.values().collect();
+        entries.sort_unstable_by_key(|(seq, _)| *seq);
+        entries
+            .into_iter()
             .map(|(_, exception)| exception.clone())
             .collect()
     }
 }
 
 pub(crate) struct PendingRejection {
-    pub(crate) key: u64,
     pub(crate) promise: rquickjs::Persistent<Value<'static>>,
     pub(crate) reason: rquickjs::Persistent<Value<'static>>,
+}
+
+/// Queue of pending unhandled rejections with O(1) lookup and removal by key.
+#[derive(Default)]
+pub(crate) struct PendingRejections {
+    order: VecDeque<u64>,
+    entries: FxHashMap<u64, PendingRejection>,
+}
+
+impl PendingRejections {
+    pub(crate) fn contains_key(&self, key: u64) -> bool {
+        self.entries.contains_key(&key)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: u64,
+        promise: rquickjs::Persistent<Value<'static>>,
+        reason: rquickjs::Persistent<Value<'static>>,
+    ) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.entries.entry(key) {
+            entry.insert(PendingRejection { promise, reason });
+            self.order.push_back(key);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: u64) -> bool {
+        let removed = self.entries.remove(&key).is_some();
+        if removed && self.entries.is_empty() {
+            self.order.clear();
+        }
+        removed
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<(u64, PendingRejection)> {
+        while let Some(key) = self.order.pop_front() {
+            if let Some(entry) = self.entries.remove(&key) {
+                return Some((key, entry));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
+    }
 }
 
 pub(crate) fn promise_key(promise: &Value<'_>) -> u64 {
@@ -87,14 +137,13 @@ pub(crate) fn promise_key(promise: &Value<'_>) -> u64 {
 
 pub(crate) fn flush_pending_rejections(runtime: &RQuickJsRuntime) -> Result<(), RQuickJsError> {
     loop {
-        let entry = {
+        let (key, entry) = {
             let mut pending = runtime.pending_rejections.borrow_mut();
             let Some(entry) = pending.pop_front() else {
                 return Ok(());
             };
             entry
         };
-        let key = entry.key;
         let result: rquickjs::Result<()> = runtime.context.with(|ctx| {
             let promise = entry.promise.restore(&ctx)?;
             let reason = entry.reason.restore(&ctx)?;

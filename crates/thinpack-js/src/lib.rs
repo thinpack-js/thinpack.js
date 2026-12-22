@@ -8,7 +8,7 @@
 use std::env;
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_codegen::{Codegen, CodegenOptions};
@@ -27,7 +27,7 @@ const WINDOW: u32 = 22;
 /// Expands to the Brotli-compressed bytes of a module/builtin `src/$file`.
 ///
 /// Paths are relative to the crate's `src/` directory, including in nested modules.
-/// The expansion uses `include_str!` to track changes to the JavaScript source.
+/// The expansion uses `include_bytes!` to track changes to the JavaScript source.
 ///
 /// # Panics
 ///
@@ -70,21 +70,28 @@ fn js_expanded(input: TokenStream, mangle_top_level: bool) -> TokenStream {
             Literal::string(&path).into(),
         ]),
     );
-    let tracking = macro_call("include_str", absolute_path);
+    let tracking = macro_call("include_bytes", absolute_path);
     let span = Span::call_site();
+    let is_module = Path::new(&path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mjs"));
     let body = [
         Ident::new("const", span).into(),
         Ident::new("_", span).into(),
         Punct::new(':', Spacing::Alone).into(),
         Punct::new('&', Spacing::Alone).into(),
-        Ident::new("str", span).into(),
+        Group::new(
+            Delimiter::Bracket,
+            TokenTree::from(Ident::new("u8", span)).into(),
+        )
+        .into(),
         Punct::new('=', Spacing::Alone).into(),
     ]
     .into_iter()
     .chain(tracking)
     .chain([
         Punct::new(';', Spacing::Alone).into(),
-        Literal::byte_string(&compress(source, mangle_top_level)).into(),
+        Literal::byte_string(&compress(source, mangle_top_level, is_module)).into(),
     ])
     .collect();
     TokenTree::from(Group::new(Delimiter::Brace, body)).into()
@@ -148,8 +155,11 @@ fn try_minify(
     Some(code.into_bytes())
 }
 
-fn minify(source: &str, mangle_top_level: bool) -> Option<Vec<u8>> {
+fn minify(source: &str, mangle_top_level: bool, is_module: bool) -> Option<Vec<u8>> {
     let mut allocator = Allocator::default();
+    if is_module {
+        return try_minify(&allocator, source, SourceType::mjs(), mangle_top_level);
+    }
     // Parse as a script first so CommonJS/builtin sources keep `'use strict'`
     // directives and sloppy-mode syntax (`with`, top-level `return`); reset the
     // arena before falling back to an ES module parse.
@@ -162,13 +172,13 @@ fn minify(source: &str, mangle_top_level: bool) -> Option<Vec<u8>> {
 
 /// The workspace release build override disables debug assertions for proc
 /// macros, selecting release Brotli quality in release builds.
-fn compress(source: &str, mangle_top_level: bool) -> Vec<u8> {
+fn compress(source: &str, mangle_top_level: bool, is_module: bool) -> Vec<u8> {
     let quality = if cfg!(debug_assertions) {
         DEV_QUALITY
     } else {
         RELEASE_QUALITY
     };
-    let minified = minify(source, mangle_top_level);
+    let minified = minify(source, mangle_top_level, is_module);
     let source = minified.as_deref().unwrap_or(source.as_bytes());
     let mut compressed = Vec::with_capacity(source.len() / 4);
     {
@@ -217,7 +227,10 @@ mod tests {
         "#;
         let expected =
             r"export function format(e,t=`é`){return/a b/.test(e)?`${e} ${t}`:String.raw`a\nb`}";
-        assert_eq!(minify(source, true).as_deref(), Some(expected.as_bytes()));
+        assert_eq!(
+            minify(source, true, true).as_deref(),
+            Some(expected.as_bytes())
+        );
     }
 
     #[test]
@@ -227,7 +240,7 @@ mod tests {
             with (scope) { return result; }
         ";
         assert_eq!(
-            minify(source, true).as_deref(),
+            minify(source, true, false).as_deref(),
             Some(&b"with(scope)return result;"[..])
         );
     }
@@ -235,7 +248,7 @@ mod tests {
     #[test]
     fn preserves_script_top_level_bindings() {
         let source = "var globalValue = 1; function helper() { return globalValue; }";
-        let output = String::from_utf8(minify(source, false).unwrap()).unwrap();
+        let output = String::from_utf8(minify(source, false, false).unwrap()).unwrap();
         assert!(output.contains("globalValue"), "{output}");
         assert!(output.contains("helper"), "{output}");
     }
@@ -252,7 +265,7 @@ mod tests {
             }
             export { outer };
         ";
-        let output = String::from_utf8(minify(source, true).unwrap()).unwrap();
+        let output = String::from_utf8(minify(source, true, true).unwrap()).unwrap();
         for name in [
             "outer",
             "innerHelper",
@@ -269,7 +282,7 @@ mod tests {
         let source = r"
             /* @__PURE__ */ globalThis.sideEffect();
         ";
-        let output = String::from_utf8(minify(source, true).unwrap()).unwrap();
+        let output = String::from_utf8(minify(source, true, false).unwrap()).unwrap();
         assert!(
             output.contains("sideEffect()"),
             "call dropped from {output}"
@@ -280,7 +293,7 @@ mod tests {
     fn preserves_strict_mode_directives() {
         let source = "/* directive */ 'use strict';\n\n run();";
         assert_eq!(
-            minify(source, true).as_deref(),
+            minify(source, true, false).as_deref(),
             Some(&b"\"use strict\";run();"[..])
         );
     }
@@ -288,9 +301,9 @@ mod tests {
     #[test]
     fn compresses_original_source_if_parsing_fails() {
         for source in ["// incomplete\nconst x =", "// recovered error\nconst x;"] {
-            assert!(minify(source, true).is_none());
+            assert!(minify(source, true, false).is_none());
 
-            let compressed = compress(source, true);
+            let compressed = compress(source, true, false);
             let mut decoded = Vec::new();
             brotli::Decompressor::new(compressed.as_slice(), 4096)
                 .read_to_end(&mut decoded)

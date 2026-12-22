@@ -38,6 +38,7 @@ impl<'js> OpHelpers<'js> {
 pub(crate) fn prepare_op_functions<'js>(
     ctx: &Ctx<'js>,
     bindings: &[InstalledOp],
+    bridge: &Rc<RefCell<BridgeHelpers>>,
 ) -> rquickjs::Result<Vec<(&'static str, Function<'js>)>> {
     if bindings.is_empty() {
         return Ok(Vec::new());
@@ -76,6 +77,7 @@ pub(crate) fn prepare_op_functions<'js>(
                 },
             )?
         } else {
+            let bridge = Rc::clone(bridge);
             Function::new(
                 ctx.clone(),
                 move |call_ctx: Ctx<'js>,
@@ -95,7 +97,13 @@ pub(crate) fn prepare_op_functions<'js>(
                             op_value_to_js_with(&call_ctx, value, ToJsHelpers::Op(helpers.as_ref()))
                         }
                         Ok(OpOutcome::Promise(promise)) => {
-                            helpers.create_promise.call((promise.0,))
+                            let value: Value<'js> = helpers.create_promise.call((promise.0,))?;
+                            bridge
+                                .borrow()
+                                .pending_js_promises
+                                .borrow_mut()
+                                .insert(promise);
+                            Ok(value)
                         }
                         Err(error) => throw_op_error(
                             &call_ctx,
@@ -186,10 +194,18 @@ pub(crate) fn resolve_promise_in_ctx(
     if let OpValue::Error(error) = value {
         return reject_promise_in_ctx(ctx, bridge, promise, &error);
     }
+    // Host-invoked ops have core promise ids but no JS promise stub; skip
+    // converting the value to JS when no JS promise awaits settlement.
+    if !bridge
+        .borrow()
+        .pending_js_promises
+        .borrow_mut()
+        .remove(&promise)
+    {
+        return Ok(());
+    }
     let resolve = bridge.borrow().resolve_promise(ctx)?;
     let js_value = op_value_to_js_with(ctx, value, ToJsHelpers::Bridge(bridge))?;
-    // Host-invoked ops have core promise ids but no JS promise stub; settlement
-    // returns false for those and is intentionally ignored.
     let _: bool = resolve.call((promise.0, js_value))?;
     Ok(())
 }
@@ -200,6 +216,14 @@ pub(crate) fn reject_promise_in_ctx(
     promise: PromiseId,
     error: &OpError,
 ) -> rquickjs::Result<()> {
+    if !bridge
+        .borrow()
+        .pending_js_promises
+        .borrow_mut()
+        .remove(&promise)
+    {
+        return Ok(());
+    }
     let reject = bridge.borrow().reject_promise(ctx)?;
     let _: bool = reject.call((
         promise.0,

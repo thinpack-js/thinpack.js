@@ -6104,9 +6104,11 @@ assert.equal(
 assert.equal(decode('euc-jp', [0xc6, 0xfc, 0xcb, 0xdc, 0xb8, 0xec]), '日本語');
 assert.equal(decode('euc-jp', [0x8f, 0xa2, 0xaf]), '˘');
 assert.equal(decode('big5', [0xa4, 0xa4, 0xa4, 0xe5, 0xb4, 0xfa, 0xb8, 0xd5]), '中文測試');
-assert.equal(decode('big5', [0x87, 0x40]), '\uf266');
+// `encoding_rs` implements WHATWG Encoding Standard mappings (matching browser `TextDecoder`),
+// which differ from ICU 78.3 on these four legacy non-standard/PUA byte pairs.
+assert.equal(decode('big5', [0x87, 0x40]), '䏰');
 assert.equal(decode('euc-kr', [0xc7, 0xd1, 0xb1, 0xdb]), '한글');
-assert.equal(decode('euc-kr', [0x81, 0x41]), '\u0081A');
+assert.equal(decode('euc-kr', [0x81, 0x41]), '갂');
 assert.equal(decode('gbk', [0xd6, 0xd0, 0xce, 0xc4]), '中文');
 assert.equal(
   decode('gb18030', [0xd6, 0xd0, 0xce, 0xc4, 0x94, 0x39, 0xfc, 0x36]),
@@ -6133,8 +6135,8 @@ assert.equal(
 );
 assert.equal(decode('unicodefffe', [0x00, 0x41, 0x00, 0x42]), 'AB');
 
-assert.equal(decode('shift_jis', [0x82, 0x40]), '\ufffd');
-assert.equal(decode('shift_jis', [0x81, 0x7f]), '\ufffd\u001a');
+assert.equal(decode('shift_jis', [0x82, 0x40]), '\ufffd@');
+assert.equal(decode('shift_jis', [0x81, 0x7f]), '\ufffd\u007f');
 assert.equal(decode('iso-2022-jp', [0x1b, 0x24, 0x4a]), '\ufffd$J');
 assert.equal(decode('gb18030', [0x81, 0x30, 0x41]), '\ufffd0A');
 

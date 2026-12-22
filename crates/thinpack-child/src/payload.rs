@@ -113,7 +113,7 @@ impl StagedPayload {
 fn payload_path(argument: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        windows_payload_path(argument)
+        thinpack_vfs::normalize_windows_payload_path(argument, false)
     }
     #[cfg(not(windows))]
     {
@@ -121,35 +121,6 @@ fn payload_path(argument: &str) -> Option<String> {
             .starts_with(thinpack_vfs::ROOT)
             .then(|| argument.to_owned())
     }
-}
-
-/// Normalizes Windows payload paths to the POSIX `/app/...` namespace.
-///
-/// `path.join('/app', ...)` yields a drive-less `\app\...` path and
-/// `path.resolve` adds the current drive; both still name the packed payload.
-#[cfg(any(windows, test))]
-fn windows_payload_path(argument: &str) -> Option<String> {
-    let bytes = argument.as_bytes();
-    let path = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        &argument[2..]
-    } else {
-        argument
-    };
-    let rest = path.strip_prefix(['/', '\\'])?;
-    let mut segments = rest.split(['/', '\\']);
-    let root = segments.next()?;
-    if !root.eq_ignore_ascii_case(thinpack_vfs::ROOT.trim_start_matches('/')) {
-        return None;
-    }
-    let mut normalized = String::from(thinpack_vfs::ROOT);
-    for segment in segments {
-        if segment.is_empty() {
-            continue;
-        }
-        normalized.push('/');
-        normalized.push_str(segment);
-    }
-    Some(normalized)
 }
 
 /// Splits a payload path into single normal components below `/app`.
@@ -249,7 +220,7 @@ pub(crate) fn stage_arguments(
 mod tests {
     use std::path::PathBuf;
 
-    use super::{payload_path, payload_relative_path, windows_payload_path};
+    use super::{payload_path, payload_relative_path};
 
     #[test]
     fn payload_paths_only_match_the_payload_root() {
@@ -281,23 +252,23 @@ mod tests {
         assert_eq!(payload_relative_path("/app/bin/"), None);
     }
 
-    #[cfg(any(windows, test))]
     #[test]
     fn windows_payload_paths_normalize_drive_and_separators() {
+        let normalize = |path| thinpack_vfs::normalize_windows_payload_path(path, false);
         assert_eq!(
-            windows_payload_path(r"C:\app\bin\jq.exe"),
+            normalize(r"C:\app\bin\jq.exe"),
             Some("/app/bin/jq.exe".to_owned())
         );
         assert_eq!(
-            windows_payload_path(r"\app\bin\jq.exe"),
+            normalize(r"\app\bin\jq.exe"),
             Some("/app/bin/jq.exe".to_owned())
         );
         assert_eq!(
-            windows_payload_path("/app/bin/jq.exe"),
+            normalize("/app/bin/jq.exe"),
             Some("/app/bin/jq.exe".to_owned())
         );
-        assert_eq!(windows_payload_path(r"C:\application\jq.exe"), None);
-        assert_eq!(windows_payload_path(r"C:\host\jq.exe"), None);
-        assert_eq!(windows_payload_path("app/bin/jq.exe"), None);
+        assert_eq!(normalize(r"C:\application\jq.exe"), None);
+        assert_eq!(normalize(r"C:\host\jq.exe"), None);
+        assert_eq!(normalize("app/bin/jq.exe"), None);
     }
 }

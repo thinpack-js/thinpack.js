@@ -78,34 +78,6 @@
     return der.subarray(bits.start + 1, bits.end);
   };
 
-  const base64urlEncode = (bytes) =>
-    wrapBytes(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const spkiToJwk = (spki, isEc) => {
-    const ringKey = spkiToRing(spki);
-    if (!isEc) {
-      const sequence = readDerElement(ringKey, 0);
-      const modulus = readDerElement(ringKey, sequence.start);
-      const exponent = readDerElement(ringKey, modulus.end);
-      const unsigned = (bytes) => {
-        let start = 0;
-        while (start < bytes.length - 1 && bytes[start] === 0) start += 1;
-        return bytes.subarray(start);
-      };
-      return {
-        kty: "RSA",
-        n: base64urlEncode(unsigned(ringKey.subarray(modulus.start, modulus.end))),
-        e: base64urlEncode(unsigned(ringKey.subarray(exponent.start, exponent.end))),
-      };
-    }
-    const size = (ringKey.length - 1) / 2;
-    return {
-      kty: "EC",
-      crv: size === 48 ? "P-384" : "P-256",
-      x: base64urlEncode(ringKey.subarray(1, 1 + size)),
-      y: base64urlEncode(ringKey.subarray(1 + size)),
-    };
-  };
-
   const verifyAlgorithm = (algorithm, key) => {
     const name = typeof algorithm === "string" ? algorithm : algorithm?.name;
     const digest = normalizeAlgorithm(hashNameOf(algorithm));
@@ -1501,7 +1473,7 @@
               _kind: kind,
               _key: ringKey,
               _spki: spki,
-              _jwk: spkiToJwk(spki, isEc),
+              _jwk: ops.op_crypto_export_jwk("public", spki),
             });
           }
           if (format === "pkcs8") {

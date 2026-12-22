@@ -1,13 +1,20 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
 
 use rquickjs::qjs;
+use rustc_hash::FxHashSet;
 
 use super::env::{
     AsyncContextState, AsyncWork, Deferred, HandleSlot, NAPI_CALLBACK_SCOPE_MISMATCH,
     NAPI_FUNCTION_EXPECTED, NAPI_INVALID_ARG, NAPI_OK, NAPI_PENDING_EXCEPTION, NapiAsyncComplete,
     NapiAsyncExecute, NapiEnv, napi_call, require_object, require_out, require_string, write_out,
 };
+
+thread_local! {
+    static ASYNC_CLEANUP_HOOKS: RefCell<FxHashSet<usize>> =
+        RefCell::new(FxHashSet::default());
+}
 
 fn settle_deferred(
     env: &NapiEnv,
@@ -355,10 +362,14 @@ pub(crate) extern "C" fn napi_add_async_cleanup_hook(
         let pointer = ptr::from_ref(Box::as_ref(&entry))
             .cast_mut()
             .cast::<c_void>();
+        let key = pointer as usize;
         env.state
             .borrow_mut()
             .async_cleanup_hooks
-            .insert(pointer as usize, entry);
+            .insert(key, entry);
+        ASYNC_CLEANUP_HOOKS.with(|hooks| {
+            hooks.borrow_mut().insert(key);
+        });
         if !remove_handle.is_null() {
             unsafe {
                 *remove_handle = pointer;
@@ -373,12 +384,21 @@ pub(crate) extern "C" fn napi_remove_async_cleanup_hook(remove_handle: *mut c_vo
     if remove_handle.is_null() {
         return NAPI_INVALID_ARG;
     }
-    // SAFETY: `remove_handle` must be a handle returned by
-    // `napi_add_async_cleanup_hook` while it remains registered.
+    let key = remove_handle as usize;
+    let is_registered = ASYNC_CLEANUP_HOOKS.with(|hooks| hooks.borrow().contains(&key));
+    if !is_registered {
+        return NAPI_INVALID_ARG;
+    }
+    // SAFETY: `key` is registered in `ASYNC_CLEANUP_HOOKS`, so `remove_handle`
+    // points to a live `AsyncCleanupHookEntry` owned by `async_cleanup_hooks`
+    // or detached by environment teardown awaiting removal.
     let handle = remove_handle.cast::<super::env::AsyncCleanupHookEntry>();
     let env_ptr = unsafe { (*handle).env };
     if env_ptr.is_null() {
         // Environment teardown already ran the hook and detached this handle.
+        ASYNC_CLEANUP_HOOKS.with(|hooks| {
+            hooks.borrow_mut().remove(&key);
+        });
         drop(unsafe { Box::from_raw(handle) });
         return NAPI_OK;
     }
@@ -389,9 +409,12 @@ pub(crate) extern "C" fn napi_remove_async_cleanup_hook(remove_handle: *mut c_vo
         .state
         .borrow_mut()
         .async_cleanup_hooks
-        .remove(&(remove_handle as usize))
+        .remove(&key)
         .is_some();
     if removed {
+        ASYNC_CLEANUP_HOOKS.with(|hooks| {
+            hooks.borrow_mut().remove(&key);
+        });
         env.record_status(NAPI_OK);
         NAPI_OK
     } else {

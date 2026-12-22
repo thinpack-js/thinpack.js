@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
@@ -322,20 +322,46 @@ fn format_lookup_addresses(addresses: &[IpAddr], family: u8) -> Result<String, J
     Ok(out)
 }
 
+#[derive(Debug, Default)]
+struct ResolverCache {
+    entries: HashMap<String, TokioResolver>,
+    order: VecDeque<String>,
+}
+
+impl ResolverCache {
+    fn get(&mut self, key: &str) -> Option<TokioResolver> {
+        let resolver = self.entries.get(key)?.clone();
+        if !key.is_empty()
+            && let Some(pos) = self.order.iter().position(|entry| entry == key)
+            && let Some(entry) = self.order.remove(pos)
+        {
+            self.order.push_back(entry);
+        }
+        Some(resolver)
+    }
+
+    fn insert(&mut self, key: String, resolver: TokioResolver) {
+        if self.entries.len() >= MAX_CACHED_RESOLVERS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        if !key.is_empty() {
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, resolver);
+    }
+}
+
 /// Resolvers are `Clone` over a name-server pool and a cache, so one per server set
 /// is shared by every query. Building one reads the system configuration (and
 /// `/etc/hosts`), which must not happen per call.
 #[derive(Debug, Default)]
-pub(crate) struct Resolvers(Mutex<HashMap<String, TokioResolver>>);
+pub(crate) struct Resolvers(Mutex<ResolverCache>);
 
 impl Resolvers {
     async fn get(&self, servers: String) -> Result<TokioResolver, JsErrorBox> {
-        let cached = self
-            .0
-            .lock()
-            .expect("dns resolver cache")
-            .get(&servers)
-            .cloned();
+        let cached = self.0.lock().expect("dns resolver cache").get(&servers);
         if let Some(resolver) = cached {
             return Ok(resolver);
         }
@@ -351,10 +377,7 @@ impl Resolvers {
         .map_err(|error| JsErrorBox::coded("ESERVFAIL", error))??;
         let mut cache = self.0.lock().expect("dns resolver cache");
         if let Some(existing) = cache.get(&servers) {
-            return Ok(existing.clone());
-        }
-        if cache.len() >= MAX_CACHED_RESOLVERS {
-            cache.retain(|key, _| key.is_empty());
+            return Ok(existing);
         }
         cache.insert(servers, resolver.clone());
         Ok(resolver)

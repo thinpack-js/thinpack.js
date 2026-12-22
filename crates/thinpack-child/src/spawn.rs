@@ -293,7 +293,18 @@ impl Spawn {
             .stdin(stdio.stdin.process()?)
             .stdout(stdio.stdout.process()?)
             .stderr(stdio.stderr.process()?);
-        if !self.inherit_env {
+        if self.inherit_env {
+            // Strip parent IPC/cluster bootstrap variables from child processes instead
+            // of mutating the live process environment with `unsafe remove_var`.
+            for key in [
+                "NODE_UNIQUE_ID",
+                "NODE_CHANNEL_FD",
+                "NODE_CHANNEL_PORT",
+                "NODE_CHANNEL_SERIALIZATION_MODE",
+            ] {
+                command.env_remove(key);
+            }
+        } else {
             command.env_clear();
         }
         command.envs(self.env.iter().map(|(key, value)| (key, value)));
@@ -431,35 +442,8 @@ fn duplicate_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
 /// parent end is a bidirectional stream (`child.stdio[n]`) like Node's `Socket`.
 #[cfg(unix)]
 fn socket_pair() -> std::io::Result<(StdUnixStream, OwnedFd)> {
-    let mut descriptors: [libc::c_int; 2] = [0; 2];
-    // SAFETY: `socketpair` writes two newly opened descriptors into the array.
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM,
-            0,
-            descriptors.as_mut_ptr(),
-        )
-    } == -1
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: both descriptors are open and unowned before this point.
-    let parent = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
-    // SAFETY: the second descriptor is likewise open and not owned elsewhere.
-    let child = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
-    for fd in [&parent, &child] {
-        // SAFETY: `fd` owns an open descriptor, so `fcntl` only reads its flags.
-        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-        if flags == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `fd` is open and `flags` came from `F_GETFD` above.
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok((StdUnixStream::from(parent), child))
+    let (parent, child) = StdUnixStream::pair()?;
+    Ok((parent, OwnedFd::from(child)))
 }
 
 /// Installs the extra stdio mappings in the child between fork and exec.

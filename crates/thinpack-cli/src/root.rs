@@ -143,30 +143,210 @@ fn read_pnpm_workspaces(path: &Path) -> Result<Vec<String>> {
 /// `collect_string_seq` (which read a block or flow sequence of scalars and
 /// return no members for a file without a `packages` list).
 fn parse_pnpm_packages(contents: &str) -> Result<Vec<String>> {
-    let value: serde_yaml::Value = serde_yaml::from_str(contents)?;
-    let Some(map) = value.as_mapping() else {
-        return Ok(Vec::new());
-    };
-    let Some(packages) = map
-        .iter()
-        .find_map(|(key, value)| (key.as_str() == Some("packages")).then_some(value))
-    else {
-        return Ok(Vec::new());
-    };
-    match packages {
-        serde_yaml::Value::Null => Ok(Vec::new()),
-        serde_yaml::Value::Sequence(entries) => {
-            let mut patterns = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let Some(pattern) = entry.as_str() else {
-                    bail!("workspace package entries must be strings");
-                };
-                patterns.push(pattern.to_owned());
-            }
-            Ok(patterns)
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let mut offset = 0;
+    while offset < contents.len() {
+        let line_start = offset;
+        let (raw_line, next_offset) = next_line(contents, offset);
+        offset = next_offset;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
         }
-        _ => bail!("`packages` must be a list"),
+        let Some(after_key) = line.strip_prefix("packages:") else {
+            continue;
+        };
+        if !after_key.is_empty() && !after_key.starts_with([' ', '\t']) {
+            continue;
+        }
+        let value = after_key.trim_start_matches([' ', '\t']);
+        if value.starts_with('[') {
+            let value_start = line_start + (line.len() - value.len());
+            return parse_flow_sequence(&contents[value_start..]);
+        }
+        return match strip_inline_comment(value).trim_end_matches([' ', '\t']) {
+            "" => parse_block_sequence(&contents[offset..]),
+            "null" | "~" => Ok(Vec::new()),
+            _ => bail!("`packages` must be a list"),
+        };
     }
+    Ok(Vec::new())
+}
+
+fn next_line(input: &str, start: usize) -> (&str, usize) {
+    input[start..].find('\n').map_or_else(
+        || (&input[start..], input.len()),
+        |len| (&input[start..start + len], start + len + 1),
+    )
+}
+
+fn strip_inline_comment(input: &str) -> &str {
+    let bytes = input.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'#' && (index == 0 || matches!(bytes[index - 1], b' ' | b'\t')) {
+            return &input[..index];
+        }
+    }
+    input
+}
+
+fn parse_block_sequence(rest: &str) -> Result<Vec<String>> {
+    let mut patterns = Vec::new();
+    let mut offset = 0;
+    while offset < rest.len() {
+        let (raw_line, next_offset) = next_line(rest, offset);
+        offset = next_offset;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let item = trimmed
+            .strip_prefix('-')
+            .filter(|after| after.is_empty() || after.starts_with([' ', '\t']));
+        let Some(after_dash) = item else {
+            if line.starts_with([' ', '\t']) {
+                if patterns.is_empty() {
+                    bail!("`packages` must be a list");
+                }
+                bail!("workspace package entries must be strings");
+            }
+            break;
+        };
+        patterns.push(parse_block_scalar(
+            after_dash.trim_start_matches([' ', '\t']),
+        )?);
+    }
+    Ok(patterns)
+}
+
+fn parse_block_scalar(input: &str) -> Result<String> {
+    let Some((value, tail)) = parse_maybe_quoted(input)? else {
+        return parse_plain_scalar(strip_inline_comment(input).trim_end_matches([' ', '\t']));
+    };
+    let trimmed = tail.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() || (trimmed.starts_with('#') && trimmed.len() < tail.len()) {
+        Ok(value)
+    } else {
+        bail!("unexpected trailing characters in `packages` entry")
+    }
+}
+
+fn parse_flow_sequence(input: &str) -> Result<Vec<String>> {
+    let mut rest = &input[1..];
+    let mut patterns = Vec::new();
+    loop {
+        rest = skip_flow_ws_and_comments(rest);
+        if let Some(after_close) = rest.strip_prefix(']') {
+            let (raw_tail, _) = next_line(after_close, 0);
+            let tail = raw_tail
+                .strip_suffix('\r')
+                .unwrap_or(raw_tail)
+                .trim_start_matches([' ', '\t']);
+            if !tail.is_empty() && !tail.starts_with('#') {
+                bail!("unexpected content after `]` in `packages`");
+            }
+            return Ok(patterns);
+        }
+        if rest.is_empty() {
+            bail!("unclosed flow sequence in `packages`");
+        }
+        let (entry, remaining) = if let Some(parsed) = parse_maybe_quoted(rest)? {
+            parsed
+        } else {
+            let end = find_flow_scalar_end(rest);
+            let value = parse_plain_scalar(rest[..end].trim_end_matches([' ', '\t']))?;
+            (value, &rest[end..])
+        };
+        patterns.push(entry);
+        rest = skip_flow_ws_and_comments(remaining);
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            rest = after_comma;
+        } else if !rest.starts_with(']') {
+            if rest.is_empty() {
+                bail!("unclosed flow sequence in `packages`");
+            }
+            bail!("expected `,` or `]` in `packages` list");
+        }
+    }
+}
+
+fn skip_flow_ws_and_comments(mut input: &str) -> &str {
+    loop {
+        let trimmed = input.trim_start_matches([' ', '\t', '\r', '\n']);
+        if let Some(after_hash) = trimmed.strip_prefix('#') {
+            input = after_hash
+                .find('\n')
+                .map_or("", |newline| &after_hash[newline + 1..]);
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn find_flow_scalar_end(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        if matches!(byte, b',' | b']' | b'\r' | b'\n')
+            || (byte == b'#' && index > 0 && matches!(bytes[index - 1], b' ' | b'\t'))
+        {
+            return index;
+        }
+    }
+    input.len()
+}
+
+fn parse_maybe_quoted(input: &str) -> Result<Option<(String, &str)>> {
+    if let Some(rest) = input.strip_prefix('\'') {
+        let mut chars = rest.char_indices();
+        let mut value = String::new();
+        while let Some((index, ch)) = chars.next() {
+            if ch == '\'' {
+                if chars.as_str().starts_with('\'') {
+                    chars.next();
+                    value.push('\'');
+                } else {
+                    return Ok(Some((value, &rest[index + 1..])));
+                }
+            } else {
+                value.push(ch);
+            }
+        }
+        bail!("unterminated single-quoted string in `packages`");
+    }
+    if let Some(rest) = input.strip_prefix('"') {
+        let mut chars = rest.char_indices();
+        let mut value = String::new();
+        while let Some((index, ch)) = chars.next() {
+            match ch {
+                '"' => return Ok(Some((value, &rest[index + 1..]))),
+                '\\' => match chars.next() {
+                    Some((_, '\\')) => value.push('\\'),
+                    Some((_, '"')) => value.push('"'),
+                    Some((_, 'n')) => value.push('\n'),
+                    Some((_, 'r')) => value.push('\r'),
+                    Some((_, 't')) => value.push('\t'),
+                    Some((_, esc)) => bail!("unsupported escape sequence `\\{esc}` in `packages`"),
+                    None => bail!("unterminated escape sequence in `packages`"),
+                },
+                _ => value.push(ch),
+            }
+        }
+        bail!("unterminated double-quoted string in `packages`");
+    }
+    Ok(None)
+}
+
+fn parse_plain_scalar(scalar: &str) -> Result<String> {
+    if scalar.is_empty()
+        || scalar.starts_with(['[', '{'])
+        || scalar.contains(": ")
+        || scalar.ends_with(':')
+    {
+        bail!("workspace package entries must be strings");
+    }
+    Ok(scalar.to_owned())
 }
 
 /// Workspace member matching mirrors Deno's `PathOrPattern::from_relative` and
@@ -426,6 +606,34 @@ mod tests {
             Vec::<String>::new()
         );
         assert!(parse_pnpm_packages("packages: [\n").is_err());
+        assert_eq!(
+            parse_pnpm_packages(
+                "\u{feff}packages: ['packages/a''b', \"tools/\\\"x\\\"\\\\y\",]\r\n"
+            )
+            .unwrap(),
+            ["packages/a'b", "tools/\"x\"\\y"]
+        );
+        assert_eq!(
+            parse_pnpm_packages("packages: [] # empty\n").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_pnpm_packages("packages:\n").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_pnpm_packages("packages: null\n").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_pnpm_packages("packages: ~\n").unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(parse_pnpm_packages("packages: foo\n").is_err());
+        assert!(parse_pnpm_packages("packages:\n  foo: bar\n").is_err());
+        assert!(parse_pnpm_packages("packages:\n  - name: foo\n").is_err());
+        assert!(parse_pnpm_packages("packages: [{ a: 1 }]\n").is_err());
+        assert!(parse_pnpm_packages("packages: [[a]]\n").is_err());
     }
 
     #[test]

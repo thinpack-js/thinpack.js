@@ -145,64 +145,19 @@ enum BinField {
     Other(IgnoredAny),
 }
 
-struct PeerMeta {
-    optional: bool,
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PeerMeta {
+    Map(FxHashMap<String, MaybeBool>),
+    Other(IgnoredAny),
 }
 
-impl<'de> Deserialize<'de> for PeerMeta {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct PeerMetaVisitor;
-
-        impl<'de> Visitor<'de> for PeerMetaVisitor {
-            type Value = PeerMeta;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a peerDependenciesMeta entry")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut optional = false;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "optional" {
-                        optional = matches!(map.next_value::<MaybeBool>()?, MaybeBool::Bool(true));
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(PeerMeta { optional })
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(PeerMeta { optional: false })
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(PeerMeta { optional: false })
-            }
-
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(PeerMeta { optional: false })
-            }
-
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(PeerMeta { optional: false })
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(PeerMeta { optional: false })
-            }
-
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(PeerMeta { optional: false })
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(PeerMeta { optional: false })
-            }
-        }
-
-        deserializer.deserialize_any(PeerMetaVisitor)
+impl PeerMeta {
+    fn is_optional(&self) -> bool {
+        matches!(
+            self,
+            Self::Map(fields) if matches!(fields.get("optional"), Some(MaybeBool::Bool(true)))
+        )
     }
 }
 
@@ -218,7 +173,7 @@ impl PeerMetaMap {
         match self {
             Self::Map(entries) => entries
                 .into_iter()
-                .filter_map(|(name, meta)| meta.optional.then_some(name))
+                .filter_map(|(name, meta)| meta.is_optional().then_some(name))
                 .collect(),
             Self::Other(_) => Vec::new(),
         }
@@ -232,60 +187,24 @@ enum RawPackageType {
     Other(serde_json::Value),
 }
 
-/// Extracts only the keys of a JSON dependency object, skipping version values
-/// with [`IgnoredAny`] and tolerating non-object values.
-struct ObjectKeys(Vec<String>);
+/// Extracts only the keys of a JSON dependency object, tolerating non-object values.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ObjectKeys {
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "serde deserializes JSON objects as maps while discarding values"
+    )]
+    Map(BTreeMap<String, IgnoredAny>),
+    Other(IgnoredAny),
+}
 
-impl<'de> Deserialize<'de> for ObjectKeys {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectKeysVisitor;
-
-        impl<'de> Visitor<'de> for ObjectKeysVisitor {
-            type Value = ObjectKeys;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a dependency map")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut keys = Vec::with_capacity(map.size_hint().unwrap_or(0));
-                while let Some((key, _)) = map.next_entry::<String, IgnoredAny>()? {
-                    keys.push(key);
-                }
-                Ok(ObjectKeys(keys))
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(ObjectKeys(Vec::new()))
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(ObjectKeys(Vec::new()))
-            }
-
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(ObjectKeys(Vec::new()))
-            }
-
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(ObjectKeys(Vec::new()))
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(ObjectKeys(Vec::new()))
-            }
-
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(ObjectKeys(Vec::new()))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(ObjectKeys(Vec::new()))
-            }
+impl ObjectKeys {
+    fn into_keys(self) -> Vec<String> {
+        match self {
+            Self::Map(entries) => entries.into_keys().collect(),
+            Self::Other(_) => Vec::new(),
         }
-
-        deserializer.deserialize_any(ObjectKeysVisitor)
     }
 }
 
@@ -384,13 +303,13 @@ impl<'de> Deserialize<'de> for RawPackageJson {
                         }
                         PackageField::Bin => bin = Some(map.next_value::<BinField>()?),
                         PackageField::Dependencies => {
-                            dependencies = map.next_value::<ObjectKeys>()?.0;
+                            dependencies = map.next_value::<ObjectKeys>()?.into_keys();
                         }
                         PackageField::OptionalDependencies => {
-                            optional_dependencies = map.next_value::<ObjectKeys>()?.0;
+                            optional_dependencies = map.next_value::<ObjectKeys>()?.into_keys();
                         }
                         PackageField::PeerDependencies => {
-                            peer_dependencies = map.next_value::<ObjectKeys>()?.0;
+                            peer_dependencies = map.next_value::<ObjectKeys>()?.into_keys();
                         }
                         PackageField::PeerDependenciesMeta => {
                             optional_peers = map.next_value::<PeerMetaMap>()?.into_optional_names();
@@ -631,40 +550,34 @@ pub(crate) struct ManifestCache {
     packages: RwLock<FxHashMap<PathBuf, CachedManifest>>,
 }
 
-struct LoadedManifest {
-    bytes: Option<Vec<u8>>,
-    package: Result<Option<Arc<PackageJson>>, Error>,
-}
-
 impl ManifestCache {
-    fn load<P: Pass + ?Sized>(&self, path: &Path, pass: &P) -> Result<LoadedManifest, Error> {
-        // Own the entry so a callback can resolve through this cache again,
-        // and never hold the map lock across file I/O or JSON parsing.
-        if let Some(cached) = self.packages.read().unwrap().get(path) {
-            return Ok(LoadedManifest {
-                bytes: cached.bytes.clone(),
-                package: cached.package.clone(),
-            });
-        }
+    fn read_entry<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<CachedManifest, Error> {
         let bytes = read_manifest(path, pass)?;
         let package = bytes
             .as_deref()
             .map(|bytes| PackageJson::parse(path, bytes).map(Arc::new))
             .transpose();
-        let cached = CachedManifest {
-            bytes: bytes.clone(),
-            package,
-        };
-        let loaded = LoadedManifest {
-            bytes,
-            package: cached.package.clone(),
-        };
+        Ok(CachedManifest { bytes, package })
+    }
+
+    fn load_package<P: Pass + ?Sized>(
+        &self,
+        path: &Path,
+        pass: &P,
+    ) -> Result<Option<Arc<PackageJson>>, Error> {
+        // Clone only the Arc handle so a callback can resolve through this cache
+        // again without holding the map lock across file I/O or JSON parsing.
+        if let Some(cached) = self.packages.read().unwrap().get(path) {
+            return cached.package.clone();
+        }
+        let cached = Self::read_entry(path, pass)?;
         self.packages
             .write()
             .unwrap()
             .entry(path.to_path_buf())
-            .or_insert(cached);
-        Ok(loaded)
+            .or_insert(cached)
+            .package
+            .clone()
     }
 
     fn with_package<T, P: Pass + ?Sized>(
@@ -673,7 +586,7 @@ impl ManifestCache {
         pass: &P,
         read: impl FnOnce(Option<&PackageJson>) -> T,
     ) -> Result<T, Error> {
-        let package = self.load(path, pass)?.package?;
+        let package = self.load_package(path, pass)?;
         Ok(read(package.as_deref()))
     }
 
@@ -682,7 +595,18 @@ impl ManifestCache {
         path: &Path,
         pass: &P,
     ) -> Result<Option<Vec<u8>>, Error> {
-        Ok(self.load(path, pass)?.bytes)
+        if let Some(cached) = self.packages.read().unwrap().get(path) {
+            return Ok(cached.bytes.clone());
+        }
+        let cached = Self::read_entry(path, pass)?;
+        Ok(self
+            .packages
+            .write()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_insert(cached)
+            .bytes
+            .clone())
     }
 
     pub(crate) fn manifests(&self) -> BTreeSet<PathBuf> {

@@ -11,11 +11,8 @@ fn certificate_error(error: impl std::fmt::Display) -> JsErrorBox {
     JsErrorBox::coded("ERR_CRYPTO_INVALID_KEY", error)
 }
 
-fn parse_error(input: &[u8], error: thinpack_node_x509::Error) -> JsErrorBox {
-    let contains_pem = input
-        .windows(b"-----BEGIN CERTIFICATE-----".len())
-        .any(|window| window == b"-----BEGIN CERTIFICATE-----");
-    let code = if contains_pem {
+fn parse_error(error: thinpack_node_x509::Error) -> JsErrorBox {
+    let code = if error.is_pem() {
         "ERR_OSSL_ASN1_WRONG_TAG"
     } else {
         "ERR_OSSL_PEM_NO_START_LINE"
@@ -28,7 +25,7 @@ fn parse_error(input: &[u8], error: thinpack_node_x509::Error) -> JsErrorBox {
 pub(super) fn op_crypto_x509_certificate(
     #[buffer] input: &[u8],
 ) -> Result<CertificateInfo, JsErrorBox> {
-    parse_certificate_input(input).map_err(|error| parse_error(input, error))
+    parse_certificate_input(input).map_err(parse_error)
 }
 
 #[op2]
@@ -126,17 +123,11 @@ fn ecdsa_algorithm(
     signature_oid: &str,
     curve_oid: &str,
 ) -> Option<&'static dyn signature::VerificationAlgorithm> {
-    let digest = match signature_oid {
-        "1.2.840.10045.4.3.2" => "sha256",
-        "1.2.840.10045.4.3.3" => "sha384",
-        "1.2.840.10045.4.3.4" => "sha512",
-        _ => return None,
-    };
-    match (curve_oid, digest) {
-        ("1.2.840.10045.3.1.7", "sha256") => Some(&signature::ECDSA_P256_SHA256_ASN1),
-        ("1.2.840.10045.3.1.7", "sha384") => Some(&signature::ECDSA_P256_SHA384_ASN1),
-        ("1.3.132.0.34", "sha256") => Some(&signature::ECDSA_P384_SHA256_ASN1),
-        ("1.3.132.0.34", "sha384") => Some(&signature::ECDSA_P384_SHA384_ASN1),
+    match (curve_oid, signature_oid) {
+        ("1.2.840.10045.3.1.7", "1.2.840.10045.4.3.2") => Some(&signature::ECDSA_P256_SHA256_ASN1),
+        ("1.2.840.10045.3.1.7", "1.2.840.10045.4.3.3") => Some(&signature::ECDSA_P256_SHA384_ASN1),
+        ("1.3.132.0.34", "1.2.840.10045.4.3.2") => Some(&signature::ECDSA_P384_SHA256_ASN1),
+        ("1.3.132.0.34", "1.2.840.10045.4.3.3") => Some(&signature::ECDSA_P384_SHA384_ASN1),
         _ => None,
     }
 }
@@ -157,10 +148,6 @@ fn verify_p521(key_bytes: &[u8], signature_oid: &str, tbs_der: &[u8], signature:
     key.verify_prehash(prehash.as_ref(), &signature).is_ok()
 }
 
-fn ed25519_algorithm() -> &'static dyn signature::VerificationAlgorithm {
-    &signature::ED25519
-}
-
 fn verify_signature(der: &[u8], public_key_spki: &[u8]) -> Result<bool, JsErrorBox> {
     let parts = signature_parts(der).map_err(certificate_error)?;
     let Ok(spki) = spki::SubjectPublicKeyInfoRef::try_from(public_key_spki) else {
@@ -168,7 +155,7 @@ fn verify_signature(der: &[u8], public_key_spki: &[u8]) -> Result<bool, JsErrorB
     };
     let key_oid = spki.algorithm.oid.to_string();
     let key_bytes = spki.subject_public_key.raw_bytes();
-    let algorithm = match key_oid.as_str() {
+    let algorithm: Option<&'static dyn signature::VerificationAlgorithm> = match key_oid.as_str() {
         "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => rsa_algorithm(
             &parts.signature_algorithm_oid,
             parts.signature_algorithm_parameters.as_deref(),
@@ -192,7 +179,7 @@ fn verify_signature(der: &[u8], public_key_spki: &[u8]) -> Result<bool, JsErrorB
             ecdsa_algorithm(&parts.signature_algorithm_oid, &curve)
         }
         "1.3.101.112" => {
-            (parts.signature_algorithm_oid == "1.3.101.112").then_some(ed25519_algorithm())
+            (parts.signature_algorithm_oid == "1.3.101.112").then_some(&signature::ED25519)
         }
         _ => None,
     };

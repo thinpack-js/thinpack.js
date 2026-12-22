@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
 use rquickjs::qjs;
+use rustc_hash::FxHashMap;
 
 use super::env::env_from_pointer;
 use super::env::{
@@ -9,11 +11,16 @@ use super::env::{
     napi_call, require_out,
 };
 
+thread_local! {
+    static TSFN_ENVS: RefCell<FxHashMap<usize, *mut NapiEnv>> =
+        RefCell::new(FxHashMap::default());
+}
+
 pub(crate) type NapiThreadsafeCallJs =
     Option<unsafe extern "C" fn(*mut NapiEnv, *mut HandleSlot, *mut c_void, *mut c_void)>;
 
 pub(super) struct ThreadsafeFunction {
-    env: *mut NapiEnv,
+    key: usize,
     callback: qjs::JSValue,
     has_callback: bool,
     call_js: NapiThreadsafeCallJs,
@@ -25,7 +32,17 @@ pub(super) struct ThreadsafeFunction {
 }
 
 impl ThreadsafeFunction {
-    pub(super) fn destroy(self, env: &NapiEnv) {
+    fn unregister(&mut self) {
+        if self.key != 0 {
+            let key = std::mem::take(&mut self.key);
+            TSFN_ENVS.with(|registry| {
+                registry.borrow_mut().remove(&key);
+            });
+        }
+    }
+
+    pub(super) fn destroy(mut self, env: &NapiEnv) {
+        self.unregister();
         if let Some(finalize) = self.finalize {
             unsafe {
                 finalize(env.ptr(), self.finalize_data, self.finalize_hint);
@@ -39,11 +56,10 @@ impl ThreadsafeFunction {
     }
 }
 
-const fn tsfn_env(env: *mut NapiEnv) -> Option<*mut NapiEnv> {
-    if env.is_null() {
-        return None;
+impl Drop for ThreadsafeFunction {
+    fn drop(&mut self) {
+        self.unregister();
     }
-    Some(env)
 }
 
 #[unsafe(no_mangle)]
@@ -84,7 +100,7 @@ pub(crate) extern "C" fn napi_create_threadsafe_function(
             qjs::JS_UNDEFINED
         };
         let mut tsfn = Box::new(ThreadsafeFunction {
-            env: env.ptr(),
+            key: 0,
             callback,
             has_callback,
             call_js: call_js_cb,
@@ -97,10 +113,15 @@ pub(crate) extern "C" fn napi_create_threadsafe_function(
         let pointer = (&raw mut *tsfn)
             .cast::<ThreadsafeFunction>()
             .cast::<c_void>();
+        let key = pointer as usize;
+        tsfn.key = key;
         env.state
             .borrow_mut()
             .threadsafe_functions
-            .insert(pointer as usize, tsfn);
+            .insert(key, tsfn);
+        TSFN_ENVS.with(|registry| {
+            registry.borrow_mut().insert(key, env.ptr());
+        });
         unsafe {
             *result = pointer;
         }
@@ -115,16 +136,7 @@ pub(crate) extern "C" fn napi_call_threadsafe_function(
     mode: c_int,
 ) -> i32 {
     let _ = mode;
-    if func.is_null() {
-        return NAPI_INVALID_ARG;
-    }
-    // SAFETY: the addon must keep a live threadsafe-function pointer until it
-    // releases it; the field read below does not touch JS state.
-    let env_ptr = unsafe { (*func.cast::<ThreadsafeFunction>()).env };
-    let Some(env_ptr) = tsfn_env(env_ptr) else {
-        return NAPI_INVALID_ARG;
-    };
-    let Some(env) = env_from_pointer(env_ptr) else {
+    let Some((env, env_ptr)) = tsfn_env_and_state(func) else {
         return NAPI_INVALID_ARG;
     };
     let (call_js, context, has_callback, callback) = {
@@ -186,15 +198,7 @@ pub(crate) extern "C" fn napi_unref_threadsafe_function(
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn napi_release_threadsafe_function(func: *mut c_void, mode: c_int) -> i32 {
-    if func.is_null() {
-        return NAPI_INVALID_ARG;
-    }
-    // SAFETY: the addon must pass a live threadsafe-function pointer here.
-    let env_ptr = unsafe { (*func.cast::<ThreadsafeFunction>()).env };
-    let Some(env_ptr) = tsfn_env(env_ptr) else {
-        return NAPI_INVALID_ARG;
-    };
-    let Some(env) = env_from_pointer(env_ptr) else {
+    let Some((env, _)) = tsfn_env_and_state(func) else {
         return NAPI_INVALID_ARG;
     };
     let key = func as usize;
@@ -223,10 +227,7 @@ fn tsfn_env_and_state(func: *mut c_void) -> Option<(&'static NapiEnv, *mut NapiE
     if func.is_null() {
         return None;
     }
-    // SAFETY: the addon must keep a live threadsafe-function pointer until it
-    // releases it; this reads only the immutable env back-pointer.
-    let env_ptr = unsafe { (*func.cast::<ThreadsafeFunction>()).env };
-    let env_ptr = tsfn_env(env_ptr)?;
+    let env_ptr = TSFN_ENVS.with(|registry| registry.borrow().get(&(func as usize)).copied())?;
     let env = env_from_pointer(env_ptr)?;
     Some((env, env_ptr))
 }

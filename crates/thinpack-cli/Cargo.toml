@@ -17,7 +17,6 @@ rayon.workspace = true
 same-file = "1"
 serde.workspace = true
 serde_json.workspace = true
-serde_yaml.workspace = true
 tempfile.workspace = true
 thinpack-analyze.workspace = true
 thinpack-caps.workspace = true

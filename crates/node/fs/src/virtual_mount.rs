@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
+use rustc_hash::FxHashMap;
 use thinpack_core::{VirtualEntry, VirtualFilesRef, VirtualStat};
 
 const FIRST_VIRTUAL_FD: i32 = 1 << 30;
@@ -11,7 +11,7 @@ const PAYLOAD_MODE: u64 = 0o755;
 
 pub struct VirtualMount {
     files: VirtualFilesRef,
-    handles: RefCell<BTreeMap<i32, Handle>>,
+    handles: RefCell<FxHashMap<i32, Handle>>,
     next: Cell<i32>,
 }
 
@@ -22,8 +22,7 @@ impl fmt::Debug for VirtualMount {
 }
 
 struct Handle {
-    path: String,
-    len: u64,
+    contents: Vec<u8>,
     position: usize,
 }
 
@@ -31,7 +30,7 @@ impl VirtualMount {
     pub fn new(files: VirtualFilesRef) -> Self {
         Self {
             files,
-            handles: RefCell::new(BTreeMap::new()),
+            handles: RefCell::new(FxHashMap::default()),
             next: Cell::new(FIRST_VIRTUAL_FD),
         }
     }
@@ -53,13 +52,13 @@ impl VirtualMount {
         if !stat.is_file {
             return None;
         }
+        let contents = self.files.read(path)?;
         let fd = self.next.get();
         self.next.set(fd + 1);
         self.handles.borrow_mut().insert(
             fd,
             Handle {
-                path: path.to_owned(),
-                len: stat.len,
+                contents,
                 position: 0,
             },
         );
@@ -76,7 +75,10 @@ impl VirtualMount {
     }
 
     pub fn len(&self, fd: i32) -> Option<u64> {
-        self.handles.borrow().get(&fd).map(|handle| handle.len)
+        self.handles
+            .borrow()
+            .get(&fd)
+            .map(|handle| handle.contents.len() as u64)
     }
 
     pub fn read_at(&self, fd: i32, buffer: &mut [u8], position: f64) -> Option<usize> {
@@ -92,9 +94,8 @@ impl VirtualMount {
         } else {
             position as usize
         };
-        let contents = self.files.read_cow(&handle.path)?;
-        let start = start.min(contents.len());
-        let available = &contents[start..];
+        let start = start.min(handle.contents.len());
+        let available = &handle.contents[start..];
         let copied = available.len().min(buffer.len());
         buffer[..copied].copy_from_slice(&available[..copied]);
         if position < 0.0 {
@@ -106,9 +107,8 @@ impl VirtualMount {
     pub fn read_to_end(&self, fd: i32) -> Option<Vec<u8>> {
         let mut handles = self.handles.borrow_mut();
         let handle = handles.get_mut(&fd)?;
-        let contents = self.files.read_cow(&handle.path)?;
-        let rest = contents[handle.position.min(contents.len())..].to_vec();
-        handle.position = contents.len();
+        let rest = handle.contents[handle.position.min(handle.contents.len())..].to_vec();
+        handle.position = handle.contents.len();
         Some(rest)
     }
 }

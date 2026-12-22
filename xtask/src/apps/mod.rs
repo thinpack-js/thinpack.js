@@ -12,7 +12,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::Seek as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -386,54 +386,13 @@ impl PackSummary {
     /// Read the manifest and stored payload size from an already-open artifact handle
     /// without re-opening the file or decompressing the blob.
     fn read_from_file(file: &mut File, file_len: u64, artifact: &Path) -> Result<Self> {
-        let missing_trailer = || anyhow!("{}: no thinpack trailer", artifact.display());
-        let trailer_start = file_len
-            .checked_sub(thinpack_pack::TRAILER_LEN as u64)
-            .ok_or_else(missing_trailer)?;
-        let mut trailer = [0; thinpack_pack::TRAILER_LEN];
-        file.seek(SeekFrom::Start(trailer_start))
-            .and_then(|_| file.read_exact(&mut trailer))
-            .with_context(|| artifact.display().to_string())?;
-        let payload_len =
-            thinpack_pack::trailer_payload_len(&trailer).ok_or_else(missing_trailer)?;
-        let payload_start = trailer_start
-            .checked_sub(payload_len)
-            .ok_or_else(|| anyhow!("{}: truncated payload", artifact.display()))?;
-
-        let mut header = [0; 5];
-        if payload_len < (header.len() + 4) as u64 {
-            bail!("{}: unexpected end of payload", artifact.display());
-        }
-        file.seek(SeekFrom::Start(payload_start))
-            .and_then(|_| file.read_exact(&mut header))
-            .with_context(|| artifact.display().to_string())?;
-        if header[0] > 3 {
-            bail!("{}: unknown compression {}", artifact.display(), header[0]);
-        }
-        let manifest_len = u32::from_le_bytes(header[1..].try_into().expect("4 bytes"));
-        let blob_offset = header.len() as u64 + u64::from(manifest_len) + 4;
-        if blob_offset > payload_len {
-            bail!("{}: manifest exceeds the payload size", artifact.display());
-        }
-
-        let mut manifest_bytes = vec![0; manifest_len as usize];
-        let mut blob_length = [0; 4];
-        file.read_exact(&mut manifest_bytes)
-            .and_then(|()| file.read_exact(&mut blob_length))
-            .with_context(|| artifact.display().to_string())?;
-        if payload_len - blob_offset != u64::from(u32::from_le_bytes(blob_length)) {
-            bail!(
-                "{}: blob length does not match the payload size",
-                artifact.display()
-            );
-        }
-
-        let manifest = thinpack_pack::Manifest::decode(&manifest_bytes)
-            .with_context(|| artifact.display().to_string())?;
+        let (manifest, payload_bytes) =
+            thinpack_pack::read_manifest_summary_from_file(file, file_len)
+                .map_err(|error| anyhow!("{}: {error}", artifact.display()))?;
         Ok(Self {
             files: manifest.files.len() as u64,
             capabilities: manifest.capabilities.len() as u64,
-            payload_bytes: payload_len,
+            payload_bytes,
         })
     }
 

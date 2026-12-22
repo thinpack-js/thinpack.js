@@ -227,7 +227,9 @@
       resource: promise,
     };
     promiseScopes.set(promise, scope);
-    promiseFinalizer?.register(promise, scope.asyncId);
+    if (destroyHooks.length !== 0) {
+      promiseFinalizer?.register(promise, scope.asyncId);
+    }
     if (initHooks.length !== 0) {
       for (let i = 0; i < initHooks.length; i++) {
         initHooks[i].callback(scope.asyncId, "PROMISE", scope.triggerAsyncId, promise);

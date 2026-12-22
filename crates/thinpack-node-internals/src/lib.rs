@@ -55,10 +55,6 @@ const BUILTINS: &[ExtensionFileSource] = &[
         thinpack_js::js!("encoding.js"),
     ),
     ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/encoding_tables",
-        thinpack_js::js!("encoding_tables.js"),
-    ),
-    ExtensionFileSource::new_compressed(
         "node:thinpack/internal/worker/js_transferable",
         thinpack_js::js!("worker_js_transferable.js"),
     ),

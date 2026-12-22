@@ -11,11 +11,7 @@ use thinpack_ops::{JsErrorBox, OpDecl, OpState, OpValue, op2};
 /// The descriptor the child side of the channel is moved to before `exec`.
 const CHANNEL_FD: i32 = 3;
 
-pub(crate) const OPS: &[OpDecl] = &[
-    op_cluster_spawn(),
-    op_cluster_clear_env(),
-    op_cluster_allocate_port(),
-];
+pub(crate) const OPS: &[OpDecl] = &[op_cluster_spawn(), op_cluster_allocate_port()];
 
 #[op2]
 fn op_cluster_spawn(
@@ -39,18 +35,6 @@ fn op_cluster_spawn(
         OpValue::Number(f64::from(spawned.spawned.pid)),
         OpValue::Number(f64::from(spawned.channel)),
     ]))
-}
-
-#[op2(fast)]
-fn op_cluster_clear_env() {
-    // SAFETY: a cluster worker calls this once during startup, before user code can spawn
-    // children. These variables belong to the worker bootstrap and are not read afterward.
-    unsafe {
-        std::env::remove_var("NODE_UNIQUE_ID");
-        std::env::remove_var("NODE_CHANNEL_FD");
-        std::env::remove_var("NODE_CHANNEL_PORT");
-        std::env::remove_var("NODE_CHANNEL_SERIALIZATION_MODE");
-    }
 }
 
 #[op2(fast)]

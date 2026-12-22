@@ -177,6 +177,8 @@
   copyPrototype(TypedArray.prototype, "TypedArrayPrototype", ["at", "fill", "includes", "set", "subarray", "buffer", "byteLength", "byteOffset", "length", Symbol.toStringTag]);
 
   const {
+    ArrayFrom,
+    ArrayIsArray,
     ArrayPrototypeMap,
     FunctionPrototypeCall,
     ObjectDefineProperty,
@@ -305,7 +307,7 @@
           super();
           return;
         }
-        super(new SafeArrayIterator(i));
+        super(new SafeArrayIterator(ArrayIsArray(i) ? i : ArrayFrom(i)));
       }
     },
   );
@@ -318,7 +320,7 @@
           super();
           return;
         }
-        super(new SafeArrayIterator(i));
+        super(new SafeArrayIterator(ArrayIsArray(i) ? i : ArrayFrom(i)));
       }
     },
   );
@@ -401,14 +403,6 @@
       writable: false,
       configurable: false,
     });
-  }
-  for (const name of ["SafeSet", "SafeMap"]) {
-    const Original = primordials[name];
-    primordials[name] = class extends Original {
-      constructor(iterable) {
-        super(iterable == null ? undefined : Array.from(iterable));
-      }
-    };
   }
   primordials.SafePromiseAllReturnVoid = (values) =>
     new Promise((resolve, reject) =>

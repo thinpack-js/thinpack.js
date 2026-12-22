@@ -601,8 +601,7 @@
     const id = promiseIdOfCore(promise);
     return id === null ? false : unrefPromiseCore(id);
   });
-  hidden(core, "evalContext", (source, specifier) =>
-    engineCore.coreEvalContext(source, specifier));
+  hidden(core, "evalContext", engineCore.coreEvalContext);
   hidden(core, "requireEsm", (specifier) =>
     engineCore.coreRequireEsm(String(specifier)));
   hidden(core, "loadNativeAddon", (filename, bytes) =>
@@ -628,9 +627,7 @@
     const bytes = engineCore.coreEncodeStructuredClone(envelope);
     for (const buffer of parsed.transferList) {
       engineCore.coreDetachArrayBuffer(buffer);
-      if (typeof engineCore.markArrayBufferDetached === "function") {
-        engineCore.markArrayBufferDetached(buffer);
-      }
+      engineCore.markArrayBufferDetached(buffer);
     }
     return bytes;
   });
@@ -657,6 +654,9 @@
         pinId,
         parsed.forStorage,
       );
+      if (decoded.placeholders.length === 0) {
+        return decoded.root;
+      }
       const placeholderEntries = new MapCtor();
       for (let index = 0; index < decoded.placeholders.length; index++) {
         const placeholder = decoded.placeholders[index];
@@ -679,17 +679,14 @@
       if (pinId !== 0) engineCore.coreFinishStructuredCloneDecode(pinId);
     }
   });
-  hidden(core, "getPromiseDetails", (promise) =>
-    engineCore.coreGetPromiseDetails(promise));
+  hidden(core, "getPromiseDetails", engineCore.coreGetPromiseDetails);
   hidden(core, "memoryUsage", () => {
     const usage = engineCore.coreMemoryUsage();
-    if (typeof engineCore.arrayBufferUsage === "function") {
-      const tracked = engineCore.arrayBufferUsage();
-      // Keep QuickJS's binary-object bytes in `external` alongside the
-      // non-shared ArrayBuffer storage tracked by the bootstrap facade.
-      usage.external += tracked.external;
-      usage.arrayBuffers = tracked.arrayBuffers;
-    }
+    const tracked = engineCore.arrayBufferUsage();
+    // Keep QuickJS's binary-object bytes in `external` alongside the
+    // non-shared ArrayBuffer storage tracked by the bootstrap facade.
+    usage.external += tracked.external;
+    usage.arrayBuffers = tracked.arrayBuffers;
     return usage;
   });
   hidden(core, "hostObjectBrand", hostObjectBrand);
@@ -707,8 +704,7 @@
   hidden(core, "realmCompileFunction", engineCore.realmCompileFunction);
   hidden(core, "normalizeModuleLinkError", engineCore.normalizeModuleLinkError);
   hidden(core, "registerErrorClass", engineCore.registerErrorClass);
-  hidden(core, "reportUnhandledException", (error) =>
-    engineCore.coreReportUnhandledException(error));
+  hidden(core, "reportUnhandledException", engineCore.coreReportUnhandledException);
   hidden(core, "setUnhandledPromiseRejectionHandler", (handler) => {
     unhandledPromiseRejectionHandler = setRejectionHandler(
       "setUnhandledPromiseRejectionHandler",

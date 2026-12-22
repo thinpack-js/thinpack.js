@@ -220,6 +220,7 @@
     });
     return value;
   };
+  const ArrayPrototypeJoin = Function.prototype.call.bind(Array.prototype.join);
   const RegExpPrototypeExec = Function.prototype.call.bind(RegExp.prototype.exec);
   const SideEffectFreeRegExpPrototypeExec = (regex, string) =>
     RegExpPrototypeExec(regex, string);
@@ -246,18 +247,7 @@
 
   const removeColors = (string) => string.replace(/\u001b\[\d\d?m/g, "");
 
-  const join = (output, separator) => {
-    let string = "";
-    if (output.length !== 0) {
-      const lastIndex = output.length - 1;
-      for (let index = 0; index < lastIndex; index += 1) {
-        string += output[index];
-        string += separator;
-      }
-      string += output[lastIndex];
-    }
-    return string;
-  };
+  const join = (output, separator) => ArrayPrototypeJoin(output, separator);
 
   const isError = (value) => types.isNativeError(value) || value instanceof Error;
 

@@ -1314,19 +1314,81 @@ fn module_evaluation_steps(modules: &ModuleStore, root: &str) -> Vec<ModuleEvalS
     steps
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass lexical context tracking keeps top-level await detection consistent"
-)]
-fn source_has_top_level_await(source: &str) -> bool {
-    if !source.contains("await") {
-        return false;
-    }
+fn lex_tokens(source: &str) -> Vec<LexToken> {
     let mut lexer = ModuleLexer::new(source);
     let mut tokens = Vec::new();
     while let Some(token) = lexer.next_token() {
         tokens.push(token);
     }
+    tokens
+}
+
+fn analyze_module_source(source: &str) -> (bool, ModuleLinkInfo) {
+    let tokens = lex_tokens(source);
+    let has_tla = source.contains("await") && tokens_have_top_level_await(source, &tokens);
+    let link_info = parse_module_link_info_from_tokens(source, &tokens);
+    (has_tla, link_info)
+}
+
+fn template_has_top_level_await(template: &str) -> bool {
+    if !template.contains("${") || !template.contains("await") {
+        return false;
+    }
+    let bytes = template.as_bytes();
+    let mut pos = 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => {
+                pos += 1;
+                if let Some(ch) = template[pos..].chars().next() {
+                    pos += ch.len_utf8();
+                }
+            }
+            b'`' => return false,
+            b'$' if bytes.get(pos + 1) == Some(&b'{') => {
+                pos += 2;
+                let mut inner = ModuleLexer::nested(&template[pos..]);
+                let mut tokens = Vec::new();
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let Some(token) = inner.next_token() else {
+                        break;
+                    };
+                    if token.kind == LexKind::Punct {
+                        match &inner.source[token.start..token.end] {
+                            "{" => depth += 1,
+                            "}" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    tokens.push(token);
+                }
+                if tokens_have_top_level_await(inner.source, &tokens) {
+                    return true;
+                }
+                pos += inner.pos;
+            }
+            _ => pos += 1,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+fn source_has_top_level_await(source: &str) -> bool {
+    source.contains("await") && tokens_have_top_level_await(source, &lex_tokens(source))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass lexical context tracking keeps top-level await detection consistent"
+)]
+fn tokens_have_top_level_await(source: &str, tokens: &[LexToken]) -> bool {
     let mut brace_stack = Vec::<bool>::new();
     let mut paren_stack = Vec::<bool>::new();
     let mut concise_arrows = Vec::<i32>::new();
@@ -1453,15 +1515,16 @@ fn source_has_top_level_await(source: &str) -> bool {
                 "]" => nesting = (nesting - 1).max(0),
                 _ => {}
             },
-            LexKind::Other | LexKind::String => {
+            LexKind::Other => {
                 if text.starts_with('`')
-                    && text.contains("await")
                     && concise_arrows.is_empty()
                     && !brace_stack.iter().any(|&is_function| is_function)
+                    && template_has_top_level_await(text)
                 {
                     return true;
                 }
             }
+            LexKind::String => {}
         }
         previous_was_arrow = token.kind == LexKind::Punct && text == "=>";
         previous_end = token.end;
@@ -1472,21 +1535,38 @@ fn source_has_top_level_await(source: &str) -> bool {
 }
 
 fn module_has_top_level_await(modules: &Rc<RefCell<ModuleStore>>, specifier: &str) -> bool {
-    if let Some(&value) = modules.borrow().top_level_await.get(specifier) {
-        return value;
-    }
-    let source = modules.borrow().sources.get(specifier).cloned();
-    let value = match source {
-        Some(source) if matches!(source.format, ModuleFormat::JavaScript) => {
-            source_has_top_level_await(&source.code)
+    let (has_link_info, source) = {
+        let store = modules.borrow();
+        if let Some(&value) = store.top_level_await.get(specifier) {
+            return value;
         }
-        Some(_) => false,
-        None => true,
+        (
+            store.link_info.contains_key(specifier),
+            store.sources.get(specifier).cloned(),
+        )
     };
-    modules
-        .borrow_mut()
-        .top_level_await
-        .insert(specifier.to_owned(), value);
+    let (value, link_info) = match source {
+        Some(source) if matches!(source.format, ModuleFormat::JavaScript) => {
+            if !source.code.contains("await") {
+                (false, None)
+            } else if has_link_info {
+                (
+                    tokens_have_top_level_await(&source.code, &lex_tokens(&source.code)),
+                    None,
+                )
+            } else {
+                let (has_tla, info) = analyze_module_source(&source.code);
+                (has_tla, Some(Rc::new(info)))
+            }
+        }
+        Some(_) => (false, None),
+        None => (true, None),
+    };
+    let mut store = modules.borrow_mut();
+    store.top_level_await.insert(specifier.to_owned(), value);
+    if let Some(info) = link_info {
+        store.link_info.insert(specifier.to_owned(), info);
+    }
     value
 }
 
@@ -1925,12 +2005,7 @@ fn parse_named_export_list(
     index
 }
 
-fn parse_module_link_info(source: &str) -> ModuleLinkInfo {
-    let mut lexer = ModuleLexer::new(source);
-    let mut tokens = Vec::new();
-    while let Some(token) = lexer.next_token() {
-        tokens.push(token);
-    }
+fn parse_module_link_info_from_tokens(source: &str, tokens: &[LexToken]) -> ModuleLinkInfo {
     let mut exports = BTreeSet::new();
     let mut complete = true;
     let mut requirements = Vec::new();
@@ -1950,11 +2025,11 @@ fn parse_module_link_info(source: &str) -> ModuleLinkInfo {
         if depth == 0 && token.kind == LexKind::Word {
             match &source[token.start..token.end] {
                 "import" => {
-                    index = parse_import_statement(&tokens, source, index, &mut requirements);
+                    index = parse_import_statement(tokens, source, index, &mut requirements);
                 }
                 "export" => {
                     let next = parse_export_statement(
-                        &tokens,
+                        tokens,
                         source,
                         index,
                         &mut exports,
@@ -1976,27 +2051,49 @@ fn parse_module_link_info(source: &str) -> ModuleLinkInfo {
 }
 
 fn module_link_info(modules: &Rc<RefCell<ModuleStore>>, specifier: &str) -> Rc<ModuleLinkInfo> {
-    if let Some(info) = modules.borrow().link_info.get(specifier).cloned() {
-        return info;
-    }
-    let source = modules.borrow().sources.get(specifier).cloned();
-    let info = match source {
+    let (has_tla, source) = {
+        let store = modules.borrow();
+        if let Some(info) = store.link_info.get(specifier).cloned() {
+            return info;
+        }
+        (
+            store.top_level_await.contains_key(specifier),
+            store.sources.get(specifier).cloned(),
+        )
+    };
+    let (info, tla) = match source {
         Some(source) if matches!(source.format, ModuleFormat::Json) => {
             let mut exports = BTreeSet::new();
             exports.insert("default".to_owned());
-            ModuleLinkInfo {
-                requirements: Vec::new(),
-                exports: Some(exports),
+            (
+                ModuleLinkInfo {
+                    requirements: Vec::new(),
+                    exports: Some(exports),
+                },
+                Some(false),
+            )
+        }
+        Some(source) => {
+            if has_tla {
+                (
+                    parse_module_link_info_from_tokens(&source.code, &lex_tokens(&source.code)),
+                    None,
+                )
+            } else {
+                let (has_tla, info) = analyze_module_source(&source.code);
+                (info, Some(has_tla))
             }
         }
-        Some(source) => parse_module_link_info(&source.code),
-        None => ModuleLinkInfo::default(),
+        None => (ModuleLinkInfo::default(), None),
     };
     let info = Rc::new(info);
-    modules
-        .borrow_mut()
+    let mut store = modules.borrow_mut();
+    store
         .link_info
         .insert(specifier.to_owned(), Rc::clone(&info));
+    if let Some(value) = tla {
+        store.top_level_await.insert(specifier.to_owned(), value);
+    }
     info
 }
 
@@ -2028,9 +2125,17 @@ fn validate_module_links(
                 if let Some(exports) = &target_info.exports
                     && !exports.contains(export_name)
                 {
-                    let message =
-                        format!("Could not find export '{export_name}' in module '{target}'");
-                    return Err(Exception::throw_syntax(ctx, &message));
+                    let message = format!(
+                        "The requested module '{from}' does not provide an export named '{export_name}'"
+                    );
+                    let line = modules.borrow().specifier_line(specifier, from);
+                    let stack = format!("    at {specifier}:{line}:1\n");
+                    let _ = Exception::throw_syntax(ctx, &message);
+                    let exception = ctx.catch();
+                    if let Some(object) = exception.as_object() {
+                        let _ = object.set("stack", stack);
+                    }
+                    return Err(ctx.throw(exception));
                 }
             }
         }
@@ -3422,6 +3527,22 @@ mod tests {
         assert!(source_has_top_level_await("if (ready) { await load(); }"));
         assert!(source_has_top_level_await(
             "const value = `${await load()}`;"
+        ));
+        assert!(!source_has_top_level_await("const value = `await foo`;"));
+        assert!(!source_has_top_level_await(
+            "const value = `\\${await load()}`;"
+        ));
+        assert!(!source_has_top_level_await(
+            "const value = `${`await foo`}`;"
+        ));
+        assert!(source_has_top_level_await(
+            "const value = `${`${await load()}`}`;"
+        ));
+        assert!(source_has_top_level_await(
+            "const value = `\\\\${await load()}`;"
+        ));
+        assert!(!source_has_top_level_await(
+            "const value = `${async () => await load()}`;"
         ));
         assert!(source_has_top_level_await(
             "const run = async () => load()\nawait ready();"

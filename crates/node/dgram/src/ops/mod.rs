@@ -10,18 +10,18 @@
 mod options;
 mod platform;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 use socket2::{Domain, Protocol, Socket, Type};
+use thinpack_core::CancelFlag;
 use thinpack_core::uv::{UV_EBADF, UV_EINVAL, io_error_to_uv};
 use thinpack_ops::serde::Serialize;
 use thinpack_ops::{JsBuffer, JsErrorBox, OpDecl, OpState, op2};
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
 
 /// Receive buffer large enough for any UDP payload (the IPv6 maximum is 65527 bytes).
 const MAX_DATAGRAM: usize = 65536;
@@ -75,48 +75,13 @@ struct DgramSocket {
     recv_buffer: tokio::sync::Mutex<Vec<u8>>,
 }
 
-/// Cancellation flag for a pending receive. The flag makes cancellation observable
-/// even when it races with registering the `Notify` waiter.
-#[derive(Debug)]
-struct CancelFlag {
-    cancelled: Cell<bool>,
-    notify: Notify,
-}
-
-impl CancelFlag {
-    const fn new() -> Self {
-        Self {
-            cancelled: Cell::new(false),
-            notify: Notify::const_new(),
-        }
-    }
-
-    fn cancel(&self) {
-        self.cancelled.set(true);
-        self.notify.notify_waiters();
-    }
-
-    const fn is_cancelled(&self) -> bool {
-        self.cancelled.get()
-    }
-}
-
 impl DgramSocket {
     async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), JsErrorBox> {
-        if self.cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        let notified = self.cancel.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        tokio::select! {
-            biased;
-            () = &mut notified => Err(cancelled_error()),
-            result = self.socket.recv_from(buffer) => result.map_err(io_error),
-        }
+        self.cancel
+            .race(self.socket.recv_from(buffer))
+            .await
+            .ok_or_else(cancelled_error)?
+            .map_err(io_error)
     }
 }
 

@@ -149,7 +149,6 @@
   // Only Collator, DateTimeFormat and NumberFormat may be called without `new`;
   // the other constructors require it, matching ECMA-402/Node.
   const install = (name, Impl, callWithoutNew = false) => {
-    if (typeof intl[name] === "function") return;
     const value = callWithoutNew ? callable(name, Impl) : Impl;
     Object.defineProperty(intl, name, {
       value, writable: true, configurable: true,
@@ -178,7 +177,7 @@
     return String(value);
   };
 
-  const intlOps = () => globalThis.__thinpack?.core?.ops;
+  const intlOps = () => globalThis.__thinpack.core.ops;
 
   const parseFixedOffset = (text) => {
     const match = /^([+-])(\d{2})(?::?(\d{2}))?$/.exec(text);
@@ -231,26 +230,16 @@
     return canonicalizeLocale(requested);
   };
 
-  const opDefaultZone = (tzEnv, hasProcessEnv) => {
-    const ops = intlOps();
-    if (ops && typeof ops.op_intl_default_time_zone === "function") {
-      return ops.op_intl_default_time_zone(tzEnv, hasProcessEnv);
-    }
-    return "UTC";
-  };
+  const opDefaultZone = (tzEnv, hasProcessEnv) =>
+    intlOps().op_intl_default_time_zone(tzEnv, hasProcessEnv);
 
   const opZoneOffset = (zone, timestampMs) => {
-    const ops = intlOps();
-    if (ops && typeof ops.op_intl_time_zone_offset === "function") {
-      const raw = ops.op_intl_time_zone_offset(zone, timestampMs);
-      const separator = raw.indexOf("\0");
-      return {
-        offset: Number(raw.slice(0, separator)),
-        dst: raw.slice(separator + 1) === "1",
-      };
-    }
-    const date = new Date(timestampMs);
-    return { offset: -date.getTimezoneOffset() * 60, dst: false };
+    const raw = intlOps().op_intl_time_zone_offset(zone, timestampMs);
+    const separator = raw.indexOf("\0");
+    return {
+      offset: Number(raw.slice(0, separator)),
+      dst: raw.slice(separator + 1) === "1",
+    };
   };
 
   const resolveTimeZone = (data, requested) => {
@@ -446,14 +435,7 @@
     const timeParts = [];
     const hourCycle = formatter._hourCycle;
     const hour12Mode = hourCycle === "h11" || hourCycle === "h12";
-    let dayPeriod;
-    if (hourCycle === "h11") {
-      dayPeriod = hour24 < 12 ? "am" : "pm";
-    } else if (hourCycle === "h12") {
-      dayPeriod = hour24 < 12 ? "am" : "pm";
-    } else {
-      dayPeriod = hour24 < 12 ? "am" : "pm";
-    }
+    const dayPeriod = hour24 < 12 ? "am" : "pm";
     const hasHour = options.hour !== undefined;
     const hasMinute = options.minute !== undefined;
     const hasSecond = options.second !== undefined;
@@ -545,192 +527,180 @@
     return parts;
   };
 
-  let nativeDateTimeFormat = false;
-  if (typeof intl.DateTimeFormat === "function") {
-    try {
-      nativeDateTimeFormat =
-        new intl.DateTimeFormat("en-US", { dateStyle: "full" })
-          .resolvedOptions().dateStyle === "full";
-    } catch {
-      nativeDateTimeFormat = false;
-    }
-  }
-  if (!nativeDateTimeFormat) {
-    function DateTimeFormat(locales, options) {
-      if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locales, options);
-      const data = getCldr();
-      const source = options === undefined || options === null ? {} : Object(options);
-      const read = (name) => {
-        const value = source[name];
-        return value === undefined ? undefined : value;
-      };
-      const enumOption = (name) => {
-        const value = read(name);
-        if (value === undefined) return undefined;
-        const text = String(value);
-        if (!ENUM_VALUES[name].includes(text)) {
-          throw new RangeError(
-            `Value ${text} out of range for Intl.DateTimeFormat options property ${name}`,
-          );
-        }
-        return text;
-      };
-
-      const dateStyle = enumOption("dateStyle");
-      const timeStyle = enumOption("timeStyle");
-      const timeZoneName = enumOption("timeZoneName");
-      const hourCycleOption = enumOption("hourCycle");
-      const rawHour12 = read("hour12");
-      const hour12 = rawHour12 === undefined ? undefined : Boolean(rawHour12);
-      let fractionalSecondDigits = read("fractionalSecondDigits");
-      if (fractionalSecondDigits !== undefined) {
-        fractionalSecondDigits = Number(fractionalSecondDigits);
-        if (!Number.isInteger(fractionalSecondDigits) ||
-            fractionalSecondDigits < 1 || fractionalSecondDigits > 3) {
-          throw new RangeError(
-            "Value out of range for Intl.DateTimeFormat options property fractionalSecondDigits",
-          );
-        }
-      }
-      const requestedTimeZone = read("timeZone");
-      const timeZone = requestedTimeZone === undefined
-        ? resolveDefaultTimeZone(data)
-        : resolveTimeZone(data, requestedTimeZone);
-
-      let fields = {};
-      let formatFields = {};
-      let hourCycle;
-      if (dateStyle !== undefined || timeStyle !== undefined) {
-        for (const name of [
-          "weekday", "era", "year", "month", "day", "hour", "minute", "second",
-          "timeZoneName", "fractionalSecondDigits", "dayPeriod",
-        ]) {
-          if (read(name) !== undefined) throw new TypeError("Invalid option : option");
-        }
-        if (dateStyle !== undefined) Object.assign(formatFields, DATE_STYLES[dateStyle]);
-        if (timeStyle !== undefined) {
-          Object.assign(formatFields, TIME_STYLES[timeStyle]);
-          if (hour12 !== undefined) hourCycle = hour12 ? "h12" : "h23";
-          else if (hourCycleOption !== undefined) hourCycle = hourCycleOption;
-          else hourCycle = "h12";
-        }
-      } else {
-        fields = {
-          weekday: enumOption("weekday"),
-          era: enumOption("era"),
-          year: enumOption("year"),
-          month: enumOption("month"),
-          day: enumOption("day"),
-          hour: enumOption("hour"),
-          minute: enumOption("minute"),
-          second: enumOption("second"),
-        };
-        const hasHour = fields.hour !== undefined;
-        if (hasHour) {
-          if (hour12 !== undefined) hourCycle = hour12 ? "h12" : "h23";
-          else if (hourCycleOption !== undefined) hourCycle = hourCycleOption;
-          else hourCycle = "h12";
-          if (hourCycle === "h23" || hourCycle === "h24") fields.hour = "2-digit";
-        }
-        if (fractionalSecondDigits !== undefined && fields.second === undefined &&
-            (hasHour || fields.minute !== undefined)) {
-          fields.second = "2-digit";
-        }
-        const hasMinute = fields.minute !== undefined;
-        const hasSecond = fields.second !== undefined;
-        const pairedMinuteSecond = hasHour || (hasMinute && hasSecond);
-        if (hasMinute) fields.minute = pairedMinuteSecond ? "2-digit" : "numeric";
-        if (hasSecond) fields.second = pairedMinuteSecond ? "2-digit" : "numeric";
-        const hasDate = fields.year !== undefined || fields.month !== undefined ||
-          fields.day !== undefined;
-        const hasTime = hasHour || hasMinute || hasSecond ||
-          fractionalSecondDigits !== undefined;
-        if (fields.weekday === undefined && !hasDate && !hasTime) {
-          fields.year = "numeric";
-          fields.month = "numeric";
-          fields.day = "numeric";
-        }
-        formatFields = { ...fields };
-        if (timeZoneName !== undefined) formatFields.timeZoneName = timeZoneName;
-      }
-      this._locale = resolveLocale(locales);
-      this._fields = fields;
-      this._formatFields = formatFields;
-      this._fractionalSecondDigits = dateStyle === undefined && timeStyle === undefined
-        ? fractionalSecondDigits
-        : undefined;
-      this._dateStyle = dateStyle;
-      this._timeStyle = timeStyle;
-      this._timeZone = timeZone.resolved;
-      this._zone = timeZone.zone;
-      this._hourCycle = hourCycle;
-    }
-    DateTimeFormat.supportedLocalesOf = supportedLocalesOf;
-    Object.defineProperty(DateTimeFormat.prototype, "format", {
-      configurable: true,
-      enumerable: false,
-      get() {
-        if (!(this instanceof DateTimeFormat)) {
-          throw new TypeError(
-            "Method get Intl.DateTimeFormat.prototype.format called on incompatible receiver",
-          );
-        }
-        if (this._boundFormat === undefined) {
-          const formatter = this;
-          const bound = (value) => {
-            const epochMs = toEpochMs(value);
-            const { offset, dst } = opZoneOffset(formatter._zone, epochMs);
-            return buildDateTimeParts(formatter, epochMs, offset, dst)
-              .map((part) => part.value).join("");
-          };
-          Object.defineProperty(bound, "name", { value: "", configurable: true });
-          Object.defineProperty(this, "_boundFormat", {
-            value: bound, writable: true, configurable: true,
-          });
-        }
-        return this._boundFormat;
-      },
-    });
-    DateTimeFormat.prototype.formatToParts = function formatToParts(value) {
-      const epochMs = toEpochMs(value);
-      const { offset, dst } = opZoneOffset(this._zone, epochMs);
-      return buildDateTimeParts(this, epochMs, offset, dst);
+  function DateTimeFormat(locales, options) {
+    if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locales, options);
+    const data = getCldr();
+    const source = options === undefined || options === null ? {} : Object(options);
+    const read = (name) => {
+      const value = source[name];
+      return value === undefined ? undefined : value;
     };
-    DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
-      const result = {
-        locale: this._locale || "en-US",
-        calendar: "gregory",
-        numberingSystem: "latn",
-      };
-      if (this._timeZone !== undefined) result.timeZone = this._timeZone;
-      if (this._hourCycle !== undefined) {
-        result.hourCycle = this._hourCycle;
-        result.hour12 = this._hourCycle === "h11" || this._hourCycle === "h12";
+    const enumOption = (name) => {
+      const value = read(name);
+      if (value === undefined) return undefined;
+      const text = String(value);
+      if (!ENUM_VALUES[name].includes(text)) {
+        throw new RangeError(
+          `Value ${text} out of range for Intl.DateTimeFormat options property ${name}`,
+        );
       }
-      if (this._dateStyle !== undefined || this._timeStyle !== undefined) {
-        if (this._dateStyle !== undefined) result.dateStyle = this._dateStyle;
-        if (this._timeStyle !== undefined) result.timeStyle = this._timeStyle;
-        return result;
+      return text;
+    };
+
+    const dateStyle = enumOption("dateStyle");
+    const timeStyle = enumOption("timeStyle");
+    const timeZoneName = enumOption("timeZoneName");
+    const hourCycleOption = enumOption("hourCycle");
+    const rawHour12 = read("hour12");
+    const hour12 = rawHour12 === undefined ? undefined : Boolean(rawHour12);
+    let fractionalSecondDigits = read("fractionalSecondDigits");
+    if (fractionalSecondDigits !== undefined) {
+      fractionalSecondDigits = Number(fractionalSecondDigits);
+      if (!Number.isInteger(fractionalSecondDigits) ||
+          fractionalSecondDigits < 1 || fractionalSecondDigits > 3) {
+        throw new RangeError(
+          "Value out of range for Intl.DateTimeFormat options property fractionalSecondDigits",
+        );
       }
-      const fields = this._fields;
+    }
+    const requestedTimeZone = read("timeZone");
+    const timeZone = requestedTimeZone === undefined
+      ? resolveDefaultTimeZone(data)
+      : resolveTimeZone(data, requestedTimeZone);
+
+    let fields = {};
+    let formatFields = {};
+    let hourCycle;
+    if (dateStyle !== undefined || timeStyle !== undefined) {
       for (const name of [
-        "weekday", "era", "year", "month", "day",
-        "hour", "minute", "second",
+        "weekday", "era", "year", "month", "day", "hour", "minute", "second",
+        "timeZoneName", "fractionalSecondDigits", "dayPeriod",
       ]) {
-        if (fields[name] !== undefined) result[name] = fields[name];
+        if (read(name) !== undefined) throw new TypeError("Invalid option : option");
       }
-      if (this._fractionalSecondDigits !== undefined) {
-        result.fractionalSecondDigits = this._fractionalSecondDigits;
+      if (dateStyle !== undefined) Object.assign(formatFields, DATE_STYLES[dateStyle]);
+      if (timeStyle !== undefined) {
+        Object.assign(formatFields, TIME_STYLES[timeStyle]);
+        if (hour12 !== undefined) hourCycle = hour12 ? "h12" : "h23";
+        else if (hourCycleOption !== undefined) hourCycle = hourCycleOption;
+        else hourCycle = "h12";
       }
-      if (this._formatFields.timeZoneName !== undefined) {
-        result.timeZoneName = this._formatFields.timeZoneName;
+    } else {
+      fields = {
+        weekday: enumOption("weekday"),
+        era: enumOption("era"),
+        year: enumOption("year"),
+        month: enumOption("month"),
+        day: enumOption("day"),
+        hour: enumOption("hour"),
+        minute: enumOption("minute"),
+        second: enumOption("second"),
+      };
+      const hasHour = fields.hour !== undefined;
+      if (hasHour) {
+        if (hour12 !== undefined) hourCycle = hour12 ? "h12" : "h23";
+        else if (hourCycleOption !== undefined) hourCycle = hourCycleOption;
+        else hourCycle = "h12";
+        if (hourCycle === "h23" || hourCycle === "h24") fields.hour = "2-digit";
       }
-      return result;
-    };
-    Object.defineProperty(intl, "DateTimeFormat", {
-      value: DateTimeFormat, writable: true, configurable: true,
-    });
+      if (fractionalSecondDigits !== undefined && fields.second === undefined &&
+          (hasHour || fields.minute !== undefined)) {
+        fields.second = "2-digit";
+      }
+      const hasMinute = fields.minute !== undefined;
+      const hasSecond = fields.second !== undefined;
+      const pairedMinuteSecond = hasHour || (hasMinute && hasSecond);
+      if (hasMinute) fields.minute = pairedMinuteSecond ? "2-digit" : "numeric";
+      if (hasSecond) fields.second = pairedMinuteSecond ? "2-digit" : "numeric";
+      const hasDate = fields.year !== undefined || fields.month !== undefined ||
+        fields.day !== undefined;
+      const hasTime = hasHour || hasMinute || hasSecond ||
+        fractionalSecondDigits !== undefined;
+      if (fields.weekday === undefined && !hasDate && !hasTime) {
+        fields.year = "numeric";
+        fields.month = "numeric";
+        fields.day = "numeric";
+      }
+      formatFields = { ...fields };
+      if (timeZoneName !== undefined) formatFields.timeZoneName = timeZoneName;
+    }
+    this._locale = resolveLocale(locales);
+    this._fields = fields;
+    this._formatFields = formatFields;
+    this._fractionalSecondDigits = dateStyle === undefined && timeStyle === undefined
+      ? fractionalSecondDigits
+      : undefined;
+    this._dateStyle = dateStyle;
+    this._timeStyle = timeStyle;
+    this._timeZone = timeZone.resolved;
+    this._zone = timeZone.zone;
+    this._hourCycle = hourCycle;
   }
+  DateTimeFormat.supportedLocalesOf = supportedLocalesOf;
+  Object.defineProperty(DateTimeFormat.prototype, "format", {
+    configurable: true,
+    enumerable: false,
+    get() {
+      if (!(this instanceof DateTimeFormat)) {
+        throw new TypeError(
+          "Method get Intl.DateTimeFormat.prototype.format called on incompatible receiver",
+        );
+      }
+      if (this._boundFormat === undefined) {
+        const formatter = this;
+        const bound = (value) => {
+          const epochMs = toEpochMs(value);
+          const { offset, dst } = opZoneOffset(formatter._zone, epochMs);
+          return buildDateTimeParts(formatter, epochMs, offset, dst)
+            .map((part) => part.value).join("");
+        };
+        Object.defineProperty(bound, "name", { value: "", configurable: true });
+        Object.defineProperty(this, "_boundFormat", {
+          value: bound, writable: true, configurable: true,
+        });
+      }
+      return this._boundFormat;
+    },
+  });
+  DateTimeFormat.prototype.formatToParts = function formatToParts(value) {
+    const epochMs = toEpochMs(value);
+    const { offset, dst } = opZoneOffset(this._zone, epochMs);
+    return buildDateTimeParts(this, epochMs, offset, dst);
+  };
+  DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
+    const result = {
+      locale: this._locale || "en-US",
+      calendar: "gregory",
+      numberingSystem: "latn",
+    };
+    if (this._timeZone !== undefined) result.timeZone = this._timeZone;
+    if (this._hourCycle !== undefined) {
+      result.hourCycle = this._hourCycle;
+      result.hour12 = this._hourCycle === "h11" || this._hourCycle === "h12";
+    }
+    if (this._dateStyle !== undefined || this._timeStyle !== undefined) {
+      if (this._dateStyle !== undefined) result.dateStyle = this._dateStyle;
+      if (this._timeStyle !== undefined) result.timeStyle = this._timeStyle;
+      return result;
+    }
+    const fields = this._fields;
+    for (const name of [
+      "weekday", "era", "year", "month", "day",
+      "hour", "minute", "second",
+    ]) {
+      if (fields[name] !== undefined) result[name] = fields[name];
+    }
+    if (this._fractionalSecondDigits !== undefined) {
+      result.fractionalSecondDigits = this._fractionalSecondDigits;
+    }
+    if (this._formatFields.timeZoneName !== undefined) {
+      result.timeZoneName = this._formatFields.timeZoneName;
+    }
+    return result;
+  };
+  Object.defineProperty(intl, "DateTimeFormat", {
+    value: DateTimeFormat, writable: true, configurable: true,
+  });
 
   install("NumberFormat", class NumberFormat {
     #format;
@@ -821,12 +791,10 @@
   const listParts = (formatter, values) => {
     const items = Array.from(values, (value) => String(value));
     const type = formatter._options.type || "conjunction";
-    const style = formatter._options.style || "long";
     const parts = [];
     for (let index = 0; index < items.length; index++) {
       if (index > 0) {
         let literal = ", ";
-        if (style === "narrow" || style === "short") literal = ", ";
         if (items.length === 2) {
           literal = type === "disjunction" ? " or " : type === "unit" ? ", " : " and ";
         } else if (index === items.length - 1) {
@@ -1255,12 +1223,10 @@
     }
   });
 
-  if (typeof intl.getCanonicalLocales !== "function") {
-    Object.defineProperty(intl, "getCanonicalLocales", {
-      value: (locales) => Array.isArray(locales) ? locales.slice() : (locales ? [locales] : []),
-      writable: true, configurable: true,
-    });
-  }
+  Object.defineProperty(intl, "getCanonicalLocales", {
+    value: (locales) => Array.isArray(locales) ? locales.slice() : (locales ? [locales] : []),
+    writable: true, configurable: true,
+  });
   Object.defineProperty(globalThis, "Intl", {
     value: intl, writable: true, configurable: true, enumerable: false,
   });

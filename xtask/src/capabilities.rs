@@ -353,33 +353,7 @@ fn render_table(modules: &[Module], ordered: &[&Module]) -> String {
     // `optional_deps` stays in the manifest: xtask validates it and documents
     // the lazy dependencies, but no generated consumer reads it back.
     let mut source = String::from(
-        r"/// The runtime view of a module: every builtin it provides, whether or not the module is
-/// compiled into this template. The loader's omitted-builtin diagnostics and
-/// `--capabilities` read this table, so it never gains the packer-only columns.
-#[derive(Debug)]
-pub(crate) struct BuiltinModule {
-    pub name: &'static str,
-    pub builtins: &'static [&'static str],
-}
-
-#[rustfmt::skip]
-pub(crate) const BUILTIN_MODULES: &[BuiltinModule] = &[
-",
-    );
-
-    for module in modules {
-        let _ = writeln!(
-            source,
-            "    BuiltinModule {{ name: {:?}, builtins: &{} }},",
-            module.name,
-            string_slice(&module.builtins)
-        );
-    }
-
-    source.push_str(
-        r"];
-
-#[derive(Debug)]
+        r"#[derive(Debug)]
 pub struct Module {
     pub name: &'static str,
     pub feature: &'static str,
@@ -398,13 +372,14 @@ pub const MODULES: &[Module] = &[
 ",
     );
 
-    for (index, module) in modules.iter().enumerate() {
+    for module in modules {
         source.push_str("    Module {\n");
-        let _ = writeln!(source, "        name: BUILTIN_MODULES[{index}].name,");
+        let _ = writeln!(source, "        name: {:?},", module.name);
         let _ = writeln!(source, "        feature: {:?},", module.feature);
         let _ = writeln!(
             source,
-            "        builtins: BUILTIN_MODULES[{index}].builtins,"
+            "        builtins: &{},",
+            string_slice(&module.builtins)
         );
         let _ = writeln!(source, "        deps: &{},", string_slice(&module.deps));
         let _ = writeln!(

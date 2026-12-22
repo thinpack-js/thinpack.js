@@ -220,75 +220,82 @@ fn decode_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
                     "could not deserialize value: expected a Uint8Array",
                 )
             })?;
-            let validated: Result<(Vec<u8>, u32), &'static str> = (|| {
-                // SAFETY: no JavaScript runs during header validation and payload copy;
-                // the view's backing store stays alive while `typed` is borrowed.
-                let Some(data) = (unsafe { typed.as_bytes() }) else {
-                    return Err("detached input buffer");
+            let (decoded_raw, pin_id) = {
+                let validated: Result<(&[u8], u32), &'static str> = (|| {
+                    // SAFETY: no JavaScript runs during header validation and
+                    // `JS_ReadObject2`; `typed` keeps the view's backing store alive.
+                    let Some(data) = (unsafe { typed.as_bytes() }) else {
+                        return Err("detached input buffer");
+                    };
+                    if data.len() < WIRE_HEADER_LENGTH {
+                        return Err("truncated header");
+                    }
+                    if &data[..4] != WIRE_MAGIC {
+                        return Err("invalid header");
+                    }
+                    if data[4] != WIRE_VERSION {
+                        return Err("unsupported format version");
+                    }
+                    let payload_length =
+                        usize::try_from(u32::from_le_bytes([data[5], data[6], data[7], data[8]]))
+                            .expect("u32 payload lengths fit usize");
+                    let pin_id = u32::from_le_bytes([data[9], data[10], data[11], data[12]]);
+                    let actual_length = data.len() - WIRE_HEADER_LENGTH;
+                    if payload_length < actual_length {
+                        return Err("trailing data");
+                    }
+                    if payload_length > actual_length {
+                        return Err("truncated payload");
+                    }
+                    if payload_length == 0 {
+                        return Err("empty payload");
+                    }
+                    if pin_id != 0 && !pin_is_active(pin_id) {
+                        return Err("SharedArrayBuffer backing store is no longer available");
+                    }
+                    Ok((&data[WIRE_HEADER_LENGTH..], pin_id))
+                })();
+                let (payload, pin_id) = match validated {
+                    Ok(parsed) => parsed,
+                    Err(detail) => {
+                        drop(typed);
+                        return Err(throw_invalid_wire(&call_ctx, detail));
+                    }
                 };
-                if data.len() < WIRE_HEADER_LENGTH {
-                    return Err("truncated header");
+                let flags = c_int::try_from(READ_FLAGS)
+                    .expect("QuickJS read flags are small positive constants");
+                let ctx_ptr = call_ctx.as_raw().as_ptr();
+                let mut sab_tab = MaybeUninit::<qjs::JSSABTab>::uninit();
+                let payload_size = qjs::size_t::try_from(payload.len())
+                    .expect("payload length fits QuickJS size_t");
+                // SAFETY: `call_ctx` is live, `payload` borrows `typed` whose
+                // backing store stays alive for this synchronous call, the flags
+                // allow shared buffers and object references but never bytecode,
+                // and QuickJS returns either a new owned `JSValue` or
+                // `JS_EXCEPTION` while initializing the SAB table.
+                let decoded_raw = unsafe {
+                    qjs::JS_ReadObject2(
+                        ctx_ptr,
+                        payload.as_ptr(),
+                        payload_size,
+                        flags,
+                        sab_tab.as_mut_ptr(),
+                    )
+                };
+                // SAFETY: `JS_ReadObject2` initializes `psab_tab` on both success and
+                // failure paths before returning.
+                let sab_tab = unsafe { sab_tab.assume_init() };
+                if !sab_tab.tab.is_null() {
+                    // SAFETY: `sab_tab.tab` was allocated by QuickJS with the context
+                    // allocator and its entries are backing-store pointers not owned by
+                    // the table; free only the table allocation.
+                    unsafe {
+                        qjs::js_free(ctx_ptr, sab_tab.tab.cast::<c_void>());
+                    }
                 }
-                if &data[..4] != WIRE_MAGIC {
-                    return Err("invalid header");
-                }
-                if data[4] != WIRE_VERSION {
-                    return Err("unsupported format version");
-                }
-                let payload_length =
-                    usize::try_from(u32::from_le_bytes([data[5], data[6], data[7], data[8]]))
-                        .expect("u32 payload lengths fit usize");
-                let pin_id = u32::from_le_bytes([data[9], data[10], data[11], data[12]]);
-                let actual_length = data.len() - WIRE_HEADER_LENGTH;
-                if payload_length < actual_length {
-                    return Err("trailing data");
-                }
-                if payload_length > actual_length {
-                    return Err("truncated payload");
-                }
-                if payload_length == 0 {
-                    return Err("empty payload");
-                }
-                if pin_id != 0 && !pin_is_active(pin_id) {
-                    return Err("SharedArrayBuffer backing store is no longer available");
-                }
-                Ok((data[WIRE_HEADER_LENGTH..].to_vec(), pin_id))
-            })();
+                (decoded_raw, pin_id)
+            };
             drop(typed);
-            let (payload, pin_id) = match validated {
-                Ok(parsed) => parsed,
-                Err(detail) => return Err(throw_invalid_wire(&call_ctx, detail)),
-            };
-            let flags = c_int::try_from(READ_FLAGS)
-                .expect("QuickJS read flags are small positive constants");
-            let ctx_ptr = call_ctx.as_raw().as_ptr();
-            let mut sab_tab = MaybeUninit::<qjs::JSSABTab>::uninit();
-            let payload_size =
-                qjs::size_t::try_from(payload.len()).expect("payload length fits QuickJS size_t");
-            // SAFETY: `call_ctx` is live, `payload` is a stable Rust slice for the
-            // duration of the call, the flags allow shared buffers and object
-            // references but never bytecode, and QuickJS returns either a new owned
-            // `JSValue` or `JS_EXCEPTION` while initializing the SAB table.
-            let decoded_raw = unsafe {
-                qjs::JS_ReadObject2(
-                    ctx_ptr,
-                    payload.as_ptr(),
-                    payload_size,
-                    flags,
-                    sab_tab.as_mut_ptr(),
-                )
-            };
-            // SAFETY: `JS_ReadObject2` initializes `psab_tab` on both success and
-            // failure paths before returning.
-            let sab_tab = unsafe { sab_tab.assume_init() };
-            if !sab_tab.tab.is_null() {
-                // SAFETY: `sab_tab.tab` was allocated by QuickJS with the context
-                // allocator and its entries are backing-store pointers not owned by
-                // the table; free only the table allocation.
-                unsafe {
-                    qjs::js_free(ctx_ptr, sab_tab.tab.cast::<c_void>());
-                }
-            }
             // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of `decoded_raw`.
             if unsafe { qjs::JS_VALUE_GET_NORM_TAG(decoded_raw) } == qjs::JS_TAG_EXCEPTION {
                 finish_pins(pin_id);

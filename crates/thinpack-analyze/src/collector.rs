@@ -102,6 +102,24 @@ fn needs_specifier_collection(module_loads: bool, triggers: CallTriggers, source
         || CAPABILITY_GLOBAL_MATCHER.is_match(source)
 }
 
+const fn has_ident_or_string_escape(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'\\' {
+            match bytes[index + 1] {
+                b'u' | b'x' | b'\n' | b'\r' | b'0'..=b'7' => return true,
+                // Skip escaped backslashes so `\\u` does not look like `\u`.
+                b'\\' => index += 2,
+                _ => index += 1,
+            }
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "collector setup assembles all lexical analysis tables in one place"
@@ -122,7 +140,7 @@ pub(crate) fn collect_specifiers_isolated(
     } = context;
     let source = program.source_text;
     // Escaped identifiers and string literals can hide any of the trigger names.
-    let escaped = source.contains('\\');
+    let escaped = has_ident_or_string_escape(source);
     let module_loads = escaped || MODULE_LOAD_MATCHER.is_match(source);
     let asset_calls = escaped || ASSET_CALL_MATCHER.is_match(source);
     let module_paths = escaped || source.contains("__dirname") || source.contains("import.meta");
@@ -178,12 +196,14 @@ pub(crate) fn collect_specifiers_isolated(
     } else {
         FxHashMap::default()
     };
-    let lazy_require_bindings = if full_loads {
+    let lazy_require_bindings = if full_loads && (escaped || source.contains("import-lazy")) {
         require::lazy_require_bindings(&semantic)
     } else {
         FxHashSet::default()
     };
-    let require_addon = discovery_calls && discovery::assigns_require_addon(&semantic);
+    let require_addon = discovery_calls
+        && (escaped || source.contains("require-addon"))
+        && discovery::assigns_require_addon(&semantic);
     let path_properties = if module_paths {
         let context = static_path::PathContext {
             resolver: Some(resolver),
@@ -250,7 +270,7 @@ pub(crate) fn collect_specifiers_isolated(
     };
     collector.visit_program(&program);
     if full_nodes {
-        collector.record_worker_modules();
+        collector.record_worker_modules(escaped);
     }
     ParsedModule {
         specifiers: collector.specifiers,
@@ -2178,7 +2198,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     /// Add the worker candidates after the module's builtin references are known.
-    fn record_worker_modules(&mut self) {
+    fn record_worker_modules(&mut self, escaped: bool) {
         if self.worker_threads {
             for node in self.semantic.nodes().iter() {
                 match node.kind() {
@@ -2191,7 +2211,9 @@ impl<'a> SpecifierCollector<'a, '_> {
                 }
             }
         }
-        self.record_threads_worker_modules();
+        if escaped || self.program.source_text.contains("threads") {
+            self.record_threads_worker_modules();
+        }
         for (path, optional) in std::mem::take(&mut self.worker_candidates) {
             self.add(path_specifier(&path), false, optional, false);
         }

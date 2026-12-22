@@ -501,6 +501,38 @@ fn buffer_pointer(env: &NapiEnv, raw: qjs::JSValue) -> Result<*mut u8, i32> {
     Ok(pointer)
 }
 
+unsafe extern "C" fn realloc_qjs_buffer(
+    rt: *mut qjs::JSRuntime,
+    _opaque: *mut c_void,
+    pointer: *mut c_void,
+    size: qjs::size_t,
+) -> *mut c_void {
+    unsafe { qjs::js_realloc_rt(rt, pointer, size) }
+}
+
+fn create_zeroed_arraybuffer(env: &NapiEnv, byte_length: usize) -> Result<qjs::JSValue, i32> {
+    let pointer = unsafe { qjs::js_mallocz(env.ctx, qjs_len(byte_length.max(1))) }.cast::<u8>();
+    if pointer.is_null() {
+        return Err(env.capture_exception());
+    }
+    let raw = unsafe {
+        qjs::JS_NewArrayBuffer(
+            env.ctx,
+            pointer,
+            qjs_len(byte_length),
+            0,
+            Some(realloc_qjs_buffer),
+            ptr::null_mut(),
+            false,
+        )
+    };
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw) } == qjs::JS_TAG_EXCEPTION {
+        unsafe { qjs::js_free(env.ctx, pointer.cast::<c_void>()) };
+        return Err(env.capture_exception());
+    }
+    Ok(raw)
+}
+
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn napi_create_buffer(
     env: *mut NapiEnv,
@@ -510,8 +542,16 @@ pub(crate) extern "C" fn napi_create_buffer(
 ) -> i32 {
     napi_call(env, |env| {
         require_out(result)?;
-        let zeros = vec![0_u8; length];
-        let raw = create_buffer_copy(env, &zeros)?;
+        let mut arguments = [number_value(length)];
+        let raw = unsafe {
+            qjs::JS_NewTypedArray(
+                env.ctx,
+                1,
+                arguments.as_mut_ptr(),
+                qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+            )
+        };
+        let raw = adopt_buffer_prototype(env, env.check_owned(raw)?);
         if !data.is_null() {
             match buffer_pointer(env, raw) {
                 Ok(pointer) => unsafe {
@@ -566,10 +606,7 @@ pub(crate) extern "C" fn napi_create_arraybuffer(
 ) -> i32 {
     napi_call(env, |env| {
         require_out(result)?;
-        let zeros = vec![0_u8; byte_length];
-        let raw =
-            unsafe { qjs::JS_NewArrayBufferCopy(env.ctx, zeros.as_ptr(), qjs_len(byte_length)) };
-        let raw = env.check_owned(raw)?;
+        let raw = create_zeroed_arraybuffer(env, byte_length)?;
         if !data.is_null() {
             let mut raw_length = 0_u64;
             let pointer = unsafe { qjs::JS_GetArrayBuffer(env.ctx, &raw mut raw_length, raw) };

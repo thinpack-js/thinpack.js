@@ -1,11 +1,11 @@
-use std::fs;
+use std::fs::File;
 use std::path::Path;
 
 use object::Object as _;
 use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};
 use object::{
-    Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind,
-    SymbolFlags, SymbolKind, SymbolScope,
+    Architecture, BinaryFormat, Endianness, ReadCache, RelocationEncoding, RelocationFlags,
+    RelocationKind, SymbolFlags, SymbolKind, SymbolScope,
 };
 use thinpack_caps::Module;
 use thinpack_pack::Backend;
@@ -184,8 +184,10 @@ impl Target {
     ///
     /// Returns an error when the file cannot be read or parsed, or describes another target.
     pub fn validate_binary(self, path: &Path) -> Result<(), String> {
-        let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let file = object::File::parse(bytes.as_slice())
+        let cached = ReadCache::new(
+            File::open(path).map_err(|error| format!("{}: {error}", path.display()))?,
+        );
+        let file = object::File::parse(&cached)
             .map_err(|error| format!("{}: cannot parse linked binary: {error}", path.display()))?;
         if file.format() != self.executable_format() || file.architecture() != self.architecture {
             return Err(format!(
@@ -205,8 +207,8 @@ impl Target {
     /// Returns `None` when the file is not a recognized object (for example a test script).
     #[must_use]
     pub fn binary_target_matches(self, path: &Path) -> Option<bool> {
-        let bytes = fs::read(path).ok()?;
-        let file = object::File::parse(bytes.as_slice()).ok()?;
+        let cached = ReadCache::new(File::open(path).ok()?);
+        let file = object::File::parse(&cached).ok()?;
         Some(file.format() == self.executable_format() && file.architecture() == self.architecture)
     }
 }

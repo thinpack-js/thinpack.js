@@ -216,20 +216,11 @@ pub(super) async fn op_net_accept(state: Rc<RefCell<OpState>>, id: u32) -> Resul
         .get(&id)
         .map(Rc::clone)
         .ok_or_else(bad_connection)?;
-    if listener.cancel.is_cancelled() {
-        return Err(cancelled("accept aborted"));
-    }
-    let notified = listener.cancel.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if listener.cancel.is_cancelled() {
-        return Err(cancelled("accept aborted"));
-    }
-    tokio::select! {
-        biased;
-        () = &mut notified => Err(cancelled("accept aborted")),
-        accepted = listener.accept(&state) => accepted,
-    }
+    listener
+        .cancel
+        .race(listener.accept(&state))
+        .await
+        .ok_or_else(|| cancelled("accept aborted"))?
 }
 
 #[op2(fast)]
