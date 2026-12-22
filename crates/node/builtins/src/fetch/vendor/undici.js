@@ -5500,7 +5500,9 @@ Content-Type: ${value.type || "application/octet-stream"}\r
       cloneBody,
       mixinBody,
       streamRegistry,
-      bodyUnusable
+      bodyUnusable,
+      utf8Encoder,
+      createInMemoryByteStream
     };
   }
 });
@@ -6958,7 +6960,15 @@ var require_response = __commonJS({
   "lib/web/fetch/response.js"(exports2, module2) {
     "use strict";
     var { Headers, HeadersList, fill, getHeadersGuard, setHeadersGuard, setHeadersList } = require_headers();
-    var { extractBody, cloneBody, mixinBody, streamRegistry, bodyUnusable } = require_body();
+    var {
+      extractBody,
+      cloneBody,
+      mixinBody,
+      streamRegistry,
+      bodyUnusable,
+      utf8Encoder,
+      createInMemoryByteStream
+    } = require_body();
     var util = require_util();
     var { kEnumerableProperty } = util;
     var {
@@ -6997,12 +7007,16 @@ var require_response = __commonJS({
       static json(data, init = void 0) {
         webidl.argumentLengthCheck(arguments, 1, "Response.json");
         init = webidl.converters.ResponseInit(init);
-        const bytes = new TextEncoder("utf-8").encode(
+        const bytes = utf8Encoder().encode(
           serializeJavascriptValueToJSONString(data)
         );
-        const body = extractBody(bytes);
+        const body = {
+          stream: createInMemoryByteStream(bytes),
+          source: null,
+          length: bytes.byteLength
+        };
         const responseObject = fromInnerResponse(makeResponse({}), "response");
-        initializeResponse(responseObject, init, { body: body[0], type: "application/json" });
+        initializeResponse(responseObject, init, { body, type: "application/json" });
         return responseObject;
       }
       // Creates a redirect Response that redirects to url with status status.

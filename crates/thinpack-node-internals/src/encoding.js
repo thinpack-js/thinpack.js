@@ -4,10 +4,13 @@
     op_binding_utf8_write_into,
     op_text_decoder_close,
     op_text_decoder_decode,
+    op_text_decoder_decode_once,
     op_text_decoder_label,
   } = globalThis.__thinpack.core.ops;
 
   const EMPTY_BYTES = new Uint8Array(0);
+  const ENCODE_INTO_COUNTS = new Uint32Array(2);
+  const ENCODE_INTO_OUT = new Uint8Array(ENCODE_INTO_COUNTS.buffer);
 
   const unsupported = (encoding) => {
     const error = new RangeError(
@@ -25,11 +28,18 @@
     return error;
   };
 
+  const isSharedBuffer = (buffer) =>
+    typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+
   const toBytes = (input) => {
-    if (input instanceof Uint8Array) return input;
+    if (input instanceof Uint8Array) {
+      return isSharedBuffer(input.buffer) ? input.slice() : input;
+    }
     if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    if (isSharedBuffer(input)) return new Uint8Array(input).slice();
     if (ArrayBuffer.isView(input)) {
-      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      const bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      return isSharedBuffer(bytes.buffer) ? bytes.slice() : bytes;
     }
     throw new TypeError(
       "The input argument must be an instance of ArrayBuffer or ArrayBufferView",
@@ -38,15 +48,20 @@
 
   class TextDecoder {
     #handle = null;
+    #encoding;
 
     constructor(encoding = "utf-8", options) {
       const value = String(encoding);
       const canonical = op_text_decoder_label(value);
       if (canonical === null) throw unsupported(value);
 
-      this.encoding = canonical;
+      this.#encoding = canonical;
       this.fatal = Boolean(options?.fatal);
       this.ignoreBOM = Boolean(options?.ignoreBOM);
+    }
+
+    get encoding() {
+      return this.#encoding;
     }
 
     #reset() {
@@ -65,9 +80,19 @@
         this.#reset();
         throw error;
       }
-      if (this.#handle === null && !stream && bytes.length === 0) return "";
+      if (this.#handle === null && !stream) {
+        if (bytes.length === 0) return "";
+        const out = op_text_decoder_decode_once(
+          this.#encoding,
+          bytes,
+          this.fatal,
+          this.ignoreBOM,
+        );
+        if (out === null) throw invalidEncoding(this.#encoding);
+        return out;
+      }
       const result = op_text_decoder_decode(
-        this.encoding,
+        this.#encoding,
         this.#handle,
         bytes,
         this.fatal,
@@ -76,7 +101,7 @@
       );
       if (result === null) {
         this.#handle = null;
-        throw invalidEncoding(this.encoding);
+        throw invalidEncoding(this.#encoding);
       }
       const [nextHandle, out] = result;
       this.#handle = nextHandle;
@@ -102,11 +127,10 @@
         const view = maxBytes === destination.byteLength
           ? destination
           : destination.subarray(0, maxBytes);
-        const [read, written] = op_binding_utf8_write_into(view, text);
-        return { read, written };
+        op_binding_utf8_write_into(view, text, ENCODE_INTO_OUT);
+        return { read: ENCODE_INTO_COUNTS[0], written: ENCODE_INTO_COUNTS[1] };
       }
-      const [read, written] = op_binding_utf8_write_into(destination, text);
-      return { read, written };
+      throw new TypeError("The destination argument must be an instance of Uint8Array");
     }
   }
 

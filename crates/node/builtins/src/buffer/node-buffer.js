@@ -84,6 +84,7 @@ const {
   latin1Slice,
   hexSlice,
   ucs2Slice,
+  utf8Encode,
   utf8Slice,
   base64Write,
   base64urlWrite,
@@ -561,8 +562,11 @@ function fromStringFast(string, ops) {
 
   length *= 4; // Max length (4 bytes per character)
 
-  if (length >= maxLength)
+  if (length >= maxLength) {
+    if (ops === encodingOps.utf8)
+      return createFromUtf8String(string);
     length = ops.byteLength(string); // Actual length
+  }
 
   if (length >= maxLength)
     return createFromString(string, ops, length);
@@ -578,7 +582,20 @@ function fromStringFast(string, ops) {
   return b;
 }
 
-function createFromString(string, ops, length = ops.byteLength(string)) {
+function createFromUtf8String(string) {
+  const bytes = utf8Encode(string);
+  return new FastBuffer(
+    TypedArrayPrototypeGetBuffer(bytes),
+    TypedArrayPrototypeGetByteOffset(bytes),
+    TypedArrayPrototypeGetByteLength(bytes),
+  );
+}
+
+function createFromString(string, ops, length) {
+  if (ops === encodingOps.utf8)
+    return createFromUtf8String(string);
+  if (length === undefined)
+    length = ops.byteLength(string);
   const buf = Buffer.allocUnsafeSlow(length);
   const actual = ops.write(buf, string, 0, length);
   return actual < length ? new FastBuffer(buf.buffer, 0, actual) : buf;

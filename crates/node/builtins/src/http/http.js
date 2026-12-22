@@ -575,41 +575,44 @@
     return null;
   };
 
-  const concatHeadAndChunk = (head, chunk) => {
-    const headBuffer = cachedHeaderBytes(head);
-    if (headBuffer !== null) {
-      const payload = Buffer.allocUnsafe(headBuffer.length + chunk.length);
-      payload.set(headBuffer, 0);
-      payload.set(chunk, headBuffer.length);
-      return payload;
+  const writeAscii = (target, offset, text) => {
+    for (let i = 0; i < text.length; i += 1) {
+      target[offset + i] = text.charCodeAt(i);
     }
-    const headLength = Buffer.byteLength(head);
-    const payload = Buffer.allocUnsafe(headLength + chunk.length);
-    const offset = payload.write(head, 0, headLength, "utf8");
-    payload.set(chunk, offset);
+    return offset + text.length;
+  };
+
+  const encodeHead = (head) => {
+    if (head.length <= 512) {
+      const bytes = Buffer.allocUnsafe(head.length);
+      for (let i = 0; i < head.length; i += 1) {
+        const code = head.charCodeAt(i);
+        if (code >= 0x80) return Buffer.from(head, "utf8");
+        bytes[i] = code;
+      }
+      return bytes;
+    }
+    return Buffer.from(head, "utf8");
+  };
+
+  const concatHeadAndChunk = (head, chunk) => {
+    const headBuffer = cachedHeaderBytes(head) ?? encodeHead(head);
+    const payload = Buffer.allocUnsafe(headBuffer.length + chunk.length);
+    payload.set(headBuffer, 0);
+    payload.set(chunk, headBuffer.length);
     return payload;
   };
 
   const concatHeadAndChunked = (head, chunk) => {
     const prefix = `${chunk.length.toString(16)}\r\n`;
-    const headBuffer = cachedHeaderBytes(head);
-    if (headBuffer !== null) {
-      const total = headBuffer.length + prefix.length + chunk.length + 2;
-      const payload = Buffer.allocUnsafe(total);
-      payload.set(headBuffer, 0);
-      let offset = headBuffer.length;
-      offset += payload.write(prefix, offset, prefix.length, "latin1");
-      payload.set(chunk, offset);
-      offset += chunk.length;
-      payload[offset] = 13;
-      payload[offset + 1] = 10;
-      return payload;
-    }
-    const headLength = Buffer.byteLength(head);
+    const headBuffer = head.length === 0
+      ? null
+      : (cachedHeaderBytes(head) ?? encodeHead(head));
+    const headLength = headBuffer === null ? 0 : headBuffer.length;
     const total = headLength + prefix.length + chunk.length + 2;
     const payload = Buffer.allocUnsafe(total);
-    let offset = payload.write(head, 0, headLength, "utf8");
-    offset += payload.write(prefix, offset, prefix.length, "latin1");
+    if (headLength > 0) payload.set(headBuffer, 0);
+    let offset = writeAscii(payload, headLength, prefix);
     payload.set(chunk, offset);
     offset += chunk.length;
     payload[offset] = 13;

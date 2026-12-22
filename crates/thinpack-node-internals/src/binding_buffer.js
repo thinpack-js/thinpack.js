@@ -34,9 +34,11 @@
     op_binding_ascii_slice,
     op_binding_base64_decode,
     op_binding_base64_slice,
+    op_binding_base64_write,
     op_binding_compare,
     op_binding_hex_decode,
     op_binding_hex_slice,
+    op_binding_hex_write,
     op_binding_index_of,
     op_binding_index_of_byte,
     op_binding_is_ascii,
@@ -191,19 +193,36 @@
   };
 
   const writeBase64 = (buffer, string, offset, length) => {
-    const room = Math.min(length, buffer.byteLength - offset);
-    if (room <= 0 || string.length === 0) return 0;
-    const decoded = base64Decode(string, room);
-    buffer.set(decoded, offset);
-    return decoded.length;
+    const bytes = toBytes(buffer);
+    const start = offset > 0 ? Math.min(offset, bytes.length) : 0;
+    const room = length === undefined
+      ? bytes.length - start
+      : length > 0
+        ? Math.min(length, bytes.length - start)
+        : 0;
+    if (room === 0 || string.length === 0) return 0;
+    const view = start === 0 && room === bytes.length
+      ? bytes
+      : bytes.subarray(start, start + room);
+    return op_binding_base64_write(view, string);
   };
 
   const hexWrite = (buffer, string, offset, length) => {
-    const room = Math.min(length, buffer.byteLength - offset);
-    if (room <= 0 || string.length < 2) return 0;
-    const decoded = hexDecode(string, room);
-    buffer.set(decoded, offset);
-    return decoded.length;
+    const bytes = toBytes(buffer);
+    const start = offset > 0 ? Math.min(offset, bytes.length) : 0;
+    const room = length === undefined
+      ? bytes.length - start
+      : length > 0
+        ? Math.min(length, bytes.length - start)
+        : 0;
+    if (room === 0 || string.length < 2) return 0;
+    if (string.length > room * 2) {
+      string = string.slice(0, room * 2);
+    }
+    const view = start === 0 && room === bytes.length
+      ? bytes
+      : bytes.subarray(start, start + room);
+    return op_binding_hex_write(view, string);
   };
 
   const normalizeCompare = (value, leftLength, rightLength) => {
@@ -489,6 +508,7 @@
     ucs2Slice,
     ucs2Write: (buffer, string, offset, length) =>
       ucs2WriteInto(buffer, offset, length, string),
+    utf8Encode,
     utf8Slice,
     utf8WriteStatic: (buffer, string, offset, length) =>
       utf8WriteInto(buffer, offset, length, string),

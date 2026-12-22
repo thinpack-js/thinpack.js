@@ -34,11 +34,13 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_ascii_slice(),
     op_binding_base64_decode(),
     op_binding_base64_slice(),
+    op_binding_base64_write(),
     op_binding_compare(),
     op_binding_errnos(),
     op_binding_fs_flags(),
     op_binding_hex_decode(),
     op_binding_hex_slice(),
+    op_binding_hex_write(),
     op_binding_index_of(),
     op_binding_index_of_byte(),
     op_binding_is_latin1(),
@@ -62,6 +64,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_net_normalize_subnet(),
     op_text_decoder_close(),
     op_text_decoder_decode(),
+    op_text_decoder_decode_once(),
     op_text_decoder_label(),
 ];
 
@@ -216,17 +219,29 @@ fn hex_slice(bytes: &[u8]) -> String {
     String::from_utf8(out).expect("hex digits are valid ASCII")
 }
 
-fn hex_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
-    let bytes = value.as_bytes();
-    let limit = (bytes.len() / 2).min(max_bytes.unwrap_or(usize::MAX));
-    let mut out = Vec::with_capacity(limit);
-    for pair in bytes.as_chunks::<2>().0.iter().take(limit) {
+fn hex_decode_into(value: &str, max_bytes: usize, mut emit: impl FnMut(u8)) {
+    for pair in value.as_bytes().as_chunks::<2>().0.iter().take(max_bytes) {
         let (Some(high), Some(low)) = (hex_value(pair[0]), hex_value(pair[1])) else {
             break;
         };
-        out.push((high << 4) | low);
+        emit((high << 4) | low);
     }
+}
+
+fn hex_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
+    let limit = (value.len() / 2).min(max_bytes.unwrap_or(usize::MAX));
+    let mut out = Vec::with_capacity(limit);
+    hex_decode_into(value, limit, |byte| out.push(byte));
     out
+}
+
+fn hex_write(target: &mut [u8], value: &str) -> usize {
+    let mut written = 0;
+    hex_decode_into(value, target.len(), |byte| {
+        target[written] = byte;
+        written += 1;
+    });
+    written
 }
 
 fn string_length_utf8(bytes: &[u8]) -> usize {
@@ -256,33 +271,47 @@ fn base64_slice(bytes: &[u8], url: bool) -> String {
     }
 }
 
-fn base64_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
-    let limit = max_bytes.unwrap_or(usize::MAX);
+fn base64_decode_into(value: &str, limit: usize, mut emit: impl FnMut(u8)) {
     if limit == 0 {
-        return Vec::new();
+        return;
     }
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity((bytes.len().saturating_mul(3) / 4).min(limit));
     let mut accumulator: u32 = 0;
     let mut bits: u32 = 0;
-    for &byte in bytes {
+    let mut written = 0;
+    for &byte in value.as_bytes() {
         if byte == b'=' {
             break;
         }
-        let Some(value) = base64_value(byte) else {
+        let Some(digit) = base64_value(byte) else {
             continue;
         };
-        accumulator = ((accumulator << 6) | u32::from(value)) & 0x00ff_ffff;
+        accumulator = ((accumulator << 6) | u32::from(digit)) & 0x00ff_ffff;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push(((accumulator >> bits) & 0xff) as u8);
-            if out.len() == limit {
+            emit(((accumulator >> bits) & 0xff) as u8);
+            written += 1;
+            if written == limit {
                 break;
             }
         }
     }
+}
+
+fn base64_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
+    let limit = max_bytes.unwrap_or(usize::MAX);
+    let mut out = Vec::with_capacity((value.len().saturating_mul(3) / 4).min(limit));
+    base64_decode_into(value, limit, |byte| out.push(byte));
     out
+}
+
+fn base64_write(target: &mut [u8], value: &str) -> usize {
+    let mut written = 0;
+    base64_decode_into(value, target.len(), |byte| {
+        target[written] = byte;
+        written += 1;
+    });
+    written
 }
 
 /// `Buffer#write` with `latin1` or `ascii`: Node writes the low byte of every
@@ -316,14 +345,21 @@ pub(crate) fn op_binding_utf8_write(#[buffer] target: &mut [u8], #[string] value
     utf8_write(target, value)
 }
 
-/// Encodes into the destination and returns the UTF-16 units read and bytes written.
+/// Encodes into `target` and writes the UTF-16 units read and bytes written as
+/// two native-endian `u32` values into `out`.
 #[op2]
-#[serde]
 pub(crate) fn op_binding_utf8_write_into(
     #[buffer] target: &mut [u8],
     #[string] value: &str,
-) -> (u32, u32) {
-    utf8_write_into(target, value)
+    #[buffer] out: &mut [u8],
+) {
+    assert!(
+        out.len() >= 8,
+        "encodeInto output buffer must hold two u32s"
+    );
+    let (read, written) = utf8_write_into(target, value);
+    out[..4].copy_from_slice(&read.to_ne_bytes());
+    out[4..8].copy_from_slice(&written.to_ne_bytes());
 }
 
 /// Decodes `bytes` as UTF-8. When `fatal` is true, returns `None` on invalid UTF-8
@@ -444,6 +480,13 @@ pub(crate) fn op_binding_hex_decode(
     hex_decode(value, max_bytes)
 }
 
+/// Decodes a hex string directly into `target` and returns the bytes written.
+#[op2]
+#[number]
+pub(crate) fn op_binding_hex_write(#[buffer] target: &mut [u8], #[string] value: &str) -> usize {
+    hex_write(target, value)
+}
+
 /// `Buffer.isLatin1`: every code unit is representable in Latin-1.
 #[op2]
 pub(crate) fn op_binding_is_latin1(#[string] value: &str) -> bool {
@@ -485,6 +528,13 @@ pub(crate) fn op_binding_base64_decode(
     #[number] max_bytes: Option<usize>,
 ) -> Vec<u8> {
     base64_decode(value, max_bytes)
+}
+
+/// Decodes base64 leniently directly into `target` and returns the bytes written.
+#[op2]
+#[number]
+pub(crate) fn op_binding_base64_write(#[buffer] target: &mut [u8], #[string] value: &str) -> usize {
+    base64_write(target, value)
 }
 
 const fn base64_value(byte: u8) -> Option<u8> {
@@ -734,6 +784,21 @@ fn decode_bytes(decoder: &mut Decoder, bytes: &[u8], fatal: bool, last: bool) ->
 #[string]
 pub(crate) fn op_text_decoder_label(#[string] label: &str) -> Option<String> {
     lookup_encoding(label).map(|encoding| encoding.name().to_ascii_lowercase())
+}
+
+/// Fast non-streaming decode returning the decoded string directly without
+/// serde tuple allocation or `OpState` access.
+#[op2]
+#[string]
+pub(crate) fn op_text_decoder_decode_once(
+    #[string] encoding: &str,
+    #[buffer] bytes: &[u8],
+    fatal: bool,
+    ignore_bom: bool,
+) -> Option<String> {
+    let enc = lookup_encoding(encoding)?;
+    let mut decoder = new_decoder(enc, ignore_bom);
+    decode_bytes(&mut decoder, bytes, fatal, true)
 }
 
 /// Decodes `bytes` using `encoding_rs`. Non-streaming calls avoid allocating an
