@@ -35,7 +35,7 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `templates` | list cached linked runtimes |
 | `capabilities` | list the module names accepted by this CLI |
 | `--backend <quickjs>` | require the installed kit to use the QuickJS engine for `pack` or `run` |
-| `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
+| `--asset <key>=<path>` | embed a `node:sea` asset and opt into `isSea()` |
 | `--include <path>` | pack extra files or directories (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
 | `--allow-missing <package>` | pack despite a missing package (it becomes a warning); use only for dependencies an inactive feature branch loads |
@@ -43,6 +43,11 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `--compression <fast\|balanced\|max>` | compress the app payload. `balanced` is the default. `fast` favors packing speed and `max` compresses the whole payload for size. |
 | `--strict` | a `require`/`import` that cannot be statically evaluated is an error; missing optional dependencies only warn |
 | `--list-capabilities` | print the derived capability set and exit |
+
+An ordinary packed app is not a Node single-executable application: `node:sea.isSea()`
+returns `false`, and `getAsset`/`getRawAsset`/`getAssetAsBlob`/`getAssetKeys` throw
+`ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION` like Node outside SEA. Passing at least one
+`--asset` embeds an asset blob and makes `isSea()` return `true` for those APIs.
 
 By default the project root is the entry package's workspace root when a workspace
 declaration includes the package: `workspaces` in a root `package.json` (npm, Yarn,

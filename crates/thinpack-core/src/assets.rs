@@ -50,6 +50,14 @@ impl Assets {
         self.0.is_some()
     }
 
+    /// Whether the pack carries at least one user-facing asset.
+    #[must_use]
+    pub fn has_assets(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|assets| !assets.entries.is_empty())
+    }
+
     #[must_use]
     pub fn get(&self, key: &str) -> Option<Cow<'_, [u8]>> {
         let assets = self.0.as_ref()?;

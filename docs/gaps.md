@@ -84,6 +84,11 @@ usage are documented in the [runtime reference](reference.md).
   `process.execArgv` the fetch startup installs a placeholder constructor that
   throws `ERR_NOT_IMPLEMENTED`
   (`crates/node/builtins/src/fetch/fetch_globals.js`).
+- `navigator` exposes Node 26's `userAgent`, `platform`, `language`,
+  `languages` and `hardwareConcurrency`; the optional Web Locks API
+  (`navigator.locks`) is not implemented, and the default language follows
+  POSIX `LC_ALL`/`LC_MESSAGES`/`LANG` without ICU locale aliases
+  (`crates/thinpack-rt/src/bootstrap/startup.js`).
 - `fetch`, `Headers`, `Request`, `Response`, `FormData` and `WebSocket` use
   Node's vendored undici bundle; `MessageEvent`, `CloseEvent` and `ErrorEvent`
   and `reportError` come from the shared event globals. Their underlying

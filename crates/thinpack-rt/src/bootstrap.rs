@@ -26,11 +26,15 @@ pub(crate) fn init() -> Extension {
         ),
     ];
 
-    Extension {
+    let mut extension = Extension {
         name: "thinpack_bootstrap",
         js_files: Cow::Borrowed(JS),
         lazy_loaded_js_files: Cow::Borrowed(LAZY),
         ops: Cow::Borrowed(crate::intl::OPS),
         ..Default::default()
+    };
+    for &op in crate::navigator::OPS {
+        extension.ops.to_mut().push(op);
     }
+    extension
 }
