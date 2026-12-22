@@ -2551,6 +2551,8 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.record_directory(path.to_path_buf());
         } else if self.resolver.is_file(path) {
             self.data_files.insert(path.to_path_buf());
+        } else if let Some(target) = self.extensionless_target(path) {
+            self.add_static_module_root(&target);
         }
     }
 
@@ -2829,7 +2831,8 @@ impl<'a> SpecifierCollector<'a, '_> {
 
     /// A rooted module-relative path stored in a binding that names an existing
     /// non-JavaScript payload file, such as a bundled helper executable spawned
-    /// through another module.
+    /// through another module. An extensionless binding resolves through Node's
+    /// `.js`, `.json`, and `.node` order and joins the module graph as a root.
     fn record_static_value_file(&mut self, expression: &Expression<'a>) {
         if !self.is_module_path_expression(expression, 0) {
             return;
@@ -2845,15 +2848,37 @@ impl<'a> SpecifierCollector<'a, '_> {
         ) else {
             return;
         };
-        if path == base
-            || path == root
-            || !path.starts_with(&root)
-            || !self.resolver.is_file(&path)
-            || thinpack_resolve::is_javascript(&path)
-        {
+        if path == base || path == root || !path.starts_with(&root) {
             return;
         }
-        self.data_files.insert(path);
+        if self.resolver.is_file(&path) {
+            if !thinpack_resolve::is_javascript(&path) {
+                self.data_files.insert(path);
+            }
+            return;
+        }
+        let Some(target) = self.extensionless_target(&path) else {
+            return;
+        };
+        self.add_static_module_root(&target);
+    }
+
+    /// Node's extension order for an extensionless executable or module target.
+    fn extensionless_target(&self, path: &Path) -> Option<PathBuf> {
+        if path.extension().is_some() {
+            return None;
+        }
+        ["js", "json", "node"].into_iter().find_map(|extension| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".");
+            name.push(extension);
+            let candidate = PathBuf::from(name);
+            self.resolver.is_file(&candidate).then_some(candidate)
+        })
+    }
+
+    fn add_static_module_root(&mut self, path: &Path) {
+        self.add(path_specifier(path), false, self.try_depth > 0, false);
     }
 
     /// Whether an argument has the shape of a string path helper result or a

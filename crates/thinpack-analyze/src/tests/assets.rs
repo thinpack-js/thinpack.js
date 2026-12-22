@@ -2811,3 +2811,62 @@ fn follows_a_dynamic_import_of_a_literal_module_url() {
         );
     }
 }
+
+#[test]
+fn resolves_extensionless_static_spawn_targets_in_node_extension_order() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+        (
+            "/app/main.mjs",
+            "import { spawn } from 'node:child_process';\n\
+             import path from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const target = path.join(path.dirname(fileURLToPath(import.meta.url)), 'runner');\n\
+             spawn(process.argv[0], ['--', target]);\n",
+        ),
+        (
+            "/app/runner.js",
+            "import './helper.js';\nexport default 1;\n",
+        ),
+        ("/app/helper.js", "export const helper = 1;\n"),
+        ("/app/runner.json", "{}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    for path in ["/app/runner.js", "/app/helper.js"] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "missing {path}: {:?}",
+            analysis.files
+        );
+    }
+    assert!(
+        !analysis.files.contains(&PathBuf::from("/app/runner.json"))
+            && !analysis.data_files.contains(Path::new("/app/runner.json")),
+        "{analysis:?}"
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    let source = "import path from 'node:path';\n\
+                  import { fileURLToPath } from 'node:url';\n\
+                  const target = path.join(path.dirname(fileURLToPath(import.meta.url)), 'only');\n\
+                  console.log(target);\n";
+    for files in [
+        &[("/app/only.json", "{}")][..],
+        &[("/app/only.node", "native")][..],
+    ] {
+        let mut entries = vec![
+            ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+            ("/app/main.mjs", source),
+        ];
+        entries.extend_from_slice(files);
+        let fs = MemoryFs::new(&entries);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        let expected = PathBuf::from(files[0].0);
+        assert!(
+            analysis.files.contains(&expected),
+            "{}: {:?}",
+            expected.display(),
+            analysis.files
+        );
+    }
+}
