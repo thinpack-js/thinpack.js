@@ -25,7 +25,7 @@ pub(crate) const BUILTIN_MODULES: &[BuiltinModule] = &[
     BuiltinModule { name: "fetch", builtins: &["thinpack/internal/undici"] },
     BuiltinModule { name: "ffi", builtins: &["ffi"] },
     BuiltinModule { name: "fs", builtins: &["fs", "fs/promises"] },
-    BuiltinModule { name: "http", builtins: &["http"] },
+    BuiltinModule { name: "http", builtins: &["_http_common", "http"] },
     BuiltinModule { name: "http2", builtins: &["http2"] },
     BuiltinModule { name: "https", builtins: &["https"] },
     BuiltinModule { name: "inspector", builtins: &["inspector"] },

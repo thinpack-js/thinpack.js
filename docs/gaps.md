@@ -281,6 +281,10 @@ usage are documented in the [runtime reference](reference.md).
   the inline dependency map marks the literal as `undefined`. Minified wrappers
   with renamed parameters or computed specifiers still need `--with` or
   `--include`.
+- The private `_http_common` builtin ships with `http` as a compatibility subset
+  exposing only `_checkIsHttpToken` and `_checkInvalidHeaderChar`; the other
+  private `_http_*`/`_tls_*` builtins remain unsupported
+  (`crates/node/builtins/src/http/http_common.js`).
 
 ## Networking
 

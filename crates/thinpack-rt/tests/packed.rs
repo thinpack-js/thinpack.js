@@ -5559,6 +5559,79 @@ const http = require('node:http');
         error: None,
     },
     PackedTest {
+        name: "packed::http-common-header-validation",
+        directory: "http-common-header-validation",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const httpCommon = require('_http_common');
+const nodeHttpCommon = require('node:_http_common');
+assert.equal(httpCommon, nodeHttpCommon);
+
+const { _checkIsHttpToken, _checkInvalidHeaderChar } = httpCommon;
+assert.equal(typeof _checkIsHttpToken, 'function');
+assert.equal(typeof _checkInvalidHeaderChar, 'function');
+
+for (const token of [
+  'GET',
+  'content-type',
+  "!#$%&'*+-.^_`|~",
+  'a'.repeat(10),
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',
+]) {
+  assert.equal(_checkIsHttpToken(token), true, JSON.stringify(token));
+}
+for (const token of [
+  '',
+  'a b',
+  'a:b',
+  'a/b',
+  'a(b)',
+  'a\n',
+  'é',
+  '\u0100',
+  `${'a'.repeat(10)} `,
+]) {
+  assert.equal(_checkIsHttpToken(token), false, JSON.stringify(token));
+}
+
+assert.equal(_checkInvalidHeaderChar(''), false);
+assert.equal(_checkInvalidHeaderChar('text/plain; charset=utf-8'), false);
+assert.equal(_checkInvalidHeaderChar('tab\there'), false);
+assert.equal(_checkInvalidHeaderChar('\x80\xff'), false);
+for (const invalid of [
+  'bad\x00value',
+  'bad\nvalue',
+  'bad\rvalue',
+  'bad\x1fvalue',
+  'bad\x7fvalue',
+  'bad\u0100value',
+]) {
+  assert.equal(_checkInvalidHeaderChar(invalid), true, JSON.stringify(invalid));
+}
+
+assert.equal(_checkInvalidHeaderChar('bad\x1fvalue', true), false);
+assert.equal(_checkInvalidHeaderChar('bad\x7fvalue', true), false);
+assert.equal(_checkInvalidHeaderChar('bad\x00value', true), true);
+assert.equal(_checkInvalidHeaderChar('bad\nvalue', true), true);
+assert.equal(_checkInvalidHeaderChar('bad\rvalue', true), true);
+assert.equal(_checkInvalidHeaderChar('bad\u0100value', true), true);
+
+// pixl-request requires these helpers before sending headers.
+const validHeader = (name, value) =>
+  _checkIsHttpToken(name) && !_checkInvalidHeaderChar(value);
+assert.equal(validHeader('content-type', 'application/json'), true);
+assert.equal(validHeader('bad name', 'value'), false);
+assert.equal(validHeader('x-test', 'bad\r\nvalue'), false);
+console.log('http common header validation ok');
+"#,
+        )],
+        capabilities: &["assert", "http"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::https-global-agent-surface",
         directory: "https-global-agent-surface",
         entry: "/app/main.cjs",

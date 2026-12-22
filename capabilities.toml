@@ -156,7 +156,7 @@ deps = ["stream", "net", "events"]
 
 [modules.http]
 js_only = true
-builtins = ["http"]
+builtins = ["_http_common", "http"]
 deps = ["stream", "net"]
 optional_deps = ["https", "crypto", "buffer"]
 

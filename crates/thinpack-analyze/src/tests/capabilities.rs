@@ -295,6 +295,24 @@ fn bare_unsupported_node_builtins_are_not_reported_as_missing_packages() {
     );
 }
 
+#[test]
+fn http_common_selects_the_http_capability() {
+    let fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "const common = require('_http_common');\nrequire('node:_http_common');\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("_http_common"),
+        "{:?}",
+        analysis.builtins
+    );
+    let capabilities = capabilities(&analysis);
+    assert!(capabilities.iter().any(|name| name == "http"));
+    assert!(!capabilities.iter().any(|name| name == "fetch"));
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
 /// Analyze `/app/main.mjs` with a worker that imports a helper.
 fn analyze_worker(source: &str) -> Analysis {
     let fs = MemoryFs::new(&[

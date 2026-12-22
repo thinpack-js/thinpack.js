@@ -421,6 +421,8 @@ On demand: `assert`, `async_hooks`, `child_process`, `constants`, `crypto`, `dgr
 `sea`, `sqlite`, `stream`, `string_decoder`, `test`, `tls`, `tty`, `util`, `v8`, `vm`,
 `worker_threads`, `zlib`.
 Subpaths (`fs/promises`, `stream/web`, `path/posix`, `util/types`, …) ship with their module.
+`_http_common` is a compatibility subset of Node.js' private builtin that ships with `http` and
+exposes `_checkIsHttpToken` and `_checkInvalidHeaderChar`.
 
 `http2` and `sqlite` are optional: a package probing for them does not fail the pack. A module
 that was not compiled in throws `ERR_UNKNOWN_BUILTIN_MODULE` on `require`, matching Node.

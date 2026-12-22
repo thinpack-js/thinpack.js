@@ -6,6 +6,7 @@ crate::builtin_extension! {
         "thinpack_node_net",
     ],
     builtins: [
+        "node:_http_common" => "http/http_common.js",
         "node:http" => "http/http.js",
         "node:thinpack/internal/llhttp" => "http/llhttp.js",
     ],
