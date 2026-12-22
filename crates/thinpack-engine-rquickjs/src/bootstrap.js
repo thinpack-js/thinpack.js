@@ -63,24 +63,33 @@
   }
   const nativeCaptureStackTrace = Error.captureStackTrace;
   if (typeof nativeCaptureStackTrace === "function") {
+    const captureStackTrace = function captureStackTrace(target, constructorOpt) {
+      // QuickJS records the native call frame and this wrapper ahead of the
+      // caller. Filter from this wrapper unless the caller names a constructor,
+      // so the first frame matches V8 (and libraries such as `bindings` that
+      // derive their module root from Error.captureStackTrace).
+      const result = nativeCaptureStackTrace.call(
+        this,
+        target,
+        typeof constructorOpt === "function" ? constructorOpt : captureStackTrace,
+      );
+      if (target !== null &&
+          (typeof target === "object" || typeof target === "function")) {
+        const descriptor = Object.getOwnPropertyDescriptor(target, "stack");
+        if (descriptor !== undefined && "value" in descriptor) {
+          const normalized = normalizeErrorStack(target, descriptor.value);
+          if (normalized !== descriptor.value) {
+            Object.defineProperty(target, "stack", { ...descriptor, value: normalized });
+          }
+        }
+      }
+      return result;
+    };
     Object.defineProperty(Error, "captureStackTrace", {
       configurable: true,
       enumerable: false,
       writable: true,
-      value: function captureStackTrace(target, constructorOpt) {
-        const result = nativeCaptureStackTrace.call(this, target, constructorOpt);
-        if (target !== null &&
-            (typeof target === "object" || typeof target === "function")) {
-          const descriptor = Object.getOwnPropertyDescriptor(target, "stack");
-          if (descriptor !== undefined && "value" in descriptor) {
-            const normalized = normalizeErrorStack(target, descriptor.value);
-            if (normalized !== descriptor.value) {
-              Object.defineProperty(target, "stack", { ...descriptor, value: normalized });
-            }
-          }
-        }
-        return result;
-      },
+      value: captureStackTrace,
     });
   }
   const applyErrorProperties = (error, properties) => {

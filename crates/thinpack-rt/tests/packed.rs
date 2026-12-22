@@ -1183,6 +1183,77 @@ export default 'esm-default';
         error: None,
     },
     PackedTest {
+        name: "packed::commonjs-capture-stack-trace-callsite",
+        directory: "commonjs-capture-stack-trace-callsite",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const { getFileName, captureCaller } = require('./lib/bindings.js');
+
+assert.equal(getFileName(), '/app/main.js');
+assert.equal(captureCaller().getFileName(), '/app/main.js');
+
+const target = {};
+Error.captureStackTrace(target);
+const [header, firstFrame] = target.stack.split('\n');
+assert.equal(header, 'Error');
+assert.match(firstFrame, /\/app\/main\.js:/);
+
+class CustomError extends Error {
+  constructor(message) {
+    super(message);
+    Error.captureStackTrace(this, CustomError);
+  }
+}
+const custom = new CustomError('custom');
+const customLines = custom.stack.split('\n');
+assert.match(customLines[1], /\/app\/main\.js:/);
+
+console.log('captureStackTrace callsite ok');
+",
+            ),
+            (
+                "/app/lib/bindings.js",
+                r"
+const captureFrames = () => {
+  const previousPrepare = Error.prepareStackTrace;
+  const previousLimit = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = 10;
+    Error.prepareStackTrace = (_, frames) => frames;
+    const target = {};
+    Error.captureStackTrace(target);
+    return target.stack;
+  } finally {
+    Error.prepareStackTrace = previousPrepare;
+    Error.stackTraceLimit = previousLimit;
+  }
+};
+
+// Mirrors bindings' getFileName: the first CallSite outside this module names
+// the caller that owns the native addon root.
+exports.getFileName = () => {
+  let fileName;
+  const frames = captureFrames();
+  for (const frame of frames) {
+    fileName = frame.getFileName();
+    if (fileName !== __filename) return fileName;
+  }
+  return fileName;
+};
+
+exports.captureCaller = () =>
+  captureFrames().find((frame) => frame.getFileName() !== __filename);
+",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-link-error",
         directory: "esm-link-error",
         entry: "/app/main.mjs",
