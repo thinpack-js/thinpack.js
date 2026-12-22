@@ -1183,6 +1183,118 @@ export default 'esm-default';
         error: None,
     },
     PackedTest {
+        name: "packed::callsite-capture-stack",
+        directory: "callsite-capture-stack",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const {
+  captureCallSites,
+  captureSkippingInner,
+  captureStringStack,
+  getCallerFile,
+} = require('./lib/bindings.js');
+
+// bindings@1.5.0 reads st[i].getFileName() with Error.captureStackTrace and
+// assumes the top frame is the current script rather than a null native frame
+// from the runtime's captureStackTrace wrapper.
+const frames = captureCallSites();
+assert.equal(frames[0].getFileName(), '/app/lib/bindings.js');
+assert.equal(frames[0].getFunctionName(), 'captureCallSites');
+assert.equal(frames[0].isNative(), false);
+assert.equal(frames.some((frame) => frame.getFileName() === 'eval_script'), false);
+assert.equal(getCallerFile(), '/app/main.js');
+
+const skipped = captureSkippingInner();
+assert.equal(skipped[0].getFileName(), '/app/lib/bindings.js');
+assert.equal(skipped[0].getFunctionName(), 'captureSkippingInner');
+
+const stringStack = captureStringStack();
+assert.equal(stringStack.startsWith('Error\n'), true);
+assert.equal(stringStack.includes('eval_script'), false);
+assert.equal(stringStack.includes('/app/lib/bindings.js'), true);
+console.log('callsite capture stack ok');
+",
+            ),
+            (
+                "/app/lib/bindings.js",
+                r"
+function captureCallSites() {
+  const dummy = {};
+  const previous = Error.prepareStackTrace;
+  Error.prepareStackTrace = (_, frames) => frames;
+  try {
+    Error.captureStackTrace(dummy);
+    return dummy.stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+}
+exports.captureCallSites = captureCallSites;
+
+// Mirrors bindings@1.5.0 getFileName(): walk past frames from the same file
+// and return the first caller from another module.
+function getFileName() {
+  let fileName;
+  const dummy = {};
+  const previous = Error.prepareStackTrace;
+  const previousLimit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 10;
+  Error.prepareStackTrace = function (_, frames) {
+    for (let index = 0; index < frames.length; index++) {
+      fileName = frames[index].getFileName();
+      if (fileName !== __filename) return;
+    }
+  };
+  try {
+    Error.captureStackTrace(dummy);
+    void dummy.stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+    Error.stackTraceLimit = previousLimit;
+  }
+  return fileName;
+}
+
+function innerBindingCaller() {
+  return getFileName();
+}
+exports.getCallerFile = function getCallerFile() {
+  return innerBindingCaller();
+};
+
+function captureSkipping(target) {
+  Error.captureStackTrace(target, captureSkipping);
+}
+function captureSkippingInner() {
+  const dummy = {};
+  const previous = Error.prepareStackTrace;
+  Error.prepareStackTrace = (_, frames) => frames;
+  try {
+    captureSkipping(dummy);
+    return dummy.stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+}
+exports.captureSkippingInner = captureSkippingInner;
+
+function captureStringStack() {
+  const dummy = {};
+  Error.captureStackTrace(dummy);
+  return dummy.stack;
+}
+exports.captureStringStack = captureStringStack;
+",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-link-error",
         directory: "esm-link-error",
         entry: "/app/main.mjs",
