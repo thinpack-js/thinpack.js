@@ -1307,6 +1307,84 @@ fn follows_exported_create_require_alias_for_builtin_calls() {
 }
 
 #[test]
+fn follows_a_create_require_result_alias_from_a_factory() {
+    for (source, expected) in [
+        (
+            "import { createRequire } from 'node:module';\nvar __require = (() => createRequire(import.meta.url))();\nconsole.log(typeof __require('constants'));\nconsole.log(typeof __require('node:dns').lookup);\n",
+            &["constants", "dns"][..],
+        ),
+        (
+            "import { createRequire } from 'node:module';\nconst __require = (function () { return createRequire(import.meta.url); })();\n__require('node:dns');\n",
+            &["dns"][..],
+        ),
+        (
+            "import { createRequire as cr } from 'module';\nconst load = (() => { return cr(import.meta.url); })();\nload('constants');\n",
+            &["constants"][..],
+        ),
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.mjs", source)]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        for builtin in expected {
+            assert!(
+                analysis.builtins.contains_key(*builtin),
+                "{source} did not include {builtin}: {:?}",
+                analysis.builtins
+            );
+        }
+        assert!(
+            analysis.warnings.is_empty(),
+            "{source}: {:?}",
+            analysis.warnings
+        );
+    }
+
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { createRequire } from 'node:module';\nvar __require = (() => createRequire(import.meta.url))();\n__require('./lib.cjs');\n",
+        ),
+        ("/app/lib.cjs", "module.exports = require('constants');\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from("/app/lib.cjs")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.builtins.contains_key("constants"));
+
+    let lookalike = MemoryFs::new(&[(
+        "/app/main.mjs",
+        "const __require = (() => (specifier) => specifier)();\n__require('node:tty');\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &lookalike).unwrap();
+    assert!(!analysis.builtins.contains_key("tty"));
+}
+
+#[test]
+fn follows_an_exported_create_require_factory_alias() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/chunks/runtime.mjs",
+            "import { createRequire as e } from 'node:module';
+             const p = (() => e(import.meta.url))();
+             export { p as i };",
+        ),
+        (
+            "/app/main.mjs",
+            "import { i as load } from './chunks/runtime.mjs';
+             load('constants');",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("constants"),
+        "{:?}",
+        analysis.builtins
+    );
+}
+
+#[test]
 fn follows_type_script_umd_factory_requires() {
     let fs = MemoryFs::new(&[
         (
@@ -1556,6 +1634,8 @@ fn a_path_property_read_keeps_the_importer_url_stable() {
     for source in [
         "import { createRequire } from 'node:module';\nconsole.log(import.meta.url.includes('main'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
         "import { createRequire } from 'node:module';\nconst url = `${import.meta.url}`;\nconsole.log(url.endsWith('.mjs'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nconsole.log(typeof import.meta, import.meta.resolve('node:fs'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nfunction run(meta) { return meta; }\nrun(import.meta);\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
     ] {
         let analysis = analyze_importer(source);
         assert!(
@@ -1671,10 +1751,12 @@ fn only_a_proven_chained_create_require_resolve_of_the_importer_is_followed() {
 
 #[test]
 fn a_changed_importer_url_is_not_followed() {
-    // A write or an escape makes every `import.meta.url` read unproven.
+    // A write or a write through an alias makes every `import.meta.url` read unproven.
     for source in [
         "import { createRequire } from 'node:module';\nimport.meta.url = '/app/other.js';\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
         "import { createRequire } from 'node:module';\nconst meta = import.meta;\nmeta.url = '/app/other.js';\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nconst meta = import.meta;\nconst alias = meta;\nalias['url'] = '/app/other.js';\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nlet meta;\nmeta = import.meta;\nmeta.url = '/app/other.js';\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
     ] {
         let analysis = analyze_importer(source);
         assert!(

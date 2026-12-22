@@ -131,10 +131,17 @@ arbitrary directories still need `--include`. `path.join`, `path.resolve`, strin
 single-assignment bindings of them are evaluated. A literal
 `new URL('./asset', import.meta.url)` is packed as data when it is held in a stable plain binding or
 an object property, even if a later runtime key selects which property is used; the `URL`
-constructor and `import.meta.url` must be unmodified. TypeScript-compiled
+constructor and `import.meta.url` must be unmodified. A relative
+`new URL('<file>', import.meta.resolve('<package>/package.json'))` resolves against the resolved
+package file URL, including through `fileURLToPath(...)`. Using `import.meta` as a value (for
+example `typeof import.meta` or passing it to a function) does not by itself disable these paths;
+direct writes and writes through aliases to `import.meta.url`, `dirname`, or `filename` do.
+TypeScript-compiled
 `(0, path_1.join)(...)` and `(0, path_1.resolve)(...)` call forms are evaluated like direct path
 calls, including `const path_1 = require('path')` aliases. A `require` of one constant path built
-that way packs the named file. A chained `createRequire(import.meta.url).resolve('pkg/subpath')`
+that way packs the named file. A binding initialized from `createRequire(import.meta.url)`,
+including a zero-argument factory result such as `(() => createRequire(import.meta.url))()`, is
+followed like `require`. A chained `createRequire(import.meta.url).resolve('pkg/subpath')`
 follows the literal target like `require.resolve`, with the same `import.meta.url` stability
 requirement. A computed `require`/`import` whose loaded binding has a
 `path.join`/`path.resolve` call with a literal `__dirname` directory and one final computed
@@ -327,11 +334,14 @@ outside the module stays unknown. Object-literal methods are not covered; use a 
 a class method.
 
 A worker started from a module-relative `new URL('./worker.js', import.meta.url)` is a
-static module edge when the `Worker` and `URL` constructors are static named imports of
-`node:worker_threads` and `node:url` (`worker_threads` and `url` also work): the worker and
-every module it imports join the payload. The worker must be inside the project root, and
-options are followed only when they cannot set `eval: true`. A bare `URL` proves nothing
-because `globalThis.URL` is writable; neither does a `require` or a namespace import.
+static module edge when `Worker` is provably `worker_threads`'s constructor — a named or
+destructured import/require binding, or a member of a default or namespace `worker_threads`
+import or a `require('worker_threads')` namespace — and `URL` is the named import from
+`node:url` (`url` also works) or the untouched global `URL`: the worker and every module it
+imports join the payload. The worker must be inside the project root, and options are
+followed only when they cannot set `eval: true`. A module that writes the global `URL`
+(directly or through `globalThis`) proves nothing, and neither does a local lookalike or a
+non-`worker_threads` `Worker`.
 
 A module whose own source loads `worker_threads` also carries an existing JavaScript file
 named by a rooted `path.join`/`path.resolve` expression when it is either the first argument

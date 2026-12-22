@@ -61,6 +61,170 @@ fn records_assets_only_from_the_stable_module_directory() {
 }
 
 #[test]
+fn using_import_meta_as_a_value_keeps_static_dirname_assets() {
+    for value_use in [
+        "typeof import.meta;",
+        "console.log(import.meta);",
+        "function accept(meta) { return meta; }\naccept(import.meta);",
+        "console.log(import.meta.resolve('node:fs'));",
+    ] {
+        let source = format!(
+            "import {{ readFileSync }} from 'node:fs';\n\
+             import {{ join }} from 'node:path';\n\
+             {value_use}\n\
+             readFileSync(join(import.meta.dirname, 'data.txt'));"
+        );
+        let fs = MemoryFs::new(&[("/app/main.mjs", &source), ("/app/data.txt", "data\n")]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(
+            analysis.data_files.contains(Path::new("/app/data.txt")),
+            "{value_use}: {:?}",
+            analysis.data_files
+        );
+        assert!(
+            analysis.warnings.is_empty(),
+            "{value_use}: {:?}",
+            analysis.warnings
+        );
+    }
+
+    let fs = MemoryFs::new(&[
+        (
+            "/app/probe.mjs",
+            "const e = process.getBuiltinModule(\"node:fs\");\n\
+             const r = process.getBuiltinModule(\"node:path\");\n\
+             const l = r.join(import.meta.dirname, \"data.txt\");\n\
+             console.log(\"read\", e.readFileSync(l, \"utf8\"), typeof import.meta);\n",
+        ),
+        ("/app/data.txt", "hi\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/probe.mjs"), &fs).unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new("/app/data.txt")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn writes_through_import_meta_aliases_keep_assets_unproven() {
+    for change in [
+        "import.meta.dirname = '/app/other';",
+        "const meta = import.meta;\nmeta.dirname = '/app/other';",
+        "const meta = import.meta;\nmeta['dirname'] = '/app/other';",
+        "const meta = import.meta;\nconst alias = meta;\nalias.filename = '/app/other';",
+        "let meta;\nmeta = import.meta;\nmeta.dirname = '/app/other';",
+        "delete import.meta.dirname;",
+    ] {
+        let source = format!(
+            "import {{ readFileSync }} from 'node:fs';\n\
+             import {{ join }} from 'node:path';\n\
+             {change}\n\
+             readFileSync(join(import.meta.dirname, 'template.txt'));"
+        );
+        let fs = MemoryFs::new(&[
+            ("/app/main.mjs", &source),
+            ("/app/template.txt", "template"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(
+            !analysis.data_files.contains(Path::new("/app/template.txt")),
+            "{change}: {:?}",
+            analysis.data_files
+        );
+    }
+}
+
+#[test]
+fn module_url_assets_resolve_against_import_meta_resolve_package_urls() {
+    for source in [
+        "import { fileURLToPath } from 'node:url';\n\
+         import fs from 'node:fs';\n\
+         const p = fileURLToPath(new URL('configuration_schema.json', import.meta.resolve('oxlint/package.json')));\n\
+         console.log('path', p, 'exists', fs.existsSync(p));\n",
+        "const p = new URL('configuration_schema.json', import.meta.resolve('oxlint/package.json'));\n\
+         console.log(p);\n",
+    ] {
+        let fs = MemoryFs::new(&[
+            ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+            ("/app/main.mjs", source),
+            (
+                "/app/node_modules/oxlint/package.json",
+                r#"{"name":"oxlint","version":"1.98.0","exports":{"./package.json":"./package.json"}}"#,
+            ),
+            ("/app/node_modules/oxlint/configuration_schema.json", "{}\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(
+            analysis.data_files.contains(Path::new(
+                "/app/node_modules/oxlint/configuration_schema.json"
+            )),
+            "{source}: {:?}",
+            analysis.data_files
+        );
+        assert!(
+            analysis.warnings.is_empty(),
+            "{source}: {:?}",
+            analysis.warnings
+        );
+    }
+
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+        (
+            "/app/node_modules/vite-plus/package.json",
+            r#"{"name":"vite-plus","type":"module","main":"dist/editor.mjs"}"#,
+        ),
+        (
+            "/app/node_modules/vite-plus/dist/editor.mjs",
+            "import { fileURLToPath } from 'node:url';\n\
+             const schema = fileURLToPath(new URL('configuration_schema.json', import.meta.resolve('oxlint/package.json')));\n\
+             console.log(schema);\n",
+        ),
+        (
+            "/app/node_modules/oxlint/package.json",
+            r#"{"name":"oxlint","version":"1.98.0","exports":{"./package.json":"./package.json"}}"#,
+        ),
+        ("/app/node_modules/oxlint/configuration_schema.json", "{}\n"),
+    ]);
+    let entry = Path::new("/app/node_modules/vite-plus/dist/editor.mjs");
+    let analysis = analyze(entry, &fs).unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new(
+            "/app/node_modules/oxlint/configuration_schema.json"
+        )),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    let changed = MemoryFs::new(&[
+        ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+        (
+            "/app/main.mjs",
+            "import { fileURLToPath } from 'node:url';\n\
+             import.meta.url = '/app/other.mjs';\n\
+             const p = fileURLToPath(new URL('configuration_schema.json', import.meta.resolve('oxlint/package.json')));\n\
+             console.log(p);\n",
+        ),
+        (
+            "/app/node_modules/oxlint/package.json",
+            r#"{"name":"oxlint","version":"1.98.0","exports":{"./package.json":"./package.json"}}"#,
+        ),
+        ("/app/node_modules/oxlint/configuration_schema.json", "{}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &changed).unwrap();
+    assert!(
+        !analysis.data_files.contains(Path::new(
+            "/app/node_modules/oxlint/configuration_schema.json"
+        )),
+        "{:?}",
+        analysis.data_files
+    );
+}
+
+#[test]
 fn only_rooted_asset_paths_are_inferred_and_packed() {
     let fs = MemoryFs::new(&[
         ("/app/package.json", r#"{"name":"app","type":"commonjs"}"#),

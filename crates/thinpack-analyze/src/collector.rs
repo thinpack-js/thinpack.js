@@ -1892,6 +1892,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             base,
             self.semantic,
             self.importer_url_is_stable(),
+            self.path_context(),
         ) else {
             return;
         };
@@ -1991,9 +1992,13 @@ impl<'a> SpecifierCollector<'a, '_> {
     ) -> bool {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let target = module_target(expression);
-        if let Some(path) =
-            static_path::module_url_path(target, base, self.semantic, self.importer_url_is_stable())
-        {
+        if let Some(path) = static_path::module_url_path(
+            target,
+            base,
+            self.semantic,
+            self.importer_url_is_stable(),
+            self.path_context(),
+        ) {
             self.add(path_specifier(&path), is_import, optional, resolve_only);
             return true;
         }

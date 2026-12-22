@@ -1,9 +1,10 @@
 //! Static `worker_threads.Worker` entries named by a module-relative URL.
 //!
 //! A worker starts a module of its own, so the worker file and everything it
-//! imports have to join the payload. Only a named import of Node's `Worker` and
-//! a named import of Node's `URL` prove the call: a writable global, a `require`
-//! destructure, or a namespace member can be replaced before the call.
+//! imports have to join the payload. The `Worker` constructor has to be proven
+//! to come from `worker_threads`, and `URL` has to be the immutable import from
+//! `url` or the untouched global constructor. A worker path the program computes
+//! stays a runtime value and still needs `--include`.
 
 use std::path::{Path, PathBuf};
 
@@ -19,22 +20,16 @@ use crate::{require, static_path};
 
 /// The path a `new Worker(new URL(<relative>, import.meta.url))` call loads.
 ///
-/// `Worker` has to be the immutable named import from `worker_threads`, `URL`
-/// the immutable named import from `url`, and the options have to leave the
-/// first argument a filename. A worker path the program computes stays a runtime
-/// value and still needs `--include`.
+/// `Worker` has to be a proven `worker_threads` constructor, `URL` the immutable
+/// named import from `url` or the untouched global constructor, and the options
+/// have to leave the first argument a filename. A worker path the program
+/// computes stays a runtime value and still needs `--include`.
 pub(crate) fn entry<'a>(
     call: &'a NewExpression<'a>,
     semantic: &Semantic<'a>,
     module: &Path,
 ) -> Option<PathBuf> {
-    if !require::named_import(
-        &call.callee,
-        semantic,
-        "Worker",
-        &["worker_threads", "node:worker_threads"],
-    ) || !options_are_filename(&call.arguments)
-    {
+    if !constructor(&call.callee, semantic) || !options_are_filename(&call.arguments) {
         return None;
     }
     let Expression::NewExpression(url) = call
@@ -45,7 +40,7 @@ pub(crate) fn entry<'a>(
     else {
         return None;
     };
-    if !require::named_import(&url.callee, semantic, "URL", &["url", "node:url"]) {
+    if !require::is_url_constructor(&url.callee, semantic) {
         return None;
     }
     let base = module.parent().unwrap_or_else(|| Path::new("/"));
@@ -148,22 +143,20 @@ pub(crate) fn method_return<'a>(
 
 /// Whether `callee` is a `Worker` constructor from `worker_threads`.
 ///
-/// This admits the forms a bundled `CommonJS` program uses: an immutable named
-/// import or destructured `require('worker_threads')` binding, a
-/// `require('worker_threads')` namespace member, and esbuild's lazy
-/// `function _worker_threads() { const data = require('worker_threads'); ...
-/// return data; }()` wrapper. A same-named class or a namespace from another
-/// module proves nothing.
+/// This admits the forms a bundled `CommonJS` or `ESM` program uses: an
+/// immutable named import or destructured `require('worker_threads')` binding,
+/// a member of a default or namespace import, a `require('worker_threads')`
+/// namespace member, and esbuild's lazy `function _worker_threads() { const
+/// data = require('worker_threads'); ... return data; }()` wrapper. A
+/// same-named class or a namespace from another module proves nothing.
 pub(crate) fn constructor(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     match callee.without_parentheses() {
-        Expression::Identifier(identifier) if identifier.name == "Worker" => {
-            require::named_binding(
-                callee,
-                semantic,
-                "Worker",
-                &["worker_threads", "node:worker_threads"],
-            )
-        }
+        Expression::Identifier(_) => require::named_binding(
+            callee,
+            semantic,
+            "Worker",
+            &["worker_threads", "node:worker_threads"],
+        ),
         Expression::StaticMemberExpression(member) if member.property.name == "Worker" => {
             worker_threads_value(&member.object, semantic)
         }
@@ -181,14 +174,15 @@ fn worker_threads_value(expression: &Expression<'_>, semantic: &Semantic<'_>) ->
             let Some(symbol) = require::referenced_symbol(identifier, semantic.scoping()) else {
                 return false;
             };
-            match semantic.symbol_declaration(symbol).kind() {
-                AstKind::ImportNamespaceSpecifier(specifier) => {
+            let declaration = semantic.symbol_declaration(symbol);
+            match declaration.kind() {
+                AstKind::ImportNamespaceSpecifier(_) | AstKind::ImportDefaultSpecifier(_) => {
                     matches!(
-                        semantic.nodes().parent_kind(specifier.node_id.get()),
-                        AstKind::ImportDeclaration(declaration)
-                            if declaration.source.value.as_str()
+                        semantic.nodes().parent_kind(declaration.id()),
+                        AstKind::ImportDeclaration(import)
+                            if import.source.value.as_str()
                                 == Some("worker_threads")
-                                || declaration.source.value.as_str() == Some("node:worker_threads")
+                                || import.source.value.as_str() == Some("node:worker_threads")
                     )
                 }
                 _ => require::initializer(symbol, semantic)

@@ -19,7 +19,7 @@ pub(crate) fn bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
         .filter(|&symbol| {
             initializer(symbol, semantic).is_some_and(|init| {
                 is_runtime_require(init, semantic)
-                    || is_create_require_call(init, semantic)
+                    || is_create_require_result(init, semantic)
                     || is_esbuild_wrapper(init, semantic)
                     || is_require_fallback(init)
             })
@@ -453,7 +453,7 @@ pub(crate) fn exported_require_wrappers(
     }
     let is_wrapper = |symbol| {
         initializer(symbol, semantic).is_some_and(|init| {
-            is_create_require_call(init, semantic) || is_esbuild_wrapper(init, semantic)
+            is_create_require_result(init, semantic) || is_esbuild_wrapper(init, semantic)
         })
     };
     let mut names = FxHashSet::default();
@@ -1941,7 +1941,8 @@ fn is_runtime_require_reference(
 ) -> bool {
     identifier.name == "require"
         && matches_require_binding(identifier, semantic.scoping(), |symbol| {
-            initializer(symbol, semantic).is_some_and(|init| is_create_require_call(init, semantic))
+            initializer(symbol, semantic)
+                .is_some_and(|init| is_create_require_result(init, semantic))
         })
 }
 
@@ -1950,6 +1951,60 @@ fn is_create_require_call(expression: &Expression<'_>, semantic: &Semantic<'_>) 
         return false;
     };
     is_create_require(&call.callee, semantic)
+}
+
+/// Whether `expression` evaluates to a `createRequire` function for this
+/// module: a direct `createRequire(<base>)` call, or a zero-argument factory
+/// that returns one, as esbuild emits
+/// `(() => createRequire(import.meta.url))()`.
+fn is_create_require_result(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    if is_create_require_call(expression, semantic) {
+        return true;
+    }
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
+        return false;
+    };
+    if !call.arguments.is_empty() {
+        return false;
+    }
+    let Some(returned) = factory_return(call.callee.without_parentheses()) else {
+        return false;
+    };
+    is_create_require_call(returned.without_parentheses(), semantic)
+}
+
+/// The expression a zero-argument arrow or function factory returns, when its
+/// body is a single expression or a single return statement.
+fn factory_return<'a>(expression: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
+    match expression {
+        Expression::ArrowFunctionExpression(factory)
+            if !factory.r#async
+                && factory.params.items.is_empty()
+                && factory.params.rest.is_none() =>
+        {
+            if let Some(body) = factory.get_expression() {
+                return Some(body);
+            }
+            let body = factory.get_function_body()?;
+            match body.statements.as_slice() {
+                [Statement::ReturnStatement(statement)] => statement.argument.as_ref(),
+                _ => None,
+            }
+        }
+        Expression::FunctionExpression(factory)
+            if !factory.r#async
+                && !factory.generator
+                && factory.params.items.is_empty()
+                && factory.params.rest.is_none() =>
+        {
+            let body = factory.body.as_ref()?;
+            match body.statements.as_slice() {
+                [Statement::ReturnStatement(statement)] => statement.argument.as_ref(),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Whether `callee` is `createRequire` from `node:module`, either imported as
@@ -2016,50 +2071,144 @@ pub(crate) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
     member.property.name == "url" && matches!(&member.object, Expression::ImportMeta(_))
 }
 
-/// Whether every `import.meta` use only reads a path property.
+/// Whether every `import.meta` path property the module reads stays its own.
 ///
-/// `import.meta.url` is an ordinary writable property, so a syntactic member read
-/// is only the module URL while no expression writes it or exposes `import.meta`
-/// to code that can. Reading the string value (including method calls such as
-/// `.includes(...)`) cannot change the URL; direct writes and deletes still make
-/// every read unproven.
+/// `import.meta.url`, `dirname`, and `filename` are ordinary writable
+/// properties. A direct write, update, or delete on one of them makes every
+/// read unproven, as does a write through a binding that aliases `import.meta`.
+/// Using `import.meta` as a value, such as `typeof import.meta` or passing it
+/// to a function, is allowed: it copies the object reference but does not by
+/// itself change these properties.
 pub(crate) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
     let nodes = semantic.nodes();
-    nodes.iter().all(|node| {
-        if !matches!(node.kind(), AstKind::ImportMeta(_)) {
-            return true;
-        }
-        let member_id = nodes.parent_id(node.id());
-        let AstKind::StaticMemberExpression(member) = nodes.kind(member_id) else {
-            return false;
-        };
-        if !matches!(
-            member.property.name.as_str(),
-            "url" | "dirname" | "filename"
-        ) || !matches!(&member.object, Expression::ImportMeta(_))
-        {
-            return false;
-        }
-        match nodes.parent_kind(member_id) {
-            AstKind::AssignmentExpression(assignment)
-                if assignment.left.span().contains_inclusive(member.span) =>
-            {
-                false
-            }
-            AstKind::UpdateExpression(update)
-                if update.argument.span().contains_inclusive(member.span) =>
-            {
-                false
-            }
-            AstKind::UnaryExpression(unary)
-                if unary.operator == UnaryOperator::Delete
-                    && unary.argument.span().contains_inclusive(member.span) =>
-            {
-                false
-            }
-            _ => true,
-        }
+    if nodes.iter().any(|node| {
+        matches!(node.kind(), AstKind::ImportMeta(_)) && path_property_mutation(node.id(), semantic)
+    }) {
+        return false;
+    }
+    import_meta_aliases(semantic).iter().all(|&symbol| {
+        semantic
+            .symbol_references(symbol)
+            .all(|reference| !path_property_mutation(reference.node_id(), semantic))
     })
+}
+
+/// Bindings whose value is `import.meta`, directly or through another alias.
+fn import_meta_aliases(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
+    let nodes = semantic.nodes();
+    let mut aliases = FxHashSet::default();
+    loop {
+        let mut changed = false;
+        for node in nodes.iter() {
+            let (symbol, value) = match node.kind() {
+                AstKind::VariableDeclarator(declaration) => {
+                    let Some(symbol) = declaration
+                        .id
+                        .get_binding_identifier()
+                        .and_then(|identifier| identifier.symbol_id.get())
+                    else {
+                        continue;
+                    };
+                    let Some(value) = declaration.init.as_ref() else {
+                        continue;
+                    };
+                    (symbol, value)
+                }
+                AstKind::AssignmentExpression(assignment)
+                    if assignment.operator == AssignmentOperator::Assign =>
+                {
+                    let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
+                    else {
+                        continue;
+                    };
+                    let Some(symbol) = referenced_symbol(identifier, semantic.scoping()) else {
+                        continue;
+                    };
+                    (symbol, &assignment.right)
+                }
+                _ => continue,
+            };
+            if !aliases.contains(&symbol) && is_import_meta_value(value, semantic, &aliases) {
+                aliases.insert(symbol);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    aliases
+}
+
+fn is_import_meta_value(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+    aliases: &FxHashSet<SymbolId>,
+) -> bool {
+    match expression.without_parentheses() {
+        Expression::ImportMeta(_) => true,
+        Expression::Identifier(identifier) => referenced_symbol(identifier, semantic.scoping())
+            .is_some_and(|symbol| aliases.contains(&symbol)),
+        _ => false,
+    }
+}
+
+/// Whether `node_id` is the object of a member expression that writes one of
+/// `import.meta`'s path properties.
+fn path_property_mutation(node_id: NodeId, semantic: &Semantic<'_>) -> bool {
+    let nodes = semantic.nodes();
+    let mut current = node_id;
+    loop {
+        let parent_id = nodes.parent_id(current);
+        if parent_id == current {
+            return false;
+        }
+        match nodes.kind(parent_id) {
+            AstKind::ParenthesizedExpression(_) => current = parent_id,
+            AstKind::StaticMemberExpression(member) => {
+                if member.object.span() != nodes.kind(current).span()
+                    || !is_import_meta_path_property(member.property.name.as_str())
+                {
+                    return false;
+                }
+                return member_is_write_target(parent_id, semantic);
+            }
+            AstKind::ComputedMemberExpression(member) => {
+                if member.object.span() != nodes.kind(current).span() {
+                    return false;
+                }
+                let property = static_string(&member.expression, semantic);
+                if property
+                    .as_deref()
+                    .is_some_and(|name| !is_import_meta_path_property(name))
+                {
+                    return false;
+                }
+                return member_is_write_target(parent_id, semantic);
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn is_import_meta_path_property(name: &str) -> bool {
+    matches!(name, "url" | "dirname" | "filename")
+}
+
+fn member_is_write_target(member_id: NodeId, semantic: &Semantic<'_>) -> bool {
+    let nodes = semantic.nodes();
+    let span = nodes.kind(member_id).span();
+    match nodes.parent_kind(member_id) {
+        AstKind::AssignmentExpression(assignment) => {
+            assignment.left.span().contains_inclusive(span)
+        }
+        AstKind::UpdateExpression(update) => update.argument.span().contains_inclusive(span),
+        AstKind::UnaryExpression(unary) => {
+            unary.operator == UnaryOperator::Delete
+                && unary.argument.span().contains_inclusive(span)
+        }
+        _ => false,
+    }
 }
 
 fn is_esbuild_wrapper(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
