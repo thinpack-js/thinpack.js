@@ -551,13 +551,13 @@ pub(crate) fn late_import_bindings(semantic: &Semantic<'_>) -> FxHashMap<SymbolI
         .collect()
 }
 
-/// The literal string arguments of every direct call of a same-file function
+/// The argument expressions of every direct call of a same-file function
 /// whose binding is neither exported nor reassigned. Each call is a separate
-/// binding map, so a parameter supplied with different literals yields one path
-/// per call instead of a guessed union. A spread, a non-call reference or a
-/// redeclaration leaves the function unresolved, and a parameter without a
-/// literal argument stays absent from that call's map.
-pub(crate) fn literal_calls<'a>(
+/// binding map, so a parameter supplied with different arguments yields one
+/// evaluation per call instead of a guessed union. A spread, a non-call
+/// reference or a redeclaration leaves the function unresolved, and a
+/// parameter without an argument stays absent from that call's map.
+pub(crate) fn call_argument_bindings<'a>(
     symbol: SymbolId,
     parameters: &'a FormalParameters<'a>,
     scope: Option<ScopeId>,
@@ -612,7 +612,7 @@ pub(crate) fn literal_calls<'a>(
                     .get(index)?
                     .as_expression()?
                     .without_parentheses();
-                matches!(argument, Expression::StringLiteral(_)).then_some((*parameter, argument))
+                Some((*parameter, argument))
             })
             .collect();
         calls.push(bindings);
@@ -909,19 +909,19 @@ fn module_source_with<'a>(
 }
 
 fn is_interop_helper(callee: &Expression<'_>) -> bool {
-    callee
-        .without_parentheses()
-        .get_identifier_reference()
-        .is_some_and(|identifier| {
-            matches!(
-                identifier.name.as_str(),
-                "__importDefault"
-                    | "__importStar"
-                    | "__toESM"
-                    | "_interopRequireDefault"
-                    | "_interopRequireWildcard"
-            )
-        })
+    let name = match callee.without_parentheses() {
+        Expression::Identifier(identifier) => identifier.name.as_str(),
+        Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+        _ => return false,
+    };
+    matches!(
+        name,
+        "__importDefault"
+            | "__importStar"
+            | "__toESM"
+            | "_interopRequireDefault"
+            | "_interopRequireWildcard"
+    )
 }
 
 /// The string an expression always produces, for the manifest and bin names a

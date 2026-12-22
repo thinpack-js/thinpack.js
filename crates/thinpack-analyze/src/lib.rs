@@ -158,6 +158,18 @@ impl StaticDir {
         }
     }
 
+    /// Dependency package fallback for an unanalyzable computed asset
+    /// directory: carry its runtime files as data without analyzing every
+    /// shipped script as an optional module root.
+    pub(crate) const fn runtime_assets() -> Self {
+        Self {
+            enumerated: true,
+            modules: None,
+            runtime_package: true,
+            case_insensitive: false,
+        }
+    }
+
     pub(crate) fn merge(&mut self, other: &Self) {
         self.enumerated |= other.enumerated;
         self.runtime_package &= other.runtime_package;

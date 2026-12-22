@@ -999,6 +999,31 @@ mod tests {
     }
 
     #[test]
+    fn resolves_root_conditional_exports_with_module_sync() {
+        let value = exports(
+            r#"{
+                "node": {
+                    "import": "./index.js",
+                    "module-sync": "./index.js",
+                    "types": "./index.d.ts"
+                },
+                "default": {
+                    "import": "./core.js",
+                    "module-sync": "./core.js",
+                    "types": "./core.d.ts"
+                }
+            }"#,
+        );
+        for conditions in [Conditions::require(), Conditions::import()] {
+            assert_eq!(
+                resolve_subpath(&value, "", conditions).as_deref(),
+                Some("index.js")
+            );
+        }
+        assert_eq!(resolve_subpath(&value, "sub", Conditions::require()), None);
+    }
+
+    #[test]
     fn keeps_object_key_order_and_overwrites_duplicates_last_wins() {
         let value = exports(r#"{"require": "./a.js", "default": "./b.js", "require": "./c.js"}"#);
         let ExportValue::Object(entries) = &value else {

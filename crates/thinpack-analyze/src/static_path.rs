@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, BinaryExpression, BinaryOperator, CallExpression, Expression, LogicalOperator,
-    NewExpression,
+    NewExpression, ObjectPropertyKind, UnaryOperator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{Semantic, SymbolId};
@@ -158,8 +158,63 @@ pub(crate) fn evaluate_with_bindings<'a>(
     )
 }
 
+/// The rooted directory a computed path expression reads from, when a fixed
+/// path prefix is followed by one unknown final segment. A missing component
+/// would otherwise hide every file an asset read or directory scan can reach.
+pub(crate) fn evaluate_directory<'a>(
+    expression: &'a Expression<'a>,
+    base: &Path,
+    semantic: &Semantic<'a>,
+    importer_url_stable: bool,
+    context: PathContext<'_>,
+) -> Option<PathBuf> {
+    evaluate_directory_with_options(
+        expression,
+        base,
+        semantic,
+        None,
+        importer_url_stable,
+        context,
+    )
+}
+
+/// [`evaluate_directory`] with same-file call arguments bound for parameters.
+pub(crate) fn evaluate_directory_with_bindings<'a>(
+    expression: &'a Expression<'a>,
+    base: &Path,
+    semantic: &Semantic<'a>,
+    bindings: &FxHashMap<SymbolId, &'a Expression<'a>>,
+    importer_url_stable: bool,
+    context: PathContext<'_>,
+) -> Option<PathBuf> {
+    evaluate_directory_with_options(
+        expression,
+        base,
+        semantic,
+        Some(bindings),
+        importer_url_stable,
+        context,
+    )
+}
+
+fn evaluate_directory_with_options<'a>(
+    expression: &'a Expression<'a>,
+    base: &Path,
+    semantic: &Semantic<'a>,
+    bindings: Option<&FxHashMap<SymbolId, &'a Expression<'a>>>,
+    importer_url_stable: bool,
+    context: PathContext<'_>,
+) -> Option<PathBuf> {
+    let mut eval = PathEval {
+        bindings,
+        member: None,
+        ..PathEval::new(base, semantic, context)
+    };
+    eval.directory_prefix(expression, importer_url_stable)
+}
+
 fn evaluate_with_options<'a>(
-    expression: &Expression<'a>,
+    expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     bindings: Option<&FxHashMap<SymbolId, &'a Expression<'a>>>,
@@ -465,14 +520,16 @@ impl<'a, 's> PathEval<'a, 's> {
             // expression, so follow a binding that is never reassigned.
             Expression::Identifier(identifier) => {
                 let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
-                if let Some(bound) = self.bindings.and_then(|bindings| bindings.get(&symbol)) {
-                    return self.path_value(bound, importer_url_stable);
-                }
                 if !self.resolving.insert(symbol) {
                     return None;
                 }
-                let value = require::initializer(symbol, self.semantic)
-                    .and_then(|init| self.path_value(init, importer_url_stable));
+                let value =
+                    if let Some(bound) = self.bindings.and_then(|bindings| bindings.get(&symbol)) {
+                        self.path_value(bound, importer_url_stable)
+                    } else {
+                        require::initializer(symbol, self.semantic)
+                            .and_then(|init| self.path_value(init, importer_url_stable))
+                    };
                 self.resolving.remove(&symbol);
                 value
             }
@@ -504,6 +561,13 @@ impl<'a, 's> PathEval<'a, 's> {
                 self.path_value(&logical.left, false)
                     .or_else(|| self.path_value(&logical.right, false))
             }
+            Expression::ConditionalExpression(conditional) => {
+                match self.static_truthiness(&conditional.test) {
+                    Some(true) => self.path_value(&conditional.consequent, importer_url_stable),
+                    Some(false) => self.path_value(&conditional.alternate, importer_url_stable),
+                    None => None,
+                }
+            }
             Expression::StaticMemberExpression(member_expression) => {
                 let value = require::static_string(expression, self.semantic).or_else(|| {
                     let member = self.member?;
@@ -519,6 +583,151 @@ impl<'a, 's> PathEval<'a, 's> {
             Expression::CallExpression(call) => self.call_value(call, importer_url_stable),
             _ => None,
         }
+    }
+
+    /// The fixed rooted directory before a dynamic final path segment, when
+    /// `path.join`/`path.resolve` or a string concatenation builds the path.
+    fn directory_prefix(
+        &mut self,
+        expression: &'a Expression<'a>,
+        importer_url_stable: bool,
+    ) -> Option<PathBuf> {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => {
+                let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
+                if !self.resolving.insert(symbol) {
+                    return None;
+                }
+                let value =
+                    if let Some(bound) = self.bindings.and_then(|bindings| bindings.get(&symbol)) {
+                        self.directory_prefix(bound, importer_url_stable)
+                    } else {
+                        require::initializer(symbol, self.semantic)
+                            .and_then(|init| self.directory_prefix(init, importer_url_stable))
+                    };
+                self.resolving.remove(&symbol);
+                value
+            }
+            Expression::CallExpression(call) => {
+                self.call_directory_prefix(call, importer_url_stable)
+            }
+            Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+                if self.path_value(&binary.right, false).is_none() {
+                    let left = self.path_value(&binary.left, false)?;
+                    let PathValue::Rooted(path) = left else {
+                        return None;
+                    };
+                    let text = path.to_string_lossy();
+                    return text.ends_with('/').then(|| normalize(&path));
+                }
+                self.directory_prefix(&binary.left, importer_url_stable)
+            }
+            _ => None,
+        }
+    }
+
+    /// Statically known truthiness for simple literals and absent properties of
+    /// plain object literals, used only to pick a conditional branch whose path
+    /// is provable.
+    fn static_truthiness(&self, expression: &Expression<'a>) -> Option<bool> {
+        match expression.without_parentheses() {
+            Expression::BooleanLiteral(literal) => Some(literal.value),
+            Expression::NullLiteral(_) => Some(false),
+            Expression::NumericLiteral(literal) => {
+                Some(literal.value != 0.0 && !literal.value.is_nan())
+            }
+            Expression::StringLiteral(literal) => Some(
+                literal
+                    .value
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty()),
+            ),
+            Expression::ObjectExpression(_)
+            | Expression::ArrayExpression(_)
+            | Expression::FunctionExpression(_)
+            | Expression::ArrowFunctionExpression(_) => Some(true),
+            Expression::Identifier(identifier)
+                if identifier.name == "undefined"
+                    && require::referenced_symbol(identifier, self.semantic.scoping())
+                        .is_none() =>
+            {
+                Some(false)
+            }
+            Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
+                self.static_truthiness(&unary.argument).map(|value| !value)
+            }
+            Expression::StaticMemberExpression(member) => {
+                let Expression::ObjectExpression(object) = member.object.without_parentheses()
+                else {
+                    return None;
+                };
+                if !require::plain_object_expression(object) {
+                    return None;
+                }
+                let property = object.properties.iter().find_map(|entry| {
+                    let ObjectPropertyKind::ObjectProperty(property) = entry else {
+                        return None;
+                    };
+                    (require::property_key(&property.key)? == member.property.name.as_str())
+                        .then_some(&property.value)
+                });
+                property.map_or(Some(false), |value| self.static_truthiness(value))
+            }
+            _ => None,
+        }
+    }
+
+    fn call_directory_prefix(
+        &mut self,
+        call: &CallExpression<'a>,
+        importer_url_stable: bool,
+    ) -> Option<PathBuf> {
+        let callee_expression = call_callee(&call.callee);
+        let callee = match callee_expression {
+            Expression::Identifier(identifier) => identifier.name.as_str(),
+            Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+            _ => return None,
+        };
+        if !matches!(callee, "join" | "resolve") {
+            return None;
+        }
+        let receiver_ok = match callee_expression {
+            Expression::Identifier(_) => {
+                require::named_import(callee_expression, self.semantic, callee, PATH_MODULES)
+            }
+            Expression::StaticMemberExpression(member) => {
+                is_path_helper_receiver(&member.object, self.semantic)
+            }
+            _ => false,
+        };
+        if !receiver_ok {
+            return None;
+        }
+        let (last, prefix) = call.arguments.split_last()?;
+        if prefix.is_empty() {
+            return None;
+        }
+        let dynamic = last.as_expression()?.without_parentheses();
+        if self.path_value(dynamic, false).is_some() {
+            return None;
+        }
+        let arguments = prefix
+            .iter()
+            .map(|argument| {
+                let expression = argument.as_expression()?.without_parentheses();
+                if is_import_meta_dirname(expression) {
+                    return (importer_url_stable && receiver_ok)
+                        .then(|| PathValue::Rooted(self.base.to_path_buf()));
+                }
+                self.path_value(expression, false)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let value = if callee == "join" {
+            path_util::join(&arguments)
+        } else {
+            path_util::resolve(&arguments)
+        };
+        value.rooted().filter(|path| path.has_root()).map(normalize)
     }
 
     fn call_value(

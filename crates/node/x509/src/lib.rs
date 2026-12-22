@@ -640,19 +640,21 @@ fn decode_pem_certificate(input: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     let Some(start) = find_subslice(input, BEGIN) else {
         return Ok(None);
     };
-    let rest = &input[start..];
+    let rest = &input[start + BEGIN.len()..];
     let Some(end) = find_subslice(rest, END) else {
         return Err(Error::new("invalid PEM: missing end certificate boundary"));
     };
-    let mut block = rest[..end + END.len()].to_vec();
-    block.push(b'\n');
-    let (label, der) = der::pem::decode_vec(&block)
-        .map_err(|error| Error::new(format!("invalid PEM: {error}")))?;
-    if label != "CERTIFICATE" {
-        return Err(Error::new(format!(
-            "invalid PEM label `{label}` for a certificate"
-        )));
-    }
+    // OpenSSL accepts any Base64 line width, while `der::pem` requires 64
+    // columns. Strip layout whitespace and decode the body directly.
+    let body: Vec<u8> = rest[..end]
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    let body = std::str::from_utf8(&body)
+        .map_err(|_| Error::new("invalid PEM: PEM Base64 error: invalid Base64 encoding"))?;
+    let der = Base64::decode_vec(body)
+        .map_err(|error| Error::new(format!("invalid PEM: PEM Base64 error: {error}")))?;
     Ok(Some(der))
 }
 
@@ -1209,6 +1211,22 @@ mod tests {
         assert!(pem.ends_with("-----END CERTIFICATE-----"));
         assert_eq!(pem.lines().nth(1).map(str::len), Some(72));
         assert!(pem.lines().all(|line| line.len() <= 72));
+    }
+
+    #[test]
+    fn accepts_pem_base64_with_any_line_width() {
+        let der = decode_pem(SERVER_PEM);
+        let encoded = Base64::encode_string(&der);
+        for width in [64, 72, 76, 80] {
+            let mut pem = String::from("-----BEGIN CERTIFICATE-----\r\n");
+            for line in encoded.as_bytes().chunks(width) {
+                pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+                pem.push_str("\r\n");
+            }
+            pem.push_str("-----END CERTIFICATE-----\n");
+            let certificate = parse_certificate_input(pem.as_bytes()).expect("parsed certificate");
+            assert_eq!(&*certificate.raw, der.as_slice());
+        }
     }
 
     fn decode_pem(input: &[u8]) -> Vec<u8> {

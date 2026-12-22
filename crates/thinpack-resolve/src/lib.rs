@@ -316,7 +316,7 @@ impl<'a> Conditions<'a> {
     #[must_use]
     pub fn accepts(self, condition: &str) -> bool {
         match condition {
-            "node" | "default" => true,
+            "node" | "default" | "module-sync" => true,
             "import" => self.import,
             "require" => !self.import,
             custom => self.custom.iter().any(|candidate| candidate == custom),

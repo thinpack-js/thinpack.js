@@ -1904,3 +1904,172 @@ fn file_url_to_path_assets_include_package_configs() {
             .contains(Path::new("/app/node_modules/pkg/lib/options.js"))
     );
 }
+
+#[test]
+fn computed_font_path_records_the_font_directory() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const loadFontSync = require('figlet');\nmodule.exports = loadFontSync('Standard');\n",
+        ),
+        (
+            "/app/node_modules/figlet/package.json",
+            r#"{"name":"figlet","main":"./lib/node-figlet.js"}"#,
+        ),
+        (
+            "/app/node_modules/figlet/lib/node-figlet.js",
+            "const fs = require('fs');\n\
+             const path = require('path');\n\
+             const fontDir = path.join(__dirname, '/../fonts/');\n\
+             module.exports = function loadFontSync(name) {\n\
+               return fs.readFileSync(path.join(fontDir, name + '.flf'), 'utf8');\n\
+             };\n",
+        ),
+        ("/app/node_modules/figlet/fonts/Standard.flf", "flf\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let filter = analysis
+        .static_dirs
+        .get(Path::new("/app/node_modules/figlet/fonts"))
+        .unwrap_or_else(|| panic!("missing font directory: {:?}", analysis.static_dirs));
+    assert!(filter.is_enumerated());
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn computed_font_path_with_a_static_module_dirname_condition_records_fonts() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('figlet');\n"),
+        (
+            "/app/node_modules/figlet/package.json",
+            r#"{"name":"figlet","main":"./dist/node-figlet.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/figlet/dist/node-figlet.cjs",
+            r"const fs = require('fs');
+const path = require('path');
+const url = require('url');
+const moduleDirname = {}.url ? path.dirname((0, url.fileURLToPath)({}.url)) : __dirname;
+const fontPath = path.join(moduleDirname, '/../fonts/');
+const nodeFiglet = { defaults(options) { return options || { fontPath: './fonts' }; } };
+nodeFiglet.defaults({ fontPath });
+module.exports = function loadFontSync(name) {
+  return fs.readFileSync(path.join(nodeFiglet.defaults().fontPath, name + '.flf'), 'utf8');
+};
+",
+        ),
+        ("/app/node_modules/figlet/fonts/Standard.flf", "flf\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .static_dirs
+            .contains_key(Path::new("/app/node_modules/figlet/fonts")),
+        "{:?}",
+        analysis.static_dirs
+    );
+}
+
+#[test]
+fn computed_template_directory_scan_records_the_root_directory() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('@jakzo/aoc');\n"),
+        (
+            "/app/node_modules/@jakzo/aoc/package.json",
+            r#"{"name":"@jakzo/aoc","main":"dist/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@jakzo/aoc/dist/templates.js",
+            r#"const __importDefault = (mod) => mod && mod.__esModule ? mod : { default: mod };
+const fs_1 = __importDefault(require("fs"));
+const path_1 = __importDefault(require("path"));
+exports.builtinTemplates = Object.assign({}, ...["assembly-x86-mac", "c"].map((name) => {
+    const templatePath = path_1.default.join(__dirname, "..", "templates", name);
+    return { [name]: { path: templatePath, files: fs_1.default.readdirSync(templatePath) } };
+}));
+"#,
+        ),
+        (
+            "/app/node_modules/@jakzo/aoc/dist/index.js",
+            "module.exports = require('./templates.js');\n",
+        ),
+        (
+            "/app/node_modules/@jakzo/aoc/templates/assembly-x86-mac/wip.asm",
+            "nasm\n",
+        ),
+        (
+            "/app/node_modules/@jakzo/aoc/templates/c/wip.c",
+            "int main;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let filter = analysis
+        .static_dirs
+        .get(Path::new("/app/node_modules/@jakzo/aoc/templates"))
+        .unwrap_or_else(|| panic!("missing template directory: {:?}", analysis.static_dirs));
+    assert!(filter.is_enumerated());
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn computed_directory_scan_through_nested_helper_falls_back_to_package_runtime() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const serve = require('hfs');\nserve('/frontend/');\n",
+        ),
+        (
+            "/app/node_modules/hfs/package.json",
+            r#"{"name":"hfs","main":"src/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/hfs/src/index.js",
+            r"const path = require('path');
+const promises = require('fs/promises');
+module.exports = function serveGuiFiles(uri) {
+    const folder = (process.env.DEV ? 'dist/' : '') + uri.slice(2, -1);
+    const root = (0, path.join)(__dirname, '..', folder);
+    prewarmGuiAssets(root).catch(() => {});
+    async function prewarmGuiAssets(dir) {
+        for (const entry of await (0, promises.readdir)(dir, { withFileTypes: true })) {
+            const fullPath = (0, path.join)(dir, entry.name);
+            if (entry.isDirectory()) {
+                await prewarmGuiAssets(fullPath);
+                continue;
+            }
+        }
+    }
+};
+",
+        ),
+        ("/app/node_modules/hfs/admin/index.html", "<html></html>\n"),
+        (
+            "/app/node_modules/hfs/frontend/index.html",
+            "<html></html>\n",
+        ),
+        (
+            "/app/node_modules/hfs/tests/skip.cjs",
+            "module.exports = 1;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let root = PathBuf::from("/app/node_modules/hfs");
+    let filter = analysis
+        .static_dirs
+        .get(&root)
+        .unwrap_or_else(|| panic!("missing package fallback: {:?}", analysis.static_dirs));
+    assert!(filter.is_runtime_package());
+    assert!(filter.accepts_runtime_entry(&root, &root.join("admin/index.html"), false));
+    assert!(!filter.accepts_runtime_entry(&root, &root.join("tests/skip.cjs"), false));
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            warning.strict
+                && warning.message.contains("computed asset directory")
+                && warning
+                    .message
+                    .contains("including the runtime files of package")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+}

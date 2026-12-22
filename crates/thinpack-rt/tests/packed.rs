@@ -1655,6 +1655,19 @@ assert.equal(x509.verify(x509.publicKey), true);
 assert.equal(x509.raw[0], 0x30);
 assert.ok(x509.toString().startsWith('-----BEGIN CERTIFICATE-----\n'));
 assert.equal(x509.toLegacyObject().subject.CN, 'rich.example.com');
+for (const width of [64, 72, 76, 80]) {
+  const body = fs.readFileSync('/app/cert.pem', 'utf8')
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith('-----'))
+    .join('');
+  const lines = ['-----BEGIN CERTIFICATE-----'];
+  for (let index = 0; index < body.length; index += width) {
+    lines.push(body.slice(index, index + width));
+  }
+  lines.push('-----END CERTIFICATE-----');
+  const wrapped = new crypto.X509Certificate(lines.join('\n') + '\n');
+  assert.equal(wrapped.fingerprint256, x509.fingerprint256);
+}
 console.log('crypto X509Certificate packed ok');
 ",
             ),
