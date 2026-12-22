@@ -452,7 +452,7 @@ required and follow the same rejection. Legacy V8/NAN addons,
 automatic native-library discovery, `napi_get_uv_event_loop` and experimental Node-API
 entry points are unsupported; see [Compatibility gaps](gaps.md#native-addons).
 Linux ELF, macOS and Windows QuickJS link kits export the canonical `napi_*` and
-`node_api_*` symbol list from `crates/thinpack-engine-rquickjs/napi-symbols.txt`
+`node_api_*` symbol list from `crates/thinpack-napi/napi-symbols.txt`
 (validated during kit builds). Linux runtime addon loading is exercised with real addons;
 macOS and Windows export configuration is build-validated, while native addon execution
 there is not verified locally. In a packed executable Jest uses the loader's

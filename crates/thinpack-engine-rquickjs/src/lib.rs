@@ -211,7 +211,6 @@ mod core;
 mod error;
 mod host;
 mod modules;
-mod napi;
 mod ops;
 mod sab;
 mod secure_fs;
@@ -426,7 +425,7 @@ pub struct RQuickJsRuntime {
     realms: Rc<RefCell<core::RealmTable>>,
     promise_hooks: Rc<RefCell<core::PromiseHooksState>>,
     wasm: Rc<RefCell<wasm::WasmState>>,
-    napi: Rc<RefCell<napi::NativeAddonState>>,
+    napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
 }
 
@@ -498,7 +497,7 @@ impl EngineBackend for RQuickJsBackend {
         let realms = Rc::new(RefCell::new(core::RealmTable::default()));
         let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
         let wasm_state = Rc::new(RefCell::new(wasm::WasmState::default()));
-        let napi_state = Rc::new(RefCell::new(napi::NativeAddonState::default()));
+        let napi_state = Rc::new(RefCell::new(thinpack_napi::NativeAddonState::default()));
         let registered = RegisteredModules {
             modules: Rc::clone(&modules),
             loader: Rc::clone(&module_loader),

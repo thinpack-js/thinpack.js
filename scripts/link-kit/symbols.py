@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess as sp
 
 ROOT = Path(__file__).resolve().parents[2]
-SYMBOLS = ROOT / "crates/thinpack-engine-rquickjs/napi-symbols.txt"
+SYMBOLS = ROOT / "crates/thinpack-napi/napi-symbols.txt"
 
 
 def napi_symbols():

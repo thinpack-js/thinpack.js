@@ -352,51 +352,13 @@ fn mutable_view_bytes<'js>(
         .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer view".to_owned()))
 }
 
-pub(crate) fn wtf8_to_string(bytes: &[u8]) -> String {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(bytes.len());
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        match std::str::from_utf8(rest) {
-            Ok(text) => {
-                out.push_str(text);
-                break;
-            }
-            Err(error) => {
-                let valid = error.valid_up_to();
-                if valid > 0 {
-                    // SAFETY: `Utf8Error::valid_up_to` guarantees `rest[..valid]` is valid UTF-8.
-                    let text = unsafe { std::str::from_utf8_unchecked(&rest[..valid]) };
-                    out.push_str(text);
-                }
-                let invalid = &rest[valid..];
-                if invalid.len() >= 3
-                    && invalid[0] == 0xED
-                    && (0xA0..=0xBF).contains(&invalid[1])
-                    && (0x80..=0xBF).contains(&invalid[2])
-                {
-                    out.push('\u{FFFD}');
-                    rest = &invalid[3..];
-                } else {
-                    let invalid_len = error.error_len().unwrap_or(invalid.len());
-                    out.push('\u{FFFD}');
-                    rest = &invalid[invalid_len..];
-                }
-            }
-        }
-    }
-    out
-}
-
 pub(crate) fn js_string_to_rust(value: &JsString<'_>) -> rquickjs::Result<String> {
     js_string_into_rust(value.clone())
 }
 
 fn js_string_into_rust(value: JsString<'_>) -> rquickjs::Result<String> {
     let cstring = value.to_cstring()?;
-    Ok(wtf8_to_string(cstring.as_bytes()))
+    Ok(thinpack_napi::wtf8_to_string(cstring.as_bytes()))
 }
 
 pub(crate) fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {

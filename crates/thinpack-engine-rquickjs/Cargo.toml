@@ -8,9 +8,9 @@ license.workspace = true
 [dependencies]
 thinpack-engine = { workspace = true }
 thinpack-js.workspace = true
+thinpack-napi.workspace = true
 thinpack-wasm = { path = "../thinpack-wasm" }
 getrandom = "0.4"
-libloading.workspace = true
 percent-encoding = "2"
 rustc-hash.workspace = true
 smallvec.workspace = true

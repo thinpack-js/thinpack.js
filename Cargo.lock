@@ -3914,7 +3914,6 @@ version = "0.8.6"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
- "libloading 0.9.1",
  "percent-encoding",
  "rquickjs",
  "rustc-hash",
@@ -3922,6 +3921,7 @@ dependencies = [
  "thinpack-engine",
  "thinpack-engine-contract",
  "thinpack-js",
+ "thinpack-napi",
  "thinpack-wasm",
  "thiserror",
  "tokio",
@@ -3974,6 +3974,18 @@ dependencies = [
  "thinpack-resolve",
  "thinpack-vfs",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "thinpack-napi"
+version = "0.8.6"
+dependencies = [
+ "libloading 0.9.1",
+ "rquickjs",
+ "rustc-hash",
+ "smallvec",
+ "tempfile",
  "url",
 ]
 

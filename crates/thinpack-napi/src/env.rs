@@ -1,5 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fmt;
 use std::marker::PhantomData;
 use std::ptr;
 use std::rc::Weak;
@@ -169,8 +170,14 @@ pub(super) type NapiCleanupHook = Option<unsafe extern "C" fn(*mut c_void)>;
 pub(super) type NapiAsyncExecute = Option<unsafe extern "C" fn(*mut NapiEnv, *mut c_void)>;
 pub(super) type NapiAsyncComplete = Option<unsafe extern "C" fn(*mut NapiEnv, c_int, *mut c_void)>;
 
-pub(crate) struct HandleSlot {
+pub struct HandleSlot {
     pub(super) value: qjs::JSValue,
+}
+
+impl fmt::Debug for HandleSlot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("HandleSlot").finish_non_exhaustive()
+    }
 }
 
 pub(crate) struct RefSlot {
@@ -216,9 +223,92 @@ pub(crate) struct NapiPropertyDescriptor {
     pub(super) data: *mut c_void,
 }
 
+const HANDLE_CHUNK_LEN: usize = 64;
+
+#[derive(Default)]
+pub(super) struct HandleArena {
+    #[expect(
+        clippy::vec_box,
+        reason = "handle slot pointers passed to addons must remain stable across chunk growth"
+    )]
+    chunks: Vec<Box<[UnsafeCell<HandleSlot>; HANDLE_CHUNK_LEN]>>,
+    len: usize,
+    escaped: Vec<(usize, *mut HandleSlot)>,
+}
+
+impl HandleArena {
+    pub(super) const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn push(&mut self, value: qjs::JSValue) -> *mut HandleSlot {
+        let chunk_index = self.len / HANDLE_CHUNK_LEN;
+        let slot_index = self.len % HANDLE_CHUNK_LEN;
+        if chunk_index == self.chunks.len() {
+            self.chunks.push(Box::new(std::array::from_fn(|_| {
+                UnsafeCell::new(HandleSlot {
+                    value: qjs::JS_UNDEFINED,
+                })
+            })));
+        }
+        let slot = self.chunks[chunk_index][slot_index].get();
+        // SAFETY: `slot` is the next unused arena entry and `self` is borrowed exclusively;
+        // writing via the `UnsafeCell` pointer does not alias any live handle slot.
+        unsafe {
+            (*slot).value = value;
+        }
+        self.len += 1;
+        slot
+    }
+
+    pub(super) fn push_escaped(
+        &mut self,
+        owner_depth: usize,
+        value: qjs::JSValue,
+    ) -> *mut HandleSlot {
+        let handle = Box::into_raw(Box::new(HandleSlot { value }));
+        self.escaped.push((owner_depth, handle));
+        handle
+    }
+
+    fn drain_values(&mut self, mark: usize) -> Vec<qjs::JSValue> {
+        let values = (mark..self.len)
+            .map(|index| {
+                let slot = self.chunks[index / HANDLE_CHUNK_LEN][index % HANDLE_CHUNK_LEN].get();
+                // SAFETY: `self.len` is truncated to `mark` immediately below and `self` is
+                // borrowed exclusively, so no handle in `mark..self.len` remains live.
+                unsafe { ptr::replace(&raw mut (*slot).value, qjs::JS_UNDEFINED) }
+            })
+            .collect();
+        self.len = mark;
+        values
+    }
+
+    pub(super) fn drain_from(
+        &mut self,
+        mark: usize,
+        new_depth: usize,
+    ) -> (Vec<qjs::JSValue>, Vec<*mut HandleSlot>) {
+        let values = self.drain_values(mark);
+        let escaped = self
+            .escaped
+            .extract_if(.., |(depth, _)| *depth > new_depth)
+            .map(|(_, handle)| handle)
+            .collect();
+        (values, escaped)
+    }
+
+    pub(super) fn drain_all(&mut self) -> (Vec<qjs::JSValue>, Vec<*mut HandleSlot>) {
+        let values = self.drain_values(0);
+        self.chunks.clear();
+        let escaped = self.escaped.drain(..).map(|(_, handle)| handle).collect();
+        (values, escaped)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct EnvState {
-    pub(super) handles: Vec<*mut HandleSlot>,
+    pub(super) handles: HandleArena,
     pub(super) scope_marks: Vec<usize>,
     pub(super) pending_exception: Option<qjs::JSValue>,
     pub(super) wraps: FxHashMap<i32, WrapEntry>,
@@ -243,7 +333,7 @@ pub(crate) struct NapiHandleScope {
     env: *mut NapiEnv,
 }
 
-pub(crate) struct NapiEnv {
+pub struct NapiEnv {
     pub(super) ctx: *mut qjs::JSContext,
     pub(super) state: RefCell<EnvState>,
     wrap_symbol: qjs::JSValue,
@@ -256,6 +346,15 @@ pub(crate) struct NapiEnv {
     filename: CString,
     last_error: RefCell<NapiExtendedErrorInfo>,
     node_version: NapiNodeVersion,
+}
+
+impl fmt::Debug for NapiEnv {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NapiEnv")
+            .field("filename", &self.filename)
+            .finish_non_exhaustive()
+    }
 }
 
 fn make_hidden_key(
@@ -393,18 +492,11 @@ impl NapiEnv {
 
     pub(super) fn make_escaped_handle(&self, value: qjs::JSValue) -> *mut HandleSlot {
         let duplicate = unsafe { qjs::JS_DupValue(self.ctx, value) };
-        let handle = Box::into_raw(Box::new(HandleSlot { value: duplicate }));
         let mut state = self.state.borrow_mut();
-        let Some(mark) = state.scope_marks.last().copied() else {
-            state.handles.push(handle);
-            return handle;
+        let Some(owner_depth) = state.scope_marks.len().checked_sub(1) else {
+            return state.handles.push(duplicate);
         };
-        let insert_at = mark.min(state.handles.len());
-        state.handles.insert(insert_at, handle);
-        if let Some(current) = state.scope_marks.last_mut() {
-            *current += 1;
-        }
-        handle
+        state.handles.push_escaped(owner_depth, duplicate)
     }
 
     pub(super) const fn ptr(&self) -> *mut Self {
@@ -418,28 +510,36 @@ impl NapiEnv {
         state.scope_marks.push(mark);
     }
 
-    pub(super) fn pop_scope(&self) -> bool {
-        let dropped = {
-            let mut state = self.state.borrow_mut();
-            let Some(mark) = state.scope_marks.pop() else {
-                return false;
-            };
-            state.handles.split_off(mark)
-        };
-        for handle in dropped {
+    fn free_handles(&self, values: Vec<qjs::JSValue>, escaped: Vec<*mut HandleSlot>) {
+        for value in values {
+            unsafe {
+                qjs::JS_FreeValue(self.ctx, value);
+            }
+        }
+        for handle in escaped {
             let value = unsafe { (*handle).value };
             unsafe {
                 qjs::JS_FreeValue(self.ctx, value);
                 drop(Box::from_raw(handle));
             }
         }
+    }
+
+    pub(super) fn pop_scope(&self) -> bool {
+        let (values, escaped) = {
+            let mut state = self.state.borrow_mut();
+            let Some(mark) = state.scope_marks.pop() else {
+                return false;
+            };
+            let new_depth = state.scope_marks.len();
+            state.handles.drain_from(mark, new_depth)
+        };
+        self.free_handles(values, escaped);
         true
     }
 
     pub(super) fn make_handle(&self, value: qjs::JSValue) -> *mut HandleSlot {
-        let handle = Box::into_raw(Box::new(HandleSlot { value }));
-        self.state.borrow_mut().handles.push(handle);
-        handle
+        self.state.borrow_mut().handles.push(value)
     }
 
     pub(super) fn make_handle_dup(&self, value: qjs::JSValue) -> *mut HandleSlot {
@@ -623,14 +723,8 @@ impl NapiEnv {
                 buffer.borrow_mut().finalize();
             }
         }
-        let handles = std::mem::take(&mut self.state.borrow_mut().handles);
-        for handle in handles {
-            let value = unsafe { (*handle).value };
-            unsafe {
-                qjs::JS_FreeValue(self.ctx, value);
-                drop(Box::from_raw(handle));
-            }
-        }
+        let (values, escaped) = self.state.borrow_mut().handles.drain_all();
+        self.free_handles(values, escaped);
         if let Some(exception) = self.state.borrow_mut().pending_exception.take() {
             unsafe {
                 qjs::JS_FreeValue(self.ctx, exception);

@@ -1,6 +1,6 @@
 #![expect(
     clippy::undocumented_unsafe_blocks,
-    reason = "this module is the Node-API C ABI bridge; every QuickJS call operates on checked live env and handle pointers described in the module overview"
+    reason = "this crate is the Node-API C ABI bridge; every QuickJS call operates on checked live env and handle pointers described in the crate overview"
 )]
 
 //! Node-API host bridge for dynamically loaded native addons.
@@ -25,8 +25,6 @@ use std::ptr;
 use libloading::Library;
 use rquickjs::{Ctx, Exception, Value, qjs};
 
-use crate::secure_fs;
-
 mod async_work;
 mod buffers;
 mod env;
@@ -38,11 +36,52 @@ mod threadsafe;
 mod values;
 mod wrap;
 
-use self::env::{HandleSlot, NapiEnv};
+pub use self::env::{HandleSlot, NapiEnv};
+
+/// Converts WTF-8 bytes produced by `QuickJS` into UTF-8, replacing lone
+/// surrogates and other invalid sequences with U+FFFD.
+#[must_use]
+pub fn wtf8_to_string(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                out.push_str(text);
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    // SAFETY: `Utf8Error::valid_up_to` guarantees `rest[..valid]` is valid UTF-8.
+                    let text = unsafe { std::str::from_utf8_unchecked(&rest[..valid]) };
+                    out.push_str(text);
+                }
+                let invalid = &rest[valid..];
+                if invalid.len() >= 3
+                    && invalid[0] == 0xED
+                    && (0xA0..=0xBF).contains(&invalid[1])
+                    && (0x80..=0xBF).contains(&invalid[2])
+                {
+                    out.push('\u{FFFD}');
+                    rest = &invalid[3..];
+                } else {
+                    let invalid_len = error.error_len().unwrap_or(invalid.len());
+                    out.push('\u{FFFD}');
+                    rest = &invalid[invalid_len..];
+                }
+            }
+        }
+    }
+    out
+}
 
 /// Process-local state for Node-API addons loaded by one engine runtime.
 #[derive(Default)]
-pub(crate) struct NativeAddonState {
+pub struct NativeAddonState {
     #[expect(
         clippy::vec_box,
         reason = "N-API env pointers passed to addons must remain stable across growth"
@@ -65,7 +104,7 @@ impl fmt::Debug for NativeAddonState {
     }
 }
 
-pub(crate) type RegisterFn = unsafe extern "C" fn(*mut NapiEnv, *mut HandleSlot) -> *mut HandleSlot;
+pub type RegisterFn = unsafe extern "C" fn(*mut NapiEnv, *mut HandleSlot) -> *mut HandleSlot;
 
 /// Node's `napi_module` registration record (`node_api.h`). The constructor of
 /// an addon built with the legacy `NAPI_MODULE` macro passes this struct to
@@ -116,18 +155,11 @@ pub(crate) extern "C" fn napi_module_register(module: *mut NapiModule) {
 
 struct StagedAddon {
     path: PathBuf,
-    directory: PathBuf,
     #[cfg(windows)]
     file: Option<std::fs::File>,
-}
-
-impl Drop for StagedAddon {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        drop(self.file.take());
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir(&self.directory);
-    }
+    // Declared after `file` so Windows closes the file handle before removing
+    // the temporary directory.
+    _directory: tempfile::TempDir,
 }
 
 #[cfg(unix)]
@@ -144,7 +176,7 @@ fn write_staged_file(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<
 }
 
 impl NativeAddonState {
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         for env in self.envs.drain(..) {
             env.destroy();
         }
@@ -155,7 +187,13 @@ impl NativeAddonState {
         self.temp_files.clear();
     }
 
-    pub(crate) fn open_and_prepare(
+    /// Opens a native addon shared library and prepares an environment for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS exception if staging, loading, symbol lookup, or environment
+    /// creation fails.
+    pub fn open_and_prepare(
         state: &RefCell<Self>,
         ctx: &Ctx<'_>,
         filename: &str,
@@ -231,7 +269,19 @@ impl NativeAddonState {
         Ok(env_ptr)
     }
 
-    pub(crate) fn invoke_register<'js>(
+    /// Invokes a native addon's registration entry point and returns its exports.
+    ///
+    /// # Safety
+    ///
+    /// `env_ptr` must be a live environment pointer returned by
+    /// [`Self::open_and_prepare`] for `ctx` and must remain alive for the
+    /// duration of `register`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS exception if creating the exports object fails or if the
+    /// addon leaves a pending exception.
+    pub unsafe fn invoke_register<'js>(
         ctx: &Ctx<'js>,
         env_ptr: *mut NapiEnv,
         register: RegisterFn,
@@ -272,68 +322,52 @@ impl NativeAddonState {
     }
 
     fn stage_library_in(parent: &Path, bytes: &[u8]) -> Result<StagedAddon, String> {
-        for _ in 0..16 {
-            let suffix = secure_fs::random_suffix()
-                .map_err(|error| format!("cannot stage native addon: {error}"))?;
-            let directory = parent.join(format!("thinpack-napi-{suffix}"));
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("thinpack-napi-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
 
-                match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => return Err(format!("cannot stage native addon: {error}")),
-                }
-            }
-            #[cfg(not(unix))]
-            match std::fs::create_dir(&directory) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(format!("cannot stage native addon: {error}")),
-            }
-            let path = directory.join("addon.node");
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-
-                options.mode(0o600);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt as _;
-
-                const FILE_SHARE_READ: u32 = 0x0000_0001;
-                options.share_mode(FILE_SHARE_READ);
-            }
-            let mut file = match options.open(&path) {
-                Ok(file) => file,
-                Err(error) => {
-                    let _ = std::fs::remove_dir(&directory);
-                    return Err(format!("cannot stage native addon: {error}"));
-                }
-            };
-            if let Err(error) = write_staged_file(&mut file, bytes) {
-                drop(file);
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::remove_dir(&directory);
-                return Err(format!("cannot write native addon: {error}"));
-            }
-            #[cfg(windows)]
-            return Ok(StagedAddon {
-                path,
-                directory,
-                file: Some(file),
-            });
-            #[cfg(not(windows))]
-            {
-                drop(file);
-                return Ok(StagedAddon { path, directory });
-            }
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        Err("cannot stage native addon: exhausted temporary directory names".to_owned())
+        let directory = builder
+            .tempdir_in(parent)
+            .map_err(|error| format!("cannot stage native addon: {error}"))?;
+        let path = directory.path().join("addon.node");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|error| format!("cannot stage native addon: {error}"))?;
+        write_staged_file(&mut file, bytes)
+            .map_err(|error| format!("cannot write native addon: {error}"))?;
+        #[cfg(windows)]
+        return Ok(StagedAddon {
+            path,
+            file: Some(file),
+            _directory: directory,
+        });
+        #[cfg(not(windows))]
+        {
+            drop(file);
+            Ok(StagedAddon {
+                path,
+                _directory: directory,
+            })
+        }
     }
 
     fn open_library(bytes: &[u8]) -> Result<(Library, Option<StagedAddon>), String> {
@@ -1071,8 +1105,9 @@ mod tests {
                 .create_env(&ctx, "/app/test.node")
                 .expect("Node-API environment");
             ACTIVE_STATE.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&state)));
-            let exports = NativeAddonState::invoke_register(&ctx, env_ptr, reentrant_register)
-                .expect("reentrant register");
+            let exports =
+                unsafe { NativeAddonState::invoke_register(&ctx, env_ptr, reentrant_register) }
+                    .expect("reentrant register");
             ACTIVE_STATE.with(|slot| *slot.borrow_mut() = None);
             let answer: i32 = exports
                 .as_object()
@@ -1301,7 +1336,7 @@ mod tests {
         use std::fs;
         use std::path::Path;
 
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/napi");
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut exported = BTreeSet::new();
         for entry in fs::read_dir(&directory).expect("read napi sources") {
             let path = entry.expect("directory entry").path();
@@ -2225,8 +2260,9 @@ mod tests {
 
         let staged = NativeAddonState::stage_library_in(&parent, b"addon-bytes")
             .expect("stage native addon");
+        let directory = staged.path.parent().expect("staged addon parent");
         let directory_metadata =
-            std::fs::symlink_metadata(&staged.directory).expect("staged directory metadata");
+            std::fs::symlink_metadata(directory).expect("staged directory metadata");
         assert!(directory_metadata.is_dir());
         assert_eq!(directory_metadata.permissions().mode() & 0o777, 0o700);
         let file_metadata = std::fs::symlink_metadata(&staged.path).expect("staged file metadata");
@@ -2238,7 +2274,7 @@ mod tests {
         );
 
         let path = staged.path.clone();
-        let directory = staged.directory.clone();
+        let directory = directory.to_path_buf();
         drop(staged);
         assert!(!path.exists());
         assert!(!directory.exists());
@@ -2311,7 +2347,7 @@ mod tests {
             let env = state
                 .create_env(&ctx, "/app/legacy.node")
                 .expect("Node-API environment");
-            let exports = NativeAddonState::invoke_register(&ctx, env, register)
+            let exports = unsafe { NativeAddonState::invoke_register(&ctx, env, register) }
                 .expect("legacy register function");
             let legacy: i32 = exports
                 .as_object()
@@ -2421,5 +2457,174 @@ mod tests {
             assert!(state.temp_files.is_empty());
         });
         assert!(take_pending_napi_module().is_none());
+    }
+
+    #[test]
+    fn handle_arena_keeps_pointers_stable_and_tracks_escaped_lifetimes() {
+        use super::env::{
+            NAPI_OK, napi_close_escapable_handle_scope, napi_close_handle_scope,
+            napi_escape_handle, napi_open_escapable_handle_scope, napi_open_handle_scope,
+        };
+        use super::external::napi_create_external;
+
+        unsafe extern "C" fn finalize_counter(
+            _env: *mut NapiEnv,
+            data: *mut c_void,
+            _hint: *mut c_void,
+        ) {
+            let counter = unsafe { &*data.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+
+            // Allocate across multiple 64-slot chunks and confirm every pointer and
+            // slot value stays intact after chunk growth.
+            let mut handles = Vec::with_capacity(150);
+            for i in 0_i32..150 {
+                let mut handle = ptr::null_mut();
+                assert_eq!(napi_create_int32(env, i, &raw mut handle), NAPI_OK);
+                handles.push(handle);
+            }
+            for (i, &handle) in handles.iter().enumerate() {
+                let mut value = -1_i32;
+                assert_eq!(napi_get_value_int32(env, handle, &raw mut value), NAPI_OK);
+                assert_eq!(value, i32::try_from(i).expect("index fits i32"));
+            }
+
+            // Inner escape survives inner scope pop and is freed when its enclosing
+            // scope pops; an escape from the outermost scope survives until destroy.
+            let inner_finalized = AtomicUsize::new(0);
+            let outer_finalized = AtomicUsize::new(0);
+            let mut outer_scope = ptr::null_mut();
+            assert_eq!(
+                napi_open_escapable_handle_scope(env, &raw mut outer_scope),
+                NAPI_OK
+            );
+
+            let mut inner_scope = ptr::null_mut();
+            assert_eq!(
+                napi_open_escapable_handle_scope(env, &raw mut inner_scope),
+                NAPI_OK
+            );
+            let mut inner_ext = ptr::null_mut();
+            assert_eq!(
+                napi_create_external(
+                    env,
+                    (&raw const inner_finalized).cast_mut().cast(),
+                    Some(finalize_counter),
+                    ptr::null_mut(),
+                    &raw mut inner_ext,
+                ),
+                NAPI_OK
+            );
+            let mut escaped_inner = ptr::null_mut();
+            assert_eq!(
+                napi_escape_handle(env, inner_scope, inner_ext, &raw mut escaped_inner),
+                NAPI_OK
+            );
+            assert_eq!(napi_close_escapable_handle_scope(env, inner_scope), NAPI_OK);
+            assert_eq!(inner_finalized.load(Ordering::Relaxed), 0);
+
+            // Escaping directly in the outer scope after popping the inner scope
+            // appends a lower owner_depth entry behind the higher one; popping the
+            // outer scope must still free the inner escaped handle while keeping the
+            // outer escaped handle alive until teardown.
+            let mut outer_ext = ptr::null_mut();
+            assert_eq!(
+                napi_create_external(
+                    env,
+                    (&raw const outer_finalized).cast_mut().cast(),
+                    Some(finalize_counter),
+                    ptr::null_mut(),
+                    &raw mut outer_ext,
+                ),
+                NAPI_OK
+            );
+            let mut escaped_outer = ptr::null_mut();
+            assert_eq!(
+                napi_escape_handle(env, outer_scope, outer_ext, &raw mut escaped_outer),
+                NAPI_OK
+            );
+            assert_eq!(napi_close_escapable_handle_scope(env, outer_scope), NAPI_OK);
+            assert_eq!(inner_finalized.load(Ordering::Relaxed), 1);
+            assert_eq!(outer_finalized.load(Ordering::Relaxed), 0);
+
+            // Verify ordinary scope open/close reuses arena slots without leaking.
+            let len_before = unsafe { (*env).state.borrow().handles.len() };
+            let mut tmp_scope = ptr::null_mut();
+            assert_eq!(napi_open_handle_scope(env, &raw mut tmp_scope), NAPI_OK);
+            let mut tmp = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 7, &raw mut tmp), NAPI_OK);
+            assert_eq!(napi_close_handle_scope(env, tmp_scope), NAPI_OK);
+            assert_eq!(unsafe { (*env).state.borrow().handles.len() }, len_before);
+
+            state.clear();
+            assert_eq!(outer_finalized.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn parse_bigint_words_fast_path_and_fallback_match_exact_values() {
+        use super::env::OwnedValue;
+        use super::values::parse_bigint_words;
+
+        let cases: &[(&[u64], i32, &str)] = &[
+            (&[], 0, "0"),
+            (&[], 1, "0"),
+            (&[0, 0], 1, "0"),
+            (&[u64::MAX], 0, "18446744073709551615"),
+            (&[1], 1, "-1"),
+            (&[i64::MAX.cast_unsigned()], 1, "-9223372036854775807"),
+            (&[1_u64 << 63], 1, "-9223372036854775808"),
+            (&[(1_u64 << 63) + 1], 1, "-9223372036854775809"),
+            (
+                &[0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00],
+                0,
+                "204258382862869200743700091125539174280",
+            ),
+            (
+                &[0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00],
+                1,
+                "-204258382862869200743700091125539174280",
+            ),
+        ];
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env_ptr = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+            let env = unsafe { &*env_ptr };
+            for &(words, sign_bit, expected) in cases {
+                let raw = parse_bigint_words(env, words, sign_bit).expect("parse bigint words");
+                let value = OwnedValue::new(env, raw);
+                let expected_raw = unsafe {
+                    rquickjs::qjs::JS_Eval(
+                        env.ctx,
+                        format!("{expected}n\0").as_ptr().cast(),
+                        u64::try_from(expected.len() + 1).expect("length fits u64"),
+                        c"<expected>".as_ptr(),
+                        i32::try_from(rquickjs::qjs::JS_EVAL_TYPE_GLOBAL).unwrap_or(0),
+                    )
+                };
+                let expected_val = OwnedValue::new(env, expected_raw);
+                assert!(
+                    unsafe {
+                        rquickjs::qjs::JS_IsStrictEqual(env.ctx, value.raw(), expected_val.raw())
+                    },
+                    "words={words:?} sign_bit={sign_bit} expected={expected}"
+                );
+            }
+            state.clear();
+        });
     }
 }

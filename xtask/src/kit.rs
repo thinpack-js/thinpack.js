@@ -130,7 +130,7 @@ pub(crate) fn pe_imports(path: &Path) -> Result<()> {
 
 /// Read the canonical list of Node-API symbols exported by the runtime bridge.
 pub(crate) fn expected_napi_exports() -> Result<Vec<String>> {
-    let path = crate::repo_root().join("crates/thinpack-engine-rquickjs/napi-symbols.txt");
+    let path = crate::repo_root().join("crates/thinpack-napi/napi-symbols.txt");
     let contents = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
     Ok(contents
         .lines()

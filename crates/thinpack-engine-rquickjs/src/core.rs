@@ -20,7 +20,9 @@ use rquickjs::{
 use rustc_hash::FxHashMap;
 use thinpack_engine::ExtensionFileSource;
 
-use crate::convert::{js_string_to_rust, wtf8_to_string};
+use thinpack_napi::wtf8_to_string;
+
+use crate::convert::js_string_to_rust;
 use crate::modules::{
     CompileImportRoute, ModuleStore, RegisteredModules, nul_terminated_source,
     rewrite_link_error_value,
@@ -145,7 +147,7 @@ pub(crate) fn install_core_facade<'js>(
     promise_hooks: &Rc<RefCell<PromiseHooksState>>,
     promise_hooks_active: &Rc<Cell<bool>>,
     wasm: &Rc<RefCell<crate::wasm::WasmState>>,
-    napi: &Rc<RefCell<crate::napi::NativeAddonState>>,
+    napi: &Rc<RefCell<thinpack_napi::NativeAddonState>>,
 ) -> rquickjs::Result<()> {
     let helpers: Object<'js> = ctx.globals().get("__engineCore")?;
     helpers.set("coreEvalContext", eval_context_function(ctx)?)?;
@@ -207,7 +209,7 @@ pub(crate) fn install_core_facade<'js>(
 
 fn load_native_addon_function<'js>(
     ctx: &Ctx<'js>,
-    state: Rc<RefCell<crate::napi::NativeAddonState>>,
+    state: Rc<RefCell<thinpack_napi::NativeAddonState>>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -227,14 +229,18 @@ fn load_native_addon_function<'js>(
                 // `dlopen`; no JavaScript runs while the slice is live, and the borrow
                 // ends before `invoke_register` runs addon code.
                 let slice = unsafe { bytes.as_bytes() }.unwrap_or(&[]);
-                crate::napi::NativeAddonState::open_and_prepare(
+                thinpack_napi::NativeAddonState::open_and_prepare(
                     &state, &call_ctx, &filename, slice,
                 )?
             };
             // `RefCell<NativeAddonState>` and `bytes` are NOT borrowed during addon
             // registration so the addon may re-entrantly load another addon or mutate
             // the backing buffer.
-            crate::napi::NativeAddonState::invoke_register(&call_ctx, env_ptr, register)
+            // SAFETY: `env_ptr` was returned by `open_and_prepare` for `call_ctx` and
+            // stays owned by `state` until runtime teardown.
+            unsafe {
+                thinpack_napi::NativeAddonState::invoke_register(&call_ctx, env_ptr, register)
+            }
         },
     )
 }

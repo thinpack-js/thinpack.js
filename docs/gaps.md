@@ -221,7 +221,7 @@ usage are documented in the [runtime reference](reference.md).
   constructor flow) while the runtime's exported `napi_*` and `node_api_*`
   entry points bridge calls onto QuickJS
   (`crates/thinpack-analyze/src/native_addon.rs`,
-  `crates/thinpack-engine-rquickjs/src/napi`). The bridge covers
+  `crates/thinpack-napi/src`). The bridge covers
   the common Node-API families: scalar, property, class, class-wrap, callback,
   reference, promise, async-work, error and cleanup APIs; last-error info;
   buffers, typed arrays, `ArrayBuffer`, data views and external array buffers;
@@ -250,7 +250,7 @@ usage are documented in the [runtime reference](reference.md).
   symbol-inspected. A missing imported symbol fails the shared-library load
   loudly instead of returning a stub.
 - Every QuickJS link kind exports the canonical symbol list in
-  `crates/thinpack-engine-rquickjs/napi-symbols.txt`: Linux ELF link kits pass
+  `crates/thinpack-napi/napi-symbols.txt`: Linux ELF link kits pass
   `--export-dynamic-symbol`, macOS kits pass `-exported_symbol`, and Windows GNU
   PE kits pass COFF `/export`; link-kit builders and `xtask napi-exports`
   validate the exports. Static musl executables cannot `dlopen` shared

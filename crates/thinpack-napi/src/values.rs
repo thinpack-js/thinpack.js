@@ -325,10 +325,8 @@ pub(crate) extern "C" fn napi_get_value_string_utf8(
         }
         let length = usize_len(raw_length);
         let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) };
-        let text = std::str::from_utf8(bytes).map_or_else(
-            |_| Cow::Owned(crate::convert::wtf8_to_string(bytes)),
-            Cow::Borrowed,
-        );
+        let text = std::str::from_utf8(bytes)
+            .map_or_else(|_| Cow::Owned(crate::wtf8_to_string(bytes)), Cow::Borrowed);
         let written = if buffer.is_null() {
             text.len()
         } else if buffer_size == 0 {
@@ -710,21 +708,33 @@ pub(crate) extern "C" fn napi_create_bigint_uint64(
     })
 }
 
-fn parse_bigint_words(env: &NapiEnv, words: &[u64], sign_bit: c_int) -> Result<qjs::JSValue, i32> {
+pub(super) fn parse_bigint_words(
+    env: &NapiEnv,
+    words: &[u64],
+    sign_bit: c_int,
+) -> Result<qjs::JSValue, i32> {
     let mut end = words.len();
     while end > 0 && words[end - 1] == 0 {
         end -= 1;
     }
-    let mut digits = String::new();
     if end == 0 {
-        digits.push('0');
-    } else {
-        let _ = write!(digits, "{:x}", words[end - 1]);
-        for word in words[..end - 1].iter().rev() {
-            let _ = write!(digits, "{word:016x}");
+        return env.check_owned(unsafe { qjs::JS_NewBigInt64(env.ctx, 0) });
+    }
+    if end == 1 {
+        if sign_bit == 0 {
+            return env.check_owned(unsafe { qjs::JS_NewBigUint64(env.ctx, words[0]) });
+        }
+        if words[0] <= (1_u64 << 63) {
+            let signed = 0_i64.wrapping_sub(words[0].cast_signed());
+            return env.check_owned(unsafe { qjs::JS_NewBigInt64(env.ctx, signed) });
         }
     }
-    let literal = if sign_bit != 0 && end > 0 {
+    let mut digits = String::new();
+    let _ = write!(digits, "{:x}", words[end - 1]);
+    for word in words[..end - 1].iter().rev() {
+        let _ = write!(digits, "{word:016x}");
+    }
+    let literal = if sign_bit != 0 {
         format!("-0x{digits}n")
     } else {
         format!("0x{digits}n")

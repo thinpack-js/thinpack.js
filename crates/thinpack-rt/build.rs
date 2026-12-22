@@ -4,7 +4,7 @@ use std::path::PathBuf;
 fn napi_symbols() -> Vec<String> {
     let manifest_dir =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
-    let path = manifest_dir.join("../thinpack-engine-rquickjs/napi-symbols.txt");
+    let path = manifest_dir.join("../thinpack-napi/napi-symbols.txt");
     println!("cargo:rerun-if-changed={}", path.display());
     fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
