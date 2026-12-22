@@ -1277,6 +1277,20 @@ fn follows_only_a_proven_direct_create_require_of_the_importer() {
 }
 
 #[test]
+fn a_path_property_read_keeps_the_importer_url_stable() {
+    for source in [
+        "import { createRequire } from 'node:module';\nconsole.log(import.meta.url.includes('main'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nconst url = `${import.meta.url}`;\nconsole.log(url.endsWith('.mjs'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+    ] {
+        let analysis = analyze_importer(source);
+        assert!(
+            followed(&analysis) && analysis.warnings.is_empty(),
+            "{source}: {analysis:?}"
+        );
+    }
+}
+
+#[test]
 fn follows_a_chained_create_require_resolve() {
     for source in [
         "import { createRequire } from 'module';\nconsole.log(createRequire(import.meta.url).resolve('skills/bin/cli.mjs'));\n",

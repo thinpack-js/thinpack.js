@@ -1506,20 +1506,21 @@ pub(crate) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
     member.property.name == "url" && matches!(&member.object, Expression::ImportMeta(_))
 }
 
-/// Whether every `import.meta` use passes a path property as a value.
+/// Whether every `import.meta` use only reads a path property.
 ///
 /// `import.meta.url` is an ordinary writable property, so a syntactic member read
-/// is only the module URL while no other expression can write it or expose
-/// `import.meta` to code that does. `import.meta` has no symbol or reference for
-/// the existing mutation helpers, so every AST use is checked directly: an
-/// argument receives a copy of the string and cannot change the URL.
+/// is only the module URL while no expression writes it or exposes `import.meta`
+/// to code that can. Reading the string value (including method calls such as
+/// `.includes(...)`) cannot change the URL; direct writes and deletes still make
+/// every read unproven.
 pub(crate) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
     let nodes = semantic.nodes();
     nodes.iter().all(|node| {
         if !matches!(node.kind(), AstKind::ImportMeta(_)) {
             return true;
         }
-        let AstKind::StaticMemberExpression(member) = nodes.parent_kind(node.id()) else {
+        let member_id = nodes.parent_id(node.id());
+        let AstKind::StaticMemberExpression(member) = nodes.kind(member_id) else {
             return false;
         };
         if !matches!(
@@ -1529,24 +1530,25 @@ pub(crate) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
         {
             return false;
         }
-        match nodes.parent_kind(nodes.parent_id(node.id())) {
-            AstKind::CallExpression(call) => is_argument(member, &call.arguments),
-            AstKind::NewExpression(expression) => is_argument(member, &expression.arguments),
-            AstKind::VariableDeclarator(declaration) => declaration
-                .init
-                .as_ref()
-                .is_some_and(|init| init.span() == member.span()),
-            _ => false,
+        match nodes.parent_kind(member_id) {
+            AstKind::AssignmentExpression(assignment)
+                if assignment.left.span().contains_inclusive(member.span) =>
+            {
+                false
+            }
+            AstKind::UpdateExpression(update)
+                if update.argument.span().contains_inclusive(member.span) =>
+            {
+                false
+            }
+            AstKind::UnaryExpression(unary)
+                if unary.operator == UnaryOperator::Delete
+                    && unary.argument.span().contains_inclusive(member.span) =>
+            {
+                false
+            }
+            _ => true,
         }
-    })
-}
-
-/// Whether `member` is passed as a value in `arguments`.
-fn is_argument(member: &StaticMemberExpression<'_>, arguments: &[Argument<'_>]) -> bool {
-    arguments.iter().any(|argument| {
-        argument
-            .as_expression()
-            .is_some_and(|argument| argument.without_parentheses().span() == member.span())
     })
 }
 
