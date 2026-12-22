@@ -7616,6 +7616,210 @@ console.log('process source maps ok');
         error: None,
     },
     PackedTest {
+        name: "packed::process-report",
+        directory: "process-report",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import process, { report as exportedReport } from 'node:process';
+
+const descriptor = Object.getOwnPropertyDescriptor(process, 'report');
+assert.equal(typeof descriptor.get, 'function');
+assert.equal(descriptor.set, undefined);
+assert.equal(descriptor.enumerable, true);
+assert.equal(descriptor.configurable, true);
+
+const report = process.report;
+assert.equal(exportedReport, report);
+assert.equal(typeof report, 'object');
+assert.deepEqual(Object.keys(report), [
+  'writeReport',
+  'getReport',
+  'directory',
+  'filename',
+  'compact',
+  'excludeNetwork',
+  'signal',
+  'reportOnFatalError',
+  'reportOnSignal',
+  'reportOnUncaughtException',
+  'excludeEnv',
+]);
+assert.equal(report.directory, '');
+assert.equal(report.filename, '');
+assert.equal(report.compact, false);
+assert.equal(report.excludeNetwork, false);
+assert.equal(report.excludeEnv, false);
+assert.equal(report.signal, 'SIGUSR2');
+assert.equal(report.reportOnFatalError, false);
+assert.equal(report.reportOnSignal, false);
+assert.equal(report.reportOnUncaughtException, false);
+
+const snapshot = report.getReport();
+assert.deepEqual(Object.keys(snapshot), [
+  'header',
+  'javascriptStack',
+  'javascriptHeap',
+  'nativeStack',
+  'resourceUsage',
+  'uvthreadResourceUsage',
+  'libuv',
+  'workers',
+  'environmentVariables',
+  'userLimits',
+  'sharedObjects',
+]);
+assert.equal(snapshot.header.reportVersion, 5);
+assert.equal(snapshot.header.event, 'JavaScript API');
+assert.equal(snapshot.header.trigger, 'GetReport');
+assert.equal(snapshot.header.filename, null);
+assert.match(snapshot.header.dumpEventTime, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+assert.match(snapshot.header.dumpEventTimeStamp, /^\d+$/);
+assert.equal(snapshot.header.processId, process.pid);
+assert.equal(snapshot.header.threadId, 0);
+assert.equal(snapshot.header.cwd, process.cwd());
+assert.deepEqual(snapshot.header.commandLine, process.argv);
+assert.equal(snapshot.header.nodejsVersion, process.version);
+assert.equal(snapshot.header.wordSize, 64);
+assert.equal(snapshot.header.arch, process.arch);
+assert.equal(snapshot.header.platform, process.platform);
+assert.deepEqual(snapshot.header.componentVersions, { ...process.versions });
+assert.deepEqual(snapshot.header.release, { ...process.release });
+assert.equal(typeof snapshot.header.osName, 'string');
+assert.equal(typeof snapshot.header.osMachine, 'string');
+assert.equal(typeof snapshot.header.host, 'string');
+assert.ok(Array.isArray(snapshot.header.cpus));
+assert.ok(snapshot.header.cpus.length > 0);
+assert.ok(Array.isArray(snapshot.header.networkInterfaces));
+if (process.platform === 'linux') {
+  assert.equal(typeof snapshot.header.glibcVersionRuntime === 'string' ||
+    snapshot.header.glibcVersionRuntime === undefined, true);
+  assert.ok(Array.isArray(snapshot.sharedObjects));
+}
+assert.equal(snapshot.javascriptStack.message,
+  'Error [ERR_SYNTHETIC]: JavaScript Callstack');
+assert.ok(Array.isArray(snapshot.javascriptStack.stack));
+assert.ok(snapshot.javascriptStack.stack.length > 0);
+assert.deepEqual(snapshot.javascriptStack.errorProperties, { code: 'ERR_SYNTHETIC' });
+assert.equal(typeof snapshot.javascriptHeap.totalMemory, 'number');
+assert.ok(snapshot.javascriptHeap.memoryLimit >= snapshot.javascriptHeap.usedMemory);
+assert.equal(typeof snapshot.javascriptHeap.heapSpaces, 'object');
+assert.ok(Array.isArray(snapshot.nativeStack));
+assert.equal(typeof snapshot.resourceUsage.userCpuSeconds, 'number');
+assert.ok(snapshot.resourceUsage.total_memory > 0);
+assert.ok(snapshot.resourceUsage.rss > 0);
+assert.equal(typeof snapshot.resourceUsage.pageFaults, 'object');
+assert.equal(typeof snapshot.resourceUsage.fsActivity, 'object');
+assert.equal(typeof snapshot.uvthreadResourceUsage.cpuConsumptionPercent, 'number');
+assert.ok(Array.isArray(snapshot.libuv));
+assert.ok(Array.isArray(snapshot.workers));
+assert.equal(typeof snapshot.environmentVariables, 'object');
+assert.deepEqual(snapshot.environmentVariables, { ...process.env });
+assert.equal(typeof snapshot.userLimits, 'object');
+assert.ok(Array.isArray(snapshot.sharedObjects));
+
+const error = new Error('boom');
+error.code = 'EBOOM';
+const errorSnapshot = report.getReport(error);
+assert.equal(errorSnapshot.javascriptStack.message, 'Error: boom');
+assert.ok(errorSnapshot.javascriptStack.stack.length > 0);
+assert.deepEqual(errorSnapshot.javascriptStack.errorProperties, { code: 'EBOOM' });
+assert.deepEqual(report.getReport({}).javascriptStack, {
+  message: 'No stack.',
+  stack: ['Unavailable.'],
+  errorProperties: {},
+});
+
+report.excludeEnv = true;
+report.excludeNetwork = true;
+report.compact = true;
+const excluded = report.getReport();
+assert.equal(Object.hasOwn(excluded, 'environmentVariables'), false);
+assert.equal(Object.hasOwn(excluded.header, 'networkInterfaces'), false);
+assert.equal(Object.keys(excluded).includes('environmentVariables'), false);
+report.excludeEnv = false;
+report.excludeNetwork = false;
+report.compact = false;
+
+const reports = path.join(process.cwd(), 'reports');
+fs.mkdirSync(reports);
+report.directory = reports;
+report.filename = 'configured.json';
+assert.equal(report.writeReport(), 'configured.json');
+const configured = JSON.parse(
+  fs.readFileSync(path.join(reports, 'configured.json'), 'utf8'),
+);
+assert.equal(configured.header.filename, 'configured.json');
+assert.equal(configured.header.event, 'JavaScript API');
+assert.equal(configured.header.trigger, 'API');
+assert.equal(configured.header.processId, process.pid);
+assert.equal(configured.javascriptStack.message,
+  'Error [ERR_SYNTHETIC]: JavaScript Callstack');
+assert.equal(report.writeReport('argument.json'), 'argument.json');
+assert.ok(fs.existsSync(path.join(reports, 'argument.json')));
+
+report.filename = '';
+const generated = report.writeReport();
+assert.match(generated, /^report\.\d{8}\.\d{6}\.\d+\.0\.\d{3}\.json$/);
+const generatedReport = JSON.parse(
+  fs.readFileSync(path.join(reports, generated), 'utf8'),
+);
+assert.equal(generatedReport.header.filename, generated);
+
+report.compact = true;
+assert.equal(report.writeReport('compact.json'), 'compact.json');
+const compact = fs.readFileSync(path.join(reports, 'compact.json'), 'utf8');
+assert.equal(compact.includes('\n  '), false);
+report.compact = false;
+assert.equal(report.writeReport('pretty.json'), 'pretty.json');
+assert.ok(fs.readFileSync(path.join(reports, 'pretty.json'), 'utf8').includes('\n  '));
+
+report.filename = 'errored.json';
+assert.equal(report.writeReport(error), 'errored.json');
+const errored = JSON.parse(
+  fs.readFileSync(path.join(reports, 'errored.json'), 'utf8'),
+);
+assert.equal(errored.javascriptStack.message, 'Error: boom');
+report.filename = '';
+
+report.directory = path.join(reports, 'missing');
+assert.equal(report.writeReport('missing.json'), '');
+report.directory = '';
+const absolute = path.join(reports, 'absolute.json');
+assert.equal(report.writeReport(absolute), absolute);
+assert.ok(fs.existsSync(absolute));
+
+assert.throws(() => report.getReport(null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => report.writeReport(null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => report.writeReport('x.json', null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.directory = 1; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.filename = null; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.compact = 1; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.excludeEnv = 1; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.reportOnSignal = 1; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.signal = 'bogus'; }, { code: 'ERR_UNKNOWN_SIGNAL' });
+assert.throws(() => { report.signal = 7; }, { code: 'ERR_INVALID_ARG_TYPE' });
+
+report.reportOnFatalError = true;
+assert.equal(report.reportOnFatalError, true);
+report.reportOnFatalError = false;
+report.reportOnSignal = true;
+assert.equal(report.reportOnSignal, true);
+report.reportOnSignal = false;
+report.reportOnUncaughtException = true;
+assert.equal(report.reportOnUncaughtException, true);
+report.reportOnUncaughtException = false;
+console.log('process report ok');
+",
+        )],
+        capabilities: &["assert", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::process-natives-binding",
         directory: "process-natives-binding",
         entry: "/app/main.cjs",

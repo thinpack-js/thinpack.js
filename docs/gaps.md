@@ -330,6 +330,17 @@ usage are documented in the [runtime reference](reference.md).
   `v8`, `icu`, `zlib`, `llhttp`, `cldr`, `tz` and others), while
   capability-gated fields (`openssl`/`ncrypto`, `undici`, `libffi`, `sqlite`)
   are omitted when the matching builtin is absent.
+- `process.report` implements `getReport()`, `writeReport()` and the
+  `directory`, `filename`, `compact`, `excludeNetwork`, `excludeEnv`, `signal`,
+  `reportOnFatalError`, `reportOnSignal` and `reportOnUncaughtException`
+  properties. Reports summarize the QuickJS runtime: `javascriptHeap` uses a
+  single synthetic `quickjs` heap space, `nativeStack`, `libuv` and `workers`
+  stay empty, `sharedObjects` is populated from `/proc/self/maps` on Linux,
+  `glibcVersionRuntime` is reported on glibc targets and
+  `glibcVersionCompiler` is omitted. Automatic reports on fatal errors and
+  uncaught exceptions are not wired; `reportOnSignal` writes on the configured
+  signal where process signal delivery exists (`crates/node/process/src/process.js`,
+  `crates/node/process/src/ops/report.rs`).
 - `process.binding()` exposes Node's legacy compatibility surface only for
   `natives`, `constants` and the minimal `tty_wrap` handle (`TTY`, `isTTY`,
   and the terminal-mode constants used by `tty`/`readline-sync`); other native

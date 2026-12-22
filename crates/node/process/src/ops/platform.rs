@@ -97,6 +97,28 @@ mod unix {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn available_memory() -> u64 {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|contents| {
+                contents.lines().find_map(|line| {
+                    let (key, rest) = line.split_once(':')?;
+                    if key.trim() != "MemAvailable" {
+                        return None;
+                    }
+                    let kilobytes = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                    Some(kilobytes.saturating_mul(1024))
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pub(crate) fn available_memory() -> u64 {
+        0
+    }
+
     #[cfg(all(not(target_os = "linux"), target_vendor = "apple"))]
     #[expect(
         deprecated,
@@ -257,7 +279,7 @@ mod windows {
         })
     }
 
-    pub(crate) fn total_memory() -> u64 {
+    fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
         // SAFETY: `MEMORYSTATUSEX` is a plain-data struct for which all-zero is
@@ -267,10 +289,18 @@ mod windows {
         // SAFETY: `GlobalMemoryStatusEx` writes into the supplied, correctly
         // sized struct.
         if unsafe { GlobalMemoryStatusEx(&raw mut status) } == 0 {
-            0
+            None
         } else {
-            status.ullTotalPhys
+            Some(status)
         }
+    }
+
+    pub(crate) fn total_memory() -> u64 {
+        memory_status().map_or(0, |status| status.ullTotalPhys)
+    }
+
+    pub(crate) fn available_memory() -> u64 {
+        memory_status().map_or(0, |status| status.ullAvailPhys)
     }
 
     /// User and kernel CPU time in microseconds, from `GetProcessTimes`.
@@ -334,7 +364,7 @@ use unix as imp;
 #[cfg(windows)]
 use windows as imp;
 
-pub(super) use imp::{cpu_usage, ids, resource_usage, rss, total_memory, umask};
+pub(super) use imp::{available_memory, cpu_usage, ids, resource_usage, rss, total_memory, umask};
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,5 @@
 mod platform;
+mod report;
 mod signals;
 mod tty;
 
@@ -7,6 +8,7 @@ use thinpack_core::uv::io_error_to_uv;
 use thinpack_core::worker::WorkerContext;
 use thinpack_ops::{JsErrorBox, OpDecl, OpState, OpValue, op2};
 
+use report::{op_process_report_metadata, op_process_report_write};
 use signals::{op_process_signal_close, op_process_signal_open, op_process_signal_wait};
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -28,6 +30,8 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_process_signal_open(),
     op_process_signal_wait(),
     op_process_signal_close(),
+    op_process_report_metadata(),
+    op_process_report_write(),
 ];
 
 #[op2]

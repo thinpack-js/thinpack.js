@@ -8,7 +8,7 @@ module.exports.argv0 = process.argv0;
 module.exports.execArgv = process.execArgv;
 module.exports.execPath = process.execPath;
 module.exports.exitCode = process.exitCode;
-globalThis.__thinpack_declare_builtin_exports__("node:process", ["env", "sourceMapsEnabled"]);
+globalThis.__thinpack_declare_builtin_exports__("node:process", ["env", "report", "sourceMapsEnabled"]);
 module.exports.platform = process.platform;
 module.exports.pid = process.pid;
 module.exports.arch = process.arch;
