@@ -22,14 +22,20 @@ use crate::virtual_mount::VirtualMount;
 
 use super::{errno_error, fs_error, is_virtual_path, mount, payload_mount};
 
-// Node's fs constants are the POSIX/Linux values on every platform (see
-// `thinpack-node-internals/src/constants.js`), so translate the flags with the
-// matching numbers instead of the host libc's.
+// Match the host `O_*` constants exposed by `op_binding_fs_flags` in
+// `thinpack-node-internals/src/ops.rs`.
+#[cfg(unix)]
+use libc::{O_ACCMODE, O_APPEND, O_CREAT, O_EXCL, O_TRUNC};
+#[cfg(windows)]
 const O_ACCMODE: i32 = 3;
-const O_CREAT: i32 = 64;
-const O_EXCL: i32 = 128;
-const O_TRUNC: i32 = 512;
-const O_APPEND: i32 = 1024;
+#[cfg(windows)]
+const O_CREAT: i32 = 0x0100;
+#[cfg(windows)]
+const O_EXCL: i32 = 0x0400;
+#[cfg(windows)]
+const O_TRUNC: i32 = 0x0200;
+#[cfg(windows)]
+const O_APPEND: i32 = 0x0008;
 #[cfg(unix)]
 const TRANSLATED_FLAGS: i32 = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND;
 const MAX_UTF8_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024 - 1;
