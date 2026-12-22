@@ -1,32 +1,41 @@
-//! Unix signal delivery for `process.on('SIG…')` listeners.
+//! OS signal delivery for `process.on('SIG…')` listeners.
 //!
-//! The OS handler only writes the signal number to a non-blocking self-pipe. A
-//! background reader forwards each number to the per-runtime watch tokens, so
-//! JavaScript and allocations stay out of the signal handler and the runtime's
-//! event loop wakes through its ordinary pending-op machinery.
+//! On Unix, the OS handler only writes the signal number to a non-blocking
+//! self-pipe. A background reader forwards each number to the per-runtime watch
+//! tokens, so JavaScript and allocations stay out of the signal handler and the
+//! runtime's event loop wakes through its ordinary pending-op machinery.
+//!
+//! On Windows, a lazily installed `SetConsoleCtrlHandler` callback runs on an
+//! OS-managed thread and forwards `CTRL_C_EVENT` (`SIGINT`), `CTRL_BREAK_EVENT`
+//! (`SIGBREAK`), and `CTRL_CLOSE_EVENT` (`SIGHUP`) to active watch tokens.
 
 use thinpack_ops::op2;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use thinpack_ops::{JsErrorBox, OpState};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::cell::RefCell;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::{HashMap, HashSet};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::rc::Rc;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use thinpack_core::IsMainIsolate;
 
 #[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
+
+#[cfg(any(unix, windows))]
 #[derive(Default)]
 struct SignalRuntime {
     tokens: HashSet<u32>,
     receivers: HashMap<u32, tokio::sync::mpsc::UnboundedReceiver<i32>>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl SignalRuntime {
     fn register(&mut self, token: u32, receiver: tokio::sync::mpsc::UnboundedReceiver<i32>) {
         self.tokens.insert(token);
@@ -36,21 +45,21 @@ impl SignalRuntime {
     fn close(&mut self, token: u32) {
         if self.tokens.remove(&token) {
             self.receivers.remove(&token);
-            unix::close(token);
+            platform::close(token);
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for SignalRuntime {
     fn drop(&mut self) {
         for token in self.tokens.drain() {
-            unix::close(token);
+            platform::close(token);
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn signal_runtime(state: &mut OpState) -> &mut SignalRuntime {
     if state.get_mut::<SignalRuntime>().is_none() {
         let _ = state.put(SignalRuntime::default());
@@ -60,11 +69,11 @@ fn signal_runtime(state: &mut OpState) -> &mut SignalRuntime {
         .expect("signal runtime was just inserted")
 }
 
-/// Opens a watch token for a catchable Unix signal.
+/// Opens a watch token for a catchable signal.
 ///
-/// Token `0` means native signal delivery is unavailable on this platform or
-/// this isolate (worker threads do not receive process signals, like Node).
-#[cfg(unix)]
+/// Token `0` means native signal delivery is unavailable for this signal,
+/// platform, or isolate (worker threads do not receive process signals, like Node).
+#[cfg(any(unix, windows))]
 #[op2]
 pub(crate) fn op_process_signal_open(
     state: &mut OpState,
@@ -76,20 +85,23 @@ pub(crate) fn op_process_signal_open(
     {
         return Ok(0);
     }
-    let (token, receiver) =
-        unix::open(signal).map_err(|error| JsErrorBox::generic(error.to_string()))?;
+    let Some((token, receiver)) =
+        platform::open(signal).map_err(|error| JsErrorBox::generic(error.to_string()))?
+    else {
+        return Ok(0);
+    };
     signal_runtime(state).register(token, receiver);
     Ok(token)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[op2]
 pub(crate) fn op_process_signal_open(#[smi] _signal: i32) -> u32 {
     0
 }
 
 /// Waits for the next signal delivered to `token`, returning `0` after close.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[op2(async(lazy))]
 pub(crate) async fn op_process_signal_wait(state: Rc<RefCell<OpState>>, #[smi] token: u32) -> i32 {
     let Some(mut receiver) = ({
@@ -110,7 +122,7 @@ pub(crate) async fn op_process_signal_wait(state: Rc<RefCell<OpState>>, #[smi] t
     signal
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[op2]
 pub(crate) fn op_process_signal_wait(#[smi] _token: u32) -> i32 {
     0
@@ -118,7 +130,7 @@ pub(crate) fn op_process_signal_wait(#[smi] _token: u32) -> i32 {
 
 /// Stops a watch token and restores the previous OS action for its signal once
 /// the last token for that signal closes.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[op2]
 pub(crate) fn op_process_signal_close(state: &mut OpState, #[smi] token: u32) {
     if let Some(runtime) = state.get_mut::<SignalRuntime>() {
@@ -126,7 +138,7 @@ pub(crate) fn op_process_signal_close(state: &mut OpState, #[smi] token: u32) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[op2]
 pub(crate) fn op_process_signal_close(#[smi] _token: u32) {}
 
@@ -181,7 +193,7 @@ mod unix {
         HUB.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn open(signal: c_int) -> io::Result<(u32, UnboundedReceiver<c_int>)> {
+    pub(super) fn open(signal: c_int) -> io::Result<Option<(u32, UnboundedReceiver<c_int>)>> {
         signal_index(signal)?;
         ensure_pipe()?;
         let mut hub = lock_hub();
@@ -210,7 +222,7 @@ mod unix {
             installed.count += 1;
         }
         hub.tokens.insert(token, SignalToken { signal, sender });
-        Ok((token, receiver))
+        Ok(Some((token, receiver)))
     }
 
     pub(super) fn close(token: u32) {
@@ -443,6 +455,159 @@ mod unix {
             if token.signal == signal {
                 let _ = token.sender.send(signal);
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::collections::HashMap;
+    use std::io;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+    use windows_sys::Win32::Foundation::{FALSE, TRUE};
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
+    };
+    use windows_sys::core::BOOL;
+
+    // Matches `op_binding_signals` in `thinpack-node-internals` and Node's Windows values.
+    const SIGHUP: i32 = 1;
+    const SIGINT: i32 = 2;
+    const SIGBREAK: i32 = 21;
+
+    struct SignalToken {
+        signal: i32,
+        sender: UnboundedSender<i32>,
+    }
+
+    struct SignalHub {
+        installed: bool,
+        next_token: u32,
+        tokens: HashMap<u32, SignalToken>,
+    }
+
+    static HUB: LazyLock<Mutex<SignalHub>> = LazyLock::new(|| {
+        Mutex::new(SignalHub {
+            installed: false,
+            next_token: 0,
+            tokens: HashMap::new(),
+        })
+    });
+
+    fn lock_hub() -> std::sync::MutexGuard<'static, SignalHub> {
+        HUB.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn open(signal: i32) -> io::Result<Option<(u32, UnboundedReceiver<i32>)>> {
+        if !matches!(signal, SIGHUP | SIGINT | SIGBREAK) {
+            return Ok(None);
+        }
+        let mut hub = lock_hub();
+        if !hub.installed {
+            // SAFETY: `handle_console_ctrl` has the `PHANDLER_ROUTINE` signature and
+            // remains valid for the duration of the process.
+            if unsafe { SetConsoleCtrlHandler(Some(handle_console_ctrl), TRUE) } == FALSE {
+                return Err(io::Error::last_os_error());
+            }
+            hub.installed = true;
+        }
+        let token = hub
+            .next_token
+            .checked_add(1)
+            .expect("signal token space exhausted");
+        hub.next_token = token;
+        let (sender, receiver) = unbounded_channel();
+        hub.tokens.insert(token, SignalToken { signal, sender });
+        Ok(Some((token, receiver)))
+    }
+
+    pub(super) fn close(token: u32) {
+        lock_hub().tokens.remove(&token);
+    }
+
+    const fn map_ctrl_event(ctrl_type: u32) -> Option<i32> {
+        match ctrl_type {
+            CTRL_C_EVENT => Some(SIGINT),
+            CTRL_BREAK_EVENT => Some(SIGBREAK),
+            CTRL_CLOSE_EVENT => Some(SIGHUP),
+            _ => None,
+        }
+    }
+
+    // Adapted from Node.js / libuv console control handling: return `FALSE`
+    // when no watcher is active so Windows runs its default termination path.
+    unsafe extern "system" fn handle_console_ctrl(ctrl_type: u32) -> BOOL {
+        let Some(signal) = map_ctrl_event(ctrl_type) else {
+            return FALSE;
+        };
+        if dispatch(signal) { TRUE } else { FALSE }
+    }
+
+    fn dispatch(signal: i32) -> bool {
+        let hub = lock_hub();
+        let mut handled = false;
+        for token in hub.tokens.values() {
+            if token.signal == signal && token.sender.send(signal).is_ok() {
+                handled = true;
+            }
+        }
+        handled
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn maps_console_events_and_dispatches_to_active_watchers() {
+            assert_eq!(map_ctrl_event(CTRL_C_EVENT), Some(SIGINT));
+            assert_eq!(map_ctrl_event(CTRL_BREAK_EVENT), Some(SIGBREAK));
+            assert_eq!(map_ctrl_event(CTRL_CLOSE_EVENT), Some(SIGHUP));
+            assert_eq!(map_ctrl_event(99), None);
+
+            assert!(!dispatch(SIGINT));
+
+            let (token, mut receiver) = {
+                let mut hub = lock_hub();
+                let token = hub.next_token.checked_add(1).expect("token space");
+                hub.next_token = token;
+                let (sender, receiver) = unbounded_channel();
+                hub.tokens.insert(
+                    token,
+                    SignalToken {
+                        signal: SIGINT,
+                        sender,
+                    },
+                );
+                (token, receiver)
+            };
+
+            assert!(!dispatch(SIGBREAK));
+            assert!(dispatch(SIGINT));
+            assert_eq!(receiver.try_recv(), Ok(SIGINT));
+
+            close(token);
+            assert!(!dispatch(SIGINT));
+
+            let (dropped_token, dropped_receiver) = {
+                let mut hub = lock_hub();
+                let token = hub.next_token.checked_add(1).expect("token space");
+                hub.next_token = token;
+                let (sender, receiver) = unbounded_channel();
+                hub.tokens.insert(
+                    token,
+                    SignalToken {
+                        signal: SIGHUP,
+                        sender,
+                    },
+                );
+                (token, receiver)
+            };
+            drop(dropped_receiver);
+            assert!(!dispatch(SIGHUP));
+            close(dropped_token);
         }
     }
 }

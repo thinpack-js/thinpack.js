@@ -1172,6 +1172,7 @@
   // from runtime state and one host metadata op, so the `process` capability
   // needs neither `fs` nor `path`; file output goes through the process layer.
   let loadedProcessReport;
+  let writeUncaughtExceptionReport;
   const createProcessReport = () => {
     const {
       validateBoolean,
@@ -1488,6 +1489,10 @@
       process.on(watchedSignal, signalListener);
     };
 
+    writeUncaughtExceptionReport = (error) => {
+      writeReportFor("Exception", "Exception", error, false, undefined);
+    };
+
     return {
       writeReport(file, err) {
         let synthetic = false;
@@ -1601,14 +1606,23 @@
     process.emit("uncaughtExceptionMonitor", error, origin);
     if (handleActiveDomainError(error)) return true;
     if (process.emit("uncaughtException", error, origin)) return true;
+    let shouldReport = false;
     try {
       if (!exiting) {
         exiting = true;
         exitCode = 1;
+        shouldReport = true;
         process.emit("exit", 1);
       }
     } catch {
       // Node ignores a throwing `exit` listener on this path.
+    }
+    if (shouldReport && loadedProcessReport?.reportOnUncaughtException) {
+      try {
+        writeUncaughtExceptionReport(error);
+      } catch {
+        // Node preserves the original uncaught exception when report output fails.
+      }
     }
     return false;
   };

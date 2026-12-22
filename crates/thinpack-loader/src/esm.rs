@@ -158,6 +158,7 @@ enum SourceOrigin<'a> {
         path: Option<&'a Path>,
         is_native: bool,
         cjs_fingerprint: Option<FsFingerprint>,
+        stripped_host_ts: bool,
     },
 }
 
@@ -420,7 +421,7 @@ impl EsmLoader {
         Ok(resolved)
     }
 
-    fn load_resolved(&self, url: &Url) -> Result<ModuleSource, JsError> {
+    fn load_resolved(&self, url: &Url, host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         let builtin_exports = self.builtin_exports.borrow();
         let names = builtin_exports.get(url.as_str());
         #[cfg(feature = "esm-hooks")]
@@ -462,6 +463,7 @@ impl EsmLoader {
             None,
             resolved_format,
             resolved_path,
+            Some(host),
         )
         .and_then(|loaded| {
             self.module_from_format(
@@ -473,6 +475,7 @@ impl EsmLoader {
                     path: resolved_path,
                     is_native: loaded.is_native,
                     cjs_fingerprint: loaded.cjs_fingerprint,
+                    stripped_host_ts: loaded.stripped_host_ts,
                 },
             )
         })
@@ -508,14 +511,15 @@ impl EsmLoader {
             )),
             "json" => Ok(ModuleSource::json(source)),
             "commonjs" => {
-                let (hook_source, path, is_native, cjs_fingerprint) = match origin {
+                let (inline_source, path, is_native, cjs_fingerprint) = match origin {
                     #[cfg(feature = "esm-hooks")]
                     SourceOrigin::HookLoad => (true, None, false, None),
                     SourceOrigin::Default {
                         path,
                         is_native,
                         cjs_fingerprint,
-                    } => (false, path, is_native, cjs_fingerprint),
+                        stripped_host_ts,
+                    } => (stripped_host_ts, path, is_native, cjs_fingerprint),
                 };
                 let owned_path = path.is_none().then(|| path_from_url(specifier)).flatten();
                 let path = path.or(owned_path.as_deref());
@@ -536,7 +540,7 @@ impl EsmLoader {
                 );
                 let id = js_string_literal(&id);
                 let url = js_string_literal(specifier.as_str());
-                let mut facade = if hook_source {
+                let mut facade = if inline_source {
                     crate::strip_hashbang_in_place(&mut source);
                     let source = crate::source_transform::rewrite_source(&source);
                     let source = js_string_literal(&source);
@@ -607,9 +611,9 @@ impl ModuleLoader for EsmLoader {
         self.resolve_checked(specifier, referrer, attributes, host)
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+    fn load(&self, specifier: &str, host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         let url = Url::parse(specifier).map_err(|error| JsError::generic(error.to_string()))?;
-        self.load_resolved(&url)
+        self.load_resolved(&url, host)
     }
 
     fn begin_sync_require(&self) {
@@ -834,6 +838,7 @@ struct LoadedSource {
     source: String,
     is_native: bool,
     cjs_fingerprint: Option<FsFingerprint>,
+    stripped_host_ts: bool,
 }
 
 pub(crate) fn default_source(
@@ -851,6 +856,7 @@ pub(crate) fn default_source(
         referrer,
         resolved_format,
         resolved_path,
+        None,
     )
     .map(|loaded| (loaded.format, loaded.source))
 }
@@ -862,6 +868,7 @@ fn read_default_source(
     referrer: Option<&Url>,
     resolved_format: Option<Format>,
     resolved_path: Option<&Path>,
+    host: Option<&dyn ModuleHost>,
 ) -> Result<LoadedSource, JsError> {
     match specifier.scheme() {
         "node" => builtins
@@ -871,6 +878,7 @@ fn read_default_source(
                 source: source.to_owned(),
                 is_native: false,
                 cjs_fingerprint: None,
+                stripped_host_ts: false,
             })
             .ok_or_else(|| {
                 LoaderError {
@@ -889,13 +897,23 @@ fn read_default_source(
                     .ok_or_else(|| JsError::generic(format!("{specifier}: not a file URL")))?;
                 &owned_path
             };
-            if let Some(message) = crate::unstripped_typescript(fs, path) {
-                return Err(LoaderError {
-                    code: "ERR_UNKNOWN_FILE_EXTENSION",
-                    message,
-                    url: Some(specifier.to_string()),
+            let unstripped_ts = crate::unstripped_typescript(fs, path);
+            if let Some(message) = &unstripped_ts {
+                let can_strip = crate::is_strippable_typescript(path)
+                    && host.is_some_and(|host| {
+                        host.call_global("__thinpack_has_ts_strip__", &[])
+                            .ok()
+                            .as_deref()
+                            == Some("1")
+                    });
+                if !can_strip {
+                    return Err(LoaderError {
+                        code: "ERR_UNKNOWN_FILE_EXTENSION",
+                        message: message.clone(),
+                        url: Some(specifier.to_string()),
+                    }
+                    .into());
                 }
-                .into());
             }
             let format = resolved_format
                 .map_or_else(|| thinpack_resolve::format_of(path, fs), Ok)
@@ -906,27 +924,40 @@ fn read_default_source(
                     source: String::new(),
                     is_native: true,
                     cjs_fingerprint: None,
+                    stripped_host_ts: false,
                 });
             }
-            let fingerprint = (format == Format::CommonJs && !fs.is_packed(path))
-                .then(|| fs_fingerprint(path))
-                .flatten();
-            let bytes = fs.read(path).map_err(|error| {
+            let stripped_host_ts = unstripped_ts.is_some();
+            let fingerprint =
+                (!stripped_host_ts && format == Format::CommonJs && !fs.is_packed(path))
+                    .then(|| fs_fingerprint(path))
+                    .flatten();
+            let mut bytes = fs.read(path).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     module_not_found(fs, specifier.as_str(), Some(specifier), referrer)
                 } else {
                     JsError::generic(format!("{}: {error}", fs.js_path(path)))
                 }
             })?;
+            if stripped_host_ts && bytes.starts_with(b"#!") {
+                bytes[0] = b'/';
+                bytes[1] = b'/';
+            }
             let cjs_fingerprint = fingerprint.filter(|fp| fp.len == bytes.len() as u64);
-            let source = String::from_utf8(bytes).map_err(|_| {
+            let mut source = String::from_utf8(bytes).map_err(|_| {
                 JsError::generic(format!("{}: module is not valid UTF-8", fs.js_path(path)))
             })?;
+            if stripped_host_ts {
+                let host = host.expect("unstripped host TypeScript requires a module host");
+                let js_path = fs.js_path(path);
+                source = host.call_global("__thinpack_strip_typescript__", &[&source, &js_path])?;
+            }
             Ok(LoadedSource {
                 format: format_name(format),
                 source,
                 is_native: false,
                 cjs_fingerprint,
+                stripped_host_ts,
             })
         }
         scheme => Err(JsError::generic(format!(

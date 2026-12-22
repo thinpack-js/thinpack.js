@@ -236,6 +236,7 @@ pub enum WorkerEntry {
     File(PathBuf),
     Eval(String),
     ModuleEval(String),
+    AutoEval(String),
 }
 
 #[derive(Debug)]

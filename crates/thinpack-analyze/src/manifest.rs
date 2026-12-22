@@ -19,6 +19,18 @@ pub(crate) struct PackageManifest {
     pub(crate) dependencies: BTreeSet<String>,
     pub(crate) optional_dependencies: BTreeSet<String>,
     pub(crate) oclif: Option<OclifConfig>,
+    pub(crate) binary: Option<NodePreGypBinary>,
+}
+
+/// The `node-pre-gyp` (`@mapbox/node-pre-gyp`) `"binary"` configuration in
+/// `package.json`.
+#[derive(Debug, Default)]
+pub(crate) struct NodePreGypBinary {
+    pub(crate) module_name: Option<String>,
+    pub(crate) module_path: Option<String>,
+    pub(crate) napi_versions: Vec<u32>,
+    pub(crate) package_name: Option<String>,
+    pub(crate) version: Option<String>,
 }
 
 /// The oclif configuration an installed package declares for its commands,
@@ -47,12 +59,78 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<PackageManifest> {
         .get("oclif")
         .and_then(Value::as_object)
         .map(oclif_config);
+    let binary = object
+        .get("binary")
+        .and_then(Value::as_object)
+        .map(|binary| node_pre_gyp_binary(object, binary));
     Some(PackageManifest {
         pkg_assets,
         dependencies,
         optional_dependencies,
         oclif,
+        binary,
     })
+}
+
+/// Whether the `os`, `cpu`, and `libc` fields in raw `package.json` bytes accept
+/// `target`. Missing, malformed, or unconstrained manifests return `true`.
+pub(crate) fn matches_target_bytes(bytes: &[u8], target: TargetPlatform) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return true;
+    };
+    let Some(object) = value.as_object() else {
+        return true;
+    };
+    target.matches_constraints(
+        &string_list(object, "os"),
+        &string_list(object, "cpu"),
+        &string_list(object, "libc"),
+    )
+}
+
+fn string_list(object: &serde_json::Map<String, Value>, field: &str) -> Vec<String> {
+    object
+        .get(field)
+        .and_then(Value::as_array)
+        .map_or_default(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
+fn node_pre_gyp_binary(
+    manifest: &serde_json::Map<String, Value>,
+    binary: &serde_json::Map<String, Value>,
+) -> NodePreGypBinary {
+    let non_empty = |map: &serde_json::Map<String, Value>, key: &str| {
+        map.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let napi_versions = binary
+        .get("napi_versions")
+        .and_then(Value::as_array)
+        .map_or_default(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.as_u64()
+                        .and_then(|value| u32::try_from(value).ok())
+                        .or_else(|| item.as_str().and_then(|value| value.parse().ok()))
+                })
+                .collect()
+        });
+    NodePreGypBinary {
+        module_name: non_empty(binary, "module_name"),
+        module_path: non_empty(binary, "module_path"),
+        napi_versions,
+        package_name: non_empty(manifest, "name"),
+        version: non_empty(manifest, "version"),
+    }
 }
 
 fn dependency_names_of(object: &serde_json::Map<String, Value>, field: &str) -> BTreeSet<String> {
@@ -62,13 +140,21 @@ fn dependency_names_of(object: &serde_json::Map<String, Value>, field: &str) -> 
         .map_or_default(|dependencies| dependencies.keys().cloned().collect())
 }
 
+const KNOWN_OS_TOKENS: &[&str] = &[
+    "linux", "darwin", "win32", "freebsd", "openbsd", "android", "sunos", "aix",
+];
+const KNOWN_ARCH_TOKENS: &[&str] = &["x64", "arm64", "ia32", "arm", "ppc64", "s390x", "riscv64"];
+
+fn optional_dependency_tokens(name: &str) -> Vec<&str> {
+    name.split(['/', '-', '_'])
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
 /// Whether an optional dependency's package name selects the target platform,
 /// such as `@scope/linux-x64` or `@scope/package-linux-x64-gnu`.
 pub(crate) fn optional_dependency_matches_target(name: &str, target: TargetPlatform) -> bool {
-    let tokens: Vec<&str> = name
-        .split(['/', '-', '_'])
-        .filter(|token| !token.is_empty())
-        .collect();
+    let tokens = optional_dependency_tokens(name);
     let targets_os_arch = tokens
         .windows(2)
         .any(|pair| pair[0] == target.os && pair[1] == target.arch);
@@ -91,6 +177,19 @@ pub(crate) fn optional_dependency_matches_target(name: &str, target: TargetPlatf
         }
     }
     true
+}
+
+/// Whether an optional dependency's package name explicitly names a different
+/// platform tuple (e.g. `@scope/pkg-darwin-arm64` when targeting `linux-x64`).
+pub(crate) fn optional_dependency_targets_other_platform(
+    name: &str,
+    target: TargetPlatform,
+) -> bool {
+    let tokens = optional_dependency_tokens(name);
+    let names_platform = tokens
+        .windows(2)
+        .any(|pair| KNOWN_OS_TOKENS.contains(&pair[0]) && KNOWN_ARCH_TOKENS.contains(&pair[1]));
+    names_platform && !optional_dependency_matches_target(name, target)
 }
 
 /// The package name and optional version a native addon resolver reads from an

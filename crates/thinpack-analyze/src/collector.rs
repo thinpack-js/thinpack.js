@@ -40,6 +40,7 @@ static DISCOVERY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
         "commandDir",
         "require-directory",
         "node-gyp-build",
+        "node-pre-gyp",
         "require-addon",
         "'bindings'",
         "\"bindings\"",
@@ -917,6 +918,13 @@ impl<'a> SpecifierCollector<'a, '_> {
             let Some(package_root) = self.resolve_package_root(&name) else {
                 continue;
             };
+            if let Ok(Some(dep_bytes)) = self
+                .resolver
+                .manifest_bytes(&package_root.join("package.json"))
+                && !manifest::matches_target_bytes(&dep_bytes, self.target)
+            {
+                continue;
+            }
             record_static_dir(
                 &mut self.guarded_dirs,
                 package_root,
@@ -3046,6 +3054,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         self.record_yargs_command_dir(call);
         self.record_require_directory(call);
         self.record_node_gyp_build(call);
+        self.record_node_pre_gyp(call);
         self.record_bindings(call);
         self.record_require_addon(call);
     }
@@ -3244,6 +3253,58 @@ impl<'a> SpecifierCollector<'a, '_> {
                     self.path.display(),
                     root.display(),
                     expected.display()
+                ),
+                strict: false,
+            });
+        }
+    }
+
+    /// `node-pre-gyp` (`@mapbox/node-pre-gyp`) locates a native addon from the
+    /// `"binary"` field of a package's `package.json` or under `lib/binding/`.
+    /// Pack only the target-compatible addon.
+    fn record_node_pre_gyp(&mut self, call: &CallExpression<'a>) {
+        if !discovery::is_node_pre_gyp_find_call(call, self.semantic) {
+            return;
+        }
+        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let Some(target_path) =
+            static_path::evaluate_rooted(argument, base, self.semantic, self.path_context())
+        else {
+            return;
+        };
+        let (root, manifest_path) = if target_path
+            .file_name()
+            .is_some_and(|name| name == "package.json")
+        {
+            let Some(root) = target_path.parent() else {
+                return;
+            };
+            (root.to_path_buf(), target_path)
+        } else {
+            let manifest_path = target_path.join("package.json");
+            (target_path, manifest_path)
+        };
+        let Ok(Some(bytes)) = self.resolver.manifest_bytes(&manifest_path) else {
+            return;
+        };
+        let Some(parsed) = manifest::parse(&bytes) else {
+            return;
+        };
+        let optional = self.try_depth > 0;
+        if let Some(path) =
+            prebuild::select_node_pre_gyp_addon(&root, parsed.binary.as_ref(), self.target, self.fs)
+        {
+            self.add(path_specifier(&path), false, optional, false);
+        } else if self.try_depth == 0 && self.conditional_depth == 0 {
+            let (platform, arch) = (self.target.os, self.target.arch);
+            self.warnings.push(Warning {
+                message: format!(
+                    "{}: node-pre-gyp package {} has no native addon for {platform}-{arch}; add it with `--include <path>` or `--asset <path>`",
+                    self.path.display(),
+                    root.display(),
                 ),
                 strict: false,
             });

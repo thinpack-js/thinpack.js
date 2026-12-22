@@ -832,9 +832,10 @@ console.log('startup complete');
         capabilities: &[],
         error: None,
     },
-    // Packing strips the payload's TypeScript. A file on the host was never
-    // stripped, so the loader refuses it with a diagnostic instead of handing the engine
-    // source it cannot parse.
+    // When the ts_strip capability is linked (as in the full test template),
+    // host .ts/.mts/.cts files are stripped on load while .tsx still fails with
+    // ERR_UNKNOWN_FILE_EXTENSION. Absence of ts_strip is covered by thinpack-loader
+    // unit tests in crates/thinpack-loader/src/tests/ts_strip.rs.
     PackedTest {
         name: "packed::host-typescript-diagnostic",
         directory: "host-typescript-diagnostic",
@@ -849,19 +850,25 @@ import path from 'node:path';
 
 const require = Module.createRequire(import.meta.url);
 const { pathToFileURL } = require('node:url');
-const file = path.join(process.cwd(), 'host-typescript.ts');
-fs.writeFileSync(file, 'const value: number = 1;\nmodule.exports = value;\n');
-const check = (error) => {
+const tsFile = path.join(process.cwd(), 'host-typescript.ts');
+const mtsFile = path.join(process.cwd(), 'host-typescript.mts');
+const tsxFile = path.join(process.cwd(), 'host-typescript.tsx');
+fs.writeFileSync(tsFile, 'const value: number = 41;\nmodule.exports = value;\n');
+fs.writeFileSync(mtsFile, 'export const answer: number = 42;\n');
+fs.writeFileSync(tsxFile, 'export const x = <div />;\n');
+
+assert.equal(require(tsFile), 41);
+assert.equal((await import(pathToFileURL(mtsFile).href)).answer, 42);
+const checkTsx = (error) => {
   assert.equal(error.code, 'ERR_UNKNOWN_FILE_EXTENSION');
-  assert.match(error.message, /TypeScript outside the packed payload is not type-stripped/);
   return true;
 };
-assert.throws(() => require(file), check);
-await assert.rejects(import(pathToFileURL(file).href), check);
+assert.throws(() => require(tsxFile), checkTsx);
+await assert.rejects(import(pathToFileURL(tsxFile).href), checkTsx);
 console.log('startup complete');
 ",
         )],
-        capabilities: &["assert", "fs", "module", "path", "url"],
+        capabilities: &["assert", "fs", "module", "path", "ts_strip", "url"],
         error: None,
     },
     // A directory manifest may point outside its own directory; the payload Vfs
@@ -10139,6 +10146,313 @@ console.log('inspector promises ok');
 ",
         )],
         capabilities: &["assert", "inspector"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http-proxy-routing",
+        directory: "http-proxy-routing",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const http = require('node:http');
+
+(async () => {
+  const seen = [];
+  const proxy = http.createServer((req, res) => {
+    seen.push({ url: req.url, auth: req.headers['proxy-authorization'] });
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('via-proxy:' + req.url);
+  });
+  const direct = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('direct:' + req.url);
+  });
+  await Promise.all([
+    new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve)),
+    new Promise((resolve) => direct.listen(0, '127.0.0.1', resolve)),
+  ]);
+  const proxyPort = proxy.address().port;
+  const directPort = direct.address().port;
+
+  const get = (url) => new Promise((resolve, reject) => {
+    http.get(url, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => resolve(body));
+    }).on('error', reject);
+  });
+
+  const restore = http.setGlobalProxyFromEnv({
+    HTTP_PROXY: `http://alice:s3cr3t@127.0.0.1:${proxyPort}`,
+    NO_PROXY: `127.0.0.1:${directPort}`,
+  });
+  try {
+    const proxiedBody = await get('http://example.test:8080/hello?x=1');
+    assert.equal(proxiedBody, 'via-proxy:http://example.test:8080/hello?x=1');
+    assert.equal(seen.length, 1);
+    assert.equal(
+      seen[0].auth,
+      'Basic ' + Buffer.from('alice:s3cr3t').toString('base64'),
+    );
+
+    const directBody = await get(`http://127.0.0.1:${directPort}/bypass`);
+    assert.equal(directBody, 'direct:/bypass');
+    assert.equal(seen.length, 1);
+  } finally {
+    restore();
+    await Promise.all([
+      new Promise((resolve) => proxy.close(resolve)),
+      new Promise((resolve) => direct.close(resolve)),
+    ]);
+  }
+  console.log('http proxy routing ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "buffer", "http"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::worker-eval-auto-esm",
+        directory: "worker-eval-auto-esm",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { Worker } = require('node:worker_threads');
+
+(async () => {
+  const esmWorker = new Worker(
+    `import { parentPort } from 'node:worker_threads';
+     const value = await Promise.resolve(42);
+     parentPort.postMessage({ kind: 'esm', value });`,
+    { eval: true },
+  );
+  const esmMsg = await new Promise((resolve, reject) => {
+    esmWorker.once('message', resolve);
+    esmWorker.once('error', reject);
+  });
+  assert.deepEqual(esmMsg, { kind: 'esm', value: 42 });
+
+  const cjsWorker = new Worker(
+    `const { parentPort } = require('node:worker_threads');
+     parentPort.postMessage({ kind: 'cjs', hasExports: typeof exports === 'object' });`,
+    { eval: true },
+  );
+  const cjsMsg = await new Promise((resolve, reject) => {
+    cjsWorker.once('message', resolve);
+    cjsWorker.once('error', reject);
+  });
+  assert.deepEqual(cjsMsg, { kind: 'cjs', hasExports: true });
+  console.log('worker eval auto esm ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::crypto-sha224-and-rsa-pss",
+        directory: "crypto-sha224-and-rsa-pss",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+
+assert.equal(crypto.getHashes().includes('sha224'), true);
+assert.equal(
+  crypto.createHash('sha224').update('abc').digest('hex'),
+  '23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7',
+);
+assert.equal(
+  crypto.createHmac('sha-224', 'key').update('abc').digest('hex').length,
+  56,
+);
+assert.equal(crypto.pbkdf2Sync('pass', 'salt', 2, 28, 'sha224').length, 28);
+
+const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa-pss', {
+  modulusLength: 1024,
+  hashAlgorithm: 'sha256',
+  mgf1HashAlgorithm: 'sha384',
+  saltLength: 20,
+});
+assert.equal(publicKey.asymmetricKeyType, 'rsa-pss');
+assert.equal(publicKey.asymmetricKeyDetails.hashAlgorithm, 'sha256');
+assert.equal(publicKey.asymmetricKeyDetails.mgf1HashAlgorithm, 'sha384');
+assert.equal(publicKey.asymmetricKeyDetails.saltLength, 20);
+
+const data = Buffer.from('thinpack pss payload');
+const sig = crypto.sign('sha256', data, privateKey);
+assert.equal(crypto.verify('sha256', data, publicKey, sig), true);
+assert.equal(crypto.verify('sha256', Buffer.from('other'), publicKey, sig), false);
+assert.throws(
+  () => crypto.sign('sha512', data, privateKey),
+  { code: 'ERR_OSSL_DIGEST_NOT_ALLOWED' },
+);
+assert.throws(
+  () => crypto.sign('sha256', data, { key: privateKey, saltLength: 10 }),
+  { code: 'ERR_OSSL_PSS_SALTLEN_TOO_SMALL' },
+);
+
+const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
+const pssSig = crypto.sign('sha256', data, {
+  key: rsa.privateKey,
+  padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+  saltLength: 32,
+});
+assert.equal(
+  crypto.verify('sha256', data, {
+    key: rsa.publicKey,
+    padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+    saltLength: 32,
+  }, pssSig),
+  true,
+);
+console.log('crypto sha224 and rsa-pss ok');
+",
+        )],
+        capabilities: &["assert", "buffer", "crypto"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::vm-script-cached-data",
+        directory: "vm-script-cached-data",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+(async () => {
+  assert.throws(() => new vm.Script('const = ;'), SyntaxError);
+
+  const first = new vm.Script('x + 1', {
+    filename: 'calc.js',
+    produceCachedData: true,
+  });
+  assert.equal(first.cachedDataProduced, true);
+  assert.ok(Buffer.isBuffer(first.cachedData) && first.cachedData.length > 0);
+  const created = first.createCachedData();
+  assert.ok(Buffer.isBuffer(created) && created.equals(first.cachedData));
+  assert.equal(first.runInNewContext({ x: 41 }), 42);
+
+  const hit = new vm.Script('x + 1', {
+    filename: 'calc.js',
+    cachedData: created,
+  });
+  assert.equal(hit.cachedDataRejected, false);
+  assert.equal(hit.runInNewContext({ x: 99 }), 100);
+
+  const miss = new vm.Script('x + 1', {
+    filename: 'calc.js',
+    cachedData: Buffer.from('invalid-cache'),
+  });
+  assert.equal(miss.cachedDataRejected, true);
+  assert.equal(miss.runInNewContext({ x: 4 }), 5);
+
+  const withImport = new vm.Script('import("./virtual.js")', {
+    importModuleDynamically: async (specifier, referrer) => {
+      assert.equal(specifier, './virtual.js');
+      assert.equal(referrer, withImport);
+      return { value: 7 };
+    },
+  });
+  // Another script sharing the default filename must not clobber withImport's callback.
+  const other = new vm.Script('1 + 1');
+  assert.equal(other.runInThisContext(), 2);
+  assert.deepEqual(await withImport.runInThisContext(), { value: 7 });
+  console.log('vm script cached data ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+"#,
+        )],
+        capabilities: &["assert", "buffer", "vm"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-report-uncaught-exception",
+        directory: "process-report-uncaught-exception",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+if (process.argv[2] === 'child') {
+  process.report.directory = process.argv[3];
+  process.report.filename = 'uncaught.json';
+  process.report.reportOnUncaughtException = true;
+  throw new Error('uncaught-boom');
+}
+
+const dir = fs.mkdtempSync(path.join(process.cwd(), 'report-'));
+const result = spawnSync(process.execPath, ['child', dir], { encoding: 'utf8' });
+assert.notEqual(result.status, 0);
+const reportPath = path.join(dir, 'uncaught.json');
+assert.equal(fs.existsSync(reportPath), true);
+const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+assert.equal(report.header.event, 'Exception');
+assert.equal(report.header.trigger, 'Exception');
+console.log('process report uncaught ok');
+",
+        )],
+        capabilities: &["assert", "child_process", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::self-exec-flags-and-env-file",
+        directory: "self-exec-flags-and-env-file",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const version = spawnSync(process.execPath, ['-v'], { encoding: 'utf8' });
+assert.equal(version.status, 0);
+assert.equal(version.stdout.trim(), process.version);
+
+const printed = spawnSync(process.execPath, ['-p', '20 + 22'], { encoding: 'utf8' });
+assert.equal(printed.status, 0);
+assert.equal(printed.stdout.trim(), '42');
+
+const envFile = path.join(process.cwd(), 'test.env');
+fs.writeFileSync(envFile, '# comment\nFROM_DOTENV=hello_sea\nexport QUOTED="line1\\nline2"\n');
+const evalRes = spawnSync(
+  process.execPath,
+  ['-e', 'console.log(process.env.FROM_DOTENV + "|" + JSON.stringify(process.env.QUOTED))'],
+  {
+    encoding: 'utf8',
+    env: { ...process.env, NODE_OPTIONS: `--env-file=${envFile}` },
+  },
+);
+assert.equal(evalRes.status, 0, evalRes.stderr);
+assert.equal(evalRes.stdout.trim(), 'hello_sea|"line1\\nline2"');
+console.log('self exec flags and env file ok');
+"#,
+        )],
+        capabilities: &["assert", "child_process", "fs", "path"],
         error: None,
     },
 ];

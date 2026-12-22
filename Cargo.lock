@@ -4030,6 +4030,7 @@ dependencies = [
  "rsa",
  "scrypt",
  "sec1",
+ "sha2",
  "spki",
  "subtle",
  "thinpack-engine",

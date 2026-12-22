@@ -1,7 +1,7 @@
 (() => {
   const net = require("node:net");
   const { EventEmitter } = require("node:events");
-  const { Readable, Writable } = require("node:stream");
+  const { Duplex, Readable, Writable } = require("node:stream");
   const { codes } = require("node:thinpack/internal/errors");
   const {
     Parser,
@@ -1160,6 +1160,8 @@
 
   const kOnKeylog = Symbol("onkeylog");
   const kRequestOptions = Symbol("requestOptions");
+  const kProxyConfig = Symbol("proxyConfig");
+  const kProxyAuth = Symbol("proxyAuth");
 
   const once = (fn) => {
     let called = false;
@@ -1291,6 +1293,16 @@
       name += `:${options.family}`;
     }
     if (options.socketPath) name += `:${options.socketPath}`;
+    const proxy = options[kProxyConfig];
+    if (proxy !== undefined) {
+      name += `:proxy:${proxy.protocol}//${formatAuthorityHost(proxy.host)}:${proxy.port}`;
+      const effectiveAuth = options[kProxyAuth] ?? proxy.auth;
+      if (effectiveAuth) name += `:${effectiveAuth}`;
+      if (proxy.protocol === "https:") {
+        if (options.rejectUnauthorized === false) name += ":insecure";
+        if (options.ca) name += `:ca:${String(options.ca).length}`;
+      }
+    }
     return name;
   };
 
@@ -1301,6 +1313,19 @@
     const requestOptions = { __proto__: null, ...options, ...this.options };
     if (requestOptions.socketPath) requestOptions.path = requestOptions.socketPath;
     normalizeServerName(requestOptions, req);
+
+    const proxyEnv = this.options.proxyEnv;
+    if (proxyEnv) {
+      const proxy = resolveProxy(proxyEnv, requestOptions, this.protocol);
+      if (proxy !== null) {
+        requestOptions[kProxyConfig] = proxy;
+        const userProxyAuth = req.getHeader("proxy-authorization");
+        if (userProxyAuth !== undefined) {
+          requestOptions[kProxyAuth] = String(userProxyAuth);
+        }
+        req[kProxyConfig] = proxy;
+      }
+    }
 
     const name = this.getName(requestOptions);
     if (!this.sockets[name]) this.sockets[name] = [];
@@ -1371,6 +1396,39 @@
     if (this.keepAlive) {
       options.keepAlive = this.keepAlive;
       options.keepAliveInitialDelay = this.keepAliveMsecs;
+    }
+
+    const proxy = options[kProxyConfig];
+    if (proxy !== undefined) {
+      if (proxy.targetProtocol === "https:") {
+        establishProxyTunnel(proxy, req, options, (error, tunnelSocket) => {
+          if (error) {
+            oncreate(error);
+            return;
+          }
+          const tlsOptions = {
+            ...options,
+            host: stripHostBrackets(proxy.targetHost),
+            socket: tunnelSocket,
+          };
+          if (tlsOptions.servername === undefined) {
+            normalizeServerName(tlsOptions, req);
+          }
+          let newSocket;
+          try {
+            newSocket = this.createConnection(tlsOptions, oncreate);
+          } catch (createError) {
+            if (!tunnelSocket.destroyed) tunnelSocket.destroy();
+            oncreate(createError);
+            return;
+          }
+          if (newSocket) oncreate(null, newSocket);
+        });
+        return;
+      }
+      const proxySocket = createProxyConnection(proxy, options, true);
+      oncreate(null, proxySocket);
+      return;
     }
 
     const newSocket = this.createConnection(options, oncreate);
@@ -1521,12 +1579,25 @@
     socket.setTimeout(req.timeout);
   }
 
-  let globalAgent = new Agent({
-    keepAlive: true,
-    scheduling: "lifo",
-    timeout: 5000,
-    proxyEnv: undefined,
-  });
+  const stripHostBrackets = (host) => {
+    const text = String(host);
+    return text.startsWith("[") && text.endsWith("]") ? text.slice(1, -1) : text;
+  };
+
+  const normalizeHost = (host) => stripHostBrackets(host).trim().toLowerCase();
+
+  const formatAuthorityHost = (host) => {
+    const bare = stripHostBrackets(host);
+    return net.isIP(bare) === 6 ? `[${bare}]` : bare;
+  };
+
+  const decodeURIComponentSafe = (value) => {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  };
 
   const redactProxyUrl = (proxyUrl) => {
     const raw = `${proxyUrl}`;
@@ -1556,6 +1627,389 @@
     return proxyUrl;
   };
 
+  const validateProxyUrl = (proxyUrl) => {
+    let parsed;
+    try {
+      parsed = new URL(proxyUrl);
+    } catch {
+      throw new codes.ERR_PROXY_INVALID_CONFIG(redactProxyUrl(proxyUrl));
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new codes.ERR_PROXY_INVALID_CONFIG(
+        `Unsupported proxy protocol: ${parsed.protocol}`,
+      );
+    }
+    return parsed;
+  };
+
+  // Mirrors Node.js v26 NO_PROXY matching: `*`, exact host/IP, leading-dot
+  // `.example.com` and bare domain `example.com`, optional `:port`, bracketed
+  // IPv6 literals, and case-insensitive host comparison.
+  const parseNoProxyEntry = (entry) => {
+    const trimmed = entry.trim().toLowerCase();
+    if (trimmed === "") return null;
+    if (trimmed === "*") return { host: "*", port: null };
+
+    let host;
+    let portStr = null;
+    if (trimmed.startsWith("[")) {
+      const close = trimmed.indexOf("]");
+      if (close === -1) return null;
+      host = trimmed.slice(1, close);
+      if (close + 1 < trimmed.length) {
+        if (trimmed[close + 1] !== ":") return null;
+        portStr = trimmed.slice(close + 2);
+      }
+    } else {
+      const firstColon = trimmed.indexOf(":");
+      const lastColon = trimmed.lastIndexOf(":");
+      if (firstColon !== -1 && firstColon === lastColon) {
+        host = trimmed.slice(0, firstColon);
+        portStr = trimmed.slice(firstColon + 1);
+      } else {
+        host = trimmed;
+      }
+    }
+
+    if (host === "") return null;
+    let port = null;
+    if (portStr !== null && portStr !== "") {
+      if (!/^\d+$/.test(portStr)) return null;
+      port = Number(portStr);
+    }
+    return { host, port };
+  };
+
+  const shouldBypassProxy = (env, rawTargetHost, targetPort) => {
+    const noProxy = env.no_proxy || env.NO_PROXY;
+    if (typeof noProxy !== "string" || noProxy.trim() === "") return false;
+
+    const rawNormalized = normalizeHost(rawTargetHost);
+    const firstColon = rawNormalized.indexOf(":");
+    const targetHost =
+      firstColon !== -1 && firstColon === rawNormalized.lastIndexOf(":")
+        ? rawNormalized.slice(0, firstColon)
+        : rawNormalized;
+    const targetIsIP = net.isIP(targetHost) !== 0;
+    const entries = noProxy.split(",");
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = parseNoProxyEntry(entries[i]);
+      if (entry === null) continue;
+      if (entry.port !== null && entry.port !== targetPort) continue;
+      if (entry.host === "*") return true;
+      if (entry.host === targetHost) return true;
+      if (targetIsIP) continue;
+      const bare = entry.host.startsWith(".") ? entry.host.slice(1) : entry.host;
+      if (bare !== "" && (targetHost === bare || targetHost.endsWith("." + bare))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const resolveProxy = (env, options, defaultProtocol) => {
+    if (options.socketPath) return null;
+    const targetProtocol = options.protocol || defaultProtocol || "http:";
+    const proxyUrl = parseProxyUrl(env, targetProtocol);
+    if (proxyUrl === null) return null;
+
+    const targetHost = options.hostname || options.host || "localhost";
+    const targetPort = Number(options.port) || (targetProtocol === "https:" ? 443 : 80);
+    if (shouldBypassProxy(env, targetHost, targetPort)) return null;
+
+    const parsed = validateProxyUrl(proxyUrl);
+    const auth = (parsed.username || parsed.password)
+      ? `Basic ${Buffer.from(
+        `${decodeURIComponentSafe(parsed.username)}:${decodeURIComponentSafe(parsed.password)}`,
+      ).toString("base64")}`
+      : null;
+
+    return {
+      protocol: parsed.protocol,
+      host: stripHostBrackets(parsed.hostname),
+      port: parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" ? 443 : 80),
+      auth,
+      targetProtocol,
+      targetHost,
+      targetPort,
+    };
+  };
+
+  const createProxyConnection = (proxy, options, withTimeout) => {
+    if (proxy.protocol === "https:") {
+      const tls = require("node:tls");
+      const tlsOptions = {
+        host: proxy.host,
+        port: proxy.port,
+        servername: net.isIP(proxy.host) ? "" : proxy.host,
+      };
+      if (options.ca !== undefined) tlsOptions.ca = options.ca;
+      if (options.rejectUnauthorized !== undefined) {
+        tlsOptions.rejectUnauthorized = options.rejectUnauthorized;
+      }
+      if (withTimeout && options.timeout !== undefined) {
+        tlsOptions.timeout = options.timeout;
+      }
+      return tls.connect(tlsOptions);
+    }
+
+    const tcpOptions = {
+      host: proxy.host,
+      port: proxy.port,
+    };
+    if (options.localAddress !== undefined) tcpOptions.localAddress = options.localAddress;
+    if (options.family !== undefined) tcpOptions.family = options.family;
+    if (options.noDelay !== undefined) tcpOptions.noDelay = options.noDelay;
+    if (withTimeout && options.timeout !== undefined) tcpOptions.timeout = options.timeout;
+    if (options.keepAlive !== undefined) tcpOptions.keepAlive = options.keepAlive;
+    if (options.keepAliveInitialDelay !== undefined) {
+      tcpOptions.keepAliveInitialDelay = options.keepAliveInitialDelay;
+    }
+    return net.createConnection(tcpOptions);
+  };
+
+  // Mirrors Node.js v26 proxy tunneling for HTTPS requests via HTTP/HTTPS proxies.
+  const establishProxyTunnel = (proxy, req, options, onComplete) => {
+    const authority = `${formatAuthorityHost(proxy.targetHost)}:${proxy.targetPort}`;
+    const userProxyAuth = req.getHeader("proxy-authorization");
+    const proxyAuth = userProxyAuth !== undefined ? String(userProxyAuth) : proxy.auth;
+    let connectRequest = `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n`;
+    if (proxyAuth) connectRequest += `Proxy-Authorization: ${proxyAuth}\r\n`;
+    connectRequest += "\r\n";
+
+    let proxySocket;
+    try {
+      proxySocket = createProxyConnection(proxy, options, false);
+    } catch (error) {
+      onComplete(error);
+      return;
+    }
+
+    const connectEvent = proxy.protocol === "https:" ? "secureConnect" : "connect";
+    const handshakeTimeout =
+      typeof options.timeout === "number" && options.timeout > 0 ? options.timeout : 0;
+    let settled = false;
+    let buffered = null;
+
+    const cleanup = () => {
+      if (handshakeTimeout > 0) proxySocket.setTimeout(0);
+      proxySocket.removeListener(connectEvent, onConnect);
+      proxySocket.removeListener("data", onData);
+      proxySocket.removeListener("end", onEnd);
+      proxySocket.removeListener("close", onClose);
+      proxySocket.removeListener("error", onError);
+      proxySocket.removeListener("timeout", onTimeout);
+      req.removeListener("close", onRequestClose);
+    };
+
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!proxySocket.destroyed) proxySocket.destroy();
+      onComplete(error);
+    };
+
+    const onTimeout = () => {
+      const error = new Error("Proxy CONNECT handshake timed out");
+      error.code = "ETIMEDOUT";
+      fail(error);
+    };
+
+    const onRequestClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!proxySocket.destroyed) proxySocket.destroy();
+    };
+
+    const onError = (error) => fail(error);
+
+    const onEnd = () => {
+      const error = new Error("Proxy connection ended before receiving CONNECT response");
+      error.code = "ECONNRESET";
+      fail(error);
+    };
+
+    const onClose = () => {
+      const error = new Error("Proxy connection closed before receiving CONNECT response");
+      error.code = "ECONNRESET";
+      fail(error);
+    };
+
+    const onConnect = () => {
+      if (settled) return;
+      if (req.destroyed) {
+        onRequestClose();
+        return;
+      }
+      proxySocket.write(connectRequest);
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      buffered = buffered === null ? chunk : Buffer.concat([buffered, chunk]);
+      const headerEnd = buffered.indexOf("\r\n\r\n");
+      if (headerEnd === -1) {
+        if (buffered.length > http.maxHeaderSize) {
+          const error = new Error("Proxy CONNECT response headers exceeded maxHeaderSize");
+          error.code = "ERR_PROXY_TUNNEL";
+          fail(error);
+        }
+        return;
+      }
+      if (headerEnd > http.maxHeaderSize) {
+        const error = new Error("Proxy CONNECT response headers exceeded maxHeaderSize");
+        error.code = "ERR_PROXY_TUNNEL";
+        fail(error);
+        return;
+      }
+
+      const headerText = buffered.toString("latin1", 0, headerEnd);
+      const lines = headerText.split("\r\n");
+      const statusLine = lines[0];
+      const match = /^HTTP\/1\.[01] (\d{3})(?: (.*))?$/.exec(statusLine);
+      if (!match) {
+        const error = new Error(`Invalid proxy CONNECT response: ${statusLine}`);
+        error.code = "ERR_PROXY_TUNNEL";
+        fail(error);
+        return;
+      }
+      const statusCode = Number(match[1]);
+      const statusMessage = match[2] || STATUS_CODES[statusCode] || "";
+
+      const headers = Object.create(null);
+      for (let i = 1; i < lines.length; i += 1) {
+        const line = lines[i];
+        const colon = line.indexOf(":");
+        if (colon <= 0) {
+          const error = new Error(`Invalid proxy CONNECT response header: ${line}`);
+          error.code = "ERR_PROXY_TUNNEL";
+          fail(error);
+          return;
+        }
+        const name = line.slice(0, colon).trim().toLowerCase();
+        const value = line.slice(colon + 1).trim();
+        headers[name] = headers[name] === undefined ? value : `${headers[name]}, ${value}`;
+      }
+
+      if (statusCode !== 200) {
+        const error = new Error(
+          `Proxy CONNECT failed with status ${statusCode}${statusMessage ? ` ${statusMessage}` : ""}`,
+        );
+        error.code = "ERR_PROXY_TUNNEL";
+        error.statusCode = statusCode;
+        error.statusMessage = statusMessage;
+        error.headers = headers;
+        fail(error);
+        return;
+      }
+
+      settled = true;
+      cleanup();
+      if (req.destroyed) {
+        if (!proxySocket.destroyed) proxySocket.destroy();
+        return;
+      }
+      const rest = buffered.subarray(headerEnd + 4);
+      proxySocket.pause();
+      if (rest.length > 0) {
+        proxySocket.unshift(rest);
+        // Raw net.Sockets carry `_thinpackConnectionId` which `tls.connect`
+        // upgrades via `op_tls_connect_over`, bypassing JS Readable buffers.
+        // Wrap in a Duplex when leftover bytes arrived with the CONNECT 200
+        // response so `tls.connect` preserves `rest` through JSStreamSocket.
+        if (proxySocket._thinpackConnectionId !== undefined) {
+          const bridge = new Duplex({
+            read() {
+              const chunk = proxySocket.read();
+              if (chunk !== null) this.push(chunk);
+            },
+            write(chunk, encoding, callback) {
+              proxySocket.write(chunk, encoding, callback);
+            },
+            final(callback) {
+              proxySocket.end(callback);
+            },
+            destroy(err, callback) {
+              if (!proxySocket.destroyed) proxySocket.destroy(err);
+              callback(err);
+            },
+          });
+          proxySocket.on("readable", () => {
+            let chunk;
+            while ((chunk = proxySocket.read()) !== null) {
+              if (!bridge.push(chunk)) break;
+            }
+          });
+          proxySocket.once("end", () => bridge.push(null));
+          proxySocket.once("error", (err) => bridge.destroy(err));
+          proxySocket.once("close", () => {
+            if (!bridge.destroyed) bridge.destroy();
+          });
+          onComplete(null, bridge);
+          return;
+        }
+      }
+      onComplete(null, proxySocket);
+    };
+
+    if (handshakeTimeout > 0) {
+      proxySocket.setTimeout(handshakeTimeout);
+      proxySocket.once("timeout", onTimeout);
+    }
+    proxySocket.once(connectEvent, onConnect);
+    proxySocket.on("data", onData);
+    proxySocket.once("end", onEnd);
+    proxySocket.once("close", onClose);
+    proxySocket.once("error", onError);
+    req.once("close", onRequestClose);
+  };
+
+  const shouldUseEnvProxy = () => {
+    const env = process.env;
+    let enabled = env?.NODE_USE_ENV_PROXY === "1";
+    const applyFlags = (args) => {
+      for (const arg of args) {
+        if (arg === "--") break;
+        if (arg === "--use-env-proxy") enabled = true;
+        else if (arg === "--no-use-env-proxy") enabled = false;
+      }
+    };
+    if (typeof env?.NODE_OPTIONS === "string" && env.NODE_OPTIONS.trim() !== "") {
+      applyFlags(env.NODE_OPTIONS.trim().split(/\s+/));
+    }
+    if (Array.isArray(process.execArgv)) {
+      applyFlags(process.execArgv);
+    }
+    return enabled;
+  };
+
+  const snapshotProxyEnv = (env) => ({
+    http_proxy: env.http_proxy,
+    HTTP_PROXY: env.HTTP_PROXY,
+    https_proxy: env.https_proxy,
+    HTTPS_PROXY: env.HTTPS_PROXY,
+    no_proxy: env.no_proxy,
+    NO_PROXY: env.NO_PROXY,
+  });
+
+  const getInitialProxyEnv = (protocol) => {
+    if (!shouldUseEnvProxy()) return undefined;
+    const proxyUrl = parseProxyUrl(process.env, protocol);
+    if (proxyUrl === null) return undefined;
+    validateProxyUrl(proxyUrl);
+    return snapshotProxyEnv(process.env);
+  };
+
+  let globalAgent = new Agent({
+    keepAlive: true,
+    scheduling: "lifo",
+    timeout: 5000,
+    proxyEnv: getInitialProxyEnv("http:"),
+  });
+
   const setGlobalProxyFromEnv = (env = process.env) => {
     validateObject(env, "proxyEnv");
     const httpProxy = parseProxyUrl(env, "http:");
@@ -1564,11 +2018,7 @@
 
     for (const proxyUrl of [httpProxy, httpsProxy]) {
       if (proxyUrl === null) continue;
-      try {
-        new URL(proxyUrl);
-      } catch {
-        throw new codes.ERR_PROXY_INVALID_CONFIG(redactProxyUrl(proxyUrl));
-      }
+      validateProxyUrl(proxyUrl);
     }
 
     let originalHttpAgent;
@@ -1584,7 +2034,7 @@
       });
     }
     const modules = globalThis.__thinpack_builtin_modules ?? [];
-    if (httpsProxy && process.versions?.openssl && modules.includes("node:https")) {
+    if (httpsProxy && modules.includes("node:https")) {
       https = require("node:https");
       originalHttpsAgent = https.globalAgent;
       https.globalAgent = new https.Agent({
@@ -1899,11 +2349,21 @@
         : chunks.length === 1 ? chunks[0]
         : Buffer.concat(chunks);
       const bodyLength = body === null ? 0 : body.length;
+      const proxy = this[kProxyConfig];
+      const isProxiedHttp = proxy !== undefined && !this.#secure;
       let hasHost = false;
       let hasConnection = false;
       let hasContentLength = false;
       let hasTransferEncoding = false;
-      let head = this.method + " " + this.path + " HTTP/1.1\r\n";
+      let hasProxyAuth = false;
+      let requestTarget = this.path;
+      if (isProxiedHttp && !/^https?:\/\//i.test(requestTarget)) {
+        const pathPart = requestTarget.startsWith("/") || requestTarget === ""
+          ? requestTarget
+          : "/" + requestTarget;
+        requestTarget = `http://${formatAuthorityHost(host)}:${port}${pathPart}`;
+      }
+      let head = this.method + " " + requestTarget + " HTTP/1.1\r\n";
       for (const header of this[kHeaders] ?? []) {
         const name = header[0];
         const value = header[1];
@@ -1911,13 +2371,17 @@
         else if (name === "connection") hasConnection = true;
         else if (name === "content-length") hasContentLength = true;
         else if (name === "transfer-encoding") hasTransferEncoding = true;
+        else if (name === "proxy-authorization") hasProxyAuth = true;
         if (Array.isArray(value)) {
           for (const item of value) head += name + ": " + item + "\r\n";
         } else {
           head += name + ": " + value + "\r\n";
         }
       }
-      if (!hasHost) head += "host: " + host + ":" + port + "\r\n";
+      if (!hasHost) head += "host: " + formatAuthorityHost(host) + ":" + port + "\r\n";
+      if (isProxiedHttp && proxy.auth !== null && !hasProxyAuth) {
+        head += "proxy-authorization: " + proxy.auth + "\r\n";
+      }
       if (!hasConnection) {
         head += "connection: " +
           (this.shouldKeepAlive ? "keep-alive" : "close") + "\r\n";

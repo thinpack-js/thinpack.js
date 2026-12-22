@@ -99,9 +99,8 @@ further patching WAMR:
   upstream wasm-c-api).
 - Exported function index introspection, async termination, memory-grow
   callbacks, live imported globals and stable-memory-reserve support (the v8x
-  patches) are not present. Upstream's public C API does have trap frame
-  accessors (`wasm_trap_trace`, `wasm_frame_*`); this wrapper currently exposes
-  trap messages only.
+  patches) are not present. Trap stack frames are captured through upstream's
+  `wasm_trap_trace` and `wasm_frame_*` C APIs and exposed on `Error::Trap`.
 - `externref` host boxes live until the current thread exits. Setting a null
   `externref` through upstream `wasm_table_set` stores a non-null opaque
   reference internally even though `Table::get` returns `None`.

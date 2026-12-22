@@ -146,7 +146,7 @@ fn i2osp(value: &BoxedUint, length: usize) -> Vec<u8> {
     output
 }
 
-fn public_transform(key: &PublicKey, input: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+pub(super) fn public_transform(key: &PublicKey, input: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
     let representative = os2ip(input, key.n_bits_precision())?;
     if representative >= *key.n().as_ref() {
         return Err(data_too_large_for_modulus());
@@ -155,7 +155,7 @@ fn public_transform(key: &PublicKey, input: &[u8]) -> Result<Vec<u8>, JsErrorBox
     Ok(i2osp(&result, key.size()))
 }
 
-fn private_transform(key: &PrivateKey, input: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+pub(super) fn private_transform(key: &PrivateKey, input: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
     let representative = os2ip(input, key.n_bits_precision())?;
     if representative >= *key.n().as_ref() {
         return Err(data_too_large_for_modulus());
@@ -176,7 +176,7 @@ fn fill_nonzero(buffer: &mut [u8]) -> Result<(), JsErrorBox> {
     Ok(())
 }
 
-fn mgf1_xor(output: &mut [u8], seed: &[u8], digest: &str) -> Result<(), JsErrorBox> {
+pub(super) fn mgf1_xor(output: &mut [u8], seed: &[u8], digest: &str) -> Result<(), JsErrorBox> {
     let mut counter: u32 = 0;
     let mut offset = 0;
     while offset < output.len() {

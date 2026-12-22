@@ -13,6 +13,7 @@ use object::{Architecture, BinaryFormat, Object as _, ReadCache, ReadRef};
 use thinpack_resolve::FileSystem;
 
 use crate::TargetPlatform;
+use crate::manifest::NodePreGypBinary;
 
 // Keep in sync with process.versions in crates/node/process/src/process.js.
 const NODE_VERSION: &str = "26.13.1";
@@ -249,6 +250,257 @@ pub(crate) fn select_bindings_addon(
         .find(|path| fs.is_file(path) && addon_matches_target(path, target, fs))
 }
 
+/// Select a `node-pre-gyp` (`@mapbox/node-pre-gyp`) addon for a package from
+/// its `"binary"` manifest field (`module_path` template expansion) or by
+/// scanning `lib/binding/` (and the static prefix of `module_path`) for a
+/// target-matching directory.
+pub(crate) fn select_node_pre_gyp_addon(
+    root: &Path,
+    binary: Option<&NodePreGypBinary>,
+    target: TargetPlatform,
+    fs: &dyn FileSystem,
+) -> Option<PathBuf> {
+    let module_name = binary
+        .and_then(|spec| spec.module_name.as_deref())
+        .and_then(binding_filename);
+    let mut scan_roots = Vec::new();
+    if let Some(spec) = binary
+        && let Some(template) = spec.module_path.as_deref()
+    {
+        for relative in expand_node_pre_gyp_paths(template, spec, target) {
+            let dir = normalize_under_root(root, &relative)?;
+            if let Some(path) = pick_addon_in_dir(&dir, module_name.as_deref(), target, fs) {
+                return Some(path);
+            }
+        }
+        if let Some(prefix) = static_template_prefix(template)
+            && let Some(dir) = normalize_under_root(root, &prefix)
+            && dir != root
+            && dir.file_name().is_none_or(|name| name != "node_modules")
+        {
+            scan_roots.push(dir);
+        }
+    }
+    let default_binding = root.join("lib/binding");
+    if !scan_roots.contains(&default_binding) {
+        scan_roots.push(default_binding);
+    }
+    for scan_root in scan_roots {
+        if let Some(path) = scan_node_pre_gyp_dir(&scan_root, module_name.as_deref(), target, fs) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn binding_filename(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) || matches!(name, "." | "..") {
+        return None;
+    }
+    Some(
+        if Path::new(name)
+            .extension()
+            .is_some_and(|extension| extension == "node")
+        {
+            name.to_owned()
+        } else {
+            format!("{name}.node")
+        },
+    )
+}
+
+fn normalize_under_root(root: &Path, relative: &str) -> Option<PathBuf> {
+    let normalized = relative.replace('\\', "/");
+    let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if trimmed.starts_with('/') {
+        return None;
+    }
+    let candidate = thinpack_resolve::normalize(&root.join(trimmed));
+    candidate.starts_with(root).then_some(candidate)
+}
+
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "node-pre-gyp module_path template placeholders"
+)]
+fn expand_node_pre_gyp_paths(
+    template: &str,
+    spec: &NodePreGypBinary,
+    target: TargetPlatform,
+) -> Vec<String> {
+    let abi = format!("node-v{NODE_MODULES_ABI}");
+    let libc = target.libc.unwrap_or("unknown");
+    let mut expanded = template
+        .replace("{platform}", target.os)
+        .replace("{arch}", target.arch)
+        .replace("{libc}", libc)
+        .replace("{node_abi}", &abi);
+    if let Some(module_name) = spec.module_name.as_deref() {
+        expanded = expanded.replace("{module_name}", module_name);
+    }
+    if let Some(package_name) = spec.package_name.as_deref() {
+        expanded = expanded.replace("{package_name}", package_name);
+    }
+    if let Some(version) = spec.version.as_deref() {
+        expanded = expanded.replace("{version}", version);
+    }
+
+    let mut paths = vec![expanded];
+    if paths[0].contains("{configuration}") {
+        paths = paths
+            .into_iter()
+            .flat_map(|path| {
+                ["Release", "Debug"]
+                    .into_iter()
+                    .map(move |config| path.replace("{configuration}", config))
+            })
+            .collect();
+    }
+    if paths
+        .iter()
+        .any(|path| path.contains("{napi_build_version}"))
+    {
+        if spec.napi_versions.is_empty() {
+            return Vec::new();
+        }
+        let mut versions = spec.napi_versions.clone();
+        versions.sort_unstable_by(|left, right| right.cmp(left));
+        versions.dedup();
+        paths = paths
+            .into_iter()
+            .flat_map(|path| {
+                let versions = versions.clone();
+                versions
+                    .into_iter()
+                    .map(move |version| path.replace("{napi_build_version}", &version.to_string()))
+            })
+            .collect();
+    }
+    paths.retain(|path| !path.contains('{'));
+    paths
+}
+
+fn static_template_prefix(template: &str) -> Option<String> {
+    let brace = template.find('{')?;
+    let before = &template[..brace];
+    let slash = before.rfind(['/', '\\'])?;
+    let prefix = before[..slash].trim();
+    (!prefix.is_empty() && prefix != ".").then(|| prefix.to_owned())
+}
+
+fn pick_addon_in_dir(
+    dir: &Path,
+    module_name: Option<&str>,
+    target: TargetPlatform,
+    fs: &dyn FileSystem,
+) -> Option<PathBuf> {
+    if !fs.is_dir(dir) {
+        return None;
+    }
+    if let Some(name) = module_name {
+        let candidate = dir.join(name);
+        if fs.is_file(&candidate) && addon_matches_target(&candidate, target, fs) {
+            return Some(candidate);
+        }
+    }
+    let entries = fs.read_dir(dir).ok()?;
+    select_build_addon(&entries, target, fs)
+}
+
+fn scan_node_pre_gyp_dir(
+    binding_root: &Path,
+    module_name: Option<&str>,
+    target: TargetPlatform,
+    fs: &dyn FileSystem,
+) -> Option<PathBuf> {
+    let entries = fs.read_dir(binding_root).ok()?;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        if !fs.is_dir(&entry) {
+            continue;
+        }
+        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if let Some(config_rank) = match name {
+            "Release" => Some(0u8),
+            "Debug" => Some(1u8),
+            _ => None,
+        } {
+            if let Ok(children) = fs.read_dir(&entry) {
+                for child in children {
+                    if !fs.is_dir(&child) {
+                        continue;
+                    }
+                    let Some(child_name) = child.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    if let Some((libc_rank, napi_ver)) = node_pre_gyp_dir_rank(child_name, target) {
+                        candidates.push((config_rank, libc_rank, napi_ver, child));
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((libc_rank, napi_ver)) = node_pre_gyp_dir_rank(name, target) {
+            candidates.push((0u8, libc_rank, napi_ver, entry));
+        }
+    }
+    candidates.sort_by(
+        |(l_cfg, l_libc, l_napi, l_path), (r_cfg, r_libc, r_napi, r_path)| {
+            l_cfg
+                .cmp(r_cfg)
+                .then_with(|| l_libc.cmp(r_libc))
+                .then_with(|| r_napi.cmp(l_napi))
+                .then_with(|| l_path.cmp(r_path))
+        },
+    );
+    candidates
+        .into_iter()
+        .find_map(|(_, _, _, dir)| pick_addon_in_dir(&dir, module_name, target, fs))
+}
+
+fn node_pre_gyp_dir_rank(name: &str, target: TargetPlatform) -> Option<(u8, u32)> {
+    let tokens: Vec<&str> = name.split('-').collect();
+    if !tokens.contains(&target.os) || !tokens.contains(&target.arch) {
+        return None;
+    }
+    let has_glibc = tokens.contains(&"glibc");
+    let has_musl = tokens.contains(&"musl");
+    let has_unknown = tokens.contains(&"unknown");
+    let libc_rank = if has_glibc || has_musl {
+        let dir_libc = if has_musl { "musl" } else { "glibc" };
+        if target.libc != Some(dir_libc) {
+            return None;
+        }
+        0
+    } else if has_unknown {
+        if target.libc.is_some() {
+            return None;
+        }
+        2
+    } else {
+        1
+    };
+    let mut napi_ver = 0;
+    for pair in tokens.windows(2) {
+        if pair[0] == "node"
+            && let Some(abi) = pair[1].strip_prefix('v')
+            && abi.bytes().all(|byte| byte.is_ascii_digit())
+            && abi != NODE_MODULES_ABI
+        {
+            return None;
+        }
+        if pair[0] == "napi"
+            && let Some(ver) = pair[1].strip_prefix('v')
+            && let Ok(parsed) = ver.parse::<u32>()
+        {
+            napi_ver = parsed;
+        }
+    }
+    Some((libc_rank, napi_ver))
+}
+
 fn addon_matches_target(path: &Path, target: TargetPlatform, fs: &dyn FileSystem) -> bool {
     if let Ok(file) = File::open(path) {
         if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
@@ -303,10 +555,11 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use crate::TargetPlatform;
+    use crate::manifest::NodePreGypBinary;
 
     use super::{
-        select_bindings_addon, select_prebuild_directory, select_prebuild_file,
-        select_require_addon_prebuild,
+        select_bindings_addon, select_node_pre_gyp_addon, select_prebuild_directory,
+        select_prebuild_file, select_require_addon_prebuild,
     };
 
     const LINUX_X64_GNU: TargetPlatform = TargetPlatform::new("linux", "x64", Some("glibc"));
@@ -426,6 +679,144 @@ mod tests {
                 &fs,
             ),
             Some(PathBuf::from("/pkg/prebuilds/linux-x64/scope__native.node"))
+        );
+    }
+
+    #[test]
+    fn node_pre_gyp_expands_binary_module_path_placeholders() {
+        let fs = crate::tests::MemoryFs::new(&[
+            (
+                "/pkg/lib/binding/napi-v3-linux-glibc-x64/node_sqlite3.node",
+                "napi3 glibc",
+            ),
+            (
+                "/pkg/lib/binding/napi-v6-linux-glibc-x64/node_sqlite3.node",
+                "napi6 glibc",
+            ),
+            (
+                "/pkg/lib/binding/napi-v6-linux-musl-x64/node_sqlite3.node",
+                "napi6 musl",
+            ),
+            (
+                "/pkg/lib/binding/napi-v6-darwin-unknown-arm64/node_sqlite3.node",
+                "darwin arm64",
+            ),
+            (
+                "/pkg/lib/binding/Debug/node_sqlite3/node-v147-linux-x64/node_sqlite3.node",
+                "debug",
+            ),
+            (
+                "/pkg/lib/binding/Release/node_sqlite3/node-v147-linux-x64/node_sqlite3.node",
+                "release",
+            ),
+        ]);
+        let napi_spec = NodePreGypBinary {
+            module_name: Some("node_sqlite3".to_owned()),
+            module_path: Some(
+                "./lib/binding/napi-v{napi_build_version}-{platform}-{libc}-{arch}".to_owned(),
+            ),
+            napi_versions: vec![3, 6],
+            package_name: Some("sqlite3".to_owned()),
+            version: Some("5.1.7".to_owned()),
+        };
+        assert_eq!(
+            select_node_pre_gyp_addon(Path::new("/pkg"), Some(&napi_spec), LINUX_X64_GNU, &fs),
+            Some(PathBuf::from(
+                "/pkg/lib/binding/napi-v6-linux-glibc-x64/node_sqlite3.node"
+            ))
+        );
+        assert_eq!(
+            select_node_pre_gyp_addon(
+                Path::new("/pkg"),
+                Some(&napi_spec),
+                TargetPlatform::new("linux", "x64", Some("musl")),
+                &fs,
+            ),
+            Some(PathBuf::from(
+                "/pkg/lib/binding/napi-v6-linux-musl-x64/node_sqlite3.node"
+            ))
+        );
+        assert_eq!(
+            select_node_pre_gyp_addon(
+                Path::new("/pkg"),
+                Some(&napi_spec),
+                TargetPlatform::new("darwin", "arm64", None),
+                &fs,
+            ),
+            Some(PathBuf::from(
+                "/pkg/lib/binding/napi-v6-darwin-unknown-arm64/node_sqlite3.node"
+            ))
+        );
+
+        let config_spec = NodePreGypBinary {
+            module_name: Some("node_sqlite3".to_owned()),
+            module_path: Some(
+                "./lib/binding/{configuration}/{module_name}/{node_abi}-{platform}-{arch}"
+                    .to_owned(),
+            ),
+            napi_versions: Vec::new(),
+            package_name: None,
+            version: None,
+        };
+        assert_eq!(
+            select_node_pre_gyp_addon(Path::new("/pkg"), Some(&config_spec), LINUX_X64_GNU, &fs),
+            Some(PathBuf::from(
+                "/pkg/lib/binding/Release/node_sqlite3/node-v147-linux-x64/node_sqlite3.node"
+            ))
+        );
+    }
+
+    #[test]
+    fn node_pre_gyp_scans_lib_binding_and_rejects_path_traversal() {
+        let fs = crate::tests::MemoryFs::new(&[
+            ("/pkg/lib/binding/napi-v3-linux-glibc-x64/demo.node", "v3"),
+            ("/pkg/lib/binding/napi-v6-linux-glibc-x64/demo.node", "v6"),
+            ("/pkg/lib/binding/napi-v6-linux-musl-x64/demo.node", "musl"),
+            ("/pkg/lib/binding/node-v99-linux-x64/demo.node", "wrong abi"),
+            ("/pkg/lib/binding/napi-v6-win32-x64/demo.node", "win32"),
+            ("/outside/demo.node", "outside"),
+        ]);
+        let traversal = NodePreGypBinary {
+            module_name: Some("demo".to_owned()),
+            module_path: Some("../outside".to_owned()),
+            napi_versions: Vec::new(),
+            package_name: None,
+            version: None,
+        };
+        assert_eq!(
+            select_node_pre_gyp_addon(Path::new("/pkg"), Some(&traversal), LINUX_X64_GNU, &fs),
+            None
+        );
+
+        let no_versions = NodePreGypBinary {
+            module_name: Some("demo".to_owned()),
+            module_path: Some(
+                "./lib/binding/napi-v{napi_build_version}-{platform}-{libc}-{arch}".to_owned(),
+            ),
+            napi_versions: Vec::new(),
+            package_name: None,
+            version: None,
+        };
+        assert_eq!(
+            select_node_pre_gyp_addon(Path::new("/pkg"), Some(&no_versions), LINUX_X64_GNU, &fs),
+            Some(PathBuf::from(
+                "/pkg/lib/binding/napi-v6-linux-glibc-x64/demo.node"
+            ))
+        );
+        assert_eq!(
+            select_node_pre_gyp_addon(
+                Path::new("/pkg"),
+                None,
+                TargetPlatform::new("linux", "x64", Some("musl")),
+                &fs,
+            ),
+            Some(PathBuf::from(
+                "/pkg/lib/binding/napi-v6-linux-musl-x64/demo.node"
+            ))
+        );
+        assert_eq!(
+            select_node_pre_gyp_addon(Path::new("/pkg"), None, LINUX_ARM64_MUSL, &fs),
+            None
         );
     }
 }

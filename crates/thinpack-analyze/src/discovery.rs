@@ -113,6 +113,25 @@ fn is_node_gyp_build_package(source: Option<&str>) -> bool {
     matches!(source, Some("node-gyp-build" | "@aminya/node-gyp-build"))
 }
 
+/// Whether `call` invokes `node-pre-gyp`'s `find(...)` method, either as
+/// `binary.find(...)` or a destructured/named `find` import.
+pub(crate) fn is_node_pre_gyp_find_call(
+    call: &CallExpression<'_>,
+    semantic: &Semantic<'_>,
+) -> bool {
+    const PACKAGES: &[&str] = &["node-pre-gyp", "@mapbox/node-pre-gyp"];
+    let callee = call.callee.without_parentheses();
+    if require::named_binding(callee, semantic, "find", PACKAGES) {
+        return true;
+    }
+    matches!(
+        callee,
+        Expression::StaticMemberExpression(member)
+            if member.property.name == "find"
+                && PACKAGES.contains(&require::module_source(&member.object, semantic).unwrap_or(""))
+    )
+}
+
 /// Whether `call` invokes the `bindings` native-addon loader.
 pub(crate) fn is_bindings_call(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> bool {
     require::module_source(&call.callee, semantic) == Some("bindings")

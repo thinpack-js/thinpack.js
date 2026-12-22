@@ -287,7 +287,7 @@ impl WasmStore {
             let message = if trap.is_null() {
                 "WebAssembly instantiation failed".to_owned()
             } else {
-                ffi::take_trap_message(trap)
+                ffi::take_trap(trap).0
             };
             return Err(Error::Instantiate(message));
         }

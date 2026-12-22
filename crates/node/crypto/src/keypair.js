@@ -272,6 +272,36 @@
     return { bits: primeLength, generator: generator ?? 2 };
   }
 
+  const PSS_DIGEST_ALIASES = {
+    sha1: "sha1",
+    "sha-1": "sha1",
+    sha224: "sha224",
+    "sha-224": "sha224",
+    sha256: "sha256",
+    "sha-256": "sha256",
+    sha384: "sha384",
+    "sha-384": "sha384",
+    sha512: "sha512",
+    "sha-512": "sha512",
+  };
+
+  const PSS_DIGEST_LENGTHS = {
+    sha1: 20,
+    sha224: 28,
+    sha256: 32,
+    sha384: 48,
+    sha512: 64,
+  };
+
+  function normalizePssDigest(value, name, messagePrefix) {
+    validateString(value, name);
+    const normalized = PSS_DIGEST_ALIASES[value.toLowerCase()];
+    if (normalized === undefined) {
+      throw errorWithCode("ERR_CRYPTO_INVALID_DIGEST", `${messagePrefix}: ${value}`, TypeError);
+    }
+    return normalized;
+  }
+
   function generationOptions(type, options) {
     validateString(type, "type");
     if (options !== undefined) validateObject(options, "options");
@@ -282,10 +312,41 @@
         const { modulusLength: bits, publicExponent: exponent = 65537 } = options;
         validateUint32(bits, "options.modulusLength");
         validateUint32(exponent ?? 65537, "options.publicExponent");
-        if (type === "rsa-pss" && ["hashAlgorithm", "mgf1HashAlgorithm", "saltLength", "hash", "mgf1Hash"].some(
-          (name) => options[name] !== undefined
-        )) {
-          throw new codes.ERR_NOT_IMPLEMENTED("RSA-PSS key restrictions");
+        if (type === "rsa-pss") {
+          if (options.hash !== undefined) {
+            throw new codes.ERR_INVALID_ARG_VALUE("options.hash", options.hash, "is no longer supported");
+          }
+          if (options.mgf1Hash !== undefined) {
+            throw new codes.ERR_INVALID_ARG_VALUE(
+              "options.mgf1Hash",
+              options.mgf1Hash,
+              "is no longer supported",
+            );
+          }
+          const { hashAlgorithm, mgf1HashAlgorithm, saltLength } = options;
+          if (
+            hashAlgorithm !== undefined ||
+            mgf1HashAlgorithm !== undefined ||
+            saltLength !== undefined
+          ) {
+            const hash = hashAlgorithm === undefined
+              ? "sha1"
+              : normalizePssDigest(hashAlgorithm, "options.hashAlgorithm", "Invalid digest");
+            const mgf1Hash = mgf1HashAlgorithm === undefined
+              ? hash
+              : normalizePssDigest(mgf1HashAlgorithm, "options.mgf1HashAlgorithm", "Invalid MGF1 digest");
+            if (saltLength !== undefined) {
+              validateInt32(saltLength, "options.saltLength", 0);
+            }
+            return {
+              type,
+              bits,
+              exponent: exponent ?? 65537,
+              hashAlgorithm: hash,
+              mgf1HashAlgorithm: mgf1Hash,
+              saltLength: saltLength ?? PSS_DIGEST_LENGTHS[hash],
+            };
+          }
         }
         return { type, bits, exponent: exponent ?? 65537 };
       }

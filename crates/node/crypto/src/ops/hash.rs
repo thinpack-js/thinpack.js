@@ -3,22 +3,25 @@ use hmac::digest::{Digest, common::BlockSizeUser};
 use hmac::{KeyInit as _, Mac as _, SimpleHmac};
 use md5::Md5;
 use ring::{digest, hmac as ring_hmac};
+use sha2::Sha224;
 use thinpack_ops::{JsErrorBox, op2};
 
 use super::{ShaDigest, blocking, invalid_digest};
 
-fn digest_algorithm(name: &str) -> Option<&'static digest::Algorithm> {
-    Some(match ShaDigest::parse(name)? {
+fn digest_algorithm(digest: ShaDigest) -> Option<&'static digest::Algorithm> {
+    Some(match digest {
         ShaDigest::Sha1 => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+        ShaDigest::Sha224 => return None,
         ShaDigest::Sha256 => &digest::SHA256,
         ShaDigest::Sha384 => &digest::SHA384,
         ShaDigest::Sha512 => &digest::SHA512,
     })
 }
 
-fn hmac_algorithm(name: &str) -> Option<ring_hmac::Algorithm> {
-    Some(match ShaDigest::parse(name)? {
+fn hmac_algorithm(digest: ShaDigest) -> Option<ring_hmac::Algorithm> {
+    Some(match digest {
         ShaDigest::Sha1 => ring_hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        ShaDigest::Sha224 => return None,
         ShaDigest::Sha256 => ring_hmac::HMAC_SHA256,
         ShaDigest::Sha384 => ring_hmac::HMAC_SHA384,
         ShaDigest::Sha512 => ring_hmac::HMAC_SHA512,
@@ -33,6 +36,14 @@ const fn is_blake2s256(name: &str) -> bool {
     name.eq_ignore_ascii_case("blake2s256") || name.eq_ignore_ascii_case("blake2s-256")
 }
 
+const fn parse_sha(name: &str) -> Option<ShaDigest> {
+    if name.eq_ignore_ascii_case("rsa-sha224") {
+        Some(ShaDigest::Sha224)
+    } else {
+        ShaDigest::parse(name)
+    }
+}
+
 pub(super) fn digest_len(name: &str) -> Option<usize> {
     if name.eq_ignore_ascii_case("md5") {
         Some(16)
@@ -41,12 +52,7 @@ pub(super) fn digest_len(name: &str) -> Option<usize> {
     } else if is_blake2s256(name) {
         Some(32)
     } else {
-        ShaDigest::parse(name).map(|algorithm| match algorithm {
-            ShaDigest::Sha1 => 20,
-            ShaDigest::Sha256 => 32,
-            ShaDigest::Sha384 => 48,
-            ShaDigest::Sha512 => 64,
-        })
+        parse_sha(name).map(ShaDigest::digest_len)
     }
 }
 
@@ -60,7 +66,10 @@ pub(super) fn hash(name: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
     if is_blake2s256(name) {
         return Ok(Blake2s256::digest(data).to_vec());
     }
-    let algorithm = digest_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+    let sha = parse_sha(name).ok_or_else(|| invalid_digest(name))?;
+    let Some(algorithm) = digest_algorithm(sha) else {
+        return Ok(Sha224::digest(data).to_vec());
+    };
     Ok(digest::digest(algorithm, data).as_ref().to_vec())
 }
 
@@ -83,7 +92,10 @@ pub(super) fn hmac(name: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErr
     if is_blake2s256(name) {
         return Ok(hmac_digest::<Blake2s256>(key, data));
     }
-    let algorithm = hmac_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+    let sha = parse_sha(name).ok_or_else(|| invalid_digest(name))?;
+    let Some(algorithm) = hmac_algorithm(sha) else {
+        return Ok(hmac_digest::<Sha224>(key, data));
+    };
     let key = ring_hmac::Key::new(algorithm, key);
     Ok(ring_hmac::sign(&key, data).as_ref().to_vec())
 }
@@ -245,6 +257,26 @@ mod tests {
         assert_eq!(
             hex(&hash("blake2s256", &[b'a'; 129]).expect("blake2s256")),
             "94f03f8feba7e07dd91153d178bb2d254e8cfd445024a77071f9329200d9517c"
+        );
+    }
+
+    #[test]
+    fn sha224_hash_and_hmac_match_node_vectors() {
+        assert_eq!(
+            hex(&hash("sha224", b"abc").expect("sha224")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&hash("SHA-224", b"abc").expect("SHA-224")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&hash("RSA-SHA224", b"abc").expect("RSA-SHA224")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&hmac("sha224", b"key", b"abc").expect("hmac sha224")),
+            "f524670b7e34f31467de0aa96593861cf65117d414fb2d86158d760e"
         );
     }
 }

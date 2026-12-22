@@ -1,6 +1,29 @@
 //! Error types for the WebAssembly runtime.
 
+use std::fmt;
+
 use crate::types::{ExternKind, ValType};
+
+/// A WebAssembly call-stack frame captured from a trap trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrapFrame {
+    /// Index of the function within the module's function index space.
+    pub func_index: u32,
+    /// Byte offset within the function body.
+    pub func_offset: usize,
+    /// Byte offset within the WebAssembly module binary.
+    pub module_offset: usize,
+}
+
+impl fmt::Display for TrapFrame {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "wasm-function[{}]:0x{:x}",
+            self.func_index, self.module_offset
+        )
+    }
+}
 
 /// An error returned by a WebAssembly operation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -9,8 +32,13 @@ pub enum Error {
     #[error("WebAssembly compile error: {0}")]
     Compile(String),
     /// A WebAssembly function trapped or a host callback returned an error.
-    #[error("WebAssembly trap: {0}")]
-    Trap(String),
+    #[error("WebAssembly trap: {message}")]
+    Trap {
+        /// Trap message.
+        message: String,
+        /// Call-stack frames captured when the trap occurred, innermost first.
+        frames: Vec<TrapFrame>,
+    },
     /// Instantiation failed.
     #[error("WebAssembly instantiation error: {0}")]
     Instantiate(String),
@@ -130,4 +158,40 @@ pub enum Error {
     /// A WAMR object copy or reference allocation failed.
     #[error("WebAssembly object allocation failed")]
     AllocationFailed,
+}
+
+impl Error {
+    /// Constructs an [`Error::Trap`] without call-stack frames.
+    #[must_use]
+    pub fn trap(message: impl Into<String>) -> Self {
+        Self::Trap {
+            message: message.into(),
+            frames: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, TrapFrame};
+
+    #[test]
+    fn trap_frame_formats_in_v8_style() {
+        let frame = TrapFrame {
+            func_index: 3,
+            func_offset: 0x12,
+            module_offset: 0x4a,
+        };
+        assert_eq!(frame.to_string(), "wasm-function[3]:0x4a");
+    }
+
+    #[test]
+    fn error_trap_helper_preserves_message_without_frames() {
+        let error = Error::trap("unreachable");
+        assert_eq!(error.to_string(), "WebAssembly trap: unreachable");
+        assert!(matches!(
+            error,
+            Error::Trap { ref message, ref frames } if message == "unreachable" && frames.is_empty()
+        ));
+    }
 }

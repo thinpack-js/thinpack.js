@@ -42,13 +42,13 @@
     if (destroyScheduled || drainingDestroyQueue) return;
     destroyScheduled = true;
     // Use the engine's raw immediate so the drain itself does not create an
-    // async-hooks resource (which would keep rescheduling itself). Node uses
-    // an unrefed immediate in `AsyncWrap::EmitDestroy`; this runtime's
-    // unrefed immediates are skipped when no other handle is active, so keep
-    // the drain refed for one turn.
+    // async-hooks resource (which would keep rescheduling itself). Match Node's
+    // `AsyncWrap::EmitDestroy` by keeping the drain unrefed so it does not hold
+    // the event loop open when no other refed handle is active; it still drains
+    // when another handle runs a turn.
     if (typeof core.queueImmediate === "function" && core.kRefed !== undefined) {
       core.queueImmediate({
-        [core.kRefed]: true,
+        [core.kRefed]: false,
         _destroyed: false,
         _onImmediate: drainDestroyQueue,
       });
