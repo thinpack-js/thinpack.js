@@ -97,7 +97,7 @@ fn glibc_version() -> Option<String> {
 }
 
 #[cfg(windows)]
-const fn windows_machine() -> &'static str {
+fn windows_machine() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "AMD64",
         "aarch64" => "ARM64",
