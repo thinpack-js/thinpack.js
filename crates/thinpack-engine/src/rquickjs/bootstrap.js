@@ -1,5 +1,6 @@
 
 (() => {
+  "use strict";
   const stubs = new Map();
   const timerCallbacks = new Map();
   const promiseIdSymbol = Symbol("thinpack.promiseId");

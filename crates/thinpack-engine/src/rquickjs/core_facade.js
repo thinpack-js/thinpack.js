@@ -1,5 +1,6 @@
 
 (() => {
+  "use strict";
   const engineCore = globalThis.__engineCore;
   const thinpack = globalThis.__thinpack;
   if (engineCore === undefined || thinpack === undefined) {

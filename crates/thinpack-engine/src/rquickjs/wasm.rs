@@ -236,7 +236,7 @@ fn install_eager(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmState>>) -> rquickjs::Res
     install_table_native(ctx, &native, state)?;
     install_global_native(ctx, &native, state)?;
     ctx.globals().set("__thinpack_wasm_native", native)?;
-    ctx.eval::<(), _>(wasm_script_source())
+    super::core::eval_script_with_name(ctx, WASM_SCRIPT.specifier, wasm_script_source()).map(|_| ())
 }
 
 fn set_native<'js, P, F>(
