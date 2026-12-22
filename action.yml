@@ -2,7 +2,7 @@ name: Pack with Thinpack
 description: Build a standalone Node.js executable for the current runner
 inputs:
   version:
-    description: Published Thinpack release tag, such as v0.8.3
+    description: Published Thinpack release tag, such as v0.8.4
     required: true
   entry:
     description: JavaScript entry point relative to the checked-out project
