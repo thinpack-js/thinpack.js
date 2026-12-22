@@ -640,7 +640,9 @@ limits are:
   flags, packed workers resolve relative filenames against the host cwd, and
   eval workers parse module syntax without `type` as CommonJS. Payload
   executables referenced directly by absolute `/app/...` path are staged to a
-  private temporary file before spawning; shell command lines are not rewritten.
+  private temporary file before spawning, and payload files report executable
+  mode bits so launchers skip `chmod` on the read-only mount; shell command
+  lines are not rewritten.
 - `require.extensions` handlers are invoked for required files (a custom handler
   replaces the default compile/parse path); `require.main`, `process.mainModule`
   and `require.cache` are available. `require.cache` contains only file modules,

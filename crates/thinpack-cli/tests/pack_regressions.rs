@@ -76,6 +76,75 @@ mod unix {
         (entry, root.to_path_buf())
     }
 
+    fn write_ghusage_fixture(root: &Path) -> (PathBuf, String) {
+        let arch = if cfg!(target_arch = "x86_64") {
+            "x64"
+        } else if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            panic!("unsupported test architecture");
+        };
+        let package_name = format!("@ghusage/ghusage-linux-{arch}");
+        fs::write(
+            root.join("package.json"),
+            r#"{ "name": "app", "type": "commonjs" }"#,
+        )
+        .expect("write package manifest");
+        let entry = root.join("main.cjs");
+        fs::write(&entry, "require('ghusage');\n").expect("write entry");
+
+        let launcher = root.join("node_modules/ghusage");
+        fs::create_dir_all(launcher.join("src")).expect("create launcher package");
+        fs::write(
+            launcher.join("package.json"),
+            r#"{"name":"ghusage","version":"0.3.0","main":"src/cli.js","optionalDependencies":{"@ghusage/ghusage-darwin-arm64":"0.3.0","@ghusage/ghusage-linux-arm64":"0.3.0","@ghusage/ghusage-linux-x64":"0.3.0","@ghusage/ghusage-win32-arm64":"0.3.0","@ghusage/ghusage-win32-x64":"0.3.0"}}"#,
+        )
+        .expect("write launcher manifest");
+        fs::write(
+            launcher.join("src/cli.js"),
+            r"
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const path = require('node:path');
+const PACKAGES = {
+  'darwin-arm64': '@ghusage/ghusage-darwin-arm64',
+  'darwin-x64': '@ghusage/ghusage-darwin-x64',
+  'linux-arm64': '@ghusage/ghusage-linux-arm64',
+  'linux-x64': '@ghusage/ghusage-linux-x64',
+  'win32-arm64': '@ghusage/ghusage-win32-arm64',
+  'win32-x64': '@ghusage/ghusage-win32-x64',
+};
+function nativePackageName() {
+  return PACKAGES[`${process.platform}-${process.arch}`];
+}
+const binary = path.join(
+  path.dirname(require.resolve(`${nativePackageName()}/package.json`)),
+  'bin',
+  'ghusage',
+);
+if ((fs.statSync(binary).mode & 0o111) === 0) {
+  fs.chmodSync(binary, 0o755);
+}
+process.stdout.write(execFileSync(binary, ['--version'], { encoding: 'utf8' }));
+",
+        )
+        .expect("write launcher");
+
+        let platform = root.join("node_modules").join(&package_name);
+        fs::create_dir_all(platform.join("bin")).expect("create platform package");
+        fs::write(
+            platform.join("package.json"),
+            format!(r#"{{"name":"{package_name}","version":"0.3.0"}}"#),
+        )
+        .expect("write platform manifest");
+        let binary = platform.join("bin/ghusage");
+        fs::write(&binary, "#!/bin/sh\nprintf 'ghusage %s\\n' \"$1\"\n")
+            .expect("write platform binary");
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+            .expect("make platform binary executable");
+        (entry, package_name)
+    }
+
     #[cfg(target_os = "linux")]
     fn quickjs_runtime() -> PathBuf {
         let current_exe = std::env::current_exe().expect("test executable path");
@@ -321,6 +390,76 @@ mod unix {
             String::from_utf8_lossy(&result.stdout),
             "fallback\n",
             "require() must throw a catchable missing-module error"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_included_platform_package_binary_runs_without_chmodding_payload() {
+        let directory = TempDir::new("platform-package-binary");
+        let root = directory.path();
+        let (entry, package_name) = write_ghusage_fixture(root);
+        let quickjs = quickjs_runtime();
+        let cli = copy_cli(&directory);
+        let kit = root.join("link-kit");
+        fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
+        fs::create_dir_all(kit.join("lib")).expect("create fake kit library directory");
+        fs::write(kit.join("lib/libiwasm.so"), b"fake WAMR library")
+            .expect("write fake WAMR library");
+        let runtime_template = kit.join("runtime-template");
+        fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
+        fs::set_permissions(
+            &runtime_template,
+            fs::metadata(&quickjs)
+                .expect("QuickJS runtime metadata")
+                .permissions(),
+        )
+        .expect("preserve QuickJS runtime permissions");
+
+        let output = root.join("packed-app");
+        let output_arg = output.to_str().expect("output path is UTF-8");
+        let mut args = vec!["--output", output_arg];
+        for module in all_capability_names() {
+            args.push("--with");
+            args.push(module);
+        }
+        let packed = run_pack_raw(&cli, root, &entry, &args);
+        let stderr = String::from_utf8_lossy(&packed.stderr);
+        assert!(packed.status.success(), "pack failed:\n{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "including matching platform optional package(s) {package_name}"
+            )),
+            "{stderr}"
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let binary_path = format!("/app/node_modules/{package_name}/bin/ghusage");
+        assert!(
+            pack.manifest
+                .files
+                .iter()
+                .any(|file| file.path == binary_path),
+            "platform binary was not packed: {:?}",
+            pack.manifest
+                .files
+                .iter()
+                .map(|file| &file.path)
+                .collect::<Vec<_>>()
+        );
+
+        let mut command = Command::new(&output);
+        command.current_dir(root);
+        let result = run_with_timeout(&mut command);
+        assert!(
+            result.status.success(),
+            "packed app failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            "ghusage --version\n"
         );
     }
 

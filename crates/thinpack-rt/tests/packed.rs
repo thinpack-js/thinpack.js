@@ -234,11 +234,12 @@ const fileStats = fs.statSync('/app/main.js');
 assert.deepEqual(
   {
     directoryMode: directoryStats.mode,
+    fileMode: fileStats.mode,
     birthtimeValid:
       fileStats.birthtime instanceof Date &&
       !Number.isNaN(fileStats.birthtime.getTime()),
   },
-  { directoryMode: 0o40755, birthtimeValid: true },
+  { directoryMode: 0o40755, fileMode: 0o100755, birthtimeValid: true },
 );
 ",
         )],
@@ -3159,12 +3160,18 @@ const { spawn, spawnSync } = require('node:child_process');
                 "/app/main.cjs",
                 r"
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
 if (process.platform === 'win32') {
   console.log('child_process payload executable ok');
 } else {
   const tool = '/app/bin/echo-tool';
+  // Platform package loaders such as ghusage restore a missing execute bit
+  // with chmod before spawning; the virtual payload mode must skip that path.
+  if ((fs.statSync(tool).mode & 0o111) === 0) {
+    fs.chmodSync(tool, 0o755);
+  }
   const sync = spawnSync(tool, ['alpha', 'two words'], { encoding: 'utf8' });
   assert.equal(sync.status, 0, sync.stderr);
   assert.equal(sync.stdout, 'tool:alpha:two words');
@@ -3195,7 +3202,7 @@ if (process.platform === 'win32') {
                 "#!/bin/sh\nprintf 'tool:%s:%s' \"$1\" \"$2\"\n",
             ),
         ],
-        capabilities: &["assert", "child_process"],
+        capabilities: &["assert", "child_process", "fs"],
         error: None,
     },
     PackedTest {
