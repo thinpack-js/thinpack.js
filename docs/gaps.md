@@ -297,6 +297,11 @@ usage are documented in the [runtime reference](reference.md).
   `v8`, `icu`, `zlib`, `llhttp`, `cldr`, `tz` and others), while
   capability-gated fields (`openssl`/`ncrypto`, `undici`, `libffi`, `sqlite`)
   are omitted when the matching builtin is absent.
+- `process.binding()` exposes Node's legacy compatibility surface only for
+  `natives`, `constants` and the minimal `tty_wrap` handle (`TTY`, `isTTY`,
+  and the terminal-mode constants used by `tty`/`readline-sync`); other native
+  binding names are not emulated and throw `No such module: <name>`
+  (`crates/node/process/src/process.js`).
 - Unix `process` signal listeners (`process.on('SIGTERM', …)` and other
   catchable signals) install a self-pipe handler and receive Node's
   `(signal, number)` event arguments. On Windows no console control handler is
@@ -379,6 +384,12 @@ usage are documented in the [runtime reference](reference.md).
   source without `type` still parses as CommonJS
   (`crates/node/worker-threads/src/worker_threads.js`,
   `crates/thinpack-rt/src/runtime.rs`).
+- `BroadcastChannel` is available from `node:worker_threads` and as a global
+  when the `worker_threads` capability is selected. Messages cross worker
+  isolates through the worker message queue and structured clone, so payloads
+  follow the engine's structured-clone limits
+  (`crates/node/worker-threads/src/worker_threads.js`,
+  `crates/thinpack-core/src/worker.rs`).
 
 ## Inspector
 

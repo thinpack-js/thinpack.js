@@ -10,8 +10,6 @@
     validateOneOf,
   } = require("node:thinpack/internal/validators");
 
-  const notImplemented = (api) => new codes.ERR_NOT_IMPLEMENTED(api);
-
   // Node treats non-finite or negative timeout properties as disabled rather than
   // letting them poison a deadline calculation.
   const timeoutValue = (value) =>
@@ -187,34 +185,40 @@
     return bytes;
   };
 
-  // Node's ServerResponse is a function constructor: injectors inherit from it with
-  // util.inherits() and call `http.ServerResponse.call(this, req)`.
-  function ServerResponse(req) {
-    Writable.call(this);
+  // Node's OutgoingMessage and ServerResponse are function constructors:
+  // injectors inherit from them with util.inherits() and call
+  // `http.ServerResponse.call(this, req)`.
+  function OutgoingMessage(options) {
+    Writable.call(this, options);
     this.socket = null;
-    this.req = req;
-    this.statusCode = 200;
-    this.statusMessage = undefined;
-    this.headersSent = false;
-    this.sendDate = true;
-    // A standalone response is keep-alive until the server applies the request's
-    // connection policy.
-    this._keepAlive = true;
-    this._keepAliveTimeout = 0;
+    this.outputData = [];
+    this.outputSize = 0;
+    this._last = false;
+    this.chunkedEncoding = false;
     this.shouldKeepAlive = true;
     this.maxRequestsOnConnectionReached = false;
-    this._hasBody = req?.method !== "HEAD";
+    this._defaultKeepAlive = true;
+    this.useChunkedEncodingByDefault = true;
+    this.sendDate = false;
+    this._removedConnection = false;
+    this._removedContLen = false;
+    this._removedTE = false;
+    this.strictContentLength = false;
+    this._contentLength = null;
+    this._hasBody = true;
+    this._trailer = "";
+    this.finished = false;
     this._header = null;
     this._headerSent = false;
-    this._removedContLen = false;
+    this._closed = false;
+    this._keepAliveTimeout = 0;
     this[kHeaders] = null;
-    this[kChunked] = false;
   }
 
-  Object.setPrototypeOf(ServerResponse.prototype, Writable.prototype);
-  Object.setPrototypeOf(ServerResponse, Writable);
+  Object.setPrototypeOf(OutgoingMessage.prototype, Writable.prototype);
+  Object.setPrototypeOf(OutgoingMessage, Writable);
 
-  Object.defineProperty(ServerResponse.prototype, "connection", {
+  Object.defineProperty(OutgoingMessage.prototype, "connection", {
     get() {
       return this.socket;
     },
@@ -223,7 +227,15 @@
     },
   });
 
-  ServerResponse.prototype.setHeader = function setHeader(name, value) {
+  Object.defineProperty(OutgoingMessage.prototype, "headersSent", {
+    get() {
+      return this._header !== null;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+
+  OutgoingMessage.prototype.setHeader = function setHeader(name, value) {
     if (this._header !== null) throw headersSent("set");
     const key = String(name).toLowerCase();
     if (key === "content-length") this._removedContLen = false;
@@ -236,26 +248,59 @@
     return this;
   };
 
-  ServerResponse.prototype.getHeader = function getHeader(name) {
+  OutgoingMessage.prototype.getHeader = function getHeader(name) {
     return this[kHeaders]?.get(String(name).toLowerCase());
   };
 
-  ServerResponse.prototype.getHeaders = function getHeaders() {
+  OutgoingMessage.prototype.getHeaders = function getHeaders() {
     const headers = this[kHeaders];
-    return headers === null ? {} : Object.fromEntries(headers);
+    const result = Object.create(null);
+    if (headers !== null) {
+      for (const [key, value] of headers) result[key] = value;
+    }
+    return result;
   };
 
-  ServerResponse.prototype.hasHeader = function hasHeader(name) {
+  OutgoingMessage.prototype.getHeaderNames = function getHeaderNames() {
+    const headers = this[kHeaders];
+    return headers === null ? [] : Array.from(headers.keys());
+  };
+
+  OutgoingMessage.prototype.getRawHeaderNames = function getRawHeaderNames() {
+    return this.getHeaderNames();
+  };
+
+  OutgoingMessage.prototype.hasHeader = function hasHeader(name) {
     const headers = this[kHeaders];
     return headers !== null && headers.has(String(name).toLowerCase());
   };
 
-  ServerResponse.prototype.removeHeader = function removeHeader(name) {
+  OutgoingMessage.prototype.removeHeader = function removeHeader(name) {
     if (this._header !== null) throw headersSent("remove");
     const key = String(name).toLowerCase();
     if (key === "content-length") this._removedContLen = true;
     this[kHeaders]?.delete(key);
   };
+
+  OutgoingMessage.prototype.destroy = function destroy(error) {
+    return Writable.prototype.destroy.call(this, error);
+  };
+
+  function ServerResponse(req) {
+    OutgoingMessage.call(this);
+    this.req = req;
+    this.statusCode = 200;
+    this.statusMessage = undefined;
+    this.sendDate = true;
+    // A standalone response is keep-alive until the server applies the request's
+    // connection policy.
+    this._keepAlive = true;
+    this._hasBody = req?.method !== "HEAD";
+    this[kChunked] = false;
+  }
+
+  Object.setPrototypeOf(ServerResponse.prototype, OutgoingMessage.prototype);
+  Object.setPrototypeOf(ServerResponse, OutgoingMessage);
 
   ServerResponse.prototype.setTimeout = function setTimeout(milliseconds, callback) {
     if (callback) this.on("timeout", callback);
@@ -395,7 +440,6 @@
     }
     header += "\r\n";
     this._header = header;
-    this.headersSent = true;
   };
 
   ServerResponse.prototype._sendHead = function _sendHead(finalLength) {
@@ -1355,10 +1399,9 @@
     return copy;
   };
 
-  class ClientRequest extends Writable {
+  class ClientRequest extends OutgoingMessage {
     #options;
     #chunks = [];
-    #headers = new Map();
     #secure;
     #ended = false;
     #sent = false;
@@ -1366,9 +1409,18 @@
     #socketErrorListener = null;
     #closed = false;
 
-    constructor(options, callback, secure = false) {
+    constructor(input, options, callback) {
       super({ autoDestroy: false });
-      const requestOptions = normalizeRequestOptions(options ?? {});
+      if (typeof options === "function") {
+        callback = options;
+        options = undefined;
+      }
+      if (typeof input === "string") input = new URL(input);
+      if (input instanceof URL) input = urlToHttpOptions(input);
+      const merged = options === undefined
+        ? input
+        : { ...(input ?? {}), ...options };
+      const requestOptions = normalizeRequestOptions(merged ?? {});
       const defaultAgent = requestOptions._defaultAgent || globalAgent;
       let agent = requestOptions.agent;
       if (agent === false) {
@@ -1391,9 +1443,7 @@
       if (protocol !== expectedProtocol) {
         throw new codes.ERR_INVALID_PROTOCOL(protocol, expectedProtocol);
       }
-      this.#secure = Boolean(
-        secure || protocol === "https:" || agent?.protocol === "https:",
-      );
+      this.#secure = protocol === "https:" || agent?.protocol === "https:";
       const defaultPort = requestOptions.defaultPort || agent?.defaultPort || 80;
       requestOptions.port = requestOptions.port || defaultPort;
       requestOptions.host = requestOptions.hostname || requestOptions.host || "localhost";
@@ -1405,9 +1455,8 @@
       this.path = requestOptions.path;
       this.socketPath = requestOptions.socketPath;
       for (const [name, value] of Object.entries(requestOptions.headers ?? {})) {
-        this.#headers.set(String(name).toLowerCase(), value);
+        this.setHeader(name, value);
       }
-      this.socket = null;
       this.res = null;
       this.aborted = false;
       this.reusedSocket = false;
@@ -1428,23 +1477,6 @@
       } else {
         this.#directConnect();
       }
-    }
-
-    setHeader(name, value) {
-      this.#headers.set(String(name).toLowerCase(), value);
-      return this;
-    }
-
-    getHeader(name) {
-      return this.#headers.get(String(name).toLowerCase());
-    }
-
-    removeHeader(name) {
-      this.#headers.delete(String(name).toLowerCase());
-    }
-
-    hasHeader(name) {
-      return this.#headers.has(String(name).toLowerCase());
     }
 
     onSocket(socket, error) {
@@ -1654,7 +1686,7 @@
       let hasContentLength = false;
       let hasTransferEncoding = false;
       let head = this.method + " " + this.path + " HTTP/1.1\r\n";
-      for (const header of this.#headers) {
+      for (const header of this[kHeaders] ?? []) {
         const name = header[0];
         const value = header[1];
         if (name === "host") hasHost = true;
@@ -1676,6 +1708,8 @@
         head += "content-length: " + bodyLength + "\r\n";
       }
       head += "\r\n";
+      this._header = head;
+      this._headerSent = true;
       if (bodyLength > 0) {
         socket.write(concatHeadAndChunk(head, body));
       } else {
@@ -1811,18 +1845,11 @@
     socket.on("close", cleanup);
   };
 
-  const request = (input, options, callback, secure = false) => {
-    if (typeof options === "function") {
-      callback = options;
-      options = undefined;
-    }
-    if (typeof input === "string") input = new URL(input);
-    if (input instanceof URL) input = urlToHttpOptions(input);
-    return new ClientRequest(options === undefined ? input : { ...input, ...options }, callback, secure);
-  };
+  const request = (input, options, callback) =>
+    new ClientRequest(input, options, callback);
 
-  const get = (input, options, callback, secure = false) => {
-    const req = request(input, options, callback, secure);
+  const get = (input, options, callback) => {
+    const req = request(input, options, callback);
     req.end();
     return req;
   };
@@ -1835,15 +1862,13 @@
     return new Server(options, requestListener);
   };
 
-  const unsupported = (name) => () => {
-    throw notImplemented(`http.${name}`);
-  };
-
   const http = {
     STATUS_CODES,
     METHODS,
     maxHeaderSize: 16 * 1024,
     IncomingMessage,
+    OutgoingMessage,
+    ClientRequest,
     ServerResponse,
     Server,
     Agent,

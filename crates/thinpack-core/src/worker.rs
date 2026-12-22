@@ -77,7 +77,7 @@ impl Inbox {
 }
 
 struct Port {
-    peer: PortId,
+    peer: Option<PortId>,
     inbox: Inbox,
 }
 
@@ -86,22 +86,27 @@ fn ports() -> MutexGuard<'static, FxHashMap<PortId, Arc<Port>>> {
     PORTS.lock().expect("port table")
 }
 
-pub fn channel() -> (PortId, PortId) {
+fn next_port_id() -> PortId {
     static PORTS: crate::IdCounter = crate::IdCounter::new();
-    let a = PORTS.next();
-    let b = PORTS.next();
+    PORTS.next()
+}
+
+#[must_use]
+pub fn channel() -> (PortId, PortId) {
+    let a = next_port_id();
+    let b = next_port_id();
     let mut table = ports();
     table.insert(
         a,
         Arc::new(Port {
-            peer: b,
+            peer: Some(b),
             inbox: Inbox::default(),
         }),
     );
     table.insert(
         b,
         Arc::new(Port {
-            peer: a,
+            peer: Some(a),
             inbox: Inbox::default(),
         }),
     );
@@ -110,7 +115,7 @@ pub fn channel() -> (PortId, PortId) {
 
 #[must_use]
 pub fn peer(id: PortId) -> Option<PortId> {
-    ports().get(&id).map(|port| port.peer)
+    ports().get(&id).and_then(|port| port.peer)
 }
 
 fn lookup(id: PortId) -> Option<Arc<Port>> {
@@ -144,7 +149,7 @@ pub fn close(id: PortId) {
         let Some(port) = table.remove(&id) else {
             return;
         };
-        let peer = table.remove(&port.peer);
+        let peer = port.peer.and_then(|peer| table.remove(&peer));
         (port, peer)
     };
     port.inbox.close();
@@ -161,10 +166,64 @@ pub fn finish(id: PortId) {
         return;
     };
     port.inbox.seal();
-    let peer = ports().remove(&port.peer);
+    let peer = port.peer.and_then(|peer| ports().remove(&peer));
     if let Some(peer) = peer {
         peer.inbox.close();
     }
+}
+
+fn broadcast_channels() -> MutexGuard<'static, FxHashMap<String, Vec<PortId>>> {
+    static CHANNELS: LazyLock<Mutex<FxHashMap<String, Vec<PortId>>>> =
+        LazyLock::new(Mutex::default);
+    CHANNELS.lock().expect("broadcast channel table")
+}
+
+/// Opens a broadcast-channel inbox registered under `name` across all worker
+/// isolates in the process.
+#[must_use]
+pub fn broadcast_open(name: &str) -> PortId {
+    let id = next_port_id();
+    ports().insert(
+        id,
+        Arc::new(Port {
+            peer: None,
+            inbox: Inbox::default(),
+        }),
+    );
+    broadcast_channels()
+        .entry(name.to_owned())
+        .or_default()
+        .push(id);
+    id
+}
+
+/// Delivers a serialized message to every other subscriber of `name`.
+pub fn broadcast_post(source: PortId, name: &str, message: &[u8]) {
+    let targets = broadcast_channels().get(name).cloned().unwrap_or_default();
+    for target in targets {
+        if target == source {
+            continue;
+        }
+        if let Some(port) = lookup(target) {
+            port.inbox.push(message.to_vec());
+        }
+    }
+}
+
+/// Removes a broadcast subscriber and closes its pending wait.
+pub fn broadcast_close(id: PortId, name: &str) {
+    {
+        let mut channels = broadcast_channels();
+        if let Some(ids) = channels.get_mut(name) {
+            if let Some(index) = ids.iter().position(|&candidate| candidate == id) {
+                ids.remove(index);
+            }
+            if ids.is_empty() {
+                channels.remove(name);
+            }
+        }
+    }
+    close(id);
 }
 
 #[derive(Debug)]
@@ -358,8 +417,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        WorkerEntry, WorkerError, WorkerSpec, WorkerState, channel, close, finish, peer, send,
-        try_take, wait,
+        WorkerEntry, WorkerError, WorkerSpec, WorkerState, broadcast_close, broadcast_open,
+        broadcast_post, channel, close, finish, peer, send, try_take, wait,
     };
 
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -410,6 +469,31 @@ mod tests {
         assert_eq!(try_take(a), None);
         close(a);
         assert_eq!(peer(a), None);
+    }
+
+    #[test]
+    fn broadcast_channels_deliver_to_peers_and_close_unregisters() {
+        let first = broadcast_open("shared");
+        let second = broadcast_open("shared");
+        let other = broadcast_open("other");
+        broadcast_post(first, "shared", b"one");
+        assert_eq!(try_take(first), None);
+        assert_eq!(try_take(second), Some(b"one".to_vec()));
+        assert_eq!(try_take(other), None);
+
+        let reader = second;
+        let sender = std::thread::spawn(move || {
+            broadcast_post(first, "shared", b"two");
+        });
+        assert_eq!(block_on(wait(reader)), Some(b"two".to_vec()));
+        sender.join().expect("sender thread");
+
+        broadcast_close(second, "shared");
+        assert_eq!(block_on(wait(second)), None);
+        broadcast_post(first, "shared", b"three");
+        assert_eq!(try_take(second), None);
+        broadcast_close(first, "shared");
+        broadcast_close(other, "other");
     }
 
     #[test]

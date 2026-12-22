@@ -549,7 +549,7 @@ pub const MODULES: &[Module] = &[
         feature: "node-worker-threads",
         builtins: BUILTIN_MODULES[43].builtins,
         deps: &["events", "path"],
-        globals: &["MessageChannel", "MessagePort", "Worker"],
+        globals: &["BroadcastChannel", "MessageChannel", "MessagePort", "Worker"],
         layers: &[],
         registration_order: 29,
         ambient: false,

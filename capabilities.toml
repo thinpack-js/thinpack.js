@@ -115,7 +115,7 @@ deps = []
 [modules.worker_threads]
 builtins = ["worker_threads"]
 deps = ["events", "path"]
-globals = ["MessageChannel", "MessagePort", "Worker"]
+globals = ["BroadcastChannel", "MessageChannel", "MessagePort", "Worker"]
 
 [modules.child_process]
 builtins = ["child_process"]

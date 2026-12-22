@@ -1,5 +1,6 @@
 (() => {
   const http = require("node:http");
+  const { ClientRequest } = http;
   const tls = require("node:tls");
 
   const kPerRequestCheckServerIdentity = Symbol("per-request checkServerIdentity");
@@ -339,9 +340,9 @@
     }
     merged._defaultAgent = globalAgent;
     if (inputIsOptions) {
-      return http.request(merged, callback, undefined, true);
+      return new ClientRequest(merged, callback);
     }
-    return http.request(input, merged, callback, true);
+    return new ClientRequest(input, merged, callback);
   };
 
   const get = (input, options, callback) => {

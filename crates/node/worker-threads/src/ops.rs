@@ -17,6 +17,9 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_port_wait(),
     op_port_finish(),
     op_port_close(),
+    op_broadcast_open(),
+    op_broadcast_post(),
+    op_broadcast_close(),
 ];
 
 #[op2]
@@ -149,4 +152,19 @@ fn op_port_finish(port: u32) {
 #[op2(fast)]
 fn op_port_close(port: u32) {
     worker::close(port);
+}
+
+#[op2]
+fn op_broadcast_open(#[string] name: &str) -> u32 {
+    worker::broadcast_open(name)
+}
+
+#[op2]
+fn op_broadcast_post(source: u32, #[string] name: &str, #[buffer] data: &[u8]) {
+    worker::broadcast_post(source, name, data);
+}
+
+#[op2]
+fn op_broadcast_close(id: u32, #[string] name: &str) {
+    worker::broadcast_close(id, name);
 }

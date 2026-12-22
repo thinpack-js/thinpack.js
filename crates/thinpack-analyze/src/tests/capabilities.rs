@@ -118,6 +118,34 @@ fn shadowed_fetch_globals_do_not_pull_fetch() {
 }
 
 #[test]
+fn detects_broadcast_channel_global() {
+    for source in [
+        "new BroadcastChannel('updates');\n",
+        "globalThis.BroadcastChannel;\n",
+        "const { BroadcastChannel } = globalThis;\nnew BroadcastChannel('updates');\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.global_modules.contains("worker_threads"),
+            "{source} did not select worker_threads: {:?}",
+            analysis.global_modules
+        );
+        assert!(
+            analysis.builtins.contains_key("worker_threads"),
+            "{source} did not include worker_threads: {:?}",
+            analysis.builtins
+        );
+    }
+    let shadowed = MemoryFs::new(&[(
+        "/app/main.js",
+        "function BroadcastChannel() {}\nnew BroadcastChannel();\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &shadowed).unwrap();
+    assert!(!analysis.global_modules.contains("worker_threads"));
+}
+
+#[test]
 fn detects_webassembly_global() {
     for source in [
         "new WebAssembly.Module(new Uint8Array());\n",

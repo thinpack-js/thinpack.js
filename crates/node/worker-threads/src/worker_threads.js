@@ -5,6 +5,11 @@
   const { codes } = require("node:thinpack/internal/errors");
   const { toPathIfFileURL } = require("node:thinpack/internal/url");
   const {
+    EventTarget,
+    MessageEvent,
+    defineEventHandler,
+  } = require("node:thinpack/internal/event_target");
+  const {
     privateSymbols: { untransferable_object_private_symbol },
   } = require("node:thinpack/internal/binding/util");
 
@@ -352,6 +357,108 @@
     return message === undefined ? undefined : { message };
   };
 
+  const kBroadcastBrand = Symbol("broadcast-channel");
+  const isBroadcastChannel = (value) =>
+    value !== null && typeof value === "object" &&
+    value[kBroadcastBrand] === true;
+  const invalidBroadcastThis = () =>
+    new codes.ERR_INVALID_THIS("BroadcastChannel");
+  const broadcastChannels = new Set();
+
+  class BroadcastChannel extends EventTarget {
+    #name;
+    #handle;
+    #waiting = null;
+    #unrefed = false;
+
+    constructor(name) {
+      if (arguments.length === 0) throw new codes.ERR_MISSING_ARGS("name");
+      super();
+      this[kBroadcastBrand] = true;
+      this.#name = `${name}`;
+      this.#handle = ops.op_broadcast_open(this.#name);
+      broadcastChannels.add(this);
+      this.#pump();
+    }
+
+    get name() {
+      if (!isBroadcastChannel(this)) throw invalidBroadcastThis();
+      return this.#name;
+    }
+
+    close() {
+      if (!isBroadcastChannel(this)) throw invalidBroadcastThis();
+      if (this.#handle === null) return;
+      const handle = this.#handle;
+      this.#handle = null;
+      broadcastChannels.delete(this);
+      ops.op_broadcast_close(handle, this.#name);
+    }
+
+    postMessage(message) {
+      if (!isBroadcastChannel(this)) throw invalidBroadcastThis();
+      if (arguments.length === 0) throw new codes.ERR_MISSING_ARGS("message");
+      if (this.#handle === null) {
+        throw new globalThis.__thinpack_dom_exception(
+          "BroadcastChannel is closed.",
+          "InvalidStateError",
+        );
+      }
+      ops.op_broadcast_post(
+        this.#handle,
+        this.#name,
+        core.serialize(message),
+      );
+    }
+
+    ref() {
+      if (!isBroadcastChannel(this)) throw invalidBroadcastThis();
+      if (this.#handle !== null && this.#unrefed) {
+        this.#unrefed = false;
+        if (this.#waiting !== null) core.refOpPromise(this.#waiting);
+      }
+      return this;
+    }
+
+    unref() {
+      if (!isBroadcastChannel(this)) throw invalidBroadcastThis();
+      if (this.#handle !== null) {
+        this.#unrefed = true;
+        if (this.#waiting !== null) core.unrefOpPromise(this.#waiting);
+      }
+      return this;
+    }
+
+    async #pump() {
+      while (this.#handle !== null) {
+        const handle = this.#handle;
+        const pending = ops.op_port_wait(handle);
+        this.#waiting = pending;
+        if (this.#unrefed) core.unrefOpPromise(pending);
+        const bytes = await pending;
+        this.#waiting = null;
+        if (this.#handle !== handle) break;
+        if (bytes.length === 0) break;
+        this.dispatchEvent(new MessageEvent("message", {
+          data: core.deserialize(bytes),
+        }));
+      }
+    }
+  }
+  defineEventHandler(BroadcastChannel.prototype, "message");
+  defineEventHandler(BroadcastChannel.prototype, "messageerror");
+  Object.defineProperty(BroadcastChannel.prototype, Symbol.toStringTag, {
+    value: "BroadcastChannel",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  if (typeof globalThis.__thinpack_on_finish === "function") {
+    globalThis.__thinpack_on_finish(() => {
+      for (const channel of broadcastChannels) channel.close();
+    });
+  }
+
   const module_ = {
     isMainThread,
     threadId,
@@ -388,6 +495,7 @@
       else environmentData.set(key, value);
     },
     receiveMessageOnPort,
+    BroadcastChannel,
     MessageChannel,
     MessagePort,
     Worker,

@@ -5,6 +5,7 @@
   module.exports = {
     Event: event.Event,
     CustomEvent: event.CustomEvent,
+    MessageEvent: event.MessageEvent,
     EventTarget: event.EventTarget,
     defineEventHandler: event.defineEventHandler,
     isEventTarget: event.isEventTarget,

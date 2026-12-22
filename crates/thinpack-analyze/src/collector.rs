@@ -53,10 +53,11 @@ static CAPABILITY_GLOBAL_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
 });
 
 static FULL_NODES_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    // MessageChannel and MessagePort can select worker_threads as globals.
+    // BroadcastChannel, MessageChannel and MessagePort select worker_threads as globals.
     AhoCorasick::new([
         "worker_threads",
         "Worker",
+        "BroadcastChannel",
         "MessageChannel",
         "MessagePort",
         "Function",
