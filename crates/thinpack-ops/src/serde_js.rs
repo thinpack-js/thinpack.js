@@ -10,7 +10,9 @@ use ::serde::ser::{
 };
 use thinpack_engine::rquickjs::object::{Filter, ObjectIter, Property};
 use thinpack_engine::rquickjs::{Array, Ctx, Object, String as JsString, TypedArray, Value, qjs};
-use thinpack_engine::{JsError, big_int_from_string, value_into_raw};
+use thinpack_engine::{
+    JsError, big_int_from_string, exception_details, is_plain_object, value_into_raw,
+};
 
 use crate::convert::{parse_safe_integer, safe_i128_to_f64, safe_u128_to_f64};
 use crate::qjs_convert::{
@@ -47,12 +49,12 @@ pub fn to_serde_js<'js, T: Serialize + ?Sized>(
 ) -> Result<Value<'js>, JsError> {
     value
         .serialize(JsSerializer { ctx })
-        .map_err(|error| error.into_op_error(ctx))
+        .map_err(BridgeError::into_op_error)
 }
 
 #[doc(hidden)]
 pub fn from_serde_qjs<T: DeserializeOwned>(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<T, JsError> {
-    T::deserialize(JsDeserializer { ctx, raw }).map_err(|error| error.into_op_error(ctx))
+    T::deserialize(JsDeserializer { ctx, raw }).map_err(BridgeError::into_op_error)
 }
 
 #[doc(hidden)]
@@ -75,21 +77,15 @@ impl BridgeError {
         Self(JsError::generic(message))
     }
 
-    fn from_rquickjs(error: &thinpack_engine::rquickjs::Error) -> Self {
+    fn from_rquickjs(ctx: &Ctx<'_>, error: &thinpack_engine::rquickjs::Error) -> Self {
+        if matches!(error, thinpack_engine::rquickjs::Error::Exception) {
+            return Self(exception_details(&ctx.catch()));
+        }
         Self::generic(error.to_string())
     }
 
-    fn into_op_error(self, ctx: &Ctx<'_>) -> JsError {
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
+    fn into_op_error(self) -> JsError {
         self.0
-    }
-}
-
-impl From<thinpack_engine::rquickjs::Error> for BridgeError {
-    fn from(error: thinpack_engine::rquickjs::Error) -> Self {
-        Self::from_rquickjs(&error)
     }
 }
 
@@ -197,17 +193,25 @@ fn raw_to_value<'js>(ctx: &Ctx<'js>, raw: qjs::JSValue) -> Value<'js> {
     unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(ctx.as_raw().as_ptr(), raw)) }
 }
 
-fn define_own_prop<'js>(object: &Object<'js>, key: &str, value: Value<'js>) -> BridgeResult<()> {
-    object.prop(
-        key,
-        Property::from(value).writable().enumerable().configurable(),
-    )?;
+fn define_own_prop<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+    key: &str,
+    value: Value<'js>,
+) -> BridgeResult<()> {
+    object
+        .prop(
+            key,
+            Property::from(value).writable().enumerable().configurable(),
+        )
+        .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?;
     Ok(())
 }
 
 fn tagged<'js>(ctx: &Ctx<'js>, variant: &str, payload: Value<'js>) -> BridgeResult<Value<'js>> {
-    let object = Object::new(ctx.clone())?;
-    define_own_prop(&object, variant, payload)?;
+    let object =
+        Object::new(ctx.clone()).map_err(|error| BridgeError::from_rquickjs(ctx, &error))?;
+    define_own_prop(ctx, &object, variant, payload)?;
     Ok(object.into_value())
 }
 
@@ -217,6 +221,7 @@ fn new_bigint_i64<'js>(ctx: &Ctx<'js>, value: i64) -> BridgeResult<Value<'js>> {
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(raw) } {
         return Err(BridgeError::from_rquickjs(
+            ctx,
             &thinpack_engine::rquickjs::Error::Exception,
         ));
     }
@@ -230,6 +235,7 @@ fn new_bigint_u64<'js>(ctx: &Ctx<'js>, value: u64) -> BridgeResult<Value<'js>> {
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(raw) } {
         return Err(BridgeError::from_rquickjs(
+            ctx,
             &thinpack_engine::rquickjs::Error::Exception,
         ));
     }
@@ -249,7 +255,8 @@ fn number_from_i128<'js>(ctx: &Ctx<'js>, value: i128) -> BridgeResult<Value<'js>
     if let Ok(narrow) = i64::try_from(value) {
         return new_bigint_i64(ctx, narrow);
     }
-    Ok(big_int_from_string(ctx, &value.to_string())?)
+    big_int_from_string(ctx, &value.to_string())
+        .map_err(|error| BridgeError::from_rquickjs(ctx, &error))
 }
 
 fn number_from_u128<'js>(ctx: &Ctx<'js>, value: u128) -> BridgeResult<Value<'js>> {
@@ -259,7 +266,8 @@ fn number_from_u128<'js>(ctx: &Ctx<'js>, value: u128) -> BridgeResult<Value<'js>
     if let Ok(narrow) = u64::try_from(value) {
         return new_bigint_u64(ctx, narrow);
     }
-    Ok(big_int_from_string(ctx, &value.to_string())?)
+    big_int_from_string(ctx, &value.to_string())
+        .map_err(|error| BridgeError::from_rquickjs(ctx, &error))
 }
 
 #[derive(Clone, Copy)]
@@ -279,14 +287,17 @@ impl<'a, 'js> SequenceSerializer<'a, 'js> {
         Ok(Self {
             ctx,
             variant,
-            array: Array::new(ctx.clone())?,
+            array: Array::new(ctx.clone())
+                .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?,
             index: 0,
         })
     }
 
     fn push<T: ?Sized + Serialize>(&mut self, value: &T) -> BridgeResult<()> {
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        self.array.set(self.index, item)?;
+        self.array
+            .set(self.index, item)
+            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?;
         self.index += 1;
         Ok(())
     }
@@ -334,14 +345,15 @@ impl<'a, 'js> StructSerializer<'a, 'js> {
     fn new(ctx: &'a Ctx<'js>, variant: Option<&'static str>) -> BridgeResult<Self> {
         Ok(Self {
             ctx,
-            object: Object::new(ctx.clone())?,
+            object: Object::new(ctx.clone())
+                .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?,
             variant,
         })
     }
 
     fn push<T: ?Sized + Serialize>(&self, key: &'static str, value: &T) -> BridgeResult<()> {
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        define_own_prop(&self.object, key, item)
+        define_own_prop(self.ctx, &self.object, key, item)
     }
 
     fn finish(self) -> BridgeResult<Value<'js>> {
@@ -389,7 +401,8 @@ impl<'a, 'js> MapSerializer<'a, 'js> {
     fn new(ctx: &'a Ctx<'js>) -> BridgeResult<Self> {
         Ok(Self {
             ctx,
-            object: Object::new(ctx.clone())?,
+            object: Object::new(ctx.clone())
+                .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?,
             pending_key: None,
         })
     }
@@ -410,7 +423,7 @@ impl<'js> SerializeMap for MapSerializer<'_, 'js> {
             .take()
             .ok_or_else(|| BridgeError::generic("map value serialized before key"))?;
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        define_own_prop(&self.object, &key, item)
+        define_own_prop(self.ctx, &self.object, &key, item)
     }
 
     fn serialize_entry<K: ?Sized + Serialize, V: ?Sized + Serialize>(
@@ -423,7 +436,7 @@ impl<'js> SerializeMap for MapSerializer<'_, 'js> {
         }
         let key = map_key_to_string(self.ctx, key)?;
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        define_own_prop(&self.object, &key, item)
+        define_own_prop(self.ctx, &self.object, &key, item)
     }
 
     fn end(self) -> BridgeResult<Value<'js>> {
@@ -515,15 +528,21 @@ impl<'a, 'js> Serializer for JsSerializer<'a, 'js> {
     fn serialize_char(self, value: char) -> BridgeResult<Value<'js>> {
         let mut buf = [0_u8; 4];
         let text = value.encode_utf8(&mut buf);
-        Ok(JsString::from_str(self.ctx.clone(), text)?.into_value())
+        JsString::from_str(self.ctx.clone(), text)
+            .map(JsString::into_value)
+            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))
     }
 
     fn serialize_str(self, value: &str) -> BridgeResult<Value<'js>> {
-        Ok(JsString::from_str(self.ctx.clone(), value)?.into_value())
+        JsString::from_str(self.ctx.clone(), value)
+            .map(JsString::into_value)
+            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))
     }
 
     fn serialize_bytes(self, value: &[u8]) -> BridgeResult<Value<'js>> {
-        Ok(TypedArray::<u8>::new_copy(self.ctx.clone(), value)?.into_value())
+        TypedArray::<u8>::new_copy(self.ctx.clone(), value)
+            .map(TypedArray::into_value)
+            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))
     }
 
     fn serialize_none(self) -> BridgeResult<Value<'js>> {
@@ -548,7 +567,9 @@ impl<'a, 'js> Serializer for JsSerializer<'a, 'js> {
         _variant_index: u32,
         variant: &'static str,
     ) -> BridgeResult<Value<'js>> {
-        Ok(JsString::from_str(self.ctx.clone(), variant)?.into_value())
+        JsString::from_str(self.ctx.clone(), variant)
+            .map(JsString::into_value)
+            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))
     }
 
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
@@ -663,7 +684,9 @@ fn bytes_from_array(ctx: &Ctx<'_>, array: &Array<'_>) -> BridgeResult<Vec<u8>> {
     let len = array.len();
     let mut bytes = Vec::with_capacity(len);
     for index in 0..len {
-        let item: Value<'_> = array.get(index)?;
+        let item: Value<'_> = array
+            .get(index)
+            .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?;
         let integer = integer_as_i128(ctx, item.as_raw())?;
         let byte = u8::try_from(integer).map_err(|_| {
             BridgeError::type_error(format!("byte integer {integer} out of range for u8"))
@@ -687,12 +710,6 @@ fn single_char(text: &str) -> BridgeResult<char> {
             "expected a single character, got string `{text}`"
         ))),
     }
-}
-
-fn is_plain_object(object: &Object<'_>) -> bool {
-    object
-        .get_prototype()
-        .is_none_or(|prototype| prototype.get_prototype().is_none())
 }
 
 fn as_array<'js>(ctx: &Ctx<'js>, raw: qjs::JSValue) -> Option<Array<'js>> {
@@ -739,7 +756,10 @@ impl<'de> SeqAccess<'de> for JsSeqAccess<'_, '_> {
         if self.index >= self.len {
             return Ok(None);
         }
-        let item: Value<'_> = self.array.get(self.index)?;
+        let item: Value<'_> = self
+            .array
+            .get(self.index)
+            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?;
         self.index += 1;
         seed.deserialize(JsDeserializer {
             ctx: self.ctx,
@@ -780,7 +800,11 @@ impl<'de> MapAccess<'de> for JsMapAccess<'_, '_> {
     ) -> BridgeResult<Option<K::Value>> {
         let next = match self.first.take() {
             Some(entry) => Some(entry),
-            None => self.iter.next().transpose()?,
+            None => self
+                .iter
+                .next()
+                .transpose()
+                .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?,
         };
         let Some((key, value)) = next else {
             return Ok(None);
@@ -869,7 +893,7 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
                     return visitor.visit_bytes(unsafe { raw.as_ref() });
                 }
                 if let Some(object) = as_object(self.ctx, self.raw)
-                    && is_plain_object(&object)
+                    && is_plain_object(self.ctx, self.raw)?
                 {
                     return visitor.visit_map(JsMapAccess::new(self.ctx, &object));
                 }
@@ -1048,8 +1072,15 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
         }
         if let Some(object) = as_object(self.ctx, self.raw) {
             let mut iter = object.own_props::<String, Value<'_>>(Filter::default());
-            if let Some(first) = iter.next().transpose()?
-                && iter.next().transpose()?.is_none()
+            if let Some(first) = iter
+                .next()
+                .transpose()
+                .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?
+                && iter
+                    .next()
+                    .transpose()
+                    .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?
+                    .is_none()
             {
                 return visitor.visit_enum(MapAccessDeserializer::new(JsMapAccess {
                     ctx: self.ctx,

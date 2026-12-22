@@ -1,13 +1,13 @@
 //! Direct `rquickjs` value conversions for `#[op2]`.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::c_char;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use thinpack_engine::rquickjs::{Ctx, TypedArray, Value, qjs};
 use thinpack_engine::{
-    JsError, OpValue, array_buffer_raw, big_int_to_string, js_value_to_op_value, op_value_to_js,
-    throw_js_error, typed_array_raw_inner, value_into_raw, wtf8_to_string,
+    JsError, OpValue, array_buffer_raw, big_int_to_string, data_view_raw, js_value_to_op_value,
+    op_value_to_js, throw_js_error, typed_array_raw_inner, value_into_raw, wtf8_to_string,
 };
 
 use crate::JsBuffer;
@@ -72,14 +72,15 @@ pub(crate) fn read_safe_i64(raw: qjs::JSValue) -> Result<i64, JsError> {
 }
 
 /// Owned `QuickJS` UTF-8 C string freed automatically on drop.
-struct RawCStr {
+struct RawCStr<'ctx> {
     ctx: *mut qjs::JSContext,
     ptr: *const c_char,
     len: usize,
+    _ctx: PhantomData<&'ctx ()>,
 }
 
-impl RawCStr {
-    fn from_qjs(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<Self, JsError> {
+impl<'ctx> RawCStr<'ctx> {
+    fn from_qjs(ctx: &'ctx Ctx<'_>, raw: qjs::JSValue) -> Result<Self, JsError> {
         // SAFETY: `JS_IsString` only inspects the value tag.
         if !unsafe { qjs::JS_IsString(raw) } {
             return Err(type_error("string"));
@@ -98,6 +99,7 @@ impl RawCStr {
             ctx: ctx_ptr,
             ptr,
             len,
+            _ctx: PhantomData,
         })
     }
 
@@ -107,7 +109,7 @@ impl RawCStr {
     }
 }
 
-impl Drop for RawCStr {
+impl Drop for RawCStr<'_> {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` was returned by `JS_ToCStringLen` for `self.ctx`.
         unsafe { qjs::JS_FreeCString(self.ctx, self.ptr) };
@@ -117,27 +119,27 @@ impl Drop for RawCStr {
 /// Borrows a QuickJS string as `&str` without heap allocation on valid UTF-8,
 /// falling back to WTF-8 conversion only for invalid UTF-8 sequences.
 #[doc(hidden)]
-pub struct JsStrGuard {
-    storage: JsStrStorage,
+pub struct JsStrGuard<'ctx> {
+    storage: JsStrStorage<'ctx>,
 }
 
-enum JsStrStorage {
-    Borrowed(RawCStr),
+enum JsStrStorage<'ctx> {
+    Borrowed(RawCStr<'ctx>),
     Owned(String),
 }
 
-impl std::fmt::Debug for JsStrGuard {
+impl std::fmt::Debug for JsStrGuard<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("JsStrGuard").field(&self.as_str()).finish()
     }
 }
 
-impl JsStrGuard {
+impl<'ctx> JsStrGuard<'ctx> {
     /// Reads a required JS string argument.
     ///
     /// # Errors
     /// Returns `TypeError` when `raw` is not a string.
-    pub fn from_qjs(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<Self, JsError> {
+    pub fn from_qjs(ctx: &'ctx Ctx<'_>, raw: qjs::JSValue) -> Result<Self, JsError> {
         let cstr = RawCStr::from_qjs(ctx, raw)?;
         let storage = if std::str::from_utf8(cstr.as_bytes()).is_ok() {
             JsStrStorage::Borrowed(cstr)
@@ -152,7 +154,7 @@ impl JsStrGuard {
     ///
     /// # Errors
     /// Returns `TypeError` when `raw` is neither nullish nor a string.
-    pub fn from_qjs_opt(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<Option<Self>, JsError> {
+    pub fn from_qjs_opt(ctx: &'ctx Ctx<'_>, raw: qjs::JSValue) -> Result<Option<Self>, JsError> {
         if is_nullish(raw) {
             return Ok(None);
         }
@@ -206,89 +208,6 @@ fn is_uint8_array(raw: qjs::JSValue) -> bool {
     array_type == typed_array_enum_i32(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8)
 }
 
-fn read_live_usize_prop(ctx: &Ctx<'_>, value: qjs::JSValue, name: &CStr) -> Option<usize> {
-    let ctx_ptr = ctx.as_raw().as_ptr();
-    // SAFETY: `value` is a live object in `ctx` and `name` is NUL-terminated.
-    let prop = unsafe { qjs::JS_GetPropertyStr(ctx_ptr, value, name.as_ptr()) };
-    let tag = value_tag(prop);
-    if tag == qjs::JS_TAG_EXCEPTION {
-        let _ = ctx.catch();
-        return None;
-    }
-    let result = if tag == qjs::JS_TAG_INT {
-        // SAFETY: tag verified as `JS_TAG_INT`.
-        usize::try_from(unsafe { qjs::JS_VALUE_GET_INT(prop) }).ok()
-    } else if tag == qjs::JS_TAG_FLOAT64 {
-        // SAFETY: tag verified as `JS_TAG_FLOAT64`.
-        let float_len = unsafe { qjs::JS_VALUE_GET_FLOAT64(prop) };
-        if float_len.is_finite() && float_len >= 0.0 && float_len.fract() == 0.0 {
-            let mut int_len = 0_i64;
-            // SAFETY: `prop` is a live non-negative integral float64 in `ctx`.
-            let rc = unsafe { qjs::JS_ToInt64(ctx_ptr, &raw mut int_len, prop) };
-            if rc < 0 {
-                let _ = ctx.catch();
-                None
-            } else {
-                usize::try_from(int_len).ok()
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    // SAFETY: `prop` is an owned JSValue returned by `JS_GetPropertyStr`.
-    unsafe { qjs::JS_FreeValue(ctx_ptr, prop) };
-    result
-}
-
-fn data_view_raw(
-    ctx: &Ctx<'_>,
-    value: qjs::JSValue,
-    require_mutable: bool,
-) -> Result<NonNull<[u8]>, JsError> {
-    let ctx_ptr = ctx.as_raw().as_ptr();
-    // Read live view bounds BEFORE fetching the backing store pointer so
-    // property getters cannot invalidate the pointer.
-    let byte_len = read_live_usize_prop(ctx, value, c"byteLength")
-        .ok_or_else(|| type_error("live ArrayBuffer view"))?;
-    let byte_offset = read_live_usize_prop(ctx, value, c"byteOffset")
-        .ok_or_else(|| type_error("live ArrayBuffer view"))?;
-    // SAFETY: `value` is a live DataView object in `ctx`.
-    let buffer = unsafe { qjs::JS_GetPropertyStr(ctx_ptr, value, c"buffer".as_ptr()) };
-    if value_tag(buffer) == qjs::JS_TAG_EXCEPTION {
-        let _ = ctx.catch();
-        return Err(type_error("detached ArrayBuffer view"));
-    }
-    let result = (|| {
-        // SAFETY: `buffer` is an owned JSValue returned by `JS_GetPropertyStr`.
-        if require_mutable && unsafe { qjs::JS_IsImmutableArrayBuffer(buffer) } > 0 {
-            return Err(type_error("mutable ArrayBuffer view"));
-        }
-        let backing =
-            array_buffer_raw(ctx, buffer).ok_or_else(|| type_error("detached ArrayBuffer view"))?;
-        let end = byte_offset
-            .checked_add(byte_len)
-            .ok_or_else(|| type_error("ArrayBuffer view out of bounds"))?;
-        if end > backing.len() {
-            return Err(type_error("detached or out-of-bounds ArrayBuffer view"));
-        }
-        if byte_len == 0 {
-            Ok(NonNull::slice_from_raw_parts(NonNull::dangling(), 0))
-        } else {
-            // SAFETY: `backing` is non-null and `byte_offset..byte_offset + byte_len`
-            // lies within `0..backing.len()`.
-            let ptr = unsafe { backing.as_ptr().cast::<u8>().add(byte_offset) };
-            NonNull::new(ptr)
-                .map(|ptr| NonNull::slice_from_raw_parts(ptr, byte_len))
-                .ok_or_else(|| type_error("detached ArrayBuffer view"))
-        }
-    })();
-    // SAFETY: `buffer` is an owned JSValue returned by `JS_GetPropertyStr`.
-    unsafe { qjs::JS_FreeValue(ctx_ptr, buffer) };
-    result
-}
-
 pub(crate) fn any_buffer_raw(
     ctx: &Ctx<'_>,
     raw: qjs::JSValue,
@@ -304,12 +223,15 @@ pub(crate) fn any_buffer_raw(
     if unsafe { qjs::JS_GetTypedArrayType(raw) } >= 0 {
         return Some(
             typed_array_raw_inner(ctx, raw, false)
-                .ok_or_else(|| type_error("live ArrayBuffer view")),
+                .ok_or_else(|| type_error("live non-shared ArrayBuffer view")),
         );
     }
     // SAFETY: `JS_IsDataView` only inspects the class of an object value.
     if unsafe { qjs::JS_IsDataView(raw) } {
-        return Some(data_view_raw(ctx, raw, false));
+        return Some(
+            data_view_raw(ctx, raw, false)
+                .ok_or_else(|| type_error("live non-shared ArrayBuffer view")),
+        );
     }
     None
 }
@@ -318,7 +240,7 @@ fn uint8_array_raw(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<NonNull<[u8]>, Js
     if !is_uint8_array(raw) {
         return Err(type_error("Uint8Array"));
     }
-    typed_array_raw_inner(ctx, raw, false).ok_or_else(|| type_error("live Uint8Array"))
+    typed_array_raw_inner(ctx, raw, false).ok_or_else(|| type_error("live non-shared Uint8Array"))
 }
 
 fn mut_view_raw(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<NonNull<[u8]>, JsError> {
@@ -328,11 +250,12 @@ fn mut_view_raw(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<NonNull<[u8]>, JsErr
     // SAFETY: `JS_GetTypedArrayType` only inspects the class of an object value.
     if unsafe { qjs::JS_GetTypedArrayType(raw) } >= 0 {
         return typed_array_raw_inner(ctx, raw, true)
-            .ok_or_else(|| type_error("live mutable ArrayBuffer view"));
+            .ok_or_else(|| type_error("live mutable non-shared ArrayBuffer view"));
     }
     // SAFETY: `JS_IsDataView` only inspects the class of an object value.
     if unsafe { qjs::JS_IsDataView(raw) } {
-        return data_view_raw(ctx, raw, true);
+        return data_view_raw(ctx, raw, true)
+            .ok_or_else(|| type_error("live mutable non-shared ArrayBuffer view"));
     }
     Err(type_error("Uint8Array"))
 }

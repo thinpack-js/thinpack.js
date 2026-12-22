@@ -175,7 +175,9 @@ pub(crate) fn map_engine_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> RQuickJ
     }
 }
 
-pub(crate) fn exception_details(value: &Value<'_>) -> JsError {
+/// Extracts structured [`JsError`] details from a caught JavaScript exception value.
+#[must_use]
+pub fn exception_details(value: &Value<'_>) -> JsError {
     let Some(exception) = value.as_exception() else {
         return JsError::new("Error", thrown_value_message(value));
     };

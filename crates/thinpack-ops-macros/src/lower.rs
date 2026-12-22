@@ -67,8 +67,14 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
     } else {
         quote!(_args)
     };
-    let (conversions, call_args) = sync_arguments(parsed, &args_ident, track_overlap);
+    let (non_slice_conversions, slice_conversions, call_args) =
+        sync_arguments(parsed, &args_ident, track_overlap);
     let required = required_check(parsed, &args_ident);
+    let state_borrow = match state {
+        Some(StateKind::Ref) => quote!(let __state_guard = __state.borrow();),
+        Some(StateKind::Mut) => quote!(let mut __state_guard = __state.borrow_mut();),
+        Some(StateKind::Shared) | None => TokenStream::new(),
+    };
     let output = sync_output_tokens(parsed, &call_args);
     let tracker_init = if track_overlap {
         quote! {
@@ -77,28 +83,22 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
     } else {
         TokenStream::new()
     };
-    let params = match state {
-        Some(StateKind::Shared) => quote!(
+    let params = if state.is_some() {
+        quote!(
             __ctx: &::thinpack_ops::rquickjs::Ctx<'_>,
             __state: ::thinpack_ops::SharedOpState,
             #args_ident: &[::thinpack_ops::rquickjs::qjs::JSValue]
-        ),
-        Some(StateKind::Ref | StateKind::Mut) => quote!(
-            __ctx: &::thinpack_ops::rquickjs::Ctx<'_>,
-            __state: &mut ::thinpack_ops::OpState,
-            #args_ident: &[::thinpack_ops::rquickjs::qjs::JSValue]
-        ),
-        None => quote!(
+        )
+    } else {
+        quote!(
             __ctx: &::thinpack_ops::rquickjs::Ctx<'_>,
             #args_ident: &[::thinpack_ops::rquickjs::qjs::JSValue]
-        ),
+        )
     };
-    let constructor = match state {
-        Some(StateKind::Shared) => quote!(::thinpack_ops::OpDecl::direct_sync_with_shared_state),
-        Some(StateKind::Ref | StateKind::Mut) => {
-            quote!(::thinpack_ops::OpDecl::direct_sync_with_state)
-        }
-        None => quote!(::thinpack_ops::OpDecl::direct_sync),
+    let constructor = if state.is_some() {
+        quote!(::thinpack_ops::OpDecl::direct_sync_with_shared_state)
+    } else {
+        quote!(::thinpack_ops::OpDecl::direct_sync)
     };
     let constructor = with_mutable_mask(parsed, quote!(#constructor(#name, #handler)));
     quote! {
@@ -106,8 +106,10 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
             #params
         ) -> ::std::result::Result<::thinpack_ops::rquickjs::qjs::JSValue, ::thinpack_ops::JsError> {
             #required
+            #(#non_slice_conversions)*
             #tracker_init
-            #(#conversions)*
+            #(#slice_conversions)*
+            #state_borrow
             #output
         }
         #constructor
@@ -196,26 +198,31 @@ fn sync_arguments(
     parsed: &ParsedOp,
     args: &TokenStream,
     track_overlap: bool,
-) -> (Vec<TokenStream>, Vec<TokenStream>) {
-    let (mut conversions, mut call_args) = (Vec::new(), Vec::new());
+) -> (Vec<TokenStream>, Vec<TokenStream>, Vec<TokenStream>) {
+    let (mut non_slice, mut slice, mut call_args) = (Vec::new(), Vec::new(), Vec::new());
     let mut index = 0_usize;
     for input in &parsed.inputs {
         match input {
             OpInput::State { kind } => call_args.push(match kind {
-                StateKind::Ref => quote!(&*__state),
-                StateKind::Mut | StateKind::Shared => quote!(__state),
+                StateKind::Ref => quote!(&*__state_guard),
+                StateKind::Mut => quote!(&mut *__state_guard),
+                StateKind::Shared => quote!(__state),
             }),
             OpInput::Value(value) => {
                 let local = format_ident!("__arg{index}");
                 let (conversion, call_expr) =
                     convert_sync_argument(value, &local, index, args, track_overlap);
-                conversions.push(conversion);
+                if matches!(value.kind, ValueKind::Slice | ValueKind::MutSlice) {
+                    slice.push(conversion);
+                } else {
+                    non_slice.push(conversion);
+                }
                 call_args.push(call_expr);
                 index += 1;
             }
         }
     }
-    (conversions, call_args)
+    (non_slice, slice, call_args)
 }
 
 fn async_arguments(parsed: &ParsedOp) -> (Vec<TokenStream>, Vec<TokenStream>, Vec<TokenStream>) {
@@ -492,6 +499,22 @@ mod tests {
         assert!(multi.contains("__ranges . push (__arg0 . raw () , true) ?"));
         assert!(multi.contains("__ranges . push (__arg1 . raw () , false) ?"));
         assert!(multi.contains("op_copy (__arg0 . as_mut_slice () , __arg1 . as_slice ())"));
+
+        let ordered = expand(
+            "",
+            "fn op_order(state: &mut OpState, #[buffer] dst: &mut [u8], #[serde] meta: Meta) -> usize { dst.len() }",
+        );
+        let serde_pos = ordered.find("from_serde_qjs").expect("serde arg");
+        let slice_pos = ordered.find("qjs_mut_view_slice").expect("slice arg");
+        let borrow_pos = ordered.find("borrow_mut").expect("state borrow");
+        assert!(
+            serde_pos < slice_pos,
+            "JS-executing args must convert before acquiring slice pointers"
+        );
+        assert!(
+            slice_pos < borrow_pos,
+            "OpState must be borrowed after all argument conversions"
+        );
     }
 
     #[test]

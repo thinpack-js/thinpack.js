@@ -31,8 +31,6 @@ pub(crate) type AsyncHandler = fn(Vec<OpValue>) -> OpFuture;
 pub(crate) type AsyncStateHandler = fn(&mut OpState, Vec<OpValue>) -> OpFuture;
 pub(crate) type AsyncSharedStateHandler = fn(SharedOpState, Vec<OpValue>) -> OpFuture;
 pub(crate) type DirectSyncHandler = fn(&Ctx<'_>, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
-pub(crate) type DirectSyncStateHandler =
-    fn(&Ctx<'_>, &mut OpState, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
 pub(crate) type DirectSyncSharedStateHandler =
     fn(&Ctx<'_>, SharedOpState, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
 pub(crate) type DirectAsyncHandler =
@@ -60,7 +58,6 @@ pub(crate) enum OpHandler {
     AsyncWithState(AsyncStateHandler, bool),
     AsyncWithSharedState(AsyncSharedStateHandler, bool),
     DirectSync(DirectSyncHandler),
-    DirectSyncWithState(DirectSyncStateHandler),
     DirectSyncWithSharedState(DirectSyncSharedStateHandler),
     DirectAsync(DirectAsyncHandler, bool),
     DirectAsyncWithSharedState(DirectAsyncSharedStateHandler, bool),
@@ -152,15 +149,6 @@ impl OpDecl {
         Self::new(name, OpHandler::DirectSync(handler))
     }
 
-    /// Declares a direct synchronous op receiving the runtime's [`OpState`].
-    #[must_use]
-    pub const fn direct_sync_with_state(
-        name: &'static str,
-        handler: DirectSyncStateHandler,
-    ) -> Self {
-        Self::new(name, OpHandler::DirectSyncWithState(handler))
-    }
-
     /// Declares a direct synchronous op receiving a shared [`OpState`] handle.
     #[must_use]
     pub const fn direct_sync_with_shared_state(
@@ -218,7 +206,6 @@ impl OpDecl {
             | OpHandler::SyncWithState(_)
             | OpHandler::SyncWithSharedState(_)
             | OpHandler::DirectSync(_)
-            | OpHandler::DirectSyncWithState(_)
             | OpHandler::DirectSyncWithSharedState(_) => OpMode::Sync,
             OpHandler::Async(_, false)
             | OpHandler::AsyncWithState(_, false)

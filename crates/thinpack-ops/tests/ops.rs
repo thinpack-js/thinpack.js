@@ -1328,3 +1328,137 @@ fn overlapping_views_immutable_buffers_u64_bigints_and_invalid_utf8() {
         OpValue::Text("ok".to_owned())
     );
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(crate = "thinpack_ops::serde")]
+struct ReentrantMeta {
+    value: u32,
+}
+
+#[op2]
+fn op_mut_then_serde(#[buffer] target: &mut [u8], #[serde] meta: ReentrantMeta) -> usize {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "test fixture stores low byte"
+    )]
+    target.fill(meta.value as u8);
+    target.len()
+}
+
+#[op2]
+fn op_stateful_with_serde(
+    state: &mut OpState,
+    #[serde] meta: ReentrantMeta,
+) -> Result<u32, JsError> {
+    let id = state
+        .get::<ResourceIds>()
+        .map(|ids| ids.counter)
+        .ok_or_else(|| JsError::generic("missing ids"))?;
+    let counter = state
+        .get_resource_mut::<Counter>(id)
+        .ok_or_else(|| JsError::generic("missing counter"))?;
+    counter.value = counter.value.saturating_add(meta.value);
+    Ok(counter.value)
+}
+
+#[test]
+fn review_regressions_sab_shadowed_getters_and_reentrancy() {
+    let mut core = RuntimeCore::new().expect("runtime creation");
+    let counter_id = core.op_state_mut().insert_resource(Counter { value: 10 });
+    core.op_state_mut().put(ResourceIds {
+        counter: counter_id,
+    });
+    core.register_extension(
+        Extension::new("review-regressions")
+            .op(op_checksum())
+            .op(op_mut_fill())
+            .op(op_mut_then_serde())
+            .op(op_counter_add())
+            .op(op_stateful_with_serde()),
+    )
+    .expect("registration");
+
+    let script = r#"
+        const ops = __thinpack.ops;
+        const eq = (actual, expected, name) => {
+          if (actual !== expected) throw new Error(`${name}: ${actual} !== ${expected}`);
+        };
+        const err = (fn, name) => {
+          try { fn(); } catch (error) {
+            eq(error.name, name, "error name");
+            return;
+          }
+          throw new Error(`expected ${name}`);
+        };
+
+        // 1. SharedArrayBuffer-backed Uint8Array / DataView rejected for &[u8] and &mut [u8].
+        const sab = new SharedArrayBuffer(8);
+        const sabU8 = new Uint8Array(sab);
+        const sabDv = new DataView(sab);
+        err(() => ops.op_checksum(sabU8), "TypeError");
+        err(() => ops.op_mut_fill(sabU8, 1), "TypeError");
+        err(() => ops.op_mut_fill(sabDv, 1), "TypeError");
+
+        // 2. Shadowed byteLength / byteOffset / buffer getters are ignored.
+        const ta = new Uint8Array([1, 2, 3]);
+        Object.defineProperty(ta, "byteLength", {
+          get() { throw new Error("shadowed typed array getter must not run"); },
+        });
+        eq(ops.op_checksum(ta), 6, "shadowed ta checksum");
+        eq(ops.op_mut_fill(ta, 4), 3, "shadowed ta mut fill");
+        eq(Array.from(ta).join(","), "4,4,4", "shadowed ta bytes");
+
+        const dvBacking = new Uint8Array([9, 1, 2, 8]);
+        const otherBacking = new Uint8Array([7, 7, 7, 7]);
+        const dv = new DataView(dvBacking.buffer, 1, 2);
+        Object.defineProperty(dv, "byteLength", {
+          get() { throw new Error("shadowed dv byteLength must not run"); },
+        });
+        Object.defineProperty(dv, "byteOffset", {
+          get() { throw new Error("shadowed dv byteOffset must not run"); },
+        });
+        Object.defineProperty(dv, "buffer", {
+          get() { return otherBacking.buffer; },
+        });
+        eq(ops.op_mut_fill(dv, 5), 2, "shadowed dv mut fill");
+        eq(Array.from(dvBacking).join(","), "9,5,5,8", "real dv backing mutated");
+        eq(Array.from(otherBacking).join(","), "7,7,7,7", "spoofed buffer untouched");
+
+        // 3. Re-entrant OpState access inside a #[serde] getter does not panic.
+        const reentrantState = {
+          get value() {
+            ops.op_counter_add(5);
+            return 7;
+          },
+        };
+        eq(ops.op_stateful_with_serde(reentrantState), 22, "reentrant state op");
+
+        // 4. Re-entrant ArrayBuffer.transfer / resize inside a #[serde] getter cannot UAF.
+        const transferable = new ArrayBuffer(4);
+        const transferView = new Uint8Array(transferable);
+        const detachMeta = {
+          get value() {
+            transferable.transfer();
+            return 9;
+          },
+        };
+        err(() => ops.op_mut_then_serde(transferView, detachMeta), "TypeError");
+
+        const resizable = new ArrayBuffer(8, { maxByteLength: 16 });
+        const resizeView = new Uint8Array(resizable);
+        const shrinkMeta = {
+          get value() {
+            resizable.resize(2);
+            return 3;
+          },
+        };
+        eq(ops.op_mut_then_serde(resizeView, shrinkMeta), 2, "resized live length");
+        eq(Array.from(new Uint8Array(resizable)).join(","), "3,3", "resized bytes");
+
+        "ok";
+    "#;
+    assert_eq!(
+        core.evaluate(script).expect("review regression script"),
+        OpValue::Text("ok".to_owned())
+    );
+}

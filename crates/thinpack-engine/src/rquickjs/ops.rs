@@ -27,8 +27,6 @@ pub(crate) struct OpHelpers<'js> {
     pub(crate) make_error: Function<'js>,
     pub(crate) big_int_to_string: Function<'js>,
     pub(crate) big_int_from_string: Function<'js>,
-    pub(crate) array_buffer_view_bytes: Function<'js>,
-    pub(crate) write_array_buffer_view_bytes: Function<'js>,
 }
 
 impl<'js> OpHelpers<'js> {
@@ -39,8 +37,6 @@ impl<'js> OpHelpers<'js> {
             make_error: helpers.get("makeError")?,
             big_int_to_string: helpers.get("bigIntToString")?,
             big_int_from_string: helpers.get("bigIntFromString")?,
-            array_buffer_view_bytes: helpers.get("arrayBufferViewBytes")?,
-            write_array_buffer_view_bytes: helpers.get("writeArrayBufferViewBytes")?,
         })
     }
 }
@@ -127,12 +123,19 @@ fn direct_async_to_js<'js>(
     Ok(value)
 }
 
+fn throw_direct_error(ctx: &Ctx<'_>, error: &JsError) -> qjs::JSValue {
+    if !matches!(throw_js_error(ctx, error), rquickjs::Error::Exception) {
+        let _ = Exception::throw_internal(ctx, &error.to_string());
+    }
+    qjs::JS_EXCEPTION
+}
+
 unsafe extern "C" fn direct_op_trampoline(
     ctx_ptr: *mut qjs::JSContext,
     _this_val: qjs::JSValue,
     arg_count: std::ffi::c_int,
     arg_values: *mut qjs::JSValue,
-    magic: std::ffi::c_int,
+    _magic: std::ffi::c_int,
     func_data: *mut qjs::JSValue,
 ) -> qjs::JSValue {
     let Some(ctx_nn) = NonNull::new(ctx_ptr) else {
@@ -142,10 +145,11 @@ unsafe extern "C" fn direct_op_trampoline(
     // duplicates the context refcount and drops it when `ctx` leaves scope.
     let ctx = unsafe { Ctx::from_raw(ctx_nn) };
     // SAFETY: `func_data[0]` is the `OpTrampolineData` object created by
-    // `make_direct_op_function`, and `magic` carries its registered `JSClassID`.
-    let data_ptr =
-        unsafe { qjs::JS_GetOpaque(*func_data, magic.cast_unsigned()) }.cast::<OpTrampoline>();
+    // `make_direct_op_function`; using `JS_GetClassID` avoids `magic` width truncation.
+    let data_ptr = unsafe { qjs::JS_GetOpaque(*func_data, qjs::JS_GetClassID(*func_data)) }
+        .cast::<OpTrampoline>();
     if data_ptr.is_null() {
+        let _ = Exception::throw_internal(&ctx, "missing op trampoline state");
         return qjs::JS_EXCEPTION;
     }
     // SAFETY: `data_ptr` stays alive while QuickJS roots the callee function and its
@@ -161,28 +165,12 @@ unsafe extern "C" fn direct_op_trampoline(
     match trampoline.handler {
         OpHandler::DirectSync(call) => match call(&ctx, args) {
             Ok(raw) => raw,
-            Err(error) => {
-                let _ = throw_js_error(&ctx, &error);
-                qjs::JS_EXCEPTION
-            }
+            Err(error) => throw_direct_error(&ctx, &error),
         },
-        OpHandler::DirectSyncWithState(call) => {
-            let result = call(&ctx, &mut trampoline.op_state.borrow_mut(), args);
-            match result {
-                Ok(raw) => raw,
-                Err(error) => {
-                    let _ = throw_js_error(&ctx, &error);
-                    qjs::JS_EXCEPTION
-                }
-            }
-        }
         OpHandler::DirectSyncWithSharedState(call) => {
             match call(&ctx, Rc::clone(&trampoline.op_state), args) {
                 Ok(raw) => raw,
-                Err(error) => {
-                    let _ = throw_js_error(&ctx, &error);
-                    qjs::JS_EXCEPTION
-                }
+                Err(error) => throw_direct_error(&ctx, &error),
             }
         }
         OpHandler::DirectAsync(call, lazy) => {
@@ -251,14 +239,13 @@ fn make_direct_op_function<'js>(
         unsafe { qjs::JS_FreeValue(ctx_ptr, data_val) };
         return Err(rquickjs::Error::Unknown);
     }
-    let magic = i32::try_from(class_id).expect("QuickJS class id fits in c_int");
     // SAFETY: `ctx_ptr` is live; `JS_NewCFunctionData` duplicates `data_val` on success.
     let func_val = unsafe {
         qjs::JS_NewCFunctionData(
             ctx_ptr,
             Some(direct_op_trampoline),
             0,
-            magic,
+            0,
             1,
             &raw mut data_val,
         )
@@ -291,11 +278,6 @@ pub(crate) fn invoke_direct_host_in_ctx(
     let _active = super::host::ActiveContextGuard::enter(ctx);
     let outcome = match handler {
         OpHandler::DirectSync(call) => direct_sync_host_result(ctx, call(ctx, &raw_args)),
-        OpHandler::DirectSyncWithState(call) => {
-            let op_state = Rc::clone(&state.borrow().op_state);
-            let result = call(ctx, &mut op_state.borrow_mut(), &raw_args);
-            direct_sync_host_result(ctx, result)
-        }
         OpHandler::DirectSyncWithSharedState(call) => {
             let op_state = Rc::clone(&state.borrow().op_state);
             direct_sync_host_result(ctx, call(ctx, op_state, &raw_args))
@@ -361,7 +343,6 @@ pub(crate) fn prepare_op_functions<'js>(
     for op in bindings {
         let function = match op.handler() {
             OpHandler::DirectSync(_)
-            | OpHandler::DirectSyncWithState(_)
             | OpHandler::DirectSyncWithSharedState(_)
             | OpHandler::DirectAsync(_, _)
             | OpHandler::DirectAsyncWithSharedState(_, _) => {

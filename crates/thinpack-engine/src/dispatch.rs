@@ -88,9 +88,7 @@ impl OpDispatcher {
                 | OpHandler::DirectAsyncWithSharedState(_, _) => {
                     return Err(DispatchError::NotSync(op_id));
                 }
-                OpHandler::DirectSync(_)
-                | OpHandler::DirectSyncWithState(_)
-                | OpHandler::DirectSyncWithSharedState(_) => {
+                OpHandler::DirectSync(_) | OpHandler::DirectSyncWithSharedState(_) => {
                     return Err(DispatchError::DirectOp(op_id));
                 }
             }
@@ -154,7 +152,6 @@ pub(crate) fn dispatch_with_origin(
                 PreparedOp::AsyncWithSharedState(id, call, Rc::clone(&core_state.op_state), lazy)
             }
             OpHandler::DirectSync(_)
-            | OpHandler::DirectSyncWithState(_)
             | OpHandler::DirectSyncWithSharedState(_)
             | OpHandler::DirectAsync(_, _)
             | OpHandler::DirectAsyncWithSharedState(_, _) => {

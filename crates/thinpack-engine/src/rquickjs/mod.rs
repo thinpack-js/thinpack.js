@@ -233,11 +233,12 @@ mod timers;
 mod wasm;
 
 pub use self::convert::{
-    array_buffer_raw, big_int_from_string, big_int_to_string, js_value_to_op_value, make_js_error,
-    make_rejected_promise, op_value_to_js, throw_js_error, typed_array_raw_inner, value_into_raw,
+    array_buffer_raw, big_int_from_string, big_int_to_string, data_view_raw, is_plain_object,
+    js_value_to_op_value, make_js_error, make_rejected_promise, op_value_to_js, throw_js_error,
+    typed_array_raw_inner, value_into_raw,
 };
 pub use self::core::set_bytecode_cache_dir;
-pub use self::error::RQuickJsError;
+pub use self::error::{RQuickJsError, exception_details};
 
 /// Registers embedded WAMR shared-library bytes for `WebAssembly`.
 pub fn install_wasm_library(bytes: Vec<u8>) {
@@ -249,9 +250,12 @@ pub fn install_wasm_library_path(path: std::path::PathBuf) {
     thinpack_wasm::install_library_path(path);
 }
 
-use self::convert::{engine_helpers, js_value_to_op_value_raw, map_conversion_error};
+use self::convert::{
+    engine_helpers, install_view_getters, js_value_to_op_value_raw, map_conversion_error,
+    remove_view_getters,
+};
 use self::error::{
-    PendingRejections, RejectionState, exception_details, flush_pending_rejections,
+    PendingRejections, RejectionState, flush_pending_rejections,
     flush_pending_rejections_when_idle, map_engine_error, promise_key,
 };
 use self::modules::{
@@ -462,6 +466,7 @@ pub(crate) struct RQuickJsRuntime {
 
 impl Drop for RQuickJsRuntime {
     fn drop(&mut self) {
+        self.context.with(|ctx| remove_view_getters(&ctx));
         self.bridge.borrow_mut().clear();
         self.pending_rejections.borrow_mut().clear();
         self.callbacks.borrow_mut().clear();
@@ -544,6 +549,7 @@ impl RQuickJsRuntime {
                     );
                 }
                 sab::install_shared_array_buffer_hooks(&ctx);
+                install_view_getters(&ctx)?;
                 let op_trampoline_class_id = register_trampoline_class(&ctx)?;
                 ctx.eval::<(), _>(bootstrap_source())?;
                 install_promise_bridge(&ctx, &dispatcher)?;
