@@ -234,11 +234,12 @@ const fileStats = fs.statSync('/app/main.js');
 assert.deepEqual(
   {
     directoryMode: directoryStats.mode,
+    fileMode: fileStats.mode,
     birthtimeValid:
       fileStats.birthtime instanceof Date &&
       !Number.isNaN(fileStats.birthtime.getTime()),
   },
-  { directoryMode: 0o40755, birthtimeValid: true },
+  { directoryMode: 0o40755, fileMode: 0o100755, birthtimeValid: true },
 );
 ",
         )],
@@ -1180,6 +1181,118 @@ export default 'esm-default';
             ),
         ],
         capabilities: &["assert", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::callsite-capture-stack",
+        directory: "callsite-capture-stack",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const {
+  captureCallSites,
+  captureSkippingInner,
+  captureStringStack,
+  getCallerFile,
+} = require('./lib/bindings.js');
+
+// bindings@1.5.0 reads st[i].getFileName() with Error.captureStackTrace and
+// assumes the top frame is the current script rather than a null native frame
+// from the runtime's captureStackTrace wrapper.
+const frames = captureCallSites();
+assert.equal(frames[0].getFileName(), '/app/lib/bindings.js');
+assert.equal(frames[0].getFunctionName(), 'captureCallSites');
+assert.equal(frames[0].isNative(), false);
+assert.equal(frames.some((frame) => frame.getFileName() === 'eval_script'), false);
+assert.equal(getCallerFile(), '/app/main.js');
+
+const skipped = captureSkippingInner();
+assert.equal(skipped[0].getFileName(), '/app/lib/bindings.js');
+assert.equal(skipped[0].getFunctionName(), 'captureSkippingInner');
+
+const stringStack = captureStringStack();
+assert.equal(stringStack.startsWith('Error\n'), true);
+assert.equal(stringStack.includes('eval_script'), false);
+assert.equal(stringStack.includes('/app/lib/bindings.js'), true);
+console.log('callsite capture stack ok');
+",
+            ),
+            (
+                "/app/lib/bindings.js",
+                r"
+function captureCallSites() {
+  const dummy = {};
+  const previous = Error.prepareStackTrace;
+  Error.prepareStackTrace = (_, frames) => frames;
+  try {
+    Error.captureStackTrace(dummy);
+    return dummy.stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+}
+exports.captureCallSites = captureCallSites;
+
+// Mirrors bindings@1.5.0 getFileName(): walk past frames from the same file
+// and return the first caller from another module.
+function getFileName() {
+  let fileName;
+  const dummy = {};
+  const previous = Error.prepareStackTrace;
+  const previousLimit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 10;
+  Error.prepareStackTrace = function (_, frames) {
+    for (let index = 0; index < frames.length; index++) {
+      fileName = frames[index].getFileName();
+      if (fileName !== __filename) return;
+    }
+  };
+  try {
+    Error.captureStackTrace(dummy);
+    void dummy.stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+    Error.stackTraceLimit = previousLimit;
+  }
+  return fileName;
+}
+
+function innerBindingCaller() {
+  return getFileName();
+}
+exports.getCallerFile = function getCallerFile() {
+  return innerBindingCaller();
+};
+
+function captureSkipping(target) {
+  Error.captureStackTrace(target, captureSkipping);
+}
+function captureSkippingInner() {
+  const dummy = {};
+  const previous = Error.prepareStackTrace;
+  Error.prepareStackTrace = (_, frames) => frames;
+  try {
+    captureSkipping(dummy);
+    return dummy.stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+}
+exports.captureSkippingInner = captureSkippingInner;
+
+function captureStringStack() {
+  const dummy = {};
+  Error.captureStackTrace(dummy);
+  return dummy.stack;
+}
+exports.captureStringStack = captureStringStack;
+",
+            ),
+        ],
+        capabilities: &["assert"],
         error: None,
     },
     PackedTest {
@@ -3159,12 +3272,18 @@ const { spawn, spawnSync } = require('node:child_process');
                 "/app/main.cjs",
                 r"
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
 if (process.platform === 'win32') {
   console.log('child_process payload executable ok');
 } else {
   const tool = '/app/bin/echo-tool';
+  // Platform package loaders such as ghusage restore a missing execute bit
+  // with chmod before spawning; the virtual payload mode must skip that path.
+  if ((fs.statSync(tool).mode & 0o111) === 0) {
+    fs.chmodSync(tool, 0o755);
+  }
   const sync = spawnSync(tool, ['alpha', 'two words'], { encoding: 'utf8' });
   assert.equal(sync.status, 0, sync.stderr);
   assert.equal(sync.stdout, 'tool:alpha:two words');
@@ -3195,7 +3314,7 @@ if (process.platform === 'win32') {
                 "#!/bin/sh\nprintf 'tool:%s:%s' \"$1\" \"$2\"\n",
             ),
         ],
-        capabilities: &["assert", "child_process"],
+        capabilities: &["assert", "child_process", "fs"],
         error: None,
     },
     PackedTest {

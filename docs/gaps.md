@@ -379,7 +379,9 @@ usage are documented in the [runtime reference](reference.md).
   drive-rooted `X:\app\...` spellings are normalized to `/app/...`, and the
   staged file keeps the payload filename and extension (such as `.exe`). Native
   binaries keep the payload path as `argv[0]` on Unix; script interpreters see
-  the staged path. Payload mode bits are not preserved. Shell command lines
+  the staged path. Payload mode bits are not preserved: virtual regular files
+  report `0755` so launchers that probe `stat` mode skip `chmod` on `/app`,
+  while `chmod` on payload paths still fails with `EROFS`. Shell command lines
   (`options.shell`, `exec` and `execSync`) are not rewritten and still resolve
   `/app` on the host (`crates/thinpack-child/src/payload.rs`).
 - A packed executable treats OS arguments as app arguments except for Node's

@@ -63,24 +63,33 @@
   }
   const nativeCaptureStackTrace = Error.captureStackTrace;
   if (typeof nativeCaptureStackTrace === "function") {
+    const captureStackTrace = function captureStackTrace(target, constructorOpt) {
+      // QuickJS records C-function frames with a null filename and exposes
+      // every frame above the native capture unless a filter matches. With no
+      // function constructorOpt, filter at this wrapper so the native skip
+      // drops the wrapper and its `.call` frame from the top of user stacks,
+      // matching Node where captureStackTrace itself is skipped.
+      const filter = typeof constructorOpt === "function"
+        ? constructorOpt
+        : captureStackTrace;
+      const result = nativeCaptureStackTrace.call(this, target, filter);
+      if (target !== null &&
+          (typeof target === "object" || typeof target === "function")) {
+        const descriptor = Object.getOwnPropertyDescriptor(target, "stack");
+        if (descriptor !== undefined && "value" in descriptor) {
+          const normalized = normalizeErrorStack(target, descriptor.value);
+          if (normalized !== descriptor.value) {
+            Object.defineProperty(target, "stack", { ...descriptor, value: normalized });
+          }
+        }
+      }
+      return result;
+    };
     Object.defineProperty(Error, "captureStackTrace", {
       configurable: true,
       enumerable: false,
       writable: true,
-      value: function captureStackTrace(target, constructorOpt) {
-        const result = nativeCaptureStackTrace.call(this, target, constructorOpt);
-        if (target !== null &&
-            (typeof target === "object" || typeof target === "function")) {
-          const descriptor = Object.getOwnPropertyDescriptor(target, "stack");
-          if (descriptor !== undefined && "value" in descriptor) {
-            const normalized = normalizeErrorStack(target, descriptor.value);
-            if (normalized !== descriptor.value) {
-              Object.defineProperty(target, "stack", { ...descriptor, value: normalized });
-            }
-          }
-        }
-        return result;
-      },
+      value: captureStackTrace,
     });
   }
   const applyErrorProperties = (error, properties) => {

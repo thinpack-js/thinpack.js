@@ -7,6 +7,7 @@ use thinpack_core::{VirtualEntry, VirtualFilesRef, VirtualStat};
 const FIRST_VIRTUAL_FD: i32 = 1 << 30;
 const S_IFREG: u64 = 0o100_000;
 const S_IFDIR: u64 = 0o040_000;
+const PAYLOAD_MODE: u64 = 0o755;
 
 pub struct VirtualMount {
     files: VirtualFilesRef,
@@ -113,10 +114,13 @@ impl VirtualMount {
 }
 
 pub(crate) fn encode_stat(stat: &VirtualStat) -> String {
+    // Payload files are staged with owner-execute permission before spawning and
+    // virtual `access` already accepts `X_OK`. Reporting execute bits keeps
+    // launchers that probe `stat` mode from trying to `chmod` the read-only mount.
     let mode = if stat.is_dir {
-        S_IFDIR | 0o755
+        S_IFDIR | PAYLOAD_MODE
     } else {
-        S_IFREG | 0o644
+        S_IFREG | PAYLOAD_MODE
     };
     let fields: [u64; 10] = [
         0,
