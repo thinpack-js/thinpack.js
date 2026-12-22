@@ -1725,3 +1725,114 @@ fn a_factory_relative_path_cannot_leave_the_package() {
         analysis.files
     );
 }
+
+#[test]
+fn a_deferred_require_of_a_binary_asset_is_packed_as_data() {
+    let mut fs = MemoryFs::new(&[(
+        "/app/main.cjs",
+        "module.exports = function loadFont() { return require('./handlee.woff2'); };\n",
+    )]);
+    fs.insert_bytes("/app/handlee.woff2", &[0, 0x9f, 0x92, 0x96]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(&PathBuf::from("/app/handlee.woff2")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/handlee.woff2"))
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_deferred_missing_relative_import_only_warns() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.mjs", "import '@agent-tars/core';\n"),
+        (
+            "/app/node_modules/@agent-tars/core/package.json",
+            r#"{"name":"@agent-tars/core","type":"module","main":"dist/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@agent-tars/core/dist/index.js",
+            "export async function connect() {\n  const first = await import('../bidi/bidi.js');\n  const second = await import('./bidi.js');\n  return [first, second];\n}\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    for expected in ["../bidi/bidi.js", "./bidi.js"] {
+        assert!(
+            analysis.warnings.iter().any(|warning| {
+                !warning.strict
+                    && warning
+                        .message
+                        .contains(&format!("deferred dependency `{expected}` is missing"))
+            }),
+            "{expected}: {:?}",
+            analysis.warnings
+        );
+    }
+    assert!(analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/@agent-tars/core/dist/index.js"
+    )));
+}
+
+#[test]
+fn pino_literal_transport_targets_are_packed_or_warn_when_missing() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import pino from 'pino';\nexport function createLogger() {\n  return pino({\n    transport: process.env.NODE_ENV !== 'production'\n      ? { target: 'pino-pretty', options: { colorize: true } }\n      : undefined,\n  });\n}\n",
+        ),
+        (
+            "/app/node_modules/pino/package.json",
+            r#"{"name":"pino","main":"pino.js"}"#,
+        ),
+        (
+            "/app/node_modules/pino/pino.js",
+            "module.exports = () => ({});\n",
+        ),
+        (
+            "/app/node_modules/pino-pretty/package.json",
+            r#"{"name":"pino-pretty","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/pino-pretty/index.js",
+            "module.exports = () => ({ write() {} });\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    let target = PathBuf::from("/app/node_modules/pino-pretty/index.js");
+    assert!(analysis.files.contains(&target), "{:?}", analysis.files);
+    assert!(analysis.required.contains(&target), "{analysis:?}");
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    let missing = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const pino = require('pino');\npino.transport({ targets: [{ target: 'pino-missing' }] });\n",
+        ),
+        (
+            "/app/node_modules/pino/package.json",
+            r#"{"name":"pino","main":"pino.js"}"#,
+        ),
+        (
+            "/app/node_modules/pino/pino.js",
+            "module.exports = () => ({});\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &missing).unwrap();
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning
+                    .message
+                    .contains("pino transport target `pino-missing` is missing")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+}

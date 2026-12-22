@@ -24,6 +24,13 @@ pub trait FileSystem: Sync {
     fn is_file(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
 
+    /// Whether `path` is a symbolic link rather than a regular entry. Analysis
+    /// walks that inspect files skip links so a link loop or a linked host tree
+    /// never enters the payload.
+    fn is_symlink(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// Classifies `path` as a file, directory, or neither. Implementors backed
     /// by OS metadata or an in-memory index can answer in one lookup.
     fn entry_kind(&self, path: &Path) -> EntryKind {
@@ -75,6 +82,10 @@ impl<T: FileSystem + ?Sized> FileSystem for &T {
         (*self).is_dir(path)
     }
 
+    fn is_symlink(&self, path: &Path) -> bool {
+        (*self).is_symlink(path)
+    }
+
     fn entry_kind(&self, path: &Path) -> EntryKind {
         (*self).entry_kind(path)
     }
@@ -106,6 +117,10 @@ impl FileSystem for HostFs {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+
+    fn is_symlink(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
     }
 
     fn entry_kind(&self, path: &Path) -> EntryKind {
@@ -170,6 +185,18 @@ impl<'a> Resolver<'a> {
     #[must_use]
     pub fn into_manifest_contents(self) -> BTreeMap<PathBuf, Vec<u8>> {
         self.manifests.into_contents()
+    }
+
+    /// Reads the raw bytes of a package manifest through this pass's cache so
+    /// callers that inspect extra manifest fields do not read it twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when an existing manifest cannot be read. A
+    /// malformed manifest still yields its bytes; parsing it stays the caller's
+    /// concern.
+    pub fn manifest_bytes(&self, manifest: &Path) -> Result<Option<Vec<u8>>, Error> {
+        self.manifests.bytes(manifest, self)
     }
 
     fn entry_kind(&self, path: &Path) -> EntryKind {

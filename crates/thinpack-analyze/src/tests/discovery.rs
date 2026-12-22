@@ -631,3 +631,180 @@ fn a_dynamic_node_gyp_build_directory_is_not_guessed_or_warned() {
         analysis.warnings
     );
 }
+
+#[test]
+fn package_root_directory_scans_follow_nested_same_file_helpers() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/scanner/package.json",
+            r#"{"name":"scanner","main":"lib/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/scanner/lib/index.js",
+            "const fs = require('node:fs');\nconst path = require('node:path');\nconst PACKAGE_ROOT = path.resolve(__dirname, '..');\nconst ADDONS_DIR = 'skills';\nfunction discover(packageRoot) {\n  const addonsRoot = path.join(packageRoot, ADDONS_DIR);\n  return listEntries(addonsRoot);\n}\nfunction listEntries(dir) {\n  try { return fs.readdirSync(dir); } catch { return []; }\n}\nconst names = discover(PACKAGE_ROOT);\nmodule.exports = names;\n",
+        ),
+        ("/app/node_modules/scanner/skills/one/SKILL.md", "# one\n"),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/node_modules/scanner/lib/index.js"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    assert!(
+        analysis
+            .static_dirs
+            .contains_key(Path::new("/app/node_modules/scanner/skills")),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/scanner/skills/one/SKILL.md")),
+        "{:?}",
+        analysis.data_files
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixture exercises the complete oclif package layout in one analysis"
+)]
+fn oclif_manifest_includes_commands_help_hooks_and_plugins() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/@subsquid/cli/package.json",
+            r#"{
+                "name": "@subsquid/cli",
+                "bin": {"sqd": "./bin/run.js"},
+                "dependencies": {
+                    "@oclif/core": "3.27.0",
+                    "@oclif/plugin-demo": "1.0.0"
+                },
+                "oclif": {
+                    "commands": {"strategy": "pattern", "target": "./lib/commands"},
+                    "helpClass": "./lib/help",
+                    "hooks": {"command_not_found": "./lib/hooks/command_not_found"},
+                    "plugins": ["@oclif/plugin-demo"]
+                }
+            }"#,
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/bin/run.js",
+            "const oclif = require('@oclif/core');\n",
+        ),
+        (
+            "/app/node_modules/@oclif/core/package.json",
+            r#"{"name":"@oclif/core","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@oclif/core/index.js",
+            "module.exports = { execute() {} };\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/commands/hello.js",
+            "module.exports = require('../shared.js');\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/commands/hello.spec.js",
+            "module.exports = require('./missing-spec-dependency');\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/commands/types.d.ts",
+            "declare const command: unknown;\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/shared.js",
+            "module.exports = 1;\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/help.js",
+            "module.exports = class Help {};\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/hooks/command_not_found.js",
+            "module.exports = () => {};\n",
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/package.json",
+            r#"{
+                "name": "@oclif/plugin-demo",
+                "version": "1.0.0",
+                "exports": "./lib/index.js",
+                "oclif": {
+                    "commands": "./lib/commands",
+                    "hooks": {"init": ["./lib/hooks/init.js"]}
+                }
+            }"#,
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/oclif.manifest.json",
+            r#"{"commands":{},"version":"1.0.0"}"#,
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/index.js",
+            "module.exports = () => {};\n",
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/commands/demo.js",
+            "module.exports = require('./extra.js');\n",
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/commands/extra.js",
+            "module.exports = 1;\n",
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/hooks/init.js",
+            "module.exports = () => {};\n",
+        ),
+        ("/app/node_modules/@oclif/plugin-demo/README.md", "docs\n"),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/demo.test.js",
+            "require('missing-plugin-test-dependency');\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/node_modules/@subsquid/cli/bin/run.js"), &fs).unwrap();
+    for expected in [
+        "/app/node_modules/@subsquid/cli/lib/commands/hello.js",
+        "/app/node_modules/@subsquid/cli/lib/shared.js",
+        "/app/node_modules/@subsquid/cli/lib/help.js",
+        "/app/node_modules/@subsquid/cli/lib/hooks/command_not_found.js",
+        "/app/node_modules/@oclif/plugin-demo/lib/commands/demo.js",
+        "/app/node_modules/@oclif/plugin-demo/lib/commands/extra.js",
+        "/app/node_modules/@oclif/plugin-demo/lib/hooks/init.js",
+    ] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(expected)),
+            "missing {expected}: {:?}",
+            analysis.files
+        );
+    }
+    for expected_data in [
+        "/app/node_modules/@oclif/plugin-demo/oclif.manifest.json",
+        "/app/node_modules/@oclif/plugin-demo/package.json",
+    ] {
+        assert!(
+            analysis.data_files.contains(&PathBuf::from(expected_data)),
+            "missing {expected_data}: {:?}",
+            analysis.data_files
+        );
+    }
+    for excluded in [
+        "/app/node_modules/@subsquid/cli/lib/commands/hello.spec.js",
+        "/app/node_modules/@subsquid/cli/lib/commands/types.d.ts",
+        "/app/node_modules/@oclif/plugin-demo/README.md",
+        "/app/node_modules/@oclif/plugin-demo/lib/demo.test.js",
+    ] {
+        assert!(
+            !analysis.files.contains(&PathBuf::from(excluded))
+                && !analysis.data_files.contains(&PathBuf::from(excluded)),
+            "packed excluded {excluded}: {analysis:?}"
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}

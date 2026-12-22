@@ -1904,3 +1904,176 @@ fn file_url_to_path_assets_include_package_configs() {
             .contains(Path::new("/app/node_modules/pkg/lib/options.js"))
     );
 }
+
+#[test]
+fn package_manifest_assets_include_globbed_runtime_trees() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/parley-deck-skill/package.json",
+            r#"{
+                "name": "parley-deck-skill",
+                "main": "bin/parley-deck-skill.js",
+                "pkg": {
+                    "assets": [
+                        "skills/parley-deck/SKILL.md",
+                        "skills/**/*",
+                        "plugin.json",
+                        "gemini-extension.json"
+                    ]
+                }
+            }"#,
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/bin/parley-deck-skill.js",
+            "require('../lib/installer');\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/lib/installer.js",
+            "module.exports = () => 'installed';\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/skills/parley-deck/SKILL.md",
+            "# skill\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/skills/parley-deck/agents/manifest.yaml",
+            "skills: []\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/skills/parley-extra/SKILL.md",
+            "# addon\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/plugin.json",
+            "{\"name\":\"parley\"}\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/gemini-extension.json",
+            "{\"name\":\"parley\"}\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/unlisted.txt",
+            "not declared\n",
+        ),
+    ]);
+    let analysis = analyze(
+        Path::new("/app/node_modules/parley-deck-skill/bin/parley-deck-skill.js"),
+        &fs,
+    )
+    .unwrap();
+    for expected in [
+        "/app/node_modules/parley-deck-skill/skills/parley-deck/SKILL.md",
+        "/app/node_modules/parley-deck-skill/skills/parley-deck/agents/manifest.yaml",
+        "/app/node_modules/parley-deck-skill/skills/parley-extra/SKILL.md",
+        "/app/node_modules/parley-deck-skill/plugin.json",
+        "/app/node_modules/parley-deck-skill/gemini-extension.json",
+    ] {
+        assert!(
+            analysis.data_files.contains(Path::new(expected)),
+            "missing {expected}: {:?}",
+            analysis.data_files
+        );
+    }
+    assert!(!analysis.data_files.contains(Path::new(
+        "/app/node_modules/parley-deck-skill/unlisted.txt"
+    )));
+}
+
+#[test]
+fn package_manifest_assets_keep_single_segment_globs_bounded() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/@diva.exchange/explorer/package.json",
+            r#"{
+                "name": "@diva.exchange/explorer",
+                "main": "dist/main.js",
+                "pkg": {"assets": ["static/**/*", "view/*"]}
+            }"#,
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/dist/main.js",
+            "module.exports = 'server';\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/static/version",
+            "3.4.4-0.34.1\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/static/media/logo.png",
+            "png\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/view/about.pug",
+            "p about\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/view/nested/extra.pug",
+            "p extra\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/other.txt",
+            "other\n",
+        ),
+    ]);
+    let analysis = analyze(
+        Path::new("/app/node_modules/@diva.exchange/explorer/dist/main.js"),
+        &fs,
+    )
+    .unwrap();
+    for expected in [
+        "/app/node_modules/@diva.exchange/explorer/static/version",
+        "/app/node_modules/@diva.exchange/explorer/static/media/logo.png",
+        "/app/node_modules/@diva.exchange/explorer/view/about.pug",
+    ] {
+        assert!(
+            analysis.data_files.contains(Path::new(expected)),
+            "missing {expected}: {:?}",
+            analysis.data_files
+        );
+    }
+    for excluded in [
+        "/app/node_modules/@diva.exchange/explorer/view/nested/extra.pug",
+        "/app/node_modules/@diva.exchange/explorer/other.txt",
+    ] {
+        assert!(
+            !analysis.data_files.contains(Path::new(excluded)),
+            "unexpected {excluded}: {:?}",
+            analysis.data_files
+        );
+    }
+}
+
+#[test]
+fn a_package_root_member_path_is_followed_for_assets() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/diva-explorer/package.json",
+            r#"{"name":"diva-explorer","main":"dist/main.js"}"#,
+        ),
+        (
+            "/app/node_modules/diva-explorer/dist/main.js",
+            "module.exports = new (require('./config').Config)();\n",
+        ),
+        (
+            "/app/node_modules/diva-explorer/dist/config.js",
+            "const fs = require('fs');\nconst path = require('path');\nclass Config {\n  constructor() {\n    this.path_app = path.join(__dirname, '/../');\n    this.version = fs.readFileSync(path.join(this.path_app, '/static/version')).toString();\n  }\n}\nmodule.exports = { Config };\n",
+        ),
+        (
+            "/app/node_modules/diva-explorer/static/version",
+            "3.4.4-0.34.1\n",
+        ),
+    ]);
+    let analysis = analyze(
+        Path::new("/app/node_modules/diva-explorer/dist/main.js"),
+        &fs,
+    )
+    .unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/diva-explorer/static/version")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}

@@ -265,11 +265,11 @@ usage are documented in the [runtime reference](reference.md).
 - `/app/**` comes from the payload and is read-only; modules under it are the
   bundled ones. Anything outside `/app` is read from the host file system, just
   as under Node.
-- Legacy `pkg`/`@yao-pkg/pkg` `package.json` configuration (`pkg.assets`,
-  `pkg.scripts`, etc.) is not interpreted: Thinpack targets Node.js semantics.
-  Assets are packed when static analysis can trace their paths (including
-  `||`/`??` fallbacks rooted at `__dirname`) or when passed explicitly with
-  `--include`/`--asset`.
+- Legacy `pkg`/`@yao-pkg/pkg` `package.json` `pkg.assets` globs are expanded
+  relative to the declaring package root; other legacy `pkg` fields
+  (`pkg.scripts`, targets, etc.) are not interpreted. Assets are also packed
+  when static analysis can trace their paths (including `||`/`??` fallbacks
+  rooted at `__dirname`) or when passed explicitly with `--include`/`--asset`.
 - Cross-target packing (`thinpack pack --target <triple> --link-kit <dir>`) uses
   target kit data with the host linker (`host/bin/lld`); native musl distributions
   ship only `host/bin/ld` and cannot cross-pack. `run`/`warm-cache` are host-only,

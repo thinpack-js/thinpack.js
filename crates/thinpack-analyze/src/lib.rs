@@ -2,6 +2,7 @@ mod cache;
 mod collector;
 mod constants;
 mod discovery;
+mod manifest;
 mod native_addon;
 mod path_calls;
 mod path_util;
@@ -266,6 +267,13 @@ fn runtime_package_file_allowed(path: &Path) -> bool {
         .extension()
         .and_then(|extension| extension.to_str());
     if matches!(extension, Some("map" | "md" | "markdown" | "mdx")) {
+        return false;
+    }
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(stem, _)| stem);
+    let suffix = stem.rsplit('.').next().unwrap_or(stem);
+    if matches!(suffix, "test" | "spec") {
         return false;
     }
     !(name.starts_with("readme")

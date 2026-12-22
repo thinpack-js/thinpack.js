@@ -551,18 +551,19 @@ pub(crate) fn late_import_bindings(semantic: &Semantic<'_>) -> FxHashMap<SymbolI
         .collect()
 }
 
-/// The literal string arguments of every direct call of a same-file function
-/// whose binding is neither exported nor reassigned. Each call is a separate
-/// binding map, so a parameter supplied with different literals yields one path
-/// per call instead of a guessed union. A spread, a non-call reference or a
-/// redeclaration leaves the function unresolved, and a parameter without a
-/// literal argument stays absent from that call's map.
-pub(crate) fn literal_calls<'a>(
+/// The argument expressions every direct call of a same-file function supplies
+/// for its parameters. The function's binding is neither exported nor
+/// reassigned, and each call keeps its own binding map so parameters supplied
+/// with different expressions yield a separate evaluation instead of a guessed
+/// union. A spread, a non-call reference, a mutated parameter, or a
+/// redeclaration leaves the function unresolved; a parameter without an
+/// expression argument stays absent from that call's map.
+pub(crate) fn direct_call_bindings<'a>(
     symbol: SymbolId,
     parameters: &'a FormalParameters<'a>,
     scope: Option<ScopeId>,
     semantic: &Semantic<'a>,
-) -> Option<Vec<FxHashMap<SymbolId, &'a Expression<'a>>>> {
+) -> Option<Vec<(NodeId, FxHashMap<SymbolId, &'a Expression<'a>>)>> {
     let scoping = semantic.scoping();
     if parameters.rest.is_some()
         || scope.is_some_and(|scope| scoping.scope_flags(scope).contains_direct_eval())
@@ -612,10 +613,10 @@ pub(crate) fn literal_calls<'a>(
                     .get(index)?
                     .as_expression()?
                     .without_parentheses();
-                matches!(argument, Expression::StringLiteral(_)).then_some((*parameter, argument))
+                Some((*parameter, argument))
             })
             .collect();
-        calls.push(bindings);
+        calls.push((call.node_id.get(), bindings));
     }
     (!calls.is_empty()).then_some(calls)
 }

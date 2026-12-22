@@ -9,12 +9,12 @@ use std::sync::LazyLock;
 use aho_corasick::AhoCorasick;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentOperator, BindingIdentifier, BindingPattern,
-    CallExpression, ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
-    FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
-    ImportMeta, LogicalExpression, NewExpression, ObjectExpression, ObjectProperty,
-    ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
-    VariableDeclarator,
+    Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingIdentifier,
+    BindingPattern, CallExpression, ConditionalExpression, ExportAllDeclaration,
+    ExportFromDeclaration, Expression, FormalParameters, IdentifierReference, IfStatement,
+    ImportDeclaration, ImportExpression, ImportMeta, LogicalExpression, NewExpression,
+    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey,
+    StaticMemberExpression, StringLiteral, TryStatement, VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -174,6 +174,24 @@ pub(crate) fn collect_specifiers_isolated(
     } else {
         FxHashSet::default()
     };
+    let path_properties = if module_paths {
+        let context = static_path::PathContext {
+            resolver: Some(resolver),
+            fs: Some(fs),
+            module: Some(path),
+            modules: Some(modules),
+            scratch: Some(scratch),
+            custom_conditions,
+        };
+        collect_path_properties(
+            &program,
+            path.parent().unwrap_or_else(|| Path::new("/")),
+            &semantic,
+            context,
+        )
+    } else {
+        FxHashMap::default()
+    };
     let mut collector = SpecifierCollector {
         path,
         program: &program,
@@ -204,6 +222,7 @@ pub(crate) fn collect_specifiers_isolated(
         parameter_specifiers,
         constants: None,
         constant_dependencies: None,
+        path_properties,
         modules,
         scratch,
         warnings: &mut output.warnings,
@@ -361,10 +380,24 @@ impl<'a> VisitJs<'a> for NodeRequirements {
         }
     }
 
+    fn visit_import_declaration(&mut self, declaration: &ImportDeclaration<'a>) {
+        self.full_nodes |= declaration.source.value.as_str() == Some("pino");
+        walk_js::walk_import_declaration(self, declaration);
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if factory_relative_argument(call).is_some() {
             self.full_nodes = true;
             return;
+        }
+        if call
+            .arguments
+            .first()
+            .and_then(literal_module_argument)
+            .and_then(|literal| literal.value.as_str())
+            == Some("pino")
+        {
+            self.full_nodes = true;
         }
         let callee = call.callee.without_parentheses();
         let name = match callee {
@@ -547,6 +580,50 @@ fn global_name<'a>(expression: &'a Expression<'_>) -> Option<&'a str> {
     }
 }
 
+fn collect_path_properties(
+    program: &Program<'_>,
+    base: &Path,
+    semantic: &Semantic<'_>,
+    context: static_path::PathContext<'_>,
+) -> FxHashMap<String, Vec<PathBuf>> {
+    struct Collector<'a, 's> {
+        base: &'s Path,
+        semantic: &'s Semantic<'a>,
+        context: static_path::PathContext<'s>,
+        values: BTreeMap<String, BTreeSet<PathBuf>>,
+    }
+    impl<'a> VisitJs<'a> for Collector<'a, '_> {
+        fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+            if let AssignmentTarget::StaticMemberExpression(member) = &assignment.left
+                && let Some(path) = static_path::evaluate_rooted(
+                    &assignment.right,
+                    self.base,
+                    self.semantic,
+                    self.context,
+                )
+            {
+                self.values
+                    .entry(member.property.name.to_string())
+                    .or_default()
+                    .insert(path);
+            }
+            walk_js::walk_assignment_expression(self, assignment);
+        }
+    }
+    let mut collector = Collector {
+        base,
+        semantic,
+        context,
+        values: BTreeMap::new(),
+    };
+    collector.visit_program(program);
+    collector
+        .values
+        .into_iter()
+        .map(|(property, paths)| (property, paths.into_iter().collect()))
+        .collect()
+}
+
 enum ModuleLoads {
     None,
     Literal,
@@ -627,6 +704,9 @@ struct SpecifierCollector<'a, 's> {
     /// Literal properties of this module and its direct relative dependencies.
     constants: Option<constants::Constants>,
     constant_dependencies: Option<FxHashSet<PathBuf>>,
+    /// Rooted paths assigned to static member properties such as
+    /// `this.path_app = path.join(__dirname, '..')`.
+    path_properties: FxHashMap<String, Vec<PathBuf>>,
     modules: &'s ModuleCache,
     scratch: &'s ScratchAllocator,
     warnings: &'s mut Vec<Warning>,
@@ -1248,11 +1328,32 @@ impl<'a> SpecifierCollector<'a, '_> {
                     static_path::PathEvaluation::Unknown => {}
                 }
             }
+            for path in self.path_property_values(&property) {
+                match static_path::evaluate_with_path_member(
+                    argument,
+                    base,
+                    self.semantic,
+                    &property,
+                    &path,
+                    self.path_context(),
+                ) {
+                    static_path::PathEvaluation::Rooted(path) => found |= record(self, path),
+                    static_path::PathEvaluation::Unrooted => unrooted = true,
+                    static_path::PathEvaluation::Unknown => {}
+                }
+            }
         }
         if unrooted {
             self.warn_working_directory_asset(argument);
         }
         found
+    }
+
+    fn path_property_values(&self, property: &str) -> Vec<PathBuf> {
+        self.path_properties
+            .get(property)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn constants(&mut self) -> &constants::Constants {
@@ -1299,16 +1400,16 @@ impl<'a> SpecifierCollector<'a, '_> {
         values.into_iter().collect()
     }
 
-    /// The paths a read reaches through a stable same-file function. Each direct
-    /// call supplies the literal arguments for one evaluation, so alternatives
-    /// stay distinct instead of becoming a guessed union.
+    /// The paths a read or directory scan reaches through stable same-file
+    /// functions. Each direct call supplies argument expressions for one
+    /// evaluation, and nested calls resolve caller parameters in the same
+    /// module, so alternatives stay distinct instead of becoming a guessed
+    /// union.
     fn function_asset_paths(&mut self, node_id: NodeId, argument: &Expression<'a>) -> Vec<PathBuf> {
-        let Some((symbol, parameters, scope)) = self.enclosing_function(node_id) else {
+        let calls = self.call_path_bindings(node_id, 4);
+        if calls.is_empty() {
             return Vec::new();
-        };
-        let Some(calls) = require::literal_calls(symbol, parameters, scope, self.semantic) else {
-            return Vec::new();
-        };
+        }
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let context = self.path_context();
         let importer_url_stable = self.importer_url_is_stable();
@@ -1337,6 +1438,58 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.warn_working_directory_asset(argument);
         }
         paths
+    }
+
+    fn call_path_bindings(
+        &self,
+        node_id: NodeId,
+        depth: u8,
+    ) -> Vec<FxHashMap<SymbolId, &'a Expression<'a>>> {
+        let mut visiting = FxHashSet::default();
+        self.call_path_bindings_at(node_id, depth, &mut visiting, true)
+    }
+
+    fn call_path_bindings_at(
+        &self,
+        node_id: NodeId,
+        depth: u8,
+        visiting: &mut FxHashSet<SymbolId>,
+        strict: bool,
+    ) -> Vec<FxHashMap<SymbolId, &'a Expression<'a>>> {
+        let Some((symbol, parameters, scope)) = self.enclosing_function(node_id) else {
+            return if strict {
+                Vec::new()
+            } else {
+                vec![FxHashMap::default()]
+            };
+        };
+        if depth == 0 || !visiting.insert(symbol) {
+            return vec![FxHashMap::default()];
+        }
+        let result = match require::direct_call_bindings(symbol, parameters, scope, self.semantic) {
+            None if strict => Vec::new(),
+            None => vec![FxHashMap::default()],
+            Some(calls) => {
+                let mut maps = Vec::new();
+                for (call_node, bindings) in calls {
+                    let parent_maps = self.call_path_bindings_at(
+                        call_node,
+                        depth.saturating_sub(1),
+                        visiting,
+                        false,
+                    );
+                    for mut map in parent_maps {
+                        for (parameter, argument) in &bindings {
+                            map.entry(*parameter).or_insert(*argument);
+                        }
+                        maps.push(map);
+                    }
+                }
+                maps
+            }
+        };
+        visiting.remove(&symbol);
+        result
     }
 
     /// The nearest function and its stable binding, if that function is declared
@@ -1420,6 +1573,50 @@ impl<'a> SpecifierCollector<'a, '_> {
                 ),
                 strict: false,
             });
+        }
+    }
+
+    /// Record the literal pino transport targets configured in a logger or
+    /// transport call. Pino resolves these through `createRequire` at run time,
+    /// so the analyzer adds each installed target as a module edge and warns
+    /// when a literal target is not installed.
+    fn record_pino_transport(&mut self, call: &CallExpression<'a>) {
+        let callee = call.callee.without_parentheses();
+        let mut targets = BTreeSet::new();
+        if require::module_source(callee, self.semantic) == Some("pino") {
+            for argument in call.arguments.iter().filter_map(Argument::as_expression) {
+                collect_pino_logger_options(argument, &mut targets);
+            }
+        } else if let Expression::StaticMemberExpression(member) = callee
+            && member.property.name == "transport"
+            && require::module_source(&member.object, self.semantic) == Some("pino")
+        {
+            if let Some(argument) = call.arguments.first().and_then(Argument::as_expression) {
+                collect_transport_config(argument, &mut targets);
+            }
+        } else {
+            return;
+        }
+        let conditions = Conditions::with_custom(false, self.custom_conditions);
+        for target in targets {
+            if target == "pino/file" || target.starts_with("file://") {
+                continue;
+            }
+            if self
+                .resolver
+                .resolve_path_with_conditions(&target, self.path, conditions)
+                .is_ok()
+            {
+                self.add(target, false, self.try_depth > 0, false);
+            } else {
+                self.warnings.push(Warning {
+                    message: format!(
+                        "{}: pino transport target `{target}` is missing; install it or add it with --include <path>",
+                        self.path.display()
+                    ),
+                    strict: false,
+                });
+            }
         }
     }
 
@@ -1731,15 +1928,28 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// they return are not known statically, but the directory is, so it can be
     /// packed like `--include <directory>`. Only a call on the `fs` module counts:
     /// another object's `readdir` does not enumerate files the payload carries.
-    fn static_directory(&mut self, call: &CallExpression<'_>) {
+    fn static_directory(&mut self, call: &CallExpression<'a>) {
         if !self.is_fs_call(call, &["readdir", "readdirSync"], &["readdir"]) {
             return;
         }
-        let Some(path) = self.static_path_argument(call) else {
-            self.record_constant_paths(call, Self::record_directory);
+        if let Some(path) = self.static_path_argument(call) {
+            self.record_directory(path);
+            return;
+        }
+        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return;
         };
-        self.record_directory(path);
+        let paths = self.function_asset_paths(call.node_id.get(), argument);
+        if !paths.is_empty() {
+            let mut found = false;
+            for path in paths {
+                found |= self.record_directory(path);
+            }
+            if found {
+                return;
+            }
+        }
+        self.record_constant_paths(call, Self::record_directory);
     }
 
     fn record_directory(&mut self, path: PathBuf) -> bool {
@@ -1849,15 +2059,44 @@ impl<'a> SpecifierCollector<'a, '_> {
             // call with a path-like helper name evaluates to an unrooted path,
             // so only a rooted result gives evidence of a shipped asset. Real
             // asset reads report cwd-relative paths themselves.
-            static_path::PathEvaluation::Unrooted | static_path::PathEvaluation::Unknown => return,
+            static_path::PathEvaluation::Unrooted => return,
+            static_path::PathEvaluation::Unknown => {
+                let properties =
+                    static_path::unresolved_member_properties(expression, base, self.semantic);
+                let mut candidates = Vec::new();
+                for property in properties {
+                    for path in self.path_property_values(&property) {
+                        if let static_path::PathEvaluation::Rooted(candidate) =
+                            static_path::evaluate_with_path_member(
+                                expression,
+                                base,
+                                self.semantic,
+                                &property,
+                                &path,
+                                self.path_context(),
+                            )
+                        {
+                            candidates.push(candidate);
+                        }
+                    }
+                }
+                for candidate in candidates {
+                    self.record_static_argument_file(&candidate, base, root);
+                }
+                return;
+            }
         };
+        self.record_static_argument_file(&path, base, root);
+    }
+
+    fn record_static_argument_file(&mut self, path: &Path, base: &Path, root: &Path) {
         if path == base || path == root || !path.starts_with(root) {
             return;
         }
-        if self.resolver.is_dir(&path) {
-            self.record_directory(path);
-        } else if self.resolver.is_file(&path) {
-            self.data_files.insert(path);
+        if self.resolver.is_dir(path) {
+            self.record_directory(path.to_path_buf());
+        } else if self.resolver.is_file(path) {
+            self.data_files.insert(path.to_path_buf());
         }
     }
 
@@ -2292,6 +2531,116 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 }
 
+fn collect_pino_logger_options<'a>(expression: &'a Expression<'a>, targets: &mut BTreeSet<String>) {
+    match expression.without_parentheses() {
+        Expression::ObjectExpression(object) => {
+            for entry in &object.properties {
+                let ObjectPropertyKind::ObjectProperty(property) = entry else {
+                    continue;
+                };
+                if !property.key.is_computed()
+                    && require::property_key(&property.key) == Some("transport")
+                {
+                    collect_transport_config(&property.value, targets);
+                }
+            }
+        }
+        Expression::ConditionalExpression(branch) => {
+            collect_pino_logger_options(&branch.consequent, targets);
+            collect_pino_logger_options(&branch.alternate, targets);
+        }
+        Expression::LogicalExpression(logical) => {
+            collect_pino_logger_options(&logical.left, targets);
+            collect_pino_logger_options(&logical.right, targets);
+        }
+        _ => {}
+    }
+}
+
+fn collect_transport_config<'a>(expression: &'a Expression<'a>, targets: &mut BTreeSet<String>) {
+    match expression.without_parentheses() {
+        Expression::ObjectExpression(object) => {
+            for entry in &object.properties {
+                let ObjectPropertyKind::ObjectProperty(property) = entry else {
+                    continue;
+                };
+                if property.key.is_computed() {
+                    continue;
+                }
+                match require::property_key(&property.key) {
+                    Some("target") => collect_transport_target_strings(&property.value, targets),
+                    Some("targets" | "pipeline") => {
+                        collect_transport_entries(&property.value, targets);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Expression::ConditionalExpression(branch) => {
+            collect_transport_config(&branch.consequent, targets);
+            collect_transport_config(&branch.alternate, targets);
+        }
+        Expression::LogicalExpression(logical) => {
+            collect_transport_config(&logical.left, targets);
+            collect_transport_config(&logical.right, targets);
+        }
+        _ => {}
+    }
+}
+
+fn collect_transport_entries<'a>(expression: &'a Expression<'a>, targets: &mut BTreeSet<String>) {
+    match expression.without_parentheses() {
+        Expression::ArrayExpression(array) => {
+            for element in &array.elements {
+                if let Some(expression) = element.as_expression() {
+                    collect_transport_entries(expression, targets);
+                }
+            }
+        }
+        Expression::ConditionalExpression(branch) => {
+            collect_transport_entries(&branch.consequent, targets);
+            collect_transport_entries(&branch.alternate, targets);
+        }
+        Expression::LogicalExpression(logical) => {
+            collect_transport_entries(&logical.left, targets);
+            collect_transport_entries(&logical.right, targets);
+        }
+        _ => collect_transport_config(expression, targets),
+    }
+}
+
+fn collect_transport_target_strings<'a>(
+    expression: &'a Expression<'a>,
+    targets: &mut BTreeSet<String>,
+) {
+    match expression.without_parentheses() {
+        Expression::StringLiteral(literal) => {
+            if let Some(target) = literal.value.as_str() {
+                targets.insert(target.to_owned());
+            }
+        }
+        Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
+            if let Some(target) = template
+                .quasis
+                .first()
+                .and_then(|quasi| quasi.value.cooked)
+                .and_then(oxc_str::JSStr::as_str)
+            {
+                targets.insert(target.to_owned());
+            }
+        }
+        Expression::ConditionalExpression(branch) => {
+            collect_transport_target_strings(&branch.consequent, targets);
+            collect_transport_target_strings(&branch.alternate, targets);
+        }
+        Expression::LogicalExpression(logical) => {
+            collect_transport_target_strings(&logical.left, targets);
+            collect_transport_target_strings(&logical.right, targets);
+        }
+        _ => {}
+    }
+}
+
 /// Declaration files named by a literal beside the importer are payload data.
 fn sibling_declaration(
     importer: &Path,
@@ -2383,6 +2732,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                 self.late_import_call(call);
                 self.lazy_require_call(call);
                 self.require_call(call);
+                self.record_pino_transport(call);
                 self.record_factory_relative_path(call);
             }
         }
