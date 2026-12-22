@@ -5506,6 +5506,157 @@ assert.ok(singleByte.every((byte) => byte === 0x5a));
         error: None,
     },
     PackedTest {
+        name: "packed::textdecoder-legacy-encodings",
+        directory: "textdecoder-legacy-encodings",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+
+const aliases = [
+  ['shift_jis', 'shift_jis'],
+  ['SHIFT-JIS', 'shift_jis'],
+  ['ms932', 'shift_jis'],
+  ['windows-31j', 'shift_jis'],
+  ['sjis', 'shift_jis'],
+  ['euc-jp', 'euc-jp'],
+  ['euc-kr', 'euc-kr'],
+  ['windows-949', 'euc-kr'],
+  ['gbk', 'gbk'],
+  ['gb2312', 'gbk'],
+  ['gb18030', 'gb18030'],
+  ['big5', 'big5'],
+  ['big5-hkscs', 'big5'],
+  ['iso-2022-jp', 'iso-2022-jp'],
+  ['csiso2022jp', 'iso-2022-jp'],
+  ['ibm866', 'ibm866'],
+  ['cp866', 'ibm866'],
+  ['koi8-r', 'koi8-r'],
+  ['koi8-u', 'koi8-u'],
+  ['macintosh', 'macintosh'],
+  ['x-mac-roman', 'macintosh'],
+  ['x-mac-cyrillic', 'x-mac-cyrillic'],
+  ['windows-874', 'windows-874'],
+  ['tis-620', 'windows-874'],
+  ['windows-1250', 'windows-1250'],
+  ['windows-1251', 'windows-1251'],
+  ['windows-1252', 'windows-1252'],
+  ['latin1', 'windows-1252'],
+  ['ascii', 'windows-1252'],
+  ['iso-8859-1', 'windows-1252'],
+  ['iso-8859-2', 'iso-8859-2'],
+  ['iso-8859-6', 'iso-8859-6'],
+  ['iso-8859-8-i', 'iso-8859-8-i'],
+  ['logical', 'iso-8859-8-i'],
+  ['x-user-defined', 'x-user-defined'],
+  ['utf-16be', 'utf-16be'],
+  ['unicodefffe', 'utf-16be'],
+  ['utf-16', 'utf-16le'],
+  ['ucs-2', 'utf-16le'],
+  ['unicode', 'utf-16le'],
+  ['  UTF-8\n', 'utf-8'],
+];
+for (const [label, encoding] of aliases) {
+  assert.equal(new TextDecoder(label).encoding, encoding, label);
+}
+for (const label of ['replacement', 'iso-2022-cn', 'hz-gb-2312', 'utf-32']) {
+  assert.throws(() => new TextDecoder(label), {
+    name: 'RangeError',
+    code: 'ERR_ENCODING_NOT_SUPPORTED',
+  });
+}
+
+const decode = (encoding, bytes, options) =>
+  new TextDecoder(encoding, options).decode(Uint8Array.from(bytes));
+const assertInvalidData = (callback) => assert.throws(
+  callback,
+  (error) =>
+    error instanceof TypeError &&
+    error.code === 'ERR_ENCODING_INVALID_ENCODED_DATA',
+);
+
+assert.equal(
+  decode('shift_jis', [0x82, 0xb1, 0x82, 0xf1, 0x82, 0xc9, 0x82, 0xbf, 0x82, 0xcd]),
+  'こんにちは',
+);
+assert.equal(decode('euc-jp', [0xc6, 0xfc, 0xcb, 0xdc, 0xb8, 0xec]), '日本語');
+assert.equal(decode('euc-jp', [0x8f, 0xa2, 0xaf]), '˘');
+assert.equal(decode('big5', [0xa4, 0xa4, 0xa4, 0xe5, 0xb4, 0xfa, 0xb8, 0xd5]), '中文測試');
+assert.equal(decode('big5', [0x87, 0x40]), '\uf266');
+assert.equal(decode('euc-kr', [0xc7, 0xd1, 0xb1, 0xdb]), '한글');
+assert.equal(decode('euc-kr', [0x81, 0x41]), '\u0081A');
+assert.equal(decode('gbk', [0xd6, 0xd0, 0xce, 0xc4]), '中文');
+assert.equal(
+  decode('gb18030', [0xd6, 0xd0, 0xce, 0xc4, 0x94, 0x39, 0xfc, 0x36]),
+  '中文😀',
+);
+assert.equal(decode('gb18030', [0x90, 0x30, 0x81, 0x30]), String.fromCodePoint(0x10000));
+assert.equal(decode('gb18030', [0x84, 0x31, 0x95, 0x33]), '\ufeff');
+assert.equal(
+  decode('iso-2022-jp', [0x1b, 0x24, 0x42, 0x24, 0x22, 0x24, 0x24, 0x24, 0x26, 0x1b, 0x28, 0x42]),
+  'あいう',
+);
+assert.equal(decode('windows-874', [0xc0, 0xd2, 0xc9, 0xd2, 0xe4, 0xb7, 0xc2]), 'ภาษาไทย');
+assert.equal(decode('windows-1255', [0xf9, 0xec, 0xe5, 0xed]), 'שלום');
+assert.equal(decode('iso-8859-7', [0xc5, 0xeb, 0xeb, 0xe7, 0xed, 0xe9, 0xea, 0xdc]), 'Ελληνικά');
+assert.equal(decode('koi8-r', [0xf0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4]), 'Привет');
+assert.equal(decode('x-mac-cyrillic', [0x8f, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]), 'Привет');
+assert.equal(decode('macintosh', [0x63, 0x61, 0x66, 0x8e]), 'café');
+assert.equal(decode('ibm866', [0x8f, 0xe0, 0xa8, 0xa2, 0xa5, 0xe2]), 'Привет');
+assert.equal(decode('x-user-defined', [0x41, 0x80, 0xff]), 'A\uf780\uf7ff');
+assert.equal(decode('utf-16be', [0xfe, 0xff, 0x00, 0x41]), 'A');
+assert.equal(
+  decode('utf-16be', [0xfe, 0xff, 0x00, 0x41], { ignoreBOM: true }),
+  '\ufeffA',
+);
+assert.equal(decode('unicodefffe', [0x00, 0x41, 0x00, 0x42]), 'AB');
+
+assert.equal(decode('shift_jis', [0x82, 0x40]), '\ufffd');
+assert.equal(decode('shift_jis', [0x81, 0x7f]), '\ufffd\u001a');
+assert.equal(decode('iso-2022-jp', [0x1b, 0x24, 0x4a]), '\ufffd$J');
+assert.equal(decode('gb18030', [0x81, 0x30, 0x41]), '\ufffd0A');
+
+assertInvalidData(() => decode('shift_jis', [0x82, 0x40], { fatal: true }));
+assertInvalidData(() => decode('euc-jp', [0x8e, 0x41], { fatal: true }));
+assertInvalidData(() => decode('euc-kr', [0xff], { fatal: true }));
+assertInvalidData(() => decode('big5', [0x81, 0x7f], { fatal: true }));
+assertInvalidData(() => decode('gbk', [0xff], { fatal: true }));
+assertInvalidData(() => decode('gb18030', [0x81, 0x30, 0x81], { fatal: true }));
+assertInvalidData(() => decode('iso-2022-jp', [0x80], { fatal: true }));
+assertInvalidData(() => decode('iso-8859-6', [0xa1], { fatal: true }));
+assert.equal(decode('x-user-defined', [0xff], { fatal: true }), '\uf7ff');
+
+const sjis = new TextDecoder('shift_jis');
+assert.equal(sjis.decode(Uint8Array.of(0x82), { stream: true }), '');
+assert.equal(sjis.decode(Uint8Array.of(0xb1)), 'こ');
+const sjisFatal = new TextDecoder('shift_jis', { fatal: true });
+assert.equal(sjisFatal.decode(Uint8Array.of(0x82), { stream: true }), '');
+assertInvalidData(() => sjisFatal.decode());
+
+const iso = new TextDecoder('iso-2022-jp');
+assert.deepEqual([
+  iso.decode(Uint8Array.of(0x1b, 0x24), { stream: true }),
+  iso.decode(Uint8Array.of(0x42, 0x24), { stream: true }),
+  iso.decode(Uint8Array.of(0x22, 0x1b, 0x28), { stream: true }),
+  iso.decode(Uint8Array.of(0x42)),
+], ['', '', 'あ', '']);
+
+const gb = new TextDecoder('gb18030');
+assert.deepEqual([
+  gb.decode(Uint8Array.of(0x94), { stream: true }),
+  gb.decode(Uint8Array.of(0x39), { stream: true }),
+  gb.decode(Uint8Array.of(0xfc), { stream: true }),
+  gb.decode(Uint8Array.of(0x36)),
+], ['', '', '', '😀']);
+
+console.log('legacy textdecoder ok');
+",
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::http2-exports",
         directory: "http2-exports",
         entry: "/app/main.js",
