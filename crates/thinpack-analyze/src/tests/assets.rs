@@ -2486,6 +2486,177 @@ export function loadTrace() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixture exercises the complete UMD/candidate loop probe layout in one analysis"
+)]
+fn fs_probe_finds_candidate_loop_migration_and_registry_assets() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { registry } from '@scope/tool/dist/cli/index.mjs';\nconsole.log(registry);\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/package.json",
+            r#"{"name":"@scope/tool","type":"module","main":"dist/cli/index.mjs"}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/cli/index.mjs",
+            r#"import { existsSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+function resolveMigrationsDir() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "../db/migrations"),
+    resolve(here, "../../src/db/migrations"),
+    resolve(process.cwd(), "src/db/migrations"),
+    resolve(process.cwd(), "dist/db/migrations")
+  ];
+  for (const c of candidates) {
+    if (existsSync(resolve(c, "meta", "_journal.json"))) return c;
+  }
+  throw new Error("missing migrations");
+}
+function resolveBundledRegistryPath() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "..", "..", "..", "registry", "agents.json"),
+    resolve(here, "..", "..", "registry", "agents.json"),
+    resolve(here, "..", "registry", "agents.json"),
+    resolve(process.cwd(), "registry", "agents.json")
+  ];
+  for (const c of candidates) if (existsSync(c)) return c;
+  return null;
+}
+function resolveBundledTemplatePath(projectRootRelative) {
+  const registryPath = resolveBundledRegistryPath();
+  if (!registryPath) return null;
+  const registryRoot = registryPath.replace(/agents\.json$/, "");
+  const candidate = resolve(registryRoot, "..", projectRootRelative);
+  return existsSync(candidate) ? candidate : null;
+}
+export const migrations = resolveMigrationsDir();
+export const registry = resolveBundledRegistryPath();
+export const template = resolveBundledTemplatePath("registry/templates/openclaw.json");
+"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/db/migrations/meta/_journal.json",
+            r#"{"version":"7","entries":[]}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/db/migrations/meta/0000_snapshot.json",
+            "{}\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/db/migrations/0000_init.sql",
+            "create table agents (id text);\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/agents.json",
+            r#"{"agents":[]}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/providers.json",
+            r#"{"providers":[]}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/services.json",
+            r#"{"services":[]}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/snippets/hermes.yaml",
+            "mcp: {}\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/templates/openclaw.json",
+            "{}\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/unrelated/other.txt",
+            "not probed\n",
+        ),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.mjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    for directory in [
+        "/app/node_modules/@scope/tool/dist/db/migrations",
+        "/app/node_modules/@scope/tool/dist/registry",
+    ] {
+        let filter = analysis
+            .static_dirs
+            .get(Path::new(directory))
+            .unwrap_or_else(|| panic!("missing {directory}: {:?}", analysis.static_dirs));
+        assert!(filter.is_enumerated());
+    }
+    for asset in [
+        "/app/node_modules/@scope/tool/dist/db/migrations/meta/_journal.json",
+        "/app/node_modules/@scope/tool/dist/db/migrations/meta/0000_snapshot.json",
+        "/app/node_modules/@scope/tool/dist/db/migrations/0000_init.sql",
+        "/app/node_modules/@scope/tool/dist/registry/agents.json",
+        "/app/node_modules/@scope/tool/dist/registry/providers.json",
+        "/app/node_modules/@scope/tool/dist/registry/services.json",
+        "/app/node_modules/@scope/tool/dist/registry/snippets/hermes.yaml",
+        "/app/node_modules/@scope/tool/dist/registry/templates/openclaw.json",
+    ] {
+        assert!(
+            analysis.data_files.contains(Path::new(asset)),
+            "missing {asset}: {:?}",
+            analysis.data_files
+        );
+    }
+    assert!(
+        !analysis.data_files.contains(Path::new(
+            "/app/node_modules/@scope/tool/dist/unrelated/other.txt"
+        )),
+        "unrelated package file included: {:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_looped_fs_probe_does_not_include_its_package_root() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('widget');\n"),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","main":"bin/index.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/widget/bin/index.cjs",
+            "const { existsSync } = require('node:fs');\n\
+             const { join, resolve } = require('node:path');\n\
+             const candidates = [resolve(__dirname, '..')];\n\
+             for (const c of candidates) {\n\
+               if (existsSync(join(c, 'index.cjs'))) module.exports = require('../../root-entry.cjs');\n\
+             }\n",
+        ),
+        (
+            "/app/node_modules/widget/index.cjs",
+            "module.exports = 1;\n",
+        ),
+        ("/app/root-entry.cjs", "module.exports = 2;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        !analysis
+            .static_dirs
+            .contains_key(Path::new("/app/node_modules/widget")),
+        "{:?}",
+        analysis.static_dirs
+    );
+}
+
+#[test]
 fn a_bundled_helper_binary_built_from_dirname_is_packed_as_data() {
     let mut fs = MemoryFs::new(&[
         ("/app/main.cjs", "module.exports = require('node-jq');\n"),

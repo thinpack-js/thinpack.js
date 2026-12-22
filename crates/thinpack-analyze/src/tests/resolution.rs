@@ -1263,6 +1263,82 @@ fn follows_type_script_umd_factory_requires() {
 }
 
 #[test]
+fn follows_umd_iife_require_parameter_receiving_runtime_require() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.js", "console.log(require('wrapper').value);\n"),
+        (
+            "/app/node_modules/wrapper/package.json",
+            r#"{"name":"wrapper","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/wrapper/index.js",
+            "(function (require, exports, module) {\n\
+               if (!require) {\n\
+                 require = function () { return null; };\n\
+               }\n\
+               module.exports = { value: require('target').value };\n\
+             })(typeof require === 'function' ? require : null, this, typeof module === 'object' ? module : null);\n",
+        ),
+        (
+            "/app/node_modules/target/package.json",
+            r#"{"name":"target","main":"index.js"}"#,
+        ),
+        ("/app/node_modules/target/index.js", "exports.value = 42;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    for path in [
+        "/app/node_modules/wrapper/index.js",
+        "/app/node_modules/target/index.js",
+    ] {
+        let path = PathBuf::from(path);
+        assert!(
+            analysis.files.contains(&path) && analysis.required.contains(&path),
+            "missing {path:?}: {analysis:?}"
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_conditional_umd_wrapper_parameter_must_receive_the_real_require() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            "(function (require) {\n\
+               module.exports = require('./only-if-real.cjs');\n\
+             })(typeof require === 'function' ? () => 1 : null);\n",
+        ),
+        ("/app/only-if-real.cjs", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/only-if-real.cjs"))
+    );
+}
+
+#[test]
+fn a_umd_wrapper_require_parameter_must_not_be_reassigned_unconditionally() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            "(function (require) {\n\
+               require = function () { return 1; };\n\
+               module.exports = require('./only-if-real.cjs');\n\
+             })(typeof require === 'function' ? require : null);\n",
+        ),
+        ("/app/only-if-real.cjs", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/only-if-real.cjs"))
+    );
+}
+
+#[test]
 fn follows_import_lazy_factory_requires() {
     let fs = MemoryFs::new(&[
         (

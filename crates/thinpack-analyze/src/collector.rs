@@ -11,10 +11,10 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
     BindingPattern, CallExpression, ConditionalExpression, ExportAllDeclaration,
-    ExportFromDeclaration, Expression, FormalParameters, IdentifierReference, IfStatement,
-    ImportDeclaration, ImportExpression, ImportMeta, LogicalExpression, NewExpression,
-    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey,
-    StaticMemberExpression, StringLiteral, TryStatement, VariableDeclarator,
+    ExportFromDeclaration, Expression, ForOfStatement, ForStatementLeft, FormalParameters,
+    IdentifierReference, IfStatement, ImportDeclaration, ImportExpression, ImportMeta,
+    LogicalExpression, NewExpression, ObjectExpression, ObjectProperty, ObjectPropertyKind,
+    Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement, VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -2493,6 +2493,9 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return;
         };
+        if self.record_looped_fs_probe(call, argument) {
+            return;
+        }
         let Some(tail) = static_path::relative_path_tail(argument, self.semantic) else {
             return;
         };
@@ -2522,6 +2525,153 @@ impl<'a> SpecifierCollector<'a, '_> {
             .collect();
         for base in bases {
             self.record_probed_tail(&base, &tail.suffix);
+        }
+    }
+
+    /// A probe of a loop variable over a static candidate array, such as
+    /// `for (const c of candidates) if (existsSync(c)) return c` or
+    /// `if (existsSync(resolve(c, "meta", "_journal.json"))) return c;`.
+    /// Each candidate is evaluated independently so cwd or unknown alternatives
+    /// stay ignored. An existing directory candidate is included as data, while
+    /// an existing non-JavaScript file candidate also includes its asset
+    /// directory when it lies strictly inside the package.
+    fn record_looped_fs_probe(
+        &mut self,
+        call: &CallExpression<'a>,
+        argument: &Expression<'a>,
+    ) -> bool {
+        let loops: Vec<&'a ForOfStatement<'a>> = self
+            .semantic
+            .nodes()
+            .ancestors(call.node_id.get())
+            .filter_map(|node| match node.kind() {
+                AstKind::ForOfStatement(statement) => Some(statement),
+                _ => None,
+            })
+            .collect();
+        for statement in loops {
+            let Some(symbol) = for_of_binding_symbol(statement) else {
+                continue;
+            };
+            let scoping = self.semantic.scoping();
+            if scoping.symbol_is_mutated(symbol)
+                || !scoping.symbol_redeclarations(symbol).is_empty()
+                || !self.expression_references_symbol(argument, symbol)
+            {
+                continue;
+            }
+            let Some(candidates) = self.static_candidate_array(&statement.right) else {
+                continue;
+            };
+            let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+            let importer_url_stable = self.importer_url_is_stable();
+            let mut probes = Vec::new();
+            {
+                let context = self.path_context();
+                for candidate in candidates {
+                    let static_path::PathEvaluation::Rooted(candidate_path) = static_path::evaluate(
+                        candidate,
+                        base,
+                        self.semantic,
+                        importer_url_stable,
+                        context,
+                    ) else {
+                        continue;
+                    };
+                    let mut bindings = FxHashMap::default();
+                    bindings.insert(symbol, candidate);
+                    let static_path::PathEvaluation::Rooted(probe_path) =
+                        static_path::evaluate_with_bindings(
+                            argument,
+                            base,
+                            self.semantic,
+                            &bindings,
+                            importer_url_stable,
+                            context,
+                        )
+                    else {
+                        continue;
+                    };
+                    probes.push((candidate_path, probe_path));
+                }
+            }
+            for (candidate_path, probe_path) in probes {
+                self.record_candidate_probe(&candidate_path, &probe_path);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn expression_references_symbol(&self, expression: &Expression<'a>, symbol: SymbolId) -> bool {
+        let span = expression.span();
+        self.semantic.symbol_references(symbol).any(|reference| {
+            let reference_span = self
+                .semantic
+                .nodes()
+                .get_node(reference.node_id())
+                .kind()
+                .span();
+            span.contains_inclusive(reference_span)
+        })
+    }
+
+    fn static_candidate_array(
+        &self,
+        expression: &'a Expression<'a>,
+    ) -> Option<Vec<&'a Expression<'a>>> {
+        let array = match expression.without_parentheses() {
+            Expression::ArrayExpression(array) => array,
+            Expression::Identifier(identifier) => {
+                let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
+                let Expression::ArrayExpression(array) =
+                    require::initializer(symbol, self.semantic)?
+                else {
+                    return None;
+                };
+                if self.semantic.symbol_references(symbol).any(|reference| {
+                    reference.is_write() || reference.flags().is_member_write_target()
+                }) {
+                    return None;
+                }
+                array
+            }
+            _ => return None,
+        };
+        let candidates = array
+            .elements
+            .iter()
+            .map(|element| element.as_expression())
+            .collect::<Option<Vec<_>>>()?;
+        (!candidates.is_empty()).then_some(candidates)
+    }
+
+    fn record_candidate_probe(&mut self, candidate: &Path, probe: &Path) {
+        let boundary = self.package_boundary();
+        if !candidate.starts_with(&boundary) || !probe.starts_with(&boundary) {
+            return;
+        }
+        if !self.resolver.is_dir(probe) && !self.resolver.is_file(probe) {
+            return;
+        }
+        if self.resolver.is_dir(candidate) {
+            if candidate != boundary {
+                self.record_directory(candidate.to_path_buf());
+            }
+            return;
+        }
+        if !self.resolver.is_file(candidate) {
+            return;
+        }
+        self.data_files.insert(candidate.to_path_buf());
+        if thinpack_resolve::is_javascript(candidate) {
+            return;
+        }
+        let Some(parent) = candidate.parent() else {
+            return;
+        };
+        if parent != boundary && parent.starts_with(&boundary) {
+            self.record_directory(parent.to_path_buf());
         }
     }
 
@@ -3061,6 +3211,22 @@ impl<'a> SpecifierCollector<'a, '_> {
             static_path::PathEvaluation::Unknown => None,
         }
     }
+}
+
+fn for_of_binding_symbol(statement: &ForOfStatement<'_>) -> Option<SymbolId> {
+    let ForStatementLeft::VariableDeclaration(declaration) = &statement.left else {
+        return None;
+    };
+    let [declarator] = declaration.declarations.as_slice() else {
+        return None;
+    };
+    if declarator.init.is_some() {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
+        return None;
+    };
+    binding.symbol_id.get()
 }
 
 fn collect_pino_logger_options<'a>(expression: &'a Expression<'a>, targets: &mut BTreeSet<String>) {

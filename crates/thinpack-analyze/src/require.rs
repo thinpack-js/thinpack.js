@@ -26,6 +26,7 @@ pub(crate) fn bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
         })
         .collect();
     bindings.extend(umd_factory_require_bindings(semantic));
+    bindings.extend(umd_wrapper_require_bindings(semantic));
     bindings
 }
 
@@ -216,6 +217,155 @@ fn is_require_fallback(expression: &Expression<'_>) -> bool {
         logical.left.without_parentheses(),
         Expression::Identifier(identifier) if identifier.name == "require"
     )
+}
+
+/// Parameters of an inline wrapper function whose own parameter receives the
+/// `CommonJS` runtime `require`, such as the UMD IIFE
+/// `(function (require, exports, module) { ... })(typeof require === "function"
+/// ? require : null, ...)`.
+///
+/// The wrapper parameter shadows the real module-level `require`, but the call
+/// supplies that runtime `require` whenever it is callable. Only direct inline
+/// calls with a proven runtime `require` argument are recognized.
+fn umd_wrapper_require_bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
+    let nodes = semantic.nodes();
+    let mut bindings = FxHashSet::default();
+    for node in nodes.iter() {
+        let AstKind::CallExpression(call) = node.kind() else {
+            continue;
+        };
+        let params = match call.callee.without_parentheses() {
+            Expression::FunctionExpression(wrapper) if !wrapper.r#async && !wrapper.generator => {
+                &wrapper.params
+            }
+            Expression::ArrowFunctionExpression(wrapper) if !wrapper.r#async => &wrapper.params,
+            _ => continue,
+        };
+        for (index, parameter) in params.items.iter().enumerate() {
+            if parameter.initializer.is_some() {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
+                continue;
+            };
+            let Some(symbol) = binding.symbol_id.get() else {
+                continue;
+            };
+            if !wrapper_require_parameter_is_stable(symbol, semantic) {
+                continue;
+            }
+            let Some(argument) = call_argument(call, index) else {
+                continue;
+            };
+            if is_conditional_runtime_require(argument, semantic)
+                || is_runtime_require(argument, semantic)
+            {
+                bindings.insert(symbol);
+            }
+        }
+    }
+    bindings
+}
+
+/// The wrapper parameter may only be reassigned in a guarded `if (!require)`
+/// fallback, as in minimatch 0.2: the real runtime `require` is truthy, so the
+/// fallback branch cannot replace it.
+fn wrapper_require_parameter_is_stable(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
+    if !semantic.scoping().symbol_redeclarations(symbol).is_empty() {
+        return false;
+    }
+    let nodes = semantic.nodes();
+    let mut has_guardable_write = false;
+    for reference in semantic.symbol_references(symbol) {
+        if !reference.is_write() {
+            continue;
+        }
+        has_guardable_write = true;
+        let span = nodes.get_node(reference.node_id()).kind().span();
+        let guarded = nodes
+            .ancestors(reference.node_id())
+            .take_while(|node| {
+                !matches!(
+                    node.kind(),
+                    AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+                )
+            })
+            .any(|node| match node.kind() {
+                AstKind::IfStatement(statement) => {
+                    is_negated_symbol_test(&statement.test, symbol, semantic)
+                        && statement.consequent.span().contains_inclusive(span)
+                }
+                _ => false,
+            });
+        if !guarded {
+            return false;
+        }
+    }
+    !semantic.scoping().symbol_is_mutated(symbol) || has_guardable_write
+}
+
+fn is_negated_symbol_test(
+    expression: &Expression<'_>,
+    symbol: SymbolId,
+    semantic: &Semantic<'_>,
+) -> bool {
+    let Expression::UnaryExpression(unary) = expression.without_parentheses() else {
+        return false;
+    };
+    unary.operator == UnaryOperator::LogicalNot
+        && unary
+            .argument
+            .without_parentheses()
+            .get_identifier_reference()
+            .and_then(|identifier| referenced_symbol(identifier, semantic.scoping()))
+            == Some(symbol)
+}
+
+/// `typeof require === "function" ? require : null` (and the equivalent
+/// `typeof require !== "undefined"` / minified `typeof require < "u"` guards)
+/// receives the module wrapper's real `require` in `CommonJS` contexts.
+fn is_conditional_runtime_require(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let Expression::ConditionalExpression(branch) = expression.without_parentheses() else {
+        return false;
+    };
+    let Expression::BinaryExpression(test) = branch.test.without_parentheses() else {
+        return false;
+    };
+    let Expression::UnaryExpression(typeof_require) = test.left.without_parentheses() else {
+        return false;
+    };
+    let Expression::StringLiteral(right) = test.right.without_parentheses() else {
+        return false;
+    };
+    typeof_require.operator.is_typeof()
+        && is_runtime_require(&typeof_require.argument, semantic)
+        && is_runtime_require(&branch.consequent, semantic)
+        && (is_absent_require_fallback(&branch.alternate, semantic)
+            || is_runtime_require(&branch.alternate, semantic))
+        && matches!(
+            (test.operator, right.value.as_str()),
+            (
+                BinaryOperator::StrictEquality | BinaryOperator::Equality,
+                Some("function")
+            ) | (
+                BinaryOperator::StrictInequality | BinaryOperator::Inequality,
+                Some("undefined")
+            ) | (BinaryOperator::LessThan, Some("u"))
+        )
+}
+
+fn is_absent_require_fallback(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(identifier)
+            if identifier.name == "undefined"
+                && referenced_symbol(identifier, semantic.scoping()).is_none() =>
+        {
+            true
+        }
+        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+        _ => false,
+    }
 }
 
 /// Function parameters that a TypeScript UMD wrapper receives through
