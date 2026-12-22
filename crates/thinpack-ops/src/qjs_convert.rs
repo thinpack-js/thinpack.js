@@ -1,17 +1,45 @@
 //! Direct `rquickjs` value conversions for `#[op2]`.
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use thinpack_engine::rquickjs::{Ctx, TypedArray, Value, qjs};
+use thinpack_engine::rquickjs::{Ctx, Value, qjs};
 use thinpack_engine::{
     JsError, OpValue, array_buffer_raw, big_int_to_string, data_view_raw, js_value_to_op_value,
     op_value_to_js, throw_js_error, typed_array_raw_inner, value_into_raw, wtf8_to_string,
 };
 
 use crate::JsBuffer;
-use crate::convert::{MAX_SAFE_F64, MIN_SAFE_F64, range_error, safe_i128_to_f64, type_error};
+use crate::convert::{MAX_SAFE_F64, MIN_SAFE_F64, range_error, type_error};
+
+pub(crate) const MAX_SAFE_I64: i64 = 9_007_199_254_740_991;
+pub(crate) const MIN_SAFE_I64: i64 = -MAX_SAFE_I64;
+pub(crate) const MAX_SAFE_U64: u64 = 9_007_199_254_740_991;
+
+#[inline]
+pub(crate) const fn safe_i64_to_f64(value: i64) -> Option<f64> {
+    if value < MIN_SAFE_I64 || value > MAX_SAFE_I64 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "value is within the exact JavaScript safe integer range"
+    )]
+    Some(value as f64)
+}
+
+#[inline]
+pub(crate) const fn safe_u64_to_f64(value: u64) -> Option<f64> {
+    if value > MAX_SAFE_U64 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "value is within the exact JavaScript safe integer range"
+    )]
+    Some(value as f64)
+}
 
 /// Returns the JS argument at `index`, reading missing arguments as `undefined`.
 #[doc(hidden)]
@@ -836,12 +864,10 @@ impl IntoQjs for f64 {
 }
 
 macro_rules! impl_into_qjs_checked_ints {
-    ($($ty:ty => $name:literal, |$value:ident| $wide:expr);* $(;)?) => {$(
+    ($($ty:ty => $name:literal, $convert:expr);* $(;)?) => {$(
         impl IntoQjs for $ty {
             fn into_qjs(self, _ctx: &Ctx<'_>) -> Result<qjs::JSValue, JsError> {
-                let $value = self;
-                let wide: Option<i128> = $wide;
-                let number = wide.and_then(safe_i128_to_f64).ok_or_else(|| {
+                let number = ($convert)(self).ok_or_else(|| {
                     range_error(concat!(
                         $name,
                         " value is outside the JavaScript safe integer range"
@@ -853,10 +879,10 @@ macro_rules! impl_into_qjs_checked_ints {
     )*};
 }
 impl_into_qjs_checked_ints! {
-    i64 => "i64", |v| Some(i128::from(v));
-    u64 => "u64", |v| Some(i128::from(v));
-    isize => "isize", |v| i128::try_from(v).ok();
-    usize => "usize", |v| i128::try_from(v).ok();
+    i64 => "i64", safe_i64_to_f64;
+    u64 => "u64", safe_u64_to_f64;
+    isize => "isize", |v| i64::try_from(v).ok().and_then(safe_i64_to_f64);
+    usize => "usize", |v| u64::try_from(v).ok().and_then(safe_u64_to_f64);
 }
 
 impl IntoQjs for String {
@@ -871,15 +897,160 @@ impl IntoQjs for &str {
     }
 }
 
+/// Threshold below which copying into a QuickJS-owned buffer is cheaper than
+/// registering an external Rust backing store and GC finalizer callback.
+const INLINE_COPY_BYTES_LIMIT: usize = 256;
+
+extern "C" fn realloc_boxed_slice(
+    _rt: *mut qjs::JSRuntime,
+    opaque: *mut c_void,
+    ptr: *mut c_void,
+    size: qjs::size_t,
+) -> *mut c_void {
+    if size != 0 {
+        return std::ptr::null_mut();
+    }
+    let len = opaque.addr();
+    // SAFETY: `ptr` and `len` were leaked from `Box<[u8]>` in `bytes_to_uint8_array_raw`,
+    // and QuickJS invokes `realloc_func(..., 0)` exactly once on finalization or detach.
+    unsafe {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+            ptr.cast::<u8>(),
+            len,
+        )));
+    }
+    std::ptr::null_mut()
+}
+
+extern "C" fn realloc_vec_u8(
+    _rt: *mut qjs::JSRuntime,
+    opaque: *mut c_void,
+    ptr: *mut c_void,
+    size: qjs::size_t,
+) -> *mut c_void {
+    if size != 0 {
+        return std::ptr::null_mut();
+    }
+    let cap_cell = opaque.cast::<usize>();
+    // SAFETY: `cap_cell` and `ptr` were leaked from `Box<usize>` and `Vec<u8>` in
+    // `bytes_to_uint8_array_raw`, and QuickJS invokes `realloc_func(..., 0)` exactly once.
+    // `u8` has no drop glue, so reconstructing with `len = 0` frees the exact allocation.
+    unsafe {
+        let cap = *Box::from_raw(cap_cell);
+        drop(Vec::from_raw_parts(ptr.cast::<u8>(), 0, cap));
+    }
+    std::ptr::null_mut()
+}
+
+fn catch_alloc_error(ctx: &Ctx<'_>, message: &'static str) -> JsError {
+    if ctx.has_exception() {
+        let _ = ctx.catch();
+    }
+    JsError::generic(message)
+}
+
+fn bytes_to_uint8_array_raw(ctx: &Ctx<'_>, bytes: Vec<u8>) -> Result<qjs::JSValue, JsError> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    let raw_len = qjs::size_t::try_from(bytes.len())
+        .map_err(|_| range_error("byte buffer length exceeds platform size_t"))?;
+
+    if bytes.len() <= INLINE_COPY_BYTES_LIMIT {
+        let ptr = if raw_len == 0 {
+            std::ptr::null()
+        } else {
+            bytes.as_ptr()
+        };
+        // SAFETY: `ctx_ptr` is live, and `ptr` is either null for `raw_len == 0`
+        // or points to `raw_len` initialized bytes for the duration of the copy.
+        let ta_raw = unsafe { qjs::JS_NewUint8ArrayCopy(ctx_ptr, ptr, raw_len) };
+        // SAFETY: `JS_IsException` only inspects the value tag.
+        if unsafe { qjs::JS_IsException(ta_raw) } {
+            return Err(catch_alloc_error(ctx, "failed to allocate Uint8Array"));
+        }
+        return Ok(ta_raw);
+    }
+
+    // Wrap as an ArrayBuffer first so `JS_NewArrayBuffer` failure unambiguously
+    // means QuickJS never took ownership (avoiding any double-free risk).
+    let mut ab_raw = if bytes.len() == bytes.capacity() {
+        let boxed = bytes.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed).cast::<u8>();
+        let opaque = std::ptr::without_provenance_mut(len);
+        // SAFETY: `ctx_ptr` is live; `ptr` and `len` come from a leaked `Box<[u8]>`.
+        // QuickJS does not invoke `realloc_boxed_slice` if `JS_NewArrayBuffer` fails.
+        let ab = unsafe {
+            qjs::JS_NewArrayBuffer(
+                ctx_ptr,
+                ptr,
+                raw_len,
+                0,
+                Some(realloc_boxed_slice),
+                opaque,
+                false,
+            )
+        };
+        // SAFETY: `JS_IsException` only inspects the value tag.
+        if unsafe { qjs::JS_IsException(ab) } {
+            // SAFETY: `JS_NewArrayBuffer` failed before attaching `realloc_boxed_slice`.
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
+            }
+            return Err(catch_alloc_error(ctx, "failed to allocate Uint8Array"));
+        }
+        ab
+    } else {
+        let mut bytes = std::mem::ManuallyDrop::new(bytes);
+        let cap = bytes.capacity();
+        let ptr = bytes.as_mut_ptr();
+        let cap_cell = Box::into_raw(Box::new(cap));
+        // SAFETY: `ctx_ptr` is live; `ptr`/`cap` and `cap_cell` transfer to QuickJS on success.
+        // QuickJS does not invoke `realloc_vec_u8` if `JS_NewArrayBuffer` fails.
+        let ab = unsafe {
+            qjs::JS_NewArrayBuffer(
+                ctx_ptr,
+                ptr,
+                raw_len,
+                0,
+                Some(realloc_vec_u8),
+                cap_cell.cast::<c_void>(),
+                false,
+            )
+        };
+        // SAFETY: `JS_IsException` only inspects the value tag.
+        if unsafe { qjs::JS_IsException(ab) } {
+            // SAFETY: `JS_NewArrayBuffer` failed before attaching `realloc_vec_u8`.
+            unsafe {
+                drop(Box::from_raw(cap_cell));
+                drop(Vec::from_raw_parts(ptr, 0, cap));
+            }
+            return Err(catch_alloc_error(ctx, "failed to allocate Uint8Array"));
+        }
+        ab
+    };
+
+    // SAFETY: `ctx_ptr` is live and `ab_raw` is an owned ArrayBuffer; `JS_NewTypedArray`
+    // duplicates `ab_raw` internally rather than consuming it.
+    let ta_raw = unsafe {
+        qjs::JS_NewTypedArray(
+            ctx_ptr,
+            1,
+            &raw mut ab_raw,
+            qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+        )
+    };
+    // SAFETY: `ab_raw` is still owned by this function in both success and error cases.
+    unsafe { qjs::JS_FreeValue(ctx_ptr, ab_raw) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(ta_raw) } {
+        return Err(catch_alloc_error(ctx, "failed to allocate Uint8Array"));
+    }
+    Ok(ta_raw)
+}
+
 impl IntoQjs for Vec<u8> {
     fn into_qjs(self, ctx: &Ctx<'_>) -> Result<qjs::JSValue, JsError> {
-        let array = TypedArray::<u8>::new(ctx.clone(), self).map_err(|error| {
-            if matches!(error, thinpack_engine::rquickjs::Error::Exception) {
-                let _ = ctx.catch();
-            }
-            JsError::generic("failed to allocate Uint8Array")
-        })?;
-        Ok(value_into_raw(ctx, array.into_value()))
+        bytes_to_uint8_array_raw(ctx, self)
     }
 }
 

@@ -1,6 +1,9 @@
 //! Direct serde conversion over `rquickjs::Value` without an intermediate [`OpValue`] DOM.
 
+use std::ffi::c_char;
 use std::fmt;
+use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 
 use ::serde::de::value::{MapAccessDeserializer, SeqDeserializer, StrDeserializer};
 use ::serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -8,17 +11,22 @@ use ::serde::ser::{
     self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
     SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
 };
-use thinpack_engine::rquickjs::object::{Filter, ObjectIter, Property};
-use thinpack_engine::rquickjs::{Array, Ctx, Object, String as JsString, TypedArray, Value, qjs};
+use thinpack_engine::rquickjs::{Ctx, Value, qjs};
 use thinpack_engine::{
     JsError, big_int_from_string, exception_details, is_plain_object, value_into_raw,
+    wtf8_to_string,
 };
 
-use crate::convert::{parse_safe_integer, safe_i128_to_f64, safe_u128_to_f64};
+use crate::convert::{MAX_SAFE_F64, parse_safe_integer, safe_i128_to_f64, safe_u128_to_f64};
 use crate::qjs_convert::{
-    BigIntValue, JsStrGuard, any_buffer_raw, bigint_as_any, is_nullish, number_to_js_raw,
-    qjs_to_string, read_number, value_tag,
+    BigIntValue, JsStrGuard, MAX_SAFE_I64, MAX_SAFE_U64, MIN_SAFE_I64, any_buffer_raw,
+    bigint_as_any, is_nullish, number_to_js_raw, qjs_to_string, read_number, safe_i64_to_f64,
+    safe_u64_to_f64, value_tag,
 };
+
+const DEFINE_PROP_FLAGS: qjs::c_int = (qjs::JS_PROP_C_W_E | qjs::JS_PROP_THROW).cast_signed();
+const OWN_ENUM_STRING_FLAGS: qjs::c_int =
+    (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY).cast_signed();
 
 /// Deserializes a structured Rust value directly from an `rquickjs::Value`.
 ///
@@ -47,9 +55,9 @@ pub fn to_serde_js<'js, T: Serialize + ?Sized>(
     ctx: &Ctx<'js>,
     value: &T,
 ) -> Result<Value<'js>, JsError> {
-    value
-        .serialize(JsSerializer { ctx })
-        .map_err(BridgeError::into_op_error)
+    let raw = to_serde_qjs(ctx, value)?;
+    // SAFETY: `raw` is an owned non-exception JSValue created in `ctx`.
+    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
 }
 
 #[doc(hidden)]
@@ -62,7 +70,9 @@ pub fn to_serde_qjs<T: Serialize + ?Sized>(
     ctx: &Ctx<'_>,
     value: &T,
 ) -> Result<qjs::JSValue, JsError> {
-    to_serde_js(ctx, value).map(|value| value_into_raw(ctx, value))
+    value
+        .serialize(JsSerializer { ctx })
+        .map_err(BridgeError::into_op_error)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,9 +87,13 @@ impl BridgeError {
         Self(JsError::generic(message))
     }
 
+    fn take_exception(ctx: &Ctx<'_>) -> Self {
+        Self(exception_details(&ctx.catch()))
+    }
+
     fn from_rquickjs(ctx: &Ctx<'_>, error: &thinpack_engine::rquickjs::Error) -> Self {
         if matches!(error, thinpack_engine::rquickjs::Error::Exception) {
-            return Self(exception_details(&ctx.catch()));
+            return Self::take_exception(ctx);
         }
         Self::generic(error.to_string())
     }
@@ -188,85 +202,335 @@ fn invalid_type(raw: qjs::JSValue, expected: &str) -> BridgeError {
     ))
 }
 
-fn raw_to_value<'js>(ctx: &Ctx<'js>, raw: qjs::JSValue) -> Value<'js> {
-    // SAFETY: `JS_DupValue` transfers one owned reference to `Value::from_raw`.
-    unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(ctx.as_raw().as_ptr(), raw)) }
+/// Owned raw `QuickJS` value released automatically on drop unless unwrapped via `into_raw`.
+struct OwnedValue<'ctx> {
+    ctx: *mut qjs::JSContext,
+    raw: qjs::JSValue,
+    _ctx: PhantomData<&'ctx ()>,
 }
 
-fn define_own_prop<'js>(
-    ctx: &Ctx<'js>,
-    object: &Object<'js>,
+impl OwnedValue<'_> {
+    const fn new(ctx: *mut qjs::JSContext, raw: qjs::JSValue) -> Self {
+        Self {
+            ctx,
+            raw,
+            _ctx: PhantomData,
+        }
+    }
+
+    fn into_raw(self) -> qjs::JSValue {
+        ManuallyDrop::new(self).raw
+    }
+}
+
+impl Drop for OwnedValue<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` is owned by this guard for `self.ctx`.
+        unsafe { qjs::JS_FreeValue(self.ctx, self.raw) };
+    }
+}
+
+/// Owned `QuickJS` atom C string freed automatically on drop.
+struct AtomCStr<'ctx> {
+    ctx: *mut qjs::JSContext,
+    ptr: *const c_char,
+    len: usize,
+    _ctx: PhantomData<&'ctx ()>,
+}
+
+impl AtomCStr<'_> {
+    const fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to `self.len` live bytes owned until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for AtomCStr<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was returned by `JS_AtomToCStringLen` for `self.ctx`.
+        unsafe { qjs::JS_FreeCString(self.ctx, self.ptr) };
+    }
+}
+
+/// Owned `QuickJS` enumerable string property table freed via `JS_FreePropertyEnum`.
+struct OwnProps<'ctx> {
+    ctx: *mut qjs::JSContext,
+    tab: *mut qjs::JSPropertyEnum,
+    len: u32,
+    index: u32,
+    _ctx: PhantomData<&'ctx ()>,
+}
+
+impl<'ctx> OwnProps<'ctx> {
+    fn new(ctx: &'ctx Ctx<'_>, object: qjs::JSValue) -> BridgeResult<Self> {
+        let ctx_ptr = ctx.as_raw().as_ptr();
+        let mut tab: *mut qjs::JSPropertyEnum = std::ptr::null_mut();
+        let mut len: u32 = 0;
+        // SAFETY: `ctx_ptr` is live and `object` is a rooted object value in `ctx`.
+        if unsafe {
+            qjs::JS_GetOwnPropertyNames(
+                ctx_ptr,
+                &raw mut tab,
+                &raw mut len,
+                object,
+                OWN_ENUM_STRING_FLAGS,
+            )
+        } < 0
+        {
+            return Err(BridgeError::take_exception(ctx));
+        }
+        Ok(Self {
+            ctx: ctx_ptr,
+            tab,
+            len,
+            index: 0,
+            _ctx: PhantomData,
+        })
+    }
+
+    const fn len(&self) -> u32 {
+        self.len
+    }
+
+    fn next_atom(&mut self) -> Option<qjs::JSAtom> {
+        if self.index >= self.len {
+            return None;
+        }
+        // SAFETY: `self.index < self.len`, and `self.tab` holds `self.len` initialized entries
+        // owned by `self` until `Drop`.
+        let atom = unsafe { (*self.tab.add(self.index as usize)).atom };
+        self.index += 1;
+        Some(atom)
+    }
+}
+
+impl Drop for OwnProps<'_> {
+    fn drop(&mut self) {
+        if !self.tab.is_null() {
+            // SAFETY: `self.tab` and its `self.len` atoms were returned by `JS_GetOwnPropertyNames`.
+            unsafe { qjs::JS_FreePropertyEnum(self.ctx, self.tab, self.len) };
+        }
+    }
+}
+
+fn atom_to_cstr<'ctx>(ctx: &'ctx Ctx<'_>, atom: qjs::JSAtom) -> BridgeResult<AtomCStr<'ctx>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    let mut len: qjs::size_t = 0;
+    // SAFETY: `ctx_ptr` is live and `atom` is owned by the caller's live `OwnProps`.
+    let ptr = unsafe { qjs::JS_AtomToCStringLen(ctx_ptr, &raw mut len, atom) };
+    if ptr.is_null() {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    let Ok(len) = usize::try_from(len) else {
+        // SAFETY: `ptr` was returned by `JS_AtomToCStringLen` for `ctx_ptr`.
+        unsafe { qjs::JS_FreeCString(ctx_ptr, ptr) };
+        return Err(BridgeError::generic("property key length exceeds usize"));
+    };
+    Ok(AtomCStr {
+        ctx: ctx_ptr,
+        ptr,
+        len,
+        _ctx: PhantomData,
+    })
+}
+
+fn get_property_raw<'ctx>(
+    ctx: &'ctx Ctx<'_>,
+    object: qjs::JSValue,
+    atom: qjs::JSAtom,
+) -> BridgeResult<OwnedValue<'ctx>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live, `object` is rooted in `ctx`, and `atom` is live.
+    let raw = unsafe { qjs::JS_GetProperty(ctx_ptr, object, atom) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    Ok(OwnedValue::new(ctx_ptr, raw))
+}
+
+fn get_property_uint32_raw<'ctx>(
+    ctx: &'ctx Ctx<'_>,
+    array: qjs::JSValue,
+    index: u32,
+) -> BridgeResult<OwnedValue<'ctx>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live and `array` is a rooted object value in `ctx`.
+    let raw = unsafe { qjs::JS_GetPropertyUint32(ctx_ptr, array, index) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    Ok(OwnedValue::new(ctx_ptr, raw))
+}
+
+fn array_len(ctx: &Ctx<'_>, array: qjs::JSValue) -> BridgeResult<usize> {
+    let mut len: i64 = 0;
+    // SAFETY: `ctx` is live and `array` is a rooted object value in `ctx`.
+    if unsafe { qjs::JS_GetLength(ctx.as_raw().as_ptr(), array, &raw mut len) } < 0 {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    usize::try_from(len).map_err(|_| BridgeError::generic("array length out of range"))
+}
+
+fn new_object_raw<'ctx>(ctx: &'ctx Ctx<'_>) -> BridgeResult<OwnedValue<'ctx>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live and `JS_NewObject` returns an owned JSValue or exception.
+    let raw = unsafe { qjs::JS_NewObject(ctx_ptr) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    Ok(OwnedValue::new(ctx_ptr, raw))
+}
+
+fn new_array_raw<'ctx>(ctx: &'ctx Ctx<'_>) -> BridgeResult<OwnedValue<'ctx>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live and `JS_NewArray` returns an owned JSValue or exception.
+    let raw = unsafe { qjs::JS_NewArray(ctx_ptr) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    Ok(OwnedValue::new(ctx_ptr, raw))
+}
+
+fn new_string_raw(ctx: &Ctx<'_>, text: &str) -> BridgeResult<qjs::JSValue> {
+    let len = qjs::size_t::try_from(text.len())
+        .map_err(|_| BridgeError::generic("string length exceeds platform size_t"))?;
+    // SAFETY: `ctx` is live and `text` points to `len` valid UTF-8 bytes.
+    let raw = unsafe { qjs::JS_NewStringLen(ctx.as_raw().as_ptr(), text.as_ptr().cast(), len) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    Ok(raw)
+}
+
+fn new_uint8_array_copy_raw(ctx: &Ctx<'_>, value: &[u8]) -> BridgeResult<qjs::JSValue> {
+    let len = qjs::size_t::try_from(value.len())
+        .map_err(|_| BridgeError::generic("byte buffer length exceeds platform size_t"))?;
+    let ptr = if len == 0 {
+        std::ptr::null()
+    } else {
+        value.as_ptr()
+    };
+    // SAFETY: `ctx` is live, and `ptr` is null for `len == 0` or points to `len` initialized bytes.
+    let raw = unsafe { qjs::JS_NewUint8ArrayCopy(ctx.as_raw().as_ptr(), ptr, len) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    Ok(raw)
+}
+
+fn define_own_prop(
+    ctx: &Ctx<'_>,
+    object: qjs::JSValue,
     key: &str,
-    value: Value<'js>,
+    value: qjs::JSValue,
 ) -> BridgeResult<()> {
-    object
-        .prop(
-            key,
-            Property::from(value).writable().enumerable().configurable(),
-        )
-        .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?;
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    let Ok(len) = qjs::size_t::try_from(key.len()) else {
+        // SAFETY: `value` is owned by this function and has not been consumed.
+        unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
+        return Err(BridgeError::generic(
+            "property name length exceeds platform size_t",
+        ));
+    };
+    // SAFETY: `ctx_ptr` is live and `key` points to `len` UTF-8 bytes.
+    let atom = unsafe { qjs::JS_NewAtomLen(ctx_ptr, key.as_ptr().cast(), len) };
+    if atom == qjs::JS_ATOM_NULL {
+        // SAFETY: `value` is owned by this function and has not been consumed.
+        unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
+        return Err(BridgeError::take_exception(ctx));
+    }
+    // SAFETY: `ctx_ptr` is live, `object` is a rooted object in `ctx`, `atom` is live,
+    // and `JS_DefinePropertyValue` unconditionally consumes `value` even on failure.
+    let result =
+        unsafe { qjs::JS_DefinePropertyValue(ctx_ptr, object, atom, value, DEFINE_PROP_FLAGS) };
+    // SAFETY: `atom` is owned by this function and not consumed by `JS_DefinePropertyValue`.
+    unsafe { qjs::JS_FreeAtom(ctx_ptr, atom) };
+    if result < 0 {
+        return Err(BridgeError::take_exception(ctx));
+    }
     Ok(())
 }
 
-fn tagged<'js>(ctx: &Ctx<'js>, variant: &str, payload: Value<'js>) -> BridgeResult<Value<'js>> {
-    let object =
-        Object::new(ctx.clone()).map_err(|error| BridgeError::from_rquickjs(ctx, &error))?;
-    define_own_prop(ctx, &object, variant, payload)?;
-    Ok(object.into_value())
+fn tagged(ctx: &Ctx<'_>, variant: &str, payload: qjs::JSValue) -> BridgeResult<qjs::JSValue> {
+    let object = match new_object_raw(ctx) {
+        Ok(object) => object,
+        Err(error) => {
+            // SAFETY: `payload` is owned by this function and was not consumed.
+            unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), payload) };
+            return Err(error);
+        }
+    };
+    define_own_prop(ctx, object.raw, variant, payload)?;
+    Ok(object.into_raw())
 }
 
-fn new_bigint_i64<'js>(ctx: &Ctx<'js>, value: i64) -> BridgeResult<Value<'js>> {
+fn new_bigint_i64_raw(ctx: &Ctx<'_>, value: i64) -> BridgeResult<qjs::JSValue> {
     // SAFETY: `ctx` is live and `JS_NewBigInt64` returns an owned JSValue or exception.
     let raw = unsafe { qjs::JS_NewBigInt64(ctx.as_raw().as_ptr(), value) };
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(raw) } {
-        return Err(BridgeError::from_rquickjs(
-            ctx,
-            &thinpack_engine::rquickjs::Error::Exception,
-        ));
+        return Err(BridgeError::take_exception(ctx));
     }
-    // SAFETY: `raw` is an owned non-exception JSValue created in `ctx`.
-    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
+    Ok(raw)
 }
 
-fn new_bigint_u64<'js>(ctx: &Ctx<'js>, value: u64) -> BridgeResult<Value<'js>> {
+fn new_bigint_u64_raw(ctx: &Ctx<'_>, value: u64) -> BridgeResult<qjs::JSValue> {
     // SAFETY: `ctx` is live and `JS_NewBigUint64` returns an owned JSValue or exception.
     let raw = unsafe { qjs::JS_NewBigUint64(ctx.as_raw().as_ptr(), value) };
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(raw) } {
-        return Err(BridgeError::from_rquickjs(
-            ctx,
-            &thinpack_engine::rquickjs::Error::Exception,
-        ));
+        return Err(BridgeError::take_exception(ctx));
     }
-    // SAFETY: `raw` is an owned non-exception JSValue created in `ctx`.
-    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
+    Ok(raw)
 }
 
-fn js_number<'js>(ctx: &Ctx<'js>, value: f64) -> Value<'js> {
-    // SAFETY: `JS_NewFloat64` produces an inline int or float64 value with no refcount.
-    unsafe { Value::from_raw(ctx.clone(), number_to_js_raw(value)) }
+fn number_from_i64(ctx: &Ctx<'_>, value: i64) -> BridgeResult<qjs::JSValue> {
+    if let Ok(int) = i32::try_from(value) {
+        return Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, int));
+    }
+    if let Some(number) = safe_i64_to_f64(value) {
+        return Ok(number_to_js_raw(number));
+    }
+    new_bigint_i64_raw(ctx, value)
 }
 
-fn number_from_i128<'js>(ctx: &Ctx<'js>, value: i128) -> BridgeResult<Value<'js>> {
+fn number_from_u64(ctx: &Ctx<'_>, value: u64) -> BridgeResult<qjs::JSValue> {
+    if let Ok(int) = i32::try_from(value) {
+        return Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, int));
+    }
+    if let Some(number) = safe_u64_to_f64(value) {
+        return Ok(number_to_js_raw(number));
+    }
+    new_bigint_u64_raw(ctx, value)
+}
+
+fn number_from_i128(ctx: &Ctx<'_>, value: i128) -> BridgeResult<qjs::JSValue> {
     if let Some(number) = safe_i128_to_f64(value) {
-        return Ok(js_number(ctx, number));
+        return Ok(number_to_js_raw(number));
     }
     if let Ok(narrow) = i64::try_from(value) {
-        return new_bigint_i64(ctx, narrow);
+        return new_bigint_i64_raw(ctx, narrow);
     }
     big_int_from_string(ctx, &value.to_string())
+        .map(|val| value_into_raw(ctx, val))
         .map_err(|error| BridgeError::from_rquickjs(ctx, &error))
 }
 
-fn number_from_u128<'js>(ctx: &Ctx<'js>, value: u128) -> BridgeResult<Value<'js>> {
+fn number_from_u128(ctx: &Ctx<'_>, value: u128) -> BridgeResult<qjs::JSValue> {
     if let Some(number) = safe_u128_to_f64(value) {
-        return Ok(js_number(ctx, number));
+        return Ok(number_to_js_raw(number));
     }
     if let Ok(narrow) = u64::try_from(value) {
-        return new_bigint_u64(ctx, narrow);
+        return new_bigint_u64_raw(ctx, narrow);
     }
     big_int_from_string(ctx, &value.to_string())
+        .map(|val| value_into_raw(ctx, val))
         .map_err(|error| BridgeError::from_rquickjs(ctx, &error))
 }
 
@@ -278,7 +542,7 @@ struct JsSerializer<'a, 'js> {
 struct SequenceSerializer<'a, 'js> {
     ctx: &'a Ctx<'js>,
     variant: Option<&'static str>,
-    array: Array<'js>,
+    array: OwnedValue<'a>,
     index: usize,
 }
 
@@ -287,23 +551,30 @@ impl<'a, 'js> SequenceSerializer<'a, 'js> {
         Ok(Self {
             ctx,
             variant,
-            array: Array::new(ctx.clone())
-                .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?,
+            array: new_array_raw(ctx)?,
             index: 0,
         })
     }
 
     fn push<T: ?Sized + Serialize>(&mut self, value: &T) -> BridgeResult<()> {
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        self.array
-            .set(self.index, item)
-            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?;
+        let ctx_ptr = self.ctx.as_raw().as_ptr();
+        let Ok(index) = u32::try_from(self.index) else {
+            // SAFETY: `item` is owned by this function and has not been consumed.
+            unsafe { qjs::JS_FreeValue(ctx_ptr, item) };
+            return Err(BridgeError::generic("array length exceeds u32::MAX"));
+        };
+        // SAFETY: `ctx_ptr` is live, `self.array.raw` is a live array in `ctx`, and
+        // `JS_SetPropertyUint32` unconditionally consumes `item` even on failure.
+        if unsafe { qjs::JS_SetPropertyUint32(ctx_ptr, self.array.raw, index, item) } < 0 {
+            return Err(BridgeError::take_exception(self.ctx));
+        }
         self.index += 1;
         Ok(())
     }
 
-    fn finish(self) -> BridgeResult<Value<'js>> {
-        let array = self.array.into_value();
+    fn finish(self) -> BridgeResult<qjs::JSValue> {
+        let array = self.array.into_raw();
         match self.variant {
             Some(variant) => tagged(self.ctx, variant, array),
             None => Ok(array),
@@ -313,15 +584,15 @@ impl<'a, 'js> SequenceSerializer<'a, 'js> {
 
 macro_rules! impl_sequence_serializer {
     ($( $trait:ident, $method:ident; )*) => {$(
-        impl<'js> $trait for SequenceSerializer<'_, 'js> {
-            type Ok = Value<'js>;
+        impl $trait for SequenceSerializer<'_, '_> {
+            type Ok = qjs::JSValue;
             type Error = BridgeError;
 
             fn $method<T: ?Sized + Serialize>(&mut self, value: &T) -> BridgeResult<()> {
                 self.push(value)
             }
 
-            fn end(self) -> BridgeResult<Value<'js>> {
+            fn end(self) -> BridgeResult<qjs::JSValue> {
                 self.finish()
             }
         }
@@ -337,7 +608,7 @@ impl_sequence_serializer! {
 
 struct StructSerializer<'a, 'js> {
     ctx: &'a Ctx<'js>,
-    object: Object<'js>,
+    object: OwnedValue<'a>,
     variant: Option<&'static str>,
 }
 
@@ -345,19 +616,18 @@ impl<'a, 'js> StructSerializer<'a, 'js> {
     fn new(ctx: &'a Ctx<'js>, variant: Option<&'static str>) -> BridgeResult<Self> {
         Ok(Self {
             ctx,
-            object: Object::new(ctx.clone())
-                .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?,
+            object: new_object_raw(ctx)?,
             variant,
         })
     }
 
     fn push<T: ?Sized + Serialize>(&self, key: &'static str, value: &T) -> BridgeResult<()> {
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        define_own_prop(self.ctx, &self.object, key, item)
+        define_own_prop(self.ctx, self.object.raw, key, item)
     }
 
-    fn finish(self) -> BridgeResult<Value<'js>> {
-        let object = self.object.into_value();
+    fn finish(self) -> BridgeResult<qjs::JSValue> {
+        let object = self.object.into_raw();
         match self.variant {
             Some(variant) => tagged(self.ctx, variant, object),
             None => Ok(object),
@@ -367,8 +637,8 @@ impl<'a, 'js> StructSerializer<'a, 'js> {
 
 macro_rules! impl_struct_serializer {
     ($( $trait:ident; )*) => {$(
-        impl<'js> $trait for StructSerializer<'_, 'js> {
-            type Ok = Value<'js>;
+        impl $trait for StructSerializer<'_, '_> {
+            type Ok = qjs::JSValue;
             type Error = BridgeError;
 
             fn serialize_field<T: ?Sized + Serialize>(
@@ -379,7 +649,7 @@ macro_rules! impl_struct_serializer {
                 self.push(key, value)
             }
 
-            fn end(self) -> BridgeResult<Value<'js>> {
+            fn end(self) -> BridgeResult<qjs::JSValue> {
                 self.finish()
             }
         }
@@ -393,7 +663,7 @@ impl_struct_serializer! {
 
 struct MapSerializer<'a, 'js> {
     ctx: &'a Ctx<'js>,
-    object: Object<'js>,
+    object: OwnedValue<'a>,
     pending_key: Option<String>,
 }
 
@@ -401,19 +671,18 @@ impl<'a, 'js> MapSerializer<'a, 'js> {
     fn new(ctx: &'a Ctx<'js>) -> BridgeResult<Self> {
         Ok(Self {
             ctx,
-            object: Object::new(ctx.clone())
-                .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?,
+            object: new_object_raw(ctx)?,
             pending_key: None,
         })
     }
 }
 
-impl<'js> SerializeMap for MapSerializer<'_, 'js> {
-    type Ok = Value<'js>;
+impl SerializeMap for MapSerializer<'_, '_> {
+    type Ok = qjs::JSValue;
     type Error = BridgeError;
 
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> BridgeResult<()> {
-        self.pending_key = Some(map_key_to_string(self.ctx, key)?);
+        self.pending_key = Some(key.serialize(MapKeySerializer { ctx: self.ctx })?);
         Ok(())
     }
 
@@ -423,7 +692,7 @@ impl<'js> SerializeMap for MapSerializer<'_, 'js> {
             .take()
             .ok_or_else(|| BridgeError::generic("map value serialized before key"))?;
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        define_own_prop(self.ctx, &self.object, &key, item)
+        define_own_prop(self.ctx, self.object.raw, &key, item)
     }
 
     fn serialize_entry<K: ?Sized + Serialize, V: ?Sized + Serialize>(
@@ -434,36 +703,240 @@ impl<'js> SerializeMap for MapSerializer<'_, 'js> {
         if self.pending_key.is_some() {
             return Err(BridgeError::generic("map key serialized without a value"));
         }
-        let key = map_key_to_string(self.ctx, key)?;
+        let key = key.serialize(MapKeySerializer { ctx: self.ctx })?;
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        define_own_prop(self.ctx, &self.object, &key, item)
+        define_own_prop(self.ctx, self.object.raw, &key, item)
     }
 
-    fn end(self) -> BridgeResult<Value<'js>> {
+    fn end(self) -> BridgeResult<qjs::JSValue> {
         if self.pending_key.is_some() {
             return Err(BridgeError::generic("map key serialized without a value"));
         }
-        Ok(self.object.into_value())
+        Ok(self.object.into_raw())
     }
 }
 
-fn map_key_to_string<T: ?Sized + Serialize>(ctx: &Ctx<'_>, key: &T) -> BridgeResult<String> {
-    let value = key.serialize(JsSerializer { ctx })?;
-    let raw = value.as_raw();
-    match value_tag(raw) {
-        qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => Ok(qjs_to_string(ctx, raw)?),
-        qjs::JS_TAG_INT | qjs::JS_TAG_FLOAT64 => Ok(read_number(raw, "number")?.to_string()),
-        // SAFETY: tag verified as `JS_TAG_BOOL`.
-        qjs::JS_TAG_BOOL => Ok(unsafe { qjs::JS_VALUE_GET_BOOL(raw) }.to_string()),
-        _ => Err(BridgeError::type_error(format!(
-            "map keys must be strings, got {}",
-            describe_raw(raw)
-        ))),
+fn non_string_key(got: &str) -> BridgeError {
+    BridgeError::type_error(format!("map keys must be strings, got {got}"))
+}
+
+#[derive(Clone, Copy)]
+struct MapKeySerializer<'ctx, 'js> {
+    ctx: &'ctx Ctx<'js>,
+}
+
+impl Serializer for MapKeySerializer<'_, '_> {
+    type Ok = String;
+    type Error = BridgeError;
+    type SerializeSeq = ser::Impossible<String, BridgeError>;
+    type SerializeTuple = ser::Impossible<String, BridgeError>;
+    type SerializeTupleStruct = ser::Impossible<String, BridgeError>;
+    type SerializeTupleVariant = ser::Impossible<String, BridgeError>;
+    type SerializeMap = ser::Impossible<String, BridgeError>;
+    type SerializeStruct = ser::Impossible<String, BridgeError>;
+    type SerializeStructVariant = ser::Impossible<String, BridgeError>;
+
+    fn serialize_bool(self, value: bool) -> BridgeResult<String> {
+        Ok(value.to_string())
+    }
+
+    fn serialize_i8(self, value: i8) -> BridgeResult<String> {
+        Ok(value.to_string())
+    }
+
+    fn serialize_i16(self, value: i16) -> BridgeResult<String> {
+        Ok(value.to_string())
+    }
+
+    fn serialize_i32(self, value: i32) -> BridgeResult<String> {
+        Ok(value.to_string())
+    }
+
+    fn serialize_i64(self, value: i64) -> BridgeResult<String> {
+        if (MIN_SAFE_I64..=MAX_SAFE_I64).contains(&value) {
+            Ok(value.to_string())
+        } else {
+            Err(non_string_key("bigint"))
+        }
+    }
+
+    fn serialize_i128(self, value: i128) -> BridgeResult<String> {
+        let Ok(narrow) = i64::try_from(value) else {
+            return Err(non_string_key("bigint"));
+        };
+        self.serialize_i64(narrow)
+    }
+
+    fn serialize_u8(self, value: u8) -> BridgeResult<String> {
+        Ok(value.to_string())
+    }
+
+    fn serialize_u16(self, value: u16) -> BridgeResult<String> {
+        Ok(value.to_string())
+    }
+
+    fn serialize_u32(self, value: u32) -> BridgeResult<String> {
+        Ok(value.to_string())
+    }
+
+    fn serialize_u64(self, value: u64) -> BridgeResult<String> {
+        if value <= MAX_SAFE_U64 {
+            Ok(value.to_string())
+        } else {
+            Err(non_string_key("bigint"))
+        }
+    }
+
+    fn serialize_u128(self, value: u128) -> BridgeResult<String> {
+        let Ok(narrow) = u64::try_from(value) else {
+            return Err(non_string_key("bigint"));
+        };
+        self.serialize_u64(narrow)
+    }
+
+    fn serialize_f32(self, value: f32) -> BridgeResult<String> {
+        self.serialize_f64(f64::from(value))
+    }
+
+    fn serialize_f64(self, value: f64) -> BridgeResult<String> {
+        if value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_F64 {
+            if value == 0.0 {
+                return Ok("0".to_owned());
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "value is finite, integral, and within JS safe integer range"
+            )]
+            return Ok((value as i64).to_string());
+        }
+        // Use QuickJS for NaN/Infinity/scientific notation so map keys match JS `String(n)`.
+        let raw = qjs::JS_NewFloat64(value);
+        let ctx_ptr = self.ctx.as_raw().as_ptr();
+        let mut len: usize = 0;
+        // SAFETY: `ctx_ptr` is live and `raw` is a non-refcounted JS float primitive.
+        let ptr = unsafe { qjs::JS_ToCStringLen(ctx_ptr, &raw mut len, raw) };
+        if ptr.is_null() {
+            return Err(BridgeError::take_exception(self.ctx));
+        }
+        // SAFETY: `ptr` points to `len` valid UTF-8 bytes owned until `JS_FreeCString`.
+        let text = unsafe {
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+            let out = std::str::from_utf8(bytes).map_or_else(
+                |_| String::from_utf8_lossy(bytes).into_owned(),
+                str::to_owned,
+            );
+            qjs::JS_FreeCString(ctx_ptr, ptr);
+            out
+        };
+        Ok(text)
+    }
+
+    fn serialize_char(self, value: char) -> BridgeResult<String> {
+        Ok(value.to_string())
+    }
+
+    fn serialize_str(self, value: &str) -> BridgeResult<String> {
+        Ok(value.to_owned())
+    }
+
+    fn serialize_bytes(self, _value: &[u8]) -> BridgeResult<String> {
+        Err(non_string_key("Uint8Array"))
+    }
+
+    fn serialize_none(self) -> BridgeResult<String> {
+        Err(non_string_key("null"))
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> BridgeResult<String> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> BridgeResult<String> {
+        Err(non_string_key("null"))
+    }
+
+    fn serialize_unit_struct(self, _name: &'static str) -> BridgeResult<String> {
+        Err(non_string_key("null"))
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> BridgeResult<String> {
+        Ok(variant.to_owned())
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> BridgeResult<String> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+        _value: &T,
+    ) -> BridgeResult<String> {
+        Err(non_string_key("object"))
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> BridgeResult<Self::SerializeSeq> {
+        Err(non_string_key("array"))
+    }
+
+    fn serialize_tuple(self, _len: usize) -> BridgeResult<Self::SerializeTuple> {
+        Err(non_string_key("array"))
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> BridgeResult<Self::SerializeTupleStruct> {
+        Err(non_string_key("array"))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> BridgeResult<Self::SerializeTupleVariant> {
+        Err(non_string_key("object"))
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> BridgeResult<Self::SerializeMap> {
+        Err(non_string_key("object"))
+    }
+
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> BridgeResult<Self::SerializeStruct> {
+        Err(non_string_key("object"))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> BridgeResult<Self::SerializeStructVariant> {
+        Err(non_string_key("object"))
     }
 }
 
 impl<'a, 'js> Serializer for JsSerializer<'a, 'js> {
-    type Ok = Value<'js>;
+    type Ok = qjs::JSValue;
     type Error = BridgeError;
     type SerializeSeq = SequenceSerializer<'a, 'js>;
     type SerializeTuple = SequenceSerializer<'a, 'js>;
@@ -473,92 +946,88 @@ impl<'a, 'js> Serializer for JsSerializer<'a, 'js> {
     type SerializeStruct = StructSerializer<'a, 'js>;
     type SerializeStructVariant = StructSerializer<'a, 'js>;
 
-    fn serialize_bool(self, value: bool) -> BridgeResult<Value<'js>> {
-        Ok(Value::new_bool(self.ctx.clone(), value))
+    fn serialize_bool(self, value: bool) -> BridgeResult<qjs::JSValue> {
+        Ok(if value { qjs::JS_TRUE } else { qjs::JS_FALSE })
     }
 
-    fn serialize_i8(self, value: i8) -> BridgeResult<Value<'js>> {
-        Ok(Value::new_int(self.ctx.clone(), i32::from(value)))
+    fn serialize_i8(self, value: i8) -> BridgeResult<qjs::JSValue> {
+        Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, i32::from(value)))
     }
 
-    fn serialize_i16(self, value: i16) -> BridgeResult<Value<'js>> {
-        Ok(Value::new_int(self.ctx.clone(), i32::from(value)))
+    fn serialize_i16(self, value: i16) -> BridgeResult<qjs::JSValue> {
+        Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, i32::from(value)))
     }
 
-    fn serialize_i32(self, value: i32) -> BridgeResult<Value<'js>> {
-        Ok(Value::new_int(self.ctx.clone(), value))
+    fn serialize_i32(self, value: i32) -> BridgeResult<qjs::JSValue> {
+        Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, value))
     }
 
-    fn serialize_i64(self, value: i64) -> BridgeResult<Value<'js>> {
-        number_from_i128(self.ctx, i128::from(value))
+    fn serialize_i64(self, value: i64) -> BridgeResult<qjs::JSValue> {
+        number_from_i64(self.ctx, value)
     }
 
-    fn serialize_i128(self, value: i128) -> BridgeResult<Value<'js>> {
+    fn serialize_i128(self, value: i128) -> BridgeResult<qjs::JSValue> {
         number_from_i128(self.ctx, value)
     }
 
-    fn serialize_u8(self, value: u8) -> BridgeResult<Value<'js>> {
-        Ok(Value::new_int(self.ctx.clone(), i32::from(value)))
+    fn serialize_u8(self, value: u8) -> BridgeResult<qjs::JSValue> {
+        Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, i32::from(value)))
     }
 
-    fn serialize_u16(self, value: u16) -> BridgeResult<Value<'js>> {
-        Ok(Value::new_int(self.ctx.clone(), i32::from(value)))
+    fn serialize_u16(self, value: u16) -> BridgeResult<qjs::JSValue> {
+        Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, i32::from(value)))
     }
 
-    fn serialize_u32(self, value: u32) -> BridgeResult<Value<'js>> {
-        Ok(js_number(self.ctx, f64::from(value)))
+    fn serialize_u32(self, value: u32) -> BridgeResult<qjs::JSValue> {
+        Ok(i32::try_from(value).map_or_else(
+            |_| number_to_js_raw(f64::from(value)),
+            |int| qjs::JS_MKVAL(qjs::JS_TAG_INT, int),
+        ))
     }
 
-    fn serialize_u64(self, value: u64) -> BridgeResult<Value<'js>> {
-        number_from_u128(self.ctx, u128::from(value))
+    fn serialize_u64(self, value: u64) -> BridgeResult<qjs::JSValue> {
+        number_from_u64(self.ctx, value)
     }
 
-    fn serialize_u128(self, value: u128) -> BridgeResult<Value<'js>> {
+    fn serialize_u128(self, value: u128) -> BridgeResult<qjs::JSValue> {
         number_from_u128(self.ctx, value)
     }
 
-    fn serialize_f32(self, value: f32) -> BridgeResult<Value<'js>> {
-        Ok(js_number(self.ctx, f64::from(value)))
+    fn serialize_f32(self, value: f32) -> BridgeResult<qjs::JSValue> {
+        Ok(number_to_js_raw(f64::from(value)))
     }
 
-    fn serialize_f64(self, value: f64) -> BridgeResult<Value<'js>> {
-        Ok(js_number(self.ctx, value))
+    fn serialize_f64(self, value: f64) -> BridgeResult<qjs::JSValue> {
+        Ok(number_to_js_raw(value))
     }
 
-    fn serialize_char(self, value: char) -> BridgeResult<Value<'js>> {
+    fn serialize_char(self, value: char) -> BridgeResult<qjs::JSValue> {
         let mut buf = [0_u8; 4];
-        let text = value.encode_utf8(&mut buf);
-        JsString::from_str(self.ctx.clone(), text)
-            .map(JsString::into_value)
-            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))
+        new_string_raw(self.ctx, value.encode_utf8(&mut buf))
     }
 
-    fn serialize_str(self, value: &str) -> BridgeResult<Value<'js>> {
-        JsString::from_str(self.ctx.clone(), value)
-            .map(JsString::into_value)
-            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))
+    fn serialize_str(self, value: &str) -> BridgeResult<qjs::JSValue> {
+        new_string_raw(self.ctx, value)
     }
 
-    fn serialize_bytes(self, value: &[u8]) -> BridgeResult<Value<'js>> {
-        TypedArray::<u8>::new_copy(self.ctx.clone(), value)
-            .map(TypedArray::into_value)
-            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))
+    fn serialize_bytes(self, value: &[u8]) -> BridgeResult<qjs::JSValue> {
+        new_uint8_array_copy_raw(self.ctx, value)
     }
 
-    fn serialize_none(self) -> BridgeResult<Value<'js>> {
-        Ok(Value::new_null(self.ctx.clone()))
+    fn serialize_none(self) -> BridgeResult<qjs::JSValue> {
+        Ok(qjs::JS_NULL)
     }
 
-    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> BridgeResult<Value<'js>> {
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> BridgeResult<qjs::JSValue> {
         value.serialize(self)
     }
 
-    fn serialize_unit(self) -> BridgeResult<Value<'js>> {
-        Ok(Value::new_null(self.ctx.clone()))
+    fn serialize_unit(self) -> BridgeResult<qjs::JSValue> {
+        Ok(qjs::JS_NULL)
     }
 
-    fn serialize_unit_struct(self, _name: &'static str) -> BridgeResult<Value<'js>> {
-        Ok(Value::new_null(self.ctx.clone()))
+    fn serialize_unit_struct(self, _name: &'static str) -> BridgeResult<qjs::JSValue> {
+        Ok(qjs::JS_NULL)
     }
 
     fn serialize_unit_variant(
@@ -566,17 +1035,15 @@ impl<'a, 'js> Serializer for JsSerializer<'a, 'js> {
         _name: &'static str,
         _variant_index: u32,
         variant: &'static str,
-    ) -> BridgeResult<Value<'js>> {
-        JsString::from_str(self.ctx.clone(), variant)
-            .map(JsString::into_value)
-            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))
+    ) -> BridgeResult<qjs::JSValue> {
+        new_string_raw(self.ctx, variant)
     }
 
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
         _name: &'static str,
         value: &T,
-    ) -> BridgeResult<Value<'js>> {
+    ) -> BridgeResult<qjs::JSValue> {
         value.serialize(self)
     }
 
@@ -586,7 +1053,7 @@ impl<'a, 'js> Serializer for JsSerializer<'a, 'js> {
         _variant_index: u32,
         variant: &'static str,
         value: &T,
-    ) -> BridgeResult<Value<'js>> {
+    ) -> BridgeResult<qjs::JSValue> {
         tagged(self.ctx, variant, value.serialize(self)?)
     }
 
@@ -639,6 +1106,66 @@ impl<'a, 'js> Serializer for JsSerializer<'a, 'js> {
     }
 }
 
+fn integer_as_i64(ctx: &Ctx<'_>, raw: qjs::JSValue) -> BridgeResult<i64> {
+    match value_tag(raw) {
+        // SAFETY: tag verified as `JS_TAG_INT`.
+        qjs::JS_TAG_INT => Ok(i64::from(unsafe { qjs::JS_VALUE_GET_INT(raw) })),
+        qjs::JS_TAG_FLOAT64 => {
+            // SAFETY: tag verified as `JS_TAG_FLOAT64`.
+            let number = unsafe { qjs::JS_VALUE_GET_FLOAT64(raw) };
+            parse_safe_integer(number).ok_or_else(|| {
+                BridgeError::type_error(format!("expected an integer number, got {number}"))
+            })
+        }
+        qjs::JS_TAG_BIG_INT | qjs::JS_TAG_SHORT_BIG_INT => match bigint_as_any(ctx, raw)? {
+            BigIntValue::I64(value) => Ok(value),
+            BigIntValue::U64(value) => i64::try_from(value)
+                .map_err(|_| BridgeError::type_error(format!("bigint `{value}` out of range"))),
+            BigIntValue::I128(value) => Err(BridgeError::type_error(format!(
+                "bigint `{value}` out of range"
+            ))),
+            BigIntValue::U128(value) => Err(BridgeError::type_error(format!(
+                "bigint `{value}` out of range"
+            ))),
+        },
+        _ => Err(invalid_type(raw, "integer")),
+    }
+}
+
+fn unsigned_as_u64(ctx: &Ctx<'_>, raw: qjs::JSValue, ty: &str) -> BridgeResult<u64> {
+    match value_tag(raw) {
+        qjs::JS_TAG_INT => {
+            // SAFETY: tag verified as `JS_TAG_INT`.
+            let value = unsafe { qjs::JS_VALUE_GET_INT(raw) };
+            u64::try_from(value).map_err(|_| {
+                BridgeError::type_error(format!("integer {value} out of range for {ty}"))
+            })
+        }
+        qjs::JS_TAG_FLOAT64 => {
+            // SAFETY: tag verified as `JS_TAG_FLOAT64`.
+            let number = unsafe { qjs::JS_VALUE_GET_FLOAT64(raw) };
+            let integer = parse_safe_integer(number).ok_or_else(|| {
+                BridgeError::type_error(format!("expected an integer number, got {number}"))
+            })?;
+            u64::try_from(integer).map_err(|_| {
+                BridgeError::type_error(format!("integer {integer} out of range for {ty}"))
+            })
+        }
+        qjs::JS_TAG_BIG_INT | qjs::JS_TAG_SHORT_BIG_INT => match bigint_as_any(ctx, raw)? {
+            BigIntValue::U64(value) => Ok(value),
+            BigIntValue::I64(value) => u64::try_from(value)
+                .map_err(|_| BridgeError::type_error(format!("bigint `{value}` out of range"))),
+            BigIntValue::I128(value) => Err(BridgeError::type_error(format!(
+                "bigint `{value}` out of range"
+            ))),
+            BigIntValue::U128(value) => Err(BridgeError::type_error(format!(
+                "bigint `{value}` out of range"
+            ))),
+        },
+        _ => Err(invalid_type(raw, "integer")),
+    }
+}
+
 fn integer_as_i128(ctx: &Ctx<'_>, raw: qjs::JSValue) -> BridgeResult<i128> {
     match value_tag(raw) {
         // SAFETY: tag verified as `JS_TAG_INT`.
@@ -680,14 +1207,14 @@ fn unsigned_as_u128(ctx: &Ctx<'_>, raw: qjs::JSValue) -> BridgeResult<u128> {
         .map_err(|_| BridgeError::type_error(format!("integer {integer} out of range for u128")))
 }
 
-fn bytes_from_array(ctx: &Ctx<'_>, array: &Array<'_>) -> BridgeResult<Vec<u8>> {
-    let len = array.len();
+fn bytes_from_array(ctx: &Ctx<'_>, array: qjs::JSValue) -> BridgeResult<Vec<u8>> {
+    let len = array_len(ctx, array)?;
     let mut bytes = Vec::with_capacity(len);
     for index in 0..len {
-        let item: Value<'_> = array
-            .get(index)
-            .map_err(|error| BridgeError::from_rquickjs(ctx, &error))?;
-        let integer = integer_as_i128(ctx, item.as_raw())?;
+        let idx = u32::try_from(index)
+            .map_err(|_| BridgeError::generic("array index exceeds u32::MAX"))?;
+        let item = get_property_uint32_raw(ctx, array, idx)?;
+        let integer = integer_as_i64(ctx, item.raw)?;
         let byte = u8::try_from(integer).map_err(|_| {
             BridgeError::type_error(format!("byte integer {integer} out of range for u8"))
         })?;
@@ -712,37 +1239,27 @@ fn single_char(text: &str) -> BridgeResult<char> {
     }
 }
 
-fn as_array<'js>(ctx: &Ctx<'js>, raw: qjs::JSValue) -> Option<Array<'js>> {
+fn is_array(raw: qjs::JSValue) -> bool {
     // SAFETY: `JS_IsArray` only inspects the value tag and class.
-    if value_tag(raw) != qjs::JS_TAG_OBJECT || !unsafe { qjs::JS_IsArray(raw) } {
-        return None;
-    }
-    raw_to_value(ctx, raw).into_array()
-}
-
-fn as_object<'js>(ctx: &Ctx<'js>, raw: qjs::JSValue) -> Option<Object<'js>> {
-    if value_tag(raw) != qjs::JS_TAG_OBJECT {
-        return None;
-    }
-    raw_to_value(ctx, raw).into_object()
+    value_tag(raw) == qjs::JS_TAG_OBJECT && unsafe { qjs::JS_IsArray(raw) }
 }
 
 struct JsSeqAccess<'a, 'js> {
     ctx: &'a Ctx<'js>,
-    array: Array<'js>,
+    array: qjs::JSValue,
     index: usize,
     len: usize,
 }
 
 impl<'a, 'js> JsSeqAccess<'a, 'js> {
-    fn new(ctx: &'a Ctx<'js>, array: Array<'js>) -> Self {
-        let len = array.len();
-        Self {
+    fn new(ctx: &'a Ctx<'js>, array: qjs::JSValue) -> BridgeResult<Self> {
+        let len = array_len(ctx, array)?;
+        Ok(Self {
             ctx,
             array,
             index: 0,
             len,
-        }
+        })
     }
 }
 
@@ -756,14 +1273,13 @@ impl<'de> SeqAccess<'de> for JsSeqAccess<'_, '_> {
         if self.index >= self.len {
             return Ok(None);
         }
-        let item: Value<'_> = self
-            .array
-            .get(self.index)
-            .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?;
+        let idx = u32::try_from(self.index)
+            .map_err(|_| BridgeError::generic("array index exceeds u32::MAX"))?;
+        let item = get_property_uint32_raw(self.ctx, self.array, idx)?;
         self.index += 1;
         seed.deserialize(JsDeserializer {
             ctx: self.ctx,
-            raw: item.as_raw(),
+            raw: item.raw,
         })
         .map(Some)
     }
@@ -775,19 +1291,19 @@ impl<'de> SeqAccess<'de> for JsSeqAccess<'_, '_> {
 
 struct JsMapAccess<'a, 'js> {
     ctx: &'a Ctx<'js>,
-    iter: ObjectIter<'js, String, Value<'js>>,
-    first: Option<(String, Value<'js>)>,
-    pending_value: Option<Value<'js>>,
+    object: qjs::JSValue,
+    props: OwnProps<'a>,
+    pending_atom: Option<qjs::JSAtom>,
 }
 
 impl<'a, 'js> JsMapAccess<'a, 'js> {
-    fn new(ctx: &'a Ctx<'js>, object: &Object<'js>) -> Self {
-        Self {
+    fn new(ctx: &'a Ctx<'js>, object: qjs::JSValue) -> BridgeResult<Self> {
+        Ok(Self {
             ctx,
-            iter: object.own_props::<String, Value<'js>>(Filter::default()),
-            first: None,
-            pending_value: None,
-        }
+            object,
+            props: OwnProps::new(ctx, object)?,
+            pending_atom: None,
+        })
     }
 }
 
@@ -798,31 +1314,37 @@ impl<'de> MapAccess<'de> for JsMapAccess<'_, '_> {
         &mut self,
         seed: K,
     ) -> BridgeResult<Option<K::Value>> {
-        let next = match self.first.take() {
-            Some(entry) => Some(entry),
-            None => self
-                .iter
-                .next()
-                .transpose()
-                .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?,
-        };
-        let Some((key, value)) = next else {
+        let Some(atom) = self.props.next_atom() else {
             return Ok(None);
         };
-        self.pending_value = Some(value);
-        seed.deserialize(StrDeserializer::<BridgeError>::new(&key))
+        let key_cstr = atom_to_cstr(self.ctx, atom)?;
+        self.pending_atom = Some(atom);
+        let bytes = key_cstr.as_bytes();
+        let owned;
+        let key = if let Ok(text) = std::str::from_utf8(bytes) {
+            text
+        } else {
+            owned = wtf8_to_string(bytes);
+            &owned
+        };
+        seed.deserialize(StrDeserializer::<BridgeError>::new(key))
             .map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> BridgeResult<V::Value> {
-        let value = self
-            .pending_value
+        let atom = self
+            .pending_atom
             .take()
             .ok_or_else(|| BridgeError::generic("map value requested before key"))?;
+        let value = get_property_raw(self.ctx, self.object, atom)?;
         seed.deserialize(JsDeserializer {
             ctx: self.ctx,
-            raw: value.as_raw(),
+            raw: value.raw,
         })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.props.len.saturating_sub(self.props.index) as usize)
     }
 }
 
@@ -832,10 +1354,25 @@ struct JsDeserializer<'a, 'js> {
     raw: qjs::JSValue,
 }
 
-macro_rules! deserialize_ints {
-    ($( $method:ident($convert:ident, $ty:ty) => $visit:ident; )*) => {$(
+macro_rules! deserialize_i64_ints {
+    ($( $method:ident($ty:ty) => $visit:ident; )*) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
-            let integer = $convert(self.ctx, self.raw)?;
+            let integer = integer_as_i64(self.ctx, self.raw)?;
+            let value = <$ty>::try_from(integer).map_err(|_| {
+                BridgeError::type_error(format!(
+                    "integer {integer} out of range for {}",
+                    stringify!($ty)
+                ))
+            })?;
+            visitor.$visit(value)
+        }
+    )*};
+}
+
+macro_rules! deserialize_u64_ints {
+    ($( $method:ident($ty:ty) => $visit:ident; )*) => {$(
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
+            let integer = unsigned_as_u64(self.ctx, self.raw, stringify!($ty))?;
             let value = <$ty>::try_from(integer).map_err(|_| {
                 BridgeError::type_error(format!(
                     "integer {integer} out of range for {}",
@@ -884,18 +1421,16 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
                 visitor.visit_str(guard.as_str())
             }
             qjs::JS_TAG_OBJECT => {
-                if let Some(array) = as_array(self.ctx, self.raw) {
-                    return visitor.visit_seq(JsSeqAccess::new(self.ctx, array));
+                if is_array(self.raw) {
+                    return visitor.visit_seq(JsSeqAccess::new(self.ctx, self.raw)?);
                 }
                 if let Some(buffer) = any_buffer_raw(self.ctx, self.raw) {
                     let raw = buffer?;
                     // SAFETY: `raw` points to a live buffer/view while `self.raw` is rooted.
                     return visitor.visit_bytes(unsafe { raw.as_ref() });
                 }
-                if let Some(object) = as_object(self.ctx, self.raw)
-                    && is_plain_object(self.ctx, self.raw)?
-                {
-                    return visitor.visit_map(JsMapAccess::new(self.ctx, &object));
+                if is_plain_object(self.ctx, self.raw)? {
+                    return visitor.visit_map(JsMapAccess::new(self.ctx, self.raw)?);
                 }
                 Err(invalid_type(self.raw, "supported value"))
             }
@@ -939,17 +1474,32 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
         visitor.visit_string(text)
     }
 
-    deserialize_ints! {
-        deserialize_i8(integer_as_i128, i8) => visit_i8;
-        deserialize_i16(integer_as_i128, i16) => visit_i16;
-        deserialize_i32(integer_as_i128, i32) => visit_i32;
-        deserialize_i64(integer_as_i128, i64) => visit_i64;
-        deserialize_i128(integer_as_i128, i128) => visit_i128;
-        deserialize_u8(unsigned_as_u128, u8) => visit_u8;
-        deserialize_u16(unsigned_as_u128, u16) => visit_u16;
-        deserialize_u32(unsigned_as_u128, u32) => visit_u32;
-        deserialize_u64(unsigned_as_u128, u64) => visit_u64;
-        deserialize_u128(unsigned_as_u128, u128) => visit_u128;
+    deserialize_i64_ints! {
+        deserialize_i8(i8) => visit_i8;
+        deserialize_i16(i16) => visit_i16;
+        deserialize_i32(i32) => visit_i32;
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
+        visitor.visit_i64(integer_as_i64(self.ctx, self.raw)?)
+    }
+
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
+        visitor.visit_i128(integer_as_i128(self.ctx, self.raw)?)
+    }
+
+    deserialize_u64_ints! {
+        deserialize_u8(u8) => visit_u8;
+        deserialize_u16(u16) => visit_u16;
+        deserialize_u32(u32) => visit_u32;
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
+        visitor.visit_u64(unsigned_as_u64(self.ctx, self.raw, "u64")?)
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
+        visitor.visit_u128(unsigned_as_u128(self.ctx, self.raw)?)
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
@@ -958,8 +1508,8 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
             // SAFETY: `raw` points to a live buffer/view while `self.raw` is rooted.
             return visitor.visit_bytes(unsafe { raw.as_ref() });
         }
-        if let Some(array) = as_array(self.ctx, self.raw) {
-            return visitor.visit_byte_buf(bytes_from_array(self.ctx, &array)?);
+        if is_array(self.raw) {
+            return visitor.visit_byte_buf(bytes_from_array(self.ctx, self.raw)?);
         }
         Err(invalid_type(self.raw, "bytes"))
     }
@@ -970,8 +1520,8 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
             // SAFETY: `raw` is copied into an owned Vec immediately.
             return visitor.visit_byte_buf(unsafe { raw.as_ref() }.to_vec());
         }
-        if let Some(array) = as_array(self.ctx, self.raw) {
-            return visitor.visit_byte_buf(bytes_from_array(self.ctx, &array)?);
+        if is_array(self.raw) {
+            return visitor.visit_byte_buf(bytes_from_array(self.ctx, self.raw)?);
         }
         Err(invalid_type(self.raw, "bytes"))
     }
@@ -1009,8 +1559,8 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
-        if let Some(array) = as_array(self.ctx, self.raw) {
-            return visitor.visit_seq(JsSeqAccess::new(self.ctx, array));
+        if is_array(self.raw) {
+            return visitor.visit_seq(JsSeqAccess::new(self.ctx, self.raw)?);
         }
         if let Some(buffer) = any_buffer_raw(self.ctx, self.raw) {
             let raw = buffer?;
@@ -1036,10 +1586,10 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> BridgeResult<V::Value> {
-        let Some(object) = as_object(self.ctx, self.raw) else {
+        if value_tag(self.raw) != qjs::JS_TAG_OBJECT {
             return Err(invalid_type(self.raw, "map"));
-        };
-        visitor.visit_map(JsMapAccess::new(self.ctx, &object))
+        }
+        visitor.visit_map(JsMapAccess::new(self.ctx, self.raw)?)
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -1048,13 +1598,13 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> BridgeResult<V::Value> {
-        let Some(object) = as_object(self.ctx, self.raw) else {
+        if value_tag(self.raw) != qjs::JS_TAG_OBJECT {
             return Err(BridgeError::type_error(format!(
                 "invalid type: {}, expected struct {name}",
                 describe_raw(self.raw)
             )));
-        };
-        visitor.visit_map(JsMapAccess::new(self.ctx, &object))
+        }
+        visitor.visit_map(JsMapAccess::new(self.ctx, self.raw)?)
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -1070,23 +1620,14 @@ impl<'de> de::Deserializer<'de> for JsDeserializer<'_, '_> {
             let guard = JsStrGuard::from_qjs(self.ctx, self.raw)?;
             return visitor.visit_enum(StrDeserializer::<BridgeError>::new(guard.as_str()));
         }
-        if let Some(object) = as_object(self.ctx, self.raw) {
-            let mut iter = object.own_props::<String, Value<'_>>(Filter::default());
-            if let Some(first) = iter
-                .next()
-                .transpose()
-                .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?
-                && iter
-                    .next()
-                    .transpose()
-                    .map_err(|error| BridgeError::from_rquickjs(self.ctx, &error))?
-                    .is_none()
-            {
+        if value_tag(self.raw) == qjs::JS_TAG_OBJECT {
+            let props = OwnProps::new(self.ctx, self.raw)?;
+            if props.len() == 1 {
                 return visitor.visit_enum(MapAccessDeserializer::new(JsMapAccess {
                     ctx: self.ctx,
-                    iter,
-                    first: Some(first),
-                    pending_value: None,
+                    object: self.raw,
+                    props,
+                    pending_atom: None,
                 }));
             }
         }
