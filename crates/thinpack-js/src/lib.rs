@@ -267,10 +267,7 @@ mod tests {
     #[test]
     fn ignores_pure_annotations() {
         let source = r"
-            let calls = 0;
-            function sideEffect() { calls += 1; }
-            /* @__PURE__ */ sideEffect();
-            export { calls };
+            /* @__PURE__ */ globalThis.sideEffect();
         ";
         let output = String::from_utf8(minify(source, true).unwrap()).unwrap();
         assert!(
