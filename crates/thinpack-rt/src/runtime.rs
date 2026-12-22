@@ -139,16 +139,20 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
                         },
                     )
                 },
-                |script_path| {
-                    let script = fs.js_path(&script_path);
+                |script| {
+                    let ScriptArgument {
+                        path,
+                        label,
+                        consumed,
+                    } = script;
                     (
-                        Main::File(script_path),
+                        Main::File(path),
                         Invocation {
-                            script,
+                            script: label,
                             argv0: None,
                             exec_argv: Vec::new(),
                             self_exec_depth,
-                            script_from_argv: true,
+                            script_argv_consumed: consumed,
                         },
                     )
                 },
@@ -164,7 +168,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
                     exec_argv: fork_exec_argv
                         .map_or_default(|value| value.split('\0').map(str::to_owned).collect()),
                     self_exec_depth,
-                    script_from_argv: false,
+                    script_argv_consumed: 0,
                 },
             )
         },
@@ -178,19 +182,35 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     }
 }
 
+struct ScriptArgument {
+    /// The resolved script file the runtime executes as the main module.
+    path: PathBuf,
+    /// The script path as Node exposes it at `process.argv[1]`.
+    label: String,
+    /// Leading OS arguments consumed from `process.argv`: 1 for `app script`,
+    /// 2 for `app -- script`.
+    consumed: u8,
+}
+
 /// Resolves the first OS argument as a JavaScript script target, matching
-/// Node's `node script.js` file-as-script behavior.
+/// Node's `node script.js` and `node -- script.js` file-as-script behavior.
 ///
 /// Direct invocation only recognizes payload scripts (`/app/...`) so ordinary
 /// app arguments such as host `.js` files stay arguments. A self-spawn marked
 /// by `child_process` through `SELF_SCRIPT_ENV` may also name a host file.
-fn script_argument(fs: &ModuleFs, self_script: bool) -> Option<PathBuf> {
-    let argument = std::env::args_os().nth(1)?;
+fn script_argument(fs: &ModuleFs, self_script: bool) -> Option<ScriptArgument> {
+    let mut arguments = std::env::args_os().skip(1);
+    let first = arguments.next()?;
+    let (argument, consumed) = if first.to_str() == Some("--") {
+        (arguments.next()?, 2)
+    } else {
+        (first, 1)
+    };
     let argument = argument.to_str()?;
-    if argument.is_empty() || argument.starts_with('-') {
+    if argument.is_empty() || (consumed == 1 && argument.starts_with('-')) {
         return None;
     }
-    let candidate = payload_script_path(argument).or_else(|| {
+    let base = payload_script_path(argument).or_else(|| {
         if !self_script {
             return None;
         }
@@ -202,10 +222,31 @@ fn script_argument(fs: &ModuleFs, self_script: bool) -> Option<PathBuf> {
             .ok()
             .map(|cwd| thinpack_resolve::normalize(&cwd.join(path)))
     })?;
-    if !thinpack_resolve::is_javascript(&candidate) || !fs.is_file(&candidate) {
-        return None;
+    let path = resolve_script_file(fs, &base)?;
+    Some(ScriptArgument {
+        path,
+        label: fs.js_path(&base),
+        consumed,
+    })
+}
+
+/// Resolves an entry path the way Node does: the exact file first, then
+/// `.js`, `.json`, and `.node` in order. Only JavaScript entries dispatch;
+/// other existing payload files remain app arguments.
+fn resolve_script_file(fs: &ModuleFs, base: &Path) -> Option<PathBuf> {
+    if fs.is_file(base) {
+        return thinpack_resolve::is_javascript(base).then(|| base.to_path_buf());
     }
-    Some(candidate)
+    for extension in ["js", "json", "node"] {
+        let mut name = base.as_os_str().to_os_string();
+        name.push(".");
+        name.push(extension);
+        let candidate = PathBuf::from(name);
+        if fs.is_file(&candidate) {
+            return thinpack_resolve::is_javascript(&candidate).then_some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(not(any(windows, test)))]

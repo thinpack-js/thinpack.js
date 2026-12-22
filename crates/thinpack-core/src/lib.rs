@@ -45,10 +45,11 @@ pub struct Invocation {
     /// How many self-executions through `process.execPath` carried Node CLI
     /// options. A repeated chain is stopped before the app runs.
     pub self_exec_depth: u32,
-    /// Whether the first OS argument named the script and was consumed by the
-    /// runtime. `process.argv` must not repeat it after inserting `script` at
-    /// index 1.
-    pub script_from_argv: bool,
+    /// Number of leading OS arguments the runtime consumed for the script:
+    /// 0 when the script came from elsewhere, 1 for `app script`, and 2 for
+    /// `app -- script`. `process.argv` must not repeat them after inserting
+    /// `script` at index 1.
+    pub script_argv_consumed: u8,
 }
 
 impl Invocation {
@@ -59,7 +60,7 @@ impl Invocation {
             argv0: None,
             exec_argv: Vec::new(),
             self_exec_depth: 0,
-            script_from_argv: false,
+            script_argv_consumed: 0,
         }
     }
 }

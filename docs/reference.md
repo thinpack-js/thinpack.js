@@ -625,13 +625,14 @@ limits are:
   must already be present in the host project tree.
 - The artifact's `process.argv` is `[execPath, entryPath, ...args]`, matching
   Node's `[execPath, scriptPath, ...args]` shape. Arguments go to the app except
-  when the first one names an existing JavaScript file: a payload `/app/...`
-  script is executed as the main module, and a self-spawn through
-  `process.execPath` also accepts a host script path (so commander external
-  subcommands and wrapper launchers dispatch to their script). Node CLI options
-  (`--require`, `--import`, `--loader`) are still not runtime flags, and a
-  nested self-execution through `process.execPath` carrying them fails fast
-  ([Compatibility gaps](gaps.md#child-processes)).
+  when the first one (or the one after a leading `--`) names an existing
+  JavaScript file: a payload `/app/...` script is executed as the main module,
+  extensionless paths resolve through `.js`/`.json`/`.node` like Node, and a
+  self-spawn through `process.execPath` also accepts a host script path (so
+  commander external subcommands and wrapper launchers dispatch to their
+  script). Node CLI options (`--require`, `--import`, `--loader`) are still not
+  runtime flags, and a nested self-execution through `process.execPath` carrying
+  them fails fast ([Compatibility gaps](gaps.md#child-processes)).
 - `child_process` and worker gaps are documented in
   [Compatibility gaps](gaps.md#child-processes): Windows extra stdio slots and
   loopback IPC do not interoperate with native Node peers, advanced IPC uses
@@ -640,9 +641,10 @@ limits are:
   flags, packed workers resolve relative filenames against the host cwd, and
   eval workers parse module syntax without `type` as CommonJS. Payload
   executables referenced directly by absolute `/app/...` path are staged to a
-  private temporary file before spawning, and payload files report executable
-  mode bits so launchers skip `chmod` on the read-only mount; shell command
-  lines are not rewritten.
+  private temporary file before spawning, existing payload file arguments to
+  those executables are staged alongside them, and payload files report
+  executable mode bits so launchers skip `chmod` on the read-only mount; shell
+  command lines are not rewritten.
 - `require.extensions` handlers are invoked for required files (a custom handler
   replaces the default compile/parse path); `require.main`, `process.mainModule`
   and `require.cache` are available. `require.cache` contains only file modules,

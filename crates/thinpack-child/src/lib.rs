@@ -54,7 +54,7 @@ pub fn init() -> Extension {
         op_state_fn: Some(Box::new(|state| {
             state.put(Arc::new(table::ChildTable::default()));
             state.put(Arc::new(channel::Channels::default()));
-            state.put(payload::PayloadExecutables::default());
+            state.put(payload::StagedPayload::default());
         })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
     }

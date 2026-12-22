@@ -100,12 +100,20 @@
   // subcommands, wrapper launchers). Mark those self-spawns so the runtime
   // resolves the script on the payload or host while ordinary app arguments
   // stay arguments.
+  //
+  // Node's leading `--` ends Node options, so the next argument is the script
+  // path. Otherwise the first argument must not be a Node option.
+  const hasScriptArgument = (args) => {
+    if (args.length === 0) return false;
+    if (String(args[0]) === "--") return args.length > 1;
+    return !String(args[0]).startsWith("-");
+  };
+
   const selfScript = (command, args, options) =>
     !options.shell &&
     ops.op_loader_is_packed() &&
     String(command) === process.execPath &&
-    args.length > 0 &&
-    !String(args[0]).startsWith("-") &&
+    hasScriptArgument(args) &&
     (options.env ?? process.env).THINPACK_INTERNAL_FORK_ENTRY === undefined;
 
   const withInternalEnv = (options, query, depth, script) => {

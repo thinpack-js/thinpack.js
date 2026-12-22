@@ -3273,6 +3273,7 @@ const { spawn, spawnSync } = require('node:child_process');
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
 if (process.platform === 'win32') {
@@ -3290,6 +3291,25 @@ if (process.platform === 'win32') {
   assert.equal(execFileSync(tool, ['beta'], { encoding: 'utf8' }), 'tool:beta:');
   // A second spawn reuses the staged file for the same payload path.
   assert.equal(execFileSync(tool, ['gamma'], { encoding: 'utf8' }), 'tool:gamma:');
+
+  // A staged native child cannot read the virtual /app tree, so payload file
+  // arguments are materialized to host paths for the child.
+  const readTool = '/app/bin/read-tool';
+  const payloadData = '/app/data/input.txt';
+  const readPayload = spawnSync(readTool, [payloadData], { encoding: 'utf8' });
+  assert.equal(readPayload.status, 0, readPayload.stderr);
+  assert.equal(readPayload.stdout, 'payload file argument\n');
+
+  // Host arguments and ordinary flags keep their spelling.
+  const hostInput = path.resolve('host-input.txt');
+  fs.writeFileSync(hostInput, 'host file argument\n');
+  const readHost = spawnSync(readTool, [hostInput], { encoding: 'utf8' });
+  assert.equal(readHost.status, 0, readHost.stderr);
+  assert.equal(readHost.stdout, 'host file argument\n');
+  const echoPayloadArg = spawnSync(tool, [payloadData], { encoding: 'utf8' });
+  assert.equal(echoPayloadArg.status, 0, echoPayloadArg.stderr);
+  assert.notEqual(echoPayloadArg.stdout, `tool:${payloadData}:`);
+
   const child = spawn(tool, ['delta'], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
@@ -3304,7 +3324,22 @@ if (process.platform === 'win32') {
   child.on('close', (code) => {
     assert.equal(code, 0, stderr);
     assert.equal(stdout, 'tool:delta:');
-    console.log('child_process payload executable ok');
+    const readChild = spawn(readTool, [payloadData], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let readOut = '';
+    let readErr = '';
+    readChild.stdout.setEncoding('utf8');
+    readChild.stderr.setEncoding('utf8');
+    readChild.stdout.on('data', (chunk) => { readOut += chunk; });
+    readChild.stderr.on('data', (chunk) => { readErr += chunk; });
+    readChild.on('error', (error) => {
+      console.error(error);
+      process.exit(1);
+    });
+    readChild.on('close', (readCode) => {
+      assert.equal(readCode, 0, readErr);
+      assert.equal(readOut, 'payload file argument\n');
+      console.log('child_process payload executable ok');
+    });
   });
 }
 ",
@@ -3313,6 +3348,8 @@ if (process.platform === 'win32') {
                 "/app/bin/echo-tool",
                 "#!/bin/sh\nprintf 'tool:%s:%s' \"$1\" \"$2\"\n",
             ),
+            ("/app/bin/read-tool", "#!/bin/sh\ncat \"$1\"\n"),
+            ("/app/data/input.txt", "payload file argument\n"),
         ],
         capabilities: &["assert", "child_process", "fs"],
         error: None,
@@ -3999,6 +4036,83 @@ console.log('SUB_RAN', process.argv.slice(2).join(' '));
 import assert from 'node:assert/strict';
 assert.equal(process.argv[1], '/app/sub.mjs');
 console.log('ESM_SUB', process.argv.slice(2).join(' '));
+",
+            ),
+        ],
+        capabilities: &["assert", "child_process", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::self-exec-script-resolution",
+        directory: "self-exec-script-resolution",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+if (process.argv.length > 2) {
+  console.log('MAIN_UNEXPECTED', JSON.stringify(process.argv.slice(2)));
+  process.exit(0);
+}
+
+const run = (args) => {
+  const result = spawnSync(process.execPath, args, { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+};
+
+const child = '/app/child.js';
+const noext = '/app/child';
+const cases = [
+  [['--', child, 'HELLO'], 'CHILD|HELLO|/app/child.js|/app/child.js'],
+  [[child, 'HELLO'], 'CHILD|HELLO|/app/child.js|/app/child.js'],
+  [['--', noext, 'HELLO'], 'CHILD|HELLO|/app/child|/app/child.js'],
+  [[noext, 'HELLO'], 'CHILD|HELLO|/app/child|/app/child.js'],
+  [['--', child, 'HELLO', '--', 'TAIL'], 'CHILD|HELLO|/app/child.js|/app/child.js|--|TAIL'],
+];
+for (const [args, expected] of cases) {
+  assert.equal(run(args), expected, `spawn ${JSON.stringify(args)}`);
+}
+
+// @babel/node re-executes process.execPath with `-- <extensionless> --version`.
+const chain = run(['--', '/app/entry', '--version', '--', 'null']);
+assert.equal(chain, 'ENTRY|/app/entry|/app/entry.js|--version|--|null');
+
+// A self-spawn may also dispatch to an extensionless host script, keeping the
+// unresolved path in process.argv[1] like Node.
+fs.writeFileSync('host-noext.js', `
+  console.log(JSON.stringify({ argv1: process.argv[1], filename: __filename, arg: process.argv[2] }));
+`);
+const host = JSON.parse(run(['./host-noext', 'hostarg']));
+assert.equal(host.argv1, path.resolve('host-noext'));
+assert.equal(host.filename, path.resolve('host-noext.js'));
+assert.equal(host.arg, 'hostarg');
+console.log('self-exec script resolution ok');
+",
+            ),
+            ("/app/package.json", r#"{"type": "module"}"#),
+            (
+                "/app/child.js",
+                r"
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+console.log(
+  ['CHILD', process.argv[2], process.argv[1], fileURLToPath(import.meta.url), ...process.argv.slice(3)].join('|'),
+);
+",
+            ),
+            (
+                "/app/entry.js",
+                r"
+import { fileURLToPath } from 'node:url';
+console.log(
+  ['ENTRY', process.argv[1], fileURLToPath(import.meta.url), ...process.argv.slice(2)].join('|'),
+);
 ",
             ),
         ],
@@ -9038,6 +9152,17 @@ fn run_self_script_test(binary: &Path, directory: &Path) -> super::Outcome {
         Some("SUB_RAN direct"),
     ) {
         return super::Outcome::Failed(format!("direct payload script run failed:\n{report}"));
+    }
+    if let super::Outcome::Failed(report) = run_binary_with_args(
+        binary,
+        directory,
+        &["--", "/app/sub.cjs", "direct-dash"],
+        None,
+        Some("SUB_RAN direct-dash"),
+    ) {
+        return super::Outcome::Failed(format!(
+            "direct payload script after -- run failed:\n{report}"
+        ));
     }
     let host_script = directory.join("host-arg.cjs");
     if let Err(error) = fs::write(&host_script, "console.log('HOST_SHOULD_NOT_RUN');\n") {

@@ -40,21 +40,17 @@ pub(crate) fn op_process_argv(state: &OpState) -> String {
         argv.extend(context.argv.iter().cloned());
         return argv.join("\0");
     }
-    let (packed, script_from_argv) = state
+    let (packed, script_argv_consumed) = state
         .try_borrow::<Invocation>()
-        .map_or((false, false), |invocation| {
-            (true, invocation.script_from_argv)
+        .map_or((false, 0), |invocation| {
+            (true, usize::from(invocation.script_argv_consumed))
         });
 
     // The host `thinpack-rt -e <code> [args]` form hides the eval source pair
     // from `process.argv`. A packed executable always has its own Invocation
-    // and every OS argument belongs to the app, except the first one when it
-    // named the script being executed, even if it starts with `-e`.
-    let rest: Vec<String> = if script_from_argv {
-        arguments.skip(1).collect()
-    } else {
-        arguments.collect()
-    };
+    // and every OS argument belongs to the app, except the leading arguments
+    // the runtime consumed for the script being executed.
+    let rest: Vec<String> = arguments.skip(script_argv_consumed).collect();
     let argv: Vec<String> =
         if !packed && matches!(rest.first().map(String::as_str), Some("-e" | "--eval")) {
             std::iter::once(executable)

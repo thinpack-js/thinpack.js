@@ -1,4 +1,5 @@
-//! Materializes executable files from the packed payload for `exec`.
+//! Materializes payload files for native children: the executable being run
+//! and any payload file arguments it receives.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -9,13 +10,13 @@ use thinpack_ops::OpState;
 
 use crate::ChildError;
 
-/// Payload executables staged to private temporary files for this isolate.
+/// Payload files staged to a private temporary directory for this isolate.
 ///
 /// The payload is mounted at the virtual `/app` path, which the host kernel
-/// cannot execute. Each distinct program is written once to a private
-/// temporary directory and reused by later spawns.
+/// cannot execute and a native child cannot read. Each distinct file is
+/// written once and reused by later spawns.
 #[derive(Default)]
-pub(crate) struct PayloadExecutables {
+pub(crate) struct StagedPayload {
     staged: RefCell<Staged>,
 }
 
@@ -26,16 +27,24 @@ struct Staged {
     next: u32,
 }
 
-impl PayloadExecutables {
+impl StagedPayload {
     fn stage(&self, files: &VirtualFilesRef, program: &str) -> Result<Option<String>, ChildError> {
-        let Some(virtual_path) = payload_program_path(program) else {
+        let Some(virtual_path) = payload_path(program) else {
             return Ok(None);
         };
-        let Some(contents) = files.read(&virtual_path) else {
+        self.stage_file(files, &virtual_path)
+    }
+
+    fn stage_file(
+        &self,
+        files: &VirtualFilesRef,
+        virtual_path: &str,
+    ) -> Result<Option<String>, ChildError> {
+        let Some(contents) = files.read(virtual_path) else {
             return Ok(None);
         };
         let mut staged = self.staged.borrow_mut();
-        if let Some(existing) = staged.files.get(&virtual_path) {
+        if let Some(existing) = staged.files.get(virtual_path) {
             return Ok(Some(existing.to_string_lossy().into_owned()));
         }
         if staged.directory.is_none() {
@@ -48,28 +57,28 @@ impl PayloadExecutables {
         let directory = staged
             .directory
             .as_ref()
-            .expect("temporary executable directory was initialized")
+            .expect("temporary payload directory was initialized")
             .path()
             .to_path_buf();
         let index = staged.next;
         staged.next = staged.next.wrapping_add(1);
-        let target = directory.join(staged_file_name(&virtual_path, index));
-        write_executable(&target, &contents).map_err(ChildError::spawn)?;
-        staged.files.insert(virtual_path, target.clone());
+        let target = directory.join(staged_file_name(virtual_path, index));
+        write_staged_file(&target, &contents).map_err(ChildError::spawn)?;
+        staged.files.insert(virtual_path.to_owned(), target.clone());
         Ok(Some(target.to_string_lossy().into_owned()))
     }
 }
 
-fn payload_program_path(program: &str) -> Option<String> {
+fn payload_path(argument: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        windows_payload_program_path(program)
+        windows_payload_path(argument)
     }
     #[cfg(not(windows))]
     {
-        Path::new(program)
+        Path::new(argument)
             .starts_with(thinpack_vfs::ROOT)
-            .then(|| program.to_owned())
+            .then(|| argument.to_owned())
     }
 }
 
@@ -78,12 +87,12 @@ fn payload_program_path(program: &str) -> Option<String> {
 /// `path.join('/app', ...)` yields a drive-less `\app\...` path and
 /// `path.resolve` adds the current drive; both still name the packed payload.
 #[cfg(any(windows, test))]
-fn windows_payload_program_path(program: &str) -> Option<String> {
-    let bytes = program.as_bytes();
+fn windows_payload_path(argument: &str) -> Option<String> {
+    let bytes = argument.as_bytes();
     let path = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        &program[2..]
+        &argument[2..]
     } else {
-        program
+        argument
     };
     let rest = path.strip_prefix(['/', '\\'])?;
     let mut segments = rest.split(['/', '\\']);
@@ -102,8 +111,8 @@ fn windows_payload_program_path(program: &str) -> Option<String> {
     Some(normalized)
 }
 
-fn staged_file_name(program: &str, index: u32) -> String {
-    let name = Path::new(program)
+fn staged_file_name(path: &str, index: u32) -> String {
+    let name = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
@@ -121,7 +130,7 @@ fn staged_file_name(program: &str, index: u32) -> String {
     format!("{index}-{sanitized}")
 }
 
-fn write_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_staged_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let mut options = std::fs::OpenOptions::new();
@@ -150,45 +159,79 @@ pub(crate) fn stage_program(state: &OpState, program: &str) -> Result<Option<Str
     let Some(files) = state.get::<VirtualFilesRef>() else {
         return Ok(None);
     };
-    let Some(executables) = state.get::<PayloadExecutables>() else {
+    let Some(executables) = state.get::<StagedPayload>() else {
         return Ok(None);
     };
     executables.stage(files, program)
 }
 
+/// Rewrites payload file arguments of a staged executable to staged host paths.
+///
+/// Arguments that are not existing payload files are returned unchanged so
+/// ordinary flags, host paths, and virtual paths with no host contents keep
+/// their exact spelling.
+pub(crate) fn stage_arguments(
+    state: &OpState,
+    arguments: &[String],
+) -> Result<Vec<String>, ChildError> {
+    let Some(files) = state.get::<VirtualFilesRef>() else {
+        return Ok(arguments.to_vec());
+    };
+    let Some(executables) = state.get::<StagedPayload>() else {
+        return Ok(arguments.to_vec());
+    };
+    let mut staged = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        let Some(virtual_path) = payload_path(argument) else {
+            staged.push(argument.clone());
+            continue;
+        };
+        staged.push(
+            executables
+                .stage_file(files, &virtual_path)?
+                .unwrap_or_else(|| argument.clone()),
+        );
+    }
+    Ok(staged)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{payload_program_path, staged_file_name, windows_payload_program_path};
+    use super::{payload_path, staged_file_name, windows_payload_path};
 
     #[test]
-    fn payload_program_paths_only_match_the_payload_root() {
-        assert_eq!(payload_program_path("/app"), Some("/app".to_owned()));
+    fn payload_paths_only_match_the_payload_root() {
+        assert_eq!(payload_path("/app"), Some("/app".to_owned()));
         assert_eq!(
-            payload_program_path("/app/bin/tool.exe"),
+            payload_path("/app/bin/tool.exe"),
             Some("/app/bin/tool.exe".to_owned())
         );
-        assert_eq!(payload_program_path("/application/tool"), None);
-        assert_eq!(payload_program_path("app/bin/tool"), None);
+        assert_eq!(payload_path("/application/tool"), None);
+        assert_eq!(payload_path("app/bin/tool"), None);
+        assert_eq!(
+            payload_path("/app/data/input.txt"),
+            Some("/app/data/input.txt".to_owned())
+        );
     }
 
     #[cfg(any(windows, test))]
     #[test]
     fn windows_payload_paths_normalize_drive_and_separators() {
         assert_eq!(
-            windows_payload_program_path(r"C:\app\bin\jq.exe"),
+            windows_payload_path(r"C:\app\bin\jq.exe"),
             Some("/app/bin/jq.exe".to_owned())
         );
         assert_eq!(
-            windows_payload_program_path(r"\app\bin\jq.exe"),
+            windows_payload_path(r"\app\bin\jq.exe"),
             Some("/app/bin/jq.exe".to_owned())
         );
         assert_eq!(
-            windows_payload_program_path("/app/bin/jq.exe"),
+            windows_payload_path("/app/bin/jq.exe"),
             Some("/app/bin/jq.exe".to_owned())
         );
-        assert_eq!(windows_payload_program_path(r"C:\application\jq.exe"), None);
-        assert_eq!(windows_payload_program_path(r"C:\host\jq.exe"), None);
-        assert_eq!(windows_payload_program_path("app/bin/jq.exe"), None);
+        assert_eq!(windows_payload_path(r"C:\application\jq.exe"), None);
+        assert_eq!(windows_payload_path(r"C:\host\jq.exe"), None);
+        assert_eq!(windows_payload_path("app/bin/jq.exe"), None);
     }
 
     #[test]

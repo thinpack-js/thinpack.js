@@ -253,11 +253,12 @@ impl Spawn {
         let Some(program) = crate::payload::stage_program(state, &self.program)? else {
             return Ok(None);
         };
+        let args = crate::payload::stage_arguments(state, &self.args)?;
         Ok(Some(Self {
             program,
             #[cfg(unix)]
             arg0: Some(self.program.clone()),
-            args: self.args.clone(),
+            args,
             env: self.env.clone(),
             inherit_env: self.inherit_env,
             cwd: self.cwd.clone(),
