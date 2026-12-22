@@ -6675,7 +6675,7 @@ console.log('http common header validation ok');
         entry: "/app/main.cjs",
         files: &[(
             "/app/main.cjs",
-            r#"
+            r"
 const assert = require('node:assert/strict');
 const http = require('node:http');
 
@@ -6788,7 +6788,7 @@ function request(server, path) {
   console.error(error);
   process.exit(1);
 });
-"#,
+",
         )],
         capabilities: &["assert", "http"],
         error: None,
