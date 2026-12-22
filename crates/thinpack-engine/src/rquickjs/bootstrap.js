@@ -688,25 +688,39 @@
     matchIndex: 0,
     lastMatch: "",
     lastParen: "",
+    captureCount: 0,
     captures: ["", "", "", "", "", "", "", "", ""],
   };
   const captureText = (value) => (typeof value === "string" ? value : "");
-  const updateRegExpLegacyState = (result) => {
-    const state = regexpLegacyState;
-    const input = result.input;
-    state.input = input;
-    state.matchInput = input;
-    state.matchIndex = result.index;
-    state.lastMatch = result[0];
-    const captureCount = result.length - 1;
-    state.lastParen = captureCount > 0 ? captureText(result[captureCount]) : "";
-    for (let index = 0; index < state.captures.length; index++) {
-      state.captures[index] = captureText(result[index + 1]);
-    }
-  };
+  const getRegExpLastMatch = () => regexpLegacyState.lastMatch;
+  const getRegExpLastParen = () => regexpLegacyState.lastParen;
+  const getRegExpLeftContext = () =>
+    stringSlice.call(regexpLegacyState.matchInput, 0, regexpLegacyState.matchIndex);
+  const getRegExpRightContext = () =>
+    stringSlice.call(
+      regexpLegacyState.matchInput,
+      regexpLegacyState.matchIndex + regexpLegacyState.lastMatch.length,
+    );
   const regexpExec = function exec(string) {
     const result = Reflect.apply(NativeRegExpExec, this, arguments);
-    if (result !== null) updateRegExpLegacyState(result);
+    if (result !== null) {
+      const state = regexpLegacyState;
+      const input = result.input;
+      const captureCount = result.length - 1;
+      state.input = input;
+      state.matchInput = input;
+      state.matchIndex = result.index;
+      state.lastMatch = result[0];
+      state.lastParen = captureCount > 0 ? captureText(result[captureCount]) : "";
+      const copied = captureCount < 9 ? (captureCount > 0 ? captureCount : 0) : 9;
+      for (let index = 0; index < copied; index++) {
+        state.captures[index] = captureText(result[index + 1]);
+      }
+      for (let index = copied; index < state.captureCount; index++) {
+        state.captures[index] = "";
+      }
+      state.captureCount = copied;
+    }
     return result;
   };
   Object.defineProperty(NativeRegExp.prototype, "exec", {
@@ -728,61 +742,15 @@
       setRegExpInput,
     );
   }
-  defineRegExpLegacyProperty(
-    "lastMatch",
-    () => regexpLegacyState.lastMatch,
-    ignoreRegExpStaticSet,
-  );
-  defineRegExpLegacyProperty(
-    "$&",
-    () => regexpLegacyState.lastMatch,
-    ignoreRegExpStaticSet,
-  );
-  defineRegExpLegacyProperty(
-    "lastParen",
-    () => regexpLegacyState.lastParen,
-    ignoreRegExpStaticSet,
-  );
-  defineRegExpLegacyProperty(
-    "$+",
-    () => regexpLegacyState.lastParen,
-    ignoreRegExpStaticSet,
-  );
-  defineRegExpLegacyProperty(
-    "leftContext",
-    () => stringSlice.call(
-      regexpLegacyState.matchInput,
-      0,
-      regexpLegacyState.matchIndex,
-    ),
-    ignoreRegExpStaticSet,
-  );
-  defineRegExpLegacyProperty(
-    "$`",
-    () => stringSlice.call(
-      regexpLegacyState.matchInput,
-      0,
-      regexpLegacyState.matchIndex,
-    ),
-    ignoreRegExpStaticSet,
-  );
-  defineRegExpLegacyProperty(
-    "rightContext",
-    () => stringSlice.call(
-      regexpLegacyState.matchInput,
-      regexpLegacyState.matchIndex + regexpLegacyState.lastMatch.length,
-    ),
-    ignoreRegExpStaticSet,
-  );
-  defineRegExpLegacyProperty(
-    "$'",
-    () => stringSlice.call(
-      regexpLegacyState.matchInput,
-      regexpLegacyState.matchIndex + regexpLegacyState.lastMatch.length,
-    ),
-    ignoreRegExpStaticSet,
-  );
-  for (let index = 0; index < regexpLegacyState.captures.length; index++) {
+  defineRegExpLegacyProperty("lastMatch", getRegExpLastMatch, ignoreRegExpStaticSet);
+  defineRegExpLegacyProperty("$&", getRegExpLastMatch, ignoreRegExpStaticSet);
+  defineRegExpLegacyProperty("lastParen", getRegExpLastParen, ignoreRegExpStaticSet);
+  defineRegExpLegacyProperty("$+", getRegExpLastParen, ignoreRegExpStaticSet);
+  defineRegExpLegacyProperty("leftContext", getRegExpLeftContext, ignoreRegExpStaticSet);
+  defineRegExpLegacyProperty("$`", getRegExpLeftContext, ignoreRegExpStaticSet);
+  defineRegExpLegacyProperty("rightContext", getRegExpRightContext, ignoreRegExpStaticSet);
+  defineRegExpLegacyProperty("$'", getRegExpRightContext, ignoreRegExpStaticSet);
+  for (let index = 0; index < 9; index++) {
     defineRegExpLegacyProperty(
       `$${index + 1}`,
       () => regexpLegacyState.captures[index],
@@ -872,12 +840,16 @@
           args,
           newTarget === Wrapped ? target : newTarget,
         );
-        trackBuffer(result.buffer);
+        if (args.length === 0 || result.buffer !== args[0] || !bufferRecords.has(args[0])) {
+          trackBuffer(result.buffer);
+        }
         return result;
       },
       apply(target, thisArg, args) {
         const result = ReflectApply(target, thisArg, args);
-        trackBuffer(result.buffer);
+        if (args.length === 0 || result.buffer !== args[0] || !bufferRecords.has(args[0])) {
+          trackBuffer(result.buffer);
+        }
         return result;
       },
     });

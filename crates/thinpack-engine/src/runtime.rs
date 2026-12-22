@@ -466,8 +466,7 @@ impl RuntimeCore {
                 timer: sleep.as_pin_mut(),
             };
             match wait.await {
-                LoopWait::Settled(promise_id, value) => {
-                    self.state.borrow_mut().queue_settlement(promise_id, value);
+                LoopWait::Settled => {
                     self.flush_settlements()?;
                     self.drain_jobs()?;
                     return Ok(Turn::Work);
@@ -557,7 +556,7 @@ impl RuntimeCore {
 }
 
 enum LoopWait {
-    Settled(PromiseId, SettledValue),
+    Settled,
     Timer,
     NoWork,
 }
@@ -573,13 +572,10 @@ impl Future for WaitForEvent<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<LoopWait> {
         let this = self.get_mut();
         if let Some(state) = this.next_op.take() {
-            let polled = state.borrow_mut().poll_pending_ops(cx);
-            match polled {
-                Poll::Ready(Some((promise_id, value))) => {
-                    return Poll::Ready(LoopWait::Settled(promise_id, value));
-                }
+            match state.borrow_mut().poll_pending_ops(cx) {
+                Poll::Ready(true) => return Poll::Ready(LoopWait::Settled),
                 Poll::Pending => this.next_op = Some(state),
-                Poll::Ready(None) => {}
+                Poll::Ready(false) => {}
             }
         }
         if this

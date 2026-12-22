@@ -19,17 +19,15 @@ const MAX_SAFE_F64: f64 = 9_007_199_254_740_991.0;
 
 const VIEW_GETTERS_EXPR: &str = "(function() {\
   const d = Object.getOwnPropertyDescriptor;\
-  const ta = d(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;\
   const dv = DataView.prototype;\
-  return [ta, d(dv, 'byteLength').get, d(dv, 'byteOffset').get, d(dv, 'buffer').get];\
+  return [d(dv, 'byteLength').get, d(dv, 'byteOffset').get, d(dv, 'buffer').get];\
 })()";
 
 #[derive(Clone, Copy)]
 struct ViewGetterValues {
-    typed_array_byte_length: qjs::JSValue,
-    data_view_byte_length: qjs::JSValue,
-    data_view_byte_offset: qjs::JSValue,
-    data_view_buffer: qjs::JSValue,
+    byte_length: qjs::JSValue,
+    byte_offset: qjs::JSValue,
+    buffer: qjs::JSValue,
 }
 
 struct ViewGetters {
@@ -48,10 +46,9 @@ impl Drop for ViewGetters {
         // SAFETY: `self.rt` remains live until `ViewGetters` is dropped (either removed in
         // `RQuickJsRuntime::drop` or dropped at the end of a standalone lookup).
         unsafe {
-            qjs::JS_FreeValueRT(self.rt, self.values.typed_array_byte_length);
-            qjs::JS_FreeValueRT(self.rt, self.values.data_view_byte_length);
-            qjs::JS_FreeValueRT(self.rt, self.values.data_view_byte_offset);
-            qjs::JS_FreeValueRT(self.rt, self.values.data_view_buffer);
+            qjs::JS_FreeValueRT(self.rt, self.values.byte_length);
+            qjs::JS_FreeValueRT(self.rt, self.values.byte_offset);
+            qjs::JS_FreeValueRT(self.rt, self.values.buffer);
         }
     }
 }
@@ -68,34 +65,22 @@ fn lookup_view_getters(ctx: &Ctx<'_>) -> rquickjs::Result<ViewGetters> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     // SAFETY: `ctx_ptr` is live and belongs to a single `JSRuntime`.
     let rt = unsafe { qjs::JS_GetRuntime(ctx_ptr) };
-    let typed_array_byte_length = get(0)?;
-    let data_view_byte_length = match get(1) {
+    let byte_length = get(0)?;
+    let byte_offset = match get(1) {
         Ok(value) => value,
         Err(error) => {
-            // SAFETY: `typed_array_byte_length` is owned here and not yet wrapped in `ViewGetters`.
-            unsafe { qjs::JS_FreeValueRT(rt, typed_array_byte_length) };
+            // SAFETY: `byte_length` is owned here and not yet wrapped in `ViewGetters`.
+            unsafe { qjs::JS_FreeValueRT(rt, byte_length) };
             return Err(error);
         }
     };
-    let data_view_byte_offset = match get(2) {
+    let buffer = match get(2) {
         Ok(value) => value,
         Err(error) => {
             // SAFETY: both fields are owned here and not yet wrapped in `ViewGetters`.
             unsafe {
-                qjs::JS_FreeValueRT(rt, typed_array_byte_length);
-                qjs::JS_FreeValueRT(rt, data_view_byte_length);
-            }
-            return Err(error);
-        }
-    };
-    let data_view_buffer = match get(3) {
-        Ok(value) => value,
-        Err(error) => {
-            // SAFETY: all three fields are owned here and not yet wrapped in `ViewGetters`.
-            unsafe {
-                qjs::JS_FreeValueRT(rt, typed_array_byte_length);
-                qjs::JS_FreeValueRT(rt, data_view_byte_length);
-                qjs::JS_FreeValueRT(rt, data_view_byte_offset);
+                qjs::JS_FreeValueRT(rt, byte_length);
+                qjs::JS_FreeValueRT(rt, byte_offset);
             }
             return Err(error);
         }
@@ -103,10 +88,9 @@ fn lookup_view_getters(ctx: &Ctx<'_>) -> rquickjs::Result<ViewGetters> {
     Ok(ViewGetters {
         rt,
         values: ViewGetterValues {
-            typed_array_byte_length,
-            data_view_byte_length,
-            data_view_byte_offset,
-            data_view_buffer,
+            byte_length,
+            byte_offset,
+            buffer,
         },
     })
 }
@@ -377,28 +361,26 @@ fn check_backing_buffer(buffer: qjs::JSValue, require_mutable: bool) -> bool {
 ///
 /// `value` must be a typed array object in `ctx`. Rejects `SharedArrayBuffer`-backed
 /// views, detached/out-of-bounds views, and (when `require_mutable` is `true`)
-/// immutable `ArrayBuffer`s. Uses the cached intrinsic `byteLength` getter so user
-/// properties or prototype patches cannot run JS or spoof bounds.
+/// immutable `ArrayBuffer`s. Uses `JS_GetTypedArrayBuffer` directly so user properties
+/// or prototype patches cannot run JS or spoof bounds.
 #[must_use]
 pub fn typed_array_raw_inner(
     ctx: &Ctx<'_>,
     value: qjs::JSValue,
     require_mutable: bool,
 ) -> Option<NonNull<[u8]>> {
-    let live_len = with_view_getters(ctx, |getters| {
-        call_usize_getter(ctx, getters.typed_array_byte_length, value)
-    })??;
-
     let ctx_ptr = ctx.as_raw().as_ptr();
     let mut offset: qjs::size_t = 0;
+    let mut live_len: qjs::size_t = 0;
     // SAFETY: `value` is a typed array in `ctx`; `JS_GetTypedArrayBuffer` returns
-    // an owned buffer value or throws for a detached/out-of-bounds view.
+    // an owned buffer value and the live byte offset/length (including length-tracking
+    // RAB/GSAB views), or throws for a detached/out-of-bounds view.
     let buffer = unsafe {
         qjs::JS_GetTypedArrayBuffer(
             ctx_ptr,
             value,
             &raw mut offset,
-            std::ptr::null_mut(),
+            &raw mut live_len,
             std::ptr::null_mut(),
         )
     };
@@ -424,9 +406,10 @@ pub fn typed_array_raw_inner(
         } else {
             match (
                 usize::try_from(offset).ok(),
+                usize::try_from(live_len).ok(),
                 usize::try_from(buffer_len).ok(),
             ) {
-                (Some(offset), Some(buffer_len))
+                (Some(offset), Some(live_len), Some(buffer_len))
                     if offset
                         .checked_add(live_len)
                         .is_some_and(|end| end <= buffer_len) =>
@@ -465,18 +448,11 @@ pub fn data_view_raw(
 ) -> Option<NonNull<[u8]>> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     let (byte_len, byte_offset, buffer) = with_view_getters(ctx, |getters| {
-        let byte_len = call_usize_getter(ctx, getters.data_view_byte_length, value)?;
-        let byte_offset = call_usize_getter(ctx, getters.data_view_byte_offset, value)?;
-        // SAFETY: `getters.data_view_buffer` is the intrinsic getter and `value` is a DataView.
-        let buffer = unsafe {
-            qjs::JS_Call(
-                ctx_ptr,
-                getters.data_view_buffer,
-                value,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
+        let byte_len = call_usize_getter(ctx, getters.byte_length, value)?;
+        let byte_offset = call_usize_getter(ctx, getters.byte_offset, value)?;
+        // SAFETY: `getters.buffer` is the intrinsic getter and `value` is a DataView.
+        let buffer =
+            unsafe { qjs::JS_Call(ctx_ptr, getters.buffer, value, 0, std::ptr::null_mut()) };
         // SAFETY: `JS_IsException` only reads the tag of `buffer`.
         if unsafe { qjs::JS_IsException(buffer) } {
             let _ = ctx.catch();

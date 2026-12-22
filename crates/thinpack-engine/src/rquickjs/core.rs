@@ -92,8 +92,9 @@ pub(crate) fn install_promise_hook(
     state: Rc<RefCell<PromiseHooksState>>,
     active: Rc<Cell<bool>>,
 ) {
+    let has_pending_modules = modules.borrow().has_pending_promises_flag();
     runtime.set_promise_hook(Some(Box::new(move |ctx, kind, promise, parent| {
-        if kind == PromiseHookType::Resolve {
+        if kind == PromiseHookType::Resolve && has_pending_modules.get() {
             // SAFETY: `promise` is a live JS promise value and the pointer is
             // used only as an identity key in the runtime's promise map.
             let pointer = unsafe { qjs::JS_VALUE_GET_PTR(promise.as_raw()) }

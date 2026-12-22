@@ -3,9 +3,10 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use brotli_decompressor::BrotliDecompress;
+use rustc_hash::FxHashMap;
 
 /// Failure while loading an embedded extension source.
 #[derive(Debug, thiserror::Error)]
@@ -33,18 +34,33 @@ impl fmt::Debug for ExtensionFileSourceCode {
     }
 }
 
+fn decode_compressed_once(compressed: &'static [u8]) -> Result<&'static str, SourceError> {
+    type Cache = FxHashMap<(usize, usize), &'static str>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+    let key = (compressed.as_ptr().addr(), compressed.len());
+    if let Some(&cached) = CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(cached);
+    }
+    let mut bytes = Vec::with_capacity(compressed.len().saturating_mul(4));
+    BrotliDecompress(&mut Cursor::new(compressed), &mut bytes)?;
+    let decoded = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(*cache
+        .entry(key)
+        .or_insert_with(|| Box::leak(decoded.into_boxed_str())))
+}
+
 impl ExtensionFileSourceCode {
     fn load(&self) -> Result<Cow<'static, str>, SourceError> {
         match self {
             Self::Static(source) => Ok(Cow::Borrowed(source)),
             Self::Computed(source) => Ok(Cow::Owned(source.to_string())),
-            Self::Compressed(compressed) => {
-                let mut bytes = Vec::with_capacity(compressed.len() * 4);
-                BrotliDecompress(&mut Cursor::new(compressed), &mut bytes)?;
-                let decoded = String::from_utf8(bytes)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-                Ok(Cow::Owned(decoded))
-            }
+            Self::Compressed(compressed) => decode_compressed_once(compressed).map(Cow::Borrowed),
         }
     }
 }

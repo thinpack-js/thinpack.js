@@ -792,22 +792,9 @@
     };
   }
 
-  const normalizePromiseError = (error) => {
-    if (error !== null && typeof error === "object") {
-      const message = error.message;
-      if (typeof message === "string" &&
-          message.startsWith("Could not find export '")) {
-        engineCore.normalizeModuleLinkError(error);
-      }
-    }
-    return error;
-  };
-  const wrapPromiseHandler = (handler, context, rejection) => {
+  const wrapPromiseHandler = (handler, context) => {
     if (typeof handler !== "function") return handler;
     return function () {
-      if (rejection && arguments.length > 0) {
-        arguments[0] = normalizePromiseError(arguments[0]);
-      }
       const previous = asyncContext;
       asyncContext = context;
       try {
@@ -817,34 +804,17 @@
       }
     };
   };
-  const rejectionWrappers = new WeakMapCtor();
-  const wrapRejectionHandler = (handler) => {
-    let wrapped = rejectionWrappers.get(handler);
-    if (wrapped === undefined) {
-      wrapped = function () {
-        if (arguments.length > 0) {
-          arguments[0] = normalizePromiseError(arguments[0]);
-        }
-        return reflectApply(handler, this, arguments);
-      };
-      rejectionWrappers.set(handler, wrapped);
-    }
-    return wrapped;
-  };
   hidden(core, "rawPromiseThen", (promise, onFulfilled, onRejected) =>
     rawPromiseThen.call(promise, onFulfilled, onRejected));
   PromiseCtor.prototype.then = function (onFulfilled, onRejected) {
     const context = asyncContext;
     if (context === undefined) {
-      if (typeof onRejected === "function") {
-        onRejected = wrapRejectionHandler(onRejected);
-      }
       return rawPromiseThen.call(this, onFulfilled, onRejected);
     }
     return rawPromiseThen.call(
       this,
-      wrapPromiseHandler(onFulfilled, context, false),
-      wrapPromiseHandler(onRejected, context, true),
+      wrapPromiseHandler(onFulfilled, context),
+      wrapPromiseHandler(onRejected, context),
     );
   };
 

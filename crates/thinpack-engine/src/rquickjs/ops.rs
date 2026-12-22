@@ -100,18 +100,71 @@ fn finish_direct_async(
         .register_pending_op(promise_id, PendingFuture::Direct(future));
 }
 
+fn make_settled_direct_promise<'js>(
+    ctx: &Ctx<'js>,
+    output: Result<DirectOpOutput, JsError>,
+) -> rquickjs::Result<Value<'js>> {
+    let (is_reject, value) = match output {
+        Ok(build) => match build(ctx) {
+            Ok(value) => (false, value),
+            Err(rquickjs::Error::Exception) => (true, ctx.catch()),
+            Err(error) => return Err(error),
+        },
+        Err(error) => return make_rejected_promise(ctx, &error),
+    };
+    let mut arg_raw = value.as_raw();
+    let mut resolving = [qjs::JS_UNDEFINED, qjs::JS_UNDEFINED];
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live and `resolving` has space for two owned JSValues.
+    let promise = unsafe { qjs::JS_NewPromiseCapability(ctx_ptr, resolving.as_mut_ptr()) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(promise) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    let settle_fn = resolving[usize::from(is_reject)];
+    // SAFETY: `settle_fn` is the resolve (0) or reject (1) function returned by
+    // `JS_NewPromiseCapability`; `value` keeps `arg_raw` alive across the call.
+    let res = unsafe { qjs::JS_Call(ctx_ptr, settle_fn, qjs::JS_UNDEFINED, 1, &raw mut arg_raw) };
+    // SAFETY: `resolving` entries are owned JSValues returned by `JS_NewPromiseCapability`.
+    unsafe {
+        qjs::JS_FreeValue(ctx_ptr, resolving[0]);
+        qjs::JS_FreeValue(ctx_ptr, resolving[1]);
+    }
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(res) } {
+        // SAFETY: `promise` is owned by this function.
+        unsafe { qjs::JS_FreeValue(ctx_ptr, promise) };
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: `res` is owned and discarded; `promise` transfers ownership to `Value`.
+    unsafe {
+        qjs::JS_FreeValue(ctx_ptr, res);
+        Ok(Value::from_raw(ctx.clone(), promise))
+    }
+}
+
 fn direct_async_to_js<'js>(
     ctx: &Ctx<'js>,
     trampoline: &OpTrampoline,
     result: Result<DirectOpFuture, JsError>,
     lazy: bool,
 ) -> rquickjs::Result<Value<'js>> {
-    let future = match result {
+    let mut future = match result {
         Ok(future) => future,
         Err(error) => return make_rejected_promise(ctx, &error),
     };
-    let promise_id = trampoline.state.borrow_mut().allocate_promise(false);
-    finish_direct_async(&trampoline.state, promise_id, future, lazy);
+    if !lazy {
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(settled) = future.as_mut().poll(&mut cx) {
+            return make_settled_direct_promise(ctx, settled);
+        }
+    }
+    let promise_id = {
+        let mut state = trampoline.state.borrow_mut();
+        let promise_id = state.allocate_promise(false);
+        state.register_pending_op(promise_id, PendingFuture::Direct(future));
+        promise_id
+    };
     let create_promise = trampoline.bridge.borrow().create_promise(ctx)?;
     let value: Value<'js> = create_promise.call((promise_id.0,))?;
     trampoline

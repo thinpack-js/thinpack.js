@@ -38,6 +38,11 @@ struct ModuleLinkInfo {
     exports: Option<BTreeSet<String>>,
 }
 
+struct PendingModulePromise {
+    root: String,
+    graph: Rc<FxHashSet<String>>,
+}
+
 /// Registered and host-loaded module sources, evaluation status and `QuickJS`
 /// declaration cache.
 #[derive(Default)]
@@ -58,10 +63,12 @@ pub(crate) struct ModuleStore {
     /// Modules whose synchronous evaluation is currently on the JS call stack.
     evaluating: FxHashSet<String>,
     /// Evaluation promises still pending, keyed by their `QuickJS` object pointer
-    /// and mapped to the graph root specifier whose graph completes with them.
-    pending_promises: FxHashMap<usize, String>,
+    /// and mapped to the graph root and resolved graph completed with them.
+    pending_promises: FxHashMap<usize, PendingModulePromise>,
+    /// Fast-path flag mirrored in the promise hook to skip lookups when empty.
+    has_pending_promises: Rc<Cell<bool>>,
     /// Graphs currently being linked/evaluated synchronously by this backend.
-    eval_graphs: Vec<FxHashSet<String>>,
+    eval_graphs: Vec<Rc<FxHashSet<String>>>,
     /// Source text facades created for Node's `require(esm)` default interop,
     /// keyed by the canonical module specifier.
     require_esm_facades: FxHashMap<String, String>,
@@ -125,23 +132,54 @@ impl ModuleStore {
         self.statuses.insert(specifier.to_owned(), status);
     }
 
-    fn set_graph_evaluated(&mut self, root: &str) {
-        let graph = self.module_graph(root);
+    pub(crate) fn has_pending_promises_flag(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.has_pending_promises)
+    }
+
+    fn set_graph_evaluated(&mut self, graph: &FxHashSet<String>) {
         for specifier in graph {
-            self.set_status(&specifier, ModuleStatus::Evaluated);
+            self.set_status(specifier, ModuleStatus::Evaluated);
         }
     }
 
+    fn set_graph_evaluated_for_root(&mut self, root: &str) {
+        if matches!(self.status(root), ModuleStatus::Evaluated) {
+            return;
+        }
+        let graph = self.module_graph(root);
+        self.set_graph_evaluated(&graph);
+    }
+
+    fn insert_pending_promise(
+        &mut self,
+        pointer: usize,
+        root: String,
+        graph: Rc<FxHashSet<String>>,
+    ) {
+        self.pending_promises
+            .insert(pointer, PendingModulePromise { root, graph });
+        self.has_pending_promises.set(true);
+    }
+
+    fn remove_pending_promises_for(&mut self, root: &str) {
+        self.pending_promises
+            .retain(|_, pending| pending.root != root);
+        self.has_pending_promises
+            .set(!self.pending_promises.is_empty());
+    }
+
     pub(crate) fn promise_fulfilled(&mut self, pointer: usize) {
-        if let Some(root) = self.pending_promises.remove(&pointer) {
-            self.set_graph_evaluated(&root);
+        if let Some(pending) = self.pending_promises.remove(&pointer) {
+            self.has_pending_promises
+                .set(!self.pending_promises.is_empty());
+            self.set_graph_evaluated(&pending.graph);
         }
     }
 
     fn is_in_pending_graph(&self, specifier: &str) -> bool {
         self.pending_promises
             .values()
-            .any(|root| self.module_graph(root).contains(specifier))
+            .any(|pending| pending.graph.contains(specifier))
     }
 
     fn record_dependency(&mut self, referrer: &str, resolved: &str, specifier: &str) {
@@ -494,15 +532,42 @@ unsafe extern "C" fn take_pending_module_ptr(
     PENDING_MODULE_PTR.with(Cell::take)
 }
 
+fn may_contain_nul_escape(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            0 => return true,
+            b'\\' => match bytes.get(index + 1) {
+                Some(b'0') => return true,
+                Some(b'x') => {
+                    if bytes[index + 2..].starts_with(b"00") {
+                        return true;
+                    }
+                }
+                Some(b'u') => {
+                    let rest = &bytes[index + 2..];
+                    if rest.starts_with(b"0000")
+                        || rest.strip_prefix(b"{").is_some_and(|inner| {
+                            let zeros = inner.iter().take_while(|&&byte| byte == b'0').count();
+                            zeros > 0 && inner.get(zeros) == Some(&b'}')
+                        })
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
 /// Compiles a module source in `ctx` and registers it in `QuickJS`'s loaded module list.
 fn invalid_import_specifier_line(source: &str) -> Option<usize> {
     // Most sources contain none of the null-byte spellings; avoid lexing them.
-    if !(source.contains('\0')
-        || source.contains("\\0")
-        || source.contains("\\u0000")
-        || source.contains("\\x00")
-        || source.contains("\\u{0}"))
-    {
+    if !may_contain_nul_escape(source.as_bytes()) {
         return None;
     }
     let mut lexer = ModuleLexer::new(source);
@@ -1180,6 +1245,7 @@ fn wrap_declared_module<'js>(
 
 fn eval_module_raw_ptr<'js>(
     ctx: &Ctx<'js>,
+    modules: &Rc<RefCell<ModuleStore>>,
     ptr: NonNull<qjs::JSModuleDef>,
 ) -> rquickjs::Result<Value<'js>> {
     let ctx_ptr = ctx.as_raw().as_ptr();
@@ -1195,7 +1261,9 @@ fn eval_module_raw_ptr<'js>(
     let result = unsafe { qjs::JS_EvalFunction(ctx_ptr, module_value) };
     // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned `JSValue`.
     if unsafe { qjs::JS_VALUE_GET_NORM_TAG(result) } == qjs::JS_TAG_EXCEPTION {
-        return Err(rquickjs::Error::Exception);
+        let exception = ctx.catch();
+        rewrite_link_error_value(modules, &exception);
+        return Err(ctx.throw(exception));
     }
     // SAFETY: `result` is an owned non-exception value returned by `JS_EvalFunction`;
     // `Value::from_raw` ties its lifetime to `ctx`.
@@ -2177,7 +2245,7 @@ fn continue_module_evaluation<'js>(
             .borrow_mut()
             .evaluating
             .extend(step.specifiers.iter().cloned());
-        let evaluated = eval_module_raw_ptr(ctx, step.ptr);
+        let evaluated = eval_module_raw_ptr(ctx, modules, step.ptr);
         {
             let mut store = modules.borrow_mut();
             for specifier in &step.specifiers {
@@ -2225,7 +2293,7 @@ fn eval_module_ptr<'js>(
     modules: &Rc<RefCell<ModuleStore>>,
     root: &str,
     ptr: NonNull<qjs::JSModuleDef>,
-) -> rquickjs::Result<Value<'js>> {
+) -> rquickjs::Result<(Value<'js>, Rc<FxHashSet<String>>)> {
     // SAFETY: `ptr` is a live module definition in `ctx`; `JS_ResolveModule`
     // only borrows the module value and synchronously loads its static graph.
     let module_value = qjs::JS_MKPTR(qjs::JS_TAG_MODULE, ptr.as_ptr().cast());
@@ -2233,36 +2301,44 @@ fn eval_module_ptr<'js>(
     // not take ownership of the module value.
     let resolved = unsafe { qjs::JS_ResolveModule(ctx.as_raw().as_ptr(), module_value) };
     if resolved < 0 {
-        return Err(rquickjs::Error::Exception);
+        let exception = ctx.catch();
+        rewrite_link_error_value(modules, &exception);
+        return Err(ctx.throw(exception));
     }
-    let graph = modules.borrow().module_graph(root);
-    let has_await = graph
-        .iter()
-        .any(|specifier| module_has_top_level_await(modules, specifier));
-    if !has_await {
-        // Without `await` QuickJS's normal whole-graph link/evaluation cannot
-        // leave an `async_evaluation` flag behind, and evaluating the root in
-        // one call preserves linked namespaces for synchronous require cycles.
-        modules
-            .borrow_mut()
-            .evaluating
-            .extend(graph.iter().cloned());
-        let evaluated = eval_module_raw_ptr(ctx, ptr);
-        {
-            let mut store = modules.borrow_mut();
-            for specifier in &graph {
-                store.evaluating.remove(specifier);
+    let graph = Rc::new(modules.borrow().module_graph(root));
+    modules.borrow_mut().eval_graphs.push(Rc::clone(&graph));
+    let evaluated = (|| {
+        let has_await = graph
+            .iter()
+            .any(|specifier| module_has_top_level_await(modules, specifier));
+        if !has_await {
+            // Without `await` QuickJS's normal whole-graph link/evaluation cannot
+            // leave an `async_evaluation` flag behind, and evaluating the root in
+            // one call preserves linked namespaces for synchronous require cycles.
+            modules
+                .borrow_mut()
+                .evaluating
+                .extend(graph.iter().cloned());
+            let evaluated = eval_module_raw_ptr(ctx, modules, ptr);
+            {
+                let mut store = modules.borrow_mut();
+                for specifier in &*graph {
+                    store.evaluating.remove(specifier);
+                }
             }
+            return evaluated;
         }
-        return evaluated;
-    }
-    let steps = module_evaluation_steps(&modules.borrow(), root);
-    validate_module_links(ctx, modules, &steps)?;
-    continue_module_evaluation(ctx, modules, &Rc::from(steps), 0)
+        let steps = module_evaluation_steps(&modules.borrow(), root);
+        validate_module_links(ctx, modules, &steps)?;
+        continue_module_evaluation(ctx, modules, &Rc::from(steps), 0)
+    })();
+    let _ = modules.borrow_mut().eval_graphs.pop();
+    evaluated.map(|value| (value, graph))
 }
 
 fn module_namespace<'js>(
     ctx: &Ctx<'js>,
+    modules: &Rc<RefCell<ModuleStore>>,
     ptr: NonNull<qjs::JSModuleDef>,
 ) -> rquickjs::Result<Value<'js>> {
     // SAFETY: `ptr` is a live module definition in `ctx`; `JS_GetModuleNamespace`
@@ -2270,7 +2346,9 @@ fn module_namespace<'js>(
     let value = unsafe { qjs::JS_GetModuleNamespace(ctx.as_raw().as_ptr(), ptr.as_ptr()) };
     // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned `JSValue`.
     if unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) } == qjs::JS_TAG_EXCEPTION {
-        return Err(rquickjs::Error::Exception);
+        let exception = ctx.catch();
+        rewrite_link_error_value(modules, &exception);
+        return Err(ctx.throw(exception));
     }
     // SAFETY: `value` is an owned non-exception namespace value in `ctx`.
     Ok(unsafe { Value::from_raw(ctx.clone(), value) })
@@ -2470,14 +2548,15 @@ pub(crate) fn install_module_hooks<'js>(
     let on_evaluated = Function::new(ctx.clone(), move |specifier: String| {
         evaluated_modules
             .borrow_mut()
-            .set_graph_evaluated(&specifier);
+            .set_graph_evaluated_for_root(&specifier);
     })?;
 
     let rejected_modules = Rc::clone(modules);
     let on_rejected = Function::new(ctx.clone(), move |specifier: String, reason: Value<'js>| {
+        rewrite_link_error_value(&rejected_modules, &reason);
         let exception = exception_details(&reason);
         let mut store = rejected_modules.borrow_mut();
-        store.pending_promises.retain(|_, root| root != &specifier);
+        store.remove_pending_promises_for(&specifier);
         store.set_status(&specifier, ModuleStatus::Rejected(exception));
     })?;
 
@@ -2633,6 +2712,8 @@ unsafe fn finish_dynamic_import_error(
 
 /// Settles a dynamic import token with a resolved namespace promise.
 unsafe fn finish_dynamic_import_namespace(
+    ctx: &Ctx<'_>,
+    modules: &Rc<RefCell<ModuleStore>>,
     ctx_ptr: *mut qjs::JSContext,
     token: qjs::JSValue,
     ptr: NonNull<qjs::JSModuleDef>,
@@ -2654,7 +2735,13 @@ unsafe fn finish_dynamic_import_namespace(
     // SAFETY: `namespace` may be the exception sentinel (e.g. link failure).
     if unsafe { qjs::JS_IsException(namespace) } {
         // SAFETY: a pending exception was stored in `ctx_ptr`.
-        let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
+        let raw_exception = unsafe { qjs::JS_GetException(ctx_ptr) };
+        // SAFETY: `raw_exception` is an owned exception value belonging to `ctx`.
+        let exception = unsafe { Value::from_raw(ctx.clone(), raw_exception) };
+        rewrite_link_error_value(modules, &exception);
+        // SAFETY: duplicate so `finish_dynamic_import_error` owns its reference.
+        let error = unsafe { qjs::JS_DupValue(ctx_ptr, exception.as_raw()) };
+        drop(exception);
         // SAFETY: free the owned promise and resolver functions before returning.
         unsafe {
             qjs::JS_FreeValue(ctx_ptr, promise);
@@ -2662,7 +2749,7 @@ unsafe fn finish_dynamic_import_namespace(
             qjs::JS_FreeValue(ctx_ptr, resolving[1]);
         }
         // SAFETY: consumes `token` and returns the exception to the caller.
-        unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
+        unsafe { finish_dynamic_import_error(ctx_ptr, token, error) };
         return;
     }
     let mut argument = namespace;
@@ -2884,34 +2971,44 @@ fn handle_dynamic_import<'js>(
     };
     if in_progress && ready {
         // SAFETY: `ctx_ptr`, `token`, and `ptr` belong to this dynamic import.
-        unsafe { finish_dynamic_import_namespace(ctx_ptr, token, ptr) };
+        unsafe { finish_dynamic_import_namespace(ctx, &registered.modules, ctx_ptr, token, ptr) };
         return;
     }
     if let Some(evaluated_ptr) = evaluated_module_for_dynamic_import(registered, &canonical) {
         // SAFETY: `ctx_ptr`, `token`, and `evaluated_ptr` belong to this
         // dynamic import callback.
-        unsafe { finish_dynamic_import_namespace(ctx_ptr, token, evaluated_ptr) };
+        unsafe {
+            finish_dynamic_import_namespace(
+                ctx,
+                &registered.modules,
+                ctx_ptr,
+                token,
+                evaluated_ptr,
+            );
+        };
         return;
     }
-    let graph = registered.modules.borrow().module_graph(&canonical);
-    registered.modules.borrow_mut().eval_graphs.push(graph);
     let evaluated = eval_module_ptr(ctx, &registered.modules, &canonical, ptr);
-    let _ = registered.modules.borrow_mut().eval_graphs.pop();
     match evaluated {
-        Ok(value) => {
+        Ok((value, graph)) => {
             let Ok(evaluation_promise) = Promise::from_value(value) else {
                 let error = JsError::generic("module evaluation did not return a promise");
                 reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
                 return;
             };
-            if let Err(error) =
-                track_module_promise(ctx, &registered.modules, &canonical, &evaluation_promise)
-            {
+            if let Err(error) = track_module_promise(
+                ctx,
+                &registered.modules,
+                &canonical,
+                graph,
+                &evaluation_promise,
+            ) {
                 let error = JsError::generic(format!("module tracking failed: {error:?}"));
                 reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
                 return;
             }
             let module_ptr = ptr.as_ptr() as usize;
+            let modules_for_ns = Rc::clone(&registered.modules);
             let on_fulfilled = Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
@@ -2922,7 +3019,9 @@ fn handle_dynamic_import<'js>(
                         unsafe { qjs::JS_GetModuleNamespace(ctx.as_raw().as_ptr(), module_ptr) };
                     // SAFETY: `raw` may be the exception sentinel.
                     if unsafe { qjs::JS_IsException(raw) } {
-                        return Err(rquickjs::Error::Exception);
+                        let exception = ctx.catch();
+                        rewrite_link_error_value(&modules_for_ns, &exception);
+                        return Err(ctx.throw(exception));
                     }
                     // SAFETY: `raw` is an owned namespace value belonging to `ctx`.
                     Ok(unsafe { Value::from_raw(ctx, raw) })
@@ -3207,12 +3306,9 @@ fn evaluate_declared_module(
     graph_root: &str,
     ptr: NonNull<qjs::JSModuleDef>,
 ) -> Result<(), RQuickJsError> {
-    let graph = modules.borrow().module_graph(graph_root);
-    modules.borrow_mut().eval_graphs.push(graph);
     let evaluated = eval_module_ptr(ctx, modules, graph_root, ptr);
-    let _ = modules.borrow_mut().eval_graphs.pop();
-    let value = match evaluated {
-        Ok(value) => value,
+    let (value, graph) = match evaluated {
+        Ok(result) => result,
         Err(error) => {
             return match map_engine_error(ctx, error) {
                 RQuickJsError::JsException(exception) => {
@@ -3226,7 +3322,7 @@ fn evaluate_declared_module(
         }
     };
     let promise = Promise::from_value(value).map_err(|error| map_engine_error(ctx, error))?;
-    track_module_promise(ctx, modules, status_specifier, &promise)
+    track_module_promise(ctx, modules, status_specifier, graph, &promise)
 }
 
 fn require_esm_in_ctx<'js>(
@@ -3252,7 +3348,7 @@ fn require_esm_in_ctx<'js>(
         )
     };
     if active && ready {
-        let namespace = module_namespace(ctx, ptr)?;
+        let namespace = module_namespace(ctx, &registered.modules, ptr)?;
         return require_esm_exports(ctx, registered, &canonical, namespace, false);
     }
     let namespace =
@@ -3268,20 +3364,16 @@ fn evaluate_require_esm_root<'js>(
     error_specifier: &str,
     ptr: NonNull<qjs::JSModuleDef>,
 ) -> rquickjs::Result<Value<'js>> {
-    let graph = modules.borrow().module_graph(root);
-    modules.borrow_mut().eval_graphs.push(graph);
-    let evaluated = eval_module_ptr(ctx, modules, root, ptr);
-    let _ = modules.borrow_mut().eval_graphs.pop();
-    let value = evaluated?;
+    let (value, graph) = eval_module_ptr(ctx, modules, root, ptr)?;
     let promise = Promise::from_value(value)
         .map_err(|_| Exception::throw_message(ctx, "module evaluation did not return a promise"))?;
     match promise.state() {
         PromiseState::Resolved => {
-            modules.borrow_mut().set_graph_evaluated(root);
-            module_namespace(ctx, ptr)
+            modules.borrow_mut().set_graph_evaluated(&graph);
+            module_namespace(ctx, modules, ptr)
         }
         PromiseState::Pending => {
-            let _ = track_module_promise(ctx, modules, root, &promise);
+            let _ = track_module_promise(ctx, modules, root, graph, &promise);
             let message = format!(
                 "ERR_REQUIRE_ASYNC_MODULE\0module `{error_specifier}` has pending top-level await"
             );
@@ -3289,6 +3381,7 @@ fn evaluate_require_esm_root<'js>(
         }
         PromiseState::Rejected => {
             let reason = consume_rejected_promise(ctx, &promise);
+            rewrite_link_error_value(modules, &reason);
             let exception = exception_details(&reason);
             modules
                 .borrow_mut()
@@ -3337,7 +3430,7 @@ fn require_esm_facade<'js>(
             .and_then(|facade| store.declared.get(facade).copied())
     };
     if let Some(ptr) = existing {
-        return module_namespace(ctx, ptr);
+        return module_namespace(ctx, &registered.modules, ptr);
     }
 
     let target = js_string_literal(canonical);
@@ -3419,14 +3512,17 @@ fn track_module_promise<'js>(
     ctx: &Ctx<'js>,
     modules: &Rc<RefCell<ModuleStore>>,
     specifier: &str,
+    graph: Rc<FxHashSet<String>>,
     promise: &Promise<'js>,
 ) -> Result<(), RQuickJsError> {
     match promise.state() {
         PromiseState::Resolved => {
-            modules.borrow_mut().set_graph_evaluated(specifier);
+            modules.borrow_mut().set_graph_evaluated(&graph);
         }
         PromiseState::Rejected => {
-            let exception = exception_details(&consume_rejected_promise(ctx, promise));
+            let reason = consume_rejected_promise(ctx, promise);
+            rewrite_link_error_value(modules, &reason);
+            let exception = exception_details(&reason);
             modules
                 .borrow_mut()
                 .set_status(specifier, ModuleStatus::Rejected(exception));
@@ -3441,8 +3537,7 @@ fn track_module_promise<'js>(
                 .cast::<c_void>() as usize;
             modules
                 .borrow_mut()
-                .pending_promises
-                .insert(pointer, specifier.to_owned());
+                .insert_pending_promise(pointer, specifier.to_owned(), graph);
             let track: Function<'js> = engine_helpers(ctx)
                 .and_then(|helpers| helpers.get("trackModule"))
                 .map_err(|error| map_engine_error(ctx, error))?;

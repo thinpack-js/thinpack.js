@@ -85,24 +85,30 @@ impl CoreState {
         self.pending_ops.push(PendingOp { promise_id, future });
     }
 
-    pub(crate) fn poll_pending_ops(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<(PromiseId, SettledValue)>> {
+    pub(crate) fn poll_pending_ops(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
         if self.pending_ops.is_empty() {
-            return Poll::Ready(None);
+            return Poll::Ready(false);
         }
-        for index in 0..self.pending_ops.len() {
+        let mut settled_any = false;
+        let mut index = 0;
+        while index < self.pending_ops.len() {
             let polled = match &mut self.pending_ops[index].future {
                 PendingFuture::Value(future) => future.as_mut().poll(cx).map(SettledValue::Value),
                 PendingFuture::Direct(future) => future.as_mut().poll(cx).map(SettledValue::Direct),
             };
             if let Poll::Ready(value) = polled {
                 let op = self.pending_ops.swap_remove(index);
-                return Poll::Ready(Some((op.promise_id, value)));
+                self.queue_settlement(op.promise_id, value);
+                settled_any = true;
+            } else {
+                index += 1;
             }
         }
-        Poll::Pending
+        if settled_any {
+            Poll::Ready(true)
+        } else {
+            Poll::Pending
+        }
     }
 
     pub(crate) fn queue_settlement(&mut self, promise_id: PromiseId, value: SettledValue) {
