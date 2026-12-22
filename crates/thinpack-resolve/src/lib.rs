@@ -601,8 +601,10 @@ fn load_package<P: Pass + ?Sized>(
                     },
                 )
             })?;
-        // A legacy miss may fall through to the next explicit directory.
-        if search.is_some() && !has_exports && matches!(result, Err(Error::NotFound)) {
+        // A legacy miss in this directory falls through to the next
+        // `node_modules` entry, as Node's loader does. A package with
+        // `exports` owns its resolution result instead of probing ancestors.
+        if !has_exports && matches!(result, Err(Error::NotFound)) {
             continue;
         }
         return result;
@@ -1509,6 +1511,93 @@ mod tests {
             resolve_from(&fs, "#pattern/../outside", "/app/main.js"),
             Err(Error::NotFound)
         );
+    }
+
+    #[test]
+    fn incomplete_nested_package_directory_falls_back_to_ancestor_node_modules() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            (
+                "/app/node_modules/@theqrl/cli/package.json",
+                r#"{"name":"@theqrl/cli","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/@theqrl/cli/index.js", ""),
+            (
+                "/app/node_modules/@theqrl/cli/node_modules/eccrypto/build/Release/ecdh.node",
+                "",
+            ),
+            (
+                "/app/node_modules/eccrypto/package.json",
+                r#"{"name":"eccrypto","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/eccrypto/index.js", ""),
+            (
+                "/app/node_modules/@theqrl/cli/node_modules/bad-main/package.json",
+                r#"{"name":"bad-main","main":"missing.js"}"#,
+            ),
+            (
+                "/app/node_modules/bad-main/package.json",
+                r#"{"name":"bad-main","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/bad-main/index.js", ""),
+        ]);
+        let from = "/app/node_modules/@theqrl/cli/index.js";
+        assert_eq!(
+            resolve_from(&fs, "eccrypto", from).unwrap().path,
+            PathBuf::from("/app/node_modules/eccrypto/index.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "bad-main", from).unwrap().path,
+            PathBuf::from("/app/node_modules/bad-main/index.js")
+        );
+    }
+
+    #[test]
+    fn package_exports_and_invalid_manifests_do_not_fall_back_to_ancestors() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            ("/app/node_modules/outer/index.js", ""),
+            (
+                "/app/node_modules/outer/node_modules/blocked/package.json",
+                r#"{"name":"blocked","exports":{".":"./index.js"}}"#,
+            ),
+            ("/app/node_modules/outer/node_modules/blocked/index.js", ""),
+            (
+                "/app/node_modules/blocked/package.json",
+                r#"{"name":"blocked","main":"private.js"}"#,
+            ),
+            ("/app/node_modules/blocked/private.js", ""),
+            (
+                "/app/node_modules/outer/node_modules/gone/package.json",
+                r#"{"name":"gone","exports":{".":"./missing.js"}}"#,
+            ),
+            (
+                "/app/node_modules/gone/package.json",
+                r#"{"name":"gone","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/gone/index.js", ""),
+            (
+                "/app/node_modules/outer/node_modules/broken/package.json",
+                "{",
+            ),
+            (
+                "/app/node_modules/broken/package.json",
+                r#"{"name":"broken","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/broken/index.js", ""),
+        ]);
+        let from = "/app/node_modules/outer/index.js";
+        assert_eq!(
+            resolve_from(&fs, "blocked/private", from),
+            Err(Error::NotExported {
+                subpath: "private".to_owned()
+            })
+        );
+        assert_eq!(resolve_from(&fs, "gone", from), Err(Error::NotFound));
+        assert!(matches!(
+            resolve_from(&fs, "broken", from),
+            Err(Error::InvalidPackage { .. })
+        ));
     }
 
     #[test]

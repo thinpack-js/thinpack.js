@@ -16,8 +16,13 @@ use crate::module::Module;
 use crate::types::FuncType;
 use crate::value::{ExternRef, Value};
 
-/// Default WASM operand stack size passed to WAMR.
-const DEFAULT_STACK_SIZE: u32 = 32 * 1024;
+/// WASM operand stack size passed to WAMR.
+///
+/// WAMR allocates this stack from its global heap rather than linear memory,
+/// so it does not change an exported memory's size or limits. One MiB matches
+/// Node/V8's stack budget for ordinary modules; WAMR's embedded-oriented
+/// 32 KiB default overflows during `qrllib`'s Emscripten initialization.
+const DEFAULT_STACK_SIZE: u32 = 1024 * 1024;
 
 struct EngineInner {
     raw: *mut RawEngine,
@@ -264,7 +269,7 @@ impl WasmStore {
         let mut trap: *mut RawTrap = ptr::null_mut();
         // Use a zero host-managed heap: WAMR otherwise inserts an app heap into
         // linear memory 0, changing the exported memory's initial size and
-        // maximum. The WASM stack size matches `wasm_instance_new`'s default.
+        // maximum. The operand stack is global-heap memory instead.
         // SAFETY: the store and module are live and belong to the same store;
         // `imports_vec` points to live extern pointers kept alive by the
         // instance's import keepalive after this call.

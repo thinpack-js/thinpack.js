@@ -449,6 +449,88 @@ fn an_unanalyzed_dependency_load_records_package_runtime_fallback() {
 }
 
 #[test]
+fn an_incomplete_nested_node_modules_directory_falls_back_to_the_parent_package() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/package.json",
+            r#"{"name":"app","dependencies":{"@theqrl/cli":"1.11.0","eccrypto":"1.1.5"}}"#,
+        ),
+        ("/app/main.cjs", "require('@theqrl/cli');\n"),
+        (
+            "/app/node_modules/@theqrl/cli/package.json",
+            r#"{"name":"@theqrl/cli","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/index.js",
+            "module.exports = require('eccrypto');\n",
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/node_modules/eccrypto/build/Release/ecdh.node",
+            "native shadow",
+        ),
+        (
+            "/app/node_modules/eccrypto/package.json",
+            r#"{"name":"eccrypto","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/eccrypto/index.js",
+            "module.exports = 1;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/node_modules/eccrypto/index.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(!analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/@theqrl/cli/node_modules/eccrypto/build/Release/ecdh.node"
+    )));
+}
+
+#[test]
+fn a_nested_exports_package_does_not_fall_back_to_an_ancestor_package() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('@theqrl/cli');\n"),
+        (
+            "/app/node_modules/@theqrl/cli/package.json",
+            r#"{"name":"@theqrl/cli","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/index.js",
+            "module.exports = require('eccrypto/private');\n",
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/node_modules/eccrypto/package.json",
+            r#"{"name":"eccrypto","exports":{".":"./index.js"}}"#,
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/node_modules/eccrypto/index.js",
+            "module.exports = 1;\n",
+        ),
+        (
+            "/app/node_modules/eccrypto/package.json",
+            r#"{"name":"eccrypto","main":"private.js"}"#,
+        ),
+        (
+            "/app/node_modules/eccrypto/private.js",
+            "module.exports = 2;\n",
+        ),
+    ]);
+    match analyze(Path::new("/app/main.cjs"), &fs) {
+        Err(Error::Resolve {
+            specifier, message, ..
+        }) => {
+            assert_eq!(specifier, "eccrypto/private");
+            assert!(message.contains("not exported"), "{message}");
+        }
+        other => panic!("expected a resolve error, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_scoped_dependency_fallback_uses_the_package_root() {
     let fs = MemoryFs::new(&[
         ("/app/main.cjs", "require('@scope/widget');\n"),
