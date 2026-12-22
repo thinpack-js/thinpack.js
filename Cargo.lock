@@ -4358,7 +4358,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-ts-strip"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "swc_common",
  "swc_ecma_parser",
