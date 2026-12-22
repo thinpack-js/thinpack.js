@@ -219,7 +219,12 @@
       rawHeaders.push(name, value);
       const headers = this.headers;
       const existing = headers[name];
-      headers[name] = existing === undefined ? value : existing + ", " + value;
+      if (name === "set-cookie") {
+        if (existing === undefined) headers[name] = [value];
+        else existing.push(value);
+      } else {
+        headers[name] = existing === undefined ? value : existing + ", " + value;
+      }
       this.name = "";
       this.value = null;
     }
@@ -445,11 +450,40 @@
       headers = statusMessage;
     }
     if (headers) {
-      const entries = Array.isArray(headers) || typeof headers[Symbol.iterator] === "function"
-        ? headers
-        : Object.entries(headers);
-      for (const [name, value] of entries) {
-        this.setHeader(name, value);
+      if (Array.isArray(headers)) {
+        const seen = new Set();
+        const addHeader = (name, value) => {
+          const key = String(name).toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            this.setHeader(name, Array.isArray(value) ? value.slice() : value);
+            return;
+          }
+          const prev = this.getHeader(name);
+          const next = Array.isArray(prev) ? prev : [prev];
+          if (Array.isArray(value)) next.push(...value);
+          else next.push(value);
+          this.setHeader(name, next);
+        };
+        if (headers.length > 0 && Array.isArray(headers[0])) {
+          for (const [name, value] of headers) {
+            addHeader(name, value);
+          }
+        } else {
+          if (headers.length % 2 !== 0) {
+            throw new codes.ERR_INVALID_ARG_VALUE("headers", headers);
+          }
+          for (let i = 0; i < headers.length; i += 2) {
+            addHeader(headers[i], headers[i + 1]);
+          }
+        }
+      } else {
+        const entries = typeof headers[Symbol.iterator] === "function"
+          ? headers
+          : Object.entries(headers);
+        for (const [name, value] of entries) {
+          this.setHeader(name, value);
+        }
       }
     }
     this.statusMessage ??= STATUS_CODES[this.statusCode] ?? "Unknown";

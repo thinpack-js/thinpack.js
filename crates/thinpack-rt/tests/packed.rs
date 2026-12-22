@@ -6670,6 +6670,130 @@ console.log('http common header validation ok');
         error: None,
     },
     PackedTest {
+        name: "packed::http-writehead-headers",
+        directory: "http-writehead-headers",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const http = require('node:http');
+
+function request(server, path) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(
+      { hostname: '127.0.0.1', port: server.address().port, path },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, rawHeaders: res.rawHeaders }));
+      },
+    );
+    req.on('error', reject);
+  });
+}
+
+(async () => {
+  const shared = ['1', '2'];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/flat') {
+      res.setHeader('x-pre', '0');
+      res.setHeader('set-cookie', 'old=0');
+      res.writeHead(200, 'OK', [
+        'x-custom', 'yes',
+        'set-cookie', 'a=1',
+        'set-cookie', 'b=2',
+        'x-num', 123,
+        'x-arr', shared,
+        'x-arr', '3',
+        'x-mix', '1',
+        'x-mix', ['2', '3'],
+      ]);
+      res.end('ok');
+      return;
+    }
+    if (req.url === '/nested') {
+      res.writeHead(200, 'OK', [
+        ['x-nest', '1'],
+        ['x-nest', '2'],
+        ['set-cookie', 'c=3'],
+        ['set-cookie', 'd=4'],
+      ]);
+      res.end('ok');
+      return;
+    }
+    if (req.url === '/empty') {
+      res.writeHead(200, 'OK', []);
+      res.end('ok');
+      return;
+    }
+    if (req.url === '/odd') {
+      assert.throws(
+        () => res.writeHead(200, 'OK', ['x-odd']),
+        { code: 'ERR_INVALID_ARG_VALUE' },
+      );
+      res.writeHead(200, { 'x-obj': 'ok', 'set-cookie': ['e=5', 'f=6'] });
+      res.end('ok');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const flat = await request(server, '/flat');
+    assert.equal(flat.status, 200);
+    assert.equal(flat.headers['x-pre'], '0');
+    assert.equal(flat.headers['x-custom'], 'yes');
+    assert.equal(flat.headers['x-num'], '123');
+    assert.deepEqual(flat.headers['set-cookie'], ['a=1', 'b=2']);
+    assert.deepEqual(shared, ['1', '2']);
+    const rawPairs = [];
+    for (let i = 0; i < flat.rawHeaders.length; i += 2) {
+      rawPairs.push([flat.rawHeaders[i].toLowerCase(), flat.rawHeaders[i + 1]]);
+    }
+    assert.deepEqual(
+      rawPairs.filter(([k]) => k === 'x-arr'),
+      [['x-arr', '1'], ['x-arr', '2'], ['x-arr', '3']],
+    );
+    assert.deepEqual(
+      rawPairs.filter(([k]) => k === 'x-mix'),
+      [['x-mix', '1'], ['x-mix', '2'], ['x-mix', '3']],
+    );
+
+    const nested = await request(server, '/nested');
+    assert.equal(nested.status, 200);
+    assert.deepEqual(nested.headers['set-cookie'], ['c=3', 'd=4']);
+    const nestedRaw = [];
+    for (let i = 0; i < nested.rawHeaders.length; i += 2) {
+      nestedRaw.push([nested.rawHeaders[i].toLowerCase(), nested.rawHeaders[i + 1]]);
+    }
+    assert.deepEqual(
+      nestedRaw.filter(([k]) => k === 'x-nest'),
+      [['x-nest', '1'], ['x-nest', '2']],
+    );
+
+    const empty = await request(server, '/empty');
+    assert.equal(empty.status, 200);
+
+    const odd = await request(server, '/odd');
+    assert.equal(odd.status, 200);
+    assert.equal(odd.headers['x-obj'], 'ok');
+    assert.deepEqual(odd.headers['set-cookie'], ['e=5', 'f=6']);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  console.log('http writeHead headers ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+"#,
+        )],
+        capabilities: &["assert", "http"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::https-global-agent-surface",
         directory: "https-global-agent-surface",
         entry: "/app/main.cjs",
