@@ -8853,7 +8853,7 @@ console.log('http node26 exports ok');
         entry: "/app/main.cjs",
         files: &[(
             "/app/main.cjs",
-            r#"
+            r"
 const assert = require('node:assert/strict');
 const net = require('node:net');
 
@@ -8905,7 +8905,7 @@ const net = require('node:net');
   console.error(error);
   process.exit(1);
 });
-"#,
+",
         )],
         capabilities: &["assert", "net"],
         error: None,
@@ -8916,7 +8916,7 @@ const net = require('node:net');
         entry: "/app/main.mjs",
         files: &[(
             "/app/main.mjs",
-            r#"
+            r"
 import assert from 'node:assert/strict';
 import inspectorPromises, {
   DOMStorage,
@@ -8952,7 +8952,7 @@ await assert.rejects(pending, { code: 'ERR_NOT_IMPLEMENTED' });
 assert.throws(() => open(), { code: 'ERR_NOT_IMPLEMENTED' });
 assert.throws(() => Network.requestWillBeSent({}), { code: 'ERR_NOT_IMPLEMENTED' });
 console.log('inspector promises ok');
-"#,
+",
         )],
         capabilities: &["assert", "inspector"],
         error: None,
