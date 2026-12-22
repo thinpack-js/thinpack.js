@@ -51,6 +51,23 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<PackageManifest> {
     })
 }
 
+/// The package name and optional version a native addon resolver reads from an
+/// installed manifest.
+pub(crate) fn package_identity(bytes: &[u8]) -> Option<(String, Option<String>)> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let object = value.as_object()?;
+    let name = object
+        .get("name")?
+        .as_str()
+        .filter(|name| !name.is_empty())?;
+    let version = object
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|version| !version.is_empty())
+        .map(str::to_owned);
+    Some((name.to_owned(), version))
+}
+
 fn asset_patterns(value: &Value) -> Vec<String> {
     match value {
         Value::String(pattern) => vec![pattern.clone()],

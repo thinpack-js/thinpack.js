@@ -811,11 +811,19 @@ fn local_target(
             local_target(&binary.left, semantic, visiting)
                 || local_target(&binary.right, semantic, visiting)
         }
-        Expression::CallExpression(call) => call.arguments.iter().any(|argument| {
-            argument
-                .as_expression()
-                .is_some_and(|argument| local_target(argument, semantic, visiting))
-        }),
+        Expression::CallExpression(call) => {
+            let receiver_local = matches!(
+                call.callee.without_parentheses(),
+                Expression::StaticMemberExpression(member)
+                    if local_target(&member.object, semantic, visiting)
+            );
+            receiver_local
+                || call.arguments.iter().any(|argument| {
+                    argument
+                        .as_expression()
+                        .is_some_and(|argument| local_target(argument, semantic, visiting))
+                })
+        }
         Expression::NewExpression(expression) => expression.arguments.iter().any(|argument| {
             argument
                 .as_expression()
@@ -829,6 +837,11 @@ fn local_target(
             local_target(&logical.left, semantic, visiting)
                 || local_target(&logical.right, semantic, visiting)
         }
+        Expression::ArrayExpression(array) => array.elements.iter().any(|element| {
+            element
+                .as_expression()
+                .is_some_and(|element| local_target(element, semantic, visiting))
+        }),
         _ => false,
     }
 }

@@ -632,6 +632,129 @@ fn a_dynamic_node_gyp_build_directory_is_not_guessed_or_warned() {
     );
 }
 
+fn require_addon_fixture(binding: &str, prebuild_files: &[(&str, &str)]) -> MemoryFs {
+    let mut fixtures = vec![
+        ("/app/main.cjs", "require('widget');\n"),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","version":"1.2.3","main":"index.cjs"}"#,
+        ),
+        ("/app/node_modules/widget/index.cjs", binding),
+        (
+            "/app/node_modules/require-addon/package.json",
+            r#"{"name":"require-addon","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/require-addon/index.js",
+            "module.exports = (specifier, parent) => parent;\n",
+        ),
+    ];
+    for file in prebuild_files {
+        fixtures.push(*file);
+    }
+    MemoryFs::new(&fixtures)
+}
+
+#[test]
+fn require_addon_includes_only_the_target_package_prebuild() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let fs = require_addon_fixture(
+        "require.addon = require('require-addon');\nmodule.exports = require.addon('.', __filename);\n",
+        &[
+            (
+                "/app/node_modules/widget/prebuilds/linux-x64/widget.node",
+                "matching prebuild",
+            ),
+            (
+                "/app/node_modules/widget/prebuilds/linux-x64/other.node",
+                "other addon",
+            ),
+            (
+                "/app/node_modules/widget/prebuilds/darwin-arm64/widget.node",
+                "darwin prebuild",
+            ),
+        ],
+    );
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    let matching = PathBuf::from("/app/node_modules/widget/prebuilds/linux-x64/widget.node");
+    assert!(analysis.files.contains(&matching), "{:?}", analysis.files);
+    for omitted in [
+        "/app/node_modules/widget/prebuilds/linux-x64/other.node",
+        "/app/node_modules/widget/prebuilds/darwin-arm64/widget.node",
+    ] {
+        assert!(
+            !analysis.files.contains(&PathBuf::from(omitted)),
+            "{omitted} was packed: {:?}",
+            analysis.files
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn direct_require_addon_call_includes_the_package_prebuild() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let addon = "/app/node_modules/widget/prebuilds/linux-x64/widget.node";
+    let fs = require_addon_fixture(
+        "module.exports = require('require-addon')('.', __filename);\n",
+        &[(addon, "matching prebuild")],
+    );
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from(addon)),
+        "{addon} was not packed: {:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn missing_require_addon_prebuild_warns_with_the_expected_path() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let fs = require_addon_fixture(
+        "require.addon = require('require-addon');\nmodule.exports = require.addon('.', __filename);\n",
+        &[],
+    );
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    let warning = analysis
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("require-addon"))
+        .unwrap_or_else(|| panic!("expected require-addon warning: {:?}", analysis.warnings));
+    assert!(!warning.strict, "{warning:?}");
+    assert!(
+        warning
+            .message
+            .replace('\\', "/")
+            .contains("/app/node_modules/widget/prebuilds/linux-x64"),
+        "{warning:?}"
+    );
+}
+
+#[test]
+fn a_dynamic_require_addon_parent_is_not_guessed_or_warned() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let fs = require_addon_fixture(
+        "require.addon = require('require-addon');\nmodule.exports = require.addon('.', process.argv[2]);\n",
+        &[(
+            "/app/node_modules/widget/prebuilds/linux-x64/widget.node",
+            "matching prebuild",
+        )],
+    );
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    assert!(
+        !analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("require-addon")),
+        "{:?}",
+        analysis.warnings
+    );
+    assert!(!analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/widget/prebuilds/linux-x64/widget.node"
+    )));
+}
+
 #[test]
 fn package_root_directory_scans_follow_nested_same_file_helpers() {
     let fs = MemoryFs::new(&[

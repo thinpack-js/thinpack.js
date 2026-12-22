@@ -25,7 +25,7 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSyntax, ScratchAllocator};
 use crate::{
     ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, constants, discovery,
-    js_string, prebuild, record_static_dir, require, static_path, worker,
+    js_string, manifest, prebuild, record_static_dir, require, static_path, worker,
 };
 
 static MODULE_LOAD_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -34,8 +34,13 @@ static MODULE_LOAD_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
 });
 
 static DISCOVERY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    AhoCorasick::new(["commandDir", "require-directory", "node-gyp-build"])
-        .expect("static package-discovery matcher builds")
+    AhoCorasick::new([
+        "commandDir",
+        "require-directory",
+        "node-gyp-build",
+        "require-addon",
+    ])
+    .expect("static package-discovery matcher builds")
 });
 
 static ASSET_CALL_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -175,6 +180,7 @@ pub(crate) fn collect_specifiers_isolated(
     } else {
         FxHashSet::default()
     };
+    let require_addon = discovery_calls && discovery::assigns_require_addon(&semantic);
     let path_properties = if module_paths {
         let context = static_path::PathContext {
             resolver: Some(resolver),
@@ -205,6 +211,7 @@ pub(crate) fn collect_specifiers_isolated(
         require_bindings,
         module_wrapper_requires,
         lazy_require_bindings,
+        require_addon,
         named_imports: None,
         late_import_bindings,
         late_import_factories,
@@ -460,6 +467,23 @@ fn module_target<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
     expression
 }
 
+/// The package directory a `require-addon` call resolves a relative specifier
+/// from, given the `parentURL` file path it passes.
+fn require_addon_directory(specifier: &str, parent: &Path) -> Option<PathBuf> {
+    let directory = parent.parent()?;
+    let relative = specifier.trim_end_matches('/');
+    if !matches!(relative, "." | "..")
+        && !relative.starts_with("./")
+        && !relative.starts_with("../")
+    {
+        return None;
+    }
+    if relative.contains(['\\', '%', '?', '#']) {
+        return None;
+    }
+    Some(thinpack_resolve::normalize(&directory.join(relative)))
+}
+
 /// A raw module path rendered as a resolver specifier. A drive-less absolute
 /// path (`/app` on Windows) renders with backslashes but is still a POSIX payload
 /// path, so keep the leading `/` the resolver's absolute check expects.
@@ -683,6 +707,8 @@ struct SpecifierCollector<'a, 's> {
     module_wrapper_requires: FxHashMap<SymbolId, &'a ObjectExpression<'a>>,
     /// Bindings created by `require('import-lazy')(require)`.
     lazy_require_bindings: FxHashSet<SymbolId>,
+    /// Whether this module installs `require.addon` from `require-addon`.
+    require_addon: bool,
     named_imports: Option<FxHashMap<SymbolId, (&'a str, &'a str)>>,
     late_import_bindings: FxHashMap<SymbolId, require::LateImport>,
     /// The constructor expressions that belong to a stable late-import binding.
@@ -2252,6 +2278,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         self.record_yargs_command_dir(call);
         self.record_require_directory(call);
         self.record_node_gyp_build(call);
+        self.record_require_addon(call);
     }
 
     /// yargs resolves a relative `commandDir` argument against the module that
@@ -2445,6 +2472,72 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.warnings.push(Warning {
                 message: format!(
                     "{}: node-gyp-build directory {} has no native addon for {platform}-{arch}; add {} with `--include <path>` or `--asset <path>`",
+                    self.path.display(),
+                    root.display(),
+                    expected.display()
+                ),
+                strict: false,
+            });
+        }
+    }
+
+    /// `require-addon` / `bare-addon-resolve` search a package's
+    /// `prebuilds/<platform>-<arch>` directory for the package-named addon.
+    /// Pack only the prebuild selected for the target runtime.
+    fn record_require_addon(&mut self, call: &CallExpression<'a>) {
+        if !discovery::is_require_addon_call(call, self.semantic, self.require_addon) {
+            return;
+        }
+        let Some(specifier) = call
+            .arguments
+            .first()
+            .and_then(Argument::as_expression)
+            .and_then(|argument| require::static_string(argument, self.semantic))
+        else {
+            return;
+        };
+        let Some(parent) = call.arguments.get(1).and_then(Argument::as_expression) else {
+            return;
+        };
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let Some(parent) = static_path::evaluate(
+            parent,
+            base,
+            self.semantic,
+            self.importer_url_is_stable(),
+            self.path_context(),
+        )
+        .rooted() else {
+            return;
+        };
+        let Some(root) = require_addon_directory(&specifier, &parent) else {
+            return;
+        };
+        let manifest_path = root.join("package.json");
+        if !self.resolver.is_file(&manifest_path) {
+            return;
+        }
+        let Ok(Some(bytes)) = self.resolver.manifest_bytes(&manifest_path) else {
+            return;
+        };
+        let Some((package, version)) = manifest::package_identity(&bytes) else {
+            return;
+        };
+        let optional = self.try_depth > 0;
+        if let Some(path) = prebuild::select_require_addon_prebuild(
+            &root,
+            &package,
+            version.as_deref(),
+            self.target,
+            self.fs,
+        ) {
+            self.add(path_specifier(&path), false, optional, false);
+        } else if self.try_depth == 0 && self.conditional_depth == 0 {
+            let (platform, arch) = (self.target.os, self.target.arch);
+            let expected = root.join("prebuilds").join(format!("{platform}-{arch}"));
+            self.warnings.push(Warning {
+                message: format!(
+                    "{}: require-addon package {} has no native addon for {platform}-{arch}; add {} with `--include <path>` or `--asset <path>`",
                     self.path.display(),
                     root.display(),
                     expected.display()

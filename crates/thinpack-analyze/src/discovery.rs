@@ -4,7 +4,8 @@
 //! treats its arguments as payload directories, so an unrelated object method
 //! with the same name does not pull files into the payload.
 
-use oxc_ast::ast::{CallExpression, Expression};
+use oxc_ast::AstKind;
+use oxc_ast::ast::{AssignmentTarget, CallExpression, Expression};
 use oxc_semantic::{Semantic, SymbolId};
 use rustc_hash::FxHashSet;
 
@@ -109,4 +110,40 @@ pub(crate) fn is_node_gyp_build_call(call: &CallExpression<'_>, semantic: &Seman
 
 fn is_node_gyp_build_package(source: Option<&str>) -> bool {
     matches!(source, Some("node-gyp-build" | "@aminya/node-gyp-build"))
+}
+
+/// Whether the module defines the `require.addon = require('require-addon')`
+/// loader property used by `require-addon`.
+pub(crate) fn assigns_require_addon(semantic: &Semantic<'_>) -> bool {
+    semantic.nodes().iter().any(|node| {
+        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+            return false;
+        };
+        let AssignmentTarget::StaticMemberExpression(member) = &assignment.left else {
+            return false;
+        };
+        member.property.name == "addon"
+            && require::is_runtime_require(&member.object, semantic)
+            && require::module_source(&assignment.right, semantic) == Some("require-addon")
+    })
+}
+
+/// Whether `call` invokes the `require-addon` loader function or the
+/// `require.addon` property it installs.
+pub(crate) fn is_require_addon_call(
+    call: &CallExpression<'_>,
+    semantic: &Semantic<'_>,
+    require_addon_assigned: bool,
+) -> bool {
+    let callee = call.callee.without_parentheses();
+    if require::module_source(callee, semantic) == Some("require-addon") {
+        return true;
+    }
+    require_addon_assigned
+        && matches!(
+            callee,
+            Expression::StaticMemberExpression(member)
+                if member.property.name == "addon"
+                    && require::is_runtime_require(&member.object, semantic)
+        )
 }

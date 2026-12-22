@@ -529,6 +529,89 @@ fn a_module_rooted_dependency_load_records_package_runtime_fallback() {
 }
 
 #[test]
+fn a_package_root_computed_load_records_package_runtime_fallback() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('@scope/tool');\n"),
+        (
+            "/app/node_modules/@scope/tool/package.json",
+            r#"{"name":"@scope/tool","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/bin/tool.cjs",
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             const _ = { find: (items, predicate) => items.find(predicate) };\n\
+             const cores = [\n\
+               path.join(process.cwd(), 'plugins', '@lando', 'core'),\n\
+               path.resolve(__dirname, '..'),\n\
+             ];\n\
+             const COREBASE = _.find(cores, core => fs.existsSync(path.join(core, 'index.js')));\n\
+             const Cli = require(`${COREBASE}/lib/cli`);\n\
+             const getTasks = require(`${COREBASE}/utils/get-tasks`);\n\
+             const platform = require(`${COREBASE}/utils/is-wsl-interop`)() ? 'wsl' : process.platform;\n\
+             const Tool = require(COREBASE);\n\
+             module.exports = { Cli, getTasks, platform, Tool };\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/index.js",
+            "module.exports = 1;\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/lib/cli.js",
+            "module.exports = 2;\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/utils/get-tasks.js",
+            "module.exports = 3;\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/utils/is-wsl-interop.js",
+            "module.exports = () => false;\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/tests/tool.test.js",
+            "require('missing-test-package');\n",
+        ),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/node_modules/@scope/tool/bin/tool.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    let root = PathBuf::from("/app/node_modules/@scope/tool");
+    let filter = analysis
+        .static_dirs
+        .get(&root)
+        .expect("package runtime fallback static directory");
+    assert!(filter.is_runtime_package());
+    for path in [
+        "/app/node_modules/@scope/tool/index.js",
+        "/app/node_modules/@scope/tool/lib/cli.js",
+        "/app/node_modules/@scope/tool/utils/get-tasks.js",
+        "/app/node_modules/@scope/tool/utils/is-wsl-interop.js",
+    ] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "{path} was not packed: {:?}",
+            analysis.files
+        );
+    }
+    assert!(!analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/@scope/tool/tests/tool.test.js"
+    )));
+    assert!(analysis.warnings.iter().any(|warning| {
+        warning
+            .message
+            .contains("including the runtime files of package")
+            && warning.message.contains("@scope/tool")
+    }));
+}
+
+#[test]
 fn a_static_template_require_is_resolved_like_a_literal() {
     let fs = MemoryFs::new(&[
         (

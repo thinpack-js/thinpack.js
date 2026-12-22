@@ -1338,6 +1338,116 @@ fn a_computed_module_load_records_its_candidate_directory() {
 }
 
 #[test]
+fn a_concat_computed_module_load_records_a_sibling_directory() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/gluegun/package.json",
+            r#"{"name":"gluegun","main":"build/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/gluegun/build/runtime/runtime.js",
+            "const extension = process.argv[2];\n\
+             module.exports = require(\"../core-extensions/\".concat(extension, \"-extension\"));\n",
+        ),
+        (
+            "/app/node_modules/gluegun/build/core-extensions/meta-extension.js",
+            "module.exports = {};\n",
+        ),
+        (
+            "/app/node_modules/gluegun/build/core-extensions/http-extension.js",
+            "module.exports = {};\n",
+        ),
+        (
+            "/app/node_modules/gluegun/build/core-extensions/README.md",
+            "not a module\n",
+        ),
+    ]);
+    let entry = Path::new("/app/node_modules/gluegun/build/runtime/runtime.js");
+    let analysis = analyze_roots_with_directories(
+        entry,
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    let directory = Path::new("/app/node_modules/gluegun/build/core-extensions");
+    let filter = &analysis.static_dirs[directory];
+    assert!(filter.accepts(&directory.join("meta-extension.js")));
+    assert!(!filter.accepts(&directory.join("README.md")));
+    for path in [
+        "/app/node_modules/gluegun/build/core-extensions/meta-extension.js",
+        "/app/node_modules/gluegun/build/core-extensions/http-extension.js",
+    ] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "{path} was not packed: {:?}",
+            analysis.files
+        );
+    }
+    assert!(!analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/gluegun/build/core-extensions/README.md"
+    )));
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn esm_file_url_package_root_data_assets_are_included() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/@scope/pkg/package.json",
+            r#"{"name":"@scope/pkg","type":"module"}"#,
+        ),
+        (
+            "/app/node_modules/@scope/pkg/bin/cli.js",
+            "import { read } from '../lib/data.js';\nconsole.log(read());\n",
+        ),
+        (
+            "/app/node_modules/@scope/pkg/lib/data.js",
+            "import fs from 'node:fs';\n\
+             import path from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');\n\
+             export function read() {\n\
+               return fs.readFileSync(path.join(root, 'data', 'table.csv'), 'utf8');\n\
+             }\n",
+        ),
+        ("/app/node_modules/@scope/pkg/data/table.csv", "a,b\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/node_modules/@scope/pkg/bin/cli.js"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/@scope/pkg/data/table.csv")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn esm_file_url_package_root_assets_require_a_stable_import_meta_url() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+        (
+            "/app/lib/data.js",
+            "import fs from 'node:fs';\n\
+             import path from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             import.meta.url = '/app/other.js';\n\
+             const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');\n\
+             export function read() {\n\
+               return fs.readFileSync(path.join(root, 'data', 'table.csv'), 'utf8');\n\
+             }\n",
+        ),
+        ("/app/data/table.csv", "a,b\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/lib/data.js"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+}
+
+#[test]
 fn direct_eval_keeps_a_computed_manifest_dynamic() {
     let fs = MemoryFs::new(&[
         (

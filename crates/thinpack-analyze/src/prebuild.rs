@@ -1,4 +1,4 @@
-//! Target selection for `node-gyp-build` build and prebuild addons.
+//! Target selection for `node-gyp-build` and `require-addon` native addons.
 //!
 //! A package can ship `build/Release`, `build/Debug`, and
 //! `prebuilds/<platform>-<arch>[/+<arch>...]/<tags>.node`. Packing selects the
@@ -140,6 +140,48 @@ pub(crate) fn select_prebuild_file(files: &[PathBuf], target: TargetPlatform) ->
         .map(|tags| tags.path.to_path_buf())
 }
 
+/// Select the `.node` addon `require-addon`/`bare-addon-resolve` loads for a
+/// package. The resolver checks `<package root>/prebuilds/<platform>-<arch>`
+/// for `<name>@<version>.node` before `<name>.node`, sanitizing a scoped package
+/// name by replacing `/` with `__` and dropping the leading `@`.
+pub(crate) fn select_require_addon_prebuild(
+    root: &Path,
+    package: &str,
+    version: Option<&str>,
+    target: TargetPlatform,
+    fs: &dyn FileSystem,
+) -> Option<PathBuf> {
+    if package.is_empty() || package.contains(['\\', '%']) {
+        return None;
+    }
+    let sanitized = package
+        .strip_prefix('@')
+        .unwrap_or(package)
+        .replace('/', "__");
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        return None;
+    }
+    let directory = root
+        .join("prebuilds")
+        .join(format!("{}-{}", target.os, target.arch));
+    if !fs.is_dir(&directory) {
+        return None;
+    }
+    let versioned = version
+        .filter(|version| {
+            !version.is_empty()
+                && !version.contains(['/', '\\'])
+                && *version != "."
+                && *version != ".."
+        })
+        .map(|version| format!("{sanitized}@{version}.node"));
+    versioned
+        .into_iter()
+        .chain([format!("{sanitized}.node")])
+        .map(|name| directory.join(name))
+        .find(|path| path.parent() == Some(directory.as_path()) && fs.is_file(path))
+}
+
 /// Select the first compatible `.node` in `build/Release` or `build/Debug`.
 pub(crate) fn select_build_addon(
     entries: &[PathBuf],
@@ -190,11 +232,11 @@ fn expected_arch(target: TargetPlatform) -> Architecture {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use crate::TargetPlatform;
 
-    use super::{select_prebuild_directory, select_prebuild_file};
+    use super::{select_prebuild_directory, select_prebuild_file, select_require_addon_prebuild};
 
     const LINUX_X64_GNU: TargetPlatform = TargetPlatform::new("linux", "x64", Some("glibc"));
     const LINUX_ARM64_MUSL: TargetPlatform = TargetPlatform::new("linux", "arm64", Some("musl"));
@@ -238,6 +280,41 @@ mod tests {
             Some(PathBuf::from(
                 "/pkg/prebuilds/linux-x64/node.napi.musl.node"
             ))
+        );
+    }
+
+    #[test]
+    fn selects_a_require_addon_prebuild_by_scoped_package_and_version() {
+        let fs = crate::tests::MemoryFs::new(&[
+            ("/pkg/prebuilds/linux-x64/scope__native.node", "unversioned"),
+            (
+                "/pkg/prebuilds/linux-x64/scope__native@1.2.3.node",
+                "versioned",
+            ),
+            ("/pkg/prebuilds/linux-x64/other.node", "other"),
+            ("/pkg/prebuilds/darwin-x64/scope__native.node", "darwin"),
+        ]);
+        assert_eq!(
+            select_require_addon_prebuild(
+                Path::new("/pkg"),
+                "@scope/native",
+                Some("1.2.3"),
+                LINUX_X64_GNU,
+                &fs,
+            ),
+            Some(PathBuf::from(
+                "/pkg/prebuilds/linux-x64/scope__native@1.2.3.node"
+            ))
+        );
+        assert_eq!(
+            select_require_addon_prebuild(
+                Path::new("/pkg"),
+                "@scope/native",
+                Some("2.0.0"),
+                LINUX_X64_GNU,
+                &fs,
+            ),
+            Some(PathBuf::from("/pkg/prebuilds/linux-x64/scope__native.node"))
         );
     }
 }
