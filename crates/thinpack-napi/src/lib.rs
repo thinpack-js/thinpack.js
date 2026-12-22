@@ -156,8 +156,8 @@ pub(crate) extern "C" fn napi_module_register(module: *mut NapiModule) {
 struct StagedAddon {
     path: PathBuf,
     #[cfg(windows)]
-    file: Option<std::fs::File>,
-    // Declared after `file` so Windows closes the file handle before removing
+    _file: std::fs::File,
+    // Declared after `_file` so Windows closes the file handle before removing
     // the temporary directory.
     _directory: tempfile::TempDir,
 }
@@ -357,7 +357,7 @@ impl NativeAddonState {
         #[cfg(windows)]
         return Ok(StagedAddon {
             path,
-            file: Some(file),
+            _file: file,
             _directory: directory,
         });
         #[cfg(not(windows))]
