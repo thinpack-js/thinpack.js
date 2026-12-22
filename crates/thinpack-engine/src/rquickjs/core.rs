@@ -712,7 +712,11 @@ fn memory_usage_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
             object.set("physicalTotal", stats.malloc_size)?;
             object.set("heapTotal", stats.malloc_size)?;
             object.set("heapUsed", stats.memory_used_size)?;
-            object.set("external", stats.binary_object_size)?;
+            // QuickJS's `binary_object_size` monotonically sums transient
+            // `JS_ReadObject2` input lengths (e.g. `.qbc` cache reads and
+            // structured clone decodes) and is never released; external bytes
+            // come from the ArrayBuffer tracker in `bootstrap.js`.
+            object.set("external", 0_i64)?;
             object.set("mallocLimit", stats.malloc_limit)?;
             Ok(object.into_value())
         },
