@@ -534,7 +534,9 @@ limits are:
   styles. Non-English locales format with English patterns/names while preserving
   the requested locale tag; `calendar`/`numberingSystem` remain `gregory`/`latn`;
   `formatRange`/`formatRangeToParts`, the `dayPeriod` component option and
-  historical metazone changes are not implemented. Other `Intl` constructors are
+  historical metazone changes are not implemented. `Intl.DisplayNames` uses
+  embedded CLDR 48 English display names and matches Node 26 for `of()`,
+  `resolvedOptions()` and its options. Other `Intl` constructors are
   deterministic English approximations with Node's call/`new` rules.
 - `fetch`, `WebSocket` and their types are Node's vendored undici; `node:http`
   and undici share the pure-JavaScript HTTP/1.1 parser in

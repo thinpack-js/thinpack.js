@@ -9,6 +9,7 @@
     validateBoolean,
     validateObject,
     validateString,
+    validateUint32,
   } = require("node:thinpack/internal/validators");
 
   const {
@@ -195,6 +196,7 @@
     #chunks = [];
     #digest = null;
     #digested = false;
+    #outputLength;
 
     constructor(algorithm, options) {
       super(options);
@@ -202,6 +204,12 @@
         throw new codes.ERR_INVALID_ARG_TYPE("algorithm", "string", algorithm);
       }
       this.#algorithm = algorithm;
+      if (options !== undefined && options !== null && typeof options === "object") {
+        if (options.outputLength !== undefined) {
+          validateUint32(options.outputLength, "options.outputLength");
+          this.#outputLength = options.outputLength + 0;
+        }
+      }
     }
 
     update(data, inputEncoding) {
@@ -220,6 +228,7 @@
     copy(options) {
       if (this.#digested || this.#digest !== null) throw hashFinalized();
       const copy = new Hash(this.#algorithm, options);
+      if (options?.outputLength === undefined) copy.#outputLength = this.#outputLength;
       copy.#chunks = this.#chunks.slice();
       return copy;
     }
@@ -250,6 +259,12 @@
     #computeDigest() {
       if (this.#digest === null) {
         const bytes = ops.op_crypto_hash(this.#algorithm, hashChunks(this.#chunks));
+        if (this.#outputLength !== undefined && this.#outputLength !== bytes.byteLength) {
+          throw hashFailure(
+            "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH",
+            "error:030000B2:digital envelope routines::not XOF or invalid length",
+          );
+        }
         this.#digest = wrapBytes(bytes);
         this.#chunks = [];
       }
@@ -335,12 +350,31 @@
   const createHash = (algorithm, options) => new Hash(algorithm, options);
 
   // Node's one-shot hash. undici's WebSocket authenticates the handshake with it.
-  const hash = (algorithm, data, outputEncoding) => {
+  const hash = (algorithm, data, options) => {
+    if (options !== undefined && typeof options !== "string") {
+      validateObject(options, "options");
+      const createOptions = options.outputLength === undefined
+        ? undefined
+        : { outputLength: options.outputLength };
+      const hasher = createHash(algorithm, createOptions).update(data);
+      return hasher.digest(options.outputEncoding ?? "hex");
+    }
+    const outputEncoding = options === undefined ? "hex" : options;
     const hasher = createHash(algorithm).update(data);
-    return outputEncoding === undefined ? hasher.digest() : hasher.digest(outputEncoding);
+    return hasher.digest(outputEncoding);
   };
   const createHmac = (algorithm, key, options) => new Hmac(algorithm, key, options);
-  const getHashes = () => ["md5", "sha1", "sha256", "sha384", "sha512"];
+  const getHashes = () => [
+    "blake2b-512",
+    "blake2b512",
+    "blake2s-256",
+    "blake2s256",
+    "md5",
+    "sha1",
+    "sha256",
+    "sha384",
+    "sha512",
+  ];
 
   const randomBytes = (size, callback) => {
     if (typeof callback === "function") {
@@ -853,6 +887,78 @@
     return verifyData(digest, decode(data), key, decode(signature));
   };
 
+  const RSA_PKCS1_PADDING = 1;
+  const RSA_NO_PADDING = 3;
+  const RSA_PKCS1_OAEP_PADDING = 4;
+
+  const rsaInput = (value, name, encoding) => {
+    if (typeof value === "string") {
+      return Buffer.from(value, encoding === "buffer" ? "utf8" : encoding);
+    }
+    if (ArrayBuffer.isView(value)) {
+      return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    }
+    if (value instanceof ArrayBuffer) return Buffer.from(value);
+    throw new codes.ERR_INVALID_ARG_TYPE(
+      name,
+      ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"],
+      value,
+    );
+  };
+
+  const rsaKey = (key, kind) => {
+    const source = keyObjectSource(key);
+    let keyObject = source;
+    if (keyObject === null) {
+      keyObject = kind === "private" ? createPrivateKey(key) : createPublicKey(key);
+    }
+    if (kind === "private") {
+      if (keyObject.type !== "private") throw keyTypeError(keyObject.type, "private");
+      return keyObject;
+    }
+    if (keyObject.type === "private") keyObject = createPublicKey(keyObject);
+    else if (keyObject.type !== "public") throw keyTypeError(keyObject.type, "private or public");
+    return keyObject;
+  };
+
+  const rsaCipher = (operation, defaultPadding, keyKind, key, buffer) => {
+    const keyObject = rsaKey(key, keyKind);
+    const options = key !== null && (typeof key === "object" || typeof key === "function")
+      ? key
+      : undefined;
+    const padding = (options?.padding || defaultPadding) >>> 0;
+    const { oaepHash, mgf1Hash, oaepLabel, encoding } = options ?? {};
+    if (oaepHash !== undefined) validateString(oaepHash, "key.oaepHash");
+    if (mgf1Hash !== undefined) validateString(mgf1Hash, "key.mgf1Hash");
+    const label = oaepLabel === undefined
+      ? Buffer.alloc(0)
+      : rsaInput(oaepLabel, "key.oaepLabel", encoding);
+    const data = rsaInput(buffer, "buffer", encoding);
+    try {
+      const result = ops.op_crypto_rsa_cipher(
+        operation,
+        keyDer(keyObject),
+        data,
+        padding,
+        oaepHash,
+        mgf1Hash,
+        label,
+      );
+      return wrapBytes(result);
+    } catch (error) {
+      throw opFailure(error);
+    }
+  };
+
+  const privateEncrypt = (key, buffer) =>
+    rsaCipher("private-encrypt", RSA_PKCS1_PADDING, "private", key, buffer);
+  const publicDecrypt = (key, buffer) =>
+    rsaCipher("public-decrypt", RSA_PKCS1_PADDING, "public", key, buffer);
+  const publicEncrypt = (key, buffer) =>
+    rsaCipher("public-encrypt", RSA_PKCS1_OAEP_PADDING, "public", key, buffer);
+  const privateDecrypt = (key, buffer) =>
+    rsaCipher("private-decrypt", RSA_PKCS1_OAEP_PADDING, "private", key, buffer);
+
   const pbkdf2Sync = (password, salt, iterations, keylen, digest) => {
     const bytes = ops.op_crypto_pbkdf2(
       String(digest),
@@ -1317,11 +1423,25 @@
     createVerify: (algorithm) => new Verify(algorithm),
     sign,
     verify,
+    privateEncrypt,
+    publicDecrypt,
+    publicEncrypt,
+    privateDecrypt,
     pbkdf2,
     pbkdf2Sync,
     scrypt,
     scryptSync,
-    constants: {},
+    constants: {
+      RSA_PKCS1_PADDING,
+      RSA_SSLV23_PADDING: 2,
+      RSA_NO_PADDING,
+      RSA_PKCS1_OAEP_PADDING,
+      RSA_X931_PADDING: 5,
+      RSA_PKCS1_PSS_PADDING: 6,
+      RSA_PSS_SALTLEN_DIGEST: -1,
+      RSA_PSS_SALTLEN_MAX_SIGN: -2,
+      RSA_PSS_SALTLEN_AUTO: -2,
+    },
     webcrypto: {
       CryptoKey,
       randomUUID,

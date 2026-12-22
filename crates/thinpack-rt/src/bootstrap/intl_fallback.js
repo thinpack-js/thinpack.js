@@ -167,6 +167,16 @@
 
   let cldr;
   const getCldr = () => cldr ??= require("node:thinpack/internal/intl_cldr");
+  let displayNamesData;
+  const getDisplayNamesData = () =>
+    displayNamesData ??= require("node:thinpack/internal/intl_display_names");
+
+  const toStringValue = (value) => {
+    if (typeof value === "symbol") {
+      throw new TypeError("Cannot convert a Symbol value to a string");
+    }
+    return String(value);
+  };
 
   const intlOps = () => globalThis.__thinpack?.core?.ops;
 
@@ -656,12 +666,31 @@
       this._hourCycle = hourCycle;
     }
     DateTimeFormat.supportedLocalesOf = supportedLocalesOf;
-    DateTimeFormat.prototype.format = function format(value) {
-      const epochMs = toEpochMs(value);
-      const { offset, dst } = opZoneOffset(this._zone, epochMs);
-      return buildDateTimeParts(this, epochMs, offset, dst)
-        .map((part) => part.value).join("");
-    };
+    Object.defineProperty(DateTimeFormat.prototype, "format", {
+      configurable: true,
+      enumerable: false,
+      get() {
+        if (!(this instanceof DateTimeFormat)) {
+          throw new TypeError(
+            "Method get Intl.DateTimeFormat.prototype.format called on incompatible receiver",
+          );
+        }
+        if (this._boundFormat === undefined) {
+          const formatter = this;
+          const bound = (value) => {
+            const epochMs = toEpochMs(value);
+            const { offset, dst } = opZoneOffset(formatter._zone, epochMs);
+            return buildDateTimeParts(formatter, epochMs, offset, dst)
+              .map((part) => part.value).join("");
+          };
+          Object.defineProperty(bound, "name", { value: "", configurable: true });
+          Object.defineProperty(this, "_boundFormat", {
+            value: bound, writable: true, configurable: true,
+          });
+        }
+        return this._boundFormat;
+      },
+    });
     DateTimeFormat.prototype.formatToParts = function formatToParts(value) {
       const epochMs = toEpochMs(value);
       const { offset, dst } = opZoneOffset(this._zone, epochMs);
@@ -704,17 +733,27 @@
   }
 
   install("NumberFormat", class NumberFormat {
+    #format;
+
     constructor(locales, options) {
       this._locale = locales;
       this._options = options || {};
     }
-    format(value) {
-      if (this._locale === "ja-JP" && this._options.style === "currency" &&
-          this._options.currency === "JPY") {
-        return "\u00a5" +
-          String(Math.trunc(Number(value))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    get format() {
+      if (this.#format === undefined) {
+        const formatter = this;
+        const bound = (value) => {
+          if (formatter._locale === "ja-JP" && formatter._options.style === "currency" &&
+              formatter._options.currency === "JPY") {
+            return "\u00a5" +
+              String(Math.trunc(Number(value))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+          }
+          return String(value);
+        };
+        Object.defineProperty(bound, "name", { value: "", configurable: true });
+        this.#format = bound;
       }
-      return String(value);
+      return this.#format;
     }
     formatToParts(value) { return [{ type: "integer", value: String(value) }]; }
     resolvedOptions() { return { locale: this._locale || "en-US" }; }
@@ -740,12 +779,25 @@
     return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
   };
   install("Collator", class Collator {
+    #compare;
+
     constructor(locales, options) {
       this._locale = locales;
       this._options = options || {};
     }
-    compare(left, right) {
-      return naturalCompare(String(left), String(right), Boolean(this._options.numeric));
+    get compare() {
+      if (this.#compare === undefined) {
+        const formatter = this;
+        const bound = (left, right) =>
+          naturalCompare(
+            toStringValue(left),
+            toStringValue(right),
+            Boolean(formatter._options.numeric),
+          );
+        Object.defineProperty(bound, "name", { value: "", configurable: true });
+        this.#compare = bound;
+      }
+      return this.#compare;
     }
     resolvedOptions() {
       return {
@@ -835,6 +887,337 @@
     }
     toString() { return this.baseName; }
     get [Symbol.toStringTag]() { return "Intl.Locale"; }
+  });
+
+  const invalidLanguageTag = (tag) => {
+    throw new RangeError(`Invalid language tag: ${tag}`);
+  };
+
+  const parseLocaleTag = (input) => {
+    const tag = typeof input === "string" ? input : toStringValue(input);
+    if (tag.length === 0 || !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(tag)) {
+      invalidLanguageTag(tag);
+    }
+    const parts = tag.split("-");
+    const language = parts[0];
+    if (!/^[A-Za-z]{2,3}$/.test(language) && !/^[A-Za-z]{5,8}$/.test(language)) {
+      invalidLanguageTag(tag);
+    }
+    const base = [language.toLowerCase()];
+    let index = 1;
+    if (index < parts.length && /^[A-Za-z]{4}$/.test(parts[index])) {
+      const script = parts[index++].toLowerCase();
+      base.push(script[0].toUpperCase() + script.slice(1));
+    }
+    if (index < parts.length &&
+        (/^[A-Za-z]{2}$/.test(parts[index]) || /^\d{3}$/.test(parts[index]))) {
+      base.push(parts[index++].toUpperCase());
+    }
+    while (index < parts.length &&
+           (/^[A-Za-z0-9]{5,8}$/.test(parts[index]) ||
+            /^\d[A-Za-z0-9]{3}$/.test(parts[index]))) {
+      base.push(parts[index++].toLowerCase());
+    }
+    const extension = [];
+    while (index < parts.length) {
+      const singleton = parts[index++];
+      if (singleton.length !== 1) invalidLanguageTag(tag);
+      const privateUse = singleton.toLowerCase() === "x";
+      const pattern = privateUse ? /^[A-Za-z0-9]{1,8}$/ : /^[A-Za-z0-9]{2,8}$/;
+      const start = extension.length;
+      extension.push(singleton.toLowerCase());
+      while (index < parts.length && parts[index].length !== 1) {
+        const segment = parts[index++];
+        if (!pattern.test(segment)) invalidLanguageTag(tag);
+        extension.push(segment.toLowerCase());
+      }
+      if (extension.length === start + 1) invalidLanguageTag(tag);
+    }
+    const baseTag = base.join("-");
+    return {
+      language: language.toLowerCase(),
+      base: baseTag,
+      full: extension.length === 0 ? baseTag : `${baseTag}-${extension.join("-")}`,
+    };
+  };
+
+  const canonicalizeLocaleList = (locales) => {
+    if (locales === undefined) return [];
+    if (typeof locales === "string") return [parseLocaleTag(locales)];
+    if (locales === null) {
+      throw new TypeError("Cannot convert undefined or null to object");
+    }
+    if (Array.isArray(locales)) {
+      const tags = [];
+      for (const entry of locales) {
+        if (typeof entry === "string") {
+          tags.push(parseLocaleTag(entry));
+        } else if (entry !== null && typeof entry === "object") {
+          tags.push(parseLocaleTag(toStringValue(entry)));
+        } else {
+          throw new TypeError("Language ID should be string or object.");
+        }
+      }
+      return tags;
+    }
+    const LocaleCtor = intl.Locale;
+    if (typeof LocaleCtor === "function" && locales instanceof LocaleCtor) {
+      return [parseLocaleTag(toStringValue(locales))];
+    }
+    return [];
+  };
+
+  const resolveDisplayNamesLocale = (locales, data) => {
+    for (const tag of canonicalizeLocaleList(locales)) {
+      const language = tag.language;
+      if (language === "und") continue;
+      const canonical = data.languageAliases[language] ?? language;
+      if (data.languages[language] !== undefined || data.languages[canonical] !== undefined) {
+        if (canonical === language) return tag.base;
+        return `${canonical}${tag.base.slice(language.length)}`;
+      }
+    }
+    return "en-US";
+  };
+
+  const parseDisplayLanguageTag = (tag) => {
+    if (!/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(tag)) {
+      throw new RangeError("invalid_argument");
+    }
+    const parts = tag.split("-");
+    const language = parts[0];
+    if (!/^[A-Za-z]{2,3}$/.test(language) && !/^[A-Za-z]{5,8}$/.test(language)) {
+      throw new RangeError("invalid_argument");
+    }
+    const parsed = {
+      language: language.toLowerCase(),
+      script: undefined,
+      region: undefined,
+      variants: [],
+    };
+    let index = 1;
+    if (index < parts.length && /^[A-Za-z]{4}$/.test(parts[index])) {
+      const script = parts[index++].toLowerCase();
+      parsed.script = script[0].toUpperCase() + script.slice(1);
+    }
+    if (index < parts.length &&
+        (/^[A-Za-z]{2}$/.test(parts[index]) || /^\d{3}$/.test(parts[index]))) {
+      parsed.region = parts[index++].toUpperCase();
+    }
+    while (index < parts.length) {
+      const variant = parts[index++];
+      if (!/^[A-Za-z0-9]{5,8}$/.test(variant) && !/^\d[A-Za-z0-9]{3}$/.test(variant)) {
+        throw new RangeError("invalid_argument");
+      }
+      parsed.variants.push(variant.toLowerCase());
+    }
+    return parsed;
+  };
+
+  const displayLanguageName = (data, parsed, style, fallback, languageDisplay) => {
+    const variantNames = [];
+    let unknownVariant = false;
+    for (const variant of parsed.variants) {
+      const name = data.variants[variant];
+      if (name === undefined) {
+        unknownVariant = true;
+        variantNames.push(variant.toUpperCase());
+      } else {
+        variantNames.push(name);
+      }
+    }
+    if (unknownVariant && fallback === "none") return undefined;
+
+    const rawLanguage = parsed.language;
+    const canonicalLanguage = data.languageAliases[rawLanguage] ?? rawLanguage;
+    const languageName = data.languages[rawLanguage] ?? data.languages[canonicalLanguage];
+    const shortName = data.languageShort[rawLanguage] ?? data.languageShort[canonicalLanguage];
+    let baseName;
+    if (rawLanguage === "und") {
+      baseName = fallback === "none" ? undefined : "root";
+    } else if (languageName === undefined) {
+      baseName = undefined;
+    } else {
+      baseName = style === "long" ? languageName : (shortName ?? languageName);
+    }
+
+    if (baseName === undefined) {
+      if (fallback === "none") return undefined;
+      const parts = [];
+      if (parsed.script !== undefined) {
+        const scriptName = data.scripts[parsed.script];
+        parts.push(scriptName === undefined
+          ? parsed.script
+          : style === "long" ? scriptName : (data.scriptShort[parsed.script] ?? scriptName));
+      }
+      if (parsed.region !== undefined) {
+        const regionName = data.regions[parsed.region];
+        parts.push(regionName === undefined
+          ? parsed.region
+          : style === "long" ? regionName : (data.regionShort[parsed.region] ?? regionName));
+      }
+      parts.push(...variantNames);
+      return parts.length === 0 ? rawLanguage : `${rawLanguage} (${parts.join(", ")})`;
+    }
+
+    const components = [];
+    if (parsed.script !== undefined) {
+      const scriptName = data.scripts[parsed.script];
+      if (scriptName === undefined) {
+        if (fallback === "none") return undefined;
+        components.push(parsed.script);
+      } else {
+        components.push(
+          style === "long" ? scriptName : (data.scriptShort[parsed.script] ?? scriptName),
+        );
+      }
+    }
+    if (parsed.region !== undefined) {
+      const regionName = data.regions[parsed.region];
+      if (regionName === undefined) {
+        if (fallback === "none") return undefined;
+        components.push(parsed.region);
+      } else {
+        components.push(
+          style === "long" ? regionName : (data.regionShort[parsed.region] ?? regionName),
+        );
+      }
+    }
+    if (parsed.script !== undefined || parsed.region !== undefined) {
+      const keyParts = [canonicalLanguage];
+      if (parsed.script !== undefined) keyParts.push(parsed.script);
+      if (parsed.region !== undefined) keyParts.push(parsed.region);
+      const key = keyParts.join("-");
+      if (languageDisplay === "dialect" && data.languageDialects[key] !== undefined) {
+        const dialect = style === "long"
+          ? data.languageDialects[key]
+          : (data.languageDialectShort[key] ?? data.languageDialects[key]);
+        return variantNames.length === 0
+          ? dialect
+          : `${dialect} (${variantNames.join(", ")})`;
+      }
+    }
+    const parts = components.concat(variantNames);
+    return parts.length === 0 ? baseName : `${baseName} (${parts.join(", ")})`;
+  };
+
+  install("DisplayNames", class DisplayNames {
+    #locale;
+    #style;
+    #type;
+    #fallback;
+    #languageDisplay;
+
+    static supportedLocalesOf(locales) {
+      const data = getDisplayNamesData();
+      return canonicalizeLocaleList(locales)
+        .filter(({ language }) =>
+          language !== "und" &&
+          (data.languages[language] !== undefined ||
+           data.languageAliases[language] !== undefined))
+        .map(({ full }) => full);
+    }
+
+    constructor(locales, options) {
+      if (options === null || typeof options !== "object" || Array.isArray(options)) {
+        throw new TypeError("invalid_argument");
+      }
+      const data = getDisplayNamesData();
+      const enumOption = (name, values, value) => {
+        const raw = options[name];
+        if (raw === undefined) return value;
+        const text = toStringValue(raw);
+        if (!values.includes(text)) {
+          throw new RangeError(
+            `Value ${text} out of range for Intl.DisplayNames options property ${name}`,
+          );
+        }
+        return text;
+      };
+      enumOption("localeMatcher", ["lookup", "best fit"], "best fit");
+      const style = enumOption("style", ["long", "short", "narrow"], "long");
+      const rawType = options.type;
+      if (rawType === undefined) throw new TypeError("invalid_argument");
+      const type = toStringValue(rawType);
+      if (!["language", "region", "script", "currency", "calendar", "dateTimeField"]
+        .includes(type)) {
+        throw new RangeError(
+          `Value ${type} out of range for Intl.DisplayNames options property type`,
+        );
+      }
+      const fallback = enumOption("fallback", ["code", "none"], "code");
+      const languageDisplay = enumOption(
+        "languageDisplay",
+        ["dialect", "standard"],
+        "dialect",
+      );
+      this.#locale = resolveDisplayNamesLocale(locales, data);
+      this.#style = style;
+      this.#type = type;
+      this.#fallback = fallback;
+      this.#languageDisplay = languageDisplay;
+    }
+
+    resolvedOptions() {
+      const result = {
+        locale: this.#locale,
+        style: this.#style,
+        type: this.#type,
+        fallback: this.#fallback,
+      };
+      if (this.#type === "language") result.languageDisplay = this.#languageDisplay;
+      return result;
+    }
+
+    get [Symbol.toStringTag]() { return "Intl.DisplayNames"; }
+
+    of(code) {
+      const data = getDisplayNamesData();
+      const text = toStringValue(code);
+      const style = this.#style;
+      const fallback = this.#fallback;
+      if (this.#type === "language") {
+        return displayLanguageName(
+          data,
+          parseDisplayLanguageTag(text),
+          style,
+          fallback,
+          this.#languageDisplay,
+        );
+      }
+      if (this.#type === "region") {
+        if (!/^(?:[A-Za-z]{2}|\d{3})$/.test(text)) {
+          throw new RangeError("invalid_argument");
+        }
+        let name = data.regions[text];
+        if (name === undefined) return fallback === "none" ? undefined : text;
+        if (style !== "long") name = data.regionShort[text] ?? name;
+        return name;
+      }
+      if (this.#type === "script") {
+        if (text === "") return fallback === "none" ? undefined : "";
+        if (!/^[A-Za-z]{4}$/.test(text)) throw new RangeError("invalid_argument");
+        let name = data.scripts[text];
+        if (name === undefined) return fallback === "none" ? undefined : text;
+        if (style !== "long") name = data.scriptShort[text] ?? name;
+        return name;
+      }
+      if (this.#type === "currency") {
+        if (!/^[A-Za-z]{3}$/.test(text)) throw new RangeError("invalid_argument");
+        const name = data.currencies[text.toUpperCase()];
+        return name === undefined ? (fallback === "none" ? undefined : text) : name;
+      }
+      if (this.#type === "calendar") {
+        if (!/^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})*$/.test(text)) {
+          throw new RangeError("invalid_argument");
+        }
+        const name = data.calendars[text];
+        return name === undefined ? (fallback === "none" ? undefined : text) : name;
+      }
+      const names = data.dateTimeFields[text];
+      if (names === undefined) throw new RangeError("invalid_argument");
+      return names[style === "long" ? 0 : style === "short" ? 1 : 2];
+    }
   });
 
   install("RelativeTimeFormat", class RelativeTimeFormat {

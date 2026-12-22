@@ -191,6 +191,47 @@
   const ERR_INVALID_ARG_VALUE = invalidArgValue(TypeError);
   ERR_INVALID_ARG_VALUE.RangeError = invalidArgValue(RangeError);
 
+  const formatMessageArg = (value) => {
+    if (typeof value === "string") return value;
+    try {
+      return String(value);
+    } catch {
+      return inspectRaw(value);
+    }
+  };
+
+  class ERR_INVALID_HTTP_TOKEN extends TypeError {
+    constructor(name, token) {
+      super(`${name} must be a valid HTTP token ["${formatMessageArg(token)}"]`);
+      this.code = "ERR_INVALID_HTTP_TOKEN";
+    }
+  }
+
+  class ERR_HTTP_INVALID_HEADER_VALUE extends TypeError {
+    constructor(value, name) {
+      super(
+        `Invalid value "${formatMessageArg(value)}" for header "${formatMessageArg(name)}"`,
+      );
+      this.code = "ERR_HTTP_INVALID_HEADER_VALUE";
+    }
+  }
+
+  class ERR_INVALID_CHAR extends TypeError {
+    constructor(name, field = undefined) {
+      let message = `Invalid character in ${name}`;
+      if (field !== undefined) message += ` ["${formatMessageArg(field)}"]`;
+      super(message);
+      this.code = "ERR_INVALID_CHAR";
+    }
+  }
+
+  class ERR_PROXY_INVALID_CONFIG extends Error {
+    constructor(message) {
+      super(message);
+      this.code = "ERR_PROXY_INVALID_CONFIG";
+    }
+  }
+
   class ERR_INVALID_THIS extends TypeError {
     constructor(what) {
       super('Value of "this" must be of type ' + what);
@@ -694,7 +735,11 @@
       ERR_INTERNAL_ASSERTION,
       ERR_INVALID_ARG_TYPE,
       ERR_INVALID_ARG_VALUE,
+      ERR_INVALID_CHAR,
+      ERR_INVALID_HTTP_TOKEN,
+      ERR_HTTP_INVALID_HEADER_VALUE,
       ERR_INVALID_PROTOCOL,
+      ERR_PROXY_INVALID_CONFIG,
       ERR_INVALID_THIS,
       ERR_INVALID_URI,
       ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION,

@@ -28,7 +28,7 @@ pub(crate) const BUILTIN_MODULES: &[BuiltinModule] = &[
     BuiltinModule { name: "http", builtins: &["_http_common", "http"] },
     BuiltinModule { name: "http2", builtins: &["http2"] },
     BuiltinModule { name: "https", builtins: &["https"] },
-    BuiltinModule { name: "inspector", builtins: &["inspector"] },
+    BuiltinModule { name: "inspector", builtins: &["inspector", "inspector/promises"] },
     BuiltinModule { name: "module", builtins: &["module"] },
     BuiltinModule { name: "net", builtins: &["net"] },
     BuiltinModule { name: "os", builtins: &["os"] },

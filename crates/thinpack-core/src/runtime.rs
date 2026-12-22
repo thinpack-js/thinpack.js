@@ -91,12 +91,14 @@ impl Runtime {
     /// the way Node reports an uncaught exception from the entry point.
     pub async fn run_esm_file(&mut self, path: &Path) -> Result<(), Error> {
         let specifier = esm_specifier(path)?;
+        self.core.set_main_module(specifier.as_str())?;
         self.core.precompile_host_module(specifier.as_str())?;
         self.run_esm_entry(specifier.as_str()).await
     }
 
     /// Registers an in-memory ES module under `specifier` and evaluates it as
-    /// the entry point. Used by module-mode worker eval entries.
+    /// the entry point. Used by module-mode worker eval entries, which Node
+    /// evaluates from an imported module rather than as a main entry.
     ///
     /// # Errors
     ///
@@ -445,7 +447,8 @@ if (error !== null || result !== 42) {
         let loader = Rc::new(MapLoader {
             sources: HashMap::from([(
                 SPECIFIER,
-                "globalThis.__esm_ran = (globalThis.__esm_ran || 0) + 1; export const value = 42;",
+                "globalThis.__esm_ran = (globalThis.__esm_ran || 0) + 1; \
+                 globalThis.__esm_main = import.meta.main; export const value = 42;",
             )]),
         });
         let mut runtime = runtime_with_loader(Vec::new(), loader);
@@ -455,6 +458,13 @@ if (error !== null || result !== 42) {
             .evaluate_named("<check>", "globalThis.__esm_ran")
             .expect("check module evaluation");
         assert_eq!(value, OpValue::Number(1.0));
+        assert_eq!(
+            runtime
+                .core_mut()
+                .evaluate_named("<check-main>", "globalThis.__esm_main")
+                .expect("check main flag"),
+            OpValue::Bool(true)
+        );
     }
 
     #[test]
@@ -466,6 +476,7 @@ if (error !== null || result !== 42) {
         block_on(runtime.run_esm_source(
             "file:///virtual/[eval1]",
             "globalThis.__source_url = import.meta.url; \
+             globalThis.__source_main = import.meta.main; \
              globalThis.__source_tla = await Promise.resolve(42);",
         ))
         .expect("run in-memory module");
@@ -475,6 +486,13 @@ if (error !== null || result !== 42) {
                 .evaluate_named("<check-url>", "globalThis.__source_url")
                 .expect("check module url"),
             OpValue::Text("file:///virtual/[eval1]".to_owned())
+        );
+        assert_eq!(
+            runtime
+                .core_mut()
+                .evaluate_named("<check-main>", "globalThis.__source_main")
+                .expect("check worker eval main flag"),
+            OpValue::Bool(false)
         );
         assert_eq!(
             runtime

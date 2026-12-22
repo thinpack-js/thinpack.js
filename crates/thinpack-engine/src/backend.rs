@@ -157,6 +157,22 @@ pub trait EngineBackend {
         loader: Rc<dyn ModuleLoader>,
     ) -> Result<(), Self::Error>;
 
+    /// Marks `specifier` as the main entry module reported by `import.meta.main`.
+    ///
+    /// Backends that populate `import.meta.main` set it to `true` only for this
+    /// module and `false` for every other module. Call this before the entry module
+    /// is declared, since metadata is populated when a module is compiled. Backends
+    /// without `import.meta` metadata ignore the marker.
+    /// # Errors
+    /// Returns [`Self::Error`] when the backend rejects the marker.
+    fn set_main_module(
+        &mut self,
+        _runtime: &mut Self::Runtime,
+        _specifier: &str,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Delivers a settled value to a pending promise resolver.
     /// # Errors
     /// Returns [`Self::Error`] when the resolver cannot be delivered.

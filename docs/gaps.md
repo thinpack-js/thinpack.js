@@ -71,10 +71,15 @@ usage are documented in the [runtime reference](reference.md).
   for every zone, historical metazone changes are not modeled, and
   `formatRange`/`formatRangeToParts` plus the `dayPeriod` component option are
   absent.
-- Other `Intl` constructors (`Collator`, `NumberFormat`, `ListFormat`,
-  `PluralRules`, `RelativeTimeFormat`, `Locale`, `DurationFormat`, `Segmenter`)
-  are deterministic English approximations with Node's call/`new` rules and
-  basic APIs rather than data-backed ICU output.
+- `Intl.DisplayNames` is backed by embedded CLDR 48.0 English display names
+  (`crates/thinpack-rt/src/bootstrap/intl_display_names.js`) and matches Node
+  26 for `of()`/`resolvedOptions()` and its `type`, `style`, `fallback` and
+  `languageDisplay` options in English; non-English locales still use English
+  names while preserving the requested locale tag. Other `Intl` constructors
+  (`Collator`, `NumberFormat`, `ListFormat`, `PluralRules`,
+  `RelativeTimeFormat`, `Locale`, `DurationFormat`, `Segmenter`) are
+  deterministic English approximations with Node's call/`new` rules and basic
+  APIs rather than data-backed ICU output.
 
 ## Globals
 
@@ -170,6 +175,15 @@ usage are documented in the [runtime reference](reference.md).
   (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`); other legacy PEM ciphers fail
   with `ERR_CRYPTO_UNKNOWN_CIPHER`
   (`crates/node/crypto/src/ops/keys.rs`, `keypair.js`, `ec.rs`, `pem.rs`).
+- `createHash`/`createHmac` support MD5, SHA-1, SHA-256/384/512 and
+  BLAKE2b-512/BLAKE2s-256 (with dashed and case-insensitive aliases). Other
+  OpenSSL digests such as SHA-224, SHA-3, SHAKE, RIPEMD-160 and SM3 are not
+  listed by `getHashes()` or accepted by `createHash`/`oaepHash`
+  (`crates/node/crypto/src/ops/hash.rs`, `blake2.rs`).
+- `privateEncrypt`/`publicDecrypt` and `publicEncrypt`/`privateDecrypt`
+  support PKCS#1 v1.5, OAEP (with `oaepHash`, `mgf1Hash` and `oaepLabel`) and
+  `RSA_NO_PADDING`, using the same key formats and `KeyObject` inputs as the
+  rest of the crypto key layer (`crates/node/crypto/src/ops/rsa_cipher.rs`).
 - `X509Certificate` exposes Node's certificate properties (`subject`, `issuer`,
   `validFrom`/`validTo`, `validFromDate`/`validToDate`, `serialNumber`,
   `fingerprint*`, `publicKey`, `raw`, `ca`, `subjectAltName`, `infoAccess`,
@@ -292,6 +306,12 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Networking
 
+- `http.setGlobalProxyFromEnv` validates the proxy environment and swaps
+  `http.globalAgent` (and `https.globalAgent` when packed), but client requests
+  are not routed through a proxy. `node:http`'s lazy `WebSocket` export is
+  available only when the `fetch` capability that owns undici is packed;
+  `CloseEvent`, `MessageEvent`, `websocketMask` and `websocketUnmask` are always
+  available (`crates/node/builtins/src/http/http.js`).
 - `dgram` implements the asynchronous and synchronous socket APIs, `bind({ fd })`
   on Unix, block lists and the `udp.socket` diagnostics channel. Bound UDP
   handles are not shared between `cluster` workers (matching the cluster
@@ -436,9 +456,9 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Inspector
 
-- `inspector` exposes `Session`, but `connect`/`post` throw
-  `ERR_NOT_IMPLEMENTED`; there is no inspector protocol implementation
-  (`crates/node/builtins/src/inspector/inspector.js`).
+- `inspector` and `inspector/promises` expose `Session`, but `connect`/`post`
+  throw or reject with `ERR_NOT_IMPLEMENTED`; there is no inspector protocol
+  implementation (`crates/node/builtins/src/inspector/inspector.js`).
 
 ## REPL
 

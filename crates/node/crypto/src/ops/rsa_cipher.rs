@@ -1,0 +1,506 @@
+//! RSA encryption helpers: `publicEncrypt`, `privateDecrypt`, `privateEncrypt` and
+//! `publicDecrypt`.
+//!
+//! The padding schemes follow Node's OpenSSL provider behavior: PKCS#1 v1.5 encryption uses
+//! implicit rejection on private decryption, type 1 padding carries private-key encryption, and
+//! OAEP uses independently selectable label and MGF1 hashes.
+
+use std::cmp::Ordering;
+
+use getrandom::SysRng;
+use rsa::hazmat::{rsa_decrypt_and_check, rsa_encrypt};
+use rsa::traits::PublicKeyParts as _;
+use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, PublicKey};
+use subtle::ConstantTimeEq as _;
+use thinpack_ops::{JsErrorBox, op2};
+
+use super::hash;
+use super::keys;
+
+const RSA_PKCS1_PADDING: u32 = 1;
+const RSA_NO_PADDING: u32 = 3;
+const RSA_PKCS1_OAEP_PADDING: u32 = 4;
+
+fn error(code: &str, message: &str) -> JsErrorBox {
+    JsErrorBox::coded(code, message)
+}
+
+fn data_too_large() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE",
+        "error:0200006E:rsa routines::data too large for key size",
+    )
+}
+
+fn data_too_small_for_key_size() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_DATA_TOO_SMALL_FOR_KEY_SIZE",
+        "error:0200007A:rsa routines::data too small for key size",
+    )
+}
+
+fn data_too_small() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_DATA_TOO_SMALL",
+        "error:0200006F:rsa routines::data too small",
+    )
+}
+
+fn data_greater_than_mod_len() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_DATA_GREATER_THAN_MOD_LEN",
+        "error:0200006C:rsa routines::data greater than mod len",
+    )
+}
+
+fn data_too_large_for_modulus() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_MODULUS",
+        "error:02000084:rsa routines::data too large for modulus",
+    )
+}
+
+fn invalid_padding() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_INVALID_PADDING",
+        "error:0200008A:rsa routines::invalid padding",
+    )
+}
+
+fn block_type_is_not_01() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_BLOCK_TYPE_IS_NOT_01",
+        "error:0200006A:rsa routines::block type is not 01",
+    )
+}
+
+fn bad_fixed_header() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_BAD_FIXED_HEADER_DECRYPT",
+        "error:02000066:rsa routines::bad fixed header decrypt",
+    )
+}
+
+fn bad_pad_byte_count() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_BAD_PAD_BYTE_COUNT",
+        "error:02000067:rsa routines::bad pad byte count",
+    )
+}
+
+fn null_before_block_missing() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_NULL_BEFORE_BLOCK_MISSING",
+        "error:02000071:rsa routines::null before block missing",
+    )
+}
+
+fn oaep_decoding_error() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_OAEP_DECODING_ERROR",
+        "error:02000079:rsa routines::oaep decoding error",
+    )
+}
+
+fn invalid_digest() -> JsErrorBox {
+    error("ERR_OSSL_EVP_INVALID_DIGEST", "Invalid digest used")
+}
+
+fn unsupported_padding() -> JsErrorBox {
+    error(
+        "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE",
+        "error:1C8000A5:Provider routines::illegal or unsupported padding mode",
+    )
+}
+
+fn unknown_padding() -> JsErrorBox {
+    error(
+        "ERR_OSSL_RSA_UNKNOWN_PADDING_TYPE",
+        "error:02000076:rsa routines::unknown padding type",
+    )
+}
+
+fn operation_not_supported() -> JsErrorBox {
+    error(
+        "ERR_OSSL_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE",
+        "error:1C8000B2:Provider routines::operation not supported for this keytype",
+    )
+}
+
+fn private_operation_failed() -> JsErrorBox {
+    error(
+        "ERR_CRYPTO_OPERATION_FAILED",
+        "RSA private operation failed",
+    )
+}
+
+fn os2ip(input: &[u8], precision: u32) -> Result<BoxedUint, JsErrorBox> {
+    BoxedUint::from_be_slice(input, precision).map_err(|_| data_greater_than_mod_len())
+}
+
+fn i2osp(value: &BoxedUint, length: usize) -> Vec<u8> {
+    let bytes = value.to_be_bytes_trimmed_vartime();
+    let mut output = vec![0u8; length];
+    let tail = &bytes[bytes.len().saturating_sub(length)..];
+    output[length - tail.len()..].copy_from_slice(tail);
+    output
+}
+
+fn public_transform(key: &PublicKey, input: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let representative = os2ip(input, key.n_bits_precision())?;
+    if representative >= *key.n().as_ref() {
+        return Err(data_too_large_for_modulus());
+    }
+    let result = rsa_encrypt(key, &representative).map_err(|_| private_operation_failed())?;
+    Ok(i2osp(&result, key.size()))
+}
+
+fn private_transform(key: &PrivateKey, input: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let representative = os2ip(input, key.n_bits_precision())?;
+    if representative >= *key.n().as_ref() {
+        return Err(data_too_large_for_modulus());
+    }
+    let mut rng = SysRng;
+    let result = rsa_decrypt_and_check(key, Some(&mut rng), &representative)
+        .map_err(|_| private_operation_failed())?;
+    Ok(i2osp(&result, key.size()))
+}
+
+fn fill_nonzero(buffer: &mut [u8]) -> Result<(), JsErrorBox> {
+    super::fill_random(buffer)?;
+    for byte in buffer {
+        while *byte == 0 {
+            super::fill_random(std::slice::from_mut(byte))?;
+        }
+    }
+    Ok(())
+}
+
+fn mgf1_xor(output: &mut [u8], seed: &[u8], digest: &str) -> Result<(), JsErrorBox> {
+    let mut counter: u32 = 0;
+    let mut offset = 0;
+    while offset < output.len() {
+        let mut input = Vec::with_capacity(seed.len() + 4);
+        input.extend_from_slice(seed);
+        input.extend_from_slice(&counter.to_be_bytes());
+        let block = hash::hash(digest, &input)?;
+        let take = block.len().min(output.len() - offset);
+        for (byte, mask) in output[offset..offset + take].iter_mut().zip(&block[..take]) {
+            *byte ^= mask;
+        }
+        offset += take;
+        counter = counter.checked_add(1).ok_or_else(invalid_digest)?;
+    }
+    Ok(())
+}
+
+fn validate_digests(oaep_hash: &str, mgf1_hash: &str) -> Result<(), JsErrorBox> {
+    if hash::digest_len(oaep_hash).is_none() || hash::digest_len(mgf1_hash).is_none() {
+        return Err(invalid_digest());
+    }
+    Ok(())
+}
+
+fn oaep_encrypt(
+    key: &PublicKey,
+    data: &[u8],
+    oaep_hash: &str,
+    mgf1_hash: &str,
+    label: &[u8],
+) -> Result<Vec<u8>, JsErrorBox> {
+    let k = key.size();
+    let h_len = hash::digest_len(oaep_hash).ok_or_else(invalid_digest)?;
+    if k < 2 * h_len + 2 || data.len() > k - 2 * h_len - 2 {
+        return Err(data_too_large());
+    }
+
+    let label_hash = hash::hash(oaep_hash, label)?;
+    let mut db = vec![0u8; k - h_len - 1];
+    db[..h_len].copy_from_slice(&label_hash);
+    let separator = db.len() - data.len() - 1;
+    db[separator] = 1;
+    db[separator + 1..].copy_from_slice(data);
+
+    let mut seed = vec![0u8; h_len];
+    super::fill_random(&mut seed)?;
+
+    let mut db_mask = vec![0u8; db.len()];
+    mgf1_xor(&mut db_mask, &seed, mgf1_hash)?;
+    let masked_db: Vec<u8> = db
+        .iter()
+        .zip(&db_mask)
+        .map(|(byte, mask)| byte ^ mask)
+        .collect();
+
+    let mut seed_mask = vec![0u8; h_len];
+    mgf1_xor(&mut seed_mask, &masked_db, mgf1_hash)?;
+    let masked_seed: Vec<u8> = seed
+        .iter()
+        .zip(&seed_mask)
+        .map(|(byte, mask)| byte ^ mask)
+        .collect();
+
+    let mut encoded = Vec::with_capacity(k);
+    encoded.push(0);
+    encoded.extend_from_slice(&masked_seed);
+    encoded.extend_from_slice(&masked_db);
+    public_transform(key, &encoded)
+}
+
+fn oaep_decrypt(
+    key: &PrivateKey,
+    ciphertext: &[u8],
+    oaep_hash: &str,
+    mgf1_hash: &str,
+    label: &[u8],
+) -> Result<Vec<u8>, JsErrorBox> {
+    let k = key.size();
+    let h_len = hash::digest_len(oaep_hash).ok_or_else(invalid_digest)?;
+    if ciphertext.len() > k {
+        return Err(data_greater_than_mod_len());
+    }
+    if ciphertext.is_empty() {
+        return Err(data_too_small());
+    }
+    if ciphertext.len() != k || k < 2 * h_len + 2 {
+        return Err(oaep_decoding_error());
+    }
+
+    let encoded = private_transform(key, ciphertext)?;
+    if encoded[0] != 0 {
+        return Err(oaep_decoding_error());
+    }
+    let masked_seed = &encoded[1..=h_len];
+    let masked_db = &encoded[1 + h_len..];
+
+    let mut seed_mask = vec![0u8; h_len];
+    mgf1_xor(&mut seed_mask, masked_db, mgf1_hash)?;
+    let seed: Vec<u8> = masked_seed
+        .iter()
+        .zip(&seed_mask)
+        .map(|(byte, mask)| byte ^ mask)
+        .collect();
+
+    let mut db_mask = vec![0u8; masked_db.len()];
+    mgf1_xor(&mut db_mask, &seed, mgf1_hash)?;
+    let db: Vec<u8> = masked_db
+        .iter()
+        .zip(&db_mask)
+        .map(|(byte, mask)| byte ^ mask)
+        .collect();
+
+    let expected_hash = hash::hash(oaep_hash, label)?;
+    if !bool::from(db[..h_len].ct_eq(&expected_hash)) {
+        return Err(oaep_decoding_error());
+    }
+    let mut separator = None;
+    for (index, &byte) in db[h_len..].iter().enumerate() {
+        if byte == 1 {
+            separator = Some(h_len + index);
+            break;
+        }
+        if byte != 0 {
+            return Err(oaep_decoding_error());
+        }
+    }
+    let separator = separator.ok_or_else(oaep_decoding_error)?;
+    Ok(db[separator + 1..].to_vec())
+}
+
+fn pkcs1_encrypt(key: &PublicKey, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let k = key.size();
+    if data.len() + 11 > k {
+        return Err(data_too_large());
+    }
+    let mut encoded = vec![0u8; k];
+    encoded[1] = 2;
+    let padding_len = k - data.len() - 3;
+    fill_nonzero(&mut encoded[2..2 + padding_len])?;
+    encoded[2 + padding_len] = 0;
+    encoded[3 + padding_len..].copy_from_slice(data);
+    public_transform(key, &encoded)
+}
+
+fn pkcs1_decrypt(key: &PrivateKey, ciphertext: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let k = key.size();
+    if ciphertext.len() > k {
+        return Err(data_greater_than_mod_len());
+    }
+    if ciphertext.is_empty() {
+        return Err(data_too_small());
+    }
+    let mut padded = vec![0u8; k];
+    padded[k - ciphertext.len()..].copy_from_slice(ciphertext);
+    let representative = os2ip(&padded, key.n_bits_precision())?;
+    if representative >= *key.n().as_ref() {
+        return Err(data_too_large_for_modulus());
+    }
+    key.decrypt(Pkcs1v15Encrypt, &padded)
+        .map_err(|_| private_operation_failed())
+}
+
+fn pkcs1_private_encrypt(key: &PrivateKey, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let k = key.size();
+    if data.len() + 11 > k {
+        return Err(data_too_large());
+    }
+    let mut encoded = vec![0xffu8; k];
+    encoded[0] = 0;
+    encoded[1] = 1;
+    let separator = k - data.len() - 1;
+    encoded[separator] = 0;
+    encoded[separator + 1..].copy_from_slice(data);
+    private_transform(key, &encoded)
+}
+
+fn pkcs1_public_decrypt(key: &PublicKey, ciphertext: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let k = key.size();
+    if ciphertext.len() > k {
+        return Err(data_greater_than_mod_len());
+    }
+    let encoded = public_transform(key, ciphertext)?;
+    if encoded[0] != 0 {
+        return Err(invalid_padding());
+    }
+    if encoded[1] != 1 {
+        return Err(block_type_is_not_01());
+    }
+    let mut separator = 2;
+    while separator < encoded.len() && encoded[separator] == 0xff {
+        separator += 1;
+    }
+    if separator == encoded.len() {
+        return Err(null_before_block_missing());
+    }
+    if encoded[separator] != 0 {
+        return Err(bad_fixed_header());
+    }
+    if separator < 10 {
+        return Err(bad_pad_byte_count());
+    }
+    Ok(encoded[separator + 1..].to_vec())
+}
+
+fn exact_length(data: &[u8], k: usize) -> Result<(), JsErrorBox> {
+    match data.len().cmp(&k) {
+        Ordering::Less => Err(data_too_small_for_key_size()),
+        Ordering::Greater => Err(data_too_large()),
+        Ordering::Equal => Ok(()),
+    }
+}
+
+fn pss_error(operation: &str) -> JsErrorBox {
+    if operation == "private-encrypt" {
+        unsupported_padding()
+    } else {
+        operation_not_supported()
+    }
+}
+
+fn rsa_cipher(
+    operation: &str,
+    key_der: &[u8],
+    data: &[u8],
+    padding: u32,
+    oaep_hash: Option<&str>,
+    mgf1_hash: Option<&str>,
+    oaep_label: &[u8],
+) -> Result<Vec<u8>, JsErrorBox> {
+    let oaep_hash = oaep_hash.unwrap_or("sha1");
+    let mgf1_hash = mgf1_hash.unwrap_or(oaep_hash);
+    match operation {
+        "public-encrypt" => {
+            let (key, pss) = keys::rsa_public_key(key_der)?;
+            if pss {
+                return Err(pss_error(operation));
+            }
+            validate_digests(oaep_hash, mgf1_hash)?;
+            match padding {
+                RSA_PKCS1_OAEP_PADDING => {
+                    oaep_encrypt(&key, data, oaep_hash, mgf1_hash, oaep_label)
+                }
+                RSA_PKCS1_PADDING => pkcs1_encrypt(&key, data),
+                RSA_NO_PADDING => {
+                    exact_length(data, key.size())?;
+                    public_transform(&key, data)
+                }
+                _ => Err(unknown_padding()),
+            }
+        }
+        "private-decrypt" => {
+            let (key, pss) = keys::rsa_private_key(key_der)?;
+            if pss {
+                return Err(pss_error(operation));
+            }
+            validate_digests(oaep_hash, mgf1_hash)?;
+            match padding {
+                RSA_PKCS1_OAEP_PADDING => {
+                    oaep_decrypt(&key, data, oaep_hash, mgf1_hash, oaep_label)
+                }
+                RSA_PKCS1_PADDING => pkcs1_decrypt(&key, data),
+                RSA_NO_PADDING => {
+                    if data.len() > key.size() {
+                        return Err(data_greater_than_mod_len());
+                    }
+                    if data.is_empty() {
+                        return Err(data_too_small());
+                    }
+                    private_transform(&key, data)
+                }
+                _ => Err(unknown_padding()),
+            }
+        }
+        "private-encrypt" => {
+            let (key, pss) = keys::rsa_private_key(key_der)?;
+            if pss {
+                return Err(pss_error(operation));
+            }
+            validate_digests(oaep_hash, mgf1_hash)?;
+            match padding {
+                RSA_PKCS1_PADDING => pkcs1_private_encrypt(&key, data),
+                RSA_NO_PADDING => {
+                    exact_length(data, key.size())?;
+                    private_transform(&key, data)
+                }
+                _ => Err(unsupported_padding()),
+            }
+        }
+        "public-decrypt" => {
+            let (key, pss) = keys::rsa_public_key(key_der)?;
+            if pss {
+                return Err(pss_error(operation));
+            }
+            validate_digests(oaep_hash, mgf1_hash)?;
+            match padding {
+                RSA_PKCS1_PADDING => pkcs1_public_decrypt(&key, data),
+                RSA_NO_PADDING => {
+                    if data.len() > key.size() {
+                        return Err(data_greater_than_mod_len());
+                    }
+                    public_transform(&key, data)
+                }
+                _ => Err(unsupported_padding()),
+            }
+        }
+        _ => Err(JsErrorBox::coded(
+            "ERR_CRYPTO_OPERATION_FAILED",
+            format!("unsupported RSA operation `{operation}`"),
+        )),
+    }
+}
+
+#[op2]
+#[buffer]
+pub(super) fn op_crypto_rsa_cipher(
+    #[string] operation: &str,
+    #[buffer] key_der: &[u8],
+    #[buffer] data: &[u8],
+    #[smi] padding: u32,
+    #[string] oaep_hash: Option<&str>,
+    #[string] mgf1_hash: Option<&str>,
+    #[buffer] oaep_label: &[u8],
+) -> Result<Vec<u8>, JsErrorBox> {
+    rsa_cipher(
+        operation, key_der, data, padding, oaep_hash, mgf1_hash, oaep_label,
+    )
+}

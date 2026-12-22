@@ -3,5 +3,6 @@ crate::builtin_extension! {
     deps: [],
     builtins: [
         "node:inspector" => "inspector/inspector.js",
+        "node:inspector/promises" => "inspector/inspector.js",
     ],
 }

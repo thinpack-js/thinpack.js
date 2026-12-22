@@ -711,6 +711,117 @@ fn resolves_registered_file_url_relative_imports() {
 }
 
 #[tokio::test]
+async fn import_meta_main_is_true_only_for_the_marked_entry_module() {
+    let mut core = test_core(Extension::new("import-meta-main"));
+    core.set_main_module("file:///app/main.js")
+        .expect("mark main module");
+    core.register_module(
+        "file:///app/dep.js",
+        "export const depMain = import.meta.main;",
+    )
+    .expect("register dependency");
+    core.register_module(
+        "file:///app/dynamic.js",
+        "export const main = import.meta.main;",
+    )
+    .expect("register dynamic dependency");
+    core.register_module(
+        "file:///app/main.js",
+        r#"
+        import { depMain } from "./dep.js";
+        globalThis.__importMetaMain = [import.meta.main, depMain];
+        const dynamic = await import("./dynamic.js");
+        globalThis.__importMetaMain.push(dynamic.main);
+        "#,
+    )
+    .expect("register main");
+    core.evaluate_module("file:///app/main.js")
+        .expect("evaluate main");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__importMetaMain.join('|')"),
+        "true|false|false"
+    );
+}
+
+struct ImportMetaResolveLoader {
+    seen: Rc<RefCell<Vec<(String, String)>>>,
+}
+
+impl ModuleLoader for ImportMetaResolveLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        self.seen
+            .borrow_mut()
+            .push((specifier.to_owned(), referrer.to_owned()));
+        match specifier {
+            "pkg/sub" => Ok(ResolvedModule::new("file:///app/node_modules/pkg/sub.js")),
+            "missing-pkg" => Err(
+                ModuleError::new("Error", "Cannot find package 'missing-pkg'")
+                    .with_code("ERR_MODULE_NOT_FOUND"),
+            ),
+            other => Err(ModuleError::generic(format!(
+                "unexpected resolve `{other}`"
+            ))),
+        }
+    }
+
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        Err(ModuleError::generic(format!(
+            "unexpected load `{specifier}`"
+        )))
+    }
+}
+
+#[test]
+fn import_meta_resolve_uses_host_loader_for_packages_and_keeps_urls_local() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut core = test_core(Extension::new("import-meta-resolve"));
+    core.set_module_loader(Rc::new(ImportMetaResolveLoader {
+        seen: Rc::clone(&seen),
+    }))
+    .expect("install resolve loader");
+    core.register_module(
+        "file:///app/main.mjs",
+        r#"
+        const values = [
+          import.meta.resolve("pkg/sub"),
+          import.meta.resolve("./dep.js"),
+          import.meta.resolve("/abs.js"),
+          import.meta.resolve("https://example.com/a.js"),
+          import.meta.resolve("node:fs"),
+          import.meta.resolve("."),
+        ];
+        let failure = "none";
+        try {
+          import.meta.resolve("missing-pkg");
+        } catch (error) {
+          failure = `${error.name}:${error.code}`;
+        }
+        globalThis.__importMetaResolve = `${values.join("|")}#${failure}`;
+        "#,
+    )
+    .expect("register main");
+    core.evaluate_module("file:///app/main.mjs")
+        .expect("evaluate main");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__importMetaResolve"),
+        "file:///app/node_modules/pkg/sub.js|file:///app/dep.js|file:///abs.js|https://example.com/a.js|node:fs|file:///app/#Error:ERR_MODULE_NOT_FOUND"
+    );
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            ("pkg/sub".to_owned(), "file:///app/main.mjs".to_owned()),
+            ("missing-pkg".to_owned(), "file:///app/main.mjs".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn resolves_dynamic_import_entry_with_top_level_await_dependency() {
     let mut core = test_core(Extension::new("dynamic-import-entry-tla"));
     core.register_module(

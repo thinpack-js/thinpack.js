@@ -3,10 +3,19 @@
   const { EventEmitter } = require("node:events");
   const { Readable, Writable } = require("node:stream");
   const { codes } = require("node:thinpack/internal/errors");
-  const { Parser, ParseError, REQUEST, RESPONSE, decodeLatin1 } = require("node:thinpack/internal/llhttp");
+  const {
+    Parser,
+    ParseError,
+    REQUEST,
+    RESPONSE,
+    decodeLatin1,
+    checkIsHttpToken,
+    checkInvalidHeaderChar,
+  } = require("node:thinpack/internal/llhttp");
   const {
     validateInteger,
     validateNumber,
+    validateObject,
     validateOneOf,
   } = require("node:thinpack/internal/validators");
 
@@ -67,6 +76,113 @@
     "PURGE", "PUT", "REBIND", "REPORT", "SEARCH", "SOURCE", "SUBSCRIBE",
     "TRACE", "UNBIND", "UNLINK", "UNLOCK", "UNSUBSCRIBE",
   ];
+
+  // Node accepts only primitive strings as header names. Values are converted to
+  // strings by the HTTP serializer, so validation runs the strict/relaxed
+  // character check over their string form.
+  const isValidHeaderName = (name) =>
+    typeof name === "string" && checkIsHttpToken(name);
+
+  const validateHeaderName = (name, label) => {
+    if (!isValidHeaderName(name)) {
+      throw new codes.ERR_INVALID_HTTP_TOKEN(label || "Header name", name);
+    }
+  };
+
+  const isValidHeaderValue = (value, options) => {
+    let lenient = false;
+    if (options !== undefined) {
+      validateObject(options, "options");
+      const { httpValidation } = options;
+      if (httpValidation === "relaxed") {
+        lenient = true;
+      } else if (httpValidation !== undefined && httpValidation !== "strict") {
+        validateOneOf(httpValidation, "options.httpValidation", ["strict", "relaxed"]);
+      }
+    }
+    if (value === undefined || typeof value === "symbol") return false;
+    return !checkInvalidHeaderChar(value, lenient);
+  };
+
+  const validateHeaderValue = (name, value, lenient) => {
+    if (value === undefined) {
+      throw new codes.ERR_HTTP_INVALID_HEADER_VALUE(value, name);
+    }
+    if (checkInvalidHeaderChar(value, lenient)) {
+      throw new codes.ERR_INVALID_CHAR("header content", name);
+    }
+  };
+
+  // RFC 6455 masking helpers exposed by Node's http module. Views of any type
+  // (Buffer, TypedArray, DataView) are treated as raw bytes.
+  const maskKeyToUint32 = (key) => {
+    if (!ArrayBuffer.isView(key)) {
+      throw new codes.ERR_INVALID_ARG_TYPE(
+        "mask",
+        ["Buffer", "TypedArray", "DataView"],
+        key,
+      );
+    }
+    if (key.byteLength !== 4) {
+      throw new codes.ERR_INVALID_ARG_VALUE("mask", key, "must be 4 bytes long");
+    }
+    const bytes = new Uint8Array(key.buffer, key.byteOffset, 4);
+    return (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) >>> 0;
+  };
+
+  const maskBytes = (source, output, offset, length, maskValue) => {
+    const sourceBytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+    const outputBytes = new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
+    const mask0 = maskValue & 0xff;
+    const mask1 = (maskValue >>> 8) & 0xff;
+    const mask2 = (maskValue >>> 16) & 0xff;
+    const mask3 = (maskValue >>> 24) & 0xff;
+    const mask = [mask0, mask1, mask2, mask3];
+    for (let index = 0; index < length; index += 1) {
+      outputBytes[offset + index] = sourceBytes[index] ^ mask[index & 3];
+    }
+  };
+
+  const websocketMask = (source, key, output, offset, length) => {
+    if (!ArrayBuffer.isView(source)) {
+      throw new codes.ERR_INVALID_ARG_TYPE(
+        "source",
+        ["Buffer", "TypedArray", "DataView"],
+        source,
+      );
+    }
+    const maskValue = maskKeyToUint32(key);
+    if (!ArrayBuffer.isView(output)) {
+      throw new codes.ERR_INVALID_ARG_TYPE(
+        "output",
+        ["Buffer", "TypedArray", "DataView"],
+        output,
+      );
+    }
+    const outputLength = output.byteLength;
+    validateInteger(offset, "offset", 0, outputLength);
+    validateInteger(length, "length", 0, source.byteLength);
+    if (length > outputLength - offset) {
+      throw new codes.ERR_OUT_OF_RANGE("length", `<= ${outputLength - offset}`, length);
+    }
+    maskBytes(source, output, offset, length, maskValue);
+  };
+
+  const websocketUnmask = (buffer, key) => {
+    if (!ArrayBuffer.isView(buffer)) {
+      throw new codes.ERR_INVALID_ARG_TYPE(
+        "buffer",
+        ["Buffer", "TypedArray", "DataView"],
+        buffer,
+      );
+    }
+    const maskValue = maskKeyToUint32(key);
+    maskBytes(buffer, buffer, 0, buffer.byteLength, maskValue);
+  };
+
+  const setMaxIdleHTTPParsers = (max) => {
+    validateInteger(max, "max", 1);
+  };
 
   // The parser hands a head back as pieces: a header name or value may arrive in
   // several callbacks. Client and server read the head through this.
@@ -1383,6 +1499,79 @@
     proxyEnv: undefined,
   });
 
+  const redactProxyUrl = (proxyUrl) => {
+    const raw = `${proxyUrl}`;
+    try {
+      const parsedURL = new URL(raw);
+      if (parsedURL.username || parsedURL.password) {
+        parsedURL.username = "";
+        parsedURL.password = "";
+        return parsedURL.href;
+      }
+      return raw;
+    } catch {
+      return raw.replace(/\/\/[^/]*@/, "//[redacted]@");
+    }
+  };
+
+  const parseProxyUrl = (env, protocol) => {
+    const proxyUrl = protocol === "https:"
+      ? (env.https_proxy || env.HTTPS_PROXY)
+      : (env.http_proxy || env.HTTP_PROXY);
+    if (!proxyUrl) return null;
+    if (proxyUrl.includes("\r") || proxyUrl.includes("\n")) {
+      throw new codes.ERR_PROXY_INVALID_CONFIG(
+        `Invalid proxy URL: ${redactProxyUrl(proxyUrl)}`,
+      );
+    }
+    return proxyUrl;
+  };
+
+  const setGlobalProxyFromEnv = (env = process.env) => {
+    validateObject(env, "proxyEnv");
+    const httpProxy = parseProxyUrl(env, "http:");
+    const httpsProxy = parseProxyUrl(env, "https:");
+    if (!httpProxy && !httpsProxy) return () => {};
+
+    for (const proxyUrl of [httpProxy, httpsProxy]) {
+      if (proxyUrl === null) continue;
+      try {
+        new URL(proxyUrl);
+      } catch {
+        throw new codes.ERR_PROXY_INVALID_CONFIG(redactProxyUrl(proxyUrl));
+      }
+    }
+
+    let originalHttpAgent;
+    let originalHttpsAgent;
+    let https;
+    if (httpProxy) {
+      originalHttpAgent = globalAgent;
+      globalAgent = new Agent({
+        keepAlive: true,
+        scheduling: "lifo",
+        timeout: 5000,
+        proxyEnv: env,
+      });
+    }
+    const modules = globalThis.__thinpack_builtin_modules ?? [];
+    if (httpsProxy && process.versions?.openssl && modules.includes("node:https")) {
+      https = require("node:https");
+      originalHttpsAgent = https.globalAgent;
+      https.globalAgent = new https.Agent({
+        keepAlive: true,
+        scheduling: "lifo",
+        timeout: 5000,
+        proxyEnv: env,
+      });
+    }
+
+    return function restore() {
+      if (originalHttpAgent !== undefined) globalAgent = originalHttpAgent;
+      if (originalHttpsAgent !== undefined) https.globalAgent = originalHttpsAgent;
+    };
+  };
+
   const urlToHttpOptions = (url) => ({
     protocol: url.protocol,
     hostname: url.hostname,
@@ -1862,6 +2051,18 @@
     return new Server(options, requestListener);
   };
 
+  const { CloseEvent, MessageEvent } = require("node:thinpack/internal/event_impl");
+
+  // Node lazily loads WebSocket from its bundled undici. Thinpack's fetch
+  // capability owns that bundle, so the getter only resolves it when packed.
+  const lazyWebSocket = () => {
+    const builtin = "node:thinpack/internal/undici/websocket";
+    if (!(globalThis.__thinpack_builtin_modules ?? []).includes(builtin)) {
+      return undefined;
+    }
+    return globalThis.__thinpack_require__(builtin).WebSocket;
+  };
+
   const http = {
     STATUS_CODES,
     METHODS,
@@ -1881,7 +2082,26 @@
     createServer,
     request,
     get,
+    isValidHeaderName,
+    isValidHeaderValue,
+    validateHeaderName,
+    validateHeaderValue,
+    setMaxIdleHTTPParsers,
+    setGlobalProxyFromEnv,
+    websocketMask,
+    websocketUnmask,
+    CloseEvent,
+    MessageEvent,
   };
+
+  Object.defineProperty(http, "WebSocket", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return lazyWebSocket();
+    },
+  });
+  globalThis.__thinpack_declare_builtin_exports__("node:http", ["WebSocket"]);
 
   module.exports = http;
 })();
