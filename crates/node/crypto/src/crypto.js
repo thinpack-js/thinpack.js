@@ -142,17 +142,26 @@
   const hashUpdateFailed = () => hashFailure("ERR_CRYPTO_HASH_UPDATE_FAILED", "Hash update failed");
 
   // An unknown input encoding decodes as UTF-8, and only array-buffer views
-  // are accepted as bytes. The bytes are copied because the digest is computed
-  // at flush time, after the caller may have mutated its buffer.
+  const isSharedBuffer = (buffer) =>
+    typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+
+  const toNativeBytes = (view) => {
+    if (view instanceof Uint8Array && !isSharedBuffer(view.buffer)) {
+      return view;
+    }
+    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    return isSharedBuffer(bytes.buffer) ? bytes.slice() : bytes;
+  };
+
+  // are accepted as bytes. Non-shared Uint8Arrays pass straight to the native
+  // streaming digest, which consumes them synchronously without retaining them.
   const hashInput = (data, inputEncoding) => {
     if (typeof data === "string") {
       const encoding = Buffer.isEncoding(inputEncoding) ? inputEncoding : "utf8";
       return Buffer.from(data, encoding);
     }
     if (ArrayBuffer.isView(data)) {
-      const copy = Buffer.allocUnsafe(data.byteLength);
-      copy.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-      return copy;
+      return toNativeBytes(data);
     }
     throw new codes.ERR_INVALID_ARG_TYPE(
       "data",
@@ -161,25 +170,42 @@
     );
   };
 
-  const hashChunks = (chunks) => (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks));
+  const hashCopyState = Symbol();
+  const hashFinalizer = new FinalizationRegistry((id) => {
+    ops.op_crypto_hash_drop(id);
+  });
 
   class Hash extends LazyTransform {
-    #algorithm;
-    #chunks = [];
+    #stateId = null;
+    #initError = null;
     #digest = null;
     #digested = false;
+    #consumed = false;
     #outputLength;
 
-    constructor(algorithm, options) {
+    constructor(algorithm, options, copySource, sourceState) {
       super(options);
       if (typeof algorithm !== "string") {
         throw new codes.ERR_INVALID_ARG_TYPE("algorithm", "string", algorithm);
       }
-      this.#algorithm = algorithm;
       if (options !== undefined && options !== null && typeof options === "object") {
         if (options.outputLength !== undefined) {
           validateUint32(options.outputLength, "options.outputLength");
           this.#outputLength = options.outputLength + 0;
+        }
+      }
+      if (copySource === hashCopyState) {
+        if (options?.outputLength === undefined) this.#outputLength = sourceState.#outputLength;
+        if (sourceState.#stateId !== null) {
+          this.#attachState(ops.op_crypto_hash_copy(sourceState.#stateId));
+        } else {
+          this.#initError = sourceState.#initError;
+        }
+      } else {
+        try {
+          this.#attachState(ops.op_crypto_hash_create(algorithm));
+        } catch (error) {
+          this.#initError = error;
         }
       }
     }
@@ -198,11 +224,8 @@
     }
 
     copy(options) {
-      if (this.#digested || this.#digest !== null) throw hashFinalized();
-      const copy = new Hash(this.#algorithm, options);
-      if (options?.outputLength === undefined) copy.#outputLength = this.#outputLength;
-      copy.#chunks = this.#chunks.slice();
-      return copy;
+      if (this.#digested || this.#consumed || this.#digest !== null) throw hashFinalized();
+      return new Hash("", options, hashCopyState, this);
     }
 
     _transform(chunk, encoding, callback) {
@@ -223,31 +246,47 @@
       }
     }
 
+    #attachState(id) {
+      this.#stateId = id;
+      hashFinalizer.register(this, id, this);
+    }
+
+    #takeState() {
+      const id = this.#stateId;
+      this.#stateId = null;
+      hashFinalizer.unregister(this);
+      return id;
+    }
+
     #update(bytes) {
-      if (this.#digest !== null) throw hashUpdateFailed();
-      this.#chunks.push(bytes);
+      if (this.#consumed || this.#digest !== null) throw hashUpdateFailed();
+      if (this.#stateId !== null) {
+        ops.op_crypto_hash_update(this.#stateId, bytes);
+      }
     }
 
     #computeDigest() {
       if (this.#digest === null) {
-        const bytes = ops.op_crypto_hash(this.#algorithm, hashChunks(this.#chunks));
+        if (this.#initError !== null) throw this.#initError;
+        this.#consumed = true;
+        const bytes = ops.op_crypto_hash_digest(this.#takeState());
         if (this.#outputLength !== undefined && this.#outputLength !== bytes.byteLength) {
-          throw hashFailure(
+          const error = hashFailure(
             "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH",
             "error:030000B2:digital envelope routines::not XOF or invalid length",
           );
+          this.#initError = error;
+          throw error;
         }
         this.#digest = wrapBytes(bytes);
-        this.#chunks = [];
       }
       return this.#digest;
     }
   }
 
   class Hmac extends LazyTransform {
-    #algorithm;
-    #key;
-    #chunks = [];
+    #stateId = null;
+    #initError = null;
     #finalized = false;
 
     constructor(algorithm, key, options) {
@@ -259,8 +298,12 @@
       if (encoding !== undefined && encoding !== null && typeof encoding !== "string") {
         throw new codes.ERR_INVALID_ARG_TYPE("options.encoding", "string", encoding);
       }
-      this.#algorithm = algorithm;
-      this.#key = prepareSecretKey(key, encoding ?? undefined);
+      const keyBytes = prepareSecretKey(key, encoding ?? undefined, false, false);
+      try {
+        this.#attachState(ops.op_crypto_hmac_create(algorithm, keyBytes));
+      } catch (error) {
+        this.#initError = error;
+      }
     }
 
     update(data, inputEncoding) {
@@ -303,18 +346,28 @@
       }
     }
 
+    #attachState(id) {
+      this.#stateId = id;
+      hashFinalizer.register(this, id, this);
+    }
+
+    #takeState() {
+      const id = this.#stateId;
+      this.#stateId = null;
+      hashFinalizer.unregister(this);
+      return id;
+    }
+
     #update(bytes) {
       if (this.#finalized) throw hashUpdateFailed();
-      this.#chunks.push(bytes);
+      if (this.#stateId !== null) {
+        ops.op_crypto_hash_update(this.#stateId, bytes);
+      }
     }
 
     #computeDigest() {
-      const bytes = ops.op_crypto_hmac(
-        this.#algorithm,
-        this.#key,
-        hashChunks(this.#chunks),
-      );
-      this.#chunks = [];
+      if (this.#initError !== null) throw this.#initError;
+      const bytes = ops.op_crypto_hash_digest(this.#takeState());
       return wrapBytes(bytes);
     }
   }
@@ -942,23 +995,21 @@
     return wrapBytes(bytes);
   };
 
-  // The async KDF forms keep their callback contract: argument errors reach
-  // the callback rather than the caller, while the derivation itself runs in
-  // a blocking task off the event loop.
+  // The async KDF forms keep their callback contract: synchronous argument
+  // errors are delivered via microtask, while async op promises settle via
+  // `.then()` without an extra microtask hop.
   const kdfAsync = (start, callback) => {
-    queueMicrotask(() => {
-      let task;
-      try {
-        task = start();
-      } catch (error) {
-        callback(opFailure(error));
-        return;
-      }
-      task.then(
-        (bytes) => callback(null, wrapBytes(bytes)),
-        (error) => callback(opFailure(error)),
-      );
-    });
+    let task;
+    try {
+      task = start();
+    } catch (error) {
+      queueMicrotask(() => callback(opFailure(error)));
+      return;
+    }
+    task.then(
+      (bytes) => callback(null, wrapBytes(bytes)),
+      (error) => callback(opFailure(error)),
+    );
   };
 
   const pbkdf2 = (password, salt, iterations, keylen, digest, callback) => {
@@ -1011,7 +1062,7 @@
   const hkdfSync = (digest, ikm, salt, info, keylen) => {
     const bytes = ops.op_crypto_hkdf(
       String(digest),
-      prepareSecretKey(ikm),
+      prepareSecretKey(ikm, undefined, false, false),
       decode(salt),
       decode(info),
       keylen,
@@ -1021,7 +1072,11 @@
 
   const hkdf = (digest, ikm, salt, info, keylen, callback) => {
     kdfAsync(() => ops.op_crypto_hkdf_async(
-      String(digest), prepareSecretKey(ikm), decode(salt), decode(info), keylen,
+      String(digest),
+      prepareSecretKey(ikm, undefined, false, false),
+      decode(salt),
+      decode(info),
+      keylen,
     ), callback);
   };
 

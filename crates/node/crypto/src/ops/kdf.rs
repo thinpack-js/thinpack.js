@@ -142,6 +142,8 @@ pub(super) fn op_crypto_hkdf(
     hkdf_expand(digest_name, ikm, salt, info, keylen)
 }
 
+const HKDF_INLINE_LIMIT: usize = 1024;
+
 #[op2(async(lazy))]
 #[buffer]
 pub(super) async fn op_crypto_hkdf_async(
@@ -154,5 +156,12 @@ pub(super) async fn op_crypto_hkdf_async(
     let ikm = ikm.into_vec();
     let salt = salt.into_vec();
     let info = info.into_vec();
+    if ikm.len() <= HKDF_INLINE_LIMIT
+        && salt.len() <= HKDF_INLINE_LIMIT
+        && info.len() <= HKDF_INLINE_LIMIT
+        && keylen as usize <= HKDF_INLINE_LIMIT
+    {
+        return hkdf_expand(&digest_name, &ikm, &salt, &info, keylen);
+    }
     blocking(move || hkdf_expand(&digest_name, &ikm, &salt, &info, keylen)).await
 }

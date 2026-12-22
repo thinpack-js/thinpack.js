@@ -3,7 +3,8 @@ use hmac::digest::{Digest, common::BlockSizeUser};
 use hmac::{KeyInit as _, Mac as _, SimpleHmac};
 use md5::Md5;
 use ring::{digest, hmac as ring_hmac};
-use thinpack_ops::{JsErrorBox, op2};
+use thinpack_engine::ResourceId;
+use thinpack_ops::{JsErrorBox, OpState, op2};
 
 use super::{ShaDigest, blocking, invalid_digest};
 
@@ -64,11 +65,18 @@ pub(super) fn hash(name: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
     Ok(digest::digest(algorithm, data).as_ref().to_vec())
 }
 
+fn new_simple_hmac<D>(key: &[u8]) -> SimpleHmac<D>
+where
+    D: Digest + BlockSizeUser,
+{
+    SimpleHmac::<D>::new_from_slice(key).expect("HMAC accepts keys of any length")
+}
+
 fn hmac_digest<D>(key: &[u8], data: &[u8]) -> Vec<u8>
 where
     D: Digest + BlockSizeUser,
 {
-    let mut mac = SimpleHmac::<D>::new_from_slice(key).expect("HMAC accepts keys of any length");
+    let mut mac = new_simple_hmac::<D>(key);
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
 }
@@ -88,6 +96,83 @@ pub(super) fn hmac(name: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErr
     Ok(ring_hmac::sign(&key, data).as_ref().to_vec())
 }
 
+#[derive(Clone)]
+enum DigestState {
+    HashRing(Box<digest::Context>),
+    HashMd5(Box<Md5>),
+    HashBlake2b512(Box<Blake2b512>),
+    HashBlake2s256(Box<Blake2s256>),
+    HmacRing(Box<ring_hmac::Context>),
+    HmacMd5(Box<SimpleHmac<Md5>>),
+    HmacBlake2b512(Box<SimpleHmac<Blake2b512>>),
+    HmacBlake2s256(Box<SimpleHmac<Blake2s256>>),
+}
+
+impl DigestState {
+    fn new_hash(name: &str) -> Result<Self, JsErrorBox> {
+        if name.eq_ignore_ascii_case("md5") {
+            return Ok(Self::HashMd5(Box::new(Md5::new())));
+        }
+        if is_blake2b512(name) {
+            return Ok(Self::HashBlake2b512(Box::new(Blake2b512::new())));
+        }
+        if is_blake2s256(name) {
+            return Ok(Self::HashBlake2s256(Box::new(Blake2s256::new())));
+        }
+        let algorithm = digest_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+        Ok(Self::HashRing(Box::new(digest::Context::new(algorithm))))
+    }
+
+    fn new_hmac(name: &str, key: &[u8]) -> Result<Self, JsErrorBox> {
+        if name.eq_ignore_ascii_case("md5") {
+            return Ok(Self::HmacMd5(Box::new(new_simple_hmac::<Md5>(key))));
+        }
+        if is_blake2b512(name) {
+            return Ok(Self::HmacBlake2b512(Box::new(
+                new_simple_hmac::<Blake2b512>(key),
+            )));
+        }
+        if is_blake2s256(name) {
+            return Ok(Self::HmacBlake2s256(Box::new(
+                new_simple_hmac::<Blake2s256>(key),
+            )));
+        }
+        let algorithm = hmac_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+        let key = ring_hmac::Key::new(algorithm, key);
+        Ok(Self::HmacRing(Box::new(ring_hmac::Context::with_key(&key))))
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::HashRing(context) => context.update(data),
+            Self::HashMd5(context) => context.update(data),
+            Self::HashBlake2b512(context) => context.update(data),
+            Self::HashBlake2s256(context) => context.update(data),
+            Self::HmacRing(context) => context.update(data),
+            Self::HmacMd5(context) => context.update(data),
+            Self::HmacBlake2b512(context) => context.update(data),
+            Self::HmacBlake2s256(context) => context.update(data),
+        }
+    }
+
+    fn finalize(self) -> Vec<u8> {
+        match self {
+            Self::HashRing(context) => (*context).finish().as_ref().to_vec(),
+            Self::HashMd5(context) => (*context).finalize().to_vec(),
+            Self::HashBlake2b512(context) => (*context).finalize().to_vec(),
+            Self::HashBlake2s256(context) => (*context).finalize().to_vec(),
+            Self::HmacRing(context) => (*context).sign().as_ref().to_vec(),
+            Self::HmacMd5(context) => (*context).finalize().into_bytes().to_vec(),
+            Self::HmacBlake2b512(context) => (*context).finalize().into_bytes().to_vec(),
+            Self::HmacBlake2s256(context) => (*context).finalize().into_bytes().to_vec(),
+        }
+    }
+}
+
+fn hash_finalized() -> JsErrorBox {
+    JsErrorBox::coded("ERR_CRYPTO_HASH_FINALIZED", "Digest already called")
+}
+
 #[op2]
 #[buffer]
 pub(super) fn op_crypto_hash(
@@ -104,6 +189,62 @@ pub(super) async fn op_crypto_hash_async(
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<Vec<u8>, JsErrorBox> {
     blocking(move || hash(&name, &data)).await
+}
+
+#[op2]
+pub(super) fn op_crypto_hash_create(
+    state: &mut OpState,
+    #[string] name: &str,
+) -> Result<u32, JsErrorBox> {
+    Ok(state.insert_resource(DigestState::new_hash(name)?).0)
+}
+
+#[op2]
+pub(super) fn op_crypto_hmac_create(
+    state: &mut OpState,
+    #[string] name: &str,
+    #[buffer] key: &[u8],
+) -> Result<u32, JsErrorBox> {
+    Ok(state.insert_resource(DigestState::new_hmac(name, key)?).0)
+}
+
+#[op2]
+pub(super) fn op_crypto_hash_update(
+    state: &mut OpState,
+    #[smi] id: u32,
+    #[buffer] data: &[u8],
+) -> Result<(), JsErrorBox> {
+    let digest = state
+        .get_resource_mut::<DigestState>(ResourceId(id))
+        .ok_or_else(|| JsErrorBox::coded("ERR_CRYPTO_HASH_UPDATE_FAILED", "Hash update failed"))?;
+    digest.update(data);
+    Ok(())
+}
+
+#[op2]
+#[buffer]
+pub(super) fn op_crypto_hash_digest(
+    state: &mut OpState,
+    #[smi] id: u32,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let digest = state
+        .take_resource::<DigestState>(ResourceId(id))
+        .ok_or_else(hash_finalized)?;
+    Ok(digest.finalize())
+}
+
+#[op2]
+pub(super) fn op_crypto_hash_copy(state: &mut OpState, #[smi] id: u32) -> Result<u32, JsErrorBox> {
+    let copy = state
+        .get_resource::<DigestState>(ResourceId(id))
+        .ok_or_else(hash_finalized)?
+        .clone();
+    Ok(state.insert_resource(copy).0)
+}
+
+#[op2]
+pub(super) fn op_crypto_hash_drop(state: &mut OpState, #[smi] id: u32) {
+    let _ = state.remove_resource(ResourceId(id));
 }
 
 #[op2]

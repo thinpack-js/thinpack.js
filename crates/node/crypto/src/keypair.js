@@ -56,7 +56,7 @@
     throw keyBytesTypeError(name, value);
   }
 
-  function prepareSecretKey(key, encoding, bufferOnly = false) {
+  function prepareSecretKey(key, encoding, bufferOnly = false, copy = true) {
     if (!bufferOnly) {
       const data = keyData.get(key);
       if (data !== undefined) {
@@ -67,7 +67,7 @@
             TypeError,
           );
         }
-        return Buffer.from(data.der);
+        return copy ? Buffer.from(data.der) : data.der;
       }
     }
     if (!isKeyBytes(key)) {
@@ -79,7 +79,15 @@
         key,
       );
     }
-    return Buffer.from(toKeyBytes(key, "key", encoding));
+    if (typeof key === "string") return toKeyBytes(key, "key", encoding);
+    if (!copy && ArrayBuffer.isView(key)) {
+      const shared = typeof SharedArrayBuffer === "function" && key.buffer instanceof SharedArrayBuffer;
+      if (key instanceof Uint8Array && !shared) return key;
+      const bytes = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
+      return shared ? bytes.slice() : bytes;
+    }
+    const bytes = toKeyBytes(key, "key", encoding);
+    return copy ? Buffer.from(bytes) : bytes;
   }
 
   function incompatibleKeyOptions(message) {
