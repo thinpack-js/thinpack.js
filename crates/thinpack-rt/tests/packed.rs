@@ -8713,6 +8713,250 @@ console.log('non-TTY stdin surface ok');
         capabilities: &["assert", "readline"],
         error: None,
     },
+    PackedTest {
+        name: "packed::http-node26-exports",
+        directory: "http-node26-exports",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r#"
+import assert from 'node:assert/strict';
+import http, {
+  CloseEvent,
+  MessageEvent,
+  setGlobalProxyFromEnv,
+  setMaxIdleHTTPParsers,
+  validateHeaderName,
+  validateHeaderValue,
+  isValidHeaderName,
+  isValidHeaderValue,
+  WebSocket,
+  websocketMask,
+  websocketUnmask,
+} from 'node:http';
+
+for (const name of [
+  'validateHeaderName',
+  'validateHeaderValue',
+  'isValidHeaderName',
+  'isValidHeaderValue',
+  'setMaxIdleHTTPParsers',
+  'setGlobalProxyFromEnv',
+  'websocketMask',
+  'websocketUnmask',
+]) {
+  assert.equal(typeof http[name], 'function', name);
+}
+assert.equal(validateHeaderName, http.validateHeaderName);
+assert.equal(validateHeaderValue, http.validateHeaderValue);
+assert.equal(isValidHeaderName, http.isValidHeaderName);
+assert.equal(isValidHeaderValue, http.isValidHeaderValue);
+assert.equal(setMaxIdleHTTPParsers, http.setMaxIdleHTTPParsers);
+assert.equal(setGlobalProxyFromEnv, http.setGlobalProxyFromEnv);
+assert.equal(websocketMask, http.websocketMask);
+assert.equal(websocketUnmask, http.websocketUnmask);
+
+validateHeaderName('X-Test');
+assert.equal(isValidHeaderName('x-test'), true);
+assert.equal(isValidHeaderName('bad name'), false);
+assert.equal(isValidHeaderName(''), false);
+assert.equal(isValidHeaderName(12), false);
+assert.throws(() => validateHeaderName('bad name'), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_HTTP_TOKEN',
+  message: 'Header name must be a valid HTTP token ["bad name"]',
+});
+assert.throws(() => validateHeaderName('bad name', 'Custom'), {
+  code: 'ERR_INVALID_HTTP_TOKEN',
+  message: 'Custom must be a valid HTTP token ["bad name"]',
+});
+
+validateHeaderValue('X-Test', 'value');
+assert.equal(isValidHeaderValue('value'), true);
+assert.equal(isValidHeaderValue('bad\nvalue'), false);
+assert.equal(isValidHeaderValue('bad\x00value'), false);
+assert.equal(isValidHeaderValue('bad\x01value', { httpValidation: 'relaxed' }), true);
+assert.equal(isValidHeaderValue(undefined), false);
+assert.equal(isValidHeaderValue(null), true);
+assert.throws(() => validateHeaderValue('X-Test', undefined), {
+  name: 'TypeError',
+  code: 'ERR_HTTP_INVALID_HEADER_VALUE',
+  message: 'Invalid value "undefined" for header "X-Test"',
+});
+assert.throws(() => validateHeaderValue('X-Test', 'bad\nvalue'), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_CHAR',
+  message: 'Invalid character in header content ["X-Test"]',
+});
+assert.throws(() => isValidHeaderValue('a', { httpValidation: 'bad' }), {
+  code: 'ERR_INVALID_ARG_VALUE',
+});
+
+setMaxIdleHTTPParsers(1);
+assert.throws(() => setMaxIdleHTTPParsers(0), { code: 'ERR_OUT_OF_RANGE' });
+assert.throws(() => setMaxIdleHTTPParsers('1'), { code: 'ERR_INVALID_ARG_TYPE' });
+
+const key = Buffer.from([1, 2, 3, 4]);
+const source = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
+const masked = Buffer.alloc(4);
+assert.equal(websocketMask(source, key, masked, 0, 4), undefined);
+assert.deepEqual([...masked], [0xdf, 0xaf, 0xbd, 0xeb]);
+assert.equal(websocketUnmask(masked, key), undefined);
+assert.deepEqual([...masked], [...source]);
+assert.equal(websocketMask(source, key, masked, 2, 2), undefined);
+assert.deepEqual([...masked], [0xde, 0xad, 0xdf, 0xaf]);
+assert.throws(() => websocketMask(source, Buffer.alloc(3), masked, 0, 4), {
+  code: 'ERR_INVALID_ARG_VALUE',
+});
+assert.throws(() => websocketUnmask(masked, 1), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => websocketMask(source, key, masked, 0, 5), {
+  code: 'ERR_OUT_OF_RANGE',
+});
+
+assert.equal(Object.hasOwn(http, 'WebSocket'), true);
+assert.equal(Object.hasOwn(http, 'CloseEvent'), true);
+assert.equal(Object.hasOwn(http, 'MessageEvent'), true);
+assert.equal(CloseEvent, http.CloseEvent);
+assert.equal(MessageEvent, http.MessageEvent);
+assert.equal(WebSocket, http.WebSocket);
+assert.equal(typeof CloseEvent, 'function');
+assert.equal(typeof MessageEvent, 'function');
+assert.equal(typeof WebSocket, 'function');
+assert.equal(WebSocket, globalThis.WebSocket);
+assert.equal(CloseEvent, globalThis.CloseEvent);
+assert.equal(MessageEvent, globalThis.MessageEvent);
+
+assert.equal(typeof setGlobalProxyFromEnv({}), 'function');
+const originalAgent = http.globalAgent;
+const restore = setGlobalProxyFromEnv({ http_proxy: 'http://127.0.0.1:8080' });
+assert.equal(typeof restore, 'function');
+assert.notEqual(http.globalAgent, originalAgent);
+assert.equal(http.globalAgent.options.proxyEnv.http_proxy, 'http://127.0.0.1:8080');
+restore();
+assert.equal(http.globalAgent, originalAgent);
+assert.throws(() => setGlobalProxyFromEnv(null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => setGlobalProxyFromEnv({ http_proxy: 'not a url' }), {
+  code: 'ERR_PROXY_INVALID_CONFIG',
+});
+assert.throws(() => setGlobalProxyFromEnv({ http_proxy: 'http://x\r\nInjected: 1' }), {
+  code: 'ERR_PROXY_INVALID_CONFIG',
+});
+console.log('http node26 exports ok');
+"#,
+        )],
+        capabilities: &["assert", "http"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::net-ready-state",
+        directory: "net-ready-state",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const net = require('node:net');
+
+(async () => {
+  const server = net.createServer({ allowHalfOpen: true }, (peer) => {
+    assert.equal(peer.readyState, 'open');
+    peer.on('data', () => {});
+    peer.on('end', () => {
+      assert.equal(peer.readyState, 'writeOnly');
+      peer.end('bye\n');
+      assert.equal(peer.readyState, 'closed');
+    });
+    peer.on('finish', () => assert.equal(peer.readyState, 'closed'));
+    peer.on('close', () => assert.equal(peer.readyState, 'closed'));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const client = net.connect({
+    port: server.address().port,
+    host: '127.0.0.1',
+    allowHalfOpen: true,
+  });
+  assert.equal(client.readyState, 'opening');
+  await new Promise((resolve, reject) => {
+    client.once('connect', resolve);
+    client.once('error', reject);
+  });
+  assert.equal(client.readyState, 'open');
+  const chunks = [];
+  client.on('data', (chunk) => chunks.push(chunk));
+  let finished = false;
+  client.on('finish', () => {
+    finished = true;
+    assert.equal(client.readyState, 'readOnly');
+  });
+  client.end('ping\n');
+  assert.equal(client.readyState, 'readOnly');
+  await new Promise((resolve) => client.once('end', resolve));
+  assert.equal(finished, true);
+  assert.equal(Buffer.concat(chunks).toString(), 'bye\n');
+  assert.equal(client.readyState, 'closed');
+  client.destroy();
+  assert.equal(client.readyState, 'closed');
+  await new Promise((resolve) => server.close(resolve));
+  console.log('net ready state ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+"#,
+        )],
+        capabilities: &["assert", "net"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::inspector-promises",
+        directory: "inspector-promises",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r#"
+import assert from 'node:assert/strict';
+import inspectorPromises, {
+  DOMStorage,
+  Network,
+  NetworkResources,
+  Session,
+  close,
+  console as inspectorConsole,
+  open,
+  url,
+  waitForDebugger,
+} from 'node:inspector/promises';
+import { Session as InspectorSession } from 'node:inspector';
+
+assert.equal(typeof inspectorPromises.Session, 'function');
+assert.equal(typeof Session, 'function');
+assert.equal(typeof InspectorSession, 'function');
+assert.equal(typeof inspectorConsole.log, 'function');
+assert.equal(typeof open, 'function');
+assert.equal(typeof close, 'function');
+assert.equal(typeof url, 'function');
+assert.equal(typeof waitForDebugger, 'function');
+assert.equal(typeof Network.requestWillBeSent, 'function');
+assert.equal(typeof NetworkResources.put, 'function');
+assert.equal(typeof DOMStorage.registerStorage, 'function');
+assert.equal(globalThis.__thinpack_builtin_modules.includes('node:inspector/promises'), true);
+
+const session = new Session();
+assert.throws(() => session.connect(), { code: 'ERR_NOT_IMPLEMENTED' });
+const pending = session.post('Runtime.evaluate');
+assert.ok(pending instanceof Promise);
+await assert.rejects(pending, { code: 'ERR_NOT_IMPLEMENTED' });
+assert.throws(() => open(), { code: 'ERR_NOT_IMPLEMENTED' });
+assert.throws(() => Network.requestWillBeSent({}), { code: 'ERR_NOT_IMPLEMENTED' });
+console.log('inspector promises ok');
+"#,
+        )],
+        capabilities: &["assert", "inspector"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {

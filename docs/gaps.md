@@ -292,6 +292,12 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Networking
 
+- `http.setGlobalProxyFromEnv` validates the proxy environment and swaps
+  `http.globalAgent` (and `https.globalAgent` when packed), but client requests
+  are not routed through a proxy. `node:http`'s lazy `WebSocket` export is
+  available only when the `fetch` capability that owns undici is packed;
+  `CloseEvent`, `MessageEvent`, `websocketMask` and `websocketUnmask` are always
+  available (`crates/node/builtins/src/http/http.js`).
 - `dgram` implements the asynchronous and synchronous socket APIs, `bind({ fd })`
   on Unix, block lists and the `udp.socket` diagnostics channel. Bound UDP
   handles are not shared between `cluster` workers (matching the cluster
@@ -424,9 +430,9 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Inspector
 
-- `inspector` exposes `Session`, but `connect`/`post` throw
-  `ERR_NOT_IMPLEMENTED`; there is no inspector protocol implementation
-  (`crates/node/builtins/src/inspector/inspector.js`).
+- `inspector` and `inspector/promises` expose `Session`, but `connect`/`post`
+  throw or reject with `ERR_NOT_IMPLEMENTED`; there is no inspector protocol
+  implementation (`crates/node/builtins/src/inspector/inspector.js`).
 
 ## REPL
 

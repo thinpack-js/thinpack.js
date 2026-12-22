@@ -181,6 +181,14 @@
     get pending() {
       return this.#connecting;
     }
+
+    get readyState() {
+      if (this.connecting) return "opening";
+      if (this.readable && this.writable) return "open";
+      if (this.readable) return "readOnly";
+      if (this.writable) return "writeOnly";
+      return "closed";
+    }
     #adoptFd(fd) {
       if (!Number.isInteger(fd) || fd < 0) {
         throw new codes.ERR_INVALID_ARG_TYPE("options.fd", "integer", fd);
