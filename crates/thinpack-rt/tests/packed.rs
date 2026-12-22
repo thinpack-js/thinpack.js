@@ -7261,6 +7261,59 @@ parentPort.on('message', (message) => parentPort.postMessage({ echo: message }))
         error: None,
     },
     PackedTest {
+        name: "packed::worker-transferred-message-port",
+        directory: "worker-transferred-message-port",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import {
+  MessageChannel,
+  Worker,
+  receiveMessageOnPort,
+} from 'node:worker_threads';
+
+const signal = new Int32Array(new SharedArrayBuffer(4));
+const sub = new MessageChannel();
+const worker = new Worker(new URL('./worker.mjs', import.meta.url), { execArgv: [] });
+worker.on('error', (error) => {
+  console.error(error);
+  process.exit(1);
+});
+worker.postMessage({ signal, port: sub.port1 }, [sub.port1]);
+assert.equal(Atomics.wait(signal, 0, 0, 5000), 'ok');
+assert.deepEqual(receiveMessageOnPort(sub.port2), { message: { result: 'ok' } });
+assert.equal(receiveMessageOnPort(sub.port2), undefined);
+
+const closed = new Promise((resolve) => sub.port2.once('close', resolve));
+sub.port2.on('message', () => {
+  throw new Error('unexpected message after drain');
+});
+await closed;
+await worker.terminate();
+console.log('worker transferred message port ok');
+",
+            ),
+            (
+                "/app/worker.mjs",
+                r"
+import { parentPort } from 'node:worker_threads';
+
+parentPort.on('message', ({ signal, port }) => {
+  port.postMessage({ result: 'ok' });
+  port.close();
+  Atomics.store(signal, 0, 1);
+  Atomics.notify(signal, 0);
+});
+",
+            ),
+        ],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-dynamic-import-after-tla-dependency",
         directory: "esm-dynamic-import-after-tla-dependency",
         entry: "/app/main.mjs",

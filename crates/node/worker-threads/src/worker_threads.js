@@ -157,6 +157,7 @@
     _finishAfterDrain() {
       if (this.#closed) return Promise.resolve();
       if (!this.#started) {
+        ops.op_port_finish(this.#port);
         this.close();
         return Promise.resolve();
       }
