@@ -252,11 +252,14 @@ pub(crate) fn parse_op(attr: TokenStream, item: TokenStream) -> syn::Result<Pars
 }
 fn validate_qualifiers(func: &ItemFn) -> syn::Result<()> {
     let sig = &func.sig;
-    match (&sig.unsafety, &sig.abi, &sig.variadic) {
-        (Some(token), ..) => return fail(token.span, "`unsafe fn` ops unsupported"),
-        (_, Some(abi), _) => return fail(abi.span(), "extern ops unsupported"),
-        (_, _, Some(variadic)) => return fail(variadic.span(), "variadic ops unsupported"),
-        _ => {}
+    if let syn::Safety::Unsafe(token) = &sig.safety {
+        return fail(token.span, "`unsafe fn` ops unsupported");
+    }
+    if let Some(abi) = &sig.abi {
+        return fail(abi.span(), "extern ops unsupported");
+    }
+    if let Some(variadic) = &sig.variadic {
+        return fail(variadic.span(), "variadic ops unsupported");
     }
     let generics = &sig.generics;
     let generic = !generics.params.is_empty()
