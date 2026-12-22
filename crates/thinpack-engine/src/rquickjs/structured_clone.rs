@@ -14,8 +14,8 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use rquickjs::{Array, Ctx, Exception, Function, TypedArray, Value, qjs};
 use rustc_hash::FxHashMap;
 
-use crate::sab;
-use crate::timers::js_u32_from_f64;
+use super::sab;
+use super::timers::js_u32_from_f64;
 
 const WIRE_MAGIC: &[u8; 4] = b"TPSC";
 const WIRE_VERSION: u8 = 1;

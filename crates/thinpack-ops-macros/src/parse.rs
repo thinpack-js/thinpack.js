@@ -788,7 +788,7 @@ mod tests {
             ("", "#[buffer(copy)] fn op()->Vec<u8>{vec![]}", "without"),
             ("", "fn op(#[bigint] v: u32) {}", "#[bigint]"),
             ("", "fn op(#[smi] v: f64) {}", "integer"),
-            ("", "fn op(v: Result<u32, OpError>) {}", "return type"),
+            ("", "fn op(v: Result<u32, JsError>) {}", "return type"),
             ("", "#[serde] fn op() {}", "unit return"),
             ("", "fn op(v: JsBuffer) {}", "#[buffer]"),
             ("required", "fn op(a: u32) {}", "parenthesized"),

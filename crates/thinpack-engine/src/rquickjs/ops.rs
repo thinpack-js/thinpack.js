@@ -1,16 +1,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rquickjs::function::Rest;
-use rquickjs::{Ctx, Function, Object, Value};
-use thinpack_engine::{InstalledOp, OpDispatcher, OpError, OpMode, OpOutcome, OpValue, PromiseId};
-
-use crate::BridgeHelpers;
-use crate::convert::{
+use super::BridgeHelpers;
+use super::convert::{
     ToJsHelpers, argument_error_to_js, convert_args_small, convert_args_vec, engine_helpers,
     error_property_arguments, op_value_to_js_with, throw_op_error, write_mutable_views,
 };
-use crate::timers::js_u32_from_f64;
+use super::timers::js_u32_from_f64;
+use crate::dispatch::{InstalledOp, OpDispatcher};
+use crate::error::JsError;
+use crate::extension::OpMode;
+use crate::runtime::OpOutcome;
+use crate::value::{OpValue, PromiseId};
+use rquickjs::function::Rest;
+use rquickjs::{Ctx, Function, Object, Value};
 
 pub(crate) struct OpHelpers<'js> {
     pub(crate) create_promise: Function<'js>,
@@ -58,7 +61,7 @@ pub(crate) fn prepare_op_functions<'js>(
                     let (args, mutable_views) =
                         convert_args_small(raw_args.0, mutable_buffer_mask, &helpers)
                             .map_err(|error| argument_error_to_js(&call_ctx, error))?;
-                    let _active = crate::host::ActiveContextGuard::enter(&call_ctx);
+                    let _active = super::host::ActiveContextGuard::enter(&call_ctx);
                     let outcome = binding.invoke_sync(&args);
                     write_mutable_views(&call_ctx, mutable_views, &helpers)?;
                     match outcome {
@@ -70,7 +73,7 @@ pub(crate) fn prepare_op_functions<'js>(
                         }
                         Err(error) => throw_op_error(
                             &call_ctx,
-                            &OpError::new(error.to_string()),
+                            &JsError::generic(error.to_string()),
                             &helpers.make_error,
                         ),
                     }
@@ -86,7 +89,7 @@ pub(crate) fn prepare_op_functions<'js>(
                     let (args, mutable_views) =
                         convert_args_vec(raw_args.0, mutable_buffer_mask, &helpers)
                             .map_err(|error| argument_error_to_js(&call_ctx, error))?;
-                    let _active = crate::host::ActiveContextGuard::enter(&call_ctx);
+                    let _active = super::host::ActiveContextGuard::enter(&call_ctx);
                     let outcome = binding.invoke(args);
                     write_mutable_views(&call_ctx, mutable_views, &helpers)?;
                     match outcome {
@@ -107,7 +110,7 @@ pub(crate) fn prepare_op_functions<'js>(
                         }
                         Err(error) => throw_op_error(
                             &call_ctx,
-                            &OpError::new(error.to_string()),
+                            &JsError::generic(error.to_string()),
                             &helpers.make_error,
                         ),
                     }
@@ -214,7 +217,7 @@ pub(crate) fn reject_promise_in_ctx(
     ctx: &Ctx<'_>,
     bridge: &RefCell<BridgeHelpers>,
     promise: PromiseId,
-    error: &OpError,
+    error: &JsError,
 ) -> rquickjs::Result<()> {
     if !bridge
         .borrow()
@@ -229,12 +232,7 @@ pub(crate) fn reject_promise_in_ctx(
         promise.0,
         error.name.as_str(),
         error.message.as_str(),
-        error_property_arguments(
-            error
-                .properties
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        ),
+        error_property_arguments(error),
     ))?;
     Ok(())
 }

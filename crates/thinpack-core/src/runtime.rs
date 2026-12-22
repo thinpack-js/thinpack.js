@@ -4,14 +4,13 @@ use std::rc::Rc;
 
 use percent_encoding::percent_decode_str;
 use thinpack_engine::{Extension, ModuleLoader, RuntimeCore, Turn};
-use thinpack_engine_rquickjs::RQuickJsBackend;
 use thinpack_ops::JsErrorBox;
 use url::Url;
 
 use crate::{BuiltinSources, Error, js_string_literal};
 
 pub struct Runtime {
-    core: RuntimeCore<RQuickJsBackend>,
+    core: RuntimeCore,
 }
 
 impl fmt::Debug for Runtime {
@@ -43,7 +42,7 @@ impl Runtime {
         module_loader: Rc<dyn ModuleLoader>,
         init_state: impl FnOnce(&mut thinpack_engine::OpState) + 'static,
     ) -> Result<Self, Error> {
-        let mut core = RuntimeCore::new(RQuickJsBackend::new())?;
+        let mut core = RuntimeCore::new()?;
         core.set_module_loader(module_loader)?;
         // Register the state seed before every other extension so op-state setup and
         // startup scripts observe the collected builtins and the caller's state.
@@ -60,19 +59,19 @@ impl Runtime {
 
     /// Borrows the underlying engine runtime core.
     #[must_use]
-    pub const fn core(&self) -> &RuntimeCore<RQuickJsBackend> {
+    pub const fn core(&self) -> &RuntimeCore {
         &self.core
     }
 
     /// Mutably borrows the underlying engine runtime core.
     #[must_use]
-    pub const fn core_mut(&mut self) -> &mut RuntimeCore<RQuickJsBackend> {
+    pub const fn core_mut(&mut self) -> &mut RuntimeCore {
         &mut self.core
     }
 
     /// Consumes the wrapper and returns the underlying engine runtime core.
     #[must_use]
-    pub fn into_core(self) -> RuntimeCore<RQuickJsBackend> {
+    pub fn into_core(self) -> RuntimeCore {
         self.core
     }
 
@@ -244,8 +243,8 @@ mod tests {
     use std::sync::Arc;
 
     use thinpack_engine::{
-        Extension, ExtensionFileSource, ModuleError, ModuleHost, ModuleLoader, ModuleSource,
-        OpValue, ResolvedModule,
+        Extension, ExtensionFileSource, JsError, ModuleHost, ModuleLoader, ModuleSource, OpValue,
+        ResolvedModule,
     };
 
     use super::{Runtime, file_url, path_from_url, spawn_blocking};
@@ -262,19 +261,15 @@ mod tests {
             specifier: &str,
             _referrer: &str,
             _host: &dyn ModuleHost,
-        ) -> Result<ResolvedModule, ModuleError> {
-            Err(ModuleError::new(
+        ) -> Result<ResolvedModule, JsError> {
+            Err(JsError::new(
                 "TypeError",
                 format!("module `{specifier}` cannot be loaded"),
             ))
         }
 
-        fn load(
-            &self,
-            specifier: &str,
-            _host: &dyn ModuleHost,
-        ) -> Result<ModuleSource, ModuleError> {
-            Err(ModuleError::new(
+        fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+            Err(JsError::new(
                 "TypeError",
                 format!("module `{specifier}` cannot be loaded"),
             ))
@@ -291,11 +286,11 @@ mod tests {
             specifier: &str,
             _referrer: &str,
             _host: &dyn ModuleHost,
-        ) -> Result<ResolvedModule, ModuleError> {
+        ) -> Result<ResolvedModule, JsError> {
             self.sources.get(specifier).map_or_else(
                 || {
                     Err(
-                        ModuleError::new("Error", format!("cannot find module `{specifier}`"))
+                        JsError::generic(format!("cannot find module `{specifier}`"))
                             .with_code("ERR_MODULE_NOT_FOUND"),
                     )
                 },
@@ -303,15 +298,11 @@ mod tests {
             )
         }
 
-        fn load(
-            &self,
-            specifier: &str,
-            _host: &dyn ModuleHost,
-        ) -> Result<ModuleSource, ModuleError> {
+        fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
             self.sources.get(specifier).map_or_else(
                 || {
                     Err(
-                        ModuleError::new("Error", format!("cannot load module `{specifier}`"))
+                        JsError::generic(format!("cannot load module `{specifier}`"))
                             .with_code("ERR_MODULE_NOT_FOUND"),
                     )
                 },

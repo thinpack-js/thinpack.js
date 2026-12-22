@@ -2,13 +2,13 @@ use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+use super::convert::{ConversionError, js_value_to_op_value, op_value_ref_to_js};
+use super::error::exception_details;
+use crate::host::{CallbackId, HostCallbackError, HostCallbacks};
+use crate::value::OpValue;
 use rquickjs::function::Args;
 use rquickjs::{Ctx, Function, Persistent, Value, qjs};
 use rustc_hash::FxHashMap;
-use thinpack_engine::{CallbackId, HostCallbackError, HostCallbacks, OpValue};
-
-use crate::convert::{ConversionError, js_value_to_op_value, op_value_ref_to_js};
-use crate::error::exception_details;
 
 thread_local! {
     static ACTIVE_CONTEXT: Cell<*mut qjs::JSContext> = const { Cell::new(std::ptr::null_mut()) };

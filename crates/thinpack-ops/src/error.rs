@@ -3,17 +3,16 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use thinpack_engine::OpError;
+use thinpack_engine::JsError;
 
 use crate::convert::IntoOpError;
 
 /// Portable JavaScript error-class description for capability error types.
 ///
-/// Portable JavaScript error-class description: the default [`class`](Self::class) is `"Error"`,
-/// the default [`message`](Self::message) is [`Display`](fmt::Display), and
-/// [`additional_properties`](Self::additional_properties) is empty. The methods are
-/// intentionally named without the `get_` prefix; implementors with an inherent
-/// `message` method should call these through the trait (for example
+/// The default [`class`](Self::class) is `"Error"`, the default [`message`](Self::message)
+/// is [`Display`](fmt::Display), and [`additional_properties`](Self::additional_properties)
+/// is empty. The methods are intentionally named without the `get_` prefix; implementors
+/// with an inherent `message` method should call these through the trait (for example
 /// `JsErrorClass::message(self)`).
 pub trait JsErrorClass: std::error::Error + Send + Sync + 'static {
     /// Returns the JavaScript error constructor or class name.
@@ -39,19 +38,19 @@ pub trait JsErrorClass: std::error::Error + Send + Sync + 'static {
 /// string properties (such as `code`, `url`, or a custom `stack`) are assigned as own
 /// properties on the thrown or rejected JavaScript error object.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsErrorBox(OpError);
+pub struct JsErrorBox(JsError);
 
 impl JsErrorBox {
     /// Creates an error with an explicit JavaScript error name and message.
     #[must_use]
     pub fn new(name: impl Into<String>, message: impl Into<String>) -> Self {
-        Self(OpError::named(name, message))
+        Self(JsError::new(name, message))
     }
 
     /// Creates an error with the generic `Error` name.
     #[must_use]
     pub fn generic(message: impl Into<String>) -> Self {
-        Self(OpError::new(message))
+        Self(JsError::generic(message))
     }
 
     /// Creates a generic `Error` encoding a `code\0detail` wire payload.
@@ -63,13 +62,13 @@ impl JsErrorBox {
     /// Creates an error with the `TypeError` name.
     #[must_use]
     pub fn type_error(message: impl Into<String>) -> Self {
-        Self::new("TypeError", message)
+        Self(JsError::type_error(message))
     }
 
     /// Creates an error with the `RangeError` name.
     #[must_use]
     pub fn range_error(message: impl Into<String>) -> Self {
-        Self::new("RangeError", message)
+        Self(JsError::range_error(message))
     }
 
     /// Creates an error from any owned [`JsErrorClass`] implementation.
@@ -80,7 +79,7 @@ impl JsErrorBox {
     )]
     pub fn from_err<E: JsErrorClass>(error: E) -> Self {
         Self(
-            OpError::named(error.class().into_owned(), error.message().into_owned())
+            JsError::new(error.class().into_owned(), error.message().into_owned())
                 .with_properties(error.additional_properties()),
         )
     }
@@ -120,21 +119,21 @@ impl JsErrorBox {
         self.0.message.as_str()
     }
 
-    /// Consumes this error and returns the underlying [`OpError`].
+    /// Consumes this error and returns the underlying [`JsError`].
     #[must_use]
-    pub fn into_op_error(self) -> OpError {
+    pub fn into_op_error(self) -> JsError {
         self.0
     }
 }
 
-impl From<OpError> for JsErrorBox {
-    fn from(error: OpError) -> Self {
+impl From<JsError> for JsErrorBox {
+    fn from(error: JsError) -> Self {
         Self(error)
     }
 }
 
 impl IntoOpError for JsErrorBox {
-    fn into_op_error(self) -> OpError {
+    fn into_op_error(self) -> JsError {
         self.0
     }
 }
@@ -166,7 +165,7 @@ mod tests {
     use super::JsErrorBox;
 
     #[test]
-    fn coded_and_accessors_wrap_op_error() {
+    fn coded_and_accessors_wrap_js_error() {
         let error = JsErrorBox::coded("ENOENT", "missing file").with_property("code", "ENOENT");
         assert_eq!(error.get_class(), "Error");
         assert_eq!(error.get_message(), "ENOENT\0missing file");
@@ -174,8 +173,9 @@ mod tests {
         let range = JsErrorBox::range_error("out of bounds");
         assert_eq!(range.get_class(), "RangeError");
         assert_eq!(range.get_message(), "out of bounds");
-        let op_error = error.into_op_error();
-        assert_eq!(op_error.name, "Error");
-        assert_eq!(op_error.message, "ENOENT\0missing file");
+        let js_error = error.into_op_error();
+        assert_eq!(js_error.name, "Error");
+        assert_eq!(js_error.message, "ENOENT\0missing file");
+        assert_eq!(js_error.code.as_deref(), Some("ENOENT"));
     }
 }

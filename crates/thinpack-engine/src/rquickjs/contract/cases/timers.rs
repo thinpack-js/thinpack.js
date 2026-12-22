@@ -1,13 +1,12 @@
 use std::time::{Duration, Instant};
 
-use thinpack_engine::{EngineBackend, OpValue};
-
-use crate::support::{
+use super::super::support::{
     CaseResult, Engine, SHORT_IDLE, check_exception, check_exception_name, ensure,
 };
+use crate::OpValue;
 
-pub(crate) async fn timers_and_immediates_ordering<B: EngineBackend>(backend: B) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn timers_and_immediates_ordering() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.text_is(
         r#"
         globalThis.timerOrder = [];
@@ -37,10 +36,8 @@ pub(crate) async fn timers_and_immediates_ordering<B: EngineBackend>(backend: B)
     Ok(())
 }
 
-pub(crate) async fn timers_clear_interval_and_validation<B: EngineBackend>(
-    backend: B,
-) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn timers_clear_interval_and_validation() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.text_is(
         r#"
         globalThis.clearLog = [];
@@ -76,10 +73,8 @@ pub(crate) async fn timers_clear_interval_and_validation<B: EngineBackend>(
     Ok(())
 }
 
-pub(crate) async fn timer_and_immediate_ref_unref_liveness<B: EngineBackend>(
-    backend: B,
-) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn timer_and_immediate_ref_unref_liveness() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.text_is(
         r#"
         globalThis.livenessEvents = [];
@@ -107,8 +102,8 @@ pub(crate) async fn timer_and_immediate_ref_unref_liveness<B: EngineBackend>(
     Ok(())
 }
 
-pub(crate) async fn timer_refresh_reschedules<B: EngineBackend>(backend: B) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn timer_refresh_reschedules() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.exec(
         r#"
         globalThis.refreshOrder = [];
@@ -130,8 +125,8 @@ pub(crate) async fn timer_refresh_reschedules<B: EngineBackend>(backend: B) -> C
     Ok(())
 }
 
-async fn expect_callback_exception<B: EngineBackend>(
-    engine: &mut Engine<B>,
+async fn expect_callback_exception(
+    engine: &mut Engine,
     script: &str,
     expected_name: &str,
     expected_message: &str,
@@ -143,8 +138,8 @@ async fn expect_callback_exception<B: EngineBackend>(
     engine.idle_within(SHORT_IDLE, what).await
 }
 
-pub(crate) async fn timer_callback_exceptions<B: EngineBackend>(backend: B) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn timer_callback_exceptions() -> CaseResult {
+    let mut engine = Engine::new()?;
     let cases = [
         (
             r#"globalThis.exceptionTrace = []; setTimeout(() => { exceptionTrace.push("before"); throw new RangeError("timer boom"); }, 0); 0;"#,

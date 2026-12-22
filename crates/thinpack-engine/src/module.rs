@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use crate::error::ExceptionInfo;
+use crate::error::JsError;
 
 /// Engine-neutral identifier assigned to a registered module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -16,7 +16,7 @@ pub enum ModuleStatus {
     /// The module and its dependencies evaluated successfully.
     Evaluated,
     /// Module compilation, linking or evaluation threw or rejected with this exception.
-    Rejected(ExceptionInfo),
+    Rejected(JsError),
 }
 
 pub(crate) enum Registration {

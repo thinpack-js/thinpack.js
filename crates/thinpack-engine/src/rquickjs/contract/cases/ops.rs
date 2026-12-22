@@ -1,19 +1,16 @@
 use std::time::Duration;
 
-use thinpack_engine::{
-    CoreError, EngineBackend, Extension, OpDecl, OpError, OpFuture, OpId, OpMode, OpOutcome,
-    OpState, OpValue, ResourceId, Turn,
-};
-
-use crate::support::{
+use super::super::support::{
     CaseResult, Engine, delayed_add, ensure, ensure_eq, install_probe, lazy_ready, numbers,
     probe_eager, probe_lazy, probe_polls, ready_value, sync_add,
 };
+use crate::{
+    CoreError, Extension, JsError, OpDecl, OpFuture, OpId, OpMode, OpOutcome, OpState, OpValue,
+    ResourceId, Turn,
+};
 
-pub(crate) async fn op_installation_and_hidden_namespace<B: EngineBackend>(
-    backend: B,
-) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn op_installation_and_hidden_namespace() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.install(Extension::new("base").op(OpDecl::sync("add", sync_add)))?;
     ensure_eq!(engine.core.op_id("add"), Some(OpId(0)), "first op id");
     let Some(declaration) = engine.core.op_decl(OpId(0)) else {
@@ -71,8 +68,8 @@ pub(crate) async fn op_installation_and_hidden_namespace<B: EngineBackend>(
     Ok(())
 }
 
-pub(crate) async fn op_dispatch_modes_and_host_invoke<B: EngineBackend>(backend: B) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn op_dispatch_modes_and_host_invoke() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.install(
         Extension::new("dispatch")
             .op(OpDecl::sync("sync_add", sync_add))
@@ -161,7 +158,7 @@ struct TokenKeys {
 }
 
 fn error(message: &str) -> OpValue {
-    OpValue::error(OpError::new(message))
+    OpValue::error(JsError::generic(message))
 }
 
 fn state_increment(state: &mut OpState, args: &[OpValue]) -> OpValue {
@@ -172,7 +169,7 @@ fn state_increment(state: &mut OpState, args: &[OpValue]) -> OpValue {
         return error("counter resource is missing");
     };
     let [OpValue::Number(delta)] = args else {
-        return OpValue::error(OpError::named("TypeError", "increment expects one number"));
+        return OpValue::error(JsError::type_error("increment expects one number"));
     };
     counter.0 += delta;
     OpValue::Number(counter.0)
@@ -198,9 +195,9 @@ fn token(
         return Box::pin(async { error("tokens are not configured") });
     };
     let Some(TokenResource(value)) = state.take_resource::<TokenResource>(pick(&keys)) else {
-        return Box::pin(
-            async move { OpValue::error(OpError::new(format!("{kind} token missing"))) },
-        );
+        return Box::pin(async move {
+            OpValue::error(JsError::generic(format!("{kind} token missing")))
+        });
     };
     Box::pin(async move {
         if let Some(delay) = delay {
@@ -223,7 +220,7 @@ fn lazy_token(state: &mut OpState, _args: Vec<OpValue>) -> OpFuture {
     token(state, |k| k.lazy_token, "lazy", None)
 }
 
-fn counter_value<B: EngineBackend>(engine: &Engine<B>, id: ResourceId) -> Option<f64> {
+fn counter_value(engine: &Engine, id: ResourceId) -> Option<f64> {
     engine
         .core
         .op_state()
@@ -231,8 +228,8 @@ fn counter_value<B: EngineBackend>(engine: &Engine<B>, id: ResourceId) -> Option
         .map(|c| c.0)
 }
 
-pub(crate) async fn op_state_resources_and_state_ops<B: EngineBackend>(backend: B) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn op_state_resources_and_state_ops() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.install(
         Extension::new("state")
             .op(OpDecl::sync_with_state("increment", state_increment))

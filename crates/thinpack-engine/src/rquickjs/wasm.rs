@@ -13,6 +13,7 @@ use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::LazyLock;
 
+use crate::source::ExtensionFileSource;
 use rquickjs::function::Args;
 use rquickjs::{
     Array, ArrayBuffer, Constructor, Ctx, Exception, Function, Object, Persistent, TypedArray,
@@ -20,19 +21,18 @@ use rquickjs::{
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use thinpack_engine::ExtensionFileSource;
 use thinpack_wasm::{
     Error as WasmError, Extern, ExternRef, ExternType, FuncType, Function as WasmFunction, Global,
     GlobalType, Imports, Instance, Memory, Module, Table, TableType, ValType, Value as WasmValue,
     WasmEngine, WasmStore,
 };
 
-use crate::host::{ActiveContextGuard, active_context};
+use super::host::{ActiveContextGuard, active_context};
 
 /// JavaScript wrapper source installed into each realm.
 const WASM_SCRIPT: ExtensionFileSource = ExtensionFileSource::new_compressed(
     "thinpack:engine/wasm-script",
-    thinpack_js::js_script!("wasm.js"),
+    thinpack_js::js_script!("rquickjs/wasm.js"),
 );
 
 fn wasm_script_source() -> &'static str {
@@ -340,7 +340,7 @@ fn install_memory_native<'js>(
     })?;
     native.set(
         "detachArrayBuffer",
-        crate::structured_clone::detach_array_buffer_function(ctx)?,
+        super::structured_clone::detach_array_buffer_function(ctx)?,
     )
 }
 

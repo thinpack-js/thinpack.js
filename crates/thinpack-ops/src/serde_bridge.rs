@@ -11,7 +11,7 @@ use ::serde::ser::{
     SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use thinpack_engine::{OpError, OpValue};
+use thinpack_engine::{JsError, OpValue};
 
 use crate::convert::{parse_safe_integer, safe_i128_to_f64, safe_u128_to_f64};
 
@@ -21,8 +21,8 @@ use crate::convert::{parse_safe_integer, safe_i128_to_f64, safe_u128_to_f64};
 /// mismatches map to `TypeError`; custom serde errors map to generic `Error`.
 ///
 /// # Errors
-/// Returns an [`OpError`] when `value` cannot be deserialized into `T`.
-pub fn from_serde<T: DeserializeOwned>(value: &OpValue) -> Result<T, OpError> {
+/// Returns an [`JsError`] when `value` cannot be deserialized into `T`.
+pub fn from_serde<T: DeserializeOwned>(value: &OpValue) -> Result<T, JsError> {
     T::deserialize(ValueDeserializer { value }).map_err(BridgeError::into_op_error)
 }
 
@@ -34,26 +34,26 @@ pub fn from_serde<T: DeserializeOwned>(value: &OpValue) -> Result<T, OpError> {
 /// `{"Variant": payload}`; unit variants use their name.
 ///
 /// # Errors
-/// Returns an [`OpError`] when a custom `Serialize` implementation fails.
-pub fn to_serde<T: Serialize + ?Sized>(value: &T) -> Result<OpValue, OpError> {
+/// Returns an [`JsError`] when a custom `Serialize` implementation fails.
+pub fn to_serde<T: Serialize + ?Sized>(value: &T) -> Result<OpValue, JsError> {
     value
         .serialize(ValueSerializer)
         .map_err(BridgeError::into_op_error)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BridgeError(OpError);
+struct BridgeError(JsError);
 
 impl BridgeError {
     fn type_error(message: impl Into<String>) -> Self {
-        Self(OpError::named("TypeError", message))
+        Self(JsError::type_error(message))
     }
 
     fn generic(message: impl Into<String>) -> Self {
-        Self(OpError::new(message))
+        Self(JsError::generic(message))
     }
 
-    fn into_op_error(self) -> OpError {
+    fn into_op_error(self) -> JsError {
         self.0
     }
 }

@@ -1391,7 +1391,7 @@
   // (https://github.com/denoland/deno, MIT) and its requiredArguments helper
   // from ext/webidl/00_webidl.js. QuickJS formats Error.stack as a string
   // eagerly, so error frames are read with the caller-file pattern from
-  // crates/thinpack-engine-rquickjs/src/bootstrap.js.
+  // crates/thinpack-engine/src/rquickjs/bootstrap.js.
   function requiredArguments(length, required, prefix) {
     if (length < required) {
       const message =

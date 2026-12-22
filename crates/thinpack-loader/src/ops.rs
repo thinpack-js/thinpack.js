@@ -16,7 +16,7 @@ use url::Url;
 
 #[cfg(feature = "esm-hooks")]
 use crate::error::HookError;
-use crate::error::{LoaderError, module_error_to_js_error};
+use crate::error::{LoaderError, js_error_to_box};
 use crate::{EsmLoader, Main, ModuleFs, missing_builtin_message, posix_separators};
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -462,7 +462,7 @@ fn op_esm_resolve_default(
                 .map(String::from)
         },
     );
-    result.map_err(module_error_to_js_error)
+    result.map_err(js_error_to_box)
 }
 
 #[op2]
@@ -487,7 +487,7 @@ fn op_esm_load_default(
         .try_borrow::<Rc<EsmLoader>>()
         .and_then(|loader| loader.resolved_format(&specifier));
     let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None, format, None)
-        .map_err(module_error_to_js_error)?;
+        .map_err(js_error_to_box)?;
     Ok(format!("{format}\0{source}"))
 }
 

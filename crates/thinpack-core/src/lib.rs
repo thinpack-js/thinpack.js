@@ -29,7 +29,7 @@ pub use isolate::IsolateInputs;
 pub use js::js_string_literal;
 pub use process::kill_process;
 pub use runtime::{Runtime, file_url, path_from_url, spawn_blocking};
-pub use thinpack_engine_rquickjs::{
+pub use thinpack_engine::{
     install_wasm_library, install_wasm_library_path, set_bytecode_cache_dir,
 };
 pub use virtual_files::{VirtualEntry, VirtualFiles, VirtualFilesRef, VirtualStat};

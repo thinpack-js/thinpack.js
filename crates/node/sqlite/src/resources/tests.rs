@@ -1,33 +1,13 @@
 use std::cell::RefCell;
-use std::fmt;
 use std::rc::Rc;
 
 use thinpack_engine::{
-    CallbackId, EngineBackend, EngineError, ExceptionInfo, Extension, HostCallbackError,
-    HostCallbacks, InstalledOp, ModuleLoader, ModuleStatus, OpError, OpValue, PromiseId,
-    RuntimeCore,
+    CallbackId, Extension, HostCallbackError, HostCallbacks, OpOutcome, OpValue, RuntimeCore,
 };
 
 use super::OPS;
 use crate::callbacks::Pending;
 use crate::resources::Resources;
-
-#[derive(Debug)]
-struct TestError;
-
-impl fmt::Display for TestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("test error")
-    }
-}
-
-impl std::error::Error for TestError {}
-
-impl EngineError for TestError {
-    fn exception(&self) -> Option<&ExceptionInfo> {
-        None
-    }
-}
 
 #[derive(Default)]
 struct RecordingHost {
@@ -54,109 +34,17 @@ impl HostCallbacks for RecordingHost {
     }
 }
 
-struct TestRuntime {
-    host: Rc<RecordingHost>,
-    ops: Vec<InstalledOp>,
-}
-
-struct TestBackend;
-
-impl EngineBackend for TestBackend {
-    type Runtime = TestRuntime;
-    type Error = TestError;
-
-    fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error> {
-        Ok(TestRuntime {
-            host: Rc::new(RecordingHost::default()),
-            ops: Vec::new(),
-        })
-    }
-
-    fn host(&self, runtime: &Self::Runtime) -> Option<Rc<dyn HostCallbacks>> {
-        let host = Rc::clone(&runtime.host);
-        Some(host)
-    }
-
-    fn install_ops(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        bindings: &[InstalledOp],
-    ) -> Result<(), Self::Error> {
-        runtime.ops.extend(bindings.iter().cloned());
-        Ok(())
-    }
-
-    fn eval_script(
-        &mut self,
-        _runtime: &mut Self::Runtime,
-        _source: &str,
-    ) -> Result<OpValue, Self::Error> {
-        Ok(OpValue::Void)
-    }
-
-    fn register_module(
-        &mut self,
-        _runtime: &mut Self::Runtime,
-        _specifier: &str,
-        _source: &str,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    fn evaluate_module(
-        &mut self,
-        _runtime: &mut Self::Runtime,
-        _specifier: &str,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    fn module_status(
-        &mut self,
-        _runtime: &mut Self::Runtime,
-        _specifier: &str,
-    ) -> Result<ModuleStatus, Self::Error> {
-        Ok(ModuleStatus::Evaluated)
-    }
-
-    fn set_module_loader(
-        &mut self,
-        _runtime: &mut Self::Runtime,
-        _loader: Rc<dyn ModuleLoader>,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    fn resolve_promise(
-        &mut self,
-        _runtime: &mut Self::Runtime,
-        _promise: PromiseId,
-        _value: OpValue,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    fn reject_promise(
-        &mut self,
-        _runtime: &mut Self::Runtime,
-        _promise: PromiseId,
-        _error: OpError,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    fn drain_jobs(&mut self, _runtime: &mut Self::Runtime) -> Result<usize, Self::Error> {
-        Ok(0)
-    }
-}
-
 struct Harness {
-    core: RuntimeCore<TestBackend>,
+    core: RuntimeCore,
+    host: Rc<RecordingHost>,
 }
 
 impl Harness {
     fn new() -> Self {
-        let mut core = RuntimeCore::new(TestBackend).expect("runtime");
+        let mut core = RuntimeCore::new().expect("runtime");
+        let host = Rc::new(RecordingHost::default());
+        let host_cb: Rc<dyn HostCallbacks> = host.clone();
+        core.op_state_mut().set_host(host_cb);
         let extension = Extension {
             name: "test_sqlite",
             ops: std::borrow::Cow::Borrowed(OPS),
@@ -167,21 +55,21 @@ impl Harness {
             ..Default::default()
         };
         core.register_extension(extension).expect("extension");
-        Self { core }
+        Self { core, host }
     }
 
-    fn call(&self, name: &str, args: &[OpValue]) -> OpValue {
-        let op = self
+    fn call(&mut self, name: &str, args: &[OpValue]) -> OpValue {
+        let id = self
             .core
-            .runtime()
-            .ops
-            .iter()
-            .find(|op| op.name() == name)
+            .op_id(name)
             .unwrap_or_else(|| panic!("missing op {name}"));
-        op.invoke_sync(args).expect("sync invoke")
+        match self.core.invoke(id, args.to_vec()).expect("sync invoke") {
+            OpOutcome::Value(value) => value,
+            OpOutcome::Promise(_) => panic!("expected sync op {name}"),
+        }
     }
 
-    fn open_memory(&self) -> f64 {
+    fn open_memory(&mut self) -> f64 {
         let OpValue::Number(id) = self.call(
             "op_sqlite_open",
             &[
@@ -200,13 +88,13 @@ impl Harness {
     }
 
     fn take_released(&self) -> Vec<u32> {
-        self.core.runtime().host.take_released()
+        self.host.take_released()
     }
 }
 
 #[test]
 fn failed_function_registrations_do_not_double_free_and_release_callbacks() {
-    let harness = Harness::new();
+    let mut harness = Harness::new();
     let db = harness.open_memory();
     let overlong = "a".repeat(300);
 
@@ -259,7 +147,7 @@ fn failed_function_registrations_do_not_double_free_and_release_callbacks() {
 
 #[test]
 fn authorizer_module_and_function_callbacks_release_on_replace_and_close() {
-    let harness = Harness::new();
+    let mut harness = Harness::new();
     let db = harness.open_memory();
 
     assert_eq!(
@@ -340,7 +228,7 @@ fn authorizer_module_and_function_callbacks_release_on_replace_and_close() {
 
 #[test]
 fn all_returns_object_and_array_rows_with_hoisted_columns() {
-    let harness = Harness::new();
+    let mut harness = Harness::new();
     let db = harness.open_memory();
     assert_eq!(
         harness.call(
@@ -407,7 +295,7 @@ fn all_returns_object_and_array_rows_with_hoisted_columns() {
 
 #[test]
 fn serialize_deserialize_and_backup_handle_errors_cleanly() {
-    let harness = Harness::new();
+    let mut harness = Harness::new();
     let db = harness.open_memory();
     assert_eq!(
         harness.call(

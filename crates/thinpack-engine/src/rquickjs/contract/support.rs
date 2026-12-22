@@ -1,11 +1,10 @@
 use std::cell::Cell;
-use std::fmt::Display;
 use std::rc::Rc;
 use std::time::Duration;
 
-use thinpack_engine::{
-    CoreError, EngineBackend, ExceptionInfo, Extension, LoopExit, ModuleId, ModuleLoader,
-    ModuleStatus, OpError, OpFuture, OpId, OpOutcome, OpValue, PromiseId, RuntimeCore,
+use crate::{
+    CoreError, Extension, JsError, LoopExit, ModuleId, ModuleLoader, ModuleStatus, OpFuture, OpId,
+    OpOutcome, OpValue, PromiseId, RuntimeCore,
 };
 
 pub(crate) type CaseResult = Result<(), String>;
@@ -36,7 +35,7 @@ macro_rules! ensure_eq {
 }
 pub(crate) use ensure_eq;
 
-fn core_error<T, E: Display>(what: &str, result: Result<T, CoreError<E>>) -> Result<T, String> {
+fn core_error<T>(what: &str, result: Result<T, CoreError>) -> Result<T, String> {
     result.map_err(|error| format!("{what}: {error}"))
 }
 
@@ -44,13 +43,13 @@ pub(crate) fn numbers(values: &[f64]) -> Vec<OpValue> {
     values.iter().copied().map(OpValue::Number).collect()
 }
 
-pub(crate) struct Engine<B: EngineBackend> {
-    pub(crate) core: RuntimeCore<B>,
+pub(crate) struct Engine {
+    pub(crate) core: RuntimeCore,
 }
 
-impl<B: EngineBackend> Engine<B> {
-    pub(crate) fn new(backend: B) -> Result<Self, String> {
-        let core = core_error("runtime", RuntimeCore::new(backend))?;
+impl Engine {
+    pub(crate) fn new() -> Result<Self, String> {
+        let core = core_error("runtime", RuntimeCore::new())?;
         Ok(Self { core })
     }
 
@@ -62,7 +61,7 @@ impl<B: EngineBackend> Engine<B> {
         core_error("evaluate", self.core.evaluate(source))
     }
 
-    pub(crate) fn eval_error(&mut self, source: &str) -> Result<CoreError<B::Error>, String> {
+    pub(crate) fn eval_error(&mut self, source: &str) -> Result<CoreError, String> {
         match self.core.evaluate(source) {
             Err(error) => Ok(error),
             Ok(value) => Err(format!("expected failure, got {value:?}")),
@@ -139,17 +138,14 @@ impl<B: EngineBackend> Engine<B> {
         core_error("event loop", result)
     }
 
-    pub(crate) async fn idle_error(&mut self) -> Result<CoreError<B::Error>, String> {
+    pub(crate) async fn idle_error(&mut self) -> Result<CoreError, String> {
         match self.run(Duration::from_secs(5)).await? {
             Err(error) => Ok(error),
             Ok(exit) => Err(format!("expected backend error, got {exit:?}")),
         }
     }
 
-    async fn run(
-        &mut self,
-        limit: Duration,
-    ) -> Result<Result<LoopExit, CoreError<B::Error>>, String> {
+    async fn run(&mut self, limit: Duration) -> Result<Result<LoopExit, CoreError>, String> {
         tokio::time::timeout(limit, self.core.run_until_idle())
             .await
             .map_err(|_| format!("event loop timed out after {limit:?}"))
@@ -196,7 +192,7 @@ impl<B: EngineBackend> Engine<B> {
         Ok(())
     }
 
-    pub(crate) fn rejections(&mut self) -> Result<Vec<ExceptionInfo>, String> {
+    pub(crate) fn rejections(&mut self) -> Result<Vec<JsError>, String> {
         let result = self.core.unhandled_rejections();
         core_error("rejections", result)
     }
@@ -230,7 +226,7 @@ impl<B: EngineBackend> Engine<B> {
 }
 
 pub(crate) fn check_exception(
-    exception: Option<&ExceptionInfo>,
+    exception: Option<&JsError>,
     name: &str,
     message: &str,
 ) -> CaseResult {
@@ -244,7 +240,7 @@ pub(crate) fn check_exception(
     Ok(())
 }
 
-pub(crate) fn check_exception_name(exception: Option<&ExceptionInfo>, name: &str) -> CaseResult {
+pub(crate) fn check_exception_name(exception: Option<&JsError>, name: &str) -> CaseResult {
     let Some(exception) = exception else {
         return Err("expected structured JavaScript exception, got none".into());
     };
@@ -256,12 +252,12 @@ pub(crate) fn check_exception_name(exception: Option<&ExceptionInfo>, name: &str
     Ok(())
 }
 
-pub(crate) fn is_unknown_promise<T, E>(result: &Result<T, CoreError<E>>, id: PromiseId) -> bool {
+pub(crate) fn is_unknown_promise<T>(result: &Result<T, CoreError>, id: PromiseId) -> bool {
     matches!(result, Err(CoreError::UnknownPromise(actual)) if *actual == id)
 }
 
-pub(crate) fn check_rejected<B: EngineBackend>(
-    engine: &mut Engine<B>,
+pub(crate) fn check_rejected(
+    engine: &mut Engine,
     id: ModuleId,
     name: &str,
     message: Option<&str>,
@@ -279,18 +275,18 @@ pub(crate) fn check_rejected<B: EngineBackend>(
 pub(crate) fn sync_add(args: &[OpValue]) -> OpValue {
     match args {
         [OpValue::Number(left), OpValue::Number(right)] => OpValue::Number(left + right),
-        _ => OpValue::error(OpError::named("TypeError", "add expects two numbers")),
+        _ => OpValue::error(JsError::type_error("add expects two numbers")),
     }
 }
 
 pub(crate) fn sync_fail(_args: &[OpValue]) -> OpValue {
-    OpValue::error(OpError::named("TypeError", "bad sync"))
+    OpValue::error(JsError::type_error("bad sync"))
 }
 
 pub(crate) fn echo_value(args: &[OpValue]) -> OpValue {
     match args {
         [value] => value.clone(),
-        _ => OpValue::error(OpError::named("TypeError", "echo expects one value")),
+        _ => OpValue::error(JsError::type_error("echo expects one value")),
     }
 }
 
@@ -319,7 +315,7 @@ pub(crate) fn lazy_ready(_args: Vec<OpValue>) -> OpFuture {
 pub(crate) fn failing_async(_args: Vec<OpValue>) -> OpFuture {
     Box::pin(async {
         tokio::task::yield_now().await;
-        OpValue::error(OpError::named("RangeError", "async boom"))
+        OpValue::error(JsError::range_error("async boom"))
     })
 }
 

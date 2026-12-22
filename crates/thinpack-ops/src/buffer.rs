@@ -4,7 +4,7 @@ use std::ops::Deref;
 
 use ::serde::de::{self, Visitor};
 use ::serde::{Deserialize, Deserializer, Serialize, Serializer};
-use thinpack_engine::{OpError, OpValue};
+use thinpack_engine::{JsError, OpValue};
 
 use crate::convert::{FromOpValue, FromOwnedOpValue, IntoOpValue};
 
@@ -62,25 +62,25 @@ impl From<JsBuffer> for Vec<u8> {
 }
 
 impl<'a> FromOpValue<'a> for JsBuffer {
-    fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
+    fn from_op_value(value: &'a OpValue) -> Result<Self, JsError> {
         match value {
             OpValue::Bytes(bytes) => Ok(Self(bytes.clone())),
-            _ => Err(OpError::named("TypeError", "expected Uint8Array")),
+            _ => Err(JsError::type_error("expected Uint8Array")),
         }
     }
 }
 
 impl FromOwnedOpValue for JsBuffer {
-    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+    fn from_owned_op_value(value: OpValue) -> Result<Self, JsError> {
         match value {
             OpValue::Bytes(bytes) => Ok(Self(bytes)),
-            _ => Err(OpError::named("TypeError", "expected Uint8Array")),
+            _ => Err(JsError::type_error("expected Uint8Array")),
         }
     }
 }
 
 impl IntoOpValue for JsBuffer {
-    fn into_op_value(self) -> Result<OpValue, OpError> {
+    fn into_op_value(self) -> Result<OpValue, JsError> {
         Ok(OpValue::Bytes(self.0))
     }
 }

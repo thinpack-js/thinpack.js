@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use rustc_hash::FxHashMap;
 use thinpack_core::{BuiltinSources, file_url, js_string_literal, path_from_url};
-use thinpack_engine::{ModuleError, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
+use thinpack_engine::{JsError, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 use thinpack_resolve::{FileSystem, Format};
 use url::Url;
 
@@ -259,11 +259,7 @@ impl EsmLoader {
         self.sync_hooks.set(true);
     }
 
-    pub(crate) fn resolve_default(
-        &self,
-        specifier: &str,
-        referrer: &str,
-    ) -> Result<Url, ModuleError> {
+    pub(crate) fn resolve_default(&self, specifier: &str, referrer: &str) -> Result<Url, JsError> {
         let (url, resolved) = resolve(&self.fs, &self.builtins, specifier, referrer)?;
         if let Some((format, path)) = resolved {
             self.resolved_files
@@ -346,7 +342,7 @@ impl EsmLoader {
         referrer: &str,
         attributes: &[(String, String)],
         host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         let async_active = self.async_active();
         if !self.sync_hooks.get() && !async_active {
             return self
@@ -354,7 +350,7 @@ impl EsmLoader {
                 .map(|url| ResolvedModule::new(String::from(url)));
         }
         if self.in_hook.get() {
-            return Err(ModuleError::new(
+            return Err(JsError::new(
                 "Error",
                 "ERR_ESM_HOOK_REENTRANCY: an ESM loader hook tried to load a module",
             ));
@@ -373,7 +369,7 @@ impl EsmLoader {
 
         let mut parts = reply.splitn(3, '\0');
         let url = parts.next().unwrap_or_default();
-        let specifier = Url::parse(url).map_err(|error| ModuleError::generic(error.to_string()))?;
+        let specifier = Url::parse(url).map_err(|error| JsError::generic(error.to_string()))?;
         if let (Some(format), Some(source)) = (parts.next(), parts.next()) {
             self.hook_loads.borrow_mut().insert(
                 specifier.as_str().to_owned(),
@@ -396,7 +392,7 @@ impl EsmLoader {
         referrer: &str,
         attributes: &[(String, String)],
         host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         #[cfg(feature = "esm-hooks")]
         let resolved = self.resolve_with_hooks(specifier, referrer, attributes, host)?;
         #[cfg(not(feature = "esm-hooks"))]
@@ -424,7 +420,7 @@ impl EsmLoader {
         Ok(resolved)
     }
 
-    fn load_resolved(&self, url: &Url) -> Result<ModuleSource, ModuleError> {
+    fn load_resolved(&self, url: &Url) -> Result<ModuleSource, JsError> {
         let builtin_exports = self.builtin_exports.borrow();
         let names = builtin_exports.get(url.as_str());
         #[cfg(feature = "esm-hooks")]
@@ -446,7 +442,7 @@ impl EsmLoader {
                 default_format(&self.fs, &self.builtins, url, resolved_format).unwrap_or("");
             return self
                 .async_load(url.as_str(), format, &attributes, &conditions)
-                .map_err(ModuleError::from)
+                .map_err(JsError::from)
                 .and_then(|(format, source)| {
                     self.module_from_format(url, &format, source, names, SourceOrigin::HookLoad)
                 });
@@ -488,7 +484,7 @@ impl EsmLoader {
         specifier: &Url,
         hook_load: HookLoad,
         builtin_names: Option<&BTreeSet<String>>,
-    ) -> Result<ModuleSource, ModuleError> {
+    ) -> Result<ModuleSource, JsError> {
         self.module_from_format(
             specifier,
             &hook_load.format,
@@ -505,7 +501,7 @@ impl EsmLoader {
         mut source: String,
         builtin_names: Option<&BTreeSet<String>>,
         origin: SourceOrigin<'_>,
-    ) -> Result<ModuleSource, ModuleError> {
+    ) -> Result<ModuleSource, JsError> {
         match format {
             "module" => Ok(ModuleSource::javascript(
                 crate::source_transform::transform_source_owned(source),
@@ -584,7 +580,7 @@ impl EsmLoader {
                 );
                 Ok(ModuleSource::javascript(exports))
             }
-            other => Err(ModuleError::generic(format!(
+            other => Err(JsError::generic(format!(
                 "{specifier}: unsupported module format `{other}`"
             ))),
         }
@@ -597,7 +593,7 @@ impl ModuleLoader for EsmLoader {
         specifier: &str,
         referrer: &str,
         host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         self.resolve_checked(specifier, referrer, &[], host)
     }
 
@@ -607,12 +603,12 @@ impl ModuleLoader for EsmLoader {
         referrer: &str,
         attributes: &[(String, String)],
         host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         self.resolve_checked(specifier, referrer, attributes, host)
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
-        let url = Url::parse(specifier).map_err(|error| ModuleError::generic(error.to_string()))?;
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+        let url = Url::parse(specifier).map_err(|error| JsError::generic(error.to_string()))?;
         self.load_resolved(&url)
     }
 
@@ -649,18 +645,17 @@ fn call_esm_bridge(
     specifier: &str,
     referrer: &str,
     attributes: &str,
-) -> Result<String, ModuleError> {
+) -> Result<String, JsError> {
     host.call_global(
         "__thinpack_esm_resolve__",
         &[specifier, referrer, attributes],
     )
-    .map_err(|error| ModuleError::from(HookError::from_module_error(error)))
 }
 
 fn call_builtin_exports(
     host: &dyn ModuleHost,
     specifier: &str,
-) -> Result<BTreeSet<String>, ModuleError> {
+) -> Result<BTreeSet<String>, JsError> {
     let names = host.call_global("__thinpack_builtin_exports__", &[specifier])?;
     Ok(names
         .split('\0')
@@ -674,9 +669,9 @@ pub(crate) fn resolve(
     builtins: &BuiltinSources,
     specifier: &str,
     referrer: &str,
-) -> Result<(Url, Option<(Format, PathBuf)>), ModuleError> {
+) -> Result<(Url, Option<(Format, PathBuf)>), JsError> {
     let parse_url =
-        |url: &str| Url::parse(url).map_err(|error| ModuleError::generic(error.to_string()));
+        |url: &str| Url::parse(url).map_err(|error| JsError::generic(error.to_string()));
     if specifier.starts_with("node:") || specifier.starts_with("file:") {
         return parse_url(specifier).map(|url| (url, None));
     }
@@ -691,7 +686,7 @@ pub(crate) fn resolve(
         .as_ref()
         .map(|url| {
             path_from_url(url).ok_or_else(|| {
-                ModuleError::generic(format!("cannot resolve `{specifier}` from `{referrer}`"))
+                JsError::generic(format!("cannot resolve `{specifier}` from `{referrer}`"))
             })
         })
         .transpose()?;
@@ -709,7 +704,7 @@ pub(crate) fn resolve(
                     let url = is_path.then(|| parent_url.join(specifier).ok()).flatten();
                     return module_not_found(fs, specifier, url.as_ref(), Some(parent_url));
                 }
-                let module_error = ModuleError::generic(format!(
+                let module_error = JsError::generic(format!(
                     "cannot resolve `{specifier}` from `{referrer}`: {}",
                     error.message(|path| fs.js_path(path))
                 ));
@@ -725,7 +720,7 @@ pub(crate) fn resolve(
                 }
             })?;
     let url = file_url(&resolved.path).ok_or_else(|| {
-        ModuleError::generic(format!(
+        JsError::generic(format!(
             "{} cannot be represented as a URL",
             fs.js_path(&resolved.path)
         ))
@@ -738,7 +733,7 @@ fn module_not_found(
     specifier: &str,
     url: Option<&Url>,
     referrer: Option<&Url>,
-) -> ModuleError {
+) -> JsError {
     let mut message = url.map_or_else(
         || format!("Cannot find package '{specifier}'"),
         |url| {
@@ -848,7 +843,7 @@ pub(crate) fn default_source(
     referrer: Option<&Url>,
     resolved_format: Option<Format>,
     resolved_path: Option<&Path>,
-) -> Result<(&'static str, String), ModuleError> {
+) -> Result<(&'static str, String), JsError> {
     read_default_source(
         fs,
         builtins,
@@ -867,7 +862,7 @@ fn read_default_source(
     referrer: Option<&Url>,
     resolved_format: Option<Format>,
     resolved_path: Option<&Path>,
-) -> Result<LoadedSource, ModuleError> {
+) -> Result<LoadedSource, JsError> {
     match specifier.scheme() {
         "node" => builtins
             .get(specifier.as_str())
@@ -891,7 +886,7 @@ fn read_default_source(
                 path
             } else {
                 owned_path = path_from_url(specifier)
-                    .ok_or_else(|| ModuleError::generic(format!("{specifier}: not a file URL")))?;
+                    .ok_or_else(|| JsError::generic(format!("{specifier}: not a file URL")))?;
                 &owned_path
             };
             if let Some(message) = crate::unstripped_typescript(fs, path) {
@@ -904,7 +899,7 @@ fn read_default_source(
             }
             let format = resolved_format
                 .map_or_else(|| thinpack_resolve::format_of(path, fs), Ok)
-                .map_err(|error| ModuleError::generic(error.message(|path| fs.js_path(path))))?;
+                .map_err(|error| JsError::generic(error.message(|path| fs.js_path(path))))?;
             if format == Format::Native {
                 return Ok(LoadedSource {
                     format: "commonjs",
@@ -920,12 +915,12 @@ fn read_default_source(
                 if error.kind() == std::io::ErrorKind::NotFound {
                     module_not_found(fs, specifier.as_str(), Some(specifier), referrer)
                 } else {
-                    ModuleError::generic(format!("{}: {error}", fs.js_path(path)))
+                    JsError::generic(format!("{}: {error}", fs.js_path(path)))
                 }
             })?;
             let cjs_fingerprint = fingerprint.filter(|fp| fp.len == bytes.len() as u64);
             let source = String::from_utf8(bytes).map_err(|_| {
-                ModuleError::generic(format!("{}: module is not valid UTF-8", fs.js_path(path)))
+                JsError::generic(format!("{}: module is not valid UTF-8", fs.js_path(path)))
             })?;
             Ok(LoadedSource {
                 format: format_name(format),
@@ -934,7 +929,7 @@ fn read_default_source(
                 cjs_fingerprint,
             })
         }
-        scheme => Err(ModuleError::generic(format!(
+        scheme => Err(JsError::generic(format!(
             "{specifier}: unsupported module scheme `{scheme}`"
         ))),
     }

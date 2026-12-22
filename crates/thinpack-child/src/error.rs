@@ -1,7 +1,7 @@
 use std::fmt;
 
 use thinpack_core::uv::io_error_to_uv;
-use thinpack_ops::{IntoOpError, JsErrorBox, OpError};
+use thinpack_ops::{IntoOpError, JsError, JsErrorBox};
 
 /// A failed operation on a child process, in the shape both JavaScript surfaces need.
 ///
@@ -70,7 +70,7 @@ impl From<ChildError> for JsErrorBox {
 }
 
 impl IntoOpError for ChildError {
-    fn into_op_error(self) -> OpError {
+    fn into_op_error(self) -> JsError {
         JsErrorBox::from(self).into_op_error()
     }
 }

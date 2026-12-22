@@ -1,184 +1,20 @@
-use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
-use std::fmt;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::OpValue::{Array, ArrayBuffer, BigInt, Bool, Bytes, Null, Number, Object, Text, Void};
 use crate::{
-    CoreError, DispatchError, EngineBackend, EngineError, ExceptionInfo, Extension, InstalledOp,
-    LoopExit, ModuleError, ModuleId, ModuleLoader, ModuleSource, ModuleStatus, OpDecl, OpError,
-    OpFuture, OpId, OpMode, OpOutcome, OpState, OpValue, PromiseId, ResolvedModule, ResourceId,
-    ResourceTable, RuntimeCore, Turn,
+    CoreError, DispatchError, Extension, ExtensionFileSource, JsError, LoopExit, ModuleHost,
+    ModuleId, ModuleLoader, ModuleSource, ModuleStatus, OpDecl, OpFuture, OpId, OpMode, OpOutcome,
+    OpState, OpValue, PromiseId, ResolvedModule, ResourceId, ResourceTable, RuntimeCore, Turn,
 };
 
-type MockCore = RuntimeCore<MockBackend>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MockError(&'static str, Option<Box<ExceptionInfo>>);
-
-impl fmt::Display for MockError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.1 {
-            Some(exception) => write!(f, "{exception}"),
-            None => f.write_str(self.0),
-        }
-    }
+fn test_core() -> RuntimeCore {
+    RuntimeCore::new().expect("runtime")
 }
 
-impl std::error::Error for MockError {}
-
-impl EngineError for MockError {
-    fn exception(&self) -> Option<&ExceptionInfo> {
-        self.1.as_deref()
-    }
-}
-
-#[derive(Debug, Clone)]
-struct MockTimer(&'static str, Instant, bool, usize);
-
-#[derive(Debug, Clone)]
-struct MockImmediate(&'static str, bool, usize);
-
-#[derive(Debug, Default)]
-struct MockRuntime {
-    evaluated: Vec<String>,
-    eval_result: Option<OpValue>,
-    eval_error: Option<MockError>,
-    resolutions: Vec<(PromiseId, OpValue)>,
-    rejections: Vec<(PromiseId, OpError)>,
-    queued_jobs: usize,
-    job_drains: Vec<usize>,
-    installed: Vec<InstalledOp>,
-    callback_dispatch: VecDeque<(String, Vec<OpValue>)>,
-    callback_outcomes: Vec<Result<OpOutcome, DispatchError>>,
-    resolutions_seen_after_callback: Vec<usize>,
-    unhandled_rejections: Vec<ExceptionInfo>,
-    module_registrations: Vec<(String, String)>,
-    module_evaluations: Vec<String>,
-    module_statuses: HashMap<String, ModuleStatus>,
-    module_loader_installed: bool,
-    module_error: Option<MockError>,
-    install_failure: Option<(usize, MockError)>,
-    timers: Vec<MockTimer>,
-    immediates: VecDeque<MockImmediate>,
-    callback_events: Vec<&'static str>,
-}
-
-impl MockRuntime {
-    fn dispatch_callback(&mut self) {
-        let Some((name, args)) = self.callback_dispatch.pop_front() else {
-            return;
-        };
-        let op = self
-            .installed
-            .iter()
-            .find(|op| op.name() == name)
-            .expect("op must be installed");
-        self.callback_outcomes.push(op.invoke(args));
-        self.resolutions_seen_after_callback
-            .push(self.resolutions.len());
-    }
-}
-
-struct MockBackend;
-
-fn injected_error(slot: &mut Option<MockError>) -> Result<(), MockError> {
-    slot.take().map_or(Ok(()), Err)
-}
-
-fn is_backend_error(error: &CoreError<MockError>, expected: &str) -> bool {
-    match error {
-        CoreError::Backend(MockError(message, None)) => *message == expected,
-        _ => false,
-    }
-}
-
-// Keep the repetitive mock backend plumbing compact; method bodies remain readable.
-#[rustfmt::skip]
-impl EngineBackend for MockBackend {
-    type Runtime = MockRuntime;
-    type Error = MockError;
-    fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error> { Ok(MockRuntime::default()) }
-    fn install_ops(&mut self, runtime: &mut Self::Runtime, bindings: &[InstalledOp]) -> Result<(), Self::Error> {
-        if let Some((index, _)) = &runtime.install_failure && *index < bindings.len() {
-            let (_, error) = runtime.install_failure.take().expect("failure configured");
-            return Err(error);
-        }
-        runtime.installed.extend_from_slice(bindings);
-        Ok(())
-    }
-    fn eval_script(&mut self, runtime: &mut Self::Runtime, source: &str) -> Result<OpValue, Self::Error> {
-        runtime.evaluated.push(source.to_owned());
-        runtime.dispatch_callback();
-        injected_error(&mut runtime.eval_error)?;
-        Ok(runtime.eval_result.clone().unwrap_or(Void))
-    }
-    fn register_module(&mut self, runtime: &mut Self::Runtime, specifier: &str, source: &str) -> Result<(), Self::Error> {
-        injected_error(&mut runtime.module_error)?;
-        runtime.module_registrations.push((specifier.to_owned(), source.to_owned()));
-        runtime.module_statuses.insert(specifier.to_owned(), ModuleStatus::Pending);
-        Ok(())
-    }
-    fn evaluate_module(&mut self, runtime: &mut Self::Runtime, specifier: &str) -> Result<(), Self::Error> {
-        injected_error(&mut runtime.module_error)?;
-        runtime.module_evaluations.push(specifier.to_owned());
-        runtime.module_statuses.insert(specifier.to_owned(), ModuleStatus::Evaluated);
-        Ok(())
-    }
-    fn module_status(&mut self, runtime: &mut Self::Runtime, specifier: &str) -> Result<ModuleStatus, Self::Error> {
-        injected_error(&mut runtime.module_error)?;
-        Ok(runtime.module_statuses.get(specifier).cloned().unwrap_or(ModuleStatus::Pending))
-    }
-    fn set_module_loader(&mut self, runtime: &mut Self::Runtime, _loader: Rc<dyn crate::ModuleLoader>) -> Result<(), Self::Error> {
-        runtime.module_loader_installed = true;
-        Ok(())
-    }
-    fn resolve_promise(&mut self, runtime: &mut Self::Runtime, promise: PromiseId, value: OpValue) -> Result<(), Self::Error> {
-        runtime.resolutions.push((promise, value));
-        Ok(())
-    }
-    fn reject_promise(&mut self, runtime: &mut Self::Runtime, promise: PromiseId, error: OpError) -> Result<(), Self::Error> {
-        runtime.rejections.push((promise, error));
-        Ok(())
-    }
-    fn drain_jobs(&mut self, runtime: &mut Self::Runtime) -> Result<usize, Self::Error> {
-        let drained = std::mem::take(&mut runtime.queued_jobs);
-        runtime.job_drains.push(drained);
-        if drained > 0 { runtime.dispatch_callback(); }
-        Ok(drained)
-    }
-    fn next_timer_deadline(&mut self, runtime: &mut Self::Runtime) -> Result<Option<Instant>, Self::Error> {
-        Ok(runtime.timers.iter().map(|timer| timer.1).min())
-    }
-    fn has_refed_timers_or_immediates(&mut self, runtime: &mut Self::Runtime) -> Result<bool, Self::Error> {
-        Ok(runtime.timers.iter().any(|timer| timer.2) || runtime.immediates.iter().any(|i| i.1))
-    }
-    fn run_due_timer(&mut self, runtime: &mut Self::Runtime, now: Instant) -> Result<bool, Self::Error> {
-        let due = runtime.timers.iter().enumerate().filter(|(_, timer)| timer.1 <= now);
-        let due = due.min_by_key(|(index, timer)| (timer.1, *index)).map(|(index, _)| index);
-        let Some(index) = due else { return Ok(false); };
-        let MockTimer(label, _, _, jobs) = runtime.timers.remove(index);
-        runtime.callback_events.push(label);
-        runtime.queued_jobs += jobs;
-        Ok(true)
-    }
-    fn run_immediate(&mut self, runtime: &mut Self::Runtime) -> Result<bool, Self::Error> {
-        let Some(MockImmediate(label, _, jobs)) = runtime.immediates.pop_front() else { return Ok(false); };
-        runtime.callback_events.push(label);
-        runtime.queued_jobs += jobs;
-        Ok(true)
-    }
-    fn unhandled_rejections(&mut self, runtime: &mut Self::Runtime) -> Result<Vec<ExceptionInfo>, Self::Error> {
-        Ok(runtime.unhandled_rejections.clone())
-    }
-}
-
-fn test_core() -> MockCore {
-    RuntimeCore::new(MockBackend).expect("mock runtime")
-}
-
-fn op_id(core: &MockCore, name: &str) -> OpId {
+fn op_id(core: &RuntimeCore, name: &str) -> OpId {
     core.op_id(name).expect("op is registered")
 }
 
@@ -189,42 +25,43 @@ fn promise(outcome: &OpOutcome) -> PromiseId {
     *id
 }
 
-fn invoke_promise(core: &mut MockCore, name: &str, args: Vec<OpValue>) -> PromiseId {
+fn invoke_promise(core: &mut RuntimeCore, name: &str, args: Vec<OpValue>) -> PromiseId {
     promise(&core.invoke(op_id(core, name), args).expect("invoke"))
 }
 
-fn abort_error() -> OpError {
-    OpError::named("AbortError", "The operation was aborted")
+fn eval_text(core: &mut RuntimeCore, source: &str) -> String {
+    match core.evaluate(source).expect("eval") {
+        Text(text) => text,
+        other => panic!("expected text, got {other:?}"),
+    }
 }
 
-async fn idle(core: &mut MockCore) -> LoopExit {
+fn abort_error() -> JsError {
+    JsError::new("AbortError", "The operation was aborted")
+}
+
+async fn idle(core: &mut RuntimeCore) -> LoopExit {
     idle_within(core, Duration::from_secs(1)).await
 }
 
-async fn idle_within(core: &mut MockCore, limit: Duration) -> LoopExit {
+async fn idle_within(core: &mut RuntimeCore, limit: Duration) -> LoopExit {
     tokio::time::timeout(limit, core.run_until_idle())
         .await
         .expect("loop timed out")
         .expect("loop failed")
 }
 
-fn dispatch(core: &mut MockCore, name: &str, args: Vec<OpValue>) {
-    core.runtime_mut()
-        .callback_dispatch
-        .push_back((name.to_owned(), args));
-}
-
 fn sync_add(args: &[OpValue]) -> OpValue {
     match args {
         [Number(a), Number(b)] => Number(a + b),
-        _ => OpValue::error(OpError::new("add expects two numbers")),
+        _ => OpValue::error(JsError::generic("add expects two numbers")),
     }
 }
 
 fn echo_one(args: &[OpValue]) -> OpValue {
     match args {
         [value] => value.clone(),
-        _ => OpValue::error(OpError::named("TypeError", "expected one value")),
+        _ => OpValue::error(JsError::type_error("expected one value")),
     }
 }
 
@@ -242,7 +79,7 @@ fn ready_value(_args: Vec<OpValue>) -> OpFuture {
 fn failing_op(_args: Vec<OpValue>) -> OpFuture {
     Box::pin(async {
         tokio::task::yield_now().await;
-        OpValue::error(OpError::named("TypeError", "boom"))
+        OpValue::error(JsError::type_error("boom"))
     })
 }
 
@@ -291,19 +128,19 @@ fn registers_ops_atomically_and_rolls_back_backend_failures() {
         .op(OpDecl::async_op("delayed_add", delayed_add))
         .op(OpDecl::lazy_async("lazy_ready", ready_value));
     core.register_extension(ext).expect("register");
-    let modes = [
+    for (name, mode) in [
         ("add", OpMode::Sync),
         ("delayed_add", OpMode::Async),
         ("lazy_ready", OpMode::Lazy),
-    ];
-    for (name, mode) in modes {
+    ] {
         assert_eq!(core.op_decl(op_id(&core, name)).expect("d").mode(), mode);
     }
     assert!(core.op_decl(OpId(99)).is_none());
     let duplicate = Extension::new("dup").op(OpDecl::sync("add", sync_add));
     let error = core.register_extension(duplicate).unwrap_err();
     assert!(matches!(error, CoreError::DuplicateOp("add")));
-    core.runtime_mut().install_failure = Some((1, MockError("install failed", None)));
+
+    core.set_fail_install_after(1);
     let failing = || {
         Extension::new("fail")
             .op(OpDecl::sync("a", sync_add))
@@ -312,17 +149,30 @@ fn registers_ops_atomically_and_rolls_back_backend_failures() {
     };
     let error = core.register_extension(failing()).unwrap_err();
     assert_eq!(error.exception(), None);
-    assert!(is_backend_error(&error, "install failed"));
+    assert!(matches!(
+        error,
+        CoreError::Backend(crate::RQuickJsError::InstallFailure(1))
+    ));
     for name in ["a", "b", "c"] {
         assert!(core.op_id(name).is_none());
     }
-    assert_eq!(core.runtime().installed.len(), 3);
+    assert_eq!(
+        eval_text(
+            &mut core,
+            "[typeof __thinpack.ops.a, typeof __thinpack.ops.b, typeof __thinpack.ops.c].join('|')",
+        ),
+        "undefined|undefined|undefined"
+    );
     let unknown = core.invoke(OpId(3), vec![]);
     assert!(matches!(unknown, Err(CoreError::UnknownOp(OpId(3)))));
+
     core.register_extension(failing()).expect("retry");
     let ids = ["a", "b", "c"].map(|name| op_id(&core, name));
     assert_eq!(ids, [OpId(3), OpId(4), OpId(5)]);
-    assert_eq!(core.runtime().installed.len(), 6);
+    assert_eq!(
+        core.evaluate("__thinpack.ops.a(1, 2)").expect("a"),
+        Number(3.0)
+    );
 }
 
 #[test]
@@ -330,21 +180,21 @@ fn registers_extension_state_and_startup_scripts() {
     let mut core = test_core();
     let extension = Extension::new("startup")
         .op(OpDecl::sync("add", sync_add))
-        .js_file(crate::ExtensionFileSource::new(
+        .js_file(ExtensionFileSource::new(
             "first.js",
             "globalThis.first = 1;",
         ))
-        .js_file(crate::ExtensionFileSource::new_computed(
+        .js_file(ExtensionFileSource::new_computed(
             "second.js",
-            std::sync::Arc::from("globalThis.second = 2;"),
+            Arc::from("globalThis.second = 2;"),
         ))
         .init_state(|state| {
             state.put(7_u32);
         });
     core.register_extension(extension).expect("register");
     assert_eq!(
-        core.runtime().evaluated,
-        ["globalThis.first = 1;", "globalThis.second = 2;"]
+        eval_text(&mut core, "[globalThis.first, globalThis.second].join(',')"),
+        "1,2"
     );
     assert_eq!(*core.op_state().borrow::<u32>(), 7);
     assert_eq!(core.op_id("add"), Some(OpId(0)));
@@ -355,7 +205,7 @@ fn rejects_undecodable_extension_sources_before_side_effects() {
     let mut core = test_core();
     let extension = Extension::new("broken")
         .op(OpDecl::sync("broken", sync_add))
-        .js_file(crate::ExtensionFileSource::new_compressed(
+        .js_file(ExtensionFileSource::new_compressed(
             "broken.js",
             &[0, 1, 2, 3],
         ));
@@ -364,30 +214,37 @@ fn rejects_undecodable_extension_sources_before_side_effects() {
         Err(CoreError::Source(_))
     ));
     assert_eq!(core.op_id("broken"), None);
-    assert_eq!(core.runtime().evaluated.len(), 0);
-    assert_eq!(core.runtime().installed.len(), 0);
+    assert_eq!(
+        eval_text(&mut core, "typeof __thinpack.ops.broken"),
+        "undefined"
+    );
 }
 
 #[test]
 fn evaluates_scripts_exceptions_and_unhandled_rejections() {
     let mut core = test_core();
-    core.runtime_mut().eval_result = Some(Text("ok".into()));
-    assert_eq!(core.evaluate("1+1").expect("eval"), Text("ok".into()));
-    let ex = ExceptionInfo::new("RangeError", "out of range", Some("at demo:1:1".into()));
-    core.runtime_mut().eval_error = Some(MockError(
-        "structured backend error",
-        Some(Box::new(ex.clone())),
-    ));
-    let error = core.evaluate("throw").unwrap_err();
-    assert_eq!(error.exception(), Some(&ex));
-    let rendered = format!("engine backend error: {ex}");
-    assert_eq!(error.to_string(), rendered);
-    core.runtime_mut().eval_error = Some(MockError("plain", None));
-    let error = core.evaluate("throw 1").unwrap_err();
-    assert!(is_backend_error(&error, "plain"));
-    core.runtime_mut().unhandled_rejections = vec![ex.clone()];
-    assert_eq!(core.unhandled_rejections().expect("snap"), [ex]);
-    assert_eq!(core.runtime().evaluated.len(), 3);
+    assert_eq!(core.evaluate("1+1").expect("eval"), Number(2.0));
+    let error = core
+        .evaluate("throw new RangeError('out of range')")
+        .unwrap_err();
+    let ex = error.exception().expect("structured exception").clone();
+    assert_eq!(ex.name, "RangeError");
+    assert_eq!(ex.message, "out of range");
+    assert!(ex.stack.is_some());
+    assert_eq!(error.to_string(), format!("engine backend error: {ex}"));
+
+    let plain = core.evaluate("throw 'plain'").unwrap_err();
+    let plain_ex = plain.exception().expect("plain throw");
+    assert_eq!(plain_ex.name, "Error");
+    assert_eq!(plain_ex.message, "plain");
+    assert_eq!(plain_ex.stack, None);
+
+    core.evaluate("Promise.reject(new RangeError('unhandled boom')); 0")
+        .expect("reject");
+    let rejections = core.unhandled_rejections().expect("snap");
+    assert_eq!(rejections.len(), 1);
+    assert_eq!(rejections[0].name, "RangeError");
+    assert_eq!(rejections[0].message, "unhandled boom");
 }
 
 #[tokio::test]
@@ -409,21 +266,19 @@ async fn dispatches_sync_async_lazy_and_tracks_host_results() {
     let lazy = invoke_promise(&mut core, "lazy", vec![]);
     let ready = invoke_promise(&mut core, "ready", vec![]);
     let text = Text("ready".into());
-    assert_eq!(core.runtime().resolutions, [(ready, text.clone())]);
     assert_eq!(core.take_promise_result(ready), Some(Ok(text.clone())));
     assert_eq!(core.take_promise_result(ready), None);
+    assert_eq!(core.take_promise_result(lazy), None);
     let delayed = invoke_promise(&mut core, "delayed", vec![Number(4.0), Number(6.0)]);
-    let resolutions = &core.runtime().resolutions;
-    assert!(!resolutions.iter().any(|(id, _)| *id == lazy));
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
-    assert!(core.runtime().resolutions.contains(&(lazy, text)));
+    assert_eq!(core.take_promise_result(lazy), Some(Ok(text)));
     assert_eq!(core.take_promise_result(delayed), Some(Ok(Number(10.0))));
     let fail = invoke_promise(&mut core, "fail", vec![]);
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
-    let boom = OpError::named("TypeError", "boom");
-    let result = core.take_promise_result(fail);
-    assert_eq!(result, Some(Err(boom.clone())));
-    assert_eq!(core.runtime().rejections, [(fail, boom)]);
+    assert_eq!(
+        core.take_promise_result(fail),
+        Some(Err(JsError::type_error("boom")))
+    );
 }
 
 #[tokio::test]
@@ -435,31 +290,23 @@ async fn flushes_dispatched_settlements_only_after_backend_calls() {
             .op(OpDecl::sync("add", sync_add)),
     )
     .expect("register");
-    {
-        let ops = &core.runtime().installed;
-        let (first, second) = (&ops[0], &ops[1]);
-        assert_eq!((first.id(), first.mode()), (OpId(0), OpMode::Async));
-        assert_eq!((second.id(), second.mode()), (OpId(1), OpMode::Sync));
-        let error = first.dispatcher().invoke(OpId(99), vec![]).unwrap_err();
-        assert_eq!(error, DispatchError::UnknownOp(OpId(99)));
-        assert_eq!(error.to_string(), "op 99 is not registered");
-    }
-    dispatch(&mut core, "ready", vec![]);
-    core.runtime_mut().eval_result = Some(Number(42.0));
-    assert_eq!(core.evaluate("ready()").expect("eval"), Number(42.0));
-    let ready_text = Text("ready".into());
-    {
-        let runtime = core.runtime();
-        assert_eq!(runtime.resolutions_seen_after_callback, [0]);
-        assert_eq!(runtime.resolutions, [(PromiseId(0), ready_text)]);
-    }
-    assert_eq!(core.take_promise_result(PromiseId(0)), None);
-    dispatch(&mut core, "ready", vec![]);
-    core.runtime_mut().queued_jobs = 1;
+    let dispatcher = core.dispatcher();
+    let error = dispatcher.invoke(OpId(99), vec![]).unwrap_err();
+    assert_eq!(error, DispatchError::UnknownOp(OpId(99)));
+    assert_eq!(error.to_string(), "op 99 is not registered");
+
+    core.evaluate(
+        r#"
+        globalThis.readySeen = "pending";
+        __thinpack.ops.ready().then((v) => { globalThis.readySeen = v; });
+        0
+        "#,
+    )
+    .expect("start ready");
+    assert_eq!(eval_text(&mut core, "globalThis.readySeen"), "pending");
     assert_eq!(core.turn().await.expect("turn"), Turn::Work);
-    let runtime = core.runtime();
-    assert_eq!(runtime.resolutions_seen_after_callback, [0, 1]);
-    assert_eq!(runtime.resolutions.len(), 2);
+    assert_eq!(eval_text(&mut core, "globalThis.readySeen"), "ready");
+    assert_eq!(core.take_promise_result(PromiseId(0)), None);
 }
 
 #[tokio::test]
@@ -471,28 +318,31 @@ async fn dispatcher_ref_unref_and_cancellation_lifecycle() {
             .op(OpDecl::async_op_with_state("never", state_take)),
     )
     .expect("register");
-    let dispatcher = core.runtime().installed[0].dispatcher().clone();
+    let dispatcher = core.dispatcher();
     let delayed = invoke_promise(&mut core, "delayed", vec![]);
     assert!(dispatcher.unref_promise(delayed));
-    let exit = idle_within(&mut core, Duration::from_millis(50)).await;
-    assert_eq!(exit, LoopExit::Idle);
+    assert_eq!(
+        idle_within(&mut core, Duration::from_millis(50)).await,
+        LoopExit::Idle
+    );
     assert!(dispatcher.ref_promise(delayed));
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
-    let done = Text("done".into());
-    assert_eq!(core.take_promise_result(delayed), Some(Ok(done)));
+    assert_eq!(
+        core.take_promise_result(delayed),
+        Some(Ok(Text("done".into())))
+    );
 
     let flag = Rc::new(Cell::new(false));
-    let resource = TrackedResource(1, Rc::clone(&flag));
-    let id = core.op_state_mut().insert_resource(resource);
+    let id = core
+        .op_state_mut()
+        .insert_resource(TrackedResource(1, Rc::clone(&flag)));
     core.op_state_mut().put(id);
     let canceled = invoke_promise(&mut core, "never", vec![]);
     assert!(!flag.get());
     assert!(dispatcher.cancel_promise(canceled));
     assert!(flag.get());
-    assert_eq!(core.runtime().rejections, Vec::new());
     core.evaluate("0").expect("flush");
     assert_eq!(core.take_promise_result(canceled), Some(Err(abort_error())));
-    assert_eq!(core.runtime().rejections, [(canceled, abort_error())]);
 }
 
 #[tokio::test]
@@ -507,21 +357,34 @@ async fn cancels_promises_preserves_siblings_and_keeps_js_results_private() {
     let canceled = invoke_promise(&mut core, "never", vec![]);
     let sibling = invoke_promise(&mut core, "delayed", vec![]);
     core.cancel_promise(canceled).expect("cancel");
-    let abort = abort_error();
-    assert_eq!(core.take_promise_result(canceled), Some(Err(abort.clone())));
-    assert_eq!(core.runtime().rejections, [(canceled, abort.clone())]);
+    assert_eq!(core.take_promise_result(canceled), Some(Err(abort_error())));
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
-    let done = Text("done".into());
-    assert_eq!(core.take_promise_result(sibling), Some(Ok(done)));
-    dispatch(&mut core, "never", vec![]);
-    core.evaluate("never()").expect("eval");
-    let outcomes = core.runtime().callback_outcomes.clone();
-    let js = promise(&outcomes[0].clone().expect("outcome"));
+    assert_eq!(
+        core.take_promise_result(sibling),
+        Some(Ok(Text("done".into())))
+    );
+
+    core.evaluate(
+        r#"
+        globalThis.jsCancelOutcome = "pending";
+        __thinpack.ops.never().then(
+          () => { globalThis.jsCancelOutcome = "resolved"; },
+          (error) => { globalThis.jsCancelOutcome = `${error.name}:${error.message}`; }
+        );
+        0
+        "#,
+    )
+    .expect("eval");
+    let [js] = core.pending_promise_ids()[..] else {
+        panic!("expected one pending JS promise");
+    };
     core.cancel_promise(js).expect("cancel js");
-    let expected = [(canceled, abort.clone()), (js, abort)];
-    assert_eq!(core.runtime().rejections, expected);
     assert_eq!(core.take_promise_result(js), None);
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.jsCancelOutcome"),
+        "AbortError:The operation was aborted"
+    );
 }
 
 #[tokio::test]
@@ -530,70 +393,91 @@ async fn exit_request_terminates_loop_ahead_of_work() {
     core.register_extension(Extension::new("slow").op(OpDecl::async_op("never", never_value)))
         .expect("register");
     let _ = invoke_promise(&mut core, "never", vec![]);
-    let now = Instant::now();
-    core.runtime_mut().timers.push(MockTimer("t", now, true, 0));
-    core.runtime_mut()
-        .immediates
-        .push_back(MockImmediate("i", true, 0));
-    core.runtime_mut().queued_jobs = 1;
+    core.evaluate(
+        r"
+        globalThis.ran = [];
+        setTimeout(() => ran.push('t'), 0);
+        setImmediate(() => ran.push('i'));
+        Promise.resolve().then(() => ran.push('j'));
+        0
+        ",
+    )
+    .expect("schedule");
     core.request_exit(9);
     let exit = idle_within(&mut core, Duration::from_millis(100)).await;
     assert_eq!(exit, LoopExit::Exit(9));
-    let runtime = core.runtime();
-    assert_eq!(runtime.resolutions, Vec::new());
-    assert_eq!(runtime.callback_events, Vec::<&str>::new());
-    assert_eq!(runtime.job_drains, Vec::new());
+    assert_eq!(eval_text(&mut core, "globalThis.ran.join(',')"), "");
 }
 
 #[tokio::test]
 async fn drains_jobs_and_runs_timers_before_immediates() {
     let mut core = test_core();
-    let now = Instant::now();
-    let runtime = core.runtime_mut();
-    runtime.timers.push(MockTimer("t1", now, true, 1));
-    runtime.timers.push(MockTimer("t2", now, true, 2));
-    runtime.immediates.push_back(MockImmediate("i1", true, 0));
+    core.evaluate(
+        r"
+        globalThis.events = [];
+        setTimeout(() => {
+          events.push('t1');
+          Promise.resolve().then(() => events.push('t1-job'));
+        }, 1);
+        setTimeout(() => {
+          events.push('t2');
+          Promise.resolve().then(() => events.push('t2-job1'));
+          Promise.resolve().then(() => events.push('t2-job2'));
+        }, 1);
+        setImmediate(() => events.push('i1'));
+        0
+        ",
+    )
+    .expect("schedule");
+    tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(core.turn().await.expect("t1"), Turn::Work);
-    assert_eq!(core.runtime().callback_events, ["t1"]);
-    assert_eq!(core.runtime().job_drains, [0, 1]);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.events.join(',')"),
+        "t1,t1-job"
+    );
     assert_eq!(core.turn().await.expect("t2"), Turn::Work);
-    assert_eq!(core.runtime().callback_events, ["t1", "t2"]);
-    assert_eq!(core.runtime().job_drains, [0, 1, 0, 2]);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.events.join(',')"),
+        "t1,t1-job,t2,t2-job1,t2-job2"
+    );
     assert_eq!(core.turn().await.expect("i1"), Turn::Work);
-    assert_eq!(core.runtime().callback_events, ["t1", "t2", "i1"]);
-    assert_eq!(core.runtime().job_drains, [0, 1, 0, 2, 0, 0]);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.events.join(',')"),
+        "t1,t1-job,t2,t2-job1,t2-job2,i1"
+    );
     assert_eq!(core.turn().await.expect("idle"), Turn::Idle);
-    assert_eq!(core.runtime().job_drains, [0, 1, 0, 2, 0, 0, 0]);
 }
 
 #[tokio::test]
 async fn waits_for_deadline_and_unrefed_handles_do_not_hold_loop_open() {
     let mut core = test_core();
-    let later = Instant::now() + Duration::from_millis(30);
-    core.runtime_mut()
-        .timers
-        .push(MockTimer("later", later, true, 0));
+    core.evaluate(
+        "globalThis.later = false; setTimeout(() => { globalThis.later = true; }, 40); 0",
+    )
+    .expect("schedule");
     let timed = tokio::time::timeout(Duration::from_millis(5), core.turn()).await;
     assert!(timed.is_err());
-    assert_eq!(core.runtime().job_drains, [0]);
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
-    assert_eq!(core.runtime().callback_events, ["later"]);
+    assert_eq!(core.evaluate("globalThis.later").expect("flag"), Bool(true));
 
     let mut core = test_core();
-    let now = Instant::now();
-    core.runtime_mut()
-        .timers
-        .push(MockTimer("t", now, false, 1));
-    core.runtime_mut()
-        .immediates
-        .push_back(MockImmediate("i", false, 0));
+    core.evaluate(
+        r"
+        globalThis.events = [];
+        globalThis.t = setTimeout(() => events.push('t'), 1).unref();
+        globalThis.i = setImmediate(() => events.push('i')).unref();
+        0
+        ",
+    )
+    .expect("schedule unrefed");
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
-    assert_eq!(core.runtime().callback_events, Vec::<&str>::new());
-    core.runtime_mut().timers[0].2 = true;
+    assert_eq!(eval_text(&mut core, "globalThis.events.join(',')"), "");
+    core.evaluate("globalThis.t.ref(); globalThis.i.ref(); 0")
+        .expect("ref");
+    tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(core.turn().await.expect("timer"), Turn::Work);
-    core.runtime_mut().immediates[0].1 = true;
     assert_eq!(core.turn().await.expect("immediate"), Turn::Work);
-    assert_eq!(core.runtime().callback_events, ["t", "i"]);
+    assert_eq!(eval_text(&mut core, "globalThis.events.join(',')"), "t,i");
 }
 
 #[tokio::test]
@@ -602,84 +486,100 @@ async fn unrefed_due_timer_runs_while_promise_waits_and_settles_race() {
     core.register_extension(Extension::new("ops").op(OpDecl::async_op("delayed", delayed_value)))
         .expect("register");
     let promise = invoke_promise(&mut core, "delayed", vec![]);
-    let now = Instant::now();
-    core.runtime_mut()
-        .timers
-        .push(MockTimer("due", now, false, 0));
-    let later = now + Duration::from_millis(5);
-    core.runtime_mut()
-        .timers
-        .push(MockTimer("later", later, false, 0));
+    core.evaluate(
+        r"
+        globalThis.events = [];
+        setTimeout(() => events.push('due'), 1).unref();
+        setTimeout(() => events.push('later'), 10).unref();
+        0
+        ",
+    )
+    .expect("schedule");
+    tokio::time::sleep(Duration::from_millis(5)).await;
     assert_eq!(core.turn().await.expect("due"), Turn::Work);
-    assert_eq!(core.runtime().callback_events, ["due"]);
+    assert_eq!(eval_text(&mut core, "globalThis.events.join(',')"), "due");
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
-    assert_eq!(core.runtime().callback_events, ["due", "later"]);
-    let done = Text("done".into());
-    assert_eq!(core.take_promise_result(promise), Some(Ok(done)));
+    assert_eq!(
+        eval_text(&mut core, "globalThis.events.join(',')"),
+        "due,later"
+    );
+    assert_eq!(
+        core.take_promise_result(promise),
+        Some(Ok(Text("done".into())))
+    );
 
     let mut core = test_core();
     core.register_extension(Extension::new("ops").op(OpDecl::async_op("add", delayed_add)))
         .expect("register");
     let promise = invoke_promise(&mut core, "add", vec![Number(2.0), Number(3.0)]);
-    let later = Instant::now() + Duration::from_millis(15);
-    core.runtime_mut()
-        .timers
-        .push(MockTimer("later", later, true, 0));
+    core.evaluate("globalThis.events = []; setTimeout(() => events.push('later'), 40); 0")
+        .expect("schedule");
     assert_eq!(core.turn().await.expect("settle"), Turn::Work);
     assert_eq!(core.take_promise_result(promise), Some(Ok(Number(5.0))));
-    assert_eq!(core.runtime().callback_events, Vec::<&str>::new());
+    assert_eq!(eval_text(&mut core, "globalThis.events.join(',')"), "");
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
-    assert_eq!(core.runtime().callback_events, ["later"]);
+    assert_eq!(eval_text(&mut core, "globalThis.events.join(',')"), "later");
 }
 
-struct MockModuleLoader;
+struct TestModuleLoader {
+    loads: Rc<RefCell<Vec<String>>>,
+}
 
-impl ModuleLoader for MockModuleLoader {
+impl ModuleLoader for TestModuleLoader {
     fn resolve(
         &self,
         specifier: &str,
         _referrer: &str,
-        _host: &dyn crate::ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, JsError> {
         Ok(ResolvedModule::new(specifier))
     }
 
-    fn load(
-        &self,
-        _specifier: &str,
-        _host: &dyn crate::ModuleHost,
-    ) -> Result<ModuleSource, ModuleError> {
-        Ok(ModuleSource::javascript(""))
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+        self.loads.borrow_mut().push(specifier.to_owned());
+        match specifier {
+            "host/main.js" => Ok(ModuleSource::javascript("export const ok = true;")),
+            "host/rejected.js" => Ok(ModuleSource::javascript("throw new Error('boom');")),
+            other => Err(JsError::generic(format!("missing `{other}`"))),
+        }
     }
 }
 
-#[test]
-fn host_module_evaluation_is_cached_and_conflicts_with_registration() {
+#[tokio::test]
+async fn host_module_evaluation_is_cached_and_conflicts_with_registration() {
+    let loads = Rc::new(RefCell::new(Vec::new()));
     let mut core = test_core();
-    core.set_module_loader(Rc::new(MockModuleLoader))
-        .expect("set loader");
-    assert!(core.runtime().module_loader_installed);
+    core.set_module_loader(Rc::new(TestModuleLoader {
+        loads: Rc::clone(&loads),
+    }))
+    .expect("set loader");
     let id = core
         .evaluate_host_module("host/main.js")
         .expect("host eval");
     assert_eq!(id, ModuleId(0));
-    assert_eq!(core.runtime().module_evaluations, ["host/main.js"]);
+    assert_eq!(loads.borrow().as_slice(), ["host/main.js"]);
     assert_eq!(
         core.evaluate_host_module("host/main.js")
             .expect("cached host id"),
         id
     );
-    assert_eq!(core.runtime().module_evaluations.len(), 1);
-    core.runtime_mut().module_statuses.insert(
-        "host/main.js".into(),
-        ModuleStatus::Rejected(ExceptionInfo::new("Error", "boom", None)),
-    );
+    assert_eq!(loads.borrow().len(), 1);
+
+    let rejected = core
+        .evaluate_host_module("host/rejected.js")
+        .expect("rejected host eval");
+    assert_eq!(idle(&mut core).await, LoopExit::Idle);
+    assert!(matches!(
+        core.module_status(rejected).expect("status"),
+        ModuleStatus::Rejected(error) if error.message == "boom"
+    ));
     assert_eq!(
-        core.evaluate_host_module("host/main.js")
+        core.evaluate_host_module("host/rejected.js")
             .expect("rejected host module stays cached"),
-        id
+        rejected
     );
-    assert_eq!(core.runtime().module_evaluations.len(), 1);
+    assert_eq!(loads.borrow().len(), 2);
+
     let conflict = core
         .register_module("host/main.js", "export default 1;")
         .unwrap_err();
@@ -692,37 +592,43 @@ fn host_module_evaluation_is_cached_and_conflicts_with_registration() {
         unknown,
         CoreError::UnknownModuleSpecifier(specifier) if specifier == "host/other.js"
     ));
-
-    core.runtime_mut().module_error = Some(MockError("host eval failed", None));
-    let error = core.evaluate_host_module("host/fail.js").unwrap_err();
-    assert!(is_backend_error(&error, "host eval failed"));
     assert!(matches!(
-        core.module_status(ModuleId(1)),
-        Err(CoreError::UnknownModule(ModuleId(1)))
+        core.module_status(ModuleId(99)),
+        Err(CoreError::UnknownModule(ModuleId(99)))
     ));
 
-    let registered = core.register_module("app/main.js", "v1").expect("register");
+    let registered = core
+        .register_module("app/main.js", "globalThis.appMain = true;")
+        .expect("register");
     assert_eq!(
         core.evaluate_host_module("app/main.js")
             .expect("registered path"),
         registered
     );
+    assert_eq!(idle(&mut core).await, LoopExit::Idle);
     assert_eq!(
-        core.runtime().module_evaluations,
-        ["host/main.js", "app/main.js"]
+        core.evaluate("globalThis.appMain").expect("ran"),
+        Bool(true)
     );
+    assert_eq!(loads.borrow().len(), 2);
 }
 
-#[test]
-fn module_registry_idempotence_once_evaluation_and_backend_errors() {
+#[tokio::test]
+async fn module_registry_idempotence_once_evaluation_and_backend_errors() {
     let mut core = test_core();
-    let main = core.register_module("app/main.js", "v1").expect("register");
+    let source = "globalThis.evalCount = (globalThis.evalCount || 0) + 1;";
+    let main = core
+        .register_module("app/main.js", source)
+        .expect("register");
     assert_eq!(main, ModuleId(0));
-    let status = core.module_status(main).expect("status");
-    assert_eq!(status, ModuleStatus::Pending);
-    let again = core.register_module("app/main.js", "v1").expect("same");
-    assert_eq!(again, main);
-    assert_eq!(core.runtime().module_registrations.len(), 1);
+    assert_eq!(
+        core.module_status(main).expect("status"),
+        ModuleStatus::Pending
+    );
+    assert_eq!(
+        core.register_module("app/main.js", source).expect("same"),
+        main
+    );
     let error = core.register_module("app/main.js", "v2").unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -730,20 +636,28 @@ fn module_registry_idempotence_once_evaluation_and_backend_errors() {
     );
     assert_eq!(core.evaluate_module("app/main.js").expect("eval"), main);
     assert_eq!(core.evaluate_module("app/main.js").expect("cached"), main);
-    assert_eq!(core.runtime().module_evaluations, ["app/main.js"]);
-    core.runtime_mut().module_error = Some(MockError("register failed", None));
-    let error = core.register_module("app/fail.js", "fail").unwrap_err();
-    assert!(is_backend_error(&error, "register failed"));
-    assert_eq!(core.runtime().module_registrations.len(), 1);
-    let id = core.register_module("app/fail.js", "fail").expect("retry");
-    assert_eq!(id, ModuleId(1));
-    core.runtime_mut().module_error = Some(MockError("eval failed", None));
-    let error = core.evaluate_module("app/fail.js").unwrap_err();
-    assert!(is_backend_error(&error, "eval failed"));
-    let status = core.module_status(id).expect("pending");
-    assert_eq!(status, ModuleStatus::Pending);
-    assert_eq!(core.evaluate_module("app/fail.js").expect("retry eval"), id);
-    assert_eq!(core.runtime().module_evaluations.len(), 2);
+    assert_eq!(idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        core.module_status(main).expect("done"),
+        ModuleStatus::Evaluated
+    );
+    assert_eq!(
+        core.evaluate("globalThis.evalCount").expect("count"),
+        Number(1.0)
+    );
+
+    let broken = core
+        .register_module("app/broken.js", "export const = ;")
+        .expect("register broken");
+    assert_eq!(
+        core.evaluate_module("app/broken.js").expect("eval broken"),
+        broken
+    );
+    assert_eq!(idle(&mut core).await, LoopExit::Idle);
+    assert!(matches!(
+        core.module_status(broken).expect("broken status"),
+        ModuleStatus::Rejected(error) if error.name == "SyntaxError"
+    ));
 }
 
 #[test]
@@ -794,32 +708,44 @@ async fn state_aware_ops_move_and_drop_resources() {
     .expect("register");
     let tracked_flag = Rc::new(Cell::new(false));
     let lazy_flag = Rc::new(Cell::new(false));
-    let resource = TrackedResource(42, Rc::clone(&tracked_flag));
-    let tracked = core.op_state_mut().insert_resource(resource);
+    let tracked = core
+        .op_state_mut()
+        .insert_resource(TrackedResource(42, Rc::clone(&tracked_flag)));
     core.op_state_mut().put(tracked);
     let tracked_promise = invoke_promise(&mut core, "take", vec![]);
     assert!(!core.op_state().contains_resource(tracked));
     assert!(!tracked_flag.get());
-    let resource = TrackedResource(7, Rc::clone(&lazy_flag));
-    let lazy = core.op_state_mut().insert_resource(resource);
+    let lazy = core
+        .op_state_mut()
+        .insert_resource(TrackedResource(7, Rc::clone(&lazy_flag)));
     core.op_state_mut().put(lazy);
     let lazy_promise = invoke_promise(&mut core, "take_lazy", vec![]);
     assert!(!core.op_state().contains_resource(lazy));
     assert!(!lazy_flag.get());
-    assert_eq!(core.runtime().resolutions, Vec::new());
     assert_eq!(idle(&mut core).await, LoopExit::Idle);
     assert!(tracked_flag.get() && lazy_flag.get());
-    let tracked_value = core.take_promise_result(tracked_promise);
-    let lazy_value = core.take_promise_result(lazy_promise);
-    assert_eq!(tracked_value, Some(Ok(Number(42.0))));
-    assert_eq!(lazy_value, Some(Ok(Number(7.0))));
+    assert_eq!(
+        core.take_promise_result(tracked_promise),
+        Some(Ok(Number(42.0)))
+    );
+    assert_eq!(
+        core.take_promise_result(lazy_promise),
+        Some(Ok(Number(7.0)))
+    );
     assert!(core.op_state().resource_table().is_empty());
 }
 
 #[test]
 fn carries_value_and_error_variants() {
     assert_ne!(Null, Void);
-    assert_eq!(OpError::new("boom").to_string(), "Error: boom");
+    assert_eq!(JsError::generic("boom").to_string(), "Error: boom");
+    assert_eq!(
+        JsError::new("Error", "boom")
+            .with_code("ERR_BOOM")
+            .with_stack("at demo.js:1:1")
+            .to_string(),
+        "Error [ERR_BOOM]: boom\nat demo.js:1:1"
+    );
     let mut core = test_core();
     core.register_extension(Extension::new("values").op(OpDecl::sync("echo", echo_one)))
         .expect("register");
@@ -846,34 +772,30 @@ fn carries_value_and_error_variants() {
         let result = core.invoke(echo, vec![value.clone()]).expect("echo");
         assert_eq!(result, OpOutcome::Value(value));
     }
-    let error = OpValue::error(OpError::named("TypeError", "expected one value"));
+    let error = OpValue::error(JsError::type_error("expected one value"));
     let result = core.invoke(echo, vec![]).expect("error");
     assert_eq!(result, OpOutcome::Value(error));
     assert!(std::mem::size_of::<OpValue>() <= 32);
 }
 
 #[test]
-fn module_error_properties_convert_to_exception_info() {
-    use crate::ExceptionInfo;
-    let error = crate::ModuleError::new("RangeError", "module boom")
+fn js_error_properties_keep_code_synced() {
+    let error = JsError::range_error("module boom")
         .with_code("ERR_MODULE_BOOM")
         .with_stack("at module.js:1:1")
         .with_property("url", "file:///module.js");
-    let info = ExceptionInfo::from(error.clone());
-    assert_eq!(info.name, "RangeError");
-    assert_eq!(info.message, "module boom");
-    assert_eq!(info.code.as_deref(), Some("ERR_MODULE_BOOM"));
-    assert_eq!(info.stack.as_deref(), Some("at module.js:1:1"));
-    assert_eq!(info.property("code"), Some("ERR_MODULE_BOOM"));
-    assert_eq!(info.property("url"), Some("file:///module.js"));
+    assert_eq!(error.name, "RangeError");
+    assert_eq!(error.message, "module boom");
+    assert_eq!(error.code.as_deref(), Some("ERR_MODULE_BOOM"));
+    assert_eq!(error.stack.as_deref(), Some("at module.js:1:1"));
     assert_eq!(error.property("code"), Some("ERR_MODULE_BOOM"));
     assert_eq!(error.property("url"), Some("file:///module.js"));
     assert_eq!(
-        info.properties.iter().filter(|(k, _)| k == "code").count(),
+        error.properties.iter().filter(|(k, _)| k == "code").count(),
         1
     );
 
-    let overwritten = crate::ModuleError::new("Error", "msg")
+    let overwritten = JsError::generic("msg")
         .with_code("FIRST")
         .with_property("code", "SECOND")
         .with_code("THIRD");
@@ -887,13 +809,6 @@ fn module_error_properties_convert_to_exception_info() {
             .count(),
         1
     );
-    let info = ExceptionInfo::from(overwritten);
-    assert_eq!(info.code.as_deref(), Some("THIRD"));
-    assert_eq!(info.property("code"), Some("THIRD"));
-    assert_eq!(
-        info.properties.iter().filter(|(k, _)| k == "code").count(),
-        1
-    );
 }
 
 #[test]
@@ -905,18 +820,21 @@ fn dispatcher_invoke_sync_dispatches_borrowed_slices_and_rejects_async() {
             .op(OpDecl::async_op("ready", ready_value)),
     )
     .expect("register");
-    let ops = core.runtime().installed.clone();
-    let (add, ready) = (&ops[0], &ops[1]);
+    let dispatcher = core.dispatcher();
+    let add = op_id(&core, "add");
+    let ready = op_id(&core, "ready");
     assert_eq!(
-        add.invoke_sync(&[Number(3.0), Number(4.0)]).expect("sync"),
+        dispatcher
+            .invoke_sync(add, &[Number(3.0), Number(4.0)])
+            .expect("sync"),
         Number(7.0)
     );
     assert_eq!(
-        ready.invoke_sync(&[]).unwrap_err(),
-        DispatchError::NotSync(ready.id())
+        dispatcher.invoke_sync(ready, &[]).unwrap_err(),
+        DispatchError::NotSync(ready)
     );
     assert_eq!(
-        add.dispatcher().invoke_sync(OpId(99), &[]).unwrap_err(),
+        dispatcher.invoke_sync(OpId(99), &[]).unwrap_err(),
         DispatchError::UnknownOp(OpId(99))
     );
 }

@@ -1,6 +1,5 @@
-use thinpack_engine::{EngineBackend, Extension, OpDecl, OpError, OpOutcome, OpValue};
-
-use crate::support::{CaseResult, Engine, echo_value, ensure_eq, sync_fail};
+use super::super::support::{CaseResult, Engine, echo_value, ensure_eq, sync_fail};
+use crate::{Extension, JsError, OpDecl, OpOutcome, OpValue};
 
 fn normalize(value: &OpValue) -> OpValue {
     match value {
@@ -17,11 +16,7 @@ fn normalize(value: &OpValue) -> OpValue {
     }
 }
 
-fn eval_structured<B: EngineBackend>(
-    engine: &mut Engine<B>,
-    source: &str,
-    expected: &OpValue,
-) -> CaseResult {
+fn eval_structured(engine: &mut Engine, source: &str, expected: &OpValue) -> CaseResult {
     let actual = engine.eval(source)?;
     ensure_eq!(
         normalize(&actual),
@@ -31,7 +26,7 @@ fn eval_structured<B: EngineBackend>(
     Ok(())
 }
 
-fn structured_value_round_trips<B: EngineBackend>(engine: &mut Engine<B>) -> CaseResult {
+fn structured_value_round_trips(engine: &mut Engine) -> CaseResult {
     let values = [
         OpValue::Array(vec![
             OpValue::Number(1.0),
@@ -95,10 +90,8 @@ fn structured_value_round_trips<B: EngineBackend>(engine: &mut Engine<B>) -> Cas
     )
 }
 
-pub(crate) async fn value_round_trips_and_error_mapping<B: EngineBackend>(
-    backend: B,
-) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn value_round_trips_and_error_mapping() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.install(
         Extension::new("values")
             .op(OpDecl::sync("echo", echo_value))
@@ -167,7 +160,7 @@ pub(crate) async fn value_round_trips_and_error_mapping<B: EngineBackend>(
     let failure = engine.invoke("fail_sync", Vec::new())?;
     ensure_eq!(
         failure,
-        OpOutcome::Value(OpValue::error(OpError::named("TypeError", "bad sync"))),
+        OpOutcome::Value(OpValue::error(JsError::type_error("bad sync"))),
         "host op error"
     );
     structured_value_round_trips(&mut engine)?;

@@ -1,10 +1,10 @@
-//! Native `rquickjs` backend for the engine-agnostic `thinpack-engine` core seam.
+//! Native `rquickjs` engine backing [`crate::RuntimeCore`].
 //!
-//! The crate implements [`EngineBackend`] over a single `rquickjs` runtime/context:
+//! The module runs [`RQuickJsRuntime`] over a single `rquickjs` runtime/context:
 //! atomic hidden `__thinpack.ops` installation, promise stubs keyed by core-allocated
 //! [`PromiseId`]s with hidden cancel/ref/unref lifecycle helpers, job draining,
 //! structured exception reporting, and the shared JavaScript-visible composition contract
-//! (no public `Deno` global). It runs the `thinpack-engine-contract` suite in its tests.
+//! (no public `Deno` global). Its tests run the embedded conformance suite in `contract`.
 //!
 //! Value mapping at the op and script boundary:
 //!
@@ -30,11 +30,11 @@
 //!   views throw `TypeError`; length changes during the handler throw an `Error` before
 //!   any out-of-bounds write.
 //! - Script, op and job exceptions surface as [`RQuickJsError::JsException`] carrying
-//!   [`ExceptionInfo`] (name, message, stack, and structured own properties captured via
+//!   [`JsError`] (name, message, stack, and structured own properties captured via
 //!   `Symbol.for("errorAdditionalPropertyKeys")` plus a fallback `code` property);
 //!   later-handled promise rejections are removed from
-//!   [`EngineBackend::unhandled_rejections`] snapshots.
-//! - Errors built from [`OpError`] assign additional string properties as own properties
+//!   [`crate::RuntimeCore::unhandled_rejections`] snapshots.
+//! - Errors built from [`JsError`] assign additional string properties as own properties
 //!   on the JS error (preserving custom `stack` values) and record their keys under
 //!   `Symbol.for("errorAdditionalPropertyKeys")` for both synchronous throws and promise
 //!   rejections.
@@ -46,19 +46,19 @@
 //! - Registered modules live in an in-memory source map shared with `rquickjs`'s resolver
 //!   and loader; relative/absolute/bare specifier normalization rejects escapes above the
 //!   root. Static and dynamic imports evaluate each module once; status updates to
-//!   `Evaluated`/`Rejected(ExceptionInfo)` from observed evaluation promises.
-//! - Host module loading: [`EngineBackend::set_module_loader`] installs a synchronous
-//!   [`thinpack_engine::ModuleLoader`] consulted only for specifiers absent from the
+//!   `Evaluated`/`Rejected(JsError)` from observed evaluation promises.
+//! - Host module loading: [`crate::RuntimeCore::set_module_loader`] installs a synchronous
+//!   [`crate::ModuleLoader`] consulted only for specifiers absent from the
 //!   registered source store (registered sources always win). Resolution normalizes
 //!   registered specifiers first, then calls the loader with raw `(specifier, referrer)`
 //!   and stores an optional `ResolvedModule::source` once for the following load; loading
 //!   calls `loader.load` only when no source was registered or preloaded. The loader can
 //!   call same-realm JavaScript helpers synchronously through
-//!   [`thinpack_engine::ModuleHost::call_global`]; re-entrant resolution or loading from
-//!   inside that call fails cleanly with a `ModuleError` instead of panicking. Loader
+//!   [`crate::ModuleHost::call_global`]; re-entrant resolution or loading from
+//!   inside that call fails cleanly with a `JsError` instead of panicking. Loader
 //!   failures become thrown JS exceptions preserving name, message, `code`, `stack` and
 //!   additional string properties (such as `url`), and evaluation status becomes
-//!   `Rejected(ExceptionInfo)` with those details.
+//!   `Rejected(JsError)` with those details.
 //! - Formats: `ModuleFormat::JavaScript` declares ECMAScript modules directly;
 //!   `ModuleFormat::Json` wraps the document as
 //!   `export default JSON.parse("<escaped source>")`, so invalid JSON surfaces as a
@@ -129,7 +129,7 @@
 //!   `memoryUsage` reports `QuickJS` heap totals, used bytes and binary object bytes.
 //! - `setUnhandledPromiseRejectionHandler`/`setHandledPromiseRejectionHandler` are invoked
 //!   from the host rejection tracker; returning `true` from the unhandled handler marks the
-//!   rejection handled and removes it from [`EngineBackend::unhandled_rejections`].
+//!   rejection handled and removes it from [`crate::RuntimeCore::unhandled_rejections`].
 //!   `setReportExceptionCallback` receives callback exceptions from timers, immediates and
 //!   `queueMicrotask` (when unset, those exceptions propagate to the host as before).
 //!   `reportUnhandledException` throws its argument into the engine exception path.
@@ -189,7 +189,10 @@
 //!   as handling the rejection, while exceptions raised by handlers are consumed so the
 //!   runtime remains usable.
 
-#![deny(missing_docs)]
+#![allow(
+    missing_docs,
+    reason = "internal rquickjs module; public exports are documented at the crate root"
+)]
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -201,11 +204,17 @@ use std::time::Instant;
 
 use rquickjs::{Ctx, Function, Object, Persistent, Runtime, Value, qjs};
 use rustc_hash::{FxHashMap, FxHashSet};
-use thinpack_engine::{
-    EngineBackend, ExceptionInfo, ExtensionFileSource, HostCallbacks, InstalledOp, ModuleLoader,
-    ModuleStatus, OpDispatcher, OpError, OpValue, PromiseId,
-};
 
+use crate::dispatch::{InstalledOp, OpDispatcher};
+use crate::error::JsError;
+use crate::host::HostCallbacks;
+use crate::loader::ModuleLoader;
+use crate::module::ModuleStatus;
+use crate::source::ExtensionFileSource;
+use crate::value::{OpValue, PromiseId};
+
+#[cfg(test)]
+mod contract;
 mod convert;
 mod core;
 mod error;
@@ -220,8 +229,8 @@ mod tests;
 mod timers;
 mod wasm;
 
-pub use crate::core::set_bytecode_cache_dir;
-pub use crate::error::RQuickJsError;
+pub use self::core::set_bytecode_cache_dir;
+pub use self::error::RQuickJsError;
 
 /// Registers embedded WAMR shared-library bytes for `WebAssembly`.
 pub fn install_wasm_library(bytes: Vec<u8>) {
@@ -233,24 +242,24 @@ pub fn install_wasm_library_path(path: std::path::PathBuf) {
     thinpack_wasm::install_library_path(path);
 }
 
-use crate::convert::{engine_helpers, js_value_to_op_value, map_conversion_error};
-use crate::error::{
+use self::convert::{engine_helpers, js_value_to_op_value, map_conversion_error};
+use self::error::{
     PendingRejections, RejectionState, exception_details, flush_pending_rejections,
     flush_pending_rejections_when_idle, map_engine_error, promise_key,
 };
-use crate::modules::{
+use self::modules::{
     ModuleStore, RegisteredModules, evaluate_module_in_ctx, install_module_hooks,
     precompile_module_in_ctx,
 };
-use crate::ops::{
+use self::ops::{
     commit_op_functions, install_promise_bridge, prepare_op_functions, reject_promise_in_ctx,
     resolve_promise_in_ctx,
 };
-use crate::timers::{TimerStore, fire_timer, install_timer_bridge};
+use self::timers::{TimerStore, fire_timer, install_timer_bridge};
 
 const BOOTSTRAP: ExtensionFileSource = ExtensionFileSource::new_compressed(
     "thinpack:engine/bootstrap",
-    thinpack_js::js_script!("bootstrap.js"),
+    thinpack_js::js_script!("rquickjs/bootstrap.js"),
 );
 
 fn bootstrap_source() -> &'static str {
@@ -408,8 +417,8 @@ fn notify_handled_rejection<'js>(
     }
 }
 
-/// Engine state owned by [`thinpack_engine::RuntimeCore`].
-pub struct RQuickJsRuntime {
+/// Engine state owned by [`crate::RuntimeCore`].
+pub(crate) struct RQuickJsRuntime {
     pub(crate) runtime: Runtime,
     pub(crate) context: rquickjs::Context,
     pub(crate) unhandled_rejections: Rc<RefCell<RejectionState>>,
@@ -427,6 +436,8 @@ pub struct RQuickJsRuntime {
     wasm: Rc<RefCell<wasm::WasmState>>,
     napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
+    #[cfg(test)]
+    fail_install_after: Cell<Option<usize>>,
 }
 
 impl Drop for RQuickJsRuntime {
@@ -458,26 +469,8 @@ impl fmt::Debug for RQuickJsRuntime {
     }
 }
 
-/// Native `rquickjs` implementation of [`EngineBackend`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RQuickJsBackend {
-    #[cfg(test)]
-    fail_install_after: Option<usize>,
-}
-
-impl RQuickJsBackend {
-    /// Creates a new native `rquickjs` backend.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl EngineBackend for RQuickJsBackend {
-    type Runtime = RQuickJsRuntime;
-    type Error = RQuickJsError;
-
-    fn create_runtime(&mut self) -> Result<Self::Runtime, Self::Error> {
+impl RQuickJsRuntime {
+    pub(crate) fn new() -> Result<Self, RQuickJsError> {
         let runtime = Runtime::new().map_err(RQuickJsError::Engine)?;
         let unhandled_rejections = Rc::new(RefCell::new(RejectionState::default()));
         let pending_rejections = Rc::new(RefCell::new(PendingRejections::default()));
@@ -551,7 +544,7 @@ impl EngineBackend for RQuickJsBackend {
             install().map_err(|error| map_engine_error(&ctx, error))
         })?;
         *bridge.borrow_mut() = loaded_bridge;
-        Ok(RQuickJsRuntime {
+        Ok(Self {
             runtime,
             context,
             unhandled_rejections,
@@ -567,188 +560,137 @@ impl EngineBackend for RQuickJsBackend {
             napi: napi_state,
             bridge,
             _dynamic_import_state: dynamic_import_state,
+            #[cfg(test)]
+            fail_install_after: Cell::new(None),
         })
     }
 
-    fn host(&self, runtime: &Self::Runtime) -> Option<Rc<dyn HostCallbacks>> {
-        let host: Rc<host::RQuickJsHost> = Rc::clone(&runtime.host);
-        let host: Rc<dyn HostCallbacks> = host;
-        Some(host)
+    #[cfg(test)]
+    pub(crate) fn set_fail_install_after(&self, index: usize) {
+        self.fail_install_after.set(Some(index));
     }
 
-    fn install_ops(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        bindings: &[InstalledOp],
-    ) -> Result<(), Self::Error> {
-        runtime.context.with(|ctx| {
-            let prepared = prepare_op_functions(&ctx, bindings, &runtime.bridge)
+    pub(crate) fn host(&self) -> Rc<dyn HostCallbacks> {
+        let host: Rc<host::RQuickJsHost> = Rc::clone(&self.host);
+        host
+    }
+
+    pub(crate) fn install_ops(&self, bindings: &[InstalledOp]) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
+            let prepared = prepare_op_functions(&ctx, bindings, &self.bridge)
                 .map_err(|error| map_engine_error(&ctx, error))?;
             #[cfg(test)]
-            if let Some(index) = self.fail_install_after
+            if let Some(index) = self.fail_install_after.get()
                 && index < prepared.len()
             {
-                self.fail_install_after = None;
+                self.fail_install_after.set(None);
                 return Err(RQuickJsError::InstallFailure(index));
             }
             commit_op_functions(&ctx, prepared).map_err(|error| map_engine_error(&ctx, error))
         })?;
         if let Some(binding) = bindings.first() {
-            *runtime.dispatcher.borrow_mut() = Some(binding.dispatcher().clone());
+            *self.dispatcher.borrow_mut() = Some(binding.dispatcher().clone());
         }
         Ok(())
     }
 
-    fn eval_script(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        source: &str,
-    ) -> Result<OpValue, Self::Error> {
-        let value = runtime.context.with(|ctx| {
+    pub(crate) fn eval_script(&self, source: &str) -> Result<OpValue, RQuickJsError> {
+        let value = self.context.with(|ctx| {
             let value = ctx
                 .eval::<Value<'_>, _>(source)
                 .map_err(|error| map_engine_error(&ctx, error))?;
             js_value_to_op_value(value).map_err(|error| map_conversion_error(&ctx, error))
         })?;
-        flush_pending_rejections_when_idle(runtime)?;
+        flush_pending_rejections_when_idle(self)?;
         Ok(value)
     }
 
-    fn execute_script(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        source: &str,
-    ) -> Result<(), Self::Error> {
-        runtime.context.with(|ctx| {
-            ctx.eval::<Value<'_>, _>(source)
-                .map(|_| ())
-                .map_err(|error| map_engine_error(&ctx, error))
-        })?;
-        flush_pending_rejections_when_idle(runtime)
-    }
-
-    fn eval_script_named(
-        &mut self,
-        runtime: &mut Self::Runtime,
+    pub(crate) fn eval_script_named(
+        &self,
         name: &str,
         source: &str,
-    ) -> Result<OpValue, Self::Error> {
-        let value = runtime.context.with(|ctx| {
+    ) -> Result<OpValue, RQuickJsError> {
+        let value = self.context.with(|ctx| {
             let value = eval_script_with_name(&ctx, name, source)
                 .map_err(|error| map_engine_error(&ctx, error))?;
             js_value_to_op_value(value).map_err(|error| map_conversion_error(&ctx, error))
         })?;
-        flush_pending_rejections_when_idle(runtime)?;
+        flush_pending_rejections_when_idle(self)?;
         Ok(value)
     }
 
-    fn execute_script_named(
-        &mut self,
-        runtime: &mut Self::Runtime,
+    pub(crate) fn execute_script_named(
+        &self,
         name: &str,
         source: &str,
-    ) -> Result<(), Self::Error> {
-        runtime.context.with(|ctx| {
+    ) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
             eval_script_with_name(&ctx, name, source)
                 .map(|_| ())
                 .map_err(|error| map_engine_error(&ctx, error))
         })?;
-        flush_pending_rejections_when_idle(runtime)
+        flush_pending_rejections_when_idle(self)
     }
 
-    fn precompile_module(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        specifier: &str,
-    ) -> Result<(), Self::Error> {
-        let registered = runtime.registered.clone();
-        runtime
-            .context
+    pub(crate) fn precompile_module(&self, specifier: &str) -> Result<(), RQuickJsError> {
+        let registered = self.registered.clone();
+        self.context
             .with(|ctx| precompile_module_in_ctx(&ctx, &registered, specifier))
     }
 
-    fn register_module(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        specifier: &str,
-        source: &str,
-    ) -> Result<(), Self::Error> {
-        runtime
-            .registered
+    pub(crate) fn register_module(&self, specifier: &str, source: &str) {
+        self.registered
             .modules
             .borrow_mut()
             .register_source(specifier, source);
-        Ok(())
     }
 
-    fn evaluate_module(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        specifier: &str,
-    ) -> Result<(), Self::Error> {
-        let registered = runtime.registered.clone();
-        runtime
-            .context
+    pub(crate) fn evaluate_module(&self, specifier: &str) -> Result<(), RQuickJsError> {
+        let registered = self.registered.clone();
+        self.context
             .with(|ctx| evaluate_module_in_ctx(&ctx, &registered, specifier))
     }
 
-    fn module_status(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        specifier: &str,
-    ) -> Result<ModuleStatus, Self::Error> {
-        Ok(runtime.registered.modules.borrow().status(specifier))
+    pub(crate) fn module_status(&self, specifier: &str) -> ModuleStatus {
+        self.registered.modules.borrow().status(specifier)
     }
 
-    fn set_module_loader(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        loader: Rc<dyn ModuleLoader>,
-    ) -> Result<(), Self::Error> {
-        *runtime.registered.loader.borrow_mut() = Some(loader);
-        Ok(())
+    pub(crate) fn set_module_loader(&self, loader: Rc<dyn ModuleLoader>) {
+        *self.registered.loader.borrow_mut() = Some(loader);
     }
 
-    fn set_main_module(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        specifier: &str,
-    ) -> Result<(), Self::Error> {
-        runtime
-            .registered
+    pub(crate) fn set_main_module(&self, specifier: &str) {
+        self.registered
             .modules
             .borrow_mut()
             .set_main_module(specifier);
-        Ok(())
     }
 
-    fn resolve_promise(
-        &mut self,
-        runtime: &mut Self::Runtime,
+    pub(crate) fn resolve_promise(
+        &self,
         promise: PromiseId,
         value: OpValue,
-    ) -> Result<(), Self::Error> {
-        runtime.context.with(|ctx| {
-            resolve_promise_in_ctx(&ctx, &runtime.bridge, promise, value)
+    ) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
+            resolve_promise_in_ctx(&ctx, &self.bridge, promise, value)
                 .map_err(|error| map_engine_error(&ctx, error))
         })
     }
 
-    fn reject_promise(
-        &mut self,
-        runtime: &mut Self::Runtime,
+    pub(crate) fn reject_promise(
+        &self,
         promise: PromiseId,
-        error: OpError,
-    ) -> Result<(), Self::Error> {
-        runtime.context.with(|ctx| {
-            reject_promise_in_ctx(&ctx, &runtime.bridge, promise, &error)
+        error: &JsError,
+    ) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
+            reject_promise_in_ctx(&ctx, &self.bridge, promise, error)
                 .map_err(|error| map_engine_error(&ctx, error))
         })
     }
 
-    fn drain_jobs(&mut self, runtime: &mut Self::Runtime) -> Result<usize, Self::Error> {
-        let had_jobs = runtime.runtime.is_job_pending();
-        runtime.context.with(|ctx| match ctx.drain_jobs() {
+    pub(crate) fn drain_jobs(&self) -> Result<usize, RQuickJsError> {
+        let had_jobs = self.runtime.is_job_pending();
+        self.context.with(|ctx| match ctx.drain_jobs() {
             Ok(()) => Ok(usize::from(had_jobs)),
             Err(job_error) => {
                 let value = job_error
@@ -757,47 +699,34 @@ impl EngineBackend for RQuickJsBackend {
                 Err(RQuickJsError::JsException(exception_details(&value)))
             }
         })?;
-        flush_pending_rejections(runtime)?;
+        flush_pending_rejections(self)?;
         Ok(usize::from(had_jobs))
     }
 
-    fn next_timer_deadline(
-        &mut self,
-        runtime: &mut Self::Runtime,
-    ) -> Result<Option<Instant>, Self::Error> {
-        Ok(runtime.timers.borrow().next_deadline())
+    pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
+        self.timers.borrow().next_deadline()
     }
 
-    fn has_refed_timers_or_immediates(
-        &mut self,
-        runtime: &mut Self::Runtime,
-    ) -> Result<bool, Self::Error> {
-        Ok(runtime.timers.borrow().has_refed())
+    pub(crate) fn has_refed_timers_or_immediates(&self) -> bool {
+        self.timers.borrow().has_refed()
     }
 
-    fn run_due_timer(
-        &mut self,
-        runtime: &mut Self::Runtime,
-        now: Instant,
-    ) -> Result<bool, Self::Error> {
-        let Some((id, repeating)) = runtime.timers.borrow_mut().take_due_timer(now) else {
+    pub(crate) fn run_due_timer(&self, now: Instant) -> Result<bool, RQuickJsError> {
+        let Some((id, repeating)) = self.timers.borrow_mut().take_due_timer(now) else {
             return Ok(false);
         };
-        fire_timer(runtime, id, repeating)
+        fire_timer(self, id, repeating)
     }
 
-    fn run_immediate(&mut self, runtime: &mut Self::Runtime) -> Result<bool, Self::Error> {
-        let Some(id) = runtime.timers.borrow_mut().take_immediate() else {
+    pub(crate) fn run_immediate(&self) -> Result<bool, RQuickJsError> {
+        let Some(id) = self.timers.borrow_mut().take_immediate() else {
             return Ok(false);
         };
-        fire_timer(runtime, id, false)
+        fire_timer(self, id, false)
     }
 
-    fn unhandled_rejections(
-        &mut self,
-        runtime: &mut Self::Runtime,
-    ) -> Result<Vec<ExceptionInfo>, Self::Error> {
-        Ok(runtime.unhandled_rejections.borrow().snapshot())
+    pub(crate) fn unhandled_rejections(&self) -> Vec<JsError> {
+        self.unhandled_rejections.borrow().snapshot()
     }
 }
 

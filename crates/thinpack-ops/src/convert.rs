@@ -1,6 +1,6 @@
 //! Conversions between [`OpValue`] and the Rust types accepted by `#[op2]`.
 use std::fmt;
-use thinpack_engine::{OpError, OpValue};
+use thinpack_engine::{JsError, OpValue};
 const MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
 const MIN_SAFE_INTEGER: i128 = -MAX_SAFE_INTEGER;
 pub(crate) const MAX_SAFE_F64: f64 = 9_007_199_254_740_991.0;
@@ -38,47 +38,47 @@ pub(crate) fn safe_u128_to_f64(value: u128) -> Option<f64> {
     safe_i128_to_f64(i128::try_from(value).ok()?)
 }
 
-/// Converts an op error into an [`OpError`] for a fallible `Result` return.
+/// Converts an op error into an [`JsError`] for a fallible `Result` return.
 ///
-/// Implemented for [`OpError`], [`std::io::Error`] (generic `Error`), and
+/// Implemented for [`JsError`], [`std::io::Error`] (generic `Error`), and
 /// [`crate::JsErrorBox`] (which carries class, message, and additional properties).
 pub trait IntoOpError {
     /// Converts this error into the engine-neutral exception shape.
-    fn into_op_error(self) -> OpError;
+    fn into_op_error(self) -> JsError;
 }
 impl IntoOpValue for OpValue {
-    fn into_op_value(self) -> Result<OpValue, OpError> {
+    fn into_op_value(self) -> Result<OpValue, JsError> {
         Ok(self)
     }
 }
 
 impl<'a> FromOpValue<'a> for OpValue {
-    fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
+    fn from_op_value(value: &'a OpValue) -> Result<Self, JsError> {
         Ok(value.clone())
     }
 }
 
 impl FromOwnedOpValue for OpValue {
-    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+    fn from_owned_op_value(value: OpValue) -> Result<Self, JsError> {
         Ok(value)
     }
 }
 
-impl IntoOpError for OpError {
-    fn into_op_error(self) -> OpError {
+impl IntoOpError for JsError {
+    fn into_op_error(self) -> JsError {
         self
     }
 }
 impl IntoOpError for std::io::Error {
-    fn into_op_error(self) -> OpError {
-        OpError::new(self.to_string())
+    fn into_op_error(self) -> JsError {
+        JsError::generic(self.to_string())
     }
 }
-fn type_error(expected: &str) -> OpError {
-    OpError::named("TypeError", format!("expected {expected}"))
+fn type_error(expected: &str) -> JsError {
+    JsError::type_error(format!("expected {expected}"))
 }
-fn range_error(message: impl Into<String>) -> OpError {
-    OpError::named("RangeError", message)
+fn range_error(message: impl Into<String>) -> JsError {
+    JsError::range_error(message)
 }
 
 /// Returns the argument at `index`; missing arguments read as `undefined`.
@@ -97,7 +97,7 @@ pub trait FromOpValue<'a>: Sized {
     ///
     /// # Errors
     /// Returns a `TypeError` or `RangeError`.
-    fn from_op_value(value: &'a OpValue) -> Result<Self, OpError>;
+    fn from_op_value(value: &'a OpValue) -> Result<Self, JsError>;
 }
 
 /// Converts an owned [`OpValue`] into a Rust argument type, moving owned strings and
@@ -107,7 +107,7 @@ pub trait FromOwnedOpValue: Sized {
     ///
     /// # Errors
     /// Returns a `TypeError` or `RangeError`.
-    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError>;
+    fn from_owned_op_value(value: OpValue) -> Result<Self, JsError>;
 }
 
 /// Converts a Rust op result into an [`OpValue`].
@@ -118,11 +118,11 @@ pub trait IntoOpValue {
     /// Converts this value into an [`OpValue`].
     ///
     /// # Errors
-    /// Returns an [`OpError`] when the value cannot be represented.
-    fn into_op_value(self) -> Result<OpValue, OpError>;
+    /// Returns an [`JsError`] when the value cannot be represented.
+    fn into_op_value(self) -> Result<OpValue, JsError>;
 }
 
-fn number_to_i64(value: &OpValue) -> Result<i64, OpError> {
+fn number_to_i64(value: &OpValue) -> Result<i64, JsError> {
     let OpValue::Number(number) = *value else {
         return Err(type_error("number"));
     };
@@ -142,14 +142,14 @@ fn number_to_i64(value: &OpValue) -> Result<i64, OpError> {
 macro_rules! impl_ints {
     ($($ty:ty => $name:literal),* $(,)?) => {$(
         impl<'a> FromOpValue<'a> for $ty {
-            fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
+            fn from_op_value(value: &'a OpValue) -> Result<Self, JsError> {
                 let integer = number_to_i64(value)?;
                 <$ty>::try_from(integer)
                     .map_err(|_| range_error(concat!("number out of range for ", $name)))
             }
         }
         impl FromOwnedOpValue for $ty {
-            fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+            fn from_owned_op_value(value: OpValue) -> Result<Self, JsError> {
                 Self::from_op_value(&value)
             }
         }
@@ -163,7 +163,7 @@ impl_ints! {
 macro_rules! impl_into_checked_ints {
     ($($ty:ty => $name:literal, |$value:ident| $wide:expr);* $(;)?) => {$(
         impl IntoOpValue for $ty {
-            fn into_op_value(self) -> Result<OpValue, OpError> {
+            fn into_op_value(self) -> Result<OpValue, JsError> {
                 let $value = self;
                 let wide: Option<i128> = $wide;
                 let number = wide.and_then(safe_i128_to_f64).ok_or_else(|| {
@@ -187,7 +187,7 @@ impl_into_checked_ints! {
 macro_rules! impl_from {
     ($ty:ty, $expected:literal, $variant:ident, |$value:ident| $convert:expr, |$owned:ident| $convert_owned:expr) => {
         impl<'a> FromOpValue<'a> for $ty {
-            fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
+            fn from_op_value(value: &'a OpValue) -> Result<Self, JsError> {
                 match value {
                     OpValue::$variant($value) => Ok($convert),
                     _ => Err(type_error($expected)),
@@ -195,7 +195,7 @@ macro_rules! impl_from {
             }
         }
         impl FromOwnedOpValue for $ty {
-            fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+            fn from_owned_op_value(value: OpValue) -> Result<Self, JsError> {
                 match value {
                     OpValue::$variant($owned) => Ok($convert_owned),
                     _ => Err(type_error($expected)),
@@ -223,7 +223,7 @@ impl_from!(
 );
 
 impl<'a> FromOpValue<'a> for f32 {
-    fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
+    fn from_op_value(value: &'a OpValue) -> Result<Self, JsError> {
         match value {
             OpValue::Number(number) =>
             {
@@ -236,7 +236,7 @@ impl<'a> FromOpValue<'a> for f32 {
 }
 
 impl FromOwnedOpValue for f32 {
-    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+    fn from_owned_op_value(value: OpValue) -> Result<Self, JsError> {
         Self::from_op_value(&value)
     }
 }
@@ -244,7 +244,7 @@ impl FromOwnedOpValue for f32 {
 macro_rules! impl_into {
     ($($ty:ty, |$value:ident| $out:expr);* $(;)?) => {$(
         impl IntoOpValue for $ty {
-            fn into_op_value(self) -> Result<OpValue, OpError> {
+            fn into_op_value(self) -> Result<OpValue, JsError> {
                 let $value = self;
                 Ok($out)
             }
@@ -269,7 +269,7 @@ impl_into! {
 }
 
 impl<'a> FromOpValue<'a> for &'a str {
-    fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
+    fn from_op_value(value: &'a OpValue) -> Result<Self, JsError> {
         match value {
             OpValue::Text(text) => Ok(text),
             _ => Err(type_error("string")),
@@ -277,7 +277,7 @@ impl<'a> FromOpValue<'a> for &'a str {
     }
 }
 impl<'a> FromOpValue<'a> for &'a [u8] {
-    fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
+    fn from_op_value(value: &'a OpValue) -> Result<Self, JsError> {
         match value {
             OpValue::Bytes(bytes) => Ok(bytes),
             _ => Err(type_error("Uint8Array")),
@@ -285,7 +285,7 @@ impl<'a> FromOpValue<'a> for &'a [u8] {
     }
 }
 impl<'a, T: FromOpValue<'a>> FromOpValue<'a> for Option<T> {
-    fn from_op_value(value: &'a OpValue) -> Result<Self, OpError> {
+    fn from_op_value(value: &'a OpValue) -> Result<Self, JsError> {
         match value {
             OpValue::Void | OpValue::Null => Ok(None),
             other => T::from_op_value(other).map(Some),
@@ -293,7 +293,7 @@ impl<'a, T: FromOpValue<'a>> FromOpValue<'a> for Option<T> {
     }
 }
 impl<T: FromOwnedOpValue> FromOwnedOpValue for Option<T> {
-    fn from_owned_op_value(value: OpValue) -> Result<Self, OpError> {
+    fn from_owned_op_value(value: OpValue) -> Result<Self, JsError> {
         match value {
             OpValue::Void | OpValue::Null => Ok(None),
             other => T::from_owned_op_value(other).map(Some),
@@ -301,7 +301,7 @@ impl<T: FromOwnedOpValue> FromOwnedOpValue for Option<T> {
     }
 }
 impl<T: IntoOpValue> IntoOpValue for Option<T> {
-    fn into_op_value(self) -> Result<OpValue, OpError> {
+    fn into_op_value(self) -> Result<OpValue, JsError> {
         self.map_or(Ok(OpValue::Null), IntoOpValue::into_op_value)
     }
 }
@@ -310,7 +310,7 @@ impl<T: IntoOpValue> IntoOpValue for Option<T> {
 ///
 /// # Errors
 /// Returns `TypeError` for non-bigint values and `RangeError` when out of range.
-pub fn from_op_bigint<T: std::str::FromStr>(value: &OpValue) -> Result<T, OpError> {
+pub fn from_op_bigint<T: std::str::FromStr>(value: &OpValue) -> Result<T, JsError> {
     match value {
         OpValue::BigInt(decimal) => decimal
             .parse()

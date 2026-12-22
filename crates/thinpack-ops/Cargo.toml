@@ -12,7 +12,6 @@ thinpack-engine.workspace = true
 thinpack-ops-macros.workspace = true
 
 [dev-dependencies]
-thinpack-engine-rquickjs.workspace = true
 tokio = { workspace = true, features = ["macros", "time"] }
 
 [lints]

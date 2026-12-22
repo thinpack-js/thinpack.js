@@ -13,13 +13,13 @@ use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
 use rquickjs::{Coerced, Ctx, Exception, Function, Module, Persistent, Promise, Value, qjs};
 use rustc_hash::{FxHashMap, FxHashSet};
-use thinpack_engine::{
-    ExceptionInfo, ModuleError, ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ModuleStatus,
-};
 use url::Url;
 
-use crate::convert::engine_helpers;
-use crate::error::{RQuickJsError, exception_details, map_engine_error, owns_string_property};
+use super::convert::{engine_helpers, error_property_arguments};
+use super::error::{RQuickJsError, exception_details, map_engine_error, owns_string_property};
+use crate::error::JsError;
+use crate::loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource};
+use crate::module::ModuleStatus;
 
 /// Static import edges recorded by the resolver for active-cycle detection and
 /// Node-style link diagnostics.
@@ -311,7 +311,7 @@ impl RegisteredModules {
         self.loader.borrow().clone()
     }
 
-    fn host_guard(&self) -> Result<HostCallGuard, ModuleError> {
+    fn host_guard(&self) -> Result<HostCallGuard, JsError> {
         HostCallGuard::enter(&self.in_host_call).ok_or_else(reentrant_module_error)
     }
 
@@ -350,8 +350,8 @@ impl Drop for HostCallGuard {
     }
 }
 
-fn reentrant_module_error() -> ModuleError {
-    ModuleError::generic("re-entrant module resolution or loading is not supported")
+fn reentrant_module_error() -> JsError {
+    JsError::generic("re-entrant module resolution or loading is not supported")
 }
 
 fn import_attribute_pairs(
@@ -382,7 +382,7 @@ impl Resolver for RegisteredModules {
     ) -> rquickjs::Result<String> {
         if name.contains('\0') {
             let line = self.modules.borrow().specifier_line(base, name);
-            let error = ModuleError::new(
+            let error = JsError::new(
                 "Error",
                 format!(
                     "Invalid ESM import specifier at {base}:{line}:1: specifier contains a null byte"
@@ -981,7 +981,7 @@ fn declare_module_ptr(
     registered: &RegisteredModules,
 ) -> rquickjs::Result<NonNull<qjs::JSModuleDef>> {
     if let Some(line) = invalid_import_specifier_line(source) {
-        let error = ModuleError::new(
+        let error = JsError::new(
             "SyntaxError",
             format!(
                 "Invalid ESM import specifier at {name}:{line}:1: specifier contains a null byte"
@@ -2307,21 +2307,20 @@ struct JsModuleHost<'a, 'js> {
 }
 
 impl ModuleHost for JsModuleHost<'_, '_> {
-    fn call_global(&self, name: &str, args: &[&str]) -> Result<String, ModuleError> {
+    fn call_global(&self, name: &str, args: &[&str]) -> Result<String, JsError> {
         let ctx = self.ctx;
         let value: Value<'_> = ctx
             .globals()
             .get(name)
             .map_err(|error| js_error_to_module_error(ctx, &error))?;
         if value.is_undefined() {
-            return Err(ModuleError::new(
+            return Err(JsError::new(
                 "TypeError",
                 format!("global `{name}` is not defined"),
             ));
         }
-        let function = Function::from_value(value).map_err(|_| {
-            ModuleError::new("TypeError", format!("global `{name}` is not a function"))
-        })?;
+        let function = Function::from_value(value)
+            .map_err(|_| JsError::new("TypeError", format!("global `{name}` is not a function")))?;
         let mut call_args = rquickjs::function::Args::new_unsized(ctx.clone());
         for argument in args {
             call_args
@@ -2332,56 +2331,25 @@ impl ModuleHost for JsModuleHost<'_, '_> {
             .call_arg(call_args)
             .map_err(|error| js_error_to_module_error(ctx, &error))?;
         let Some(text) = result.as_string() else {
-            return Err(ModuleError::new(
+            return Err(JsError::new(
                 "TypeError",
                 format!("global `{name}` must return a string"),
             ));
         };
         text.to_string().map_err(|error| {
-            ModuleError::generic(format!(
+            JsError::generic(format!(
                 "cannot decode string result from global `{name}`: {error}"
             ))
         })
     }
 }
 
-fn js_error_to_module_error(ctx: &Ctx<'_>, error: &rquickjs::Error) -> ModuleError {
+fn js_error_to_module_error(ctx: &Ctx<'_>, error: &rquickjs::Error) -> JsError {
     if matches!(error, rquickjs::Error::Exception) {
-        module_error_from_exception(exception_details(&ctx.catch()))
+        exception_details(&ctx.catch())
     } else {
-        ModuleError::generic(format!("JavaScript call failed: {error}"))
+        JsError::generic(format!("JavaScript call failed: {error}"))
     }
-}
-
-fn module_error_from_exception(info: ExceptionInfo) -> ModuleError {
-    let ExceptionInfo {
-        name,
-        message,
-        code,
-        stack,
-        properties,
-    } = info;
-    let code = code.or_else(|| {
-        properties
-            .iter()
-            .rev()
-            .find(|(key, _)| key == "code")
-            .map(|(_, value)| value.clone())
-    });
-    let mut error = ModuleError::new(name, message);
-    if let Some(code) = code {
-        error = error.with_code(code);
-    }
-    let has_stack = stack.is_some();
-    if let Some(stack) = stack {
-        error = error.with_stack(stack);
-    }
-    error = error.with_properties(
-        properties
-            .into_iter()
-            .filter(|(key, _)| key != "code" && (key != "stack" || !has_stack)),
-    );
-    error
 }
 
 pub(crate) fn rewrite_link_error_value(modules: &Rc<RefCell<ModuleStore>>, error: &Value<'_>) {
@@ -2398,31 +2366,20 @@ pub(crate) fn rewrite_link_error_value(modules: &Rc<RefCell<ModuleStore>>, error
     let _ = object.set("stack", stack);
 }
 
-fn throw_module_error(ctx: &Ctx<'_>, error: &ModuleError) -> rquickjs::Error {
+fn throw_module_error(ctx: &Ctx<'_>, error: &JsError) -> rquickjs::Error {
     match module_error_to_js(ctx, error) {
         Ok(value) => ctx.throw(value),
         Err(error) => error,
     }
 }
 
-fn module_error_to_js<'js>(ctx: &Ctx<'js>, error: &ModuleError) -> rquickjs::Result<Value<'js>> {
+fn module_error_to_js<'js>(ctx: &Ctx<'js>, error: &JsError) -> rquickjs::Result<Value<'js>> {
     let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
-    let mut arguments = Vec::new();
-    if let Some(code) = &error.code {
-        arguments.push("code".to_owned());
-        arguments.push(code.clone());
-    }
-    if let Some(stack) = &error.stack {
-        arguments.push("stack".to_owned());
-        arguments.push(stack.clone());
-    }
-    for (key, value) in &error.properties {
-        if key != "code" && key != "stack" {
-            arguments.push(key.clone());
-            arguments.push(value.clone());
-        }
-    }
-    make_error.call((error.name.as_str(), error.message.as_str(), arguments))
+    make_error.call((
+        error.name.as_str(),
+        error.message.as_str(),
+        error_property_arguments(error),
+    ))
 }
 
 fn contains_identifier(text: &str, identifier: &str) -> bool {
@@ -2552,7 +2509,7 @@ fn resolve_dynamic_source(
     basename: &str,
     filename: &str,
     attributes: &[(String, String)],
-) -> Result<(String, Rc<ModuleSource>, bool), EnsureModuleError> {
+) -> Result<(String, Rc<ModuleSource>, bool), EnsureJsError> {
     if let Some(provisional) = resolve_specifier(basename, filename) {
         let source = registered
             .modules
@@ -2565,7 +2522,7 @@ fn resolve_dynamic_source(
         }
     }
     let Some(loader) = registered.host_loader() else {
-        return Err(ModuleError::new(
+        return Err(JsError::new(
             "ReferenceError",
             format!("module `{filename}` is not registered"),
         )
@@ -2602,7 +2559,7 @@ fn ensure_dynamic_declared(
     basename: &str,
     filename: &str,
     attributes: &[(String, String)],
-) -> Result<(String, NonNull<qjs::JSModuleDef>), EnsureModuleError> {
+) -> Result<(String, NonNull<qjs::JSModuleDef>), EnsureJsError> {
     if let Some(provisional) = resolve_specifier(basename, filename)
         && let Some(ptr) = registered
             .modules
@@ -2638,7 +2595,7 @@ fn ensure_dynamic_declared(
             if inserted_source {
                 registered.modules.borrow_mut().forget_source(&canonical);
             }
-            Err(EnsureModuleError::Js(error))
+            Err(EnsureJsError::Js(error))
         }
     }
 }
@@ -2753,7 +2710,7 @@ fn reject_dynamic_import_module_error(
     ctx: &Ctx<'_>,
     ctx_ptr: *mut qjs::JSContext,
     token: qjs::JSValue,
-    error: &ModuleError,
+    error: &JsError,
 ) {
     let exception = module_error_to_js(ctx, error).map_or_else(
         |_| {
@@ -2783,7 +2740,7 @@ fn reject_dynamic_import_js_error(
         // SAFETY: consumes `token` and the owned exception.
         unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
     } else {
-        let error = ModuleError::generic(format!("module operation failed: {error:?}"));
+        let error = JsError::generic(format!("module operation failed: {error:?}"));
         // SAFETY: `ctx_ptr` is live for the duration of the dynamic import hook.
         let Some(ctx_nonnull) = NonNull::new(ctx_ptr) else {
             return;
@@ -2909,11 +2866,11 @@ fn handle_dynamic_import<'js>(
     let (canonical, ptr) =
         match ensure_dynamic_declared(ctx, registered, basename, filename, &attribute_pairs) {
             Ok(found) => found,
-            Err(EnsureModuleError::Module(error)) => {
+            Err(EnsureJsError::Module(error)) => {
                 reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
                 return;
             }
-            Err(EnsureModuleError::Js(error)) => {
+            Err(EnsureJsError::Js(error)) => {
                 reject_dynamic_import_js_error(ctx_ptr, token, &error);
                 return;
             }
@@ -2943,14 +2900,14 @@ fn handle_dynamic_import<'js>(
     match evaluated {
         Ok(value) => {
             let Ok(evaluation_promise) = Promise::from_value(value) else {
-                let error = ModuleError::generic("module evaluation did not return a promise");
+                let error = JsError::generic("module evaluation did not return a promise");
                 reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
                 return;
             };
             if let Err(error) =
                 track_module_promise(ctx, &registered.modules, &canonical, &evaluation_promise)
             {
-                let error = ModuleError::generic(format!("module tracking failed: {error:?}"));
+                let error = JsError::generic(format!("module tracking failed: {error:?}"));
                 reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
                 return;
             }
@@ -2972,12 +2929,12 @@ fn handle_dynamic_import<'js>(
                 },
             );
             let Ok(on_fulfilled) = on_fulfilled else {
-                let error = ModuleError::generic("cannot create module namespace handler");
+                let error = JsError::generic("cannot create module namespace handler");
                 reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
                 return;
             };
             let Ok(then) = evaluation_promise.then() else {
-                let error = ModuleError::generic("cannot access module promise then method");
+                let error = JsError::generic("cannot access module promise then method");
                 reject_dynamic_import_module_error(ctx, ctx_ptr, token, &error);
                 return;
             };
@@ -3092,18 +3049,18 @@ pub(crate) unsafe extern "C" fn dynamic_import_hook(
     );
 }
 
-enum EnsureModuleError {
-    Module(ModuleError),
+enum EnsureJsError {
+    Module(JsError),
     Js(rquickjs::Error),
 }
 
-impl From<ModuleError> for EnsureModuleError {
-    fn from(error: ModuleError) -> Self {
+impl From<JsError> for EnsureJsError {
+    fn from(error: JsError) -> Self {
         Self::Module(error)
     }
 }
 
-impl From<rquickjs::Error> for EnsureModuleError {
+impl From<rquickjs::Error> for EnsureJsError {
     fn from(error: rquickjs::Error) -> Self {
         Self::Js(error)
     }
@@ -3123,12 +3080,12 @@ fn resolve_entry_source(
     ctx: &Ctx<'_>,
     registered: &RegisteredModules,
     specifier: &str,
-) -> Result<(String, Rc<ModuleSource>, bool), EnsureModuleError> {
+) -> Result<(String, Rc<ModuleSource>, bool), EnsureJsError> {
     if let Some(source) = registered.modules.borrow().sources.get(specifier).cloned() {
         return Ok((specifier.to_owned(), source, false));
     }
     let Some(loader) = registered.host_loader() else {
-        return Err(ModuleError::generic(format!("module `{specifier}` is not registered")).into());
+        return Err(JsError::generic(format!("module `{specifier}` is not registered")).into());
     };
     let _guard = registered.host_guard()?;
     let host = JsModuleHost { ctx };
@@ -3156,7 +3113,7 @@ fn ensure_entry_declared(
     ctx: &Ctx<'_>,
     registered: &RegisteredModules,
     specifier: &str,
-) -> Result<(String, NonNull<qjs::JSModuleDef>), EnsureModuleError> {
+) -> Result<(String, NonNull<qjs::JSModuleDef>), EnsureJsError> {
     if let Some(ptr) = registered.modules.borrow().declared.get(specifier).copied() {
         return Ok((specifier.to_owned(), ptr));
     }
@@ -3200,8 +3157,8 @@ pub(crate) fn precompile_module_in_ctx(
     }
     match ensure_entry_declared(ctx, registered, specifier) {
         Ok(_) => Ok(()),
-        Err(EnsureModuleError::Module(error)) => Err(RQuickJsError::JsException(error.into())),
-        Err(EnsureModuleError::Js(error)) => Err(map_engine_error(ctx, error)),
+        Err(EnsureJsError::Module(error)) => Err(RQuickJsError::JsException(error)),
+        Err(EnsureJsError::Js(error)) => Err(map_engine_error(ctx, error)),
     }
 }
 
@@ -3220,15 +3177,14 @@ pub(crate) fn evaluate_module_in_ctx(
         .set_status(specifier, ModuleStatus::Pending);
     let (canonical, ptr) = match ensure_entry_declared(ctx, registered, specifier) {
         Ok(resolved) => resolved,
-        Err(EnsureModuleError::Module(error)) => {
-            let exception: ExceptionInfo = error.into();
+        Err(EnsureJsError::Module(error)) => {
             registered
                 .modules
                 .borrow_mut()
-                .set_status(specifier, ModuleStatus::Rejected(exception));
+                .set_status(specifier, ModuleStatus::Rejected(error));
             return Ok(());
         }
-        Err(EnsureModuleError::Js(error)) => {
+        Err(EnsureJsError::Js(error)) => {
             return match map_engine_error(ctx, error) {
                 RQuickJsError::JsException(exception) => {
                     registered
@@ -3285,8 +3241,8 @@ fn require_esm_in_ctx<'js>(
     });
     let (canonical, ptr) = match ensure_entry_declared(ctx, registered, specifier) {
         Ok(resolved) => resolved,
-        Err(EnsureModuleError::Module(error)) => return Err(throw_module_error(ctx, &error)),
-        Err(EnsureModuleError::Js(error)) => return Err(error),
+        Err(EnsureJsError::Module(error)) => return Err(throw_module_error(ctx, &error)),
+        Err(EnsureJsError::Js(error)) => return Err(error),
     };
     let (active, ready) = {
         let modules = registered.modules.borrow();

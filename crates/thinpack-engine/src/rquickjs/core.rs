@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::{LazyLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::source::ExtensionFileSource;
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Opt;
 use rquickjs::promise::PromiseHookType;
@@ -18,20 +19,19 @@ use rquickjs::{
     Array, Ctx, Exception, Filter, Function, Object, Persistent, Runtime, TypedArray, Value, qjs,
 };
 use rustc_hash::FxHashMap;
-use thinpack_engine::ExtensionFileSource;
 
 use thinpack_napi::wtf8_to_string;
 
-use crate::convert::js_string_to_rust;
-use crate::modules::{
+use super::convert::js_string_to_rust;
+use super::modules::{
     CompileImportRoute, ModuleStore, RegisteredModules, nul_terminated_source,
     rewrite_link_error_value,
 };
-use crate::secure_fs;
+use super::secure_fs;
 
 const CORE_FACADE: ExtensionFileSource = ExtensionFileSource::new_compressed(
     "thinpack:engine/core-facade",
-    thinpack_js::js_script!("core_facade.js"),
+    thinpack_js::js_script!("rquickjs/core_facade.js"),
 );
 
 fn core_facade_source() -> &'static str {
@@ -141,12 +141,12 @@ pub(crate) fn install_promise_hook(
 pub(crate) fn install_core_facade<'js>(
     ctx: &Ctx<'js>,
     registered: &RegisteredModules,
-    callbacks: &Rc<RefCell<crate::host::CallbackTable>>,
+    callbacks: &Rc<RefCell<super::host::CallbackTable>>,
     realms: &Rc<RefCell<RealmTable>>,
     runtime: &Runtime,
     promise_hooks: &Rc<RefCell<PromiseHooksState>>,
     promise_hooks_active: &Rc<Cell<bool>>,
-    wasm: &Rc<RefCell<crate::wasm::WasmState>>,
+    wasm: &Rc<RefCell<super::wasm::WasmState>>,
     napi: &Rc<RefCell<thinpack_napi::NativeAddonState>>,
 ) -> rquickjs::Result<()> {
     let helpers: Object<'js> = ctx.globals().get("__engineCore")?;
@@ -183,7 +183,7 @@ pub(crate) fn install_core_facade<'js>(
             Rc::clone(promise_hooks_active),
         )?,
     )?;
-    crate::host::install_callback_helpers(ctx, &helpers, Rc::clone(callbacks))?;
+    super::host::install_callback_helpers(ctx, &helpers, Rc::clone(callbacks))?;
     helpers.set(
         "realmCreate",
         realm_create_function(ctx, Rc::clone(realms), runtime.clone(), Rc::clone(wasm))?,
@@ -201,8 +201,8 @@ pub(crate) fn install_core_facade<'js>(
         "realmCompileFunction",
         realm_compile_function(ctx, realms.clone(), registered.clone())?,
     )?;
-    crate::structured_clone::install_helpers(ctx, &helpers)?;
-    crate::wasm::install(ctx, wasm)?;
+    super::structured_clone::install_helpers(ctx, &helpers)?;
+    super::wasm::install(ctx, wasm)?;
     ctx.eval::<(), _>(core_facade_source())?;
     Ok(())
 }
@@ -794,7 +794,7 @@ fn realm_create_function<'js>(
     ctx: &Ctx<'js>,
     realms: Rc<RefCell<RealmTable>>,
     runtime: Runtime,
-    wasm: Rc<RefCell<crate::wasm::WasmState>>,
+    wasm: Rc<RefCell<super::wasm::WasmState>>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -825,7 +825,7 @@ fn realm_create_function<'js>(
             // SAFETY: the realm context is stored in `realms` and the runtime lock is
             // held; the temporary `Ctx` only borrows the context for this callback.
             let realm_ctx: Ctx<'js> = unsafe { Ctx::from_raw(raw_context) };
-            crate::wasm::install(&realm_ctx, &wasm)?;
+            super::wasm::install(&realm_ctx, &wasm)?;
             let global = realm_ctx.globals().into_value();
             let out = Array::new(call_ctx.clone())?;
             out.set(0, id)?;

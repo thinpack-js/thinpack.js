@@ -17,10 +17,9 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 use thinpack_engine::{Extension, LoopExit, OpDecl, OpMode, OpOutcome, ResourceId, RuntimeCore};
-use thinpack_engine_rquickjs::RQuickJsBackend;
 use thinpack_ops::serde::{Deserialize, Serialize};
 use thinpack_ops::{
-    JsBuffer, JsErrorBox, JsErrorClass, OpError, OpState, OpValue, from_serde, op2, to_serde,
+    JsBuffer, JsError, JsErrorBox, JsErrorClass, OpState, OpValue, from_serde, op2, to_serde,
 };
 #[derive(Debug)]
 struct Counter {
@@ -48,12 +47,12 @@ fn op_numbers(#[smi] a: u32, #[number] b: usize) -> usize {
 fn op_noop() {}
 #[op2]
 #[bigint]
-fn op_bigint(#[bigint] a: Option<i64>, #[bigint] b: Option<i64>) -> Result<Option<i64>, OpError> {
+fn op_bigint(#[bigint] a: Option<i64>, #[bigint] b: Option<i64>) -> Result<Option<i64>, JsError> {
     match (a, b) {
         (Some(a), Some(b)) => a
             .checked_add(b)
             .map(Some)
-            .ok_or_else(|| OpError::named("RangeError", "overflow")),
+            .ok_or_else(|| JsError::new("RangeError", "overflow")),
         _ => Ok(None),
     }
 }
@@ -96,47 +95,47 @@ fn op_box_bytes(#[buffer(copy)] data: Box<[u8]>) -> Box<[u8]> {
         .into_boxed_slice()
 }
 #[op2]
-fn op_counter_add(state: &mut OpState, delta: u32) -> Result<u32, OpError> {
+fn op_counter_add(state: &mut OpState, delta: u32) -> Result<u32, JsError> {
     let id = state.get::<ResourceIds>().map(|ids| ids.counter);
-    let id = id.ok_or_else(|| OpError::new("missing ids"))?;
+    let id = id.ok_or_else(|| JsError::generic("missing ids"))?;
     let counter = state.get_resource_mut::<Counter>(id);
-    let counter = counter.ok_or_else(|| OpError::new("missing counter"))?;
+    let counter = counter.ok_or_else(|| JsError::generic("missing counter"))?;
     let value = counter.value.checked_add(delta);
-    counter.value = value.ok_or_else(|| OpError::named("RangeError", "overflow"))?;
+    counter.value = value.ok_or_else(|| JsError::new("RangeError", "overflow"))?;
     Ok(counter.value)
 }
 #[op2]
-fn op_counter_get(state: &OpState) -> Result<u32, OpError> {
+fn op_counter_get(state: &OpState) -> Result<u32, JsError> {
     let id = state.get::<ResourceIds>().map(|ids| ids.counter);
-    let id = id.ok_or_else(|| OpError::new("missing ids"))?;
+    let id = id.ok_or_else(|| JsError::generic("missing ids"))?;
     state
         .get_resource::<Counter>(id)
         .map(|counter| counter.value)
-        .ok_or_else(|| OpError::new("missing counter"))
+        .ok_or_else(|| JsError::generic("missing counter"))
 }
-fn shared_counter_add(state: &Rc<RefCell<OpState>>, delta: u32) -> Result<u32, OpError> {
+fn shared_counter_add(state: &Rc<RefCell<OpState>>, delta: u32) -> Result<u32, JsError> {
     let id = state
         .borrow()
         .try_borrow::<ResourceIds>()
         .map(|ids| ids.counter)
-        .ok_or_else(|| OpError::new("missing ids"))?;
+        .ok_or_else(|| JsError::generic("missing ids"))?;
     let mut guard = state.borrow_mut();
     let counter = guard
         .get_resource_mut::<Counter>(id)
-        .ok_or_else(|| OpError::new("missing counter"))?;
+        .ok_or_else(|| JsError::generic("missing counter"))?;
     let value = counter.value.checked_add(delta);
-    counter.value = value.ok_or_else(|| OpError::named("RangeError", "overflow"))?;
+    counter.value = value.ok_or_else(|| JsError::new("RangeError", "overflow"))?;
     Ok(counter.value)
 }
 #[op2]
-fn op_shared_counter_add(state: Rc<RefCell<OpState>>, delta: u32) -> Result<u32, OpError> {
+fn op_shared_counter_add(state: Rc<RefCell<OpState>>, delta: u32) -> Result<u32, JsError> {
     shared_counter_add(&state, delta)
 }
 #[op2(async(lazy))]
 async fn op_shared_counter_add_async(
     state: Rc<RefCell<OpState>>,
     delta: u32,
-) -> Result<u32, OpError> {
+) -> Result<u32, JsError> {
     tokio::task::yield_now().await;
     shared_counter_add(&state, delta)
 }
@@ -147,10 +146,10 @@ async fn op_async_double(value: u32) -> u32 {
     cell.get() * 2
 }
 #[op2(async(lazy))]
-async fn op_async_add(a: i32, b: i32) -> Result<i32, OpError> {
+async fn op_async_add(a: i32, b: i32) -> Result<i32, JsError> {
     tokio::time::sleep(Duration::from_millis(1)).await;
     a.checked_add(b)
-        .ok_or_else(|| OpError::named("RangeError", "overflow"))
+        .ok_or_else(|| JsError::new("RangeError", "overflow"))
 }
 #[op2(async(lazy))]
 #[string]
@@ -294,8 +293,8 @@ fn op_grow_mutable_buffer(args: &[OpValue]) -> OpValue {
     OpValue::Number(1.0)
 }
 
-fn test_core(extension: Extension) -> RuntimeCore<RQuickJsBackend> {
-    let mut core = RuntimeCore::new(RQuickJsBackend::new()).expect("runtime creation");
+fn test_core(extension: Extension) -> RuntimeCore {
+    let mut core = RuntimeCore::new().expect("runtime creation");
     core.register_extension(extension).expect("registration");
     core
 }
@@ -356,7 +355,7 @@ fn sync_ops_convert_values_errors_strings_and_buffers() {
 
 #[test]
 fn state_ops_use_resources() {
-    let mut core = RuntimeCore::new(RQuickJsBackend::new()).expect("runtime creation");
+    let mut core = RuntimeCore::new().expect("runtime creation");
     let counter_id = core.op_state_mut().insert_resource(Counter { value: 10 });
     core.op_state_mut().put(ResourceIds {
         counter: counter_id,
@@ -389,7 +388,7 @@ fn state_ops_use_resources() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn async_shared_state_op_retains_handle() {
-    let mut core = RuntimeCore::new(RQuickJsBackend::new()).expect("runtime creation");
+    let mut core = RuntimeCore::new().expect("runtime creation");
     let counter_id = core.op_state_mut().insert_resource(Counter { value: 20 });
     core.op_state_mut().put(ResourceIds {
         counter: counter_id,
@@ -660,7 +659,7 @@ fn serde_ops_round_trip_structs_enums_buffers_and_errors() {
     assert_eq!(
         core.invoke(echo_id, vec![failing])
             .expect("host error invoke"),
-        OpOutcome::Value(OpValue::error(OpError::named(
+        OpOutcome::Value(OpValue::error(JsError::new(
             "RangeError",
             "ERR_BAD_INPUT\0bad request"
         )))

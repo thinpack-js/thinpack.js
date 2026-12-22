@@ -252,8 +252,8 @@ pub(crate) fn to_sqlite(context: *mut ffi::sqlite3_context, value: &OpValue) {
 
 fn record_range_error(state: &Rc<RefCell<OpState>>, integer: i64) {
     let message = format!("Value is too large to be represented as a JavaScript number: {integer}");
-    let exception = thinpack_engine::ExceptionInfo::new("RangeError", message, None)
-        .with_property("code", OUT_OF_RANGE);
+    let exception =
+        thinpack_engine::JsError::range_error(message).with_property("code", OUT_OF_RANGE);
     record(state, HostCallbackError::Exception(exception));
 }
 

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use thinpack_core::{BuiltinSources, Runtime};
 use thinpack_engine::{
-    Extension, ModuleError, ModuleHost, ModuleLoader, ModuleSource, OpValue, ResolvedModule,
+    Extension, JsError, ModuleHost, ModuleLoader, ModuleSource, OpValue, ResolvedModule,
 };
 
 struct NoopModuleLoader;
@@ -18,18 +18,16 @@ impl ModuleLoader for NoopModuleLoader {
         specifier: &str,
         _referrer: &str,
         _host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
-        Err(ModuleError::new(
-            "TypeError",
-            format!("module `{specifier}` cannot be loaded"),
-        ))
+    ) -> Result<ResolvedModule, JsError> {
+        Err(JsError::type_error(format!(
+            "module `{specifier}` cannot be loaded"
+        )))
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
-        Err(ModuleError::new(
-            "TypeError",
-            format!("module `{specifier}` cannot be loaded"),
-        ))
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+        Err(JsError::type_error(format!(
+            "module `{specifier}` cannot be loaded"
+        )))
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::error::ExceptionInfo;
+use crate::error::JsError;
 use crate::value::OpValue;
 
 /// Engine-neutral identifier for a JavaScript callback registered through the hidden
@@ -17,7 +17,7 @@ pub enum HostCallbackError {
     UnknownCallback(CallbackId),
     /// The callback threw a JavaScript exception.
     #[error("{0}")]
-    Exception(ExceptionInfo),
+    Exception(JsError),
     /// The callback's return value cannot cross the engine-neutral op boundary.
     #[error("{0}")]
     UnsupportedValue(String),

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use thinpack_engine::ModuleError;
+use thinpack_engine::JsError;
 use thinpack_ops::{JsErrorBox, JsErrorClass};
 
 #[derive(Debug)]
@@ -50,13 +50,13 @@ impl JsErrorClass for LoaderError {
     }
 }
 
-impl From<LoaderError> for ModuleError {
+impl From<LoaderError> for JsError {
     fn from(error: LoaderError) -> Self {
-        let mut module_error = Self::new("Error", error.message).with_code(error.code);
+        let mut js_error = Self::generic(error.message).with_code(error.code);
         if let Some(url) = error.url {
-            module_error = module_error.with_property("url", url);
+            js_error = js_error.with_property("url", url);
         }
-        module_error
+        js_error
     }
 }
 
@@ -65,7 +65,7 @@ mod hooks {
     use std::borrow::Cow;
     use std::fmt;
 
-    use thinpack_engine::{ExceptionInfo, ModuleError};
+    use thinpack_engine::JsError;
     use thinpack_ops::JsErrorClass;
 
     /// A failure raised by an ESM loader hook, in the fields a rebuilt `Error` needs.
@@ -91,50 +91,26 @@ mod hooks {
             }
         }
 
-        /// Builds a hook failure from a structured engine exception.
-        pub(crate) fn from_exception(exception: &ExceptionInfo) -> Self {
-            let code = exception
+        /// Builds a hook failure from a structured [`JsError`].
+        pub(crate) fn from_js_error(error: &JsError) -> Self {
+            let code = error
                 .code
                 .clone()
-                .or_else(|| exception.property("code").map(str::to_owned));
-            let stack = exception
+                .or_else(|| error.property("code").map(str::to_owned));
+            let stack = error
                 .stack
                 .clone()
-                .or_else(|| exception.property("stack").map(str::to_owned));
-            let class = if exception.name.is_empty() {
+                .or_else(|| error.property("stack").map(str::to_owned));
+            let class = if error.name.is_empty() {
                 "Error".to_owned()
             } else {
-                exception.name.clone()
+                error.name.clone()
             };
             Self {
                 class,
-                message: exception.message.clone(),
+                message: error.message.clone(),
                 code,
                 stack,
-            }
-        }
-
-        /// Builds a hook failure from a host module-bridge error.
-        pub(crate) fn from_module_error(error: ModuleError) -> Self {
-            let property_code = error.property("code").map(str::to_owned);
-            let property_stack = error.property("stack").map(str::to_owned);
-            let ModuleError {
-                name,
-                message,
-                code,
-                stack,
-                ..
-            } = error;
-            let class = if name.is_empty() {
-                "Error".to_owned()
-            } else {
-                name
-            };
-            Self {
-                class,
-                message,
-                code: code.or(property_code),
-                stack: stack.or(property_stack),
             }
         }
 
@@ -180,47 +156,31 @@ mod hooks {
         }
     }
 
-    impl From<HookError> for ModuleError {
+    impl From<HookError> for JsError {
         fn from(error: HookError) -> Self {
             let name = if error.class.is_empty() {
                 "Error".to_owned()
             } else {
                 error.class
             };
-            let mut module_error = Self::new(name, error.message);
+            let mut js_error = Self::new(name, error.message);
             if let Some(code) = error.code {
-                module_error = module_error.with_code(code);
+                js_error = js_error.with_code(code);
             }
             if let Some(stack) = error.stack {
-                module_error = module_error.with_stack(stack);
+                js_error = js_error.with_stack(stack);
             }
-            module_error
+            js_error
         }
     }
 }
 #[cfg(feature = "esm-hooks")]
 pub(crate) use hooks::HookError;
 
-/// Converts an engine module failure into the portable op error shape without
-/// losing its class, message, code, stack or additional properties.
-pub(crate) fn module_error_to_js_error(error: ModuleError) -> JsErrorBox {
-    let mut properties = Vec::new();
-    if let Some(code) = &error.code {
-        properties.push(("code".to_owned(), code.clone()));
+/// Wraps a [`JsError`] in a [`JsErrorBox`], defaulting an empty class name to `"Error"`.
+pub(crate) fn js_error_to_box(mut error: JsError) -> JsErrorBox {
+    if error.name.is_empty() {
+        "Error".clone_into(&mut error.name);
     }
-    if let Some(stack) = &error.stack {
-        properties.push(("stack".to_owned(), stack.clone()));
-    }
-    properties.extend(
-        error
-            .properties
-            .into_iter()
-            .filter(|(key, _)| key != "code" && key != "stack"),
-    );
-    let name = if error.name.is_empty() {
-        "Error".to_owned()
-    } else {
-        error.name
-    };
-    JsErrorBox::new(name, error.message).with_properties(properties)
+    JsErrorBox::from(error)
 }

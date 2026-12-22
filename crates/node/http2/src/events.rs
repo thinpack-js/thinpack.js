@@ -194,7 +194,7 @@ pub(crate) struct ListenerInfo {
 
 #[cfg(test)]
 mod tests {
-    use thinpack_ops::{OpError, OpValue, from_serde, to_serde};
+    use thinpack_ops::{JsError, OpValue, from_serde, to_serde};
 
     use super::{ByteString, Headers, ListenerInfo, SessionEvent, SessionInfo, StreamEvent};
 
@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(error.name, "TypeError");
         assert!(matches!(
             from_serde::<ByteString>(&number(1)),
-            Err(OpError { .. })
+            Err(JsError { .. })
         ));
     }
 

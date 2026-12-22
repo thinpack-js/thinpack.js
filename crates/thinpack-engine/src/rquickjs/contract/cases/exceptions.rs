@@ -1,9 +1,8 @@
-use thinpack_engine::{CoreError, EngineBackend, Extension, OpDecl};
+use super::super::support::{CaseResult, Engine, check_exception, ensure, ensure_eq, sync_fail};
+use crate::{CoreError, Extension, OpDecl};
 
-use crate::support::{CaseResult, Engine, check_exception, ensure, ensure_eq, sync_fail};
-
-pub(crate) async fn structured_exceptions<B: EngineBackend>(backend: B) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn structured_exceptions() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.install(Extension::new("exceptions").op(OpDecl::sync("fail_sync", sync_fail)))?;
 
     let script_error = engine.eval_error("throw new SyntaxError('script boom')")?;
@@ -26,10 +25,8 @@ pub(crate) async fn structured_exceptions<B: EngineBackend>(backend: B) -> CaseR
     Ok(())
 }
 
-pub(crate) async fn unhandled_rejections_snapshot_and_cleanup<B: EngineBackend>(
-    backend: B,
-) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn unhandled_rejections_snapshot_and_cleanup() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine
         .exec("const handled = Promise.reject(new Error('handled')); handled.catch(() => {}); 0")?;
     engine.idle().await?;

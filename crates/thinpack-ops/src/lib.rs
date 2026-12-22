@@ -72,7 +72,7 @@
 #![forbid(unsafe_code)]
 #![allow(
     unused_crate_dependencies,
-    reason = "rquickjs and tokio dev-dependencies are used only by the integration test target"
+    reason = "tokio dev-dependency is used only by the integration test target"
 )]
 
 mod buffer;
@@ -89,7 +89,7 @@ pub use error::{JsErrorBox, JsErrorClass};
 pub use serde;
 pub use serde_bridge::{from_serde, to_serde};
 pub use thinpack_engine::{
-    CallbackId, HostCallbackError, HostCallbacks, OpDecl, OpError, OpFuture, OpState, OpValue,
+    CallbackId, HostCallbackError, HostCallbacks, JsError, OpDecl, OpFuture, OpState, OpValue,
     SharedOpState,
 };
 pub use thinpack_ops_macros::op2;

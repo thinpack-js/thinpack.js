@@ -6,9 +6,10 @@ use std::task::{Context, Poll};
 
 use rustc_hash::FxHashMap;
 
+use crate::error::JsError;
 use crate::extension::{OpDecl, OpFuture, OpHandler};
 use crate::op_state::OpState;
-use crate::value::{OpError, OpId, OpValue, PromiseId};
+use crate::value::{OpId, OpValue, PromiseId};
 
 pub(crate) struct SettledOp {
     pub(crate) promise_id: PromiseId,
@@ -34,7 +35,7 @@ pub(crate) struct CoreState {
     refed_promises: usize,
     pub(crate) pending_ops: Vec<PendingOp>,
     pub(crate) queued_settlements: VecDeque<SettledOp>,
-    pub(crate) host_results: FxHashMap<PromiseId, Result<OpValue, OpError>>,
+    pub(crate) host_results: FxHashMap<PromiseId, Result<OpValue, JsError>>,
 }
 
 impl CoreState {
@@ -123,7 +124,7 @@ impl CoreState {
         }
         self.queue_settlement(SettledOp {
             promise_id: promise,
-            value: OpValue::error(OpError::named("AbortError", "The operation was aborted")),
+            value: OpValue::error(JsError::new("AbortError", "The operation was aborted")),
         });
         true
     }

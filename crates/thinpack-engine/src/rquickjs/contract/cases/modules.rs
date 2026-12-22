@@ -1,19 +1,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use thinpack_engine::{
-    CoreError, EngineBackend, Extension, ModuleError, ModuleHost, ModuleId, ModuleLoader,
-    ModuleSource, ModuleStatus, OpDecl, OpValue, ResolvedModule,
-};
-
-use crate::support::{
+use super::super::support::{
     CaseResult, Engine, check_rejected, delayed_value, ensure, ensure_eq, failing_async, lazy_ready,
 };
+use crate::{
+    CoreError, Extension, JsError, ModuleHost, ModuleId, ModuleLoader, ModuleSource, ModuleStatus,
+    OpDecl, OpValue, ResolvedModule,
+};
 
-pub(crate) async fn modules_registration_and_evaluation<B: EngineBackend>(
-    backend: B,
-) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn modules_registration_and_evaluation() -> CaseResult {
+    let mut engine = Engine::new()?;
     let dep_source = r#"
     globalThis.moduleCounterEvals = (globalThis.moduleCounterEvals || 0) + 1;
     globalThis.moduleOrder = globalThis.moduleOrder || []; globalThis.moduleOrder.push("dep");
@@ -121,14 +118,14 @@ impl ModuleLoader for HostLoader {
         specifier: &str,
         referrer: &str,
         host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         let resolved = Self::resolve_test_specifier(specifier, referrer);
         let canonical =
             host.call_global("__thinpack_test_resolve_hook__", &[&resolved, referrer])?;
         self.state.resolved.borrow_mut().push(canonical.clone());
         match canonical.as_str() {
             "host/resolve-fail.js" => {
-                Err(ModuleError::new("RangeError", "resolve boom").with_code("ERR_RESOLVE_BOOM"))
+                Err(JsError::range_error("resolve boom").with_code("ERR_RESOLVE_BOOM"))
             }
             "host/preloaded.js" => Ok(ResolvedModule::with_source(
                 canonical,
@@ -143,7 +140,7 @@ impl ModuleLoader for HostLoader {
         }
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         self.state.loaded.borrow_mut().push(specifier.to_owned());
         match specifier {
             "host/main.js" => Ok(ModuleSource::javascript(
@@ -193,18 +190,14 @@ impl ModuleLoader for HostLoader {
                 r#"{"name":"host-data","items":[1,2,3]}"#,
             )),
             "host/bad.json" => Ok(ModuleSource::json("{ invalid")),
-            "host/load-fail.js" => {
-                Err(ModuleError::new("TypeError", "load boom").with_code("ERR_LOAD_BOOM"))
-            }
-            other => Err(ModuleError::generic(format!(
-                "unknown host module `{other}`"
-            ))),
+            "host/load-fail.js" => Err(JsError::type_error("load boom").with_code("ERR_LOAD_BOOM")),
+            other => Err(JsError::generic(format!("unknown host module `{other}`"))),
         }
     }
 }
 
-fn check_module_rejected<B: EngineBackend>(
-    engine: &mut Engine<B>,
+fn check_module_rejected(
+    engine: &mut Engine,
     id: ModuleId,
     name: &str,
     message: &str,
@@ -229,8 +222,8 @@ fn check_module_rejected<B: EngineBackend>(
     }
 }
 
-pub(crate) async fn modules_host_loader<B: EngineBackend>(backend: B) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn modules_host_loader() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.exec(
         r#"
         globalThis.hostResolveHookCalls = 0;
@@ -310,7 +303,7 @@ pub(crate) async fn modules_host_loader<B: EngineBackend>(backend: B) -> CaseRes
     Ok(())
 }
 
-async fn check_host_loader_rejections<B: EngineBackend>(engine: &mut Engine<B>) -> CaseResult {
+async fn check_host_loader_rejections(engine: &mut Engine) -> CaseResult {
     let resolve_fail = engine.evaluate_host_module("host/resolve-fail.js")?;
     let load_fail = engine.evaluate_host_module("host/load-fail.js")?;
     let bad_json = engine.evaluate_host_module("host/bad.json")?;
@@ -331,10 +324,8 @@ async fn check_host_loader_rejections<B: EngineBackend>(engine: &mut Engine<B>) 
     check_rejected(engine, bad_json, "SyntaxError", None)
 }
 
-pub(crate) async fn modules_top_level_await_and_rejection<B: EngineBackend>(
-    backend: B,
-) -> CaseResult {
-    let mut engine = Engine::new(backend)?;
+pub(crate) async fn modules_top_level_await_and_rejection() -> CaseResult {
+    let mut engine = Engine::new()?;
     engine.install(
         Extension::new("modules")
             .op(OpDecl::async_op("delayed_value", delayed_value))

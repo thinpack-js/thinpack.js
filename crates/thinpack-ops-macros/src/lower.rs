@@ -56,7 +56,7 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
     quote! {
         fn #handler(#params) -> ::thinpack_ops::OpValue {
             type __ThinpackResult =
-                ::std::result::Result<::thinpack_ops::OpValue, ::thinpack_ops::OpError>;
+                ::std::result::Result<::thinpack_ops::OpValue, ::thinpack_ops::JsError>;
             let __result: __ThinpackResult = (move || -> __ThinpackResult {
                 #required
                 #(#conversions)*
@@ -98,7 +98,7 @@ fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) 
     let body = if has_value_args {
         let required = required_check(parsed, &quote!(__args));
         quote! {
-            let __parsed = (|| -> ::std::result::Result<_, ::thinpack_ops::OpError> {
+            let __parsed = (|| -> ::std::result::Result<_, ::thinpack_ops::JsError> {
                 #required
                 let mut __args = __args.into_iter();
                 #(#conversions)*
@@ -154,7 +154,7 @@ fn required_check(parsed: &ParsedOp, args: &TokenStream) -> TokenStream {
     };
     quote! {
         if (#args).len() < #required {
-            return ::std::result::Result::Err(::thinpack_ops::OpError::named(
+            return ::std::result::Result::Err(::thinpack_ops::JsError::new(
                 "TypeError",
                 ::std::format!("expected at least {} arguments, got {}", #required, (#args).len()),
             ));
@@ -230,7 +230,7 @@ fn convert_sync_argument(
             quote! {
                 let mut #guard = match #raw {
                     ::thinpack_ops::OpValue::MutableBytes(__cell) => __cell.borrow_mut(),
-                    _ => return ::std::result::Result::Err(::thinpack_ops::OpError::named(
+                    _ => return ::std::result::Result::Err(::thinpack_ops::JsError::new(
                         "TypeError", "expected Uint8Array",
                     )),
                 };

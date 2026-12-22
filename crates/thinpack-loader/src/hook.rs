@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use thinpack_core::{Assets, BuiltinSources, IsMainIsolate, Runtime, js_string_literal};
-use thinpack_engine::{CoreError, EngineError, Extension, OpValue, Turn};
+use thinpack_engine::{CoreError, Extension, OpValue, Turn};
 use thinpack_ops::OpState;
 
 use crate::EsmLoader;
@@ -388,7 +388,7 @@ impl HookRuntime {
                             .unhandled_rejections()
                             .map_err(|error| core_hook_error(&error))?;
                         if let Some(exception) = rejections.into_iter().next() {
-                            return Err(HookError::from_exception(&exception));
+                            return Err(HookError::from_js_error(&exception));
                         }
                         return Ok(());
                     }
@@ -420,10 +420,10 @@ impl HookRuntime {
     }
 }
 
-fn core_hook_error<E: EngineError>(error: &CoreError<E>) -> HookError {
+fn core_hook_error(error: &CoreError) -> HookError {
     error.exception().map_or_else(
         || HookError::new("Error", error.to_string()),
-        HookError::from_exception,
+        HookError::from_js_error,
     )
 }
 

@@ -3882,7 +3882,6 @@ dependencies = [
  "serde",
  "socket2",
  "thinpack-engine",
- "thinpack-engine-rquickjs",
  "thinpack-ops",
  "thinpack-pack",
  "tokio",
@@ -3895,31 +3894,12 @@ name = "thinpack-engine"
 version = "0.8.6"
 dependencies = [
  "brotli-decompressor",
- "rustc-hash",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "thinpack-engine-contract"
-version = "0.8.6"
-dependencies = [
- "thinpack-engine",
- "tokio",
-]
-
-[[package]]
-name = "thinpack-engine-rquickjs"
-version = "0.8.6"
-dependencies = [
  "getrandom 0.4.4",
  "libc",
  "percent-encoding",
  "rquickjs",
  "rustc-hash",
  "smallvec",
- "thinpack-engine",
- "thinpack-engine-contract",
  "thinpack-js",
  "thinpack-napi",
  "thinpack-wasm",
@@ -4298,7 +4278,6 @@ dependencies = [
  "rustc-hash",
  "serde",
  "thinpack-engine",
- "thinpack-engine-rquickjs",
  "thinpack-ops-macros",
  "tokio",
 ]

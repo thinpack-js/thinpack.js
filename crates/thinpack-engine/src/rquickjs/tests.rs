@@ -2,13 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use thinpack_engine::{
-    CoreError, Extension, LoopExit, ModuleError, ModuleHost, ModuleLoader, ModuleSource,
-    ModuleStatus, OpDecl, OpError, OpFuture, OpId, OpOutcome, OpValue, ResolvedModule, RuntimeCore,
-    Turn,
+use super::RQuickJsError;
+use crate::{
+    CoreError, Extension, ExtensionFileSource, JsError, LoopExit, ModuleHost, ModuleLoader,
+    ModuleSource, ModuleStatus, OpDecl, OpFuture, OpId, OpOutcome, OpValue, ResolvedModule,
+    RuntimeCore, Turn,
 };
-
-use crate::{RQuickJsBackend, RQuickJsError};
 
 static CLONE_MAILBOX: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
@@ -18,7 +17,7 @@ fn clone_mailbox_send(args: &[OpValue]) -> OpValue {
             *CLONE_MAILBOX.lock().expect("clone mailbox mutex poisoned") = bytes.clone();
             OpValue::Void
         }
-        _ => OpValue::error(OpError::named(
+        _ => OpValue::error(JsError::new(
             "TypeError",
             "mailbox_send expects a Uint8Array",
         )),
@@ -32,25 +31,25 @@ fn clone_mailbox_take(_args: &[OpValue]) -> OpValue {
 
 #[tokio::test]
 async fn passes_shared_engine_contract_suite() {
-    let result = thinpack_engine_contract::run_suite(RQuickJsBackend::new).await;
+    let result = super::contract::run_suite().await;
     assert!(result.is_ok(), "shared contract suite failed: {result:?}");
 }
 
-fn test_core(extension: Extension) -> RuntimeCore<RQuickJsBackend> {
-    let mut core = RuntimeCore::new(RQuickJsBackend::new()).expect("runtime creation");
+fn test_core(extension: Extension) -> RuntimeCore {
+    let mut core = RuntimeCore::new().expect("runtime creation");
     core.register_extension(extension)
         .expect("extension registration");
     core
 }
 
-fn eval_text(core: &mut RuntimeCore<RQuickJsBackend>, source: &str) -> String {
+fn eval_text(core: &mut RuntimeCore, source: &str) -> String {
     match core.evaluate(source).expect("evaluation") {
         OpValue::Text(text) => text,
         other => panic!("expected text result, got {other:?}"),
     }
 }
 
-async fn run_idle(core: &mut RuntimeCore<RQuickJsBackend>) -> LoopExit {
+async fn run_idle(core: &mut RuntimeCore) -> LoopExit {
     tokio::time::timeout(Duration::from_secs(1), core.run_until_idle())
         .await
         .expect("loop timed out")
@@ -60,7 +59,7 @@ async fn run_idle(core: &mut RuntimeCore<RQuickJsBackend>) -> LoopExit {
 fn add_args(args: &[OpValue]) -> OpValue {
     match args {
         [OpValue::Number(a), OpValue::Number(b)] => OpValue::Number(a + b),
-        _ => OpValue::error(OpError::named("TypeError", "add expects two numbers")),
+        _ => OpValue::error(JsError::new("TypeError", "add expects two numbers")),
     }
 }
 
@@ -72,7 +71,7 @@ fn delayed_add(args: Vec<OpValue>) -> OpFuture {
 }
 
 fn failing_async(_args: Vec<OpValue>) -> OpFuture {
-    Box::pin(async { OpValue::error(OpError::named("RangeError", "async boom")) })
+    Box::pin(async { OpValue::error(JsError::new("RangeError", "async boom")) })
 }
 
 fn never_value(_args: Vec<OpValue>) -> OpFuture {
@@ -86,7 +85,7 @@ fn reverse_array_buffer(args: &[OpValue]) -> OpValue {
             reversed.reverse();
             OpValue::ArrayBuffer(reversed)
         }
-        _ => OpValue::error(OpError::named(
+        _ => OpValue::error(JsError::new(
             "TypeError",
             "reverse_array_buffer expects ArrayBuffer or view",
         )),
@@ -107,10 +106,7 @@ fn lazy_array_buffer(_args: Vec<OpValue>) -> OpFuture {
 
 #[test]
 fn installs_extension_atomically_and_rolls_back_injected_failure() {
-    let mut core = RuntimeCore::new(RQuickJsBackend {
-        fail_install_after: Some(1),
-    })
-    .expect("runtime creation");
+    let mut core = RuntimeCore::with_fail_install_at(1).expect("runtime creation");
     core.register_extension(Extension::new("base").op(OpDecl::sync("base_add", add_args)))
         .expect("base registration");
 
@@ -313,14 +309,14 @@ fn runs_extension_startup_scripts_and_initializes_state() {
     fn double(args: &[OpValue]) -> OpValue {
         match args {
             [OpValue::Number(value)] => OpValue::Number(value * 2.0),
-            _ => OpValue::error(OpError::named("TypeError", "double expects one number")),
+            _ => OpValue::error(JsError::new("TypeError", "double expects one number")),
         }
     }
 
-    let mut core = RuntimeCore::new(RQuickJsBackend::new()).expect("runtime creation");
+    let mut core = RuntimeCore::new().expect("runtime creation");
     let extension = Extension::new("startup")
         .op(OpDecl::sync("double", double))
-        .js_file(thinpack_engine::ExtensionFileSource::new(
+        .js_file(ExtensionFileSource::new(
             "startup.js",
             "globalThis.startupValue = __thinpack.ops.double(21);",
         ))
@@ -435,7 +431,7 @@ fn round_trips_structured_values_and_skips_non_enumerable_properties() {
     fn echo_value(args: &[OpValue]) -> OpValue {
         match args {
             [value] => value.clone(),
-            _ => OpValue::error(OpError::named("TypeError", "echo expects one value")),
+            _ => OpValue::error(JsError::new("TypeError", "echo expects one value")),
         }
     }
 
@@ -536,12 +532,12 @@ impl ModuleLoader for CountingLoader {
         specifier: &str,
         _referrer: &str,
         _host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         self.resolves.set(self.resolves.get() + 1);
         Ok(ResolvedModule::new(specifier))
     }
 
-    fn load(&self, _specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+    fn load(&self, _specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         self.loads.set(self.loads.get() + 1);
         Ok(ModuleSource::javascript(""))
     }
@@ -555,8 +551,8 @@ fn reentrant_resolver_and_loader_guards_fail_cleanly() {
         resolves: Rc::clone(&resolves),
         loads: Rc::clone(&loads),
     });
-    let mut registered = crate::modules::RegisteredModules {
-        modules: Rc::new(RefCell::new(crate::modules::ModuleStore::default())),
+    let mut registered = super::modules::RegisteredModules {
+        modules: Rc::new(RefCell::new(super::modules::ModuleStore::default())),
         loader: Rc::new(RefCell::new(Some(loader))),
         in_host_call: Rc::new(Cell::new(true)),
         compile_callbacks: Rc::new(RefCell::new(rustc_hash::FxHashMap::default())),
@@ -577,7 +573,7 @@ fn reentrant_resolver_and_loader_guards_fail_cleanly() {
         )
         .expect("minimal helper");
         let resolve_error =
-            <crate::modules::RegisteredModules as rquickjs::loader::Resolver>::resolve(
+            <super::modules::RegisteredModules as rquickjs::loader::Resolver>::resolve(
                 &mut registered,
                 &ctx,
                 "",
@@ -595,7 +591,7 @@ fn reentrant_resolver_and_loader_guards_fail_cleanly() {
             message,
             "re-entrant module resolution or loading is not supported"
         );
-        let load_error = <crate::modules::RegisteredModules as rquickjs::loader::Loader>::load(
+        let load_error = <super::modules::RegisteredModules as rquickjs::loader::Loader>::load(
             &mut registered,
             &ctx,
             "nested.js",
@@ -610,7 +606,7 @@ fn reentrant_resolver_and_loader_guards_fail_cleanly() {
 }
 
 struct HostCallErrorLoader {
-    bridge_error: Rc<RefCell<Option<ModuleError>>>,
+    bridge_error: Rc<RefCell<Option<JsError>>>,
 }
 
 impl ModuleLoader for HostCallErrorLoader {
@@ -619,7 +615,7 @@ impl ModuleLoader for HostCallErrorLoader {
         _specifier: &str,
         _referrer: &str,
         host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         let result = host.call_global("__thinpack_test_throw__", &[]);
         match result {
             Ok(text) => Ok(ResolvedModule::new(text)),
@@ -630,7 +626,7 @@ impl ModuleLoader for HostCallErrorLoader {
         }
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         Ok(ModuleSource::javascript(format!(
             "export const name = {specifier:?};"
         )))
@@ -754,26 +750,20 @@ impl ModuleLoader for ImportMetaResolveLoader {
         specifier: &str,
         referrer: &str,
         _host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         self.seen
             .borrow_mut()
             .push((specifier.to_owned(), referrer.to_owned()));
         match specifier {
             "pkg/sub" => Ok(ResolvedModule::new("file:///app/node_modules/pkg/sub.js")),
-            "missing-pkg" => Err(
-                ModuleError::new("Error", "Cannot find package 'missing-pkg'")
-                    .with_code("ERR_MODULE_NOT_FOUND"),
-            ),
-            other => Err(ModuleError::generic(format!(
-                "unexpected resolve `{other}`"
-            ))),
+            "missing-pkg" => Err(JsError::new("Error", "Cannot find package 'missing-pkg'")
+                .with_code("ERR_MODULE_NOT_FOUND")),
+            other => Err(JsError::generic(format!("unexpected resolve `{other}`"))),
         }
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
-        Err(ModuleError::generic(format!(
-            "unexpected load `{specifier}`"
-        )))
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+        Err(JsError::generic(format!("unexpected load `{specifier}`")))
     }
 }
 
@@ -1036,7 +1026,7 @@ async fn observes_host_promise_settlements_and_errors() {
     assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
     assert_eq!(
         core.take_promise_result(fail_promise),
-        Some(Err(OpError::named("RangeError", "async boom")))
+        Some(Err(JsError::new("RangeError", "async boom")))
     );
     assert!(matches!(
         core.cancel_promise(fail_promise),
@@ -1440,7 +1430,7 @@ async fn core_promise_controls_and_details_match_lifecycle() {
 async fn core_async_context_error_classes_and_memory() {
     let mut core = test_core(
         Extension::new("core-hooks").op(OpDecl::sync("fs_fail", |_args: &[OpValue]| {
-            OpValue::error(OpError::named("FsError", "forced fs failure"))
+            OpValue::error(JsError::new("FsError", "forced fs failure"))
         })),
     );
     core.evaluate(
@@ -2301,17 +2291,15 @@ impl ModuleLoader for SingleModuleLoader {
         specifier: &str,
         _referrer: &str,
         _host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         Ok(ResolvedModule::new(specifier))
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         if specifier == self.0 {
             Ok(ModuleSource::javascript(self.1))
         } else {
-            Err(ModuleError::generic(format!(
-                "unknown module `{specifier}`"
-            )))
+            Err(JsError::generic(format!("unknown module `{specifier}`")))
         }
     }
 }
@@ -2326,26 +2314,24 @@ impl ModuleLoader for PathReferrerLoader {
         specifier: &str,
         referrer: &str,
         _host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         self.seen
             .borrow_mut()
             .push((specifier.to_owned(), referrer.to_owned()));
         if specifier == "./dep.mjs" && referrer == "file:///app/main.js" {
             Ok(ResolvedModule::new("file:///app/dep.mjs"))
         } else {
-            Err(ModuleError::generic(format!(
+            Err(JsError::generic(format!(
                 "unexpected import `{specifier}` from `{referrer}`"
             )))
         }
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         if specifier == "file:///app/dep.mjs" {
             Ok(ModuleSource::javascript("export default 42;"))
         } else {
-            Err(ModuleError::generic(format!(
-                "unknown module `{specifier}`"
-            )))
+            Err(JsError::generic(format!("unknown module `{specifier}`")))
         }
     }
 }
@@ -2404,7 +2390,7 @@ fn typed_array_views_round_trip_empty_generic_and_detached_cases() {
     fn mirror(args: &[OpValue]) -> OpValue {
         match args {
             [value] => value.clone(),
-            _ => OpValue::error(OpError::named("TypeError", "mirror expects one value")),
+            _ => OpValue::error(JsError::new("TypeError", "mirror expects one value")),
         }
     }
 
@@ -2486,7 +2472,7 @@ impl ModuleLoader for AttributeLoader {
         specifier: &str,
         _referrer: &str,
         _host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         Ok(ResolvedModule::new(specifier))
     }
 
@@ -2496,20 +2482,18 @@ impl ModuleLoader for AttributeLoader {
         _referrer: &str,
         attributes: &[(String, String)],
         _host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         self.attributes
             .borrow_mut()
             .extend(attributes.iter().cloned());
         Ok(ResolvedModule::new(specifier))
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         if specifier == "file:///attrs/data.json" {
             Ok(ModuleSource::json("{\"value\":7}"))
         } else {
-            Err(ModuleError::generic(format!(
-                "unknown module `{specifier}`"
-            )))
+            Err(JsError::generic(format!("unknown module `{specifier}`")))
         }
     }
 }
@@ -2557,16 +2541,16 @@ impl ModuleLoader for PropertyErrorLoader {
         specifier: &str,
         _referrer: &str,
         _host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
+    ) -> Result<ResolvedModule, JsError> {
         Err(
-            ModuleError::new("TypeError", format!("cannot resolve `{specifier}`"))
+            JsError::new("TypeError", format!("cannot resolve `{specifier}`"))
                 .with_code("ERR_MODULE_NOT_FOUND")
                 .with_property("url", "file:///missing.js")
                 .with_property("detail", "extra"),
         )
     }
 
-    fn load(&self, _specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+    fn load(&self, _specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         Ok(ModuleSource::javascript(""))
     }
 }
@@ -2923,7 +2907,7 @@ fn resized_resizable_array_buffer_views_read_and_write_live_length() {
     fn read_bytes(args: &[OpValue]) -> OpValue {
         match args {
             [OpValue::Bytes(bytes) | OpValue::ArrayBuffer(bytes)] => OpValue::Bytes(bytes.clone()),
-            _ => OpValue::error(OpError::named("TypeError", "read_bytes expects a buffer")),
+            _ => OpValue::error(JsError::new("TypeError", "read_bytes expects a buffer")),
         }
     }
 
@@ -2938,7 +2922,7 @@ fn resized_resizable_array_buffer_views_read_and_write_live_length() {
                     u32::try_from(guard.len()).expect("test buffer length fits u32"),
                 ))
             }
-            _ => OpValue::error(OpError::named(
+            _ => OpValue::error(JsError::new(
                 "TypeError",
                 "increment_bytes expects a mutable buffer",
             )),
@@ -3018,7 +3002,7 @@ fn immutable_array_buffer_rejects_mutable_buffer_op_without_mutating() {
                 bytes.borrow_mut().fill(0xff);
                 OpValue::Void
             }
-            _ => OpValue::error(OpError::named(
+            _ => OpValue::error(JsError::new(
                 "TypeError",
                 "fill_bytes expects a mutable buffer",
             )),

@@ -9,11 +9,12 @@ use rquickjs::{
     Value, qjs,
 };
 use smallvec::SmallVec;
-use thinpack_engine::{OpError, OpValue};
 
-use crate::BridgeHelpers;
-use crate::error::{RQuickJsError, describe_value_type, map_engine_error};
-use crate::ops::OpHelpers;
+use super::BridgeHelpers;
+use super::error::{RQuickJsError, describe_value_type, map_engine_error};
+use super::ops::OpHelpers;
+use crate::error::JsError;
+use crate::value::OpValue;
 
 pub(crate) enum ConversionError {
     Unsupported(String),
@@ -131,7 +132,7 @@ pub(crate) fn write_mutable_views<'js>(
             .write_array_buffer_view_bytes
             .call((value, source))?;
         if !error.is_empty() {
-            let value = make_js_error_with(&helpers.make_error, &OpError::new(error))?;
+            let value = make_js_error_with(&helpers.make_error, &JsError::generic(error))?;
             return Err(ctx.throw(value));
         }
     }
@@ -628,36 +629,39 @@ fn big_int_from_string<'js>(
     }
 }
 
-pub(crate) fn error_property_arguments<'a>(
-    properties: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Vec<String> {
+pub(crate) fn error_property_arguments(error: &JsError) -> Vec<String> {
     let mut arguments = Vec::new();
-    for (key, value) in properties {
-        arguments.push(key.to_owned());
-        arguments.push(value.to_owned());
+    let has_code = error.properties.iter().any(|(key, _)| key == "code");
+    let has_stack = error.properties.iter().any(|(key, _)| key == "stack");
+    if !has_code && let Some(code) = &error.code {
+        arguments.push("code".to_owned());
+        arguments.push(code.clone());
+    }
+    if !has_stack && let Some(stack) = &error.stack {
+        arguments.push("stack".to_owned());
+        arguments.push(stack.clone());
+    }
+    for (key, value) in &error.properties {
+        arguments.push(key.clone());
+        arguments.push(value.clone());
     }
     arguments
 }
 
 pub(crate) fn make_js_error_with<'js>(
     make_error: &Function<'js>,
-    error: &OpError,
+    error: &JsError,
 ) -> rquickjs::Result<Value<'js>> {
     make_error.call((
         error.name.as_str(),
         error.message.as_str(),
-        error_property_arguments(
-            error
-                .properties
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        ),
+        error_property_arguments(error),
     ))
 }
 
 fn make_js_error_for_helpers<'js>(
     ctx: &Ctx<'js>,
-    error: &OpError,
+    error: &JsError,
     helpers: ToJsHelpers<'_, 'js>,
 ) -> rquickjs::Result<Value<'js>> {
     match helpers {
@@ -675,7 +679,7 @@ fn make_js_error_for_helpers<'js>(
 
 pub(crate) fn throw_op_error<'js>(
     ctx: &Ctx<'js>,
-    error: &OpError,
+    error: &JsError,
     make_error: &Function<'js>,
 ) -> rquickjs::Result<Value<'js>> {
     let value = make_js_error_with(make_error, error)?;

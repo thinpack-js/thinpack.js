@@ -7,15 +7,15 @@ use std::time::Instant;
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
-use crate::backend::{CoreError, EngineBackend};
 use crate::dispatch::{InstalledOp, OpDispatcher, dispatch_with_origin};
-use crate::error::ExceptionInfo;
+use crate::error::{CoreError, JsError};
 use crate::extension::{Extension, OpDecl};
 use crate::loader::ModuleLoader;
 use crate::module::{ModuleId, ModuleRegistry, ModuleStatus, Registration};
 use crate::op_state::OpState;
+use crate::rquickjs::RQuickJsRuntime;
 use crate::state::{CoreState, SettledOp};
-use crate::value::{OpError, OpId, OpValue, PromiseId};
+use crate::value::{OpId, OpValue, PromiseId};
 
 /// Result of invoking an op from the engine-facing binding.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,30 +46,26 @@ pub enum LoopExit {
     Exit(i32),
 }
 
-/// Engine-neutral runtime state around an [`EngineBackend`].
+/// Tokio-driven runtime core backed by `rquickjs`.
 #[derive(Debug)]
-pub struct RuntimeCore<B: EngineBackend> {
-    backend: B,
-    runtime: B::Runtime,
+pub struct RuntimeCore {
+    runtime: RQuickJsRuntime,
     state: Rc<RefCell<CoreState>>,
     op_state: Rc<RefCell<OpState>>,
     modules: ModuleRegistry,
     exit_code: Option<i32>,
 }
 
-impl<B: EngineBackend> RuntimeCore<B> {
-    /// Creates the backend runtime state and an empty core.
+impl RuntimeCore {
+    /// Creates an `rquickjs` runtime and an empty core.
     /// # Errors
     /// Returns [`CoreError::Backend`] on runtime creation failure.
-    pub fn new(mut backend: B) -> Result<Self, CoreError<B::Error>> {
+    pub fn new() -> Result<Self, CoreError> {
         let op_state = Rc::new(RefCell::new(OpState::new()));
         let state = Rc::new(RefCell::new(CoreState::new(Rc::clone(&op_state))));
-        let runtime = backend.create_runtime().map_err(CoreError::Backend)?;
-        if let Some(host) = backend.host(&runtime) {
-            op_state.borrow_mut().set_host(host);
-        }
+        let runtime = RQuickJsRuntime::new().map_err(CoreError::Backend)?;
+        op_state.borrow_mut().set_host(runtime.host());
         Ok(Self {
-            backend,
             runtime,
             state,
             op_state,
@@ -78,16 +74,36 @@ impl<B: EngineBackend> RuntimeCore<B> {
         })
     }
 
-    /// Returns the backend runtime state for host inspection.
-    #[must_use]
-    pub const fn runtime(&self) -> &B::Runtime {
+    #[cfg(test)]
+    pub(crate) fn with_fail_install_at(index: usize) -> Result<Self, CoreError> {
+        let core = Self::new()?;
+        core.set_fail_install_after(index);
+        Ok(core)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_install_after(&self, index: usize) {
+        self.runtime.set_fail_install_after(index);
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn runtime(&self) -> &RQuickJsRuntime {
         &self.runtime
     }
 
-    /// Returns the backend runtime state mutably for host setup.
-    #[must_use]
-    pub const fn runtime_mut(&mut self) -> &mut B::Runtime {
-        &mut self.runtime
+    #[cfg(test)]
+    pub(crate) fn dispatcher(&self) -> OpDispatcher {
+        OpDispatcher::new(Rc::clone(&self.state))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_promise_ids(&self) -> Vec<PromiseId> {
+        self.state
+            .borrow()
+            .pending_promises
+            .keys()
+            .copied()
+            .collect()
     }
 
     /// Borrows the core op state; drop the guard before invoking ops or running turns.
@@ -110,7 +126,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// or a startup script.
     /// # Panics
     /// Panics if the op registry exceeds `u32::MAX` entries.
-    pub fn register_extension(&mut self, extension: Extension) -> Result<(), CoreError<B::Error>> {
+    pub fn register_extension(&mut self, extension: Extension) -> Result<(), CoreError> {
         let Extension {
             ops,
             js_files,
@@ -149,8 +165,8 @@ impl<B: EngineBackend> RuntimeCore<B> {
                 .zip(&ops)
                 .map(|(raw_id, decl)| InstalledOp::new(OpId(raw_id), decl, dispatcher.clone()))
                 .collect();
-            self.backend
-                .install_ops(&mut self.runtime, &bindings)
+            self.runtime
+                .install_ops(&bindings)
                 .map_err(CoreError::Backend)?;
             let mut state = self.state.borrow_mut();
             for (raw_id, decl) in (first_id..=last_id).zip(ops) {
@@ -163,8 +179,8 @@ impl<B: EngineBackend> RuntimeCore<B> {
         }
         for (name, script) in scripts {
             let result = self
-                .backend
-                .execute_script_named(&mut self.runtime, name, &script)
+                .runtime
+                .execute_script_named(name, &script)
                 .map_err(CoreError::Backend);
             self.finish_backend_call(result)?;
         }
@@ -188,11 +204,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// [`take_promise_result`](Self::take_promise_result).
     /// # Errors
     /// Returns [`CoreError::UnknownOp`] or [`CoreError::Backend`].
-    pub fn invoke(
-        &mut self,
-        op_id: OpId,
-        args: Vec<OpValue>,
-    ) -> Result<OpOutcome, CoreError<B::Error>> {
+    pub fn invoke(&mut self, op_id: OpId, args: Vec<OpValue>) -> Result<OpOutcome, CoreError> {
         let outcome =
             dispatch_with_origin(&self.state, op_id, args, true).map_err(CoreError::UnknownOp)?;
         self.flush_settlements()?;
@@ -201,7 +213,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
 
     /// Takes a host promise's one-shot result, or `None` while pending/unknown/taken.
     #[must_use]
-    pub fn take_promise_result(&mut self, promise: PromiseId) -> Option<Result<OpValue, OpError>> {
+    pub fn take_promise_result(&mut self, promise: PromiseId) -> Option<Result<OpValue, JsError>> {
         self.state.borrow_mut().host_results.remove(&promise)
     }
 
@@ -209,7 +221,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// (exposed to host callers); unknown or settled ids fail.
     /// # Errors
     /// Returns [`CoreError::UnknownPromise`] or [`CoreError::Backend`].
-    pub fn cancel_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
+    pub fn cancel_promise(&mut self, promise: PromiseId) -> Result<(), CoreError> {
         let canceled = self.state.borrow_mut().cancel_promise(promise);
         if !canceled {
             return Err(CoreError::UnknownPromise(promise));
@@ -220,25 +232,18 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// Evaluates a script through the backend.
     /// # Errors
     /// Returns [`CoreError::Backend`] on evaluation or settlement failure.
-    pub fn evaluate(&mut self, source: &str) -> Result<OpValue, CoreError<B::Error>> {
-        let result = self
-            .backend
-            .eval_script(&mut self.runtime, source)
-            .map_err(CoreError::Backend);
+    pub fn evaluate(&mut self, source: &str) -> Result<OpValue, CoreError> {
+        let result = self.runtime.eval_script(source).map_err(CoreError::Backend);
         self.finish_backend_call(result)
     }
 
     /// Evaluates a script attributed to `name` for stack traces and debugger filenames.
     /// # Errors
     /// Returns [`CoreError::Backend`] on evaluation or settlement failure.
-    pub fn evaluate_named(
-        &mut self,
-        name: &str,
-        source: &str,
-    ) -> Result<OpValue, CoreError<B::Error>> {
+    pub fn evaluate_named(&mut self, name: &str, source: &str) -> Result<OpValue, CoreError> {
         let result = self
-            .backend
-            .eval_script_named(&mut self.runtime, name, source)
+            .runtime
+            .eval_script_named(name, source)
             .map_err(CoreError::Backend);
         self.finish_backend_call(result)
     }
@@ -246,10 +251,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// Evaluates a named script for its side effects, discarding its completion value.
     /// # Errors
     /// Returns [`CoreError::Backend`] on evaluation or settlement failure.
-    pub fn execute_script(&mut self, name: &str, source: &str) -> Result<(), CoreError<B::Error>> {
+    pub fn execute_script(&mut self, name: &str, source: &str) -> Result<(), CoreError> {
         let result = self
-            .backend
-            .execute_script_named(&mut self.runtime, name, source)
+            .runtime
+            .execute_script_named(name, source)
             .map_err(CoreError::Backend);
         self.finish_backend_call(result)
     }
@@ -257,10 +262,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// Resolves, loads and compiles a host module without evaluating it.
     /// # Errors
     /// Returns [`CoreError::Backend`] when resolution, loading or compilation fails.
-    pub fn precompile_host_module(&mut self, specifier: &str) -> Result<(), CoreError<B::Error>> {
+    pub fn precompile_host_module(&mut self, specifier: &str) -> Result<(), CoreError> {
         let result = self
-            .backend
-            .precompile_module(&mut self.runtime, specifier)
+            .runtime
+            .precompile_module(specifier)
             .map_err(CoreError::Backend);
         self.finish_backend_call(result)
     }
@@ -273,29 +278,21 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// resolutions and loads without clearing already registered or loaded sources.
     /// # Errors
     /// Returns [`CoreError::Backend`] when the backend rejects the loader.
-    pub fn set_module_loader(
-        &mut self,
-        loader: Rc<dyn ModuleLoader>,
-    ) -> Result<(), CoreError<B::Error>> {
-        self.backend
-            .set_module_loader(&mut self.runtime, loader)
-            .map_err(CoreError::Backend)
+    pub fn set_module_loader(&mut self, loader: Rc<dyn ModuleLoader>) -> Result<(), CoreError> {
+        self.runtime.set_module_loader(loader);
+        Ok(())
     }
 
     /// Marks `specifier` as the main entry module reported by `import.meta.main`.
     ///
-    /// Backends that populate `import.meta.main` set it to `true` only for this
-    /// module and `false` for every other module. Call this before the entry module
-    /// is loaded or declared, since metadata is populated when a module is compiled.
-    /// Backends without `import.meta` metadata ignore the marker.
+    /// `import.meta.main` is `true` only for this module and `false` for every other
+    /// module. Call this before the entry module is loaded or declared, since metadata
+    /// is populated when a module is compiled.
     /// # Errors
     /// Returns [`CoreError::Backend`] when the backend rejects the marker.
-    pub fn set_main_module(&mut self, specifier: &str) -> Result<(), CoreError<B::Error>> {
-        let result = self
-            .backend
-            .set_main_module(&mut self.runtime, specifier)
-            .map_err(CoreError::Backend);
-        self.finish_backend_call(result)
+    pub fn set_main_module(&mut self, specifier: &str) -> Result<(), CoreError> {
+        self.runtime.set_main_module(specifier);
+        self.finish_backend_call(Ok(()))
     }
 
     /// Registers a module source under `specifier`, idempotently for identical source;
@@ -309,7 +306,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
         &mut self,
         specifier: &str,
         source: &str,
-    ) -> Result<ModuleId, CoreError<B::Error>> {
+    ) -> Result<ModuleId, CoreError> {
         let id = match self.modules.check_registration(specifier, source) {
             Registration::Existing(id) => return Ok(id),
             Registration::Conflicting => {
@@ -317,9 +314,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
             }
             Registration::New(id) => id,
         };
-        self.backend
-            .register_module(&mut self.runtime, specifier, source)
-            .map_err(CoreError::Backend)?;
+        self.runtime.register_module(specifier, source);
         self.modules.insert(id, specifier, source.to_owned());
         Ok(id)
     }
@@ -332,7 +327,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// [`evaluate_host_module`](Self::evaluate_host_module).
     /// # Errors
     /// Returns [`CoreError::UnknownModuleSpecifier`] or [`CoreError::Backend`].
-    pub fn evaluate_module(&mut self, specifier: &str) -> Result<ModuleId, CoreError<B::Error>> {
+    pub fn evaluate_module(&mut self, specifier: &str) -> Result<ModuleId, CoreError> {
         let (id, started) = self
             .modules
             .evaluation(specifier)
@@ -356,10 +351,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// # Errors
     /// Returns [`CoreError::Backend`] when no loader is installed or the backend
     /// cannot start evaluation.
-    pub fn evaluate_host_module(
-        &mut self,
-        specifier: &str,
-    ) -> Result<ModuleId, CoreError<B::Error>> {
+    pub fn evaluate_host_module(&mut self, specifier: &str) -> Result<ModuleId, CoreError> {
         if let Some((id, started)) = self.modules.evaluation(specifier) {
             return self.start_module_if_needed(specifier, id, started);
         }
@@ -374,7 +366,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
         specifier: &str,
         id: ModuleId,
         started: bool,
-    ) -> Result<ModuleId, CoreError<B::Error>> {
+    ) -> Result<ModuleId, CoreError> {
         if !started {
             self.start_module_evaluation(specifier)?;
             self.modules.mark_evaluation_started(id);
@@ -382,10 +374,10 @@ impl<B: EngineBackend> RuntimeCore<B> {
         Ok(id)
     }
 
-    fn start_module_evaluation(&mut self, specifier: &str) -> Result<(), CoreError<B::Error>> {
+    fn start_module_evaluation(&self, specifier: &str) -> Result<(), CoreError> {
         let result = self
-            .backend
-            .evaluate_module(&mut self.runtime, specifier)
+            .runtime
+            .evaluate_module(specifier)
             .map_err(CoreError::Backend);
         self.finish_backend_call(result)
     }
@@ -393,27 +385,25 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// Returns a registered module's backend evaluation status.
     /// # Errors
     /// Returns [`CoreError::UnknownModule`] or [`CoreError::Backend`].
-    pub fn module_status(&mut self, id: ModuleId) -> Result<ModuleStatus, CoreError<B::Error>> {
+    pub fn module_status(&mut self, id: ModuleId) -> Result<ModuleStatus, CoreError> {
         let specifier = self
             .modules
             .specifier(id)
             .ok_or(CoreError::UnknownModule(id))?;
-        self.backend
-            .module_status(&mut self.runtime, specifier)
-            .map_err(CoreError::Backend)
+        Ok(self.runtime.module_status(specifier))
     }
 
     /// Keeps a pending op promise refed, holding the loop open.
     /// # Errors
     /// Returns [`CoreError::UnknownPromise`] for an unknown or settled promise.
-    pub fn ref_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
+    pub fn ref_promise(&mut self, promise: PromiseId) -> Result<(), CoreError> {
         self.set_promise_refed(promise, true)
     }
 
     /// Drops the loop-keeping ref on a pending op promise.
     /// # Errors
     /// Returns [`CoreError::UnknownPromise`] for an unknown or settled promise.
-    pub fn unref_promise(&mut self, promise: PromiseId) -> Result<(), CoreError<B::Error>> {
+    pub fn unref_promise(&mut self, promise: PromiseId) -> Result<(), CoreError> {
         self.set_promise_refed(promise, false)
     }
 
@@ -425,17 +415,15 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// Returns a snapshot of unhandled rejections without clearing tracking.
     /// # Errors
     /// Returns [`CoreError::Backend`] if rejections cannot be snapshotted.
-    pub fn unhandled_rejections(&mut self) -> Result<Vec<ExceptionInfo>, CoreError<B::Error>> {
-        self.backend
-            .unhandled_rejections(&mut self.runtime)
-            .map_err(CoreError::Backend)
+    pub fn unhandled_rejections(&mut self) -> Result<Vec<JsError>, CoreError> {
+        Ok(self.runtime.unhandled_rejections())
     }
 
     /// Runs one turn: drains jobs, fires at most one due timer/immediate while refed
     /// handles remain, or waits for a settlement/timer; unrefed handles report [`Turn::Idle`].
     /// # Errors
     /// Returns [`CoreError::Backend`] on backend failure.
-    pub async fn turn(&mut self) -> Result<Turn, CoreError<B::Error>> {
+    pub async fn turn(&mut self) -> Result<Turn, CoreError> {
         if let Some(code) = self.exit_code {
             return Ok(Turn::Exit(code));
         }
@@ -444,10 +432,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
 
         loop {
             let active_promises = self.state.borrow().has_refed_promise();
-            let active_timers = self
-                .backend
-                .has_refed_timers_or_immediates(&mut self.runtime)
-                .map_err(CoreError::Backend)?;
+            let active_timers = self.runtime.has_refed_timers_or_immediates();
             if !active_promises && !active_timers {
                 return Ok(if worked { Turn::Work } else { Turn::Idle });
             }
@@ -456,10 +441,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
                 return Ok(Turn::Work);
             }
 
-            let deadline = self
-                .backend
-                .next_timer_deadline(&mut self.runtime)
-                .map_err(CoreError::Backend)?;
+            let deadline = self.runtime.next_timer_deadline();
             let sleep =
                 std::pin::pin!(deadline.map(|deadline| tokio::time::sleep_until(deadline.into())));
             let wait = WaitForEvent {
@@ -485,7 +467,7 @@ impl<B: EngineBackend> RuntimeCore<B> {
     /// Turns the event loop until idle or exit was requested.
     /// # Errors
     /// Returns [`CoreError::Backend`] on backend failure.
-    pub async fn run_until_idle(&mut self) -> Result<LoopExit, CoreError<B::Error>> {
+    pub async fn run_until_idle(&mut self) -> Result<LoopExit, CoreError> {
         loop {
             match self.turn().await? {
                 Turn::Work => tokio::task::yield_now().await,
@@ -495,12 +477,11 @@ impl<B: EngineBackend> RuntimeCore<B> {
         }
     }
 
-    fn run_due_callback(&mut self, immediate: bool) -> Result<bool, CoreError<B::Error>> {
+    fn run_due_callback(&self, immediate: bool) -> Result<bool, CoreError> {
         let result = if immediate {
-            self.backend.run_immediate(&mut self.runtime)
+            self.runtime.run_immediate()
         } else {
-            self.backend
-                .run_due_timer(&mut self.runtime, Instant::now())
+            self.runtime.run_due_timer(Instant::now())
         };
         let ran = self.finish_backend_call(result.map_err(CoreError::Backend))?;
         if ran {
@@ -509,45 +490,30 @@ impl<B: EngineBackend> RuntimeCore<B> {
         Ok(ran)
     }
 
-    fn flush_settlements(&mut self) -> Result<(), CoreError<B::Error>> {
+    fn flush_settlements(&self) -> Result<(), CoreError> {
         while let Some(SettledOp { promise_id, value }) =
             self.state.borrow_mut().queued_settlements.pop_front()
         {
             let delivery = match value {
-                OpValue::Error(error) => {
-                    self.backend
-                        .reject_promise(&mut self.runtime, promise_id, *error)
-                }
-                value => self
-                    .backend
-                    .resolve_promise(&mut self.runtime, promise_id, value),
+                OpValue::Error(error) => self.runtime.reject_promise(promise_id, &error),
+                value => self.runtime.resolve_promise(promise_id, value),
             };
             delivery.map_err(CoreError::Backend)?;
         }
         Ok(())
     }
 
-    fn finish_backend_call<T>(
-        &mut self,
-        result: Result<T, CoreError<B::Error>>,
-    ) -> Result<T, CoreError<B::Error>> {
+    fn finish_backend_call<T>(&self, result: Result<T, CoreError>) -> Result<T, CoreError> {
         let flushed = self.flush_settlements();
         result.and_then(|value| flushed.map(|()| value))
     }
 
-    fn drain_jobs(&mut self) -> Result<usize, CoreError<B::Error>> {
-        let result = self
-            .backend
-            .drain_jobs(&mut self.runtime)
-            .map_err(CoreError::Backend);
+    fn drain_jobs(&self) -> Result<usize, CoreError> {
+        let result = self.runtime.drain_jobs().map_err(CoreError::Backend);
         self.finish_backend_call(result)
     }
 
-    fn set_promise_refed(
-        &self,
-        promise: PromiseId,
-        refed: bool,
-    ) -> Result<(), CoreError<B::Error>> {
+    fn set_promise_refed(&self, promise: PromiseId, refed: bool) -> Result<(), CoreError> {
         let updated = self.state.borrow_mut().set_promise_refed(promise, refed);
         updated
             .then_some(())

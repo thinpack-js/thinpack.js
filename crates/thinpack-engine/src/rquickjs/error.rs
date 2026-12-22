@@ -3,11 +3,11 @@ use std::ffi::c_char;
 
 use rquickjs::{Coerced, Ctx, Exception, FromJs, Object, Symbol, Value, qjs};
 use rustc_hash::{FxHashMap, FxHashSet};
-use thinpack_engine::{EngineError, ExceptionInfo};
 
-use crate::{RQuickJsRuntime, notify_unhandled_rejection};
+use super::{RQuickJsRuntime, notify_unhandled_rejection};
+use crate::error::JsError;
 
-/// Backend failure surfaced through the core's backend error variant.
+/// Error surfaced by the `rquickjs` runtime through [`crate::CoreError::Backend`].
 #[derive(Debug, thiserror::Error)]
 pub enum RQuickJsError {
     /// An engine-level failure reported by `rquickjs`.
@@ -15,7 +15,7 @@ pub enum RQuickJsError {
     Engine(#[source] rquickjs::Error),
     /// A JavaScript exception with engine-neutral structured details.
     #[error("{0}")]
-    JsException(ExceptionInfo),
+    JsException(JsError),
     /// A JavaScript value that cannot cross the engine-neutral op boundary.
     #[error("unsupported JavaScript value: {0}")]
     UnsupportedValue(String),
@@ -28,8 +28,10 @@ pub enum RQuickJsError {
     InstallFailure(usize),
 }
 
-impl EngineError for RQuickJsError {
-    fn exception(&self) -> Option<&ExceptionInfo> {
+impl RQuickJsError {
+    /// Returns the structured JavaScript exception carried by this error, if any.
+    #[must_use]
+    pub const fn exception(&self) -> Option<&JsError> {
         if let Self::JsException(exception) = self {
             Some(exception)
         } else {
@@ -42,11 +44,11 @@ impl EngineError for RQuickJsError {
 #[derive(Default)]
 pub(crate) struct RejectionState {
     next_seq: u64,
-    entries: FxHashMap<u64, (u64, ExceptionInfo)>,
+    entries: FxHashMap<u64, (u64, JsError)>,
 }
 
 impl RejectionState {
-    pub(crate) fn record_unhandled(&mut self, key: u64, exception: ExceptionInfo) {
+    pub(crate) fn record_unhandled(&mut self, key: u64, exception: JsError) {
         if let Some((_, existing)) = self.entries.get_mut(&key) {
             *existing = exception;
         } else {
@@ -60,7 +62,7 @@ impl RejectionState {
         self.entries.remove(&key).is_some()
     }
 
-    pub(crate) fn snapshot(&self) -> Vec<ExceptionInfo> {
+    pub(crate) fn snapshot(&self) -> Vec<JsError> {
         let mut entries: Vec<_> = self.entries.values().collect();
         entries.sort_unstable_by_key(|(seq, _)| *seq);
         entries
@@ -173,9 +175,9 @@ pub(crate) fn map_engine_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> RQuickJ
     }
 }
 
-pub(crate) fn exception_details(value: &Value<'_>) -> ExceptionInfo {
+pub(crate) fn exception_details(value: &Value<'_>) -> JsError {
     let Some(exception) = value.as_exception() else {
-        return ExceptionInfo::new("Error", thrown_value_message(value), None);
+        return JsError::new("Error", thrown_value_message(value));
     };
     let name = exception
         .get::<_, Option<String>>("name")
@@ -183,12 +185,11 @@ pub(crate) fn exception_details(value: &Value<'_>) -> ExceptionInfo {
         .flatten()
         .unwrap_or_else(|| "Error".to_owned());
     let properties = exception_properties(exception);
-    ExceptionInfo::new(
-        name,
-        exception.message().unwrap_or_default(),
-        exception.stack(),
-    )
-    .with_properties(properties)
+    let mut error = JsError::new(name, exception.message().unwrap_or_default());
+    if let Some(stack) = exception.stack() {
+        error = error.with_stack(stack);
+    }
+    error.with_properties(properties)
 }
 
 fn exception_properties<'js>(exception: &Exception<'js>) -> Vec<(String, String)> {

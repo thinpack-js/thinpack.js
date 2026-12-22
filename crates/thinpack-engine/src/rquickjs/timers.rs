@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use rquickjs::{Ctx, Exception, Function};
 use rustc_hash::FxHashMap;
 
-use crate::convert::engine_helpers;
-use crate::error::{RQuickJsError, map_engine_error};
-use crate::{BridgeHelpers, RQuickJsRuntime};
+use super::convert::engine_helpers;
+use super::error::{RQuickJsError, map_engine_error};
+use super::{BridgeHelpers, RQuickJsRuntime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimerKind {
