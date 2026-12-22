@@ -212,7 +212,20 @@
     return leftLength > rightLength ? 1 : -1;
   };
 
-  const compare = (left, right) => op_binding_compare(toBytes(left), toBytes(right));
+  const compare = (left, right) => {
+    const a = toBytes(left);
+    const b = toBytes(right);
+    if (!(a.buffer instanceof SharedArrayBuffer) && !(b.buffer instanceof SharedArrayBuffer)) {
+      return op_binding_compare(a, b);
+    }
+    const len = Math.min(a.length, b.length);
+    for (let i = 0; i < len; i += 1) {
+      const x = a[i];
+      const y = b[i];
+      if (x !== y) return x < y ? -1 : 1;
+    }
+    return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+  };
 
   // The subarrays are views, so the scan itself is the native comparison.
   const compareOffset = (source, target, targetStart, sourceStart, targetEnd, sourceEnd) => {
