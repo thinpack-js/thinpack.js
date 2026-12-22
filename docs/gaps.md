@@ -71,10 +71,15 @@ usage are documented in the [runtime reference](reference.md).
   for every zone, historical metazone changes are not modeled, and
   `formatRange`/`formatRangeToParts` plus the `dayPeriod` component option are
   absent.
-- Other `Intl` constructors (`Collator`, `NumberFormat`, `ListFormat`,
-  `PluralRules`, `RelativeTimeFormat`, `Locale`, `DurationFormat`, `Segmenter`)
-  are deterministic English approximations with Node's call/`new` rules and
-  basic APIs rather than data-backed ICU output.
+- `Intl.DisplayNames` is backed by embedded CLDR 48.0 English display names
+  (`crates/thinpack-rt/src/bootstrap/intl_display_names.js`) and matches Node
+  26 for `of()`/`resolvedOptions()` and its `type`, `style`, `fallback` and
+  `languageDisplay` options in English; non-English locales still use English
+  names while preserving the requested locale tag. Other `Intl` constructors
+  (`Collator`, `NumberFormat`, `ListFormat`, `PluralRules`,
+  `RelativeTimeFormat`, `Locale`, `DurationFormat`, `Segmenter`) are
+  deterministic English approximations with Node's call/`new` rules and basic
+  APIs rather than data-backed ICU output.
 
 ## Globals
 
