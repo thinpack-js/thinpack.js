@@ -2073,6 +2073,8 @@ module.exports = function serveGuiFiles(uri) {
         analysis.warnings
     );
 }
+
+#[test]
 fn package_manifest_assets_include_globbed_runtime_trees() {
     let fs = MemoryFs::new(&[
         (
