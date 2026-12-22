@@ -29,13 +29,13 @@ cargo xtask apps
 Use `cargo xtask apps --dist <unpacked-release-directory>` to measure a separately
 extracted archive. [Fixture and baseline instructions](../tests/apps/README.md)
 
-## 0.8.5 app sizes
+## 0.8.6 app sizes
 
 The current Size workflow baseline for Linux x86_64 with the GNU QuickJS release kit and the
 pinned fixtures in `tests/apps/`. Sizes are MiB with `gzip -9` in parentheses; full byte
 counts live in [`tests/apps/baseline.toml`](../tests/apps/baseline.toml).
 
-| App | Thinpack 0.8.5 | gzip |
+| App | Thinpack 0.8.6 | gzip |
 | --- | ---: | ---: |
 | Hello World | 2.48 | 1.31 |
 | `js-yaml@5.5.0` | 2.86 | 1.58 |
@@ -136,7 +136,7 @@ python3 tests/benchmarks/run.py \
 The generated `results.json` keeps every sample, runtime hash, and environment field;
 `results.md` is the table above. The rendered comparison graphic with the current size
 baseline and this runtime suite is
-[`docs/assets/benchmark-v0.8.5.svg`](assets/benchmark-v0.8.5.svg).
+[`docs/assets/benchmark-v0.8.6.svg`](assets/benchmark-v0.8.6.svg).
 
 ## Analyzer fast-path and cold pack measurements
 

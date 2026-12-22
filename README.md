@@ -62,7 +62,7 @@ memory, and `tsc` timings are from the v0.5 15-workload suite in
 in [`tests/apps/`](tests/apps). Lower is better for size, startup, memory, and `tsc` time.
 `@yao-pkg/pkg` is included for ecosystem context and was not measured in this repository.
 
-| | Thinpack 0.8.5 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
+| | Thinpack 0.8.6 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | Runtime | QuickJS-NG (interpreter) | Bun (JavaScriptCore) | Node.js (V8) | Node.js (V8; patched or stock SEA) |
 | Hello / `tsc` size | **2.48 / 5.05 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | Full Node binary (not measured here) |
@@ -81,7 +81,7 @@ JavaScript or the fastest possible cold start (Bun `--compile` or Node.js SEA).
 
 <p align="center">
   <a href="https://thinpack.dev/benchmarks">
-    <img src="docs/assets/benchmark-v0.8.5.svg" alt="Thinpack.js v0.8.5 vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
+    <img src="docs/assets/benchmark-v0.8.6.svg" alt="Thinpack.js v0.8.6 vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
   </a>
 </p>
 

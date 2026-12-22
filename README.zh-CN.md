@@ -55,7 +55,7 @@ Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动�
 上使用 [`tests/apps/`](tests/apps) 中的固定测试样例测得。体积、启动时间、内存和 `tsc`
 耗时均越低越好。`@yao-pkg/pkg` 仅用于生态对比，本仓库未对其进行测量。
 
-| | Thinpack 0.8.5 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
+| | Thinpack 0.8.6 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | 运行时 | QuickJS-NG（解释器） | Bun（JavaScriptCore） | Node.js（V8） | Node.js（V8；修补版或官方 SEA） |
 | Hello / `tsc` 体积 | **2.48 / 5.05 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | 完整 Node 二进制（本仓库未测量） |
@@ -73,7 +73,7 @@ Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动�
 
 <p align="center">
   <a href="https://thinpack.dev/zh">
-    <img src="docs/assets/benchmark-v0.8.5.svg" alt="Thinpack.js v0.8.5 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
+    <img src="docs/assets/benchmark-v0.8.6.svg" alt="Thinpack.js v0.8.6 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
   </a>
 </p>
 
