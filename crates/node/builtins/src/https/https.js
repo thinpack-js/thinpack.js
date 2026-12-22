@@ -2,6 +2,7 @@
   const http = require("node:http");
   const { ClientRequest } = http;
   const tls = require("node:tls");
+  const { codes } = require("node:thinpack/internal/errors");
 
   const kPerRequestCheckServerIdentity = Symbol("per-request checkServerIdentity");
   let perRequestCheckServerIdentityIndex = 0;
@@ -305,11 +306,76 @@
     delete this._sessionCache.map[key];
   };
 
+  const shouldUseEnvProxy = () => {
+    const env = process.env;
+    let enabled = env?.NODE_USE_ENV_PROXY === "1";
+    const applyFlags = (args) => {
+      for (const arg of args) {
+        if (arg === "--") break;
+        if (arg === "--use-env-proxy") enabled = true;
+        else if (arg === "--no-use-env-proxy") enabled = false;
+      }
+    };
+    if (typeof env?.NODE_OPTIONS === "string" && env.NODE_OPTIONS.trim() !== "") {
+      applyFlags(env.NODE_OPTIONS.trim().split(/\s+/));
+    }
+    if (Array.isArray(process.execArgv)) {
+      applyFlags(process.execArgv);
+    }
+    return enabled;
+  };
+
+  const redactProxyUrl = (proxyUrl) => {
+    const raw = `${proxyUrl}`;
+    try {
+      const parsedURL = new URL(raw);
+      if (parsedURL.username || parsedURL.password) {
+        parsedURL.username = "";
+        parsedURL.password = "";
+        return parsedURL.href;
+      }
+      return raw;
+    } catch {
+      return raw.replace(/\/\/[^/]*@/, "//[redacted]@");
+    }
+  };
+
+  const getInitialProxyEnv = () => {
+    if (!shouldUseEnvProxy()) return undefined;
+    const env = process.env;
+    const proxyUrl = env.https_proxy || env.HTTPS_PROXY;
+    if (!proxyUrl) return undefined;
+    if (proxyUrl.includes("\r") || proxyUrl.includes("\n")) {
+      throw new codes.ERR_PROXY_INVALID_CONFIG(
+        `Invalid proxy URL: ${redactProxyUrl(proxyUrl)}`,
+      );
+    }
+    let parsed;
+    try {
+      parsed = new URL(proxyUrl);
+    } catch {
+      throw new codes.ERR_PROXY_INVALID_CONFIG(redactProxyUrl(proxyUrl));
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new codes.ERR_PROXY_INVALID_CONFIG(
+        `Unsupported proxy protocol: ${parsed.protocol}`,
+      );
+    }
+    return {
+      http_proxy: env.http_proxy,
+      HTTP_PROXY: env.HTTP_PROXY,
+      https_proxy: env.https_proxy,
+      HTTPS_PROXY: env.HTTPS_PROXY,
+      no_proxy: env.no_proxy,
+      NO_PROXY: env.NO_PROXY,
+    };
+  };
+
   let globalAgent = new Agent({
     keepAlive: true,
     scheduling: "lifo",
     timeout: 5000,
-    proxyEnv: undefined,
+    proxyEnv: getInitialProxyEnv(),
   });
 
   const hasAgentCheckServerIdentity = (options) => {

@@ -178,45 +178,119 @@
     return runInContext(code, context, options);
   };
 
+  const scriptFinalizer = new FinalizationRegistry((id) => core.realmDestroyScript(id));
+
+  const toUint8Array = (buffer) =>
+    buffer === undefined
+      ? null
+      : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+
+  const runScriptInRealm = (realmId, scriptId, importId, importCallback, options) => {
+    const { timeout } = optionsOf(options);
+    if (timeout !== undefined) {
+      validateUint32(timeout, "options.timeout", true);
+    }
+    const [threw, result] = core.realmRunScript(
+      realmId,
+      scriptId,
+      timeout ?? 0,
+      importId,
+      importCallback,
+    );
+    if (threw) throw result;
+    return result;
+  };
+
   class Script {
-    #code;
-    #options;
+    #scriptId;
+    #importId;
+    #importCallback;
 
     constructor(code, options) {
-      this.#code = String(code);
+      const source = String(code);
       const {
         filename = DEFAULT_FILENAME,
         lineOffset = 0,
         columnOffset = 0,
+        cachedData,
+        produceCachedData = false,
+        importModuleDynamically,
       } = optionsOf(options);
-      this.#options = { filename, lineOffset, columnOffset };
+      validateString(filename, "options.filename");
+      validateInt32(lineOffset, "options.lineOffset");
+      validateInt32(columnOffset, "options.columnOffset");
+      if (cachedData !== undefined) {
+        validateBuffer(cachedData, "options.cachedData");
+      }
+      validateBoolean(produceCachedData, "options.produceCachedData");
+      const importModuleDynamicallyId = getImportModuleDynamicallyId(
+        importModuleDynamically,
+        "options.importModuleDynamically",
+      );
+      const importCallback = importModuleDynamicallyId > 0
+        ? (
+          (wrapped) => (specifier, _referrer, attributes) =>
+            wrapped(specifier, this, attributes)
+        )(importModuleDynamicallyWrap(importModuleDynamically))
+        : null;
+
+      const [threw, scriptIdOrError, produced, rejected] = core.realmCompileScript(
+        source,
+        filename,
+        {
+          lineOffset: lineOffset | 0,
+          columnOffset: columnOffset | 0,
+          cachedData: toUint8Array(cachedData),
+          produceCachedData,
+          importModuleDynamicallyId: 0,
+          importModuleDynamically: null,
+        },
+      );
+      if (threw) throw scriptIdOrError;
+      this.#scriptId = scriptIdOrError;
+      this.#importId = importModuleDynamicallyId;
+      this.#importCallback = importCallback;
+      scriptFinalizer.register(this, scriptIdOrError);
+      if (produced !== null && produced !== undefined) {
+        this.cachedDataProduced = true;
+        this.cachedData = Buffer.from(
+          produced.buffer,
+          produced.byteOffset,
+          produced.byteLength,
+        );
+      }
+      if (typeof rejected === "boolean") {
+        this.cachedDataRejected = rejected;
+      }
     }
 
     runInThisContext(options) {
-      return runInRealm(0, this.#code, this.#mergeOptions(options));
-    }
-
-    runInContext(context, options) {
-      return runInContext(this.#code, context, this.#mergeOptions(options));
-    }
-
-    runInNewContext(contextObject, options) {
-      return runInNewContext(
-        this.#code,
-        contextObject,
-        this.#mergeOptions(options),
+      return runScriptInRealm(
+        0,
+        this.#scriptId,
+        this.#importId,
+        this.#importCallback,
+        options,
       );
     }
 
-    #mergeOptions(options) {
-      if (options === undefined) return this.#options;
-      const overrides = optionsOf(options);
-      return {
-        ...overrides,
-        filename: overrides.filename ?? this.#options.filename,
-        lineOffset: overrides.lineOffset ?? this.#options.lineOffset,
-        columnOffset: overrides.columnOffset ?? this.#options.columnOffset,
-      };
+    runInContext(context, options) {
+      return withSandboxSync(
+        context,
+        (id) =>
+          runScriptInRealm(
+            id,
+            this.#scriptId,
+            this.#importId,
+            this.#importCallback,
+            options,
+          ),
+      );
+    }
+
+    runInNewContext(contextObject, options) {
+      const context = createContextInternal(contextObject, options, false);
+      return this.runInContext(context, options);
     }
 
     get [Symbol.toStringTag]() {
@@ -224,7 +298,8 @@
     }
 
     createCachedData() {
-      return Buffer.alloc(0);
+      const bytes = core.realmScriptCachedData(this.#scriptId);
+      return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     }
   }
 
@@ -328,13 +403,6 @@
     const importCallback = importModuleDynamicallyId > 0
       ? importModuleDynamicallyWrap(importModuleDynamically)
       : null;
-    const cachedBytes = cachedData === undefined
-      ? null
-      : new Uint8Array(
-        cachedData.buffer,
-        cachedData.byteOffset,
-        cachedData.byteLength,
-      );
     const [threw, result, produced, rejected] = core.realmCompileFunction(
       id,
       code,
@@ -344,7 +412,7 @@
       {
         lineOffset: lineOffset | 0,
         columnOffset: columnOffset | 0,
-        cachedData: cachedBytes,
+        cachedData: toUint8Array(cachedData),
         produceCachedData,
         importModuleDynamicallyId,
         importModuleDynamically: importCallback,

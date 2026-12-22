@@ -4,6 +4,7 @@ mod collector;
 mod constants;
 mod discovery;
 mod ecosystem;
+mod encoding_labels;
 mod manifest;
 mod native_addon;
 mod path_calls;
@@ -84,6 +85,76 @@ impl TargetPlatform {
         };
         Self { os, arch, libc }
     }
+
+    /// Maps a Rust target triple (such as `x86_64-unknown-linux-gnu` or
+    /// `aarch64-apple-darwin`) to npm's `process.platform` / `process.arch` /
+    /// `libc` identity.
+    #[must_use]
+    pub fn from_triple(triple: &str) -> Option<Self> {
+        let mut parts = triple.split('-');
+        let arch = match parts.next()? {
+            "x86_64" | "amd64" => "x64",
+            "aarch64" | "arm64" => "arm64",
+            "i686" | "i586" | "i386" | "x86" => "ia32",
+            "arm" | "armv7" | "armv7l" => "arm",
+            _ => return None,
+        };
+        let rest: Vec<&str> = parts.collect();
+        let os = if rest.contains(&"android") {
+            "android"
+        } else if rest.contains(&"linux") {
+            "linux"
+        } else if rest.contains(&"darwin") {
+            "darwin"
+        } else if rest.contains(&"windows") {
+            "win32"
+        } else if rest.contains(&"freebsd") {
+            "freebsd"
+        } else {
+            return None;
+        };
+        let libc = if os == "linux" {
+            if rest.iter().any(|part| part.starts_with("musl")) {
+                Some("musl")
+            } else if rest.iter().any(|part| part.starts_with("gnu")) {
+                Some("glibc")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(Self { os, arch, libc })
+    }
+
+    /// Whether npm `package.json` `os`, `cpu`, and `libc` arrays accept this target.
+    #[must_use]
+    pub fn matches_constraints(&self, os: &[String], cpu: &[String], libc: &[String]) -> bool {
+        matches_platform_constraint(Some(self.os), os)
+            && matches_platform_constraint(Some(self.arch), cpu)
+            && matches_platform_constraint(self.libc, libc)
+    }
+}
+
+fn matches_platform_constraint(actual: Option<&str>, rules: &[String]) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    let mut has_positive = false;
+    let mut matched = false;
+    for rule in rules {
+        if let Some(excluded) = rule.strip_prefix('!') {
+            if actual == Some(excluded) {
+                return false;
+            }
+        } else {
+            has_positive = true;
+            if rule == "any" || actual == Some(rule.as_str()) {
+                matched = true;
+            }
+        }
+    }
+    !has_positive || matched
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]

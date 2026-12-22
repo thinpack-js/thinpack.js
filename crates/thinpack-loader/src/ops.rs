@@ -663,7 +663,14 @@ fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
     };
 
     let kind = if crate::unstripped_typescript(fs, &resolved.path).is_some() {
-        't'
+        if crate::is_strippable_typescript(&resolved.path) {
+            match resolved.format {
+                Format::Esm => 'M',
+                _ => 'T',
+            }
+        } else {
+            't'
+        }
     } else {
         match resolved.format {
             Format::CommonJs => 'f',
@@ -731,11 +738,13 @@ fn op_require_source(
     }
     let source =
         String::from_utf8(bytes).map_err(|_| read_error("module is not valid UTF-8".to_owned()))?;
-    Ok(if json {
-        source
-    } else {
-        crate::source_transform::transform_source_owned(source)
-    })
+    Ok(
+        if json || crate::unstripped_typescript(fs, &path).is_some() {
+            source
+        } else {
+            crate::source_transform::transform_source_owned(source)
+        },
+    )
 }
 
 /// Reads a native addon from the same file-system view as `op_require_source`.

@@ -1,8 +1,273 @@
 use ring::rand::SystemRandom;
 use ring::signature;
+use rsa::Pkcs1v15Sign;
+use sha2::{Digest as _, Sha224};
+use subtle::ConstantTimeEq as _;
 use thinpack_ops::{JsErrorBox, op2};
 
-use super::blocking;
+use super::keys::PssRestrictions;
+use super::{ShaDigest, blocking, hash, keys, rsa_cipher};
+
+const RSA_PKCS1_PSS_PADDING: i32 = 6;
+const RSA_PSS_SALTLEN_DIGEST: i32 = -1;
+const RSA_PSS_SALTLEN_MAX_SIGN: i32 = -2;
+const RSA_PSS_SALTLEN_AUTO: i32 = -2;
+
+fn digest_not_allowed() -> JsErrorBox {
+    JsErrorBox::coded(
+        "ERR_OSSL_DIGEST_NOT_ALLOWED",
+        "error:1C8000AE:Provider routines::digest not allowed",
+    )
+}
+
+fn unsupported_padding() -> JsErrorBox {
+    JsErrorBox::coded(
+        "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE",
+        "error:1C8000A5:Provider routines::illegal or unsupported padding mode",
+    )
+}
+
+fn saltlen_too_small() -> JsErrorBox {
+    JsErrorBox::coded(
+        "ERR_OSSL_PSS_SALTLEN_TOO_SMALL",
+        "error:1C8000AC:Provider routines::pss saltlen too small",
+    )
+}
+
+fn invalid_salt_length() -> JsErrorBox {
+    JsErrorBox::coded(
+        "ERR_OSSL_INVALID_SALT_LENGTH",
+        "error:1C800070:Provider routines::invalid salt length",
+    )
+}
+
+fn data_too_large() -> JsErrorBox {
+    JsErrorBox::coded(
+        "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE",
+        "error:0200006E:rsa routines::data too large for key size",
+    )
+}
+
+fn check_pss_padding(padding: Option<i32>) -> Result<(), JsErrorBox> {
+    if matches!(padding, Some(value) if value != RSA_PKCS1_PSS_PADDING) {
+        return Err(unsupported_padding());
+    }
+    Ok(())
+}
+
+fn pss_digest(algorithm: &str) -> Option<ShaDigest> {
+    algorithm
+        .strip_prefix("rsa-pss-")
+        .and_then(ShaDigest::parse)
+}
+
+fn pss_dimensions(key: &impl rsa::traits::PublicKeyParts) -> (usize, usize, u8) {
+    let k = key.size();
+    let em_bits = (key.n().bit_width() as usize).saturating_sub(1);
+    let em_len = em_bits.div_ceil(8);
+    let zero_bits = u8::try_from(8 * em_len - em_bits).expect("zero bits <= 7");
+    (k, em_len, 0xffu8 >> zero_bits)
+}
+
+fn resolve_pss_sign_params(
+    req_hash: ShaDigest,
+    restrictions: Option<PssRestrictions>,
+    req_salt: Option<i32>,
+    max_salt: usize,
+) -> Result<(ShaDigest, usize), JsErrorBox> {
+    let h_len = req_hash.digest_len();
+    if let Some(restrictions) = restrictions {
+        if restrictions.hash != Some(req_hash) {
+            return Err(digest_not_allowed());
+        }
+        let mgf1_hash = restrictions.mgf1_hash.ok_or_else(digest_not_allowed)?;
+        let min_salt = restrictions.salt_len as usize;
+        let salt_len = match req_salt {
+            None => min_salt,
+            Some(RSA_PSS_SALTLEN_DIGEST) => h_len,
+            Some(n) if n >= 0 => usize::try_from(n).map_err(|_| invalid_salt_length())?,
+            Some(_) => return Err(invalid_salt_length()),
+        };
+        if salt_len < min_salt {
+            return Err(saltlen_too_small());
+        }
+        if salt_len > max_salt {
+            return Err(data_too_large());
+        }
+        Ok((mgf1_hash, salt_len))
+    } else {
+        let salt_len = match req_salt {
+            None | Some(RSA_PSS_SALTLEN_MAX_SIGN) => max_salt,
+            Some(RSA_PSS_SALTLEN_DIGEST) => h_len,
+            Some(n) if n >= 0 => usize::try_from(n).map_err(|_| invalid_salt_length())?,
+            Some(_) => return Err(invalid_salt_length()),
+        };
+        if salt_len > max_salt {
+            return Err(data_too_large());
+        }
+        Ok((req_hash, salt_len))
+    }
+}
+
+enum VerifySalt {
+    Exact(usize),
+    Min(usize),
+}
+
+fn resolve_pss_verify_params(
+    req_hash: ShaDigest,
+    restrictions: Option<PssRestrictions>,
+    req_salt: Option<i32>,
+) -> Result<(ShaDigest, VerifySalt), JsErrorBox> {
+    let h_len = req_hash.digest_len();
+    if let Some(restrictions) = restrictions {
+        if restrictions.hash != Some(req_hash) {
+            return Err(digest_not_allowed());
+        }
+        let mgf1_hash = restrictions.mgf1_hash.ok_or_else(digest_not_allowed)?;
+        let min_salt = restrictions.salt_len as usize;
+        let rule = match req_salt {
+            None => VerifySalt::Exact(min_salt),
+            Some(RSA_PSS_SALTLEN_DIGEST) => {
+                if h_len < min_salt {
+                    return Err(saltlen_too_small());
+                }
+                VerifySalt::Exact(h_len)
+            }
+            Some(RSA_PSS_SALTLEN_AUTO) => VerifySalt::Min(min_salt),
+            Some(n) if n >= 0 => {
+                let salt_len = usize::try_from(n).map_err(|_| invalid_salt_length())?;
+                if salt_len < min_salt {
+                    return Err(saltlen_too_small());
+                }
+                VerifySalt::Exact(salt_len)
+            }
+            Some(_) => return Err(invalid_salt_length()),
+        };
+        Ok((mgf1_hash, rule))
+    } else {
+        let rule = match req_salt {
+            None | Some(RSA_PSS_SALTLEN_AUTO) => VerifySalt::Min(0),
+            Some(RSA_PSS_SALTLEN_DIGEST) => VerifySalt::Exact(h_len),
+            Some(n) if n >= 0 => {
+                VerifySalt::Exact(usize::try_from(n).map_err(|_| invalid_salt_length())?)
+            }
+            Some(_) => return Err(invalid_salt_length()),
+        };
+        Ok((req_hash, rule))
+    }
+}
+
+/// RFC 8017 §9.1.1 EMSA-PSS-ENCODE + RSA signature primitive, supporting arbitrary digest/MGF1
+/// pairs and salt lengths that `ring::signature` does not expose.
+fn sign_rsa_pss(
+    key_der: &[u8],
+    data: &[u8],
+    req_hash: ShaDigest,
+    padding: Option<i32>,
+    req_salt: Option<i32>,
+) -> Result<Vec<u8>, JsErrorBox> {
+    check_pss_padding(padding)?;
+    let (key, restrictions) = keys::rsa_private_key_pss(key_der)?;
+    let (k, em_len, msb_mask) = pss_dimensions(&key);
+    let h_len = req_hash.digest_len();
+    let max_salt = em_len.checked_sub(h_len + 2).ok_or_else(data_too_large)?;
+    let (mgf1_hash, salt_len) =
+        resolve_pss_sign_params(req_hash, restrictions, req_salt, max_salt)?;
+
+    let m_hash = hash::hash(req_hash.as_str(), data)?;
+    let mut salt = vec![0u8; salt_len];
+    if salt_len > 0 {
+        super::fill_random(&mut salt)?;
+    }
+
+    let mut m_prime = Vec::with_capacity(8 + h_len + salt_len);
+    m_prime.extend_from_slice(&[0u8; 8]);
+    m_prime.extend_from_slice(&m_hash);
+    m_prime.extend_from_slice(&salt);
+    let h = hash::hash(req_hash.as_str(), &m_prime)?;
+
+    let db_len = em_len - h_len - 1;
+    let mut db = vec![0u8; db_len];
+    db[db_len - salt_len - 1] = 0x01;
+    db[db_len - salt_len..].copy_from_slice(&salt);
+    rsa_cipher::mgf1_xor(&mut db, &h, mgf1_hash.as_str())?;
+    db[0] &= msb_mask;
+
+    let mut encoded = vec![0u8; k];
+    let offset = k - em_len;
+    encoded[offset..offset + db_len].copy_from_slice(&db);
+    encoded[offset + db_len..offset + db_len + h_len].copy_from_slice(&h);
+    encoded[k - 1] = 0xbc;
+    rsa_cipher::private_transform(&key, &encoded)
+}
+
+/// RFC 8017 §9.1.2 EMSA-PSS-VERIFY with key restriction enforcement.
+fn verify_rsa_pss(
+    key_der: &[u8],
+    sig: &[u8],
+    data: &[u8],
+    req_hash: ShaDigest,
+    padding: Option<i32>,
+    req_salt: Option<i32>,
+) -> Result<bool, JsErrorBox> {
+    check_pss_padding(padding)?;
+    let (key, restrictions) = keys::rsa_public_key_pss(key_der)?;
+    let (mgf1_hash, salt_rule) = resolve_pss_verify_params(req_hash, restrictions, req_salt)?;
+    let (k, em_len, msb_mask) = pss_dimensions(&key);
+    let h_len = req_hash.digest_len();
+    if sig.len() != k || em_len < h_len + 2 {
+        return Ok(false);
+    }
+    if let VerifySalt::Exact(expected) = salt_rule
+        && em_len < h_len + expected + 2
+    {
+        return Ok(false);
+    }
+    let Ok(full_em) = rsa_cipher::public_transform(&key, sig) else {
+        return Ok(false);
+    };
+    let offset = k - em_len;
+    if full_em[..offset].iter().any(|&byte| byte != 0) {
+        return Ok(false);
+    }
+    let em = &full_em[offset..];
+    if em[em_len - 1] != 0xbc {
+        return Ok(false);
+    }
+    let db_len = em_len - h_len - 1;
+    let masked_db = &em[..db_len];
+    let h = &em[db_len..db_len + h_len];
+    if masked_db[0] & !msb_mask != 0 {
+        return Ok(false);
+    }
+
+    let mut db = masked_db.to_vec();
+    rsa_cipher::mgf1_xor(&mut db, h, mgf1_hash.as_str())?;
+    db[0] &= msb_mask;
+    let Some(separator) = db.iter().position(|&byte| byte != 0) else {
+        return Ok(false);
+    };
+    if db[separator] != 0x01 {
+        return Ok(false);
+    }
+    let salt = &db[separator + 1..];
+    let salt_ok = match salt_rule {
+        VerifySalt::Exact(expected) => salt.len() == expected,
+        VerifySalt::Min(min) => salt.len() >= min,
+    };
+    if !salt_ok {
+        return Ok(false);
+    }
+
+    let m_hash = hash::hash(req_hash.as_str(), data)?;
+    let mut m_prime = Vec::with_capacity(8 + h_len + salt.len());
+    m_prime.extend_from_slice(&[0u8; 8]);
+    m_prime.extend_from_slice(&m_hash);
+    m_prime.extend_from_slice(salt);
+    let expected_h = hash::hash(req_hash.as_str(), &m_prime)?;
+    Ok(bool::from(h.ct_eq(&expected_h)))
+}
 
 fn sign_rsa(
     key: &[u8],
@@ -18,18 +283,32 @@ fn sign_rsa(
     Ok(signature_bytes)
 }
 
-fn sign(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+fn sign_rsa_sha224(key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let (key, _) = keys::rsa_private_key(key)?;
+    let digest = Sha224::digest(data);
+    key.sign(Pkcs1v15Sign::new::<Sha224>(), &digest)
+        .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_SIGN", error))
+}
+
+fn sign(
+    algorithm: &str,
+    key: &[u8],
+    data: &[u8],
+    padding: Option<i32>,
+    salt_length: Option<i32>,
+) -> Result<Vec<u8>, JsErrorBox> {
+    if let Some(req_hash) = pss_digest(algorithm) {
+        return sign_rsa_pss(key, data, req_hash, padding, salt_length);
+    }
     let normalized = super::keys::normalize_private_key_der(key)?;
     let key = normalized.as_deref().unwrap_or(key);
     let invalid =
         |error: ring::error::KeyRejected| JsErrorBox::coded("ERR_CRYPTO_INVALID_KEY", error);
     match algorithm {
+        "rsa-sha224" => sign_rsa_sha224(key, data),
         "rsa-sha256" => sign_rsa(key, data, &signature::RSA_PKCS1_SHA256),
         "rsa-sha384" => sign_rsa(key, data, &signature::RSA_PKCS1_SHA384),
         "rsa-sha512" => sign_rsa(key, data, &signature::RSA_PKCS1_SHA512),
-        "rsa-pss-sha256" => sign_rsa(key, data, &signature::RSA_PSS_SHA256),
-        "rsa-pss-sha384" => sign_rsa(key, data, &signature::RSA_PSS_SHA384),
-        "rsa-pss-sha512" => sign_rsa(key, data, &signature::RSA_PSS_SHA512),
         "ecdsa-p256-sha256" | "ecdsa-p384-sha384" => {
             let rng = SystemRandom::new();
             let signing = if algorithm == "ecdsa-p384-sha384" {
@@ -56,6 +335,13 @@ fn sign(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErrorBox>
 }
 
 fn verify(algorithm: &str, key: &[u8], signature: &[u8], data: &[u8]) -> Result<bool, JsErrorBox> {
+    if algorithm == "rsa-sha224" {
+        let key = keys::rsa_pkcs1_public_key(key)?;
+        let digest = Sha224::digest(data);
+        return Ok(key
+            .verify(Pkcs1v15Sign::new::<Sha224>(), &digest, signature)
+            .is_ok());
+    }
     let algorithm: &'static dyn signature::VerificationAlgorithm = match algorithm {
         "rsa-sha256" => &signature::RSA_PKCS1_2048_8192_SHA256,
         "rsa-sha384" => &signature::RSA_PKCS1_2048_8192_SHA384,
@@ -84,8 +370,10 @@ pub(super) fn op_crypto_sign(
     #[string] algorithm: &str,
     #[buffer] key: &[u8],
     #[buffer] data: &[u8],
+    padding: Option<i32>,
+    salt_length: Option<i32>,
 ) -> Result<Vec<u8>, JsErrorBox> {
-    sign(algorithm, key, data)
+    sign(algorithm, key, data, padding, salt_length)
 }
 
 #[op2(async(lazy))]
@@ -95,7 +383,7 @@ pub(super) async fn op_crypto_sign_async(
     #[buffer(copy)] key: Vec<u8>,
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<Vec<u8>, JsErrorBox> {
-    blocking(move || sign(&algorithm, &key, &data)).await
+    blocking(move || sign(&algorithm, &key, &data, None, None)).await
 }
 
 #[op2]
@@ -104,7 +392,12 @@ pub(super) fn op_crypto_verify(
     #[buffer] key: &[u8],
     #[buffer] signature: &[u8],
     #[buffer] data: &[u8],
+    padding: Option<i32>,
+    salt_length: Option<i32>,
 ) -> Result<bool, JsErrorBox> {
+    if let Some(req_hash) = pss_digest(algorithm) {
+        return verify_rsa_pss(key, signature, data, req_hash, padding, salt_length);
+    }
     verify(algorithm, key, signature, data)
 }
 
@@ -116,4 +409,127 @@ pub(super) async fn op_crypto_verify_async(
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<bool, JsErrorBox> {
     blocking(move || verify(&algorithm, &key, &signature, &data)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::keys;
+    use super::{RSA_PSS_SALTLEN_AUTO, RSA_PSS_SALTLEN_DIGEST, RSA_PSS_SALTLEN_MAX_SIGN};
+    use super::{sign, verify, verify_rsa_pss};
+    use crate::ops::ShaDigest;
+
+    #[test]
+    fn rsa_sha224_sign_and_verify() {
+        let (priv_der, pub_der) = keys::generate_rsa_pair_for_test(1024, None);
+        let sig = sign("rsa-sha224", &priv_der, b"hello", None, None).expect("sign rsa-sha224");
+        let pkcs1_pub = spki_bit_string(&pub_der);
+        assert!(verify("rsa-sha224", pkcs1_pub, &sig, b"hello").expect("verify rsa-sha224"));
+        assert!(!verify("rsa-sha224", pkcs1_pub, &sig, b"wrong").expect("reject wrong msg"));
+    }
+
+    #[test]
+    fn rsa_pss_restrictions_are_enforced_and_cross_mgf1_works() {
+        let (priv_der, pub_der) = keys::generate_rsa_pair_for_test(
+            1024,
+            Some((ShaDigest::Sha256, ShaDigest::Sha384, 20)),
+        );
+
+        let sig = sign("rsa-pss-sha256", &priv_der, b"hello", Some(6), None).expect("sign default");
+        assert!(
+            verify_rsa_pss(&pub_der, &sig, b"hello", ShaDigest::Sha256, Some(6), None).unwrap()
+        );
+        assert!(
+            verify_rsa_pss(
+                &pub_der,
+                &sig,
+                b"hello",
+                ShaDigest::Sha256,
+                None,
+                Some(RSA_PSS_SALTLEN_AUTO),
+            )
+            .unwrap()
+        );
+        assert!(
+            !verify_rsa_pss(&pub_der, &sig, b"hello", ShaDigest::Sha256, None, Some(32)).unwrap()
+        );
+        assert!(!verify_rsa_pss(&pub_der, &sig, b"other", ShaDigest::Sha256, None, None).unwrap());
+
+        let err = sign("rsa-pss-sha384", &priv_der, b"hello", None, None).unwrap_err();
+        assert!(err.to_string().contains("ERR_OSSL_DIGEST_NOT_ALLOWED"));
+        let err = sign("rsa-pss-sha256", &priv_der, b"hello", Some(1), None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE")
+        );
+        let err = sign("rsa-pss-sha256", &priv_der, b"hello", None, Some(19)).unwrap_err();
+        assert!(err.to_string().contains("ERR_OSSL_PSS_SALTLEN_TOO_SMALL"));
+        let err = sign(
+            "rsa-pss-sha256",
+            &priv_der,
+            b"hello",
+            None,
+            Some(RSA_PSS_SALTLEN_MAX_SIGN),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ERR_OSSL_INVALID_SALT_LENGTH"));
+
+        let err =
+            verify_rsa_pss(&pub_der, &sig, b"hello", ShaDigest::Sha384, None, None).unwrap_err();
+        assert!(err.to_string().contains("ERR_OSSL_DIGEST_NOT_ALLOWED"));
+        let err =
+            verify_rsa_pss(&pub_der, &sig, b"hello", ShaDigest::Sha256, Some(1), None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE")
+        );
+        let err = verify_rsa_pss(&pub_der, &sig, b"hello", ShaDigest::Sha256, None, Some(19))
+            .unwrap_err();
+        assert!(err.to_string().contains("ERR_OSSL_PSS_SALTLEN_TOO_SMALL"));
+
+        let sig32 = sign(
+            "rsa-pss-sha256",
+            &priv_der,
+            b"hello",
+            None,
+            Some(RSA_PSS_SALTLEN_DIGEST),
+        )
+        .expect("sign digest salt");
+        assert!(
+            !verify_rsa_pss(&pub_der, &sig32, b"hello", ShaDigest::Sha256, None, None).unwrap()
+        );
+        assert!(
+            verify_rsa_pss(
+                &pub_der,
+                &sig32,
+                b"hello",
+                ShaDigest::Sha256,
+                None,
+                Some(32)
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn rsa_pss_sha224_and_sha1_zero_salt_roundtrip() {
+        let (priv224, pub224) = keys::generate_rsa_pair_for_test(
+            1024,
+            Some((ShaDigest::Sha224, ShaDigest::Sha224, 28)),
+        );
+        let sig224 = sign("rsa-pss-sha224", &priv224, b"abc", None, None).expect("sha224");
+        assert!(verify_rsa_pss(&pub224, &sig224, b"abc", ShaDigest::Sha224, None, None).unwrap());
+
+        let (priv_zero, pub_zero) =
+            keys::generate_rsa_pair_for_test(1024, Some((ShaDigest::Sha1, ShaDigest::Sha1, 0)));
+        let sig0 = sign("rsa-pss-sha1", &priv_zero, b"abc", None, None).expect("sha1 s=0");
+        assert!(verify_rsa_pss(&pub_zero, &sig0, b"abc", ShaDigest::Sha1, None, Some(0)).unwrap());
+    }
+
+    fn spki_bit_string(spki: &[u8]) -> &[u8] {
+        use der::Decode as _;
+        spki::SubjectPublicKeyInfoRef::from_der(spki)
+            .expect("valid spki")
+            .subject_public_key
+            .raw_bytes()
+    }
 }

@@ -4,7 +4,7 @@
 
 <h1 align="center">thinpack.js</h1>
 
-<p align="center"><b>把 Node.js 程序打包成单个可执行文件：Hello World 仅 2.48 MiB，TypeScript 的 <code>tsc</code> 仅 5.05 MiB——运行时无需安装 Node.js、Bun 或 npm。</b></p>
+<p align="center"><b>把 Node.js 程序打包成极小的单文件可执行程序：Hello World 仅 2.48 MiB，TypeScript 的 <code>tsc</code> 仅 5.05 MiB——运行时无需安装 Node.js、Bun 或 npm。</b></p>
 
 <p align="center"><a href="README.md">English</a> | <b>简体中文</b> | <a href="https://thinpack.dev/zh">官网与交互式跑分</a></p>
 
@@ -16,16 +16,30 @@
 </p>
 
 <p align="center">
-  在 Linux x86_64 上，<code>tsc</code> 打包后为 5.05 MiB，而 Bun 1.4.4 <code>--compile</code> 为 109.6 MiB、
-  Node.js 26.12.0 SEA 为 149.7 MiB——约小 24 倍和 32 倍——同时保留逐文件的 ESM/CJS 与
-  <code>import.meta</code> 语义。启动与内存占用低于 Node.js；计算密集型 JavaScript 更慢
-  （QuickJS 无 JIT）。Thinpack 面向分发纯 JS/TS 命令行工具与开发工具，<b>不是</b> Node.js 的直接替代品。
+  基于 QuickJS-NG，采用链接期标准库按需裁剪与重型引擎按需打包机制。
+  面向分发纯 JS/TS 命令行工具与开发工具，<b>不是</b> Node.js 的直接替代品。
   <a href="docs/benchmarks.md">基准测试</a> · <a href="docs/reference.md#known-limits">已知限制</a>
 </p>
 
+<p align="center">
+  <a href="https://thinpack.dev/zh">
+    <img src="docs/assets/benchmark-v0.8.6.svg" alt="Thinpack.js v0.8.6 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
+  </a>
+</p>
+
+## 为什么选 Thinpack
+
+- **链接期按需裁剪 Node.js 标准库：** 通过 `oxc` 静态分析模块依赖图，精确推导程序所需的能力集合；随后使用随包附带的[链接套件（Link Kit）](docs/link-kit.md)和内置 `lld`，**只链接实际用到的内置模块**（`fs`、`crypto`、`http`、`tls`、`zlib`、`sqlite`、`worker_threads` 等）生成定制运行时——全程无需安装 Rust 或 Cargo。
+- **重型引擎不用即零开销（`WebAssembly` / SWC / `fetch`）：**
+  - **WebAssembly（WAMR 2.4.6）：** 完全不链接进基础运行时。仅当代码引用 `WebAssembly`（或传入 `--with wasm`）时才把 WAMR 动态库嵌入 payload 并按需加载；不用 Wasm 的应用增加 0 字节体积*（静态 musl 构建不支持 `dlopen`，不可加载）*。
+  - **TypeScript 类型擦除（SWC）：** `.ts`/`.mts`/`.cts` 在打包期完成类型擦除，除非代码显式调用 `module.stripTypeScriptTypes`，否则运行时不携带 SWC。
+  - **`fetch` / `WebSocket`（undici）：** 同样仅在被引用时打入。
+- **一台主机，交叉打包 7 个目标平台：** 传入 `--target` 与目标链接套件，即可在单台宿主机直接产出 Linux（`x64`/`arm64` 的 GNU 与静态 musl）、macOS（`arm64`/`x64`）与 Windows `x64` 的 ELF / Mach-O / PE 可执行文件，打包过程不执行任何目标二进制（参见[交叉编译（英文）](docs/reference.md#cross-compiling)）。
+- **保留真实 Node.js 模块语义：** 在只读 `/app` 虚拟文件系统内保留逐文件 ESM/CJS 边界与 `import.meta` 语义，开箱支持 strip-only TypeScript，并提供 Node-API（`.node`）原生扩展桥接（Linux 运行时已验证；不支持旧版 V8/NAN）。
+
 ## 快速开始
 
-macOS 或 Linux 用户可以在新建的目录里执行：
+macOS 或 Linux 用户可以在新建目录中运行：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/main/scripts/install.sh | sh
@@ -34,7 +48,7 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 ./hello
 ```
 
-Windows x64 用户，请下载并解压[对应的发布包](https://github.com/thinpack-js/thinpack.js/releases/latest)，然后在解压目录中运行：
+Windows x64 用户请下载并解压[对应的发布包](https://github.com/thinpack-js/thinpack.js/releases/latest)，在解压目录中运行：
 
 ```powershell
 'console.log("Hello from Thinpack!")' | Set-Content -Encoding Ascii hello.js
@@ -42,50 +56,43 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 .\hello.exe
 ```
 
-两种方式都会输出 `Hello from Thinpack!`。把 `hello.js` 换成程序入口。默认针对当前宿主机打包；传入 `--target <triple>` 并提供目标平台的链接套件即可交叉打包到其他受支持平台（参见[交叉编译（英文）](docs/reference.md#cross-compiling)）。保留已安装的宿主链接器与链接套件，分发时只需提供生成的可执行文件。
+交叉打包到其他平台，只需指定 `--target` 和目标平台的链接套件目录：
 
-发布包包含与目标平台和 JavaScript 引擎匹配的[链接套件（英文）](docs/link-kit.md)。直接运行 `thinpack pack` 即可链接程序所需的内置模块。Linux GNU 发布包标明最低 glibc 版本。版本不足时，安装脚本会选择静态 QuickJS 发布包。
+```sh
+thinpack pack app.js --target aarch64-apple-darwin --link-kit /path/to/link-kit -o app-macos
+```
 
-未命中缓存时，即使是 Hello World，首次打包也可能花约一分钟链接。兼容的运行时构建会缓存在本地，并按目标平台和推导出的内置模块能力集合分别缓存，因此能力集合不同的应用会分别链接和缓存运行时。Linux 命中相同运行时的本地缓存后可跳过这次链接，但应用仍需要分析和压缩。使用随发布包提供的链接套件打包，不需要安装 Rust 或 Cargo。
+- **离线链接与本地缓存：** 打包不需要安装 Rust 或 Cargo。首次为某个 `(目标平台, 能力集合)` 组合链接运行时可能耗时约一分钟；结果会缓存在本地，后续命中缓存可跳过链接，仅做分析与压缩。
+- **查看与微调打包内容：** 用 `thinpack pack --list-capabilities <entry>` 查看推导出的能力集合，用 `--with` / `--without` 手动增减，用 `--include <path>` 打入运行时动态拼接的资源文件（路径相对于项目或工作区根目录，包内位于 `/app`）。打包已安装的 npm CLI 时，可直接传入 `node_modules/<pkg>/bin/<cli>`。
+- **目录结构与旧版 Linux：** 请将 `host/` 和 `link-kit/` 保留在 `thinpack` 同级目录，分发时只需提供最终生成的可执行文件。在 glibc 版本低于 GNU 发布包要求的旧版 Linux 上，安装脚本会自动选用静态 musl 版本。
 
 ## 对比
 
-Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动时间、内存和 `tsc` 耗时来自
-[基准测试文档（英文）](docs/benchmarks.md) 中的 v0.5 15 项工作负载测试。所有数据均在 Linux x86_64
-上使用 [`tests/apps/`](tests/apps) 中的固定测试样例测得。体积、启动时间、内存和 `tsc`
-耗时均越低越好。`@yao-pkg/pkg` 仅用于生态对比，本仓库未对其进行测量。
+在 Linux x86_64 上，`tsc`（`typescript@5.9.3`）打包后为 **5.05 MiB**，而 Bun 1.4.4 `--compile` 为 **109.6 MiB**、Node.js 26.12.0 SEA 为 **149.7 MiB**——分别约小 **22 倍** 和 **30 倍**。Thinpack 体积来自 v0.8.6 基线；Bun/Node SEA 体积以及启动、内存和 `tsc` 耗时来自[基准测试文档（英文）](docs/benchmarks.md)中的 v0.5 15 项工作负载测试（`tests/apps/`）。数值越低越好；`@yao-pkg/pkg` 仅作生态参考，本仓库未实测。
 
 | | Thinpack 0.8.6 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | 运行时 | QuickJS-NG（解释器） | Bun（JavaScriptCore） | Node.js（V8） | Node.js（V8；修补版或官方 SEA） |
-| Hello / `tsc` 体积 | **2.48 / 5.05 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | 完整 Node 二进制（本仓库未测量） |
-| Hello 墙钟耗时 | 6.0 ms | 3.1 ms | 16.0 ms | 未测量 |
+| 标准库与 Wasm | 链接期按需裁剪标准库；仅引用 `WebAssembly` 时嵌入 WAMR | 完整单体运行时 | 完整单体运行时 | 完整单体运行时 |
+| Hello / `tsc` 体积 | **2.48 / 5.05 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | 完整 Node 二进制（未测量） |
+| Hello 墙钟耗时 | 6.0 ms | **3.1 ms** | 16.0 ms | 未测量 |
 | 峰值内存中位数（15 项工作负载） | **8.8 MiB** | 26.4 MiB | 52.5 MiB | 未测量 |
-| `tsc` 墙钟耗时 | 3.34 s | 0.43 s | 0.44 s | 未测量 |
-| Node.js 兼容性 | 覆盖广泛但仍有差距；已记录 | 较高；部分 API 有差异 | 完整 Node.js 运行时 | 完整 Node.js（标准模式或 SEA 模式） |
-| ESM、`import.meta`、TypeScript | 保留逐文件边界；仅 strip-only `.ts`/`.mts`/`.cts` | 打包合并；部分 CLI 需调整入口 | 本次测量的 CJS blob 方案受限 | ESM 会转译并 polyfill `import.meta`；SEA 模式支持现代 ESM |
-| 原生扩展 | Node-API 桥接（Linux 已验证）；不支持旧版 V8/NAN | 部分 N-API | 支持 Node.js 运行时扩展 | 支持 |
-| 交叉编译 | 支持：`--target` 加目标链接套件 | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
+| `tsc` 墙钟耗时 | 3.34 s | **0.43 s** | 0.44 s | 未测量 |
+| Node.js 兼容性 | 覆盖广泛；差异已记录 | 较高；部分 API 有差异 | 完整 Node.js 运行时 | 完整 Node.js（标准或 SEA 模式） |
+| ESM、`import.meta`、TypeScript | 保留逐文件边界；strip-only `.ts`/`.mts`/`.cts` | 打包合并；部分 CLI 需改入口 | 实测的 CJS blob 方案受限 | ESM 转译 + polyfill；SEA 支持现代 ESM |
+| 原生扩展 | Node-API 桥接（Linux 已验证）；不支持旧版 V8/NAN | 部分 N-API | 完整 Node.js 支持 | 支持 |
+| 交叉编译 | 支持（`--target` + 目标链接套件） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
 
-适合 Thinpack 的场景：分发的纯 JS/TS 命令行工具、linter、格式化器和代码生成器，体积
-2–10 MiB 比 JIT 速度更重要。若依赖旧版 V8/NAN 原生扩展或非 Linux 原生扩展，请选
-`@yao-pkg/pkg`；若计算密集或追求最快冷启动，请选 Bun `--compile` 或 Node.js SEA。
+**适合 Thinpack 的场景：** 分发纯 JS/TS 命令行工具、linter、格式化器和代码生成器，看重 2–10 MiB 极小体积与低内存（15 项工作负载中，启动比 Node.js 26 快 2.7 倍，峰值内存中位数低约 6 倍；但 QuickJS 无 JIT，计算密集型 JS 更慢）。依赖外部平台二进制的 npm CLI（如 `typescript@7.x` 原生包装器）无法打包为自包含 JS 可执行文件。
 
-<p align="center">
-  <a href="https://thinpack.dev/zh">
-    <img src="docs/assets/benchmark-v0.8.6.svg" alt="Thinpack.js v0.8.6 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
-  </a>
-</p>
+**何时选其他工具：** 若重度计算或追求极致冷启动，选 **Bun `--compile`** 或 **Node.js SEA**；若依赖旧版 V8/NAN 扩展或非 Linux 原生扩展，选 **`@yao-pkg/pkg`**（或 Node.js SEA）。发布前请在各目标平台验证核心命令。
 
-## 体积与兼容性
-
-使用 Linux x64 GNU QuickJS 发布包中的链接套件，单行 hello 示例打包后为 **2.48 MiB**（2,597,873 字节），包含运行时。固定版本、纯 JavaScript 实现的 TypeScript 5.9.3 命令行工具（`tsc`）打包后为 **5.05 MiB**；依赖外部平台二进制（例如 `typescript@7.x` 的原生包装器）的 npm 命令行工具无法作为自包含 JavaScript 可执行文件打包。在 15 项工作负载测试中，Thinpack 的中位峰值内存比 Node.js 低约 6 倍，启动速度比 Node.js 26 快 2.7 倍；但计算密集型工作负载更慢（`tsc` 耗时 3.34 秒，Node.js 为 0.44 秒；进程内工作几何平均慢 1.35 倍）。[基准测试与测量方法（英文）](docs/benchmarks.md)
-
-Thinpack 支持许多 Node.js API，但不能完全替代 Node.js。它支持从宿主机路径或打包载荷加载 Node-API（N-API）原生扩展（Linux 运行时加载已验证，macOS/Windows 链接套件会导出桥接符号）；不支持旧版 V8/NAN 扩展，也不会自动发现 node-gyp-build 构建与 prebuild 布局之外的原生库。额外资源文件、目录或运行时才确定路径的本地导入，可以用 `--include <path>` 加入包内，路径相对于项目根目录（例如 `--include node_modules/some-package`）。在工作区项目中，项目根目录是工作区根目录，因此提升到根目录的依赖也会被打包；也可以用 `--root <path>` 显式指定。打包已安装软件包的命令行入口时，可以直接传入其 bin 脚本：`thinpack pack node_modules/<pkg>/bin/<cli> -o <out>`。选择包的配置文件（例如 Babel 的 `.babelrc`）也需要一并加入包内；包内副本位于 `/app` 下，而不是当前目录。参见 [Babel 示例（英文）](docs/reference.md#commands)。分发前，请在每个目标平台上验证常用命令。
+## 文档导航
 
 - [官网、交互式基准对比与架构说明](https://thinpack.dev/zh)
+- [使用手册、命令行参数、内置模块与常见应用示例（英文）](docs/reference.md)
+- [链接套件与交叉编译说明（英文）](docs/link-kit.md)
 - [用 GitHub Actions 发布你的应用（英文）](docs/github-actions.md)
-- [下载、引擎选项与命令行参数（英文）](docs/reference.md)
-- [Node.js 兼容性限制（英文）](docs/reference.md#known-limits)
 - [基准测试与测量方法（英文）](docs/benchmarks.md)
+- [已知限制（英文）](docs/reference.md#known-limits) 与 [兼容性差异清单（英文）](docs/gaps.md)
 - [MIT 许可证](LICENSE)

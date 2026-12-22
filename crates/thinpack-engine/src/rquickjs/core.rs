@@ -78,6 +78,38 @@ pub fn set_bytecode_cache_dir(dir: Option<PathBuf>) {
 }
 
 #[derive(Default)]
+struct ScriptTable {
+    next_id: u32,
+    scripts: FxHashMap<u32, CompiledScript>,
+}
+
+struct CompiledScript {
+    filename: String,
+    bytecode: Vec<u8>,
+}
+
+impl ScriptTable {
+    fn insert(&mut self, filename: String, bytecode: Vec<u8>) -> u32 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        while self.scripts.contains_key(&self.next_id) {
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+        }
+        let id = self.next_id;
+        self.scripts
+            .insert(id, CompiledScript { filename, bytecode });
+        id
+    }
+
+    fn remove(&mut self, id: u32) {
+        self.scripts.remove(&id);
+    }
+
+    fn get(&self, id: u32) -> Option<&CompiledScript> {
+        self.scripts.get(&id)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct RealmTable {
     next_id: u32,
     contexts: FxHashMap<u32, rquickjs::Context>,
@@ -327,9 +359,32 @@ pub(crate) fn install_core_facade<'js>(
         realm_destroy_function(ctx, Rc::clone(realms))?,
     )?;
     let script_timeouts = Rc::new(ScriptTimeoutState::default());
+    let scripts = Rc::new(RefCell::new(ScriptTable::default()));
     helpers.set(
         "realmRun",
-        realm_run_function(ctx, Rc::clone(realms), script_timeouts)?,
+        realm_run_function(ctx, Rc::clone(realms), Rc::clone(&script_timeouts))?,
+    )?;
+    helpers.set(
+        "realmCompileScript",
+        realm_compile_script_function(ctx, Rc::clone(&scripts))?,
+    )?;
+    helpers.set(
+        "realmRunScript",
+        realm_run_script_function(
+            ctx,
+            Rc::clone(realms),
+            Rc::clone(&scripts),
+            registered.clone(),
+            script_timeouts,
+        )?,
+    )?;
+    helpers.set(
+        "realmScriptCachedData",
+        realm_script_cached_data_function(ctx, Rc::clone(&scripts))?,
+    )?;
+    helpers.set(
+        "realmDestroyScript",
+        realm_destroy_script_function(ctx, scripts)?,
     )?;
     helpers.set(
         "realmCompileFunction",
@@ -1310,6 +1365,57 @@ fn script_timeout_error<'js>(ctx: &Ctx<'js>, timeout_ms: u32) -> rquickjs::Resul
     Ok(error.clone().into_value())
 }
 
+fn adjust_source_offsets(source: &str, line_offset: usize, column_offset: usize) -> Cow<'_, str> {
+    if line_offset == 0 && column_offset == 0 {
+        Cow::Borrowed(source)
+    } else {
+        let mut adjusted = String::with_capacity(source.len() + line_offset + column_offset);
+        adjusted.extend(std::iter::repeat_n('\n', line_offset));
+        adjusted.extend(std::iter::repeat_n(' ', column_offset));
+        adjusted.push_str(source);
+        Cow::Owned(adjusted)
+    }
+}
+
+fn eval_with_timeout<'js>(
+    call_ctx: &Ctx<'js>,
+    target: &Ctx<'js>,
+    timeouts: &Rc<ScriptTimeoutState>,
+    timeout_ms: u32,
+    eval: impl FnOnce() -> rquickjs::Result<Value<'js>>,
+) -> rquickjs::Result<Value<'js>> {
+    let timeout = if timeout_ms == 0 {
+        None
+    } else {
+        Some(ScriptTimeoutGuard::start(call_ctx, timeouts, timeout_ms))
+    };
+    let eval_result = eval();
+    let timed_out_ms = timeout.as_ref().and_then(ScriptTimeoutGuard::timed_out_ms);
+    drop(timeout);
+    match eval_result {
+        Ok(value) => {
+            if let Some(timeout_ms) = timed_out_ms {
+                drop(value);
+                let error = script_timeout_error(target, timeout_ms)?;
+                make_eval_result(call_ctx, true, error)
+            } else {
+                make_eval_result(call_ctx, false, value)
+            }
+        }
+        Err(rquickjs::Error::Exception) => {
+            let thrown = target.catch();
+            if let Some(timeout_ms) = timed_out_ms {
+                drop(thrown);
+                let error = script_timeout_error(target, timeout_ms)?;
+                make_eval_result(call_ctx, true, error)
+            } else {
+                make_eval_result(call_ctx, true, thrown)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn realm_run_function<'js>(
     ctx: &Ctx<'js>,
     realms: Rc<RefCell<RealmTable>>,
@@ -1328,49 +1434,106 @@ fn realm_run_function<'js>(
             let target = target_realm_context(&call_ctx, &realms, id)?;
             let line_offset = usize::try_from(line_offset).unwrap_or(0);
             let column_offset = usize::try_from(column_offset).unwrap_or(0);
-            let source = if line_offset == 0 && column_offset == 0 {
-                source
-            } else {
-                let mut adjusted =
-                    String::with_capacity(source.len() + line_offset + column_offset);
-                adjusted.extend(std::iter::repeat_n('\n', line_offset));
-                adjusted.extend(std::iter::repeat_n(' ', column_offset));
-                adjusted.push_str(&source);
-                adjusted
-            };
+            let source = adjust_source_offsets(&source, line_offset, column_offset);
             let filename_c = CString::new(filename)?;
-            let timeout = if timeout_ms == 0 {
-                None
-            } else {
-                Some(ScriptTimeoutGuard::start(&call_ctx, &timeouts, timeout_ms))
-            };
-            let eval_result = eval_global_source_owned(&target, source, &filename_c);
-            let timed_out_ms = timeout.as_ref().and_then(ScriptTimeoutGuard::timed_out_ms);
-            drop(timeout);
-            match eval_result {
-                Ok(value) => {
-                    if let Some(timeout_ms) = timed_out_ms {
-                        drop(value);
-                        let error = script_timeout_error(&target, timeout_ms)?;
-                        make_eval_result(&call_ctx, true, error)
-                    } else {
-                        make_eval_result(&call_ctx, false, value)
-                    }
-                }
-                Err(rquickjs::Error::Exception) => {
-                    let thrown = target.catch();
-                    if let Some(timeout_ms) = timed_out_ms {
-                        drop(thrown);
-                        let error = script_timeout_error(&target, timeout_ms)?;
-                        make_eval_result(&call_ctx, true, error)
-                    } else {
-                        make_eval_result(&call_ctx, true, thrown)
-                    }
-                }
-                Err(error) => Err(error),
-            }
+            eval_with_timeout(&call_ctx, &target, &timeouts, timeout_ms, || {
+                eval_global_source_owned(&target, source.into_owned(), &filename_c)
+            })
         },
     )
+}
+
+fn realm_run_script_function<'js>(
+    ctx: &Ctx<'js>,
+    realms: Rc<RefCell<RealmTable>>,
+    scripts: Rc<RefCell<ScriptTable>>,
+    registered: RegisteredModules,
+    timeouts: Rc<ScriptTimeoutState>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>,
+              realm_id: i32,
+              script_id: u32,
+              timeout_ms: u32,
+              import_id: i32,
+              import_callback: Value<'js>|
+              -> rquickjs::Result<Value<'js>> {
+            let target = target_realm_context(&call_ctx, &realms, realm_id)?;
+            let (filename, compiled) = {
+                let table = scripts.borrow();
+                let Some(entry) = table.get(script_id) else {
+                    return Err(Exception::throw_internal(
+                        &call_ctx,
+                        "compiled script handle is no longer valid",
+                    ));
+                };
+                let payload = entry.bytecode.get(VM_CACHE_HASH_LEN..).unwrap_or(&[]);
+                (
+                    entry.filename.clone(),
+                    deserialize_bytecode_function(&target, payload),
+                )
+            };
+            let Some(compiled) = compiled else {
+                return Err(Exception::throw_internal(
+                    &call_ctx,
+                    "failed to deserialize compiled script bytecode",
+                ));
+            };
+            let import_option = match import_id.cmp(&0) {
+                std::cmp::Ordering::Less => CompileImportDynamically::DefaultLoader,
+                std::cmp::Ordering::Greater => {
+                    let Some(function) = import_callback.into_function() else {
+                        return Err(Exception::throw_type(
+                            &call_ctx,
+                            "importModuleDynamically callback must be a function",
+                        ));
+                    };
+                    CompileImportDynamically::Callback(function)
+                }
+                std::cmp::Ordering::Equal => CompileImportDynamically::Missing,
+            };
+            register_compile_import_route(
+                &call_ctx,
+                &registered,
+                &filename,
+                import_option,
+                |callback| Ok(callback.clone()),
+            )?;
+            eval_with_timeout(&call_ctx, &target, &timeouts, timeout_ms, || {
+                eval_compiled_script(&target, compiled)
+            })
+        },
+    )
+}
+
+fn realm_script_cached_data_function<'js>(
+    ctx: &Ctx<'js>,
+    scripts: Rc<RefCell<ScriptTable>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>, script_id: u32| -> rquickjs::Result<Value<'js>> {
+            let table = scripts.borrow();
+            let Some(entry) = table.get(script_id) else {
+                return Err(Exception::throw_internal(
+                    &call_ctx,
+                    "compiled script handle is no longer valid",
+                ));
+            };
+            let bytes = TypedArray::<u8>::new(call_ctx.clone(), entry.bytecode.as_slice())?;
+            Ok(bytes.into_value())
+        },
+    )
+}
+
+fn realm_destroy_script_function<'js>(
+    ctx: &Ctx<'js>,
+    scripts: Rc<RefCell<ScriptTable>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |script_id: u32| {
+        scripts.borrow_mut().remove(script_id);
+    })
 }
 
 fn make_compile_result<'js>(
@@ -1440,7 +1603,7 @@ enum CompileImportDynamically<'js> {
     Callback(Function<'js>),
 }
 
-struct CompileFunctionOptions<'js> {
+struct VmCompileOptions<'js> {
     line_offset: usize,
     column_offset: usize,
     cached_data: Option<Vec<u8>>,
@@ -1448,10 +1611,10 @@ struct CompileFunctionOptions<'js> {
     import_module_dynamically: CompileImportDynamically<'js>,
 }
 
-fn parse_compile_function_options<'js>(
+fn parse_vm_compile_options<'js>(
     call_ctx: &Ctx<'js>,
     compile_options: &Object<'js>,
-) -> rquickjs::Result<CompileFunctionOptions<'js>> {
+) -> rquickjs::Result<VmCompileOptions<'js>> {
     let line_offset = usize::try_from(compile_options.get::<_, i32>("lineOffset")?).unwrap_or(0);
     let column_offset =
         usize::try_from(compile_options.get::<_, i32>("columnOffset")?).unwrap_or(0);
@@ -1481,7 +1644,7 @@ fn parse_compile_function_options<'js>(
         }
         _ => CompileImportDynamically::Missing,
     };
-    Ok(CompileFunctionOptions {
+    Ok(VmCompileOptions {
         line_offset,
         column_offset,
         cached_data,
@@ -1490,26 +1653,27 @@ fn parse_compile_function_options<'js>(
     })
 }
 
-struct CompiledWrapper<'js> {
-    factory: Value<'js>,
+struct CompiledBytecode {
+    compiled: qjs::JSValue,
     produced: Option<Vec<u8>>,
     rejected: Option<bool>,
 }
 
-enum CompileWrapperOutcome<'js> {
-    Compiled(CompiledWrapper<'js>),
+enum CompileBytecodeOutcome<'js> {
+    Compiled(CompiledBytecode),
     Thrown(Value<'js>),
 }
 
-fn compile_wrapper_factory<'js>(
+fn compile_cached_bytecode<'js>(
     target: &Ctx<'js>,
-    function_source: String,
+    source: &str,
     filename: &CString,
     cache_hash: u64,
     cached_data: Option<&[u8]>,
     produce_cached_data: bool,
-) -> rquickjs::Result<CompileWrapperOutcome<'js>> {
+) -> rquickjs::Result<CompileBytecodeOutcome<'js>> {
     let mut rejected = cached_data.map(|_| true);
+    let mut hit_bytes = None;
     let mut compiled = None;
     if let Some(cached) = cached_data
         && let Some(payload) = decode_vm_cached_data(cached, cache_hash)
@@ -1517,32 +1681,55 @@ fn compile_wrapper_factory<'js>(
     {
         compiled = Some(value);
         rejected = Some(false);
+        if produce_cached_data {
+            hit_bytes = Some(cached);
+        }
     }
     let compiled = match compiled {
         Some(value) => value,
-        None => match compile_global_source_owned(target, function_source, filename) {
+        None => match compile_global_source_owned(target, source.to_owned(), filename) {
             Ok(value) => value,
             Err(rquickjs::Error::Exception) => {
-                return Ok(CompileWrapperOutcome::Thrown(target.catch()));
+                return Ok(CompileBytecodeOutcome::Thrown(target.catch()));
             }
             Err(error) => return Err(error),
         },
     };
     let produced = if produce_cached_data {
-        serialize_bytecode_function(target.as_raw().as_ptr(), compiled)
-            .and_then(|payload| encode_vm_cached_data(cache_hash, &payload))
+        hit_bytes.map_or_else(
+            || {
+                serialize_bytecode_function(target.as_raw().as_ptr(), compiled)
+                    .and_then(|payload| encode_vm_cached_data(cache_hash, &payload))
+            },
+            |bytes| Some(bytes.to_vec()),
+        )
     } else {
         None
     };
-    match eval_compiled_script(target, compiled) {
-        Ok(factory) => Ok(CompileWrapperOutcome::Compiled(CompiledWrapper {
-            factory,
-            produced,
-            rejected,
-        })),
-        Err(rquickjs::Error::Exception) => Ok(CompileWrapperOutcome::Thrown(target.catch())),
-        Err(error) => Err(error),
-    }
+    Ok(CompileBytecodeOutcome::Compiled(CompiledBytecode {
+        compiled,
+        produced,
+        rejected,
+    }))
+}
+
+fn register_compile_import_route<'js>(
+    call_ctx: &Ctx<'js>,
+    registered: &RegisteredModules,
+    filename: &str,
+    import_module_dynamically: CompileImportDynamically<'js>,
+    referrer: impl FnOnce(&Function<'js>) -> rquickjs::Result<Function<'js>>,
+) -> rquickjs::Result<()> {
+    let route = match import_module_dynamically {
+        CompileImportDynamically::Missing => CompileImportRoute::Missing,
+        CompileImportDynamically::DefaultLoader => CompileImportRoute::DefaultLoader,
+        CompileImportDynamically::Callback(callback) => {
+            let referrer = referrer(&callback)?;
+            CompileImportRoute::callback(call_ctx, callback, referrer)
+        }
+    };
+    registered.set_compile_import_route(filename, route);
+    Ok(())
 }
 
 fn apply_context_extensions<'js>(
@@ -1570,6 +1757,64 @@ fn apply_context_extensions<'js>(
     }
 }
 
+fn realm_compile_script_function<'js>(
+    ctx: &Ctx<'js>,
+    scripts: Rc<RefCell<ScriptTable>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>,
+              source: String,
+              filename: String,
+              compile_options: Object<'js>|
+              -> rquickjs::Result<Value<'js>> {
+            let VmCompileOptions {
+                line_offset,
+                column_offset,
+                cached_data,
+                produce_cached_data,
+                import_module_dynamically: _,
+            } = parse_vm_compile_options(&call_ctx, &compile_options)?;
+            let adjusted = adjust_source_offsets(&source, line_offset, column_offset);
+            let Ok(filename_c) = CString::new(filename.as_str()) else {
+                return Err(Exception::throw_type(&call_ctx, "Invalid filename"));
+            };
+            let cache_hash = bytecode_cache_hash(&filename, &adjusted);
+            let bytecode = match compile_cached_bytecode(
+                &call_ctx,
+                &adjusted,
+                &filename_c,
+                cache_hash,
+                cached_data.as_deref(),
+                true,
+            )? {
+                CompileBytecodeOutcome::Compiled(bytecode) => bytecode,
+                CompileBytecodeOutcome::Thrown(thrown) => {
+                    return make_compile_result(&call_ctx, true, thrown, None, None);
+                }
+            };
+            // SAFETY: `bytecode.compiled` is an owned non-exception `JSValue` returned by
+            // `compile_cached_bytecode` and is not passed to `JS_EvalFunction`, so free it here.
+            unsafe { qjs::JS_FreeValue(call_ctx.as_raw().as_ptr(), bytecode.compiled) };
+            let Some(produced) = bytecode.produced else {
+                return Err(Exception::throw_internal(
+                    &call_ctx,
+                    "failed to serialize script bytecode",
+                ));
+            };
+            let returned_cache = produce_cached_data.then(|| produced.clone());
+            let script_id = scripts.borrow_mut().insert(filename, produced);
+            make_compile_result(
+                &call_ctx,
+                false,
+                Value::new_int(call_ctx.clone(), script_id.cast_signed()),
+                returned_cache.as_deref(),
+                bytecode.rejected,
+            )
+        },
+    )
+}
+
 fn realm_compile_function<'js>(
     ctx: &Ctx<'js>,
     realms: Rc<RefCell<RealmTable>>,
@@ -1585,13 +1830,13 @@ fn realm_compile_function<'js>(
               filename: String,
               compile_options: Object<'js>|
               -> rquickjs::Result<Value<'js>> {
-            let CompileFunctionOptions {
+            let VmCompileOptions {
                 line_offset,
                 column_offset,
                 cached_data,
                 produce_cached_data,
                 import_module_dynamically,
-            } = parse_compile_function_options(&call_ctx, &compile_options)?;
+            } = parse_vm_compile_options(&call_ctx, &compile_options)?;
             let target = target_realm_context(&call_ctx, &realms, id)?;
             let mut parameter_names = Vec::with_capacity(params.len());
             for parameter in params.iter::<rquickjs::String<'js>>() {
@@ -1611,46 +1856,52 @@ fn realm_compile_function<'js>(
                 return Err(Exception::throw_type(&call_ctx, "Invalid filename"));
             };
             let cache_hash = bytecode_cache_hash(&filename, &function_source);
-            let compiled = match compile_wrapper_factory(
+            let bytecode = match compile_cached_bytecode(
                 &target,
-                function_source,
+                &function_source,
                 &filename_c,
                 cache_hash,
                 cached_data.as_deref(),
                 produce_cached_data,
             )? {
-                CompileWrapperOutcome::Compiled(compiled) => compiled,
-                CompileWrapperOutcome::Thrown(thrown) => {
+                CompileBytecodeOutcome::Compiled(bytecode) => bytecode,
+                CompileBytecodeOutcome::Thrown(thrown) => {
                     return make_compile_result(&call_ctx, true, thrown, None, None);
                 }
             };
-            let function =
-                match apply_context_extensions(&target, compiled.factory, extension_values)? {
-                    Ok(function) => function,
-                    Err(thrown) => {
-                        return make_compile_result(&call_ctx, true, thrown, None, None);
-                    }
-                };
-            let route = match import_module_dynamically {
-                CompileImportDynamically::Missing => CompileImportRoute::Missing,
-                CompileImportDynamically::DefaultLoader => CompileImportRoute::DefaultLoader,
-                CompileImportDynamically::Callback(callback) => {
-                    let Some(referrer) = function.as_function() else {
-                        return Err(Exception::throw_internal(
-                            &call_ctx,
-                            "failed to register dynamic import callback",
-                        ));
-                    };
-                    CompileImportRoute::callback(&call_ctx, callback, referrer.clone())
+            let factory = match eval_compiled_script(&target, bytecode.compiled) {
+                Ok(factory) => factory,
+                Err(rquickjs::Error::Exception) => {
+                    return make_compile_result(&call_ctx, true, target.catch(), None, None);
+                }
+                Err(error) => return Err(error),
+            };
+            let function = match apply_context_extensions(&target, factory, extension_values)? {
+                Ok(function) => function,
+                Err(thrown) => {
+                    return make_compile_result(&call_ctx, true, thrown, None, None);
                 }
             };
-            registered.set_compile_import_route(&filename, route);
+            register_compile_import_route(
+                &call_ctx,
+                &registered,
+                &filename,
+                import_module_dynamically,
+                |_| {
+                    function.as_function().cloned().ok_or_else(|| {
+                        Exception::throw_internal(
+                            &call_ctx,
+                            "failed to register dynamic import callback",
+                        )
+                    })
+                },
+            )?;
             make_compile_result(
                 &call_ctx,
                 false,
                 function,
-                compiled.produced.as_deref(),
-                compiled.rejected,
+                bytecode.produced.as_deref(),
+                bytecode.rejected,
             )
         },
     )

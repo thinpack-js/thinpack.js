@@ -15,7 +15,7 @@ use oxc_ast::ast::{
     FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
     ImportMeta, LogicalExpression, NewExpression, ObjectExpression, ObjectProperty,
     ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
-    VariableDeclarator,
+    UnaryExpression, UnaryOperator, VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -26,8 +26,8 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSyntax, ScratchAllocator};
 use crate::{
     ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, ast_util, cache,
-    constants, discovery, js_string, manifest, pkg_util, prebuild, record_static_dir, require,
-    semantic_util, static_path, worker,
+    constants, discovery, encoding_labels, js_string, manifest, pkg_util, prebuild,
+    record_static_dir, require, semantic_util, static_path, worker,
 };
 
 static MODULE_LOAD_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -40,6 +40,7 @@ static DISCOVERY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
         "commandDir",
         "require-directory",
         "node-gyp-build",
+        "node-pre-gyp",
         "require-addon",
         "'bindings'",
         "\"bindings\"",
@@ -56,7 +57,7 @@ static CAPABILITY_GLOBAL_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
     let patterns: Vec<&str> = thinpack_caps::MODULES
         .iter()
         .flat_map(|module| module.globals.iter().copied())
-        .chain(["globalThis"])
+        .chain(["globalThis", "TextDecoder"])
         .collect();
     AhoCorasick::new(patterns).expect("static capability-global matcher builds")
 });
@@ -662,6 +663,47 @@ fn global_name<'a>(expression: &'a Expression<'_>) -> Option<&'a str> {
     }
 }
 
+fn text_decoder_global_name(name: &str) -> Option<&'static str> {
+    match name {
+        "TextDecoder" => Some("TextDecoder"),
+        "TextDecoderStream" => Some("TextDecoderStream"),
+        _ => None,
+    }
+}
+
+fn text_decoder_callee(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+) -> Option<&'static str> {
+    match expression.without_parentheses() {
+        Expression::Identifier(identifier)
+            if identifier.is_global_reference(semantic.scoping()) =>
+        {
+            text_decoder_global_name(identifier.name.as_str())
+        }
+        Expression::StaticMemberExpression(member) => match member.object.without_parentheses() {
+            Expression::Identifier(object)
+                if object.name == "globalThis"
+                    && object.is_global_reference(semantic.scoping()) =>
+            {
+                text_decoder_global_name(member.property.name.as_str())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_undefined_expr(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::Identifier(identifier) => {
+            identifier.name == "undefined" && identifier.is_global_reference(semantic.scoping())
+        }
+        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+        _ => false,
+    }
+}
+
 fn collect_path_properties(
     program: &Program<'_>,
     base: &Path,
@@ -876,6 +918,13 @@ impl<'a> SpecifierCollector<'a, '_> {
             let Some(package_root) = self.resolve_package_root(&name) else {
                 continue;
             };
+            if let Ok(Some(dep_bytes)) = self
+                .resolver
+                .manifest_bytes(&package_root.join("package.json"))
+                && !manifest::matches_target_bytes(&dep_bytes, self.target)
+            {
+                continue;
+            }
             record_static_dir(
                 &mut self.guarded_dirs,
                 package_root,
@@ -968,12 +1017,38 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.select_ts_strip();
         }
         if identifier.is_global_reference(self.semantic.scoping()) {
-            self.add_global(identifier.name.as_str());
+            let name = identifier.name.as_str();
+            if text_decoder_global_name(name).is_some() {
+                self.select_encoding();
+            }
+            self.add_global(name);
         }
     }
 
     fn select_ts_strip(&mut self) {
         self.global_modules.insert("ts_strip".to_owned());
+    }
+
+    fn select_encoding(&mut self) {
+        self.global_modules.insert("encoding".to_owned());
+    }
+
+    fn is_builtin_text_decoder_call(&self, expression: &NewExpression<'_>) -> bool {
+        let Some(first) = expression.arguments.first() else {
+            return true;
+        };
+        let Some(arg) = first.as_expression() else {
+            return false;
+        };
+        if is_undefined_expr(arg, self.semantic) {
+            return true;
+        }
+        let label = if self.full_nodes {
+            semantic_util::static_string(arg, self.semantic)
+        } else {
+            ast_util::literal_string(arg).map(str::to_owned)
+        };
+        label.is_some_and(|label| encoding_labels::is_builtin_text_encoding(&label))
     }
 
     fn is_require_binding(&self, identifier: &IdentifierReference<'_>) -> bool {
@@ -2979,6 +3054,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         self.record_yargs_command_dir(call);
         self.record_require_directory(call);
         self.record_node_gyp_build(call);
+        self.record_node_pre_gyp(call);
         self.record_bindings(call);
         self.record_require_addon(call);
     }
@@ -3177,6 +3253,58 @@ impl<'a> SpecifierCollector<'a, '_> {
                     self.path.display(),
                     root.display(),
                     expected.display()
+                ),
+                strict: false,
+            });
+        }
+    }
+
+    /// `node-pre-gyp` (`@mapbox/node-pre-gyp`) locates a native addon from the
+    /// `"binary"` field of a package's `package.json` or under `lib/binding/`.
+    /// Pack only the target-compatible addon.
+    fn record_node_pre_gyp(&mut self, call: &CallExpression<'a>) {
+        if !discovery::is_node_pre_gyp_find_call(call, self.semantic) {
+            return;
+        }
+        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let Some(target_path) =
+            static_path::evaluate_rooted(argument, base, self.semantic, self.path_context())
+        else {
+            return;
+        };
+        let (root, manifest_path) = if target_path
+            .file_name()
+            .is_some_and(|name| name == "package.json")
+        {
+            let Some(root) = target_path.parent() else {
+                return;
+            };
+            (root.to_path_buf(), target_path)
+        } else {
+            let manifest_path = target_path.join("package.json");
+            (target_path, manifest_path)
+        };
+        let Ok(Some(bytes)) = self.resolver.manifest_bytes(&manifest_path) else {
+            return;
+        };
+        let Some(parsed) = manifest::parse(&bytes) else {
+            return;
+        };
+        let optional = self.try_depth > 0;
+        if let Some(path) =
+            prebuild::select_node_pre_gyp_addon(&root, parsed.binary.as_ref(), self.target, self.fs)
+        {
+            self.add(path_specifier(&path), false, optional, false);
+        } else if self.try_depth == 0 && self.conditional_depth == 0 {
+            let (platform, arch) = (self.target.os, self.target.arch);
+            self.warnings.push(Warning {
+                message: format!(
+                    "{}: node-pre-gyp package {} has no native addon for {platform}-{arch}; add it with `--include <path>` or `--asset <path>`",
+                    self.path.display(),
+                    root.display(),
                 ),
                 strict: false,
             });
@@ -3609,7 +3737,11 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             && object.name == "globalThis"
             && object.is_global_reference(self.semantic.scoping())
         {
-            self.add_global(member.property.name.as_str());
+            let name = member.property.name.as_str();
+            if text_decoder_global_name(name).is_some() {
+                self.select_encoding();
+            }
+            self.add_global(name);
         }
         if self.full_nodes
             && let Expression::StaticMemberExpression(bin) = member.object.without_parentheses()
@@ -3669,7 +3801,11 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         {
             for property in &pattern.properties {
                 if let PropertyKey::StaticIdentifier(key) = &property.key {
-                    self.add_global(key.name.as_str());
+                    let name = key.name.as_str();
+                    if text_decoder_global_name(name).is_some() {
+                        self.select_encoding();
+                    }
+                    self.add_global(name);
                 }
             }
         }
@@ -3766,7 +3902,25 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         self.conditional_depth -= 1;
     }
 
+    fn visit_unary_expression(&mut self, expression: &UnaryExpression<'a>) {
+        if expression.operator == UnaryOperator::Typeof
+            && let Some(name) = text_decoder_callee(&expression.argument, self.semantic)
+        {
+            self.add_global(name);
+            return;
+        }
+        walk_js::walk_unary_expression(self, expression);
+    }
+
     fn visit_new_expression(&mut self, expression: &NewExpression<'a>) {
+        if let Some(name) = text_decoder_callee(&expression.callee, self.semantic) {
+            self.add_global(name);
+            if !self.is_builtin_text_decoder_call(expression) {
+                self.select_encoding();
+            }
+            self.visit_arguments(&expression.arguments);
+            return;
+        }
         if matches!(self.module_loads, ModuleLoads::Full) {
             self.dynamic_function(expression.span, &expression.callee, &expression.arguments);
         }

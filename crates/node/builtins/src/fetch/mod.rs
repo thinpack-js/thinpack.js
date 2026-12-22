@@ -27,5 +27,6 @@ crate::builtin_extension! {
         "node:thinpack/internal/undici/websocket" => "fetch/vendor/undici_websocket.js",
         "node:thinpack/internal/undici/h1" => "fetch/vendor/undici_h1.js",
         "node:thinpack/internal/undici/h2" => "fetch/vendor/undici_h2.js",
+        "node:thinpack/internal/event_source" => "fetch/event_source.js",
     ],
 }

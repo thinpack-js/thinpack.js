@@ -3,23 +3,26 @@ use hmac::digest::{Digest, common::BlockSizeUser};
 use hmac::{KeyInit as _, Mac as _, SimpleHmac};
 use md5::Md5;
 use ring::{digest, hmac as ring_hmac};
+use sha2::Sha224;
 use thinpack_engine::ResourceId;
 use thinpack_ops::{JsErrorBox, OpState, op2};
 
 use super::{ShaDigest, blocking, invalid_digest};
 
-fn digest_algorithm(name: &str) -> Option<&'static digest::Algorithm> {
-    Some(match ShaDigest::parse(name)? {
+fn digest_algorithm(digest: ShaDigest) -> Option<&'static digest::Algorithm> {
+    Some(match digest {
         ShaDigest::Sha1 => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+        ShaDigest::Sha224 => return None,
         ShaDigest::Sha256 => &digest::SHA256,
         ShaDigest::Sha384 => &digest::SHA384,
         ShaDigest::Sha512 => &digest::SHA512,
     })
 }
 
-fn hmac_algorithm(name: &str) -> Option<ring_hmac::Algorithm> {
-    Some(match ShaDigest::parse(name)? {
+fn hmac_algorithm(digest: ShaDigest) -> Option<ring_hmac::Algorithm> {
+    Some(match digest {
         ShaDigest::Sha1 => ring_hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        ShaDigest::Sha224 => return None,
         ShaDigest::Sha256 => ring_hmac::HMAC_SHA256,
         ShaDigest::Sha384 => ring_hmac::HMAC_SHA384,
         ShaDigest::Sha512 => ring_hmac::HMAC_SHA512,
@@ -34,6 +37,14 @@ const fn is_blake2s256(name: &str) -> bool {
     name.eq_ignore_ascii_case("blake2s256") || name.eq_ignore_ascii_case("blake2s-256")
 }
 
+const fn parse_sha(name: &str) -> Option<ShaDigest> {
+    if name.eq_ignore_ascii_case("rsa-sha224") {
+        Some(ShaDigest::Sha224)
+    } else {
+        ShaDigest::parse(name)
+    }
+}
+
 pub(super) fn digest_len(name: &str) -> Option<usize> {
     if name.eq_ignore_ascii_case("md5") {
         Some(16)
@@ -42,12 +53,7 @@ pub(super) fn digest_len(name: &str) -> Option<usize> {
     } else if is_blake2s256(name) {
         Some(32)
     } else {
-        ShaDigest::parse(name).map(|algorithm| match algorithm {
-            ShaDigest::Sha1 => 20,
-            ShaDigest::Sha256 => 32,
-            ShaDigest::Sha384 => 48,
-            ShaDigest::Sha512 => 64,
-        })
+        parse_sha(name).map(ShaDigest::digest_len)
     }
 }
 
@@ -61,7 +67,10 @@ pub(super) fn hash(name: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
     if is_blake2s256(name) {
         return Ok(Blake2s256::digest(data).to_vec());
     }
-    let algorithm = digest_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+    let sha = parse_sha(name).ok_or_else(|| invalid_digest(name))?;
+    let Some(algorithm) = digest_algorithm(sha) else {
+        return Ok(Sha224::digest(data).to_vec());
+    };
     Ok(digest::digest(algorithm, data).as_ref().to_vec())
 }
 
@@ -91,7 +100,10 @@ pub(super) fn hmac(name: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErr
     if is_blake2s256(name) {
         return Ok(hmac_digest::<Blake2s256>(key, data));
     }
-    let algorithm = hmac_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+    let sha = parse_sha(name).ok_or_else(|| invalid_digest(name))?;
+    let Some(algorithm) = hmac_algorithm(sha) else {
+        return Ok(hmac_digest::<Sha224>(key, data));
+    };
     let key = ring_hmac::Key::new(algorithm, key);
     Ok(ring_hmac::sign(&key, data).as_ref().to_vec())
 }
@@ -100,10 +112,12 @@ pub(super) fn hmac(name: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErr
 enum DigestState {
     HashRing(Box<digest::Context>),
     HashMd5(Box<Md5>),
+    HashSha224(Box<Sha224>),
     HashBlake2b512(Box<Blake2b512>),
     HashBlake2s256(Box<Blake2s256>),
     HmacRing(Box<ring_hmac::Context>),
     HmacMd5(Box<SimpleHmac<Md5>>),
+    HmacSha224(Box<SimpleHmac<Sha224>>),
     HmacBlake2b512(Box<SimpleHmac<Blake2b512>>),
     HmacBlake2s256(Box<SimpleHmac<Blake2s256>>),
 }
@@ -119,7 +133,11 @@ impl DigestState {
         if is_blake2s256(name) {
             return Ok(Self::HashBlake2s256(Box::new(Blake2s256::new())));
         }
-        let algorithm = digest_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+        let digest = parse_sha(name).ok_or_else(|| invalid_digest(name))?;
+        if digest == ShaDigest::Sha224 {
+            return Ok(Self::HashSha224(Box::new(Sha224::new())));
+        }
+        let algorithm = digest_algorithm(digest).ok_or_else(|| invalid_digest(name))?;
         Ok(Self::HashRing(Box::new(digest::Context::new(algorithm))))
     }
 
@@ -137,7 +155,11 @@ impl DigestState {
                 new_simple_hmac::<Blake2s256>(key),
             )));
         }
-        let algorithm = hmac_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+        let digest = parse_sha(name).ok_or_else(|| invalid_digest(name))?;
+        if digest == ShaDigest::Sha224 {
+            return Ok(Self::HmacSha224(Box::new(new_simple_hmac::<Sha224>(key))));
+        }
+        let algorithm = hmac_algorithm(digest).ok_or_else(|| invalid_digest(name))?;
         let key = ring_hmac::Key::new(algorithm, key);
         Ok(Self::HmacRing(Box::new(ring_hmac::Context::with_key(&key))))
     }
@@ -146,10 +168,12 @@ impl DigestState {
         match self {
             Self::HashRing(context) => context.update(data),
             Self::HashMd5(context) => context.update(data),
+            Self::HashSha224(context) => context.update(data),
             Self::HashBlake2b512(context) => context.update(data),
             Self::HashBlake2s256(context) => context.update(data),
             Self::HmacRing(context) => context.update(data),
             Self::HmacMd5(context) => context.update(data),
+            Self::HmacSha224(context) => context.update(data),
             Self::HmacBlake2b512(context) => context.update(data),
             Self::HmacBlake2s256(context) => context.update(data),
         }
@@ -159,10 +183,12 @@ impl DigestState {
         match self {
             Self::HashRing(context) => (*context).finish().as_ref().to_vec(),
             Self::HashMd5(context) => (*context).finalize().to_vec(),
+            Self::HashSha224(context) => (*context).finalize().to_vec(),
             Self::HashBlake2b512(context) => (*context).finalize().to_vec(),
             Self::HashBlake2s256(context) => (*context).finalize().to_vec(),
             Self::HmacRing(context) => (*context).sign().as_ref().to_vec(),
             Self::HmacMd5(context) => (*context).finalize().into_bytes().to_vec(),
+            Self::HmacSha224(context) => (*context).finalize().into_bytes().to_vec(),
             Self::HmacBlake2b512(context) => (*context).finalize().into_bytes().to_vec(),
             Self::HmacBlake2s256(context) => (*context).finalize().into_bytes().to_vec(),
         }
@@ -386,6 +412,26 @@ mod tests {
         assert_eq!(
             hex(&hash("blake2s256", &[b'a'; 129]).expect("blake2s256")),
             "94f03f8feba7e07dd91153d178bb2d254e8cfd445024a77071f9329200d9517c"
+        );
+    }
+
+    #[test]
+    fn sha224_hash_and_hmac_match_node_vectors() {
+        assert_eq!(
+            hex(&hash("sha224", b"abc").expect("sha224")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&hash("SHA-224", b"abc").expect("SHA-224")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&hash("RSA-SHA224", b"abc").expect("RSA-SHA224")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&hmac("sha224", b"key", b"abc").expect("hmac sha224")),
+            "f524670b7e34f31467de0aa96593861cf65117d414fb2d86158d760e"
         );
     }
 }

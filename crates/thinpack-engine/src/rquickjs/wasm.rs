@@ -23,8 +23,8 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use thinpack_wasm::{
     Error as WasmError, Extern, ExternRef, ExternType, FuncType, Function as WasmFunction, Global,
-    GlobalType, Imports, Instance, Memory, Module, Table, TableType, ValType, Value as WasmValue,
-    WasmEngine, WasmStore,
+    GlobalType, Imports, Instance, Memory, Module, Table, TableType, TrapFrame, ValType,
+    Value as WasmValue, WasmEngine, WasmStore,
 };
 
 use super::host::{ActiveContextGuard, active_context};
@@ -932,8 +932,8 @@ fn call_host_import(
     args: &[WasmValue],
 ) -> Result<Vec<WasmValue>, WasmError> {
     let Some(ctx_ptr) = active_context() else {
-        return Err(WasmError::Trap(
-            "no active JavaScript context for WebAssembly import".to_owned(),
+        return Err(WasmError::trap(
+            "no active JavaScript context for WebAssembly import",
         ));
     };
     // SAFETY: `ActiveContextGuard` keeps the QuickJS context pointer valid while
@@ -941,30 +941,28 @@ fn call_host_import(
     // the duration of this callback.
     let ctx = unsafe { Ctx::from_raw(ctx_ptr) };
     let Some(state) = state.upgrade() else {
-        return Err(WasmError::Trap(
-            "WebAssembly runtime state is unavailable".to_owned(),
-        ));
+        return Err(WasmError::trap("WebAssembly runtime state is unavailable"));
     };
     refresh_memory_buffers(&ctx, &state);
     let function = function
         .clone()
         .restore(&ctx)
-        .map_err(|error| WasmError::Trap(error.to_string()))?;
+        .map_err(|error| WasmError::trap(error.to_string()))?;
     let mut js_args = Args::new(ctx.clone(), args.len());
     for value in args {
         let converted = wasm_value_to_js(&ctx, value, &state)
             .map_err(|error| capture_host_error(&ctx, &state, &error))?;
         js_args
             .push_arg(converted)
-            .map_err(|error| WasmError::Trap(error.to_string()))?;
+            .map_err(|error| WasmError::trap(error.to_string()))?;
     }
     let returned: Value<'_> = match function.call_arg(js_args) {
         Ok(value) => value,
         Err(rquickjs::Error::Exception) => {
             capture_pending_exception(&ctx, &state);
-            return Err(WasmError::Trap("JavaScript import threw".to_owned()));
+            return Err(WasmError::trap("JavaScript import threw"));
         }
-        Err(error) => return Err(WasmError::Trap(error.to_string())),
+        Err(error) => return Err(WasmError::trap(error.to_string())),
     };
     let results = match result_types {
         [] => Vec::new(),
@@ -1010,9 +1008,9 @@ fn capture_host_error(
 ) -> WasmError {
     if matches!(error, rquickjs::Error::Exception) {
         capture_pending_exception(ctx, state);
-        WasmError::Trap("JavaScript import conversion failed".to_owned())
+        WasmError::trap("JavaScript import conversion failed")
     } else {
-        WasmError::Trap(error.to_string())
+        WasmError::trap(error.to_string())
     }
 }
 
@@ -1485,8 +1483,8 @@ fn map_instantiate_error(
                 throw_wasm_error(ctx, "RuntimeError", clean_trap_message(&message))
             }
         }
-        WasmError::Trap(message) => {
-            throw_wasm_error(ctx, "RuntimeError", clean_trap_message(&message))
+        WasmError::Trap { message, frames } => {
+            throw_wasm_trap(ctx, clean_trap_message(&message), &frames)
         }
         WasmError::Compile(message) => throw_wasm_error(
             ctx,
@@ -1509,8 +1507,8 @@ fn map_call_error(
         return ctx.throw(exception);
     }
     match error {
-        WasmError::Trap(message) => {
-            throw_wasm_error(ctx, "RuntimeError", clean_trap_message(message))
+        WasmError::Trap { message, frames } => {
+            throw_wasm_trap(ctx, clean_trap_message(message), frames)
         }
         WasmError::UnsupportedValue(ty) => {
             Exception::throw_type(ctx, &format!("WebAssembly: unsupported value type {ty:?}"))
@@ -1530,14 +1528,68 @@ const fn clean_trap_message(message: &str) -> &str {
     }
 }
 
-fn throw_wasm_error<'js>(ctx: &Ctx<'js>, class_name: &str, message: &str) -> rquickjs::Error {
+fn format_trap_stack(message: &str, existing_stack: Option<&str>, frames: &[TrapFrame]) -> String {
+    use std::fmt::Write as _;
+
+    let default_header = if message.is_empty() {
+        "RuntimeError".to_owned()
+    } else {
+        format!("RuntimeError: {message}")
+    };
+    let (header, js_frames) = match existing_stack {
+        Some("") | None => (default_header.as_str(), ""),
+        Some(stack) if stack.starts_with("    at ") => (default_header.as_str(), stack),
+        Some(stack) => match stack.split_once('\n') {
+            Some(("", rest)) => (default_header.as_str(), rest),
+            Some((head, rest)) => (head, rest),
+            None => (stack, ""),
+        },
+    };
+    let mut output = String::from(header);
+    for frame in frames {
+        let _ = write!(output, "\n    at {frame}");
+    }
+    let js_frames = js_frames.trim_end_matches('\n');
+    if !js_frames.is_empty() {
+        output.push('\n');
+        output.push_str(js_frames);
+    }
+    output
+}
+
+fn throw_wasm_trap<'js>(ctx: &Ctx<'js>, message: &str, frames: &[TrapFrame]) -> rquickjs::Error {
+    if frames.is_empty() {
+        return throw_wasm_error(ctx, "RuntimeError", message);
+    }
     let constructed: rquickjs::Result<Value<'js>> = (|| {
-        let globals = ctx.globals();
-        let webassembly: Object<'js> = globals.get("WebAssembly")?;
-        let constructor: Constructor<'js> = webassembly.get(class_name)?;
-        constructor.construct((message,))
+        let error = construct_wasm_error(ctx, "RuntimeError", message)?;
+        if let Some(object) = error.as_object() {
+            let existing: Option<String> = object.get("stack").ok();
+            let formatted = format_trap_stack(message, existing.as_deref(), frames);
+            let _ = object.set("stack", formatted);
+        }
+        Ok(error)
     })();
     match constructed {
+        Ok(error) => ctx.throw(error),
+        Err(rquickjs::Error::Exception) => rquickjs::Error::Exception,
+        Err(_) => Exception::throw_message(ctx, message),
+    }
+}
+
+fn construct_wasm_error<'js>(
+    ctx: &Ctx<'js>,
+    class_name: &str,
+    message: &str,
+) -> rquickjs::Result<Value<'js>> {
+    let globals = ctx.globals();
+    let webassembly: Object<'js> = globals.get("WebAssembly")?;
+    let constructor: Constructor<'js> = webassembly.get(class_name)?;
+    constructor.construct((message,))
+}
+
+fn throw_wasm_error(ctx: &Ctx<'_>, class_name: &str, message: &str) -> rquickjs::Error {
+    match construct_wasm_error(ctx, class_name, message) {
         Ok(error) => ctx.throw(error),
         Err(rquickjs::Error::Exception) => rquickjs::Error::Exception,
         Err(_) => Exception::throw_message(ctx, message),
@@ -1684,7 +1736,9 @@ fn custom_sections<'a>(bytes: &'a [u8], wanted: &str) -> Vec<&'a [u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_leb;
+    use thinpack_wasm::TrapFrame;
+
+    use super::{format_trap_stack, read_leb};
 
     #[test]
     fn leb128_rejects_u32_overflow_in_fifth_byte() {
@@ -1695,5 +1749,38 @@ mod tests {
         assert_eq!(read_leb(&[0x80, 0x80, 0x80, 0x80, 0x10], 0), None);
         assert_eq!(read_leb(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00], 0), None);
         assert_eq!(read_leb(&[0x80], 0), None);
+    }
+
+    #[test]
+    fn format_trap_stack_inserts_wasm_frames_before_js_frames() {
+        let frames = [
+            TrapFrame {
+                func_index: 1,
+                func_offset: 2,
+                module_offset: 0x2a,
+            },
+            TrapFrame {
+                func_index: 0,
+                func_offset: 3,
+                module_offset: 0x1f,
+            },
+        ];
+
+        assert_eq!(
+            format_trap_stack(
+                "unreachable",
+                Some("RuntimeError: unreachable\n    at outer (app.js:10:2)\n"),
+                &frames,
+            ),
+            "RuntimeError: unreachable\n    at wasm-function[1]:0x2a\n    at wasm-function[0]:0x1f\n    at outer (app.js:10:2)"
+        );
+        assert_eq!(
+            format_trap_stack("unreachable", Some("    at outer (app.js:10:2)\n"), &frames),
+            "RuntimeError: unreachable\n    at wasm-function[1]:0x2a\n    at wasm-function[0]:0x1f\n    at outer (app.js:10:2)"
+        );
+        assert_eq!(
+            format_trap_stack("unreachable", Some("RuntimeError: unreachable"), &frames),
+            "RuntimeError: unreachable\n    at wasm-function[1]:0x2a\n    at wasm-function[0]:0x1f"
+        );
     }
 }

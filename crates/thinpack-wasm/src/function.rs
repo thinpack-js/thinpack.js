@@ -151,7 +151,8 @@ impl Function {
             )
         };
         if !trap.is_null() {
-            return Err(Error::Trap(ffi::take_trap_message(trap)));
+            let (message, frames) = ffi::take_trap(trap);
+            return Err(Error::Trap { message, frames });
         }
 
         let mut results = Vec::with_capacity(raw_results.len());

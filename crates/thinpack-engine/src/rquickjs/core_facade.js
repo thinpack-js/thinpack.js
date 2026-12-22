@@ -707,6 +707,10 @@
   hidden(core, "realmCreate", engineCore.realmCreate);
   hidden(core, "realmDestroy", engineCore.realmDestroy);
   hidden(core, "realmRun", engineCore.realmRun);
+  hidden(core, "realmCompileScript", engineCore.realmCompileScript);
+  hidden(core, "realmRunScript", engineCore.realmRunScript);
+  hidden(core, "realmScriptCachedData", engineCore.realmScriptCachedData);
+  hidden(core, "realmDestroyScript", engineCore.realmDestroyScript);
   hidden(core, "realmCompileFunction", engineCore.realmCompileFunction);
   hidden(core, "normalizeModuleLinkError", engineCore.normalizeModuleLinkError);
   hidden(core, "registerErrorClass", engineCore.registerErrorClass);

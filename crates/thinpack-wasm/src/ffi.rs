@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use libloading::Library;
 
-use crate::error::Error;
+use crate::error::{Error, TrapFrame};
 
 pub(crate) const WASM_I32: u8 = 0;
 pub(crate) const WASM_I64: u8 = 1;
@@ -49,6 +49,7 @@ opaque_raw_type!(
     RawGlobal,
     RawTable,
     RawTrap,
+    RawFrame,
     RawRef,
     RawExtern,
     RawFuncType,
@@ -358,6 +359,12 @@ define_wamr_api! {
     fn wasm_trap_new(store: *mut RawStore, message: *const RawVec) -> *mut RawTrap;
     fn wasm_trap_delete(trap: *mut RawTrap) -> ();
     fn wasm_trap_message(trap: *const RawTrap, out: *mut RawVec) -> ();
+    fn wasm_trap_trace(trap: *const RawTrap, out: *mut RawVec) -> ();
+
+    fn wasm_frame_vec_delete(v: *mut RawVec) -> ();
+    fn wasm_frame_func_index(frame: *const RawFrame) -> u32;
+    fn wasm_frame_func_offset(frame: *const RawFrame) -> usize;
+    fn wasm_frame_module_offset(frame: *const RawFrame) -> usize;
 
     fn wasm_ref_copy(reference: *const RawRef) -> *mut RawRef;
     fn wasm_ref_delete(reference: *mut RawRef) -> ();
@@ -936,7 +943,7 @@ pub(crate) const fn val_vec(values: &mut [RawVal]) -> RawVec {
     }
 }
 
-pub(crate) fn take_trap_message(trap: *mut RawTrap) -> String {
+pub(crate) fn take_trap(trap: *mut RawTrap) -> (String, Vec<TrapFrame>) {
     let mut message = RawVec::empty();
     // SAFETY: `trap` is non-null and owned by the caller; WAMR initializes
     // `message` as an owned byte vector.
@@ -958,9 +965,39 @@ pub(crate) fn take_trap_message(trap: *mut RawTrap) -> String {
     };
     // SAFETY: `message` was initialized by `wasm_trap_message`.
     unsafe { wasm_byte_vec_delete(ptr::from_mut(&mut message)) };
+
+    let mut raw_frames = RawVec::empty();
+    // SAFETY: `trap` is non-null and live; WAMR initializes `raw_frames` as an
+    // owned vector of `wasm_frame_t*` entries.
+    unsafe { wasm_trap_trace(trap, ptr::from_mut(&mut raw_frames)) };
+    let frames = if raw_frames.data.is_null() || raw_frames.num_elems == 0 {
+        Vec::new()
+    } else {
+        let data = raw_frames.data.cast::<*const RawFrame>();
+        // SAFETY: WAMR initialized `raw_frames.data` with `raw_frames.num_elems`
+        // frame pointers that stay valid until `wasm_frame_vec_delete` below.
+        let items = unsafe { slice::from_raw_parts(data, raw_frames.num_elems) };
+        items
+            .iter()
+            .copied()
+            .filter(|frame| !frame.is_null())
+            .map(|frame| {
+                // SAFETY: `frame` is a non-null frame pointer owned by `raw_frames`.
+                unsafe {
+                    TrapFrame {
+                        func_index: wasm_frame_func_index(frame),
+                        func_offset: wasm_frame_func_offset(frame),
+                        module_offset: wasm_frame_module_offset(frame),
+                    }
+                }
+            })
+            .collect()
+    };
+    // SAFETY: `raw_frames` was initialized by `wasm_trap_trace`.
+    unsafe { wasm_frame_vec_delete(ptr::from_mut(&mut raw_frames)) };
     // SAFETY: `trap` is owned by the caller and non-null.
     unsafe { wasm_trap_delete(trap) };
-    text
+    (text, frames)
 }
 
 pub(crate) fn new_trap(store: *mut RawStore, message: &str) -> *mut RawTrap {

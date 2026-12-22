@@ -1,9 +1,35 @@
 use std::num::NonZeroU32;
 
+use hmac::{KeyInit as _, Mac as _, SimpleHmac};
+use sha2::Sha224;
 use thinpack_ops::{JsBuffer, JsErrorBox, op2};
 
 use super::cipher::cipher_error;
 use super::{ShaDigest, blocking, invalid_digest};
+
+/// RFC 8018 §5.2 PBKDF2 with HMAC-SHA-224 (`ring::pbkdf2` omits SHA-224).
+fn pbkdf2_sha224(password: &[u8], salt: &[u8], iterations: u32, keylen: usize) -> Vec<u8> {
+    let base = SimpleHmac::<Sha224>::new_from_slice(password).expect("HMAC accepts any key length");
+    let mut output = vec![0u8; keylen];
+    for (index, chunk) in output.chunks_mut(28).enumerate() {
+        let block = u32::try_from(index + 1).expect("PBKDF2 block index fits in u32");
+        let mut mac = base.clone();
+        mac.update(salt);
+        mac.update(&block.to_be_bytes());
+        let mut u = mac.finalize().into_bytes();
+        let mut t = u;
+        for _ in 1..iterations {
+            let mut mac = base.clone();
+            mac.update(&u);
+            u = mac.finalize().into_bytes();
+            for (acc, byte) in t.iter_mut().zip(&u) {
+                *acc ^= *byte;
+            }
+        }
+        chunk.copy_from_slice(&t[..chunk.len()]);
+    }
+    output
+}
 
 fn pbkdf2_derive(
     digest_name: &str,
@@ -12,14 +38,22 @@ fn pbkdf2_derive(
     iterations: u32,
     keylen: u32,
 ) -> Result<Vec<u8>, JsErrorBox> {
-    let algorithm = match ShaDigest::parse(digest_name) {
-        Some(ShaDigest::Sha1) => ring::pbkdf2::PBKDF2_HMAC_SHA1,
-        Some(ShaDigest::Sha256) => ring::pbkdf2::PBKDF2_HMAC_SHA256,
-        Some(ShaDigest::Sha384) => ring::pbkdf2::PBKDF2_HMAC_SHA384,
-        Some(ShaDigest::Sha512) => ring::pbkdf2::PBKDF2_HMAC_SHA512,
-        None => return Err(invalid_digest(digest_name)),
-    };
+    let digest = ShaDigest::parse(digest_name).ok_or_else(|| invalid_digest(digest_name))?;
     let iterations = NonZeroU32::new(iterations).ok_or_else(|| cipher_error("ERR_OUT_OF_RANGE"))?;
+    let algorithm = match digest {
+        ShaDigest::Sha1 => ring::pbkdf2::PBKDF2_HMAC_SHA1,
+        ShaDigest::Sha224 => {
+            return Ok(pbkdf2_sha224(
+                password,
+                salt,
+                iterations.get(),
+                keylen as usize,
+            ));
+        }
+        ShaDigest::Sha256 => ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        ShaDigest::Sha384 => ring::pbkdf2::PBKDF2_HMAC_SHA384,
+        ShaDigest::Sha512 => ring::pbkdf2::PBKDF2_HMAC_SHA512,
+    };
     let mut output = vec![0u8; keylen as usize];
     ring::pbkdf2::derive(algorithm, iterations, salt, password, &mut output);
     Ok(output)
@@ -107,6 +141,32 @@ impl ring::hkdf::KeyType for HkdfLength {
     }
 }
 
+/// RFC 5869 HKDF-Extract and HKDF-Expand with HMAC-SHA-224 (`ring::hkdf` omits SHA-224).
+fn hkdf_sha224(ikm: &[u8], salt: &[u8], info: &[u8], keylen: usize) -> Result<Vec<u8>, JsErrorBox> {
+    if keylen > 255 * 28 {
+        return Err(invalid_digest("hkdf"));
+    }
+    let mut extract = SimpleHmac::<Sha224>::new_from_slice(salt).expect("HMAC accepts any key");
+    extract.update(ikm);
+    let prk = extract.finalize().into_bytes();
+    let base = SimpleHmac::<Sha224>::new_from_slice(&prk).expect("HMAC accepts any key");
+    let mut output = vec![0u8; keylen];
+    let mut prev = [0u8; 28];
+    for (index, chunk) in output.chunks_mut(28).enumerate() {
+        let mut mac = base.clone();
+        if index > 0 {
+            mac.update(&prev);
+        }
+        mac.update(info);
+        let counter = u8::try_from(index + 1).expect("HKDF counter <= 255");
+        mac.update(&[counter]);
+        let next = mac.finalize().into_bytes();
+        prev.copy_from_slice(&next);
+        chunk.copy_from_slice(&prev[..chunk.len()]);
+    }
+    Ok(output)
+}
+
 fn hkdf_expand(
     digest_name: &str,
     ikm: &[u8],
@@ -116,6 +176,7 @@ fn hkdf_expand(
 ) -> Result<Vec<u8>, JsErrorBox> {
     let algorithm = match ShaDigest::parse(digest_name) {
         Some(ShaDigest::Sha1) => ring::hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY,
+        Some(ShaDigest::Sha224) => return hkdf_sha224(ikm, salt, info, keylen as usize),
         Some(ShaDigest::Sha256) => ring::hkdf::HKDF_SHA256,
         Some(ShaDigest::Sha384) => ring::hkdf::HKDF_SHA384,
         Some(ShaDigest::Sha512) => ring::hkdf::HKDF_SHA512,
@@ -164,4 +225,38 @@ pub(super) async fn op_crypto_hkdf_async(
         return hkdf_expand(&digest_name, &ikm, &salt, &info, keylen);
     }
     blocking(move || hkdf_expand(&digest_name, &ikm, &salt, &info, keylen)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hkdf_expand, pbkdf2_derive};
+
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+
+        bytes.iter().fold(String::new(), |mut output, byte| {
+            write!(&mut output, "{byte:02x}").expect("write to String");
+            output
+        })
+    }
+
+    #[test]
+    fn pbkdf2_and_hkdf_sha224_match_node_vectors() {
+        assert_eq!(
+            hex(&pbkdf2_derive("sha224", b"password", b"salt", 1, 20).expect("pbkdf2 c=1")),
+            "3c198cbdb9464b7857966bd05b7bc92bc1cc4e6e"
+        );
+        assert_eq!(
+            hex(&pbkdf2_derive("SHA-224", b"password", b"salt", 4096, 32).expect("pbkdf2 c=4096")),
+            "218c453bf90635bd0a21a75d172703ff6108ef603f65bb821aedade1d6961683"
+        );
+        assert_eq!(
+            hex(&hkdf_expand("sha224", b"ikm", b"salt", b"info", 20).expect("hkdf")),
+            "907c85ca7147a0c8791edd4e386039ef23c71a3f"
+        );
+        assert_eq!(
+            hex(&hkdf_expand("SHA-224", b"ikm", b"", b"info", 42).expect("hkdf multi-block")),
+            "d56620fe6a522a53f8ff67a296b9366b9eabe63e7589bc54bc002ccd2c0b8ba716109918bc3eafb5b47c"
+        );
+    }
 }

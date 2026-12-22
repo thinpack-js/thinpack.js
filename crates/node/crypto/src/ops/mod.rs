@@ -62,9 +62,10 @@ pub(crate) const OPS: &[OpDecl] = &[
     x509::op_crypto_x509_verify(),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShaDigest {
     Sha1,
+    Sha224,
     Sha256,
     Sha384,
     Sha512,
@@ -74,6 +75,8 @@ impl ShaDigest {
     const fn parse(name: &str) -> Option<Self> {
         if name.eq_ignore_ascii_case("sha1") || name.eq_ignore_ascii_case("sha-1") {
             Some(Self::Sha1)
+        } else if name.eq_ignore_ascii_case("sha224") || name.eq_ignore_ascii_case("sha-224") {
+            Some(Self::Sha224)
         } else if name.eq_ignore_ascii_case("sha256") || name.eq_ignore_ascii_case("sha-256") {
             Some(Self::Sha256)
         } else if name.eq_ignore_ascii_case("sha384") || name.eq_ignore_ascii_case("sha-384") {
@@ -82,6 +85,26 @@ impl ShaDigest {
             Some(Self::Sha512)
         } else {
             None
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha224 => "sha224",
+            Self::Sha256 => "sha256",
+            Self::Sha384 => "sha384",
+            Self::Sha512 => "sha512",
+        }
+    }
+
+    const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha224 => 28,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
         }
     }
 }

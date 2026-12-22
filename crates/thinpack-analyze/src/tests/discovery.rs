@@ -1009,3 +1009,271 @@ fn oclif_manifest_includes_commands_help_hooks_and_plugins() {
     }
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
+
+#[test]
+fn target_platform_maps_rust_triples_and_evaluates_npm_constraints() {
+    assert_eq!(
+        TargetPlatform::from_triple("x86_64-unknown-linux-gnu"),
+        Some(TargetPlatform::new("linux", "x64", Some("glibc")))
+    );
+    assert_eq!(
+        TargetPlatform::from_triple("aarch64-unknown-linux-musl"),
+        Some(TargetPlatform::new("linux", "arm64", Some("musl")))
+    );
+    assert_eq!(
+        TargetPlatform::from_triple("aarch64-apple-darwin"),
+        Some(TargetPlatform::new("darwin", "arm64", None))
+    );
+    assert_eq!(
+        TargetPlatform::from_triple("x86_64-pc-windows-gnu"),
+        Some(TargetPlatform::new("win32", "x64", None))
+    );
+    assert_eq!(
+        TargetPlatform::from_triple("x86_64-pc-windows-msvc"),
+        Some(TargetPlatform::new("win32", "x64", None))
+    );
+    assert_eq!(
+        TargetPlatform::from_triple("i686-pc-windows-msvc"),
+        Some(TargetPlatform::new("win32", "ia32", None))
+    );
+    assert_eq!(TargetPlatform::from_triple("wasm32-unknown-unknown"), None);
+
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let linux_arm64_musl = TargetPlatform::new("linux", "arm64", Some("musl"));
+    let win_x64 = TargetPlatform::new("win32", "x64", None);
+    let darwin_arm64 = TargetPlatform::new("darwin", "arm64", None);
+    let s = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+    assert!(linux_x64_glibc.matches_constraints(&[], &[], &[]));
+    assert!(linux_x64_glibc.matches_constraints(&s(&["!win32"]), &[], &[]));
+    assert!(!win_x64.matches_constraints(&s(&["!win32"]), &[], &[]));
+    assert!(linux_x64_glibc.matches_constraints(
+        &s(&["linux", "darwin"]),
+        &s(&["x64"]),
+        &s(&["glibc"])
+    ));
+    assert!(!linux_arm64_musl.matches_constraints(&s(&["linux"]), &s(&["arm64"]), &s(&["glibc"])));
+    assert!(linux_arm64_musl.matches_constraints(&s(&["linux"]), &s(&["!x64"]), &s(&["!glibc"])));
+    assert!(!darwin_arm64.matches_constraints(&s(&["darwin", "!darwin"]), &[], &[]));
+    assert!(!darwin_arm64.matches_constraints(&[], &[], &s(&["glibc"])));
+    assert!(darwin_arm64.matches_constraints(&[], &[], &s(&["!musl"])));
+}
+
+#[test]
+fn cross_target_filters_wrong_platform_optional_packages_and_missing_warnings() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/package.json",
+            r#"{"name":"app","optionalDependencies":{"fsevents":"2.3.3","@scope/pkg-linux-x64-glibc":"1.0.0","@scope/pkg-linux-x64-musl":"1.0.0","@scope/pkg-darwin-arm64":"1.0.0","generic-optional":"1.0.0"}}"#,
+        ),
+        (
+            "/app/main.cjs",
+            r"
+require('fsevents');
+require('@scope/pkg-linux-x64-glibc');
+require('@scope/pkg-linux-x64-musl');
+require('@scope/pkg-darwin-arm64');
+require('generic-optional');
+",
+        ),
+        (
+            "/app/node_modules/fsevents/package.json",
+            r#"{"name":"fsevents","os":["darwin"],"main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/fsevents/index.js",
+            "module.exports = require('./fsevents.node');\n",
+        ),
+        (
+            "/app/node_modules/@scope/pkg-linux-x64-glibc/package.json",
+            r#"{"name":"@scope/pkg-linux-x64-glibc","os":["linux"],"cpu":["x64"],"libc":["glibc"],"main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@scope/pkg-linux-x64-glibc/index.js",
+            "module.exports = 'glibc';\n",
+        ),
+        (
+            "/app/node_modules/@scope/pkg-linux-x64-musl/package.json",
+            r#"{"name":"@scope/pkg-linux-x64-musl","os":["linux"],"cpu":["x64"],"libc":["musl"],"main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@scope/pkg-linux-x64-musl/index.js",
+            "module.exports = require('./missing-musl.node');\n",
+        ),
+    ]);
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+
+    assert!(
+        analysis.files.contains(&PathBuf::from(
+            "/app/node_modules/@scope/pkg-linux-x64-glibc/index.js"
+        )),
+        "{:?}",
+        analysis.files
+    );
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/node_modules/fsevents/index.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(
+        !analysis.files.contains(&PathBuf::from(
+            "/app/node_modules/@scope/pkg-linux-x64-musl/index.js"
+        )),
+        "{:?}",
+        analysis.files
+    );
+    assert!(
+        !analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("darwin-arm64")
+                || warning.message.contains("fsevents")
+                || warning.message.contains("missing-musl")),
+        "unexpected wrong-platform warnings: {:?}",
+        analysis.warnings
+    );
+    assert!(
+        analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("generic-optional")),
+        "expected warning for generic missing optional dependency: {:?}",
+        analysis.warnings
+    );
+}
+
+#[test]
+fn computed_platform_resolve_checks_manifest_libc_even_when_name_matches() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/cli/package.json",
+            r#"{"name":"cli","optionalDependencies":{"@scope/linux-x64":"1.0.0"}}"#,
+        ),
+        (
+            "/app/node_modules/cli/bin.js",
+            "const pkg = process.platform + '-' + process.arch;\nrequire.resolve(`@scope/${pkg}/package.json`);\n",
+        ),
+        (
+            "/app/node_modules/@scope/linux-x64/package.json",
+            r#"{"name":"@scope/linux-x64","os":["linux"],"cpu":["x64"],"libc":["musl"]}"#,
+        ),
+        ("/app/node_modules/@scope/linux-x64/cli-bin", "musl binary"),
+    ]);
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let analysis = analyze_roots_with_directories_for_target_for_test(
+        Path::new("/app/node_modules/cli/bin.js"),
+        &fs,
+        linux_x64_glibc,
+    )
+    .unwrap();
+    assert!(
+        !analysis
+            .data_files
+            .contains(&PathBuf::from("/app/node_modules/@scope/linux-x64/cli-bin")),
+        "{:?}",
+        analysis.data_files
+    );
+}
+
+fn node_pre_gyp_fixture(manifest: &str, binding: &str, addon_files: &[(&str, &str)]) -> MemoryFs {
+    let mut fixtures = vec![
+        ("/app/main.cjs", "require('widget');\n"),
+        ("/app/node_modules/widget/package.json", manifest),
+        ("/app/node_modules/widget/index.cjs", binding),
+        (
+            "/app/node_modules/@mapbox/node-pre-gyp/package.json",
+            r#"{"name":"@mapbox/node-pre-gyp","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@mapbox/node-pre-gyp/index.js",
+            "exports.find = () => '';\n",
+        ),
+    ];
+    fixtures.extend_from_slice(addon_files);
+    MemoryFs::new(&fixtures)
+}
+
+#[test]
+fn node_pre_gyp_includes_only_target_addon_from_binary_template_and_scan() {
+    let manifest = r#"{
+  "name": "widget",
+  "version": "1.2.3",
+  "main": "index.cjs",
+  "binary": {
+    "module_name": "widget",
+    "module_path": "./lib/binding/napi-v{napi_build_version}-{platform}-{libc}-{arch}",
+    "napi_versions": [3, 6]
+  }
+}"#;
+    let code = r"
+const binary = require('@mapbox/node-pre-gyp');
+const path = require('path');
+module.exports = require(binary.find(path.resolve(path.join(__dirname, './package.json'))));
+";
+    let glibc_addon = "/app/node_modules/widget/lib/binding/napi-v6-linux-glibc-x64/widget.node";
+    let musl_addon = "/app/node_modules/widget/lib/binding/napi-v6-linux-musl-x64/widget.node";
+    let darwin_addon =
+        "/app/node_modules/widget/lib/binding/napi-v6-darwin-unknown-arm64/widget.node";
+    let fs = node_pre_gyp_fixture(
+        manifest,
+        code,
+        &[
+            (glibc_addon, "glibc"),
+            (musl_addon, "musl"),
+            (darwin_addon, "darwin"),
+        ],
+    );
+    let analysis = analyze_target(
+        Path::new("/app/main.cjs"),
+        &fs,
+        TargetPlatform::new("linux", "x64", Some("glibc")),
+    )
+    .unwrap();
+    assert!(analysis.files.contains(&PathBuf::from(glibc_addon)));
+    assert!(!analysis.files.contains(&PathBuf::from(musl_addon)));
+    assert!(!analysis.files.contains(&PathBuf::from(darwin_addon)));
+    assert!(
+        !analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("node-pre-gyp")),
+        "{:?}",
+        analysis.warnings
+    );
+
+    let destructured_code = r"
+const { find } = require('@mapbox/node-pre-gyp');
+const path = require('path');
+module.exports = require(find(path.resolve(__dirname, 'package.json')));
+";
+    let fs_scan = node_pre_gyp_fixture(
+        r#"{"name":"widget","main":"index.cjs"}"#,
+        destructured_code,
+        &[(glibc_addon, "glibc"), (musl_addon, "musl")],
+    );
+    let scanned = analyze_target(
+        Path::new("/app/main.cjs"),
+        &fs_scan,
+        TargetPlatform::new("linux", "x64", Some("musl")),
+    )
+    .unwrap();
+    assert!(scanned.files.contains(&PathBuf::from(musl_addon)));
+    assert!(!scanned.files.contains(&PathBuf::from(glibc_addon)));
+
+    let fs_missing = node_pre_gyp_fixture(manifest, code, &[]);
+    let missing = analyze_target(
+        Path::new("/app/main.cjs"),
+        &fs_missing,
+        TargetPlatform::new("linux", "x64", Some("glibc")),
+    )
+    .unwrap();
+    let warning = missing
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("node-pre-gyp package"))
+        .unwrap_or_else(|| panic!("expected node-pre-gyp warning: {:?}", missing.warnings));
+    assert!(!warning.strict, "{warning:?}");
+}

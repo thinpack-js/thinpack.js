@@ -239,21 +239,32 @@
           isMain,
         );
       case "t":
-        if (extensionHandler(id) === defaultJs) {
-          throw fail(
-            "ERR_UNKNOWN_FILE_EXTENSION",
-            `${id}: TypeScript outside the packed payload is not type-stripped; pack the app instead of running its source`,
+      case "T":
+      case "M": {
+        if (extensionHandler(id) !== defaultJs) {
+          return evaluate(
+            "f",
+            id,
+            url,
+            ops.op_require_source(url, false),
+            stack,
+            parent,
+            isMain,
           );
         }
-        return evaluate(
-          "f",
-          id,
-          url,
-          ops.op_require_source(url, false),
-          stack,
-          parent,
-          isMain,
+        const strip = ops.op_module_strip_typescript_types;
+        if (kind !== "t" && typeof strip === "function") {
+          if (kind === "M") {
+            return requireEsm(id, url, parent);
+          }
+          const source = strip(ops.op_require_source(url, false), id);
+          return evaluate("v", id, url, source, stack, parent, isMain);
+        }
+        throw fail(
+          "ERR_UNKNOWN_FILE_EXTENSION",
+          `${id}: TypeScript outside the packed payload is not type-stripped; pack the app instead of running its source`,
         );
+      }
       case "m":
         return requireEsm(id, url, parent);
       case "n":
@@ -667,5 +678,11 @@
   // instance's own exports. Node leaves that instance out of the require cache.
   Object.defineProperty(globalThis, "__thinpack_module_compile__", {
     value: (module, source, filename) => compile(module, String(filename), source),
+  });
+  Object.defineProperty(globalThis, "__thinpack_has_ts_strip__", {
+    value: () => typeof ops.op_module_strip_typescript_types === "function" ? "1" : "",
+  });
+  Object.defineProperty(globalThis, "__thinpack_strip_typescript__", {
+    value: (source, filename) => ops.op_module_strip_typescript_types(source, filename),
   });
 })();

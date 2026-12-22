@@ -811,7 +811,7 @@ process.stdout.write(execFileSync(binary, ['--version'], { encoding: 'utf8' }));
                 "const fs = require(\"node:fs\");\n\
                  const path = require(\"node:path\");\n\
                  const r = require;\n\
-                 if (false) {{\n{builtin_loads}\n{global_references}\n                 }}\n\
+                 if (false) {{\n{builtin_loads}\n{global_references}\n    new TextDecoder(\"shift_jis\");\n                 }}\n\
                  (async () => {{\n\
                    const {{ marker }} = await import(\"./tier0.mjs\");\n\
                    const bridge = r(\"./bridge.ts\");\n\

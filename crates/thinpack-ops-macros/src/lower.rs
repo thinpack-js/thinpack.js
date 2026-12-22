@@ -100,7 +100,7 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
     } else {
         quote!(::thinpack_ops::OpDecl::direct_sync)
     };
-    let constructor = with_mutable_mask(parsed, quote!(#constructor(#name, #handler)));
+    let constructor = quote!(#constructor(#name, #handler));
     quote! {
         fn #handler(
             #params
@@ -162,21 +162,6 @@ fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) 
             }))
         }
         #constructor(#name, #handler, #lazy)
-    }
-}
-
-fn with_mutable_mask(parsed: &ParsedOp, constructor: TokenStream) -> TokenStream {
-    let (mut mask, mut index) = (0_u64, 0_usize);
-    for input in &parsed.inputs {
-        if let OpInput::Value(value) = input {
-            mask |= u64::from(value.kind == ValueKind::MutSlice) << index;
-            index += 1;
-        }
-    }
-    if mask == 0 {
-        constructor
-    } else {
-        quote!(#constructor.with_mutable_buffer_mask(#mask))
     }
 }
 
@@ -487,7 +472,7 @@ mod tests {
         );
         assert!(single.contains("direct_sync"));
         assert!(single.contains("qjs_mut_view_slice"));
-        assert!(single.contains("with_mutable_buffer_mask"));
+        assert!(!single.contains("with_mutable_buffer_mask"));
         assert!(!single.contains("BufferRangeTracker"));
         assert!(!single.contains("OpValue"));
 

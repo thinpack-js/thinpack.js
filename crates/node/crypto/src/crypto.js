@@ -7,6 +7,7 @@
   const { codes, opError, opErrorParts } = require("node:thinpack/internal/errors");
   const {
     validateBoolean,
+    validateInt32,
     validateObject,
     validateString,
     validateUint32,
@@ -449,12 +450,14 @@
   };
   const createHmac = (algorithm, key, options) => new Hmac(algorithm, key, options);
   const getHashes = () => [
+    "RSA-SHA224",
     "blake2b-512",
     "blake2b512",
     "blake2s-256",
     "blake2s256",
     "md5",
     "sha1",
+    "sha224",
     "sha256",
     "sha384",
     "sha512",
@@ -822,8 +825,8 @@
       throw new codes.ERR_INVALID_ARG_TYPE("algorithm", "string", algorithm);
     }
     const name = algorithm.toLowerCase();
-    const bare = /^sha-?(256|384|512)$/.exec(name);
-    const prefixed = bare === null ? /^rsa-sha(256|384|512)$/.exec(name) : null;
+    const bare = /^sha-?(1|224|256|384|512)$/.exec(name);
+    const prefixed = bare === null ? /^rsa-sha(1|224|256|384|512)$/.exec(name) : null;
     const bits = bare?.[1] ?? prefixed?.[1];
     if (bits === undefined) {
       const error = new TypeError(`Invalid digest: ${algorithm}`);
@@ -831,6 +834,16 @@
       throw error;
     }
     return `sha${bits}`;
+  };
+
+  const signOptions = (key) => {
+    if (key === null || typeof key !== "object") {
+      return { padding: undefined, saltLength: undefined };
+    }
+    const { padding, saltLength } = key;
+    if (padding !== undefined) validateInt32(padding, "key.padding");
+    if (saltLength !== undefined) validateInt32(saltLength, "key.saltLength");
+    return { padding, saltLength };
   };
 
   const unsupportedOperation = () => {
@@ -848,6 +861,7 @@
   };
 
   const signKeyInfo = (key) => {
+    const options = signOptions(key);
     const source = keyObjectSource(key);
     const keyObject = source ?? createPrivateKey(key);
     if (keyObject.type !== "private") throw keyTypeError(keyObject.type, "private");
@@ -855,29 +869,40 @@
       der: keyDer(keyObject),
       type: keyObject.asymmetricKeyType,
       namedCurve: keyObject.asymmetricKeyDetails?.namedCurve,
+      hashAlgorithm: keyObject.asymmetricKeyDetails?.hashAlgorithm,
+      padding: options.padding,
+      saltLength: options.saltLength,
     };
   };
 
   const verifyKeyInfo = (key) => {
+    const options = signOptions(key);
     const source = keyObjectSource(key);
     let keyObject;
     let type;
     let namedCurve;
+    let hashAlgorithm;
     if (source === null) {
       keyObject = createPublicKey(key);
     } else if (source.type === "private") {
       type = source.asymmetricKeyType;
       namedCurve = source.asymmetricKeyDetails?.namedCurve;
+      hashAlgorithm = source.asymmetricKeyDetails?.hashAlgorithm;
       keyObject = createPublicKey(source);
     } else if (source.type === "public") {
       keyObject = source;
     } else {
       throw keyTypeError(source.type, "public or private");
     }
+    const keyType = type ?? keyObject.asymmetricKeyType;
+    const isPss = keyType === "rsa-pss" || (keyType === "rsa" && options.padding === 6);
     return {
-      der: toVerifyKey(keyObject),
-      type: type ?? keyObject.asymmetricKeyType,
+      der: isPss ? keyDer(keyObject) : toVerifyKey(keyObject),
+      type: keyType,
       namedCurve: namedCurve ?? keyObject.asymmetricKeyDetails?.namedCurve,
+      hashAlgorithm: hashAlgorithm ?? keyObject.asymmetricKeyDetails?.hashAlgorithm,
+      padding: options.padding,
+      saltLength: options.saltLength,
     };
   };
 
@@ -886,9 +911,19 @@
       if (digest === null) return "ed25519";
       throw unsupportedOperation();
     }
+    if (info.type === "rsa-pss") {
+      return `rsa-pss-${digest ?? info.hashAlgorithm ?? "sha256"}`;
+    }
     const hash = digest ?? "sha256";
-    if (info.type === "rsa") return `rsa-${hash}`;
-    if (info.type === "rsa-pss") return `rsa-pss-${hash}`;
+    if (info.type === "rsa") {
+      if (info.padding === 6) return `rsa-pss-${hash}`;
+      if (info.padding !== undefined && info.padding !== 1) {
+        const error = new Error("illegal or unsupported padding mode");
+        error.code = "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE";
+        throw error;
+      }
+      return `rsa-${hash}`;
+    }
     if (info.type === "ec") {
       if (info.namedCurve === "prime256v1") return `ecdsa-p256-${hash}`;
       if (info.namedCurve === "secp384r1") return `ecdsa-p384-${hash}`;
@@ -900,7 +935,9 @@
     const info = signKeyInfo(key);
     const algorithm = signingOperation(digest, info);
     try {
-      const signature = wrapBytes(ops.op_crypto_sign(algorithm, info.der, data));
+      const signature = wrapBytes(
+        ops.op_crypto_sign(algorithm, info.der, data, info.padding, info.saltLength),
+      );
       return algorithm.startsWith("ecdsa") ? ecdsaRawToDer(signature) : signature;
     } catch (error) {
       throw opFailure(error);
@@ -918,7 +955,11 @@
     }
     for (const candidate of candidates) {
       try {
-        if (ops.op_crypto_verify(algorithm, info.der, candidate, data)) return true;
+        if (
+          ops.op_crypto_verify(algorithm, info.der, candidate, data, info.padding, info.saltLength)
+        ) {
+          return true;
+        }
       } catch (error) {
         throw opFailure(error);
       }

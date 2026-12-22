@@ -43,9 +43,9 @@ usage are documented in the [runtime reference](reference.md).
 - Upstream WAMR wasm-c-api limits remain: host-side memory grow is unsupported
   (host table grow uses the bundled patched WAMR library), imported
   memories/tables are rejected, imported globals are snapshotted,
-  `v128`/`funcref` call/global marshalling is absent, compile errors are
-  generic, and no trap stack frames are attached
-  (`crates/thinpack-wasm/README.md`).
+  `v128`/`funcref` call/global marshalling is absent, and compile errors are
+  generic (`crates/thinpack-wasm/README.md`). Trap stack frames are captured via
+  `wasm_trap_trace` / `wasm_frame_*` and attached to `WebAssembly.RuntimeError`.
 - `node:http` and undici's client use the pure-JavaScript HTTP/1.1 parser in
   `node:thinpack/internal/llhttp` instead of Node's llhttp binding. Header and
   request deadlines on `http.Server` use direct per-request timers rather than
@@ -83,11 +83,9 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Globals
 
-- `EventSource` is not implemented. It is hidden by default, matching Node's
-  gate unless `--experimental-eventsource` is enabled; Thinpack does not parse
-  Node CLI flags, so when the flag is present in `NODE_OPTIONS` or
-  `process.execArgv` the fetch startup installs a placeholder constructor that
-  throws `ERR_NOT_IMPLEMENTED`
+- `EventSource` is implemented over `fetch` (`crates/node/builtins/src/fetch/event_source.js`)
+  and follows Node's flag gate: it is hidden by default and exposed when
+  `--experimental-eventsource` is enabled in `NODE_OPTIONS` or `process.execArgv`
   (`crates/node/builtins/src/fetch/fetch_globals.js`).
 - `navigator` exposes Node 26's `userAgent`, `platform`, `language`,
   `languages` and `hardwareConcurrency`; the optional Web Locks API
@@ -119,10 +117,11 @@ usage are documented in the [runtime reference](reference.md).
   (linked when the `ts_strip` capability is selected by a static reference or
   `--with ts_strip`), so runtime callers accept the same erasable syntax and
   reject transform-only syntax like Node 26.
-- The runtime does not strip TypeScript outside the payload: a packed app that
-  requires a host `.ts` file gets `ERR_UNKNOWN_FILE_EXTENSION` instead of a
-  parse error from the engine, unless a `require.extensions` handler for that
-  extension is registered (as `ts-node` does).
+- When the `ts_strip` capability is linked (`--with ts_strip`), the runtime
+  also strips host `.ts`/`.mts`/`.cts` files outside the payload on `require()`
+  and `import()`. Without `ts_strip`, requiring or importing a host TypeScript
+  file fails with `ERR_UNKNOWN_FILE_EXTENSION` unless a `require.extensions`
+  handler is registered (as `ts-node` does). `.tsx` remains unsupported.
 
 ## TLS
 
@@ -169,22 +168,22 @@ usage are documented in the [runtime reference](reference.md).
   EC (P-256/P-384/P-521/secp256k1, named or explicit parameters), Ed25519 and
   X25519; DSA, DH, Ed448 and X448 throw `ERR_CRYPTO_OPERATION_FAILED`, and
   post-quantum key types are unsupported.
-- Selecting the RSA-PSS hash, MGF1 hash or salt length during generation (and
-  selecting a DSA divisor length) throws `ERR_NOT_IMPLEMENTED`. Imported
-  `rsa-pss` keys preserve their PSS algorithm identifier and parameters on
-  PKCS#8/SPKI import and export and expose parsed details, but those imported
-  restrictions are not enforced during signing.
+- Selecting a DSA divisor length during generation throws `ERR_NOT_IMPLEMENTED`.
+  RSA-PSS key generation supports `hashAlgorithm`, `mgf1HashAlgorithm` and
+  `saltLength`, encoding RFC 8017 `id-RSASSA-PSS` parameters in PKCS#8/SPKI and
+  enforcing imported/generated parameter restrictions during signing and
+  verification.
 - EC key generation supports P-256, P-384, P-521 and secp256k1 (P-192 and P-224
   throw `ERR_CRYPTO_INVALID_CURVE`; other curves fail loudly). PKCS#8 encryption
   and OpenSSL `DEK-Info` PKCS#1/SEC1 PEM encryption support AES-CBC
   (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`); other legacy PEM ciphers fail
   with `ERR_CRYPTO_UNKNOWN_CIPHER`
   (`crates/node/crypto/src/ops/keys.rs`, `keypair.js`, `ec.rs`, `pem.rs`).
-- `createHash`/`createHmac` support MD5, SHA-1, SHA-256/384/512 and
+- `createHash`/`createHmac` support MD5, SHA-1, SHA-224/256/384/512 and
   BLAKE2b-512/BLAKE2s-256 (with dashed and case-insensitive aliases). Other
-  OpenSSL digests such as SHA-224, SHA-3, SHAKE, RIPEMD-160 and SM3 are not
+  OpenSSL digests such as SHA-3, SHAKE, RIPEMD-160 and SM3 are not
   listed by `getHashes()` or accepted by `createHash`/`oaepHash`
-  (`crates/node/crypto/src/ops/hash.rs`, `blake2.rs`).
+  (`crates/node/crypto/src/ops/hash.rs`).
 - `privateEncrypt`/`publicDecrypt` and `publicEncrypt`/`privateDecrypt`
   support PKCS#1 v1.5, OAEP (with `oaepHash`, `mgf1Hash` and `oaepLabel`) and
   `RSA_NO_PADDING`, using the same key formats and `KeyObject` inputs as the
@@ -239,9 +238,9 @@ usage are documented in the [runtime reference](reference.md).
   carry the addon the target runtime selects rather than every platform binary.
 - Still unsupported at runtime: legacy V8/NAN addons (required ones are
   rejected at pack time; guarded ones are omitted from the payload and fail
-  with a catchable module-load error if loaded), `node-pre-gyp`-style downloads
-  and custom native-loading paths outside node-gyp-build's build/prebuilds
-  layout (include them with `--include` or `--asset`), automatic native-library
+  with a catchable module-load error if loaded), custom native-loading paths
+  outside `node-gyp-build` and `node-pre-gyp` layouts (include them with
+  `--include` or `--asset`), automatic native-library
   discovery, `napi_get_uv_event_loop` (there is no libuv loop to return), and
   experimental N-API entry points such as `node_api_post_finalizer`, shared
   ArrayBuffer helpers, `node_api_create_object_with_properties` and
@@ -297,8 +296,8 @@ usage are documented in the [runtime reference](reference.md).
   target kit data with the host linker (`host/bin/lld`); native musl distributions
   ship only `host/bin/ld` and cannot cross-pack. `run`/`warm-cache` are host-only,
   and target-specific `.node` addons and optional dependencies must already be
-  installed for the target in `node_modules`; the analyzer does not filter packages
-  by target `os`/`cpu` fields.
+  installed for the target in `node_modules`; the analyzer filters optional
+  packages by target `os`/`cpu`/`libc` fields in `package.json`.
 - Built-in `require('...')` calls inside browserify-style module table wrappers
   are followed only when the wrapper keeps its local `require` parameter and
   the inline dependency map marks the literal as `undefined`. Minified wrappers
@@ -311,12 +310,13 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Networking
 
-- `http.setGlobalProxyFromEnv` validates the proxy environment and swaps
-  `http.globalAgent` (and `https.globalAgent` when packed), but client requests
-  are not routed through a proxy. `node:http`'s lazy `WebSocket` export is
-  available only when the `fetch` capability that owns undici is packed;
-  `CloseEvent`, `MessageEvent`, `websocketMask` and `websocketUnmask` are always
-  available (`crates/node/builtins/src/http/http.js`).
+- `http.setGlobalProxyFromEnv` and `NODE_USE_ENV_PROXY=1` / `--use-env-proxy`
+  route HTTP and HTTPS client requests through `HTTP_PROXY`/`HTTPS_PROXY`
+  (including HTTPS `CONNECT` tunneling and `NO_PROXY` matching). `node:http`'s
+  lazy `WebSocket` export is available only when the `fetch` capability that
+  owns undici is packed; `CloseEvent`, `MessageEvent`, `websocketMask` and
+  `websocketUnmask` are always available
+  (`crates/node/builtins/src/http/http.js`, `crates/node/builtins/src/https/https.js`).
 - `dgram` implements the asynchronous and synchronous socket APIs, `bind({ fd })`
   on Unix, block lists and the `udp.socket` diagnostics channel. Bound UDP
   handles are not shared between `cluster` workers (matching the cluster
@@ -337,9 +337,10 @@ usage are documented in the [runtime reference](reference.md).
   single synthetic `quickjs` heap space, `nativeStack`, `libuv` and `workers`
   stay empty, `sharedObjects` is populated from `/proc/self/maps` on Linux,
   `glibcVersionRuntime` is reported on glibc targets and
-  `glibcVersionCompiler` is omitted. Automatic reports on fatal errors and
-  uncaught exceptions are not wired; `reportOnSignal` writes on the configured
-  signal where process signal delivery exists (`crates/node/process/src/process.js`,
+  `glibcVersionCompiler` is omitted. `reportOnUncaughtException` writes a report
+  automatically on fatal uncaught exceptions, and `reportOnSignal` writes on the
+  configured signal where process signal delivery exists; `reportOnFatalError`
+  is not wired (`crates/node/process/src/process.js`,
   `crates/node/process/src/ops/report.rs`).
 - `process.binding()` exposes Node's legacy compatibility surface only for
   `natives`, `constants` and the minimal `tty_wrap` handle (`TTY`, `isTTY`,
@@ -348,9 +349,10 @@ usage are documented in the [runtime reference](reference.md).
   (`crates/node/process/src/process.js`).
 - Unix `process` signal listeners (`process.on('SIGTERM', …)` and other
   catchable signals) install a self-pipe handler and receive Node's
-  `(signal, number)` event arguments. On Windows no console control handler is
-  installed, so listeners remain plain event handlers and OS signals are not
-  delivered (`crates/node/process/src/ops/signals.rs`).
+  `(signal, number)` event arguments. On Windows, a console control handler
+  (`SetConsoleCtrlHandler`) delivers `SIGINT` (`CTRL_C_EVENT`), `SIGBREAK`
+  (`CTRL_BREAK_EVENT`) and `SIGHUP` (`CTRL_CLOSE_EVENT`); other signals remain
+  plain event handlers (`crates/node/process/src/ops/signals.rs`).
 - `process.memoryUsage()` reports `rss`, QuickJS heap totals/used bytes,
   `external` (QuickJS binary-object bytes plus tracked non-shared ArrayBuffer
   storage) and `arrayBuffers` (tracked ArrayBuffer and SharedArrayBuffer
@@ -372,10 +374,9 @@ usage are documented in the [runtime reference](reference.md).
   `error` handler. EventEmitter `domain` interception and
   `uncaughtExceptionCaptureCallback` integration are still absent
   (`crates/node/builtins/src/domain/domain.js`).
-- `async_hooks` `destroy` hooks drain on a deferred immediate turn, matching
-  Node's queued destroy behavior, but the drain keeps the process alive for
-  that turn even when no other handle is active, whereas Node's queue uses an
-  unrefed immediate (`crates/thinpack-node-internals/src/async_hooks.js`).
+- `async_hooks` `destroy` hooks drain on a deferred unrefed immediate turn,
+  matching Node's queued destroy behavior without keeping the process alive on
+  its own (`crates/thinpack-node-internals/src/async_hooks.js`).
 
 ## Child processes
 
@@ -441,14 +442,14 @@ usage are documented in the [runtime reference](reference.md).
   subcommand launchers) is marked by `child_process` and may also dispatch to an
   existing host script path; direct invocation with a host JavaScript path keeps
   it as an app argument. Node CLI options such as `--require`, `--import`,
-  `--loader` or `--experimental-loader` are still not interpreted. A CLI that
-  unconditionally re-executes `process.execPath` with those options (such as
-  packed `tsx`) cannot bootstrap its loader this way: `--version`/`--help` fail
-  instead of printing Node's version/help, and running a script exits with an
-  unsupported-options error. `child_process.spawn` marks self-executions carrying
-  those options; one generation is allowed, while a nested self-re-exec chain
-  fails before the app runs
-  (`crates/node/child-process/src/child_process.js`,
+  `--loader` or `--experimental-loader` are still not interpreted, while
+  `--env-file`/`--env-file-if-exists` in `NODE_OPTIONS` and self-spawns carrying
+  `-v`/`--version`, `-e`/`--eval`, `-p`/`--print` and `--input-type` are
+  supported. A CLI that unconditionally re-executes `process.execPath` with
+  preload options (such as packed `tsx`) cannot bootstrap its loader this way.
+  `child_process.spawn` marks self-executions carrying those options; one
+  generation is allowed, while a nested self-re-exec chain fails before the app
+  runs (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/runtime.rs`).
 
 ## Worker threads
@@ -458,9 +459,9 @@ usage are documented in the [runtime reference](reference.md).
   does when unpacked; load payload files by absolute `/app/...` path or file
   URL, which stay in the payload's path space on every platform
   (`crates/node/worker-threads/src/worker_threads.js`).
-- Eval workers parse ES modules when `{ eval: true, type: 'module' }` is given.
-  Node also detects ESM syntax in eval source without `type`; here a module
-  source without `type` still parses as CommonJS
+- Eval workers (`new Worker(source, { eval: true })`) parse ES modules when
+  `type: 'module'` is given or when ESM syntax is detected automatically (when
+  `type` is omitted); pass `{ eval: true, type: 'commonjs' }` to force CommonJS
   (`crates/node/worker-threads/src/worker_threads.js`,
   `crates/thinpack-rt/src/runtime.rs`).
 - `BroadcastChannel` is available from `node:worker_threads` and as a global
@@ -531,7 +532,9 @@ usage are documented in the [runtime reference](reference.md).
   callback, `import()` rejects with
   `ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING`, matching Node.js, while
   `USE_MAIN_CONTEXT_DEFAULT_LOADER` uses the engine loader. QuickJS reports
-  only the compilation filename to the dynamic import hook, so callbacks are
-  keyed by filename: functions compiled with the same filename share the latest
-  callback (or lack of one). `vm.Script` cached data remains stubbed
-  (`crates/node/vm/src/vm.js`, `crates/thinpack-engine-rquickjs/src/core.rs`).
+  only the compilation filename to the dynamic import hook, so
+  `vm.compileFunction` callbacks are keyed by filename; `vm.Script` restores its
+  own dynamic-import route on each run and implements `cachedData` /
+  `produceCachedData` / `createCachedData()` with the same QuickJS bytecode
+  cache format (`crates/node/vm/src/vm.js`,
+  `crates/thinpack-engine/src/rquickjs/core.rs`).

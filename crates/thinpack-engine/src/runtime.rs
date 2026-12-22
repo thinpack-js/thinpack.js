@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
-use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher, dispatch_with_origin};
+#[cfg(test)]
+use crate::dispatch::{DispatchError, dispatch_with_origin};
+use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::{CoreError, JsError};
 use crate::extension::{Extension, OpDecl};
 use crate::loader::ModuleLoader;
@@ -205,6 +207,7 @@ impl RuntimeCore {
     /// # Errors
     /// Returns [`CoreError::UnknownOp`] or [`CoreError::Backend`].
     pub fn invoke(&mut self, op_id: OpId, args: Vec<OpValue>) -> Result<OpOutcome, CoreError> {
+        #[cfg(test)]
         let outcome = match dispatch_with_origin(&self.state, op_id, args.clone(), true) {
             Ok(outcome) => outcome,
             Err(DispatchError::UnknownOp(id) | DispatchError::NotSync(id)) => {
@@ -220,6 +223,17 @@ impl RuntimeCore {
                     .invoke_direct_host(&self.state, handler, args)
                     .map_err(CoreError::Backend)?
             }
+        };
+        #[cfg(not(test))]
+        let outcome = {
+            let handler = self
+                .state
+                .borrow()
+                .handler(op_id)
+                .ok_or(CoreError::UnknownOp(op_id))?;
+            self.runtime
+                .invoke_direct_host(&self.state, handler, args)
+                .map_err(CoreError::Backend)?
         };
         self.flush_settlements()?;
         Ok(outcome)

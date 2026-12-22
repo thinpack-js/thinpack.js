@@ -1,14 +1,22 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+#[cfg(test)]
 use std::task::{Context, Poll, Waker};
 
+#[cfg(test)]
 use crate::extension::{
-    AsyncHandler, AsyncSharedStateHandler, AsyncStateHandler, OpDecl, OpFuture, OpHandler, OpMode,
-    SharedOpState, SyncHandler, SyncSharedStateHandler, SyncStateHandler,
+    AsyncHandler, AsyncSharedStateHandler, AsyncStateHandler, OpFuture, SharedOpState, SyncHandler,
+    SyncSharedStateHandler, SyncStateHandler,
 };
+use crate::extension::{OpDecl, OpHandler, OpMode};
+#[cfg(test)]
 use crate::runtime::OpOutcome;
-use crate::state::{CoreState, PendingFuture, SettledValue};
-use crate::value::{OpId, OpValue, PromiseId};
+use crate::state::CoreState;
+#[cfg(test)]
+use crate::state::{PendingFuture, SettledValue};
+#[cfg(test)]
+use crate::value::OpValue;
+use crate::value::{OpId, PromiseId};
 
 /// Failure while dispatching an op through an [`OpDispatcher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -16,7 +24,7 @@ pub enum DispatchError {
     /// No op is registered for this id.
     #[error("op {} is not registered", .0.0)]
     UnknownOp(OpId),
-    /// The op is asynchronous and cannot be dispatched through [`OpDispatcher::invoke_sync`].
+    /// The op is asynchronous and cannot be dispatched synchronously (`invoke_sync`).
     #[error("op {} is not synchronous", .0.0)]
     NotSync(OpId),
     /// The op uses a direct `rquickjs` trampoline and cannot be invoked without a JS context.
@@ -24,6 +32,7 @@ pub enum DispatchError {
     DirectOp(OpId),
 }
 
+#[cfg(test)]
 enum PreparedOp {
     Sync(SyncHandler),
     SyncWithState(SyncStateHandler, SharedOpState),
@@ -33,6 +42,7 @@ enum PreparedOp {
     AsyncWithSharedState(PromiseId, AsyncSharedStateHandler, SharedOpState, bool),
 }
 
+#[cfg(test)]
 enum PreparedSync {
     Plain(SyncHandler),
     WithState(SyncStateHandler, SharedOpState),
@@ -59,6 +69,7 @@ impl OpDispatcher {
     /// # Errors
     /// Returns [`DispatchError::UnknownOp`] when `op_id` is not registered, or
     /// [`DispatchError::DirectOp`] when `op_id` uses a direct `rquickjs` trampoline.
+    #[cfg(test)]
     pub fn invoke(&self, op_id: OpId, args: Vec<OpValue>) -> Result<OpOutcome, DispatchError> {
         dispatch_with_origin(&self.state, op_id, args, false)
     }
@@ -67,6 +78,7 @@ impl OpDispatcher {
     /// # Errors
     /// Returns [`DispatchError::UnknownOp`] when `op_id` is not registered, or
     /// [`DispatchError::NotSync`] when `op_id` is an async or lazy op.
+    #[cfg(test)]
     pub fn invoke_sync(&self, op_id: OpId, args: &[OpValue]) -> Result<OpValue, DispatchError> {
         let prepared = {
             let state = self.state.borrow();
@@ -120,6 +132,7 @@ impl OpDispatcher {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch_with_origin(
     state: &RefCell<CoreState>,
     op_id: OpId,
@@ -177,6 +190,7 @@ pub(crate) fn dispatch_with_origin(
     Ok(outcome)
 }
 
+#[cfg(test)]
 fn finish_async(
     state: &RefCell<CoreState>,
     promise_id: PromiseId,
@@ -204,7 +218,6 @@ pub struct InstalledOp {
     id: OpId,
     name: &'static str,
     mode: OpMode,
-    mutable_buffer_mask: u64,
     handler: OpHandler,
     dispatcher: OpDispatcher,
 }
@@ -215,7 +228,6 @@ impl InstalledOp {
             id,
             name: decl.name(),
             mode: decl.mode(),
-            mutable_buffer_mask: decl.mutable_buffer_mask(),
             handler: decl.handler(),
             dispatcher,
         }
@@ -243,12 +255,6 @@ impl InstalledOp {
         self.mode
     }
 
-    /// Returns the bitmask of value-argument indices that expect mutable buffers.
-    #[must_use]
-    pub const fn mutable_buffer_mask(&self) -> u64 {
-        self.mutable_buffer_mask
-    }
-
     /// Returns the shared dispatcher handle.
     #[must_use]
     pub const fn dispatcher(&self) -> &OpDispatcher {
@@ -258,6 +264,7 @@ impl InstalledOp {
     /// Dispatches this op with engine-neutral arguments.
     /// # Errors
     /// Returns [`DispatchError::UnknownOp`] when the op is no longer registered.
+    #[cfg(test)]
     pub fn invoke(&self, args: Vec<OpValue>) -> Result<OpOutcome, DispatchError> {
         self.dispatcher.invoke(self.id, args)
     }
@@ -266,6 +273,7 @@ impl InstalledOp {
     /// # Errors
     /// Returns [`DispatchError::UnknownOp`] when the op is not registered, or
     /// [`DispatchError::NotSync`] when this op is async or lazy.
+    #[cfg(test)]
     pub fn invoke_sync(&self, args: &[OpValue]) -> Result<OpValue, DispatchError> {
         self.dispatcher.invoke_sync(self.id, args)
     }

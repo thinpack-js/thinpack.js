@@ -39,7 +39,7 @@ fn op_worker_channel() -> OpValue {
 fn op_worker_spawn(
     #[string] script: String,
     #[string] eval_source: Option<String>,
-    eval_module: bool,
+    eval_module: Option<bool>,
     #[serde] argv: Vec<String>,
     #[buffer(copy)] data: Vec<u8>,
     #[buffer(copy)] environment_data: Vec<u8>,
@@ -47,10 +47,11 @@ fn op_worker_spawn(
     parent_port: u32,
     parent_peer: u32,
 ) -> Result<u32, JsErrorBox> {
-    let entry = match eval_source {
-        Some(source) if eval_module => WorkerEntry::ModuleEval(source),
-        Some(source) => WorkerEntry::Eval(source),
-        None => WorkerEntry::File(PathBuf::from(&script)),
+    let entry = match (eval_source, eval_module) {
+        (Some(source), Some(true)) => WorkerEntry::ModuleEval(source),
+        (Some(source), Some(false)) => WorkerEntry::Eval(source),
+        (Some(source), None) => WorkerEntry::AutoEval(source),
+        (None, _) => WorkerEntry::File(PathBuf::from(&script)),
     };
     let spec = WorkerSpec {
         entry,

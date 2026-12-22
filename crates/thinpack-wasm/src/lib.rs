@@ -95,9 +95,9 @@
 //!   which can make [`Memory::size`] report 1 page even when the module
 //!   declared more initial pages; byte length is preserved.
 //! - Upstream wasm-c-api does not expose compile-error details, function
-//!   indices, async termination, or a memory-grow notification hook. Call-stack
-//!   frame accessors exist in upstream's C API but are not yet surfaced by this
-//!   wrapper's error type.
+//!   indices, async termination, or a memory-grow notification hook. Trap
+//!   call-stack frames from `wasm_trap_trace` are exposed on [`Error::Trap`]
+//!   via [`TrapFrame`].
 //! - Imported globals are snapshotted by upstream WAMR at instantiation; later
 //!   host updates are not reflected back into an already-instantiated module.
 //! - `externref` values are opaque host pointers. Host boxes are retained
@@ -128,7 +128,7 @@ mod types;
 mod value;
 
 pub use engine::{WasmEngine, WasmStore};
-pub use error::Error;
+pub use error::{Error, TrapFrame};
 pub use ffi::{install_embedded_library, install_library_path};
 pub use function::Function;
 pub use global::Global;

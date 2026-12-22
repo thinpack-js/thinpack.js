@@ -159,11 +159,11 @@ fn host_function_and_memory_operations() {
                 [Value::I32(value)] => {
                     seen_in_callback.set(*value);
                     if *value == 0 {
-                        return Err(Error::Trap("boom".to_owned()));
+                        return Err(Error::trap("boom"));
                     }
                     Ok(vec![Value::I32(value * 2)])
                 }
-                _ => Err(Error::Trap("unexpected host args".to_owned())),
+                _ => Err(Error::trap("unexpected host args")),
             },
         )
         .expect("host function");
@@ -187,7 +187,7 @@ fn host_function_and_memory_operations() {
     );
     assert_eq!(seen.get(), 21);
     let trap = run.call(&[Value::I32(0)]).expect_err("host trap");
-    assert!(matches!(trap, Error::Trap(_)));
+    assert!(matches!(trap, Error::Trap { .. }));
     assert!(trap.to_string().contains("boom"));
 
     let read8 = instance.func("read8").expect("read8");
@@ -466,7 +466,7 @@ fn host_function_externref_values() {
             FuncType::new([ValType::ExternRef], [ValType::ExternRef]),
             |args| match args {
                 [Value::ExternRef(reference)] => Ok(vec![Value::ExternRef(*reference)]),
-                _ => Err(Error::Trap("unexpected externref args".to_owned())),
+                _ => Err(Error::trap("unexpected externref args")),
             },
         )
         .expect("externref host");
@@ -619,7 +619,7 @@ fn host_func_env_stays_alive_across_funcref_after_original_function_drops() {
                 FuncType::new([ValType::I32], [ValType::I32]),
                 |args| match args {
                     [Value::I32(value)] => Ok(vec![Value::I32(value + 10)]),
-                    _ => Err(Error::Trap("unexpected args".to_owned())),
+                    _ => Err(Error::trap("unexpected args")),
                 },
             )
             .expect("host func");
@@ -633,4 +633,50 @@ fn host_func_env_stays_alive_across_funcref_after_original_function_drops() {
         resolved.call(&[Value::I32(32)]).expect("call resolved"),
         vec![Value::I32(42)]
     );
+}
+
+#[test]
+fn trap_captures_stack_frames() {
+    // (module
+    //   (func $outer (export "outer") call $inner)
+    //   (func $inner unreachable))
+    const TRAP_MODULE: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type () -> ()
+        0x03, 0x03, 0x02, 0x00, 0x00, // two funcs of type 0
+        0x07, 0x09, 0x01, 0x05, b'o', b'u', b't', b'e', b'r', 0x00, 0x00, // export "outer"
+        0x0a, 0x0a, 0x02, // code section: 2 bodies
+        0x04, 0x00, 0x10, 0x01, 0x0b, // outer: call 1; end
+        0x03, 0x00, 0x00, 0x0b, // inner: unreachable; end
+    ];
+
+    let Some(engine) = engine() else {
+        return;
+    };
+    let store = engine.store().expect("store");
+    let module = store.compile(TRAP_MODULE).expect("compile");
+    let instance = store
+        .instantiate(&module, Imports::new())
+        .expect("instantiate");
+    let outer = instance.func("outer").expect("outer");
+    let error = outer.call(&[]).expect_err("outer must trap");
+    match error {
+        Error::Trap { message, frames } => {
+            assert!(
+                message.contains("unreachable"),
+                "unexpected trap message: {message}"
+            );
+            assert!(
+                frames.len() >= 2,
+                "expected at least 2 trap frames, got {frames:?}"
+            );
+            assert_eq!(frames[0].func_index, 1, "frames: {frames:?}");
+            assert_eq!(frames[1].func_index, 0, "frames: {frames:?}");
+            assert!(
+                frames[0].module_offset > 0 || frames[0].func_offset > 0,
+                "expected non-zero offset in {frames:?}"
+            );
+        }
+        other => panic!("expected Error::Trap, got {other:?}"),
+    }
 }

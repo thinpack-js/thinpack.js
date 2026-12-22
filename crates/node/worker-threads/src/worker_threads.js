@@ -247,7 +247,15 @@
         }
         argv = options.argv.map((value) => String(value));
       }
-      const isModule = isEval && options.type === "module";
+      const evalMode = !isEval
+        ? false
+        : options.type === "module"
+          ? true
+          : options.type === "commonjs"
+            ? false
+            : options.type === undefined
+              ? null
+              : false;
       const script = isEval ? "[worker eval]" : scriptPath(filename);
       const env = JSON.stringify(process.env);
       const workerEnvironment = core.serialize(environmentData);
@@ -263,7 +271,7 @@
       this.#id = ops.op_worker_spawn(
         script,
         isEval ? filename : null,
-        isModule,
+        evalMode,
         argv,
         data,
         workerEnvironment,

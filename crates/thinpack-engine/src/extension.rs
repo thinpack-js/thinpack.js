@@ -24,11 +24,17 @@ pub type DirectOpFuture = Pin<Box<dyn Future<Output = Result<DirectOpOutput, JsE
 /// Shared op-state handle passed to state-aware handlers that may retain it asynchronously.
 pub type SharedOpState = Rc<RefCell<OpState>>;
 
+#[cfg(test)]
 pub(crate) type SyncHandler = fn(&[OpValue]) -> OpValue;
+#[cfg(test)]
 pub(crate) type SyncStateHandler = fn(&mut OpState, &[OpValue]) -> OpValue;
+#[cfg(test)]
 pub(crate) type SyncSharedStateHandler = fn(SharedOpState, &[OpValue]) -> OpValue;
+#[cfg(test)]
 pub(crate) type AsyncHandler = fn(Vec<OpValue>) -> OpFuture;
+#[cfg(test)]
 pub(crate) type AsyncStateHandler = fn(&mut OpState, Vec<OpValue>) -> OpFuture;
+#[cfg(test)]
 pub(crate) type AsyncSharedStateHandler = fn(SharedOpState, Vec<OpValue>) -> OpFuture;
 pub(crate) type DirectSyncHandler = fn(&Ctx<'_>, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
 pub(crate) type DirectSyncSharedStateHandler =
@@ -50,12 +56,25 @@ pub enum OpMode {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    not(test),
+    allow(
+        clippy::enum_variant_names,
+        reason = "legacy non-direct variants exist under cfg(test)"
+    )
+)]
 pub(crate) enum OpHandler {
+    #[cfg(test)]
     Sync(SyncHandler),
+    #[cfg(test)]
     SyncWithState(SyncStateHandler),
+    #[cfg(test)]
     SyncWithSharedState(SyncSharedStateHandler),
+    #[cfg(test)]
     Async(AsyncHandler, bool),
+    #[cfg(test)]
     AsyncWithState(AsyncStateHandler, bool),
+    #[cfg(test)]
     AsyncWithSharedState(AsyncSharedStateHandler, bool),
     DirectSync(DirectSyncHandler),
     DirectSyncWithSharedState(DirectSyncSharedStateHandler),
@@ -67,56 +86,58 @@ pub(crate) enum OpHandler {
 #[derive(Debug, Clone, Copy)]
 pub struct OpDecl {
     name: &'static str,
-    mutable_buffer_mask: u64,
     handler: OpHandler,
 }
 
 impl OpDecl {
     const fn new(name: &'static str, handler: OpHandler) -> Self {
-        Self {
-            name,
-            mutable_buffer_mask: 0,
-            handler,
-        }
+        Self { name, handler }
     }
 
     /// Declares a synchronous op.
+    #[cfg(test)]
     #[must_use]
     pub const fn sync(name: &'static str, handler: fn(&[OpValue]) -> OpValue) -> Self {
         Self::new(name, OpHandler::Sync(handler))
     }
 
     /// Declares a synchronous op that receives the runtime's [`OpState`].
+    #[cfg(test)]
     #[must_use]
     pub const fn sync_with_state(name: &'static str, handler: SyncStateHandler) -> Self {
         Self::new(name, OpHandler::SyncWithState(handler))
     }
 
     /// Declares an async op that is polled eagerly on invocation.
+    #[cfg(test)]
     #[must_use]
     pub const fn async_op(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
         Self::new(name, OpHandler::Async(handler, false))
     }
 
     /// Declares an async op receiving [`OpState`], which may move resources into its future.
+    #[cfg(test)]
     #[must_use]
     pub const fn async_op_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
         Self::new(name, OpHandler::AsyncWithState(handler, false))
     }
 
     /// Declares an async op whose first poll happens on a driver turn.
+    #[cfg(test)]
     #[must_use]
     pub const fn lazy_async(name: &'static str, handler: fn(Vec<OpValue>) -> OpFuture) -> Self {
         Self::new(name, OpHandler::Async(handler, true))
     }
 
     /// Declares a lazy async op receiving [`OpState`], which may move resources into its future.
+    #[cfg(test)]
     #[must_use]
     pub const fn lazy_async_with_state(name: &'static str, handler: AsyncStateHandler) -> Self {
         Self::new(name, OpHandler::AsyncWithState(handler, true))
     }
 
     /// Declares a sync op receiving a shared [`OpState`] handle.
+    #[cfg(test)]
     #[must_use]
     pub const fn sync_with_shared_state(
         name: &'static str,
@@ -126,6 +147,7 @@ impl OpDecl {
     }
 
     /// Declares an eager async op receiving a shared [`OpState`] handle.
+    #[cfg(test)]
     #[must_use]
     pub const fn async_op_with_shared_state(
         name: &'static str,
@@ -135,6 +157,7 @@ impl OpDecl {
     }
 
     /// Declares a lazy async op receiving a shared [`OpState`] handle.
+    #[cfg(test)]
     #[must_use]
     pub const fn lazy_async_with_shared_state(
         name: &'static str,
@@ -174,24 +197,6 @@ impl OpDecl {
         Self::new(name, OpHandler::DirectAsyncWithSharedState(handler, lazy))
     }
 
-    /// Marks value-argument indices whose arguments cross as [`OpValue::MutableBytes`].
-    ///
-    /// Bit `i` corresponds to the `i`-th JavaScript value argument in declaration order;
-    /// state arguments do not consume a JS argument index. Backends copy the mutated
-    /// cell bytes back to the original JavaScript view after a synchronous call. Mutable
-    /// buffers are only supported for synchronous ops.
-    #[must_use]
-    pub const fn with_mutable_buffer_mask(mut self, mask: u64) -> Self {
-        self.mutable_buffer_mask = mask;
-        self
-    }
-
-    /// Returns the bitmask of value-argument indices that expect mutable buffers.
-    #[must_use]
-    pub const fn mutable_buffer_mask(&self) -> u64 {
-        self.mutable_buffer_mask
-    }
-
     /// Returns the op's JavaScript-visible name.
     #[must_use]
     pub const fn name(&self) -> &'static str {
@@ -201,22 +206,35 @@ impl OpDecl {
     /// Returns the op's dispatch mode.
     #[must_use]
     pub const fn mode(&self) -> OpMode {
-        match self.handler {
-            OpHandler::Sync(_)
-            | OpHandler::SyncWithState(_)
-            | OpHandler::SyncWithSharedState(_)
-            | OpHandler::DirectSync(_)
-            | OpHandler::DirectSyncWithSharedState(_) => OpMode::Sync,
-            OpHandler::Async(_, false)
-            | OpHandler::AsyncWithState(_, false)
-            | OpHandler::AsyncWithSharedState(_, false)
-            | OpHandler::DirectAsync(_, false)
-            | OpHandler::DirectAsyncWithSharedState(_, false) => OpMode::Async,
-            OpHandler::Async(_, true)
-            | OpHandler::AsyncWithState(_, true)
-            | OpHandler::AsyncWithSharedState(_, true)
-            | OpHandler::DirectAsync(_, true)
-            | OpHandler::DirectAsyncWithSharedState(_, true) => OpMode::Lazy,
+        #[cfg(test)]
+        {
+            match self.handler {
+                OpHandler::Sync(_)
+                | OpHandler::SyncWithState(_)
+                | OpHandler::SyncWithSharedState(_)
+                | OpHandler::DirectSync(_)
+                | OpHandler::DirectSyncWithSharedState(_) => OpMode::Sync,
+                OpHandler::Async(_, false)
+                | OpHandler::AsyncWithState(_, false)
+                | OpHandler::AsyncWithSharedState(_, false)
+                | OpHandler::DirectAsync(_, false)
+                | OpHandler::DirectAsyncWithSharedState(_, false) => OpMode::Async,
+                OpHandler::Async(_, true)
+                | OpHandler::AsyncWithState(_, true)
+                | OpHandler::AsyncWithSharedState(_, true)
+                | OpHandler::DirectAsync(_, true)
+                | OpHandler::DirectAsyncWithSharedState(_, true) => OpMode::Lazy,
+            }
+        }
+        #[cfg(not(test))]
+        {
+            match self.handler {
+                OpHandler::DirectSync(_) | OpHandler::DirectSyncWithSharedState(_) => OpMode::Sync,
+                OpHandler::DirectAsync(_, false)
+                | OpHandler::DirectAsyncWithSharedState(_, false) => OpMode::Async,
+                OpHandler::DirectAsync(_, true)
+                | OpHandler::DirectAsyncWithSharedState(_, true) => OpMode::Lazy,
+            }
         }
     }
 

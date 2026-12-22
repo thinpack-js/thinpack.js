@@ -95,25 +95,33 @@
     return next > 0 ? next : null;
   };
 
-  // A packed executable can run a script target when a child spawns
-  // `process.execPath` with a JavaScript file path (commander's external
-  // subcommands, wrapper launchers). Mark those self-spawns so the runtime
-  // resolves the script on the payload or host while ordinary app arguments
-  // stay arguments.
+  const SELF_EXEC_EXACT_FLAGS = new Set(["-v", "--version", "-e", "--eval", "-p", "--print", "--input-type"]);
+  const SELF_EXEC_VALUE_PREFIXES = ["--eval=", "--print=", "--input-type="];
+
+  // A packed executable can run a script target or safe Node eval/version flags
+  // when a child spawns `process.execPath` (commander's external subcommands,
+  // wrapper launchers, `-e`/`-p`/`-v` probes). Mark those self-spawns so the
+  // runtime dispatches them while ordinary direct invocations stay app args.
   //
   // Node's leading `--` ends Node options, so the next argument is the script
-  // path. Otherwise the first argument must not be a Node option.
-  const hasScriptArgument = (args) => {
+  // path. Otherwise the first argument is either a non-option path or one of
+  // the self-exec runtime flags supported by `run_packed`.
+  const hasSelfExecTarget = (args) => {
     if (args.length === 0) return false;
-    if (String(args[0]) === "--") return args.length > 1;
-    return !String(args[0]).startsWith("-");
+    const first = String(args[0]);
+    if (first === "--") return args.length > 1;
+    if (!first.startsWith("-")) return true;
+    return (
+      SELF_EXEC_EXACT_FLAGS.has(first) ||
+      SELF_EXEC_VALUE_PREFIXES.some((prefix) => first.startsWith(prefix))
+    );
   };
 
   const selfScript = (command, args, options) =>
     !options.shell &&
     ops.op_loader_is_packed() &&
     String(command) === process.execPath &&
-    hasScriptArgument(args) &&
+    hasSelfExecTarget(args) &&
     (options.env ?? process.env).THINPACK_INTERNAL_FORK_ENTRY === undefined;
 
   const withInternalEnv = (options, query, depth, script) => {

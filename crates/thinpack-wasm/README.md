@@ -1,9 +1,11 @@
 # thinpack-wasm
 
-Engine-neutral, standalone WebAssembly runtime wrapping an external, unmodified
+Engine-neutral, standalone WebAssembly runtime wrapping an external
 [WAMR](https://github.com/bytecodealliance/wasm-micro-runtime) 2.4.6
 (`WAMR-2.4.6`, commit `0fa421193212b3fb45c7f59ec53662cc2851fcc7`) shared
-library through its official wasm-c-api.
+library through its official wasm-c-api. Link kits build it from pinned
+upstream sources with a single host-side `wasm_table_grow` patch
+(`scripts/link-kit/wamr/table-grow.patch`).
 
 The crate does not compile, vendor, or statically link any WAMR C code. It
 loads a compatible WAMR shared library at runtime with `libloading` on the
@@ -37,8 +39,9 @@ To point at a specific build:
 THINPACK_WAMR_LIB=/path/to/libiwasm.so cargo test -p thinpack-wasm
 ```
 
-The external library must be built from unmodified upstream WAMR with these
-interpreter settings: fast interpreter, `WAMR_BUILD_REF_TYPES=1`,
+The external library must be built from upstream WAMR 2.4.6 (with Thinpack's
+`scripts/link-kit/wamr/table-grow.patch` if host `Table::grow` is needed) with
+these interpreter settings: fast interpreter, `WAMR_BUILD_REF_TYPES=1`,
 `WAMR_BUILD_SIMD=1`, `WAMR_BUILD_BULK_MEMORY=1`, `WAMR_BUILD_SHRUNK_MEMORY=0`,
 and software bounds checks (`WAMR_DISABLE_HW_BOUND_CHECK=1`,
 `WAMR_DISABLE_STACK_HW_BOUND_CHECK=1`, `WAMR_DISABLE_WRITE_GS_BASE=1`). It must
@@ -96,9 +99,8 @@ further patching WAMR:
   upstream wasm-c-api).
 - Exported function index introspection, async termination, memory-grow
   callbacks, live imported globals and stable-memory-reserve support (the v8x
-  patches) are not present. Upstream's public C API does have trap frame
-  accessors (`wasm_trap_trace`, `wasm_frame_*`); this wrapper currently exposes
-  trap messages only.
+  patches) are not present. Trap stack frames are captured through upstream's
+  `wasm_trap_trace` and `wasm_frame_*` C APIs and exposed on `Error::Trap`.
 - `externref` host boxes live until the current thread exits. Setting a null
   `externref` through upstream `wasm_table_set` stores a non-null opaque
   reference internally even though `Table::get` returns `None`.

@@ -3973,6 +3973,7 @@ dependencies = [
 name = "thinpack-node-builtins"
 version = "0.8.6"
 dependencies = [
+ "encoding_rs",
  "thinpack-engine",
  "thinpack-js",
  "thinpack-loader",
@@ -4029,6 +4030,7 @@ dependencies = [
  "rsa",
  "scrypt",
  "sec1",
+ "sha2",
  "spki",
  "subtle",
  "thinpack-engine",
@@ -4117,8 +4119,6 @@ dependencies = [
 name = "thinpack-node-internals"
 version = "0.8.6"
 dependencies = [
- "base64ct",
- "encoding_rs",
  "ipnet",
  "libc",
  "memchr",

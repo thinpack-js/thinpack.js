@@ -13,13 +13,15 @@ use std::fmt::Display;
 use thinpack_ops::serde::{Deserialize, Serialize};
 use thinpack_ops::{JsBuffer, JsErrorBox, op2};
 
-use super::blocking;
+use super::{ShaDigest, blocking, invalid_digest};
 
 mod ec;
 mod jwk;
 mod okp;
 mod pem;
 mod rsa;
+
+pub(super) use rsa::PssRestrictions;
 
 #[derive(Deserialize)]
 #[serde(crate = "thinpack_ops::serde", tag = "type", rename_all = "kebab-case")]
@@ -31,6 +33,12 @@ enum KeyGeneration {
     RsaPss {
         bits: u32,
         exponent: u32,
+        #[serde(default, rename = "hashAlgorithm")]
+        hash_algorithm: Option<String>,
+        #[serde(default, rename = "mgf1HashAlgorithm")]
+        mgf1_hash_algorithm: Option<String>,
+        #[serde(default, rename = "saltLength")]
+        salt_length: Option<u32>,
     },
     Dsa {
         bits: u32,
@@ -242,10 +250,37 @@ struct KeyPair {
 fn generate(generation: KeyGeneration) -> Result<PrivateKey, JsErrorBox> {
     match generation {
         KeyGeneration::Rsa { bits, exponent } => {
-            Ok(PrivateKey::Rsa(rsa::generate(bits, exponent, false)?))
+            Ok(PrivateKey::Rsa(rsa::generate(bits, exponent, false, None)?))
         }
-        KeyGeneration::RsaPss { bits, exponent } => {
-            Ok(PrivateKey::Rsa(rsa::generate(bits, exponent, true)?))
+        KeyGeneration::RsaPss {
+            bits,
+            exponent,
+            hash_algorithm,
+            mgf1_hash_algorithm,
+            salt_length,
+        } => {
+            let params = if hash_algorithm.is_some()
+                || mgf1_hash_algorithm.is_some()
+                || salt_length.is_some()
+            {
+                let hash = match hash_algorithm.as_deref() {
+                    Some(name) => ShaDigest::parse(name).ok_or_else(|| invalid_digest(name))?,
+                    None => ShaDigest::Sha1,
+                };
+                let mgf1_hash = match mgf1_hash_algorithm.as_deref() {
+                    Some(name) => ShaDigest::parse(name).ok_or_else(|| invalid_digest(name))?,
+                    None => hash,
+                };
+                let salt_len = salt_length.unwrap_or_else(|| {
+                    u32::try_from(hash.digest_len()).expect("digest length fits in u32")
+                });
+                Some((hash, mgf1_hash, salt_len))
+            } else {
+                None
+            };
+            Ok(PrivateKey::Rsa(rsa::generate(
+                bits, exponent, true, params,
+            )?))
         }
         KeyGeneration::Ec { curve, explicit } => {
             let curve = ec::Curve::from_name(&curve).ok_or_else(|| {
@@ -473,6 +508,50 @@ pub(super) fn rsa_public_key(der: &[u8]) -> Result<(::rsa::PublicKey, bool), JsE
             "RSA operation requires an RSA key",
         )),
     }
+}
+
+pub(super) fn rsa_private_key_pss(
+    der: &[u8],
+) -> Result<(::rsa::PrivateKey, Option<rsa::PssRestrictions>), JsErrorBox> {
+    match parse_private_pkcs8(der)? {
+        PrivateKey::Rsa(key) => {
+            let restrictions = key
+                .pss
+                .as_deref()
+                .filter(|bytes| !bytes.is_empty())
+                .and_then(rsa::parse_pss_restrictions);
+            Ok((key.key, restrictions))
+        }
+        _ => Err(JsErrorBox::coded(
+            "ERR_CRYPTO_OPERATION_FAILED",
+            "RSA operation requires an RSA key",
+        )),
+    }
+}
+
+pub(super) fn rsa_public_key_pss(
+    der: &[u8],
+) -> Result<(::rsa::PublicKey, Option<rsa::PssRestrictions>), JsErrorBox> {
+    match parse_public_spki(der)? {
+        PublicKey::Rsa(key) => {
+            let restrictions = key
+                .pss
+                .as_deref()
+                .filter(|bytes| !bytes.is_empty())
+                .and_then(rsa::parse_pss_restrictions);
+            Ok((key.key, restrictions))
+        }
+        _ => Err(JsErrorBox::coded(
+            "ERR_CRYPTO_OPERATION_FAILED",
+            "RSA operation requires an RSA key",
+        )),
+    }
+}
+
+pub(super) fn rsa_pkcs1_public_key(der: &[u8]) -> Result<::rsa::PublicKey, JsErrorBox> {
+    rsa::parse_pkcs1_public(der)
+        .map(|key| key.key)
+        .ok_or_else(|| invalid_key("invalid RSA public key"))
 }
 
 #[op2]
@@ -759,6 +838,20 @@ fn invalid_key(error: impl Display) -> JsErrorBox {
 }
 
 #[cfg(test)]
+pub(super) fn generate_rsa_pair_for_test(
+    bits: u32,
+    pss_params: Option<(ShaDigest, ShaDigest, u32)>,
+) -> (Vec<u8>, Vec<u8>) {
+    let key = rsa::generate(bits, 65537, pss_params.is_some(), pss_params).expect("generate rsa");
+    let key = PrivateKey::Rsa(key);
+    let public = key.to_public();
+    (
+        key.to_pkcs8_der().expect("pkcs8"),
+        public.to_spki_der().expect("spki"),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         KeyGeneration, derive_secret, export_key, generate_key_pair, import_key, jwk,
@@ -844,5 +937,75 @@ mod tests {
     fn export_key_rejects_invalid_der() {
         assert!(export_key("private", "der", "pkcs8", b"garbage", "", &[]).is_err());
         assert!(export_key("public", "der", "spki", b"garbage", "", &[]).is_err());
+    }
+
+    #[test]
+    fn rsa_pss_parameters_roundtrip_including_large_salt() {
+        let pair = generate_key_pair(KeyGeneration::RsaPss {
+            bits: 1024,
+            exponent: 65537,
+            hash_algorithm: Some("sha256".to_owned()),
+            mgf1_hash_algorithm: Some("sha384".to_owned()),
+            salt_length: Some(20),
+        })
+        .expect("generate rsa-pss");
+        assert_eq!(pair.private_key.kind, "rsa-pss");
+        assert_eq!(pair.private_key.details.hash_algorithm, Some("sha256"));
+        assert_eq!(pair.private_key.details.mgf1_hash_algorithm, Some("sha384"));
+        assert_eq!(pair.private_key.details.salt_length, Some(20));
+
+        let reimported_priv = import_key("private", "der", "pkcs8", &pair.private_key.der, &[])
+            .expect("reimport priv");
+        assert_eq!(reimported_priv.details.hash_algorithm, Some("sha256"));
+        assert_eq!(reimported_priv.details.mgf1_hash_algorithm, Some("sha384"));
+        assert_eq!(reimported_priv.details.salt_length, Some(20));
+
+        let reimported_pub =
+            import_key("public", "der", "spki", &pair.public_key.der, &[]).expect("reimport pub");
+        assert_eq!(reimported_pub.details.hash_algorithm, Some("sha256"));
+        assert_eq!(reimported_pub.details.mgf1_hash_algorithm, Some("sha384"));
+        assert_eq!(reimported_pub.details.salt_length, Some(20));
+
+        // All defaults must emit an empty RSASSA-PSS-params SEQUENCE (30 00) and still report details.
+        let defaults = generate_key_pair(KeyGeneration::RsaPss {
+            bits: 1024,
+            exponent: 65537,
+            hash_algorithm: Some("sha1".to_owned()),
+            mgf1_hash_algorithm: Some("sha1".to_owned()),
+            salt_length: Some(20),
+        })
+        .expect("generate default rsa-pss");
+        assert_eq!(defaults.private_key.details.hash_algorithm, Some("sha1"));
+        assert_eq!(
+            defaults.private_key.details.mgf1_hash_algorithm,
+            Some("sha1")
+        );
+        assert_eq!(defaults.private_key.details.salt_length, Some(20));
+        let spki = spki::SubjectPublicKeyInfoRef::try_from(defaults.public_key.der.as_ref())
+            .expect("parse spki");
+        assert_eq!(
+            der::Encode::to_der(&spki.algorithm.parameters.expect("params present"))
+                .expect("encode params"),
+            [0x30, 0x00]
+        );
+
+        // Salt length > 255 must round-trip cleanly without u8 truncation.
+        let large_salt = generate_key_pair(KeyGeneration::RsaPss {
+            bits: 1024,
+            exponent: 65537,
+            hash_algorithm: None,
+            mgf1_hash_algorithm: None,
+            salt_length: Some(300),
+        })
+        .expect("generate large salt rsa-pss");
+        assert_eq!(large_salt.private_key.details.hash_algorithm, Some("sha1"));
+        assert_eq!(
+            large_salt.private_key.details.mgf1_hash_algorithm,
+            Some("sha1")
+        );
+        assert_eq!(large_salt.private_key.details.salt_length, Some(300));
+        let reimported_large = import_key("public", "der", "spki", &large_salt.public_key.der, &[])
+            .expect("reimport large salt");
+        assert_eq!(reimported_large.details.salt_length, Some(300));
     }
 }
