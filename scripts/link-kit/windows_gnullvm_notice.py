@@ -19,7 +19,7 @@ libws2_32.a libntdll.a libuserenv.a
 PROJECT_RLIBS = set("""
 zstd_sys ring windows windows_core windows_strings windows_result libsqlite3_sys
 libffi_sys windows_registry thinpack_cjs_lexer rquickjs_sys libloading getrandom
-windows_sys parking_lot_core jiff jiff_core jiff_static jiff_tzdb jiff_tzdb_platform std
+windows_sys parking_lot_core stacker jiff jiff_core jiff_static jiff_tzdb jiff_tzdb_platform std
 """.split())
 MINGW_NOTICES = (
     "COPYING", "COPYING.MinGW-w64.txt", "COPYING.MinGW-w64-runtime.txt", "COPYING.winpthreads.txt",
@@ -39,6 +39,7 @@ REGISTRY_NOTICES = {
     "rquickjs-sys": ("quickjs/LICENSE",),
     "ring": ("third_party/fiat/LICENSE", "src/polyfill/once_cell/LICENSE-APACHE",
              "src/polyfill/once_cell/LICENSE-MIT"),
+    "stacker": (),
     "windows": (),
     "windows-core": (),
     "windows-registry": (),
