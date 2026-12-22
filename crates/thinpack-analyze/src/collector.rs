@@ -10,11 +10,12 @@ use aho_corasick::AhoCorasick;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
-    BindingPattern, CallExpression, ConditionalExpression, ExportAllDeclaration,
-    ExportFromDeclaration, Expression, ForOfStatement, ForStatementLeft, FormalParameters,
-    IdentifierReference, IfStatement, ImportDeclaration, ImportExpression, ImportMeta,
-    LogicalExpression, NewExpression, ObjectExpression, ObjectProperty, ObjectPropertyKind,
-    Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement, VariableDeclarator,
+    BindingPattern, CallExpression, ComputedMemberExpression, ConditionalExpression,
+    ExportAllDeclaration, ExportFromDeclaration, Expression, ForOfStatement, ForStatementLeft,
+    FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
+    ImportMeta, LogicalExpression, NewExpression, ObjectExpression, ObjectProperty,
+    ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -221,6 +222,7 @@ pub(crate) fn collect_specifiers_isolated(
         importer_url_stable: Cell::new(
             (!module_loads || !source.contains("import")).then_some(true),
         ),
+        full_nodes,
         module_loads: match (module_loads, full_nodes) {
             (false, _) => ModuleLoads::None,
             (true, false) => ModuleLoads::Literal,
@@ -764,6 +766,8 @@ struct SpecifierCollector<'a, 's> {
     /// Lazily proven once per module: whether no `import.meta` use can change the
     /// module URL.
     importer_url_stable: Cell<Option<bool>>,
+    /// Whether this collection pass built semantic nodes for the module.
+    full_nodes: bool,
     module_loads: ModuleLoads,
     call_triggers: CallTriggers,
     /// Whether this module loads `worker_threads`; a computed `__dirname` path to
@@ -996,12 +1000,21 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     fn imported_require_builtin(&mut self, call: &CallExpression<'_>) {
-        let Some(argument) = call.arguments.first().and_then(literal_module_argument) else {
+        let builtin = if self.full_nodes {
+            let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+                return;
+            };
+            require::static_string(argument, self.semantic)
+        } else {
+            call.arguments
+                .first()
+                .and_then(literal_module_argument)
+                .and_then(|literal| literal.value.as_str().map(str::to_owned))
+        };
+        let Some(builtin) = builtin else {
             return;
         };
-        let Some(builtin) = argument.value.as_str() else {
-            return;
-        };
+        let builtin = builtin.as_str();
         if thinpack_caps::module_for_specifier(builtin).is_none() {
             return;
         }
@@ -1147,16 +1160,16 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(dependencies) = self.module_wrapper_requires.get(&symbol).copied() else {
             return;
         };
-        let Some(literal) = call.arguments.first().and_then(literal_module_argument) else {
+        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return;
         };
-        let Some(specifier) = literal.value.as_str() else {
+        let Some(specifier) = require::static_string(argument, self.semantic) else {
             return;
         };
-        if !require::module_wrapper_external_specifier(dependencies, specifier, self.semantic) {
+        if !require::module_wrapper_external_specifier(dependencies, &specifier, self.semantic) {
             return;
         }
-        self.add_specifier(js_string(literal.value), false);
+        self.add_specifier(specifier, false);
     }
 
     fn require_call(&mut self, call: &CallExpression<'a>) {
@@ -1352,22 +1365,124 @@ impl<'a> SpecifierCollector<'a, '_> {
         if specifiers.is_empty() {
             return;
         }
-        let AstKind::VariableDeclarator(declaration) =
-            self.semantic.nodes().parent_kind(call.node_id.get())
-        else {
-            return;
-        };
-        let Some(symbol) = declaration
-            .id
-            .get_binding_identifier()
-            .and_then(|identifier| identifier.symbol_id.get())
-        else {
+        let Some(symbol) = self.manifest_binding_symbol(call.node_id.get()) else {
             return;
         };
         self.manifest_bindings
             .entry(symbol)
             .or_default()
             .extend(specifiers.iter().cloned());
+    }
+
+    /// The binding a resolved package path is assigned to, directly or through
+    /// `path.dirname(...)`, such as `const manifest = require.resolve(...)` or
+    /// `dir = dirname(require.resolve(...))`.
+    fn manifest_binding_symbol(&self, node_id: NodeId) -> Option<SymbolId> {
+        let nodes = self.semantic.nodes();
+        let mut node_id = node_id;
+        loop {
+            match nodes.parent_kind(node_id) {
+                AstKind::VariableDeclarator(declaration) => {
+                    return declaration
+                        .id
+                        .get_binding_identifier()
+                        .and_then(|identifier| identifier.symbol_id.get());
+                }
+                AstKind::AssignmentExpression(assignment)
+                    if assignment.operator == AssignmentOperator::Assign =>
+                {
+                    let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
+                    else {
+                        return None;
+                    };
+                    return require::referenced_symbol(identifier, self.semantic.scoping());
+                }
+                AstKind::CallExpression(call)
+                    if static_path::is_path_helper_call(call, self.semantic, "dirname") =>
+                {
+                    node_id = call.node_id.get();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The package-manifest specifiers a path or parsed manifest expression
+    /// derives from, following bindings recorded in `manifest_bindings`.
+    fn manifest_specifiers(&self, expression: &Expression<'a>) -> Option<Vec<String>> {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => {
+                let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
+                let specifiers = self.manifest_bindings.get(&symbol)?;
+                Some(specifiers.iter().cloned().collect())
+            }
+            Expression::CallExpression(call)
+                if static_path::is_path_helper_call(call, self.semantic, "join") =>
+            {
+                let arguments = call
+                    .arguments
+                    .iter()
+                    .map(Argument::as_expression)
+                    .collect::<Option<Vec<_>>>()?;
+                let (last, prefix) = arguments.split_last()?;
+                if require::static_string(last, self.semantic).as_deref() != Some("package.json") {
+                    return None;
+                }
+                let [base] = prefix else {
+                    return None;
+                };
+                self.manifest_specifiers(base)
+            }
+            Expression::CallExpression(call) => self.parsed_manifest_specifiers(call),
+            Expression::TemplateLiteral(template) if template.expressions.len() == 1 => {
+                let prefix = template.quasis.first()?.value.cooked?.as_str()?;
+                let suffix = template.quasis.last()?.value.cooked?.as_str()?;
+                if !prefix.is_empty() || !(suffix == "/package.json" || suffix == "\\package.json")
+                {
+                    return None;
+                }
+                self.manifest_specifiers(&template.expressions[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// The package specifiers of a manifest parsed from a package's
+    /// `package.json`, as in `JSON.parse(readFileSync(join(dir, "package.json")))`.
+    fn parsed_manifest_specifiers(&self, call: &CallExpression<'a>) -> Option<Vec<String>> {
+        let Expression::StaticMemberExpression(parse) = call.callee.without_parentheses() else {
+            return None;
+        };
+        if parse.property.name != "parse"
+            || !matches!(
+                parse.object.without_parentheses(),
+                Expression::Identifier(object)
+                    if object.name == "JSON"
+                        && object.is_global_reference(self.semantic.scoping())
+            )
+        {
+            return None;
+        }
+        let Expression::CallExpression(reader) = call
+            .arguments
+            .first()?
+            .as_expression()?
+            .without_parentheses()
+        else {
+            return None;
+        };
+        if !self.is_fs_call(reader, &["readFileSync", "readFile"], &[]) {
+            return None;
+        }
+        let path = reader.arguments.first()?.as_expression()?;
+        self.manifest_specifiers(path)
+    }
+
+    fn record_bin_read(&mut self, object: &Expression<'a>, name: &str) {
+        let selected = require::selected_bin(object, name, self.semantic, &self.manifest_bindings);
+        for (manifest, bin) in selected {
+            self.bin_selections.entry(manifest).or_default().insert(bin);
+        }
     }
 
     fn record_bin_selection(&mut self, expression: &Expression<'_>) {
@@ -1771,13 +1886,13 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// Only a stable binding or a literal object property value is evaluated, so
     /// a reassigned binding or an unproved URL constructor stays unknown.
     fn record_module_url_asset(&mut self, expression: &Expression<'a>) {
-        let Expression::NewExpression(url) = expression.without_parentheses() else {
-            return;
-        };
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-        let Some(path) =
-            static_path::url_path(url, base, self.semantic, self.importer_url_is_stable())
-        else {
+        let Some(path) = static_path::module_url_path(
+            expression,
+            base,
+            self.semantic,
+            self.importer_url_is_stable(),
+        ) else {
             return;
         };
         if path != self.path && self.resolver.is_file(&path) {
@@ -1876,6 +1991,12 @@ impl<'a> SpecifierCollector<'a, '_> {
     ) -> bool {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let target = module_target(expression);
+        if let Some(path) =
+            static_path::module_url_path(target, base, self.semantic, self.importer_url_is_stable())
+        {
+            self.add(path_specifier(&path), is_import, optional, resolve_only);
+            return true;
+        }
         let Some(path) =
             static_path::evaluate_rooted(target, base, self.semantic, self.path_context())
         else {
@@ -2430,6 +2551,8 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.record_directory(path.to_path_buf());
         } else if self.resolver.is_file(path) {
             self.data_files.insert(path.to_path_buf());
+        } else if let Some(target) = self.extensionless_target(path) {
+            self.add_static_module_root(&target);
         }
     }
 
@@ -2708,7 +2831,8 @@ impl<'a> SpecifierCollector<'a, '_> {
 
     /// A rooted module-relative path stored in a binding that names an existing
     /// non-JavaScript payload file, such as a bundled helper executable spawned
-    /// through another module.
+    /// through another module. An extensionless binding resolves through Node's
+    /// `.js`, `.json`, and `.node` order and joins the module graph as a root.
     fn record_static_value_file(&mut self, expression: &Expression<'a>) {
         if !self.is_module_path_expression(expression, 0) {
             return;
@@ -2724,15 +2848,37 @@ impl<'a> SpecifierCollector<'a, '_> {
         ) else {
             return;
         };
-        if path == base
-            || path == root
-            || !path.starts_with(&root)
-            || !self.resolver.is_file(&path)
-            || thinpack_resolve::is_javascript(&path)
-        {
+        if path == base || path == root || !path.starts_with(&root) {
             return;
         }
-        self.data_files.insert(path);
+        if self.resolver.is_file(&path) {
+            if !thinpack_resolve::is_javascript(&path) {
+                self.data_files.insert(path);
+            }
+            return;
+        }
+        let Some(target) = self.extensionless_target(&path) else {
+            return;
+        };
+        self.add_static_module_root(&target);
+    }
+
+    /// Node's extension order for an extensionless executable or module target.
+    fn extensionless_target(&self, path: &Path) -> Option<PathBuf> {
+        if path.extension().is_some() {
+            return None;
+        }
+        ["js", "json", "node"].into_iter().find_map(|extension| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".");
+            name.push(extension);
+            let candidate = PathBuf::from(name);
+            self.resolver.is_file(&candidate).then_some(candidate)
+        })
+    }
+
+    fn add_static_module_root(&mut self, path: &Path) {
+        self.add(path_specifier(path), false, self.try_depth > 0, false);
     }
 
     /// Whether an argument has the shape of a string path helper result or a
@@ -3148,9 +3294,9 @@ impl<'a> SpecifierCollector<'a, '_> {
         let callee = static_path::call_callee(&call.callee);
         let Some(member) = callee.as_member_expression() else {
             return direct.iter().any(|name| {
-                require::named_import(callee, self.semantic, name, &["fs", "node:fs"])
+                require::named_binding(callee, self.semantic, name, &["fs", "node:fs"])
             }) || promises.iter().any(|name| {
-                require::named_import(
+                require::named_binding(
                     callee,
                     self.semantic,
                     name,
@@ -3384,28 +3530,28 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_import_expression(&mut self, expression: &ImportExpression<'a>) {
-        if let Expression::StringLiteral(literal) = &expression.source {
+        let source = &expression.source;
+        if let Expression::StringLiteral(literal) = source {
             self.add_specifier(js_string(literal.value), true);
         } else {
-            self.record_bin_selection(&expression.source);
-            let parameter = self.add_parameter_specifiers(
-                Some(&expression.source),
-                true,
-                self.try_depth > 0,
-                false,
-            ) || self.add_constant_specifiers(
-                &expression.source,
-                true,
-                self.try_depth > 0,
-                false,
-                &mut Vec::new(),
-            );
-            let reach = if self.try_depth > 0 {
+            self.record_bin_selection(source);
+            let optional = self.try_depth > 0;
+            let mut complete = require::specifiers(source, self.semantic, |specifier| {
+                self.add(specifier, true, optional, false);
+            }) || self.add_constant_module_path(source, true, optional, false);
+            if !complete {
+                complete =
+                    self.add_constant_specifiers(source, true, optional, false, &mut Vec::new());
+            }
+            let reach = if optional {
                 Reach::Optional
             } else {
                 Reach::Required
             };
-            if !parameter && !self.add_static_module_dir(&expression.source, reach) {
+            let static_module_dir = self.add_static_module_dir(source, reach);
+            let parameter =
+                !complete && self.add_parameter_specifiers(Some(source), true, optional, false);
+            if !complete && !static_module_dir && !parameter {
                 self.warn_unanalyzed_load(
                     &format!(
                         "{}: `import(...)` with a non-literal argument cannot be analyzed",
@@ -3413,7 +3559,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                     ),
                     "add computed local files with `--include <path>` (relative to the project root)",
                     true,
-                    require::is_package_local_target(&expression.source, self.semantic),
+                    require::is_package_local_target(source, self.semantic),
                 );
             }
         }
@@ -3470,7 +3616,24 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         {
             self.add_global(member.property.name.as_str());
         }
+        if self.full_nodes
+            && let Expression::StaticMemberExpression(bin) = member.object.without_parentheses()
+            && bin.property.name == "bin"
+        {
+            self.record_bin_read(&bin.object, member.property.name.as_str());
+        }
         walk_js::walk_static_member_expression(self, member);
+    }
+
+    fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
+        if self.full_nodes
+            && let Expression::StaticMemberExpression(bin) = member.object.without_parentheses()
+            && bin.property.name == "bin"
+            && let Some(name) = require::static_string(&member.expression, self.semantic)
+        {
+            self.record_bin_read(&bin.object, &name);
+        }
+        walk_js::walk_computed_member_expression(self, member);
     }
 
     fn visit_binding_property(&mut self, property: &oxc_ast::ast::BindingProperty<'a>) {
@@ -3482,6 +3645,17 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         self.record_package_root(&assignment.right);
+        if self.full_nodes
+            && assignment.operator == AssignmentOperator::Assign
+            && let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
+            && let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping())
+            && let Some(specifiers) = self.manifest_specifiers(&assignment.right)
+        {
+            self.manifest_bindings
+                .entry(symbol)
+                .or_default()
+                .extend(specifiers);
+        }
         if self.call_triggers.module_paths && assignment.operator == AssignmentOperator::Assign {
             if assignment.left.as_member_expression().is_some() {
                 self.record_module_url_asset(&assignment.right);
@@ -3502,6 +3676,19 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                     self.add_global(key.name.as_str());
                 }
             }
+        }
+        if self.full_nodes
+            && let Some(symbol) = declarator
+                .id
+                .get_binding_identifier()
+                .and_then(|identifier| identifier.symbol_id.get())
+            && let Some(init) = declarator.init.as_ref()
+            && let Some(specifiers) = self.manifest_specifiers(init)
+        {
+            self.manifest_bindings
+                .entry(symbol)
+                .or_default()
+                .extend(specifiers);
         }
         if self.call_triggers.module_paths
             && let Some(symbol) = declarator

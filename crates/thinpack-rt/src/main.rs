@@ -23,6 +23,8 @@ mod cache;
 
 mod intl;
 
+mod navigator;
+
 mod registry;
 
 mod runtime;

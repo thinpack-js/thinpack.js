@@ -9,10 +9,11 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use thinpack_pack::{Compression, FileRecord, Manifest, Template};
+use thinpack_pack::{AssetRecord, Compression, FileRecord, Manifest, Template};
 
 mod intl;
 mod require_extensions;
+mod sea;
 mod stdin;
 mod warm_cache;
 
@@ -9385,6 +9386,135 @@ console.log('non-TTY stdin surface ok');
         error: None,
     },
     PackedTest {
+        name: "packed::navigator-global",
+        directory: "navigator-global",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+'use strict';
+const assert = require('node:assert/strict');
+
+const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+assert.equal(typeof navigatorDescriptor.get, 'function');
+assert.equal(navigatorDescriptor.get.name, 'get navigator');
+assert.equal(navigatorDescriptor.get.length, 0);
+assert.equal(navigatorDescriptor.set, undefined);
+assert.equal(navigatorDescriptor.enumerable, true);
+assert.equal(navigatorDescriptor.configurable, true);
+
+const NavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'Navigator');
+assert.equal(NavigatorDescriptor.value, Navigator);
+assert.equal(NavigatorDescriptor.writable, true);
+assert.equal(NavigatorDescriptor.enumerable, false);
+assert.equal(NavigatorDescriptor.configurable, true);
+
+// Loading navigator must not read mutable process properties like Node's
+// internal/navigator.
+const saved = {};
+let processRead = false;
+for (const name of ['platform', 'arch', 'version']) {
+  saved[name] = Object.getOwnPropertyDescriptor(process, name);
+  const original = process[name];
+  Object.defineProperty(process, name, {
+    configurable: true,
+    get() { processRead = true; return original; },
+  });
+}
+try {
+  void navigator;
+} finally {
+  for (const name of ['platform', 'arch', 'version']) {
+    Object.defineProperty(process, name, saved[name]);
+  }
+}
+assert.equal(processRead, false);
+
+assert.equal(typeof navigator, 'object');
+assert.equal(navigator instanceof Navigator, true);
+assert.equal(Object.getPrototypeOf(navigator), Navigator.prototype);
+assert.deepEqual(Reflect.ownKeys(navigator), []);
+assert.equal(Object.prototype.toString.call(navigator), '[object Object]');
+assert.equal(typeof navigator.userAgent, 'string');
+assert.equal(navigator.userAgent, `Node.js/${process.versions.node.split('.')[0]}`);
+assert.equal(typeof navigator.platform, 'string');
+let expectedPlatform;
+if (process.platform === 'darwin') expectedPlatform = 'MacIntel';
+else if (process.platform === 'win32') expectedPlatform = 'Win32';
+else if (process.platform === 'linux') {
+  expectedPlatform = process.arch === 'ia32' ? 'Linux i686'
+    : process.arch === 'x64' ? 'Linux x86_64'
+    : `Linux ${process.arch}`;
+} else expectedPlatform = navigator.platform;
+assert.equal(navigator.platform, expectedPlatform);
+assert.equal(typeof navigator.hardwareConcurrency, 'number');
+assert.equal(Number.isInteger(navigator.hardwareConcurrency), true);
+assert.equal(navigator.hardwareConcurrency, require('node:os').availableParallelism());
+assert.equal(typeof navigator.language, 'string');
+assert.ok(navigator.language.length > 0);
+assert.equal(Array.isArray(navigator.languages), true);
+assert.equal(navigator.languages.length, 1);
+assert.equal(navigator.languages[0], navigator.language);
+assert.equal(Object.isFrozen(navigator.languages), true);
+assert.equal(navigator.languages, navigator.languages);
+assert.throws(() => { navigator.languages[0] = 'foo'; }, TypeError);
+
+for (const name of ['hardwareConcurrency', 'language', 'languages', 'userAgent', 'platform']) {
+  const descriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, name);
+  assert.equal(typeof descriptor.get, 'function', name);
+  assert.equal(descriptor.set, undefined, name);
+  assert.equal(descriptor.enumerable, true, name);
+  assert.equal(descriptor.configurable, true, name);
+  assert.throws(() => Navigator.prototype[name], { name: 'TypeError' });
+  assert.throws(() => Reflect.get(Navigator.prototype, name, {}), { name: 'TypeError' });
+}
+assert.throws(() => new Navigator(), {
+  name: 'TypeError',
+  message: 'Illegal constructor',
+  code: 'ERR_ILLEGAL_CONSTRUCTOR',
+});
+
+// A property override on the instance wins, while languages stays cached.
+const languageBeforeOverride = navigator.language;
+Object.defineProperty(navigator, 'language', { value: 'for-testing' });
+assert.equal(navigator.language, 'for-testing');
+assert.equal(navigator.languages[0], languageBeforeOverride);
+console.log('navigator global ok');
+",
+        )],
+        capabilities: &["assert", "os"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::sea-default-not-sea",
+        directory: "sea-default-not-sea",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const sea = require('node:sea');
+
+assert.equal(sea.isSea(), false);
+for (const call of [
+  () => sea.getAsset('config.json'),
+  () => sea.getAsset('config.json', 'utf8'),
+  () => sea.getRawAsset('config.json'),
+  () => sea.getAssetAsBlob('config.json'),
+  () => sea.getAssetKeys(),
+]) {
+  assert.throws(call, { code: 'ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION' });
+}
+assert.throws(() => sea.getAsset(1), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => sea.getAsset('config.json', 1), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.equal(process.features.sea, false);
+console.log('sea default ok');
+",
+        )],
+        capabilities: &["assert", "sea"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::http-node26-exports",
         directory: "http-node26-exports",
         entry: "/app/main.mjs",
@@ -9677,6 +9807,7 @@ pub(super) fn print_list(cli: &super::Cli) {
     warm_cache::print_list(cli);
     require_extensions::print_list(cli);
     intl::print_list(cli);
+    sea::print_list(cli);
 }
 
 pub(super) fn execute(cli: &super::Cli) -> bool {
@@ -9699,6 +9830,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     let tty_count = 0;
     let delegate_count = usize::from(require_extensions::matches(cli));
     let warm_count = usize::from(warm_cache::matches(cli));
+    let sea_count = usize::from(sea::matches(cli));
     let test_count = selected.len()
         + startup.len()
         + stdin::selected(cli).len()
@@ -9706,6 +9838,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         + tty_count
         + warm_count
         + delegate_count
+        + sea_count
         + intl::selected(cli).len();
     if test_count == 0 {
         return true;
@@ -9772,6 +9905,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         );
     }
     run_intl_tests(cli, &mut passed, &mut failed);
+    run_sea_test(cli, &mut passed, &mut failed);
     println!("packed test result: {passed} passed; {failed} failed");
     failed == 0
 }
@@ -9820,6 +9954,19 @@ fn run_intl_tests(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
         report(
             test.name,
             intl::run_test(test),
+            started.elapsed(),
+            passed,
+            failed,
+        );
+    }
+}
+
+fn run_sea_test(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
+    if sea::matches(cli) {
+        let started = Instant::now();
+        report(
+            sea::NAME,
+            sea::run_test(),
             started.elapsed(),
             passed,
             failed,
@@ -10106,6 +10253,16 @@ fn build_packed_payload(
     capability_roots: &[&str],
     directory: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    build_packed_payload_with_assets(entry, source_files, &[], capability_roots, directory)
+}
+
+fn build_packed_payload_with_assets(
+    entry: &str,
+    source_files: &[(&str, &str)],
+    asset_files: &[(&str, &[u8])],
+    capability_roots: &[&str],
+    directory: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let runtime = Path::new(env!("CARGO_BIN_EXE_thinpack-rt"));
     let template = runtime_template(runtime)?;
     let mut blob = Vec::new();
@@ -10121,6 +10278,17 @@ fn build_packed_payload(
         });
         blob.extend_from_slice(contents);
     }
+    let mut assets = Vec::with_capacity(asset_files.len());
+    for &(key, contents) in asset_files {
+        let offset = u64::try_from(blob.len())?;
+        let length = u32::try_from(contents.len())?;
+        assets.push(AssetRecord {
+            key: key.to_owned(),
+            offset,
+            length,
+        });
+        blob.extend_from_slice(contents);
+    }
 
     let capabilities = capabilities(capability_roots);
     let manifest = Manifest {
@@ -10130,7 +10298,7 @@ fn build_packed_payload(
         template,
         files,
         formats: Vec::new(),
-        assets: Vec::new(),
+        assets,
     };
     #[cfg(windows)]
     let name = "packed-test.exe";

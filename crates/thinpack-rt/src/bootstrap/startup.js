@@ -198,6 +198,120 @@
     enumerable: false,
   });
 
+  // Navigator follows Node.js v26.13.1 lib/internal/navigator.js. The Web
+  // Locks API (navigator.locks) is an optional capability this runtime does not
+  // provide, so only the Node metadata properties are exposed.
+  const kNavigatorInitialize = Symbol("kInitialize");
+  let navigatorHost;
+  const getNavigatorHost = () => {
+    if (navigatorHost === undefined) {
+      const [platform, arch, nodeMajor, hardwareConcurrency, language] =
+        globalThis.__thinpack.core.ops.op_navigator_info().split("\0");
+      navigatorHost = {
+        platform,
+        arch,
+        nodeMajor,
+        hardwareConcurrency: Number(hardwareConcurrency),
+        language,
+      };
+    }
+    return navigatorHost;
+  };
+
+  const getNavigatorPlatform = (arch, platform) => {
+    if (platform === "darwin") return "MacIntel";
+    if (platform === "win32") return "Win32";
+    if (platform === "linux") {
+      if (arch === "ia32") return "Linux i686";
+      if (arch === "x64") return "Linux x86_64";
+      return `Linux ${arch}`;
+    }
+    if (platform === "freebsd") {
+      if (arch === "ia32") return "FreeBSD i386";
+      if (arch === "x64") return "FreeBSD amd64";
+      return `FreeBSD ${arch}`;
+    }
+    if (platform === "openbsd") {
+      if (arch === "ia32") return "OpenBSD i386";
+      if (arch === "x64") return "OpenBSD amd64";
+      return `OpenBSD ${arch}`;
+    }
+    if (platform === "sunos") {
+      if (arch === "ia32") return "SunOS i86pc";
+      return `SunOS ${arch}`;
+    }
+    if (platform === "aix") return "AIX";
+    return `${platform[0].toUpperCase()}${platform.slice(1)} ${arch}`;
+  };
+
+  class Navigator {
+    #availableParallelism;
+    #userAgent;
+    #platform;
+    #languages;
+
+    constructor() {
+      if (arguments[0] === kNavigatorInitialize) return;
+      const error = new TypeError("Illegal constructor");
+      error.code = "ERR_ILLEGAL_CONSTRUCTOR";
+      throw error;
+    }
+
+    get hardwareConcurrency() {
+      this.#availableParallelism ??= getNavigatorHost().hardwareConcurrency;
+      return this.#availableParallelism;
+    }
+
+    get language() {
+      // Brand-check like Node even though this getter reads no private value.
+      this.#languages;
+      return getNavigatorHost().language || "en-US";
+    }
+
+    get languages() {
+      this.#languages ??= Object.freeze([this.language]);
+      return this.#languages;
+    }
+
+    get userAgent() {
+      this.#userAgent ??= `Node.js/${getNavigatorHost().nodeMajor}`;
+      return this.#userAgent;
+    }
+
+    get platform() {
+      this.#platform ??= getNavigatorPlatform(
+        getNavigatorHost().arch,
+        getNavigatorHost().platform,
+      );
+      return this.#platform;
+    }
+  }
+
+  for (const name of [
+    "hardwareConcurrency",
+    "language",
+    "languages",
+    "userAgent",
+    "platform",
+  ]) {
+    const descriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, name);
+    descriptor.enumerable = true;
+    Object.defineProperty(Navigator.prototype, name, descriptor);
+  }
+  defineGlobal("Navigator", Navigator);
+
+  let navigatorInstance;
+  const navigatorGetter = function() {
+    navigatorInstance ??= new Navigator(kNavigatorInitialize);
+    return navigatorInstance;
+  };
+  Object.defineProperty(navigatorGetter, "name", { value: "get navigator" });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    enumerable: true,
+    get: navigatorGetter,
+  });
+
   // Node globals & reportError
   if (typeof globalThis.global === "undefined") {
     defineGlobal("global", globalThis);

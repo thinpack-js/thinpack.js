@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentOperator, BinaryOperator, BindingPattern,
-    CallExpression, Expression, FormalParameters, IdentifierReference, LogicalOperator,
-    ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StaticMemberExpression,
-    UnaryOperator,
+    Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryOperator,
+    BindingPattern, CallExpression, Expression, FormalParameters, IdentifierReference,
+    LogicalOperator, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement,
+    StaticMemberExpression, UnaryOperator,
 };
 use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -582,7 +582,8 @@ pub(crate) fn named_import(
 }
 
 /// Whether `expression` is the immutable binding `name` from one of `modules`,
-/// either an ES named import or a destructured `require(module)` binding.
+/// either an ES named import, a destructured `require(module)` binding, or a
+/// destructured `process.getBuiltinModule(module)` binding.
 pub(crate) fn named_binding(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
@@ -590,10 +591,10 @@ pub(crate) fn named_binding(
     modules: &[&str],
 ) -> bool {
     named_import(expression, semantic, name, modules)
-        || destructured_require_binding(expression, semantic, name, modules)
+        || destructured_module_binding(expression, semantic, name, modules)
 }
 
-fn destructured_require_binding(
+fn destructured_module_binding(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
     name: &str,
@@ -635,7 +636,7 @@ fn destructured_require_binding(
     let Expression::CallExpression(call) = init.without_parentheses() else {
         return false;
     };
-    if !is_runtime_require(&call.callee, semantic) {
+    if !is_runtime_require(&call.callee, semantic) && !is_get_builtin_module_callee(&call.callee) {
         return false;
     }
     call.arguments
@@ -670,9 +671,10 @@ fn global_url_is_stable(semantic: &Semantic<'_>) -> bool {
             .root_unresolved_references()
             .get("URL")
             .is_none_or(|references| {
-                references
-                    .iter()
-                    .all(|&id| !scoping.get_reference(id).is_write())
+                references.iter().all(|&id| {
+                    let reference = scoping.get_reference(id);
+                    !reference.is_write() || is_global_url_self_assignment(reference, semantic)
+                })
             });
     let global_url_is_read_only = scoping
         .root_unresolved_references()
@@ -692,6 +694,95 @@ fn global_url_is_stable(semantic: &Semantic<'_>) -> bool {
             })
         });
     url_is_read_only && global_url_is_read_only
+}
+
+/// Whether `reference` writes `URL` back from `globalThis.URL`, which leaves
+/// the intrinsic constructor unchanged while `globalThis.URL` stays untouched.
+fn is_global_url_self_assignment(reference: &Reference, semantic: &Semantic<'_>) -> bool {
+    let AstKind::AssignmentExpression(assignment) =
+        semantic.nodes().parent_kind(reference.node_id())
+    else {
+        return false;
+    };
+    if assignment.operator != AssignmentOperator::Assign {
+        return false;
+    }
+    let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left else {
+        return false;
+    };
+    if target.name != "URL" {
+        return false;
+    }
+    let Expression::StaticMemberExpression(member) = assignment.right.without_parentheses() else {
+        return false;
+    };
+    member.property.name == "URL"
+        && matches!(
+            member.object.without_parentheses(),
+            Expression::Identifier(object)
+                if object.name == "globalThis"
+                    && object.is_global_reference(semantic.scoping())
+        )
+}
+
+/// Whether `expression` is `String.raw` with the untouched global `String`.
+pub(crate) fn is_string_raw_tag(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let Expression::StaticMemberExpression(member) = expression.without_parentheses() else {
+        return false;
+    };
+    if member.property.name != "raw" {
+        return false;
+    }
+    let Expression::Identifier(object) = member.object.without_parentheses() else {
+        return false;
+    };
+    object.name == "String"
+        && object.is_global_reference(semantic.scoping())
+        && global_string_is_stable(semantic)
+}
+
+/// Whether this module leaves `String.raw` untouched. `String` and its `raw`
+/// property must not be written, either directly or through `globalThis`.
+fn global_string_is_stable(semantic: &Semantic<'_>) -> bool {
+    let scoping = semantic.scoping();
+    let string_is_read_only = scoping
+        .root_unresolved_references()
+        .get("String")
+        .is_none_or(|references| {
+            references.iter().all(|&id| {
+                let reference = scoping.get_reference(id);
+                if reference.is_write() {
+                    return false;
+                }
+                if !reference.flags().is_member_write_target() {
+                    return true;
+                }
+                let AstKind::StaticMemberExpression(member) =
+                    semantic.nodes().parent_kind(reference.node_id())
+                else {
+                    return true;
+                };
+                member.property.name != "raw"
+            })
+        });
+    let global_string_is_read_only = scoping
+        .root_unresolved_references()
+        .get("globalThis")
+        .is_none_or(|references| {
+            references.iter().all(|&id| {
+                let reference = scoping.get_reference(id);
+                if !reference.flags().is_member_write_target() {
+                    return true;
+                }
+                let AstKind::StaticMemberExpression(member) =
+                    semantic.nodes().parent_kind(reference.node_id())
+                else {
+                    return true;
+                };
+                member.property.name != "String"
+            })
+        });
+    string_is_read_only && global_string_is_read_only
 }
 
 /// The argument index a `Function`-built import factory reads its specifier from.
@@ -939,6 +1030,13 @@ fn specifiers_with<'a>(
                 };
                 add(super::js_string(value));
             }
+            Expression::TaggedTemplateExpression(_) => {
+                if let Some(value) = static_string(expression, semantic) {
+                    add(value);
+                } else {
+                    complete = false;
+                }
+            }
             Expression::ConditionalExpression(branch) => {
                 pending.push(PendingSpecifier::Expression(&branch.alternate));
                 pending.push(PendingSpecifier::Expression(&branch.consequent));
@@ -1050,6 +1148,20 @@ fn local_target(
                 .as_expression()
                 .is_some_and(|argument| local_target(argument, semantic, visiting))
         }),
+        Expression::TaggedTemplateExpression(tagged)
+            if is_string_raw_tag(&tagged.tag, semantic) =>
+        {
+            tagged
+                .quasi
+                .quasis
+                .first()
+                .is_some_and(|quasi| is_relative_prefix(quasi.value.raw.as_str()))
+                || tagged
+                    .quasi
+                    .expressions
+                    .iter()
+                    .any(|expression| local_target(expression, semantic, visiting))
+        }
         Expression::ConditionalExpression(branch) => {
             local_target(&branch.consequent, semantic, visiting)
                 || local_target(&branch.alternate, semantic, visiting)
@@ -1093,15 +1205,12 @@ fn module_source_with<'a>(
     match expression.without_parentheses() {
         Expression::CallExpression(call) => {
             if is_runtime_require(&call.callee, semantic) {
-                let Expression::StringLiteral(literal) = call
-                    .arguments
-                    .first()?
-                    .as_expression()?
-                    .without_parentheses()
-                else {
-                    return None;
-                };
-                return literal.value.as_str();
+                let argument = call.arguments.first()?.as_expression()?;
+                return literal_source(argument, semantic);
+            }
+            if is_get_builtin_module_callee(&call.callee) {
+                let argument = call.arguments.first()?.as_expression()?;
+                return literal_source(argument, semantic);
             }
             if is_interop_helper(&call.callee) && !call.arguments.is_empty() {
                 return module_source_with(
@@ -1138,6 +1247,34 @@ fn module_source_with<'a>(
         }
         Expression::SequenceExpression(sequence) => {
             module_source_with(sequence.expressions.last()?, semantic, visiting)
+        }
+        _ => None,
+    }
+}
+
+fn is_get_builtin_module_callee(callee: &Expression<'_>) -> bool {
+    matches!(
+        callee.without_parentheses(),
+        Expression::StaticMemberExpression(member)
+            if member.property.name == "getBuiltinModule"
+                && matches!(
+                    member.object.without_parentheses(),
+                    Expression::Identifier(object) if object.name == "process"
+                )
+    )
+}
+
+/// A literal module source an expression spells directly, borrowed from the AST.
+fn literal_source<'a>(expression: &'a Expression<'a>, semantic: &Semantic<'a>) -> Option<&'a str> {
+    match expression.without_parentheses() {
+        Expression::StringLiteral(literal) => literal.value.as_str(),
+        Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
+            template.quasis.first()?.value.cooked?.as_str()
+        }
+        Expression::TaggedTemplateExpression(tagged)
+            if is_string_raw_tag(&tagged.tag, semantic) && tagged.quasi.expressions.is_empty() =>
+        {
+            Some(tagged.quasi.quasis.first()?.value.raw.as_str())
         }
         _ => None,
     }
@@ -1256,7 +1393,30 @@ fn static_string_with(
             }
             Some(value)
         }
+        Expression::TaggedTemplateExpression(tagged) => {
+            if !is_string_raw_tag(&tagged.tag, semantic) {
+                return None;
+            }
+            let mut value = String::new();
+            for (index, quasi) in tagged.quasi.quasis.iter().enumerate() {
+                value.push_str(quasi.value.raw.as_str());
+                if let Some(expression) = tagged.quasi.expressions.get(index) {
+                    value.push_str(&static_string_with(expression, semantic, visiting)?);
+                }
+            }
+            Some(value)
+        }
         Expression::StaticMemberExpression(member) => member_value(member, semantic, visiting),
+        Expression::Identifier(identifier) => {
+            let symbol = referenced_symbol(identifier, semantic.scoping())?;
+            if !visiting.insert(symbol) {
+                return None;
+            }
+            let value = initializer(symbol, semantic)
+                .and_then(|init| static_string_with(init, semantic, visiting));
+            visiting.remove(&symbol);
+            value
+        }
         Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
             let left = static_string_with(&binary.left, semantic, visiting)?;
             let right = static_string_with(&binary.right, semantic, visiting)?;
@@ -1650,6 +1810,19 @@ pub(crate) fn selected_bins(
     selected.into_iter().collect()
 }
 
+/// The package-manifest specifiers and bin names a single `manifest.bin[name]`
+/// or `manifest.bin.name` read selects.
+pub(crate) fn selected_bin(
+    object: &Expression<'_>,
+    name: &str,
+    semantic: &Semantic<'_>,
+    manifests: &FxHashMap<SymbolId, FxHashSet<String>>,
+) -> Vec<(String, String)> {
+    let mut selected = BTreeSet::new();
+    add_bin_selection(object, name, semantic, manifests, &mut selected);
+    selected.into_iter().collect()
+}
+
 fn collect_bin_selections(
     expression: &Expression<'_>,
     semantic: &Semantic<'_>,
@@ -1672,6 +1845,14 @@ fn collect_bin_selections(
             for expression in &template.expressions {
                 collect_bin_selections(expression, semantic, manifests, selected);
             }
+        }
+        Expression::ConditionalExpression(branch) => {
+            collect_bin_selections(&branch.consequent, semantic, manifests, selected);
+            collect_bin_selections(&branch.alternate, semantic, manifests, selected);
+        }
+        Expression::LogicalExpression(logical) => {
+            collect_bin_selections(&logical.left, semantic, manifests, selected);
+            collect_bin_selections(&logical.right, semantic, manifests, selected);
         }
         Expression::ComputedMemberExpression(member) => {
             if let Expression::StaticMemberExpression(bin) = member.object.without_parentheses()
