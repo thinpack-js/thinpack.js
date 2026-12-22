@@ -76,6 +76,7 @@ mod unix {
         (entry, root.to_path_buf())
     }
 
+    #[cfg(target_os = "linux")]
     fn write_ghusage_fixture(root: &Path) -> (PathBuf, String) {
         let arch = if cfg!(target_arch = "x86_64") {
             "x64"
