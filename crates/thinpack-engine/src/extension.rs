@@ -5,12 +5,21 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
+use rquickjs::{Ctx, Value, qjs};
+
+use crate::error::JsError;
 use crate::op_state::OpState;
 use crate::source::ExtensionFileSource;
 use crate::value::OpValue;
 
 /// Boxed future produced by an async or lazy op.
 pub type OpFuture = Pin<Box<dyn Future<Output = OpValue> + 'static>>;
+
+/// Deferred JS value constructor produced when a direct async op resolves.
+pub type DirectOpOutput = Box<dyn for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<Value<'js>>>;
+
+/// Boxed future produced by a direct async or lazy op.
+pub type DirectOpFuture = Pin<Box<dyn Future<Output = Result<DirectOpOutput, JsError>> + 'static>>;
 
 /// Shared op-state handle passed to state-aware handlers that may retain it asynchronously.
 pub type SharedOpState = Rc<RefCell<OpState>>;
@@ -21,6 +30,15 @@ pub(crate) type SyncSharedStateHandler = fn(SharedOpState, &[OpValue]) -> OpValu
 pub(crate) type AsyncHandler = fn(Vec<OpValue>) -> OpFuture;
 pub(crate) type AsyncStateHandler = fn(&mut OpState, Vec<OpValue>) -> OpFuture;
 pub(crate) type AsyncSharedStateHandler = fn(SharedOpState, Vec<OpValue>) -> OpFuture;
+pub(crate) type DirectSyncHandler = fn(&Ctx<'_>, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
+pub(crate) type DirectSyncStateHandler =
+    fn(&Ctx<'_>, &mut OpState, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
+pub(crate) type DirectSyncSharedStateHandler =
+    fn(&Ctx<'_>, SharedOpState, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
+pub(crate) type DirectAsyncHandler =
+    fn(&Ctx<'_>, &[qjs::JSValue]) -> Result<DirectOpFuture, JsError>;
+pub(crate) type DirectAsyncSharedStateHandler =
+    fn(&Ctx<'_>, SharedOpState, &[qjs::JSValue]) -> Result<DirectOpFuture, JsError>;
 
 /// How an op is dispatched by the runtime core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +59,11 @@ pub(crate) enum OpHandler {
     Async(AsyncHandler, bool),
     AsyncWithState(AsyncStateHandler, bool),
     AsyncWithSharedState(AsyncSharedStateHandler, bool),
+    DirectSync(DirectSyncHandler),
+    DirectSyncWithState(DirectSyncStateHandler),
+    DirectSyncWithSharedState(DirectSyncSharedStateHandler),
+    DirectAsync(DirectAsyncHandler, bool),
+    DirectAsyncWithSharedState(DirectAsyncSharedStateHandler, bool),
 }
 
 /// Metadata and engine-neutral handler for one registered op.
@@ -123,6 +146,46 @@ impl OpDecl {
         Self::new(name, OpHandler::AsyncWithSharedState(handler, true))
     }
 
+    /// Declares a direct synchronous op backed by raw `rquickjs` values.
+    #[must_use]
+    pub const fn direct_sync(name: &'static str, handler: DirectSyncHandler) -> Self {
+        Self::new(name, OpHandler::DirectSync(handler))
+    }
+
+    /// Declares a direct synchronous op receiving the runtime's [`OpState`].
+    #[must_use]
+    pub const fn direct_sync_with_state(
+        name: &'static str,
+        handler: DirectSyncStateHandler,
+    ) -> Self {
+        Self::new(name, OpHandler::DirectSyncWithState(handler))
+    }
+
+    /// Declares a direct synchronous op receiving a shared [`OpState`] handle.
+    #[must_use]
+    pub const fn direct_sync_with_shared_state(
+        name: &'static str,
+        handler: DirectSyncSharedStateHandler,
+    ) -> Self {
+        Self::new(name, OpHandler::DirectSyncWithSharedState(handler))
+    }
+
+    /// Declares a direct async op backed by raw `rquickjs` values.
+    #[must_use]
+    pub const fn direct_async(name: &'static str, handler: DirectAsyncHandler, lazy: bool) -> Self {
+        Self::new(name, OpHandler::DirectAsync(handler, lazy))
+    }
+
+    /// Declares a direct async op receiving a shared [`OpState`] handle.
+    #[must_use]
+    pub const fn direct_async_with_shared_state(
+        name: &'static str,
+        handler: DirectAsyncSharedStateHandler,
+        lazy: bool,
+    ) -> Self {
+        Self::new(name, OpHandler::DirectAsyncWithSharedState(handler, lazy))
+    }
+
     /// Marks value-argument indices whose arguments cross as [`OpValue::MutableBytes`].
     ///
     /// Bit `i` corresponds to the `i`-th JavaScript value argument in declaration order;
@@ -153,13 +216,20 @@ impl OpDecl {
         match self.handler {
             OpHandler::Sync(_)
             | OpHandler::SyncWithState(_)
-            | OpHandler::SyncWithSharedState(_) => OpMode::Sync,
+            | OpHandler::SyncWithSharedState(_)
+            | OpHandler::DirectSync(_)
+            | OpHandler::DirectSyncWithState(_)
+            | OpHandler::DirectSyncWithSharedState(_) => OpMode::Sync,
             OpHandler::Async(_, false)
             | OpHandler::AsyncWithState(_, false)
-            | OpHandler::AsyncWithSharedState(_, false) => OpMode::Async,
+            | OpHandler::AsyncWithSharedState(_, false)
+            | OpHandler::DirectAsync(_, false)
+            | OpHandler::DirectAsyncWithSharedState(_, false) => OpMode::Async,
             OpHandler::Async(_, true)
             | OpHandler::AsyncWithState(_, true)
-            | OpHandler::AsyncWithSharedState(_, true) => OpMode::Lazy,
+            | OpHandler::AsyncWithSharedState(_, true)
+            | OpHandler::DirectAsync(_, true)
+            | OpHandler::DirectAsyncWithSharedState(_, true) => OpMode::Lazy,
         }
     }
 

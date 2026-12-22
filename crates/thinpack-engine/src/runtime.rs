@@ -7,14 +7,14 @@ use std::time::Instant;
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
-use crate::dispatch::{InstalledOp, OpDispatcher, dispatch_with_origin};
+use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher, dispatch_with_origin};
 use crate::error::{CoreError, JsError};
 use crate::extension::{Extension, OpDecl};
 use crate::loader::ModuleLoader;
 use crate::module::{ModuleId, ModuleRegistry, ModuleStatus, Registration};
 use crate::op_state::OpState;
-use crate::rquickjs::RQuickJsRuntime;
-use crate::state::{CoreState, SettledOp};
+use crate::qjs_backend::RQuickJsRuntime;
+use crate::state::{CoreState, SettledOp, SettledValue};
 use crate::value::{OpId, OpValue, PromiseId};
 
 /// Result of invoking an op from the engine-facing binding.
@@ -205,8 +205,22 @@ impl RuntimeCore {
     /// # Errors
     /// Returns [`CoreError::UnknownOp`] or [`CoreError::Backend`].
     pub fn invoke(&mut self, op_id: OpId, args: Vec<OpValue>) -> Result<OpOutcome, CoreError> {
-        let outcome =
-            dispatch_with_origin(&self.state, op_id, args, true).map_err(CoreError::UnknownOp)?;
+        let outcome = match dispatch_with_origin(&self.state, op_id, args.clone(), true) {
+            Ok(outcome) => outcome,
+            Err(DispatchError::UnknownOp(id) | DispatchError::NotSync(id)) => {
+                return Err(CoreError::UnknownOp(id));
+            }
+            Err(DispatchError::DirectOp(id)) => {
+                let handler = self
+                    .state
+                    .borrow()
+                    .handler(id)
+                    .ok_or(CoreError::UnknownOp(id))?;
+                self.runtime
+                    .invoke_direct_host(&self.state, handler, args)
+                    .map_err(CoreError::Backend)?
+            }
+        };
         self.flush_settlements()?;
         Ok(outcome)
     }
@@ -452,8 +466,8 @@ impl RuntimeCore {
                 timer: sleep.as_pin_mut(),
             };
             match wait.await {
-                LoopWait::Settled(settled) => {
-                    self.state.borrow_mut().queue_settlement(settled);
+                LoopWait::Settled(promise_id, value) => {
+                    self.state.borrow_mut().queue_settlement(promise_id, value);
                     self.flush_settlements()?;
                     self.drain_jobs()?;
                     return Ok(Turn::Work);
@@ -491,14 +505,35 @@ impl RuntimeCore {
     }
 
     fn flush_settlements(&self) -> Result<(), CoreError> {
-        while let Some(SettledOp { promise_id, value }) =
-            self.state.borrow_mut().queued_settlements.pop_front()
+        while let Some(SettledOp {
+            promise_id,
+            value,
+            host,
+        }) = self.state.borrow_mut().queued_settlements.pop_front()
         {
-            let delivery = match value {
-                OpValue::Error(error) => self.runtime.reject_promise(promise_id, &error),
-                value => self.runtime.resolve_promise(promise_id, value),
-            };
-            delivery.map_err(CoreError::Backend)?;
+            match value {
+                SettledValue::Value(OpValue::Error(error)) => self
+                    .runtime
+                    .reject_promise(promise_id, &error)
+                    .map_err(CoreError::Backend)?,
+                SettledValue::Value(value) => self
+                    .runtime
+                    .resolve_promise(promise_id, value)
+                    .map_err(CoreError::Backend)?,
+                SettledValue::Direct(output) => {
+                    if host {
+                        let result = self.runtime.resolve_direct_host_output(output);
+                        self.state
+                            .borrow_mut()
+                            .host_results
+                            .insert(promise_id, result);
+                    } else {
+                        self.runtime
+                            .resolve_direct_promise(promise_id, output)
+                            .map_err(CoreError::Backend)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -522,7 +557,7 @@ impl RuntimeCore {
 }
 
 enum LoopWait {
-    Settled(SettledOp),
+    Settled(PromiseId, SettledValue),
     Timer,
     NoWork,
 }
@@ -540,7 +575,9 @@ impl Future for WaitForEvent<'_> {
         if let Some(state) = this.next_op.take() {
             let polled = state.borrow_mut().poll_pending_ops(cx);
             match polled {
-                Poll::Ready(Some(settled)) => return Poll::Ready(LoopWait::Settled(settled)),
+                Poll::Ready(Some((promise_id, value))) => {
+                    return Poll::Ready(LoopWait::Settled(promise_id, value));
+                }
                 Poll::Pending => this.next_op = Some(state),
                 Poll::Ready(None) => {}
             }

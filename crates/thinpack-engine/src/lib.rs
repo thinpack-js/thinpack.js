@@ -38,7 +38,8 @@ mod host;
 mod loader;
 mod module;
 mod op_state;
-mod rquickjs;
+#[path = "rquickjs/mod.rs"]
+mod qjs_backend;
 mod runtime;
 mod source;
 mod state;
@@ -47,16 +48,22 @@ mod value;
 #[cfg(test)]
 mod tests;
 
+pub use ::rquickjs;
 pub use dispatch::{DispatchError, InstalledOp, OpDispatcher};
 pub use error::{CoreError, JsError};
-pub use extension::{Extension, OpDecl, OpFuture, OpMode, OpStateFn, SharedOpState};
+pub use extension::{
+    DirectOpFuture, DirectOpOutput, Extension, OpDecl, OpFuture, OpMode, OpStateFn, SharedOpState,
+};
 pub use host::{CallbackId, HostCallbackError, HostCallbacks};
 pub use loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 pub use module::{ModuleId, ModuleStatus};
 pub use op_state::{OpState, ResourceId, ResourceTable};
-pub use rquickjs::{
-    RQuickJsError, install_wasm_library, install_wasm_library_path, set_bytecode_cache_dir,
+pub use qjs_backend::{
+    RQuickJsError, array_buffer_raw, big_int_from_string, big_int_to_string, install_wasm_library,
+    install_wasm_library_path, js_value_to_op_value, make_js_error, make_rejected_promise,
+    op_value_to_js, set_bytecode_cache_dir, throw_js_error, typed_array_raw_inner, value_into_raw,
 };
 pub use runtime::{LoopExit, OpOutcome, RuntimeCore, Turn};
 pub use source::{ExtensionFileSource, ExtensionFileSourceCode, SourceError};
+pub use thinpack_napi::wtf8_to_string;
 pub use value::{OpId, OpValue, PromiseId};

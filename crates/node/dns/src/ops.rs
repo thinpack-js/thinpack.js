@@ -559,7 +559,9 @@ mod tests {
 
     use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, MX, NS, PTR, TXT};
     use hickory_resolver::proto::rr::{Name, RData};
-    use thinpack_ops::{OpValue, to_serde};
+    use thinpack_engine::js_value_to_op_value;
+    use thinpack_engine::rquickjs::{Context, Runtime};
+    use thinpack_ops::{OpValue, to_serde_js};
 
     use super::{custom_config, format_lookup_addresses, record_value};
 
@@ -617,55 +619,54 @@ mod tests {
 
     #[test]
     fn serde_record_shapes_match_node_dns() {
-        let a = record_value(&RData::A(A(Ipv4Addr::LOCALHOST))).expect("A record");
-        assert_eq!(
-            to_serde(&a).expect("serialize A"),
-            OpValue::Text("127.0.0.1".to_owned())
-        );
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context.with(|ctx| {
+            let ser = |value: &super::DnsRecord| {
+                let js = to_serde_js(&ctx, value).expect("serialize record");
+                js_value_to_op_value(js).expect("convert to OpValue")
+            };
+            let a = record_value(&RData::A(A(Ipv4Addr::LOCALHOST))).expect("A record");
+            assert_eq!(ser(&a), OpValue::Text("127.0.0.1".to_owned()));
 
-        let aaaa = record_value(&RData::AAAA(AAAA(Ipv6Addr::LOCALHOST))).expect("AAAA record");
-        assert_eq!(
-            to_serde(&aaaa).expect("serialize AAAA"),
-            OpValue::Text("::1".to_owned())
-        );
+            let aaaa = record_value(&RData::AAAA(AAAA(Ipv6Addr::LOCALHOST))).expect("AAAA record");
+            assert_eq!(ser(&aaaa), OpValue::Text("::1".to_owned()));
 
-        let name = Name::from_ascii("example.com.").expect("valid name");
-        for record in [
-            RData::CNAME(CNAME(name.clone())),
-            RData::NS(NS(name.clone())),
-            RData::PTR(PTR(name.clone())),
-        ] {
-            let value = record_value(&record).expect("name record");
+            let name = Name::from_ascii("example.com.").expect("valid name");
+            for record in [
+                RData::CNAME(CNAME(name.clone())),
+                RData::NS(NS(name.clone())),
+                RData::PTR(PTR(name.clone())),
+            ] {
+                let value = record_value(&record).expect("name record");
+                assert_eq!(ser(&value), OpValue::Text("example.com".to_owned()));
+            }
+
+            let mx = record_value(&RData::MX(MX::new(10, name))).expect("MX record");
             assert_eq!(
-                to_serde(&value).expect("serialize name"),
-                OpValue::Text("example.com".to_owned())
+                ser(&mx),
+                OpValue::Object(vec![
+                    ("priority".to_owned(), OpValue::Number(10.0)),
+                    (
+                        "exchange".to_owned(),
+                        OpValue::Text("example.com".to_owned())
+                    ),
+                ])
             );
-        }
 
-        let mx = record_value(&RData::MX(MX::new(10, name))).expect("MX record");
-        assert_eq!(
-            to_serde(&mx).expect("serialize MX"),
-            OpValue::Object(vec![
-                ("priority".to_owned(), OpValue::Number(10.0)),
-                (
-                    "exchange".to_owned(),
-                    OpValue::Text("example.com".to_owned())
-                ),
-            ])
-        );
-
-        let txt = record_value(&RData::TXT(
-            TXT::try_new([b"v=spf1".as_slice(), b"-all".as_slice()].into_iter())
-                .expect("valid TXT"),
-        ))
-        .expect("TXT record");
-        assert_eq!(
-            to_serde(&txt).expect("serialize TXT"),
-            OpValue::Array(vec![
-                OpValue::Text("v=spf1".to_owned()),
-                OpValue::Text("-all".to_owned()),
-            ])
-        );
+            let txt = record_value(&RData::TXT(
+                TXT::try_new([b"v=spf1".as_slice(), b"-all".as_slice()].into_iter())
+                    .expect("valid TXT"),
+            ))
+            .expect("TXT record");
+            assert_eq!(
+                ser(&txt),
+                OpValue::Array(vec![
+                    OpValue::Text("v=spf1".to_owned()),
+                    OpValue::Text("-all".to_owned()),
+                ])
+            );
+        });
     }
 
     #[test]

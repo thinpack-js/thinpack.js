@@ -1,7 +1,7 @@
 use std::fmt;
 
 use crate::module::ModuleId;
-use crate::rquickjs::RQuickJsError;
+use crate::qjs_backend::RQuickJsError;
 use crate::source::SourceError;
 use crate::value::{OpId, PromiseId};
 

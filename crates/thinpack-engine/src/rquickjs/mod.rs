@@ -207,10 +207,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::JsError;
+use crate::extension::{DirectOpOutput, OpHandler};
 use crate::host::HostCallbacks;
 use crate::loader::ModuleLoader;
 use crate::module::ModuleStatus;
+use crate::runtime::OpOutcome;
 use crate::source::ExtensionFileSource;
+use crate::state::CoreState;
 use crate::value::{OpValue, PromiseId};
 
 #[cfg(test)]
@@ -229,6 +232,10 @@ mod tests;
 mod timers;
 mod wasm;
 
+pub use self::convert::{
+    array_buffer_raw, big_int_from_string, big_int_to_string, js_value_to_op_value, make_js_error,
+    make_rejected_promise, op_value_to_js, throw_js_error, typed_array_raw_inner, value_into_raw,
+};
 pub use self::core::set_bytecode_cache_dir;
 pub use self::error::RQuickJsError;
 
@@ -242,7 +249,7 @@ pub fn install_wasm_library_path(path: std::path::PathBuf) {
     thinpack_wasm::install_library_path(path);
 }
 
-use self::convert::{engine_helpers, js_value_to_op_value, map_conversion_error};
+use self::convert::{engine_helpers, js_value_to_op_value_raw, map_conversion_error};
 use self::error::{
     PendingRejections, RejectionState, exception_details, flush_pending_rejections,
     flush_pending_rejections_when_idle, map_engine_error, promise_key,
@@ -252,8 +259,9 @@ use self::modules::{
     precompile_module_in_ctx,
 };
 use self::ops::{
-    commit_op_functions, install_promise_bridge, prepare_op_functions, reject_promise_in_ctx,
-    resolve_promise_in_ctx,
+    commit_op_functions, install_promise_bridge, invoke_direct_host_in_ctx, prepare_op_functions,
+    register_trampoline_class, reject_promise_in_ctx, resolve_direct_host_output_in_ctx,
+    resolve_direct_promise_in_ctx, resolve_promise_in_ctx,
 };
 use self::timers::{TimerStore, fire_timer, install_timer_bridge};
 
@@ -273,6 +281,7 @@ fn bootstrap_source() -> &'static str {
 
 #[derive(Default)]
 pub(crate) struct BridgeHelpers {
+    create_promise: Option<Persistent<Function<'static>>>,
     resolve_promise: Option<Persistent<Function<'static>>>,
     reject_promise: Option<Persistent<Function<'static>>>,
     invoke_timer: Option<Persistent<Function<'static>>>,
@@ -291,6 +300,7 @@ impl BridgeHelpers {
             Ok(Persistent::save(ctx, func))
         };
         Ok(Self {
+            create_promise: Some(save_fn("createPromise")?),
             resolve_promise: Some(save_fn("resolvePromise")?),
             reject_promise: Some(save_fn("rejectPromise")?),
             invoke_timer: Some(save_fn("invokeTimer")?),
@@ -303,6 +313,7 @@ impl BridgeHelpers {
     }
 
     fn clear(&mut self) {
+        self.create_promise = None;
         self.resolve_promise = None;
         self.reject_promise = None;
         self.invoke_timer = None;
@@ -311,6 +322,14 @@ impl BridgeHelpers {
         self.notify_unhandled_rejection = None;
         self.notify_handled_rejection = None;
         self.pending_js_promises.borrow_mut().clear();
+    }
+
+    pub(crate) fn create_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        self.create_promise
+            .as_ref()
+            .expect("createPromise helper is installed")
+            .clone()
+            .restore(ctx)
     }
 
     pub(crate) fn resolve_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
@@ -436,6 +455,7 @@ pub(crate) struct RQuickJsRuntime {
     wasm: Rc<RefCell<wasm::WasmState>>,
     napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
+    op_trampoline_class_id: qjs::JSClassID,
     #[cfg(test)]
     fail_install_after: Cell<Option<usize>>,
 }
@@ -510,8 +530,8 @@ impl RQuickJsRuntime {
         let dynamic_import_opaque = (&raw const *dynamic_import_state)
             .cast_mut()
             .cast::<std::ffi::c_void>();
-        let loaded_bridge = context.with(|ctx| {
-            let install = || -> rquickjs::Result<BridgeHelpers> {
+        let (loaded_bridge, op_trampoline_class_id) = context.with(|ctx| {
+            let install = || -> rquickjs::Result<(BridgeHelpers, qjs::JSClassID)> {
                 // SAFETY: `ctx` is live and `dynamic_import_opaque` points to a
                 // heap allocation owned by `RQuickJsRuntime` for the runtime's
                 // entire lifetime.
@@ -524,6 +544,7 @@ impl RQuickJsRuntime {
                     );
                 }
                 sab::install_shared_array_buffer_hooks(&ctx);
+                let op_trampoline_class_id = register_trampoline_class(&ctx)?;
                 ctx.eval::<(), _>(bootstrap_source())?;
                 install_promise_bridge(&ctx, &dispatcher)?;
                 install_module_hooks(&ctx, &modules)?;
@@ -539,7 +560,7 @@ impl RQuickJsRuntime {
                     &wasm_state,
                     &napi_state,
                 )?;
-                BridgeHelpers::load(&ctx)
+                Ok((BridgeHelpers::load(&ctx)?, op_trampoline_class_id))
             };
             install().map_err(|error| map_engine_error(&ctx, error))
         })?;
@@ -559,6 +580,7 @@ impl RQuickJsRuntime {
             wasm: wasm_state,
             napi: napi_state,
             bridge,
+            op_trampoline_class_id,
             _dynamic_import_state: dynamic_import_state,
             #[cfg(test)]
             fail_install_after: Cell::new(None),
@@ -577,8 +599,9 @@ impl RQuickJsRuntime {
 
     pub(crate) fn install_ops(&self, bindings: &[InstalledOp]) -> Result<(), RQuickJsError> {
         self.context.with(|ctx| {
-            let prepared = prepare_op_functions(&ctx, bindings, &self.bridge)
-                .map_err(|error| map_engine_error(&ctx, error))?;
+            let prepared =
+                prepare_op_functions(&ctx, self.op_trampoline_class_id, bindings, &self.bridge)
+                    .map_err(|error| map_engine_error(&ctx, error))?;
             #[cfg(test)]
             if let Some(index) = self.fail_install_after.get()
                 && index < prepared.len()
@@ -594,12 +617,24 @@ impl RQuickJsRuntime {
         Ok(())
     }
 
+    pub(crate) fn invoke_direct_host(
+        &self,
+        state: &RefCell<CoreState>,
+        handler: OpHandler,
+        args: Vec<OpValue>,
+    ) -> Result<OpOutcome, RQuickJsError> {
+        self.context.with(|ctx| {
+            invoke_direct_host_in_ctx(&ctx, state, handler, args)
+                .map_err(|error| map_engine_error(&ctx, error))
+        })
+    }
+
     pub(crate) fn eval_script(&self, source: &str) -> Result<OpValue, RQuickJsError> {
         let value = self.context.with(|ctx| {
             let value = ctx
                 .eval::<Value<'_>, _>(source)
                 .map_err(|error| map_engine_error(&ctx, error))?;
-            js_value_to_op_value(value).map_err(|error| map_conversion_error(&ctx, error))
+            js_value_to_op_value_raw(value).map_err(|error| map_conversion_error(&ctx, error))
         })?;
         flush_pending_rejections_when_idle(self)?;
         Ok(value)
@@ -613,7 +648,7 @@ impl RQuickJsRuntime {
         let value = self.context.with(|ctx| {
             let value = eval_script_with_name(&ctx, name, source)
                 .map_err(|error| map_engine_error(&ctx, error))?;
-            js_value_to_op_value(value).map_err(|error| map_conversion_error(&ctx, error))
+            js_value_to_op_value_raw(value).map_err(|error| map_conversion_error(&ctx, error))
         })?;
         flush_pending_rejections_when_idle(self)?;
         Ok(value)
@@ -675,6 +710,25 @@ impl RQuickJsRuntime {
             resolve_promise_in_ctx(&ctx, &self.bridge, promise, value)
                 .map_err(|error| map_engine_error(&ctx, error))
         })
+    }
+
+    pub(crate) fn resolve_direct_promise(
+        &self,
+        promise: PromiseId,
+        output: Result<DirectOpOutput, JsError>,
+    ) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
+            resolve_direct_promise_in_ctx(&ctx, &self.bridge, promise, output)
+                .map_err(|error| map_engine_error(&ctx, error))
+        })
+    }
+
+    pub(crate) fn resolve_direct_host_output(
+        &self,
+        output: Result<DirectOpOutput, JsError>,
+    ) -> Result<OpValue, JsError> {
+        self.context
+            .with(|ctx| resolve_direct_host_output_in_ctx(&ctx, output))
     }
 
     pub(crate) fn reject_promise(

@@ -1,4 +1,4 @@
-//! Lowering of backend-neutral op metadata to engine-neutral `OpDecl` declarations.
+//! Lowering of backend-neutral op metadata directly onto `rquickjs` `OpDecl` trampolines.
 
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
@@ -32,37 +32,83 @@ fn state_kind(parsed: &ParsedOp) -> Option<StateKind> {
     })
 }
 
+fn has_value_args(parsed: &ParsedOp) -> bool {
+    parsed
+        .inputs
+        .iter()
+        .any(|input| matches!(input, OpInput::Value(_)))
+}
+
+fn borrowed_buffer_stats(parsed: &ParsedOp) -> (bool, usize) {
+    let mut has_mut = false;
+    let mut count = 0_usize;
+    for input in &parsed.inputs {
+        if let OpInput::Value(value) = input {
+            match value.kind {
+                ValueKind::MutSlice => {
+                    has_mut = true;
+                    count += 1;
+                }
+                ValueKind::Slice => count += 1,
+                _ => {}
+            }
+        }
+    }
+    (has_mut, count)
+}
+
 fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
     let state = state_kind(parsed);
-    let args = quote!(__args);
-    let (conversions, call_args) = sync_arguments(parsed, &args);
-    let required = required_check(parsed, &args);
+    let has_values = has_value_args(parsed);
+    let (has_mut_slice, borrowed_buf_count) = borrowed_buffer_stats(parsed);
+    let track_overlap = has_mut_slice && borrowed_buf_count >= 2;
+    let args_ident = if has_values {
+        quote!(__args)
+    } else {
+        quote!(_args)
+    };
+    let (conversions, call_args) = sync_arguments(parsed, &args_ident, track_overlap);
+    let required = required_check(parsed, &args_ident);
     let output = sync_output_tokens(parsed, &call_args);
+    let tracker_init = if track_overlap {
+        quote! {
+            let mut __ranges = ::thinpack_ops::BufferRangeTracker::<#borrowed_buf_count>::new();
+        }
+    } else {
+        TokenStream::new()
+    };
     let params = match state {
-        Some(StateKind::Shared) => {
-            quote!(__state: ::thinpack_ops::SharedOpState, __args: &[::thinpack_ops::OpValue])
-        }
-        Some(StateKind::Ref | StateKind::Mut) => {
-            quote!(__state: &mut ::thinpack_ops::OpState, __args: &[::thinpack_ops::OpValue])
-        }
-        None => quote!(__args: &[::thinpack_ops::OpValue]),
+        Some(StateKind::Shared) => quote!(
+            __ctx: &::thinpack_ops::rquickjs::Ctx<'_>,
+            __state: ::thinpack_ops::SharedOpState,
+            #args_ident: &[::thinpack_ops::rquickjs::qjs::JSValue]
+        ),
+        Some(StateKind::Ref | StateKind::Mut) => quote!(
+            __ctx: &::thinpack_ops::rquickjs::Ctx<'_>,
+            __state: &mut ::thinpack_ops::OpState,
+            #args_ident: &[::thinpack_ops::rquickjs::qjs::JSValue]
+        ),
+        None => quote!(
+            __ctx: &::thinpack_ops::rquickjs::Ctx<'_>,
+            #args_ident: &[::thinpack_ops::rquickjs::qjs::JSValue]
+        ),
     };
     let constructor = match state {
-        Some(StateKind::Shared) => quote!(::thinpack_ops::OpDecl::sync_with_shared_state),
-        Some(StateKind::Ref | StateKind::Mut) => quote!(::thinpack_ops::OpDecl::sync_with_state),
-        None => quote!(::thinpack_ops::OpDecl::sync),
+        Some(StateKind::Shared) => quote!(::thinpack_ops::OpDecl::direct_sync_with_shared_state),
+        Some(StateKind::Ref | StateKind::Mut) => {
+            quote!(::thinpack_ops::OpDecl::direct_sync_with_state)
+        }
+        None => quote!(::thinpack_ops::OpDecl::direct_sync),
     };
     let constructor = with_mutable_mask(parsed, quote!(#constructor(#name, #handler)));
     quote! {
-        fn #handler(#params) -> ::thinpack_ops::OpValue {
-            type __ThinpackResult =
-                ::std::result::Result<::thinpack_ops::OpValue, ::thinpack_ops::JsError>;
-            let __result: __ThinpackResult = (move || -> __ThinpackResult {
-                #required
-                #(#conversions)*
-                #output
-            })();
-            __result.unwrap_or_else(::thinpack_ops::OpValue::error)
+        fn #handler(
+            #params
+        ) -> ::std::result::Result<::thinpack_ops::rquickjs::qjs::JSValue, ::thinpack_ops::JsError> {
+            #required
+            #tracker_init
+            #(#conversions)*
+            #output
         }
         #constructor
     }
@@ -70,66 +116,50 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
 
 fn lower_async(parsed: &ParsedOp, name: &str, handler: &Ident, kind: AsyncKind) -> TokenStream {
     let shared = state_kind(parsed).is_some();
-    let has_value_args = parsed
-        .inputs
-        .iter()
-        .any(|input| matches!(input, OpInput::Value(_)));
-    let constructor = match (kind, shared) {
-        (AsyncKind::Eager, false) => quote!(::thinpack_ops::OpDecl::async_op),
-        (AsyncKind::Lazy, false) => quote!(::thinpack_ops::OpDecl::lazy_async),
-        (AsyncKind::Eager, true) => quote!(::thinpack_ops::OpDecl::async_op_with_shared_state),
-        (AsyncKind::Lazy, true) => quote!(::thinpack_ops::OpDecl::lazy_async_with_shared_state),
+    let has_values = has_value_args(parsed);
+    let lazy = matches!(kind, AsyncKind::Lazy);
+    let constructor = if shared {
+        quote!(::thinpack_ops::OpDecl::direct_async_with_shared_state)
+    } else {
+        quote!(::thinpack_ops::OpDecl::direct_async)
     };
-    let args_ident = if has_value_args {
+    let ctx_ident = if has_values {
+        quote!(__ctx)
+    } else {
+        quote!(_ctx)
+    };
+    let args_ident = if has_values {
         quote!(__args)
     } else {
         quote!(_args)
     };
     let params = if shared {
         quote!(
+            #ctx_ident: &::thinpack_ops::rquickjs::Ctx<'_>,
             __state: ::thinpack_ops::SharedOpState,
-            #args_ident: ::std::vec::Vec<::thinpack_ops::OpValue>
+            #args_ident: &[::thinpack_ops::rquickjs::qjs::JSValue]
         )
     } else {
-        quote!(#args_ident: ::std::vec::Vec<::thinpack_ops::OpValue>)
+        quote!(
+            #ctx_ident: &::thinpack_ops::rquickjs::Ctx<'_>,
+            #args_ident: &[::thinpack_ops::rquickjs::qjs::JSValue]
+        )
     };
-    let (conversions, captured, borrow_bindings, call_args) = async_arguments(parsed);
+    let (conversions, borrow_bindings, call_args) = async_arguments(parsed);
+    let required = required_check(parsed, &args_ident);
     let output = async_output_tokens(parsed, &call_args);
-    let body = if has_value_args {
-        let required = required_check(parsed, &quote!(__args));
-        quote! {
-            let __parsed = (|| -> ::std::result::Result<_, ::thinpack_ops::JsError> {
-                #required
-                let mut __args = __args.into_iter();
-                #(#conversions)*
-                ::std::mem::drop(__args);
-                ::std::result::Result::Ok((#(#captured,)*))
-            })();
-            let (#(#captured,)*) = match __parsed {
-                ::std::result::Result::Ok(__parsed) => __parsed,
-                ::std::result::Result::Err(__error) => {
-                    return ::std::boxed::Box::pin(::std::future::ready(
-                        ::thinpack_ops::OpValue::error(__error),
-                    ));
-                }
-            };
-            ::std::boxed::Box::pin(async move {
+    quote! {
+        fn #handler(
+            #params
+        ) -> ::std::result::Result<::thinpack_ops::DirectOpFuture, ::thinpack_ops::JsError> {
+            #required
+            #(#conversions)*
+            ::std::result::Result::Ok(::std::boxed::Box::pin(async move {
                 #(#borrow_bindings)*
                 #output
-            })
+            }))
         }
-    } else {
-        quote! {
-            ::std::boxed::Box::pin(async move {
-                #output
-            })
-        }
-    };
-    quote! {
-        fn #handler(#params) -> ::thinpack_ops::OpFuture {
-            #body
-        }
-        #constructor(#name, #handler)
+        #constructor(#name, #handler, #lazy)
     }
 }
 
@@ -162,7 +192,11 @@ fn required_check(parsed: &ParsedOp, args: &TokenStream) -> TokenStream {
     }
 }
 
-fn sync_arguments(parsed: &ParsedOp, args: &TokenStream) -> (Vec<TokenStream>, Vec<TokenStream>) {
+fn sync_arguments(
+    parsed: &ParsedOp,
+    args: &TokenStream,
+    track_overlap: bool,
+) -> (Vec<TokenStream>, Vec<TokenStream>) {
     let (mut conversions, mut call_args) = (Vec::new(), Vec::new());
     let mut index = 0_usize;
     for input in &parsed.inputs {
@@ -173,8 +207,10 @@ fn sync_arguments(parsed: &ParsedOp, args: &TokenStream) -> (Vec<TokenStream>, V
             }),
             OpInput::Value(value) => {
                 let local = format_ident!("__arg{index}");
-                conversions.push(convert_sync_argument(value, &local, index, args));
-                call_args.push(quote!(#local));
+                let (conversion, call_expr) =
+                    convert_sync_argument(value, &local, index, args, track_overlap);
+                conversions.push(conversion);
+                call_args.push(call_expr);
                 index += 1;
             }
         }
@@ -182,25 +218,17 @@ fn sync_arguments(parsed: &ParsedOp, args: &TokenStream) -> (Vec<TokenStream>, V
     (conversions, call_args)
 }
 
-fn async_arguments(
-    parsed: &ParsedOp,
-) -> (
-    Vec<TokenStream>,
-    Vec<Ident>,
-    Vec<TokenStream>,
-    Vec<TokenStream>,
-) {
-    let (mut conversions, mut captured, mut borrow_bindings, mut call_args) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+fn async_arguments(parsed: &ParsedOp) -> (Vec<TokenStream>, Vec<TokenStream>, Vec<TokenStream>) {
+    let (mut conversions, mut borrow_bindings, mut call_args) =
+        (Vec::new(), Vec::new(), Vec::new());
     let mut index = 0_usize;
     for input in &parsed.inputs {
         match input {
             OpInput::State { .. } => call_args.push(quote!(__state)),
             OpInput::Value(value) => {
                 let local = format_ident!("__arg{index}");
-                let (conversion, capture, borrow) = convert_async_argument(value, &local, index);
+                let (conversion, borrow) = convert_async_argument(value, &local, index);
                 conversions.push(conversion);
-                captured.push(capture);
                 if let Some(binding) = borrow {
                     borrow_bindings.push(binding);
                 }
@@ -209,12 +237,15 @@ fn async_arguments(
             }
         }
     }
-    (conversions, captured, borrow_bindings, call_args)
+    (conversions, borrow_bindings, call_args)
+}
+
+fn is_str_ref(value: &ParsedValue) -> bool {
+    matches!(value.kind, ValueKind::Str) && matches!(&*value.ty, syn::Type::Reference(_))
 }
 
 fn is_borrowed_value(value: &ParsedValue) -> bool {
-    matches!(value.kind, ValueKind::Slice)
-        || (matches!(value.kind, ValueKind::Str) && matches!(&*value.ty, syn::Type::Reference(_)))
+    matches!(value.kind, ValueKind::Slice) || is_str_ref(value)
 }
 
 fn convert_sync_argument(
@@ -222,42 +253,90 @@ fn convert_sync_argument(
     local: &Ident,
     index: usize,
     args: &TokenStream,
-) -> TokenStream {
-    let raw = quote!(::thinpack_ops::arg_value(#args, #index));
+    track_overlap: bool,
+) -> (TokenStream, TokenStream) {
+    let raw = quote!(::thinpack_ops::qjs_arg(#args, #index));
     match &value.kind {
         ValueKind::MutSlice => {
-            let guard = format_ident!("__mutable_guard{index}");
-            quote! {
-                let mut #guard = match #raw {
-                    ::thinpack_ops::OpValue::MutableBytes(__cell) => __cell.borrow_mut(),
-                    _ => return ::std::result::Result::Err(::thinpack_ops::JsError::new(
-                        "TypeError", "expected Uint8Array",
-                    )),
+            let track = if track_overlap {
+                quote!(__ranges.push(#local.raw(), true)?;)
+            } else {
+                TokenStream::new()
+            };
+            let conversion = quote! {
+                let mut #local = ::thinpack_ops::qjs_mut_view_slice(__ctx, #raw)?;
+                #track
+            };
+            (conversion, quote!(#local.as_mut_slice()))
+        }
+        ValueKind::Slice => {
+            if value.optional {
+                let track = if track_overlap {
+                    quote! {
+                        if let ::std::option::Option::Some(ref __slice) = #local {
+                            __ranges.push(__slice.raw(), false)?;
+                        }
+                    }
+                } else {
+                    TokenStream::new()
                 };
-                let #local: &mut [u8] = &mut #guard[..];
+                let conversion = quote! {
+                    let #local = ::thinpack_ops::qjs_opt_uint8_array_slice(__ctx, #raw)?;
+                    #track
+                };
+                (
+                    conversion,
+                    quote!(#local.as_ref().map(::thinpack_ops::QjsSlice::as_slice)),
+                )
+            } else {
+                let track = if track_overlap {
+                    quote!(__ranges.push(#local.raw(), false)?;)
+                } else {
+                    TokenStream::new()
+                };
+                let conversion = quote! {
+                    let #local = ::thinpack_ops::qjs_uint8_array_slice(__ctx, #raw)?;
+                    #track
+                };
+                (conversion, quote!(#local.as_slice()))
+            }
+        }
+        ValueKind::Str if is_str_ref(value) => {
+            if value.optional {
+                let conversion =
+                    quote!(let #local = ::thinpack_ops::JsStrGuard::from_qjs_opt(__ctx, #raw)?;);
+                (
+                    conversion,
+                    quote!(#local.as_ref().map(::thinpack_ops::JsStrGuard::as_str)),
+                )
+            } else {
+                let conversion =
+                    quote!(let #local = ::thinpack_ops::JsStrGuard::from_qjs(__ctx, #raw)?;);
+                (conversion, quote!(#local.as_str()))
             }
         }
         ValueKind::Number { bigint: true } => {
             let ty = &value.ty;
-            if value.optional {
+            let conversion = if value.optional {
                 quote! {
-                    let #local: ::std::option::Option<#ty> = match #raw {
-                        ::thinpack_ops::OpValue::Void | ::thinpack_ops::OpValue::Null => ::std::option::Option::None,
-                        __value => ::std::option::Option::Some(::thinpack_ops::from_op_bigint::<#ty>(__value)?),
-                    };
+                    let #local: ::std::option::Option<#ty> =
+                        ::thinpack_ops::from_qjs_opt_bigint::<#ty>(__ctx, #raw)?;
                 }
             } else {
-                quote!(let #local: #ty = ::thinpack_ops::from_op_bigint::<#ty>(#raw)?;)
-            }
+                quote!(let #local: #ty = ::thinpack_ops::from_qjs_bigint::<#ty>(__ctx, #raw)?;)
+            };
+            (conversion, quote!(#local))
+        }
+        ValueKind::Serde => {
+            let target = target_type(value);
+            let conversion = quote!(let #local: #target = ::thinpack_ops::from_serde_qjs::<#target>(__ctx, #raw)?;);
+            (conversion, quote!(#local))
         }
         _ => {
             let target = target_type(value);
-            let convert = if matches!(value.kind, ValueKind::Serde) {
-                quote!(::thinpack_ops::from_serde::<#target>(#raw))
-            } else {
-                quote!(::thinpack_ops::FromOpValue::from_op_value(#raw))
-            };
-            quote!(let #local: #target = #convert?;)
+            let conversion =
+                quote!(let #local: #target = ::thinpack_ops::FromQjs::from_qjs(__ctx, #raw)?;);
+            (conversion, quote!(#local))
         }
     }
 }
@@ -266,44 +345,25 @@ fn convert_async_argument(
     value: &ParsedValue,
     local: &Ident,
     index: usize,
-) -> (TokenStream, Ident, Option<TokenStream>) {
-    let next_raw = quote!(__args.next().unwrap_or(::thinpack_ops::OpValue::Void));
+) -> (TokenStream, Option<TokenStream>) {
+    let raw = quote!(::thinpack_ops::qjs_arg(__args, #index));
     match &value.kind {
         ValueKind::Number { bigint: true } => {
             let ty = &value.ty;
             let conversion = if value.optional {
                 quote! {
-                    let #local: ::std::option::Option<#ty> = {
-                        let __raw = #next_raw;
-                        match &__raw {
-                            ::thinpack_ops::OpValue::Void | ::thinpack_ops::OpValue::Null => {
-                                ::std::option::Option::None
-                            }
-                            __value => ::std::option::Option::Some(
-                                ::thinpack_ops::from_op_bigint::<#ty>(__value)?
-                            ),
-                        }
-                    };
+                    let #local: ::std::option::Option<#ty> =
+                        ::thinpack_ops::from_qjs_opt_bigint::<#ty>(__ctx, #raw)?;
                 }
             } else {
-                quote! {
-                    let #local: #ty = {
-                        let __raw = #next_raw;
-                        ::thinpack_ops::from_op_bigint::<#ty>(&__raw)?
-                    };
-                }
+                quote!(let #local: #ty = ::thinpack_ops::from_qjs_bigint::<#ty>(__ctx, #raw)?;)
             };
-            (conversion, local.clone(), None)
+            (conversion, None)
         }
         ValueKind::Serde => {
             let target = target_type(value);
-            let conversion = quote! {
-                let #local: #target = {
-                    let __raw = #next_raw;
-                    ::thinpack_ops::from_serde::<#target>(&__raw)?
-                };
-            };
-            (conversion, local.clone(), None)
+            let conversion = quote!(let #local: #target = ::thinpack_ops::from_serde_qjs::<#target>(__ctx, #raw)?;);
+            (conversion, None)
         }
         _ if is_borrowed_value(value) => {
             let owner = format_ident!("__owner{index}");
@@ -321,19 +381,16 @@ fn convert_async_argument(
                 (_, false) => (quote!(::std::vec::Vec<u8>), quote!(#owner.as_slice())),
             };
             let conversion = quote! {
-                let #owner: #owned_ty =
-                    ::thinpack_ops::FromOwnedOpValue::from_owned_op_value(#next_raw)?;
+                let #owner: #owned_ty = ::thinpack_ops::FromQjs::from_qjs(__ctx, #raw)?;
             };
             let borrow = quote!(let #local: #target = #borrow_expr;);
-            (conversion, owner, Some(borrow))
+            (conversion, Some(borrow))
         }
         _ => {
             let target = target_type(value);
-            let conversion = quote! {
-                let #local: #target =
-                    ::thinpack_ops::FromOwnedOpValue::from_owned_op_value(#next_raw)?;
-            };
-            (conversion, local.clone(), None)
+            let conversion =
+                quote!(let #local: #target = ::thinpack_ops::FromQjs::from_qjs(__ctx, #raw)?;);
+            (conversion, None)
         }
     }
 }
@@ -357,17 +414,10 @@ fn sync_output_tokens(parsed: &ParsedOp, call_args: &[TokenStream]) -> TokenStre
         quote!(let __value = #call;)
     };
     let convert = match (return_value.kind, return_value.optional) {
-        (ReturnKind::Serde, _) => quote!(::thinpack_ops::to_serde(&__value)),
-        (ReturnKind::Value, _) => quote!(::thinpack_ops::IntoOpValue::into_op_value(__value)),
-        (ReturnKind::BigInt, true) => quote! {
-            match __value {
-                ::std::option::Option::None => ::std::result::Result::Ok(::thinpack_ops::OpValue::Null),
-                ::std::option::Option::Some(__value) => ::std::result::Result::Ok(::thinpack_ops::bigint_to_op_value(__value)),
-            }
-        },
-        (ReturnKind::BigInt, false) => quote!(::std::result::Result::Ok(
-            ::thinpack_ops::bigint_to_op_value(__value)
-        )),
+        (ReturnKind::Serde, _) => quote!(::thinpack_ops::to_serde_qjs(__ctx, &__value)),
+        (ReturnKind::Value, _) => quote!(::thinpack_ops::IntoQjs::into_qjs(__value, __ctx)),
+        (ReturnKind::BigInt, true) => quote!(::thinpack_ops::into_qjs_opt_bigint(__ctx, __value)),
+        (ReturnKind::BigInt, false) => quote!(::thinpack_ops::into_qjs_bigint(__ctx, __value)),
     };
     quote! {
         #bind
@@ -380,39 +430,29 @@ fn async_output_tokens(parsed: &ParsedOp, call_args: &[TokenStream]) -> TokenStr
     let call = quote!(#name(#(#call_args),*).await);
     let return_value = parsed.return_value;
     let bind = if return_value.fallible {
-        quote! {
-            let __value = match #call {
-                ::std::result::Result::Ok(__value) => __value,
-                ::std::result::Result::Err(__error) => {
-                    return ::thinpack_ops::OpValue::error(
-                        ::thinpack_ops::IntoOpError::into_op_error(__error),
-                    );
-                }
-            };
-        }
+        quote!(let __value = #call.map_err(::thinpack_ops::IntoOpError::into_op_error)?;)
     } else {
         quote!(let __value = #call;)
     };
     let convert = match (return_value.kind, return_value.optional) {
         (ReturnKind::Serde, _) => quote! {
-            ::thinpack_ops::to_serde(&__value)
-                .unwrap_or_else(::thinpack_ops::OpValue::error)
+            ::thinpack_ops::to_serde_js(__ctx, &__value)
+                .map_err(|__error| ::thinpack_ops::throw_js_error(__ctx, &__error))
         },
-        (ReturnKind::Value, _) => quote! {
-            ::thinpack_ops::IntoOpValue::into_op_value(__value)
-                .unwrap_or_else(::thinpack_ops::OpValue::error)
-        },
-        (ReturnKind::BigInt, true) => quote! {
-            match __value {
-                ::std::option::Option::None => ::thinpack_ops::OpValue::Null,
-                ::std::option::Option::Some(__value) => ::thinpack_ops::bigint_to_op_value(__value),
-            }
-        },
-        (ReturnKind::BigInt, false) => quote!(::thinpack_ops::bigint_to_op_value(__value)),
+        (ReturnKind::Value, _) => quote!(::thinpack_ops::into_qjs_value(__value, __ctx)),
+        (ReturnKind::BigInt, true) => {
+            quote!(::thinpack_ops::into_qjs_opt_bigint_value(__ctx, __value))
+        }
+        (ReturnKind::BigInt, false) => {
+            quote!(::thinpack_ops::into_qjs_bigint_value(__ctx, __value))
+        }
     };
     quote! {
         #bind
-        #convert
+        let __out: ::thinpack_ops::DirectOpOutput = ::std::boxed::Box::new(move |__ctx| {
+            #convert
+        });
+        ::std::result::Result::Ok(__out)
     }
 }
 
@@ -433,34 +473,44 @@ mod tests {
     }
 
     #[test]
-    fn sync_mut_slice_borrows_directly_without_rc_clone() {
-        let expanded = expand(
+    fn sync_mut_slice_uses_direct_trampoline_and_overlap_guard() {
+        let single = expand(
             "",
             "fn op_fill(#[buffer] target: &mut [u8]) -> usize { target.len() }",
         );
-        assert!(expanded.contains("borrow_mut ()"));
-        assert!(!expanded.contains("Rc :: clone"));
-        assert!(expanded.contains("with_mutable_buffer_mask"));
-        assert!(expanded.contains("OpValue :: error"));
+        assert!(single.contains("direct_sync"));
+        assert!(single.contains("qjs_mut_view_slice"));
+        assert!(single.contains("with_mutable_buffer_mask"));
+        assert!(!single.contains("BufferRangeTracker"));
+        assert!(!single.contains("OpValue"));
+
+        let multi = expand(
+            "",
+            "fn op_copy(#[buffer] dst: &mut [u8], #[buffer] src: &[u8]) -> usize { dst.len() + src.len() }",
+        );
+        assert!(multi.contains("BufferRangeTracker :: < 2usize > :: new ()"));
+        assert!(multi.contains("__ranges . push (__arg0 . raw () , true) ?"));
+        assert!(multi.contains("__ranges . push (__arg1 . raw () , false) ?"));
+        assert!(multi.contains("op_copy (__arg0 . as_mut_slice () , __arg1 . as_slice ())"));
     }
 
     #[test]
-    fn async_lowering_is_flat_moves_owned_args_and_drops_args_before_await() {
+    fn async_lowering_parses_directly_before_future_allocation() {
         let expanded = expand(
             "async(lazy), required(2)",
             "async fn op_write(#[string] path: String, #[buffer(copy)] data: Vec<u8>, #[serde] meta: Meta) -> Result<u32, JsErrorBox> { todo!() }",
         );
-        assert!(!expanded.contains("__thinpack_run"));
-        assert!(!expanded.contains("with_mutable_buffer_mask"));
-        assert!(expanded.contains("FromOwnedOpValue :: from_owned_op_value"));
-        assert!(expanded.contains("into_iter"));
-        assert!(expanded.contains("drop (__args)"));
-        assert!(expanded.contains(":: std :: future :: ready"));
-        let drop_pos = expanded.find("drop (__args)").expect("drop");
+        assert!(expanded.contains("direct_async"));
+        assert!(expanded.contains("true"));
+        assert!(expanded.contains("FromQjs :: from_qjs"));
+        assert!(expanded.contains("from_serde_qjs"));
+        assert!(!expanded.contains("into_iter"));
+        assert!(!expanded.contains(":: std :: future :: ready"));
+        let parse_pos = expanded.find("from_serde_qjs").expect("parse");
         let async_pos = expanded.find("async move").expect("async move");
         let await_pos = expanded.find(". await").expect("await");
-        assert!(drop_pos < async_pos, "args must drop before async move");
-        assert!(drop_pos < await_pos, "args must drop before .await");
+        assert!(parse_pos < async_pos, "args must parse before async move");
+        assert!(parse_pos < await_pos, "args must parse before .await");
     }
 
     #[test]
@@ -471,17 +521,14 @@ mod tests {
         );
         assert!(borrowed.contains("__owner0"));
         assert!(borrowed.contains("__owner1"));
-        assert!(borrowed.contains("FromOwnedOpValue :: from_owned_op_value"));
+        assert!(borrowed.contains("FromQjs :: from_qjs"));
         assert!(borrowed.contains("__owner0 . as_str ()"));
         assert!(borrowed.contains("__owner1 . as_slice ()"));
-        let drop_pos = borrowed.find("drop (__args)").expect("drop");
-        let async_pos = borrowed.find("async move").expect("async move");
-        assert!(drop_pos < async_pos, "args must drop before async move");
-        assert!(borrowed.contains(":: std :: future :: ready"));
+        assert!(borrowed.contains("into_qjs_value"));
 
         let zero = expand("async", "async fn op_zero() -> u32 { 1 }");
+        assert!(zero.contains("_ctx :"));
         assert!(zero.contains("_args :"));
-        assert!(!zero.contains("into_iter"));
-        assert!(!zero.contains("drop (__args)"));
+        assert!(!zero.contains("FromQjs :: from_qjs"));
     }
 }

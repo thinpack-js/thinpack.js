@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-use super::convert::{ConversionError, js_value_to_op_value, op_value_ref_to_js};
+use super::convert::{ConversionError, js_value_to_op_value_raw, op_value_ref_to_js};
 use super::error::exception_details;
 use crate::host::{CallbackId, HostCallbackError, HostCallbacks};
 use crate::value::OpValue;
@@ -114,7 +114,7 @@ impl HostCallbacks for RQuickJsHost {
         }
         let result: rquickjs::Result<Value<'_>> = function.call_arg(js_args);
         match result {
-            Ok(result) => js_value_to_op_value(result).map_err(conversion_error),
+            Ok(result) => js_value_to_op_value_raw(result).map_err(conversion_error),
             Err(rquickjs::Error::Exception) => {
                 let thrown = ctx.catch();
                 Err(HostCallbackError::Exception(exception_details(&thrown)))

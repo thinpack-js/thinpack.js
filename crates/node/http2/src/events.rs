@@ -194,9 +194,33 @@ pub(crate) struct ListenerInfo {
 
 #[cfg(test)]
 mod tests {
-    use thinpack_ops::{JsError, OpValue, from_serde, to_serde};
+    use thinpack_engine::rquickjs::{Context, Runtime};
+    use thinpack_engine::{js_value_to_op_value, op_value_to_js};
+    use thinpack_ops::{JsError, OpValue, from_serde_js, to_serde_js};
 
     use super::{ByteString, Headers, ListenerInfo, SessionEvent, SessionInfo, StreamEvent};
+
+    fn with_ctx<T>(f: impl FnOnce(&thinpack_engine::rquickjs::Ctx<'_>) -> T) -> T {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context.with(|ctx| f(&ctx))
+    }
+
+    fn ser<T: thinpack_ops::serde::Serialize>(
+        ctx: &thinpack_engine::rquickjs::Ctx<'_>,
+        value: &T,
+    ) -> OpValue {
+        let js = to_serde_js(ctx, value).expect("serialize");
+        js_value_to_op_value(js).expect("convert to OpValue")
+    }
+
+    fn de<T: thinpack_ops::serde::de::DeserializeOwned>(
+        ctx: &thinpack_engine::rquickjs::Ctx<'_>,
+        value: &OpValue,
+    ) -> Result<T, JsError> {
+        let js = op_value_to_js(ctx, value.clone()).expect("convert to JS");
+        from_serde_js(ctx, &js)
+    }
 
     fn text(value: &str) -> OpValue {
         OpValue::Text(value.to_owned())
@@ -227,206 +251,227 @@ mod tests {
 
     #[test]
     fn byte_string_preserves_latin1_bytes_and_rejects_non_latin1() {
-        let bytes = ByteString::from(&[0x00, 0x7f, 0x80, 0xff][..]);
-        let serialized = to_serde(&bytes).expect("serialize byte string");
-        assert_eq!(serialized, text("\u{0}\u{7f}\u{80}\u{ff}"));
-        assert_eq!(
-            from_serde::<ByteString>(&serialized).expect("deserialize"),
-            bytes
-        );
+        with_ctx(|ctx| {
+            let bytes = ByteString::from(&[0x00, 0x7f, 0x80, 0xff][..]);
+            let serialized = ser(ctx, &bytes);
+            assert_eq!(serialized, text("\u{0}\u{7f}\u{80}\u{ff}"));
+            assert_eq!(
+                de::<ByteString>(ctx, &serialized).expect("deserialize"),
+                bytes
+            );
 
-        assert_eq!(
-            from_serde::<ByteString>(&text("caf\u{e9}")).expect("latin1"),
-            ByteString::from(&[b'c', b'a', b'f', 0xe9][..])
-        );
-        let error = from_serde::<ByteString>(&text("\u{20ac}")).expect_err("non-latin1");
-        assert_eq!(error.name, "TypeError");
-        assert!(matches!(
-            from_serde::<ByteString>(&number(1)),
-            Err(JsError { .. })
-        ));
+            assert_eq!(
+                de::<ByteString>(ctx, &text("caf\u{e9}")).expect("latin1"),
+                ByteString::from(&[b'c', b'a', b'f', 0xe9][..])
+            );
+            let error = de::<ByteString>(ctx, &text("\u{20ac}")).expect_err("non-latin1");
+            assert_eq!(error.name, "TypeError");
+            assert!(matches!(
+                de::<ByteString>(ctx, &number(1)),
+                Err(JsError { .. })
+            ));
+        });
     }
 
     #[test]
     fn headers_round_trip_as_latin1_pair_arrays() {
-        let input = headers(&[("set-cookie", "a=\u{ff}"), ("x-repeat", "one")]);
-        let parsed = from_serde::<Headers>(&input).expect("deserialize headers");
-        assert_eq!(
-            parsed,
-            vec![
-                (
-                    ByteString::from("set-cookie"),
-                    ByteString::from(&b"a=\xff"[..]),
-                ),
-                (ByteString::from("x-repeat"), ByteString::from("one"),),
-            ]
-        );
-        assert_eq!(to_serde(&parsed).expect("serialize headers"), input);
+        with_ctx(|ctx| {
+            let input = headers(&[("set-cookie", "a=\u{ff}"), ("x-repeat", "one")]);
+            let parsed = de::<Headers>(ctx, &input).expect("deserialize headers");
+            assert_eq!(
+                parsed,
+                vec![
+                    (
+                        ByteString::from("set-cookie"),
+                        ByteString::from(&b"a=\xff"[..]),
+                    ),
+                    (ByteString::from("x-repeat"), ByteString::from("one"),),
+                ]
+            );
+            assert_eq!(ser(ctx, &parsed), input);
+        });
     }
 
     #[test]
     fn stream_events_keep_adjacent_tagged_shapes() {
-        let response = to_serde(&StreamEvent::Response {
-            end_stream: true,
-            status: 204,
-            headers: vec![(ByteString::from("x"), ByteString::from("y"))],
-        })
-        .expect("response");
-        assert_eq!(
-            response,
-            OpValue::Object(vec![
-                ("type".into(), text("response")),
-                (
-                    "value".into(),
-                    OpValue::Object(vec![
-                        ("endStream".into(), OpValue::Bool(true)),
-                        ("status".into(), number(204)),
-                        ("headers".into(), headers(&[("x", "y")]),),
-                    ]),
-                ),
-            ])
-        );
+        with_ctx(|ctx| {
+            let response = ser(
+                ctx,
+                &StreamEvent::Response {
+                    end_stream: true,
+                    status: 204,
+                    headers: vec![(ByteString::from("x"), ByteString::from("y"))],
+                },
+            );
+            assert_eq!(
+                response,
+                OpValue::Object(vec![
+                    ("type".into(), text("response")),
+                    (
+                        "value".into(),
+                        OpValue::Object(vec![
+                            ("endStream".into(), OpValue::Bool(true)),
+                            ("status".into(), number(204)),
+                            ("headers".into(), headers(&[("x", "y")]),),
+                        ]),
+                    ),
+                ])
+            );
 
-        assert_eq!(
-            to_serde(&StreamEvent::Data(vec![1, 2, 255].into())).expect("data"),
-            OpValue::Object(vec![
-                ("type".into(), text("data")),
-                ("value".into(), OpValue::Bytes(vec![1, 2, 255])),
-            ])
-        );
-        assert_eq!(
-            to_serde(&StreamEvent::Trailers(vec![(
-                ByteString::from("x"),
-                ByteString::from("y"),
-            )]))
-            .expect("trailers"),
-            OpValue::Object(vec![
-                ("type".into(), text("trailers")),
-                ("value".into(), headers(&[("x", "y")])),
-            ])
-        );
-        assert_eq!(
-            to_serde(&StreamEvent::End).expect("end"),
-            OpValue::Object(vec![("type".into(), text("end"))])
-        );
-        assert_eq!(
-            to_serde(&StreamEvent::Close { reason: 7 }).expect("close"),
-            OpValue::Object(vec![
-                ("type".into(), text("close")),
-                (
-                    "value".into(),
-                    OpValue::Object(vec![("reason".into(), number(7))]),
+            assert_eq!(
+                ser(ctx, &StreamEvent::Data(vec![1, 2, 255].into())),
+                OpValue::Object(vec![
+                    ("type".into(), text("data")),
+                    ("value".into(), OpValue::Bytes(vec![1, 2, 255])),
+                ])
+            );
+            assert_eq!(
+                ser(
+                    ctx,
+                    &StreamEvent::Trailers(vec![(ByteString::from("x"), ByteString::from("y"))]),
                 ),
-            ])
-        );
-        assert_eq!(
-            to_serde(&StreamEvent::Failure("boom".into())).expect("failure"),
-            OpValue::Object(vec![
-                ("type".into(), text("error")),
-                ("value".into(), text("boom")),
-            ])
-        );
+                OpValue::Object(vec![
+                    ("type".into(), text("trailers")),
+                    ("value".into(), headers(&[("x", "y")])),
+                ])
+            );
+            assert_eq!(
+                ser(ctx, &StreamEvent::End),
+                OpValue::Object(vec![("type".into(), text("end"))])
+            );
+            assert_eq!(
+                ser(ctx, &StreamEvent::Close { reason: 7 }),
+                OpValue::Object(vec![
+                    ("type".into(), text("close")),
+                    (
+                        "value".into(),
+                        OpValue::Object(vec![("reason".into(), number(7))]),
+                    ),
+                ])
+            );
+            assert_eq!(
+                ser(ctx, &StreamEvent::Failure("boom".into())),
+                OpValue::Object(vec![
+                    ("type".into(), text("error")),
+                    ("value".into(), text("boom")),
+                ])
+            );
+        });
     }
 
     #[test]
     fn session_events_keep_adjacent_tagged_shapes() {
-        let stream = to_serde(&SessionEvent::Stream {
-            id: 3,
-            headers: vec![(ByteString::from(":path"), ByteString::from("/"))],
-        })
-        .expect("stream");
-        assert_eq!(
-            stream,
-            OpValue::Object(vec![
-                ("type".into(), text("stream")),
-                (
-                    "value".into(),
-                    OpValue::Object(vec![
-                        ("id".into(), number(3)),
-                        ("headers".into(), headers(&[(":path", "/")])),
-                    ]),
-                ),
-            ])
-        );
+        with_ctx(|ctx| {
+            let stream = ser(
+                ctx,
+                &SessionEvent::Stream {
+                    id: 3,
+                    headers: vec![(ByteString::from(":path"), ByteString::from("/"))],
+                },
+            );
+            assert_eq!(
+                stream,
+                OpValue::Object(vec![
+                    ("type".into(), text("stream")),
+                    (
+                        "value".into(),
+                        OpValue::Object(vec![
+                            ("id".into(), number(3)),
+                            ("headers".into(), headers(&[(":path", "/")])),
+                        ]),
+                    ),
+                ])
+            );
 
-        let goaway = to_serde(&SessionEvent::Goaway {
-            code: 0,
-            last_stream_id: 5,
-            opaque: Some(vec![0xde, 0xad].into()),
-        })
-        .expect("goaway");
-        assert_eq!(
-            goaway,
-            OpValue::Object(vec![
-                ("type".into(), text("goaway")),
-                (
-                    "value".into(),
-                    OpValue::Object(vec![
-                        ("code".into(), number(0)),
-                        ("lastStreamId".into(), number(5)),
-                        ("opaque".into(), OpValue::Bytes(vec![0xde, 0xad]),),
-                    ]),
-                ),
-            ])
-        );
+            let goaway = ser(
+                ctx,
+                &SessionEvent::Goaway {
+                    code: 0,
+                    last_stream_id: 5,
+                    opaque: Some(vec![0xde, 0xad].into()),
+                },
+            );
+            assert_eq!(
+                goaway,
+                OpValue::Object(vec![
+                    ("type".into(), text("goaway")),
+                    (
+                        "value".into(),
+                        OpValue::Object(vec![
+                            ("code".into(), number(0)),
+                            ("lastStreamId".into(), number(5)),
+                            ("opaque".into(), OpValue::Bytes(vec![0xde, 0xad]),),
+                        ]),
+                    ),
+                ])
+            );
 
-        let empty = to_serde(&SessionEvent::Goaway {
-            code: 0,
-            last_stream_id: 5,
-            opaque: None,
-        })
-        .expect("goaway without opaque");
-        assert_eq!(
-            empty,
-            OpValue::Object(vec![
-                ("type".into(), text("goaway")),
-                (
-                    "value".into(),
-                    OpValue::Object(vec![
-                        ("code".into(), number(0)),
-                        ("lastStreamId".into(), number(5)),
-                    ]),
-                ),
-            ])
-        );
-        assert_eq!(field(&empty, "type"), &text("goaway"));
+            let empty = ser(
+                ctx,
+                &SessionEvent::Goaway {
+                    code: 0,
+                    last_stream_id: 5,
+                    opaque: None,
+                },
+            );
+            assert_eq!(
+                empty,
+                OpValue::Object(vec![
+                    ("type".into(), text("goaway")),
+                    (
+                        "value".into(),
+                        OpValue::Object(vec![
+                            ("code".into(), number(0)),
+                            ("lastStreamId".into(), number(5)),
+                        ]),
+                    ),
+                ])
+            );
+            assert_eq!(field(&empty, "type"), &text("goaway"));
 
-        assert_eq!(
-            to_serde(&SessionEvent::Close).expect("close"),
-            OpValue::Object(vec![("type".into(), text("close"))])
-        );
-        assert_eq!(
-            to_serde(&SessionEvent::Failure("boom".into())).expect("failure"),
-            OpValue::Object(vec![
-                ("type".into(), text("error")),
-                ("value".into(), text("boom")),
-            ])
-        );
+            assert_eq!(
+                ser(ctx, &SessionEvent::Close),
+                OpValue::Object(vec![("type".into(), text("close"))])
+            );
+            assert_eq!(
+                ser(ctx, &SessionEvent::Failure("boom".into())),
+                OpValue::Object(vec![
+                    ("type".into(), text("error")),
+                    ("value".into(), text("boom")),
+                ])
+            );
+        });
     }
 
     #[test]
     fn info_objects_keep_field_names() {
-        assert_eq!(
-            to_serde(&SessionInfo {
-                local: "127.0.0.1:1".into(),
-                remote: "127.0.0.1:2".into(),
-            })
-            .expect("session info"),
-            OpValue::Object(vec![
-                ("local".into(), text("127.0.0.1:1")),
-                ("remote".into(), text("127.0.0.1:2")),
-            ])
-        );
-        assert_eq!(
-            to_serde(&ListenerInfo {
-                id: 9,
-                local: "127.0.0.1:3".into(),
-            })
-            .expect("listener info"),
-            OpValue::Object(vec![
-                ("id".into(), number(9)),
-                ("local".into(), text("127.0.0.1:3")),
-            ])
-        );
+        with_ctx(|ctx| {
+            assert_eq!(
+                ser(
+                    ctx,
+                    &SessionInfo {
+                        local: "127.0.0.1:1".into(),
+                        remote: "127.0.0.1:2".into(),
+                    },
+                ),
+                OpValue::Object(vec![
+                    ("local".into(), text("127.0.0.1:1")),
+                    ("remote".into(), text("127.0.0.1:2")),
+                ])
+            );
+            assert_eq!(
+                ser(
+                    ctx,
+                    &ListenerInfo {
+                        id: 9,
+                        local: "127.0.0.1:3".into(),
+                    },
+                ),
+                OpValue::Object(vec![
+                    ("id".into(), number(9)),
+                    ("local".into(), text("127.0.0.1:3")),
+                ])
+            );
+        });
     }
 }

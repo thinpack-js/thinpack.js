@@ -4,9 +4,6 @@ use std::ops::Deref;
 
 use ::serde::de::{self, Visitor};
 use ::serde::{Deserialize, Deserializer, Serialize, Serializer};
-use thinpack_engine::{JsError, OpValue};
-
-use crate::convert::{FromOpValue, FromOwnedOpValue, IntoOpValue};
 
 /// Owned byte buffer passed to `#[buffer] JsBuffer` arguments and returned as `Uint8Array`.
 ///
@@ -58,30 +55,6 @@ impl From<&[u8]> for JsBuffer {
 impl From<JsBuffer> for Vec<u8> {
     fn from(buffer: JsBuffer) -> Self {
         buffer.0
-    }
-}
-
-impl<'a> FromOpValue<'a> for JsBuffer {
-    fn from_op_value(value: &'a OpValue) -> Result<Self, JsError> {
-        match value {
-            OpValue::Bytes(bytes) => Ok(Self(bytes.clone())),
-            _ => Err(JsError::type_error("expected Uint8Array")),
-        }
-    }
-}
-
-impl FromOwnedOpValue for JsBuffer {
-    fn from_owned_op_value(value: OpValue) -> Result<Self, JsError> {
-        match value {
-            OpValue::Bytes(bytes) => Ok(Self(bytes)),
-            _ => Err(JsError::type_error("expected Uint8Array")),
-        }
-    }
-}
-
-impl IntoOpValue for JsBuffer {
-    fn into_op_value(self) -> Result<OpValue, JsError> {
-        Ok(OpValue::Bytes(self.0))
     }
 }
 

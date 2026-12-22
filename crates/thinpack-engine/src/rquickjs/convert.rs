@@ -152,13 +152,12 @@ fn value_as_object<'a, 'js>(value: &'a Value<'js>) -> Option<&'a Object<'js>> {
 ///
 /// Returns `None` for detached buffers, clearing any `QuickJS` exception raised
 /// while checking the buffer.
-fn array_buffer_raw(value: &Value<'_>) -> Option<NonNull<[u8]>> {
-    let ctx = value.ctx();
+#[must_use]
+pub fn array_buffer_raw(ctx: &Ctx<'_>, value: qjs::JSValue) -> Option<NonNull<[u8]>> {
     let mut len = MaybeUninit::<qjs::size_t>::uninit();
     // SAFETY: `JS_GetArrayBuffer` returns the backing store pointer and length for
     // an ArrayBuffer value, or throws for a detached buffer; it never runs JavaScript.
-    let ptr =
-        unsafe { qjs::JS_GetArrayBuffer(ctx.as_raw().as_ptr(), len.as_mut_ptr(), value.as_raw()) };
+    let ptr = unsafe { qjs::JS_GetArrayBuffer(ctx.as_raw().as_ptr(), len.as_mut_ptr(), value) };
     // SAFETY: `JS_GetArrayBuffer` writes `len` on both success and failure.
     let len = usize::try_from(unsafe { len.assume_init() }).ok()?;
     if ptr.is_null() {
@@ -185,11 +184,11 @@ fn is_uint8_array_type(array_type: i32) -> bool {
 /// cached `ta->length`, which is stale for length-tracking views over resized
 /// `ArrayBuffer`s (or grown `SharedArrayBuffer`s). Reading `byteLength` first
 /// returns the live view length before any backing-store pointer is acquired.
-fn typed_array_live_byte_length(ctx: &Ctx<'_>, value: &Value<'_>) -> Option<usize> {
+fn typed_array_live_byte_length(ctx: &Ctx<'_>, value: qjs::JSValue) -> Option<usize> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     // SAFETY: `value` is a typed array object in `ctx`; `JS_GetPropertyStr`
     // returns an owned JSValue or `JS_EXCEPTION`.
-    let prop = unsafe { qjs::JS_GetPropertyStr(ctx_ptr, value.as_raw(), c"byteLength".as_ptr()) };
+    let prop = unsafe { qjs::JS_GetPropertyStr(ctx_ptr, value, c"byteLength".as_ptr()) };
     // SAFETY: `JS_VALUE_GET_NORM_TAG` only inspects the tag of `prop`.
     let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(prop) };
     if tag == qjs::JS_TAG_EXCEPTION {
@@ -229,12 +228,16 @@ fn typed_array_live_byte_length(ctx: &Ctx<'_>, value: &Value<'_>) -> Option<usiz
 
 /// Returns a raw pointer to a typed array's live bytes without copying.
 ///
-/// `value` must be a typed array object in its context. When `require_mutable`
+/// `value` must be a typed array object in `ctx`. When `require_mutable`
 /// is `true`, views backed by an immutable `ArrayBuffer` return `None`. Also
 /// returns `None` for detached or out-of-bounds views, clearing any `QuickJS`
 /// exception raised while checking the view.
-fn typed_array_raw_inner(value: &Value<'_>, require_mutable: bool) -> Option<NonNull<[u8]>> {
-    let ctx = value.ctx();
+#[must_use]
+pub fn typed_array_raw_inner(
+    ctx: &Ctx<'_>,
+    value: qjs::JSValue,
+    require_mutable: bool,
+) -> Option<NonNull<[u8]>> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     // Query the live `byteLength` BEFORE obtaining any raw backing-store
     // pointer so property access cannot invalidate the pointer.
@@ -246,7 +249,7 @@ fn typed_array_raw_inner(value: &Value<'_>, require_mutable: bool) -> Option<Non
     let buffer = unsafe {
         qjs::JS_GetTypedArrayBuffer(
             ctx_ptr,
-            value.as_raw(),
+            value,
             offset.as_mut_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -322,7 +325,7 @@ fn uint8_array_raw_mut(value: &Value<'_>) -> Option<NonNull<[u8]>> {
     if !is_uint8_array_type(array_type) {
         return None;
     }
-    typed_array_raw_inner(value, true)
+    typed_array_raw_inner(value.ctx(), value.as_raw(), true)
 }
 
 fn mutable_view_bytes<'js>(
@@ -332,9 +335,10 @@ fn mutable_view_bytes<'js>(
     if value.is_object() {
         // SAFETY: `JS_GetTypedArrayType` only inspects the class of an object value.
         if unsafe { qjs::JS_GetTypedArrayType(value.as_raw()) } >= 0 {
-            let raw = typed_array_raw_inner(value, false).ok_or_else(|| {
-                ConversionError::Unsupported("detached ArrayBuffer view".to_owned())
-            })?;
+            let raw =
+                typed_array_raw_inner(value.ctx(), value.as_raw(), false).ok_or_else(|| {
+                    ConversionError::Unsupported("detached ArrayBuffer view".to_owned())
+                })?;
             // SAFETY: the backing store remains alive while `value` is borrowed;
             // the bytes are copied into an owned Vec before any JavaScript runs.
             return Ok(unsafe { raw.as_ref() }.to_vec());
@@ -362,8 +366,41 @@ fn js_string_into_rust(value: JsString<'_>) -> rquickjs::Result<String> {
     Ok(thinpack_napi::wtf8_to_string(cstring.as_bytes()))
 }
 
-pub(crate) fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, ConversionError> {
+pub(crate) fn js_value_to_op_value_raw(value: Value<'_>) -> Result<OpValue, ConversionError> {
     js_value_to_op_value_with(value, None)
+}
+
+/// Converts a `QuickJS` value into an engine-neutral [`OpValue`].
+///
+/// # Errors
+/// Returns a [`JsError`] if the value is unsupported or conversion raises a JS exception.
+pub fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, JsError> {
+    let ctx = value.ctx().clone();
+    js_value_to_op_value_raw(value).map_err(|error| match error {
+        ConversionError::Unsupported(message) => JsError::type_error(message),
+        ConversionError::QuickJs(rquickjs::Error::Exception) => {
+            super::error::exception_details(&ctx.catch())
+        }
+        ConversionError::QuickJs(error) => JsError::generic(error.to_string()),
+    })
+}
+
+/// Converts an engine-neutral [`OpValue`] into a `QuickJS` value.
+///
+/// # Errors
+/// Returns an `rquickjs::Error` if JS allocation or conversion fails.
+pub fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<Value<'js>> {
+    op_value_to_js_with(ctx, value, ToJsHelpers::None)
+}
+
+/// Transfers ownership of a [`Value`] into a raw owned [`qjs::JSValue`].
+#[must_use]
+pub fn value_into_raw(ctx: &Ctx<'_>, value: Value<'_>) -> qjs::JSValue {
+    // SAFETY: `JS_DupValue` increments the refcount before `value` drops its reference,
+    // leaving the caller with exactly one owned reference.
+    let raw = unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), value.as_raw()) };
+    drop(value);
+    raw
 }
 
 fn js_value_to_op_value_with<'js>(
@@ -390,11 +427,11 @@ fn js_value_to_op_value_with<'js>(
     }
     if value.is_big_int() {
         let text = if let Some(helpers) = helpers {
-            big_int_to_string(value, &helpers.big_int_to_string)?
+            big_int_to_string_with(value, &helpers.big_int_to_string)?
         } else {
             let ctx = value.ctx().clone();
             let to_string: Function<'js> = engine_helpers(&ctx)?.get("bigIntToString")?;
-            big_int_to_string(value, &to_string)?
+            big_int_to_string_with(value, &to_string)?
         };
         return Ok(OpValue::BigInt(text));
     }
@@ -412,7 +449,7 @@ fn js_value_to_op_value_with<'js>(
         // SAFETY: `JS_IsArrayBuffer` only inspects the value's class without
         // throwing for non-ArrayBuffer objects.
         if unsafe { qjs::JS_IsArrayBuffer(value.as_raw()) } {
-            let raw = array_buffer_raw(&value)
+            let raw = array_buffer_raw(value.ctx(), value.as_raw())
                 .ok_or_else(|| ConversionError::Unsupported("detached ArrayBuffer".to_owned()))?;
             // SAFETY: the bytes are copied before any further JavaScript runs.
             let bytes = unsafe { raw.as_ref() }.to_vec();
@@ -422,13 +459,14 @@ fn js_value_to_op_value_with<'js>(
         let array_type = unsafe { qjs::JS_GetTypedArrayType(value.as_raw()) };
         if array_type >= 0 {
             let is_u8 = is_uint8_array_type(array_type);
-            let raw = typed_array_raw_inner(&value, false).ok_or_else(|| {
-                ConversionError::Unsupported(if is_u8 {
-                    "detached Uint8Array".to_owned()
-                } else {
-                    "detached ArrayBuffer view".to_owned()
-                })
-            })?;
+            let raw =
+                typed_array_raw_inner(value.ctx(), value.as_raw(), false).ok_or_else(|| {
+                    ConversionError::Unsupported(if is_u8 {
+                        "detached Uint8Array".to_owned()
+                    } else {
+                        "detached ArrayBuffer view".to_owned()
+                    })
+                })?;
             // SAFETY: the bytes are copied before any further JavaScript runs.
             let bytes = unsafe { raw.as_ref() }.to_vec();
             return Ok(if is_u8 {
@@ -515,7 +553,7 @@ pub(crate) fn op_value_to_js_with<'js>(
         OpValue::Null => Ok(Value::new_null(ctx.clone())),
         OpValue::Bool(value) => Ok(Value::new_bool(ctx.clone(), value)),
         OpValue::Number(value) => Ok(number_to_js(ctx, value)),
-        OpValue::BigInt(text) => big_int_from_string(ctx, &text, helpers),
+        OpValue::BigInt(text) => big_int_from_string_with(ctx, &text, helpers),
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), &text)?.into_value()),
         OpValue::Bytes(bytes) => Ok(TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value()),
         OpValue::MutableBytes(bytes) => {
@@ -562,7 +600,7 @@ fn op_value_ref_to_js_with<'js>(
         OpValue::Null => Ok(Value::new_null(ctx.clone())),
         OpValue::Bool(value) => Ok(Value::new_bool(ctx.clone(), *value)),
         OpValue::Number(value) => Ok(number_to_js(ctx, *value)),
-        OpValue::BigInt(text) => big_int_from_string(ctx, text, helpers),
+        OpValue::BigInt(text) => big_int_from_string_with(ctx, text, helpers),
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), text)?.into_value()),
         OpValue::Bytes(bytes) => {
             Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?.into_value())
@@ -600,7 +638,7 @@ pub(crate) fn engine_helpers<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js
     ctx.globals().get("__engineCore")
 }
 
-fn big_int_to_string<'js>(
+fn big_int_to_string_with<'js>(
     value: Value<'js>,
     to_string: &Function<'js>,
 ) -> Result<String, ConversionError> {
@@ -608,13 +646,46 @@ fn big_int_to_string<'js>(
     Ok(text.to_string()?)
 }
 
-fn big_int_from_string<'js>(
+/// Formats a `QuickJS` `BigInt` value as a base-10 string via the engine helper.
+///
+/// Intended as the fallback path for values outside 64-bit integer range.
+///
+/// # Errors
+/// Returns an `rquickjs::Error` if helper lookup or formatting fails.
+pub fn big_int_to_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<String> {
+    let to_string: Function<'js> = engine_helpers(ctx)?.get("bigIntToString")?;
+    let text: JsString<'js> = to_string.call((value,))?;
+    text.to_string()
+}
+
+/// Parses a base-10 integer string into a `QuickJS` `BigInt`.
+///
+/// Uses native `JS_NewBigInt64`/`JS_NewBigUint64` for 64-bit values and falls back
+/// to the engine `BigInt` constructor for wider integers.
+///
+/// # Errors
+/// Returns an `rquickjs::Error` if conversion or helper lookup fails.
+pub fn big_int_from_string<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>> {
+    big_int_from_string_with(ctx, text, ToJsHelpers::None)
+}
+
+fn big_int_from_string_with<'js>(
     ctx: &Ctx<'js>,
     text: &str,
     helpers: ToJsHelpers<'_, 'js>,
 ) -> rquickjs::Result<Value<'js>> {
     if let Ok(number) = text.parse::<i64>() {
         return Value::new_big_int(ctx.clone(), number);
+    }
+    if let Ok(number) = text.parse::<u64>() {
+        // SAFETY: `ctx` is live and `JS_NewBigUint64` returns an owned JSValue or exception.
+        let raw = unsafe { qjs::JS_NewBigUint64(ctx.as_raw().as_ptr(), number) };
+        // SAFETY: `JS_IsException` only inspects the value tag.
+        if unsafe { qjs::JS_IsException(raw) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        // SAFETY: `raw` is an owned non-exception JSValue created in `ctx`.
+        return Ok(unsafe { Value::from_raw(ctx.clone(), raw) });
     }
     match helpers {
         ToJsHelpers::Op(helpers) => helpers.big_int_from_string.call((text,)),
@@ -674,6 +745,66 @@ fn make_js_error_for_helpers<'js>(
             let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
             make_js_error_with(&make_error, error)
         }
+    }
+}
+
+/// Constructs a JavaScript error object preserving [`JsError`] class, message, and properties.
+///
+/// # Errors
+/// Returns an `rquickjs::Error` if the error factory fails.
+pub fn make_js_error<'js>(ctx: &Ctx<'js>, error: &JsError) -> rquickjs::Result<Value<'js>> {
+    make_js_error_for_helpers(ctx, error, ToJsHelpers::None)
+}
+
+/// Throws `error` as a JavaScript exception in `ctx` and returns the resulting `rquickjs::Error`.
+#[must_use]
+pub fn throw_js_error(ctx: &Ctx<'_>, error: &JsError) -> rquickjs::Error {
+    match make_js_error(ctx, error) {
+        Ok(value) => ctx.throw(value),
+        Err(engine_error) => engine_error,
+    }
+}
+
+/// Creates an immediately rejected JavaScript `Promise` carrying `error`.
+///
+/// # Errors
+/// Returns an `rquickjs::Error` if error or promise construction fails.
+pub fn make_rejected_promise<'js>(ctx: &Ctx<'js>, error: &JsError) -> rquickjs::Result<Value<'js>> {
+    let err = make_js_error(ctx, error)?;
+    let mut err_raw = err.as_raw();
+    let mut resolving = [qjs::JS_UNDEFINED, qjs::JS_UNDEFINED];
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live and `resolving` has space for two owned JSValues.
+    let promise = unsafe { qjs::JS_NewPromiseCapability(ctx_ptr, resolving.as_mut_ptr()) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(promise) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: `resolving[1]` is the reject function; `err` keeps `err_raw` alive across the call.
+    let res = unsafe {
+        qjs::JS_Call(
+            ctx_ptr,
+            resolving[1],
+            qjs::JS_UNDEFINED,
+            1,
+            &raw mut err_raw,
+        )
+    };
+    // SAFETY: `resolving` entries are owned JSValues returned by `JS_NewPromiseCapability`.
+    unsafe {
+        qjs::JS_FreeValue(ctx_ptr, resolving[0]);
+        qjs::JS_FreeValue(ctx_ptr, resolving[1]);
+    }
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(res) } {
+        // SAFETY: `promise` is owned by this function.
+        unsafe { qjs::JS_FreeValue(ctx_ptr, promise) };
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: `res` is owned and discarded; `promise` transfers ownership to `Value`.
+    unsafe {
+        qjs::JS_FreeValue(ctx_ptr, res);
+        Ok(Value::from_raw(ctx.clone(), promise))
     }
 }
 
