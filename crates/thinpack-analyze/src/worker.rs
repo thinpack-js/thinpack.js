@@ -148,19 +148,22 @@ pub(crate) fn method_return<'a>(
 
 /// Whether `callee` is a `Worker` constructor from `worker_threads`.
 ///
-/// This admits the forms a bundled `CommonJS` program uses: the immutable named
-/// import, a `require('worker_threads')` namespace member, and esbuild's lazy
+/// This admits the forms a bundled `CommonJS` program uses: an immutable named
+/// import or destructured `require('worker_threads')` binding, a
+/// `require('worker_threads')` namespace member, and esbuild's lazy
 /// `function _worker_threads() { const data = require('worker_threads'); ...
 /// return data; }()` wrapper. A same-named class or a namespace from another
 /// module proves nothing.
 pub(crate) fn constructor(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     match callee.without_parentheses() {
-        Expression::Identifier(identifier) if identifier.name == "Worker" => require::named_import(
-            callee,
-            semantic,
-            "Worker",
-            &["worker_threads", "node:worker_threads"],
-        ),
+        Expression::Identifier(identifier) if identifier.name == "Worker" => {
+            require::named_binding(
+                callee,
+                semantic,
+                "Worker",
+                &["worker_threads", "node:worker_threads"],
+            )
+        }
         Expression::StaticMemberExpression(member) if member.property.name == "Worker" => {
             worker_threads_value(&member.object, semantic)
         }

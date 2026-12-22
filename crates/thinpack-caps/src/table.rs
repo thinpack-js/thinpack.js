@@ -68,6 +68,7 @@ pub struct Module {
     pub registration_order: usize,
     pub ambient: bool,
     pub optional: bool,
+    pub node_prefixed_only: bool,
 }
 
 #[rustfmt::skip]
@@ -82,6 +83,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 19,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[1].name,
@@ -93,6 +95,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 0,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[2].name,
@@ -104,6 +107,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 12,
         ambient: true,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[3].name,
@@ -115,6 +119,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 33,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[4].name,
@@ -126,6 +131,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 39,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[5].name,
@@ -137,6 +143,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 20,
         ambient: true,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[6].name,
@@ -148,6 +155,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 1,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[7].name,
@@ -159,6 +167,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 34,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[8].name,
@@ -170,6 +179,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 21,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[9].name,
@@ -181,6 +191,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 2,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[10].name,
@@ -192,6 +203,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 3,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[11].name,
@@ -203,6 +215,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 22,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[12].name,
@@ -214,6 +227,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 13,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[13].name,
@@ -225,6 +239,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 43,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[14].name,
@@ -236,6 +251,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 4,
         ambient: false,
         optional: false,
+        node_prefixed_only: true,
     },
     Module {
         name: BUILTIN_MODULES[15].name,
@@ -247,6 +263,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 35,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[16].name,
@@ -258,6 +275,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 40,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[17].name,
@@ -269,6 +287,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 44,
         ambient: false,
         optional: true,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[18].name,
@@ -280,6 +299,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 45,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[19].name,
@@ -291,6 +311,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 5,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[20].name,
@@ -302,6 +323,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 23,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[21].name,
@@ -313,6 +335,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 36,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[22].name,
@@ -324,6 +347,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 14,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[23].name,
@@ -335,6 +359,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 15,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[24].name,
@@ -346,6 +371,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 6,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[25].name,
@@ -357,6 +383,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 7,
         ambient: true,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[26].name,
@@ -368,6 +395,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 16,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[27].name,
@@ -379,6 +407,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 24,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[28].name,
@@ -390,6 +419,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 25,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[29].name,
@@ -401,6 +431,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 30,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[30].name,
@@ -412,6 +443,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 26,
         ambient: false,
         optional: false,
+        node_prefixed_only: true,
     },
     Module {
         name: BUILTIN_MODULES[31].name,
@@ -423,6 +455,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 8,
         ambient: false,
         optional: true,
+        node_prefixed_only: true,
     },
     Module {
         name: BUILTIN_MODULES[32].name,
@@ -434,6 +467,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 31,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[33].name,
@@ -445,6 +479,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 27,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[34].name,
@@ -456,6 +491,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 41,
         ambient: false,
         optional: false,
+        node_prefixed_only: true,
     },
     Module {
         name: BUILTIN_MODULES[35].name,
@@ -467,6 +503,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 9,
         ambient: true,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[36].name,
@@ -478,6 +515,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 42,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[37].name,
@@ -489,6 +527,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 10,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[38].name,
@@ -500,6 +539,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 17,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[39].name,
@@ -511,6 +551,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 32,
         ambient: true,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[40].name,
@@ -522,6 +563,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 18,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[41].name,
@@ -533,6 +575,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 37,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[42].name,
@@ -544,6 +587,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 28,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[43].name,
@@ -555,6 +599,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 11,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[44].name,
@@ -566,6 +611,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 29,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
     Module {
         name: BUILTIN_MODULES[45].name,
@@ -577,6 +623,7 @@ pub const MODULES: &[Module] = &[
         registration_order: 38,
         ambient: false,
         optional: false,
+        node_prefixed_only: false,
     },
 ];
 

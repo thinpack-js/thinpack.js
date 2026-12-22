@@ -6126,12 +6126,14 @@ const readLines = async (createInterface) => {
         name: "packed::node-scheme-only-builtin-aliases",
         directory: "node-scheme-only-builtin-aliases",
         entry: "/app/main.js",
-        files: &[(
-            "/app/main.js",
-            r"
+        files: &[
+            (
+                "/app/main.js",
+                r"
 const assert = require('node:assert/strict');
 
-for (const name of ['sqlite', 'test', 'sea']) {
+assert.equal(require('sqlite').name, 'npm-sqlite');
+for (const name of ['test', 'sea']) {
   assert.throws(() => require(name), { code: 'MODULE_NOT_FOUND' }, `bare ${name} alias`);
 }
 assert.equal(typeof require('node:sqlite').DatabaseSync, 'function');
@@ -6139,7 +6141,16 @@ assert.equal(typeof require('node:test'), 'function');
 assert.equal(typeof require('node:sea'), 'object');
 console.log('node scheme only builtins ok');
 ",
-        )],
+            ),
+            (
+                "/app/node_modules/sqlite/package.json",
+                r#"{ "name": "sqlite", "main": "index.js" }"#,
+            ),
+            (
+                "/app/node_modules/sqlite/index.js",
+                "module.exports = { name: 'npm-sqlite' };\n",
+            ),
+        ],
         capabilities: &["assert", "sea", "sqlite", "test"],
         error: None,
     },

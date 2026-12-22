@@ -112,6 +112,11 @@ fn is_node_gyp_build_package(source: Option<&str>) -> bool {
     matches!(source, Some("node-gyp-build" | "@aminya/node-gyp-build"))
 }
 
+/// Whether `call` invokes the `bindings` native-addon loader.
+pub(crate) fn is_bindings_call(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> bool {
+    require::module_source(&call.callee, semantic) == Some("bindings")
+}
+
 /// Whether the module defines the `require.addon = require('require-addon')`
 /// loader property used by `require-addon`.
 pub(crate) fn assigns_require_addon(semantic: &Semantic<'_>) -> bool {

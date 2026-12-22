@@ -10,6 +10,9 @@
 #
 # Fields:
 #   builtins       Node builtin names provided by this module, without the `node:` prefix; unique repo-wide.
+#   node_prefixed_only
+#                  The module's builtins exist only with the `node:` prefix in Node.js
+#                  (for example `node:test` and `node:sqlite`); bare names are package specifiers.
 #   js_only        The module lives in `crates/node/builtins/src/<name>` and has its own feature there.
 #   deps           Hard dependencies: enabling this module enables them as well. Must be acyclic.
 #   optional_deps  Lazy dependencies: used by a single API only, excluded from the capability
@@ -282,17 +285,21 @@ globals = ["WebAssembly"]
 [modules.sea]
 builtins = ["sea"]
 deps = ["buffer"]
+node_prefixed_only = true
 
 [modules.test]
 js_only = true
 builtins = ["test", "test/reporters"]
 deps = ["assert", "async_hooks", "fs", "stream", "url", "vm"]
+node_prefixed_only = true
 
 [modules.sqlite]
 builtins = ["sqlite"]
 deps = []
 optional = true
+node_prefixed_only = true
 
 [modules.ffi]
 builtins = ["ffi"]
 deps = []
+node_prefixed_only = true

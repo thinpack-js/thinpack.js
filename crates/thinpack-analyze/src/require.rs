@@ -431,6 +431,70 @@ pub(crate) fn named_import(
             .is_some_and(|module| modules.contains(&module))
 }
 
+/// Whether `expression` is the immutable binding `name` from one of `modules`,
+/// either an ES named import or a destructured `require(module)` binding.
+pub(crate) fn named_binding(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+    name: &str,
+    modules: &[&str],
+) -> bool {
+    named_import(expression, semantic, name, modules)
+        || destructured_require_binding(expression, semantic, name, modules)
+}
+
+fn destructured_require_binding(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+    name: &str,
+    modules: &[&str],
+) -> bool {
+    let scoping = semantic.scoping();
+    if scoping.root_scope_flags().contains_direct_eval() {
+        return false;
+    }
+    let Some(identifier) = expression.without_parentheses().get_identifier_reference() else {
+        return false;
+    };
+    let Some(symbol) = referenced_symbol(identifier, scoping) else {
+        return false;
+    };
+    if scoping.symbol_is_mutated(symbol) || !scoping.symbol_redeclarations(symbol).is_empty() {
+        return false;
+    }
+    let declaration = semantic.symbol_declaration(symbol);
+    let AstKind::VariableDeclarator(declarator) = declaration.kind() else {
+        return false;
+    };
+    let BindingPattern::ObjectPattern(pattern) = &declarator.id else {
+        return false;
+    };
+    let bound = pattern.properties.iter().any(|property| {
+        matches!(
+            &property.value,
+            BindingPattern::BindingIdentifier(binding)
+                if binding.symbol_id.get() == Some(symbol)
+        ) && property_key(&property.key) == Some(name)
+    });
+    if !bound {
+        return false;
+    }
+    let Some(init) = declarator.init.as_ref() else {
+        return false;
+    };
+    let Expression::CallExpression(call) = init.without_parentheses() else {
+        return false;
+    };
+    if !is_runtime_require(&call.callee, semantic) {
+        return false;
+    }
+    call.arguments
+        .first()
+        .and_then(Argument::as_expression)
+        .and_then(|argument| static_string(argument, semantic))
+        .is_some_and(|specifier| modules.contains(&specifier.as_str()))
+}
+
 /// Whether `expression` is a `URL` constructor the analyzer can trust.
 ///
 /// The global `URL` is ordinary writable state, so a bare `URL` only proves the

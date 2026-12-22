@@ -39,6 +39,8 @@ static DISCOVERY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
         "require-directory",
         "node-gyp-build",
         "require-addon",
+        "'bindings'",
+        "\"bindings\"",
     ])
     .expect("static package-discovery matcher builds")
 });
@@ -474,6 +476,25 @@ fn module_target<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
         return argument.without_parentheses();
     }
     expression
+}
+
+/// The package directory a `bindings` call resolves from: the first ancestor
+/// of the calling file with a `package.json` or `node_modules` entry, matching
+/// the package's `getRoot` walk.
+fn bindings_package_root(file: &Path, resolver: &Resolver<'_>) -> Option<PathBuf> {
+    let mut directory = file.parent()?;
+    loop {
+        if resolver.is_file(&directory.join("package.json"))
+            || resolver.is_dir(&directory.join("node_modules"))
+        {
+            return Some(directory.to_path_buf());
+        }
+        let parent = directory.parent()?;
+        if parent == directory {
+            return None;
+        }
+        directory = parent;
+    }
 }
 
 /// The package directory a `require-addon` call resolves a relative specifier
@@ -981,7 +1002,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(builtin) = argument.value.as_str() else {
             return;
         };
-        if thinpack_caps::module_for_builtin(builtin).is_none() {
+        if thinpack_caps::module_for_specifier(builtin).is_none() {
             return;
         }
         let Some(identifier) = call.callee.without_parentheses().get_identifier_reference() else {
@@ -1901,7 +1922,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     &property,
                     &value,
                     |specifier| {
-                        if thinpack_caps::module_for_builtin(&specifier).is_some()
+                        if thinpack_caps::module_for_specifier(&specifier).is_some()
                             || constants::resolves(&specifier, path, self.resolver, conditions)
                         {
                             if resolve_only {
@@ -2667,6 +2688,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         self.record_yargs_command_dir(call);
         self.record_require_directory(call);
         self.record_node_gyp_build(call);
+        self.record_bindings(call);
         self.record_require_addon(call);
     }
 
@@ -2864,6 +2886,40 @@ impl<'a> SpecifierCollector<'a, '_> {
                     self.path.display(),
                     root.display(),
                     expected.display()
+                ),
+                strict: false,
+            });
+        }
+    }
+
+    /// `bindings` searches the calling package's build directories and
+    /// node-pre-gyp layouts for a named `.node` file. Pack only the first
+    /// target-compatible addon.
+    fn record_bindings(&mut self, call: &CallExpression<'a>) {
+        if !discovery::is_bindings_call(call, self.semantic) {
+            return;
+        }
+        let Some(binding) = call
+            .arguments
+            .first()
+            .and_then(Argument::as_expression)
+            .and_then(|argument| require::static_string(argument, self.semantic))
+        else {
+            return;
+        };
+        let Some(root) = bindings_package_root(self.path, self.resolver) else {
+            return;
+        };
+        let optional = self.try_depth > 0;
+        if let Some(path) = prebuild::select_bindings_addon(&root, &binding, self.target, self.fs) {
+            self.add(path_specifier(&path), false, optional, false);
+        } else if self.try_depth == 0 && self.conditional_depth == 0 {
+            let (platform, arch) = (self.target.os, self.target.arch);
+            self.warnings.push(Warning {
+                message: format!(
+                    "{}: bindings package {} has no native addon `{binding}` for {platform}-{arch}; add it with `--include <path>` or `--asset <path>`",
+                    self.path.display(),
+                    root.display(),
                 ),
                 strict: false,
             });

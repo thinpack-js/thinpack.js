@@ -1039,7 +1039,7 @@ fn record_builtin(
     builtins: &mut BTreeMap<String, BTreeSet<PathBuf>>,
     warnings: &mut Vec<Warning>,
 ) -> Result<bool, Error> {
-    let Some(module) = thinpack_caps::module_for_builtin(specifier) else {
+    let Some(module) = thinpack_caps::module_for_specifier(specifier) else {
         if !specifier.starts_with("node:") && !thinpack_caps::is_node_builtin(specifier) {
             return Ok(false);
         }

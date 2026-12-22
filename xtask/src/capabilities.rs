@@ -44,6 +44,7 @@ struct Module {
     per_isolate: bool,
     ambient: bool,
     optional: bool,
+    node_prefixed_only: bool,
 }
 
 impl Module {
@@ -65,6 +66,7 @@ impl Module {
             per_isolate: entry.per_isolate,
             ambient: entry.ambient,
             optional: entry.optional,
+            node_prefixed_only: entry.node_prefixed_only,
             name,
         }
     }
@@ -96,6 +98,8 @@ struct Entry {
     ambient: bool,
     #[serde(default)]
     optional: bool,
+    #[serde(default)]
+    node_prefixed_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -386,6 +390,7 @@ pub struct Module {
     pub registration_order: usize,
     pub ambient: bool,
     pub optional: bool,
+    pub node_prefixed_only: bool,
 }
 
 #[rustfmt::skip]
@@ -415,6 +420,11 @@ pub const MODULES: &[Module] = &[
         let _ = writeln!(source, "        registration_order: {order},");
         let _ = writeln!(source, "        ambient: {},", module.ambient);
         let _ = writeln!(source, "        optional: {},", module.optional);
+        let _ = writeln!(
+            source,
+            "        node_prefixed_only: {},",
+            module.node_prefixed_only
+        );
         source.push_str("    },\n");
     }
 

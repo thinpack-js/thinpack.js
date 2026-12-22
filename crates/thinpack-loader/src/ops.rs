@@ -266,8 +266,7 @@ fn classify_builtin<'a>(builtins: &BuiltinSources, specifier: &'a str) -> Builti
     if specifier.is_empty()
         || specifier.starts_with(['.', '/', '@', '#'])
         || specifier.starts_with("thinpack/")
-        || matches!(specifier, "ffi" | "sea" | "sqlite" | "test")
-        || thinpack_caps::module_of_builtin(specifier).is_none()
+        || thinpack_caps::module_of_specifier(specifier).is_none()
     {
         return Builtin::Absent;
     }

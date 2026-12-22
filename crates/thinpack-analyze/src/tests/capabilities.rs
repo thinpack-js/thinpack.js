@@ -323,6 +323,42 @@ fn selects_repl_with_or_without_the_node_prefix() {
 }
 
 #[test]
+fn node_scheme_only_builtins_resolve_as_packages_without_the_prefix() {
+    for name in ["ffi", "sea", "sqlite", "test"] {
+        let main = format!("require('{name}');\n");
+        let manifest = format!(r#"{{"name":"{name}","main":"index.js"}}"#);
+        let package_dir = format!("/app/node_modules/{name}");
+        let package_json = format!("{package_dir}/package.json");
+        let index = format!("{package_dir}/index.js");
+        let fs = MemoryFs::new(&[
+            ("/app/package.json", "{}"),
+            ("/app/main.js", main.as_str()),
+            (package_json.as_str(), manifest.as_str()),
+            (index.as_str(), "module.exports = 1;\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis.builtins.contains_key(name),
+            "bare {name} was recorded as a builtin: {:?}",
+            analysis.builtins
+        );
+        assert!(
+            analysis.files.contains(&PathBuf::from(&index)),
+            "bare {name} did not resolve to its package: {:?}",
+            analysis.files
+        );
+    }
+
+    let fs = MemoryFs::new(&[("/app/main.js", "require('node:sqlite');\n")]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("sqlite"),
+        "{:?}",
+        analysis.builtins
+    );
+}
+
+#[test]
 fn bare_unsupported_node_builtins_are_not_reported_as_missing_packages() {
     let fs = MemoryFs::new(&[("/app/main.js", "require('wasi');\n")]);
     let error = analyze(Path::new("/app/main.js"), &fs).unwrap_err();
@@ -500,6 +536,41 @@ fn a_direct_worker_path_is_a_module() {
             .files
             .iter()
             .any(|path| path == Path::new("/app/worker.js")),
+        "{analysis:?}"
+    );
+}
+
+#[test]
+fn a_destructured_worker_threads_binding_follows_a_static_worker_path() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const { join } = require('path');\nconst { Worker } = require('worker_threads');\nconst toExecute = globalThis.override || join(__dirname, 'lib', 'worker.js');\nnew Worker(toExecute, { workerData: 1 });\n",
+        ),
+        ("/app/lib/worker.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .iter()
+            .any(|path| path == Path::new("/app/lib/worker.js")),
+        "{analysis:?}"
+    );
+
+    let mutated = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const path = require('path');\nlet { Worker } = require('worker_threads');\nWorker = class {};\nnew Worker(path.join(__dirname, 'worker.js'));\n",
+        ),
+        ("/app/worker.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &mutated).unwrap();
+    assert!(
+        analysis
+            .files
+            .iter()
+            .all(|path| path != Path::new("/app/worker.js")),
         "{analysis:?}"
     );
 }

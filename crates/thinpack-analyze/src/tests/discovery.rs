@@ -632,6 +632,84 @@ fn a_dynamic_node_gyp_build_directory_is_not_guessed_or_warned() {
     );
 }
 
+fn bindings_fixture(binding: &str, addon_files: &[(&str, &str)]) -> MemoryFs {
+    let mut fixtures = vec![
+        ("/app/main.cjs", "require('widget');\n"),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","main":"index.cjs"}"#,
+        ),
+        ("/app/node_modules/widget/index.cjs", binding),
+        (
+            "/app/node_modules/bindings/package.json",
+            r#"{"name":"bindings","main":"bindings.js"}"#,
+        ),
+        (
+            "/app/node_modules/bindings/bindings.js",
+            "module.exports = (name) => name;\n",
+        ),
+    ];
+    for file in addon_files {
+        fixtures.push(*file);
+    }
+    MemoryFs::new(&fixtures)
+}
+
+#[test]
+fn bindings_includes_the_package_build_addon() {
+    let addon = "/app/node_modules/widget/build/Release/widget.node";
+    let fs = bindings_fixture(
+        "module.exports = require('bindings')('widget.node');\n",
+        &[(addon, "release addon")],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from(addon)),
+        "{addon} was not packed: {:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn missing_bindings_addon_warns_with_the_package_root() {
+    let fs = bindings_fixture(
+        "module.exports = require('bindings')('widget.node');\n",
+        &[],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let warning = analysis
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("bindings package"))
+        .unwrap_or_else(|| panic!("expected bindings warning: {:?}", analysis.warnings));
+    assert!(!warning.strict, "{warning:?}");
+    assert!(
+        warning
+            .message
+            .replace('\\', "/")
+            .contains("/app/node_modules/widget"),
+        "{warning:?}"
+    );
+}
+
+#[test]
+fn a_dynamic_bindings_name_is_not_guessed_or_warned() {
+    let fs = bindings_fixture(
+        "const load = require('bindings');\nmodule.exports = load(process.argv[2]);\n",
+        &[],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        !analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("bindings package")),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
 fn require_addon_fixture(binding: &str, prebuild_files: &[(&str, &str)]) -> MemoryFs {
     let mut fixtures = vec![
         ("/app/main.cjs", "require('widget');\n"),

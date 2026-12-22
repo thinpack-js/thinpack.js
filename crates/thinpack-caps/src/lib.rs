@@ -24,6 +24,10 @@ pub fn module_builtins(name: &str) -> Option<&'static [&'static str]> {
 }
 
 /// Module that owns `builtin`, accepting the optional `node:` prefix.
+///
+/// This is a canonical-name lookup for capabilities and diagnostics. Use
+/// [`module_of_specifier`] when resolving a module specifier, which follows
+/// Node's rule that some builtins require the `node:` prefix.
 #[must_use]
 pub fn module_of_builtin(builtin: &str) -> Option<&'static str> {
     static OWNERS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
@@ -60,18 +64,30 @@ const UNSUPPORTED_BUILTINS: &[&str] = &[
     "wasi",
 ];
 
-/// Whether `builtin` names any Node.js core module Thinpack recognises,
-/// including core modules it does not ship, with or without the `node:` prefix.
+/// Whether `builtin` is a Node.js core module specifier Thinpack recognises,
+/// including core modules it does not ship.
+///
+/// `node:`-prefixed names match every recognised core module. Bare names match
+/// only modules Node exposes without the prefix, so `node:sqlite` is a builtin
+/// while `sqlite` is a package specifier.
 #[must_use]
 pub fn is_node_builtin(builtin: &str) -> bool {
-    let name = builtin.strip_prefix("node:").unwrap_or(builtin);
-    module_of_builtin(name).is_some() || UNSUPPORTED_BUILTINS.contains(&name)
+    builtin.strip_prefix("node:").map_or_else(
+        || module_for_specifier(builtin).is_some() || UNSUPPORTED_BUILTINS.contains(&builtin),
+        |name| module_of_builtin(name).is_some() || UNSUPPORTED_BUILTINS.contains(&name),
+    )
 }
 
 pub fn baseline() -> impl Iterator<Item = &'static Module> {
     MODULES.iter().filter(|module| module.ambient)
 }
 
+/// Module that owns the canonical `builtin` name, accepting the optional
+/// `node:` prefix.
+///
+/// Capability keys and overrides are stored without the prefix, so this lookup
+/// accepts either spelling. Use [`module_for_specifier`] to resolve a module
+/// specifier with Node's prefix rules.
 #[must_use]
 pub fn module_for_builtin(builtin: &str) -> Option<&'static Module> {
     static OWNERS: OnceLock<HashMap<&'static str, &'static Module>> = OnceLock::new();
@@ -80,6 +96,26 @@ pub fn module_for_builtin(builtin: &str) -> Option<&'static Module> {
         .get_or_init(|| index_modules(|module| module.builtins))
         .get(name)
         .copied()
+}
+
+/// Module that owns `specifier`, following Node's builtin resolution rules.
+///
+/// `node:`-prefixed specifiers can name any catalog builtin. Bare specifiers
+/// name only builtins Node exposes without the prefix; `sqlite`, `test`, `sea`
+/// and `ffi` resolve as packages when written without `node:`.
+#[must_use]
+pub fn module_for_specifier(specifier: &str) -> Option<&'static Module> {
+    let module = module_for_builtin(specifier)?;
+    if !specifier.starts_with("node:") && module.node_prefixed_only {
+        return None;
+    }
+    Some(module)
+}
+
+/// Module that owns `specifier`, following Node's builtin resolution rules.
+#[must_use]
+pub fn module_of_specifier(specifier: &str) -> Option<&'static str> {
+    module_for_specifier(specifier).map(|module| module.name)
 }
 
 #[must_use]
@@ -165,7 +201,8 @@ pub fn capabilities_hash(names: &[&str]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILTIN_MODULES, MODULES, capabilities_hash, closure_excluding, module, module_builtins,
+        BUILTIN_MODULES, MODULES, capabilities_hash, closure_excluding, is_node_builtin, module,
+        module_builtins, module_for_builtin, module_for_specifier, module_of_specifier,
     };
 
     #[test]
@@ -182,6 +219,34 @@ mod tests {
         }
         assert!(module("nonexistent").is_none());
         assert!(module_builtins("nonexistent").is_none());
+    }
+
+    #[test]
+    fn node_scheme_only_builtins_require_the_node_prefix() {
+        for builtin in ["ffi", "sea", "sqlite", "test", "test/reporters"] {
+            assert!(
+                module_for_builtin(builtin).is_some(),
+                "canonical lookup failed for {builtin}"
+            );
+            assert!(
+                module_for_specifier(builtin).is_none(),
+                "bare {builtin} resolved as a builtin"
+            );
+            let prefixed = format!("node:{builtin}");
+            assert!(
+                module_for_specifier(&prefixed).is_some(),
+                "{prefixed} did not resolve as a builtin"
+            );
+            assert!(module_of_specifier(&prefixed).is_some());
+            assert!(!is_node_builtin(builtin), "bare {builtin} is a builtin");
+            assert!(is_node_builtin(&prefixed), "{prefixed} is not a builtin");
+        }
+        assert!(module_for_specifier("path").is_some());
+        assert!(module_for_specifier("node:path").is_some());
+        assert!(is_node_builtin("path"));
+        assert!(is_node_builtin("node:path"));
+        assert!(is_node_builtin("wasi"));
+        assert!(is_node_builtin("node:wasi"));
     }
 
     #[test]

@@ -663,7 +663,7 @@ fn path_helper_call<'a>(call: &CallExpression<'a>, semantic: &Semantic<'a>) -> O
     };
     let receiver_ok = match callee_expression {
         Expression::Identifier(_) => {
-            require::named_import(callee_expression, semantic, name, PATH_MODULES)
+            require::named_binding(callee_expression, semantic, name, PATH_MODULES)
         }
         Expression::StaticMemberExpression(member) => {
             is_path_helper_receiver(&member.object, semantic)
