@@ -154,6 +154,72 @@ assert.throws(() => new RegExp('[--]', 'v'), SyntaxError);
         error: None,
     },
     PackedTest {
+        name: "packed::regexp-legacy-statics",
+        directory: "regexp-legacy-statics",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r#"
+const assert = require('node:assert/strict');
+
+assert.equal(RegExp.input, '');
+assert.equal(RegExp.$1, '');
+
+const match = '--config'.match(/^\-+(.+)$/);
+assert.ok(match);
+assert.equal(RegExp.$1, 'config');
+assert.equal(RegExp.$2, '');
+assert.equal(RegExp.$9, '');
+assert.equal(RegExp.input, '--config');
+assert.equal(RegExp.$_, '--config');
+assert.equal(RegExp.lastMatch, '--config');
+assert.equal(RegExp['$&'], '--config');
+assert.equal(RegExp.lastParen, 'config');
+assert.equal(RegExp['$+'], 'config');
+assert.equal(RegExp.leftContext, '');
+assert.equal(RegExp['$`'], '');
+assert.equal(RegExp.rightContext, '');
+assert.equal(RegExp["$'"], '');
+
+/(a)(b)?/.exec('xa');
+assert.equal(RegExp.$1, 'a');
+assert.equal(RegExp.$2, '');
+assert.equal(RegExp.lastParen, '');
+assert.equal(RegExp.leftContext, 'x');
+assert.equal(RegExp.rightContext, '');
+
+/(z)/.exec('abc');
+assert.equal(RegExp.input, 'xa');
+assert.equal(RegExp.$1, 'a');
+
+'a1b2'.replace(/(\d)/g, 'x');
+assert.equal(RegExp.input, 'a1b2');
+assert.equal(RegExp.lastMatch, '2');
+assert.equal(RegExp.$1, '2');
+assert.equal(RegExp.leftContext, 'a1b');
+assert.equal(RegExp.rightContext, '');
+
+'xa'.split(/(a)/);
+assert.equal(RegExp.input, 'xa');
+assert.equal(RegExp.$1, 'a');
+assert.equal(RegExp.leftContext, 'x');
+assert.equal(RegExp.rightContext, '');
+
+RegExp.input = 'manual';
+assert.equal(RegExp.input, 'manual');
+assert.equal(RegExp.$_, 'manual');
+assert.equal(RegExp.lastMatch, 'a');
+assert.equal(RegExp.leftContext, 'x');
+RegExp.$_ = 42;
+assert.equal(RegExp.input, '42');
+RegExp.$1 = 'ignored';
+assert.equal(RegExp.$1, 'a');
+"#,
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::stat-mode-birthtime",
         directory: "stat-mode-birthtime",
         entry: "/app/main.js",

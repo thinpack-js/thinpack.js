@@ -645,6 +645,120 @@
     value: ThinpackRegExp, writable: true, enumerable: false, configurable: true,
   });
 
+  // Node/V8 expose legacy RegExp static properties backed by the last
+  // successful match. QuickJS does not implement them, so update them from
+  // every successful native exec, which also covers test, match, matchAll,
+  // replace, and split through RegExpExec.
+  const NativeRegExpExec = NativeRegExp.prototype.exec;
+  const stringSlice = String.prototype.slice;
+  const regexpLegacyState = {
+    input: "",
+    matchInput: "",
+    matchIndex: 0,
+    lastMatch: "",
+    lastParen: "",
+    captures: ["", "", "", "", "", "", "", "", ""],
+  };
+  const captureText = (value) => (typeof value === "string" ? value : "");
+  const updateRegExpLegacyState = (result) => {
+    const state = regexpLegacyState;
+    const input = result.input;
+    state.input = input;
+    state.matchInput = input;
+    state.matchIndex = result.index;
+    state.lastMatch = result[0];
+    const captureCount = result.length - 1;
+    state.lastParen = captureCount > 0 ? captureText(result[captureCount]) : "";
+    for (let index = 0; index < state.captures.length; index++) {
+      state.captures[index] = captureText(result[index + 1]);
+    }
+  };
+  const regexpExec = function exec(string) {
+    const result = Reflect.apply(NativeRegExpExec, this, arguments);
+    if (result !== null) updateRegExpLegacyState(result);
+    return result;
+  };
+  Object.defineProperty(NativeRegExp.prototype, "exec", {
+    value: regexpExec, writable: true, enumerable: false, configurable: true,
+  });
+  const defineRegExpLegacyProperty = (name, get, set) => {
+    Object.defineProperty(NativeRegExp, name, {
+      get, set, enumerable: false, configurable: true,
+    });
+  };
+  const setRegExpInput = function setInput(value) {
+    regexpLegacyState.input = `${value}`;
+  };
+  const ignoreRegExpStaticSet = function setStatic() {};
+  for (const name of ["input", "$_"]) {
+    defineRegExpLegacyProperty(
+      name,
+      () => regexpLegacyState.input,
+      setRegExpInput,
+    );
+  }
+  defineRegExpLegacyProperty(
+    "lastMatch",
+    () => regexpLegacyState.lastMatch,
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "$&",
+    () => regexpLegacyState.lastMatch,
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "lastParen",
+    () => regexpLegacyState.lastParen,
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "$+",
+    () => regexpLegacyState.lastParen,
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "leftContext",
+    () => stringSlice.call(
+      regexpLegacyState.matchInput,
+      0,
+      regexpLegacyState.matchIndex,
+    ),
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "$`",
+    () => stringSlice.call(
+      regexpLegacyState.matchInput,
+      0,
+      regexpLegacyState.matchIndex,
+    ),
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "rightContext",
+    () => stringSlice.call(
+      regexpLegacyState.matchInput,
+      regexpLegacyState.matchIndex + regexpLegacyState.lastMatch.length,
+    ),
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "$'",
+    () => stringSlice.call(
+      regexpLegacyState.matchInput,
+      regexpLegacyState.matchIndex + regexpLegacyState.lastMatch.length,
+    ),
+    ignoreRegExpStaticSet,
+  );
+  for (let index = 0; index < regexpLegacyState.captures.length; index++) {
+    defineRegExpLegacyProperty(
+      `$${index + 1}`,
+      () => regexpLegacyState.captures[index],
+      ignoreRegExpStaticSet,
+    );
+  }
+
   // Track live ArrayBuffer/SharedArrayBuffer storage for `process.memoryUsage`
   // and `v8.getHeapStatistics`. Node gets these from V8's ArrayBuffer backing
   // store accounting; QuickJS's `JS_ComputeMemoryUsage` folds that storage into

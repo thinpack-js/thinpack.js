@@ -212,6 +212,101 @@ fn unicode_sets_regexp_accepts_literal_punctuation_outside_classes() {
 }
 
 #[test]
+fn legacy_regexp_statics_track_successful_matches() {
+    let mut core = test_core(Extension::new("empty"));
+    let script = r#"
+        const check = (actual, expected, label) => {
+          if (actual !== expected) {
+            throw new Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+          }
+        };
+        check(RegExp.input, "", "initial input");
+        check(RegExp.$_, "", "initial $_");
+        check(RegExp.lastMatch, "", "initial lastMatch");
+        check(RegExp["$&"], "", "initial $&");
+        check(RegExp.lastParen, "", "initial lastParen");
+        check(RegExp["$+"], "", "initial $+");
+        check(RegExp.leftContext, "", "initial leftContext");
+        check(RegExp["$`"], "", "initial $`");
+        check(RegExp.rightContext, "", "initial rightContext");
+        check(RegExp["$'"], "", "initial $'");
+        check(RegExp.$1, "", "initial $1");
+        check(RegExp.$9, "", "initial $9");
+
+        const match = "--config".match(/^\-+(.+)$/);
+        check(match !== null, true, "match result");
+        check(RegExp.input, "--config", "match input");
+        check(RegExp.$_, "--config", "match $_");
+        check(RegExp.lastMatch, "--config", "match lastMatch");
+        check(RegExp["$&"], "--config", "match $&");
+        check(RegExp.lastParen, "config", "match lastParen");
+        check(RegExp["$+"], "config", "match $+");
+        check(RegExp.leftContext, "", "match leftContext");
+        check(RegExp["$`"], "", "match $`");
+        check(RegExp.rightContext, "", "match rightContext");
+        check(RegExp["$'"], "", "match $'");
+        check(RegExp.$1, "config", "match $1");
+        check(RegExp.$2, "", "match $2");
+        check(RegExp.$9, "", "match $9");
+
+        /(a)(b)?/.exec("xa");
+        check(RegExp.input, "xa", "exec input");
+        check(RegExp.lastMatch, "a", "exec lastMatch");
+        check(RegExp.$1, "a", "exec $1");
+        check(RegExp.$2, "", "exec $2");
+        check(RegExp.lastParen, "", "exec lastParen");
+        check(RegExp.leftContext, "x", "exec leftContext");
+        check(RegExp.rightContext, "", "exec rightContext");
+
+        /(z)/.exec("abc");
+        check(RegExp.input, "xa", "failed match input");
+        check(RegExp.lastMatch, "a", "failed match lastMatch");
+        check(RegExp.$1, "a", "failed match $1");
+
+        /a/.test("za");
+        check(RegExp.input, "za", "test input");
+        check(RegExp.lastMatch, "a", "test lastMatch");
+        check(RegExp.leftContext, "z", "test leftContext");
+
+        "a1b2".replace(/(\d)/g, "x");
+        check(RegExp.input, "a1b2", "replace input");
+        check(RegExp.lastMatch, "2", "replace lastMatch");
+        check(RegExp.$1, "2", "replace $1");
+        check(RegExp.leftContext, "a1b", "replace leftContext");
+        check(RegExp.rightContext, "", "replace rightContext");
+
+        "xax".replace(/a/g, "");
+        check(RegExp.input, "xax", "empty replace input");
+        check(RegExp.lastMatch, "a", "empty replace lastMatch");
+        check(RegExp.leftContext, "x", "empty replace leftContext");
+        check(RegExp.rightContext, "x", "empty replace rightContext");
+
+        "xa".search(/(a)/);
+        check(RegExp.input, "xa", "search input");
+        check(RegExp.$1, "a", "search $1");
+        check(RegExp.leftContext, "x", "search leftContext");
+
+        const iterator = "a1b2".matchAll(/(\d)/g);
+        iterator.next();
+        check(RegExp.$1, "1", "matchAll first $1");
+        iterator.next();
+        check(RegExp.$1, "2", "matchAll second $1");
+        check(RegExp.leftContext, "a1b", "matchAll leftContext");
+
+        RegExp.input = "manual";
+        check(RegExp.input, "manual", "set input");
+        check(RegExp.$_, "manual", "set input $_");
+        check(RegExp.lastMatch, "2", "set input preserves lastMatch");
+        check(RegExp.leftContext, "a1b", "set input preserves leftContext");
+        RegExp.$_ = 42;
+        check(RegExp.input, "42", "set $_ coerces to string");
+        RegExp.$1 = "ignored";
+        check(RegExp.$1, "2", "set $1 is ignored");
+    "#;
+    core.evaluate(script).expect("legacy regexp statics script");
+}
+
+#[test]
 fn runs_extension_startup_scripts_and_initializes_state() {
     struct Marker(u32);
 
