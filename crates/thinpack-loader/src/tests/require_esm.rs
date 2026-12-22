@@ -328,6 +328,10 @@ if (globalThis.__missingFailure !== 'Error|ERR_MODULE_NOT_FOUND|' + expectedUrl)
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one script checks the facade descriptor, live bindings, and Node interop branches together"
+)]
 fn require_esm_facade_matches_node_interop_and_live_bindings() {
     let directory = fixture("facade");
     let facade = write(
