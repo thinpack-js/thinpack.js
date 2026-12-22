@@ -22,13 +22,6 @@
 //!   objects and JS errors preserving name/message and additional string properties.
 //!   Values are copied across; [`OpValue::MutableBytes`] is converted to a copied
 //!   `Uint8Array` if an op returns it.
-//! - Ops marked with a mutable-buffer mask accept any `ArrayBuffer` view
-//!   (`Uint8Array`, typed arrays, `DataView`) for those argument positions, copy the
-//!   view into an ephemeral [`OpValue::MutableBytes`] cell, and after the synchronous
-//!   call copy the mutated bytes back into the original view's `byteOffset..byteLength`
-//!   range (even when the handler returned an error). Non-view arguments and detached
-//!   views throw `TypeError`; length changes during the handler throw an `Error` before
-//!   any out-of-bounds write.
 //! - Script, op and job exceptions surface as [`RQuickJsError::JsException`] carrying
 //!   [`JsError`] (name, message, stack, and structured own properties captured via
 //!   `Symbol.for("errorAdditionalPropertyKeys")` plus a fallback `code` property);
@@ -264,9 +257,10 @@ use self::modules::{
 };
 use self::ops::{
     commit_op_functions, install_promise_bridge, invoke_direct_host_in_ctx, prepare_op_functions,
-    register_trampoline_class, reject_promise_in_ctx, resolve_direct_host_output_in_ctx,
-    resolve_direct_promise_in_ctx, resolve_promise_in_ctx,
+    register_trampoline_class, resolve_direct_host_output_in_ctx, resolve_direct_promise_in_ctx,
 };
+#[cfg(test)]
+use self::ops::{reject_promise_in_ctx, resolve_promise_in_ctx};
 use self::timers::{TimerStore, fire_timer, install_timer_bridge};
 
 const BOOTSTRAP: ExtensionFileSource = ExtensionFileSource::new_compressed(
@@ -289,7 +283,9 @@ pub(crate) struct BridgeHelpers {
     resolve_promise: Option<Persistent<Function<'static>>>,
     reject_promise: Option<Persistent<Function<'static>>>,
     invoke_timer: Option<Persistent<Function<'static>>>,
+    #[cfg(test)]
     make_error: Option<Persistent<Function<'static>>>,
+    #[cfg(test)]
     big_int_from_string: Option<Persistent<Function<'static>>>,
     notify_unhandled_rejection: Option<Persistent<Function<'static>>>,
     notify_handled_rejection: Option<Persistent<Function<'static>>>,
@@ -308,7 +304,9 @@ impl BridgeHelpers {
             resolve_promise: Some(save_fn("resolvePromise")?),
             reject_promise: Some(save_fn("rejectPromise")?),
             invoke_timer: Some(save_fn("invokeTimer")?),
+            #[cfg(test)]
             make_error: Some(save_fn("makeError")?),
+            #[cfg(test)]
             big_int_from_string: Some(save_fn("bigIntFromString")?),
             notify_unhandled_rejection: Some(save_fn("notifyUnhandledRejection")?),
             notify_handled_rejection: Some(save_fn("notifyHandledRejection")?),
@@ -321,8 +319,11 @@ impl BridgeHelpers {
         self.resolve_promise = None;
         self.reject_promise = None;
         self.invoke_timer = None;
-        self.make_error = None;
-        self.big_int_from_string = None;
+        #[cfg(test)]
+        {
+            self.make_error = None;
+            self.big_int_from_string = None;
+        }
         self.notify_unhandled_rejection = None;
         self.notify_handled_rejection = None;
         self.pending_js_promises.borrow_mut().clear();
@@ -360,6 +361,7 @@ impl BridgeHelpers {
             .restore(ctx)
     }
 
+    #[cfg(test)]
     pub(crate) fn make_error<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
         self.make_error
             .as_ref()
@@ -368,6 +370,7 @@ impl BridgeHelpers {
             .restore(ctx)
     }
 
+    #[cfg(test)]
     pub(crate) fn big_int_from_string<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -707,6 +710,7 @@ impl RQuickJsRuntime {
             .set_main_module(specifier);
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_promise(
         &self,
         promise: PromiseId,
@@ -737,6 +741,7 @@ impl RQuickJsRuntime {
             .with(|ctx| resolve_direct_host_output_in_ctx(&ctx, output))
     }
 
+    #[cfg(test)]
     pub(crate) fn reject_promise(
         &self,
         promise: PromiseId,

@@ -7,11 +7,14 @@ use std::task::{Context, Poll};
 use rustc_hash::FxHashMap;
 
 use crate::error::JsError;
-use crate::extension::{DirectOpFuture, DirectOpOutput, OpDecl, OpFuture, OpHandler};
+#[cfg(test)]
+use crate::extension::OpFuture;
+use crate::extension::{DirectOpFuture, DirectOpOutput, OpDecl, OpHandler};
 use crate::op_state::OpState;
 use crate::value::{OpId, OpValue, PromiseId};
 
 pub(crate) enum SettledValue {
+    #[cfg(test)]
     Value(OpValue),
     Direct(Result<DirectOpOutput, JsError>),
 }
@@ -28,6 +31,7 @@ pub(crate) struct PromiseState {
 }
 
 pub(crate) enum PendingFuture {
+    #[cfg(test)]
     Value(OpFuture),
     Direct(DirectOpFuture),
 }
@@ -93,9 +97,15 @@ impl CoreState {
             return Poll::Ready(None);
         }
         for index in 0..self.pending_ops.len() {
+            #[cfg(test)]
             let polled = match &mut self.pending_ops[index].future {
                 PendingFuture::Value(future) => future.as_mut().poll(cx).map(SettledValue::Value),
                 PendingFuture::Direct(future) => future.as_mut().poll(cx).map(SettledValue::Direct),
+            };
+            #[cfg(not(test))]
+            let polled = {
+                let PendingFuture::Direct(future) = &mut self.pending_ops[index].future;
+                future.as_mut().poll(cx).map(SettledValue::Direct)
             };
             if let Poll::Ready(value) = polled {
                 let op = self.pending_ops.swap_remove(index);
@@ -106,20 +116,24 @@ impl CoreState {
     }
 
     pub(crate) fn queue_settlement(&mut self, promise_id: PromiseId, value: SettledValue) {
-        let mut host = false;
-        if let Some(state) = self.pending_promises.remove(&promise_id) {
+        let host = if let Some(state) = self.pending_promises.remove(&promise_id) {
             if state.refed {
                 self.refed_promises -= 1;
             }
-            host = state.host;
-            if host && let SettledValue::Value(ref op_value) = value {
+            #[cfg(test)]
+            if state.host
+                && let SettledValue::Value(ref op_value) = value
+            {
                 let result = match op_value {
                     OpValue::Error(error) => Err((**error).clone()),
                     val => Ok(val.clone()),
                 };
                 self.host_results.insert(promise_id, result);
             }
-        }
+            state.host
+        } else {
+            false
+        };
         self.queued_settlements.push_back(SettledOp {
             promise_id,
             value,
@@ -144,10 +158,7 @@ impl CoreState {
         }
         self.queue_settlement(
             promise,
-            SettledValue::Value(OpValue::error(JsError::new(
-                "AbortError",
-                "The operation was aborted",
-            ))),
+            SettledValue::Direct(Err(JsError::new("AbortError", "The operation was aborted"))),
         );
         true
     }

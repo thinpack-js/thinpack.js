@@ -2,6 +2,9 @@
   const {
     op_binding_utf8_encode,
     op_binding_utf8_write_into,
+    op_legacy_decoder_close,
+    op_legacy_decoder_decode,
+    op_legacy_decoder_label,
     op_text_decoder_close,
     op_text_decoder_decode,
     op_text_decoder_label,
@@ -9,9 +12,12 @@
 
   const EMPTY_BYTES = new Uint8Array(0);
 
-  const unsupported = (encoding) => {
+  const unsupported = (encoding, legacyMissing = false) => {
+    const suffix = legacyMissing
+      ? " Legacy encodings require the encoding capability; re-pack with --with encoding."
+      : "";
     const error = new RangeError(
-      "The encoding label provided ('" + encoding + "') is invalid.",
+      "The encoding label provided ('" + encoding + "') is invalid." + suffix,
     );
     error.code = "ERR_ENCODING_NOT_SUPPORTED";
     return error;
@@ -38,20 +44,31 @@
 
   class TextDecoder {
     #handle = null;
+    #legacy = false;
 
     constructor(encoding = "utf-8", options) {
       const value = String(encoding);
       const canonical = op_text_decoder_label(value);
-      if (canonical === null) throw unsupported(value);
+      if (canonical !== null) {
+        this.#legacy = false;
+        this.encoding = canonical;
+      } else if (typeof op_legacy_decoder_label === "function") {
+        const legacy = op_legacy_decoder_label(value);
+        if (legacy === null) throw unsupported(value);
+        this.#legacy = true;
+        this.encoding = legacy;
+      } else {
+        throw unsupported(value, true);
+      }
 
-      this.encoding = canonical;
       this.fatal = Boolean(options?.fatal);
       this.ignoreBOM = Boolean(options?.ignoreBOM);
     }
 
     #reset() {
       if (this.#handle !== null) {
-        op_text_decoder_close(this.#handle);
+        const close = this.#legacy ? op_legacy_decoder_close : op_text_decoder_close;
+        close(this.#handle);
         this.#handle = null;
       }
     }
@@ -66,7 +83,8 @@
         throw error;
       }
       if (this.#handle === null && !stream && bytes.length === 0) return "";
-      const result = op_text_decoder_decode(
+      const decodeOp = this.#legacy ? op_legacy_decoder_decode : op_text_decoder_decode;
+      const result = decodeOp(
         this.encoding,
         this.#handle,
         bytes,

@@ -45,6 +45,7 @@ struct Module {
     ambient: bool,
     optional: bool,
     node_prefixed_only: bool,
+    analyzer_selected: bool,
 }
 
 impl Module {
@@ -67,6 +68,7 @@ impl Module {
             ambient: entry.ambient,
             optional: entry.optional,
             node_prefixed_only: entry.node_prefixed_only,
+            analyzer_selected: entry.analyzer_selected,
             name,
         }
     }
@@ -100,6 +102,8 @@ struct Entry {
     optional: bool,
     #[serde(default)]
     node_prefixed_only: bool,
+    #[serde(default)]
+    analyzer_selected: bool,
 }
 
 #[derive(Deserialize)]
@@ -200,7 +204,7 @@ fn validate<'a>(modules: &'a [Module], runtime_manifest: &str) -> Result<Vec<&'a
                 module.name
             );
         }
-        if module.builtins.is_empty() && module.globals.is_empty() {
+        if module.builtins.is_empty() && module.globals.is_empty() && !module.analyzer_selected {
             bail!("module `{}` declares no builtin or global", module.name);
         }
         for builtin in &module.builtins {

@@ -7,6 +7,8 @@ registrations! {
     THINPACK_LINK_MODULE_DIAGNOSTICS_CHANNEL: Some("diagnostics_channel") => push thinpack_node_builtins::diagnostics_channel,
     #[cfg(feature = "node-dns")]
     THINPACK_LINK_MODULE_DNS: Some("dns") => push thinpack_node_dns,
+    #[cfg(feature = "node-encoding")]
+    THINPACK_LINK_MODULE_ENCODING: Some("encoding") => push thinpack_node_builtins::encoding,
     #[cfg(feature = "node-ffi")]
     THINPACK_LINK_MODULE_FFI: Some("ffi") => push thinpack_node_ffi,
     #[cfg(feature = "node-inspector")]

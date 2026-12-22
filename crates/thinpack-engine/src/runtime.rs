@@ -7,9 +7,11 @@ use std::time::Instant;
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
-use crate::dispatch::{DispatchError, InstalledOp, OpDispatcher, dispatch_with_origin};
+#[cfg(test)]
+use crate::dispatch::{DispatchError, dispatch_with_origin};
+use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::{CoreError, JsError};
-use crate::extension::{Extension, OpDecl};
+use crate::extension::{DirectOpOutput, Extension, OpDecl};
 use crate::loader::ModuleLoader;
 use crate::module::{ModuleId, ModuleRegistry, ModuleStatus, Registration};
 use crate::op_state::OpState;
@@ -205,6 +207,7 @@ impl RuntimeCore {
     /// # Errors
     /// Returns [`CoreError::UnknownOp`] or [`CoreError::Backend`].
     pub fn invoke(&mut self, op_id: OpId, args: Vec<OpValue>) -> Result<OpOutcome, CoreError> {
+        #[cfg(test)]
         let outcome = match dispatch_with_origin(&self.state, op_id, args.clone(), true) {
             Ok(outcome) => outcome,
             Err(DispatchError::UnknownOp(id) | DispatchError::NotSync(id)) => {
@@ -220,6 +223,17 @@ impl RuntimeCore {
                     .invoke_direct_host(&self.state, handler, args)
                     .map_err(CoreError::Backend)?
             }
+        };
+        #[cfg(not(test))]
+        let outcome = {
+            let handler = self
+                .state
+                .borrow()
+                .handler(op_id)
+                .ok_or(CoreError::UnknownOp(op_id))?;
+            self.runtime
+                .invoke_direct_host(&self.state, handler, args)
+                .map_err(CoreError::Backend)?
         };
         self.flush_settlements()?;
         Ok(outcome)
@@ -504,13 +518,37 @@ impl RuntimeCore {
         Ok(ran)
     }
 
+    fn flush_direct_settlement(
+        &self,
+        promise_id: PromiseId,
+        output: Result<DirectOpOutput, JsError>,
+        host: bool,
+    ) -> Result<(), CoreError> {
+        if host {
+            let result = self.runtime.resolve_direct_host_output(output);
+            self.state
+                .borrow_mut()
+                .host_results
+                .insert(promise_id, result);
+        } else {
+            self.runtime
+                .resolve_direct_promise(promise_id, output)
+                .map_err(CoreError::Backend)?;
+        }
+        Ok(())
+    }
+
     fn flush_settlements(&self) -> Result<(), CoreError> {
-        while let Some(SettledOp {
-            promise_id,
-            value,
-            host,
-        }) = self.state.borrow_mut().queued_settlements.pop_front()
-        {
+        loop {
+            let Some(SettledOp {
+                promise_id,
+                value,
+                host,
+            }) = self.state.borrow_mut().queued_settlements.pop_front()
+            else {
+                break;
+            };
+            #[cfg(test)]
             match value {
                 SettledValue::Value(OpValue::Error(error)) => self
                     .runtime
@@ -521,18 +559,13 @@ impl RuntimeCore {
                     .resolve_promise(promise_id, value)
                     .map_err(CoreError::Backend)?,
                 SettledValue::Direct(output) => {
-                    if host {
-                        let result = self.runtime.resolve_direct_host_output(output);
-                        self.state
-                            .borrow_mut()
-                            .host_results
-                            .insert(promise_id, result);
-                    } else {
-                        self.runtime
-                            .resolve_direct_promise(promise_id, output)
-                            .map_err(CoreError::Backend)?;
-                    }
+                    self.flush_direct_settlement(promise_id, output, host)?;
                 }
+            }
+            #[cfg(not(test))]
+            {
+                let SettledValue::Direct(output) = value;
+                self.flush_direct_settlement(promise_id, output, host)?;
             }
         }
         Ok(())

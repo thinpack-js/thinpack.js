@@ -76,6 +76,8 @@ pub mod constants;
 pub mod diagnostics_channel;
 #[cfg(feature = "domain")]
 pub mod domain;
+#[cfg(feature = "encoding")]
+pub mod encoding;
 #[cfg(feature = "events")]
 pub mod events;
 #[cfg(feature = "fetch")]

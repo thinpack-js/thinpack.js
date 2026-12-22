@@ -5,6 +5,56 @@ use crate::{Analysis, Error, analyze};
 use super::{MemoryFs, capabilities};
 
 #[test]
+fn text_decoder_selects_encoding_only_when_needed() {
+    for source in [
+        "new TextDecoder();\n",
+        "new TextDecoder(undefined);\n",
+        "new TextDecoder('utf-8');\n",
+        "new TextDecoder('latin1');\n",
+        "new TextDecoder('windows-1252');\n",
+        "new TextDecoder('utf-16le');\n",
+        "new TextDecoder('utf-16be');\n",
+        "new globalThis.TextDecoder('  UTF-8\\n');\n",
+        "typeof TextDecoder;\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis.global_modules.contains("encoding"),
+            "{source} selected encoding: {:?}",
+            analysis.global_modules
+        );
+    }
+
+    for source in [
+        "new TextDecoder('shift_jis');\n",
+        "const enc = getEncoding();\nnew TextDecoder(enc);\n",
+        "const D = TextDecoder;\nnew D('gbk');\n",
+        "const { TextDecoder: D } = globalThis;\nnew D('utf-8');\n",
+        "new TextDecoder('windo\u{212a}s-1252');\n",
+        "new TextDecoder(...args);\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.global_modules.contains("encoding"),
+            "{source} did not select encoding: {:?}",
+            analysis.global_modules
+        );
+    }
+
+    let utf8_stream = MemoryFs::new(&[("/app/main.js", "new TextDecoderStream('utf-8');\n")]);
+    let analysis = analyze(Path::new("/app/main.js"), &utf8_stream).unwrap();
+    assert!(analysis.global_modules.contains("stream"));
+    assert!(!analysis.global_modules.contains("encoding"));
+
+    let legacy_stream = MemoryFs::new(&[("/app/main.js", "new TextDecoderStream('euc-jp');\n")]);
+    let analysis = analyze(Path::new("/app/main.js"), &legacy_stream).unwrap();
+    assert!(analysis.global_modules.contains("stream"));
+    assert!(analysis.global_modules.contains("encoding"));
+}
+
+#[test]
 fn strip_typescript_types_selects_its_runtime_capability() {
     for source in [
         "import { stripTypeScriptTypes } from 'node:module';\nstripTypeScriptTypes('let x: number = 1;');\n",

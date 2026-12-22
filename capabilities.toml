@@ -28,6 +28,9 @@
 #   ambient        Always-on module: present in every template, cannot be removed by --without.
 #   optional       Optional module: target packages probe for it; static analysis only warns
 #                  when it is absent instead of failing.
+#   analyzer_selected
+#                  Module selected by custom logic in thinpack-analyze rather than by a
+#                  builtin specifier or unconditional global reference.
 #
 # Convention: a module crate exports `pub fn init() -> thinpack_engine::Extension` and registers its
 # ops and embedded JS there (the shape of a Deno ext crate). A `per_isolate` module instead
@@ -89,6 +92,14 @@ js_only = true
 builtins = []
 deps = []
 globals = ["stripTypeScriptTypes"]
+
+# Legacy WHATWG encodings (CJK, ISO-2022-JP, single-byte tables) backed by
+# encoding_rs; UTF-8, UTF-16LE, UTF-16BE, and windows-1252/latin1 stay built in.
+[modules.encoding]
+js_only = true
+builtins = []
+deps = []
+analyzer_selected = true
 
 [modules.os]
 builtins = ["os"]

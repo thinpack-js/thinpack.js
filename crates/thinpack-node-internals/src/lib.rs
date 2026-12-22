@@ -1,3 +1,4 @@
+mod encoding_builtin;
 mod ops;
 
 use std::borrow::Cow;

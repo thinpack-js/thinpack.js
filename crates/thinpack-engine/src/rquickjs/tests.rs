@@ -2904,35 +2904,52 @@ fn webassembly_globals_imports_and_custom_sections_work() {
 
 #[test]
 fn resized_resizable_array_buffer_views_read_and_write_live_length() {
-    fn read_bytes(args: &[OpValue]) -> OpValue {
-        match args {
-            [OpValue::Bytes(bytes) | OpValue::ArrayBuffer(bytes)] => OpValue::Bytes(bytes.clone()),
-            _ => OpValue::error(JsError::new("TypeError", "read_bytes expects a buffer")),
-        }
+    fn read_bytes(
+        ctx: &rquickjs::Ctx<'_>,
+        args: &[rquickjs::qjs::JSValue],
+    ) -> Result<rquickjs::qjs::JSValue, JsError> {
+        let Some(&arg) = args.first() else {
+            return Err(JsError::new("TypeError", "read_bytes expects a buffer"));
+        };
+        let raw = super::typed_array_raw_inner(ctx, arg, false)
+            .ok_or_else(|| JsError::new("TypeError", "read_bytes expects a live buffer"))?;
+        // SAFETY: `raw` points to the live backing bytes of `arg` in `ctx`, and
+        // `TypedArray::new_copy` copies them before returning to JavaScript.
+        let array = rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), unsafe { raw.as_ref() })
+            .map_err(|error| JsError::generic(error.to_string()))?;
+        Ok(super::value_into_raw(ctx, array.into_value()))
     }
 
-    fn increment_bytes(args: &[OpValue]) -> OpValue {
-        match args {
-            [OpValue::MutableBytes(bytes)] => {
-                let mut guard = bytes.borrow_mut();
-                for byte in guard.iter_mut() {
-                    *byte = byte.wrapping_add(1);
-                }
-                OpValue::Number(f64::from(
-                    u32::try_from(guard.len()).expect("test buffer length fits u32"),
-                ))
-            }
-            _ => OpValue::error(JsError::new(
+    fn increment_bytes(
+        ctx: &rquickjs::Ctx<'_>,
+        args: &[rquickjs::qjs::JSValue],
+    ) -> Result<rquickjs::qjs::JSValue, JsError> {
+        let Some(&arg) = args.first() else {
+            return Err(JsError::new(
                 "TypeError",
                 "increment_bytes expects a mutable buffer",
-            )),
+            ));
+        };
+        let mut raw = super::typed_array_raw_inner(ctx, arg, true).ok_or_else(|| {
+            JsError::new("TypeError", "increment_bytes expects a live mutable buffer")
+        })?;
+        // SAFETY: `raw` points to the live, mutable backing bytes of `arg` in `ctx`
+        // and does not run JavaScript or escape this scope.
+        let bytes = unsafe { raw.as_mut() };
+        for byte in &mut *bytes {
+            *byte = byte.wrapping_add(1);
         }
+        let len = i32::try_from(bytes.len()).expect("test buffer length fits i32");
+        Ok(super::value_into_raw(
+            ctx,
+            rquickjs::Value::new_int(ctx.clone(), len),
+        ))
     }
 
     let mut core = test_core(
         Extension::new("rab")
-            .op(OpDecl::sync("read_bytes", read_bytes))
-            .op(OpDecl::sync("increment_bytes", increment_bytes).with_mutable_buffer_mask(1)),
+            .op(OpDecl::direct_sync("read_bytes", read_bytes))
+            .op(OpDecl::direct_sync("increment_bytes", increment_bytes)),
     );
 
     let result = eval_text(
@@ -2996,23 +3013,26 @@ fn resized_resizable_array_buffer_views_read_and_write_live_length() {
 
 #[test]
 fn immutable_array_buffer_rejects_mutable_buffer_op_without_mutating() {
-    fn fill_bytes(args: &[OpValue]) -> OpValue {
-        match args {
-            [OpValue::MutableBytes(bytes)] => {
-                bytes.borrow_mut().fill(0xff);
-                OpValue::Void
-            }
-            _ => OpValue::error(JsError::new(
+    fn fill_bytes(
+        ctx: &rquickjs::Ctx<'_>,
+        args: &[rquickjs::qjs::JSValue],
+    ) -> Result<rquickjs::qjs::JSValue, JsError> {
+        let Some(&arg) = args.first() else {
+            return Err(JsError::new(
                 "TypeError",
                 "fill_bytes expects a mutable buffer",
-            )),
-        }
+            ));
+        };
+        let mut raw = super::typed_array_raw_inner(ctx, arg, true)
+            .ok_or_else(|| JsError::new("TypeError", "fill_bytes expects a live mutable buffer"))?;
+        // SAFETY: `raw` points to the live, mutable backing bytes of `arg` in `ctx`
+        // and does not run JavaScript or escape this scope.
+        unsafe { raw.as_mut() }.fill(0xff);
+        Ok(rquickjs::qjs::JS_UNDEFINED)
     }
 
-    let mut core = test_core(
-        Extension::new("immutable")
-            .op(OpDecl::sync("fill_bytes", fill_bytes).with_mutable_buffer_mask(1)),
-    );
+    let mut core =
+        test_core(Extension::new("immutable").op(OpDecl::direct_sync("fill_bytes", fill_bytes)));
 
     let result = eval_text(
         &mut core,

@@ -290,13 +290,6 @@ fn op_custom_error(classified: bool) -> Result<u32, JsErrorBox> {
         Err(JsErrorBox::from_err(DefaultClassError))
     }
 }
-fn op_grow_mutable_buffer(args: &[OpValue]) -> OpValue {
-    if let Some(OpValue::MutableBytes(cell)) = args.first() {
-        cell.borrow_mut().push(99);
-    }
-    OpValue::Number(1.0)
-}
-
 fn test_core(extension: Extension) -> RuntimeCore {
     let mut core = RuntimeCore::new().expect("runtime creation");
     core.register_extension(extension).expect("registration");
@@ -734,15 +727,9 @@ enum External {
 const CONST_OP_TABLE: &[OpDecl] = &[op_mul(), op_async_double(), op_shared_counter_add()];
 
 #[test]
-fn op_decl_mutable_buffer_mask_round_trips() {
-    fn handler(_args: &[OpValue]) -> OpValue {
-        OpValue::Void
-    }
+fn const_op_table_exposes_macro_generated_decls() {
     assert_eq!(CONST_OP_TABLE.len(), 3);
     assert_eq!(CONST_OP_TABLE[0].name(), "op_mul");
-    let masked = OpDecl::sync("masked", handler).with_mutable_buffer_mask(0b101);
-    assert_eq!(masked.mutable_buffer_mask(), 0b101);
-    assert_eq!(OpDecl::sync("plain", handler).mutable_buffer_mask(), 0);
 }
 
 #[test]
@@ -753,30 +740,9 @@ fn mutable_buffer_ops_mutate_views_in_place_and_reject_invalid_arguments() {
             .op(op_mut_swap())
             .op(op_mut_with_state())
             .op(op_mut_fill_then_error())
-            .op(
-                OpDecl::sync("op_grow_mutable_buffer", op_grow_mutable_buffer)
-                    .with_mutable_buffer_mask(1),
-            )
             .init_state(|state| {
                 state.put(10_u8);
             }),
-    );
-    let fill = core.op_id("op_mut_fill").expect("fill id");
-    assert_eq!(
-        core.op_decl(fill).expect("fill decl").mutable_buffer_mask(),
-        1
-    );
-    let swap = core.op_id("op_mut_swap").expect("swap id");
-    assert_eq!(
-        core.op_decl(swap).expect("swap decl").mutable_buffer_mask(),
-        0b11
-    );
-    let state = core.op_id("op_mut_with_state").expect("state id");
-    assert_eq!(
-        core.op_decl(state)
-            .expect("state decl")
-            .mutable_buffer_mask(),
-        1
     );
     let script = r#"
         const ops = __thinpack.ops;
@@ -840,18 +806,6 @@ fn mutable_buffer_ops_mutate_views_in_place_and_reject_invalid_arguments() {
         err(() => ops.op_mut_fill(new ArrayBuffer(4), 1), "TypeError");
         err(() => ops.op_mut_fill({ length: 4 }, 1), "TypeError");
         err(() => ops.op_mut_fill(null, 1), "TypeError");
-
-        const grownBacking = new Uint8Array([3, 4]);
-        const growthError = err(
-          () => ops.op_grow_mutable_buffer(grownBacking),
-          "Error",
-        );
-        eq(
-          String(growthError.message).includes("length changed"),
-          true,
-          "mutable length mismatch",
-        );
-        eq(bytes(grownBacking), "3,4", "length mismatch leaves view untouched");
         "ok";
     "#;
     assert_eq!(

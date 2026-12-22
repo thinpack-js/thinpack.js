@@ -15,7 +15,7 @@ use oxc_ast::ast::{
     FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
     ImportMeta, LogicalExpression, NewExpression, ObjectExpression, ObjectProperty,
     ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
-    VariableDeclarator,
+    UnaryExpression, UnaryOperator, VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -26,8 +26,8 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSyntax, ScratchAllocator};
 use crate::{
     ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, ast_util, cache,
-    constants, discovery, js_string, manifest, pkg_util, prebuild, record_static_dir, require,
-    semantic_util, static_path, worker,
+    constants, discovery, encoding_labels, js_string, manifest, pkg_util, prebuild,
+    record_static_dir, require, semantic_util, static_path, worker,
 };
 
 static MODULE_LOAD_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -56,7 +56,7 @@ static CAPABILITY_GLOBAL_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
     let patterns: Vec<&str> = thinpack_caps::MODULES
         .iter()
         .flat_map(|module| module.globals.iter().copied())
-        .chain(["globalThis"])
+        .chain(["globalThis", "TextDecoder"])
         .collect();
     AhoCorasick::new(patterns).expect("static capability-global matcher builds")
 });
@@ -662,6 +662,47 @@ fn global_name<'a>(expression: &'a Expression<'_>) -> Option<&'a str> {
     }
 }
 
+fn text_decoder_global_name(name: &str) -> Option<&'static str> {
+    match name {
+        "TextDecoder" => Some("TextDecoder"),
+        "TextDecoderStream" => Some("TextDecoderStream"),
+        _ => None,
+    }
+}
+
+fn text_decoder_callee(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+) -> Option<&'static str> {
+    match expression.without_parentheses() {
+        Expression::Identifier(identifier)
+            if identifier.is_global_reference(semantic.scoping()) =>
+        {
+            text_decoder_global_name(identifier.name.as_str())
+        }
+        Expression::StaticMemberExpression(member) => match member.object.without_parentheses() {
+            Expression::Identifier(object)
+                if object.name == "globalThis"
+                    && object.is_global_reference(semantic.scoping()) =>
+            {
+                text_decoder_global_name(member.property.name.as_str())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_undefined_expr(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::Identifier(identifier) => {
+            identifier.name == "undefined" && identifier.is_global_reference(semantic.scoping())
+        }
+        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+        _ => false,
+    }
+}
+
 fn collect_path_properties(
     program: &Program<'_>,
     base: &Path,
@@ -968,12 +1009,38 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.select_ts_strip();
         }
         if identifier.is_global_reference(self.semantic.scoping()) {
-            self.add_global(identifier.name.as_str());
+            let name = identifier.name.as_str();
+            if text_decoder_global_name(name).is_some() {
+                self.select_encoding();
+            }
+            self.add_global(name);
         }
     }
 
     fn select_ts_strip(&mut self) {
         self.global_modules.insert("ts_strip".to_owned());
+    }
+
+    fn select_encoding(&mut self) {
+        self.global_modules.insert("encoding".to_owned());
+    }
+
+    fn is_builtin_text_decoder_call(&self, expression: &NewExpression<'_>) -> bool {
+        let Some(first) = expression.arguments.first() else {
+            return true;
+        };
+        let Some(arg) = first.as_expression() else {
+            return false;
+        };
+        if is_undefined_expr(arg, self.semantic) {
+            return true;
+        }
+        let label = if self.full_nodes {
+            semantic_util::static_string(arg, self.semantic)
+        } else {
+            ast_util::literal_string(arg).map(str::to_owned)
+        };
+        label.is_some_and(|label| encoding_labels::is_builtin_text_encoding(&label))
     }
 
     fn is_require_binding(&self, identifier: &IdentifierReference<'_>) -> bool {
@@ -3609,7 +3676,11 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             && object.name == "globalThis"
             && object.is_global_reference(self.semantic.scoping())
         {
-            self.add_global(member.property.name.as_str());
+            let name = member.property.name.as_str();
+            if text_decoder_global_name(name).is_some() {
+                self.select_encoding();
+            }
+            self.add_global(name);
         }
         if self.full_nodes
             && let Expression::StaticMemberExpression(bin) = member.object.without_parentheses()
@@ -3669,7 +3740,11 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         {
             for property in &pattern.properties {
                 if let PropertyKey::StaticIdentifier(key) = &property.key {
-                    self.add_global(key.name.as_str());
+                    let name = key.name.as_str();
+                    if text_decoder_global_name(name).is_some() {
+                        self.select_encoding();
+                    }
+                    self.add_global(name);
                 }
             }
         }
@@ -3766,7 +3841,25 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         self.conditional_depth -= 1;
     }
 
+    fn visit_unary_expression(&mut self, expression: &UnaryExpression<'a>) {
+        if expression.operator == UnaryOperator::Typeof
+            && let Some(name) = text_decoder_callee(&expression.argument, self.semantic)
+        {
+            self.add_global(name);
+            return;
+        }
+        walk_js::walk_unary_expression(self, expression);
+    }
+
     fn visit_new_expression(&mut self, expression: &NewExpression<'a>) {
+        if let Some(name) = text_decoder_callee(&expression.callee, self.semantic) {
+            self.add_global(name);
+            if !self.is_builtin_text_decoder_call(expression) {
+                self.select_encoding();
+            }
+            self.visit_arguments(&expression.arguments);
+            return;
+        }
         if matches!(self.module_loads, ModuleLoads::Full) {
             self.dynamic_function(expression.span, &expression.callee, &expression.arguments);
         }

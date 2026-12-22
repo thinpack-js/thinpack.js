@@ -4,6 +4,7 @@ mod collector;
 mod constants;
 mod discovery;
 mod ecosystem;
+mod encoding_labels;
 mod manifest;
 mod native_addon;
 mod path_calls;
