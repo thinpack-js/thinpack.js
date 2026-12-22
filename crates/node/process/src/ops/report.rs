@@ -37,7 +37,7 @@ pub(crate) fn op_process_report_metadata() -> OpValue {
 
     #[cfg(unix)]
     {
-        if let Some(info) = unix::uname() {
+        if let Some(info) = crate::sysinfo::uname() {
             entries.push(("osName".into(), text(info.sysname)));
             entries.push(("osRelease".into(), text(info.release)));
             entries.push(("osVersion".into(), text(info.version)));
@@ -106,165 +106,23 @@ fn windows_machine() -> &'static str {
     }
 }
 
-#[cfg(unix)]
-mod unix {
-    pub(super) struct Uname {
-        pub(super) sysname: String,
-        pub(super) release: String,
-        pub(super) version: String,
-        pub(super) machine: String,
-        pub(super) nodename: String,
-    }
-
-    fn field(field: &[libc::c_char]) -> String {
-        // SAFETY: `c_char` has the same size and alignment as `u8`, and the
-        // field comes from a zero-initialized `libc::utsname`.
-        let bytes = unsafe { std::slice::from_raw_parts(field.as_ptr().cast::<u8>(), field.len()) };
-        let slice =
-            std::ffi::CStr::from_bytes_until_nul(bytes).map_or(bytes, std::ffi::CStr::to_bytes);
-        String::from_utf8_lossy(slice).into_owned()
-    }
-
-    pub(super) fn uname() -> Option<Uname> {
-        // SAFETY: `libc::utsname` is a plain C struct of fixed-size `c_char`
-        // arrays, so all-zero is a valid initialized value.
-        let mut info: libc::utsname = unsafe { std::mem::zeroed() };
-        // SAFETY: `&raw mut info` points to a valid, writable `libc::utsname`.
-        if unsafe { libc::uname(&raw mut info) } != 0 {
-            return None;
-        }
-        Some(Uname {
-            sysname: field(&info.sysname),
-            release: field(&info.release),
-            version: field(&info.version),
-            machine: field(&info.machine),
-            nodename: field(&info.nodename),
-        })
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "`cpu MHz` is a small non-negative frequency, so rounding makes the cast exact"
-)]
-const fn rounded_mhz(mhz: f64) -> u64 {
-    mhz.round() as u64
-}
-
-#[cfg(target_os = "linux")]
-fn clk_tck() -> u64 {
-    // SAFETY: `sysconf(_SC_CLK_TCK)` takes no pointers and is always safe to call.
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    u64::try_from(ticks).ok().filter(|&n| n > 0).unwrap_or(100)
-}
-
-#[cfg(target_os = "linux")]
-fn parse_cpuinfo(cpuinfo: &str) -> (Vec<(String, u64)>, String) {
-    let mut models: Vec<(String, u64)> = Vec::new();
-    let mut current: Option<(String, u64)> = None;
-    let mut fallback_model = String::new();
-
-    for line in cpuinfo.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim() {
-            "processor" => {
-                if let Some(entry) = current.take() {
-                    models.push(entry);
-                }
-                current = Some((String::new(), 0));
-            }
-            "model name" => {
-                if let Some((model, _)) = &mut current {
-                    value.clone_into(model);
-                }
-            }
-            "Model" | "Processor" => {
-                if let Some((model, _)) = &mut current
-                    && model.is_empty()
-                {
-                    value.clone_into(model);
-                } else if fallback_model.is_empty() {
-                    value.clone_into(&mut fallback_model);
-                }
-            }
-            "Hardware" => {
-                if fallback_model.is_empty() {
-                    value.clone_into(&mut fallback_model);
-                }
-            }
-            "cpu MHz" => {
-                if let Some((_, speed)) = &mut current {
-                    *speed = value.parse::<f64>().map_or(0, rounded_mhz);
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(entry) = current {
-        models.push(entry);
-    }
-    (models, fallback_model)
-}
-
 #[cfg(target_os = "linux")]
 fn cpus() -> OpValue {
-    const MILLISECONDS: u64 = 1000;
-
-    let user_hz = clk_tck();
-    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let (models, fallback_model) = parse_cpuinfo(&cpuinfo);
-    let default_model = if fallback_model.is_empty() {
-        "unknown"
-    } else {
-        fallback_model.as_str()
-    };
-
-    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-    let mut cpus = Vec::new();
-    let mut index = 0;
-    for line in stat.lines() {
-        if !line.starts_with("cpu") || line.starts_with("cpu ") {
-            continue;
-        }
-        let mut values = line
-            .split_whitespace()
-            .skip(1)
-            .filter_map(|value| value.parse::<u64>().ok());
-        let user = values.next().unwrap_or(0);
-        let nice = values.next().unwrap_or(0);
-        let system = values.next().unwrap_or(0);
-        let idle = values.next().unwrap_or(0);
-        let iowait = values.next().unwrap_or(0);
-        let irq = values.next().unwrap_or(0);
-        let softirq = values.next().unwrap_or(0);
-        let (model, speed) = models.get(index).map_or((default_model, 0), |(m, s)| {
-            (
-                if m.is_empty() {
-                    default_model
-                } else {
-                    m.as_str()
-                },
-                *s,
-            )
-        });
-        index += 1;
-        let to_ms = |ticks: u64| number(ticks.saturating_mul(MILLISECONDS) / user_hz);
-        cpus.push(object(vec![
-            ("model", text(model)),
-            ("speed", number(speed)),
-            ("user", to_ms(user)),
-            ("nice", to_ms(nice)),
-            ("sys", to_ms(system)),
-            ("idle", to_ms(idle + iowait)),
-            ("irq", to_ms(irq + softirq)),
-        ]));
-    }
-    OpValue::Array(cpus)
+    let entries = crate::sysinfo::linux_cpus()
+        .into_iter()
+        .map(|cpu| {
+            object(vec![
+                ("model", text(cpu.model)),
+                ("speed", number(cpu.speed)),
+                ("user", number(cpu.user)),
+                ("nice", number(cpu.nice)),
+                ("sys", number(cpu.sys)),
+                ("idle", number(cpu.idle)),
+                ("irq", number(cpu.irq)),
+            ])
+        })
+        .collect();
+    OpValue::Array(entries)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -286,35 +144,34 @@ fn cpus() -> OpValue {
 }
 
 fn network_interfaces() -> OpValue {
-    let Ok(interfaces) = netif::up() else {
+    let Ok(interfaces) = crate::sysinfo::network_interfaces() else {
         return OpValue::Array(Vec::new());
     };
     let entries = interfaces
         .into_iter()
         .map(|interface| {
-            let address = interface.address();
-            let family = match address {
+            let family = match interface.address {
                 IpAddr::V4(_) => "IPv4",
                 IpAddr::V6(_) => "IPv6",
             };
-            let [b0, b1, b2, b3, b4, b5] = interface.mac();
+            let [b0, b1, b2, b3, b4, b5] = interface.mac;
             let mut fields = vec![
-                ("name", text(interface.name())),
-                ("internal", OpValue::Bool(address.is_loopback())),
+                ("name", text(interface.name)),
+                ("internal", OpValue::Bool(interface.address.is_loopback())),
                 (
                     "mac",
                     text(format!(
                         "{b0:02x}:{b1:02x}:{b2:02x}:{b3:02x}:{b4:02x}:{b5:02x}"
                     )),
                 ),
-                ("address", text(address.to_string())),
-                ("netmask", text(interface.netmask().to_string())),
+                ("address", text(interface.address.to_string())),
+                ("netmask", text(interface.netmask.to_string())),
                 ("family", text(family)),
             ];
-            if address.is_ipv6() {
+            if interface.address.is_ipv6() {
                 fields.push((
                     "scopeid",
-                    number(u64::from(interface.scope_id().unwrap_or(0))),
+                    number(u64::from(interface.scope_id.unwrap_or(0))),
                 ));
             }
             object(fields)

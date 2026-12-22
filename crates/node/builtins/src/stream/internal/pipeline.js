@@ -45,7 +45,7 @@ const {
   isReadableStream,
   isReadableFinished,
 } = require('node:thinpack/internal/streams/utils');
-const { AbortController } = require('node:thinpack/internal/abort_controller');
+const { AbortController } = globalThis.__thinpack_abort ?? require('node:thinpack/internal/abort_impl');
 
 let PassThrough;
 let Readable;

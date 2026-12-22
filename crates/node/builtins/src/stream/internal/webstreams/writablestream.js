@@ -93,7 +93,7 @@ const {
 let AbortController;
 
 function lazyAbortController() {
-  return AbortController ??= require('node:thinpack/internal/abort_controller').AbortController;
+  return AbortController ??= (globalThis.__thinpack_abort ?? require('node:thinpack/internal/abort_impl')).AbortController;
 }
 
 const {

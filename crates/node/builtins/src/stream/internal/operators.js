@@ -16,7 +16,7 @@ const {
   Symbol,
 } = primordials;
 
-const { AbortController, AbortSignal } = require('node:thinpack/internal/abort_controller');
+const { AbortController, AbortSignal } = globalThis.__thinpack_abort ?? require('node:thinpack/internal/abort_impl');
 
 const {
   AbortError,

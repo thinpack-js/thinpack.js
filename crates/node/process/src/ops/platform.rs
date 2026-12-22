@@ -99,19 +99,7 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn available_memory() -> u64 {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|contents| {
-                contents.lines().find_map(|line| {
-                    let (key, rest) = line.split_once(':')?;
-                    if key.trim() != "MemAvailable" {
-                        return None;
-                    }
-                    let kilobytes = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-                    Some(kilobytes.saturating_mul(1024))
-                })
-            })
-            .unwrap_or(0)
+        crate::sysinfo::mem_available().unwrap_or(0)
     }
 
     #[cfg(all(unix, not(target_os = "linux")))]

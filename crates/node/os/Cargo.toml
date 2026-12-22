@@ -9,10 +9,10 @@ license.workspace = true
 thinpack-js.workspace = true
 thinpack-core.workspace = true
 thinpack-engine.workspace = true
+thinpack-node-process.workspace = true
 thinpack-ops.workspace = true
 
 dirs = "7"
-netif = "0.1.6"
 
 [lints]
 workspace = true

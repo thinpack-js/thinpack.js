@@ -1,4 +1,3 @@
-mod blake2;
 mod cipher;
 mod hash;
 mod kdf;

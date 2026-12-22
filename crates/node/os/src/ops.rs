@@ -39,38 +39,6 @@ const fn c_ulong_to_u64(value: libc::c_ulong) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-struct Uname {
-    release: String,
-    version: String,
-    nodename: String,
-}
-
-#[cfg(target_os = "linux")]
-fn uts_field(field: &[libc::c_char]) -> String {
-    // SAFETY: `c_char` has the same size and alignment as `u8`, and `field` is
-    // initialized by `std::mem::zeroed()` followed by `libc::uname`.
-    let bytes = unsafe { std::slice::from_raw_parts(field.as_ptr().cast::<u8>(), field.len()) };
-    let slice = std::ffi::CStr::from_bytes_until_nul(bytes).map_or(bytes, std::ffi::CStr::to_bytes);
-    String::from_utf8_lossy(slice).into_owned()
-}
-
-#[cfg(target_os = "linux")]
-fn uname_info() -> Option<Uname> {
-    // SAFETY: `libc::utsname` is a plain C struct of fixed-size `c_char` arrays,
-    // so all-zero is a valid initialized value.
-    let mut info: libc::utsname = unsafe { std::mem::zeroed() };
-    // SAFETY: `&raw mut info` points to a valid, writable `libc::utsname`.
-    if unsafe { libc::uname(&raw mut info) } != 0 {
-        return None;
-    }
-    Some(Uname {
-        release: uts_field(&info.release),
-        version: uts_field(&info.version),
-        nodename: uts_field(&info.nodename),
-    })
-}
-
-#[cfg(target_os = "linux")]
 fn linux_sysinfo() -> Option<libc::sysinfo> {
     // SAFETY: `libc::sysinfo` is a plain C struct of integer fields and padding,
     // so all-zero is a valid initialized value.
@@ -87,7 +55,7 @@ fn system_info() -> (u64, String, String) {
     let total = linux_sysinfo().map_or(0, |info| {
         c_ulong_to_u64(info.totalram).saturating_mul(u64::from(info.mem_unit).max(1))
     });
-    let (release, version) = uname_info().map_or_else(
+    let (release, version) = thinpack_node_process::sysinfo::uname().map_or_else(
         || (String::from("unknown"), String::from("unknown")),
         |info| (info.release, info.version),
     );
@@ -96,28 +64,15 @@ fn system_info() -> (u64, String, String) {
 
 #[cfg(target_os = "linux")]
 fn hostname() -> String {
-    uname_info().map_or_else(|| String::from("localhost"), |info| info.nodename)
-}
-
-#[cfg(target_os = "linux")]
-fn parse_meminfo_kb(contents: &str, field: &str) -> Option<u64> {
-    contents.lines().find_map(|line| {
-        let (key, rest) = line.split_once(':')?;
-        if key.trim() != field {
-            return None;
-        }
-        let value = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-        Some(value.saturating_mul(1024))
-    })
+    thinpack_node_process::sysinfo::uname()
+        .map_or_else(|| String::from("localhost"), |info| info.nodename)
 }
 
 #[cfg(target_os = "linux")]
 fn freemem() -> u64 {
     // Node's libuv reports Linux's MemAvailable (reclaimable cache included),
     // not sysinfo's MemFree bucket, so memory reporters agree with Node.
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|contents| parse_meminfo_kb(&contents, "MemAvailable"))
+    thinpack_node_process::sysinfo::mem_available()
         .or_else(|| {
             linux_sysinfo().map(|info| {
                 c_ulong_to_u64(info.freeram).saturating_mul(u64::from(info.mem_unit).max(1))
@@ -238,124 +193,17 @@ pub(crate) fn op_os_loadavg() -> OpValue {
 }
 
 #[cfg(target_os = "linux")]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "`cpu MHz` is a small non-negative frequency, so rounding makes the cast exact"
-)]
-const fn rounded_mhz(mhz: f64) -> u64 {
-    mhz.round() as u64
-}
-
-#[cfg(target_os = "linux")]
-fn clk_tck() -> u64 {
-    // SAFETY: `sysconf(_SC_CLK_TCK)` takes no pointers and is always safe to call.
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    u64::try_from(ticks).ok().filter(|&n| n > 0).unwrap_or(100)
-}
-
-#[cfg(target_os = "linux")]
-fn parse_cpuinfo(cpuinfo: &str) -> (Vec<(String, u64)>, String) {
-    let mut models: Vec<(String, u64)> = Vec::new();
-    let mut current: Option<(String, u64)> = None;
-    let mut fallback_model = String::new();
-
-    for line in cpuinfo.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim() {
-            "processor" => {
-                if let Some(entry) = current.take() {
-                    models.push(entry);
-                }
-                current = Some((String::new(), 0));
-            }
-            "model name" => {
-                if let Some((model, _)) = &mut current {
-                    value.clone_into(model);
-                }
-            }
-            "Model" | "Processor" => {
-                if let Some((model, _)) = &mut current
-                    && model.is_empty()
-                {
-                    value.clone_into(model);
-                } else if fallback_model.is_empty() {
-                    value.clone_into(&mut fallback_model);
-                }
-            }
-            "Hardware" => {
-                if fallback_model.is_empty() {
-                    value.clone_into(&mut fallback_model);
-                }
-            }
-            "cpu MHz" => {
-                if let Some((_, speed)) = &mut current {
-                    *speed = value.parse::<f64>().map_or(0, rounded_mhz);
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(entry) = current {
-        models.push(entry);
-    }
-    (models, fallback_model)
-}
-
-#[cfg(target_os = "linux")]
 fn cpus() -> Vec<OpValue> {
-    const MILLISECONDS: u64 = 1000;
-
-    let user_hz = clk_tck();
-    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let (models, fallback_model) = parse_cpuinfo(&cpuinfo);
-    let default_model = if fallback_model.is_empty() {
-        "unknown"
-    } else {
-        fallback_model.as_str()
-    };
-
-    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-    let mut fields: Vec<OpValue> = Vec::with_capacity(models.len() * 7);
-    let mut index = 0;
-    for line in stat.lines() {
-        if !line.starts_with("cpu") || line.starts_with("cpu ") {
-            continue;
-        }
-        let mut values = line
-            .split_whitespace()
-            .skip(1)
-            .filter_map(|value| value.parse::<u64>().ok());
-        let user = values.next().unwrap_or(0);
-        let nice = values.next().unwrap_or(0);
-        let system = values.next().unwrap_or(0);
-        let idle = values.next().unwrap_or(0);
-        let iowait = values.next().unwrap_or(0);
-        let irq = values.next().unwrap_or(0);
-        let softirq = values.next().unwrap_or(0);
-        let (model, speed) = models.get(index).map_or((default_model, 0), |(m, s)| {
-            (
-                if m.is_empty() {
-                    default_model
-                } else {
-                    m.as_str()
-                },
-                *s,
-            )
-        });
-        index += 1;
-        let to_ms =
-            |ticks: u64| OpValue::Number(u64_to_f64(ticks.saturating_mul(MILLISECONDS) / user_hz));
-        fields.push(OpValue::Text(model.to_owned()));
-        fields.push(OpValue::Number(u64_to_f64(speed)));
-        fields.push(to_ms(user));
-        fields.push(to_ms(nice));
-        fields.push(to_ms(system));
-        fields.push(to_ms(idle + iowait));
-        fields.push(to_ms(irq + softirq));
+    let cpus = thinpack_node_process::sysinfo::linux_cpus();
+    let mut fields: Vec<OpValue> = Vec::with_capacity(cpus.len() * 7);
+    for cpu in cpus {
+        fields.push(OpValue::Text(cpu.model));
+        fields.push(OpValue::Number(u64_to_f64(cpu.speed)));
+        fields.push(OpValue::Number(u64_to_f64(cpu.user)));
+        fields.push(OpValue::Number(u64_to_f64(cpu.nice)));
+        fields.push(OpValue::Number(u64_to_f64(cpu.sys)));
+        fields.push(OpValue::Number(u64_to_f64(cpu.idle)));
+        fields.push(OpValue::Number(u64_to_f64(cpu.irq)));
     }
     fields
 }
@@ -406,7 +254,7 @@ pub(crate) fn op_os_cpus() -> OpValue {
 #[op2]
 #[string]
 pub(crate) fn op_os_network_interfaces() -> Result<String, JsErrorBox> {
-    let interfaces = netif::up().map_err(|error| {
+    let interfaces = thinpack_node_process::sysinfo::network_interfaces().map_err(|error| {
         JsErrorBox::new(
             "Error",
             thinpack_core::uv::io_error_to_uv(&error).to_string(),
@@ -417,20 +265,21 @@ pub(crate) fn op_os_network_interfaces() -> Result<String, JsErrorBox> {
         if index != 0 {
             out.push('\n');
         }
-        let address = interface.address();
-        let family = match address {
+        let family = match interface.address {
             IpAddr::V4(_) => "IPv4",
             IpAddr::V6(_) => "IPv6",
         };
-        let (cidr, prefix) = interface.cidr();
-        let [b0, b1, b2, b3, b4, b5] = interface.mac();
+        let [b0, b1, b2, b3, b4, b5] = interface.mac;
         let _ = write!(
             out,
-            "{}\0{address}\0{}\0{family}\0{b0:02x}:{b1:02x}:{b2:02x}:{b3:02x}:{b4:02x}:{b5:02x}\0{}\0{cidr}/{prefix}\0{}",
-            interface.name(),
-            interface.netmask(),
-            u8::from(address.is_loopback()),
-            interface.scope_id().unwrap_or(0),
+            "{}\0{}\0{}\0{family}\0{b0:02x}:{b1:02x}:{b2:02x}:{b3:02x}:{b4:02x}:{b5:02x}\0{}\0{}/{}\0{}",
+            interface.name,
+            interface.address,
+            interface.netmask,
+            u8::from(interface.address.is_loopback()),
+            interface.address,
+            interface.cidr_prefix,
+            interface.scope_id.unwrap_or(0),
         );
     }
     Ok(out)
@@ -684,7 +533,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_freemem_reads_mem_available() {
-        use super::parse_meminfo_kb;
+        use thinpack_node_process::sysinfo::parse_meminfo_kb;
 
         let meminfo = "\
 MemTotal:       32843712 kB
@@ -735,7 +584,7 @@ MemAvailable:   19876543 kB
     #[cfg(target_os = "linux")]
     #[test]
     fn parse_cpuinfo_handles_x86_and_arm64() {
-        use super::parse_cpuinfo;
+        use thinpack_node_process::sysinfo::{CpuModel, parse_cpuinfo};
 
         let x86 = "\
 processor\t: 0
@@ -746,15 +595,21 @@ processor\t: 1
 model name\t: Intel Core
 cpu MHz\t\t: 2400.6
 ";
-        let (models, fallback) = parse_cpuinfo(x86);
+        let info = parse_cpuinfo(x86);
         assert_eq!(
-            models,
+            info.models,
             vec![
-                (String::from("Intel Core"), 2400),
-                (String::from("Intel Core"), 2401),
+                CpuModel {
+                    model: String::from("Intel Core"),
+                    speed: 2400,
+                },
+                CpuModel {
+                    model: String::from("Intel Core"),
+                    speed: 2401,
+                },
             ]
         );
-        assert_eq!(fallback, "");
+        assert_eq!(info.fallback_model, "");
 
         let arm64 = "\
 processor\t: 0
@@ -766,8 +621,20 @@ BogoMIPS\t: 100.00
 CPU part\t: 0xd0c
 Hardware\t: ARM Neoverse
 ";
-        let (models, fallback) = parse_cpuinfo(arm64);
-        assert_eq!(models, vec![(String::new(), 0), (String::new(), 0)]);
-        assert_eq!(fallback, "ARM Neoverse");
+        let info = parse_cpuinfo(arm64);
+        assert_eq!(
+            info.models,
+            vec![
+                CpuModel {
+                    model: String::new(),
+                    speed: 0,
+                },
+                CpuModel {
+                    model: String::new(),
+                    speed: 0,
+                },
+            ]
+        );
+        assert_eq!(info.fallback_model, "ARM Neoverse");
     }
 }

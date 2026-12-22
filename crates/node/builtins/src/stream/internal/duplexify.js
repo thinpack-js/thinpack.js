@@ -36,7 +36,7 @@ const from = require('node:thinpack/internal/streams/from');
 const {
   isBlob,
 } = require('node:thinpack/internal/blob');
-const { AbortController } = require('node:thinpack/internal/abort_controller');
+const { AbortController } = globalThis.__thinpack_abort ?? require('node:thinpack/internal/abort_impl');
 
 // This is needed for pre node 17.
 class Duplexify extends Duplex {

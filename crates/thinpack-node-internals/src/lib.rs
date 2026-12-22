@@ -99,10 +99,6 @@ const BUILTINS: &[ExtensionFileSource] = &[
         thinpack_js::js!("validators.js"),
     ),
     ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/abort_controller",
-        thinpack_js::js!("abort_controller_module.js"),
-    ),
-    ExtensionFileSource::new_compressed(
         "node:thinpack/internal/async_hooks",
         thinpack_js::js!("async_hooks.js"),
     ),

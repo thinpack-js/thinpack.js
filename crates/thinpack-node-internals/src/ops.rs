@@ -36,6 +36,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_base64_slice(),
     op_binding_compare(),
     op_binding_errnos(),
+    op_binding_fs_flags(),
     op_binding_hex_decode(),
     op_binding_hex_slice(),
     op_binding_index_of(),
@@ -630,6 +631,49 @@ fn extend_platform_errnos(entries: &mut Vec<(&'static str, i32)>) {
     entries.push(("EDEADLOCK", libc::EDEADLK));
     #[cfg(windows)]
     entries.push(("EDEADLOCK", 36));
+}
+
+/// The host's `fs.constants.O_*` open flags, one `NAME=NUMBER` per line.
+#[op2]
+#[string]
+pub(crate) fn op_binding_fs_flags() -> String {
+    format_constants(&fs_flags())
+}
+
+#[cfg(unix)]
+fn fs_flags() -> Vec<(&'static str, i32)> {
+    let mut flags = vec![
+        ("O_RDONLY", libc::O_RDONLY),
+        ("O_WRONLY", libc::O_WRONLY),
+        ("O_RDWR", libc::O_RDWR),
+        ("O_CREAT", libc::O_CREAT),
+        ("O_EXCL", libc::O_EXCL),
+        ("O_NOCTTY", libc::O_NOCTTY),
+        ("O_TRUNC", libc::O_TRUNC),
+        ("O_APPEND", libc::O_APPEND),
+        ("O_DIRECTORY", libc::O_DIRECTORY),
+        ("O_NOFOLLOW", libc::O_NOFOLLOW),
+        ("O_SYNC", libc::O_SYNC),
+        ("O_DSYNC", libc::O_DSYNC),
+        ("O_NONBLOCK", libc::O_NONBLOCK),
+    ];
+    #[cfg(target_os = "linux")]
+    flags.extend([("O_NOATIME", libc::O_NOATIME), ("O_DIRECT", libc::O_DIRECT)]);
+    flags
+}
+
+#[cfg(windows)]
+fn fs_flags() -> Vec<(&'static str, i32)> {
+    // Universal C Runtime `<fcntl.h>` values matching Node's `fs.constants`.
+    vec![
+        ("O_RDONLY", 0),
+        ("O_WRONLY", 1),
+        ("O_RDWR", 2),
+        ("O_CREAT", 0x0100),
+        ("O_EXCL", 0x0400),
+        ("O_TRUNC", 0x0200),
+        ("O_APPEND", 0x0008),
+    ]
 }
 
 fn format_constants(entries: &[(&'static str, i32)]) -> String {

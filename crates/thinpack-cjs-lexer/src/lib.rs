@@ -64,6 +64,19 @@ pub struct Analysis {
 mod cxx_runtime {
     use std::ffi::c_void;
 
+    // Keep these symbols out of `.dynsym` so builds that also link
+    // `libstdc++.so.6` (such as unoptimized debug/test binaries) do not
+    // interpose the C++ runtime's global allocation or throw helpers.
+    std::arch::global_asm!(
+        ".hidden _Znwm",
+        ".hidden _ZnwmRKSt9nothrow_t",
+        ".hidden _ZdlPvm",
+        ".hidden _ZdlPv",
+        ".hidden _ZSt7nothrow",
+        ".hidden _ZSt20__throw_length_errorPKc",
+        ".hidden _ZSt17__throw_bad_allocv",
+    );
+
     // SAFETY: these are the standard C allocation functions from the linked
     // libc; `malloc` returns memory aligned for `max_align_t` (16 bytes on the
     // Linux targets Thinpack supports), matching C++ `operator new`.

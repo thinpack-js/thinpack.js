@@ -104,7 +104,7 @@ const getBuffer = getLazy(() => require('node:buffer').Buffer);
 let abortController;
 
 function lazyAbortController() {
-  abortController ??= require('node:thinpack/internal/abort_controller');
+  abortController ??= globalThis.__thinpack_abort ?? require('node:thinpack/internal/abort_impl');
   return abortController;
 }
 
