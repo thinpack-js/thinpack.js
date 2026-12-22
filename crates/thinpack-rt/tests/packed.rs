@@ -8466,6 +8466,99 @@ console.log('module named exports ok');
         capabilities: &["assert", "module", "ts_strip"],
         error: None,
     },
+    PackedTest {
+        name: "packed::require-esm-esmodule-interop",
+        directory: "require-esm-esmodule-interop",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+
+const envPaths = require('./env-paths.mjs');
+const __importDefault = (mod) => mod && mod.__esModule ? mod : { default: mod };
+const wrapped = __importDefault(envPaths);
+assert.equal(typeof wrapped.default, 'function');
+assert.equal(wrapped.default('cache'), '/tmp/cache');
+assert.deepEqual(
+  Object.keys(envPaths),
+  ['__esModule', 'bump', 'count', 'default', 'named'],
+);
+assert.deepEqual(
+  Object.getOwnPropertyDescriptor(envPaths, '__esModule'),
+  { value: true, writable: true, enumerable: true, configurable: false },
+);
+assert.equal(Object.getPrototypeOf(envPaths), null);
+assert.equal(Object.isExtensible(envPaths), false);
+assert.equal(Object.prototype.toString.call(envPaths), '[object Module]');
+assert.equal(envPaths.count, 0);
+envPaths.bump();
+assert.equal(envPaths.count, 1);
+
+const noDefault = require('./no-default.mjs');
+assert.deepEqual(Object.keys(noDefault), ['value']);
+assert.equal(Object.hasOwn(noDefault, '__esModule'), false);
+
+const override = require('./override.mjs');
+assert.equal(override.__esModule, false);
+assert.deepEqual(Object.keys(override), ['__esModule', 'default']);
+
+const direct = require('./direct.mjs');
+assert.deepEqual(direct, { answer: 9 });
+
+console.log('require(esm) esModule interop ok');
+",
+            ),
+            (
+                "/app/env-paths.mjs",
+                r"
+export let count = 0;
+export function bump() { count += 1; }
+export const named = 'named';
+export default function envPaths(name) { return '/tmp/' + name; }
+",
+            ),
+            ("/app/no-default.mjs", "export const value = 7;\n"),
+            (
+                "/app/override.mjs",
+                "export const __esModule = false;\nexport default 3;\n",
+            ),
+            (
+                "/app/direct.mjs",
+                "const value = { answer: 9 };\nexport { value as 'module.exports' };\nexport default 1;\n",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::stdin-non-tty-surface",
+        directory: "stdin-non-tty-surface",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+
+assert.notEqual(process.stdin.isTTY, true);
+assert.equal(Object.hasOwn(process.stdin, 'setRawMode'), false);
+assert.equal('setRawMode' in process.stdin, false);
+assert.equal(typeof process.stdin.setRawMode, 'undefined');
+assert.equal(Object.hasOwn(process.stdin, 'isRaw'), false);
+assert.equal('isRaw' in process.stdin, false);
+assert.equal(typeof process.stdin.isRaw, 'undefined');
+
+const rl = readline.createInterface({ input: process.stdin });
+assert.equal(rl.terminal, false);
+rl.close();
+console.log('non-TTY stdin surface ok');
+",
+        )],
+        capabilities: &["assert", "readline"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {

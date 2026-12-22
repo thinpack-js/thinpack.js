@@ -401,9 +401,9 @@
     return exports;
   };
   const requireEsm = (filename, url, parent) => {
-    let namespace;
+    let exports;
     try {
-      namespace = globalThis.__thinpack.core.requireEsm(url);
+      exports = globalThis.__thinpack.core.requireEsm(url);
     } catch (error) {
       // The engine tags top-level await with the standard `code\0detail`
       // message prefix and/or a `code` property.
@@ -416,11 +416,6 @@
       }
       throw error;
     }
-    // Node's require(esm) convention: an explicit `module.exports` export names
-    // the CommonJS value directly; otherwise require returns the namespace.
-    const exports = Object.hasOwn(namespace, "module.exports")
-      ? namespace["module.exports"]
-      : namespace;
     const module = {
       id: filename,
       filename,

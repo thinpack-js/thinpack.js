@@ -19,7 +19,7 @@ use thinpack_engine::{
 use url::Url;
 
 use crate::convert::engine_helpers;
-use crate::error::{RQuickJsError, exception_details, map_engine_error};
+use crate::error::{RQuickJsError, exception_details, map_engine_error, owns_string_property};
 
 /// Static import edges recorded by the resolver for active-cycle detection and
 /// Node-style link diagnostics.
@@ -60,6 +60,11 @@ pub(crate) struct ModuleStore {
     pending_promises: FxHashMap<usize, String>,
     /// Graphs currently being linked/evaluated synchronously by this backend.
     eval_graphs: Vec<FxHashSet<String>>,
+    /// Source text facades created for Node's `require(esm)` default interop,
+    /// keyed by the canonical module specifier.
+    require_esm_facades: FxHashMap<String, String>,
+    /// Monotonic suffix that keeps synthetic facade specifiers collision-free.
+    next_require_esm_facade: u64,
 }
 
 impl ModuleStore {
@@ -3148,41 +3153,162 @@ fn require_esm_in_ctx<'js>(
         )
     };
     if active && ready {
-        return module_namespace(ctx, ptr);
+        let namespace = module_namespace(ctx, ptr)?;
+        return require_esm_exports(ctx, registered, &canonical, namespace, false);
     }
-    let graph = registered.modules.borrow().module_graph(&canonical);
-    registered.modules.borrow_mut().eval_graphs.push(graph);
-    let evaluated = eval_module_ptr(ctx, &registered.modules, &canonical, ptr);
-    let _ = registered.modules.borrow_mut().eval_graphs.pop();
+    let namespace =
+        evaluate_require_esm_root(ctx, &registered.modules, &canonical, &canonical, ptr)?;
+    require_esm_exports(ctx, registered, &canonical, namespace, true)
+}
+
+/// Evaluates one root graph for `require(esm)` and waits for its synchronous outcome.
+fn evaluate_require_esm_root<'js>(
+    ctx: &Ctx<'js>,
+    modules: &Rc<RefCell<ModuleStore>>,
+    root: &str,
+    error_specifier: &str,
+    ptr: NonNull<qjs::JSModuleDef>,
+) -> rquickjs::Result<Value<'js>> {
+    let graph = modules.borrow().module_graph(root);
+    modules.borrow_mut().eval_graphs.push(graph);
+    let evaluated = eval_module_ptr(ctx, modules, root, ptr);
+    let _ = modules.borrow_mut().eval_graphs.pop();
     let value = evaluated?;
     let promise = Promise::from_value(value)
         .map_err(|_| Exception::throw_message(ctx, "module evaluation did not return a promise"))?;
     match promise.state() {
         PromiseState::Resolved => {
-            let namespace = module_namespace(ctx, ptr)?;
-            registered
-                .modules
-                .borrow_mut()
-                .set_graph_evaluated(&canonical);
-            Ok(namespace)
+            modules.borrow_mut().set_graph_evaluated(root);
+            module_namespace(ctx, ptr)
         }
         PromiseState::Pending => {
-            let _ = track_module_promise(ctx, &registered.modules, &canonical, &promise);
+            let _ = track_module_promise(ctx, modules, root, &promise);
             let message = format!(
-                "ERR_REQUIRE_ASYNC_MODULE\0module `{specifier}` has pending top-level await"
+                "ERR_REQUIRE_ASYNC_MODULE\0module `{error_specifier}` has pending top-level await"
             );
             Err(Exception::throw_message(ctx, &message))
         }
         PromiseState::Rejected => {
             let reason = consume_rejected_promise(ctx, &promise);
             let exception = exception_details(&reason);
-            registered
-                .modules
+            modules
                 .borrow_mut()
-                .set_status(&canonical, ModuleStatus::Rejected(exception));
+                .set_status(root, ModuleStatus::Rejected(exception));
             Err(ctx.throw(reason))
         }
     }
+}
+
+/// Applies Node's `populateCJSExportsFromESM` rules to a required ES module.
+fn require_esm_exports<'js>(
+    ctx: &Ctx<'js>,
+    registered: &RegisteredModules,
+    canonical: &str,
+    namespace: Value<'js>,
+    facade_allowed: bool,
+) -> rquickjs::Result<Value<'js>> {
+    let Some(object) = namespace.as_object() else {
+        return Ok(namespace);
+    };
+    if owns_string_property(object, "module.exports") {
+        return object.get::<_, Value<'js>>("module.exports");
+    }
+    // Node leaves modules without a default export, or with an explicit
+    // `__esModule` export, as the namespace object itself.
+    if !facade_allowed
+        || !owns_string_property(object, "default")
+        || owns_string_property(object, "__esModule")
+    {
+        return Ok(namespace);
+    }
+    require_esm_facade(ctx, registered, canonical)
+}
+
+/// Returns the live namespace of Node's `require(esm)` default-export facade.
+fn require_esm_facade<'js>(
+    ctx: &Ctx<'js>,
+    registered: &RegisteredModules,
+    canonical: &str,
+) -> rquickjs::Result<Value<'js>> {
+    let existing = {
+        let store = registered.modules.borrow();
+        store
+            .require_esm_facades
+            .get(canonical)
+            .and_then(|facade| store.declared.get(facade).copied())
+    };
+    if let Some(ptr) = existing {
+        return module_namespace(ctx, ptr);
+    }
+
+    let target = js_string_literal(canonical);
+    let source = ModuleSource::javascript(format!(
+        "export * from {target};\nexport {{ default }} from {target};\nexport const __esModule = true;\n"
+    ));
+    let facade = {
+        let mut store = registered.modules.borrow_mut();
+        let facade = loop {
+            let serial = store.next_require_esm_facade;
+            store.next_require_esm_facade = serial.wrapping_add(1);
+            let candidate = format!("thinpack-require-esm-facade:{serial}");
+            if !store.sources.contains_key(&candidate) && !store.declared.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        store.store_source_once(&facade, source.clone());
+        facade
+    };
+    let ptr = match declare_module_source(ctx, &facade, &source) {
+        Ok(ptr) => ptr,
+        Err(error) => {
+            registered.modules.borrow_mut().forget_source(&facade);
+            return Err(error);
+        }
+    };
+    registered
+        .modules
+        .borrow_mut()
+        .declared
+        .insert(facade.clone(), ptr);
+    let evaluated = evaluate_require_esm_root(ctx, &registered.modules, &facade, canonical, ptr);
+    match evaluated {
+        Ok(namespace) => {
+            registered
+                .modules
+                .borrow_mut()
+                .require_esm_facades
+                .insert(canonical.to_owned(), facade);
+            Ok(namespace)
+        }
+        Err(error) => {
+            let mut store = registered.modules.borrow_mut();
+            store.declared.remove(&facade);
+            store.forget_source(&facade);
+            Err(error)
+        }
+    }
+}
+
+fn js_string_literal(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut literal = String::with_capacity(value.len() + 2);
+    literal.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => literal.push_str("\\\""),
+            '\\' => literal.push_str("\\\\"),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            other if (other as u32) < 0x20 => {
+                let _ = write!(literal, "\\u{:04x}", other as u32);
+            }
+            other => literal.push(other),
+        }
+    }
+    literal.push('"');
+    literal
 }
 
 fn consume_rejected_promise<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Value<'js> {

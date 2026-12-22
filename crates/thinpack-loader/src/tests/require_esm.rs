@@ -328,6 +328,119 @@ if (globalThis.__missingFailure !== 'Error|ERR_MODULE_NOT_FOUND|' + expectedUrl)
 }
 
 #[test]
+fn require_esm_facade_matches_node_interop_and_live_bindings() {
+    let directory = fixture("facade");
+    let facade = write(
+        &directory,
+        "facade.mjs",
+        "export let count = 0;\n\
+         export function bump() { count += 1; }\n\
+         export default function greet(name) { return 'hello ' + name; }\n\
+         export const named = 'value';\n",
+    );
+    let nodefault = write(&directory, "nodefault.mjs", "export const value = 7;\n");
+    let overridden = write(
+        &directory,
+        "override.mjs",
+        "export const __esModule = false;\nexport default 3;\n",
+    );
+    let facade_path = path_literal(&facade);
+    let nodefault_path = path_literal(&nodefault);
+    let override_path = path_literal(&overridden);
+    let facade_url = js_string_literal(file_url(&facade).expect("file URL").as_str());
+    let mut runtime = runtime();
+    runtime
+        .execute_script(
+            "<require-esm-facade>",
+            &format!(
+                r"
+const facade = require({facade_path});
+const keys = '__esModule,bump,count,default,named';
+if (Object.keys(facade).join(',') !== keys) {{
+  throw new Error('unexpected facade keys: ' + Object.keys(facade).join(','));
+}}
+if (Object.getOwnPropertyNames(facade).join(',') !== keys) {{
+  throw new Error('unexpected facade own names: ' + Object.getOwnPropertyNames(facade).join(','));
+}}
+const marker = Object.getOwnPropertyDescriptor(facade, '__esModule');
+if (!marker || marker.value !== true || marker.writable !== true ||
+    marker.enumerable !== true || marker.configurable !== false) {{
+  throw new Error('unexpected __esModule descriptor');
+}}
+if (Object.getPrototypeOf(facade) !== null || Object.isExtensible(facade)) {{
+  throw new Error('facade is not a sealed null-prototype module namespace');
+}}
+if (Object.prototype.toString.call(facade) !== '[object Module]') {{
+  throw new Error('facade is not a Module namespace');
+}}
+const tag = Object.getOwnPropertyDescriptor(facade, Symbol.toStringTag);
+if (!tag || tag.value !== 'Module' || tag.writable !== false ||
+    tag.enumerable !== false || tag.configurable !== false) {{
+  throw new Error('unexpected Symbol.toStringTag descriptor');
+}}
+const __importDefault = (mod) => mod && mod.__esModule ? mod : {{ default: mod }};
+if (__importDefault(facade).default('world') !== 'hello world') {{
+  throw new Error('__importDefault did not see the default export');
+}}
+if (facade.count !== 0 || facade.count === undefined) {{
+  throw new Error('facade initial live binding was wrong');
+}}
+facade.bump();
+if (facade.count !== 1) throw new Error('facade did not preserve live bindings');
+let rejected = false;
+try {{
+  (function () {{ 'use strict'; facade.count = 9; }})();
+}} catch (error) {{
+  rejected = error instanceof TypeError;
+}}
+if (!rejected || facade.count !== 1) throw new Error('facade namespace was writable');
+
+const plain = require({nodefault_path});
+if (Object.hasOwn(plain, '__esModule') || Object.keys(plain).join(',') !== 'value') {{
+  throw new Error('module without default should stay the raw namespace');
+}}
+
+const override = require({override_path});
+if (!Object.hasOwn(override, '__esModule') || override.__esModule !== false ||
+    Object.keys(override).join(',') !== '__esModule,default') {{
+  throw new Error('explicit __esModule export was not preserved');
+}}
+
+globalThis.__requireFacade = facade;
+Promise.resolve(import({facade_url})).then((namespace) => {{
+  globalThis.__importedFacade = namespace;
+}});
+"
+            ),
+        )
+        .expect("require ES module facades");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime")
+        .block_on(runtime.run_event_loop())
+        .expect("run module event loop");
+    runtime
+        .execute_script(
+            "<check-require-esm-facade>",
+            r"
+const requiredFacade = globalThis.__requireFacade;
+const importedFacade = globalThis.__importedFacade;
+if (requiredFacade === importedFacade) {
+  throw new Error('require facade reused the import namespace');
+}
+if (Object.hasOwn(importedFacade, '__esModule')) {
+  throw new Error('import namespace gained require __esModule marker');
+}
+if (importedFacade.default('z') !== 'hello z' || importedFacade.named !== 'value') {
+  throw new Error('import namespace lost exports');
+}
+",
+        )
+        .expect("check import namespace stays separate from require facade");
+}
+
+#[test]
 fn esm_import_of_unmodified_host_commonjs_consumes_one_shot_source() {
     let directory = fixture("cjs-one-shot");
     let cjs = write(

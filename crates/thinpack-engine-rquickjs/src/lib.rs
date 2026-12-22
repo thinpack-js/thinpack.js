@@ -75,8 +75,12 @@
 //!   resolve/load/declare step without evaluation.
 //! - Synchronous `require(esm)`: the hidden `__thinpack.core.requireEsm(specifier)`
 //!   helper resolves, loads, declares and evaluates an ES module graph through the same
-//!   `QuickJS` module cache as static/dynamic imports and returns the live module
-//!   namespace object. While loading it notifies the host loader through
+//!   `QuickJS` module cache as static/dynamic imports. It returns the CJS-facing
+//!   exports Node exposes: an explicit `module.exports` export is returned directly,
+//!   modules without a default export or with an explicit `__esModule` export return
+//!   their live module namespace, and default-exporting modules return a live
+//!   source-text facade namespace that adds an enumerable `__esModule: true` marker.
+//!   While loading it notifies the host loader through
 //!   `begin_sync_require`/`end_sync_require` so asynchronous loader hooks are bypassed.
 //!   A module whose evaluation promise is still pending because of top-level await
 //!   throws an `Error` with message prefix `ERR_REQUIRE_ASYNC_MODULE\0`; source that
@@ -109,8 +113,10 @@
 //!   with `specifier` as the script filename) in the current context and returns
 //!   `[value, null]` or `[null, { thrown, isNativeError, isCompileError }]` using real JS
 //!   values without `OpValue` conversion. `requireEsm(specifier)` synchronously
-//!   evaluates an ES module through the installed host loader and returns its namespace
-//!   object (see the synchronous `require(esm)` notes above).
+//!   evaluates an ES module through the installed host loader and returns the
+//!   CJS-facing exports Node's `require(esm)` exposes, including the live
+//!   `__esModule` facade for default-exporting modules (see the synchronous
+//!   `require(esm)` notes above).
 //! - `getPromiseDetails` returns `[0, null]`/`[1, value]`/`[2, reason]` for real promises
 //!   without marking rejections handled. `registerErrorClass` extends the op and promise
 //!   rejection error factory; built-in error names are pre-registered and duplicate

@@ -183,7 +183,7 @@ fn exception_properties<'js>(exception: &Exception<'js>) -> Vec<(String, String)
     properties
 }
 
-fn owns_string_property(object: &Object<'_>, name: &str) -> bool {
+pub(crate) fn owns_string_property(object: &Object<'_>, name: &str) -> bool {
     let ctx = object.ctx();
     let ctx_ptr = ctx.as_raw().as_ptr();
     let Ok(name_len) = qjs::size_t::try_from(name.len()) else {

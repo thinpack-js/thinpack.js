@@ -1067,6 +1067,12 @@
           return this;
         },
       };
+      if (!result.isTTY) {
+        // Node's non-TTY stdin is a plain readable socket, not a TTY stream;
+        // feature detection relies on both raw-mode members being absent.
+        delete result.isRaw;
+        delete result.setRawMode;
+      }
       emitter = installEmitter(result, (event) => {
         if (event === "data") {
           flowing = true;
