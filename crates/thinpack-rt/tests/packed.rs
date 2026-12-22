@@ -6128,7 +6128,7 @@ const readLines = async (createInterface) => {
         entry: "/app/main.js",
         files: &[(
             "/app/main.js",
-            r#"
+            r"
 const assert = require('node:assert/strict');
 const readline = require('node:readline');
 const readlinePromises = require('node:readline/promises');
@@ -6271,7 +6271,7 @@ const { PassThrough } = require('node:stream');
   console.error(error);
   process.exitCode = 1;
 });
-"#,
+",
         )],
         capabilities: &["assert", "readline", "stream"],
         error: None,
