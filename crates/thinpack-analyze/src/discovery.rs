@@ -9,7 +9,7 @@ use oxc_ast::ast::{AssignmentTarget, CallExpression, Expression};
 use oxc_semantic::{Semantic, SymbolId};
 use rustc_hash::FxHashSet;
 
-use crate::require;
+use crate::{require, semantic_util};
 
 /// Whether `call` is `yargs.commandDir(...)` on a value loaded from `yargs`.
 pub(crate) fn is_yargs_command_dir(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> bool {
@@ -30,13 +30,14 @@ fn is_yargs_value(
     }
     match expression.without_parentheses() {
         Expression::Identifier(identifier) => {
-            let Some(symbol) = require::referenced_symbol(identifier, semantic.scoping()) else {
+            let Some(symbol) = semantic_util::referenced_symbol(identifier, semantic.scoping())
+            else {
                 return false;
             };
             if !visiting.insert(symbol) {
                 return false;
             }
-            let value = require::initializer(symbol, semantic).map_or_else(
+            let value = semantic_util::initializer(symbol, semantic).map_or_else(
                 || {
                     // yargs command modules receive their parser as the
                     // `builder(yargs)` parameter; nested `.commandDir(...)`

@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow, bail};
 use thinpack_analyze::{
     Analysis, DirectoryExpansion, StaticDir, StaticDirPolicy, TargetPlatform,
-    analyze_roots_with_directories_for_target,
+    analyze_roots_with_directories_for_target, discover_babel_config_packages,
 };
 use thinpack_caps::Module;
-use thinpack_resolve::{HostFs, Resolver, normalize};
+use thinpack_resolve::{HostFs, normalize};
 use walkdir::WalkDir;
 
 use crate::options::Options;
@@ -84,91 +84,6 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
         analysis,
         capabilities,
     })
-}
-
-/// Babel resolves preset and plugin package names written in its JSON config
-/// relative to the config directory. A standalone pack has to carry those
-/// packages even though no JavaScript module imports them statically.
-fn discover_babel_config_packages(root: &Path) -> Vec<PathBuf> {
-    let config_path = [".babelrc", ".babelrc.json", "babel.config.json"]
-        .into_iter()
-        .map(|name| root.join(name))
-        .find(|path| path.is_file());
-    let Some(config_path) = config_path else {
-        return Vec::new();
-    };
-    let Ok(bytes) = std::fs::read(&config_path) else {
-        return Vec::new();
-    };
-    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Vec::new();
-    };
-    let resolver = Resolver::new(&HostFs);
-    let mut packages = Vec::new();
-    for (field, kind) in [("presets", "preset"), ("plugins", "plugin")] {
-        let Some(entries) = config.get(field).and_then(serde_json::Value::as_array) else {
-            continue;
-        };
-        for entry in entries {
-            let name = match entry {
-                serde_json::Value::String(name) => name.as_str(),
-                serde_json::Value::Array(items) => {
-                    let Some(name) = items.first().and_then(serde_json::Value::as_str) else {
-                        continue;
-                    };
-                    name
-                }
-                _ => continue,
-            };
-            if name.starts_with('.') || name.starts_with('/') {
-                continue;
-            }
-            let specifier = standardize_babel_package(kind, name);
-            let Ok(entry_path) = resolver.resolve_path(&specifier, &config_path) else {
-                continue;
-            };
-            let package_name = thinpack_resolve::package_name(&specifier);
-            let package_path = Path::new(package_name);
-            let Some(directory) = entry_path.parent().and_then(|parent| {
-                parent.ancestors().find(|ancestor| {
-                    ancestor.ends_with(package_path) && ancestor.join("package.json").is_file()
-                })
-            }) else {
-                continue;
-            };
-            let directory = directory.to_path_buf();
-            if !packages.contains(&directory) {
-                packages.push(directory);
-            }
-        }
-    }
-    packages
-}
-
-fn standardize_babel_package(kind: &str, name: &str) -> String {
-    let name = name.strip_prefix("module:").unwrap_or(name);
-    if let Some(rest) = name.strip_prefix("@babel/") {
-        if rest.starts_with(&format!("{kind}-")) {
-            return name.to_owned();
-        }
-        return format!("@babel/{kind}-{rest}");
-    }
-    if name.starts_with('@') {
-        let Some((scope, package)) = name.split_once('/') else {
-            return format!("{name}/babel-{kind}");
-        };
-        let marker = format!("babel-{kind}");
-        if package.starts_with(&format!("{kind}-")) || package.contains(&marker) {
-            return name.to_owned();
-        }
-        return format!("{scope}/babel-{kind}-{package}");
-    }
-    let prefix = format!("babel-{kind}-");
-    if name.starts_with(&prefix) {
-        name.to_owned()
-    } else {
-        format!("{prefix}{name}")
-    }
 }
 
 /// The project's policy for directories the graph discovers. The payload is

@@ -3,99 +3,85 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryOperator,
-    BindingPattern, CallExpression, Expression, FormalParameters, IdentifierReference,
-    LogicalOperator, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement,
-    StaticMemberExpression, UnaryOperator,
+    Argument, ArrayExpression, AssignmentOperator, BinaryOperator, BindingPattern, CallExpression,
+    Expression, FormalParameters, IdentifierReference, LogicalOperator, ObjectExpression,
+    ObjectPropertyKind, Program, PropertyKey, Statement, UnaryOperator,
 };
-use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
+use oxc_semantic::{IsGlobalReference, NodeId, Reference, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(crate) fn bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
-    let mut bindings: FxHashSet<SymbolId> = semantic
-        .scoping()
-        .symbol_ids()
-        .filter(|&symbol| {
-            initializer(symbol, semantic).is_some_and(|init| {
-                is_runtime_require(init, semantic)
-                    || is_create_require_result(init, semantic)
-                    || is_esbuild_wrapper(init, semantic)
-                    || is_require_fallback(init)
-            })
-        })
-        .collect();
-    bindings.extend(umd_factory_require_bindings(semantic));
-    bindings.extend(umd_wrapper_require_bindings(semantic));
-    bindings
+use crate::ast_util::{
+    call_argument, factory_return, is_import_meta_url, plain_object_expression, property_key,
+    string_literal,
+};
+use crate::semantic_util::{
+    direct_call_arguments, initializer, is_direct_call_callee, is_direct_new_callee,
+    is_export_assignment, is_exported, is_function_constructor, is_member_read, is_string_raw_tag,
+    literal_source, named_import, referenced_symbol, static_string, uses_arguments,
+};
+
+/// Per-module require bindings, browserify wrapper maps, and parameter
+/// specifier targets collected in a single `semantic.nodes()` pass.
+pub(crate) struct LoadAnalysis<'a> {
+    pub(crate) require_bindings: FxHashSet<SymbolId>,
+    pub(crate) module_wrapper_requires: FxHashMap<SymbolId, &'a ObjectExpression<'a>>,
+    pub(crate) parameter_specifiers: FxHashMap<SymbolId, ParameterArguments<'a>>,
 }
 
-/// Dependency maps of browserify-style module wrappers, keyed by the wrapper's
-/// local `require` parameter.
-///
-/// Browserify stores each module as an entry
-/// `[function (require, module, exports) { ... }, { "./dep": 2, "fs": undefined }]`
-/// in its module table. The runtime supplies the wrapper's `require` parameter:
-/// mapped entries load bundled modules, while an entry mapped to `undefined`
-/// falls back to the host module's real `require`. Only that table-entry shape
-/// with an explicit `undefined` entry is recognized, so an arbitrary function
-/// that happens to name a parameter `require` is not treated as a module loader.
-pub(crate) fn module_wrapper_requires<'a>(
-    semantic: &Semantic<'a>,
-) -> FxHashMap<SymbolId, &'a ObjectExpression<'a>> {
+pub(crate) fn analyze_loads<'a>(semantic: &Semantic<'a>) -> LoadAnalysis<'a> {
     let nodes = semantic.nodes();
     let scoping = semantic.scoping();
-    let mut requires = FxHashMap::default();
+    let mut require_bindings = FxHashSet::default();
+    let mut module_wrapper_requires = FxHashMap::default();
+    let mut parameter_specifiers = FxHashMap::default();
+    let mut method_calls = None;
+
     for node in nodes.iter() {
-        let AstKind::ArrayExpression(entry) = node.kind() else {
-            continue;
-        };
-        let AstKind::ObjectProperty(property) = nodes.parent_kind(node.id()) else {
-            continue;
-        };
-        if entry.elements.len() != 2 || !is_module_table_key(&property.key) {
-            continue;
-        }
-        let Some(first) = entry.elements[0].as_expression() else {
-            continue;
-        };
-        let Some(second) = entry.elements[1].as_expression() else {
-            continue;
-        };
-        let params = match first.without_parentheses() {
-            Expression::FunctionExpression(wrapper) if !wrapper.r#async && !wrapper.generator => {
-                &wrapper.params
+        match node.kind() {
+            AstKind::ArrayExpression(entry) => {
+                if let Some((symbol, dependencies)) =
+                    module_wrapper_require(node.id(), entry, semantic)
+                {
+                    module_wrapper_requires.insert(symbol, dependencies);
+                }
             }
-            Expression::ArrowFunctionExpression(wrapper) if !wrapper.r#async => &wrapper.params,
-            _ => continue,
-        };
-        let Some(parameter) = params.items.first() else {
-            continue;
-        };
-        if parameter.initializer.is_some() {
-            continue;
+            AstKind::CallExpression(call) => {
+                collect_umd_require_bindings(call, semantic, &mut require_bindings);
+            }
+            AstKind::Function(function) => {
+                collect_parameter_specifiers(
+                    node.id(),
+                    &function.params,
+                    function.scope_id.get(),
+                    semantic,
+                    &mut method_calls,
+                    &mut parameter_specifiers,
+                );
+            }
+            AstKind::ArrowFunctionExpression(function) => {
+                collect_parameter_specifiers(
+                    node.id(),
+                    &function.params,
+                    function.scope_id.get(),
+                    semantic,
+                    &mut method_calls,
+                    &mut parameter_specifiers,
+                );
+            }
+            _ => {}
         }
-        let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
-            continue;
-        };
-        if binding.name != "require" {
-            continue;
-        }
-        let Some(symbol) = binding.symbol_id.get() else {
-            continue;
-        };
-        let Expression::ObjectExpression(dependencies) = second.without_parentheses() else {
-            continue;
-        };
-        let dependencies = &**dependencies;
-        if !plain_object_expression(dependencies)
-            || scoping.symbol_is_mutated(symbol)
-            || !scoping.symbol_redeclarations(symbol).is_empty()
-        {
-            continue;
-        }
-        requires.insert(symbol, dependencies);
     }
+
+    require_bindings.extend(scoping.symbol_ids().filter(|&symbol| {
+        initializer(symbol, semantic).is_some_and(|init| {
+            is_runtime_require(init, semantic)
+                || is_create_require_result(init, semantic)
+                || is_esbuild_wrapper(init, semantic)
+                || is_require_fallback(init)
+        })
+    }));
+
     // A stable local alias of a wrapper's `require` follows the same rules as
     // an alias of the runtime `require`.
     let aliases: Vec<_> = scoping
@@ -105,11 +91,68 @@ pub(crate) fn module_wrapper_requires<'a>(
                 return None;
             };
             let target = referenced_symbol(identifier, scoping)?;
-            Some((symbol, *requires.get(&target)?))
+            Some((symbol, *module_wrapper_requires.get(&target)?))
         })
         .collect();
-    requires.extend(aliases);
-    requires
+    module_wrapper_requires.extend(aliases);
+
+    LoadAnalysis {
+        require_bindings,
+        module_wrapper_requires,
+        parameter_specifiers,
+    }
+}
+
+fn wrapper_params<'a>(expression: &'a Expression<'a>) -> Option<&'a FormalParameters<'a>> {
+    match expression.without_parentheses() {
+        Expression::FunctionExpression(wrapper) if !wrapper.r#async && !wrapper.generator => {
+            Some(&wrapper.params)
+        }
+        Expression::ArrowFunctionExpression(wrapper) if !wrapper.r#async => Some(&wrapper.params),
+        _ => None,
+    }
+}
+
+/// Dependency map entry of a browserify-style module wrapper:
+/// `[function (require, module, exports) { ... }, { "./dep": 2, "fs": undefined }]`.
+fn module_wrapper_require<'a>(
+    node_id: NodeId,
+    entry: &'a ArrayExpression<'a>,
+    semantic: &Semantic<'a>,
+) -> Option<(SymbolId, &'a ObjectExpression<'a>)> {
+    let nodes = semantic.nodes();
+    let scoping = semantic.scoping();
+    let AstKind::ObjectProperty(property) = nodes.parent_kind(node_id) else {
+        return None;
+    };
+    if entry.elements.len() != 2 || !is_module_table_key(&property.key) {
+        return None;
+    }
+    let first = entry.elements[0].as_expression()?;
+    let second = entry.elements[1].as_expression()?;
+    let params = wrapper_params(first)?;
+    let parameter = params.items.first()?;
+    if parameter.initializer.is_some() {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
+        return None;
+    };
+    if binding.name != "require" {
+        return None;
+    }
+    let symbol = binding.symbol_id.get()?;
+    let Expression::ObjectExpression(dependencies) = second.without_parentheses() else {
+        return None;
+    };
+    let dependencies = &**dependencies;
+    if !plain_object_expression(dependencies)
+        || scoping.symbol_is_mutated(symbol)
+        || !scoping.symbol_redeclarations(symbol).is_empty()
+    {
+        return None;
+    }
+    Some((symbol, dependencies))
 }
 
 /// Browserify's module table keys are numeric module IDs.
@@ -219,52 +262,67 @@ fn is_require_fallback(expression: &Expression<'_>) -> bool {
     )
 }
 
-/// Parameters of an inline wrapper function whose own parameter receives the
-/// `CommonJS` runtime `require`, such as the UMD IIFE
-/// `(function (require, exports, module) { ... })(typeof require === "function"
-/// ? require : null, ...)`.
-///
-/// The wrapper parameter shadows the real module-level `require`, but the call
-/// supplies that runtime `require` whenever it is callable. Only direct inline
-/// calls with a proven runtime `require` argument are recognized.
-fn umd_wrapper_require_bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
-    let nodes = semantic.nodes();
-    let mut bindings = FxHashSet::default();
-    for node in nodes.iter() {
-        let AstKind::CallExpression(call) = node.kind() else {
+/// Parameters of an inline wrapper or factory function that receive the
+/// `CommonJS` runtime `require`, covering both UMD IIFEs and TypeScript's
+/// `factory(require, exports)` wrappers.
+fn collect_umd_require_bindings(
+    call: &CallExpression<'_>,
+    semantic: &Semantic<'_>,
+    bindings: &mut FxHashSet<SymbolId>,
+) {
+    let Some(params) = wrapper_params(&call.callee) else {
+        return;
+    };
+    for (index, parameter) in params.items.iter().enumerate() {
+        if parameter.initializer.is_some() {
+            continue;
+        }
+        let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
             continue;
         };
-        let params = match call.callee.without_parentheses() {
-            Expression::FunctionExpression(wrapper) if !wrapper.r#async && !wrapper.generator => {
-                &wrapper.params
-            }
-            Expression::ArrowFunctionExpression(wrapper) if !wrapper.r#async => &wrapper.params,
-            _ => continue,
+        let Some(symbol) = binding.symbol_id.get() else {
+            continue;
         };
-        for (index, parameter) in params.items.iter().enumerate() {
-            if parameter.initializer.is_some() {
+        let Some(argument) = call_argument(call, index) else {
+            continue;
+        };
+        // Direct UMD wrapper: `(function (require, ...) { ... })(typeof require === ... ? require : null)`
+        if wrapper_require_parameter_is_stable(symbol, semantic)
+            && (is_conditional_runtime_require(argument, semantic)
+                || is_runtime_require(argument, semantic))
+        {
+            bindings.insert(symbol);
+        }
+        // Factory UMD wrapper: `(function (factory) { factory(require, exports); })(function (require, exports) { ... })`
+        if semantic.scoping().symbol_is_mutated(symbol) {
+            continue;
+        }
+        let Some(factory_params) = wrapper_params(argument) else {
+            continue;
+        };
+        for (factory_index, factory_parameter) in factory_params.items.iter().enumerate() {
+            if factory_parameter.initializer.is_some() {
                 continue;
             }
-            let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
+            let BindingPattern::BindingIdentifier(binding) = &factory_parameter.pattern else {
                 continue;
             };
-            let Some(symbol) = binding.symbol_id.get() else {
+            let Some(factory_parameter) = binding.symbol_id.get() else {
                 continue;
             };
-            if !wrapper_require_parameter_is_stable(symbol, semantic) {
+            if semantic.scoping().symbol_is_mutated(factory_parameter) {
                 continue;
             }
-            let Some(argument) = call_argument(call, index) else {
-                continue;
-            };
-            if is_conditional_runtime_require(argument, semantic)
-                || is_runtime_require(argument, semantic)
+            let arguments = direct_call_arguments(symbol, factory_index, semantic);
+            if !arguments.is_empty()
+                && arguments
+                    .iter()
+                    .all(|argument| is_runtime_require(argument, semantic))
             {
-                bindings.insert(symbol);
+                bindings.insert(factory_parameter);
             }
         }
     }
-    bindings
 }
 
 /// The wrapper parameter may only be reassigned in a guarded `if (!require)`
@@ -368,83 +426,8 @@ fn is_absent_require_fallback(expression: &Expression<'_>, semantic: &Semantic<'
     }
 }
 
-/// Function parameters that a TypeScript UMD wrapper receives through
-/// `factory(require, exports)`.
-///
-/// The factory is an inline callback passed to an IIFE. Its `require` parameter
-/// is shadowed by the callback signature, but the CJS branch invokes the callback
-/// with this module's real `require`, so static loads inside the factory are real
-/// dependency edges. Only inline callbacks passed to direct IIFE calls are
-/// considered, and the wrapper must pass a runtime `require` for every direct
-/// factory call at that argument position.
-fn umd_factory_require_bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
-    let nodes = semantic.nodes();
-    let mut bindings = FxHashSet::default();
-    for node in nodes.iter() {
-        let AstKind::CallExpression(call) = node.kind() else {
-            continue;
-        };
-        let wrapper_params = match call.callee.without_parentheses() {
-            Expression::FunctionExpression(wrapper) if !wrapper.r#async && !wrapper.generator => {
-                &wrapper.params
-            }
-            Expression::ArrowFunctionExpression(wrapper) if !wrapper.r#async => &wrapper.params,
-            _ => continue,
-        };
-        for (parameter_index, parameter) in wrapper_params.items.iter().enumerate() {
-            if parameter.initializer.is_some() {
-                continue;
-            }
-            let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
-                continue;
-            };
-            let Some(wrapper_parameter) = binding.symbol_id.get() else {
-                continue;
-            };
-            if semantic.scoping().symbol_is_mutated(wrapper_parameter) {
-                continue;
-            }
-            let Some(argument) = call_argument(call, parameter_index) else {
-                continue;
-            };
-            let factory_params = match argument.without_parentheses() {
-                Expression::FunctionExpression(factory)
-                    if !factory.r#async && !factory.generator =>
-                {
-                    &factory.params
-                }
-                Expression::ArrowFunctionExpression(factory) if !factory.r#async => &factory.params,
-                _ => continue,
-            };
-            for (factory_index, factory_parameter) in factory_params.items.iter().enumerate() {
-                if factory_parameter.initializer.is_some() {
-                    continue;
-                }
-                let BindingPattern::BindingIdentifier(binding) = &factory_parameter.pattern else {
-                    continue;
-                };
-                let Some(factory_parameter) = binding.symbol_id.get() else {
-                    continue;
-                };
-                if semantic.scoping().symbol_is_mutated(factory_parameter) {
-                    continue;
-                }
-                let arguments = direct_call_arguments(wrapper_parameter, factory_index, semantic);
-                if !arguments.is_empty()
-                    && arguments
-                        .iter()
-                        .all(|argument| is_runtime_require(argument, semantic))
-                {
-                    bindings.insert(factory_parameter);
-                }
-            }
-        }
-    }
-    bindings
-}
-
 pub(crate) fn exported_require_wrappers(
-    program: &oxc_ast::ast::Program<'_>,
+    program: &Program<'_>,
     semantic: &Semantic<'_>,
 ) -> FxHashSet<String> {
     let scoping = semantic.scoping();
@@ -488,43 +471,6 @@ pub(crate) fn exported_require_wrappers(
     names
 }
 
-pub(crate) fn named_imports<'a>(
-    program: &oxc_ast::ast::Program<'a>,
-) -> FxHashMap<SymbolId, (&'a str, &'a str)> {
-    program
-        .body
-        .iter()
-        .filter_map(|statement| {
-            let Statement::ImportDeclaration(import) = statement else {
-                return None;
-            };
-            Some((import.source.value.as_str()?, import.specifiers.as_ref()?))
-        })
-        .flat_map(|(source, specifiers)| {
-            specifiers.iter().filter_map(move |specifier| {
-                let oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(specifier) =
-                    specifier
-                else {
-                    return None;
-                };
-                Some((
-                    specifier.local.symbol_id.get()?,
-                    (source, specifier.imported.name().as_str()),
-                ))
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn referenced_symbol(
-    identifier: &IdentifierReference<'_>,
-    scoping: &Scoping,
-) -> Option<SymbolId> {
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
-}
-
 pub(crate) fn is_require_binding(
     identifier: &IdentifierReference<'_>,
     scoping: &Scoping,
@@ -545,40 +491,6 @@ fn matches_require_binding(
         .get_reference(reference)
         .symbol_id()
         .map_or_else(|| identifier.name == "require", matches_alias)
-}
-
-/// Whether `expression` is the immutable named import `name` from one of
-/// `modules`.
-///
-/// An ES module import binding cannot be reassigned, so every use resolves to the
-/// imported export itself, whether that is a built-in's own value or another
-/// module's export. A local binding, a destructure, or a namespace member is not
-/// an import binding and proves nothing.
-pub(crate) fn named_import(
-    expression: &Expression<'_>,
-    semantic: &Semantic<'_>,
-    name: &str,
-    modules: &[&str],
-) -> bool {
-    let Some(identifier) = expression.without_parentheses().get_identifier_reference() else {
-        return false;
-    };
-    let Some(symbol) = referenced_symbol(identifier, semantic.scoping()) else {
-        return false;
-    };
-    let declaration = semantic.symbol_declaration(symbol);
-    let AstKind::ImportSpecifier(specifier) = declaration.kind() else {
-        return false;
-    };
-    let AstKind::ImportDeclaration(import) = semantic.nodes().parent_kind(declaration.id()) else {
-        return false;
-    };
-    specifier.imported.name() == name
-        && import
-            .source
-            .value
-            .as_str()
-            .is_some_and(|module| modules.contains(&module))
 }
 
 /// Whether `expression` is the immutable binding `name` from one of `modules`,
@@ -644,145 +556,6 @@ fn destructured_module_binding(
         .and_then(Argument::as_expression)
         .and_then(|argument| static_string(argument, semantic))
         .is_some_and(|specifier| modules.contains(&specifier.as_str()))
-}
-
-/// Whether `expression` is a `URL` constructor the analyzer can trust.
-///
-/// The global `URL` is ordinary writable state, so a bare `URL` only proves the
-/// constructor while this module never writes it. A named import from `url` is
-/// immutable and stays valid even when the global is replaced.
-pub(crate) fn is_url_constructor(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
-    if named_import(expression, semantic, "URL", &["url", "node:url"]) {
-        return true;
-    }
-    let Some(identifier) = expression.without_parentheses().get_identifier_reference() else {
-        return false;
-    };
-    identifier.name == "URL"
-        && identifier.is_global_reference(semantic.scoping())
-        && global_url_is_stable(semantic)
-}
-
-/// Whether this module leaves the global `URL` constructor untouched.
-fn global_url_is_stable(semantic: &Semantic<'_>) -> bool {
-    let scoping = semantic.scoping();
-    let url_is_read_only =
-        scoping
-            .root_unresolved_references()
-            .get("URL")
-            .is_none_or(|references| {
-                references.iter().all(|&id| {
-                    let reference = scoping.get_reference(id);
-                    !reference.is_write() || is_global_url_self_assignment(reference, semantic)
-                })
-            });
-    let global_url_is_read_only = scoping
-        .root_unresolved_references()
-        .get("globalThis")
-        .is_none_or(|references| {
-            references.iter().all(|&id| {
-                let reference = scoping.get_reference(id);
-                if !reference.flags().is_member_write_target() {
-                    return true;
-                }
-                let AstKind::StaticMemberExpression(member) =
-                    semantic.nodes().parent_kind(reference.node_id())
-                else {
-                    return true;
-                };
-                member.property.name != "URL"
-            })
-        });
-    url_is_read_only && global_url_is_read_only
-}
-
-/// Whether `reference` writes `URL` back from `globalThis.URL`, which leaves
-/// the intrinsic constructor unchanged while `globalThis.URL` stays untouched.
-fn is_global_url_self_assignment(reference: &Reference, semantic: &Semantic<'_>) -> bool {
-    let AstKind::AssignmentExpression(assignment) =
-        semantic.nodes().parent_kind(reference.node_id())
-    else {
-        return false;
-    };
-    if assignment.operator != AssignmentOperator::Assign {
-        return false;
-    }
-    let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left else {
-        return false;
-    };
-    if target.name != "URL" {
-        return false;
-    }
-    let Expression::StaticMemberExpression(member) = assignment.right.without_parentheses() else {
-        return false;
-    };
-    member.property.name == "URL"
-        && matches!(
-            member.object.without_parentheses(),
-            Expression::Identifier(object)
-                if object.name == "globalThis"
-                    && object.is_global_reference(semantic.scoping())
-        )
-}
-
-/// Whether `expression` is `String.raw` with the untouched global `String`.
-pub(crate) fn is_string_raw_tag(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
-    let Expression::StaticMemberExpression(member) = expression.without_parentheses() else {
-        return false;
-    };
-    if member.property.name != "raw" {
-        return false;
-    }
-    let Expression::Identifier(object) = member.object.without_parentheses() else {
-        return false;
-    };
-    object.name == "String"
-        && object.is_global_reference(semantic.scoping())
-        && global_string_is_stable(semantic)
-}
-
-/// Whether this module leaves `String.raw` untouched. `String` and its `raw`
-/// property must not be written, either directly or through `globalThis`.
-fn global_string_is_stable(semantic: &Semantic<'_>) -> bool {
-    let scoping = semantic.scoping();
-    let string_is_read_only = scoping
-        .root_unresolved_references()
-        .get("String")
-        .is_none_or(|references| {
-            references.iter().all(|&id| {
-                let reference = scoping.get_reference(id);
-                if reference.is_write() {
-                    return false;
-                }
-                if !reference.flags().is_member_write_target() {
-                    return true;
-                }
-                let AstKind::StaticMemberExpression(member) =
-                    semantic.nodes().parent_kind(reference.node_id())
-                else {
-                    return true;
-                };
-                member.property.name != "raw"
-            })
-        });
-    let global_string_is_read_only = scoping
-        .root_unresolved_references()
-        .get("globalThis")
-        .is_none_or(|references| {
-            references.iter().all(|&id| {
-                let reference = scoping.get_reference(id);
-                if !reference.flags().is_member_write_target() {
-                    return true;
-                }
-                let AstKind::StaticMemberExpression(member) =
-                    semantic.nodes().parent_kind(reference.node_id())
-                else {
-                    return true;
-                };
-                member.property.name != "String"
-            })
-        });
-    string_is_read_only && global_string_is_read_only
 }
 
 /// The argument index a `Function`-built import factory reads its specifier from.
@@ -860,115 +633,6 @@ pub(crate) fn late_import_bindings(semantic: &Semantic<'_>) -> FxHashMap<SymbolI
             Some((symbol, LateImport { argument, span }))
         })
         .collect()
-}
-
-/// The argument expressions every direct call of a same-file function supplies
-/// for its parameters. The function's binding is neither exported nor
-/// reassigned, and each call keeps its own binding map so parameters supplied
-/// with different expressions yield a separate evaluation instead of a guessed
-/// union. A spread, a non-call reference, a mutated parameter, or a
-/// redeclaration leaves the function unresolved; a parameter without an
-/// expression argument stays absent from that call's map.
-pub(crate) fn direct_call_bindings<'a>(
-    symbol: SymbolId,
-    parameters: &'a FormalParameters<'a>,
-    scope: Option<ScopeId>,
-    semantic: &Semantic<'a>,
-) -> Option<Vec<(NodeId, FxHashMap<SymbolId, &'a Expression<'a>>)>> {
-    let scoping = semantic.scoping();
-    if parameters.rest.is_some()
-        || scope.is_some_and(|scope| scoping.scope_flags(scope).contains_direct_eval())
-        || is_exported(symbol, semantic)
-        || scoping.symbol_is_mutated(symbol)
-        || !scoping.symbol_redeclarations(symbol).is_empty()
-    {
-        return None;
-    }
-    let parameters = parameters
-        .items
-        .iter()
-        .map(|parameter| {
-            if parameter.initializer.is_some() {
-                return None;
-            }
-            let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
-                return None;
-            };
-            let symbol = binding.symbol_id.get()?;
-            (!scoping.symbol_is_mutated(symbol) && scoping.symbol_redeclarations(symbol).is_empty())
-                .then_some(symbol)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let mut calls = Vec::new();
-    for reference in semantic.symbol_references(symbol) {
-        if !is_direct_call_callee(reference, semantic) {
-            return None;
-        }
-        let AstKind::CallExpression(call) = semantic.nodes().parent_kind(reference.node_id())
-        else {
-            return None;
-        };
-        if call
-            .arguments
-            .iter()
-            .any(|argument| matches!(argument, Argument::SpreadElement(_)))
-        {
-            return None;
-        }
-        let bindings = parameters
-            .iter()
-            .enumerate()
-            .filter_map(|(index, parameter)| {
-                let argument = call
-                    .arguments
-                    .get(index)?
-                    .as_expression()?
-                    .without_parentheses();
-                Some((*parameter, argument))
-            })
-            .collect();
-        calls.push((call.node_id.get(), bindings));
-    }
-    (!calls.is_empty()).then_some(calls)
-}
-
-fn is_direct_call_callee(reference: &Reference, semantic: &Semantic<'_>) -> bool {
-    let AstKind::CallExpression(call) = semantic.nodes().parent_kind(reference.node_id()) else {
-        return false;
-    };
-    let AstKind::IdentifierReference(identifier) =
-        semantic.nodes().get_node(reference.node_id()).kind()
-    else {
-        return false;
-    };
-    call.callee
-        .get_identifier_reference()
-        .is_some_and(|callee| std::ptr::eq(callee, identifier))
-}
-
-fn is_function_constructor(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
-    match expression.without_parentheses() {
-        Expression::Identifier(identifier) => {
-            identifier.name == "Function" && identifier.is_global_reference(semantic.scoping())
-        }
-        Expression::StaticMemberExpression(member) => {
-            member.property.name == "Function"
-                && matches!(
-                    &member.object,
-                    Expression::Identifier(object)
-                        if object.name == "globalThis"
-                            && object.is_global_reference(semantic.scoping())
-                )
-        }
-        _ => false,
-    }
-}
-
-fn string_literal<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
-    match expression.without_parentheses() {
-        Expression::StringLiteral(literal) => literal.value.as_str(),
-        _ => None,
-    }
 }
 
 enum PendingSpecifier<'a, 'e> {
@@ -1119,7 +783,7 @@ fn local_target(
             if !visiting.insert(symbol) {
                 return false;
             }
-            let local = assigned_values(symbol, semantic)
+            let local = crate::semantic_util::assigned_values(symbol, semantic)
                 .into_iter()
                 .any(|value| local_target(value, semantic, visiting));
             visiting.remove(&symbol);
@@ -1269,22 +933,6 @@ fn is_get_builtin_module_callee(callee: &Expression<'_>) -> bool {
     )
 }
 
-/// A literal module source an expression spells directly, borrowed from the AST.
-fn literal_source<'a>(expression: &'a Expression<'a>, semantic: &Semantic<'a>) -> Option<&'a str> {
-    match expression.without_parentheses() {
-        Expression::StringLiteral(literal) => literal.value.as_str(),
-        Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
-            template.quasis.first()?.value.cooked?.as_str()
-        }
-        Expression::TaggedTemplateExpression(tagged)
-            if is_string_raw_tag(&tagged.tag, semantic) && tagged.quasi.expressions.is_empty() =>
-        {
-            Some(tagged.quasi.quasis.first()?.value.raw.as_str())
-        }
-        _ => None,
-    }
-}
-
 fn is_interop_helper(callee: &Expression<'_>) -> bool {
     let name = match callee.without_parentheses() {
         Expression::Identifier(identifier) => identifier.name.as_str(),
@@ -1361,460 +1009,6 @@ fn is_interop_helper_wrapping(
         .and_then(|argument| argument.without_parentheses().get_identifier_reference())
         .and_then(|identifier| referenced_symbol(identifier, semantic.scoping()))
         == Some(symbol)
-}
-
-/// The string an expression always produces, for the manifest and bin names a
-/// launcher reads out of a plain data object.
-///
-/// Only a literal, a template of static parts, and a property of a plain object
-/// literal are accepted. A property read is sound only while no alias or call can
-/// mutate or replace the object, so
-/// the object binding is limited to `const` initialized by an unambiguous literal
-/// whose references are member reads or known direct calls.
-pub(crate) fn static_string(
-    expression: &Expression<'_>,
-    semantic: &Semantic<'_>,
-) -> Option<String> {
-    if semantic.scoping().root_scope_flags().contains_direct_eval() {
-        return None;
-    }
-    static_string_with(expression, semantic, &mut FxHashSet::default())
-}
-
-fn static_string_with(
-    expression: &Expression<'_>,
-    semantic: &Semantic<'_>,
-    visiting: &mut FxHashSet<SymbolId>,
-) -> Option<String> {
-    match expression.without_parentheses() {
-        Expression::StringLiteral(literal) => Some(super::js_string(literal.value)),
-        Expression::TemplateLiteral(template) => {
-            let mut value = String::new();
-            for (index, quasi) in template.quasis.iter().enumerate() {
-                value.push_str(quasi.value.cooked?.as_str()?);
-                if let Some(expression) = template.expressions.get(index) {
-                    value.push_str(&static_string_with(expression, semantic, visiting)?);
-                }
-            }
-            Some(value)
-        }
-        Expression::TaggedTemplateExpression(tagged) => {
-            if !is_string_raw_tag(&tagged.tag, semantic) {
-                return None;
-            }
-            let mut value = String::new();
-            for (index, quasi) in tagged.quasi.quasis.iter().enumerate() {
-                value.push_str(quasi.value.raw.as_str());
-                if let Some(expression) = tagged.quasi.expressions.get(index) {
-                    value.push_str(&static_string_with(expression, semantic, visiting)?);
-                }
-            }
-            Some(value)
-        }
-        Expression::StaticMemberExpression(member) => member_value(member, semantic, visiting),
-        Expression::Identifier(identifier) => {
-            let symbol = referenced_symbol(identifier, semantic.scoping())?;
-            if !visiting.insert(symbol) {
-                return None;
-            }
-            let value = initializer(symbol, semantic)
-                .and_then(|init| static_string_with(init, semantic, visiting));
-            visiting.remove(&symbol);
-            value
-        }
-        Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
-            let left = static_string_with(&binary.left, semantic, visiting)?;
-            let right = static_string_with(&binary.right, semantic, visiting)?;
-            Some(left + &right)
-        }
-        _ => None,
-    }
-}
-
-/// A property of a plain object literal or of a parameter that every direct call
-/// passes such a literal (or a binding frozen by the same rules).
-fn member_value(
-    member: &StaticMemberExpression<'_>,
-    semantic: &Semantic<'_>,
-    visiting: &mut FxHashSet<SymbolId>,
-) -> Option<String> {
-    let property = member.property.name.as_str();
-    let Expression::Identifier(object) = member.object.without_parentheses() else {
-        return None;
-    };
-    let symbol = referenced_symbol(object, semantic.scoping())?;
-    if !visiting.insert(symbol) {
-        return None;
-    }
-    let value = if initializer(symbol, semantic).is_some() {
-        object_binding(symbol, semantic)
-            .and_then(|object| object_value(object, property, semantic, visiting))
-    } else {
-        parameter_value(symbol, semantic, |argument| {
-            object_argument_value(argument, property, semantic, visiting)
-        })
-    };
-    visiting.remove(&symbol);
-    value
-}
-
-/// A plain object literal: no spread, methods, accessors, computed keys, duplicate
-/// keys, or `__proto__`. The remaining properties have one unambiguous value.
-pub(crate) fn plain_object<'a>(expression: &'a Expression<'a>) -> Option<&'a ObjectExpression<'a>> {
-    let Expression::ObjectExpression(object) = expression.without_parentheses() else {
-        return None;
-    };
-    plain_object_expression(object).then_some(object)
-}
-
-/// [`plain_object`] for the object node itself.
-pub(crate) fn plain_object_expression(object: &ObjectExpression<'_>) -> bool {
-    let mut keys = FxHashSet::default();
-    object.properties.iter().all(|entry| {
-        let ObjectPropertyKind::ObjectProperty(property) = entry else {
-            return false;
-        };
-        if property.key.is_computed() {
-            return false;
-        }
-        property_key(&property.key).is_some_and(|key| key != "__proto__" && keys.insert(key))
-    })
-}
-
-/// The static name of a data property key.
-pub(crate) fn property_key<'a>(key: &PropertyKey<'a>) -> Option<&'a str> {
-    match key {
-        PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.as_str()),
-        PropertyKey::StaticStringLiteral(literal) => literal.value.as_str(),
-        _ => None,
-    }
-}
-
-fn object_value<'a>(
-    object: &'a ObjectExpression<'a>,
-    property_name: &str,
-    semantic: &Semantic<'a>,
-    visiting: &mut FxHashSet<SymbolId>,
-) -> Option<String> {
-    let property = object.properties.iter().find_map(|entry| {
-        let ObjectPropertyKind::ObjectProperty(property) = entry else {
-            return None;
-        };
-        (property_key(&property.key)? == property_name).then_some(property)
-    })?;
-    static_string_with(&property.value, semantic, visiting)
-}
-
-/// A `const` object that no visible reference can mutate, alias, or export.
-fn object_binding<'a>(
-    symbol: SymbolId,
-    semantic: &Semantic<'a>,
-) -> Option<&'a ObjectExpression<'a>> {
-    stable_object_with(symbol, semantic, false)
-}
-
-/// A stable plain object whose references only read members or publish the
-/// value through `exports`. Unlike [`object_binding`], a direct export is
-/// allowed; a later assignment, including one through an external caller of the
-/// exported object, is still invisible.
-pub(crate) fn stable_object<'a>(
-    symbol: SymbolId,
-    semantic: &Semantic<'a>,
-) -> Option<&'a ObjectExpression<'a>> {
-    stable_object_with(symbol, semantic, true)
-}
-
-fn stable_object_with<'a>(
-    symbol: SymbolId,
-    semantic: &Semantic<'a>,
-    allow_export: bool,
-) -> Option<&'a ObjectExpression<'a>> {
-    let object = plain_object(initializer(symbol, semantic)?)?;
-    if is_exported(symbol, semantic) {
-        return None;
-    }
-    semantic
-        .symbol_references(symbol)
-        .all(|reference| {
-            !reference.flags().is_member_write_target()
-                && (is_member_read(reference, semantic)
-                    || is_safe_call_argument(reference, semantic)
-                    || (allow_export && is_export_assignment(reference, semantic)))
-        })
-        .then_some(object)
-}
-
-fn object_argument_value(
-    argument: &Expression<'_>,
-    property: &str,
-    semantic: &Semantic<'_>,
-    visiting: &mut FxHashSet<SymbolId>,
-) -> Option<String> {
-    match argument.without_parentheses() {
-        Expression::ObjectExpression(_) => {
-            object_value(plain_object(argument)?, property, semantic, visiting)
-        }
-        Expression::Identifier(identifier) => {
-            let symbol = referenced_symbol(identifier, semantic.scoping())?;
-            if !visiting.insert(symbol) {
-                return None;
-            }
-            let value = object_binding(symbol, semantic)
-                .and_then(|object| object_value(object, property, semantic, visiting));
-            visiting.remove(&symbol);
-            value
-        }
-        _ => None,
-    }
-}
-
-/// The object a parameter receives, when every direct call passes the same plain
-/// object and the parameter only reads properties.
-fn parameter_value<T: PartialEq>(
-    symbol: SymbolId,
-    semantic: &Semantic<'_>,
-    mut evaluate: impl FnMut(&Expression<'_>) -> Option<T>,
-) -> Option<T> {
-    let declaration = semantic.symbol_declaration(symbol);
-    let parameter = declaration.kind().as_formal_parameter()?;
-    if parameter.initializer.is_some()
-        || !matches!(&parameter.pattern, BindingPattern::BindingIdentifier(_))
-        || !is_constant(symbol, semantic)
-        || !references_only_member_reads(symbol, semantic)
-    {
-        return None;
-    }
-    let nodes = semantic.nodes();
-    let (index, parameters) = nodes.ancestors(declaration.id()).find_map(|node| {
-        let parameters = node.kind().as_formal_parameters()?;
-        let index = parameters
-            .items
-            .iter()
-            .position(|item| item.node_id.get() == declaration.id())?;
-        Some((index, node))
-    })?;
-    let AstKind::ArrowFunctionExpression(function) = nodes.parent_node(parameters.id()).kind()
-    else {
-        return None;
-    };
-    let AstKind::VariableDeclarator(binding) = nodes.parent_node(function.node_id.get()).kind()
-    else {
-        return None;
-    };
-    let function_symbol = binding.id.get_binding_identifier()?.symbol_id.get()?;
-    if arrow_function(function_symbol, semantic).is_none_or(|bound| bound.span != function.span) {
-        return None;
-    }
-
-    let mut value = None;
-    for reference in semantic.symbol_references(function_symbol) {
-        let node = nodes.get_node(reference.node_id());
-        let AstKind::CallExpression(call) = nodes.parent_node(node.id()).kind() else {
-            return None;
-        };
-        let argument = call_argument(call, index)?;
-        let candidate = evaluate(argument)?;
-        if value.as_ref().is_some_and(|value| value != &candidate) {
-            return None;
-        }
-        value = Some(candidate);
-    }
-    value
-}
-
-/// The argument at `index`, unless a spread makes the position ambiguous.
-fn call_argument<'a>(call: &'a CallExpression<'a>, index: usize) -> Option<&'a Expression<'a>> {
-    if call
-        .arguments
-        .iter()
-        .any(|argument| matches!(argument, Argument::SpreadElement(_)))
-    {
-        return None;
-    }
-    call.arguments.get(index)?.as_expression()
-}
-
-fn is_member_read(reference: &Reference, semantic: &Semantic<'_>) -> bool {
-    let nodes = semantic.nodes();
-    let AstKind::StaticMemberExpression(member) = nodes.parent_kind(reference.node_id()) else {
-        return false;
-    };
-    !reference.is_write()
-        && !reference.flags().is_member_write_target()
-        && member
-            .object
-            .get_identifier_reference()
-            .is_some_and(|object| {
-                object.span() == nodes.get_node(reference.node_id()).kind().span()
-            })
-}
-
-/// A read passed straight to a local arrow whose parameter only reads properties.
-fn is_safe_call_argument(reference: &Reference, semantic: &Semantic<'_>) -> bool {
-    if reference.is_write() {
-        return false;
-    }
-    let nodes = semantic.nodes();
-    let AstKind::CallExpression(call) = nodes.parent_kind(reference.node_id()) else {
-        return false;
-    };
-    if call
-        .arguments
-        .iter()
-        .any(|argument| matches!(argument, Argument::SpreadElement(_)))
-    {
-        return false;
-    }
-    let span = nodes.get_node(reference.node_id()).kind().span();
-    let Some(index) = call.arguments.iter().position(|argument| {
-        argument.as_expression().is_some_and(|expression| {
-            expression
-                .without_parentheses()
-                .get_identifier_reference()
-                .is_some_and(|identifier| identifier.span() == span)
-        })
-    }) else {
-        return false;
-    };
-    let Expression::Identifier(callee) = call.callee.without_parentheses() else {
-        return false;
-    };
-    let Some(function_symbol) = referenced_symbol(callee, semantic.scoping()) else {
-        return false;
-    };
-    let Some(function) = arrow_function(function_symbol, semantic) else {
-        return false;
-    };
-    let Some(parameter) = parameter_symbol(function, index) else {
-        return false;
-    };
-    references_only_member_reads(parameter, semantic)
-}
-
-/// A local `const` arrow whose references are direct calls only.
-fn arrow_function<'a>(
-    symbol: SymbolId,
-    semantic: &Semantic<'a>,
-) -> Option<&'a oxc_ast::ast::ArrowFunctionExpression<'a>> {
-    let Expression::ArrowFunctionExpression(function) = initializer(symbol, semantic)? else {
-        return None;
-    };
-    if is_exported(symbol, semantic)
-        || !semantic
-            .symbol_references(symbol)
-            .all(|reference| is_direct_call_callee(reference, semantic))
-        || function
-            .scope_id
-            .get()
-            .is_some_and(|scope| semantic.scoping().scope_flags(scope).contains_direct_eval())
-    {
-        return None;
-    }
-    Some(function)
-}
-
-/// The simple identifier bound at `index`, without a default value.
-fn parameter_symbol(
-    function: &oxc_ast::ast::ArrowFunctionExpression<'_>,
-    index: usize,
-) -> Option<SymbolId> {
-    let parameter = function.params.items.get(index)?;
-    if parameter.initializer.is_some() {
-        return None;
-    }
-    let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
-        return None;
-    };
-    binding.symbol_id.get()
-}
-
-fn references_only_member_reads(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
-    semantic
-        .symbol_references(symbol)
-        .all(|reference| is_member_read(reference, semantic))
-}
-
-pub(crate) fn is_exported(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
-    let nodes = semantic.nodes();
-    let declaration = semantic.symbol_declaration(symbol);
-    let direct = match declaration.kind() {
-        AstKind::VariableDeclarator(_) => {
-            let variable = nodes.parent_id(declaration.id());
-            matches!(nodes.kind(variable), AstKind::VariableDeclaration(_))
-                && matches!(nodes.parent_kind(variable), AstKind::ExportDeclaration(_))
-        }
-        AstKind::Function(_) => matches!(
-            nodes.parent_kind(declaration.id()),
-            AstKind::ExportDeclaration(_) | AstKind::ExportDefaultDeclaration(_)
-        ),
-        _ => false,
-    };
-    direct
-        || semantic.symbol_references(symbol).any(|reference| {
-            if !reference.is_read() {
-                return false;
-            }
-            let parent = nodes.parent_id(reference.node_id());
-            match nodes.kind(parent) {
-                AstKind::ExportDefaultDeclaration(_) => true,
-                AstKind::ExportSpecifier(_) => {
-                    matches!(
-                        nodes.parent_kind(parent),
-                        AstKind::ExportNamedDeclaration(_)
-                    )
-                }
-                _ => false,
-            }
-        })
-}
-
-/// Every expression assigned to a binding: its initializer and each assignment.
-/// A computed module path often has no initializer and several assignments, so
-/// the literal prefix cannot be read from the declaration alone.
-pub(crate) fn assigned_values<'a>(
-    symbol: SymbolId,
-    semantic: &Semantic<'a>,
-) -> Vec<&'a Expression<'a>> {
-    let mut values = Vec::new();
-    if let AstKind::VariableDeclarator(declaration) = semantic.symbol_declaration(symbol).kind()
-        && let Some(init) = &declaration.init
-    {
-        values.push(init.without_parentheses());
-    }
-    for reference in semantic.symbol_references(symbol) {
-        if reference.is_write()
-            && let AstKind::AssignmentExpression(assignment) =
-                semantic.nodes().parent_kind(reference.node_id())
-        {
-            values.push(assignment.right.without_parentheses());
-        }
-    }
-    values
-}
-
-pub(crate) fn initializer<'a>(
-    symbol: SymbolId,
-    semantic: &Semantic<'a>,
-) -> Option<&'a Expression<'a>> {
-    let AstKind::VariableDeclarator(declaration) = semantic.symbol_declaration(symbol).kind()
-    else {
-        return None;
-    };
-    let init = declaration.init.as_ref()?;
-    let scoping = semantic.scoping();
-    (declaration.id.get_binding_identifier().is_some()
-        && scoping.symbol_redeclarations(symbol).is_empty()
-        && !scoping.symbol_is_mutated(symbol))
-    .then(|| init.without_parentheses())
-}
-
-/// Whether every reference only reads the binding. A property assignment mutates
-/// the object without writing the binding itself, so the member target flag matters.
-fn is_constant(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
-    !semantic.scoping().symbol_is_mutated(symbol)
-        && semantic
-            .symbol_references(symbol)
-            .all(|reference| !reference.flags().is_member_write_target())
 }
 
 /// The package-manifest specifiers whose loaded object is used to select a bin.
@@ -1995,40 +1189,6 @@ fn is_create_require_result(expression: &Expression<'_>, semantic: &Semantic<'_>
     is_create_require_call(returned.without_parentheses(), semantic)
 }
 
-/// The expression a zero-argument arrow or function factory returns, when its
-/// body is a single expression or a single return statement.
-fn factory_return<'a>(expression: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
-    match expression {
-        Expression::ArrowFunctionExpression(factory)
-            if !factory.r#async
-                && factory.params.items.is_empty()
-                && factory.params.rest.is_none() =>
-        {
-            if let Some(body) = factory.get_expression() {
-                return Some(body);
-            }
-            let body = factory.get_function_body()?;
-            match body.statements.as_slice() {
-                [Statement::ReturnStatement(statement)] => statement.argument.as_ref(),
-                _ => None,
-            }
-        }
-        Expression::FunctionExpression(factory)
-            if !factory.r#async
-                && !factory.generator
-                && factory.params.items.is_empty()
-                && factory.params.rest.is_none() =>
-        {
-            let body = factory.body.as_ref()?;
-            match body.statements.as_slice() {
-                [Statement::ReturnStatement(statement)] => statement.argument.as_ref(),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Whether `callee` is `createRequire` from `node:module`, either imported as
 /// a named binding or read from an awaited dynamic import:
 /// `(await import('node:module')).createRequire`.
@@ -2073,7 +1233,7 @@ fn is_create_require(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
 /// A relative specifier resolves against the file `createRequire` names, so the
 /// call is a dependency edge of this module only when the base is this module's
 /// `import.meta.url`. Another base, or a same-name helper, is never a direct
-/// require; [`importer_url_is_stable`] decides whether that URL is provably
+/// require; `importer_url_is_stable` decides whether that URL is provably
 /// unchanged.
 pub(crate) fn is_importer_require_call(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> bool {
     if !is_create_require(&call.callee, semantic) {
@@ -2083,154 +1243,6 @@ pub(crate) fn is_importer_require_call(call: &CallExpression<'_>, semantic: &Sem
         return false;
     };
     is_import_meta_url(argument)
-}
-
-/// Whether `expression` reads `import.meta.url`.
-pub(crate) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
-    let Expression::StaticMemberExpression(member) = expression.without_parentheses() else {
-        return false;
-    };
-    member.property.name == "url" && matches!(&member.object, Expression::ImportMeta(_))
-}
-
-/// Whether every `import.meta` path property the module reads stays its own.
-///
-/// `import.meta.url`, `dirname`, and `filename` are ordinary writable
-/// properties. A direct write, update, or delete on one of them makes every
-/// read unproven, as does a write through a binding that aliases `import.meta`.
-/// Using `import.meta` as a value, such as `typeof import.meta` or passing it
-/// to a function, is allowed: it copies the object reference but does not by
-/// itself change these properties.
-pub(crate) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
-    let nodes = semantic.nodes();
-    if nodes.iter().any(|node| {
-        matches!(node.kind(), AstKind::ImportMeta(_)) && path_property_mutation(node.id(), semantic)
-    }) {
-        return false;
-    }
-    import_meta_aliases(semantic).iter().all(|&symbol| {
-        semantic
-            .symbol_references(symbol)
-            .all(|reference| !path_property_mutation(reference.node_id(), semantic))
-    })
-}
-
-/// Bindings whose value is `import.meta`, directly or through another alias.
-fn import_meta_aliases(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
-    let nodes = semantic.nodes();
-    let mut aliases = FxHashSet::default();
-    loop {
-        let mut changed = false;
-        for node in nodes.iter() {
-            let (symbol, value) = match node.kind() {
-                AstKind::VariableDeclarator(declaration) => {
-                    let Some(symbol) = declaration
-                        .id
-                        .get_binding_identifier()
-                        .and_then(|identifier| identifier.symbol_id.get())
-                    else {
-                        continue;
-                    };
-                    let Some(value) = declaration.init.as_ref() else {
-                        continue;
-                    };
-                    (symbol, value)
-                }
-                AstKind::AssignmentExpression(assignment)
-                    if assignment.operator == AssignmentOperator::Assign =>
-                {
-                    let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
-                    else {
-                        continue;
-                    };
-                    let Some(symbol) = referenced_symbol(identifier, semantic.scoping()) else {
-                        continue;
-                    };
-                    (symbol, &assignment.right)
-                }
-                _ => continue,
-            };
-            if !aliases.contains(&symbol) && is_import_meta_value(value, semantic, &aliases) {
-                aliases.insert(symbol);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    aliases
-}
-
-fn is_import_meta_value(
-    expression: &Expression<'_>,
-    semantic: &Semantic<'_>,
-    aliases: &FxHashSet<SymbolId>,
-) -> bool {
-    match expression.without_parentheses() {
-        Expression::ImportMeta(_) => true,
-        Expression::Identifier(identifier) => referenced_symbol(identifier, semantic.scoping())
-            .is_some_and(|symbol| aliases.contains(&symbol)),
-        _ => false,
-    }
-}
-
-/// Whether `node_id` is the object of a member expression that writes one of
-/// `import.meta`'s path properties.
-fn path_property_mutation(node_id: NodeId, semantic: &Semantic<'_>) -> bool {
-    let nodes = semantic.nodes();
-    let mut current = node_id;
-    loop {
-        let parent_id = nodes.parent_id(current);
-        if parent_id == current {
-            return false;
-        }
-        match nodes.kind(parent_id) {
-            AstKind::ParenthesizedExpression(_) => current = parent_id,
-            AstKind::StaticMemberExpression(member) => {
-                if member.object.span() != nodes.kind(current).span()
-                    || !is_import_meta_path_property(member.property.name.as_str())
-                {
-                    return false;
-                }
-                return member_is_write_target(parent_id, semantic);
-            }
-            AstKind::ComputedMemberExpression(member) => {
-                if member.object.span() != nodes.kind(current).span() {
-                    return false;
-                }
-                let property = static_string(&member.expression, semantic);
-                if property
-                    .as_deref()
-                    .is_some_and(|name| !is_import_meta_path_property(name))
-                {
-                    return false;
-                }
-                return member_is_write_target(parent_id, semantic);
-            }
-            _ => return false,
-        }
-    }
-}
-
-fn is_import_meta_path_property(name: &str) -> bool {
-    matches!(name, "url" | "dirname" | "filename")
-}
-
-fn member_is_write_target(member_id: NodeId, semantic: &Semantic<'_>) -> bool {
-    let nodes = semantic.nodes();
-    let span = nodes.kind(member_id).span();
-    match nodes.parent_kind(member_id) {
-        AstKind::AssignmentExpression(assignment) => {
-            assignment.left.span().contains_inclusive(span)
-        }
-        AstKind::UpdateExpression(update) => update.argument.span().contains_inclusive(span),
-        AstKind::UnaryExpression(unary) => {
-            unary.operator == UnaryOperator::Delete
-                && unary.argument.span().contains_inclusive(span)
-        }
-        _ => false,
-    }
 }
 
 fn is_esbuild_wrapper(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
@@ -2292,78 +1304,49 @@ pub(crate) struct ParameterArguments<'a> {
     pub(crate) confined: bool,
 }
 
-pub(crate) fn parameter_specifiers<'a>(
+fn collect_parameter_specifiers<'a>(
+    node_id: NodeId,
+    formal: &'a FormalParameters<'a>,
+    scope: Option<oxc_semantic::ScopeId>,
     semantic: &Semantic<'a>,
-) -> FxHashMap<SymbolId, ParameterArguments<'a>> {
-    let nodes = semantic.nodes();
-    let mut targets = FxHashMap::default();
-    let mut method_calls = None;
-    for node in nodes.iter() {
-        let (formal, scope) = match node.kind() {
-            AstKind::Function(function) => (&function.params, function.scope_id.get()),
-            AstKind::ArrowFunctionExpression(function) => {
-                (&function.params, function.scope_id.get())
-            }
-            _ => continue,
-        };
-        if scope.is_some_and(|scope| semantic.scoping().scope_flags(scope).contains_direct_eval()) {
+    method_calls: &mut Option<MethodCalls<'a>>,
+    targets: &mut FxHashMap<SymbolId, ParameterArguments<'a>>,
+) {
+    if scope.is_some_and(|scope| semantic.scoping().scope_flags(scope).contains_direct_eval()) {
+        return;
+    }
+    let mut confined_scope = None;
+    for (index, parameter) in formal.items.iter().enumerate() {
+        if parameter.initializer.is_some() {
             continue;
         }
-        let mut confined_scope = None;
-        for (index, parameter) in formal.items.iter().enumerate() {
-            if parameter.initializer.is_some() {
-                continue;
-            }
-            let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
-                continue;
-            };
-            let Some(symbol) = binding.symbol_id.get() else {
-                continue;
-            };
-            if semantic.scoping().symbol_is_mutated(symbol)
-                || !semantic
-                    .symbol_references(symbol)
-                    .any(|reference| is_module_load_reference(reference, semantic))
-            {
-                continue;
-            }
-            let confined_scope =
-                *confined_scope.get_or_insert_with(|| !uses_arguments(node.id(), semantic));
-            let (arguments, confined) = function_arguments(
-                node.id(),
-                index,
-                semantic,
-                confined_scope,
-                &mut method_calls,
+        let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
+            continue;
+        };
+        let Some(symbol) = binding.symbol_id.get() else {
+            continue;
+        };
+        if semantic.scoping().symbol_is_mutated(symbol)
+            || !semantic
+                .symbol_references(symbol)
+                .any(|reference| is_module_load_reference(reference, semantic))
+        {
+            continue;
+        }
+        let confined_scope =
+            *confined_scope.get_or_insert_with(|| !uses_arguments(node_id, semantic));
+        let (arguments, confined) =
+            function_arguments(node_id, index, semantic, confined_scope, method_calls);
+        if !arguments.is_empty() {
+            targets.insert(
+                symbol,
+                ParameterArguments {
+                    arguments,
+                    confined,
+                },
             );
-            if !arguments.is_empty() {
-                targets.insert(
-                    symbol,
-                    ParameterArguments {
-                        arguments,
-                        confined,
-                    },
-                );
-            }
         }
     }
-    targets
-}
-
-/// Whether the function at `node_id` reads an implicit `arguments` object. A
-/// sloppy function's `arguments` aliases its parameters, so a write such as
-/// `arguments[0] = "other.js"` changes what a call's literal argument means.
-pub(crate) fn uses_arguments(node_id: NodeId, semantic: &Semantic<'_>) -> bool {
-    let scoping = semantic.scoping();
-    let Some(references) = scoping.root_unresolved_references().get("arguments") else {
-        return false;
-    };
-    let nodes = semantic.nodes();
-    references.iter().any(|&id| {
-        nodes
-            .ancestor_ids(scoping.get_reference(id).node_id())
-            .any(|ancestor| ancestor == node_id)
-    })
 }
 
 fn is_module_load_reference(reference: &Reference, semantic: &Semantic<'_>) -> bool {
@@ -2549,33 +1532,6 @@ fn method_confined(class_id: NodeId, semantic: &Semantic<'_>) -> bool {
     })
 }
 
-fn is_direct_new_callee(reference: &Reference, semantic: &Semantic<'_>) -> bool {
-    let nodes = semantic.nodes();
-    let AstKind::NewExpression(expression) = nodes.parent_kind(reference.node_id()) else {
-        return false;
-    };
-    let span = nodes.get_node(reference.node_id()).kind().span();
-    expression.callee.span() == span
-}
-
-fn direct_call_arguments<'a>(
-    symbol: SymbolId,
-    index: usize,
-    semantic: &Semantic<'a>,
-) -> Vec<&'a Expression<'a>> {
-    let nodes = semantic.nodes();
-    semantic
-        .symbol_references(symbol)
-        .filter(|reference| is_direct_call_callee(reference, semantic))
-        .filter_map(|reference| {
-            let AstKind::CallExpression(call) = nodes.parent_kind(reference.node_id()) else {
-                return None;
-            };
-            call_argument(call, index)
-        })
-        .collect()
-}
-
 type MethodCalls<'a> = BTreeMap<(&'a str, u32), &'a CallExpression<'a>>;
 
 /// Index `this.<method>(...)` calls by name and position so a class body can
@@ -2599,36 +1555,4 @@ fn index_method_calls<'a>(semantic: &Semantic<'a>) -> MethodCalls<'a> {
             .then_some(((member.property.name.as_str(), call.span.start), call))
         })
         .collect()
-}
-
-/// Whether the reference is the right-hand side of `exports.x = value` or
-/// `module.exports = value`.
-fn is_export_assignment(reference: &oxc_semantic::Reference, semantic: &Semantic<'_>) -> bool {
-    let nodes = semantic.nodes();
-    let AstKind::AssignmentExpression(assignment) = nodes.parent_kind(reference.node_id()) else {
-        return false;
-    };
-    let span = nodes.get_node(reference.node_id()).kind().span();
-    assignment.right.span() == span && is_export_target(assignment)
-}
-
-/// Whether `assignment` writes an `exports`/`module.exports` property.
-pub(crate) fn is_export_target(assignment: &AssignmentExpression<'_>) -> bool {
-    let oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) = &assignment.left else {
-        return false;
-    };
-    match &member.object {
-        Expression::Identifier(object) => {
-            (object.name == "module" && member.property.name == "exports")
-                || object.name == "exports"
-        }
-        Expression::StaticMemberExpression(exports) => {
-            exports.property.name == "exports"
-                && matches!(
-                    &exports.object,
-                    Expression::Identifier(object) if object.name == "module"
-                )
-        }
-        _ => false,
-    }
 }

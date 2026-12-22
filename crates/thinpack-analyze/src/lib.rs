@@ -1,14 +1,18 @@
+mod ast_util;
 mod cache;
 mod collector;
 mod constants;
 mod discovery;
+mod ecosystem;
 mod manifest;
 mod native_addon;
 mod path_calls;
 mod path_util;
 mod payload;
+mod pkg_util;
 mod prebuild;
 mod require;
+mod semantic_util;
 mod session;
 mod static_path;
 mod typescript;
@@ -22,6 +26,7 @@ use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+pub use ecosystem::babel::discover_babel_config_packages;
 pub use payload::{PayloadFile, PayloadSource, virtual_path};
 
 use session::{AnalysisSession, NoStaticDirs};
@@ -463,7 +468,7 @@ impl fmt::Display for Error {
                     "cannot resolve `{specifier}` from {}: {message}",
                     from.display()
                 )?;
-                if is_package_specifier(specifier) {
+                if pkg_util::is_package_specifier(specifier) {
                     let package = thinpack_resolve::package_name(specifier);
                     write!(
                         formatter,
@@ -635,18 +640,6 @@ pub fn analyze_for_target(
         &NoStaticDirs,
         target,
     )
-}
-
-/// Whether `specifier` names a package rather than a relative, absolute, or
-/// builtin module, so `--allow-missing <package>` can exclude it.
-fn is_package_specifier(specifier: &str) -> bool {
-    !specifier.is_empty()
-        && !specifier.starts_with('.')
-        && !specifier.starts_with('/')
-        && !specifier.starts_with('\\')
-        && !specifier.starts_with('#')
-        && !specifier.starts_with("node:")
-        && !Path::new(specifier).is_absolute()
 }
 
 /// How the module graph uses a specifier.

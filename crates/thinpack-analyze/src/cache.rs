@@ -60,6 +60,14 @@ pub(crate) struct ParseArenas {
     scratch: ScratchAllocator,
 }
 
+pub(crate) fn may_have_constants(source: &str) -> bool {
+    source.contains(':') && source.contains(['\'', '"', '`'])
+}
+
+pub(crate) fn may_export_require_wrapper(source: &str) -> bool {
+    source.contains("createRequire") || (source.contains("typeof") && source.contains("require"))
+}
+
 #[derive(Default)]
 pub(crate) struct ModuleCache {
     entries: RwLock<FxHashMap<PathBuf, Arc<CachedModule>>>,
@@ -144,7 +152,15 @@ impl ModuleCache {
                 strict: false,
             });
         }
-        let parsed = collect_specifiers_isolated(
+        if module.constants.get().is_none() {
+            let values = if may_have_constants(source.text()) {
+                constants::read(&syntax.0)
+            } else {
+                constants::Properties::default()
+            };
+            let _ = module.constants.set(Arc::new(values));
+        }
+        let (parsed, require_exports) = collect_specifiers_isolated(
             syntax,
             path,
             CollectContext {
@@ -157,6 +173,9 @@ impl ModuleCache {
             scratch,
             &mut output,
         );
+        if let Some(exports) = require_exports {
+            let _ = module.require_exports.set(exports);
+        }
         Ok(FileOutcome { parsed, output })
     }
 
@@ -172,7 +191,7 @@ impl ModuleCache {
             let values = module.source(path, fs).and_then(|source| {
                 let dialect = module.dialect(path, resolver)?;
                 let source = source.text();
-                if !source.contains(':') || !source.contains(['\'', '"', '`']) {
+                if !may_have_constants(source) {
                     return Ok(constants::Properties::default());
                 }
                 scratch.with(|allocator| {
@@ -200,9 +219,7 @@ impl ModuleCache {
                     return FxHashSet::default();
                 };
                 let source = source.text();
-                if !source.contains("createRequire")
-                    && (!source.contains("typeof") || !source.contains("require"))
-                {
+                if !may_export_require_wrapper(source) {
                     return FxHashSet::default();
                 }
                 let Ok(dialect) = module.dialect(path, resolver) else {

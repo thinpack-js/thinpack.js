@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use glob::{MatchOptions, Pattern};
+use rustc_hash::FxHashSet;
 use serde_json::Value;
-use thinpack_resolve::{FileSystem, is_declaration, is_javascript};
+use thinpack_resolve::{EntryKind, FileSystem, is_declaration, is_javascript};
 
 use crate::{StaticDir, TargetPlatform};
 
@@ -283,39 +284,16 @@ fn is_oclif_command(path: &Path) -> bool {
 /// data, without tests, docs, declarations, or source maps.
 pub(crate) fn runtime_package_files(fs: &dyn FileSystem, root: &Path) -> Vec<PathBuf> {
     let filter = StaticDir::runtime_package();
-    let mut files = BTreeSet::new();
-    let mut pending = vec![root.to_path_buf()];
-    let mut seen = BTreeSet::new();
-    while let Some(directory) = pending.pop() {
-        if !seen.insert(directory.clone()) {
-            continue;
-        }
-        let Ok(entries) = fs.read_dir(&directory) else {
-            continue;
-        };
-        for path in entries {
-            if fs.is_symlink(&path) {
-                continue;
-            }
-            let is_dir = fs.is_dir(&path);
-            if !filter.accepts_runtime_entry(root, &path, is_dir) {
-                continue;
-            }
-            if is_dir {
-                if path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| matches!(name, ".git" | "node_modules"))
-                {
-                    continue;
-                }
-                pending.push(path);
-            } else if fs.is_file(&path) {
-                files.insert(path);
-            }
-        }
-    }
-    files.into_iter().collect()
+    let mut files = Vec::new();
+    walk_files_filtered(
+        fs,
+        root,
+        |path, is_dir| filter.accepts_runtime_entry(root, path, is_dir),
+        &mut files,
+    );
+    files.sort();
+    files.dedup();
+    files
 }
 
 fn normalize_pattern(pattern: &str) -> Option<String> {
@@ -370,8 +348,17 @@ fn relative_posix(root: &Path, path: &Path) -> Option<String> {
 }
 
 fn walk_files(fs: &dyn FileSystem, directory: &Path, files: &mut Vec<PathBuf>) {
+    walk_files_filtered(fs, directory, |_, _| true, files);
+}
+
+fn walk_files_filtered(
+    fs: &dyn FileSystem,
+    directory: &Path,
+    mut accept: impl FnMut(&Path, bool) -> bool,
+    files: &mut Vec<PathBuf>,
+) {
     let mut pending = vec![directory.to_path_buf()];
-    let mut seen = BTreeSet::new();
+    let mut seen = FxHashSet::default();
     while let Some(current) = pending.pop() {
         if !seen.insert(current.clone()) {
             continue;
@@ -383,7 +370,15 @@ fn walk_files(fs: &dyn FileSystem, directory: &Path, files: &mut Vec<PathBuf>) {
             if fs.is_symlink(&path) {
                 continue;
             }
-            if fs.is_dir(&path) {
+            let is_dir = match fs.entry_kind(&path) {
+                EntryKind::Dir => true,
+                EntryKind::File => false,
+                EntryKind::Missing => continue,
+            };
+            if !accept(&path, is_dir) {
+                continue;
+            }
+            if is_dir {
                 if path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -392,7 +387,7 @@ fn walk_files(fs: &dyn FileSystem, directory: &Path, files: &mut Vec<PathBuf>) {
                     continue;
                 }
                 pending.push(path);
-            } else if fs.is_file(&path) {
+            } else {
                 files.push(path);
             }
         }

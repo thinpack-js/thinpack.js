@@ -21,7 +21,7 @@ use oxc_semantic::Semantic;
 use rustc_hash::{FxHashMap, FxHashSet};
 use thinpack_resolve::{Conditions, Resolver, is_javascript};
 
-use crate::require;
+use crate::{ast_util, require, semantic_util};
 
 pub(crate) type Properties = FxHashMap<String, BTreeSet<String>>;
 
@@ -58,7 +58,7 @@ impl<'a> VisitJs<'a> for Collector<'_, 'a> {
             .id
             .get_binding_identifier()
             .and_then(|identifier| identifier.symbol_id.get())
-            && let Some(object) = require::stable_object(symbol, self.semantic)
+            && let Some(object) = semantic_util::stable_object(symbol, self.semantic)
         {
             collect_object(object, &mut self.constants.local);
         }
@@ -66,7 +66,7 @@ impl<'a> VisitJs<'a> for Collector<'_, 'a> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        if require::is_export_target(assignment)
+        if ast_util::is_export_target(assignment)
             && let Expression::ObjectExpression(object) = assignment.right.without_parentheses()
         {
             collect_object(object, &mut self.constants.local);
@@ -112,21 +112,6 @@ impl Collector<'_, '_> {
     }
 }
 
-/// The literal string an expression always produces, if it is one.
-fn literal(expression: &Expression<'_>) -> Option<String> {
-    match expression.without_parentheses() {
-        Expression::StringLiteral(literal) => literal.value.as_str().map(str::to_owned),
-        Expression::TemplateLiteral(template) if template.expressions.is_empty() => template
-            .quasis
-            .first()?
-            .value
-            .cooked
-            .and_then(oxc_str::JSStr::as_str)
-            .map(str::to_owned),
-        _ => None,
-    }
-}
-
 /// The literal string properties a JavaScript module defines in object literals.
 pub(crate) fn read(program: &Program<'_>) -> Properties {
     let mut collector = PropertyCollector::default();
@@ -147,17 +132,20 @@ impl<'a> VisitJs<'a> for PropertyCollector {
 }
 
 fn collect_object(object: &ObjectExpression<'_>, values: &mut Properties) {
-    if !require::plain_object_expression(object) {
+    if !ast_util::plain_object_expression(object) {
         return;
     }
     for entry in &object.properties {
         let ObjectPropertyKind::ObjectProperty(property) = entry else {
             continue;
         };
-        if let Some(name) = require::property_key(&property.key)
-            && let Some(value) = literal(&property.value)
+        if let Some(name) = ast_util::property_key(&property.key)
+            && let Some(value) = ast_util::literal_string(&property.value)
         {
-            values.entry(name.to_owned()).or_default().insert(value);
+            values
+                .entry(name.to_owned())
+                .or_default()
+                .insert(value.to_owned());
         }
     }
 }

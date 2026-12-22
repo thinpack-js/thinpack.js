@@ -20,8 +20,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use thinpack_resolve::{Conditions, Resolver, normalize};
 
 use crate::path_util::{self, PathValue};
-use crate::require;
 use crate::static_path::{self, PathContext};
+use crate::{ast_util, require, semantic_util};
 
 /// A value the path-helper evaluator can prove.
 #[derive(Clone, Debug)]
@@ -81,10 +81,10 @@ pub(crate) fn imported_call(
     if !call.arguments.is_empty() {
         return None;
     }
-    let Expression::Identifier(identifier) = static_path::call_callee(&call.callee) else {
+    let Expression::Identifier(identifier) = ast_util::call_callee(&call.callee) else {
         return None;
     };
-    let symbol = require::referenced_symbol(identifier, semantic.scoping())?;
+    let symbol = semantic_util::referenced_symbol(identifier, semantic.scoping())?;
     let declaration = semantic.symbol_declaration(symbol);
     let AstKind::ImportSpecifier(specifier) = declaration.kind() else {
         return None;
@@ -119,6 +119,7 @@ pub(crate) fn evaluate_exported(
         semantic,
         env: FxHashMap::default(),
         visiting: FxHashSet::default(),
+        importer_url_stable: None,
         steps: 0,
         depth: 0,
     };
@@ -194,11 +195,18 @@ struct Evaluator<'a, 'r> {
     semantic: &'r Semantic<'a>,
     env: FxHashMap<SymbolId, Value>,
     visiting: FxHashSet<SymbolId>,
+    importer_url_stable: Option<bool>,
     steps: u32,
     depth: u32,
 }
 
 impl<'a> Evaluator<'a, '_> {
+    fn importer_url_is_stable(&mut self) -> bool {
+        *self
+            .importer_url_stable
+            .get_or_insert_with(|| semantic_util::importer_url_is_stable(self.semantic))
+    }
+
     fn step(&mut self) -> Option<()> {
         self.steps += 1;
         (self.steps < 10_000).then_some(())
@@ -336,7 +344,7 @@ impl<'a> Evaluator<'a, '_> {
                 .and_then(oxc_str::JSStr::as_str)
                 .map_or(Value::Unknown, |value| Value::Text(value.to_owned())),
             Expression::TaggedTemplateExpression(_) => {
-                require::static_string(expression, self.semantic)
+                semantic_util::static_string(expression, self.semantic)
                     .map_or(Value::Unknown, Value::Text)
             }
             Expression::Identifier(identifier) => self.identifier(identifier),
@@ -385,7 +393,7 @@ impl<'a> Evaluator<'a, '_> {
                     && let AssignmentTarget::AssignmentTargetIdentifier(identifier) =
                         &assignment.left
                     && let Some(symbol) =
-                        require::referenced_symbol(identifier, self.semantic.scoping())
+                        semantic_util::referenced_symbol(identifier, self.semantic.scoping())
                 {
                     self.env.insert(symbol, value.clone());
                 }
@@ -396,7 +404,8 @@ impl<'a> Evaluator<'a, '_> {
     }
 
     fn identifier(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) -> Value {
-        if let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) {
+        if let Some(symbol) = semantic_util::referenced_symbol(identifier, self.semantic.scoping())
+        {
             if let Some(value) = self.env.get(&symbol) {
                 return value.clone();
             }
@@ -424,9 +433,10 @@ impl<'a> Evaluator<'a, '_> {
         }
     }
 
-    fn member(&self, member: &oxc_ast::ast::StaticMemberExpression<'a>) -> Value {
-        if let Expression::ImportMeta(_) = &member.object
+    fn member(&mut self, member: &oxc_ast::ast::StaticMemberExpression<'a>) -> Value {
+        if matches!(&member.object, Expression::ImportMeta(_))
             && member.property.name == "url"
+            && self.importer_url_is_stable()
         {
             return Value::Text(format!("file://{}", self.module.to_string_lossy()));
         }
@@ -434,12 +444,17 @@ impl<'a> Evaluator<'a, '_> {
     }
 
     fn call(&mut self, call: &CallExpression<'a>) -> Value {
-        let callee = static_path::call_callee(&call.callee);
+        let callee = ast_util::call_callee(&call.callee);
         match callee {
             Expression::Identifier(identifier) => {
                 let name = identifier.name.as_str();
                 if is_builtin_name(name)
-                    && require::named_import(callee, self.semantic, name, builtin_modules(name))
+                    && semantic_util::named_import(
+                        callee,
+                        self.semantic,
+                        name,
+                        builtin_modules(name),
+                    )
                     && let Some(value) = self.builtin_call(name, call)
                 {
                     return value;
@@ -512,19 +527,29 @@ impl<'a> Evaluator<'a, '_> {
         Value::Bool(self.resolver.is_file(&path) || self.resolver.is_dir(&path))
     }
 
-    fn file_url_call(&self, call: &CallExpression<'a>) -> Value {
-        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+    fn file_url_call(&mut self, call: &CallExpression<'a>) -> Value {
+        let [argument] = call.arguments.as_slice() else {
             return Value::Unknown;
         };
-        match argument.without_parentheses() {
-            Expression::StaticMemberExpression(member)
-                if member.property.name == "url"
-                    && matches!(&member.object, Expression::ImportMeta(_)) =>
-            {
-                Value::Path(PathValue::Rooted(self.module.to_path_buf()))
-            }
-            _ => Value::Unknown,
+        let Some(argument) = argument.as_expression() else {
+            return Value::Unknown;
+        };
+        if !self.importer_url_is_stable() {
+            return Value::Unknown;
         }
+        if ast_util::is_import_meta_url(argument) {
+            return Value::Path(PathValue::Rooted(self.module.to_path_buf()));
+        }
+        if let Expression::NewExpression(url) = argument.without_parentheses()
+            && semantic_util::is_url_constructor(&url.callee, self.semantic)
+            && let Some(path) = static_path::relative_url_path(
+                &url.arguments,
+                self.module.parent().unwrap_or_else(|| Path::new("/")),
+            )
+        {
+            return Value::Path(PathValue::Rooted(path));
+        }
+        Value::Unknown
     }
 
     fn path_builtin_call(&mut self, name: &str, call: &CallExpression<'a>) -> Value {
@@ -543,23 +568,11 @@ impl<'a> Evaluator<'a, '_> {
         identifier: &oxc_ast::ast::IdentifierReference<'a>,
         call: &CallExpression<'a>,
     ) -> Value {
-        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+        let Some(symbol) = semantic_util::referenced_symbol(identifier, self.semantic.scoping())
+        else {
             return Value::Unknown;
         };
-        let declaration = self.semantic.symbol_declaration(symbol);
-        let function = match declaration.kind() {
-            AstKind::Function(function) => Some(function),
-            AstKind::VariableDeclarator(declarator) => match declarator
-                .init
-                .as_ref()
-                .map(Expression::without_parentheses)
-            {
-                Some(Expression::FunctionExpression(function)) => Some(function.as_ref()),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some(function) = function else {
+        let Some(function) = semantic_util::function_of(symbol, self.semantic) else {
             return Value::Unknown;
         };
         let mut arguments = Vec::with_capacity(call.arguments.len());

@@ -14,32 +14,9 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSource, ParseArenas};
 use crate::{
     Analysis, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach, StaticDir,
-    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, manifest, native_addon,
+    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, manifest, native_addon, pkg_util,
     record_static_dir,
 };
-
-/// The root `package.json` of the dependency package containing `path`, when
-/// `path` lives under `node_modules`. The resolver reads manifests for bare
-/// package resolution, but a package entered through a direct bin/subpath path
-/// can still probe its own `package.json` at run time.
-fn installed_package_manifest(path: &Path) -> Option<PathBuf> {
-    if !thinpack_resolve::is_under_node_modules(path) {
-        return None;
-    }
-    let components: Vec<_> = path.components().collect();
-    let node_modules = components
-        .iter()
-        .rposition(|component| component.as_os_str() == "node_modules")?;
-    let start = node_modules + 1;
-    let first = components.get(start)?.as_os_str().to_string_lossy();
-    let width = if first.starts_with('@') { 2 } else { 1 };
-    let end = start + width;
-    if components.len() <= end {
-        return None;
-    }
-    let root: PathBuf = components[..end].iter().collect();
-    Some(root.join("package.json"))
-}
 
 pub(crate) struct NoStaticDirs;
 
@@ -231,7 +208,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         let mut manifests = self.resolver.manifests();
         let mut contents = self.resolver.into_manifest_contents();
         for path in files.iter().chain(&data_files) {
-            let Some(manifest) = installed_package_manifest(path) else {
+            let Some(manifest) = pkg_util::installed_package_manifest(path) else {
                 continue;
             };
             if manifests.contains(&manifest) {
@@ -652,7 +629,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
 
     fn package_manifest_path(&mut self, path: &Path) -> Option<PathBuf> {
         if thinpack_resolve::is_under_node_modules(path) {
-            let manifest = installed_package_manifest(path)?;
+            let manifest = pkg_util::installed_package_manifest(path)?;
             return self.resolver.is_file(&manifest).then_some(manifest);
         }
         let directory = path.parent()?;
@@ -719,7 +696,9 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 continue;
             }
             for name in names {
-                if let Some(root) = self.resolve_package_directory(&name, package_root) {
+                if let Some(root) =
+                    pkg_util::resolve_package_root(&name, package_root, &self.resolver)
+                {
                     self.include_package_runtime(&root, reach);
                 } else {
                     self.output.warnings.push(Warning {
@@ -788,20 +767,6 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         self.resolver
             .resolve_path_with_conditions(target, manifest_path, conditions)
             .ok()
-    }
-
-    fn resolve_package_directory(&self, name: &str, from: &Path) -> Option<PathBuf> {
-        if name.starts_with('.') || name.starts_with('/') {
-            return None;
-        }
-        let package = Path::new(name);
-        for lookup in thinpack_resolve::node_module_paths(from) {
-            let root = lookup.join(package);
-            if self.resolver.is_file(&root.join("package.json")) {
-                return Some(root);
-            }
-        }
-        None
     }
 
     fn include_package_runtime(&mut self, root: &Path, reach: Reach) {
@@ -918,11 +883,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
 /// never runs must not stop the pack. The app's own relative manifests stay
 /// required.
 fn is_dependency_metadata(specifier: &str, is_import: bool) -> bool {
-    !is_import
-        && specifier.ends_with("/package.json")
-        && !specifier.starts_with('.')
-        && !specifier.starts_with('#')
-        && !Path::new(specifier).is_absolute()
+    !is_import && specifier.ends_with("/package.json") && pkg_util::is_package_specifier(specifier)
 }
 
 /// A dependency package that requires a bare package its own manifest does not
@@ -930,10 +891,7 @@ fn is_dependency_metadata(specifier: &str, is_import: bool) -> bool {
 /// reach it from an optional feature; warn like a conditional dependency instead
 /// of failing the whole pack.
 fn is_undeclared_dependency(specifier: &str, from: &Path, resolver: &Resolver<'_>) -> bool {
-    !specifier.starts_with('.')
-        && !specifier.starts_with('/')
-        && !specifier.starts_with('#')
-        && !specifier.starts_with("node:")
+    pkg_util::is_package_specifier(specifier)
         && thinpack_resolve::is_under_node_modules(from)
         && resolver.declared_dependency(from, specifier) == Some(false)
 }
