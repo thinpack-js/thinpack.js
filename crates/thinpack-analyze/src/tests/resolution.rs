@@ -2490,13 +2490,15 @@ try {
             "import { WASI } from 'node:wasi';\nexport const runner = WASI;\n",
         ),
     ]);
-    let analysis = analyze_roots_with_directories(
+    let target = crate::TargetPlatform::new("linux", "x64", Some("glibc"));
+    let analysis = crate::analyze_roots_with_directories_for_target(
         Path::new("/app/launcher.mjs"),
         &[],
         &fs,
         &BTreeSet::new(),
         &[],
         &MemoryDirectories { fs: &fs },
+        target,
     )
     .unwrap();
     assert!(
