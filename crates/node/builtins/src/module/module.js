@@ -16,9 +16,13 @@
     }
   }
 
+  const { ops } = globalThis.__thinpack.core;
   const path = require("node:path");
   const { fileURLToPath, toPathIfFileURL } = require("node:thinpack/internal/url");
   const { codes } = require("node:thinpack/internal/errors");
+  const { validateObject, validateOneOf, validateString } = require(
+    "node:thinpack/internal/validators",
+  );
 
   Module._nodeModulePaths = function _nodeModulePaths(from) {
     const paths = [];
@@ -80,9 +84,92 @@
     }
   };
   Module._cache = globalThis.__thinpack_require_cache ?? Object.create(null);
+  Module._pathCache = Object.create(null);
   Module._extensions = globalThis.__thinpack_module_extensions ?? Object.create(null);
+
+  const isRelativeRequest = (request) =>
+    request === "." ||
+    request === ".." ||
+    request.startsWith("./") ||
+    request.startsWith("../") ||
+    request.startsWith(".\\") ||
+    request.startsWith("..\\");
+
+  Module._findPath = function _findPath(request, paths, isMain, conditions) {
+    const specifier = String(request);
+    let search = paths;
+    if (path.isAbsolute(specifier)) {
+      search = [""];
+    } else if (!paths || paths.length === 0) {
+      return false;
+    }
+    const cacheKey = specifier + "\0" + Array.prototype.join.call(search, "\0");
+    const cached = Module._pathCache[cacheKey];
+    if (cached) return cached;
+    for (let index = 0; index < search.length; index++) {
+      const entry = search[index];
+      if (typeof entry !== "string") {
+        throw new codes.ERR_INVALID_ARG_TYPE("paths", "array of strings", paths);
+      }
+      const found = ops.op_module_find_path(specifier, entry);
+      if (found !== "") {
+        Module._pathCache[cacheKey] = found;
+        return found;
+      }
+    }
+    return false;
+  };
+
+  Module._resolveLookupPaths = function _resolveLookupPaths(request, parent) {
+    const specifier = String(request);
+    if (isBuiltin(specifier)) return null;
+    if (!isRelativeRequest(specifier)) {
+      const parentPaths = parent && parent.paths;
+      if (Array.isArray(parentPaths) && parentPaths.length > 0) {
+        return [...parentPaths, ...Module.globalPaths];
+      }
+      if (!parent || (!parent.filename && !parent.id)) {
+        return Module.globalPaths.length > 0 ? Module.globalPaths.slice() : null;
+      }
+      return globalThis.__thinpack_module_lookup_paths__(
+        specifier,
+        String(parent.filename || parent.id),
+      );
+    }
+    if (!parent || !parent.id || !parent.filename) return ["."];
+    return globalThis.__thinpack_module_lookup_paths__(specifier, String(parent.filename));
+  };
+
   Module._load = function _load() {
     throw new codes.ERR_NOT_IMPLEMENTED("module._load");
+  };
+
+  const compileCacheStatus = Object.assign(Object.create(null), {
+    FAILED: 0,
+    ENABLED: 1,
+    ALREADY_ENABLED: 2,
+    DISABLED: 3,
+  });
+  Module.constants = Object.assign(Object.create(null), { compileCacheStatus });
+
+  let stripTypeScriptTypesWarning = false;
+  Module.stripTypeScriptTypes = function stripTypeScriptTypes(code, options = {}) {
+    if (!stripTypeScriptTypesWarning) {
+      stripTypeScriptTypesWarning = true;
+      process.emitWarning(
+        "stripTypeScriptTypes is an experimental feature and might change at any time",
+        "ExperimentalWarning",
+      );
+    }
+    validateString(code, "code");
+    validateObject(options, "options");
+    const { sourceMap = false, sourceUrl = "" } = options;
+    let { mode = "strip" } = options;
+    validateOneOf(mode, "options.mode", ["strip"]);
+    validateString(sourceUrl, "options.sourceUrl");
+    validateOneOf(sourceMap, "options.sourceMap", [false, undefined]);
+    const stripped = ops.op_module_strip_typescript_types(code, sourceUrl);
+    return sourceUrl === "" ? stripped : stripped + "\n\n//# sourceURL=" + sourceUrl;
   };
 
   module.exports = Module;

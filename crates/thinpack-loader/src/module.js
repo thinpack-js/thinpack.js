@@ -1,6 +1,9 @@
 (() => {
   const { ops } = globalThis.__thinpack.core;
   const cache = Object.create(null);
+  // Node keeps built-in records out of `require.cache`/`Module._cache`; evicting
+  // cache entries must not re-evaluate a builtin (and re-register its bindings).
+  const builtinRecords = Object.create(null);
   const builtinCache = new Map();
   const packedTargetCache = ops.op_loader_is_packed() ? new Map() : null;
   const split = (raw) => {
@@ -173,8 +176,12 @@
       parent: parent === null ? null : cache[parent] ?? null,
     };
     bindModuleRequire(module, id, stack);
-    if (isMain) mainModule = module;
-    cache[id] = module;
+    const records = kind === "b" ? builtinRecords : cache;
+    if (isMain) {
+      mainModule = module;
+      if (globalThis.process !== undefined) globalThis.process.mainModule = module;
+    }
+    records[id] = module;
 
     try {
       const handler = kind === "f" || kind === "j" || kind === "n"
@@ -200,7 +207,7 @@
         execute(module, id, source, stack);
       }
     } catch (failure) {
-      delete cache[id];
+      delete records[id];
       throw failure;
     }
     module.loaded = true;
@@ -208,7 +215,7 @@
   };
 
   const loadTarget = ({ kind, id, url }, parent, stack, isMain) => {
-    const cached = cache[id];
+    const cached = (kind === "b" ? builtinRecords : cache)[id];
     if (cached !== undefined) return cached.exports;
     switch (kind) {
       case "b":
@@ -356,7 +363,7 @@
     }
     const builtin = builtinCache.get(request);
     if (builtin !== undefined) {
-      const cached = cache[builtin];
+      const cached = builtinRecords[builtin];
       if (cached !== undefined) return cached.exports;
       return loadTarget({ kind: "b", id: builtin, url: builtin }, parent, stack, isMain);
     }

@@ -4,6 +4,7 @@ members = [
     "crates/thinpack-core",
     "crates/thinpack-caps",
     "crates/thinpack-js",
+    "crates/thinpack-ts-strip",
     "crates/thinpack-resolve",
     "crates/thinpack-loader",
     "crates/thinpack-cjs-lexer",
@@ -92,6 +93,9 @@ serde_json = "1"
 serde_yaml = "0.9"
 smallvec = "1"
 subtle = "2"
+swc_common = "=28.0.0"
+swc_ecma_parser = "=48.1.1"
+swc_ts_fast_strip = "=61.0.0"
 tempfile = "3"
 thiserror = "2"
 walkdir = "2"
@@ -99,6 +103,7 @@ thinpack-core = { path = "crates/thinpack-core", default-features = false }
 thinpack-caps = { path = "crates/thinpack-caps" }
 thinpack-link = { path = "crates/thinpack-link" }
 thinpack-js = { path = "crates/thinpack-js" }
+thinpack-ts-strip = { path = "crates/thinpack-ts-strip" }
 thinpack-resolve = { path = "crates/thinpack-resolve" }
 thinpack-loader = { path = "crates/thinpack-loader" }
 thinpack-cjs-lexer = { path = "crates/thinpack-cjs-lexer" }

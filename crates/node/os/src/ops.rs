@@ -100,10 +100,30 @@ fn hostname() -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn freemem() -> u64 {
-    linux_sysinfo().map_or(0, |info| {
-        c_ulong_to_u64(info.freeram).saturating_mul(u64::from(info.mem_unit).max(1))
+fn parse_meminfo_kb(contents: &str, field: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let (key, rest) = line.split_once(':')?;
+        if key.trim() != field {
+            return None;
+        }
+        let value = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        Some(value.saturating_mul(1024))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn freemem() -> u64 {
+    // Node's libuv reports Linux's MemAvailable (reclaimable cache included),
+    // not sysinfo's MemFree bucket, so memory reporters agree with Node.
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|contents| parse_meminfo_kb(&contents, "MemAvailable"))
+        .or_else(|| {
+            linux_sysinfo().map(|info| {
+                c_ulong_to_u64(info.freeram).saturating_mul(u64::from(info.mem_unit).max(1))
+            })
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(target_os = "linux")]
@@ -658,6 +678,25 @@ mod tests {
     use thinpack_ops::OpValue;
 
     use super::{cpus, freemem, hostname, loadavg, system_info, uptime};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_freemem_reads_mem_available() {
+        use super::parse_meminfo_kb;
+
+        let meminfo = "\
+MemTotal:       32843712 kB
+MemFree:         1234567 kB
+MemAvailable:   19876543 kB
+";
+        assert_eq!(
+            parse_meminfo_kb(meminfo, "MemAvailable"),
+            Some(19_876_543 * 1024)
+        );
+        assert_eq!(parse_meminfo_kb(meminfo, "MemFree"), Some(1_234_567 * 1024));
+        assert_eq!(parse_meminfo_kb(meminfo, "SwapTotal"), None);
+        assert_eq!(parse_meminfo_kb("Malformed line\n", "MemAvailable"), None);
+    }
 
     #[test]
     fn host_metrics_report_valid_values() {

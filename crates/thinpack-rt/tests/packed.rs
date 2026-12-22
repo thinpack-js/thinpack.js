@@ -7982,6 +7982,202 @@ assert.ok(BroadcastChannel.prototype instanceof EventTarget);
         capabilities: &["assert", "worker_threads"],
         error: None,
     },
+    PackedTest {
+        name: "packed::require-cache-excludes-builtins",
+        directory: "require-cache-excludes-builtins",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+assert.equal('node:fs' in require.cache, false);
+assert.equal('fs' in require.cache, false);
+assert.equal('node:path' in require.cache, false);
+for (const key of Object.keys(require.cache)) {
+  assert.ok(key.startsWith('/app/'), key);
+  delete require.cache[key];
+}
+assert.equal(require('node:fs'), fs);
+assert.equal(require('node:path'), path);
+assert.equal(typeof fs.readFileSync, 'function');
+console.log('builtin cache separation ok');
+",
+        )],
+        capabilities: &["assert", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-main-module",
+        directory: "process-main-module",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+assert.ok(process.mainModule);
+assert.equal(process.mainModule, require.main);
+assert.equal(process.mainModule.filename, '/app/main.cjs');
+assert.equal(process.mainModule.id, '/app/main.cjs');
+assert.equal(require('./child.cjs'), '/app/main.cjs');
+console.log('process.mainModule ok');
+",
+            ),
+            (
+                "/app/child.cjs",
+                "module.exports = require.main ? require.main.filename : null;\n",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::os-freemem-memavailable",
+        directory: "os-freemem-memavailable",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+if (process.platform === 'linux') {
+  const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+  const match = /^MemAvailable:\s+(\d+)\s+kB/m.exec(meminfo);
+  assert.ok(match, 'MemAvailable is present in /proc/meminfo');
+  const available = Number(match[1]) * 1024;
+  const free = os.freemem();
+  const tolerance = Math.max(64 * 1024 * 1024, os.totalmem() * 0.02);
+  assert.ok(
+    Math.abs(free - available) <= tolerance,
+    `os.freemem() ${free} differs from MemAvailable ${available}`,
+  );
+}
+console.log('os.freemem ok');
+",
+        )],
+        capabilities: &["assert", "fs", "os"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::v8-heap-snapshot",
+        directory: "v8-heap-snapshot",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import { getHeapSnapshot } from 'node:v8';
+import { Readable } from 'node:stream';
+const stream = getHeapSnapshot();
+assert.ok(stream instanceof Readable);
+let text = '';
+for await (const chunk of stream) text += chunk.toString('utf8');
+const snapshot = JSON.parse(text);
+assert.equal(snapshot.snapshot.node_count, 1);
+assert.equal(snapshot.snapshot.edge_count, 0);
+assert.equal(snapshot.nodes.length, 6);
+assert.equal(snapshot.edges.length, 0);
+assert.ok(Array.isArray(snapshot.strings));
+assert.throws(() => getHeapSnapshot(null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(
+  () => getHeapSnapshot({ exposeInternals: 1 }),
+  { code: 'ERR_INVALID_ARG_TYPE' },
+);
+getHeapSnapshot({ exposeInternals: true });
+console.log('v8 heap snapshot ok');
+",
+        )],
+        capabilities: &["assert", "v8"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::module-named-exports",
+        directory: "module-named-exports",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import Module, {
+  _findPath,
+  _pathCache,
+  _resolveLookupPaths,
+  constants,
+  stripTypeScriptTypes,
+} from 'node:module';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const cjs = require('module');
+assert.equal(Module, cjs);
+assert.equal(Module._findPath, _findPath);
+assert.equal(Module._pathCache, _pathCache);
+assert.equal(Module._resolveLookupPaths, _resolveLookupPaths);
+assert.equal(Module.constants, constants);
+assert.equal(Module.stripTypeScriptTypes, stripTypeScriptTypes);
+assert.equal(Object.getPrototypeOf(constants), null);
+assert.deepEqual({ ...constants.compileCacheStatus }, {
+  FAILED: 0,
+  ENABLED: 1,
+  ALREADY_ENABLED: 2,
+  DISABLED: 3,
+});
+
+assert.equal(_resolveLookupPaths('node:fs', {}), null);
+assert.deepEqual(_resolveLookupPaths('./sibling.js', {}), ['.']);
+assert.deepEqual(
+  _resolveLookupPaths('./sibling.js', { id: '/app/main.mjs', filename: '/app/main.mjs' }),
+  ['/app'],
+);
+const lookup = _resolveLookupPaths('lodash', { id: '/app/sub/main.cjs', filename: '/app/sub/main.cjs' });
+assert.ok(Array.isArray(lookup));
+assert.equal(lookup[0], '/app/sub/node_modules');
+
+assert.equal(_findPath('./fixture.cjs', ['/app']), '/app/fixture.cjs');
+assert.equal(_findPath('/app/fixture.cjs', []), '/app/fixture.cjs');
+assert.equal(_findPath('./missing.cjs', ['/app']), false);
+assert.equal(_findPath('./fixture.cjs', []), false);
+assert.ok(Object.keys(_pathCache).length > 0);
+assert.throws(() => _findPath('./fixture.cjs', [7]), { code: 'ERR_INVALID_ARG_TYPE' });
+
+const originalEmitWarning = process.emitWarning;
+process.emitWarning = () => {};
+try {
+  assert.equal(stripTypeScriptTypes('let value: number = 1;'), 'let value         = 1;');
+  assert.equal(
+    stripTypeScriptTypes('let value: number = 1;', { sourceUrl: 'value.ts' }),
+    'let value         = 1;\n\n//# sourceURL=value.ts',
+  );
+  assert.throws(
+    () => stripTypeScriptTypes('enum Choice { A }'),
+    (error) => error instanceof SyntaxError &&
+      error.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX',
+  );
+  assert.throws(
+    () => stripTypeScriptTypes('const value: number = ;'),
+    (error) => error instanceof SyntaxError && error.code === 'ERR_INVALID_TYPESCRIPT_SYNTAX',
+  );
+  assert.throws(() => stripTypeScriptTypes('let value: number = 1;', { mode: 'transform' }),
+    { code: 'ERR_INVALID_ARG_VALUE' });
+  assert.throws(() => stripTypeScriptTypes('let value: number = 1;', { sourceUrl: 1 }),
+    { code: 'ERR_INVALID_ARG_TYPE' });
+  assert.throws(() => stripTypeScriptTypes('let value: number = 1;', { sourceMap: true }),
+    { code: 'ERR_INVALID_ARG_VALUE' });
+} finally {
+  process.emitWarning = originalEmitWarning;
+}
+console.log('module named exports ok');
+",
+            ),
+            ("/app/fixture.cjs", "module.exports = 42;\n"),
+        ],
+        capabilities: &["assert", "module"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {

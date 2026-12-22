@@ -1058,6 +1058,40 @@ fn follows_esbuild_require_wrapper() {
 }
 
 #[test]
+fn follows_await_import_create_require_banner() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"type": "module"}"#),
+        (
+            "/app/main.mjs",
+            "import { load } from './chunk.mjs';\nload('constants');\n",
+        ),
+        (
+            "/app/chunk.mjs",
+            r#"
+const require = (await import('node:module')).createRequire(import.meta.url);
+var __require = ((x) => typeof require !== "undefined" ? require : x)(function(x) {
+  return require.apply(this, arguments);
+});
+export { __require as load };
+var http2 = __require("http2");
+"#,
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("constants"),
+        "{:?}",
+        analysis.builtins
+    );
+    assert!(
+        analysis.builtins.contains_key("http2"),
+        "{:?}",
+        analysis.builtins
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
 fn follows_split_esbuild_require_for_builtin_calls_only() {
     let fs = MemoryFs::new(&[
         (

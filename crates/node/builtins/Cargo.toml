@@ -9,6 +9,8 @@ license.workspace = true
 thinpack-engine.workspace = true
 thinpack-js.workspace = true
 thinpack-loader = { workspace = true, optional = true, features = ["esm-hooks"] }
+thinpack-ops = { workspace = true, optional = true }
+thinpack-ts-strip = { workspace = true, optional = true }
 
 [features]
 default = ["all"]
@@ -52,7 +54,7 @@ fetch = []
 http = []
 https = []
 inspector = []
-module = ["dep:thinpack-loader"]
+module = ["dep:thinpack-loader", "dep:thinpack-ops", "dep:thinpack-ts-strip"]
 path = []
 punycode = []
 querystring = []

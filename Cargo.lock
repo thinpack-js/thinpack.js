@@ -3811,11 +3811,9 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "serde_json",
- "swc_common",
- "swc_ecma_parser",
- "swc_ts_fast_strip",
  "thinpack-caps",
  "thinpack-resolve",
+ "thinpack-ts-strip",
 ]
 
 [[package]]
@@ -3981,6 +3979,8 @@ dependencies = [
  "thinpack-engine",
  "thinpack-js",
  "thinpack-loader",
+ "thinpack-ops",
+ "thinpack-ts-strip",
 ]
 
 [[package]]
@@ -4354,6 +4354,15 @@ dependencies = [
  "thinpack-vfs",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "thinpack-ts-strip"
+version = "0.8.1"
+dependencies = [
+ "swc_common",
+ "swc_ecma_parser",
+ "swc_ts_fast_strip",
 ]
 
 [[package]]

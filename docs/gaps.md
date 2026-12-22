@@ -105,6 +105,9 @@ usage are documented in the [runtime reference](reference.md).
 - Type-only imports are erased before dependency analysis, so a module named
   only by `import type` does not have to resolve. Node resolves static
   specifiers before stripping and can fail there.
+- `node:module` exposes `stripTypeScriptTypes` with the same strip-only pass
+  (linked when the `module` capability is selected), so runtime callers accept
+  the same erasable syntax and reject transform-only syntax like Node 26.
 - The runtime does not strip TypeScript outside the payload: a packed app that
   requires a host `.ts` file gets `ERR_UNKNOWN_FILE_EXTENSION` instead of a
   parse error from the engine, unless a `require.extensions` handler for that
@@ -323,7 +326,9 @@ usage are documented in the [runtime reference](reference.md).
 - `v8.getHeapStatistics()` returns real usage where the engine reports it.
   `heap_size_limit` is the configured QuickJS memory limit when set, otherwise
   the machine's total memory because the QuickJS heap has no fixed ceiling;
-  `total_available_size` is that limit minus `used_heap_size`
+  `total_available_size` is that limit minus `used_heap_size`.
+  `v8.getHeapSnapshot()` returns a minimal valid V8 heap-snapshot stream with
+  the QuickJS heap reported as one synthetic root, not V8's object graph
   (`crates/node/builtins/src/v8/v8.js`).
 - `domain` carries the active domain through timers and promises with an
   AsyncLocalStorage-style store, so timer and promise errors reach the domain's

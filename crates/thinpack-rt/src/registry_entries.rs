@@ -55,8 +55,6 @@ registrations! {
     THINPACK_LINK_MODULE_SEA: Some("sea") => push thinpack_node_sea,
     #[cfg(feature = "node-string-decoder")]
     THINPACK_LINK_MODULE_STRING_DECODER: Some("string_decoder") => push thinpack_node_builtins::string_decoder,
-    #[cfg(feature = "node-v8")]
-    THINPACK_LINK_MODULE_V8: Some("v8") => push thinpack_node_builtins::v8,
     #[cfg(feature = "node-vm")]
     THINPACK_LINK_MODULE_VM: Some("vm") => push thinpack_node_vm,
     #[cfg(feature = "node-worker-threads")]
@@ -77,6 +75,8 @@ registrations! {
     THINPACK_LINK_MODULE_FS: Some("fs") => extend thinpack_node_fs,
     #[cfg(feature = "node-net")]
     THINPACK_LINK_MODULE_NET: Some("net") => push thinpack_node_net,
+    #[cfg(feature = "node-v8")]
+    THINPACK_LINK_MODULE_V8: Some("v8") => push thinpack_node_builtins::v8,
     #[cfg(feature = "node-zlib")]
     THINPACK_LINK_MODULE_ZLIB: Some("zlib") => push thinpack_node_zlib,
     #[cfg(feature = "node-cluster")]

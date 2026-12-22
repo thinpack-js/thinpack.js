@@ -1,7 +1,11 @@
 (() => {
   const core = globalThis.__thinpack.core;
   const { Buffer } = require("node:buffer");
+  const { Readable } = require("node:stream");
   const { codes } = require("node:thinpack/internal/errors");
+  const { validateBoolean, validateObject } = require(
+    "node:thinpack/internal/validators",
+  );
 
   const serialize = (value) => Buffer.from(core.serialize(value));
   const deserialize = (buffer) => {
@@ -107,9 +111,103 @@
   class DefaultSerializer extends Serializer {}
   class DefaultDeserializer extends Deserializer {}
 
+  const getHeapSnapshot = (options) => {
+    if (options !== undefined) {
+      validateObject(options, "options");
+      if (options.exposeInternals !== undefined) {
+        validateBoolean(options.exposeInternals, "options.exposeInternals");
+      }
+    }
+    const { heapUsed } = core.memoryUsage();
+    // QuickJS has no V8 heap snapshot format, so emit a minimal valid V8
+    // snapshot document describing the QuickJS heap as one synthetic root.
+    const snapshot = {
+      snapshot: {
+        meta: {
+          node_fields: [
+            "type",
+            "name",
+            "id",
+            "self_size",
+            "edge_count",
+            "detachedness",
+          ],
+          node_types: [
+            [
+              "hidden",
+              "array",
+              "string",
+              "object",
+              "code",
+              "closure",
+              "regexp",
+              "number",
+              "native",
+              "synthetic",
+              "concatenated string",
+              "sliced string",
+              "symbol",
+              "bigint",
+              "object shape",
+            ],
+            "string",
+            "number",
+            "number",
+            "number",
+            "number",
+          ],
+          edge_fields: ["type", "name_or_index", "to_node"],
+          edge_types: [
+            [
+              "context",
+              "element",
+              "property",
+              "internal",
+              "hidden",
+              "shortcut",
+              "weak",
+            ],
+            "string_or_number",
+            "node",
+          ],
+          trace_function_info_fields: [
+            "function_id",
+            "name",
+            "script_name",
+            "script_id",
+            "line",
+            "column",
+          ],
+          trace_node_fields: [
+            "id",
+            "function_info_index",
+            "count",
+            "size",
+            "children",
+          ],
+          sample_fields: ["timestamp_us", "last_assigned_id"],
+          location_fields: ["object_index", "script_id", "line", "column"],
+        },
+        node_count: 1,
+        edge_count: 0,
+        trace_function_count: 0,
+        extra_native_bytes: 0,
+      },
+      nodes: [9, 1, 1, heapUsed, 0, 0],
+      edges: [],
+      trace_function_infos: [],
+      trace_tree: [],
+      samples: [],
+      locations: [],
+      strings: ["<dummy>", "(QuickJS heap)"],
+    };
+    return Readable.from([Buffer.from(JSON.stringify(snapshot))]);
+  };
+
   module.exports = {
     serialize,
     deserialize,
+    getHeapSnapshot,
     startupSnapshot: {
       isBuildingSnapshot: () => false,
       addSerializeCallback() {},

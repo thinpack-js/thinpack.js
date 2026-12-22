@@ -1470,13 +1470,34 @@ fn is_create_require_call(expression: &Expression<'_>, semantic: &Semantic<'_>) 
     is_create_require(&call.callee, semantic)
 }
 
-/// Whether `callee` is the `createRequire` imported from `node:module`.
+/// Whether `callee` is `createRequire` from `node:module`, either imported as
+/// a named binding or read from an awaited dynamic import:
+/// `(await import('node:module')).createRequire`.
 fn is_create_require(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
-    named_import(
+    if named_import(
         callee,
         semantic,
         "createRequire",
         &["node:module", "module"],
+    ) {
+        return true;
+    }
+    let Expression::StaticMemberExpression(member) = callee.without_parentheses() else {
+        return false;
+    };
+    if member.property.name != "createRequire" {
+        return false;
+    }
+    let Expression::AwaitExpression(awaited) = member.object.without_parentheses() else {
+        return false;
+    };
+    let Expression::ImportExpression(import) = awaited.argument.without_parentheses() else {
+        return false;
+    };
+    matches!(
+        import.source.without_parentheses(),
+        Expression::StringLiteral(literal)
+            if matches!(literal.value.as_str(), Some("node:module" | "module"))
     )
 }
 

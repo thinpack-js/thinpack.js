@@ -378,13 +378,15 @@ parser's own diagnostic. The runtime keeps the same check for modules that reach
 
 TypeScript follows the same format rules: `.mts` and `.cts` fix the format, and `.ts` reads the
 package scope like `.js`. Packing strips the types with Node's strip-only pass (the SWC engine
-behind `amaro`), so the executable carries JavaScript and links no TypeScript parser. Only
+behind `amaro`), so the executable carries JavaScript and links no TypeScript parser unless the
+`module` capability is selected for `module.stripTypeScriptTypes`. Only
 erasable syntax is accepted: `enum`, `namespace`, parameter properties, `import x = require()`,
 `export =` and `.tsx` fail at pack time, as they do in Node without
 `--experimental-transform-types`. TypeScript under `node_modules` is not stripped either: Node
 refuses it with `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`, so packing rejects it instead of
 building an artifact that behaves differently. TypeScript outside the payload is not stripped at
-run time unless a `require.extensions` handler compiles it (for example `ts-node`). A declaration
+run time unless a `require.extensions` handler compiles it (for example `ts-node`) or the code
+calls `module.stripTypeScriptTypes` explicitly. A declaration
 file that a packed module names and that sits beside it joins the payload
 as data, so the TypeScript compiler finds its standard library without `--include`.
 
@@ -621,8 +623,9 @@ limits are:
   executables referenced directly by absolute `/app/...` path are staged to a
   private temporary file before spawning; shell command lines are not rewritten.
 - `require.extensions` handlers are invoked for required files (a custom handler
-  replaces the default compile/parse path); `require.main` and `require.cache`
-  are available.
+  replaces the default compile/parse path); `require.main`, `process.mainModule`
+  and `require.cache` are available. `require.cache` contains only file modules,
+  as in Node.
 
 ### Tooling
 

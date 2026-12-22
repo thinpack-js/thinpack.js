@@ -131,7 +131,7 @@ optional_deps = ["readline"]
 [modules.v8]
 js_only = true
 builtins = ["v8"]
-deps = ["buffer"]
+deps = ["buffer", "stream"]
 
 [modules.vm]
 builtins = ["vm"]

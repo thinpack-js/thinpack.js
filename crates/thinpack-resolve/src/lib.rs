@@ -447,6 +447,40 @@ pub fn resolve_from_paths(
     resolve_full(specifier, parent, Some(paths), &Live::new(fs), conditions)
 }
 
+/// Resolves `specifier` from one `Module._findPath` search-path entry.
+///
+/// The directory itself contains the target: relative requests join it, bare
+/// requests name a package directly inside it (including its `exports` map),
+/// and absolute requests ignore it. Unlike [`resolve_from_paths`], which walks
+/// `node_modules` ancestors of each search directory, this matches Node's
+/// internal `_findPath` semantics where the entries are already module roots.
+///
+/// # Errors
+///
+/// Returns the same errors as [`resolve_with_conditions`].
+pub fn resolve_from_directory(
+    specifier: &str,
+    directory: &Path,
+    fs: &impl FileSystem,
+    conditions: Conditions<'_>,
+) -> Result<Resolved, Error> {
+    let pass = Live::new(fs);
+    let path = if Path::new(specifier).is_absolute() || specifier.starts_with('/') {
+        load_path(&normalize(Path::new(specifier)), &pass)?
+    } else if matches!(specifier, "." | "..")
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with(".\\")
+        || specifier.starts_with("..\\")
+    {
+        load_path(&normalize(&directory.join(specifier)), &pass)?
+    } else {
+        load_package_at(directory, specifier, &pass, conditions)?
+    };
+    let format = format_of_in(&path, &pass)?;
+    Ok(Resolved { path, format })
+}
+
 fn resolve_full<P: Pass + ?Sized>(
     specifier: &str,
     parent: &Path,
@@ -574,6 +608,32 @@ fn load_package<P: Pass + ?Sized>(
         return result;
     }
     Err(Error::NotFound)
+}
+
+fn load_package_at<P: Pass + ?Sized>(
+    directory: &Path,
+    specifier: &str,
+    pass: &P,
+    conditions: Conditions<'_>,
+) -> Result<PathBuf, Error> {
+    let (name, subpath) = package::split_package(specifier);
+    let package = normalize(&directory.join(name));
+    if !pass.is_dir(&package) {
+        return Err(Error::NotFound);
+    }
+    pass.with_package(&package.join("package.json"), |manifest| {
+        manifest.and_then(PackageJson::exports).map_or_else(
+            || {
+                resolve_legacy_package(
+                    &package,
+                    manifest.and_then(PackageJson::main),
+                    subpath,
+                    pass,
+                )
+            },
+            |exports| resolve_export(&package, exports, subpath, conditions, pass),
+        )
+    })?
 }
 
 fn resolve_export<P: Pass + ?Sized>(
@@ -969,6 +1029,42 @@ mod tests {
                 .path,
             PathBuf::from("/app/self/dep.js")
         );
+    }
+
+    #[test]
+    fn resolves_from_a_direct_module_root() {
+        let fs = MemoryFs::new(&[
+            ("/modules/pkg/package.json", r#"{"exports":"./index.js"}"#),
+            ("/modules/pkg/index.js", ""),
+            ("/modules/pkg/extra.js", ""),
+            ("/modules/plain/index.js", ""),
+            ("/modules/local.js", ""),
+        ]);
+        let directory = Path::new("/modules");
+        let resolve = |specifier: &str| {
+            resolve_from_directory(specifier, directory, &fs, Conditions::require())
+        };
+        assert_eq!(
+            resolve("pkg").unwrap().path,
+            PathBuf::from("/modules/pkg/index.js")
+        );
+        assert_eq!(
+            resolve("plain").unwrap().path,
+            PathBuf::from("/modules/plain/index.js")
+        );
+        assert_eq!(
+            resolve("./local.js").unwrap().path,
+            PathBuf::from("/modules/local.js")
+        );
+        assert_eq!(
+            resolve("/modules/pkg/extra.js").unwrap().path,
+            PathBuf::from("/modules/pkg/extra.js")
+        );
+        assert!(matches!(
+            resolve("pkg/missing"),
+            Err(Error::NotExported { .. })
+        ));
+        assert!(matches!(resolve("missing"), Err(Error::NotFound)));
     }
 
     #[test]
