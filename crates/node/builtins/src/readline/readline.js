@@ -114,6 +114,56 @@
     return { name: "", length: 1 };
   };
 
+  const kAnsiPattern = new RegExp(
+    "(?:\\u001B\\][\\s\\S]*?(?:\\u0007|\\u001B\\u005C|\\u009C))" +
+      "|[\\u001B\\u009B][[\\]()#;?]*" +
+      "(?:\\d{1,4}(?:[;:]\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]",
+    "g",
+  );
+
+  const stripVTControlCharacters = (str) =>
+    str.includes("\u001b") || str.includes("\u009b")
+      ? str.replace(kAnsiPattern, "")
+      : str;
+
+  const isZeroWidthCodePoint = (code) =>
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    (code >= 0x300 && code <= 0x36f) ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x20d0 && code <= 0x20ff) ||
+    (code >= 0xfe00 && code <= 0xfe0f) ||
+    (code >= 0xfe20 && code <= 0xfe2f) ||
+    (code >= 0xe0100 && code <= 0xe01ef);
+
+  const isFullWidthCodePoint = (code) =>
+    code >= 0x1100 && (
+      code <= 0x115f ||
+      code === 0x2329 ||
+      code === 0x232a ||
+      (code >= 0x2e80 && code <= 0x3247 && code !== 0x303f) ||
+      (code >= 0x3250 && code <= 0x4dbf) ||
+      (code >= 0x4e00 && code <= 0xa4c6) ||
+      (code >= 0xa960 && code <= 0xa97c) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe10 && code <= 0xfe19) ||
+      (code >= 0xfe30 && code <= 0xfe6b) ||
+      (code >= 0xff01 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6) ||
+      (code >= 0x1b000 && code <= 0x1b001) ||
+      (code >= 0x1f200 && code <= 0x1f251) ||
+      (code >= 0x1f300 && code <= 0x1f64f) ||
+      (code >= 0x20000 && code <= 0x3fffd)
+    );
+
+  const charDisplayWidth = (char) => {
+    const code = char.codePointAt(0);
+    if (isFullWidthCodePoint(code)) return 2;
+    if (isZeroWidthCodePoint(code)) return 0;
+    return 1;
+  };
+
   const kEnter = "enter";
   const kBackspace = "backspace";
 
@@ -149,21 +199,20 @@
   };
 
   class Interface extends EventEmitter {
-    #input;
-    #output;
     #buffer = "";
     #bufferOffset = 0;
     #closed = false;
     #questionWaiters = [];
     #prompt = "> ";
     #oldPrompt = "> ";
+    #multiline = false;
     #onData;
     #onEnd;
     #pendingEscape = "";
     #historyIndex = -1;
     #draft = "";
 
-    constructor(input, output = null, options = {}) {
+    constructor(input, output, options = {}) {
       super();
       if (input?.input !== undefined) {
         const source = input;
@@ -174,9 +223,10 @@
           prompt: source.prompt,
           completer: source.completer,
           escapeCodeTimeout: source.escapeCodeTimeout,
+          tabSize: source.tabSize,
         };
         input = source.input;
-        output = source.output ?? null;
+        output = source.output;
       }
       this.escapeCodeTimeout = 500;
       if (options.escapeCodeTimeout !== undefined) {
@@ -189,8 +239,10 @@
         }
         this.escapeCodeTimeout = options.escapeCodeTimeout;
       }
-      this.#input = input;
-      this.#output = output;
+      this.input = input;
+      this.output = output;
+      this.tabSize = 8;
+      if (options.tabSize !== undefined) this.tabSize = options.tabSize;
       this.terminal = options.terminal !== undefined
         ? Boolean(options.terminal)
         : Boolean(input.isTTY && output?.isTTY);
@@ -198,7 +250,7 @@
       this.cursor = 0;
       this.history = Array.isArray(options.history) ? options.history : [];
       this.historySize = options.historySize ?? 30;
-      if (options.prompt !== undefined) this.#prompt = String(options.prompt);
+      this.setPrompt(options.prompt !== undefined ? String(options.prompt) : "> ");
       if (this.terminal && typeof options.completer === "function") {
         throw notImplemented("tab completion (completer)");
       }
@@ -229,6 +281,7 @@
           this.#bufferOffset = newline + 1;
           this.emit("line", line);
           if (this.#questionWaiters.length > 0) {
+            this.setPrompt(this.#oldPrompt);
             this.#questionWaiters.shift()(line);
           }
         }
@@ -239,12 +292,14 @@
         }
       }
     }
-    #write(text) {
-      if (this.#output !== null) this.#output.write(text);
+    #writeToOutput(text) {
+      if (this.output !== null && this.output !== undefined) {
+        this.output.write(text);
+      }
     }
     #refreshLine() {
       const column = this.#prompt.length + this.cursor + 1;
-      this.#write(
+      this.#writeToOutput(
         kEscape + "1G" + kClearScreenDown + this.#prompt + this.line +
           kEscape + column + "G",
       );
@@ -252,6 +307,7 @@
 
     #setLine(line) {
       this.line = line;
+      this.#multiline = line.includes("\n");
       this.cursor = line.length;
       this.#refreshLine();
     }
@@ -288,6 +344,7 @@
         case "insert":
           this.line = this.line.slice(0, this.cursor) + text +
             this.line.slice(this.cursor);
+          this.#multiline = this.line.includes("\n");
           this.cursor += text.length;
           this.#refreshLine();
           break;
@@ -298,6 +355,7 @@
           if (this.cursor > 0) {
             this.line = this.line.slice(0, this.cursor - 1) +
               this.line.slice(this.cursor);
+            this.#multiline = this.line.includes("\n");
             this.cursor -= 1;
             this.#refreshLine();
           }
@@ -306,6 +364,7 @@
           if (this.cursor < this.line.length) {
             this.line = this.line.slice(0, this.cursor) +
               this.line.slice(this.cursor + 1);
+            this.#multiline = this.line.includes("\n");
             this.#refreshLine();
           }
           break;
@@ -331,16 +390,19 @@
           break;
         case "deleteToStart":
           this.line = this.line.slice(this.cursor);
+          this.#multiline = this.line.includes("\n");
           this.cursor = 0;
           this.#refreshLine();
           break;
         case "deleteToEnd":
           this.line = this.line.slice(0, this.cursor);
+          this.#multiline = this.line.includes("\n");
           this.#refreshLine();
           break;
         case "deleteWordLeft": {
           const start = wordStartBefore(this.line, this.cursor);
           this.line = this.line.slice(0, start) + this.line.slice(this.cursor);
+          this.#multiline = this.line.includes("\n");
           this.cursor = start;
           this.#refreshLine();
           break;
@@ -362,7 +424,7 @@
           else this.#key("delete", "");
           break;
         case "clearScreen":
-          this.#write(kEscape + "2J" + kEscape + "1;1H");
+          this.#writeToOutput(kEscape + "2J" + kEscape + "1;1H");
           this.#refreshLine();
           break;
         default:
@@ -371,9 +433,10 @@
     }
 
     #accept() {
-      this.#write("\r\n");
+      this.#writeToOutput("\r\n");
       const line = this.line;
       this.line = "";
+      this.#multiline = false;
       this.cursor = 0;
       this.#pendingEscape = "";
       this.#historyIndex = -1;
@@ -386,7 +449,7 @@
       }
       if (this.#questionWaiters.length > 0) {
         const waiter = this.#questionWaiters.shift();
-        this.#prompt = this.#oldPrompt;
+        this.setPrompt(this.#oldPrompt);
         waiter(line);
       } else {
         this.emit("line", line);
@@ -429,28 +492,29 @@
         this.#bufferOffset = 0;
         this.emit("line", line);
         if (this.#questionWaiters.length > 0) {
+          this.setPrompt(this.#oldPrompt);
           this.#questionWaiters.shift()(line);
         }
       }
       this.#closed = true;
-      this.#input.pause?.();
-      this.#input.removeListener("data", this.#onData);
-      this.#input.removeListener("end", this.#onEnd);
+      this.input.pause?.();
+      this.input.removeListener("data", this.#onData);
+      this.input.removeListener("end", this.#onEnd);
       if (this.terminal) {
-        if (typeof this.#input.setRawMode === "function") {
-          this.#input.setRawMode(false);
+        if (typeof this.input.setRawMode === "function") {
+          this.input.setRawMode(false);
         }
       }
       this.emit("close");
     }
 
     pause() {
-      this.#input.pause?.();
+      this.input.pause?.();
       return this;
     }
 
     resume() {
-      this.#input.resume?.();
+      this.input.resume?.();
       return this;
     }
 
@@ -461,15 +525,14 @@
 
     question(query, callback) {
       const text = String(query);
+      this.#oldPrompt = this.#prompt;
+      this.setPrompt(text);
       if (this.terminal) {
-        this.#oldPrompt = this.#prompt;
-        this.#prompt = text;
         this.line = "";
+        this.#multiline = false;
         this.cursor = 0;
-        this.#refreshLine();
-      } else {
-        this.#output?.write(text);
       }
+      this.prompt();
       const answer = new Promise((resolve) => this.#questionWaiters.push(
         resolve,
       ));
@@ -486,22 +549,68 @@
         this.#refreshLine();
         return;
       }
-      if (this.#output !== null && !this.#closed) this.#output.write(this.#prompt);
+      if (!this.#closed) this.#writeToOutput(this.#prompt);
     }
 
     setPrompt(prompt) {
-      this.#prompt = String(prompt);
+      this._prompt = String(prompt);
     }
 
     getPrompt() {
       return this.#prompt;
     }
 
+    get _prompt() {
+      return this.#prompt;
+    }
+
+    set _prompt(value) {
+      this.#prompt = value;
+    }
+
+    get columns() {
+      if (this.output?.columns) return this.output.columns;
+      return Infinity;
+    }
+
+    #displayPos(str) {
+      let offset = 0;
+      const col = this.columns;
+      let rows = 0;
+      const multiline = this.#multiline;
+      for (const char of stripVTControlCharacters(str)) {
+        if (char === "\n") {
+          rows += Math.ceil(offset / col) || 1;
+          offset = multiline ? 2 : 0;
+          continue;
+        }
+        if (char === "\t") {
+          offset += this.tabSize - (offset % this.tabSize);
+          continue;
+        }
+        const width = charDisplayWidth(char);
+        if (width === 0 || width === 1) {
+          offset += width;
+        } else {
+          if ((offset + 1) % col === 0) offset++;
+          offset += 2;
+        }
+      }
+      const cols = offset % col;
+      rows += (offset - cols) / col;
+      return { cols, rows };
+    }
+
+    getCursorPos() {
+      const beforeCursor = this.#prompt + this.line.slice(0, this.cursor);
+      return this.#displayPos(beforeCursor);
+    }
+
     write(data) {
       if (typeof data !== "string") {
         throw invalidArgument("data", "string");
       }
-      this.#output?.write(data);
+      this.output?.write(data);
     }
 
     [Symbol.asyncIterator]() {
@@ -530,8 +639,10 @@
       };
     }
   }
+  Interface.prototype._getCursorPos = Interface.prototype.getCursorPos;
+
   const createInterface = (input, output, completer, terminal) =>
-    new Interface(input, output ?? null, { completer, terminal });
+    new Interface(input, output, { completer, terminal });
 
   // Keypress decoding follows Node.js v26.13.1 lib/internal/readline/utils.js and
   // lib/internal/readline/emitKeypressEvents.js (MIT, https://github.com/nodejs/node).

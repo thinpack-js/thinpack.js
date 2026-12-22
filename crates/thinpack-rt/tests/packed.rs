@@ -6123,6 +6123,160 @@ const readLines = async (createInterface) => {
         error: None,
     },
     PackedTest {
+        name: "packed::readline-public-api",
+        directory: "readline-public-api",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r#"
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+const readlinePromises = require('node:readline/promises');
+const { PassThrough } = require('node:stream');
+
+(async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const rl = readline.createInterface({ input, output });
+
+  assert.equal(rl.input, input, 'public input identity');
+  assert.equal(rl.output, output, 'public output identity');
+  for (const property of ['input', 'output']) {
+    const descriptor = Object.getOwnPropertyDescriptor(rl, property);
+    assert.equal(descriptor.writable, true, `${property} writable`);
+    assert.equal(descriptor.enumerable, true, `${property} enumerable`);
+    assert.equal(descriptor.configurable, true, `${property} configurable`);
+  }
+  assert.deepEqual(rl.getCursorPos(), { cols: 2, rows: 0 });
+  assert.equal(typeof rl._getCursorPos, 'function');
+  assert.equal(rl._getCursorPos, rl.getCursorPos);
+
+  const noOutput = readline.createInterface({ input: new PassThrough() });
+  assert.equal(noOutput.output, undefined);
+  noOutput.close();
+
+  let written = '';
+  output.on('data', (chunk) => { written += chunk; });
+  rl.setPrompt('P> ');
+  assert.equal(rl.getPrompt(), 'P> ');
+  assert.equal(rl._prompt, 'P> ');
+  rl.prompt();
+  assert.equal(written, 'P> ');
+
+  rl.line = 'abcdef';
+  rl.cursor = 3;
+  assert.deepEqual(rl.getCursorPos(), { cols: 6, rows: 0 });
+  rl.setPrompt('\x1b[31m红\x1b[0m');
+  assert.deepEqual(rl.getCursorPos(), { cols: 5, rows: 0 });
+  rl.setPrompt('p\nq');
+  rl.line = 'rs';
+  rl.cursor = 1;
+  assert.deepEqual(rl.getCursorPos(), { cols: 2, rows: 1 });
+  output.columns = 4;
+  rl.setPrompt('abcd');
+  rl.line = 'ef';
+  rl.cursor = 2;
+  assert.deepEqual(rl.getCursorPos(), { cols: 2, rows: 1 });
+
+  rl.setPrompt = function (prompt) {
+    this._prompt = prompt;
+  };
+  rl.setPrompt('H> ');
+  assert.equal(rl.getPrompt(), 'H> ');
+  assert.equal(rl._prompt, 'H> ');
+  written = '';
+  rl.prompt();
+  assert.equal(written, 'H> ');
+
+  written = '';
+  const answer = new Promise((resolve) => rl.question('Q: ', resolve));
+  assert.equal(rl.getPrompt(), 'Q: ');
+  assert.equal(rl._prompt, 'Q: ');
+  assert.equal(written, 'Q: ');
+  input.write('yes\n');
+  assert.equal(await answer, 'yes');
+  assert.equal(rl.getPrompt(), 'H> ');
+  assert.equal(written, 'Q: ');
+  rl.close();
+
+  const originalSetPrompt = readline.Interface.prototype.setPrompt;
+  readline.Interface.prototype.setPrompt = function (prompt) {
+    this._prompt = prompt;
+  };
+  try {
+    const protoInput = new PassThrough();
+    const protoOutput = new PassThrough();
+    let protoWritten = '';
+    protoOutput.on('data', (chunk) => { protoWritten += chunk; });
+    const protoRl = readline.createInterface({
+      input: protoInput,
+      output: protoOutput,
+      terminal: false,
+      prompt: 'INIT> ',
+    });
+    assert.equal(protoRl.getPrompt(), 'INIT> ');
+    assert.equal(protoRl._prompt, 'INIT> ');
+    protoRl.prompt();
+    assert.equal(protoWritten, 'INIT> ');
+    const protoAnswer = new Promise((resolve) =>
+      protoRl.question('ASK> ', resolve));
+    assert.equal(protoRl.getPrompt(), 'ASK> ');
+    assert.equal(protoWritten, 'INIT> ASK> ');
+    protoInput.write('ok\n');
+    assert.equal(await protoAnswer, 'ok');
+    assert.equal(protoRl.getPrompt(), 'INIT> ');
+    protoRl.close();
+  } finally {
+    readline.Interface.prototype.setPrompt = originalSetPrompt;
+  }
+
+  const promiseInput = new PassThrough();
+  const promiseOutput = new PassThrough();
+  let promiseWritten = '';
+  promiseOutput.on('data', (chunk) => { promiseWritten += chunk; });
+  const promiseRl = readlinePromises.createInterface({
+    input: promiseInput,
+    output: promiseOutput,
+    terminal: false,
+  });
+  assert.equal(promiseRl.input, promiseInput);
+  assert.equal(promiseRl.output, promiseOutput);
+  assert.deepEqual(promiseRl.getCursorPos(), { cols: 2, rows: 0 });
+  const promiseAnswer = promiseRl.question('P? ');
+  assert.equal(promiseRl.getPrompt(), 'P? ');
+  assert.equal(promiseWritten, 'P? ');
+  promiseInput.write('done\n');
+  assert.equal(await promiseAnswer, 'done');
+  assert.equal(promiseRl.getPrompt(), '> ');
+  promiseRl.close();
+
+  const terminalInput = new PassThrough();
+  const terminalOutput = new PassThrough();
+  const terminalRl = readline.createInterface({
+    input: terminalInput,
+    output: terminalOutput,
+    terminal: true,
+  });
+  assert.equal(terminalRl.input, terminalInput);
+  assert.equal(terminalRl.output, terminalOutput);
+  assert.deepEqual(terminalRl.getCursorPos(), { cols: 2, rows: 0 });
+  terminalRl.setPrompt('T> ');
+  terminalRl.line = 'x';
+  terminalRl.cursor = 1;
+  assert.deepEqual(terminalRl.getCursorPos(), { cols: 4, rows: 0 });
+  terminalRl.close();
+
+  console.log('readline public api and prompt override ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"#,
+        )],
+        capabilities: &["assert", "readline", "stream"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::node-scheme-only-builtin-aliases",
         directory: "node-scheme-only-builtin-aliases",
         entry: "/app/main.js",
