@@ -6,9 +6,9 @@ use rustc_hash::FxHashSet;
 
 use super::env::{
     AtomGuard, HandleSlot, NAPI_ARRAY_EXPECTED, NAPI_CONFIGURABLE, NAPI_ENUMERABLE,
-    NAPI_GENERIC_FAILURE, NAPI_INVALID_ARG, NAPI_WRITABLE, NapiEnv, NapiPropertyDescriptor,
-    OwnedValue, PROP_CONFIGURABLE, PROP_ENUMERABLE, PROP_WRITABLE, napi_call, require_object,
-    require_out, write_out,
+    NAPI_GENERIC_FAILURE, NAPI_INVALID_ARG, NAPI_OBJECT_EXPECTED, NAPI_WRITABLE, NapiEnv,
+    NapiPropertyDescriptor, OwnedValue, PROP_CONFIGURABLE, PROP_ENUMERABLE, PROP_WRITABLE,
+    napi_call, require_object, require_out, write_out,
 };
 use super::functions::make_function;
 
@@ -195,6 +195,63 @@ pub(crate) extern "C" fn napi_create_array_with_length(
     })
 }
 
+fn require_prototype(handle: *mut HandleSlot, allow_null_ptr: bool) -> Result<qjs::JSValue, i32> {
+    if handle.is_null() {
+        return if allow_null_ptr {
+            Ok(qjs::JS_NULL)
+        } else {
+            Err(NAPI_INVALID_ARG)
+        };
+    }
+    let raw = NapiEnv::value(handle)?;
+    let is_null = unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw) } == qjs::JS_TAG_NULL;
+    let is_object = unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_OBJECT;
+    if is_null || is_object {
+        Ok(raw)
+    } else {
+        Err(NAPI_OBJECT_EXPECTED)
+    }
+}
+
+// Mirrors Node.js src/js_native_api_v8.cc node_api_create_object_with_properties.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn node_api_create_object_with_properties(
+    env: *mut NapiEnv,
+    prototype_or_null: *mut HandleSlot,
+    property_names: *const *mut HandleSlot,
+    property_values: *const *mut HandleSlot,
+    property_count: usize,
+    result: *mut *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        require_out(result)?;
+        if property_count > 0 && (property_names.is_null() || property_values.is_null()) {
+            return Err(NAPI_INVALID_ARG);
+        }
+        let prototype = require_prototype(prototype_or_null, true)?;
+        let object = OwnedValue::new(
+            env,
+            env.check_owned(unsafe { qjs::JS_NewObjectProto(env.ctx, prototype) })?,
+        );
+        if property_count > 0 {
+            let names = unsafe { std::slice::from_raw_parts(property_names, property_count) };
+            let values = unsafe { std::slice::from_raw_parts(property_values, property_count) };
+            let flags = PROP_WRITABLE | PROP_ENUMERABLE | PROP_CONFIGURABLE;
+            for (&name, &value) in names.iter().zip(values) {
+                let name = NapiEnv::value(name)?;
+                let value = NapiEnv::value(value)?;
+                let atom = AtomGuard::from_value(env, name)?;
+                let duplicate = unsafe { qjs::JS_DupValue(env.ctx, value) };
+                let rc = unsafe {
+                    qjs::JS_DefinePropertyValue(env.ctx, object.raw(), atom.raw(), duplicate, flags)
+                };
+                env.check_rc(rc)?;
+            }
+        }
+        env.result_handle(result, object.into_raw())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn napi_get_prototype(
     env: *mut NapiEnv,
@@ -205,6 +262,25 @@ pub(crate) extern "C" fn napi_get_prototype(
         let object = require_object(object)?;
         let prototype = env.check_owned(unsafe { qjs::JS_GetPrototype(env.ctx, object) })?;
         env.result_handle(result, prototype)
+    })
+}
+
+// Mirrors Node.js src/js_native_api_v8.cc node_api_set_prototype.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn node_api_set_prototype(
+    env: *mut NapiEnv,
+    object: *mut HandleSlot,
+    value: *mut HandleSlot,
+) -> i32 {
+    napi_call(env, |env| {
+        let object = require_object(object)?;
+        let prototype = require_prototype(value, false)?;
+        let rc = unsafe { qjs::JS_SetPrototype(env.ctx, object, prototype) };
+        match rc.cmp(&0) {
+            std::cmp::Ordering::Less => Err(env.capture_exception()),
+            std::cmp::Ordering::Equal => Err(NAPI_GENERIC_FAILURE),
+            std::cmp::Ordering::Greater => Ok(()),
+        }
     })
 }
 

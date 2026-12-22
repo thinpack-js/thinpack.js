@@ -47,6 +47,57 @@
 
   const kFlushFlag = Symbol("kFlushFlag");
 
+  const flushConfig = (format) => {
+    if (format === "brotli" || format === "unbrotli") {
+      return {
+        min: constants.BROTLI_OPERATION_PROCESS,
+        max: constants.BROTLI_OPERATION_FINISH,
+        defaultFlush: constants.BROTLI_OPERATION_PROCESS,
+        defaultFinishFlush: constants.BROTLI_OPERATION_FINISH,
+        defaultFullFlush: constants.BROTLI_OPERATION_FLUSH,
+      };
+    }
+    if (format === "zstd" || format === "unzstd") {
+      const cont = constants.ZSTD_e_continue ?? 0;
+      const flush = constants.ZSTD_e_flush ?? 1;
+      const end = constants.ZSTD_e_end ?? 2;
+      return {
+        min: cont,
+        max: end,
+        defaultFlush: cont,
+        defaultFinishFlush: end,
+        defaultFullFlush: flush,
+      };
+    }
+    const isCompress = format === "gzip" || format === "deflate" || format === "deflate-raw";
+    return {
+      min: constants.Z_NO_FLUSH,
+      max: isCompress ? constants.Z_BLOCK : constants.Z_TREES,
+      defaultFlush: constants.Z_NO_FLUSH,
+      defaultFinishFlush: constants.Z_FINISH,
+      defaultFullFlush: constants.Z_FULL_FLUSH,
+    };
+  };
+
+  const validateFlushFlag = (name, value, min, max, fallback) => {
+    if (value === undefined) return fallback;
+    if (typeof value !== "number") {
+      const error = new TypeError(
+        `The "options.${name}" property must be of type number. Received type ${typeof value}`,
+      );
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
+    }
+    if (!Number.isInteger(value) || value < min || value > max) {
+      const error = new RangeError(
+        `The value of "options.${name}" is out of range. It must be >= ${min} && <= ${max}. Received ${value}`,
+      );
+      error.code = "ERR_OUT_OF_RANGE";
+      throw error;
+    }
+    return value;
+  };
+
   const closedError = () => {
     const error = new Error("Cannot write to a closed zlib stream");
     error.code = "ERR_ZLIB_BINDING_CLOSED";
@@ -60,6 +111,7 @@
     #parameters;
     #chunkSize;
     #flushFlag;
+    #finishFlushFlag;
     #defaultFullFlushFlag;
     #streamId = null;
     #closed = false;
@@ -73,14 +125,22 @@
       this.#parameters = parameters(format, options);
       const chunkSize = options?.chunkSize ?? 16 * 1024;
       this.#chunkSize = Number.isInteger(chunkSize) && chunkSize > 0 ? chunkSize : 16 * 1024;
-      this.#flushFlag = options?.flush ?? 0;
-      if (format === "brotli" || format === "unbrotli") {
-        this.#defaultFullFlushFlag = constants.BROTLI_OPERATION_FLUSH ?? 1;
-      } else if (format === "zstd" || format === "unzstd") {
-        this.#defaultFullFlushFlag = constants.ZSTD_e_flush ?? 1;
-      } else {
-        this.#defaultFullFlushFlag = constants.Z_FULL_FLUSH;
-      }
+      const config = flushConfig(format);
+      this.#flushFlag = validateFlushFlag(
+        "flush",
+        options?.flush,
+        config.min,
+        config.max,
+        config.defaultFlush,
+      );
+      this.#finishFlushFlag = validateFlushFlag(
+        "finishFlush",
+        options?.finishFlush,
+        config.min,
+        config.max,
+        config.defaultFinishFlush,
+      );
+      this.#defaultFullFlushFlag = config.defaultFullFlush;
       // Node's zlib streams carry an internal sync handle; minizlib (used by
       // minipass-fetch and tar) calls `_processChunk` and expects a
       // closeable `_handle` object.
@@ -173,7 +233,7 @@
         return;
       }
       this.#streamId = null;
-      ops.op_zlib_stream_finish_async(id).then(
+      ops.op_zlib_stream_finish_async(id, this.#finishFlushFlag).then(
         (bytes) => {
           try {
             this.#enqueueOutput(bytes, () => callback());
@@ -226,17 +286,25 @@
         : Buffer.isBuffer(chunk)
           ? chunk
           : Buffer.from(chunk);
-      const finish = flushFlag === constants.Z_FINISH
-        || ((this.#format === "brotli" || this.#format === "unbrotli")
-          && flushFlag === constants.BROTLI_OPERATION_FINISH);
+      const config = flushConfig(this.#format);
+      const effectiveFlush = flushFlag === undefined ? this.#finishFlushFlag : flushFlag;
+      const shouldFinish = flushFlag === undefined || effectiveFlush === config.defaultFinishFlush;
       try {
-        if (finish) {
+        if (shouldFinish) {
           this.#streamId = null;
-          return wrap(ops.op_zlib_stream_finish(id));
+          const head = data.length > 0
+            ? wrap(ops.op_zlib_stream_write(id, data, this.#flushFlag))
+            : null;
+          const tail = wrap(ops.op_zlib_stream_finish(id, effectiveFlush));
+          if (head === null || head.length === 0) return tail;
+          return tail.length === 0 ? head : Buffer.concat([head, tail]);
         }
-        const flush = flushFlag !== undefined && flushFlag !== constants.Z_NO_FLUSH ? 1 : 0;
-        return wrap(ops.op_zlib_stream_write(id, data, flush));
+        return wrap(ops.op_zlib_stream_write(id, data, effectiveFlush));
       } catch (error) {
+        if (shouldFinish) {
+          ops.op_zlib_stream_destroy(id);
+          this.#streamId = null;
+        }
         throw opError(error);
       }
     }
@@ -331,9 +399,36 @@
 
   const sync = (format, data, options) => {
     const input = toBuffer(data);
+    const config = flushConfig(format);
+    const flush = validateFlushFlag(
+      "flush",
+      options?.flush,
+      config.min,
+      config.max,
+      config.defaultFlush,
+    );
+    const finishFlush = validateFlushFlag(
+      "finishFlush",
+      options?.finishFlush,
+      config.min,
+      config.max,
+      config.defaultFinishFlush,
+    );
+    if (flush === config.defaultFlush && finishFlush === config.defaultFinishFlush) {
+      try {
+        return wrap(ops.op_zlib_transform(format, input, ...parameters(format, options)));
+      } catch (error) {
+        throw opError(error);
+      }
+    }
+    let id;
     try {
-      return wrap(ops.op_zlib_transform(format, input, ...parameters(format, options)));
+      id = ops.op_zlib_stream_create(format, ...parameters(format, options));
+      const head = wrap(ops.op_zlib_stream_write(id, input, flush));
+      const tail = wrap(ops.op_zlib_stream_finish(id, finishFlush));
+      return head.length === 0 ? tail : tail.length === 0 ? head : Buffer.concat([head, tail]);
     } catch (error) {
+      if (id !== undefined) ops.op_zlib_stream_destroy(id);
       throw opError(error);
     }
   };
@@ -343,7 +438,35 @@
       callback = options;
       options = {};
     }
-    const run = async () => ops.op_zlib_transform_async(format, toBuffer(data), ...parameters(format, options));
+    const config = flushConfig(format);
+    const flush = validateFlushFlag(
+      "flush",
+      options?.flush,
+      config.min,
+      config.max,
+      config.defaultFlush,
+    );
+    const finishFlush = validateFlushFlag(
+      "finishFlush",
+      options?.finishFlush,
+      config.min,
+      config.max,
+      config.defaultFinishFlush,
+    );
+    const run = async () => {
+      const input = toBuffer(data);
+      if (flush === config.defaultFlush && finishFlush === config.defaultFinishFlush) {
+        return ops.op_zlib_transform_async(format, input, ...parameters(format, options));
+      }
+      const id = ops.op_zlib_stream_create(format, ...parameters(format, options));
+      try {
+        const head = wrap(await ops.op_zlib_stream_write_async(id, input, flush));
+        const tail = wrap(await ops.op_zlib_stream_finish_async(id, finishFlush));
+        return head.length === 0 ? tail : tail.length === 0 ? head : Buffer.concat([head, tail]);
+      } finally {
+        ops.op_zlib_stream_destroy(id);
+      }
+    };
     complete(run(), callback);
   };
 
@@ -385,12 +508,12 @@
     brotliCompress: (data, options, cb) => callbackStyle("brotli", data, options, cb),
     brotliDecompress: (data, options, cb) => callbackStyle("unbrotli", data, options, cb),
     gzipSync: (data, options) => sync("gzip", data, options),
-    gunzipSync: (data) => sync("ungzip", data),
+    gunzipSync: (data, options) => sync("ungzip", data, options),
     deflateSync: (data, options) => sync("deflate", data, options),
-    inflateSync: (data) => sync("inflate", data),
+    inflateSync: (data, options) => sync("inflate", data, options),
     deflateRawSync: (data, options) => sync("deflate-raw", data, options),
-    inflateRawSync: (data) => sync("inflate-raw", data),
-    unzipSync: (data) => sync("unzip", data),
+    inflateRawSync: (data, options) => sync("inflate-raw", data, options),
+    unzipSync: (data, options) => sync("unzip", data, options),
     brotliCompressSync: (data, options) => sync("brotli", data, options),
     brotliDecompressSync: (data, options) => sync("unbrotli", data, options),
     zstdCompress: (data, options, cb) => callbackStyle("zstd", data, options, cb),

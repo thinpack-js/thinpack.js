@@ -1,6 +1,6 @@
 // Copyright Joyent, Inc. and other Node contributors. All rights reserved.
 // Adapted from Node.js v26.13.1 lib/test/reporters.js and
-// lib/internal/test_runner/reporter/{utils,tap,spec,dot}.js (MIT).
+// lib/internal/test_runner/reporter/{utils,tap,spec,dot,junit}.js (MIT).
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -502,6 +502,222 @@ async function* dot(source) {
   yield formatter.flush();
 }
 
+// Ported from lib/internal/test_runner/reporter/junit.js.
+function escapeAttribute(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+function escapeContent(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+}
+
+function escapeComment(value) {
+  return String(value)
+    .replaceAll('--', '&#45;&#45;')
+    .replace(/-$/, '&#45;');
+}
+
+function formatTime(durationMs) {
+  return ((durationMs ?? 0) / 1000).toFixed(6);
+}
+
+function junitErrorMessage(error) {
+  if (error && error.code === 'ERR_TEST_FAILURE' && error.cause?.message) {
+    return error.cause.message;
+  }
+  return error?.message ?? String(error);
+}
+
+class JunitFormatter {
+  #root = { isRoot: true, children: [] };
+  #stack = [];
+  #byId = new Map();
+  #flushed = false;
+
+  constructor() {
+    this.#stack.push(this.#root);
+  }
+
+  start() { return ''; }
+
+  handle(type, data) {
+    switch (type) {
+      case 'test:start': {
+        const node = {
+          type,
+          name: data?.name ?? '',
+          nesting: data?.nesting ?? 0,
+          testId: data?.testId,
+          parentId: data?.parentId,
+          children: [],
+          duration_ms: 0,
+          skip: undefined,
+          todo: undefined,
+          error: undefined,
+          timestamp: new Date().toISOString(),
+        };
+        let parent;
+        if (node.parentId !== undefined && this.#byId.has(node.parentId)) {
+          parent = this.#byId.get(node.parentId);
+        } else if (node.testId !== undefined && node.nesting === 0) {
+          parent = this.#root;
+        } else {
+          // Nesting-based fallback for event streams without testId/parentId.
+          while (this.#stack.length > node.nesting + 1) this.#stack.pop();
+          parent = this.#stack[this.#stack.length - 1];
+          this.#stack.push(node);
+        }
+        parent.children.push(node);
+        if (node.testId !== undefined) this.#byId.set(node.testId, node);
+        break;
+      }
+      case 'test:pass':
+      case 'test:fail': {
+        let node;
+        if (data?.testId !== undefined && this.#byId.has(data.testId)) {
+          node = this.#byId.get(data.testId);
+        } else {
+          const targetNesting = data?.nesting ?? 0;
+          const targetName = data?.name ?? '';
+          for (let i = this.#stack.length - 1; i >= 1; i--) {
+            if (this.#stack[i].nesting === targetNesting &&
+                this.#stack[i].name === targetName &&
+                this.#stack[i].type === 'test:start') {
+              node = this.#stack[i];
+              this.#stack.length = i;
+              break;
+            }
+          }
+          if (!node) {
+            node = {
+              type,
+              name: targetName,
+              nesting: targetNesting,
+              children: [],
+              timestamp: new Date().toISOString(),
+            };
+            this.#root.children.push(node);
+          }
+        }
+        node.type = type;
+        node.duration_ms = data?.details?.duration_ms ?? 0;
+        node.skip = data?.skip;
+        node.todo = data?.todo;
+        node.error = data?.details?.error;
+        break;
+      }
+      case 'test:diagnostic':
+      case 'test:log':
+        if (data?.message !== undefined) {
+          this.#root.children.push({ isComment: true, message: data.message });
+        }
+        break;
+      default:
+        break;
+    }
+    return '';
+  }
+
+  flush() {
+    if (this.#flushed) return '';
+    this.#flushed = true;
+    const lines = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<testsuites>',
+    ];
+    for (let i = 0; i < this.#root.children.length; i++) {
+      this.#renderNode(this.#root.children[i], 1, lines);
+    }
+    lines.push('</testsuites>');
+    return `${lines.join('\n')}\n`;
+  }
+
+  #renderNode(node, depth, lines) {
+    const pad = '\t'.repeat(depth);
+    if (node.isComment) {
+      lines.push(`${pad}<!-- ${escapeComment(node.message)} -->`);
+      return;
+    }
+    const testChildren = node.children.filter((child) => !child.isComment);
+    if (testChildren.length > 0) {
+      let failures = 0;
+      let skipped = 0;
+      for (let i = 0; i < testChildren.length; i++) {
+        const child = testChildren[i];
+        if (child.type === 'test:fail') failures++;
+        else if (child.skip !== undefined || child.todo !== undefined) skipped++;
+      }
+      lines.push(
+        `${pad}<testsuite name="${escapeAttribute(node.name)}" ` +
+        `time="${formatTime(node.duration_ms)}" disabled="0" errors="0" ` +
+        `tests="${testChildren.length}" failures="${failures}" skipped="${skipped}" ` +
+        `timestamp="${node.timestamp}">`,
+      );
+      for (let i = 0; i < node.children.length; i++) {
+        this.#renderNode(node.children[i], depth + 1, lines);
+      }
+      lines.push(`${pad}</testsuite>`);
+      return;
+    }
+    const hasSkip = node.skip !== undefined || node.todo !== undefined;
+    const hasFailure = node.type === 'test:fail';
+    const openTag = `${pad}<testcase name="${escapeAttribute(node.name)}" ` +
+      `time="${formatTime(node.duration_ms)}" classname="test"`;
+    if (!hasSkip && !hasFailure) {
+      lines.push(`${openTag}/>`);
+      return;
+    }
+    lines.push(`${openTag}>`);
+    if (node.skip !== undefined) {
+      lines.push(
+        `${pad}\t<skipped type="skipped" message="${escapeAttribute(String(node.skip))}"/>`,
+      );
+    } else if (node.todo !== undefined) {
+      lines.push(
+        `${pad}\t<skipped type="todo" message="${escapeAttribute(String(node.todo))}"/>`,
+      );
+    }
+    if (hasFailure) {
+      const error = node.error;
+      const errType = error?.failureType ?? error?.name ?? 'testCodeFailure';
+      const errMessage = error ? junitErrorMessage(error) : 'test failed';
+      if (error !== undefined && error !== null) {
+        const body = escapeContent(inspectWithNoCustomRetry(error, inspectOptions));
+        lines.push(
+          `${pad}\t<failure type="${escapeAttribute(errType)}" ` +
+          `message="${escapeAttribute(errMessage)}">`,
+        );
+        lines.push(body);
+        lines.push(`${pad}\t</failure>`);
+      } else {
+        lines.push(
+          `${pad}\t<failure type="${escapeAttribute(errType)}" ` +
+          `message="${escapeAttribute(errMessage)}"/>`,
+        );
+      }
+    }
+    lines.push(`${pad}</testcase>`);
+  }
+}
+
+async function* junit(source) {
+  const formatter = new JunitFormatter();
+  for await (const event of source) {
+    const chunk = formatter.handle(event.type, event.data);
+    if (chunk) yield chunk;
+  }
+  const tail = formatter.flush();
+  if (tail) yield tail;
+}
+
 function spec() {
   return new SpecReporter();
 }
@@ -510,10 +726,11 @@ function createFormatter(name) {
   if (name === 'tap') return new TapFormatter(true);
   if (name === 'spec') return new SpecFormatter();
   if (name === 'dot') return new DotFormatter();
+  if (name === 'junit') return new JunitFormatter();
   throw new codes.ERR_INVALID_ARG_VALUE('reporter', name, 'is not a valid reporter');
 }
 
-module.exports = { dot, spec, tap };
+module.exports = { dot, junit, spec, tap };
 Object.defineProperty(module.exports, '_createFormatter', {
   value: createFormatter,
   enumerable: false,

@@ -17,6 +17,10 @@ pub(crate) fn init() -> Extension {
             thinpack_js::js!("bootstrap/abort_controller.js"),
         ),
         ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/locks",
+            thinpack_js::js!("bootstrap/locks.js"),
+        ),
+        ExtensionFileSource::new_compressed(
             "node:thinpack/internal/intl_fallback",
             thinpack_js::js!("bootstrap/intl_fallback.js"),
         ),

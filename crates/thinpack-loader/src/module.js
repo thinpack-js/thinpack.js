@@ -251,7 +251,8 @@
           if (kind === "M") {
             return requireEsm(id, url, parent);
           }
-          const source = strip(ops.op_require_source(url, false), id);
+          const stripped = strip(ops.op_require_source(url, false), id);
+          const source = ops.op_rewrite_source(stripped) || stripped;
           return evaluate("v", id, url, source, stack, parent, isMain);
         }
         throw fail(

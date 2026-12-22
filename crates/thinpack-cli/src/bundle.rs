@@ -61,6 +61,10 @@ pub(crate) struct Bundle {
     pub blob: Vec<u8>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal bundle builder keeps all pack inputs explicit without an extra wrapper struct"
+)]
 pub(crate) fn build(
     root: &Path,
     entry: &Path,
@@ -69,6 +73,7 @@ pub(crate) fn build(
     analysis: &Analysis,
     assets: &[AssetInput],
     conditions: &[String],
+    level: CompressionLevel,
 ) -> Result<Bundle> {
     let files = analysis.payload_files(root, &HostFs, |message| eprintln!("warning: {message}"))?;
     let (manifest, blob) = build_manifest(
@@ -80,8 +85,21 @@ pub(crate) fn build(
         analysis,
         assets,
         conditions,
+        level,
     )?;
     Ok(Bundle { manifest, blob })
+}
+
+fn check_blob_len_for_level(length: usize, level: CompressionLevel) -> Result<()> {
+    match level {
+        CompressionLevel::Fast | CompressionLevel::Balanced => {
+            thinpack_pack::check_chunked_blob_len(length)?;
+        }
+        CompressionLevel::Max => {
+            thinpack_pack::check_blob_len(length)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn write(
@@ -91,7 +109,7 @@ pub(crate) fn write(
     level: CompressionLevel,
     output: &Path,
 ) -> Result<(u64, u64)> {
-    thinpack_pack::check_blob_len(blob.len())?;
+    check_blob_len_for_level(blob.len(), level)?;
     let report_progress = blob.len() >= 1024 * 1024;
     if report_progress {
         let _ = writeln!(
@@ -221,6 +239,7 @@ fn read_small_host_files(paths: &[&Path]) -> Vec<io::Result<Vec<u8>>> {
 fn pack_blob(
     files: Vec<PayloadFile<'_>>,
     assets: &[AssetInput],
+    level: CompressionLevel,
 ) -> Result<(Vec<FileRecord>, Vec<AssetRecord>, Vec<u8>)> {
     let mut seen_assets = HashSet::with_capacity(assets.len());
     let mut total_len: usize = 0;
@@ -235,7 +254,7 @@ fn pack_blob(
     }
     // Check after the asset loop and again after sizing files below, before
     // reading files or allocating the payload buffer.
-    thinpack_pack::check_blob_len(total_len)?;
+    check_blob_len_for_level(total_len, level)?;
 
     let mut sized_files = Vec::with_capacity(files.len());
     for file in files {
@@ -258,7 +277,7 @@ fn pack_blob(
         };
         sized_files.push((file, stream));
     }
-    thinpack_pack::check_blob_len(total_len)?;
+    check_blob_len_for_level(total_len, level)?;
 
     let mut blob = Vec::with_capacity(total_len);
     let mut records = Vec::with_capacity(sized_files.len());
@@ -333,8 +352,9 @@ fn build_manifest(
     analysis: &Analysis,
     assets: &[AssetInput],
     conditions: &[String],
+    level: CompressionLevel,
 ) -> Result<(Manifest, Vec<u8>)> {
-    let (records, asset_records, blob) = pack_blob(files, assets)?;
+    let (records, asset_records, blob) = pack_blob(files, assets, level)?;
     let manifest = Manifest {
         entry: virtual_path(root, entry).expect("the project root contains the entry"),
         capabilities: capabilities
@@ -420,8 +440,18 @@ mod tests {
             });
         }
         let info = test_info();
-        let (manifest, blob) =
-            build_manifest(root, &entry, &[], &info, files, &analysis, &[], &[]).unwrap();
+        let (manifest, blob) = build_manifest(
+            root,
+            &entry,
+            &[],
+            &info,
+            files,
+            &analysis,
+            &[],
+            &[],
+            CompressionLevel::Balanced,
+        )
+        .unwrap();
 
         assert_eq!(blob, b"entryfourthreetwoone");
         assert_eq!(
@@ -467,8 +497,18 @@ mod tests {
                 path: asset_b,
             },
         ];
-        let (manifest, blob) =
-            build_manifest(root, &entry, &[], &info, files, &analysis, &assets, &[]).unwrap();
+        let (manifest, blob) = build_manifest(
+            root,
+            &entry,
+            &[],
+            &info,
+            files,
+            &analysis,
+            &assets,
+            &[],
+            CompressionLevel::Balanced,
+        )
+        .unwrap();
 
         assert_eq!(blob, b"entryalphabeta-data");
         assert_eq!(blob.capacity(), blob.len());
@@ -491,8 +531,18 @@ mod tests {
                 path: asset_a,
             },
         ];
-        let err = build_manifest(root, &entry, &[], &info, Vec::new(), &analysis, &dup, &[])
-            .expect_err("duplicate asset key must fail");
+        let err = build_manifest(
+            root,
+            &entry,
+            &[],
+            &info,
+            Vec::new(),
+            &analysis,
+            &dup,
+            &[],
+            CompressionLevel::Balanced,
+        )
+        .expect_err("duplicate asset key must fail");
         assert!(
             err.to_string().contains("duplicate asset key `same`"),
             "{err}"

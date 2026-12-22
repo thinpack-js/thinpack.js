@@ -4218,17 +4218,23 @@ module.exports = function loadSystemModule(networkEnabled) {
         let root = directory.path();
         let entry = root.join("main.js");
         fs::write(&entry, "module.exports = 1;\n").expect("write app entry");
-        let oversized_len = thinpack_pack::MAX_BLOB_LEN + 1;
-        let asset = root.join("oversized.bin");
-        let file = fs::File::create(&asset).expect("create sparse asset");
-        file.set_len(oversized_len).expect("size sparse asset");
-        drop(file);
         fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
         let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
         let output = root.join("packed-app");
         let output_arg = output.to_str().expect("packed output path is UTF-8");
 
-        for mode in ["fast", "balanced", "max"] {
+        let cases = [
+            ("fast", thinpack_pack::MAX_CHUNKED_BLOB_LEN, "1 GiB"),
+            ("balanced", thinpack_pack::MAX_CHUNKED_BLOB_LEN, "1 GiB"),
+            ("max", thinpack_pack::MAX_BLOB_LEN, "256 MiB"),
+        ];
+        for (mode, limit, label) in cases {
+            let oversized_len = limit + 1;
+            let asset = root.join(format!("oversized-{mode}.bin"));
+            let file = fs::File::create(&asset).expect("create sparse asset");
+            file.set_len(oversized_len).expect("size sparse asset");
+            drop(file);
+            let asset_arg = format!("oversized=oversized-{mode}.bin");
             let packed = run_pack(
                 cli,
                 root,
@@ -4237,7 +4243,7 @@ module.exports = function loadSystemModule(networkEnabled) {
                     "--compression",
                     mode,
                     "--asset",
-                    "oversized=oversized.bin",
+                    &asset_arg,
                     "--output",
                     output_arg,
                 ],
@@ -4250,8 +4256,7 @@ module.exports = function loadSystemModule(networkEnabled) {
             assert!(stderr.contains("payload blob length"), "{mode}: {stderr}");
             assert!(
                 stderr.contains(&format!(
-                    "payload blob length {oversized_len} exceeds the {} byte (256 MiB) limit",
-                    thinpack_pack::MAX_BLOB_LEN
+                    "payload blob length {oversized_len} exceeds the {limit} byte ({label}) limit"
                 )),
                 "{mode}: {stderr}"
             );

@@ -667,15 +667,23 @@ impl NapiEnv {
                 unsafe { finalize(env_ptr, wrap.native, wrap.hint) };
             }
         }
-        let finalizers = std::mem::take(&mut self.state.borrow_mut().finalizers);
-        for finalizer in finalizers {
-            if let Some(finalizer) = finalizer.upgrade() {
-                let invocation = finalizer.borrow_mut().take_finalize();
-                if let Some(invocation) = invocation {
-                    invocation.run();
+        let drain_finalizers = || {
+            loop {
+                let finalizers = std::mem::take(&mut self.state.borrow_mut().finalizers);
+                if finalizers.is_empty() {
+                    break;
+                }
+                for finalizer in finalizers {
+                    if let Some(finalizer) = finalizer.upgrade() {
+                        let invocation = finalizer.borrow_mut().take_finalize();
+                        if let Some(invocation) = invocation {
+                            invocation.run();
+                        }
+                    }
                 }
             }
-        }
+        };
+        drain_finalizers();
         // Node runs `napi_set_instance_data` finalizers in the same tracked
         // list as wrap finalizers; object destructors may still read instance
         // data, so release it only after those callbacks have run.
@@ -685,6 +693,10 @@ impl NapiEnv {
         {
             unsafe { finalize(env_ptr, instance_data.data, instance_data.hint) };
         }
+        // Drain any finalizers posted via `node_api_post_finalizer` during
+        // `instance_data.finalize` so no queued job outlives `NapiEnv` or its
+        // loaded shared library.
+        drain_finalizers();
         let references = self
             .state
             .borrow_mut()

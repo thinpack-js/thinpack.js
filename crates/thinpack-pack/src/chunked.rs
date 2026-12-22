@@ -3,9 +3,9 @@ use std::io::Read;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use crate::{Error, MAX_BLOB_LEN, Reader, check_chunked_blob_len_u64};
 #[cfg(feature = "encode")]
-use crate::check_blob_len;
-use crate::{Error, MAX_BLOB_LEN, Reader};
+use crate::{check_blob_len, check_chunked_blob_len};
 
 #[cfg(feature = "encode")]
 pub(crate) const CHUNK_SIZE: usize = 128 * 1024;
@@ -26,7 +26,7 @@ fn invalid_table() -> Error {
     Error::Invalid("invalid Brotli chunk table".to_owned())
 }
 
-fn parse_header(header: &[u8]) -> Result<(usize, usize, usize), Error> {
+pub(super) fn parse_header(header: &[u8]) -> Result<(usize, usize, usize), Error> {
     let mut reader = Reader {
         bytes: header,
         index: 0,
@@ -34,9 +34,10 @@ fn parse_header(header: &[u8]) -> Result<(usize, usize, usize), Error> {
     let chunk_size = u64::from(reader.u32()?);
     let len = reader.u64()?;
     let count = usize::try_from(reader.u32()?).map_err(|_| invalid_table())?;
-    if chunk_size == 0 || chunk_size > MAX_BLOB_LEN || len > MAX_BLOB_LEN {
+    if chunk_size == 0 || chunk_size > MAX_BLOB_LEN {
         return Err(invalid_table());
     }
+    check_chunked_blob_len_u64(len)?;
     let chunk_size = usize::try_from(chunk_size).map_err(|_| invalid_table())?;
     let len = usize::try_from(len).map_err(|_| invalid_table())?;
     if count != len.div_ceil(chunk_size) {
@@ -218,9 +219,9 @@ fn compress(blob: &[u8], quality: u32, lgwin: i32) -> Vec<u8> {
 ///
 /// # Panics
 ///
-/// Panics if `blob` exceeds [`MAX_BLOB_LEN`] bytes, the chunk count exceeds the
-/// format's limit, or Brotli encoding fails. Call [`try_compress_chunked`] for
-/// a fallible size check.
+/// Panics if `blob` exceeds [`crate::MAX_CHUNKED_BLOB_LEN`] bytes, the chunk
+/// count exceeds the format's limit, or Brotli encoding fails. Call
+/// [`try_compress_chunked`] for a fallible size check.
 #[cfg(feature = "encode")]
 #[must_use]
 pub fn compress_chunked(blob: &[u8], quality: u32) -> Vec<u8> {
@@ -228,22 +229,24 @@ pub fn compress_chunked(blob: &[u8], quality: u32) -> Vec<u8> {
 }
 
 /// Encodes independently compressed 128 KiB chunks like [`compress_chunked`],
-/// rejecting blobs larger than [`MAX_BLOB_LEN`] before compressing.
+/// rejecting blobs larger than [`crate::MAX_CHUNKED_BLOB_LEN`] before
+/// compressing.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Invalid`] when `blob` exceeds [`MAX_BLOB_LEN`] bytes.
+/// Returns [`Error::Invalid`] when `blob` exceeds
+/// [`crate::MAX_CHUNKED_BLOB_LEN`] bytes.
 ///
 /// # Panics
 ///
-/// Panics only if the platform cannot represent a 256 MiB blob or its chunks
-/// in the format's 32-bit fields.
+/// Panics only if the platform cannot represent a 1 GiB blob or its chunks in
+/// the format's 32-bit fields.
 #[cfg(feature = "encode")]
 pub fn try_compress_chunked(blob: &[u8], quality: u32) -> Result<Vec<u8>, Error> {
-    check_blob_len(blob.len())?;
-    let length = u64::try_from(blob.len()).expect("MAX_BLOB_LEN fits in u64");
+    check_chunked_blob_len(blob.len())?;
+    let length = u64::try_from(blob.len()).expect("MAX_CHUNKED_BLOB_LEN fits in u64");
     let count = blob.len().div_ceil(CHUNK_SIZE);
-    let count_field = u32::try_from(count).expect("MAX_BLOB_LEN bounds the chunk count");
+    let count_field = u32::try_from(count).expect("MAX_CHUNKED_BLOB_LEN bounds the chunk count");
     let chunk_size = u32::try_from(CHUNK_SIZE).expect("CHUNK_SIZE fits in u32");
     let chunks: Vec<Vec<u8>> = if blob.is_empty() {
         Vec::new()

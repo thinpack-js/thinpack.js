@@ -108,6 +108,144 @@ function updateSnapshotsEnabled(options) {
   return false;
 }
 
+function tokenizeNodeOptions(input) {
+  const tokens = [];
+  if (!input) return tokens;
+  let current = '';
+  let quote = '';
+  let hasToken = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '\\' && quote !== "'" && i + 1 < input.length) {
+      current += input[++i];
+      hasToken = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = '';
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+function collectFlagValues(args, flag, values) {
+  if (!Array.isArray(args)) return;
+  const prefix = `${flag}=`;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (typeof arg !== 'string') continue;
+    if (arg === flag) {
+      if (i + 1 < args.length) values.push(args[++i]);
+    } else if (arg.startsWith(prefix)) {
+      values.push(arg.slice(prefix.length));
+    }
+  }
+}
+
+// Adapted from convertStringToRegExp in Node lib/internal/test_runner/utils.js.
+function convertStringToRegExp(input, name) {
+  const match = /^\/(.*)\/([a-z]*)$/.exec(input);
+  if (match) {
+    const [, pattern, flags] = match;
+    try {
+      return new RegExp(pattern, flags);
+    } catch {
+      throw new codes.ERR_INVALID_ARG_VALUE(name, input, 'is not a valid regular expression');
+    }
+  }
+  return new RegExp(input);
+}
+
+function normalizePatterns(value, propName) {
+  if (value === undefined) return [];
+  const items = Array.isArray(value) ? value : [value];
+  const result = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (typeof item === 'string') {
+      result.push(convertStringToRegExp(item, `${propName}[${i}]`));
+    } else if (item instanceof RegExp) {
+      result.push(item);
+    } else {
+      throw new codes.ERR_INVALID_ARG_TYPE(
+        `${propName}[${i}]`,
+        ['string', 'RegExp'],
+        item,
+      );
+    }
+  }
+  return result;
+}
+
+function readFlagPatterns(flag) {
+  const values = [];
+  if (typeof process !== 'undefined') {
+    collectFlagValues(process.execArgv, flag, values);
+    collectFlagValues(process.argv?.slice(2), flag, values);
+    collectFlagValues(tokenizeNodeOptions(process.env?.NODE_OPTIONS || ''), flag, values);
+  }
+  return values.length > 0 ? normalizePatterns(values, flag) : [];
+}
+
+function entryNames(entry) {
+  const names = [entry.name];
+  let parent = entry.parent;
+  while (parent && parent.name !== '<root>') {
+    names.push(parent.name);
+    parent = parent instanceof TestContext ? parent._entry?.parent : parent.parent;
+  }
+  if (names.length === 1) return names;
+  names.reverse();
+  return [entry.name, names.join(' > '), names.join(' ')];
+}
+
+function matchesAnyPattern(patterns, names) {
+  for (let i = 0; i < patterns.length; i++) {
+    const pattern = patterns[i];
+    for (let j = 0; j < names.length; j++) {
+      pattern.lastIndex = 0;
+      if (pattern.test(names[j])) return true;
+    }
+  }
+  return false;
+}
+
+function anyAncestorMatches(entry, patterns) {
+  let parent = entry.parent;
+  while (parent && parent.name !== '<root>') {
+    const target = parent instanceof TestContext ? parent._entry : parent;
+    if (target && matchesAnyPattern(patterns, entryNames(target))) return true;
+    parent = target ? target.parent : null;
+  }
+  return false;
+}
+
+function resolveModuleUrl(target, resolveFile) {
+  if (target instanceof URL) return target.href;
+  const filePath = typeof Buffer !== 'undefined' && Buffer.isBuffer(target)
+    ? target.toString()
+    : target;
+  return pathToFileURL(resolveFile(filePath)).href;
+}
+
 function readReporterSelection() {
   let reporter;
   let destination;
@@ -983,6 +1121,18 @@ async function runEntry(runner, entry, number, suites, tests, forceSkip = false)
   const parentTodo = suites.find((suite) => suite.options.todo)?.options.todo;
   let todoReason = entry.options.todo || parentTodo;
   let skipReason = entry.options.skip;
+  if (!skippedEntry && (runner.testSkipPatterns.length > 0 || runner.testNamePatterns.length > 0)) {
+    const names = entryNames(entry);
+    if (runner.testSkipPatterns.length > 0 && matchesAnyPattern(runner.testSkipPatterns, names)) {
+      skippedEntry = true;
+      skipReason = 'test name matches skip pattern';
+    } else if (entry.kind === 'test' && runner.testNamePatterns.length > 0 &&
+               !matchesAnyPattern(runner.testNamePatterns, names) &&
+               !anyAncestorMatches(entry, runner.testNamePatterns)) {
+      skippedEntry = true;
+      skipReason = 'test name does not match pattern';
+    }
+  }
   let wasTodo = !skippedEntry && Boolean(todoReason);
   let childFailed = false;
 
@@ -1241,6 +1391,8 @@ class Runner {
     this.autoRun = Boolean(options.autoRun);
     this.tap = options.tap !== false;
     this.options = options.runOptions || {};
+    this.testNamePatterns = this.options.testNamePatterns ?? [];
+    this.testSkipPatterns = this.options.testSkipPatterns ?? [];
     this.root = makeSuite('<root>', null, {});
     this.root.testId = 1;
     this.root.context = new TestContext('<root>', null, this.root, this);
@@ -1544,6 +1696,23 @@ function run() {
   }
   if (options.signal !== undefined) validateAbortSignal(options.signal, 'options.signal');
   if (options.cwd !== undefined) validateString(options.cwd, 'options.cwd');
+  if (options.globalSetupPath !== undefined) {
+    const setupPath = options.globalSetupPath;
+    if (typeof setupPath !== 'string' && !(setupPath instanceof URL) &&
+        !(typeof Buffer !== 'undefined' && Buffer.isBuffer(setupPath))) {
+      throw new codes.ERR_INVALID_ARG_TYPE(
+        'options.globalSetupPath',
+        ['string', 'Buffer', 'URL'],
+        setupPath,
+      );
+    }
+  }
+  const testNamePatterns = options.testNamePatterns !== undefined
+    ? normalizePatterns(options.testNamePatterns, 'options.testNamePatterns')
+    : readFlagPatterns('--test-name-pattern');
+  const testSkipPatterns = options.testSkipPatterns !== undefined
+    ? normalizePatterns(options.testSkipPatterns, 'options.testSkipPatterns')
+    : readFlagPatterns('--test-skip-pattern');
   let formatter = null;
   if (options.reporter !== undefined) {
     if (typeof options.reporter !== 'string') {
@@ -1564,6 +1733,8 @@ function run() {
       concurrency: options.concurrency,
       updateSnapshots: options.updateSnapshots,
       signal: options.signal,
+      testNamePatterns,
+      testSkipPatterns,
     },
   });
   runner.root.options.concurrency = options.concurrency;
@@ -1580,10 +1751,28 @@ async function executeRun(runner, options, stream) {
   // path.resolve would otherwise prepend the current drive letter.
   const resolveFile = (file) => isAbsolute(file) ? file : resolve(cwd, file);
   if (files.length > 0) runner.entryFile = resolveFile(files[0]);
+  let globalTeardown;
+  let globalSetupDone = false;
   try {
     if (options.signal?.aborted) {
       await runner.execute();
       return;
+    }
+    if (options.globalSetupPath !== undefined) {
+      const setupUrl = resolveModuleUrl(options.globalSetupPath, resolveFile);
+      const setupModule = await import(setupUrl);
+      const globalSetup =
+        setupModule && Object.hasOwn(setupModule, 'globalSetup')
+          ? setupModule.globalSetup
+          : setupModule?.default?.globalSetup;
+      globalTeardown =
+        setupModule && Object.hasOwn(setupModule, 'globalTeardown')
+          ? setupModule.globalTeardown
+          : setupModule?.default?.globalTeardown;
+      if (globalSetup !== undefined) validateFunction(globalSetup, 'globalSetup');
+      if (globalTeardown !== undefined) validateFunction(globalTeardown, 'globalTeardown');
+      if (globalSetup !== undefined) await globalSetup();
+      globalSetupDone = true;
     }
     for (let index = 0; index < files.length; index++) {
       const resolved = resolveFile(files[index]);
@@ -1621,6 +1810,18 @@ async function executeRun(runner, options, stream) {
       level: 'error',
     });
   } finally {
+    if (globalSetupDone && globalTeardown !== undefined) {
+      try {
+        await globalTeardown();
+      } catch (error) {
+        runner.runFailed = true;
+        runner.emit('test:diagnostic', {
+          nesting: 0,
+          message: String(error?.message || error),
+          level: 'error',
+        });
+      }
+    }
     if (runner.formatter) {
       const tail = runner.formatter.flush();
       if (tail) runner.writeOutput(tail);
@@ -1686,6 +1887,10 @@ defaultRunner = new DefaultRunner({
   tap: defaultFormatter === null,
   formatter: defaultFormatter,
   output: defaultSelection.destination,
+  runOptions: {
+    testNamePatterns: readFlagPatterns('--test-name-pattern'),
+    testSkipPatterns: readFlagPatterns('--test-skip-pattern'),
+  },
 });
 
 function handleProcessError(error) {

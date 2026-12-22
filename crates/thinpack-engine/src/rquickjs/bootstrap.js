@@ -301,43 +301,81 @@
     (handle) => clearTimerHandle(handle, false);
   globalThis.clearImmediate = (handle) => clearTimerHandle(handle, true);
 
-  // QuickJS implements the blocking Atomics.wait but not the asynchronous
-  // Atomics.waitAsync. Node (V8's Atomics builtins) returns an immediate
-  // not-equal/timed-out result or { async: true, value: Promise }, and that
-  // promise does not ref the event loop. Poll shared memory so a value change
-  // from another QuickJS worker thread resolves it, and unref both timers.
+  // QuickJS implements the blocking Atomics.wait/notify but not the
+  // asynchronous Atomics.waitAsync. Node (V8's Atomics builtins) returns an
+  // immediate not-equal/timed-out result or { async: true, value: Promise },
+  // and that promise does not ref the event loop. Track waiters in a WeakMap
+  // keyed by (buffer, byteOffset) so same-isolate Atomics.notify wakes them
+  // immediately even without a value change, and keep an unrefed polling
+  // fallback for cross-worker wakeups.
   if (typeof Atomics.waitAsync !== "function") {
     const atomicsLoad = Atomics.load;
+    const nativeAtomicsNotify = Atomics.notify;
     const dateNow = Date.now;
+    const numberIsNaN = Number.isNaN;
+    const mathTrunc = Math.trunc;
+    const arrayBufferIsView = ArrayBuffer.isView;
+    const int32ArrayCtor = Int32Array;
+    const bigInt64ArrayCtor = BigInt64Array;
+    const waitAsyncRegistry = new WeakMap();
+    const isWaitableTypedArray = (value) =>
+      arrayBufferIsView(value) &&
+      (value instanceof int32ArrayCtor || value instanceof bigInt64ArrayCtor);
+    const toAtomicIndex = (typedArray, index) => {
+      const number = +index;
+      const integer = numberIsNaN(number) || number === 0 ? 0 : mathTrunc(number);
+      if (integer < 0 || integer >= typedArray.length) {
+        throw new RangeError(`Index ${integer} is out of bounds`);
+      }
+      return integer === 0 ? 0 : integer;
+    };
+    const normalizeNotifyCount = (count) => {
+      if (count === undefined) return Infinity;
+      const number = +count;
+      if (numberIsNaN(number) || number <= 0) return 0;
+      return numberIsFinite(number) ? mathTrunc(number) : Infinity;
+    };
+    const registerWaiter = (buffer, byteOffset, entry) => {
+      let byOffset = waitAsyncRegistry.get(buffer);
+      if (byOffset === undefined) {
+        byOffset = new Map();
+        waitAsyncRegistry.set(buffer, byOffset);
+      }
+      let queue = byOffset.get(byteOffset);
+      if (queue === undefined) {
+        queue = [];
+        byOffset.set(byteOffset, queue);
+      }
+      queue.push(entry);
+    };
+    const unregisterWaiter = (buffer, byteOffset, entry) => {
+      const byOffset = waitAsyncRegistry.get(buffer);
+      if (byOffset === undefined) return;
+      const queue = byOffset.get(byteOffset);
+      if (queue === undefined) return;
+      const position = queue.indexOf(entry);
+      if (position !== -1) queue.splice(position, 1);
+      if (queue.length === 0) {
+        byOffset.delete(byteOffset);
+        if (byOffset.size === 0) waitAsyncRegistry.delete(buffer);
+      }
+    };
     const waitAsync = function waitAsync(typedArray, index, value, timeout = Infinity) {
-      if (typedArray === null || typedArray === undefined ||
+      if (!isWaitableTypedArray(typedArray) ||
           !(typedArray.buffer instanceof SharedArrayBuffer)) {
-        throw new TypeError(`${objectToString.call(typedArray)} is not a shared typed array`);
+        throw new TypeError(`${objectToString.call(typedArray)} is not an Int32Array or BigInt64Array backed by a SharedArrayBuffer`);
       }
-      const tag = objectToString.call(typedArray);
-      const current = atomicsLoad(typedArray, index);
-      let expected;
-      if (tag === "[object BigInt64Array]") {
-        expected = BigInt.asIntN(64, value);
-      } else if (tag === "[object BigUint64Array]") {
-        expected = BigInt.asUintN(64, value);
-      } else if (tag === "[object Int8Array]") {
-        expected = (value << 24) >> 24;
-      } else if (tag === "[object Uint8Array]" || tag === "[object Uint8ClampedArray]") {
-        expected = value & 255;
-      } else if (tag === "[object Int16Array]") {
-        expected = (value << 16) >> 16;
-      } else if (tag === "[object Uint16Array]") {
-        expected = value & 65535;
-      } else if (tag === "[object Int32Array]") {
-        expected = value | 0;
-      } else {
-        expected = value >>> 0;
-      }
+      const idx = toAtomicIndex(typedArray, index);
+      const current = atomicsLoad(typedArray, idx);
+      const expected = typedArray instanceof bigInt64ArrayCtor
+        ? BigInt.asIntN(64, value)
+        : value | 0;
       if (current !== expected) return { async: false, value: "not-equal" };
-      let delay = timeout === undefined ? Infinity : Number(timeout);
-      if (Number.isNaN(delay)) delay = Infinity;
+      let delay = timeout === undefined ? Infinity : +timeout;
+      if (numberIsNaN(delay)) delay = Infinity;
       if (delay <= 0) return { async: false, value: "timed-out" };
+      const buffer = typedArray.buffer;
+      const byteOffset = typedArray.byteOffset + idx * typedArray.BYTES_PER_ELEMENT;
       return {
         async: true,
         value: new PromiseCtor((resolve) => {
@@ -346,27 +384,40 @@
           let poll = null;
           let wait = 1;
           const deadline = numberIsFinite(delay) ? dateNow() + delay : Infinity;
-          const finish = (result) => {
-            if (settled) return;
+          const cleanup = () => {
+            if (settled) return false;
             settled = true;
-            if (timer !== null) clearTimeout(timer);
-            if (poll !== null) clearTimeout(poll);
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            if (poll !== null) {
+              clearTimeout(poll);
+              poll = null;
+            }
+            unregisterWaiter(buffer, byteOffset, entry);
+            return true;
+          };
+          const finish = (result) => {
+            if (!cleanup()) return;
             resolve(result);
           };
+          const entry = { resolve, cleanup };
+          registerWaiter(buffer, byteOffset, entry);
           const schedulePoll = () => {
             if (settled) return;
             let next = wait;
             if (numberIsFinite(deadline)) {
               const remaining = deadline - dateNow();
               if (remaining <= 0) {
-                finish(atomicsLoad(typedArray, index) !== expected ? "ok" : "timed-out");
+                finish(atomicsLoad(typedArray, idx) !== expected ? "ok" : "timed-out");
                 return;
               }
               if (next > remaining) next = remaining;
             }
             poll = setTimeout(() => {
               poll = null;
-              if (atomicsLoad(typedArray, index) !== expected) {
+              if (atomicsLoad(typedArray, idx) !== expected) {
                 finish("ok");
                 return;
               }
@@ -383,8 +434,49 @@
         }),
       };
     };
+    const notify = function notify(typedArray, index, count) {
+      if (!isWaitableTypedArray(typedArray)) {
+        return nativeAtomicsNotify(typedArray, index, count);
+      }
+      const buffer = typedArray.buffer;
+      const byOffset = waitAsyncRegistry.get(buffer);
+      if (byOffset === undefined) {
+        return nativeAtomicsNotify(typedArray, index, count);
+      }
+      const idx = toAtomicIndex(typedArray, index);
+      const maxCount = normalizeNotifyCount(count);
+      if (maxCount === 0) return 0;
+      const byteOffset = typedArray.byteOffset + idx * typedArray.BYTES_PER_ELEMENT;
+      const queue = byOffset.get(byteOffset);
+      let woken = 0;
+      if (queue !== undefined) {
+        const wakeCount = maxCount < queue.length ? maxCount : queue.length;
+        const wokenEntries = queue.splice(0, wakeCount);
+        if (queue.length === 0) {
+          byOffset.delete(byteOffset);
+          if (byOffset.size === 0) waitAsyncRegistry.delete(buffer);
+        }
+        for (let i = 0; i < wokenEntries.length; i++) {
+          const entry = wokenEntries[i];
+          if (entry.cleanup()) {
+            woken += 1;
+            entry.resolve("ok");
+          }
+        }
+      }
+      const remaining = maxCount === Infinity ? Infinity : maxCount - woken;
+      const nativeWoken = remaining > 0
+        ? nativeAtomicsNotify(typedArray, idx, remaining)
+        : 0;
+      return woken + nativeWoken;
+    };
     Object.defineProperty(Atomics, "waitAsync", {
       value: waitAsync,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(Atomics, "notify", {
+      value: notify,
       writable: true,
       configurable: true,
     });

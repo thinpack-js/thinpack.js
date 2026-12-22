@@ -198,9 +198,8 @@
     enumerable: false,
   });
 
-  // Navigator follows Node.js v26.13.1 lib/internal/navigator.js. The Web
-  // Locks API (navigator.locks) is an optional capability this runtime does not
-  // provide, so only the Node metadata properties are exposed.
+  // Navigator follows Node.js v26.13.1 lib/internal/navigator.js, including
+  // the W3C Web Locks API (`navigator.locks`).
   const kNavigatorInitialize = Symbol("kInitialize");
   let navigatorHost;
   const getNavigatorHost = () => {
@@ -249,6 +248,7 @@
     #userAgent;
     #platform;
     #languages;
+    #locks;
 
     constructor() {
       if (arguments[0] === kNavigatorInitialize) return;
@@ -285,6 +285,11 @@
       );
       return this.#platform;
     }
+
+    get locks() {
+      this.#locks ??= globalThis.__thinpack_require__("node:thinpack/internal/locks").getLocks();
+      return this.#locks;
+    }
   }
 
   for (const name of [
@@ -293,6 +298,7 @@
     "languages",
     "userAgent",
     "platform",
+    "locks",
   ]) {
     const descriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, name);
     descriptor.enumerable = true;

@@ -1,5 +1,6 @@
 // Vendored from Node.js v26.13.1 lib/events.js (MIT, https://github.com/nodejs/node).
-// Patched: require("internal/...") -> require("node:thinpack/internal/...").
+// Patched: require("internal/...") -> require("node:thinpack/internal/...");
+// zero-overhead domain hooks registered via Symbol.for("nodejs.domain.hooks").
 
 // Copyright Joyent, Inc. and other Node contributors.
 //
@@ -97,6 +98,10 @@ const kMaxEventTargetListenersWarned =
 const kDefaultMaxListeners =
   Symbol.for('nodejs.event_target.default_max_listeners');
 const kWatermarkData = SymbolFor('nodejs.watermarkData');
+const kDomainHooks = SymbolFor('nodejs.domain.hooks');
+
+let domainInit;
+let domainEmitError;
 
 let EventEmitterAsyncResource;
 // The EventEmitterAsyncResource has to be initialized lazily because event.js
@@ -225,6 +230,18 @@ module.exports.listenerCount = listenerCount;
 EventEmitter.EventEmitter = EventEmitter;
 
 EventEmitter.usingDomains = false;
+ObjectDefineProperty(EventEmitter, kDomainHooks, {
+  __proto__: null,
+  value(init, emitError) {
+    if (domainInit !== undefined) return;
+    EventEmitter.usingDomains = true;
+    domainInit = init;
+    domainEmitError = emitError;
+  },
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
 
 EventEmitter.captureRejectionSymbol = kRejection;
 ObjectDefineProperty(EventEmitter, 'captureRejections', {
@@ -364,6 +381,10 @@ EventEmitter.init = function(opts) {
     // Assigning the kCapture property directly saves an expensive
     // prototype lookup in a very sensitive hot path.
     this[kCapture] = EventEmitter.prototype[kCapture];
+  }
+
+  if (domainInit !== undefined && EventEmitter.usingDomains) {
+    domainInit(this);
   }
 };
 
@@ -513,6 +534,15 @@ EventEmitter.prototype.emit = function emit(type, ...args) {
 
   // If there is no 'error' event listener then throw.
   if (doError) {
+    if (
+      domainEmitError !== undefined &&
+      EventEmitter.usingDomains &&
+      this !== process &&
+      this.domain &&
+      typeof this.domain.emit === 'function'
+    ) {
+      return domainEmitError(this, args[0]);
+    }
     const er = getUnhandledErrorException(this, args);
     // Note: The comments on the `throw` lines are intentional, they show
     // up in Node's output if this results in an unhandled exception.

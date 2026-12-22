@@ -848,6 +848,7 @@ pub(crate) fn default_source(
     referrer: Option<&Url>,
     resolved_format: Option<Format>,
     resolved_path: Option<&Path>,
+    host: Option<&dyn ModuleHost>,
 ) -> Result<(&'static str, String), JsError> {
     read_default_source(
         fs,
@@ -856,7 +857,7 @@ pub(crate) fn default_source(
         referrer,
         resolved_format,
         resolved_path,
-        None,
+        host,
     )
     .map(|loaded| (loaded.format, loaded.source))
 }
