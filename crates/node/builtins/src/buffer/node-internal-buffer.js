@@ -7,6 +7,7 @@ const {
   BigInt,
   Float32Array,
   Float64Array,
+  FunctionPrototypeCall,
   MathFloor,
   MathMax,
   Number,
@@ -186,11 +187,11 @@ function readUIntLE(offset, byteLength) {
   if (byteLength === 3)
     return readUInt24LE(this, offset);
   if (byteLength === 4)
-    return readUInt32LE(this, offset);
+    return FunctionPrototypeCall(readUInt32LE, this, offset);
   if (byteLength === 2)
-    return readUInt16LE(this, offset);
+    return FunctionPrototypeCall(readUInt16LE, this, offset);
   if (byteLength === 1)
-    return readUInt8(this, offset);
+    return FunctionPrototypeCall(readUInt8, this, offset);
 
   boundsError(byteLength, 6, 'byteLength');
 }
@@ -223,16 +224,16 @@ function readUInt40LE(buf, offset = 0) {
     last * 2 ** 32;
 }
 
-function readUInt32LE(buf, offset = 0) {
+function readUInt32LE(offset = 0) {
   validateNumber(offset, 'offset');
-  const first = buf[offset];
-  const last = buf[offset + 3];
+  const first = this[offset];
+  const last = this[offset + 3];
   if (first === undefined || last === undefined)
-    boundsError(offset, buf.length - 4);
+    boundsError(offset, this.length - 4);
 
   return first +
-    buf[++offset] * 2 ** 8 +
-    buf[++offset] * 2 ** 16 +
+    this[++offset] * 2 ** 8 +
+    this[++offset] * 2 ** 16 +
     last * 2 ** 24;
 }
 
@@ -246,21 +247,21 @@ function readUInt24LE(buf, offset = 0) {
   return first + buf[++offset] * 2 ** 8 + last * 2 ** 16;
 }
 
-function readUInt16LE(buf, offset = 0) {
+function readUInt16LE(offset = 0) {
   validateNumber(offset, 'offset');
-  const first = buf[offset];
-  const last = buf[offset + 1];
+  const first = this[offset];
+  const last = this[offset + 1];
   if (first === undefined || last === undefined)
-    boundsError(offset, buf.length - 2);
+    boundsError(offset, this.length - 2);
 
   return first + last * 2 ** 8;
 }
 
-function readUInt8(buf, offset = 0) {
+function readUInt8(offset = 0) {
   validateNumber(offset, 'offset');
-  const val = buf[offset];
+  const val = this[offset];
   if (val === undefined)
-    boundsError(offset, buf.length - 1);
+    boundsError(offset, this.length - 1);
 
   return val;
 }
@@ -275,11 +276,11 @@ function readUIntBE(offset, byteLength) {
   if (byteLength === 3)
     return readUInt24BE(this, offset);
   if (byteLength === 4)
-    return readUInt32BE(this, offset);
+    return FunctionPrototypeCall(readUInt32BE, this, offset);
   if (byteLength === 2)
-    return readUInt16BE(this, offset);
+    return FunctionPrototypeCall(readUInt16BE, this, offset);
   if (byteLength === 1)
-    return readUInt8(this, offset);
+    return FunctionPrototypeCall(readUInt8, this, offset);
 
   boundsError(byteLength, 6, 'byteLength');
 }
@@ -312,16 +313,16 @@ function readUInt40BE(buf, offset = 0) {
     last;
 }
 
-function readUInt32BE(buf, offset = 0) {
+function readUInt32BE(offset = 0) {
   validateNumber(offset, 'offset');
-  const first = buf[offset];
-  const last = buf[offset + 3];
+  const first = this[offset];
+  const last = this[offset + 3];
   if (first === undefined || last === undefined)
-    boundsError(offset, buf.length - 4);
+    boundsError(offset, this.length - 4);
 
   return first * 2 ** 24 +
-    buf[++offset] * 2 ** 16 +
-    buf[++offset] * 2 ** 8 +
+    this[++offset] * 2 ** 16 +
+    this[++offset] * 2 ** 8 +
     last;
 }
 
@@ -335,12 +336,12 @@ function readUInt24BE(buf, offset = 0) {
   return first * 2 ** 16 + buf[++offset] * 2 ** 8 + last;
 }
 
-function readUInt16BE(buf, offset = 0) {
+function readUInt16BE(offset = 0) {
   validateNumber(offset, 'offset');
-  const first = buf[offset];
-  const last = buf[offset + 1];
+  const first = this[offset];
+  const last = this[offset + 1];
   if (first === undefined || last === undefined)
-    boundsError(offset, buf.length - 2);
+    boundsError(offset, this.length - 2);
 
   return first * 2 ** 8 + last;
 }
@@ -355,11 +356,11 @@ function readIntLE(offset, byteLength) {
   if (byteLength === 3)
     return readInt24LE(this, offset);
   if (byteLength === 4)
-    return readInt32LE(this, offset);
+    return FunctionPrototypeCall(readInt32LE, this, offset);
   if (byteLength === 2)
-    return readInt16LE(this, offset);
+    return FunctionPrototypeCall(readInt16LE, this, offset);
   if (byteLength === 1)
-    return readInt8(this, offset);
+    return FunctionPrototypeCall(readInt8, this, offset);
 
   boundsError(byteLength, 6, 'byteLength');
 }
@@ -393,16 +394,16 @@ function readInt40LE(buf, offset = 0) {
     buf[++offset] * 2 ** 24;
 }
 
-function readInt32LE(buf, offset = 0) {
+function readInt32LE(offset = 0) {
   validateNumber(offset, 'offset');
-  const first = buf[offset];
-  const last = buf[offset + 3];
+  const first = this[offset];
+  const last = this[offset + 3];
   if (first === undefined || last === undefined)
-    boundsError(offset, buf.length - 4);
+    boundsError(offset, this.length - 4);
 
   return first +
-    buf[++offset] * 2 ** 8 +
-    buf[++offset] * 2 ** 16 +
+    this[++offset] * 2 ** 8 +
+    this[++offset] * 2 ** 16 +
     (last << 24); // Overflow
 }
 
@@ -417,22 +418,22 @@ function readInt24LE(buf, offset = 0) {
   return val | (val & 2 ** 23) * 0x1fe;
 }
 
-function readInt16LE(buf, offset = 0) {
+function readInt16LE(offset = 0) {
   validateNumber(offset, 'offset');
-  const first = buf[offset];
-  const last = buf[offset + 1];
+  const first = this[offset];
+  const last = this[offset + 1];
   if (first === undefined || last === undefined)
-    boundsError(offset, buf.length - 2);
+    boundsError(offset, this.length - 2);
 
   const val = first + last * 2 ** 8;
   return val | (val & 2 ** 15) * 0x1fffe;
 }
 
-function readInt8(buf, offset = 0) {
+function readInt8(offset = 0) {
   validateNumber(offset, 'offset');
-  const val = buf[offset];
+  const val = this[offset];
   if (val === undefined)
-    boundsError(offset, buf.length - 1);
+    boundsError(offset, this.length - 1);
 
   return val | (val & 2 ** 7) * 0x1fffffe;
 }
@@ -447,11 +448,11 @@ function readIntBE(offset, byteLength) {
   if (byteLength === 3)
     return readInt24BE(this, offset);
   if (byteLength === 4)
-    return readInt32BE(this, offset);
+    return FunctionPrototypeCall(readInt32BE, this, offset);
   if (byteLength === 2)
-    return readInt16BE(this, offset);
+    return FunctionPrototypeCall(readInt16BE, this, offset);
   if (byteLength === 1)
-    return readInt8(this, offset);
+    return FunctionPrototypeCall(readInt8, this, offset);
 
   boundsError(byteLength, 6, 'byteLength');
 }
@@ -485,16 +486,16 @@ function readInt40BE(buf, offset = 0) {
     last;
 }
 
-function readInt32BE(buf, offset = 0) {
+function readInt32BE(offset = 0) {
   validateNumber(offset, 'offset');
-  const first = buf[offset];
-  const last = buf[offset + 3];
+  const first = this[offset];
+  const last = this[offset + 3];
   if (first === undefined || last === undefined)
-    boundsError(offset, buf.length - 4);
+    boundsError(offset, this.length - 4);
 
   return (first << 24) + // Overflow
-    buf[++offset] * 2 ** 16 +
-    buf[++offset] * 2 ** 8 +
+    this[++offset] * 2 ** 16 +
+    this[++offset] * 2 ** 8 +
     last;
 }
 
@@ -509,12 +510,12 @@ function readInt24BE(buf, offset = 0) {
   return val | (val & 2 ** 23) * 0x1fe;
 }
 
-function readInt16BE(buf, offset = 0) {
+function readInt16BE(offset = 0) {
   validateNumber(offset, 'offset');
-  const first = buf[offset];
-  const last = buf[offset + 1];
+  const first = this[offset];
+  const last = this[offset + 1];
   if (first === undefined || last === undefined)
-    boundsError(offset, buf.length - 2);
+    boundsError(offset, this.length - 2);
 
   const val = first * 2 ** 8 + last;
   return val | (val & 2 ** 15) * 0x1fffe;
@@ -1018,12 +1019,12 @@ function addBufferPrototypeMethods(proto) {
   proto.writeBigInt64BE = writeBigInt64BE;
 
   proto.readUIntLE = readUIntLE;
-  proto.readUInt32LE = function(offset) { return readUInt32LE(this, offset); };
-  proto.readUInt16LE = function(offset) { return readUInt16LE(this, offset); };
-  proto.readUInt8 = function(offset) { return readUInt8(this, offset); };
+  proto.readUInt32LE = readUInt32LE;
+  proto.readUInt16LE = readUInt16LE;
+  proto.readUInt8 = readUInt8;
   proto.readUIntBE = readUIntBE;
-  proto.readUInt32BE = function(offset) { return readUInt32BE(this, offset); };
-  proto.readUInt16BE = function(offset) { return readUInt16BE(this, offset); };
+  proto.readUInt32BE = readUInt32BE;
+  proto.readUInt16BE = readUInt16BE;
   proto.readUintLE = readUIntLE;
   proto.readUint32LE = proto.readUInt32LE;
   proto.readUint16LE = proto.readUInt16LE;
@@ -1032,12 +1033,12 @@ function addBufferPrototypeMethods(proto) {
   proto.readUint32BE = proto.readUInt32BE;
   proto.readUint16BE = proto.readUInt16BE;
   proto.readIntLE = readIntLE;
-  proto.readInt32LE = function(offset) { return readInt32LE(this, offset); };
-  proto.readInt16LE = function(offset) { return readInt16LE(this, offset); };
-  proto.readInt8 = function(offset) { return readInt8(this, offset); };
+  proto.readInt32LE = readInt32LE;
+  proto.readInt16LE = readInt16LE;
+  proto.readInt8 = readInt8;
   proto.readIntBE = readIntBE;
-  proto.readInt32BE = function(offset) { return readInt32BE(this, offset); };
-  proto.readInt16BE = function(offset) { return readInt16BE(this, offset); };
+  proto.readInt32BE = readInt32BE;
+  proto.readInt16BE = readInt16BE;
 
   proto.writeUIntLE = writeUIntLE;
   proto.writeUInt32LE = writeUInt32LE;

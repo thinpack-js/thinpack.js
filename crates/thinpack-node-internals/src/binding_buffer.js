@@ -380,11 +380,18 @@
   };
 
   const copy = (source, target, targetStart, sourceStart, toCopy) => {
+    const src = source instanceof Uint8Array ? source : toBytes(source);
+    const dst = target instanceof Uint8Array ? target : toBytes(target);
     const length = Math.max(
       0,
-      Math.min(toCopy, source.byteLength - sourceStart, target.byteLength - targetStart),
+      Math.min(toCopy, src.byteLength - sourceStart, dst.byteLength - targetStart),
     );
-    target.set(source.subarray(sourceStart, sourceStart + length), targetStart);
+    dst.set(
+      sourceStart === 0 && length === src.byteLength
+        ? src
+        : src.subarray(sourceStart, sourceStart + length),
+      targetStart,
+    );
     return length;
   };
 
@@ -454,6 +461,11 @@
     compare,
     compareOffset,
     copy,
+    copyArrayBuffer: (toBuffer, toIndex, fromBuffer, fromIndex, count) => {
+      new Uint8Array(toBuffer, toIndex, count).set(
+        new Uint8Array(fromBuffer, fromIndex, count),
+      );
+    },
     createUnsafeArrayBuffer: (size) => new ArrayBuffer(size),
     fill,
     hexSlice,
