@@ -197,6 +197,12 @@ opt-level = 3
 [profile.release.package.swc_ts_fast_strip]
 opt-level = 3
 
+# `rquickjs-sys` does not call `cc::Build::opt_level(3)` like `v8x` did; without
+# this override it inherits `opt-level = "z"` and compiles QuickJS with `-Oz` on
+# Clang. Linux release scripts still pass `-Os` in `CFLAGS`.
+[profile.release.package.rquickjs-sys]
+opt-level = 3
+
 [profile.release.build-override]
 opt-level = 3
 debug-assertions = false
