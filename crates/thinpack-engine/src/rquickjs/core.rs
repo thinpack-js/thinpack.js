@@ -392,7 +392,7 @@ pub(crate) fn install_core_facade<'js>(
     )?;
     super::structured_clone::install_helpers(ctx, &helpers)?;
     super::wasm::install(ctx, wasm)?;
-    ctx.eval::<(), _>(core_facade_source())?;
+    eval_script_with_name(ctx, CORE_FACADE.specifier, core_facade_source())?;
     Ok(())
 }
 
@@ -527,13 +527,19 @@ fn join_bytecode_cache_path(directory: &Path, specifier: &str, source: &str) -> 
     ))
 }
 
-fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
+fn is_cacheable_script_specifier(specifier: &str) -> bool {
     // Script names are filesystem paths for CommonJS modules (host absolute
-    // paths and the portable `/app` payload root) and file URLs for ESM/scripts.
-    if !specifier.starts_with("file://")
-        && !specifier.starts_with('/')
-        && !Path::new(specifier).is_absolute()
-    {
+    // paths and the portable `/app` payload root), file URLs for ESM/scripts,
+    // and `node:`/`thinpack:` specifiers for embedded runtime/builtin scripts.
+    specifier.starts_with("file://")
+        || specifier.starts_with('/')
+        || specifier.starts_with("node:")
+        || specifier.starts_with("thinpack:")
+        || Path::new(specifier).is_absolute()
+}
+
+fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
+    if !is_cacheable_script_specifier(specifier) {
         return None;
     }
     let resolve_cached = |guard: &BytecodeCacheState| -> Option<Option<PathBuf>> {
@@ -568,7 +574,7 @@ fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
         EnvBytecodeCache::Disabled
     } else if guard.override_dir.is_some() {
         EnvBytecodeCache::Unset
-    } else if let Some(dir) = std::env::var_os("THINPACK_BC_CACHE_DIR") {
+    } else if let Some(dir) = std::env::var_os("THINPACK_BC_CACHE_DIR").filter(|v| !v.is_empty()) {
         EnvBytecodeCache::Dir(PathBuf::from(dir))
     } else {
         EnvBytecodeCache::Unset
@@ -638,6 +644,7 @@ fn serialize_bytecode_function(
 }
 
 fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
+    const MAX_CACHED_BYTECODE_BYTES: u64 = 64 * 1024 * 1024;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -646,7 +653,7 @@ fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
 
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    let mut file = options.open(path).ok()?;
+    let file = options.open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
@@ -659,8 +666,18 @@ fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
             return None;
         }
     }
+    let len = metadata.len();
+    if len == 0 || len > MAX_CACHED_BYTECODE_BYTES {
+        return None;
+    }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
+    bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+    file.take(MAX_CACHED_BYTECODE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || u64::try_from(bytes.len()).ok()? > MAX_CACHED_BYTECODE_BYTES {
+        return None;
+    }
     deserialize_bytecode_function(ctx, &bytes)
 }
 
@@ -868,6 +885,16 @@ pub(crate) fn eval_compiled_script<'js>(
     Ok(unsafe { Value::from_raw(ctx.clone(), result) })
 }
 
+pub(crate) fn eval_script_with_name<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    source: &str,
+) -> rquickjs::Result<Value<'js>> {
+    let filename = CString::new(name)?;
+    let compiled = compile_script(ctx, &filename, name, source)?;
+    eval_compiled_script(ctx, compiled)
+}
+
 fn eval_context_source<'js>(
     ctx: &Ctx<'js>,
     source: String,
@@ -973,7 +1000,11 @@ fn memory_usage_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
             object.set("physicalTotal", stats.malloc_size)?;
             object.set("heapTotal", stats.malloc_size)?;
             object.set("heapUsed", stats.memory_used_size)?;
-            object.set("external", stats.binary_object_size)?;
+            // QuickJS's `binary_object_size` monotonically sums transient
+            // `JS_ReadObject2` input lengths (e.g. `.qbc` cache reads and
+            // structured clone decodes) and is never released; external bytes
+            // come from the ArrayBuffer tracker in `bootstrap.js`.
+            object.set("external", 0_i64)?;
             object.set("mallocLimit", stats.malloc_limit)?;
             Ok(object.into_value())
         },
@@ -1905,4 +1936,85 @@ fn realm_compile_function<'js>(
             )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        compile_global_source_owned, is_cacheable_script_specifier, read_cached_bytecode,
+        serialize_bytecode_function, write_private_cache_file,
+    };
+
+    #[test]
+    fn caches_builtin_and_runtime_script_specifiers() {
+        for specifier in [
+            "file:///app/index.mjs",
+            "/app/index.cjs",
+            "node:fs",
+            "node:thinpack/internal/binding/buffer",
+            "thinpack:engine/bootstrap",
+            "thinpack:engine/core-facade",
+        ] {
+            assert!(
+                is_cacheable_script_specifier(specifier),
+                "expected {specifier} to be cacheable"
+            );
+        }
+        for specifier in ["inline:core-eval", "[eval]", "<finish>", "relative.js"] {
+            assert!(
+                !is_cacheable_script_specifier(specifier),
+                "expected {specifier} not to be cacheable"
+            );
+        }
+    }
+
+    #[test]
+    fn read_cached_bytecode_round_trips_and_rejects_invalid_entries() {
+        struct TempRoot(std::path::PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let suffix = super::secure_fs::random_suffix().expect("random suffix");
+        let root = TempRoot(std::env::temp_dir().join(format!("thinpack-bc-unit-{suffix}")));
+        std::fs::create_dir(&root.0).expect("create temp dir");
+        let cache_file = root.0.join("entry.qbc");
+        let empty_file = root.0.join("empty.qbc");
+        let corrupt_file = root.0.join("corrupt.qbc");
+
+        let runtime = rquickjs::Runtime::new().expect("runtime");
+        let context = rquickjs::Context::full(&runtime).expect("context");
+        context.with(|ctx| {
+            let name = std::ffi::CString::new("thinpack:engine/test").expect("cstr");
+            let compiled =
+                compile_global_source_owned(&ctx, "1 + 2".to_owned(), &name).expect("compile");
+            let bytes =
+                serialize_bytecode_function(ctx.as_raw().as_ptr(), compiled).expect("serialize");
+            // SAFETY: `compiled` is a live owned value returned by `compile_global_source`.
+            unsafe { rquickjs::qjs::JS_FreeValue(ctx.as_raw().as_ptr(), compiled) };
+
+            write_private_cache_file(&root.0, &cache_file, &bytes).expect("write cache file");
+            let restored = read_cached_bytecode(&ctx, &cache_file).expect("read cached bytecode");
+            let value = super::eval_compiled_script(&ctx, restored).expect("eval cached bytecode");
+            assert_eq!(value.as_int(), Some(3));
+
+            write_private_cache_file(&root.0, &empty_file, &[]).expect("write empty file");
+            assert!(read_cached_bytecode(&ctx, &empty_file).is_none());
+
+            write_private_cache_file(&root.0, &corrupt_file, b"not-bytecode")
+                .expect("write corrupt file");
+            assert!(read_cached_bytecode(&ctx, &corrupt_file).is_none());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                std::fs::set_permissions(&cache_file, std::fs::Permissions::from_mode(0o644))
+                    .expect("set loose permissions");
+                assert!(read_cached_bytecode(&ctx, &cache_file).is_none());
+            }
+        });
+    }
 }

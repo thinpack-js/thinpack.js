@@ -10455,6 +10455,254 @@ console.log('self exec flags and env file ok');
         capabilities: &["assert", "child_process", "fs", "path"],
         error: None,
     },
+    PackedTest {
+        name: "packed::intl-format-range-and-day-period",
+        directory: "intl-format-range-and-day-period",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+
+const dp = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC',
+  hour: 'numeric',
+  dayPeriod: 'short',
+});
+assert.equal(dp.resolvedOptions().dayPeriod, 'short');
+assert.equal(dp.format(new Date('2026-01-15T12:00:00Z')), '12 noon');
+assert.equal(dp.format(new Date('2026-01-15T22:00:00Z')), '10 at night');
+
+const rangeFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC',
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+});
+const start = new Date('2026-01-15T00:00:00Z');
+const end = new Date('2026-01-20T00:00:00Z');
+assert.equal(rangeFmt.formatRange(start, end), 'Jan 15\u2009\u2013\u200920, 2026');
+const sameParts = rangeFmt.formatRangeToParts(start, start);
+assert.equal(sameParts.every((p) => p.source === 'shared'), true);
+const diffParts = rangeFmt.formatRangeToParts(start, end);
+assert.equal(diffParts.some((p) => p.source === 'startRange'), true);
+assert.equal(diffParts.some((p) => p.source === 'endRange'), true);
+console.log('intl formatRange and dayPeriod ok');
+",
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::web-locks-and-domain-events",
+        directory: "web-locks-and-domain-events",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+
+(async () => {
+  const order = [];
+  let syncAfterRequest = false;
+  const p1 = navigator.locks.request('res', async (lock) => {
+    assert.equal(syncAfterRequest, true);
+    assert.equal(lock.name, 'res');
+    assert.equal(lock.mode, 'exclusive');
+    order.push('first-start');
+    const state = await navigator.locks.query();
+    assert.equal(state.held.length, 1);
+    const unavailable = await navigator.locks.request('res', { ifAvailable: true }, (l) => l);
+    assert.equal(unavailable, null);
+    order.push('first-end');
+    return 1;
+  });
+  syncAfterRequest = true;
+  const p2 = navigator.locks.request('res', async () => {
+    order.push('second');
+    return 2;
+  });
+  assert.deepEqual(await Promise.all([p1, p2]), [1, 2]);
+  assert.deepEqual(order, ['first-start', 'first-end', 'second']);
+
+  assert.equal(EventEmitter.usingDomains, false);
+  const domain = require('node:domain');
+  assert.equal(EventEmitter.usingDomains, true);
+  const d = domain.create();
+  let caught = null;
+  d.on('error', (err) => { caught = err; });
+  d.run(() => {
+    const ee = new EventEmitter();
+    ee.emit('error', new Error('emitter-boom'));
+  });
+  assert.equal(caught.message, 'emitter-boom');
+  assert.equal(caught.domainThrown, false);
+  assert.ok(caught.domainEmitter instanceof EventEmitter);
+  console.log('web locks and domain events ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "domain", "events"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::atomics-wait-async-notify-and-zlib-finish-flush",
+        directory: "atomics-wait-async-notify-and-zlib-finish-flush",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const zlib = require('node:zlib');
+
+(async () => {
+  const sab = new SharedArrayBuffer(16);
+  const ia = new Int32Array(sab);
+  // Wake without changing the memory value (direct Atomics.notify).
+  const w1 = Atomics.waitAsync(ia, 0, 0, 5000);
+  const w2 = Atomics.waitAsync(ia, 0, 0, 5000);
+  assert.equal(w1.async, true);
+  assert.equal(w2.async, true);
+  assert.equal(Atomics.notify(ia, 0, 1), 1);
+  assert.equal(await w1.value, 'ok');
+  assert.equal(Atomics.notify(ia, 0, 1), 1);
+  assert.equal(await w2.value, 'ok');
+
+  assert.equal(zlib.constants.ZSTD_e_flush, 1);
+  const full = zlib.deflateSync(Buffer.from('hello finishFlush'), {
+    finishFlush: zlib.constants.Z_FINISH,
+  });
+  const syncOnly = zlib.deflateSync(Buffer.from('hello finishFlush'), {
+    finishFlush: zlib.constants.Z_SYNC_FLUSH,
+  });
+  assert.notDeepEqual(full, syncOnly);
+  assert.equal(
+    zlib.inflateSync(syncOnly, { finishFlush: zlib.constants.Z_SYNC_FLUSH }).toString(),
+    'hello finishFlush',
+  );
+  assert.throws(
+    () => zlib.deflateSync(Buffer.from('x'), { flush: 999 }),
+    { code: 'ERR_OUT_OF_RANGE' },
+  );
+  console.log('atomics waitAsync and zlib finishFlush ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "buffer", "zlib"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::repl-history-save-load-and-tla",
+        directory: "repl-history-save-load-and-tla",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const repl = require('node:repl');
+const { PassThrough } = require('node:stream');
+
+(async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let printed = '';
+  output.on('data', (chunk) => { printed += chunk.toString('utf8'); });
+
+  const server = repl.start({
+    input,
+    output,
+    terminal: false,
+    prompt: '> ',
+  });
+
+  const histFile = path.join(process.cwd(), 'repl.hist');
+  await new Promise((resolve, reject) => {
+    server.setupHistory(histFile, (err) => (err ? reject(err) : resolve()));
+  });
+
+  const [cmdHits, cmdFilter] = server.completer('.he');
+  assert.deepEqual(cmdHits, ['.help']);
+  assert.equal(cmdFilter, '.he');
+
+  input.write('const answer = await Promise.resolve(42)\n');
+  input.write('answer + 1\n');
+  const saveFile = path.join(process.cwd(), 'saved.js');
+  input.write(`.save ${saveFile}\n`);
+  input.write('.exit\n');
+  await new Promise((resolve) => server.once('exit', resolve));
+
+  assert.equal(server.context.answer, 42);
+  assert.match(printed, /43/);
+  assert.equal(fs.existsSync(saveFile), true);
+  assert.match(fs.readFileSync(saveFile, 'utf8'), /answer \+ 1/);
+  assert.equal(fs.existsSync(histFile), true);
+  console.log('repl enhancements ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "fs", "path", "repl", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::test-runner-filters-junit-and-global-setup",
+        directory: "test-runner-filters-junit-and-global-setup",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { run } from 'node:test';
+import { junit } from 'node:test/reporters';
+
+const dir = fs.mkdtempSync(path.join(process.cwd(), 'ntest-'));
+const setupFile = path.join(dir, 'setup.mjs');
+const testFile = path.join(dir, 'sample.test.mjs');
+fs.writeFileSync(
+  setupFile,
+  `export async function globalSetup() { globalThis.__gsetup = (globalThis.__gsetup || 0) + 1; }
+   export async function globalTeardown() { globalThis.__gteardown = (globalThis.__gteardown || 0) + 1; }\n`,
+);
+fs.writeFileSync(
+  testFile,
+  `import test from 'node:test';
+   import assert from 'node:assert/strict';
+   test('alpha keep', () => { assert.equal(globalThis.__gsetup, 1); });
+   test('beta skip', () => { throw new Error('should be filtered'); });\n`,
+);
+
+let xml = '';
+const stream = run({
+  files: [testFile],
+  testNamePatterns: [/alpha/],
+  globalSetupPath: setupFile,
+}).compose(junit);
+for await (const chunk of stream) xml += chunk;
+
+assert.equal(globalThis.__gsetup, 1);
+assert.equal(globalThis.__gteardown, 1);
+assert.match(xml, /<testsuites>/);
+assert.match(xml, /name="alpha keep"/);
+assert.match(xml, /<skipped type="skipped"/);
+console.log('test runner filters junit globalSetup ok');
+"#,
+        )],
+        capabilities: &["assert", "fs", "path", "test"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {

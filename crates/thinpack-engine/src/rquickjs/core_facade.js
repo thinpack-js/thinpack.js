@@ -1,5 +1,6 @@
 
 (() => {
+  "use strict";
   const engineCore = globalThis.__engineCore;
   const thinpack = globalThis.__thinpack;
   if (engineCore === undefined || thinpack === undefined) {
@@ -689,8 +690,9 @@
   hidden(core, "memoryUsage", () => {
     const usage = engineCore.coreMemoryUsage();
     const tracked = engineCore.arrayBufferUsage();
-    // Keep QuickJS's binary-object bytes in `external` alongside the
-    // non-shared ArrayBuffer storage tracked by the bootstrap facade.
+    // `external` tracks non-shared ArrayBuffer storage from the bootstrap
+    // facade; `engineCore.coreMemoryUsage().external` is zeroed so transient
+    // QuickJS `JS_ReadObject2` bytecode/clone reads do not inflate it.
     usage.external += tracked.external;
     usage.arrayBuffers = tracked.arrayBuffers;
     return usage;

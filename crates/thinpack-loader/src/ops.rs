@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use thinpack_core::{BuiltinSources, Invocation, IsMainIsolate, file_url, path_from_url};
-use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
+use thinpack_engine::{JsError, ModuleHost};
+use thinpack_ops::{FromQjs, IntoQjs, JsErrorBox, OpDecl, OpState, SharedOpState, op2, rquickjs};
 use thinpack_resolve::{FileSystem, Format, Resolved};
 use url::Url;
 
@@ -29,6 +30,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_require_target(),
     op_require_source(),
     op_require_source_bytes(),
+    op_rewrite_source(),
     op_transform_large_scope_source(),
     op_entry(),
     op_builtin_modules(),
@@ -465,30 +467,96 @@ fn op_esm_resolve_default(
     result.map_err(js_error_to_box)
 }
 
-#[op2]
-#[string]
-fn op_esm_load_default(
-    state: Rc<RefCell<OpState>>,
-    #[string] url: &str,
-) -> Result<String, JsErrorBox> {
-    let specifier = Url::parse(url).map_err(|error| JsErrorBox::generic(error.to_string()))?;
-    let op_state = state.borrow();
-    let fs = op_state.borrow::<ModuleFs>();
-    let builtins = op_state.borrow::<BuiltinSources>();
-    if specifier.scheme() == "node"
-        && let Some(source) = builtins.get(specifier.as_str())
-    {
-        let mut reply = String::with_capacity("builtin\0".len() + source.len());
-        reply.push_str("builtin\0");
-        reply.push_str(source);
-        return Ok(reply);
+struct CtxModuleHost<'a, 'js> {
+    ctx: &'a rquickjs::Ctx<'js>,
+}
+
+impl ModuleHost for CtxModuleHost<'_, '_> {
+    fn call_global(&self, name: &str, args: &[&str]) -> Result<String, JsError> {
+        let ctx = self.ctx;
+        let value: rquickjs::Value<'_> = ctx
+            .globals()
+            .get(name)
+            .map_err(|error| ctx_error_to_js_error(ctx, &error))?;
+        if value.is_undefined() {
+            return Err(JsError::new(
+                "TypeError",
+                format!("global `{name}` is not defined"),
+            ));
+        }
+        let function = rquickjs::Function::from_value(value)
+            .map_err(|_| JsError::new("TypeError", format!("global `{name}` is not a function")))?;
+        let mut call_args = rquickjs::function::Args::new_unsized(ctx.clone());
+        for argument in args {
+            call_args
+                .push_arg(*argument)
+                .map_err(|error| ctx_error_to_js_error(ctx, &error))?;
+        }
+        let result: rquickjs::Value<'_> = function
+            .call_arg(call_args)
+            .map_err(|error| ctx_error_to_js_error(ctx, &error))?;
+        let Some(text) = result.as_string() else {
+            return Err(JsError::new(
+                "TypeError",
+                format!("global `{name}` must return a string"),
+            ));
+        };
+        text.to_string().map_err(|error| {
+            JsError::generic(format!(
+                "cannot decode string result from global `{name}`: {error}"
+            ))
+        })
     }
-    let format = op_state
-        .try_borrow::<Rc<EsmLoader>>()
-        .and_then(|loader| loader.resolved_format(&specifier));
-    let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None, format, None)
-        .map_err(js_error_to_box)?;
-    Ok(format!("{format}\0{source}"))
+}
+
+fn ctx_error_to_js_error(ctx: &rquickjs::Ctx<'_>, error: &rquickjs::Error) -> JsError {
+    if !matches!(error, rquickjs::Error::Exception) {
+        return JsError::generic(format!("JavaScript call failed: {error}"));
+    }
+    thinpack_engine::exception_details(&ctx.catch())
+}
+
+const fn op_esm_load_default() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_esm_load_default", op_esm_load_default_impl)
+}
+
+fn op_esm_load_default_impl(
+    ctx: &rquickjs::Ctx<'_>,
+    state: SharedOpState,
+    args: &[rquickjs::qjs::JSValue],
+) -> Result<rquickjs::qjs::JSValue, JsError> {
+    let url = String::from_qjs(ctx, thinpack_ops::qjs_arg(args, 0))?;
+    let specifier = Url::parse(&url).map_err(|error| JsError::generic(error.to_string()))?;
+    let builtin_reply = if specifier.scheme() == "node" {
+        let op_state = state.borrow();
+        let builtins = op_state.borrow::<BuiltinSources>();
+        builtins.get(specifier.as_str()).map(|source| {
+            let mut reply = String::with_capacity("builtin\0".len() + source.len());
+            reply.push_str("builtin\0");
+            reply.push_str(source);
+            reply
+        })
+    } else {
+        None
+    };
+    if let Some(reply) = builtin_reply {
+        return reply.into_qjs(ctx);
+    }
+    // Clone the cheap Arc-backed handles and release OpState before calling
+    // back into JS to strip host TypeScript.
+    let (fs, builtins, format) = {
+        let op_state = state.borrow();
+        let fs = op_state.borrow::<ModuleFs>().clone();
+        let builtins = op_state.borrow::<BuiltinSources>().clone();
+        let format = op_state
+            .try_borrow::<Rc<EsmLoader>>()
+            .and_then(|loader| loader.resolved_format(&specifier));
+        (fs, builtins, format)
+    };
+    let host = CtxModuleHost { ctx };
+    let (format, source) =
+        crate::esm::default_source(&fs, &builtins, &specifier, None, format, None, Some(&host))?;
+    format!("{format}\0{source}").into_qjs(ctx)
 }
 
 #[op2]
@@ -794,6 +862,17 @@ fn resolve_error(error: &thinpack_resolve::Error, fs: &ModuleFs) -> String {
         resolve_code(error),
         error.message(|path| fs.js_path(path))
     )
+}
+
+/// Rewrites Unicode `/v` regex literals for `QuickJS` compatibility. Returns
+/// an empty string when the source needs no rewrite.
+#[op2]
+#[string]
+fn op_rewrite_source(#[string] source: &str) -> String {
+    match crate::source_transform::rewrite_source(source) {
+        Cow::Borrowed(_) => String::new(),
+        Cow::Owned(rewritten) => rewritten,
+    }
 }
 
 /// Wraps safe branch blocks in arrow IIFEs when a generated function would

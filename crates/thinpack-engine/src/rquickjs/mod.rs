@@ -189,7 +189,6 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::ffi::CString;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -566,7 +565,7 @@ impl RQuickJsRuntime {
                 }
                 sab::install_shared_array_buffer_hooks(&ctx);
                 install_view_getters(&ctx)?;
-                ctx.eval::<(), _>(bootstrap_source())?;
+                core::eval_script_with_name(&ctx, BOOTSTRAP.specifier, bootstrap_source())?;
                 install_promise_bridge(&ctx, &dispatcher)?;
                 install_module_hooks(&ctx, &modules)?;
                 install_timer_bridge(&ctx, &timers)?;
@@ -667,7 +666,7 @@ impl RQuickJsRuntime {
         source: &str,
     ) -> Result<OpValue, RQuickJsError> {
         let value = self.context.with(|ctx| {
-            let value = eval_script_with_name(&ctx, name, source)
+            let value = core::eval_script_with_name(&ctx, name, source)
                 .map_err(|error| map_engine_error(&ctx, error))?;
             js_value_to_op_value_raw(value).map_err(|error| map_conversion_error(&ctx, error))
         })?;
@@ -681,7 +680,7 @@ impl RQuickJsRuntime {
         source: &str,
     ) -> Result<(), RQuickJsError> {
         self.context.with(|ctx| {
-            eval_script_with_name(&ctx, name, source)
+            core::eval_script_with_name(&ctx, name, source)
                 .map(|_| ())
                 .map_err(|error| map_engine_error(&ctx, error))
         })?;
@@ -851,14 +850,4 @@ fn install_rejection_tracker(
             }
         },
     )));
-}
-
-fn eval_script_with_name<'js>(
-    ctx: &Ctx<'js>,
-    name: &str,
-    source: &str,
-) -> rquickjs::Result<Value<'js>> {
-    let filename = CString::new(name)?;
-    let compiled = core::compile_script(ctx, &filename, name, source)?;
-    core::eval_compiled_script(ctx, compiled)
 }

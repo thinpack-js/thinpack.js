@@ -51,6 +51,7 @@ pub(crate) fn pack_command(mut options: Options) -> Result<()> {
         &analyzed.analysis,
         &options.assets,
         &options.conditions,
+        options.compression,
     )?;
     let (payload_len, total) = bundle::write(
         &runtime,

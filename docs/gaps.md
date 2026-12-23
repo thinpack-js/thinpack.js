@@ -8,8 +8,10 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Packaging
 
-- A packed payload is limited to 256 MiB (268,435,456 bytes) of uncompressed
-  file and asset data. `thinpack pack` and the direct pack APIs reject larger
+- Chunked packed payloads (`--compression fast` and `--compression balanced`)
+  support up to 1 GiB (1,073,741,824 bytes) of uncompressed file and asset data,
+  while solid Brotli payloads (`--compression max`) are limited to 256 MiB
+  (268,435,456 bytes). `thinpack pack` and the direct pack APIs reject larger
   payloads before compression or output creation instead of emitting an
   artifact the runtime cannot load (`crates/thinpack-pack/src/lib.rs`).
 
@@ -24,11 +26,12 @@ usage are documented in the [runtime reference](reference.md).
   limit still fails to parse. A function with 50,000 `const` declarations also
   takes several seconds to compile in a debug build.
 - Upstream QuickJS has `Atomics.wait`/`notify` but no `Atomics.waitAsync`. The
-  runtime bootstrap supplies a polling compatibility implementation with Node's
-  result shape (`not-equal`/`timed-out`/`{ async: true, value: Promise }`) and
-  unrefed timers. A cross-thread wake is observed as a shared-memory value
-  change, so `Atomics.notify` without changing the watched value is not
-  observed (`crates/thinpack-engine-rquickjs/src/bootstrap.js`).
+  runtime bootstrap supplies a compatibility implementation with Node's result
+  shape (`not-equal`/`timed-out`/`{ async: true, value: Promise }`) and unrefed
+  timers. Same-isolate `Atomics.notify` wakes waiting `Atomics.waitAsync`
+  promises directly even without a memory value change, while cross-thread
+  wakes are observed via shared-memory value changes
+  (`crates/thinpack-engine/src/rquickjs/bootstrap.js`).
 - `WebAssembly` is backed by `crates/thinpack-wasm` and a dynamically loaded,
   unmodified upstream WAMR 2.4.6 shared library; no WAMR C code is linked into
   runtime templates. References to the `WebAssembly` global select the `wasm`
@@ -68,9 +71,9 @@ usage are documented in the [runtime reference](reference.md).
   non-English locales use the English names/patterns while preserving the
   requested locale tag, `calendar`/`numberingSystem` stay `gregory`/`latn`,
   generic zone names follow CLDR metazone data rather than ICU region fallback
-  for every zone, historical metazone changes are not modeled, and
-  `formatRange`/`formatRangeToParts` plus the `dayPeriod` component option are
-  absent.
+  for every zone, and historical metazone changes are not modeled.
+  `formatRange`/`formatRangeToParts` and the `dayPeriod` component option are
+  implemented for English CLDR 48.0 data.
 - `Intl.DisplayNames` is backed by embedded CLDR 48.0 English display names
   (`crates/thinpack-rt/src/bootstrap/intl_display_names.js`) and matches Node
   26 for `of()`/`resolvedOptions()` and its `type`, `style`, `fallback` and
@@ -88,10 +91,10 @@ usage are documented in the [runtime reference](reference.md).
   `--experimental-eventsource` is enabled in `NODE_OPTIONS` or `process.execArgv`
   (`crates/node/builtins/src/fetch/fetch_globals.js`).
 - `navigator` exposes Node 26's `userAgent`, `platform`, `language`,
-  `languages` and `hardwareConcurrency`; the optional Web Locks API
-  (`navigator.locks`) is not implemented, and the default language follows
-  POSIX `LC_ALL`/`LC_MESSAGES`/`LANG` without ICU locale aliases
-  (`crates/thinpack-rt/src/bootstrap/startup.js`).
+  `languages`, `hardwareConcurrency` and the Web Locks API (`navigator.locks`,
+  per-isolate); the default language follows POSIX `LC_ALL`/`LC_MESSAGES`/`LANG`
+  without ICU locale aliases (`crates/thinpack-rt/src/bootstrap/startup.js`,
+  `crates/thinpack-rt/src/bootstrap/locks.js`).
 - `fetch`, `Headers`, `Request`, `Response`, `FormData` and `WebSocket` use
   Node's vendored undici bundle; `MessageEvent`, `CloseEvent` and `ErrorEvent`
   and `reportError` come from the shared event globals. Their underlying
@@ -155,10 +158,11 @@ usage are documented in the [runtime reference](reference.md).
 ## Streams and codecs
 
 - Incremental `Cipheriv`/`Decipheriv` (CBC/CTR/GCM) and streaming
-  `zlib`/Brotli/zstd transforms are implemented with chunking and backpressure.
-  Public `flush()`/per-write flush flags use native sync-flush semantics, while
-  `finishFlush` variations are not differentiated from normal finish
-  (`crates/node/crypto/src/crypto.js`, `crates/node/zlib/src/zlib.js`).
+  `zlib`/Brotli/zstd transforms are implemented with chunking, backpressure,
+  and distinct `flush` / `finishFlush` modes (note that `flate2` maps `Z_BLOCK`
+  compression flushes to sync flushes)
+  (`crates/node/crypto/src/crypto.js`, `crates/node/zlib/src/zlib.js`,
+  `crates/node/zlib/src/ops.rs`).
 
 ## Crypto
 
@@ -242,9 +246,9 @@ usage are documented in the [runtime reference](reference.md).
   outside `node-gyp-build` and `node-pre-gyp` layouts (include them with
   `--include` or `--asset`), automatic native-library
   discovery, `napi_get_uv_event_loop` (there is no libuv loop to return), and
-  experimental N-API entry points such as `node_api_post_finalizer`, shared
-  ArrayBuffer helpers, `node_api_create_object_with_properties` and
-  `node_api_set_prototype`. Explicit `--include` entries are required and follow
+  shared ArrayBuffer N-API helpers (`node_api_post_finalizer`,
+  `node_api_create_object_with_properties` and `node_api_set_prototype` are
+  implemented). Explicit `--include` entries are required and follow
   the same pack-time rejection; explicit `--asset` entries are not
   symbol-inspected. A missing imported symbol fails the shared-library load
   loudly instead of returning a stub.
@@ -369,11 +373,11 @@ usage are documented in the [runtime reference](reference.md).
   `v8.getHeapSnapshot()` returns a minimal valid V8 heap-snapshot stream with
   the QuickJS heap reported as one synthetic root, not V8's object graph
   (`crates/node/builtins/src/v8/v8.js`).
-- `domain` carries the active domain through timers and promises with an
-  AsyncLocalStorage-style store, so timer and promise errors reach the domain's
-  `error` handler. EventEmitter `domain` interception and
-  `uncaughtExceptionCaptureCallback` integration are still absent
-  (`crates/node/builtins/src/domain/domain.js`).
+- `domain` carries the active domain through timers, promises and
+  `EventEmitter` instances (intercepting unhandled `'error'` events on
+  domain-bound emitters); `uncaughtExceptionCaptureCallback` integration is
+  still absent (`crates/node/builtins/src/domain/domain.js`,
+  `crates/node/builtins/src/events/node-events.js`).
 - `async_hooks` `destroy` hooks drain on a deferred unrefed immediate turn,
   matching Node's queued destroy behavior without keeping the process alive on
   its own (`crates/thinpack-node-internals/src/async_hooks.js`).
@@ -481,14 +485,13 @@ usage are documented in the [runtime reference](reference.md).
 
 - `repl.start()` runs an interactive readline loop that evaluates input in a
   `vm` context (or the global object with `useGlobal: true`) and supports the
-  default `.break`, `.clear`, `.exit` and `.help` commands, custom
-  `defineCommand` commands, multiline recoverable input, `prompt`,
-  `input`/`output`, `writer`, `ignoreUndefined`, `replMode` and custom `eval`
-  callbacks (`crates/node/builtins/src/repl/repl.js`).
-- It is intentionally minimal: tab completion, top-level `await`, history file
-  persistence (`setupHistory` only invokes its callback), `.save`/`.load`,
-  editor mode, error stack filtering and syntax highlighting are not
-  implemented.
+  default `.break`, `.clear`, `.exit`, `.help`, `.save` and `.load` commands,
+  custom `defineCommand` commands, multiline recoverable input, top-level
+  `await`, `setupHistory` persistence, default JS/command tab completion,
+  `prompt`, `input`/`output`, `writer`, `ignoreUndefined`, `replMode` and custom
+  `eval` callbacks (`crates/node/builtins/src/repl/repl.js`).
+- Editor mode, terminal-mode readline tab completion, error stack filtering and
+  syntax highlighting are not implemented.
 
 ## Test runner
 
@@ -496,18 +499,18 @@ usage are documented in the [runtime reference](reference.md).
   `skip`/`todo`/`only`/`expectFailure`), hooks, nested subtests, mock trackers
   (`fn`/`method`/`getter`/`setter`/`property`/`timers`), test-context `assert`
   (including mock matchers and snapshots), `plan`, `waitFor`, `setTimeout`, suite
-  and test `timeout`/`concurrency`, TAP output and `process.exitCode`. `run()`
-  returns a `TestsStream` with structured events; `node:test/reporters` provides
-  `tap`, `spec` and `dot`, selectable with `--test-reporter`/`NODE_OPTIONS` or
-  the `run({ reporter })` option
+  and test `timeout`/`concurrency`, `testNamePatterns`/`testSkipPatterns`,
+  `globalSetupPath` (`globalSetup`/`globalTeardown`), TAP output and
+  `process.exitCode`. `run()` returns a `TestsStream` with structured events;
+  `node:test/reporters` provides `tap`, `spec`, `dot` and `junit`, selectable
+  with `--test-reporter`/`NODE_OPTIONS` or the `run({ reporter })` option
   (`crates/node/builtins/src/test/node-test-runner.js`,
   `node-test-reporters.js`, `node-test-mock.js`, `node-test-snapshot.js`).
-- The `--test` CLI, per-file child-process isolation, name/tag filters, watch
-  mode, coverage thresholds, global setup/teardown, rerun failures and the
-  `junit`/`lcov`/`v8-serializer` reporters are not implemented. `run()` executes
-  files in the current process and caches ES module imports, so loading the
-  same ESM file twice in one process does not re-run its top-level
-  registrations.
+- The `--test` CLI, per-file child-process isolation, watch mode, coverage
+  thresholds, rerun failures and the `lcov`/`v8-serializer` reporters are not
+  implemented. `run()` executes files in the current process and caches ES
+  module imports, so loading the same ESM file twice in one process does not
+  re-run its top-level registrations.
 - `t.assert.ok` omits the source-expression line because QuickJS error stacks do
   not carry source text and `node:thinpack/internal/errors/error_source`
   returns `undefined`; Deno's fallback message is used instead. Snapshot updates

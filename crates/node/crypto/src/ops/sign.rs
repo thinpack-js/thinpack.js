@@ -1,6 +1,7 @@
 use ring::rand::SystemRandom;
 use ring::signature;
 use rsa::Pkcs1v15Sign;
+use sha1::Sha1;
 use sha2::{Digest as _, Sha224};
 use subtle::ConstantTimeEq as _;
 use thinpack_ops::{JsErrorBox, op2};
@@ -283,11 +284,35 @@ fn sign_rsa(
     Ok(signature_bytes)
 }
 
-fn sign_rsa_sha224(key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
-    let (key, _) = keys::rsa_private_key(key)?;
-    let digest = Sha224::digest(data);
-    key.sign(Pkcs1v15Sign::new::<Sha224>(), &digest)
+fn reject_unsupported_ec(algorithm: &str) -> Result<(), JsErrorBox> {
+    if algorithm.starts_with("ecdsa-")
+        && !matches!(algorithm, "ecdsa-p256-sha256" | "ecdsa-p384-sha384")
+    {
+        return Err(JsErrorBox::coded(
+            "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+            format!("unsupported algorithm {algorithm}"),
+        ));
+    }
+    Ok(())
+}
+
+fn sign_rsa_pkcs1(key: &[u8], digest: &[u8], scheme: Pkcs1v15Sign) -> Result<Vec<u8>, JsErrorBox> {
+    let (key, is_pss) = keys::rsa_private_key(key)?;
+    if is_pss {
+        return Err(unsupported_padding());
+    }
+    key.sign(scheme, digest)
         .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_SIGN", error))
+}
+
+fn verify_rsa_pkcs1(
+    key: &[u8],
+    digest: &[u8],
+    signature: &[u8],
+    scheme: Pkcs1v15Sign,
+) -> Result<bool, JsErrorBox> {
+    let key = keys::rsa_pkcs1_public_key(key)?;
+    Ok(key.verify(scheme, digest, signature).is_ok())
 }
 
 fn sign(
@@ -300,12 +325,19 @@ fn sign(
     if let Some(req_hash) = pss_digest(algorithm) {
         return sign_rsa_pss(key, data, req_hash, padding, salt_length);
     }
+    match algorithm {
+        "rsa-sha1" => return sign_rsa_pkcs1(key, &Sha1::digest(data), Pkcs1v15Sign::new::<Sha1>()),
+        "rsa-sha224" => {
+            return sign_rsa_pkcs1(key, &Sha224::digest(data), Pkcs1v15Sign::new::<Sha224>());
+        }
+        _ => {}
+    }
+    reject_unsupported_ec(algorithm)?;
     let normalized = super::keys::normalize_private_key_der(key)?;
     let key = normalized.as_deref().unwrap_or(key);
     let invalid =
         |error: ring::error::KeyRejected| JsErrorBox::coded("ERR_CRYPTO_INVALID_KEY", error);
     match algorithm {
-        "rsa-sha224" => sign_rsa_sha224(key, data),
         "rsa-sha256" => sign_rsa(key, data, &signature::RSA_PKCS1_SHA256),
         "rsa-sha384" => sign_rsa(key, data, &signature::RSA_PKCS1_SHA384),
         "rsa-sha512" => sign_rsa(key, data, &signature::RSA_PKCS1_SHA512),
@@ -335,12 +367,25 @@ fn sign(
 }
 
 fn verify(algorithm: &str, key: &[u8], signature: &[u8], data: &[u8]) -> Result<bool, JsErrorBox> {
-    if algorithm == "rsa-sha224" {
-        let key = keys::rsa_pkcs1_public_key(key)?;
-        let digest = Sha224::digest(data);
-        return Ok(key
-            .verify(Pkcs1v15Sign::new::<Sha224>(), &digest, signature)
-            .is_ok());
+    reject_unsupported_ec(algorithm)?;
+    match algorithm {
+        "rsa-sha1" => {
+            return verify_rsa_pkcs1(
+                key,
+                &Sha1::digest(data),
+                signature,
+                Pkcs1v15Sign::new::<Sha1>(),
+            );
+        }
+        "rsa-sha224" => {
+            return verify_rsa_pkcs1(
+                key,
+                &Sha224::digest(data),
+                signature,
+                Pkcs1v15Sign::new::<Sha224>(),
+            );
+        }
+        _ => {}
     }
     let algorithm: &'static dyn signature::VerificationAlgorithm = match algorithm {
         "rsa-sha256" => &signature::RSA_PKCS1_2048_8192_SHA256,
@@ -419,12 +464,41 @@ mod tests {
     use crate::ops::ShaDigest;
 
     #[test]
+    fn rsa_sha1_sign_and_verify() {
+        let (priv_der, pub_der) = keys::generate_rsa_pair_for_test(1024, None);
+        let sig = sign("rsa-sha1", &priv_der, b"hello", None, None).expect("sign rsa-sha1");
+        let pkcs1_pub = spki_bit_string(&pub_der);
+        assert!(verify("rsa-sha1", pkcs1_pub, &sig, b"hello").expect("verify rsa-sha1"));
+        assert!(!verify("rsa-sha1", pkcs1_pub, &sig, b"wrong").expect("reject wrong msg"));
+    }
+
+    #[test]
     fn rsa_sha224_sign_and_verify() {
         let (priv_der, pub_der) = keys::generate_rsa_pair_for_test(1024, None);
         let sig = sign("rsa-sha224", &priv_der, b"hello", None, None).expect("sign rsa-sha224");
         let pkcs1_pub = spki_bit_string(&pub_der);
         assert!(verify("rsa-sha224", pkcs1_pub, &sig, b"hello").expect("verify rsa-sha224"));
         assert!(!verify("rsa-sha224", pkcs1_pub, &sig, b"wrong").expect("reject wrong msg"));
+    }
+
+    #[test]
+    fn unsupported_ec_digest_combos_are_rejected() {
+        for algorithm in ["ecdsa-p256-sha1", "ecdsa-p256-sha384", "ecdsa-p384-sha256"] {
+            let sign_err = sign(algorithm, &[], b"hello", None, None).expect_err("reject sign");
+            assert!(
+                sign_err
+                    .to_string()
+                    .contains("ERR_CRYPTO_UNSUPPORTED_OPERATION"),
+                "{algorithm}: {sign_err}"
+            );
+            let verify_err = verify(algorithm, &[], &[], b"hello").expect_err("reject verify");
+            assert!(
+                verify_err
+                    .to_string()
+                    .contains("ERR_CRYPTO_UNSUPPORTED_OPERATION"),
+                "{algorithm}: {verify_err}"
+            );
+        }
     }
 
     #[test]

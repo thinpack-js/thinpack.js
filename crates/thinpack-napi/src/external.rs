@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::ptr;
 use std::rc::Rc;
 
@@ -71,10 +71,13 @@ pub(super) fn register_finalizer(
         hint,
         finalized: false,
     }));
-    env.state
-        .borrow_mut()
-        .finalizers
-        .push(Rc::downgrade(&state));
+    let mut env_state = env.state.borrow_mut();
+    if env_state.finalizers.len() >= 64 {
+        env_state
+            .finalizers
+            .retain(|entry| entry.strong_count() > 0);
+    }
+    env_state.finalizers.push(Rc::downgrade(&state));
     state
 }
 
@@ -309,6 +312,60 @@ pub(crate) extern "C" fn napi_add_finalizer(
             let raw_object = NapiEnv::value(js_object)?;
             let reference = create_reference_slot(env, raw_object, 0);
             write_out(result, reference)?;
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn run_posted_finalizer_job(
+    _ctx: *mut qjs::JSContext,
+    count: c_int,
+    values: *mut qjs::JSValue,
+) -> qjs::JSValue {
+    if count < 1 || values.is_null() {
+        return qjs::JS_UNDEFINED;
+    }
+    let value = unsafe { *values };
+    let class_id = unsafe { qjs::JS_GetClassID(value) };
+    if class_id == 0 {
+        return qjs::JS_UNDEFINED;
+    }
+    let opaque = unsafe { qjs::JS_GetOpaque(value, class_id) };
+    if opaque.is_null() {
+        return qjs::JS_UNDEFINED;
+    }
+    // SAFETY: `argv[0]` owns an `Rc<RefCell<FinalizerState>>` reference that
+    // QuickJS releases via `value_finalizer` after this job returns.
+    let state = unsafe { &*opaque.cast::<RefCell<FinalizerState>>() };
+    let invocation = state.borrow_mut().take_finalize();
+    if let Some(invocation) = invocation {
+        invocation.run();
+    }
+    qjs::JS_UNDEFINED
+}
+
+// Mirrors Node.js src/js_native_api_v8.cc node_api_post_finalizer by deferring
+// execution to the next QuickJS job turn (and draining on env teardown if still
+// queued).
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn node_api_post_finalizer(
+    env: *mut NapiEnv,
+    finalize_cb: NapiFinalize,
+    finalize_data: *mut c_void,
+    finalize_hint: *mut c_void,
+) -> i32 {
+    napi_call(env, |env| {
+        let Some(finalize_cb) = finalize_cb else {
+            return Err(NAPI_INVALID_ARG);
+        };
+        let state = register_finalizer(env, finalize_data, Some(finalize_cb), finalize_hint);
+        let token = OwnedValue::new(env, new_value_object(env, Rc::clone(&state))?);
+        let mut raw = token.raw();
+        let rc =
+            unsafe { qjs::JS_EnqueueJob(env.ctx, Some(run_posted_finalizer_job), 1, &raw mut raw) };
+        if rc < 0 {
+            let _ = state.borrow_mut().take_finalize();
+            return Err(env.capture_exception());
         }
         Ok(())
     })

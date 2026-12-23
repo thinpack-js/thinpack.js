@@ -220,8 +220,9 @@ impl WasmStore {
     ///
     /// Returns [`Error::StoreMismatch`] when `module` belongs to another store,
     /// [`Error::ImportMissing`], [`Error::ImportTypeMismatch`] or
-    /// [`Error::UnsupportedImport`] for invalid imports, and
-    /// [`Error::Instantiate`] when WAMR rejects instantiation.
+    /// [`Error::UnsupportedImport`] for invalid imports, [`Error::Trap`] if
+    /// instantiation traps (such as in a start function), and
+    /// [`Error::Instantiate`] when WAMR rejects instantiation without a trap.
     pub fn instantiate(&self, module: &Module, imports: Imports) -> Result<Instance, Error> {
         if !Rc::ptr_eq(&self.inner, module.store()) {
             return Err(Error::StoreMismatch);
@@ -284,12 +285,13 @@ impl WasmStore {
             )
         };
         if raw_instance.is_null() {
-            let message = if trap.is_null() {
-                "WebAssembly instantiation failed".to_owned()
-            } else {
-                ffi::take_trap(trap).0
-            };
-            return Err(Error::Instantiate(message));
+            if trap.is_null() {
+                return Err(Error::Instantiate(
+                    "WebAssembly instantiation failed".to_owned(),
+                ));
+            }
+            let (message, frames) = ffi::take_trap(trap);
+            return Err(Error::Trap { message, frames });
         }
 
         let mut export_ptrs = RawVec::empty();

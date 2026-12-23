@@ -57,10 +57,13 @@ function emitError(error) {
   this.emit('error', error);
 }
 
-function annotate(error, domain, { thrown, bound }) {
+const kDomainHooks = Symbol.for('nodejs.domain.hooks');
+
+function annotate(error, domain, { thrown, bound, emitter }) {
   if (typeof error !== 'object' || error === null) return;
   error.domainThrown = thrown;
   if (bound !== undefined) error.domainBound = bound;
+  if (emitter !== undefined) error.domainEmitter = emitter;
   Object.defineProperty(error, 'domain', {
     configurable: true,
     enumerable: false,
@@ -209,6 +212,35 @@ class Domain extends EventEmitter {
     return this;
   }
 }
+
+function initEmitter(emitter) {
+  if (emitter instanceof Domain) return;
+  const domain = domainStorage.getStore();
+  if (domain !== undefined && domain !== null && !emitter.domain) {
+    Object.defineProperty(emitter, 'domain', {
+      configurable: true,
+      enumerable: false,
+      value: domain,
+      writable: true,
+    });
+  }
+}
+
+function emitDomainError(emitter, error) {
+  const domain = emitter.domain;
+  annotate(error, domain, { thrown: false, emitter });
+  const previousContext = core.getAsyncContext();
+  const hadDomain = domainStorage.getStore() !== undefined;
+  if (hadDomain) domainStorage.enterWith(undefined);
+  try {
+    domain.emit('error', error);
+  } finally {
+    if (hadDomain) core.setAsyncContext(previousContext);
+  }
+  return false;
+}
+
+EventEmitter[kDomainHooks](initEmitter, emitDomainError);
 
 function create() {
   return new Domain();

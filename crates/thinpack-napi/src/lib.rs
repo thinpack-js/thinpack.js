@@ -2627,4 +2627,354 @@ mod tests {
             state.clear();
         });
     }
+
+    #[test]
+    fn create_object_with_properties_roundtrip() {
+        use super::objects::node_api_create_object_with_properties;
+        use super::values::node_api_symbol_for;
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+            let mut global = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &raw mut global), NAPI_OK);
+
+            let proto_val: rquickjs::Value<'_> = ctx
+                .eval("({ setterHit: false, set a(v) { this.setterHit = true; } })")
+                .expect("prototype object");
+            let proto = unsafe { (*env).make_handle_dup(proto_val.as_raw()) };
+
+            let mut key_a = ptr::null_mut();
+            assert_eq!(
+                napi_create_string_utf8(env, c"a".as_ptr(), NAPI_AUTO_LENGTH, &raw mut key_a),
+                NAPI_OK
+            );
+            let mut key_sym = ptr::null_mut();
+            assert_eq!(
+                node_api_symbol_for(env, c"sym".as_ptr(), 3, &raw mut key_sym),
+                NAPI_OK
+            );
+            let mut val_a = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 42, &raw mut val_a), NAPI_OK);
+            let mut val_sym = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 99, &raw mut val_sym), NAPI_OK);
+
+            let names = [key_a, key_sym];
+            let values = [val_a, val_sym];
+            let mut obj = ptr::null_mut();
+            assert_eq!(
+                node_api_create_object_with_properties(
+                    env,
+                    proto,
+                    names.as_ptr(),
+                    values.as_ptr(),
+                    names.len(),
+                    &raw mut obj,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_set_named_property(env, global, c"obj".as_ptr(), obj),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_set_named_property(env, global, c"proto".as_ptr(), proto),
+                NAPI_OK
+            );
+            let check: bool = ctx
+                .eval(
+                    "Object.getPrototypeOf(obj) === proto && \
+                     obj.a === 42 && \
+                     obj[Symbol.for('sym')] === 99 && \
+                     obj.setterHit === false && \
+                     Object.getOwnPropertyDescriptor(obj, 'a').writable === true && \
+                     Object.getOwnPropertyDescriptor(obj, 'a').enumerable === true && \
+                     Object.getOwnPropertyDescriptor(obj, 'a').configurable === true",
+                )
+                .expect("verify object properties");
+            assert!(check);
+
+            state.clear();
+        });
+    }
+
+    #[test]
+    fn create_object_with_properties_null_proto_and_validation() {
+        use super::env::NAPI_OBJECT_EXPECTED;
+        use super::objects::{napi_get_prototype, node_api_create_object_with_properties};
+        use super::values::napi_get_null;
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+            let mut global = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &raw mut global), NAPI_OK);
+
+            let mut null_proto_obj = ptr::null_mut();
+            assert_eq!(
+                node_api_create_object_with_properties(
+                    env,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    &raw mut null_proto_obj,
+                ),
+                NAPI_OK
+            );
+            let mut out_proto = ptr::null_mut();
+            assert_eq!(
+                napi_get_prototype(env, null_proto_obj, &raw mut out_proto),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_set_named_property(env, global, c"nullObj".as_ptr(), null_proto_obj),
+                NAPI_OK
+            );
+            assert!(
+                ctx.eval::<bool, _>("Object.getPrototypeOf(nullObj) === null")
+                    .expect("null proto check")
+            );
+
+            let mut js_null = ptr::null_mut();
+            assert_eq!(napi_get_null(env, &raw mut js_null), NAPI_OK);
+            let mut js_null_proto_obj = ptr::null_mut();
+            assert_eq!(
+                node_api_create_object_with_properties(
+                    env,
+                    js_null,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    &raw mut js_null_proto_obj,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_set_named_property(env, global, c"jsNullObj".as_ptr(), js_null_proto_obj),
+                NAPI_OK
+            );
+            assert!(
+                ctx.eval::<bool, _>("Object.getPrototypeOf(jsNullObj) === null")
+                    .expect("JS null proto check")
+            );
+
+            let mut num = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 1, &raw mut num), NAPI_OK);
+            assert_eq!(
+                node_api_create_object_with_properties(
+                    env,
+                    num,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    &raw mut out_proto,
+                ),
+                NAPI_OBJECT_EXPECTED
+            );
+            let values = [num];
+            assert_eq!(
+                node_api_create_object_with_properties(
+                    env,
+                    null_proto_obj,
+                    ptr::null(),
+                    values.as_ptr(),
+                    1,
+                    &raw mut out_proto,
+                ),
+                NAPI_INVALID_ARG
+            );
+
+            state.clear();
+        });
+    }
+
+    #[test]
+    fn set_prototype_roundtrip() {
+        use super::env::{NAPI_OBJECT_EXPECTED, NAPI_PENDING_EXCEPTION};
+        use super::objects::{node_api_create_object_with_properties, node_api_set_prototype};
+        use super::values::napi_get_null;
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+            let mut global = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &raw mut global), NAPI_OK);
+
+            let mut target = ptr::null_mut();
+            assert_eq!(
+                node_api_create_object_with_properties(
+                    env,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    &raw mut target,
+                ),
+                NAPI_OK
+            );
+            let mut proto = ptr::null_mut();
+            assert_eq!(napi_create_object(env, &raw mut proto), NAPI_OK);
+            let mut js_null = ptr::null_mut();
+            assert_eq!(napi_get_null(env, &raw mut js_null), NAPI_OK);
+            let mut num = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 7, &raw mut num), NAPI_OK);
+            assert_eq!(
+                napi_set_named_property(env, global, c"target".as_ptr(), target),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_set_named_property(env, global, c"proto".as_ptr(), proto),
+                NAPI_OK
+            );
+
+            assert_eq!(node_api_set_prototype(env, target, proto), NAPI_OK);
+            assert!(
+                ctx.eval::<bool, _>("Object.getPrototypeOf(target) === proto")
+                    .expect("updated proto")
+            );
+            assert_eq!(node_api_set_prototype(env, target, js_null), NAPI_OK);
+            assert!(
+                ctx.eval::<bool, _>("Object.getPrototypeOf(target) === null")
+                    .expect("cleared proto")
+            );
+            assert_eq!(
+                node_api_set_prototype(env, num, proto),
+                NAPI_OBJECT_EXPECTED
+            );
+            assert_eq!(
+                node_api_set_prototype(env, target, num),
+                NAPI_OBJECT_EXPECTED
+            );
+            assert_eq!(
+                node_api_set_prototype(env, target, ptr::null_mut()),
+                NAPI_INVALID_ARG
+            );
+            // Creating a prototype cycle throws a JS TypeError.
+            assert_eq!(node_api_set_prototype(env, target, proto), NAPI_OK);
+            assert_eq!(
+                node_api_set_prototype(env, proto, target),
+                NAPI_PENDING_EXCEPTION
+            );
+
+            state.clear();
+        });
+    }
+
+    #[test]
+    fn post_finalizer_runs_on_next_job_turn_and_drains_once_on_teardown() {
+        use std::cell::RefCell;
+
+        use super::external::node_api_post_finalizer;
+
+        struct Trace {
+            events: RefCell<Vec<usize>>,
+            reenter: bool,
+        }
+
+        unsafe extern "C" fn record_finalizer(
+            env: *mut NapiEnv,
+            data: *mut c_void,
+            hint: *mut c_void,
+        ) {
+            let trace = unsafe { &*data.cast::<Trace>() };
+            let id = hint as usize;
+            trace.events.borrow_mut().push(id);
+            if trace.reenter && id == 1 {
+                assert_eq!(
+                    node_api_post_finalizer(
+                        env,
+                        Some(record_finalizer),
+                        data,
+                        ptr::without_provenance_mut(3),
+                    ),
+                    NAPI_OK
+                );
+            }
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        let trace = Trace {
+            events: RefCell::new(Vec::new()),
+            reenter: true,
+        };
+        let trace_ptr = (&raw const trace).cast_mut().cast::<c_void>();
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+            assert_eq!(
+                node_api_post_finalizer(env, None, ptr::null_mut(), ptr::null_mut()),
+                NAPI_INVALID_ARG
+            );
+            assert_eq!(
+                node_api_post_finalizer(
+                    env,
+                    Some(record_finalizer),
+                    trace_ptr,
+                    ptr::without_provenance_mut(1),
+                ),
+                NAPI_OK
+            );
+            assert_eq!(
+                node_api_post_finalizer(
+                    env,
+                    Some(record_finalizer),
+                    trace_ptr,
+                    ptr::without_provenance_mut(2),
+                ),
+                NAPI_OK
+            );
+            // Must not run synchronously.
+            assert!(trace.events.borrow().is_empty());
+
+            let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+            while unsafe { rquickjs::qjs::JS_IsJobPending(rt) } {
+                let mut job_ctx = ptr::null_mut();
+                assert_eq!(
+                    unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &raw mut job_ctx) },
+                    1
+                );
+            }
+            assert_eq!(*trace.events.borrow(), vec![1, 2, 3]);
+
+            // Queue another finalizer and destroy the env before executing jobs.
+            assert_eq!(
+                node_api_post_finalizer(
+                    env,
+                    Some(record_finalizer),
+                    trace_ptr,
+                    ptr::without_provenance_mut(4),
+                ),
+                NAPI_OK
+            );
+            assert_eq!(*trace.events.borrow(), vec![1, 2, 3]);
+            state.clear();
+            assert_eq!(*trace.events.borrow(), vec![1, 2, 3, 4]);
+
+            // Executing the leftover QuickJS job must be a safe no-op.
+            while unsafe { rquickjs::qjs::JS_IsJobPending(rt) } {
+                let mut job_ctx = ptr::null_mut();
+                assert_eq!(
+                    unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &raw mut job_ctx) },
+                    1
+                );
+            }
+            assert_eq!(*trace.events.borrow(), vec![1, 2, 3, 4]);
+        });
+    }
 }

@@ -310,13 +310,28 @@
     return { year, month, day };
   };
 
-  const toEpochMs = (value) => {
-    if (value === undefined) return Date.now();
-    const number = value instanceof Date ? value.getTime() : Number(value);
+  const clipEpochMs = (number) => {
     if (!Number.isFinite(number)) throw new RangeError("Invalid time value");
     const clipped = Math.trunc(number);
     if (Math.abs(clipped) > 8_640_000_000_000_000) throw new RangeError("Invalid time value");
-    return clipped;
+    return clipped === 0 ? 0 : clipped;
+  };
+
+  const toEpochMs = (value) => {
+    if (value === undefined) return Date.now();
+    const number = value instanceof Date ? value.getTime() : Number(value);
+    return clipEpochMs(number);
+  };
+
+  // Follows ECMA-402 PartitionDateTimeRangePattern: reject undefined with TypeError,
+  // convert both endpoints with ToNumber before checking finiteness / TimeClip.
+  const parseRangeEndpoints = (startDate, endDate) => {
+    if (startDate === undefined || endDate === undefined) {
+      throw new TypeError("Invalid time value");
+    }
+    const start = Number(startDate);
+    const end = Number(endDate);
+    return [clipEpochMs(start), clipEpochMs(end)];
   };
 
   const DATE_STYLES = {
@@ -337,6 +352,7 @@
     year: ["numeric", "2-digit"],
     month: ["numeric", "2-digit", "long", "short", "narrow"],
     day: ["numeric", "2-digit"],
+    dayPeriod: ["narrow", "short", "long"],
     hour: ["numeric", "2-digit"],
     minute: ["numeric", "2-digit"],
     second: ["numeric", "2-digit"],
@@ -346,7 +362,22 @@
     hourCycle: ["h11", "h12", "h23", "h24"],
   };
 
-  const buildDateTimeParts = (formatter, epochMs, offsetSeconds, dst) => {
+  // English CLDR 48.0 day-period rules matching ICU 78.3 / Node.js v26.13.1.
+  // "noon" applies at 12:00 exact across the displayed minute/second precision.
+  const formatDayPeriod = (style, hour24, minute, second, hasMinute, hasSecond) => {
+    if (hour24 < 12) return "in the morning";
+    if (hour24 === 12 && (!hasMinute || minute === 0) && (!hasSecond || second === 0)) {
+      return style === "narrow" ? "n" : "noon";
+    }
+    if (hour24 < 18) return "in the afternoon";
+    if (hour24 < 21) return "in the evening";
+    return "at night";
+  };
+
+  // U+2009 THIN SPACE + U+2013 EN DASH + U+2009 THIN SPACE (CLDR en range separator).
+  const RANGE_SEPARATOR = "\u2009\u2013\u2009";
+
+  const buildDateTimeSegments = (formatter, epochMs, offsetSeconds, dst) => {
     const data = getCldr();
     const locale = data.locale;
     const options = formatter._formatFields;
@@ -438,6 +469,7 @@
     const hasHour = options.hour !== undefined;
     const hasMinute = options.minute !== undefined;
     const hasSecond = options.second !== undefined;
+    let dayPeriodText;
     let shownHour = hour24;
     if (hourCycle === "h11") shownHour = hour24 % 12;
     else if (hourCycle === "h12") shownHour = hour24 % 12 === 0 ? 12 : hour24 % 12;
@@ -469,7 +501,10 @@
       }
       if (hour12Mode) {
         literal(timeParts, " ");
-        append(timeParts, "dayPeriod", locale.dayPeriods[dayPeriod]);
+        dayPeriodText = options.dayPeriod !== undefined
+          ? formatDayPeriod(options.dayPeriod, hour24, minute, second, hasMinute, hasSecond)
+          : locale.dayPeriods[dayPeriod];
+        append(timeParts, "dayPeriod", dayPeriodText);
       }
     } else if (hasMinute) {
       append(timeParts, "minute", minuteText());
@@ -496,11 +531,24 @@
         .slice(0, formatter._fractionalSecondDigits);
       append(timeParts, "fractionalSecond", text);
     }
+    if (!hasHour && options.dayPeriod !== undefined) {
+      dayPeriodText = formatDayPeriod(
+        options.dayPeriod,
+        hour24,
+        minute,
+        second,
+        hasMinute,
+        hasSecond,
+      );
+      if (timeParts.length > 0) literal(timeParts, " ");
+      append(timeParts, "dayPeriod", dayPeriodText);
+    }
 
     const parts = [];
     if (dateParts.length > 0 && timeParts.length > 0) {
       const weekdayOnly = options.weekday !== undefined && !hasMonth && !hasDay && !hasYear &&
-        options.era === undefined;
+        options.era === undefined &&
+        (hasHour || hasMinute || hasSecond || formatter._fractionalSecondDigits !== undefined);
       const useAt = options.month === "long" ||
         formatter._dateStyle === "full" || formatter._dateStyle === "long";
       for (const part of dateParts) parts.push(part);
@@ -512,8 +560,9 @@
       for (const part of timeParts) parts.push(part);
     }
 
+    let tzName;
     if (options.timeZoneName !== undefined) {
-      const name = displayTimeZoneName(
+      tzName = displayTimeZoneName(
         data,
         formatter._zone,
         options.timeZoneName,
@@ -521,9 +570,151 @@
         dst,
       );
       if (parts.length > 0) literal(parts, timeParts.length > 0 ? " " : ", ");
-      append(parts, "timeZoneName", name);
+      append(parts, "timeZoneName", tzName);
     }
-    return parts;
+    return {
+      dateParts,
+      timeParts,
+      tzName,
+      eraIndex,
+      year: civil.year,
+      month: civil.month,
+      dayPeriodText,
+      parts,
+    };
+  };
+
+  const buildDateTimeParts = (formatter, epochMs, offsetSeconds, dst) =>
+    buildDateTimeSegments(formatter, epochMs, offsetSeconds, dst).parts;
+
+  const sameParts = (left, right) => {
+    if (left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (left[index].type !== right[index].type || left[index].value !== right[index].value) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const appendTagged = (out, type, value, source) => {
+    out.push({ type, value, source });
+  };
+
+  const appendTimeRange = (out, options, fractionalSecondDigits, startSeg, endSeg) => {
+    const hasTz = options.timeZoneName !== undefined;
+    const canCollapseEnd = options.second === undefined && fractionalSecondDigits === undefined;
+    const shareTz = hasTz && canCollapseEnd && startSeg.tzName === endSeg.tzName;
+    const shareDayPeriod = options.hour !== undefined && canCollapseEnd &&
+      startSeg.dayPeriodText !== undefined &&
+      startSeg.dayPeriodText === endSeg.dayPeriodText &&
+      (!hasTz || shareTz);
+
+    const startTime = shareDayPeriod ? startSeg.timeParts.slice(0, -2) : startSeg.timeParts;
+    const endTime = shareDayPeriod ? endSeg.timeParts.slice(0, -2) : endSeg.timeParts;
+    for (const part of startTime) appendTagged(out, part.type, part.value, "startRange");
+    if (hasTz && !shareTz) {
+      appendTagged(out, "literal", " ", "startRange");
+      appendTagged(out, "timeZoneName", startSeg.tzName, "startRange");
+    }
+    appendTagged(out, "literal", RANGE_SEPARATOR, "shared");
+    for (const part of endTime) appendTagged(out, part.type, part.value, "endRange");
+    if (shareDayPeriod) {
+      appendTagged(out, "literal", " ", "shared");
+      appendTagged(out, "dayPeriod", startSeg.dayPeriodText, "shared");
+    }
+    if (shareTz) {
+      appendTagged(out, "literal", " ", "shared");
+      appendTagged(out, "timeZoneName", startSeg.tzName, "shared");
+    } else if (hasTz) {
+      appendTagged(out, "literal", " ", "endRange");
+      appendTagged(out, "timeZoneName", endSeg.tzName, "endRange");
+    }
+  };
+
+  // Follows ECMA-402 PartitionDateTimeRangePattern with CLDR 48.0 en range collapsing.
+  const buildDateTimeRangeParts = (formatter, startMs, endMs) => {
+    const startZone = opZoneOffset(formatter._zone, startMs);
+    const endZone = opZoneOffset(formatter._zone, endMs);
+    const startSeg = buildDateTimeSegments(formatter, startMs, startZone.offset, startZone.dst);
+    const endSeg = buildDateTimeSegments(formatter, endMs, endZone.offset, endZone.dst);
+
+    if (sameParts(startSeg.parts, endSeg.parts)) {
+      return startSeg.parts.map((part) => ({
+        type: part.type,
+        value: part.value,
+        source: "shared",
+      }));
+    }
+
+    const options = formatter._formatFields;
+    const hasDate = startSeg.dateParts.length > 0;
+    const hasTime = startSeg.timeParts.length > 0;
+    const hasTz = options.timeZoneName !== undefined;
+    const out = [];
+
+    if (hasDate && hasTime && sameParts(startSeg.dateParts, endSeg.dateParts)) {
+      for (const part of startSeg.dateParts) appendTagged(out, part.type, part.value, "shared");
+      appendTagged(out, "literal", ", ", "shared");
+      appendTimeRange(out, options, formatter._fractionalSecondDigits, startSeg, endSeg);
+      return out;
+    }
+
+    if (!hasDate && hasTime) {
+      appendTimeRange(out, options, formatter._fractionalSecondDigits, startSeg, endSeg);
+      return out;
+    }
+
+    if (hasDate && !hasTime && !hasTz) {
+      const hasEra = options.era !== undefined;
+      const hasYear = options.year !== undefined;
+      const hasDay = options.day !== undefined;
+      const monthTextual =
+        options.month === "long" || options.month === "short" || options.month === "narrow";
+      const sameEra = !hasEra || startSeg.eraIndex === endSeg.eraIndex;
+      const sameYear = !hasYear || startSeg.year === endSeg.year;
+
+      if (monthTextual && sameEra && sameYear && startSeg.month === endSeg.month &&
+          hasDay && options.weekday === undefined) {
+        appendTagged(out, "month", startSeg.dateParts[0].value, "shared");
+        appendTagged(out, "literal", " ", "shared");
+        appendTagged(out, "day", startSeg.dateParts[2].value, "startRange");
+        appendTagged(out, "literal", RANGE_SEPARATOR, "shared");
+        appendTagged(out, "day", endSeg.dateParts[2].value, "endRange");
+        if (hasYear) {
+          appendTagged(out, "literal", ", ", "shared");
+          appendTagged(out, "year", startSeg.dateParts[4].value, "shared");
+        }
+        if (hasEra) {
+          appendTagged(out, "literal", " ", "shared");
+          appendTagged(out, "era", startSeg.dateParts[hasYear ? 6 : 4].value, "shared");
+        }
+        return out;
+      }
+      if (sameEra) {
+        const tailCount = monthTextual && sameYear && hasYear
+          ? (hasEra ? 4 : 2)
+          : (hasEra ? 2 : 0);
+        if (tailCount > 0) {
+          for (const part of startSeg.dateParts.slice(0, -tailCount)) {
+            appendTagged(out, part.type, part.value, "startRange");
+          }
+          appendTagged(out, "literal", RANGE_SEPARATOR, "shared");
+          for (const part of endSeg.dateParts.slice(0, -tailCount)) {
+            appendTagged(out, part.type, part.value, "endRange");
+          }
+          for (const part of startSeg.dateParts.slice(-tailCount)) {
+            appendTagged(out, part.type, part.value, "shared");
+          }
+          return out;
+        }
+      }
+    }
+
+    for (const part of startSeg.parts) appendTagged(out, part.type, part.value, "startRange");
+    appendTagged(out, "literal", RANGE_SEPARATOR, "shared");
+    for (const part of endSeg.parts) appendTagged(out, part.type, part.value, "endRange");
+    return out;
   };
 
   function DateTimeFormat(locales, options) {
@@ -550,6 +741,7 @@
     const timeStyle = enumOption("timeStyle");
     const timeZoneName = enumOption("timeZoneName");
     const hourCycleOption = enumOption("hourCycle");
+    const dayPeriod = enumOption("dayPeriod");
     const rawHour12 = read("hour12");
     const hour12 = rawHour12 === undefined ? undefined : Boolean(rawHour12);
     let fractionalSecondDigits = read("fractionalSecondDigits");
@@ -602,6 +794,9 @@
         else hourCycle = "h12";
         if (hourCycle === "h23" || hourCycle === "h24") fields.hour = "2-digit";
       }
+      if (dayPeriod !== undefined && (!hasHour || hourCycle === "h11" || hourCycle === "h12")) {
+        fields.dayPeriod = dayPeriod;
+      }
       if (fractionalSecondDigits !== undefined && fields.second === undefined &&
           (hasHour || fields.minute !== undefined)) {
         fields.second = "2-digit";
@@ -614,7 +809,7 @@
       const hasDate = fields.year !== undefined || fields.month !== undefined ||
         fields.day !== undefined;
       const hasTime = hasHour || hasMinute || hasSecond ||
-        fractionalSecondDigits !== undefined;
+        fractionalSecondDigits !== undefined || fields.dayPeriod !== undefined;
       if (fields.weekday === undefined && !hasDate && !hasTime) {
         fields.year = "numeric";
         fields.month = "numeric";
@@ -666,6 +861,24 @@
     const { offset, dst } = opZoneOffset(this._zone, epochMs);
     return buildDateTimeParts(this, epochMs, offset, dst);
   };
+  DateTimeFormat.prototype.formatRange = function formatRange(startDate, endDate) {
+    if (!(this instanceof DateTimeFormat)) {
+      throw new TypeError(
+        "Method Intl.DateTimeFormat.prototype.formatRange called on incompatible receiver",
+      );
+    }
+    const [startMs, endMs] = parseRangeEndpoints(startDate, endDate);
+    return buildDateTimeRangeParts(this, startMs, endMs).map((part) => part.value).join("");
+  };
+  DateTimeFormat.prototype.formatRangeToParts = function formatRangeToParts(startDate, endDate) {
+    if (!(this instanceof DateTimeFormat)) {
+      throw new TypeError(
+        "Method Intl.DateTimeFormat.prototype.formatRangeToParts called on incompatible receiver",
+      );
+    }
+    const [startMs, endMs] = parseRangeEndpoints(startDate, endDate);
+    return buildDateTimeRangeParts(this, startMs, endMs);
+  };
   DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
     const result = {
       locale: this._locale || "en-US",
@@ -685,7 +898,7 @@
     const fields = this._fields;
     for (const name of [
       "weekday", "era", "year", "month", "day",
-      "hour", "minute", "second",
+      "dayPeriod", "hour", "minute", "second",
     ]) {
       if (fields[name] !== undefined) result[name] = fields[name];
     }
