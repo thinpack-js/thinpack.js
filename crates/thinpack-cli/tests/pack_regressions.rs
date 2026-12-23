@@ -4575,6 +4575,96 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert!(stderr.contains(" in "), "{stderr}");
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn pack_reuses_cached_runtime_when_linker_outputs_writable_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = TempDir::new("runtime-cache-permissive-mode");
+        let root = directory.path();
+        let cli = copy_cli(&directory);
+        let entry = root.join("main.js");
+        let output = root.join("packed-app");
+        let roots = thinpack_caps::baseline()
+            .map(|module| module.name.to_owned())
+            .collect::<Vec<_>>();
+        let mut modules =
+            thinpack_caps::closure(&roots).expect("ambient capability dependencies are valid");
+        modules.sort_unstable_by_key(|module| module.registration_order);
+        let capabilities: Vec<&str> = modules.into_iter().map(|module| module.name).collect();
+        let hash = thinpack_caps::capabilities_hash(&capabilities);
+        fake_link_kit_with(
+            &root.join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            &capabilities,
+            true,
+        );
+        // Simulate a linker running under a permissive umask (0002 / 0000).
+        write_executable_fixture(
+            &root.join("host/bin/lld"),
+            r#"#!/bin/sh
+set -eu
+kit=$PWD
+output=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o)
+      output=$2
+      shift 2
+      ;;
+    *) shift ;;
+  esac
+done
+[ -n "$output" ] || exit 4
+printf 'bare\n' >> "$kit/link.log"
+/bin/cp "$kit/runtime-template" "$output"
+/bin/chmod 777 "$output"
+"#,
+        );
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        let args = ["--output", output.to_str().expect("output path is UTF-8")];
+
+        let first = run_pack_raw(&cli, root, &entry, &args);
+        assert!(first.status.success(), "{first:?}");
+        let first_stderr = String::from_utf8_lossy(&first.stderr);
+        assert!(
+            first_stderr.contains("thinpack: runtime cache miss for "),
+            "{first_stderr}"
+        );
+
+        let cached = selected_runtime_path(&root.join("cache"), &"a".repeat(64), hash);
+        assert_eq!(
+            fs::symlink_metadata(&cached)
+                .expect("cached runtime metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(cached.with_file_name("runtime.lock"))
+                .expect("runtime lock metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let second = run_pack_raw(&cli, root, &entry, &args);
+        assert!(second.status.success(), "{second:?}");
+        let second_stderr = String::from_utf8_lossy(&second.stderr);
+        assert!(
+            !second_stderr.contains("runtime cache miss")
+                && !second_stderr.contains("linking runtime"),
+            "{second_stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("link-kit/link.log")).expect("linker log"),
+            "bare\n"
+        );
+    }
+
     #[test]
     fn pack_does_not_fall_back_to_a_sibling_runtime() {
         let directory = TempDir::new("pack-no-sibling-runtime-fallback");

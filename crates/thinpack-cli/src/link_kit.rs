@@ -306,7 +306,9 @@ impl Selection {
         {
             use std::os::unix::fs::OpenOptionsExt as _;
 
-            lock_options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            lock_options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
         let lock = lock_options.open(cache.join("runtime.lock"))?;
         lock.lock()?;
@@ -317,6 +319,15 @@ impl Selection {
         let staging = tempfile::tempdir_in(cache.canonicalize()?)?;
         let output = staging.path().join(runtime_binary(self.target));
         self.link(None, &output, true)?;
+        // Linkers inherit the process umask, so permissive umasks (e.g. 0002 or 0000)
+        // produce group/world-writable binaries that `is_private_cache_file` rejects.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mode = fs::symlink_metadata(&output)?.permissions().mode() & 0o700;
+            fs::set_permissions(&output, fs::Permissions::from_mode(mode))?;
+        }
         let info = if target_is_host(self.target) {
             let info = inspect(&output)?;
             if info != self.info {
