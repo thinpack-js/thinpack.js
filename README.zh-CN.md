@@ -4,7 +4,7 @@
 
 <h1 align="center">thinpack.js</h1>
 
-<p align="center"><b>把 Node.js 程序打包成极小的单文件可执行程序：Hello World 仅 2.48 MiB，TypeScript 的 <code>tsc</code> 仅 5.05 MiB——运行时无需安装 Node.js、Bun 或 npm。</b></p>
+<p align="center"><b>把 Node.js 程序打包成极小的单文件可执行程序：Hello World 仅 2.62 MiB，TypeScript 的 <code>tsc</code> 仅 5.20 MiB——运行时无需安装 Node.js、Bun 或 npm。</b></p>
 
 <p align="center"><a href="README.md">English</a> | <b>简体中文</b> | <a href="https://thinpack.dev/zh">官网与交互式跑分</a></p>
 
@@ -23,7 +23,7 @@
 
 <p align="center">
   <a href="https://thinpack.dev/zh">
-    <img src="docs/assets/benchmark-v0.8.6.svg" alt="Thinpack.js v0.8.6 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
+    <img src="docs/assets/benchmark-v0.8.6.svg" alt="Thinpack.js main（post-0.8.6）与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
   </a>
 </p>
 
@@ -68,22 +68,22 @@ thinpack pack app.js --target aarch64-apple-darwin --link-kit /path/to/link-kit 
 
 ## 对比
 
-在 Linux x86_64 上，`tsc`（`typescript@5.9.3`）打包后为 **5.05 MiB**，而 Bun 1.4.4 `--compile` 为 **109.6 MiB**、Node.js 26.12.0 SEA 为 **149.7 MiB**——分别约小 **22 倍** 和 **30 倍**。Thinpack 体积来自 v0.8.6 基线；Bun/Node SEA 体积以及启动、内存和 `tsc` 耗时来自[基准测试文档（英文）](docs/benchmarks.md)中的 v0.5 15 项工作负载测试（`tests/apps/`）。数值越低越好；`@yao-pkg/pkg` 仅作生态参考，本仓库未实测。
+在 Linux x86_64 上，`tsc`（`typescript@5.9.3`）打包后为 **5.20 MiB**，而 Bun 1.4.4 `--compile` 为 **109.6 MiB**、Node.js 26.12.0 SEA 为 **149.7 MiB**——分别约小 **21 倍** 和 **29 倍**。Thinpack 体积来自 Debian 12 Size CI 基线（`aefe4cea`，post-0.8.6）；启动、内存和 `tsc` 耗时来自[基准测试文档（英文）](docs/benchmarks.md)中基于 `aefe4cea` 重测的 15 项工作负载测试（`tests/apps/`）；Bun/Node SEA 体积沿用 v0.5.0 参考数据。数值越低越好；`@yao-pkg/pkg` 仅作生态参考，本仓库未实测。
 
-| | Thinpack 0.8.6 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
+| | Thinpack `main`（post-0.8.6） | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | 运行时 | QuickJS-NG（解释器） | Bun（JavaScriptCore） | Node.js（V8） | Node.js（V8；修补版或官方 SEA） |
 | 标准库与 Wasm | 链接期按需裁剪标准库；仅引用 `WebAssembly` 时嵌入 WAMR | 完整单体运行时 | 完整单体运行时 | 完整单体运行时 |
-| Hello / `tsc` 体积 | **2.48 / 5.05 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | 完整 Node 二进制（未测量） |
-| Hello 墙钟耗时 | 6.0 ms | **3.1 ms** | 16.0 ms | 未测量 |
-| 峰值内存中位数（15 项工作负载） | **8.8 MiB** | 26.4 MiB | 52.5 MiB | 未测量 |
-| `tsc` 墙钟耗时 | 3.34 s | **0.43 s** | 0.44 s | 未测量 |
+| Hello / `tsc` 体积 | **2.62 / 5.20 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | 完整 Node 二进制（未测量） |
+| Hello 墙钟耗时（冷 / 热 `.qbc`） | 6.9 ms / **3.4 ms** | 3.7 ms | 14.7 ms | 未测量 |
+| 峰值内存中位数（15 项工作负载） | **8.1 MiB** | 31.4 MiB | 52.1 MiB | 未测量 |
+| `tsc` 墙钟耗时 | 3.27 s | **0.43 s** | 0.45 s | 未测量 |
 | Node.js 兼容性 | 覆盖广泛；差异已记录 | 较高；部分 API 有差异 | 完整 Node.js 运行时 | 完整 Node.js（标准或 SEA 模式） |
 | ESM、`import.meta`、TypeScript | 保留逐文件边界；strip-only `.ts`/`.mts`/`.cts` | 打包合并；部分 CLI 需改入口 | 实测的 CJS blob 方案受限 | ESM 转译 + polyfill；SEA 支持现代 ESM |
 | 原生扩展 | Node-API 桥接（Linux 已验证）；不支持旧版 V8/NAN | 部分 N-API | 完整 Node.js 支持 | 支持 |
 | 交叉编译 | 支持（`--target` + 目标链接套件） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
 
-**适合 Thinpack 的场景：** 分发纯 JS/TS 命令行工具、linter、格式化器和代码生成器，看重 2–10 MiB 极小体积与低内存（15 项工作负载中，启动比 Node.js 26 快 2.7 倍，峰值内存中位数低约 6 倍；但 QuickJS 无 JIT，计算密集型 JS 更慢）。依赖外部平台二进制的 npm CLI（如 `typescript@7.x` 原生包装器）无法打包为自包含 JS 可执行文件。
+**适合 Thinpack 的场景：** 分发纯 JS/TS 命令行工具、linter、格式化器和代码生成器，看重 2–11 MiB 极小体积与低内存（15 项工作负载中，冷启动比 Node.js 26 快 2.1 倍、热 `.qbc` 字节码缓存下快 4.3 倍，峰值内存中位数低 6.4 倍，13 项进程内耗时几何均值为 Node.js 26 的 0.80 倍；但 QuickJS 无 JIT，计算密集型 JS 更慢）。依赖外部平台二进制的 npm CLI（如 `typescript@7.x` 原生包装器）无法打包为自包含 JS 可执行文件。
 
 **何时选其他工具：** 若重度计算或追求极致冷启动，选 **Bun `--compile`** 或 **Node.js SEA**；若依赖旧版 V8/NAN 扩展或非 Linux 原生扩展，选 **`@yao-pkg/pkg`**（或 Node.js SEA）。发布前请在各目标平台验证核心命令。
 

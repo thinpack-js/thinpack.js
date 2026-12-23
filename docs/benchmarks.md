@@ -10,7 +10,7 @@ measures gzip in-process with flate2 at its maximum compression level.
 
 | Backend | Core (no built-in modules) | All modules |
 | --- | ---: | ---: |
-| QuickJS | 5,451,616 B (5.20 MiB), gzip 2,323,704 B (2.22 MiB) | 12,169,792 B (11.61 MiB), gzip 5,776,622 B (5.51 MiB) |
+| QuickJS | 3,011,944 B (2.87 MiB), gzip 1,464,750 B (1.40 MiB) | 11,738,552 B (11.19 MiB), gzip 5,828,083 B (5.56 MiB) |
 
 The table covers maintainer-built runtime binaries. The Node.js sources are embedded with
 Brotli compression (`thinpack_js::js!`). Use `cargo xtask size <executable>...` to
@@ -29,27 +29,27 @@ cargo xtask apps
 Use `cargo xtask apps --dist <unpacked-release-directory>` to measure a separately
 extracted archive. [Fixture and baseline instructions](../tests/apps/README.md)
 
-## 0.8.6 app sizes
+## Current app sizes (`main`, post-0.8.6)
 
-The current Size workflow baseline for Linux x86_64 with the GNU QuickJS release kit and the
-pinned fixtures in `tests/apps/`. Sizes are MiB with `gzip -9` in parentheses; full byte
-counts live in [`tests/apps/baseline.toml`](../tests/apps/baseline.toml).
+The current Size workflow baseline (`aefe4cea`) for Linux x86_64 with the GNU QuickJS release
+kit (Debian 12) and the pinned fixtures in `tests/apps/`. Sizes are MiB with `gzip -9` in
+parentheses; full byte counts live in [`tests/apps/baseline.toml`](../tests/apps/baseline.toml).
 
-| App | Thinpack 0.8.6 | gzip |
+| App | Thinpack (`aefe4cea`) | gzip |
 | --- | ---: | ---: |
-| Hello World | 2.48 | 1.31 |
-| `js-yaml@5.5.0` | 2.86 | 1.58 |
-| `terser@5.51.3` | 3.17 | 1.83 |
-| `eslint@10.15.0` | 4.96 | 3.03 |
-| `prettier@3.10.1` | 5.43 | 3.58 |
-| `tsc` (`typescript@5.9.3`) | 5.05 | 3.21 |
-| `pi-coding-agent@1.8.0` | 10.97 | 7.48 |
+| Hello World | 2.62 | 1.40 |
+| `js-yaml@5.5.0` | 3.00 | 1.67 |
+| `terser@5.51.3` | 3.31 | 1.92 |
+| `eslint@10.15.0` | 5.13 | 3.12 |
+| `prettier@3.10.1` | 5.75 | 3.81 |
+| `tsc` (`typescript@5.9.3`) | 5.20 | 3.30 |
+| `pi-coding-agent@1.8.0` | 11.13 | 7.58 |
 
-The v0.5 comparison below records the cross-runtime size and performance suite; its
-Thinpack sizes predate this baseline. The startup, memory, and `tsc` timing figures below
-remain the current runtime suite.
+Relative to the v0.5 Bun/Node SEA reference sizes below, the pinned apps are **14–55× smaller
+than Node.js 26.12.0 SEA** and **10–40× smaller than Bun 1.4.4 `--compile`** (`tsc` is ~29×
+smaller than Node.js SEA and ~21× smaller than Bun `--compile`).
 
-## v0.5 compared with Node.js and Bun
+## v0.5 cross-runtime size reference
 
 These are fresh `v0.5.0` measurements on Linux x86_64 (Intel Core i5-13600KF, 20 logical
 CPUs, glibc 2.44) using the pinned fixtures in `tests/apps/`. Thinpack uses the Linux x64
@@ -81,46 +81,55 @@ most rows: only `terser` runs its full workload; `tsc` and `eslint` start and pr
 `--version` for every row; `js-yaml` fails opening its `package.json` URL as an embedded
 asset, and `pi` prints `0.0.0`.
 
-### Runtime performance
+### Runtime performance (`aefe4cea`, post-0.8.6)
 
 `tests/benchmarks/run.py --bun <path>` runs the same 15 workloads against Node.js, Bun and
 Thinpack: fresh processes, 9 samples and 2 warmups per runtime in rotating order, compile
-and bytecode caches disabled, and validated results. Node.js and TypeScript are the pinned
-versions in `tests/benchmarks/baselines.json`; the Bun version is recorded in the report.
-The table below shows median wall time and peak resident set size (`wait4` `ru_maxrss`) on
-the machine above.
+and bytecode caches disabled, and validated results. Node.js (`v26.12.0`) and TypeScript
+(`5.9.3`) are the pinned versions in `tests/benchmarks/baselines.json`; Bun is `1.4.4`.
+The table below shows median wall time and peak resident set size (`wait4` `ru_maxrss`)
+recorded at commit `aefe4cea` on Linux x86_64 (Intel Core i5-13600KF, 20 logical CPUs,
+glibc 2.44) with a local `libstdc++`-free QuickJS link kit.
 
 | Workload | Node.js wall ms | Bun wall ms | Thinpack wall ms | Node.js RSS MiB | Bun RSS MiB | Thinpack RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| startup | 16.01 | 3.07 | 6.02 | 46.2 | 15.5 | 6.7 |
-| cjs-load | 21.55 | 6.43 | 8.75 | 49.7 | 19.9 | 7.0 |
-| esm-load | 23.69 | 4.44 | 6.97 | 50.4 | 22.9 | 7.0 |
-| require-cache | 27.97 | 51.60 | 39.44 | 56.9 | 37.6 | 6.9 |
-| fs | 16.99 | 5.38 | 18.46 | 48.6 | 20.8 | 8.8 |
-| buffer | 24.83 | 8.60 | 21.39 | 67.0 | 39.1 | 7.9 |
-| json | 26.00 | 7.67 | 39.95 | 49.3 | 23.6 | 6.8 |
-| compression | 24.69 | 11.69 | 26.26 | 54.7 | 31.1 | 8.8 |
-| crypto | 17.98 | 8.66 | 24.27 | 49.8 | 24.1 | 14.8 |
-| async | 21.03 | 4.87 | 9.21 | 51.4 | 23.3 | 6.8 |
-| worker | 29.22 | 16.17 | 25.63 | 56.9 | 35.4 | 8.9 |
-| http | 33.39 | 25.96 | 34.01 | 53.9 | 37.3 | 9.7 |
-| bun-hkdf | 25.81 | 9.32 | 23.96 | 52.5 | 26.4 | 9.4 |
-| bun-response-stream | 42.64 | 15.55 | 148.64 | 79.7 | 45.9 | 19.7 |
-| tsc | 444.42 | 429.66 | 3335.09 | 219.4 | 289.1 | 196.7 |
+| startup | 14.68 | 3.68 | 6.90 | 46.1 | 18.8 | 5.8 |
+| cjs-load | 20.88 | 6.97 | 9.02 | 49.6 | 24.6 | 5.9 |
+| esm-load | 25.59 | 6.72 | 8.19 | 50.1 | 26.7 | 6.1 |
+| require-cache | 27.84 | 52.57 | 20.44 | 57.1 | 42.4 | 5.8 |
+| fs | 17.93 | 6.89 | 22.23 | 48.5 | 24.5 | 8.1 |
+| buffer | 25.04 | 10.03 | 22.56 | 66.9 | 43.7 | 7.1 |
+| json | 23.68 | 8.47 | 41.45 | 49.2 | 28.0 | 5.9 |
+| compression | 24.74 | 12.25 | 22.63 | 54.6 | 35.7 | 8.3 |
+| crypto | 19.26 | 9.50 | 23.01 | 49.7 | 28.2 | 8.4 |
+| async | 24.02 | 6.32 | 10.14 | 51.4 | 28.1 | 6.0 |
+| worker | 30.02 | 18.67 | 30.71 | 57.0 | 41.2 | 8.7 |
+| http | 32.57 | 26.80 | 37.42 | 54.0 | 41.8 | 9.2 |
+| bun-hkdf | 24.38 | 11.17 | 28.51 | 52.1 | 31.4 | 9.0 |
+| bun-response-stream | 44.58 | 15.92 | 47.18 | 79.6 | 50.1 | 14.0 |
+| tsc | 447.39 | 432.98 | 3266.96 | 218.0 | 266.4 | 196.4 |
 
-- **Startup is faster, not general compute.** Hello startup is **6.02 ms** for Thinpack
-  versus 16.01 ms for Node.js (2.7× faster) and 3.07 ms for Bun. Thinpack's startup
-  advantage dominates short workloads whose total wall time is only a few milliseconds.
-- **Compute-heavy JavaScript is slower.** `tsc` takes **3.34 s** versus 0.44 s for
-  Node.js and 0.43 s for Bun (7.5× Node.js). Across the 13 workloads that report
-  in-process `work_ms` (excluding process launch), Thinpack's geometric mean is
-  **1.35× Node.js** (median 1.25×) and **2.15× Bun**.
+- **Startup is faster than Node.js (and faster than Bun with warm `.qbc` cache).** With
+  caches disabled, hello startup is **6.90 ms** for Thinpack versus 14.68 ms for Node.js
+  (2.1× faster) and 3.68 ms for Bun. Separate from the caches-disabled table above, built-in
+  and bootstrap `.qbc` bytecode caching reduces packed hello startup from 6.58 ms to
+  **3.40 ms** (4.3× faster than Node.js; faster than Bun's cold 3.68 ms).
+- **In-process work improved substantially.** Across the 13 workloads that report
+  in-process `work_ms` (excluding process launch), Thinpack's geometric mean dropped from
+  1.35× to **0.80× Node.js** (median 0.95×) and from 2.15× to **1.24× Bun** (median 1.17×).
+  Notable wins vs v0.5: `bun-response-stream` dropped **148.64 → 47.18 ms** (3.15× faster),
+  `require-cache` dropped **39.44 → 20.44 ms** (beating both Node.js 27.84 ms and Bun
+  52.57 ms), `crypto` RSS dropped **14.8 → 8.4 MiB** (work 1.08 ms vs Node.js 1.34 ms), and
+  `compression` dropped **26.26 → 22.63 ms** (work 3.35 ms vs Node.js 7.64 ms).
+- **Compute-heavy JavaScript is still slower.** `tsc` takes **3.27 s** versus 0.45 s for
+  Node.js and 0.43 s for Bun (7.3× Node.js).
 - **The equal-weight wall-time geomean is startup-dominated.** Thinpack's 15-workload
-  wall geomean is 1.01× Node.js and 2.45× Bun, but summing median wall times gives
-  **3,768 ms** for Thinpack versus **796 ms** for Node.js and **609 ms** for Bun (4.7×
+  wall geomean is **0.95× Node.js** and **2.02× Bun**, while summing median wall times gives
+  **3,597 ms** for Thinpack versus **803 ms** for Node.js and **629 ms** for Bun (4.5×
   Node.js). Do not read the geomean as general JavaScript throughput.
-- Thinpack's median peak RSS is **8.80 MiB** versus **52.48 MiB** for Node.js and
-  **26.40 MiB** for Bun across the suite: 6.0× lower than Node.js and 3.0× lower than Bun.
+- Thinpack's median peak RSS is **8.11 MiB** versus **52.14 MiB** for Node.js and
+  **31.42 MiB** for Bun across the suite: **6.4× lower than Node.js** and **3.9× lower than
+  Bun**.
 - For a fair performance picture, pair size and memory with startup latency; expect
   browser/Node-style JIT workloads to favor Node.js and Bun.
 - Reproduce the three-way run with:
