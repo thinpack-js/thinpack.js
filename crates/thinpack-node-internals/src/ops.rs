@@ -731,7 +731,7 @@ pub(crate) fn op_binding_fs_flags() -> String {
 
 #[cfg(unix)]
 fn fs_flags() -> Vec<(&'static str, i32)> {
-    let mut flags = vec![
+    vec![
         ("O_RDONLY", libc::O_RDONLY),
         ("O_WRONLY", libc::O_WRONLY),
         ("O_RDWR", libc::O_RDWR),
@@ -745,10 +745,11 @@ fn fs_flags() -> Vec<(&'static str, i32)> {
         ("O_SYNC", libc::O_SYNC),
         ("O_DSYNC", libc::O_DSYNC),
         ("O_NONBLOCK", libc::O_NONBLOCK),
-    ];
-    #[cfg(target_os = "linux")]
-    flags.extend([("O_NOATIME", libc::O_NOATIME), ("O_DIRECT", libc::O_DIRECT)]);
-    flags
+        #[cfg(target_os = "linux")]
+        ("O_NOATIME", libc::O_NOATIME),
+        #[cfg(target_os = "linux")]
+        ("O_DIRECT", libc::O_DIRECT),
+    ]
 }
 
 #[cfg(windows)]
