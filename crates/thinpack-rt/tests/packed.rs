@@ -8180,7 +8180,7 @@ console.log('undici version omitted ok');
 const assert = require('node:assert/strict');
 const expected = {
   node: '26.13.1',
-  thinpack: '0.8.6',
+  thinpack: '0.8.7',
   acorn: '8.19.0',
   ada: '4.0.0',
   amaro: '1.1.11',

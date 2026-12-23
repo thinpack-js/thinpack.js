@@ -23,7 +23,7 @@
 
 <p align="center">
   <a href="https://thinpack.dev/benchmarks">
-    <img src="docs/assets/benchmark-v0.8.6.svg" alt="Thinpack.js main (post-0.8.6) vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
+    <img src="docs/assets/benchmark-v0.8.7.svg" alt="Thinpack.js v0.8.7 vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
   </a>
 </p>
 
@@ -68,9 +68,9 @@ thinpack pack app.js --target aarch64-apple-darwin --link-kit /path/to/link-kit 
 
 ## How it compares
 
-On Linux x86_64, `tsc` (`typescript@5.9.3`) packs to **5.20 MiB** versus **109.6 MiB** with Bun 1.4.4 `--compile` and **149.7 MiB** with Node.js 26.12.0 SEA — roughly **21×** and **29×** smaller. Thinpack sizes are from the Debian 12 Size CI baseline (`aefe4cea`, post-0.8.6); startup, memory, and `tsc` timings are from the fresh 15-workload suite at `aefe4cea` in [Benchmarks](docs/benchmarks.md) (`tests/apps/`); Bun/Node SEA sizes are the v0.5.0 reference. Lower is better; `@yao-pkg/pkg` is shown for ecosystem context and was not measured here.
+On Linux x86_64, `tsc` (`typescript@5.9.3`) packs to **5.20 MiB** versus **109.6 MiB** with Bun 1.4.4 `--compile` and **149.7 MiB** with Node.js 26.12.0 SEA — roughly **21×** and **29×** smaller. Thinpack sizes are from the v0.8.7 Debian 12 Size CI baseline (`aefe4cea`); startup, memory, and `tsc` timings are from the fresh 15-workload suite at `aefe4cea` in [Benchmarks](docs/benchmarks.md) (`tests/apps/`); Bun/Node SEA sizes are the v0.5.0 reference. Lower is better; `@yao-pkg/pkg` is shown for ecosystem context and was not measured here.
 
-| | Thinpack `main` (post-0.8.6) | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
+| | Thinpack 0.8.7 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | Runtime | QuickJS-NG (interpreter) | Bun (JavaScriptCore) | Node.js (V8) | Node.js (V8; patched or stock SEA) |
 | Stdlib & Wasm | On-demand link-time stdlib; WAMR embedded only on `WebAssembly` use | Full monolithic runtime | Full monolithic runtime | Full monolithic runtime |

@@ -23,7 +23,7 @@
 
 <p align="center">
   <a href="https://thinpack.dev/zh">
-    <img src="docs/assets/benchmark-v0.8.6.svg" alt="Thinpack.js main（post-0.8.6）与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
+    <img src="docs/assets/benchmark-v0.8.7.svg" alt="Thinpack.js v0.8.7 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
   </a>
 </p>
 
@@ -68,9 +68,9 @@ thinpack pack app.js --target aarch64-apple-darwin --link-kit /path/to/link-kit 
 
 ## 对比
 
-在 Linux x86_64 上，`tsc`（`typescript@5.9.3`）打包后为 **5.20 MiB**，而 Bun 1.4.4 `--compile` 为 **109.6 MiB**、Node.js 26.12.0 SEA 为 **149.7 MiB**——分别约小 **21 倍** 和 **29 倍**。Thinpack 体积来自 Debian 12 Size CI 基线（`aefe4cea`，post-0.8.6）；启动、内存和 `tsc` 耗时来自[基准测试文档（英文）](docs/benchmarks.md)中基于 `aefe4cea` 重测的 15 项工作负载测试（`tests/apps/`）；Bun/Node SEA 体积沿用 v0.5.0 参考数据。数值越低越好；`@yao-pkg/pkg` 仅作生态参考，本仓库未实测。
+在 Linux x86_64 上，`tsc`（`typescript@5.9.3`）打包后为 **5.20 MiB**，而 Bun 1.4.4 `--compile` 为 **109.6 MiB**、Node.js 26.12.0 SEA 为 **149.7 MiB**——分别约小 **21 倍** 和 **29 倍**。Thinpack 体积来自 v0.8.7 Debian 12 Size CI 基线（`aefe4cea`）；启动、内存和 `tsc` 耗时来自[基准测试文档（英文）](docs/benchmarks.md)中基于 `aefe4cea` 重测的 15 项工作负载测试（`tests/apps/`）；Bun/Node SEA 体积沿用 v0.5.0 参考数据。数值越低越好；`@yao-pkg/pkg` 仅作生态参考，本仓库未实测。
 
-| | Thinpack `main`（post-0.8.6） | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
+| | Thinpack 0.8.7 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | 运行时 | QuickJS-NG（解释器） | Bun（JavaScriptCore） | Node.js（V8） | Node.js（V8；修补版或官方 SEA） |
 | 标准库与 Wasm | 链接期按需裁剪标准库；仅引用 `WebAssembly` 时嵌入 WAMR | 完整单体运行时 | 完整单体运行时 | 完整单体运行时 |

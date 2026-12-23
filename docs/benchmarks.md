@@ -29,13 +29,13 @@ cargo xtask apps
 Use `cargo xtask apps --dist <unpacked-release-directory>` to measure a separately
 extracted archive. [Fixture and baseline instructions](../tests/apps/README.md)
 
-## Current app sizes (`main`, post-0.8.6)
+## 0.8.7 app sizes
 
 The current Size workflow baseline (`aefe4cea`) for Linux x86_64 with the GNU QuickJS release
 kit (Debian 12) and the pinned fixtures in `tests/apps/`. Sizes are MiB with `gzip -9` in
 parentheses; full byte counts live in [`tests/apps/baseline.toml`](../tests/apps/baseline.toml).
 
-| App | Thinpack (`aefe4cea`) | gzip |
+| App | Thinpack 0.8.7 | gzip |
 | --- | ---: | ---: |
 | Hello World | 2.62 | 1.40 |
 | `js-yaml@5.5.0` | 3.00 | 1.67 |
@@ -81,7 +81,7 @@ most rows: only `terser` runs its full workload; `tsc` and `eslint` start and pr
 `--version` for every row; `js-yaml` fails opening its `package.json` URL as an embedded
 asset, and `pi` prints `0.0.0`.
 
-### Runtime performance (`aefe4cea`, post-0.8.6)
+### Runtime performance (0.8.7, `aefe4cea`)
 
 `tests/benchmarks/run.py --bun <path>` runs the same 15 workloads against Node.js, Bun and
 Thinpack: fresh processes, 9 samples and 2 warmups per runtime in rotating order, compile
@@ -145,7 +145,7 @@ python3 tests/benchmarks/run.py \
 The generated `results.json` keeps every sample, runtime hash, and environment field;
 `results.md` is the table above. The rendered comparison graphic with the current size
 baseline and this runtime suite is
-[`docs/assets/benchmark-v0.8.6.svg`](assets/benchmark-v0.8.6.svg).
+[`docs/assets/benchmark-v0.8.7.svg`](assets/benchmark-v0.8.7.svg).
 
 ## Analyzer fast-path and cold pack measurements
 
