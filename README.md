@@ -4,7 +4,7 @@
 
 <h1 align="center">thinpack.js</h1>
 
-<p align="center"><b>Pack a Node.js program into a single tiny executable: Hello World in 2.62 MiB, TypeScript's <code>tsc</code> in 5.20 MiB — no Node.js, Bun, or npm needed to run it.</b></p>
+<p align="center"><b>Ship your Node.js or TypeScript CLI as a 2.6–5.2 MiB single executable.</b><br>Zero Rust rewrite. 7 target platforms. No Node.js, Bun, or npm needed to run it.</p>
 
 <p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a> | <a href="https://thinpack.dev">Website &amp; Interactive Benchmarks</a></p>
 
@@ -16,30 +16,35 @@
 </p>
 
 <p align="center">
-  Powered by QuickJS-NG with link-time standard library tree-shaking and on-demand engines.
-  Built for shipping pure-JS/TS CLIs and developer tools — <b>not</b> a drop-in Node.js replacement.
-  <a href="docs/benchmarks.md">Benchmarks</a> · <a href="docs/reference.md#known-limits">Known limits</a>
-</p>
-
-<p align="center">
   <a href="https://thinpack.dev/benchmarks">
     <img src="docs/assets/benchmark-v0.8.7.svg" alt="Thinpack.js v0.8.7 vs Node.js and Bun: executable size and runtime performance on Linux x86_64" width="900">
   </a>
 </p>
 
-## Why Thinpack
+## Real-world npm CLIs packed with Thinpack
 
-- **On-demand Node.js stdlib linking:** Static analysis (`oxc`) traces your module graph and computes the exact capability set your app uses. Using the shipped [link kit](docs/link-kit.md) and bundled `lld`, `thinpack pack` links *only* those built-in modules (`fs`, `crypto`, `http`, `tls`, `zlib`, `sqlite`, `worker_threads`, …) into a tailored runtime — no Rust or Cargo toolchain needed.
-- **Zero-cost heavy engines (`WebAssembly`, SWC, `fetch`):**
-  - **WebAssembly (WAMR 2.4.6):** Never linked into the base runtime. The WAMR shared library is embedded in the payload and loaded dynamically *only* when your app references `WebAssembly` (or `--with wasm`), adding 0 bytes to apps that don't use Wasm *(unsupported on static musl)*.
-  - **TypeScript stripping (SWC):** `.ts`/`.mts`/`.cts` types are stripped at pack time; runtime SWC stays out of the executable unless your code uses `module.stripTypeScriptTypes`.
-  - **`fetch` / `WebSocket` (undici):** Included only when referenced.
-- **One host, 7 targets:** Cross-pack ELF, Mach-O, and PE executables for Linux (`x64`/`arm64`, GNU and static musl), macOS (`arm64`/`x64`), and Windows `x64` from one machine using `--target` and a target link kit — no target binary is executed ([Cross-compiling](docs/reference.md#cross-compiling)).
-- **Real Node.js module semantics:** Preserves per-file ESM/CJS boundaries and `import.meta` inside a read-only `/app` virtual filesystem, runs strip-only TypeScript out of the box, and bridges Node-API (`.node`) addons (Linux runtime verified; legacy V8/NAN unsupported).
+Instead of shipping a full 104–158 MiB runtime with every CLI, Thinpack statically traces your dependency graph (`oxc`) and **links only the Node.js built-in modules your app actually uses** into a compact QuickJS-NG executable.
+
+Measured on Linux x86_64 from the pinned fixtures in [`tests/apps/`](tests/apps/) (Thinpack: `v0.8.7` Debian 12 Size CI baseline `aefe4cea`; Bun 1.4.4 `--compile` and Node.js 26.12.0 SEA: `v0.5.0` reference in [Benchmarks](docs/benchmarks.md)). Smaller is better.
+
+| Packed CLI | Thinpack | gzip | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA |
+| --- | ---: | ---: | ---: | ---: |
+| Hello World | **2.62 MiB** | 1.40 MiB | 104.07 MiB | 143.50 MiB |
+| `js-yaml@5.5.0` | **3.00 MiB** | 1.67 MiB | 104.29 MiB | 143.69 MiB |
+| `terser@5.51.3` | **3.31 MiB** | 1.92 MiB | 105.38 MiB | 144.88 MiB |
+| `eslint@10.15.0` | **5.13 MiB** | 3.12 MiB | 107.14 MiB | 147.19 MiB |
+| `tsc` (`typescript@5.9.3`) | **5.20 MiB** | 3.30 MiB | 109.56 MiB | 149.69 MiB |
+| `prettier@3.10.1` | **5.75 MiB** | 3.81 MiB | 110.04 MiB | 143.50 MiB |
+| `pi-coding-agent@1.8.0` | **11.13 MiB** | 7.58 MiB | 115.90 MiB | 158.32 MiB |
+
+Across the 15-workload suite in [Benchmarks](docs/benchmarks.md):
+- **14–55× smaller** than Node.js SEA and **10–40× smaller** than Bun `--compile` (`tsc` is **29×** and **21×** smaller)
+- **6.4× less median peak memory** than Node.js 26 (**8.1 MiB** vs 52.1 MiB) and **3.9× less** than Bun (31.4 MiB)
+- **2.1× faster cold startup** than Node.js (**6.9 ms** vs 14.7 ms), **4.3× faster** with warm `.qbc` bytecode cache (**3.4 ms**, faster than Bun's 3.7 ms)
 
 ## Quick start
 
-On macOS or Linux, run this in a new directory:
+**macOS or Linux** (no Rust or Cargo required):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/main/scripts/install.sh | sh
@@ -48,7 +53,7 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 ./hello
 ```
 
-On Windows x64, extract the [matching release archive](https://github.com/thinpack-js/thinpack.js/releases/latest) and run this in the extracted directory:
+**Windows x64** — extract the [latest release archive](https://github.com/thinpack-js/thinpack.js/releases/latest) and run:
 
 ```powershell
 'console.log("Hello from Thinpack!")' | Set-Content -Encoding Ascii hello.js
@@ -56,36 +61,61 @@ On Windows x64, extract the [matching release archive](https://github.com/thinpa
 .\hello.exe
 ```
 
-Cross-pack for another platform by pointing `--target` at a downloaded target link kit:
+**Pack an npm CLI directly:**
+
+```sh
+thinpack pack node_modules/js-yaml/bin/js-yaml.js -o js-yaml
+```
+
+**Cross-pack for 7 targets from one machine** (`linux-{x64,arm64}` GNU & static musl, `darwin-{arm64,x64}`, `windows-x64`):
 
 ```sh
 thinpack pack app.js --target aarch64-apple-darwin --link-kit /path/to/link-kit -o app-macos
 ```
 
-- **Offline linking with local caching:** Packing requires no Rust or Cargo. A cache miss for a new `(target, capability set)` can spend around a minute linking; compatible runtimes are cached locally so repeat packs skip relinking and only re-analyze and compress the app.
-- **Inspecting and customizing packs:** Use `thinpack pack --list-capabilities <entry>` to see what was selected, `--with` / `--without` to override capabilities, and `--include <path>` for runtime-computed assets (paths are relative to the project or workspace root and appear under `/app`). To pack an npm package's CLI, pass `node_modules/<pkg>/bin/<cli>` directly.
-- **Distribution layout & older Linux:** Keep `host/` and `link-kit/` beside `thinpack`, and distribute only the output executable. On older Linux systems below the GNU release's glibc minimum, the installer selects the static musl release automatically.
+**Release all platforms on every tag with GitHub Actions:**
 
-## How it compares
+```yaml
+- uses: thinpack-js/thinpack.js@12c5434a2d4d46cbc2e6fab5e1e4f646a6a79d31 # v0.8.8
+  id: pack
+  with:
+    version: v0.8.8
+    entry: src/cli.js
+    name: my-cli
+```
 
-On Linux x86_64, `tsc` (`typescript@5.9.3`) packs to **5.20 MiB** versus **109.6 MiB** with Bun 1.4.4 `--compile` and **149.7 MiB** with Node.js 26.12.0 SEA — roughly **21×** and **29×** smaller. Thinpack sizes are from the v0.8.7 Debian 12 Size CI baseline (`aefe4cea`); startup, memory, and `tsc` timings are from the fresh 15-workload suite at `aefe4cea` in [Benchmarks](docs/benchmarks.md) (`tests/apps/`); Bun/Node SEA sizes are the v0.5.0 reference. Lower is better; `@yao-pkg/pkg` is shown for ecosystem context and was not measured here.
+See the full release workflow in [docs/github-actions.md](docs/github-actions.md).
 
-| | Thinpack 0.8.7 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
+> **Note:** Keep `host/` and `link-kit/` beside `thinpack` (distribute only the output executable). A cache miss for a new `(target, capability set)` can spend around a minute linking; repeat packs hit the local cache and skip relinking. On older Linux systems below the GNU glibc minimum, the installer selects the static musl build automatically.
+
+## Why Thinpack
+
+- **Link-time Node.js stdlib tree-shaking:** `oxc` traces your module graph and computes the exact capability set. Using the bundled [link kit](docs/link-kit.md) and `lld`, `thinpack pack` links only the built-in modules you use (`fs`, `crypto`, `http`, `tls`, `zlib`, `sqlite`, `worker_threads`, …).
+- **Zero-cost heavy engines (`WebAssembly`, SWC, `fetch`):**
+  - **WebAssembly (WAMR 2.4.6):** Never linked into the base runtime; embedded and dynamically loaded only when your app uses `WebAssembly` (or `--with wasm`), adding 0 bytes otherwise *(unsupported on static musl)*.
+  - **TypeScript stripping (SWC):** `.ts`/`.mts`/`.cts` types are stripped at pack time; runtime SWC stays out unless you call `module.stripTypeScriptTypes`.
+  - **`fetch` / `WebSocket` (undici):** Included only when referenced.
+- **Real Node.js module semantics:** Preserves per-file ESM/CJS boundaries and `import.meta` inside a read-only `/app` virtual filesystem, runs strip-only TypeScript out of the box, and bridges Node-API (`.node`) addons (Linux runtime verified).
+- **Inspect and customize:** Use `--list-capabilities <entry>` to see selected modules, `--with` / `--without` to override them, and `--include <path>` for runtime-computed assets.
+
+## Trade-offs & when to choose another tool
+
+Thinpack is built for shipping **pure-JS/TS CLIs, linters, formatters, and developer tools** — it is **not** a drop-in Node.js replacement.
+
+| | Thinpack (`v0.8.7` data) | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
-| Runtime | QuickJS-NG (interpreter) | Bun (JavaScriptCore) | Node.js (V8) | Node.js (V8; patched or stock SEA) |
-| Stdlib & Wasm | On-demand link-time stdlib; WAMR embedded only on `WebAssembly` use | Full monolithic runtime | Full monolithic runtime | Full monolithic runtime |
+| Runtime | QuickJS-NG (interpreter) | Bun (JavaScriptCore) | Node.js (V8) | Node.js (V8) |
 | Hello / `tsc` size | **2.62 / 5.20 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | Full Node binary (not measured) |
-| Hello wall time (cold / warm `.qbc`) | 6.9 ms / **3.4 ms** | 3.7 ms | 14.7 ms | not measured |
+| Hello startup (cold / warm `.qbc`) | 6.9 ms / **3.4 ms** | 3.7 ms | 14.7 ms | not measured |
 | Median peak RSS (15 workloads) | **8.1 MiB** | 31.4 MiB | 52.1 MiB | not measured |
 | `tsc` wall time | 3.27 s | **0.43 s** | 0.45 s | not measured |
-| Node.js compatibility | Broad subset; gaps documented | High; some APIs differ | Full Node.js runtime | Full Node.js (standard or SEA) |
-| ESM, `import.meta`, TypeScript | Per-file boundaries preserved; strip-only `.ts`/`.mts`/`.cts` | Bundled; some CLIs need entry tweaks | Restricted in measured CJS-blob setup | ESM transformed + polyfills; SEA for modern ESM |
-| Native addons | Node-API bridge (Linux verified); no legacy V8/NAN | Partial N-API | Full Node.js support | Supported |
-| Cross-compiling | Yes (`--target` + target link kit) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
+| Node.js compatibility | Broad subset; [gaps documented](docs/gaps.md) | High; some APIs differ | Full Node.js runtime | Full Node.js |
+| Native addons | Node-API bridge (Linux verified); no V8/NAN | Partial N-API | Full Node.js support | Supported |
+| Cross-compiling | Yes (7 targets via link kit) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
 
-**When to choose Thinpack:** Pure-JS/TS CLIs, linters, formatters, and code generators shipped as standalone downloads where 2–11 MiB binary size and low memory matter more than JIT throughput (across 15 workloads, Thinpack starts 2.1× faster cold — 4.3× with warm `.qbc` bytecode cache — uses 6.4× less median peak memory than Node.js 26, and hits 0.80× Node.js on the 13-workload in-process work geomean, while compute-heavy JS is slower because QuickJS has no JIT). npm CLIs that delegate to external platform binaries (such as `typescript@7.x`) cannot be packed as self-contained JS executables.
-
-**When to choose another tool:** Pick **Bun `--compile`** or **Node.js SEA** for compute-heavy JS or the fastest possible cold start, and **`@yao-pkg/pkg`** (or Node.js SEA) when you need legacy V8/NAN addons or verified native addons outside Linux. Always verify key commands on every platform you ship.
+- Because QuickJS-NG has **no JIT**, compute-heavy JavaScript (like running `tsc` over a large project) is slower than V8/JSC (3.27 s vs 0.45 s / 0.43 s on the `tsc` benchmark), while the 13-workload in-process work geomean is `0.80×` Node.js.
+- npm CLIs that delegate to external platform binaries (such as `typescript@7.x`) cannot be packed as self-contained JS executables.
+- Pick **Bun `--compile`** or **Node.js SEA** for compute-heavy JS or the fastest raw JIT throughput, and **`@yao-pkg/pkg`** (or Node.js SEA) for legacy V8/NAN addons or verified native addons outside Linux.
 
 ## Documentation
 
@@ -95,4 +125,5 @@ On Linux x86_64, `tsc` (`typescript@5.9.3`) packs to **5.20 MiB** versus **109.6
 - [Release your app with GitHub Actions](docs/github-actions.md)
 - [Benchmarks and methodology](docs/benchmarks.md)
 - [Known limits](docs/reference.md#known-limits) and [compatibility gaps](docs/gaps.md)
+- [Packaging & launcher templates (`npm/thinpack`, Homebrew)](npm/thinpack/README.md)
 - [MIT license](LICENSE)

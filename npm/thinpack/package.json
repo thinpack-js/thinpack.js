@@ -1,0 +1,38 @@
+{
+  "name": "thinpack",
+  "version": "0.8.8",
+  "description": "Pack Node.js and TypeScript CLIs into tiny single-file executables (2.6–5.2 MiB) using QuickJS-NG and link-time stdlib tree-shaking.",
+  "license": "MIT",
+  "homepage": "https://thinpack.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thinpack-js/thinpack.js.git",
+    "directory": "npm/thinpack"
+  },
+  "bugs": {
+    "url": "https://github.com/thinpack-js/thinpack.js/issues"
+  },
+  "bin": {
+    "thinpack": "bin/thinpack.js"
+  },
+  "files": [
+    "bin/thinpack.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "node",
+    "nodejs",
+    "cli",
+    "executable",
+    "single-executable",
+    "sea",
+    "bundler",
+    "quickjs",
+    "typescript",
+    "pkg",
+    "cross-compile"
+  ]
+}
