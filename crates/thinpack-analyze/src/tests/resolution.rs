@@ -449,7 +449,7 @@ fn dependency_dynamic_load_records_package_runtime_fallback() {
                     && warning
                         .message
                         .contains("including the runtime files of package")
-                    && warning.message.contains(package)
+                    && warning.message.replace('\\', "/").contains(package)
             }),
             "{package}: {:?}",
             analysis.warnings
