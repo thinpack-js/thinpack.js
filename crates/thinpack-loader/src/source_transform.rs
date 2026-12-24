@@ -69,29 +69,8 @@ fn rewrite_unicode_sets_regexes(source: &str) -> Option<String> {
     if !may_have_unicode_set_regex(source) {
         return None;
     }
-    let mut lexer = Lexer::new(source);
     let mut edits = Vec::new();
-    while let Some(token) = lexer.next_token() {
-        if token.kind != TokenKind::Regex {
-            continue;
-        }
-        let literal = &source[token.start..token.end];
-        let Some(slash) = literal.rfind('/') else {
-            continue;
-        };
-        if slash == 0 {
-            continue;
-        }
-        let flags = &literal[slash + 1..];
-        if !flags.contains('v') {
-            continue;
-        }
-        let pattern = &literal[1..slash];
-        let Some(rewritten) = rewrite_unicode_sets_pattern(pattern) else {
-            continue;
-        };
-        edits.push((token.start + 1, token.start + slash, rewritten));
-    }
+    collect_unicode_set_regex_edits(Lexer::new(source), 0, &mut edits);
     if edits.is_empty() {
         return None;
     }
@@ -104,6 +83,111 @@ fn rewrite_unicode_sets_regexes(source: &str) -> Option<String> {
     }
     output.push_str(&source[cursor..]);
     Some(output)
+}
+
+fn collect_unicode_set_regex_edits(
+    mut lexer: Lexer<'_>,
+    base_offset: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let source = lexer.source();
+    while let Some(token) = lexer.next_token() {
+        match token.kind {
+            TokenKind::Regex => {
+                collect_regex_edit(
+                    &source[token.start..token.end],
+                    base_offset + token.start,
+                    edits,
+                );
+            }
+            TokenKind::Template => {
+                collect_template_regex_edits(
+                    &source[token.start..token.end],
+                    base_offset + token.start,
+                    edits,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_regex_edit(literal: &str, abs_start: usize, edits: &mut Vec<(usize, usize, String)>) {
+    let Some(slash) = literal.rfind('/') else {
+        return;
+    };
+    if slash == 0 {
+        return;
+    }
+    let flags = &literal[slash + 1..];
+    if !flags.contains('v') {
+        return;
+    }
+    let pattern = &literal[1..slash];
+    let Some(rewritten) = rewrite_unicode_sets_pattern(pattern) else {
+        return;
+    };
+    edits.push((abs_start + 1, abs_start + slash, rewritten));
+}
+
+fn collect_template_regex_edits(
+    template: &str,
+    base_offset: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let bytes = template.as_bytes();
+    let mut pos = 1;
+    while pos < bytes.len() {
+        let Some(offset) = memchr::memchr3(b'`', b'\\', b'$', &bytes[pos..]) else {
+            return;
+        };
+        let byte = bytes[pos + offset];
+        pos += offset + 1;
+        match byte {
+            b'\\' => {
+                let Some(ch) = template[pos..].chars().next() else {
+                    return;
+                };
+                pos += ch.len_utf8();
+            }
+            b'`' => return,
+            b'$' if bytes.get(pos) == Some(&b'{') => {
+                pos += 1;
+                let expr_offset = base_offset + pos;
+                let mut inner = Lexer::nested(&template[pos..]);
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let Some(token) = inner.next_token() else {
+                        return;
+                    };
+                    match token.kind {
+                        TokenKind::Punct => match &inner.source()[token.start..token.end] {
+                            "{" => depth += 1,
+                            "}" => depth -= 1,
+                            _ => {}
+                        },
+                        TokenKind::Regex => {
+                            collect_regex_edit(
+                                &inner.source()[token.start..token.end],
+                                expr_offset + token.start,
+                                edits,
+                            );
+                        }
+                        TokenKind::Template => {
+                            collect_template_regex_edits(
+                                &inner.source()[token.start..token.end],
+                                expr_offset + token.start,
+                                edits,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                pos += inner.pos();
+            }
+            _ => {}
+        }
+    }
 }
 
 fn may_have_unicode_set_regex(source: &str) -> bool {
@@ -666,6 +750,16 @@ const f = /\p{ASCII_Hex_Digit}-/v;";
         assert!(
             transformed.contains(r"/\p{ASCII_Hex_Digit}\x2d/v"),
             "{transformed}"
+        );
+    }
+
+    #[test]
+    fn rewrites_unicode_sets_regex_literals_inside_template_interpolations() {
+        let source = r"const s = `/-256/v ${/-256/v.test(x)} ${`nested ${/a&&b/v}`}`;";
+        let transformed = transform_source(source);
+        assert_eq!(
+            transformed,
+            r"const s = `/-256/v ${/\x2d256/v.test(x)} ${`nested ${/a\x26&b/v}`}`;"
         );
     }
 

@@ -113,7 +113,12 @@ fn take_startup_env() -> StartupEnv {
     env
 }
 
-fn resolve_packed_entry(pack: &Pack, fs: &ModuleFs, startup: StartupEnv) -> (Main, Invocation) {
+fn resolve_packed_entry(
+    pack: &Pack,
+    fs: &ModuleFs,
+    startup: StartupEnv,
+    script_offset: usize,
+) -> (Main, Invocation) {
     let StartupEnv {
         fork_entry,
         fork_argv0,
@@ -124,7 +129,7 @@ fn resolve_packed_entry(pack: &Pack, fs: &ModuleFs, startup: StartupEnv) -> (Mai
     } = startup;
     fork_entry.map_or_else(
         || {
-            script_argument(fs, self_script).map_or_else(
+            script_argument(fs, self_script, script_offset).map_or_else(
                 || {
                     (
                         Main::File(PathBuf::from(&pack.manifest.entry)),
@@ -190,7 +195,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let (self_action, env_files) = match read_env_files(
+    let parsed = match read_env_files(
         startup.node_options.as_deref(),
         &startup.fork_exec_argv,
         startup.fork_entry.is_none() && startup.self_script,
@@ -201,6 +206,9 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let self_action = parsed.action;
+    let env_files = parsed.env_files;
+    let script_offset = parsed.script_offset;
 
     if matches!(self_action, Some(SelfExecAction::Version)) {
         println!("{NODE_VERSION}");
@@ -242,7 +250,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         );
     }
 
-    let (input, invocation) = resolve_packed_entry(pack, &fs, startup);
+    let (input, invocation) = resolve_packed_entry(pack, &fs, startup, script_offset);
     match run(input, fs, assets, Some(invocation)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

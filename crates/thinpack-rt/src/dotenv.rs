@@ -1,4 +1,4 @@
-use crate::self_exec::{SelfExecAction, parse_self_exec_args};
+use crate::self_exec::{ParsedSelfExec, parse_self_exec_args};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct EnvFile {
@@ -10,7 +10,7 @@ pub(crate) fn read_env_files(
     node_options: Option<&str>,
     fork_exec_argv: &[String],
     handle_self_exec: bool,
-) -> Result<(Option<SelfExecAction>, Vec<EnvFile>), String> {
+) -> Result<ParsedSelfExec, String> {
     let mut env_files = Vec::new();
     if let Some(options) = node_options {
         let tokens = tokenize_node_options(options);
@@ -18,18 +18,22 @@ pub(crate) fn read_env_files(
     }
     collect_env_file_flags(fork_exec_argv, &mut env_files);
 
-    let self_action = if handle_self_exec {
+    if handle_self_exec {
         let args: Vec<String> = std::env::args_os()
             .skip(1)
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let (action, self_env_files) = parse_self_exec_args(&args)?;
-        env_files.extend(self_env_files);
-        action
+        let mut parsed = parse_self_exec_args(&args)?;
+        env_files.extend(parsed.env_files);
+        parsed.env_files = env_files;
+        Ok(parsed)
     } else {
-        None
-    };
-    Ok((self_action, env_files))
+        Ok(ParsedSelfExec {
+            action: None,
+            env_files,
+            script_offset: 0,
+        })
+    }
 }
 
 /// Tokenizes `NODE_OPTIONS` following Node's `ParseNodeOptionsEnvVariable`:

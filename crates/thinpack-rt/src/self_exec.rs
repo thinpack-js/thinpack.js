@@ -100,12 +100,27 @@ fn parse_eval_mode(value: &str) -> Result<EvalMode, String> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ParsedSelfExec {
+    pub(crate) action: Option<SelfExecAction>,
+    pub(crate) env_files: Vec<EnvFile>,
+    pub(crate) script_offset: usize,
+}
+
+impl ParsedSelfExec {
+    const fn action(action: SelfExecAction, env_files: Vec<EnvFile>) -> Self {
+        Self {
+            action: Some(action),
+            env_files,
+            script_offset: 0,
+        }
+    }
+}
+
 /// Parses safe Node runtime flags for self-spawned invocations only. Stops at
 /// `--`, a positional argument, or any unrecognized option so ordinary script
 /// dispatch and user arguments remain untouched.
-pub(crate) fn parse_self_exec_args(
-    args: &[String],
-) -> Result<(Option<SelfExecAction>, Vec<EnvFile>), String> {
+pub(crate) fn parse_self_exec_args(args: &[String]) -> Result<ParsedSelfExec, String> {
     let mut env_files = Vec::new();
     let mut input_type = None;
     let mut index = 0;
@@ -116,7 +131,9 @@ pub(crate) fn parse_self_exec_args(
             break;
         }
         match arg {
-            "-v" | "--version" => return Ok((Some(SelfExecAction::Version), env_files)),
+            "-v" | "--version" => {
+                return Ok(ParsedSelfExec::action(SelfExecAction::Version, env_files));
+            }
             "-e" | "--eval" | "-p" | "--print" => {
                 let print = matches!(arg, "-p" | "--print");
                 let source = args
@@ -125,13 +142,13 @@ pub(crate) fn parse_self_exec_args(
                     .clone();
                 let consumed =
                     u8::try_from(index + 2).map_err(|_| "too many runtime flags".to_owned())?;
-                return Ok((
-                    Some(SelfExecAction::Eval {
+                return Ok(ParsedSelfExec::action(
+                    SelfExecAction::Eval {
                         source,
                         print,
                         input_type,
                         consumed,
-                    }),
+                    },
                     env_files,
                 ));
             }
@@ -152,29 +169,20 @@ pub(crate) fn parse_self_exec_args(
                 index += 2;
             }
             _ => {
-                if let Some(source) = arg.strip_prefix("--eval=") {
+                if let Some((print, source)) = arg
+                    .strip_prefix("--eval=")
+                    .map(|source| (false, source))
+                    .or_else(|| arg.strip_prefix("--print=").map(|source| (true, source)))
+                {
                     let consumed =
                         u8::try_from(index + 1).map_err(|_| "too many runtime flags".to_owned())?;
-                    return Ok((
-                        Some(SelfExecAction::Eval {
+                    return Ok(ParsedSelfExec::action(
+                        SelfExecAction::Eval {
                             source: source.to_owned(),
-                            print: false,
+                            print,
                             input_type,
                             consumed,
-                        }),
-                        env_files,
-                    ));
-                }
-                if let Some(source) = arg.strip_prefix("--print=") {
-                    let consumed =
-                        u8::try_from(index + 1).map_err(|_| "too many runtime flags".to_owned())?;
-                    return Ok((
-                        Some(SelfExecAction::Eval {
-                            source: source.to_owned(),
-                            print: true,
-                            input_type,
-                            consumed,
-                        }),
+                        },
                         env_files,
                     ));
                 }
@@ -200,7 +208,11 @@ pub(crate) fn parse_self_exec_args(
         }
     }
 
-    Ok((None, env_files))
+    Ok(ParsedSelfExec {
+        action: None,
+        env_files,
+        script_offset: index,
+    })
 }
 
 fn wrap_print_eval(source: &str) -> String {
@@ -236,16 +248,34 @@ pub(crate) struct ScriptArgument {
 /// Direct invocation only recognizes payload scripts (`/app/...`) so ordinary
 /// app arguments such as host `.js` files stay arguments. A self-spawn marked
 /// by `child_process` through `SELF_SCRIPT_ENV` may also name a host file.
-pub(crate) fn script_argument(fs: &ModuleFs, self_script: bool) -> Option<ScriptArgument> {
-    let mut arguments = std::env::args_os().skip(1);
+pub(crate) fn script_argument(
+    fs: &ModuleFs,
+    self_script: bool,
+    offset: usize,
+) -> Option<ScriptArgument> {
+    script_argument_from(
+        fs,
+        self_script,
+        std::env::args_os().skip(1 + offset),
+        offset,
+    )
+}
+
+fn script_argument_from(
+    fs: &ModuleFs,
+    self_script: bool,
+    mut arguments: impl Iterator<Item = std::ffi::OsString>,
+    offset: usize,
+) -> Option<ScriptArgument> {
     let first = arguments.next()?;
-    let (argument, consumed) = if first.to_str() == Some("--") {
-        (arguments.next()?, 2)
+    let (argument, extra_consumed) = if first.to_str() == Some("--") {
+        (arguments.next()?, 2usize)
     } else {
-        (first, 1)
+        (first, 1usize)
     };
+    let consumed = u8::try_from(offset.checked_add(extra_consumed)?).ok()?;
     let argument = argument.to_str()?;
-    if argument.is_empty() || (consumed == 1 && argument.starts_with('-')) {
+    if argument.is_empty() || (extra_consumed == 1 && argument.starts_with('-')) {
         return None;
     }
     let base = payload_script_path(argument).or_else(|| {
@@ -308,8 +338,11 @@ fn payload_script_path(argument: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EvalMode, SelfExecAction, parse_self_exec_args};
+    use super::{
+        EvalMode, ParsedSelfExec, SelfExecAction, parse_self_exec_args, script_argument_from,
+    };
     use crate::dotenv::EnvFile;
+    use thinpack_loader::ModuleFs;
 
     fn owned(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -319,21 +352,21 @@ mod tests {
     fn parses_self_exec_flags_without_stealing_script_args() {
         assert_eq!(
             parse_self_exec_args(&owned(&["-v"])),
-            Ok((Some(SelfExecAction::Version), vec![]))
+            Ok(ParsedSelfExec::action(SelfExecAction::Version, vec![]))
         );
         assert_eq!(
             parse_self_exec_args(&owned(&["--version"])),
-            Ok((Some(SelfExecAction::Version), vec![]))
+            Ok(ParsedSelfExec::action(SelfExecAction::Version, vec![]))
         );
         assert_eq!(
             parse_self_exec_args(&owned(&["-e", "1 + 2", "arg"])),
-            Ok((
-                Some(SelfExecAction::Eval {
+            Ok(ParsedSelfExec::action(
+                SelfExecAction::Eval {
                     source: "1 + 2".to_owned(),
                     print: false,
                     input_type: None,
                     consumed: 2,
-                }),
+                },
                 vec![],
             ))
         );
@@ -344,13 +377,13 @@ mod tests {
                 "-e",
                 "export {}"
             ])),
-            Ok((
-                Some(SelfExecAction::Eval {
+            Ok(ParsedSelfExec::action(
+                SelfExecAction::Eval {
                     source: "export {}".to_owned(),
                     print: false,
                     input_type: Some(EvalMode::Module),
                     consumed: 4,
-                }),
+                },
                 vec![EnvFile {
                     path: ".env".to_owned(),
                     optional: false,
@@ -359,41 +392,122 @@ mod tests {
         );
         assert_eq!(
             parse_self_exec_args(&owned(&["--input-type", "commonjs", "--print=2 * 3"])),
-            Ok((
-                Some(SelfExecAction::Eval {
+            Ok(ParsedSelfExec::action(
+                SelfExecAction::Eval {
                     source: "2 * 3".to_owned(),
                     print: true,
                     input_type: Some(EvalMode::CommonJs),
                     consumed: 3,
-                }),
+                },
                 vec![],
             ))
         );
         assert_eq!(
             parse_self_exec_args(&owned(&["-p", "42"])),
-            Ok((
-                Some(SelfExecAction::Eval {
+            Ok(ParsedSelfExec::action(
+                SelfExecAction::Eval {
                     source: "42".to_owned(),
                     print: true,
                     input_type: None,
                     consumed: 2,
-                }),
+                },
                 vec![],
             ))
         );
         assert_eq!(
             parse_self_exec_args(&owned(&["--", "-v"])),
-            Ok((None, vec![]))
+            Ok(ParsedSelfExec {
+                action: None,
+                env_files: vec![],
+                script_offset: 0,
+            })
         );
         assert_eq!(
             parse_self_exec_args(&owned(&["./sub.cjs", "-v"])),
-            Ok((None, vec![]))
+            Ok(ParsedSelfExec {
+                action: None,
+                env_files: vec![],
+                script_offset: 0,
+            })
         );
         assert_eq!(
             parse_self_exec_args(&owned(&["--require", "child-owned"])),
-            Ok((None, vec![]))
+            Ok(ParsedSelfExec {
+                action: None,
+                env_files: vec![],
+                script_offset: 0,
+            })
         );
         assert!(parse_self_exec_args(&owned(&["-e"])).is_err());
         assert!(parse_self_exec_args(&owned(&["--input-type=yaml", "-e", "1"])).is_err());
+    }
+
+    #[test]
+    fn parses_self_exec_script_offset_after_env_files() {
+        assert_eq!(
+            parse_self_exec_args(&owned(&["--env-file=.env", "./sub.js"])),
+            Ok(ParsedSelfExec {
+                action: None,
+                env_files: vec![EnvFile {
+                    path: ".env".to_owned(),
+                    optional: false,
+                }],
+                script_offset: 1,
+            })
+        );
+        assert_eq!(
+            parse_self_exec_args(&owned(&["--env-file", ".env", "--", "./sub.js"])),
+            Ok(ParsedSelfExec {
+                action: None,
+                env_files: vec![EnvFile {
+                    path: ".env".to_owned(),
+                    optional: false,
+                }],
+                script_offset: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn script_argument_respects_consumed_self_exec_flag_offset() {
+        let dir =
+            std::env::temp_dir().join(format!("thinpack-self-exec-offset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("sub.js");
+        std::fs::write(&script, "module.exports = 1;\n").expect("write script");
+        let fs = ModuleFs::Host;
+        let script_arg = script.to_string_lossy().into_owned();
+
+        let args = [script_arg.clone()];
+        let resolved =
+            script_argument_from(&fs, true, args.iter().map(std::ffi::OsString::from), 1)
+                .expect("script after --env-file=.env");
+        assert_eq!(resolved.path, thinpack_resolve::normalize(&script));
+        assert_eq!(resolved.label, script_arg);
+        assert_eq!(resolved.consumed, 2);
+
+        let args_with_sep = ["--".to_owned(), script_arg];
+        let resolved_sep = script_argument_from(
+            &fs,
+            true,
+            args_with_sep.iter().map(std::ffi::OsString::from),
+            2,
+        )
+        .expect("script after --env-file .env --");
+        assert_eq!(resolved_sep.path, thinpack_resolve::normalize(&script));
+        assert_eq!(resolved_sep.consumed, 4);
+
+        let flag_after_env = ["--require".to_owned()];
+        assert!(
+            script_argument_from(
+                &fs,
+                true,
+                flag_after_env.iter().map(std::ffi::OsString::from),
+                1,
+            )
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
