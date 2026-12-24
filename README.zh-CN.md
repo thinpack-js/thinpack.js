@@ -11,6 +11,7 @@
 <p align="center">
   <a href="https://github.com/thinpack-js/thinpack.js/actions/workflows/ci.yml"><img src="https://github.com/thinpack-js/thinpack.js/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/thinpack-js/thinpack.js/releases/latest"><img src="https://img.shields.io/github/v/release/thinpack-js/thinpack.js?color=059669" alt="Latest Release"></a>
+  <a href="https://www.npmjs.com/package/thinpack"><img src="https://img.shields.io/npm/v/thinpack?color=cb3837" alt="npm"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
   <a href="https://thinpack.dev/zh"><img src="https://img.shields.io/badge/%E5%AE%98%E7%BD%91-thinpack.dev%2Fzh-0f172a" alt="中文官网"></a>
 </p>
@@ -44,7 +45,24 @@ Thinpack 不再为每个小工具捆绑 104–158 MiB 的完整运行时，而�
 
 ## 快速开始
 
-**macOS 或 Linux**（无需安装 Rust 或 Cargo）：
+**直接用 `npx` 一行体验**（支持 macOS / Linux / Windows x64，自动下载并校验对应平台发布包，无需安装 Rust 或 Cargo）：
+
+```sh
+printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
+npx thinpack pack hello.js -o hello
+./hello
+```
+
+或全局安装：
+
+```sh
+npm install -g thinpack
+```
+
+<details>
+<summary>不通过 npm 安装（Shell 脚本 / Windows 压缩包）</summary>
+
+**macOS 或 Linux：**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/main/scripts/install.sh | sh
@@ -60,6 +78,8 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 .\thinpack.exe pack hello.js -o hello.exe
 .\hello.exe
 ```
+
+</details>
 
 **直接打包已安装的 npm CLI：**
 

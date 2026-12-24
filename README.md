@@ -11,6 +11,7 @@
 <p align="center">
   <a href="https://github.com/thinpack-js/thinpack.js/actions/workflows/ci.yml"><img src="https://github.com/thinpack-js/thinpack.js/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/thinpack-js/thinpack.js/releases/latest"><img src="https://img.shields.io/github/v/release/thinpack-js/thinpack.js?color=059669" alt="Latest Release"></a>
+  <a href="https://www.npmjs.com/package/thinpack"><img src="https://img.shields.io/npm/v/thinpack?color=cb3837" alt="npm"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
   <a href="https://thinpack.dev"><img src="https://img.shields.io/badge/website-thinpack.dev-0f172a" alt="Website"></a>
 </p>
@@ -44,7 +45,24 @@ Across the 15-workload suite in [Benchmarks](docs/benchmarks.md):
 
 ## Quick start
 
-**macOS or Linux** (no Rust or Cargo required):
+**Try it immediately with `npx`** (macOS, Linux, or Windows x64 — downloads and verifies the matching release binary automatically, no Rust or Cargo required):
+
+```sh
+printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
+npx thinpack pack hello.js -o hello
+./hello
+```
+
+Or install globally:
+
+```sh
+npm install -g thinpack
+```
+
+<details>
+<summary>Install without npm (shell script / Windows archive)</summary>
+
+**macOS or Linux:**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/main/scripts/install.sh | sh
@@ -60,6 +78,8 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 .\thinpack.exe pack hello.js -o hello.exe
 .\hello.exe
 ```
+
+</details>
 
 **Pack an npm CLI directly:**
 
