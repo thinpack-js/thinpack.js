@@ -31,7 +31,6 @@ class Thinpack < Formula
   end
 
   test do
-    (testpath/"hello.js").write("console.log('hello');\n")
-    assert_match "thinpack", shell_output("#{bin}/thinpack --help")
+    assert_match version.to_s, shell_output("#{bin}/thinpack --version")
   end
 end

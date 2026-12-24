@@ -28,7 +28,7 @@ Subsequent releases publish automatically from `.github/workflows/release.yml` (
 
 ### Homebrew formula
 
-A matching Homebrew formula template is available at [`packaging/homebrew/thinpack.rb`](../../packaging/homebrew/thinpack.rb) (installs the full release bundle into `libexec` so `host/` and `link-kit/` stay beside the binary).
+Install directly from [`thinpack-js/homebrew-tap`](https://github.com/thinpack-js/homebrew-tap) (`brew install thinpack-js/tap/thinpack`). The matching template is kept at [`packaging/homebrew/thinpack.rb`](../../packaging/homebrew/thinpack.rb) (installs the full release bundle into `libexec` so `host/` and `link-kit/` stay beside the binary).
 
 ### Environment overrides
 

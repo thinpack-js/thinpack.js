@@ -57,6 +57,8 @@ Or install globally:
 
 ```sh
 npm install -g thinpack
+# or via Homebrew (macOS & Linux)
+brew install thinpack-js/tap/thinpack
 ```
 
 <details>

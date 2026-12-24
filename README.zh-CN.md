@@ -57,6 +57,8 @@ npx thinpack pack hello.js -o hello
 
 ```sh
 npm install -g thinpack
+# 或通过 Homebrew（macOS / Linux）
+brew install thinpack-js/tap/thinpack
 ```
 
 <details>
