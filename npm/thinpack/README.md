@@ -13,10 +13,18 @@ On first run, the launcher downloads the matching GitHub Release archive for you
 
 ### Publishing
 
+First publish (claims the package name on npm):
+
 ```sh
+npm login
 cd npm/thinpack
 npm publish --access public
 ```
+
+Subsequent releases publish automatically from `.github/workflows/release.yml` (`publish-npm` job, triggered on non-draft `v*` tags after the GitHub Release finishes). Configure either:
+
+- **Trusted Publishing (recommended, no stored secret):** on `npmjs.com` under the `thinpack` package settings, add GitHub Actions trusted publisher `thinpack-js/thinpack.js`, workflow `release.yml`.
+- **Or** add an `NPM_TOKEN` repository secret in GitHub Settings → Secrets and variables → Actions.
 
 ### Homebrew formula
 

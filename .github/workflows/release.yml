@@ -320,3 +320,41 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS dist/thinpack-release.toml \
               --title "${GITHUB_REF_NAME}" --notes-file .github/release-notes.md ${DRAFT}
           fi
+
+  publish-npm:
+    name: Publish npm launcher
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.draft
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Sync launcher version and verify syntax
+        env:
+          TAG_VERSION: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const file = "npm/thinpack/package.json";
+            const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+            pkg.version = process.env.TAG_VERSION.replace(/^v/, "");
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
+          '
+          node --check npm/thinpack/bin/thinpack.js
+
+      - name: Publish to npm
+        working-directory: npm/thinpack
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            npm config set //registry.npmjs.org/:_authToken "${NPM_TOKEN}"
+          fi
+          npm publish --provenance --access public
