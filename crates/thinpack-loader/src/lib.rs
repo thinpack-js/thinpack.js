@@ -245,6 +245,7 @@ pub fn run(runtime: &mut thinpack_core::Runtime) -> Result<(), thinpack_core::Er
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod harness;
     #[cfg(feature = "esm-hooks")]
     mod hooks;
     mod import_meta;

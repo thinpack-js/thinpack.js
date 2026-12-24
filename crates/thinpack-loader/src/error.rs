@@ -101,11 +101,8 @@ mod hooks {
                 .stack
                 .clone()
                 .or_else(|| error.property("stack").map(str::to_owned));
-            let class = if error.name.is_empty() {
-                "Error".to_owned()
-            } else {
-                error.name.clone()
-            };
+            let mut class = error.name.clone();
+            super::default_error_name(&mut class);
             Self {
                 class,
                 message: error.message.clone(),
@@ -158,11 +155,8 @@ mod hooks {
 
     impl From<HookError> for JsError {
         fn from(error: HookError) -> Self {
-            let name = if error.class.is_empty() {
-                "Error".to_owned()
-            } else {
-                error.class
-            };
+            let mut name = error.class;
+            super::default_error_name(&mut name);
             let mut js_error = Self::new(name, error.message);
             if let Some(code) = error.code {
                 js_error = js_error.with_code(code);
@@ -177,10 +171,14 @@ mod hooks {
 #[cfg(feature = "esm-hooks")]
 pub(crate) use hooks::HookError;
 
+fn default_error_name(name: &mut String) {
+    if name.is_empty() {
+        "Error".clone_into(name);
+    }
+}
+
 /// Wraps a [`JsError`] in a [`JsErrorBox`], defaulting an empty class name to `"Error"`.
 pub(crate) fn js_error_to_box(mut error: JsError) -> JsErrorBox {
-    if error.name.is_empty() {
-        "Error".clone_into(&mut error.name);
-    }
+    default_error_name(&mut error.name);
     JsErrorBox::from(error)
 }

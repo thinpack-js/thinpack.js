@@ -75,13 +75,6 @@ impl RuntimeCore {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_fail_install_at(index: usize) -> Result<Self, CoreError> {
-        let core = Self::new()?;
-        core.set_fail_install_after(index);
-        Ok(core)
-    }
-
-    #[cfg(test)]
     pub(crate) fn set_fail_install_after(&self, index: usize) {
         self.runtime.set_fail_install_after(index);
     }

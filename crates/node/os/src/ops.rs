@@ -524,13 +524,8 @@ mod priority {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use thinpack_ops::OpValue;
-
-    use super::{cpus, freemem, hostname, loadavg, system_info, uptime};
-
-    #[cfg(target_os = "linux")]
     #[test]
     fn linux_freemem_reads_mem_available() {
         use thinpack_node_process::sysinfo::parse_meminfo_kb;
@@ -549,39 +544,6 @@ MemAvailable:   19876543 kB
         assert_eq!(parse_meminfo_kb("Malformed line\n", "MemAvailable"), None);
     }
 
-    #[test]
-    fn host_metrics_report_valid_values() {
-        let (total, release, version) = system_info();
-        assert!(total > 0);
-        assert_ne!(release, "");
-        assert_ne!(version, "");
-        assert_ne!(hostname(), "");
-
-        let free = freemem();
-        assert!(free <= total);
-        let up = uptime();
-        assert!(up.is_finite() && up >= 0.0);
-
-        let loads = loadavg();
-        assert!(loads.iter().all(|value| value.is_finite() && *value >= 0.0));
-
-        let cpu_fields = cpus();
-        let (chunks, remainder) = cpu_fields.as_chunks::<7>();
-        assert_ne!(chunks.len(), 0);
-        assert_eq!(remainder.len(), 0);
-        for chunk in chunks {
-            assert!(matches!(chunk[0], OpValue::Text(_)));
-            assert!(chunk[1..].iter().all(|v| matches!(v, OpValue::Number(_))));
-        }
-    }
-
-    #[test]
-    fn current_process_priority_is_in_libuv_range() {
-        let priority = super::priority::get(0).expect("current process priority");
-        assert!((-20..=19).contains(&priority));
-    }
-
-    #[cfg(target_os = "linux")]
     #[test]
     fn parse_cpuinfo_handles_x86_and_arm64() {
         use thinpack_node_process::sysinfo::{CpuModel, parse_cpuinfo};

@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use oxc_ast::ast::{Argument, CallExpression, Expression, ObjectPropertyKind};
 use thinpack_resolve::{Conditions, Resolver};
 
-use super::assets::{directory_options, path_matches_extensions};
+use super::assets::directory_options;
 use super::{SpecifierCollector, path_specifier};
 use crate::{
-    StaticDir, Warning, ast_util, discovery, manifest, prebuild, record_static_dir, require,
-    semantic_util, static_path,
+    StaticDir, Warning, ast_util, discovery, manifest, path_matches_extensions, prebuild,
+    record_static_dir, require, semantic_util, static_path,
 };
 
 /// The package directory a `bindings` call resolves from: the first ancestor
@@ -61,14 +61,14 @@ impl<'a> SpecifierCollector<'a, '_> {
         let mut targets = BTreeSet::new();
         if require::module_source(callee, self.semantic) == Some("pino") {
             for argument in call.arguments.iter().filter_map(Argument::as_expression) {
-                collect_pino_logger_options(argument, &mut targets);
+                collect_pino_targets(argument, PinoSlot::LoggerOptions, &mut targets);
             }
         } else if let Expression::StaticMemberExpression(member) = callee
             && member.property.name == "transport"
             && require::module_source(&member.object, self.semantic) == Some("pino")
         {
             if let Some(argument) = call.arguments.first().and_then(Argument::as_expression) {
-                collect_transport_config(argument, &mut targets);
+                collect_pino_targets(argument, PinoSlot::TransportConfig, &mut targets);
             }
         } else {
             return;
@@ -233,7 +233,9 @@ impl<'a> SpecifierCollector<'a, '_> {
         let optional = self.try_depth > 0;
         let mut files: Vec<PathBuf> = entries
             .into_iter()
-            .filter(|path| self.resolver.is_file(path) && path_matches_extensions(path, extensions))
+            .filter(|path| {
+                self.resolver.is_file(path) && path_matches_extensions(path, extensions, true)
+            })
             .collect();
         files.sort();
         for path in files {
@@ -458,35 +460,31 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 }
 
-fn collect_pino_logger_options<'a>(expression: &'a Expression<'a>, targets: &mut BTreeSet<String>) {
-    match expression.without_parentheses() {
-        Expression::ObjectExpression(object) => {
-            for entry in &object.properties {
-                let ObjectPropertyKind::ObjectProperty(property) = entry else {
-                    continue;
-                };
-                if !property.key.is_computed()
-                    && ast_util::property_key(&property.key) == Some("transport")
-                {
-                    collect_transport_config(&property.value, targets);
-                }
-            }
-        }
-        Expression::ConditionalExpression(branch) => {
-            collect_pino_logger_options(&branch.consequent, targets);
-            collect_pino_logger_options(&branch.alternate, targets);
-        }
-        Expression::LogicalExpression(logical) => {
-            collect_pino_logger_options(&logical.left, targets);
-            collect_pino_logger_options(&logical.right, targets);
-        }
-        _ => {}
-    }
+#[derive(Clone, Copy)]
+enum PinoSlot {
+    LoggerOptions,
+    TransportConfig,
+    TransportEntries,
+    TargetString,
 }
 
-fn collect_transport_config<'a>(expression: &'a Expression<'a>, targets: &mut BTreeSet<String>) {
+fn collect_pino_targets<'a>(
+    expression: &'a Expression<'a>,
+    slot: PinoSlot,
+    targets: &mut BTreeSet<String>,
+) {
     match expression.without_parentheses() {
-        Expression::ObjectExpression(object) => {
+        Expression::ConditionalExpression(branch) => {
+            collect_pino_targets(&branch.consequent, slot, targets);
+            collect_pino_targets(&branch.alternate, slot, targets);
+        }
+        Expression::LogicalExpression(logical) => {
+            collect_pino_targets(&logical.left, slot, targets);
+            collect_pino_targets(&logical.right, slot, targets);
+        }
+        Expression::ObjectExpression(object)
+            if matches!(slot, PinoSlot::LoggerOptions | PinoSlot::TransportConfig) =>
+        {
             for entry in &object.properties {
                 let ObjectPropertyKind::ObjectProperty(property) = entry else {
                     continue;
@@ -494,75 +492,34 @@ fn collect_transport_config<'a>(expression: &'a Expression<'a>, targets: &mut BT
                 if property.key.is_computed() {
                     continue;
                 }
-                match ast_util::property_key(&property.key) {
-                    Some("target") => collect_transport_target_strings(&property.value, targets),
-                    Some("targets" | "pipeline") => {
-                        collect_transport_entries(&property.value, targets);
+                match (slot, ast_util::property_key(&property.key)) {
+                    (PinoSlot::LoggerOptions, Some("transport")) => {
+                        collect_pino_targets(&property.value, PinoSlot::TransportConfig, targets);
+                    }
+                    (PinoSlot::TransportConfig, Some("target")) => {
+                        collect_pino_targets(&property.value, PinoSlot::TargetString, targets);
+                    }
+                    (PinoSlot::TransportConfig, Some("targets" | "pipeline")) => {
+                        collect_pino_targets(&property.value, PinoSlot::TransportEntries, targets);
                     }
                     _ => {}
                 }
             }
         }
-        Expression::ConditionalExpression(branch) => {
-            collect_transport_config(&branch.consequent, targets);
-            collect_transport_config(&branch.alternate, targets);
-        }
-        Expression::LogicalExpression(logical) => {
-            collect_transport_config(&logical.left, targets);
-            collect_transport_config(&logical.right, targets);
-        }
-        _ => {}
-    }
-}
-
-fn collect_transport_entries<'a>(expression: &'a Expression<'a>, targets: &mut BTreeSet<String>) {
-    match expression.without_parentheses() {
-        Expression::ArrayExpression(array) => {
+        Expression::ArrayExpression(array) if matches!(slot, PinoSlot::TransportEntries) => {
             for element in &array.elements {
                 if let Some(expression) = element.as_expression() {
-                    collect_transport_entries(expression, targets);
+                    collect_pino_targets(expression, PinoSlot::TransportEntries, targets);
                 }
             }
         }
-        Expression::ConditionalExpression(branch) => {
-            collect_transport_entries(&branch.consequent, targets);
-            collect_transport_entries(&branch.alternate, targets);
+        other if matches!(slot, PinoSlot::TransportEntries) => {
+            collect_pino_targets(other, PinoSlot::TransportConfig, targets);
         }
-        Expression::LogicalExpression(logical) => {
-            collect_transport_entries(&logical.left, targets);
-            collect_transport_entries(&logical.right, targets);
-        }
-        _ => collect_transport_config(expression, targets),
-    }
-}
-
-fn collect_transport_target_strings<'a>(
-    expression: &'a Expression<'a>,
-    targets: &mut BTreeSet<String>,
-) {
-    match expression.without_parentheses() {
-        Expression::StringLiteral(literal) => {
-            if let Some(target) = literal.value.as_str() {
+        other if matches!(slot, PinoSlot::TargetString) => {
+            if let Some(target) = ast_util::literal_string(other) {
                 targets.insert(target.to_owned());
             }
-        }
-        Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
-            if let Some(target) = template
-                .quasis
-                .first()
-                .and_then(|quasi| quasi.value.cooked)
-                .and_then(oxc_str::JSStr::as_str)
-            {
-                targets.insert(target.to_owned());
-            }
-        }
-        Expression::ConditionalExpression(branch) => {
-            collect_transport_target_strings(&branch.consequent, targets);
-            collect_transport_target_strings(&branch.alternate, targets);
-        }
-        Expression::LogicalExpression(logical) => {
-            collect_transport_target_strings(&logical.left, targets);
-            collect_transport_target_strings(&logical.right, targets);
         }
         _ => {}
     }

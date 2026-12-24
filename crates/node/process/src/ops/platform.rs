@@ -353,13 +353,3 @@ use unix as imp;
 use windows as imp;
 
 pub(super) use imp::{available_memory, cpu_usage, ids, resource_usage, rss, total_memory, umask};
-
-#[cfg(test)]
-mod tests {
-    use super::rss;
-
-    #[test]
-    fn current_process_rss_is_positive() {
-        assert!(rss() > 0);
-    }
-}

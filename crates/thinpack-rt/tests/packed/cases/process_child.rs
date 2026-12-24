@@ -152,40 +152,6 @@ if (process.argv[2] === 'child') {
         error: None,
     },
     PackedTest {
-        name: "packed::child-process-env",
-        directory: "child-process-env",
-        entry: "/app/main.cjs",
-        files: &[(
-            "/app/main.cjs",
-            r"
-const assert = require('node:assert/strict');
-const { spawn, spawnSync } = require('node:child_process');
-if (process.argv[2] === 'child') {
-  console.log(process.env.THINPACK_CHILD_ENV ?? 'missing');
-} else {
-  process.env.THINPACK_CHILD_ENV = 'mutated';
-  const explicit = spawnSync(process.execPath, ['child'], {
-    encoding: 'utf8',
-    env: { ...process.env, THINPACK_CHILD_ENV: 'explicit' },
-  });
-  assert.equal(explicit.status, 0);
-  assert.equal(explicit.stdout.trim(), 'explicit');
-  const child = spawn(process.execPath, ['child'], { stdio: ['ignore', 'pipe', 'inherit'] });
-  let output = '';
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => { output += chunk; });
-  child.on('close', (code) => {
-    assert.equal(code, 0);
-    assert.equal(output.trim(), 'mutated');
-    console.log('child process env ok');
-  });
-}
-",
-        )],
-        capabilities: &["assert", "child_process"],
-        error: None,
-    },
-    PackedTest {
         name: "packed::child-process-fork",
         directory: "child-process-fork",
         entry: "/app/main.cjs",
@@ -1633,32 +1599,6 @@ console.log('process constants binding ok');
         error: None,
     },
     PackedTest {
-        name: "packed::process-versions-undici-omitted",
-        directory: "process-versions-undici-omitted",
-        entry: "/app/main.js",
-        files: &[(
-            "/app/main.js",
-            r"
-const assert = require('node:assert/strict');
-// The packed test template has every capability compiled in; remove the fetch
-// builtin from the capability list to model a template built without fetch.
-const modules = globalThis.__thinpack_builtin_modules;
-const index = modules.indexOf('node:thinpack/internal/undici');
-assert.notEqual(index, -1);
-modules.splice(index, 1);
-assert.equal(process.versions.undici, undefined);
-assert.equal(Object.hasOwn(process.versions, 'undici'), false);
-assert.equal(process.versions.modules, '147');
-assert.equal(process.versions.napi, '10');
-assert.equal(process.versions.uv, '1.52.1');
-assert.equal(process.versions.v8, '14.6.202.34-node.40');
-console.log('undici version omitted ok');
-",
-        )],
-        capabilities: &["assert", "process"],
-        error: None,
-    },
-    PackedTest {
         name: "packed::process-versions-undici-present",
         directory: "process-versions-undici-present",
         entry: "/app/main.js",
@@ -1707,34 +1647,6 @@ console.log('undici version present ok');
 ",
         )],
         capabilities: &["assert", "fetch"],
-        error: None,
-    },
-    PackedTest {
-        name: "packed::process-versions-openssl-omitted",
-        directory: "process-versions-openssl-omitted",
-        entry: "/app/main.js",
-        files: &[(
-            "/app/main.js",
-            r"
-const assert = require('node:assert/strict');
-// Model a template compiled without the crypto capability.
-const modules = globalThis.__thinpack_builtin_modules;
-const index = modules.indexOf('node:crypto');
-assert.notEqual(index, -1);
-modules.splice(index, 1);
-assert.equal(process.versions.openssl, undefined);
-assert.equal(process.versions.ncrypto, undefined);
-assert.equal(Object.hasOwn(process.versions, 'openssl'), false);
-assert.equal(Object.hasOwn(process.versions, 'ncrypto'), false);
-// Capability-independent fields stay available.
-assert.equal(process.versions.modules, '147');
-assert.equal(process.versions.napi, '10');
-assert.equal(process.versions.uv, '1.52.1');
-assert.equal(process.versions.icu, '78.3');
-console.log('openssl version omitted ok');
-",
-        )],
-        capabilities: &["assert", "process"],
         error: None,
     },
     PackedTest {

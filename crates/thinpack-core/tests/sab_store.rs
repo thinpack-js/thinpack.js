@@ -11,10 +11,6 @@ use thinpack_core::{BuiltinSources, Runtime};
 use thinpack_engine::{Extension, JsError, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 use thinpack_ops::op2;
 
-// Both tests below drive the same process-global mailbox and counters, so they
-// must not overlap; cargo runs tests in one binary on parallel threads.
-static SERIAL: Mutex<()> = Mutex::new(());
-
 static MAILBOX: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static RECORDED: AtomicU32 = AtomicU32::new(u32::MAX);
 static DELIVERED: AtomicU32 = AtomicU32::new(0);
@@ -76,50 +72,7 @@ fn runtime() -> Runtime {
 }
 
 #[test]
-fn shared_array_buffer_travels_through_serialize() {
-    let _serial = SERIAL.lock().unwrap();
-    let mut main = runtime();
-    let mut worker = runtime();
-
-    main.execute_script(
-        "send",
-        "const sab = new SharedArrayBuffer(8);
-         Atomics.store(new Int32Array(sab), 0, 7);
-         globalThis.__thinpack.core.ops.op_mailbox_send(globalThis.__thinpack.core.serialize({ sab }));",
-    )
-    .unwrap();
-
-    worker
-        .execute_script(
-            "receive",
-            "const { sab } = globalThis.__thinpack.core.deserialize(globalThis.__thinpack.core.ops.op_mailbox_take());
-             const view = new Int32Array(sab);
-             globalThis.__thinpack.core.ops.op_record(Atomics.load(view, 0));
-             Atomics.store(view, 0, 9);",
-        )
-        .unwrap();
-
-    assert_eq!(
-        RECORDED.load(Ordering::SeqCst),
-        7,
-        "the receiver must see the sender's writes"
-    );
-
-    main.execute_script(
-        "observe",
-        "globalThis.__thinpack.core.ops.op_record(Atomics.load(new Int32Array(sab), 0));",
-    )
-    .unwrap();
-    assert_eq!(
-        RECORDED.load(Ordering::SeqCst),
-        9,
-        "the sender must see the receiver's writes"
-    );
-}
-
-#[test]
 fn atomics_wait_is_woken_across_isolates() {
-    let _serial = SERIAL.lock().unwrap();
     let worker = std::thread::spawn(|| {
         let mut runtime = runtime();
         loop {

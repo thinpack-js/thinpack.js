@@ -1104,11 +1104,8 @@ mod tests {
 
     #[test]
     fn cjs_source_cache_validates_host_fingerprint_and_serves_packed_directly() {
-        let dir = std::env::temp_dir().join(format!("thinpack-cjs-fp-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).expect("create temp dir");
-        let path = dir.join("mod.cjs");
-        std::fs::write(&path, "exports.v = 1;\n").expect("write v1");
+        let dir = crate::tests::harness::FixtureDir::new("cjs-fp");
+        let path = dir.write("mod.cjs", "exports.v = 1;\n");
         let fp = fs_fingerprint(&path).expect("fingerprint v1");
 
         let mut cache = CjsSourceCache::default();
@@ -1147,7 +1144,5 @@ mod tests {
         );
         std::fs::write(&path, "exports.v = 200;\n").expect("write v2");
         assert!(cache.take("file:///host/mod.cjs").is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

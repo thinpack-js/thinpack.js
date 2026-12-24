@@ -58,51 +58,6 @@ fn parse_cipher_mode(algorithm: &str, key: &[u8]) -> Result<CipherMode, JsErrorB
     }
 }
 
-fn cipher_slice(
-    algorithm: &str,
-    key: &[u8],
-    iv: &[u8],
-    aad: &[u8],
-    data: &[u8],
-    encrypt: bool,
-    padding: bool,
-) -> Result<Vec<u8>, JsErrorBox> {
-    match parse_cipher_mode(algorithm, key)? {
-        CipherMode::Gcm => {
-            let iv: &Nonce<U12> = iv
-                .try_into()
-                .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_IVLEN"))?;
-            if encrypt {
-                let mut output = Vec::with_capacity(data.len() + 16);
-                output.extend_from_slice(data);
-                gcm_encrypt_in_place(key, iv, aad, output)
-            } else {
-                if data.len() < 16 {
-                    return Err(cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"));
-                }
-                let (ciphertext, tag) = data.split_at(data.len() - 16);
-                gcm_decrypt_detached(key, iv, aad, ciphertext.to_vec(), tag)
-            }
-        }
-        CipherMode::Cbc => {
-            if iv.len() != 16 {
-                return Err(cipher_error("ERR_CRYPTO_INVALID_IVLEN"));
-            }
-            if encrypt {
-                cbc_encrypt(key, iv, data, padding)
-            } else {
-                cbc_decrypt(key, iv, data, padding)
-            }
-        }
-        CipherMode::Ctr => {
-            if iv.len() != 16 {
-                return Err(cipher_error("ERR_CRYPTO_INVALID_IVLEN"));
-            }
-            ctr_apply_in_place(key, iv, data.to_vec())
-        }
-    }
-}
-
 fn cipher_owned(
     algorithm: &str,
     key: &[u8],
@@ -278,20 +233,6 @@ fn ctr_apply_in_place(key: &[u8], iv: &[u8], mut output: Vec<u8>) -> Result<Vec<
         _ => return Err(cipher_error("ERR_CRYPTO_INVALID_KEYLEN")),
     }
     Ok(output)
-}
-
-#[op2]
-#[buffer]
-pub(super) fn op_crypto_cipher(
-    #[string] algorithm: &str,
-    #[buffer] key: &[u8],
-    #[buffer] iv: &[u8],
-    #[buffer] aad: &[u8],
-    #[buffer] data: &[u8],
-    #[smi] encrypt: u32,
-    #[smi] padding: u32,
-) -> Result<Vec<u8>, JsErrorBox> {
-    cipher_slice(algorithm, key, iv, aad, data, encrypt != 0, padding != 0)
 }
 
 #[op2(async(lazy))]
@@ -902,20 +843,18 @@ impl CbcDecryptState {
 
 #[cfg(test)]
 mod tests {
-    use super::{cipher_owned, cipher_slice};
+    use super::cipher_owned;
 
     #[test]
-    fn gcm_and_ctr_roundtrip_slice_and_owned() {
+    fn gcm_and_ctr_roundtrip_owned() {
         let key = [0x42u8; 32];
         let iv12 = [0x11u8; 12];
         let iv16 = [0x22u8; 16];
         let aad = b"header";
         let plaintext = b"hello thinpack aes in-place";
 
-        let ct_slice = cipher_slice("AES-256-GCM", &key, &iv12, aad, plaintext, true, false)
-            .expect("gcm slice encrypt");
         let ct_owned = cipher_owned(
-            "aes-256-gcm",
+            "AES-256-GCM",
             &key,
             &iv12,
             aad,
@@ -924,13 +863,8 @@ mod tests {
             false,
         )
         .expect("gcm owned encrypt");
-        assert_eq!(ct_slice, ct_owned);
-
-        let pt_slice = cipher_slice("aes-256-gcm", &key, &iv12, aad, &ct_slice, false, false)
-            .expect("gcm slice decrypt");
         let pt_owned = cipher_owned("aes-256-gcm", &key, &iv12, aad, ct_owned, false, false)
             .expect("gcm owned decrypt");
-        assert_eq!(pt_slice, plaintext);
         assert_eq!(pt_owned, plaintext);
 
         let ctr_encrypted = cipher_owned(
@@ -954,15 +888,6 @@ mod tests {
         let key = [0x11u8; 16];
         let iv = [0x22u8; 16];
 
-        let slice_err = cipher_slice("aes-128-cbc", &key, &iv, &[], b"short", true, false)
-            .expect_err("unaligned slice must return error");
-        assert!(
-            slice_err
-                .to_string()
-                .contains("ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH"),
-            "unexpected error: {slice_err}"
-        );
-
         let owned_err = cipher_owned("aes-128-cbc", &key, &iv, &[], vec![1, 2, 3], true, false)
             .expect_err("unaligned owned buffer must return error");
         assert!(
@@ -972,10 +897,10 @@ mod tests {
             "unexpected error: {owned_err}"
         );
 
-        let aligned = [0x33u8; 16];
-        let ciphertext = cipher_slice("aes-128-cbc", &key, &iv, &[], &aligned, true, false)
+        let aligned = vec![0x33u8; 16];
+        let ciphertext = cipher_owned("aes-128-cbc", &key, &iv, &[], aligned.clone(), true, false)
             .expect("aligned no-padding encrypt");
-        let plaintext = cipher_slice("aes-128-cbc", &key, &iv, &[], &ciphertext, false, false)
+        let plaintext = cipher_owned("aes-128-cbc", &key, &iv, &[], ciphertext, false, false)
             .expect("aligned no-padding decrypt");
         assert_eq!(plaintext, aligned);
     }

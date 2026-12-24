@@ -382,11 +382,49 @@ mod tests {
         assert!(rendered.contains("empty module name"), "{rendered}");
         assert!(rendered.contains("dns,,os"), "{rendered}");
 
+        let err =
+            parse(&["pack", "app.js", "--without", ",dns"]).expect_err("leading empty module");
+        let rendered = err.to_string();
+        assert!(rendered.contains("--without"), "{rendered}");
+        assert!(rendered.contains("empty module name"), "{rendered}");
+        assert!(rendered.contains(",dns"), "{rendered}");
+
+        let err = parse(&["pack", "app.js", "--backend", "jsc"]).expect_err("unknown backend");
+        assert!(
+            err.to_string()
+                .contains("unknown backend `jsc`; expected quickjs"),
+            "{err}"
+        );
+
         let err = parse(&["pack", "app.js", "--asset", "missing-equals"]).expect_err("bad asset");
         assert!(err.to_string().contains("<key>=<path>"));
 
         let err = parse(&["pack", "app.js", "--asset", "=file.txt"]).expect_err("empty key");
         assert!(err.to_string().contains("asset key must not be empty"));
+    }
+
+    #[test]
+    fn removed_pack_overrides_are_rejected() {
+        let err = parse(&["pack", "main.js", "--template", "thinpack-rt"])
+            .expect_err("accepted --template");
+        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("unexpected argument '--template'"),
+            "{rendered}"
+        );
+
+        for args in [
+            ["run", "main.js", "--link-kit", "unused"],
+            ["warm-cache", "main.js", "--link-kit", "unused"],
+            ["run", "main.js", "--target", "unused"],
+            ["warm-cache", "main.js", "--target", "unused"],
+        ] {
+            let err = parse(&args).expect_err(&format!("accepted {args:?}"));
+            assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+            let rendered = err.to_string();
+            assert!(rendered.contains("unexpected argument"), "{rendered}");
+        }
     }
 
     #[test]

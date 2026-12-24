@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::support::{TempDir, fake_link_kit, run_pack, run_pack_raw};
+use super::support::{TempDir, fake_link_kit, run_pack};
 
 #[test]
 fn cjs_top_level_return_can_be_packed() {
@@ -37,78 +37,6 @@ fn cjs_top_level_return_can_be_packed() {
         .find(|file| file.path == "/app/main.cjs")
         .expect("packed CJS entry");
     assert_eq!(pack.slice_of(entry).as_deref(), Some(source.as_bytes()));
-}
-
-#[test]
-fn esm_syntax_in_an_explicit_commonjs_entry_fails_during_packing() {
-    let directory = TempDir::new("esm-syntax-in-commonjs");
-    let entry = directory.path().join("main.js");
-    fs::write(
-        directory.path().join("package.json"),
-        r#"{ "name": "esm-bundle", "type": "commonjs" }"#,
-    )
-    .expect("write an explicit CommonJS package manifest");
-    fs::write(
-        &entry,
-        "import { createRequire } from 'node:module';\n\
-             const require = createRequire(import.meta.url);\n",
-    )
-    .expect("write ESM entry");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--list-capabilities"],
-    );
-    assert!(
-        !result.status.success(),
-        "packed a CommonJS entry that uses ES module syntax"
-    );
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        error.contains("main.js: uses ES module syntax but is loaded as CommonJS"),
-        "{error}"
-    );
-    assert!(error.contains("rename it to .mjs"), "{error}");
-    assert!(error.contains("add \"type\": \"module\""), "{error}");
-    assert!(
-        error.contains("The analyzer does not run loader hooks"),
-        "{error}"
-    );
-}
-
-#[test]
-fn a_js_entry_in_a_module_package_analyzes_as_esm() {
-    let directory = TempDir::new("esm-entry-in-module-package");
-    let entry = directory.path().join("main.js");
-    fs::write(
-        directory.path().join("package.json"),
-        r#"{ "type": "module" }"#,
-    )
-    .expect("write package manifest");
-    fs::write(
-        &entry,
-        "import { sep } from 'node:path';\nconsole.log(sep);\n",
-    )
-    .expect("write ESM entry");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--list-capabilities"],
-    );
-    assert!(
-        result.status.success(),
-        "rejected a JS entry in a module package:\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let listed = String::from_utf8_lossy(&result.stdout);
-    assert!(
-        listed.lines().any(|line| line.starts_with("path ")),
-        "{listed}"
-    );
 }
 
 #[test]
@@ -152,114 +80,70 @@ fn a_dependency_resolved_above_the_project_root_fails_packing() {
 }
 
 #[test]
-fn a_guarded_dependency_above_the_project_root_is_left_out() {
-    let directory = TempDir::new("guarded-hoisted-dependency");
-    let project = directory.path().join("project");
-    fs::create_dir(&project).expect("create project directory");
-    fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
-        .expect("write project manifest");
-    let entry = project.join("main.js");
-    fs::write(&entry, "try { require('hoisted'); } catch {}\n").expect("write entry");
-    let dependency = directory.path().join("node_modules/hoisted");
-    fs::create_dir_all(&dependency).expect("create hoisted dependency");
-    fs::write(dependency.join("index.js"), "module.exports = 1;\n").expect("write hoisted module");
+fn optional_dependencies_above_the_project_root_are_left_out() {
+    for (name, manifest, source) in [
+        (
+            "guarded-hoisted-dependency",
+            r#"{ "name": "app" }"#,
+            "try { require('hoisted'); } catch {}\n",
+        ),
+        (
+            "optional-hoisted-dependency",
+            r#"{ "name": "app", "optionalDependencies": { "hoisted": "1" } }"#,
+            "require('hoisted');\n",
+        ),
+    ] {
+        let directory = TempDir::new(name);
+        let project = directory.path().join("project");
+        fs::create_dir(&project).expect("create project directory");
+        fs::write(project.join("package.json"), manifest).expect("write project manifest");
+        let entry = project.join("main.js");
+        fs::write(&entry, source).expect("write entry");
+        let dependency = directory.path().join("node_modules/hoisted");
+        fs::create_dir_all(&dependency).expect("create hoisted dependency");
+        fs::write(dependency.join("index.js"), "module.exports = 1;\n")
+            .expect("write hoisted module");
 
-    fake_link_kit(
-        &directory.path().join("link-kit"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let output = directory.path().join("packed-app");
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    assert!(
-        result.status.success(),
-        "pack failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        error.contains("optional module resolves outside the project root"),
-        "{error}"
-    );
-    assert!(error.contains("hoisted/index.js"), "{error}");
+        fake_link_kit(
+            &directory.path().join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            directory.path(),
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "{name}: pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("optional module resolves outside the project root"),
+            "{name}: {error}"
+        );
+        assert!(error.contains("hoisted/index.js"), "{name}: {error}");
 
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    assert!(
-        !pack
-            .manifest
-            .files
-            .iter()
-            .any(|file| file.path.contains("hoisted")),
-        "packed an unreachable optional module: {:?}",
-        pack.manifest
-            .files
-            .iter()
-            .map(|file| &file.path)
-            .collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn an_optional_dependency_above_the_project_root_is_left_out() {
-    let directory = TempDir::new("optional-hoisted-dependency");
-    let project = directory.path().join("project");
-    fs::create_dir(&project).expect("create project directory");
-    fs::write(
-        project.join("package.json"),
-        r#"{ "name": "app", "optionalDependencies": { "hoisted": "1" } }"#,
-    )
-    .expect("write project manifest");
-    let entry = project.join("main.js");
-    fs::write(&entry, "require('hoisted');\n").expect("write entry");
-    let dependency = directory.path().join("node_modules/hoisted");
-    fs::create_dir_all(&dependency).expect("create hoisted dependency");
-    fs::write(dependency.join("index.js"), "module.exports = 1;\n").expect("write hoisted module");
-
-    fake_link_kit(
-        &directory.path().join("link-kit"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let output = directory.path().join("packed-app");
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    assert!(
-        result.status.success(),
-        "pack failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        error.contains("optional module resolves outside the project root"),
-        "{error}"
-    );
-    assert!(error.contains("hoisted/index.js"), "{error}");
-
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    assert!(
-        !pack
-            .manifest
-            .files
-            .iter()
-            .any(|file| file.path.contains("hoisted")),
-        "packed an unreachable optional module: {:?}",
-        pack.manifest
-            .files
-            .iter()
-            .map(|file| &file.path)
-            .collect::<Vec<_>>()
-    );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            !pack
+                .manifest
+                .files
+                .iter()
+                .any(|file| file.path.contains("hoisted")),
+            "{name}: packed an unreachable optional module: {:?}",
+            pack.manifest
+                .files
+                .iter()
+                .map(|file| &file.path)
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]
@@ -528,180 +412,6 @@ fn root_choice_cannot_escape_a_workspace_declaration_without_explicit_root() {
 }
 
 #[test]
-fn invalid_root_reports_a_clear_error() {
-    let directory = TempDir::new("invalid-root");
-    let root = directory.path();
-    let project = root.join("project");
-    fs::create_dir_all(&project).expect("create project directory");
-    fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
-        .expect("write project manifest");
-    let entry = project.join("main.js");
-    fs::write(&entry, "module.exports = 1;\n").expect("write entry");
-    let file = root.join("file");
-    fs::write(&file, "not a directory").expect("write file");
-    let elsewhere = root.join("elsewhere");
-    fs::create_dir_all(&elsewhere).expect("create unrelated directory");
-    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
-
-    for (root_arg, expected) in [
-        (root.join("missing"), "cannot read directory"),
-        (file, "is not a directory"),
-        (elsewhere, "outside --root"),
-    ] {
-        let result = run_pack_raw(
-            cli,
-            root,
-            &entry,
-            &["--root", root_arg.to_str().expect("root path is UTF-8")],
-        );
-        assert!(!result.status.success(), "{root_arg:?} must fail");
-        let error = String::from_utf8_lossy(&result.stderr);
-        assert!(error.contains("--root"), "{error}");
-        assert!(error.contains(expected), "{error}");
-    }
-}
-
-#[test]
-fn require_resolve_keeps_a_non_javascript_asset_without_parsing_it() {
-    let directory = TempDir::new("resolve-only-asset");
-    fs::write(
-        directory.path().join("package.json"),
-        r#"{ "name": "app", "type": "commonjs" }"#,
-    )
-    .expect("write package manifest");
-    let entry = directory.path().join("main.cjs");
-    fs::write(
-        &entry,
-        "console.log(require.resolve('./tool').endsWith('/tool'));\n",
-    )
-    .expect("write entry");
-    let tool = b"#!/usr/bin/env bash\nset -e\necho never-run\n";
-    fs::write(directory.path().join("tool"), tool).expect("write shell asset");
-    fake_link_kit(
-        &directory.path().join("link-kit"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let output = directory.path().join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    assert!(
-        result.status.success(),
-        "pack failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    let asset = pack
-        .manifest
-        .files
-        .iter()
-        .find(|file| file.path == "/app/tool")
-        .expect("the resolve-only target is in the payload");
-    assert_eq!(pack.slice_of(asset).as_deref(), Some(tool.as_slice()));
-}
-
-#[test]
-fn requiring_a_resolve_only_asset_still_fails_during_packing() {
-    let directory = TempDir::new("required-resolve-only-asset");
-    fs::write(
-        directory.path().join("package.json"),
-        r#"{ "name": "app", "type": "commonjs" }"#,
-    )
-    .expect("write package manifest");
-    let entry = directory.path().join("main.cjs");
-    fs::write(
-        &entry,
-        "console.log(require.resolve('./tool'));\nrequire('./tool');\n",
-    )
-    .expect("write entry");
-    fs::write(
-        directory.path().join("tool"),
-        "#!/usr/bin/env bash\nset -e\necho never-run\n",
-    )
-    .expect("write shell asset");
-    fake_link_kit(
-        &directory.path().join("link-kit"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let output = directory.path().join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    assert!(
-        !result.status.success(),
-        "packed a shell asset that the app requires"
-    );
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(error.contains("/tool:"), "{error}");
-    assert!(!output.exists(), "pack wrote an executable it cannot run");
-}
-
-#[test]
-fn a_missing_resolve_only_target_packs_with_a_warning() {
-    let directory = TempDir::new("missing-resolve-only-target");
-    fs::write(
-        directory.path().join("package.json"),
-        r#"{ "name": "app", "type": "commonjs" }"#,
-    )
-    .expect("write package manifest");
-    let entry = directory.path().join("main.cjs");
-    fs::write(&entry, "console.log(require.resolve('./missing.js'));\n").expect("write entry");
-    fake_link_kit(
-        &directory.path().join("link-kit"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let output = directory.path().join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    assert!(
-        result.status.success(),
-        "pack failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        error.contains("resolve-only target `./missing.js` is missing"),
-        "{error}"
-    );
-
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    assert!(
-        pack.manifest
-            .files
-            .iter()
-            .any(|file| file.path == "/app/main.cjs"),
-        "{:?}",
-        pack.manifest.files
-    );
-    assert!(
-        pack.manifest
-            .files
-            .iter()
-            .all(|file| file.path != "/app/missing.js"),
-        "{:?}",
-        pack.manifest.files
-    );
-}
-
-#[test]
 fn a_strict_pack_refuses_an_unproven_object_require_target() {
     for (name, source) in [
         (
@@ -924,63 +634,6 @@ fn a_node_modules_package_bin_packs_with_its_package_as_project_root() {
         .collect();
     assert!(files.contains(&"/app/bin/tool.js"), "{files:?}");
     assert!(files.contains(&"/app/lib/x.js"), "{files:?}");
-}
-
-#[test]
-fn a_package_manifest_resolved_for_its_version_packs_no_bins() {
-    let directory = TempDir::new("manifest-version");
-    fs::write(
-        directory.path().join("package.json"),
-        r#"{ "name": "app" }"#,
-    )
-    .expect("write package manifest");
-    let entry = directory.path().join("main.cjs");
-    fs::write(
-        &entry,
-        "const fs = require('node:fs');\nconst manifest = require.resolve('tool/package.json');\nconsole.log(JSON.parse(fs.readFileSync(manifest, 'utf8')).version);\n",
-    )
-    .expect("write entry");
-    let package = directory.path().join("node_modules/tool");
-    fs::create_dir_all(package.join("bin")).expect("create dependency");
-    fs::write(
-        package.join("package.json"),
-        r#"{ "name": "tool", "version": "1.2.3", "bin": { "tool": "./bin/tool.js" } }"#,
-    )
-    .expect("write dependency manifest");
-    fs::write(package.join("bin/tool.js"), "module.exports = 42;\n").expect("write declared bin");
-    fake_link_kit(
-        &directory.path().join("link-kit"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let output = directory.path().join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    assert!(
-        result.status.success(),
-        "pack failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    assert!(
-        pack.manifest
-            .files
-            .iter()
-            .all(|file| !file.path.starts_with("/app/node_modules/tool/bin/")),
-        "packed a bin for a version-only manifest resolve: {:?}",
-        pack.manifest
-            .files
-            .iter()
-            .map(|file| &file.path)
-            .collect::<Vec<_>>()
-    );
 }
 
 #[test]

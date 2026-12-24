@@ -10,7 +10,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use thinpack_wasm::{
-    Error, ExternKind, ExternType, FuncType, GlobalType, Imports, ValType, Value, WasmEngine,
+    Error, ExternKind, ExternType, FuncType, Function, GlobalType, Imports, ValType, Value,
+    WasmEngine, WasmStore,
 };
 
 const RETURN_42: [u8; 34] = [
@@ -78,438 +79,408 @@ fn engine() -> Option<WasmEngine> {
     }
 }
 
-#[test]
-fn compile_validate_instantiate_and_call() {
+fn with_store(test: impl FnOnce(&WasmStore)) {
     let Some(engine) = engine() else {
         return;
     };
     let store = engine.store().expect("store");
-    assert!(store.validate(&RETURN_42));
+    test(&store);
+}
 
-    let module = store.compile(&RETURN_42).expect("compile");
-    assert_eq!(module.imports().len(), 0);
-    assert_eq!(module.exports().len(), 1);
-    assert_eq!(module.exports()[0].name, "f");
+fn assert_externref_roundtrip(store: &WasmStore, func: &Function, marker: u8, label: &str) {
     assert_eq!(
-        module.exports()[0].ty,
-        ExternType::Func(FuncType::new([], [ValType::I32]))
+        func.call(&[Value::ExternRef(None)])
+            .expect("null externref"),
+        vec![Value::ExternRef(None)]
     );
+    let info = (&raw const marker).cast_mut().cast::<c_void>();
+    let reference = store.extern_ref(info);
+    let result = func
+        .call(&[Value::ExternRef(Some(reference))])
+        .expect(label);
+    match result.as_slice() {
+        [Value::ExternRef(Some(returned))] => assert_eq!(returned.host_info(), info),
+        other => panic!("unexpected {label} result: {other:?}"),
+    }
+}
 
-    let instance = store
-        .instantiate(&module, Imports::new())
-        .expect("instantiate");
-    let function = instance.func("f").expect("export f");
-    assert_eq!(function.ty(), &FuncType::new([], [ValType::I32]));
-    assert_eq!(function.call(&[]).expect("call f"), vec![Value::I32(42)]);
-    assert!(matches!(
-        instance.func("missing"),
-        Err(Error::ExportNotFound(_))
-    ));
+#[test]
+fn compile_validate_instantiate_and_call() {
+    with_store(|store| {
+        assert!(store.validate(&RETURN_42));
+
+        let module = store.compile(&RETURN_42).expect("compile");
+        assert_eq!(module.imports().len(), 0);
+        assert_eq!(module.exports().len(), 1);
+        assert_eq!(module.exports()[0].name, "f");
+        assert_eq!(
+            module.exports()[0].ty,
+            ExternType::Func(FuncType::new([], [ValType::I32]))
+        );
+
+        let instance = store
+            .instantiate(&module, Imports::new())
+            .expect("instantiate");
+        let function = instance.func("f").expect("export f");
+        assert_eq!(function.ty(), &FuncType::new([], [ValType::I32]));
+        assert_eq!(function.call(&[]).expect("call f"), vec![Value::I32(42)]);
+        assert!(matches!(
+            instance.func("missing"),
+            Err(Error::ExportNotFound(_))
+        ));
+    });
 }
 
 #[test]
 fn deep_operand_stack_does_not_overflow_or_change_memory_size() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let module = store.compile(&DEEP_STACK_MODULE).expect("compile");
-    let instance = store
-        .instantiate(&module, Imports::new())
-        .expect("instantiate");
-    let memory = instance.memory("memory").expect("memory");
-    assert_eq!(memory.size(), 1);
-    assert_eq!(memory.data_size(), 65_536);
-    let recurse = instance.func("recurse").expect("recurse");
-    assert_eq!(
-        recurse.call(&[Value::I32(512)]).expect("deep call"),
-        vec![Value::I32(512)]
-    );
+    with_store(|store| {
+        let module = store.compile(&DEEP_STACK_MODULE).expect("compile");
+        let instance = store
+            .instantiate(&module, Imports::new())
+            .expect("instantiate");
+        let memory = instance.memory("memory").expect("memory");
+        assert_eq!(memory.size(), 1);
+        assert_eq!(memory.data_size(), 65_536);
+        let recurse = instance.func("recurse").expect("recurse");
+        assert_eq!(
+            recurse.call(&[Value::I32(512)]).expect("deep call"),
+            vec![Value::I32(512)]
+        );
+    });
 }
 
 #[test]
 fn invalid_module_fails_validation_and_compile() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let invalid = [
-        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01,
-    ];
-    assert!(!store.validate(&invalid));
-    let error = store.compile(&invalid).expect_err("invalid module");
-    assert!(matches!(error, Error::Compile(_)));
-    assert_ne!(error.to_string(), "");
-    assert!(!store.validate(&[]));
-    assert!(matches!(store.compile(&[]), Err(Error::Compile(_))));
+    with_store(|store| {
+        let invalid = [
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01,
+        ];
+        assert!(!store.validate(&invalid));
+        let error = store.compile(&invalid).expect_err("invalid module");
+        assert!(matches!(error, Error::Compile(_)));
+        assert_ne!(error.to_string(), "");
+        assert!(!store.validate(&[]));
+        assert!(matches!(store.compile(&[]), Err(Error::Compile(_))));
+    });
 }
 
 #[test]
 fn host_function_and_memory_operations() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let seen = Rc::new(Cell::new(0));
-    let seen_in_callback = Rc::clone(&seen);
-    let host = store
-        .host_func(
-            FuncType::new([ValType::I32], [ValType::I32]),
-            move |args| match args {
-                [Value::I32(value)] => {
-                    seen_in_callback.set(*value);
-                    if *value == 0 {
-                        return Err(Error::trap("boom"));
+    with_store(|store| {
+        let seen = Rc::new(Cell::new(0));
+        let seen_in_callback = Rc::clone(&seen);
+        let host = store
+            .host_func(
+                FuncType::new([ValType::I32], [ValType::I32]),
+                move |args| match args {
+                    [Value::I32(value)] => {
+                        seen_in_callback.set(*value);
+                        if *value == 0 {
+                            return Err(Error::trap("boom"));
+                        }
+                        Ok(vec![Value::I32(value * 2)])
                     }
-                    Ok(vec![Value::I32(value * 2)])
-                }
-                _ => Err(Error::trap("unexpected host args")),
-            },
-        )
-        .expect("host function");
-    let mut imports = Imports::new();
-    imports.define("env", "host", host);
+                    _ => Err(Error::trap("unexpected host args")),
+                },
+            )
+            .expect("host function");
+        let mut imports = Imports::new();
+        imports.define("env", "host", host);
 
-    let module = store.compile(&HOST_MEMORY_MODULE).expect("compile");
-    assert_eq!(module.imports().len(), 1);
-    assert_eq!(module.imports()[0].module, "env");
-    assert_eq!(module.imports()[0].name, "host");
-    assert_eq!(
-        module.imports()[0].ty,
-        ExternType::Func(FuncType::new([ValType::I32], [ValType::I32]))
-    );
+        let module = store.compile(&HOST_MEMORY_MODULE).expect("compile");
+        assert_eq!(module.imports().len(), 1);
+        assert_eq!(module.imports()[0].module, "env");
+        assert_eq!(module.imports()[0].name, "host");
+        assert_eq!(
+            module.imports()[0].ty,
+            ExternType::Func(FuncType::new([ValType::I32], [ValType::I32]))
+        );
 
-    let instance = store.instantiate(&module, imports).expect("instantiate");
-    let run = instance.func("run").expect("run");
-    assert_eq!(
-        run.call(&[Value::I32(21)]).expect("run host"),
-        vec![Value::I32(42)]
-    );
-    assert_eq!(seen.get(), 21);
-    let trap = run.call(&[Value::I32(0)]).expect_err("host trap");
-    assert!(matches!(trap, Error::Trap { .. }));
-    assert!(trap.to_string().contains("boom"));
+        let instance = store.instantiate(&module, imports).expect("instantiate");
+        let run = instance.func("run").expect("run");
+        assert_eq!(
+            run.call(&[Value::I32(21)]).expect("run host"),
+            vec![Value::I32(42)]
+        );
+        assert_eq!(seen.get(), 21);
+        let trap = run.call(&[Value::I32(0)]).expect_err("host trap");
+        assert!(matches!(trap, Error::Trap { .. }));
+        assert!(trap.to_string().contains("boom"));
 
-    let read8 = instance.func("read8").expect("read8");
-    let memory = instance.memory("memory").expect("memory");
-    assert_eq!(memory.size(), 1);
-    assert_eq!(memory.data_size(), 65_536);
-    let base = memory.data_ptr();
-    assert!(!base.is_null());
+        let read8 = instance.func("read8").expect("read8");
+        let memory = instance.memory("memory").expect("memory");
+        assert_eq!(memory.size(), 1);
+        assert_eq!(memory.data_size(), 65_536);
+        let base = memory.data_ptr();
+        assert!(!base.is_null());
 
-    memory.write(10, &[7, 8, 9]).expect("write memory");
-    assert_eq!(memory.read(10, 3).expect("read memory"), vec![7, 8, 9]);
-    assert_eq!(
-        read8.call(&[Value::I32(10)]).expect("read8"),
-        vec![Value::I32(7)]
-    );
+        memory.write(10, &[7, 8, 9]).expect("write memory");
+        assert_eq!(memory.read(10, 3).expect("read memory"), vec![7, 8, 9]);
+        assert_eq!(
+            read8.call(&[Value::I32(10)]).expect("read8"),
+            vec![Value::I32(7)]
+        );
 
-    assert!(matches!(
-        memory.read(65_535, 2),
-        Err(Error::MemoryOutOfBounds { .. })
-    ));
-    assert!(matches!(
-        memory.write(65_536, &[1]),
-        Err(Error::MemoryOutOfBounds { .. })
-    ));
+        assert!(matches!(
+            memory.read(65_535, 2),
+            Err(Error::MemoryOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            memory.write(65_536, &[1]),
+            Err(Error::MemoryOutOfBounds { .. })
+        ));
 
-    assert_eq!(memory.data_ptr(), base);
-    assert_eq!(memory.read(10, 3).expect("read memory"), vec![7, 8, 9]);
-    // Upstream WAMR 2.4.6's wasm-c-api does not expose host-side memory grow.
-    assert!(matches!(memory.grow(1), Err(Error::MemoryGrowFailed)));
+        assert_eq!(memory.data_ptr(), base);
+        assert_eq!(memory.read(10, 3).expect("read memory"), vec![7, 8, 9]);
+        // Upstream WAMR 2.4.6's wasm-c-api does not expose host-side memory grow.
+        assert!(matches!(memory.grow(1), Err(Error::MemoryGrowFailed)));
+    });
 }
 
 #[test]
 fn function_references_and_table_growth() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let module = store.compile(&FUNCREF_TABLE_MODULE).expect("compile");
-    let instance = store
-        .instantiate(&module, Imports::new())
-        .expect("instantiate");
-    let function = instance.func("f").expect("f");
-    let table = instance.table("table").expect("table");
-    assert_eq!(table.ty().element, ValType::FuncRef);
-    assert_eq!(table.size(), 2);
-    assert_eq!(table.get(0).expect("null slot"), Value::FuncRef(None));
+    with_store(|store| {
+        let module = store.compile(&FUNCREF_TABLE_MODULE).expect("compile");
+        let instance = store
+            .instantiate(&module, Imports::new())
+            .expect("instantiate");
+        let function = instance.func("f").expect("f");
+        let table = instance.table("table").expect("table");
+        assert_eq!(table.ty().element, ValType::FuncRef);
+        assert_eq!(table.size(), 2);
+        assert_eq!(table.get(0).expect("null slot"), Value::FuncRef(None));
 
-    let reference = function.as_func_ref().expect("funcref");
-    table
-        .set(0, Value::FuncRef(Some(reference)))
-        .expect("set funcref");
-    let loaded = table.get(0).expect("get funcref");
-    assert!(matches!(loaded, Value::FuncRef(Some(_))));
+        let reference = function.as_func_ref().expect("funcref");
+        table
+            .set(0, Value::FuncRef(Some(reference)))
+            .expect("set funcref");
+        let loaded = table.get(0).expect("get funcref");
+        assert!(matches!(loaded, Value::FuncRef(Some(_))));
 
-    assert_eq!(table.grow(2, None), Ok(2));
-    assert_eq!(table.size(), 4);
-    assert!(matches!(table.get(2), Ok(Value::FuncRef(None))));
-    let grown_reference = function.as_func_ref().expect("funcref");
-    table
-        .set(2, Value::FuncRef(Some(grown_reference)))
-        .expect("set grown funcref");
-    assert!(matches!(table.get(2), Ok(Value::FuncRef(Some(_)))));
-    assert!(matches!(table.get(9), Err(Error::IndexOutOfBounds { .. })));
+        assert_eq!(table.grow(2, None), Ok(2));
+        assert_eq!(table.size(), 4);
+        assert!(matches!(table.get(2), Ok(Value::FuncRef(None))));
+        let grown_reference = function.as_func_ref().expect("funcref");
+        table
+            .set(2, Value::FuncRef(Some(grown_reference)))
+            .expect("set grown funcref");
+        assert!(matches!(table.get(2), Ok(Value::FuncRef(Some(_)))));
+        assert!(matches!(table.get(9), Err(Error::IndexOutOfBounds { .. })));
+    });
 }
 
 #[test]
 fn extern_references_in_tables() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let module = store.compile(&EXTERNREF_TABLE_MODULE).expect("compile");
-    let instance = store
-        .instantiate(&module, Imports::new())
-        .expect("instantiate");
-    let table = instance.table("table").expect("table");
-    assert_eq!(table.ty().element, ValType::ExternRef);
-    assert_eq!(
-        table.get(0).expect("null externref"),
-        Value::ExternRef(None)
-    );
+    with_store(|store| {
+        let module = store.compile(&EXTERNREF_TABLE_MODULE).expect("compile");
+        let instance = store
+            .instantiate(&module, Imports::new())
+            .expect("instantiate");
+        let table = instance.table("table").expect("table");
+        assert_eq!(table.ty().element, ValType::ExternRef);
+        assert_eq!(
+            table.get(0).expect("null externref"),
+            Value::ExternRef(None)
+        );
 
-    let marker = 0x1234_u32;
-    let host_info = (&raw const marker).cast_mut().cast::<c_void>();
-    let reference = store.extern_ref(host_info);
-    assert_eq!(reference.host_info(), host_info);
-    table
-        .set(0, Value::ExternRef(Some(reference)))
-        .expect("set externref");
-    let loaded = table.get(0).expect("get externref");
-    match loaded {
-        Value::ExternRef(Some(loaded)) => assert_eq!(loaded.host_info(), host_info),
-        other => panic!("unexpected externref value: {other:?}"),
-    }
-    table
-        .set(0, Value::ExternRef(None))
-        .expect("clear externref");
-    assert_eq!(
-        table.get(0).expect("cleared externref"),
-        Value::ExternRef(None)
-    );
-    assert_eq!(
-        table.grow(2, Some(Value::ExternRef(Some(reference)))),
-        Ok(1)
-    );
-    assert_eq!(table.size(), 3);
-    match table.get(2).expect("grown externref") {
-        Value::ExternRef(Some(loaded)) => assert_eq!(loaded.host_info(), host_info),
-        other => panic!("unexpected grown externref value: {other:?}"),
-    }
+        let marker = 0x1234_u32;
+        let host_info = (&raw const marker).cast_mut().cast::<c_void>();
+        let reference = store.extern_ref(host_info);
+        assert_eq!(reference.host_info(), host_info);
+        table
+            .set(0, Value::ExternRef(Some(reference)))
+            .expect("set externref");
+        let loaded = table.get(0).expect("get externref");
+        match loaded {
+            Value::ExternRef(Some(loaded)) => assert_eq!(loaded.host_info(), host_info),
+            other => panic!("unexpected externref value: {other:?}"),
+        }
+        table
+            .set(0, Value::ExternRef(None))
+            .expect("clear externref");
+        assert_eq!(
+            table.get(0).expect("cleared externref"),
+            Value::ExternRef(None)
+        );
+        assert_eq!(
+            table.grow(2, Some(Value::ExternRef(Some(reference)))),
+            Ok(1)
+        );
+        assert_eq!(table.size(), 3);
+        match table.get(2).expect("grown externref") {
+            Value::ExternRef(Some(loaded)) => assert_eq!(loaded.host_info(), host_info),
+            other => panic!("unexpected grown externref value: {other:?}"),
+        }
+    });
 }
 
 #[test]
 fn v128_function_calls_report_upstream_limit() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let module = store.compile(&V128_FUNC_MODULE).expect("compile");
-    let instance = store
-        .instantiate(&module, Imports::new())
-        .expect("instantiate");
-    let function = instance.func("v").expect("v");
-    assert_eq!(
-        function.ty(),
-        &FuncType::new([ValType::V128, ValType::V128], [ValType::V128])
-    );
-    let value = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210_u128;
-    assert!(matches!(
-        function.call(&[Value::V128(value), Value::V128(!value)]),
-        Err(Error::UnsupportedValue(ValType::V128))
-    ));
+    with_store(|store| {
+        let module = store.compile(&V128_FUNC_MODULE).expect("compile");
+        let instance = store
+            .instantiate(&module, Imports::new())
+            .expect("instantiate");
+        let function = instance.func("v").expect("v");
+        assert_eq!(
+            function.ty(),
+            &FuncType::new([ValType::V128, ValType::V128], [ValType::V128])
+        );
+        let value = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210_u128;
+        assert!(matches!(
+            function.call(&[Value::V128(value), Value::V128(!value)]),
+            Err(Error::UnsupportedValue(ValType::V128))
+        ));
+    });
 }
 
 #[test]
 fn globals_get_set_and_mutability() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let module = store.compile(&GLOBALS_MODULE).expect("compile");
-    let instance = store
-        .instantiate(&module, Imports::new())
-        .expect("instantiate");
-    let global = instance.global("g").expect("g");
-    assert_eq!(
-        global.ty(),
-        GlobalType {
-            value: ValType::I32,
-            mutable: true
-        }
-    );
-    assert_eq!(global.get().expect("get g"), Value::I32(7));
-    global.set(Value::I32(99)).expect("set g");
-    assert_eq!(global.get().expect("get updated g"), Value::I32(99));
-    assert!(matches!(
-        global.set(Value::F32(1.0)),
-        Err(Error::TypeMismatch { .. })
-    ));
+    with_store(|store| {
+        let module = store.compile(&GLOBALS_MODULE).expect("compile");
+        let instance = store
+            .instantiate(&module, Imports::new())
+            .expect("instantiate");
+        let global = instance.global("g").expect("g");
+        assert_eq!(
+            global.ty(),
+            GlobalType {
+                value: ValType::I32,
+                mutable: true
+            }
+        );
+        assert_eq!(global.get().expect("get g"), Value::I32(7));
+        global.set(Value::I32(99)).expect("set g");
+        assert_eq!(global.get().expect("get updated g"), Value::I32(99));
+        assert!(matches!(
+            global.set(Value::F32(1.0)),
+            Err(Error::TypeMismatch { .. })
+        ));
 
-    let constant = instance.global("c").expect("c");
-    assert_eq!(constant.get().expect("get c"), Value::I64(9));
-    assert!(matches!(
-        constant.set(Value::I64(10)),
-        Err(Error::ImmutableGlobal)
-    ));
+        let constant = instance.global("c").expect("c");
+        assert_eq!(constant.get().expect("get c"), Value::I64(9));
+        assert!(matches!(
+            constant.set(Value::I64(10)),
+            Err(Error::ImmutableGlobal)
+        ));
 
-    let kinds: Vec<ExternKind> = module
-        .exports()
-        .iter()
-        .map(|export| export.ty.kind())
-        .collect();
-    assert_eq!(kinds, vec![ExternKind::Global, ExternKind::Global]);
+        let kinds: Vec<ExternKind> = module
+            .exports()
+            .iter()
+            .map(|export| export.ty.kind())
+            .collect();
+        assert_eq!(kinds, vec![ExternKind::Global, ExternKind::Global]);
+    });
 }
 
 #[test]
 fn host_global_import_provides_initial_value() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let ty = GlobalType {
-        value: ValType::I32,
-        mutable: true,
-    };
-    let global = store.host_global(ty, Value::I32(5)).expect("host global");
-    let mut imports = Imports::new();
-    imports.define("env", "g", global);
+    with_store(|store| {
+        let ty = GlobalType {
+            value: ValType::I32,
+            mutable: true,
+        };
+        let global = store.host_global(ty, Value::I32(5)).expect("host global");
+        let mut imports = Imports::new();
+        imports.define("env", "g", global);
 
-    let module = store
-        .compile(&[
-            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01,
-            0x7f, 0x02, 0x0a, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x67, 0x03, 0x7f, 0x01, 0x03,
-            0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x72, 0x65, 0x61, 0x64, 0x00, 0x00, 0x0a,
-            0x06, 0x01, 0x04, 0x00, 0x23, 0x00, 0x0b,
-        ])
-        .expect("compile global import");
-    assert_eq!(module.imports()[0].ty, ExternType::Global(ty));
-    let instance = store.instantiate(&module, imports).expect("instantiate");
-    let read = instance.func("read").expect("read");
-    assert_eq!(read.call(&[]).expect("read global"), vec![Value::I32(5)]);
+        let module = store
+            .compile(&[
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01,
+                0x7f, 0x02, 0x0a, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x67, 0x03, 0x7f, 0x01, 0x03,
+                0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x72, 0x65, 0x61, 0x64, 0x00, 0x00, 0x0a,
+                0x06, 0x01, 0x04, 0x00, 0x23, 0x00, 0x0b,
+            ])
+            .expect("compile global import");
+        assert_eq!(module.imports()[0].ty, ExternType::Global(ty));
+        let instance = store.instantiate(&module, imports).expect("instantiate");
+        let read = instance.func("read").expect("read");
+        assert_eq!(read.call(&[]).expect("read global"), vec![Value::I32(5)]);
 
-    let error = store
-        .host_global(
-            GlobalType {
-                value: ValType::ExternRef,
-                mutable: false,
-            },
-            Value::ExternRef(None),
-        )
-        .expect_err("non-numeric host global");
-    assert!(matches!(error, Error::UnsupportedValue(ValType::ExternRef)));
-    assert!(matches!(
-        store.host_global(ty, Value::I64(1)),
-        Err(Error::TypeMismatch { .. })
-    ));
+        let error = store
+            .host_global(
+                GlobalType {
+                    value: ValType::ExternRef,
+                    mutable: false,
+                },
+                Value::ExternRef(None),
+            )
+            .expect_err("non-numeric host global");
+        assert!(matches!(error, Error::UnsupportedValue(ValType::ExternRef)));
+        assert!(matches!(
+            store.host_global(ty, Value::I64(1)),
+            Err(Error::TypeMismatch { .. })
+        ));
+    });
 }
 
 #[test]
 fn host_function_v128_is_rejected() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let error = store
-        .host_func(FuncType::new([ValType::V128], [ValType::V128]), |_| {
-            Ok(vec![Value::V128(0)])
-        })
-        .expect_err("v128 host signature");
-    assert!(matches!(error, Error::UnsupportedValue(ValType::V128)));
+    with_store(|store| {
+        let error = store
+            .host_func(FuncType::new([ValType::V128], [ValType::V128]), |_| {
+                Ok(vec![Value::V128(0)])
+            })
+            .expect_err("v128 host signature");
+        assert!(matches!(error, Error::UnsupportedValue(ValType::V128)));
+    });
 }
 
 #[test]
 fn externref_function_calls() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let module = store
-        .compile(&[
-            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x6f,
-            0x01, 0x6f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x06, 0x01, 0x02, 0x69, 0x64, 0x00, 0x00,
-            0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b,
-        ])
-        .expect("compile externref identity");
-    let instance = store
-        .instantiate(&module, Imports::new())
-        .expect("instantiate");
-    let identity = instance.func("id").expect("id");
-    assert_eq!(
-        identity
-            .call(&[Value::ExternRef(None)])
-            .expect("null externref"),
-        vec![Value::ExternRef(None)]
-    );
-    let marker = 7_u8;
-    let info = (&raw const marker).cast_mut().cast::<c_void>();
-    let reference = store.extern_ref(info);
-    let result = identity
-        .call(&[Value::ExternRef(Some(reference))])
-        .expect("externref identity");
-    match result.as_slice() {
-        [Value::ExternRef(Some(returned))] => assert_eq!(returned.host_info(), info),
-        other => panic!("unexpected externref result: {other:?}"),
-    }
+    with_store(|store| {
+        let module = store
+            .compile(&[
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x6f,
+                0x01, 0x6f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x06, 0x01, 0x02, 0x69, 0x64, 0x00, 0x00,
+                0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b,
+            ])
+            .expect("compile externref identity");
+        let instance = store
+            .instantiate(&module, Imports::new())
+            .expect("instantiate");
+        let identity = instance.func("id").expect("id");
+        assert_externref_roundtrip(store, &identity, 7_u8, "externref identity");
+    });
 }
 
 #[test]
 fn host_function_externref_values() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let host = store
-        .host_func(
-            FuncType::new([ValType::ExternRef], [ValType::ExternRef]),
-            |args| match args {
-                [Value::ExternRef(reference)] => Ok(vec![Value::ExternRef(*reference)]),
-                _ => Err(Error::trap("unexpected externref args")),
-            },
-        )
-        .expect("externref host");
-    let mut imports = Imports::new();
-    imports.define("env", "id", host);
-    let module = store
-        .compile(&[
-            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x6f,
-            0x01, 0x6f, 0x02, 0x0a, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x02, 0x69, 0x64, 0x00, 0x00,
-            0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x77, 0x72, 0x61, 0x70, 0x00, 0x01,
-            0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0b,
-        ])
-        .expect("compile externref host");
-    let instance = store.instantiate(&module, imports).expect("instantiate");
-    let wrap = instance.func("wrap").expect("wrap");
-    assert_eq!(
-        wrap.call(&[Value::ExternRef(None)])
-            .expect("host null externref"),
-        vec![Value::ExternRef(None)]
-    );
-    let marker = 9_u8;
-    let info = (&raw const marker).cast_mut().cast::<c_void>();
-    let reference = store.extern_ref(info);
-    let result = wrap
-        .call(&[Value::ExternRef(Some(reference))])
-        .expect("host externref");
-    match result.as_slice() {
-        [Value::ExternRef(Some(returned))] => assert_eq!(returned.host_info(), info),
-        other => panic!("unexpected host externref result: {other:?}"),
-    }
+    with_store(|store| {
+        let host = store
+            .host_func(
+                FuncType::new([ValType::ExternRef], [ValType::ExternRef]),
+                |args| match args {
+                    [Value::ExternRef(reference)] => Ok(vec![Value::ExternRef(*reference)]),
+                    _ => Err(Error::trap("unexpected externref args")),
+                },
+            )
+            .expect("externref host");
+        let mut imports = Imports::new();
+        imports.define("env", "id", host);
+        let module = store
+            .compile(&[
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x6f,
+                0x01, 0x6f, 0x02, 0x0a, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x02, 0x69, 0x64, 0x00, 0x00,
+                0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x77, 0x72, 0x61, 0x70, 0x00, 0x01,
+                0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0b,
+            ])
+            .expect("compile externref host");
+        let instance = store.instantiate(&module, imports).expect("instantiate");
+        let wrap = instance.func("wrap").expect("wrap");
+        assert_externref_roundtrip(store, &wrap, 9_u8, "host externref");
+    });
 }
 
 #[test]
 fn missing_import_is_reported() {
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let module = store.compile(&HOST_MEMORY_MODULE).expect("compile");
-    let error = store
-        .instantiate(&module, Imports::new())
-        .expect_err("missing import");
-    assert!(matches!(error, Error::ImportMissing { .. }));
+    with_store(|store| {
+        let module = store.compile(&HOST_MEMORY_MODULE).expect("compile");
+        let error = store
+            .instantiate(&module, Imports::new())
+            .expect_err("missing import");
+        assert!(matches!(error, Error::ImportMissing { .. }));
+    });
 }
 
 #[test]
@@ -537,19 +508,17 @@ fn llhttp_wasm_payload_compiles() {
     let wasm = decode_base64(&source[start..end]);
     assert!(wasm.starts_with(b"\0asm"));
 
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    assert!(store.validate(&wasm));
-    let module = store.compile(&wasm).expect("compile llhttp");
-    assert!(module.imports().iter().any(|import| import.module == "env"));
-    assert!(
-        module
-            .exports()
-            .iter()
-            .any(|export| export.name == "llhttp_execute")
-    );
+    with_store(|store| {
+        assert!(store.validate(&wasm));
+        let module = store.compile(&wasm).expect("compile llhttp");
+        assert!(module.imports().iter().any(|import| import.module == "env"));
+        assert!(
+            module
+                .exports()
+                .iter()
+                .any(|export| export.name == "llhttp_execute")
+        );
+    });
 }
 
 fn decode_base64(input: &str) -> Vec<u8> {
@@ -650,33 +619,31 @@ fn trap_captures_stack_frames() {
         0x03, 0x00, 0x00, 0x0b, // inner: unreachable; end
     ];
 
-    let Some(engine) = engine() else {
-        return;
-    };
-    let store = engine.store().expect("store");
-    let module = store.compile(TRAP_MODULE).expect("compile");
-    let instance = store
-        .instantiate(&module, Imports::new())
-        .expect("instantiate");
-    let outer = instance.func("outer").expect("outer");
-    let error = outer.call(&[]).expect_err("outer must trap");
-    match error {
-        Error::Trap { message, frames } => {
-            assert!(
-                message.contains("unreachable"),
-                "unexpected trap message: {message}"
-            );
-            assert!(
-                frames.len() >= 2,
-                "expected at least 2 trap frames, got {frames:?}"
-            );
-            assert_eq!(frames[0].func_index, 1, "frames: {frames:?}");
-            assert_eq!(frames[1].func_index, 0, "frames: {frames:?}");
-            assert!(
-                frames[0].module_offset > 0 || frames[0].func_offset > 0,
-                "expected non-zero offset in {frames:?}"
-            );
+    with_store(|store| {
+        let module = store.compile(TRAP_MODULE).expect("compile");
+        let instance = store
+            .instantiate(&module, Imports::new())
+            .expect("instantiate");
+        let outer = instance.func("outer").expect("outer");
+        let error = outer.call(&[]).expect_err("outer must trap");
+        match error {
+            Error::Trap { message, frames } => {
+                assert!(
+                    message.contains("unreachable"),
+                    "unexpected trap message: {message}"
+                );
+                assert!(
+                    frames.len() >= 2,
+                    "expected at least 2 trap frames, got {frames:?}"
+                );
+                assert_eq!(frames[0].func_index, 1, "frames: {frames:?}");
+                assert_eq!(frames[1].func_index, 0, "frames: {frames:?}");
+                assert!(
+                    frames[0].module_offset > 0 || frames[0].func_offset > 0,
+                    "expected non-zero offset in {frames:?}"
+                );
+            }
+            other => panic!("expected Error::Trap, got {other:?}"),
         }
-        other => panic!("expected Error::Trap, got {other:?}"),
-    }
+    });
 }

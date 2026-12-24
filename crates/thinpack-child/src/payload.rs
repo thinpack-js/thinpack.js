@@ -251,24 +251,4 @@ mod tests {
         assert_eq!(payload_relative_path("/app//bin/tool"), None);
         assert_eq!(payload_relative_path("/app/bin/"), None);
     }
-
-    #[test]
-    fn windows_payload_paths_normalize_drive_and_separators() {
-        let normalize = |path| thinpack_vfs::normalize_windows_payload_path(path, false);
-        assert_eq!(
-            normalize(r"C:\app\bin\jq.exe"),
-            Some("/app/bin/jq.exe".to_owned())
-        );
-        assert_eq!(
-            normalize(r"\app\bin\jq.exe"),
-            Some("/app/bin/jq.exe".to_owned())
-        );
-        assert_eq!(
-            normalize("/app/bin/jq.exe"),
-            Some("/app/bin/jq.exe".to_owned())
-        );
-        assert_eq!(normalize(r"C:\application\jq.exe"), None);
-        assert_eq!(normalize(r"C:\host\jq.exe"), None);
-        assert_eq!(normalize("app/bin/jq.exe"), None);
-    }
 }

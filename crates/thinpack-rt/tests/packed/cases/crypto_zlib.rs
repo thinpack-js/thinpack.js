@@ -2,8 +2,8 @@ use super::super::PackedTest;
 
 pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
-        name: "packed::crypto-keypair-diffie-hellman",
-        directory: "crypto-keypair-diffie-hellman",
+        name: "packed::crypto-key-formats",
+        directory: "crypto-key-formats",
         entry: "/app/main.js",
         files: &[(
             "/app/main.js",
@@ -14,16 +14,13 @@ pub(super) const TESTS: &[PackedTest] = &[
   const { promisify } = require('node:util');
   const generateKeyPair = promisify(crypto.generateKeyPair);
 
-  function callbackKeyPair(type, options) {
-    return new Promise((resolve, reject) => {
-      crypto.generateKeyPair(type, options, (error, publicKey, privateKey) => {
-        if (error) reject(error);
-        else resolve({ publicKey, privateKey });
-      });
+  const callbackKeyPair = (type, options) => new Promise((resolve, reject) => {
+    crypto.generateKeyPair(type, options, (error, publicKey, privateKey) => {
+      if (error) reject(error);
+      else resolve({ publicKey, privateKey });
     });
-  }
-
-  function importPair(pair) {
+  });
+  const importPair = (pair) => {
     assert.equal(pair.publicKey.type, 'public');
     assert.equal(pair.privateKey.type, 'private');
     const publicPem = pair.publicKey.export({ type: 'spki', format: 'pem' });
@@ -32,9 +29,8 @@ pub(super) const TESTS: &[PackedTest] = &[
       publicKey: crypto.createPublicKey(publicPem),
       privateKey: crypto.createPrivateKey(privatePem),
     };
-  }
-
-  function assertSharedSecret(left, right) {
+  };
+  const assertSharedSecret = (left, right) => {
     const leftSecret = crypto.diffieHellman({
       privateKey: left.privateKey,
       publicKey: right.publicKey,
@@ -45,27 +41,113 @@ pub(super) const TESTS: &[PackedTest] = &[
     });
     assert.ok(leftSecret.equals(rightSecret));
     assert.ok(leftSecret.length > 0);
+  };
+
+  const keyTypes = [
+    ['rsa', { modulusLength: 2048 }],
+    ['ec', { namedCurve: 'prime256v1' }],
+    ['ec', { namedCurve: 'secp384r1' }],
+    ['ec', { namedCurve: 'secp521r1' }],
+    ['ec', { namedCurve: 'secp256k1' }],
+    ['ed25519', {}],
+    ['x25519', {}],
+  ];
+
+  let rsaPair;
+  for (const [type, options] of keyTypes) {
+    const pair = crypto.generateKeyPairSync(type, options);
+    if (type === 'rsa') rsaPair = pair;
+    const privateDer = pair.privateKey.export({ format: 'der', type: 'pkcs8' });
+    const publicDer = pair.publicKey.export({ format: 'der', type: 'spki' });
+    assert.ok(privateDer.length > 0);
+    assert.ok(publicDer.length > 0);
+    assert.ok(crypto.createPrivateKey({ key: privateDer, format: 'der', type: 'pkcs8' })
+      .export({ format: 'der', type: 'pkcs8' }).equals(privateDer));
+    assert.ok(crypto.createPublicKey({ key: publicDer, format: 'der', type: 'spki' })
+      .export({ format: 'der', type: 'spki' }).equals(publicDer));
+    assert.ok(crypto.createPublicKey(pair.privateKey).export({ format: 'der', type: 'spki' }).equals(publicDer));
+
+    const jwk = pair.privateKey.export({ format: 'jwk' });
+    const imported = crypto.createPrivateKey({ key: jwk, format: 'jwk' });
+    assert.equal(imported.asymmetricKeyType, pair.privateKey.asymmetricKeyType);
+    assert.deepEqual(imported.export({ format: 'jwk' }), jwk);
+    assert.ok(crypto.createPublicKey({ key: pair.publicKey.export({ format: 'jwk' }), format: 'jwk' })
+      .export({ format: 'der', type: 'spki' }).equals(publicDer));
+
+    if (type === 'ec') {
+      const sec1 = pair.privateKey.export({ format: 'pem', type: 'sec1' });
+      assert.ok(sec1.includes('BEGIN EC PRIVATE KEY'));
+      const sec1Key = crypto.createPrivateKey(sec1);
+      assert.equal(sec1Key.asymmetricKeyDetails.namedCurve, pair.privateKey.asymmetricKeyDetails.namedCurve);
+      assert.ok(sec1Key.export({ format: 'der', type: 'pkcs8' }).equals(privateDer));
+    }
+
+    const encrypted = pair.privateKey.export({
+      format: 'pem', type: 'pkcs8', cipher: 'aes-256-cbc', passphrase: 'secret',
+    });
+    assert.ok(crypto.createPrivateKey({ key: encrypted, passphrase: 'secret' })
+      .export({ format: 'der', type: 'pkcs8' }).equals(privateDer));
   }
 
-  const ecOptions = { namedCurve: 'prime256v1' };
-  const ecSync = crypto.generateKeyPairSync('ec', ecOptions);
-  const ecCallback = await callbackKeyPair('ec', ecOptions);
-  const ecLeft = importPair(ecSync);
+  const rsa = rsaPair;
+  const rsaSignature = crypto.sign('RSA-SHA256', Buffer.from('hello'), rsa.privateKey);
+  assert.equal(crypto.verify('RSA-SHA256', Buffer.from('hello'), rsa.publicKey, rsaSignature), true);
+  assert.equal(rsa.privateKey.asymmetricKeyDetails.modulusLength, 2048);
+  assert.equal(rsa.privateKey.asymmetricKeyDetails.publicExponent, 65537n);
+
+  const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const ecSignature = crypto.sign('SHA256', Buffer.from('hello'), ec.privateKey);
+  assert.equal(crypto.verify('SHA256', Buffer.from('hello'), ec.publicKey, ecSignature), true);
+  assert.equal(ec.privateKey.asymmetricKeyDetails.namedCurve, 'prime256v1');
+  assert.ok(ec.privateKey.export({ format: 'pem', type: 'sec1' }).includes('BEGIN EC PRIVATE KEY'));
+
+  const ecCallback = await callbackKeyPair('ec', { namedCurve: 'prime256v1' });
+  const ecLeft = importPair(ec);
   const ecRight = importPair(ecCallback);
   assertSharedSecret(ecLeft, ecRight);
-
-  const message = Buffer.from('packed EC signing compatibility');
-  const signature = crypto.createSign('SHA256').update(message).sign(ecLeft.privateKey);
+  const ecMessage = Buffer.from('packed EC signing compatibility');
+  const streamedEcSig = crypto.createSign('SHA256').update(ecMessage).sign(ecLeft.privateKey);
   assert.equal(
-    crypto.createVerify('SHA256').update(message).verify(ecLeft.publicKey, signature),
+    crypto.createVerify('SHA256').update(ecMessage).verify(ecLeft.publicKey, streamedEcSig),
     true,
   );
 
-  const x25519Sync = crypto.generateKeyPairSync('x25519');
+  const other = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const otherJwk = other.publicKey.export({ format: 'jwk' });
+  assert.throws(() => crypto.createPrivateKey({
+    key: { ...ec.privateKey.export({ format: 'jwk' }), x: otherJwk.x, y: otherJwk.y },
+    format: 'jwk',
+  }));
+
+  const alice = crypto.generateKeyPairSync('x25519');
+  const bob = crypto.generateKeyPairSync('x25519');
+  assert.ok(crypto.diffieHellman({ privateKey: alice.privateKey, publicKey: bob.publicKey })
+    .equals(crypto.diffieHellman({ privateKey: bob.privateKey, publicKey: alice.publicKey })));
+
   const x25519Promisified = await generateKeyPair('x25519');
-  const x25519Left = importPair(x25519Sync);
-  const x25519Right = importPair(x25519Promisified);
-  assertSharedSecret(x25519Left, x25519Right);
+  assertSharedSecret(importPair(alice), importPair(x25519Promisified));
+
+  const lowOrder = Buffer.from(bob.publicKey.export({ format: 'der', type: 'spki' }));
+  lowOrder.fill(0, lowOrder.length - 32);
+  const lowOrderKey = crypto.createPublicKey({ key: lowOrder, format: 'der', type: 'spki' });
+  assert.throws(() => crypto.diffieHellman({ privateKey: alice.privateKey, publicKey: lowOrderKey }));
+
+  for (const [type, options] of [
+    ['dsa', { modulusLength: 2048 }],
+    ['dh', { group: 'modp14' }],
+    ['ed448', {}],
+    ['x448', {}],
+  ]) {
+    let thrown;
+    try {
+      crypto.generateKeyPairSync(type, options);
+    } catch (error) {
+      thrown = error;
+    }
+    assert.ok(thrown, `${type} key generation must fail`);
+    assert.match(thrown.message, /not supported/);
+    assert.equal(thrown.code, 'ERR_CRYPTO_OPERATION_FAILED');
+  }
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -73,112 +155,6 @@ pub(super) const TESTS: &[PackedTest] = &[
 ",
         )],
         capabilities: &["assert", "crypto", "util"],
-        error: None,
-    },
-    PackedTest {
-        name: "packed::crypto-key-formats",
-        directory: "crypto-key-formats",
-        entry: "/app/main.js",
-        files: &[(
-            "/app/main.js",
-            r"
-const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
-
-const keyTypes = [
-  ['rsa', { modulusLength: 2048 }],
-  ['ec', { namedCurve: 'prime256v1' }],
-  ['ec', { namedCurve: 'secp384r1' }],
-  ['ec', { namedCurve: 'secp521r1' }],
-  ['ec', { namedCurve: 'secp256k1' }],
-  ['ed25519', {}],
-  ['x25519', {}],
-];
-
-let rsaPair;
-for (const [type, options] of keyTypes) {
-  const pair = crypto.generateKeyPairSync(type, options);
-  if (type === 'rsa') rsaPair = pair;
-  const privateDer = pair.privateKey.export({ format: 'der', type: 'pkcs8' });
-  const publicDer = pair.publicKey.export({ format: 'der', type: 'spki' });
-  assert.ok(privateDer.length > 0);
-  assert.ok(publicDer.length > 0);
-  assert.ok(crypto.createPrivateKey({ key: privateDer, format: 'der', type: 'pkcs8' })
-    .export({ format: 'der', type: 'pkcs8' }).equals(privateDer));
-  assert.ok(crypto.createPublicKey({ key: publicDer, format: 'der', type: 'spki' })
-    .export({ format: 'der', type: 'spki' }).equals(publicDer));
-  assert.ok(crypto.createPublicKey(pair.privateKey).export({ format: 'der', type: 'spki' }).equals(publicDer));
-
-  const jwk = pair.privateKey.export({ format: 'jwk' });
-  const imported = crypto.createPrivateKey({ key: jwk, format: 'jwk' });
-  assert.equal(imported.asymmetricKeyType, pair.privateKey.asymmetricKeyType);
-  assert.deepEqual(imported.export({ format: 'jwk' }), jwk);
-  assert.ok(crypto.createPublicKey({ key: pair.publicKey.export({ format: 'jwk' }), format: 'jwk' })
-    .export({ format: 'der', type: 'spki' }).equals(publicDer));
-
-  if (type === 'ec') {
-    const sec1 = pair.privateKey.export({ format: 'pem', type: 'sec1' });
-    assert.ok(sec1.includes('BEGIN EC PRIVATE KEY'));
-    const sec1Key = crypto.createPrivateKey(sec1);
-    assert.equal(sec1Key.asymmetricKeyDetails.namedCurve, pair.privateKey.asymmetricKeyDetails.namedCurve);
-    assert.ok(sec1Key.export({ format: 'der', type: 'pkcs8' }).equals(privateDer));
-  }
-
-  const encrypted = pair.privateKey.export({
-    format: 'pem', type: 'pkcs8', cipher: 'aes-256-cbc', passphrase: 'secret',
-  });
-  assert.ok(crypto.createPrivateKey({ key: encrypted, passphrase: 'secret' })
-    .export({ format: 'der', type: 'pkcs8' }).equals(privateDer));
-}
-
-const rsa = rsaPair;
-const rsaSignature = crypto.sign('RSA-SHA256', Buffer.from('hello'), rsa.privateKey);
-assert.equal(crypto.verify('RSA-SHA256', Buffer.from('hello'), rsa.publicKey, rsaSignature), true);
-assert.equal(rsa.privateKey.asymmetricKeyDetails.modulusLength, 2048);
-assert.equal(rsa.privateKey.asymmetricKeyDetails.publicExponent, 65537n);
-
-const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-const ecSignature = crypto.sign('SHA256', Buffer.from('hello'), ec.privateKey);
-assert.equal(crypto.verify('SHA256', Buffer.from('hello'), ec.publicKey, ecSignature), true);
-assert.equal(ec.privateKey.asymmetricKeyDetails.namedCurve, 'prime256v1');
-assert.ok(ec.privateKey.export({ format: 'pem', type: 'sec1' }).includes('BEGIN EC PRIVATE KEY'));
-
-const other = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-const otherJwk = other.publicKey.export({ format: 'jwk' });
-assert.throws(() => crypto.createPrivateKey({
-  key: { ...ec.privateKey.export({ format: 'jwk' }), x: otherJwk.x, y: otherJwk.y },
-  format: 'jwk',
-}));
-
-const alice = crypto.generateKeyPairSync('x25519');
-const bob = crypto.generateKeyPairSync('x25519');
-assert.ok(crypto.diffieHellman({ privateKey: alice.privateKey, publicKey: bob.publicKey })
-  .equals(crypto.diffieHellman({ privateKey: bob.privateKey, publicKey: alice.publicKey })));
-
-const lowOrder = Buffer.from(bob.publicKey.export({ format: 'der', type: 'spki' }));
-lowOrder.fill(0, lowOrder.length - 32);
-const lowOrderKey = crypto.createPublicKey({ key: lowOrder, format: 'der', type: 'spki' });
-assert.throws(() => crypto.diffieHellman({ privateKey: alice.privateKey, publicKey: lowOrderKey }));
-
-for (const [type, options] of [
-  ['dsa', { modulusLength: 2048 }],
-  ['dh', { group: 'modp14' }],
-  ['ed448', {}],
-  ['x448', {}],
-]) {
-  let thrown;
-  try {
-    crypto.generateKeyPairSync(type, options);
-  } catch (error) {
-    thrown = error;
-  }
-  assert.ok(thrown, `${type} key generation must fail`);
-  assert.match(thrown.message, /not supported/);
-  assert.equal(thrown.code, 'ERR_CRYPTO_OPERATION_FAILED');
-}
-",
-        )],
-        capabilities: &["assert", "crypto"],
         error: None,
     },
     PackedTest {
@@ -345,9 +321,10 @@ assert.throws(
         name: "packed::crypto-secret-key-commonjs",
         directory: "crypto-secret-key-commonjs",
         entry: "/app/main.js",
-        files: &[(
-            "/app/main.js",
-            r"
+        files: &[
+            (
+                "/app/main.js",
+                r"
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 
@@ -394,8 +371,32 @@ assert.throws(
 );
 assert.throws(() => crypto.createSecretKey(42), { code: 'ERR_INVALID_ARG_TYPE' });
 assert.throws(() => key.export({ format: 'pem' }), { code: 'ERR_INVALID_ARG_VALUE' });
+
+import('./esm.mjs').catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
 ",
-        )],
+            ),
+            (
+                "/app/esm.mjs",
+                r"
+import assert from 'node:assert/strict';
+import { KeyObject, createHmac, createSecretKey } from 'node:crypto';
+
+const key = createSecretKey('thinpack secret key');
+assert.equal(key.type, 'secret');
+assert.equal(key.symmetricKeySize, 19);
+assert.ok(key instanceof KeyObject);
+assert.equal(key.export().toString(), 'thinpack secret key');
+assert.equal(key.export({ format: 'jwk' }).k, 'dGhpbnBhY2sgc2VjcmV0IGtleQ');
+assert.equal(
+  createHmac('sha256', key).update('garden hmac payload').digest('hex'),
+  'a0f071602f4e0f82f13d5aaa490cc3f82f3a10672abf6f1db12340d2f4b0c2bf',
+);
+",
+            ),
+        ],
         capabilities: &["assert", "crypto"],
         error: None,
     },
@@ -665,31 +666,6 @@ assert.equal(verify(null, digest, ed.publicKey, signature), true);
 assert.equal(verify(null, Buffer.from('other'), ed.publicKey, signature), false);
 
 console.log('crypto rsa cipher and blake2 ok');
-",
-        )],
-        capabilities: &["assert", "crypto"],
-        error: None,
-    },
-    PackedTest {
-        name: "packed::crypto-secret-key-esm",
-        directory: "crypto-secret-key-esm",
-        entry: "/app/main.mjs",
-        files: &[(
-            "/app/main.mjs",
-            r"
-import assert from 'node:assert/strict';
-import { KeyObject, createHmac, createSecretKey } from 'node:crypto';
-
-const key = createSecretKey('thinpack secret key');
-assert.equal(key.type, 'secret');
-assert.equal(key.symmetricKeySize, 19);
-assert.ok(key instanceof KeyObject);
-assert.equal(key.export().toString(), 'thinpack secret key');
-assert.equal(key.export({ format: 'jwk' }).k, 'dGhpbnBhY2sgc2VjcmV0IGtleQ');
-assert.equal(
-  createHmac('sha256', key).update('garden hmac payload').digest('hex'),
-  'a0f071602f4e0f82f13d5aaa490cc3f82f3a10672abf6f1db12340d2f4b0c2bf',
-);
 ",
         )],
         capabilities: &["assert", "crypto"],

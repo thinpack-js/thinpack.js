@@ -83,6 +83,23 @@ try {
 if (require('./retry.js') !== 'from file' || attempts !== 2) {
   throw new Error('retry did not delegate');
 }
+
+require.extensions['.foo'] = (module, filename) => {
+  module.exports = { kind: 'foo', filename };
+};
+const foo = require('./data.foo');
+const expectedFoo = __dirname === '/app'
+  ? '/app/data.foo'
+  : require('node:path').join(__dirname, 'data.foo');
+if (foo.kind !== 'foo' || foo.filename !== expectedFoo) {
+  throw new Error(`unexpected .foo export: ${JSON.stringify(foo)}`);
+}
+require.extensions['.js'] = (module) => {
+  module.exports = 'overridden';
+};
+if (require('./lib.js') !== 'overridden') {
+  throw new Error('require.extensions[.js] override failed');
+}
 console.log('widget ok');
 ",
     ),
@@ -96,6 +113,11 @@ console.log('widget ok');
     ),
     ("/app/own.js", "module.exports = 'from file';\n"),
     ("/app/retry.js", "module.exports = 'from file';\n"),
+    (
+        "/app/data.foo",
+        "module.exports = 'the handler replaces this';\n",
+    ),
+    ("/app/lib.js", "module.exports = 'compiled';\n"),
 ];
 
 pub(super) fn print_list(cli: &Cli) {
@@ -125,7 +147,7 @@ pub(super) fn run_test() -> Outcome {
         return Outcome::Failed(format!("unpacked runtime:\n{report}"));
     }
 
-    match build_packed_payload(ENTRY, FILES, &["module"], directory.path()) {
+    match build_packed_payload(ENTRY, FILES, &["module", "path"], directory.path()) {
         Ok(binary) => super::run_binary(&binary, directory.path(), None, Some(EXPECTED)),
         Err(error) => Outcome::Failed(format!("cannot build packed test executable: {error}")),
     }

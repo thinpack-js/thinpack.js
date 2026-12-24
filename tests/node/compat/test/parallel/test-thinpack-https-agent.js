@@ -54,6 +54,7 @@ const request = (mod, options) => new Promise((resolve, reject) => {
   assert.equal(https.globalAgent.defaultPort, 443);
   assert.equal(http.globalAgent.keepAlive, true);
   assert.equal(https.globalAgent.keepAlive, true);
+  assert.equal(https.globalAgent.options.keepAlive, true);
   assert.equal(http.Agent.defaultMaxSockets, Infinity);
   assert.ok(http.Agent() instanceof http.Agent);
   assert.ok(https.Agent() instanceof https.Agent);
@@ -71,6 +72,10 @@ const request = (mod, options) => new Promise((resolve, reject) => {
   );
   const bareHttpsAgent = new https.Agent();
   assert.equal(bareHttpsAgent.getName(), 'localhost::::::::::::::::::::::::::::::');
+  assert.equal(
+    https.globalAgent.getName({ host: 'example.com', port: 443 }),
+    'example.com:443:::::::::::::::::::::::::::::',
+  );
   assert.match(
     bareHttpsAgent.getName({
       host: 'example.com',

@@ -142,36 +142,14 @@ pub(super) fn fake_runtime(
 }
 
 fn fake_linker_script() -> String {
-    if cfg!(target_os = "macos") {
+    let (init_extra, sectcreate_case, extra_cases, payload_body) = if cfg!(target_os = "macos") {
         // This trailer lets projection tests inspect the payload; distribution
         // acceptance still checks the real Mach-O section payload.
-        r#"#!/bin/sh
-set -eu
-kit=$PWD
-payload=
-output=
-codesign=false
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -sectcreate)
-      [ "$2" = "__DATA_CONST" ] && [ "$3" = "__thinpack" ] || exit 3
-      payload=$4
-      shift 4
-      ;;
-    -adhoc_codesign)
-      codesign=true
-      shift
-      ;;
-    -o)
-      output=$2
-      shift 2
-      ;;
-    *) shift ;;
-  esac
-done
-[ -n "$output" ] || exit 4
-if [ -n "$payload" ]; then
-  [ "$codesign" = true ] || exit 4
+        (
+            "codesign=false\n",
+            "      [ \"$2\" = \"__DATA_CONST\" ] && [ \"$3\" = \"__thinpack\" ] || exit 3\n      payload=$4\n      shift 4",
+            "    -adhoc_codesign)\n      codesign=true\n      shift\n      ;;\n",
+            r#"  [ "$codesign" = true ] || exit 4
   printf 'payload\n' >> "$kit/link.log"
   /bin/cat "$payload" > "$kit/observed-payload"
   payload_size=$(/usr/bin/wc -c < "$payload")
@@ -189,52 +167,52 @@ if [ -n "$payload" ]; then
       "$(((payload_size >> 48) & 255))" "$(((payload_size >> 56) & 255))")"
     printf 'THINPACK'
     printf '\006\000\000\000\000\000\000\000'
-  } > "$output"
-else
-  printf 'bare\n' >> "$kit/link.log"
-  /bin/cp "$kit/runtime-template" "$output"
-  /bin/chmod 755 "$output"
-fi
-"#
-        .to_owned()
+  } > "$output""#,
+        )
     } else {
+        (
+            "",
+            "      payload=$4\n      shift 4",
+            "",
+            r#"  printf 'payload\n' >> "$kit/link.log"
+  if [ -f "$kit/macho-header" ]; then
+    /bin/cat "$kit/macho-header" > "$output"
+  else
+    /bin/cat "$payload" > "$output"
+  fi"#,
+        )
+    };
+    format!(
         r#"#!/bin/sh
 set -eu
 kit=$PWD
 payload=
 output=
-while [ "$#" -gt 0 ]; do
+{init_extra}while [ "$#" -gt 0 ]; do
   case "$1" in
-    -o)
+    -sectcreate)
+{sectcreate_case}
+      ;;
+{extra_cases}    -o)
       output=$2
       shift 2
-      ;;
-    -sectcreate)
-      payload=$4
-      shift 4
       ;;
     *) shift ;;
   esac
 done
 [ -n "$output" ] || exit 4
 if [ -n "$payload" ]; then
-  printf 'payload\n' >> "$kit/link.log"
-  if [ -f "$kit/macho-header" ]; then
-    /bin/cat "$kit/macho-header" > "$output"
-  else
-    /bin/cat "$payload" > "$output"
-  fi
+{payload_body}
 else
   printf 'bare\n' >> "$kit/link.log"
   /bin/cp "$kit/runtime-template" "$output"
   /bin/chmod 755 "$output"
 fi
 "#
-        .to_owned()
-    }
+    )
 }
 
-pub(super) fn macho_header(target: &str) -> Option<Vec<u8>> {
+fn macho_header(target: &str) -> Option<Vec<u8>> {
     let cputype: u32 = match target {
         "x86_64-apple-darwin" => 0x0100_0007,
         "aarch64-apple-darwin" => 0x0100_000C,
@@ -280,6 +258,16 @@ pub(super) fn all_capability_names() -> Vec<&'static str> {
         .iter()
         .map(|module| module.name)
         .collect()
+}
+
+pub(super) fn ambient_capabilities() -> Vec<&'static str> {
+    let roots = thinpack_caps::baseline()
+        .map(|module| module.name.to_owned())
+        .collect::<Vec<_>>();
+    let mut modules =
+        thinpack_caps::closure(&roots).expect("ambient capability dependencies are valid");
+    modules.sort_unstable_by_key(|module| module.registration_order);
+    modules.into_iter().map(|module| module.name).collect()
 }
 
 pub(super) fn run_pack(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) -> Output {
@@ -433,13 +421,17 @@ fn analysis_invocation(args: &[&str]) -> Option<AnalysisInvocation> {
     })
 }
 
-fn listed_capabilities(output: &[u8]) -> Vec<String> {
+pub(super) fn listed_capabilities(output: &[u8]) -> Vec<String> {
     let mut capabilities: Vec<_> = String::from_utf8_lossy(output)
         .lines()
         .skip(1)
         .filter_map(|line| line.split_whitespace().next())
-        .filter_map(|name| thinpack_caps::module(name).map(|module| module.name))
-        .map(str::to_owned)
+        .map(|name| {
+            thinpack_caps::module(name)
+                .unwrap_or_else(|| panic!("unknown capability listed: {name}"))
+                .name
+                .to_owned()
+        })
         .collect();
     capabilities.sort_unstable_by_key(|name| {
         thinpack_caps::module(name)

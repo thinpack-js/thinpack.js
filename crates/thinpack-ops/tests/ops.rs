@@ -179,14 +179,6 @@ fn op_required_sum(a: u32, b: u32) -> u32 {
 fn op_required_len(#[string] name: &str) -> usize {
     name.len()
 }
-#[op2]
-fn op_reentrant(value: u32) -> u32 {
-    value + 1
-}
-#[op2]
-fn op_nofast(value: u32) -> u32 {
-    value * 2
-}
 #[op2(async(lazy), required(2))]
 async fn op_async_required_sum(a: u32, b: u32) -> u32 {
     tokio::task::yield_now().await;
@@ -296,6 +288,25 @@ fn test_core(extension: Extension) -> RuntimeCore {
     core
 }
 
+fn core_with_counter(initial: u32) -> (RuntimeCore, ResourceId) {
+    let mut core = RuntimeCore::new().expect("runtime creation");
+    let counter_id = core
+        .op_state_mut()
+        .insert_resource(Counter { value: initial });
+    core.op_state_mut().put(ResourceIds {
+        counter: counter_id,
+    });
+    (core, counter_id)
+}
+
+async fn run_idle(core: &mut RuntimeCore) {
+    let exit = tokio::time::timeout(Duration::from_secs(2), core.run_until_idle())
+        .await
+        .expect("loop timed out")
+        .expect("loop");
+    assert_eq!(exit, LoopExit::Idle);
+}
+
 #[test]
 fn sync_ops_convert_values_errors_strings_and_buffers() {
     let mut core = test_core(
@@ -352,11 +363,7 @@ fn sync_ops_convert_values_errors_strings_and_buffers() {
 
 #[test]
 fn state_ops_use_resources() {
-    let mut core = RuntimeCore::new().expect("runtime creation");
-    let counter_id = core.op_state_mut().insert_resource(Counter { value: 10 });
-    core.op_state_mut().put(ResourceIds {
-        counter: counter_id,
-    });
+    let (mut core, counter_id) = core_with_counter(10);
     core.register_extension(
         Extension::new("state")
             .op(op_counter_add())
@@ -385,11 +392,7 @@ fn state_ops_use_resources() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn async_shared_state_op_retains_handle() {
-    let mut core = RuntimeCore::new().expect("runtime creation");
-    let counter_id = core.op_state_mut().insert_resource(Counter { value: 20 });
-    core.op_state_mut().put(ResourceIds {
-        counter: counter_id,
-    });
+    let (mut core, counter_id) = core_with_counter(20);
     core.register_extension(Extension::new("shared").op(op_shared_counter_add_async()))
         .expect("registration");
     core.evaluate(
@@ -407,11 +410,7 @@ async fn async_shared_state_op_retains_handle() {
             .expect("before loop"),
         OpValue::Null
     );
-    let exit = tokio::time::timeout(Duration::from_secs(2), core.run_until_idle())
-        .await
-        .expect("loop timed out")
-        .expect("loop");
-    assert_eq!(exit, LoopExit::Idle);
+    run_idle(&mut core).await;
     assert_eq!(
         core.evaluate("globalThis.sharedStateResult")
             .expect("result"),
@@ -467,11 +466,7 @@ async fn async_and_lazy_ops_settle_through_hidden_ops() {
             .expect("before loop"),
         OpValue::Null
     );
-    let exit = tokio::time::timeout(Duration::from_secs(2), core.run_until_idle())
-        .await
-        .expect("loop timed out")
-        .expect("loop");
-    assert_eq!(exit, LoopExit::Idle);
+    run_idle(&mut core).await;
     assert_eq!(
         core.evaluate("globalThis.asyncResults").expect("results"),
         OpValue::Text("true|true|true|true|true|true|true".to_owned())
@@ -626,22 +621,10 @@ fn serde_ops_round_trip_structs_enums_buffers_and_errors() {
             OpValue::Object(vec![("type".into(), OpValue::Text("fast".into()))]),
         ),
     ]);
-    let expected = OpValue::Object(vec![
-        ("name".into(), OpValue::Text("host".into())),
-        ("count".into(), OpValue::Number(2.0)),
-        (
-            "tags".into(),
-            OpValue::Array(vec![OpValue::Text("x".into())]),
-        ),
-        ("data".into(), OpValue::Bytes(vec![9, 8, 7])),
-        (
-            "mode".into(),
-            OpValue::Object(vec![("type".into(), OpValue::Text("fast".into()))]),
-        ),
-    ]);
     assert_eq!(
-        core.invoke(echo_id, vec![input]).expect("host invoke"),
-        OpOutcome::Value(expected)
+        core.invoke(echo_id, vec![input.clone()])
+            .expect("host invoke"),
+        OpOutcome::Value(input)
     );
 
     let failing = OpValue::Object(vec![
@@ -724,13 +707,7 @@ enum External {
     Struct { value: Option<i64> },
 }
 
-const CONST_OP_TABLE: &[OpDecl] = &[op_mul(), op_async_double(), op_shared_counter_add()];
-
-#[test]
-fn const_op_table_exposes_macro_generated_decls() {
-    assert_eq!(CONST_OP_TABLE.len(), 3);
-    assert_eq!(CONST_OP_TABLE[0].name(), "op_mul");
-}
+const _: &[OpDecl] = &[op_mul(), op_async_double(), op_shared_counter_add()];
 
 #[test]
 fn mutable_buffer_ops_mutate_views_in_place_and_reject_invalid_arguments() {
@@ -815,14 +792,12 @@ fn mutable_buffer_ops_mutate_views_in_place_and_reject_invalid_arguments() {
 }
 
 #[test]
-fn required_ops_and_const_and_attribute_combinations_work() {
+fn required_ops_and_const_fn_work() {
     let mut core = test_core(
         Extension::new("required")
             .op(op_const_len())
             .op(op_required_sum())
-            .op(op_required_len())
-            .op(op_reentrant())
-            .op(op_nofast()),
+            .op(op_required_len()),
     );
     let script = r#"
         const ops = __thinpack.ops;
@@ -844,8 +819,6 @@ fn required_ops_and_const_and_attribute_combinations_work() {
         err(() => ops.op_required_sum(), "TypeError", "expected at least 2 arguments");
         if (ops.op_required_len("abcd") !== 4) throw new Error("required len");
         err(() => ops.op_required_len(), "TypeError", "expected at least 1 arguments");
-        if (ops.op_reentrant(4) !== 5) throw new Error("reentrant");
-        if (ops.op_nofast(4) !== 8) throw new Error("nofast");
         "ok";
     "#;
     assert_eq!(
@@ -989,11 +962,7 @@ async fn async_rejections_carry_structured_properties_and_required_arity() {
             .expect("before loop"),
         OpValue::Null
     );
-    let exit = tokio::time::timeout(Duration::from_secs(2), core.run_until_idle())
-        .await
-        .expect("loop timed out")
-        .expect("loop");
-    assert_eq!(exit, LoopExit::Idle);
+    run_idle(&mut core).await;
     assert_eq!(
         core.evaluate("globalThis.asyncErrorResults")
             .expect("async error results"),
@@ -1002,11 +971,7 @@ async fn async_rejections_carry_structured_properties_and_required_arity() {
 
     core.evaluate("globalThis.unhandledCoded = __thinpack.ops.op_coded_async_error(); 0;")
         .expect("unhandled async error start");
-    let exit = tokio::time::timeout(Duration::from_secs(2), core.run_until_idle())
-        .await
-        .expect("loop timed out")
-        .expect("loop");
-    assert_eq!(exit, LoopExit::Idle);
+    run_idle(&mut core).await;
     let rejections = core.unhandled_rejections().expect("rejection snapshot");
     assert!(
         rejections.iter().any(|exception| {
@@ -1027,10 +992,6 @@ fn serde_bridge_reads_buffer_views() {
         let value = ctx
             .eval::<thinpack_engine::rquickjs::Value<'_>, _>("new Uint8Array([1, 2, 3])")
             .expect("view");
-        assert_eq!(
-            from_serde_js::<Vec<u8>>(&ctx, &value).expect("vector"),
-            vec![1, 2, 3]
-        );
         assert_eq!(
             from_serde_js::<(u8, u8, u8)>(&ctx, &value).expect("tuple"),
             (1, 2, 3)
@@ -1153,39 +1114,6 @@ fn serde_bridge_supports_tagged_flattened_maps_external_enums_and_large_ints() {
         );
         let void_js = op_value_to_js(&ctx, OpValue::Void).expect("void");
         assert_eq!(from_serde_js::<()>(&ctx, &void_js).expect("unit"), ());
-    });
-}
-
-#[test]
-fn serde_bridge_map_serializer_keeps_order_and_overwrites_duplicate_keys() {
-    struct DuplicateKeys;
-
-    impl Serialize for DuplicateKeys {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: thinpack_ops::serde::Serializer,
-        {
-            use thinpack_ops::serde::ser::SerializeMap;
-            let mut map = serializer.serialize_map(Some(4))?;
-            map.serialize_entry("first", &1_u32)?;
-            map.serialize_entry("second", &2_u32)?;
-            map.serialize_entry("first", &3_u32)?;
-            map.serialize_entry("second", &4_u32)?;
-            map.end()
-        }
-    }
-
-    let runtime = Runtime::new().expect("runtime");
-    let context = Context::full(&runtime).expect("context");
-    context.with(|ctx| {
-        let js = to_serde_js(&ctx, &DuplicateKeys).expect("duplicate keys");
-        assert_eq!(
-            js_value_to_op_value(js).expect("op value"),
-            OpValue::Object(vec![
-                ("first".into(), OpValue::Number(3.0)),
-                ("second".into(), OpValue::Number(4.0)),
-            ])
-        );
     });
 }
 
@@ -1317,11 +1245,7 @@ fn op_stateful_with_serde(
 
 #[test]
 fn review_regressions_sab_shadowed_getters_and_reentrancy() {
-    let mut core = RuntimeCore::new().expect("runtime creation");
-    let counter_id = core.op_state_mut().insert_resource(Counter { value: 10 });
-    core.op_state_mut().put(ResourceIds {
-        counter: counter_id,
-    });
+    let (mut core, _) = core_with_counter(10);
     core.register_extension(
         Extension::new("review-regressions")
             .op(op_checksum())

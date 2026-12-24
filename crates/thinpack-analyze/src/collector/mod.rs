@@ -633,27 +633,8 @@ impl SpecifierCollector<'_, '_> {
         self.add(specifier, is_import, self.try_depth > 0, false);
     }
 
-    /// The installed package root of this module when it lives under `node_modules`.
-    fn package_fallback_root(&self) -> Option<PathBuf> {
-        pkg_util::package_fallback_root(self.path, self.resolver)
-    }
-
-    /// The package root containing this module, including an application
-    /// package outside `node_modules`.
-    fn module_package_root(&self) -> Option<PathBuf> {
-        pkg_util::module_package_root(self.path, self.resolver)
-    }
-
-    fn package_boundary(&self) -> PathBuf {
-        pkg_util::package_boundary(self.path, self.resolver)
-    }
-
-    fn resolve_package_root(&self, name: &str) -> Option<PathBuf> {
-        pkg_util::resolve_package_root(name, self.path, self.resolver)
-    }
-
     fn record_platform_optional_packages(&mut self) -> Vec<String> {
-        let Some(root) = self.module_package_root() else {
+        let Some(root) = pkg_util::module_package_root(self.path, self.resolver) else {
             return Vec::new();
         };
         let manifest_path = root.join("package.json");
@@ -668,7 +649,9 @@ impl SpecifierCollector<'_, '_> {
             if !manifest::optional_dependency_matches_target(&name, self.target) {
                 continue;
             }
-            let Some(package_root) = self.resolve_package_root(&name) else {
+            let Some(package_root) =
+                pkg_util::resolve_package_root(&name, self.path, self.resolver)
+            else {
                 continue;
             };
             if let Ok(Some(dep_bytes)) = self
@@ -689,7 +672,7 @@ impl SpecifierCollector<'_, '_> {
     }
 
     fn record_package_fallback(&mut self) -> Option<PathBuf> {
-        let root = self.package_fallback_root()?;
+        let root = pkg_util::package_fallback_root(self.path, self.resolver)?;
         // Fallback files are included for completeness, not because this
         // package definitely loads them. Treat their dependency graph as
         // optional so a dead file in a third-party package cannot fail packing.

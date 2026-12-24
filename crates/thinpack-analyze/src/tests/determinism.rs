@@ -8,14 +8,6 @@ use crate::{Analysis, Error, analyze, analyze_with};
 
 use super::{MemoryFs, capabilities};
 
-fn add_fixture_file(
-    files: &mut Vec<(String, String)>,
-    path: impl Into<String>,
-    source: impl Into<String>,
-) {
-    files.push((path.into(), source.into()));
-}
-
 fn add_tree_wave_files(files: &mut Vec<(String, String)>) {
     for index in 0..31 {
         let mut source = format!(
@@ -30,12 +22,11 @@ fn add_tree_wave_files(files: &mut Vec<(String, String)>) {
                 .expect("writing to a String cannot fail");
             }
         }
-        add_fixture_file(files, format!("/app/tree/w{index:02}.mjs"), source);
-        add_fixture_file(
-            files,
+        files.push((format!("/app/tree/w{index:02}.mjs"), source));
+        files.push((
             format!("/app/tree/types-{index:02}.d.ts"),
             format!("export interface Tree{index} {{}}\n"),
-        );
+        ));
     }
 }
 
@@ -125,16 +116,18 @@ fn add_multi_tier_files(files: &mut Vec<(String, String)>) {
             "try { require('optional-warning-package'); } catch {}\nmodule.exports = 1;\n",
         ),
     ] {
-        add_fixture_file(files, path, source);
+        files.push((path.to_owned(), source.to_owned()));
     }
 }
 
 fn multi_wave_fixture() -> MemoryFs {
     let mut files = Vec::new();
-    add_fixture_file(&mut files, "/app/package.json", r#"{"type":"module"}"#);
-    add_fixture_file(
-        &mut files,
-        "/app/main.mjs",
+    files.push((
+        "/app/package.json".to_owned(),
+        r#"{"type":"module"}"#.to_owned(),
+    ));
+    files.push((
+        "/app/main.mjs".to_owned(),
         "import './tree/w00.mjs';\n\
          import './tier1/entry.mjs';\n\
          import './tier2/alias.cjs';\n\
@@ -146,9 +139,13 @@ fn multi_wave_fixture() -> MemoryFs {
          import './optional/promoter.cjs';\n\
          try { await import('./optional/target.cjs'); } catch {}\n\
          try { await import('./optional/warning.cjs'); } catch {}\n\
-         export const declaration = 'main.d.ts';\n",
-    );
-    add_fixture_file(&mut files, "/app/main.d.ts", "export interface Main {}\n");
+         export const declaration = 'main.d.ts';\n"
+            .to_owned(),
+    ));
+    files.push((
+        "/app/main.d.ts".to_owned(),
+        "export interface Main {}\n".to_owned(),
+    ));
     add_tree_wave_files(&mut files);
     add_multi_tier_files(&mut files);
 
@@ -329,6 +326,32 @@ fn promotion_fixture(promote: bool) -> MemoryFs {
     MemoryFs::new(&references)
 }
 
+fn assert_stable_resolve_error(
+    entry: &Path,
+    fs: &MemoryFs,
+    expected_specifier: &str,
+    expected_from: &str,
+) {
+    let mut first_error = None;
+    for _ in 0..5 {
+        let error = analyze(entry, fs).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Resolve { specifier, from, .. }
+                    if specifier == expected_specifier && from == Path::new(expected_from)
+            ),
+            "unexpected error: {error}"
+        );
+        let message = error.to_string();
+        if let Some(expected) = &first_error {
+            assert_eq!(message, *expected, "error reporting changed between runs");
+        } else {
+            first_error = Some(message);
+        }
+    }
+}
+
 #[test]
 fn optional_subtree_warnings_and_promoted_errors_are_deterministic() {
     let optional_only = promotion_fixture(false);
@@ -352,25 +375,12 @@ fn optional_subtree_warnings_and_promoted_errors_are_deterministic() {
     }
 
     let promoted = promotion_fixture(true);
-    let mut first_error = None;
-    for _ in 0..5 {
-        let error = analyze(Path::new("/app/main.cjs"), &promoted).unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                Error::Resolve { specifier, from, .. }
-                    if specifier == "a-promoted-missing-dependency"
-                        && from == Path::new("/app/optional/target.cjs")
-            ),
-            "unexpected error: {error}"
-        );
-        let message = error.to_string();
-        if let Some(expected) = &first_error {
-            assert_eq!(message, *expected, "error reporting changed between runs");
-        } else {
-            first_error = Some(message);
-        }
-    }
+    assert_stable_resolve_error(
+        Path::new("/app/main.cjs"),
+        &promoted,
+        "a-promoted-missing-dependency",
+        "/app/optional/target.cjs",
+    );
 }
 
 fn same_frontier_error_fixture(has_missing_target: bool) -> MemoryFs {
@@ -427,23 +437,10 @@ fn parallel_frontier_error_is_stable_with_valid_siblings_and_optional_warning() 
     // prepares the next frontier, so the failing module shares its batch with
     // three valid modules. The optional warning remains in a later subtree.
     let error_graph = same_frontier_error_fixture(true);
-    let mut first_error = None;
-    for _ in 0..5 {
-        let error = analyze(entry, &error_graph).unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                Error::Resolve { specifier, from, .. }
-                    if specifier == "./missing-required-target.cjs"
-                        && from == Path::new("/app/modules/a-error.cjs")
-            ),
-            "unexpected error: {error}"
-        );
-        let message = error.to_string();
-        if let Some(expected) = &first_error {
-            assert_eq!(message, *expected, "error reporting changed between runs");
-        } else {
-            first_error = Some(message);
-        }
-    }
+    assert_stable_resolve_error(
+        entry,
+        &error_graph,
+        "./missing-required-target.cjs",
+        "/app/modules/a-error.cjs",
+    );
 }

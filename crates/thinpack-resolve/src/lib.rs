@@ -586,24 +586,7 @@ fn load_package<P: Pass + ?Sized>(
         if !pass.is_dir(&directory) {
             continue;
         }
-        let (has_exports, result) =
-            pass.with_package(&directory.join("package.json"), |manifest| {
-                manifest.and_then(PackageJson::exports).map_or_else(
-                    || {
-                        let main = manifest.and_then(PackageJson::main);
-                        (
-                            false,
-                            resolve_legacy_package(&directory, main, subpath, pass),
-                        )
-                    },
-                    |exports| {
-                        (
-                            true,
-                            resolve_export(&directory, exports, subpath, conditions, pass),
-                        )
-                    },
-                )
-            })?;
+        let (has_exports, result) = resolve_package_dir(&directory, subpath, conditions, pass)?;
         // A legacy miss in this directory falls through to the next
         // `node_modules` entry, as Node's loader does. A package with
         // `exports` owns its resolution result instead of probing ancestors.
@@ -613,6 +596,31 @@ fn load_package<P: Pass + ?Sized>(
         return result;
     }
     Err(Error::NotFound)
+}
+
+fn resolve_package_dir<P: Pass + ?Sized>(
+    directory: &Path,
+    subpath: &str,
+    conditions: Conditions<'_>,
+    pass: &P,
+) -> Result<(bool, Result<PathBuf, Error>), Error> {
+    pass.with_package(&directory.join("package.json"), |manifest| {
+        manifest.and_then(PackageJson::exports).map_or_else(
+            || {
+                let main = manifest.and_then(PackageJson::main);
+                (
+                    false,
+                    resolve_legacy_package(directory, main, subpath, pass),
+                )
+            },
+            |exports| {
+                (
+                    true,
+                    resolve_export(directory, exports, subpath, conditions, pass),
+                )
+            },
+        )
+    })
 }
 
 fn load_package_at<P: Pass + ?Sized>(
@@ -626,19 +634,7 @@ fn load_package_at<P: Pass + ?Sized>(
     if !pass.is_dir(&package) {
         return Err(Error::NotFound);
     }
-    pass.with_package(&package.join("package.json"), |manifest| {
-        manifest.and_then(PackageJson::exports).map_or_else(
-            || {
-                resolve_legacy_package(
-                    &package,
-                    manifest.and_then(PackageJson::main),
-                    subpath,
-                    pass,
-                )
-            },
-            |exports| resolve_export(&package, exports, subpath, conditions, pass),
-        )
-    })?
+    resolve_package_dir(&package, subpath, conditions, pass)?.1
 }
 
 fn resolve_export<P: Pass + ?Sized>(
@@ -1388,39 +1384,61 @@ mod tests {
     }
 
     #[test]
-    fn resolves_a_package_self_reference() {
+    fn resolves_package_self_references_imports_main_and_exports() {
         let fs = MemoryFs::new(&[
             (
                 "/app/package.json",
-                r#"{"name":"self-ref-demo","type":"module","exports":{".":"./index.mjs","./x":"./x.mjs"}}"#,
+                r##"{"name":"self-ref-demo","type":"module","exports":{".":"./index.mjs","./x":"./x.mjs"},"imports":{"#x":"./x.js"}}"##,
             ),
             ("/app/index.mjs", ""),
             ("/app/x.mjs", ""),
-            ("/app/bin/cli.mjs", ""),
-        ]);
-        assert_eq!(
-            resolve_from(&fs, "self-ref-demo", "/app/bin/cli.mjs")
-                .unwrap()
-                .path,
-            PathBuf::from("/app/index.mjs")
-        );
-        assert_eq!(
-            resolve_from(&fs, "self-ref-demo/x", "/app/bin/cli.mjs")
-                .unwrap()
-                .path,
-            PathBuf::from("/app/x.mjs")
-        );
-    }
-
-    #[test]
-    fn resolves_package_imports() {
-        let fs = MemoryFs::new(&[
-            ("/app/main.mjs", ""),
-            ("/app/package.json", r##"{"imports":{"#x":"./x.js"}}"##),
             ("/app/x.js", ""),
+            ("/app/bin/cli.mjs", ""),
+            ("/app/main.js", ""),
+            (
+                "/app/node_modules/with-main/package.json",
+                r#"{"main": "lib/entry.js"}"#,
+            ),
+            ("/app/node_modules/with-main/lib/entry.js", ""),
+            (
+                "/app/node_modules/with-exports/package.json",
+                r#"{"exports": {"import": "./esm.js", "node": "./node.js"}}"#,
+            ),
+            ("/app/node_modules/with-exports/node.js", ""),
+            (
+                "/app/node_modules/pkg/package.json",
+                r#"{"exports": {".": "./index.js"}}"#,
+            ),
+            ("/app/node_modules/pkg/index.js", ""),
         ]);
-        let resolved = resolve_from(&fs, "#x", "/app/main.mjs").unwrap();
-        assert_eq!(resolved.path, PathBuf::from("/app/x.js"));
+        for (specifier, from, expected) in [
+            ("self-ref-demo", "/app/bin/cli.mjs", Ok("/app/index.mjs")),
+            ("self-ref-demo/x", "/app/bin/cli.mjs", Ok("/app/x.mjs")),
+            ("#x", "/app/bin/cli.mjs", Ok("/app/x.js")),
+            (
+                "with-main",
+                "/app/main.js",
+                Ok("/app/node_modules/with-main/lib/entry.js"),
+            ),
+            (
+                "with-exports",
+                "/app/main.js",
+                Ok("/app/node_modules/with-exports/node.js"),
+            ),
+            (
+                "pkg/private",
+                "/app/main.js",
+                Err(Error::NotExported {
+                    subpath: "private".to_owned(),
+                }),
+            ),
+        ] {
+            assert_eq!(
+                resolve_from(&fs, specifier, from).map(|resolved| resolved.path),
+                expected.map(PathBuf::from),
+                "{specifier} from {from}"
+            );
+        }
     }
 
     #[test]
@@ -1655,94 +1673,45 @@ mod tests {
     }
 
     #[test]
-    fn honours_package_main_and_exports() {
-        let fs = MemoryFs::new(&[
-            ("/app/main.js", ""),
-            (
-                "/app/node_modules/with-main/package.json",
-                r#"{"main": "lib/entry.js"}"#,
-            ),
-            ("/app/node_modules/with-main/lib/entry.js", ""),
-            (
-                "/app/node_modules/with-exports/package.json",
-                r#"{"exports": {"import": "./esm.js", "node": "./node.js"}}"#,
-            ),
-            ("/app/node_modules/with-exports/node.js", ""),
-        ]);
-        let main = resolve_from(&fs, "with-main", "/app/main.js").unwrap();
-        assert_eq!(
-            main.path,
-            PathBuf::from("/app/node_modules/with-main/lib/entry.js")
-        );
-
-        let export = resolve_from(&fs, "with-exports", "/app/main.js").unwrap();
-        assert_eq!(
-            export.path,
-            PathBuf::from("/app/node_modules/with-exports/node.js")
-        );
-    }
-
-    #[test]
-    fn reports_unexported_subpaths() {
-        let fs = MemoryFs::new(&[
-            ("/app/main.js", ""),
-            (
-                "/app/node_modules/pkg/package.json",
-                r#"{"exports": {".": "./index.js"}}"#,
-            ),
-            ("/app/node_modules/pkg/index.js", ""),
-        ]);
-        assert_eq!(
-            resolve_from(&fs, "pkg/private", "/app/main.js"),
-            Err(Error::NotExported {
-                subpath: "private".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn marks_esm_packages() {
-        let fs = MemoryFs::new(&[
+    fn format_follows_package_scope_and_extension_rules() {
+        let esm_app = MemoryFs::new(&[
             ("/app/package.json", r#"{"type": "module"}"#),
             ("/app/main.js", ""),
             ("/app/helper.js", ""),
-        ]);
-        let resolved = resolve_from(&fs, "./helper.js", "/app/main.js").unwrap();
-        assert_eq!(resolved.format, Format::Esm);
-    }
-
-    #[test]
-    fn the_nearest_manifest_decides_the_format() {
-        let fs = MemoryFs::new(&[
-            ("/app/package.json", r#"{"type": "module"}"#),
             ("/app/sub/package.json", r#"{"name": "sub"}"#),
             ("/app/sub/helper.js", ""),
-        ]);
-        assert_eq!(
-            format_of(Path::new("/app/sub/helper.js"), &fs),
-            Ok(Format::CommonJs)
-        );
-    }
-
-    #[test]
-    fn node_modules_ends_the_package_scope() {
-        let fs = MemoryFs::new(&[
-            ("/app/package.json", r#"{"type": "module"}"#),
             ("/app/node_modules/pkg/helper.js", ""),
+            ("/app/main.ts", ""),
+            ("/app/main.mts", ""),
+            ("/app/main.cts", ""),
+            ("/app/legacy/package.json", r#"{"type": "commonjs"}"#),
+            ("/app/legacy/main.ts", ""),
         ]);
         assert_eq!(
-            format_of(Path::new("/app/node_modules/pkg/helper.js"), &fs),
-            Ok(Format::CommonJs)
+            resolve_from(&esm_app, "./helper.js", "/app/main.js")
+                .unwrap()
+                .format,
+            Format::Esm
         );
-    }
+        for (path, expected) in [
+            ("/app/sub/helper.js", Format::CommonJs),
+            ("/app/node_modules/pkg/helper.js", Format::CommonJs),
+            ("/app/main.ts", Format::Esm),
+            ("/app/main.mts", Format::Esm),
+            ("/app/main.cts", Format::CommonJs),
+            ("/app/legacy/main.ts", Format::CommonJs),
+        ] {
+            assert_eq!(format_of(Path::new(path), &esm_app), Ok(expected), "{path}");
+        }
 
-    #[test]
-    fn the_filesystem_root_can_be_the_package_scope() {
-        let fs = MemoryFs::new(&[
+        let root_esm = MemoryFs::new(&[
             ("/package.json", r#"{"type": "module"}"#),
             ("/app/helper.js", ""),
         ]);
-        assert_eq!(format_of(Path::new("/app/helper.js"), &fs), Ok(Format::Esm));
+        assert_eq!(
+            format_of(Path::new("/app/helper.js"), &root_esm),
+            Ok(Format::Esm)
+        );
     }
 
     #[test]
@@ -1754,28 +1723,6 @@ mod tests {
         assert!(!is_javascript(Path::new("/app/types.d.ts")));
         assert!(!is_javascript(Path::new("/app/types.d.mts")));
         assert!(!is_javascript(Path::new("/app/types.d.cts")));
-    }
-
-    #[test]
-    fn typescript_extensions_follow_node_format_rules() {
-        let fs = MemoryFs::new(&[
-            ("/app/package.json", r#"{"type": "module"}"#),
-            ("/app/main.ts", ""),
-            ("/app/main.mts", ""),
-            ("/app/main.cts", ""),
-            ("/app/legacy/package.json", r#"{"type": "commonjs"}"#),
-            ("/app/legacy/main.ts", ""),
-        ]);
-        assert_eq!(format_of(Path::new("/app/main.ts"), &fs), Ok(Format::Esm));
-        assert_eq!(format_of(Path::new("/app/main.mts"), &fs), Ok(Format::Esm));
-        assert_eq!(
-            format_of(Path::new("/app/main.cts"), &fs),
-            Ok(Format::CommonJs)
-        );
-        assert_eq!(
-            format_of(Path::new("/app/legacy/main.ts"), &fs),
-            Ok(Format::CommonJs)
-        );
     }
 
     #[test]

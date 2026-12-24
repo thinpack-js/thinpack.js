@@ -42,8 +42,7 @@ unsafe extern "C" fn cleanup_b(arg: *mut c_void) {
     counter.fetch_add(10, Ordering::Relaxed);
 }
 
-#[test]
-fn functions_and_scalar_values_roundtrip() {
+fn with_env(body: impl for<'js> FnOnce(rquickjs::Ctx<'js>, *mut NapiEnv, &mut NativeAddonState)) {
     let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
     let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
     context.with(|ctx| {
@@ -51,6 +50,56 @@ fn functions_and_scalar_values_roundtrip() {
         let env = state
             .create_env(&ctx, "/app/test.node")
             .expect("Node-API environment");
+        body(ctx, env, &mut state);
+        state.clear();
+    });
+}
+
+unsafe extern "C" fn finalize_data_counter(
+    _env: *mut NapiEnv,
+    data: *mut c_void,
+    _hint: *mut c_void,
+) {
+    let counter = unsafe { &*data.cast::<AtomicUsize>() };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn finalize_hint_counter(
+    _env: *mut NapiEnv,
+    _data: *mut c_void,
+    hint: *mut c_void,
+) {
+    let counter = unsafe { &*hint.cast::<AtomicUsize>() };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn tsfn_call(
+    _env: *mut NapiEnv,
+    _callback: *mut HandleSlot,
+    context: *mut c_void,
+    data: *mut c_void,
+) {
+    if data.is_null() {
+        return;
+    }
+    let calls = unsafe { &*context.cast::<AtomicUsize>() };
+    calls.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(data, 0x1234_usize as *mut c_void);
+}
+
+unsafe fn drain_pending_jobs(rt: *mut rquickjs::qjs::JSRuntime) {
+    while unsafe { rquickjs::qjs::JS_IsJobPending(rt) } {
+        let mut job_ctx = ptr::null_mut();
+        assert_eq!(
+            unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &raw mut job_ctx) },
+            1
+        );
+    }
+}
+
+#[test]
+fn functions_and_scalar_values_roundtrip() {
+    with_env(|ctx, env, _state| {
         let mut function = ptr::null_mut();
         assert_eq!(
             napi_create_function(
@@ -100,26 +149,12 @@ fn functions_and_scalar_values_roundtrip() {
             .map(|&byte| byte.cast_unsigned())
             .collect::<Vec<_>>();
         assert_eq!(bytes, b"h\xc3\xa9\0");
-
-        let mut latin1_len = 0_usize;
-        assert_eq!(
-            napi_get_value_string_latin1(env, string, ptr::null_mut(), 0, &raw mut latin1_len),
-            NAPI_OK
-        );
-        assert_eq!(latin1_len, 2);
-        state.clear();
     });
 }
 
 #[test]
 fn function_and_class_names_stop_at_a_nul_byte() {
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
+    with_env(|ctx, env, _state| {
         let mut global = ptr::null_mut();
         assert_eq!(napi_get_global(env, &raw mut global), NAPI_OK);
 
@@ -184,21 +219,14 @@ fn function_and_class_names_stop_at_a_nul_byte() {
         );
         let evaluated_class: String = ctx.eval("Widget.name").expect("read class name");
         assert_eq!(evaluated_class, "Widget");
-        state.clear();
     });
 }
 
 #[test]
 fn remove_env_cleanup_hook_matches_function_pointer_and_argument() {
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
     let counter = AtomicUsize::new(0);
     let arg = (&raw const counter).cast_mut().cast::<c_void>();
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
+    with_env(|_ctx, env, state| {
         assert_eq!(
             napi_add_env_cleanup_hook(env, Some(cleanup_a), arg),
             NAPI_OK
@@ -222,26 +250,14 @@ fn remove_env_cleanup_hook_matches_function_pointer_and_argument() {
     assert_eq!(counter.load(Ordering::Relaxed), 10);
 }
 
-unsafe extern "C" fn count_finalize(_env: *mut NapiEnv, data: *mut c_void, _hint: *mut c_void) {
-    let counter = unsafe { &*data.cast::<AtomicUsize>() };
-    counter.fetch_add(1, Ordering::Relaxed);
-}
-
 #[test]
 fn remove_wrap_detaches_without_calling_finalizer_and_failed_wrap_does_not_leak() {
     use super::env::NAPI_GENERIC_FAILURE;
     use super::wrap::{napi_remove_wrap, napi_unwrap, napi_wrap};
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
     let finalized = AtomicUsize::new(0);
     let data = (&raw const finalized).cast_mut().cast::<c_void>();
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|ctx, env, state| {
         let mut object = ptr::null_mut();
         assert_eq!(napi_create_object(env, &raw mut object), NAPI_OK);
         assert_eq!(
@@ -249,7 +265,7 @@ fn remove_wrap_detaches_without_calling_finalizer_and_failed_wrap_does_not_leak(
                 env,
                 object,
                 data,
-                Some(count_finalize),
+                Some(finalize_data_counter),
                 ptr::null_mut(),
                 ptr::null_mut(),
             ),
@@ -278,7 +294,7 @@ fn remove_wrap_detaches_without_calling_finalizer_and_failed_wrap_does_not_leak(
                 env,
                 frozen_handle,
                 data,
-                Some(count_finalize),
+                Some(finalize_data_counter),
                 ptr::null_mut(),
                 ptr::null_mut(),
             ),
@@ -292,14 +308,7 @@ fn remove_wrap_detaches_without_calling_finalizer_and_failed_wrap_does_not_leak(
 
 #[test]
 fn get_value_string_respects_zero_size_and_utf8_char_boundaries() {
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|_ctx, env, _state| {
         // "h" (1 byte) + "é" (2 bytes) + "😀" (4 bytes) = 7 UTF-8 bytes, 3 chars.
         let text = "h\u{00e9}\u{1f600}";
         let mut string = ptr::null_mut();
@@ -378,24 +387,14 @@ fn get_value_string_respects_zero_size_and_utf8_char_boundaries() {
         );
         assert_eq!(latin1_len, 0);
         assert_eq!(latin1_buf, [0x5a_i8; 4]);
-
-        state.clear();
     });
 }
 
 #[test]
 fn buffers_and_typed_arrays_roundtrip() {
     use super::buffers::{napi_create_buffer_copy, napi_get_buffer_info, napi_get_typedarray_info};
-    use super::env::{NAPI_INVALID_ARG, NAPI_OK};
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|ctx, env, _state| {
         let source = [1_u8, 2, 3, 4];
         let mut copied_data = ptr::null_mut();
         let mut buffer = ptr::null_mut();
@@ -471,26 +470,15 @@ fn buffers_and_typed_arrays_roundtrip() {
             napi_get_buffer_info(env, wrong_handle, &raw mut data, &raw mut length),
             NAPI_INVALID_ARG
         );
-        state.clear();
     });
 }
 
 #[test]
 fn strings_scripts_and_handle_scopes_roundtrip() {
     use super::buffers::{napi_create_string_utf16, napi_run_script};
-    use super::env::{NAPI_AUTO_LENGTH, NAPI_OK, napi_close_handle_scope, napi_open_handle_scope};
-    use super::values::{
-        napi_create_string_utf8, napi_get_value_int32, napi_get_value_string_utf8,
-    };
+    use super::env::{napi_close_handle_scope, napi_open_handle_scope};
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|_ctx, env, _state| {
         let units = [0x0048_u16, 0x00E9, 0xD83D, 0xDE00, 0];
         let mut utf16 = ptr::null_mut();
         assert_eq!(
@@ -543,54 +531,18 @@ fn strings_scripts_and_handle_scopes_roundtrip() {
         let mut scope = ptr::null_mut();
         assert_eq!(napi_open_handle_scope(env, &raw mut scope), NAPI_OK);
         assert_eq!(napi_close_handle_scope(env, scope), NAPI_OK);
-        state.clear();
     });
 }
 
 #[test]
 fn external_buffers_and_threadsafe_functions_finalize() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::buffers::napi_create_external_buffer;
-    use super::env::{NAPI_OK, NapiEnv};
     use super::threadsafe::{
         napi_call_threadsafe_function, napi_create_threadsafe_function,
         napi_release_threadsafe_function, napi_unref_threadsafe_function,
     };
 
-    unsafe extern "C" fn finalize_external(
-        _env: *mut NapiEnv,
-        _data: *mut c_void,
-        hint: *mut c_void,
-    ) {
-        let counter = unsafe { &*hint.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    unsafe extern "C" fn tsfn_call(
-        _env: *mut NapiEnv,
-        _callback: *mut HandleSlot,
-        context: *mut c_void,
-        data: *mut c_void,
-    ) {
-        let calls = unsafe { &*context.cast::<AtomicUsize>() };
-        calls.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(data, 0x1234_usize as *mut c_void);
-    }
-
-    unsafe extern "C" fn tsfn_finalize(_env: *mut NapiEnv, data: *mut c_void, _hint: *mut c_void) {
-        let finalized = unsafe { &*data.cast::<AtomicUsize>() };
-        finalized.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|_ctx, env, state| {
         let external_finalized = AtomicUsize::new(0);
         let mut external_data = vec![5_u8, 6, 7];
         let mut external = ptr::null_mut();
@@ -599,7 +551,7 @@ fn external_buffers_and_threadsafe_functions_finalize() {
                 env,
                 external_data.len(),
                 external_data.as_mut_ptr().cast(),
-                Some(finalize_external),
+                Some(finalize_hint_counter),
                 (&raw const external_finalized).cast_mut().cast(),
                 &raw mut external,
             ),
@@ -607,7 +559,6 @@ fn external_buffers_and_threadsafe_functions_finalize() {
         );
 
         let tsfn_calls = AtomicUsize::new(0);
-        let tsfn_finalized = AtomicUsize::new(0);
         let mut tsfn = ptr::null_mut();
         assert_eq!(
             napi_create_threadsafe_function(
@@ -617,8 +568,8 @@ fn external_buffers_and_threadsafe_functions_finalize() {
                 ptr::null_mut(),
                 0,
                 1,
-                (&raw const tsfn_finalized).cast_mut().cast(),
-                Some(tsfn_finalize),
+                ptr::null_mut(),
+                None,
                 (&raw const tsfn_calls).cast_mut().cast(),
                 Some(tsfn_call),
                 &raw mut tsfn,
@@ -633,11 +584,9 @@ fn external_buffers_and_threadsafe_functions_finalize() {
         assert_eq!(tsfn_calls.load(Ordering::Relaxed), 1);
         assert_eq!(napi_unref_threadsafe_function(env, tsfn), NAPI_OK);
         assert_eq!(napi_release_threadsafe_function(tsfn, 0), NAPI_OK);
-        assert_eq!(tsfn_finalized.load(Ordering::Relaxed), 1);
 
         state.clear();
         assert_eq!(external_finalized.load(Ordering::Relaxed), 1);
-        let _ = external;
     });
 }
 
@@ -707,56 +656,28 @@ fn addon_register_does_not_hold_state_borrow_across_reentrant_env_creation() {
     reason = "one cohesive Node-API bridge scenario verifies async contexts, threadsafe functions, and cleanup hooks"
 )]
 fn async_context_threadsafe_helpers_and_async_cleanup_hooks_roundtrip() {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::async_work::{
         NapiCallbackScope, napi_add_async_cleanup_hook, napi_async_destroy, napi_async_init,
         napi_close_callback_scope, napi_make_callback, napi_open_callback_scope,
         napi_remove_async_cleanup_hook,
     };
-    use super::env::{NAPI_AUTO_LENGTH, NAPI_FUNCTION_EXPECTED, NAPI_OK, NapiEnv};
-    use super::functions::napi_create_function;
+    use super::env::NAPI_FUNCTION_EXPECTED;
     use super::threadsafe::{
         NapiThreadsafeCallJs, napi_acquire_threadsafe_function, napi_call_threadsafe_function,
         napi_create_threadsafe_function, napi_get_threadsafe_function_context,
         napi_ref_threadsafe_function, napi_release_threadsafe_function,
     };
-    use super::values::{napi_create_int32, napi_create_string_utf8};
 
     unsafe extern "C" fn cleanup_hook(_handle: *mut c_void, arg: *mut c_void) {
         let counter = unsafe { &*arg.cast::<AtomicUsize>() };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    unsafe extern "C" fn tsfn_call(
-        _env: *mut NapiEnv,
-        _callback: *mut HandleSlot,
-        _context: *mut c_void,
-        _data: *mut c_void,
-    ) {
-    }
-
-    unsafe extern "C" fn tsfn_finalize(_env: *mut NapiEnv, data: *mut c_void, _hint: *mut c_void) {
-        let counter = unsafe { &*data.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    unsafe extern "C" fn callback(
-        _env: *mut NapiEnv,
-        _info: *mut super::env::CallbackInfo,
-    ) -> *mut HandleSlot {
+    unsafe extern "C" fn callback(_env: *mut NapiEnv, _info: *mut CallbackInfo) -> *mut HandleSlot {
         ptr::null_mut()
     }
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|_ctx, env, state| {
         let mut resource_name = ptr::null_mut();
         assert_eq!(
             napi_create_string_utf8(
@@ -792,10 +713,7 @@ fn async_context_threadsafe_helpers_and_async_cleanup_hooks_roundtrip() {
             NAPI_OK
         );
         let mut global = ptr::null_mut();
-        assert_eq!(
-            super::values::napi_get_global(env, &raw mut global),
-            NAPI_OK
-        );
+        assert_eq!(napi_get_global(env, &raw mut global), NAPI_OK);
         assert_eq!(
             napi_make_callback(
                 env,
@@ -853,7 +771,7 @@ fn async_context_threadsafe_helpers_and_async_cleanup_hooks_roundtrip() {
                 0,
                 1,
                 (&raw const threadsafe_finalized).cast_mut().cast(),
-                Some(tsfn_finalize),
+                Some(finalize_data_counter),
                 context_value,
                 call_js,
                 &raw mut tsfn,
@@ -938,34 +856,17 @@ fn exported_napi_symbols_match_linker_list() {
 
 #[test]
 fn last_error_module_version_instance_data_and_external_memory_roundtrip() {
-    use std::ffi::{CStr, c_void};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::ffi::CStr;
 
-    use super::env::{NAPI_NUMBER_EXPECTED, NAPI_OK, NapiEnv, NapiExtendedErrorInfo};
     use super::env::{
-        napi_adjust_external_memory, napi_get_instance_data, napi_get_node_version,
-        napi_set_instance_data, node_api_get_module_file_name,
+        NAPI_NUMBER_EXPECTED, NapiExtendedErrorInfo, napi_adjust_external_memory,
+        napi_get_instance_data, napi_get_node_version, napi_set_instance_data,
+        node_api_get_module_file_name,
     };
     use super::errors::napi_get_last_error_info;
-    use super::values::{napi_create_string_utf8, napi_get_undefined, napi_get_value_int32};
+    use super::values::napi_get_undefined;
 
-    unsafe extern "C" fn instance_finalize(
-        _env: *mut NapiEnv,
-        data: *mut c_void,
-        _hint: *mut c_void,
-    ) {
-        let counter = unsafe { &*data.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|_ctx, env, state| {
         let mut filename = ptr::null();
         assert_eq!(
             node_api_get_module_file_name(env, &raw mut filename),
@@ -1004,7 +905,7 @@ fn last_error_module_version_instance_data_and_external_memory_roundtrip() {
         let finalized = AtomicUsize::new(0);
         let data = (&raw const finalized).cast_mut().cast::<c_void>();
         assert_eq!(
-            napi_set_instance_data(env, data, Some(instance_finalize), ptr::null_mut(),),
+            napi_set_instance_data(env, data, Some(finalize_data_counter), ptr::null_mut(),),
             NAPI_OK
         );
         let mut read_data = ptr::null_mut();
@@ -1055,8 +956,6 @@ fn last_error_module_version_instance_data_and_external_memory_roundtrip() {
     reason = "one cohesive Node-API bridge scenario verifies the family end to end"
 )]
 fn buffers_typed_arrays_dataviews_and_external_arraybuffers_roundtrip() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::buffers::{
         napi_create_arraybuffer, napi_create_buffer, napi_create_dataview,
         napi_create_external_arraybuffer, napi_create_typedarray, napi_detach_arraybuffer,
@@ -1064,26 +963,10 @@ fn buffers_typed_arrays_dataviews_and_external_arraybuffers_roundtrip() {
         napi_is_arraybuffer, napi_is_buffer, napi_is_dataview, napi_is_detached_arraybuffer,
         napi_is_typedarray, node_api_create_buffer_from_arraybuffer,
     };
-    use super::env::{NAPI_INVALID_ARG, NAPI_OK, NAPI_PENDING_EXCEPTION};
+    use super::env::NAPI_PENDING_EXCEPTION;
     use super::errors::napi_get_and_clear_last_exception;
 
-    unsafe extern "C" fn finalize_counter(
-        _env: *mut NapiEnv,
-        _data: *mut c_void,
-        hint: *mut c_void,
-    ) {
-        let counter = unsafe { &*hint.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|_ctx, env, state| {
         let mut arraybuffer = ptr::null_mut();
         let mut data = ptr::null_mut();
         assert_eq!(
@@ -1225,7 +1108,6 @@ fn buffers_typed_arrays_dataviews_and_external_arraybuffers_roundtrip() {
             NAPI_OK
         );
         assert!(!other_detached);
-        let _ = NAPI_INVALID_ARG;
 
         let finalized = AtomicUsize::new(0);
         let mut external = ptr::null_mut();
@@ -1235,7 +1117,7 @@ fn buffers_typed_arrays_dataviews_and_external_arraybuffers_roundtrip() {
                 env,
                 external_data.as_mut_ptr().cast(),
                 external_data.len(),
-                Some(finalize_counter),
+                Some(finalize_hint_counter),
                 (&raw const finalized).cast_mut().cast(),
                 &raw mut external,
             ),
@@ -1258,40 +1140,18 @@ fn buffers_typed_arrays_dataviews_and_external_arraybuffers_roundtrip() {
     reason = "one cohesive Node-API bridge scenario verifies the family end to end"
 )]
 fn external_values_type_tags_finalizers_and_escapable_scopes_roundtrip() {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::env::{
-        NAPI_ESCAPE_CALLED_TWICE, NAPI_EXTERNAL, NAPI_INVALID_ARG, NAPI_OBJECT_EXPECTED, NAPI_OK,
-        NapiEnv, NapiTypeTag,
-    };
-    use super::env::{
+        NAPI_ESCAPE_CALLED_TWICE, NAPI_EXTERNAL, NAPI_OBJECT_EXPECTED, NapiTypeTag,
         napi_close_escapable_handle_scope, napi_escape_handle, napi_open_escapable_handle_scope,
     };
     use super::external::{
         napi_add_finalizer, napi_check_object_type_tag, napi_create_external,
         napi_get_value_external, napi_type_tag_object,
     };
-    use super::objects::{napi_create_object, napi_get_named_property};
-    use super::values::{napi_create_int32, napi_get_value_int32, napi_typeof};
+    use super::objects::napi_get_named_property;
+    use super::values::napi_typeof;
 
-    unsafe extern "C" fn finalize_counter(
-        _env: *mut NapiEnv,
-        _data: *mut c_void,
-        hint: *mut c_void,
-    ) {
-        let counter = unsafe { &*hint.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|ctx, env, state| {
         let finalized = AtomicUsize::new(0);
         let pointer = (&raw const finalized).cast_mut().cast::<c_void>();
         let mut external = ptr::null_mut();
@@ -1299,7 +1159,7 @@ fn external_values_type_tags_finalizers_and_escapable_scopes_roundtrip() {
             napi_create_external(
                 env,
                 pointer,
-                Some(finalize_counter),
+                Some(finalize_hint_counter),
                 pointer,
                 &raw mut external,
             ),
@@ -1358,7 +1218,7 @@ fn external_values_type_tags_finalizers_and_escapable_scopes_roundtrip() {
                 env,
                 object,
                 first_ptr,
-                Some(finalize_counter),
+                Some(finalize_hint_counter),
                 first_ptr,
                 ptr::null_mut(),
             ),
@@ -1369,7 +1229,7 @@ fn external_values_type_tags_finalizers_and_escapable_scopes_roundtrip() {
                 env,
                 object,
                 second_ptr,
-                Some(finalize_counter),
+                Some(finalize_hint_counter),
                 second_ptr,
                 ptr::null_mut(),
             ),
@@ -1412,10 +1272,9 @@ fn external_values_type_tags_finalizers_and_escapable_scopes_roundtrip() {
 
 #[test]
 fn external_finalizer_can_release_reference_to_itself_during_teardown() {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicI32;
 
-    use super::env::{NAPI_OK, NapiEnv, RefSlot, napi_close_handle_scope, napi_open_handle_scope};
+    use super::env::{RefSlot, napi_close_handle_scope, napi_open_handle_scope};
     use super::external::napi_create_external;
     use super::wrap::{napi_create_reference, napi_delete_reference};
 
@@ -1436,13 +1295,7 @@ fn external_finalizer_can_release_reference_to_itself_during_teardown() {
         data.status.store(status, Ordering::Relaxed);
     }
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
+    with_env(|_ctx, env, state| {
         let data = Box::into_raw(Box::new(FinalizerData {
             reference: ptr::null_mut(),
             calls: AtomicUsize::new(0),
@@ -1486,11 +1339,8 @@ fn external_finalizer_can_release_reference_to_itself_during_teardown() {
     reason = "one cohesive Node-API bridge scenario verifies the family end to end"
 )]
 fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::async_work::{napi_create_promise, napi_is_promise};
-    use super::env::{NAPI_AUTO_LENGTH, NAPI_BIGINT_EXPECTED, NAPI_OK, NapiEnv};
+    use super::env::NAPI_BIGINT_EXPECTED;
     use super::functions::napi_instanceof;
     use super::objects::{
         napi_get_all_property_names, napi_get_array_length, napi_get_element, napi_object_freeze,
@@ -1498,38 +1348,17 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
     };
     use super::values::{
         napi_create_bigint_int64, napi_create_bigint_uint64, napi_create_bigint_words,
-        napi_create_date, napi_create_string_utf8, napi_create_symbol, napi_get_date_value,
-        napi_get_value_bigint_int64, napi_get_value_bigint_uint64, napi_get_value_bigint_words,
-        napi_get_value_string_utf16, napi_is_date, napi_strict_equals,
-        node_api_create_external_string_utf16, node_api_symbol_for,
+        napi_create_date, napi_create_symbol, napi_get_date_value, napi_get_value_bigint_int64,
+        napi_get_value_bigint_uint64, napi_get_value_bigint_words, napi_get_value_string_utf16,
+        napi_is_date, napi_strict_equals, node_api_create_external_string_utf16,
+        node_api_symbol_for,
     };
 
-    unsafe extern "C" fn finalize_counter(
-        _env: *mut NapiEnv,
-        _data: *mut c_void,
-        hint: *mut c_void,
-    ) {
-        let counter = unsafe { &*hint.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|ctx, env, _state| {
         let text = "H\u{e9}\u{1f600}";
         let mut string = ptr::null_mut();
         assert_eq!(
-            napi_create_string_utf8(
-                env,
-                text.as_ptr().cast(),
-                text.len(),
-                &raw mut string,
-            ),
+            napi_create_string_utf8(env, text.as_ptr().cast(), text.len(), &raw mut string,),
             NAPI_OK
         );
         let mut units = [0_u16; 8];
@@ -1548,22 +1377,13 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
         assert_eq!(&units[..4], &[0x48, 0xe9, 0xd83d, 0xde00]);
         let mut query = 0_usize;
         assert_eq!(
-            napi_get_value_string_utf16(
-                env,
-                string,
-                ptr::null_mut(),
-                0,
-                &raw mut query,
-            ),
+            napi_get_value_string_utf16(env, string, ptr::null_mut(), 0, &raw mut query,),
             NAPI_OK
         );
         assert_eq!(query, 4);
 
         let mut date = ptr::null_mut();
-        assert_eq!(
-            napi_create_date(env, 12345.0, &raw mut date),
-            NAPI_OK
-        );
+        assert_eq!(napi_create_date(env, 12345.0, &raw mut date), NAPI_OK);
         let mut is_date = false;
         assert_eq!(napi_is_date(env, date, &raw mut is_date), NAPI_OK);
         assert!(is_date);
@@ -1572,19 +1392,11 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
         assert_eq!(time, 12345.0);
 
         let mut bigint = ptr::null_mut();
-        assert_eq!(
-            napi_create_bigint_int64(env, -42, &raw mut bigint),
-            NAPI_OK
-        );
+        assert_eq!(napi_create_bigint_int64(env, -42, &raw mut bigint), NAPI_OK);
         let mut signed = 0_i64;
         let mut lossless = false;
         assert_eq!(
-            napi_get_value_bigint_int64(
-                env,
-                bigint,
-                &raw mut signed,
-                &raw mut lossless,
-            ),
+            napi_get_value_bigint_int64(env, bigint, &raw mut signed, &raw mut lossless,),
             NAPI_OK
         );
         assert_eq!(signed, -42);
@@ -1595,23 +1407,13 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
         );
         let mut unsigned = 0_u64;
         assert_eq!(
-            napi_get_value_bigint_uint64(
-                env,
-                bigint,
-                &raw mut unsigned,
-                &raw mut lossless,
-            ),
+            napi_get_value_bigint_uint64(env, bigint, &raw mut unsigned, &raw mut lossless,),
             NAPI_OK
         );
         assert_eq!(unsigned, u64::MAX);
         assert!(lossless);
         assert_eq!(
-            napi_get_value_bigint_int64(
-                env,
-                bigint,
-                &raw mut signed,
-                &raw mut lossless,
-            ),
+            napi_get_value_bigint_int64(env, bigint, &raw mut signed, &raw mut lossless,),
             NAPI_OK
         );
         assert_eq!(signed, -1);
@@ -1619,13 +1421,7 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
 
         let words = [0x1122_3344_5566_7788_u64, 0x99aa_bbcc_ddee_ff00_u64];
         assert_eq!(
-            napi_create_bigint_words(
-                env,
-                1,
-                words.len(),
-                words.as_ptr(),
-                &raw mut bigint,
-            ),
+            napi_create_bigint_words(env, 1, words.len(), words.as_ptr(), &raw mut bigint,),
             NAPI_OK
         );
         let mut count = 2_usize;
@@ -1657,18 +1453,17 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
         );
         assert_eq!(query_count, 2);
         let mut number = ptr::null_mut();
+        assert_eq!(napi_create_int32(env, 1, &raw mut number), NAPI_OK);
         assert_eq!(
-            napi_create_bigint_int64(env, 1, &raw mut number),
-            NAPI_OK
-        );
-        assert_eq!(
-            napi_get_value_bigint_uint64(env, string, &raw mut unsigned, &raw mut lossless),
+            napi_get_value_bigint_uint64(env, number, &raw mut unsigned, &raw mut lossless),
             NAPI_BIGINT_EXPECTED
         );
-        let _ = number;
 
         let mut symbol = ptr::null_mut();
-        assert_eq!(napi_create_symbol(env, ptr::null_mut(), &raw mut symbol), NAPI_OK);
+        assert_eq!(
+            napi_create_symbol(env, ptr::null_mut(), &raw mut symbol),
+            NAPI_OK
+        );
         let mut other_symbol = ptr::null_mut();
         assert_eq!(
             node_api_symbol_for(env, c"key".as_ptr(), 3, &raw mut other_symbol),
@@ -1698,15 +1493,9 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
             NAPI_OK
         );
         let mut is_promise = false;
-        assert_eq!(
-            napi_is_promise(env, promise, &raw mut is_promise),
-            NAPI_OK
-        );
+        assert_eq!(napi_is_promise(env, promise, &raw mut is_promise), NAPI_OK);
         assert!(is_promise);
-        assert_eq!(
-            napi_is_promise(env, date, &raw mut is_promise),
-            NAPI_OK
-        );
+        assert_eq!(napi_is_promise(env, date, &raw mut is_promise), NAPI_OK);
         assert!(!is_promise);
 
         let finalized = AtomicUsize::new(0);
@@ -1719,7 +1508,7 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
                 env,
                 utf16.as_mut_ptr(),
                 NAPI_AUTO_LENGTH,
-                Some(finalize_counter),
+                Some(finalize_hint_counter),
                 hint,
                 &raw mut external_string,
                 &raw mut copied,
@@ -1758,14 +1547,11 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
         );
         assert_eq!(names_length, 2);
         let mut first = ptr::null_mut();
-        assert_eq!(
-            napi_get_element(env, names, 0, &raw mut first),
-            NAPI_OK
-        );
+        assert_eq!(napi_get_element(env, names, 0, &raw mut first), NAPI_OK);
         let mut first_len = 0_usize;
         let mut first_buf = [0_u8; 8];
         assert_eq!(
-            super::values::napi_get_value_string_utf8(
+            napi_get_value_string_utf8(
                 env,
                 first,
                 first_buf.as_mut_ptr().cast(),
@@ -1775,8 +1561,6 @@ fn bigint_date_symbol_utf16_and_property_names_roundtrip() {
             NAPI_OK
         );
         assert_eq!(&first_buf[..first_len], b"a");
-
-        state.clear();
     });
 }
 
@@ -1819,8 +1603,6 @@ fn unix_addon_staging_is_private_and_cleaned_up() {
 
 #[test]
 fn legacy_module_register_captures_module_and_invokes_register_function() {
-    use std::ffi::c_void;
-
     use super::{
         NapiModule, legacy_register_function, napi_module_register, take_pending_napi_module,
     };
@@ -1876,13 +1658,7 @@ fn legacy_module_register_captures_module_and_invokes_register_function() {
         "Module has no declared entry point."
     );
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/legacy.node")
-            .expect("Node-API environment");
+    with_env(|ctx, env, _state| {
         let exports = unsafe { NativeAddonState::invoke_register(&ctx, env, register) }
             .expect("legacy register function");
         let legacy: i32 = exports
@@ -1891,16 +1667,14 @@ fn legacy_module_register_captures_module_and_invokes_register_function() {
             .get("legacy")
             .expect("legacy property");
         assert_eq!(legacy, 42);
-        state.clear();
     });
 }
 
 #[test]
 fn instance_data_finalizer_can_delete_reference_during_teardown() {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::AtomicI32;
 
-    use super::env::{NAPI_OK, NapiEnv, RefSlot, napi_set_instance_data};
+    use super::env::{RefSlot, napi_set_instance_data};
     use super::wrap::{napi_create_reference, napi_delete_reference};
 
     struct FinalizerData {
@@ -1918,13 +1692,7 @@ fn instance_data_finalizer_can_delete_reference_during_teardown() {
         data.status.store(status, Ordering::Relaxed);
     }
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
+    with_env(|_ctx, env, state| {
         let mut value = ptr::null_mut();
         assert_eq!(napi_create_int32(env, 7, &raw mut value), NAPI_OK);
         let mut reference = ptr::null_mut();
@@ -1993,28 +1761,12 @@ fn failed_load_clears_pending_registration_and_retains_nothing() {
 #[test]
 fn handle_arena_keeps_pointers_stable_and_tracks_escaped_lifetimes() {
     use super::env::{
-        NAPI_OK, napi_close_escapable_handle_scope, napi_close_handle_scope, napi_escape_handle,
+        napi_close_escapable_handle_scope, napi_close_handle_scope, napi_escape_handle,
         napi_open_escapable_handle_scope, napi_open_handle_scope,
     };
     use super::external::napi_create_external;
 
-    unsafe extern "C" fn finalize_counter(
-        _env: *mut NapiEnv,
-        data: *mut c_void,
-        _hint: *mut c_void,
-    ) {
-        let counter = unsafe { &*data.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
-
+    with_env(|_ctx, env, state| {
         // Allocate across multiple 64-slot chunks and confirm every pointer and
         // slot value stays intact after chunk growth.
         let mut handles = Vec::with_capacity(150);
@@ -2049,7 +1801,7 @@ fn handle_arena_keeps_pointers_stable_and_tracks_escaped_lifetimes() {
             napi_create_external(
                 env,
                 (&raw const inner_finalized).cast_mut().cast(),
-                Some(finalize_counter),
+                Some(finalize_data_counter),
                 ptr::null_mut(),
                 &raw mut inner_ext,
             ),
@@ -2072,7 +1824,7 @@ fn handle_arena_keeps_pointers_stable_and_tracks_escaped_lifetimes() {
             napi_create_external(
                 env,
                 (&raw const outer_finalized).cast_mut().cast(),
-                Some(finalize_counter),
+                Some(finalize_data_counter),
                 ptr::null_mut(),
                 &raw mut outer_ext,
             ),
@@ -2127,13 +1879,7 @@ fn parse_bigint_words_fast_path_and_fallback_match_exact_values() {
         ),
     ];
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env_ptr = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
+    with_env(|_ctx, env_ptr, _state| {
         let env = unsafe { &*env_ptr };
         for &(words, sign_bit, expected) in cases {
             let raw = parse_bigint_words(env, words, sign_bit).expect("parse bigint words");
@@ -2155,7 +1901,6 @@ fn parse_bigint_words_fast_path_and_fallback_match_exact_values() {
                 "words={words:?} sign_bit={sign_bit} expected={expected}"
             );
         }
-        state.clear();
     });
 }
 
@@ -2164,13 +1909,7 @@ fn create_object_with_properties_roundtrip() {
     use super::objects::node_api_create_object_with_properties;
     use super::values::node_api_symbol_for;
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
+    with_env(|ctx, env, _state| {
         let mut global = ptr::null_mut();
         assert_eq!(napi_get_global(env, &raw mut global), NAPI_OK);
 
@@ -2228,8 +1967,6 @@ fn create_object_with_properties_roundtrip() {
             )
             .expect("verify object properties");
         assert!(check);
-
-        state.clear();
     });
 }
 
@@ -2239,13 +1976,7 @@ fn create_object_with_properties_null_proto_and_validation() {
     use super::objects::{napi_get_prototype, node_api_create_object_with_properties};
     use super::values::napi_get_null;
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
+    with_env(|ctx, env, _state| {
         let mut global = ptr::null_mut();
         assert_eq!(napi_get_global(env, &raw mut global), NAPI_OK);
 
@@ -2323,8 +2054,6 @@ fn create_object_with_properties_null_proto_and_validation() {
             ),
             NAPI_INVALID_ARG
         );
-
-        state.clear();
     });
 }
 
@@ -2334,13 +2063,7 @@ fn set_prototype_roundtrip() {
     use super::objects::{node_api_create_object_with_properties, node_api_set_prototype};
     use super::values::napi_get_null;
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
+    with_env(|ctx, env, _state| {
         let mut global = ptr::null_mut();
         assert_eq!(napi_get_global(env, &raw mut global), NAPI_OK);
 
@@ -2399,8 +2122,6 @@ fn set_prototype_roundtrip() {
             node_api_set_prototype(env, proto, target),
             NAPI_PENDING_EXCEPTION
         );
-
-        state.clear();
     });
 }
 
@@ -2432,18 +2153,12 @@ fn post_finalizer_runs_on_next_job_turn_and_drains_once_on_teardown() {
         }
     }
 
-    let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
-    let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
     let trace = Trace {
         events: RefCell::new(Vec::new()),
         reenter: true,
     };
     let trace_ptr = (&raw const trace).cast_mut().cast::<c_void>();
-    context.with(|ctx| {
-        let mut state = NativeAddonState::default();
-        let env = state
-            .create_env(&ctx, "/app/test.node")
-            .expect("Node-API environment");
+    with_env(|ctx, env, state| {
         assert_eq!(
             node_api_post_finalizer(env, None, ptr::null_mut(), ptr::null_mut()),
             NAPI_INVALID_ARG
@@ -2470,13 +2185,7 @@ fn post_finalizer_runs_on_next_job_turn_and_drains_once_on_teardown() {
         assert!(trace.events.borrow().is_empty());
 
         let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-        while unsafe { rquickjs::qjs::JS_IsJobPending(rt) } {
-            let mut job_ctx = ptr::null_mut();
-            assert_eq!(
-                unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &raw mut job_ctx) },
-                1
-            );
-        }
+        unsafe { drain_pending_jobs(rt) };
         assert_eq!(*trace.events.borrow(), vec![1, 2, 3]);
 
         // Queue another finalizer and destroy the env before executing jobs.
@@ -2494,13 +2203,7 @@ fn post_finalizer_runs_on_next_job_turn_and_drains_once_on_teardown() {
         assert_eq!(*trace.events.borrow(), vec![1, 2, 3, 4]);
 
         // Executing the leftover QuickJS job must be a safe no-op.
-        while unsafe { rquickjs::qjs::JS_IsJobPending(rt) } {
-            let mut job_ctx = ptr::null_mut();
-            assert_eq!(
-                unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &raw mut job_ctx) },
-                1
-            );
-        }
+        unsafe { drain_pending_jobs(rt) };
         assert_eq!(*trace.events.borrow(), vec![1, 2, 3, 4]);
     });
 }

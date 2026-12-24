@@ -71,41 +71,48 @@ fn tokenize_node_options(value: &str) -> Vec<String> {
     tokens
 }
 
+/// Parses `--env-file[=PATH]` and `--env-file-if-exists[=PATH]` starting at
+/// `args[index]`.
+///
+/// Returns `Ok(None)` for unrelated arguments, `Ok(Some((file, consumed)))`
+/// when matched, or `Err(flag)` when a bare flag lacks its path argument.
+pub(crate) fn parse_env_file_flag(
+    args: &[String],
+    index: usize,
+) -> Result<Option<(EnvFile, usize)>, &str> {
+    let arg = args[index].as_str();
+    let (optional, inline_path) = if let Some(path) = arg.strip_prefix("--env-file=") {
+        (false, Some(path))
+    } else if arg == "--env-file" {
+        (false, None)
+    } else if let Some(path) = arg.strip_prefix("--env-file-if-exists=") {
+        (true, Some(path))
+    } else if arg == "--env-file-if-exists" {
+        (true, None)
+    } else {
+        return Ok(None);
+    };
+    let (path, consumed) = if let Some(path) = inline_path {
+        (path.to_owned(), 1)
+    } else {
+        (args.get(index + 1).ok_or(arg)?.clone(), 2)
+    };
+    Ok(Some((EnvFile { path, optional }, consumed)))
+}
+
 fn collect_env_file_flags(args: &[String], out: &mut Vec<EnvFile>) {
     let mut index = 0;
     while index < args.len() {
-        let arg = args[index].as_str();
-        if arg == "--" {
+        if args[index] == "--" {
             break;
         }
-        if let Some(path) = arg.strip_prefix("--env-file=") {
-            out.push(EnvFile {
-                path: path.to_owned(),
-                optional: false,
-            });
-        } else if arg == "--env-file" {
-            if let Some(path) = args.get(index + 1) {
-                out.push(EnvFile {
-                    path: path.clone(),
-                    optional: false,
-                });
-                index += 1;
+        match parse_env_file_flag(args, index) {
+            Ok(Some((file, consumed))) => {
+                out.push(file);
+                index += consumed;
             }
-        } else if let Some(path) = arg.strip_prefix("--env-file-if-exists=") {
-            out.push(EnvFile {
-                path: path.to_owned(),
-                optional: true,
-            });
-        } else if arg == "--env-file-if-exists"
-            && let Some(path) = args.get(index + 1)
-        {
-            out.push(EnvFile {
-                path: path.clone(),
-                optional: true,
-            });
-            index += 1;
+            Ok(None) | Err(_) => index += 1,
         }
-        index += 1;
     }
 }
 

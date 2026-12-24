@@ -14,7 +14,9 @@ use oxc_span::Span;
 use super::{
     ModuleLoadTarget, SpecifierCollector, global_name, literal_module_argument, path_specifier,
 };
-use crate::{Reach, Warning, ast_util, constants, js_string, require, semantic_util, static_path};
+use crate::{
+    Reach, Warning, ast_util, constants, js_string, pkg_util, require, semantic_util, static_path,
+};
 
 /// `require("wrapper")("../lib/cli.js", ...)` calls a factory with a relative
 /// module path. CLI wrappers such as `standard` pass their real entry to a
@@ -427,7 +429,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(specifier) = literal.value.as_str() else {
             return;
         };
-        let Some(root) = self.package_fallback_root() else {
+        let Some(root) = pkg_util::package_fallback_root(self.path, self.resolver) else {
             return;
         };
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));

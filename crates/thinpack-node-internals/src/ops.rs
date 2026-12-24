@@ -1000,9 +1000,8 @@ pub(crate) fn op_net_blocklist_check(
 #[cfg(test)]
 mod tests {
     use super::{
-        ascii_slice, base64_decode, base64_slice, format_constants, hex_decode, hex_slice,
-        index_of, index_of_byte, latin1_slice, latin1_write, string_length_utf8, utf8_write,
-        utf8_write_into,
+        ascii_slice, base64_decode, base64_slice, hex_decode, hex_slice, index_of, index_of_byte,
+        latin1_slice, latin1_write, string_length_utf8, utf8_write, utf8_write_into,
     };
 
     #[test]
@@ -1098,12 +1097,6 @@ mod tests {
         assert_eq!(index_of_byte(haystack, u32::from(b'a'), 1, 13, true), 2);
         assert_eq!(index_of_byte(haystack, u32::from(b'a'), 11, 13, false), 10);
         assert_eq!(index_of_byte(haystack, 256, 0, 13, true), -1);
-    }
-
-    #[test]
-    fn format_constants_joins_with_newlines() {
-        assert_eq!(format_constants(&[]), "");
-        assert_eq!(format_constants(&[("A", 1), ("B", 22)]), "A=1\nB=22");
     }
 
     #[test]

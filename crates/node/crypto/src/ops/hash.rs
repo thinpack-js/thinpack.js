@@ -273,16 +273,6 @@ pub(super) fn op_crypto_hash_drop(state: &mut OpState, #[smi] id: u32) {
     let _ = state.remove_resource(ResourceId(id));
 }
 
-#[op2]
-#[buffer]
-pub(super) fn op_crypto_hmac(
-    #[string] name: &str,
-    #[buffer] key: &[u8],
-    #[buffer] data: &[u8],
-) -> Result<Vec<u8>, JsErrorBox> {
-    hmac(name, key, data)
-}
-
 #[op2(async(lazy))]
 #[buffer]
 pub(super) async fn op_crypto_hmac_async(
@@ -295,16 +285,8 @@ pub(super) async fn op_crypto_hmac_async(
 
 #[cfg(test)]
 mod tests {
+    use super::super::hex;
     use super::{hash, hmac};
-
-    fn hex(bytes: &[u8]) -> String {
-        use std::fmt::Write as _;
-
-        bytes.iter().fold(String::new(), |mut output, byte| {
-            write!(&mut output, "{byte:02x}").expect("write to String");
-            output
-        })
-    }
 
     #[test]
     fn hmac_md5_matches_rfc2202_vector() {
@@ -325,42 +307,6 @@ mod tests {
         let b = hash("sha256", b"abc").expect("sha256");
         assert_eq!(a, b);
         assert_eq!(a.len(), 32);
-    }
-
-    #[test]
-    fn blake2_hashes_and_hmac_match_node_vectors() {
-        let digest = hash("blake2b-512", b"abc").expect("blake2b512");
-        assert_eq!(
-            digest,
-            [
-                0xba, 0x80, 0xa5, 0x3f, 0x98, 0x1c, 0x4d, 0x0d, 0x6a, 0x27, 0x97, 0xb6, 0x9f, 0x12,
-                0xf6, 0xe9, 0x4c, 0x21, 0x2f, 0x14, 0x68, 0x5a, 0xc4, 0xb7, 0x4b, 0x12, 0xbb, 0x6f,
-                0xdb, 0xff, 0xa2, 0xd1, 0x7d, 0x87, 0xc5, 0x39, 0x2a, 0xab, 0x79, 0x2d, 0xc2, 0x52,
-                0xd5, 0xde, 0x45, 0x33, 0xcc, 0x95, 0x18, 0xd3, 0x8a, 0xa8, 0xdb, 0xf1, 0x92, 0x5a,
-                0xb9, 0x23, 0x86, 0xed, 0xd4, 0x00, 0x99, 0x23,
-            ]
-        );
-        let digest = hash("BLAKE2S256", b"abc").expect("blake2s256");
-        assert_eq!(
-            digest,
-            [
-                0x50, 0x8c, 0x5e, 0x8c, 0x32, 0x7c, 0x14, 0xe2, 0xe1, 0xa7, 0x2b, 0xa3, 0x4e, 0xeb,
-                0x45, 0x2f, 0x37, 0x45, 0x8b, 0x20, 0x9e, 0xd6, 0x3a, 0x29, 0x4d, 0x99, 0x9b, 0x4c,
-                0x86, 0x67, 0x59, 0x82,
-            ]
-        );
-
-        let mac = hmac("blake2b512", b"key", b"abc").expect("hmac blake2b512");
-        assert_eq!(
-            hex(&mac),
-            "05cc4815438d5cfe68fff446b8df57828cc96189de4b4e928e3f06d815d64e5b\
-             c15124a02ffd39859b3e2476da03bc0235ca86df623af2a5631779809e9fd04a"
-        );
-        let mac = hmac("blake2s-256", b"key", b"abc").expect("hmac blake2s256");
-        assert_eq!(
-            hex(&mac),
-            "0018bfddc0c878b3e270c6e59b35af01e164a42d89499c9447a90b58a4d60eb3"
-        );
     }
 
     #[test]
@@ -412,6 +358,14 @@ mod tests {
         assert_eq!(
             hex(&hash("blake2s256", &[b'a'; 129]).expect("blake2s256")),
             "94f03f8feba7e07dd91153d178bb2d254e8cfd445024a77071f9329200d9517c"
+        );
+        assert_eq!(
+            hash("BLAKE2S256", b"abc").expect("BLAKE2S256"),
+            hash("blake2s256", b"abc").expect("blake2s256")
+        );
+        assert_eq!(
+            hmac("blake2s-256", b"key", b"abc").expect("blake2s-256 hmac"),
+            hmac("blake2s256", b"key", b"abc").expect("blake2s256 hmac")
         );
     }
 

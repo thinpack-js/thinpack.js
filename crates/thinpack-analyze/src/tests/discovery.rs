@@ -1,33 +1,8 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::{TargetPlatform, analyze, analyze_for_target, analyze_roots_with_directories};
+use crate::{TargetPlatform, analyze, analyze_for_target};
 
-use super::{MemoryDirectories, MemoryFs};
-
-fn analyze_roots_with_directories_for_target_for_test(
-    entry: &Path,
-    fs: &MemoryFs,
-    target: TargetPlatform,
-) -> Result<crate::Analysis, crate::Error> {
-    crate::analyze_roots_with_directories_for_target(
-        entry,
-        &[],
-        fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs },
-        target,
-    )
-}
-
-fn analyze_target(
-    entry: &Path,
-    fs: &MemoryFs,
-    target: TargetPlatform,
-) -> Result<crate::Analysis, crate::Error> {
-    analyze_for_target(entry, fs, target)
-}
+use super::{MemoryFs, analyze_target_with_dirs, analyze_with_dirs};
 
 fn yargs_package() -> [(&'static str, &'static str); 2] {
     [
@@ -61,15 +36,7 @@ fn yargs_command_dir_includes_computed_command_modules() {
         ("/app/cmds/README.md", "not a command\n"),
     ]);
     let fs = MemoryFs::new(&fixtures);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/main.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis = analyze_with_dirs(Path::new("/app/main.cjs"), &fs).unwrap();
     assert!(
         analysis
             .files
@@ -107,15 +74,7 @@ fn yargs_command_dir_honors_literal_recurse_and_extensions() {
         ("/app/cmds/ignored.mjs", "module.exports = 3;\n"),
     ]);
     let fs = MemoryFs::new(&fixtures);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/main.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis = analyze_with_dirs(Path::new("/app/main.cjs"), &fs).unwrap();
     for path in ["/app/cmds/hello.cjs", "/app/cmds/nested/deep.js"] {
         assert!(
             analysis.files.contains(&PathBuf::from(path)),
@@ -154,15 +113,7 @@ fn compiled_typescript_yargs_factory_chain_records_command_dir() {
         ),
     ]);
     let fs = MemoryFs::new(&fixtures);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/main.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis = analyze_with_dirs(Path::new("/app/main.cjs"), &fs).unwrap();
     assert!(
         analysis
             .files
@@ -188,15 +139,7 @@ fn yargs_builder_parameter_command_dir_is_followed() {
             "module.exports = { command: 'list' };\n",
         ),
     ]);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/main.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis = analyze_with_dirs(Path::new("/app/main.cjs"), &fs).unwrap();
     assert!(
         analysis
             .files
@@ -244,12 +187,8 @@ fn esm_yargs_and_node_gyp_build_imports_are_followed() {
         ("/app/cmds/list.js", "export default { command: 'list' };\n"),
         (addon.as_str(), "fake addon"),
     ]);
-    let analysis = analyze_roots_with_directories_for_target_for_test(
-        Path::new("/app/main.mjs"),
-        &fs,
-        linux_x64_glibc,
-    )
-    .unwrap();
+    let analysis =
+        analyze_target_with_dirs(Path::new("/app/main.mjs"), &fs, linux_x64_glibc).unwrap();
     assert!(
         analysis.files.contains(&PathBuf::from("/app/cmds/list.js")),
         "{:?}",
@@ -272,15 +211,7 @@ fn unrelated_command_dir_is_left_alone() {
         ),
         ("/app/cmds/plugin.js", "module.exports = 1;\n"),
     ]);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/main.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis = analyze_with_dirs(Path::new("/app/main.cjs"), &fs).unwrap();
     assert!(
         analysis.static_dirs.is_empty(),
         "{:?}",
@@ -318,15 +249,7 @@ fn require_directory_includes_modules_and_json_defaults() {
         ("/app/routes/nested/deep.json", "{\"value\":5}\n"),
         ("/app/routes/NOTES.md", "docs\n"),
     ]);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/main.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis = analyze_with_dirs(Path::new("/app/main.cjs"), &fs).unwrap();
     for path in [
         "/app/routes/home.js",
         "/app/routes/config.json",
@@ -373,15 +296,7 @@ fn require_directory_honors_literal_options() {
         ("/app/routes/two.js", "module.exports = 2;\n"),
         ("/app/routes/nested/three.cjs", "module.exports = 3;\n"),
     ]);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/main.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis = analyze_with_dirs(Path::new("/app/main.cjs"), &fs).unwrap();
     assert!(
         analysis
             .files
@@ -448,76 +363,90 @@ fn node_gyp_build_fixture(binding: &str, prebuild_files: &[(&str, &str)]) -> Mem
 }
 
 #[test]
-fn node_gyp_build_includes_only_the_target_prebuild_addon() {
+fn node_gyp_build_selects_warns_or_skips_dynamic_directories() {
     let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
-    let sources = [
+    let glibc = "/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node";
+    let musl = "/app/node_modules/widget/prebuilds/linux-x64/node.napi.musl.node";
+    let darwin = "/app/node_modules/widget/prebuilds/darwin-x64+arm64/node.napi.node";
+    let win = "/app/node_modules/widget/prebuilds/win32-x64/node.napi.node";
+    let release = "/app/node_modules/widget/build/Release/widget.node";
+    let static_lib = "/app/node_modules/widget/build/Release/widget.a";
+    let binding = "module.exports = require('node-gyp-build')(__dirname);\n";
+
+    for (files, included, excluded) in [
         (
-            "/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node",
-            "node-glibc",
+            &[
+                (glibc, "node-glibc"),
+                (musl, "node-musl"),
+                (darwin, "node-universal"),
+                (win, "node-windows"),
+            ][..],
+            glibc,
+            &[musl, darwin, win][..],
         ),
         (
-            "/app/node_modules/widget/prebuilds/linux-x64/node.napi.musl.node",
-            "node-musl",
+            &[(release, "release addon"), (glibc, "prebuild")][..],
+            release,
+            &[glibc][..],
         ),
         (
-            "/app/node_modules/widget/prebuilds/darwin-x64+arm64/node.napi.node",
-            "node-universal",
+            &[(release, "release addon"), (static_lib, "static library")][..],
+            release,
+            &[static_lib][..],
         ),
-        (
-            "/app/node_modules/widget/prebuilds/win32-x64/node.napi.node",
-            "node-windows",
-        ),
-    ];
-    let fs = node_gyp_build_fixture(
-        "module.exports = require('node-gyp-build')(__dirname);\n",
-        &sources,
-    );
-    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
-    assert!(
-        analysis.files.contains(&PathBuf::from(sources[0].0)),
-        "{:?}",
-        analysis.files
-    );
-    for (path, _) in &sources[1..] {
+    ] {
+        let fs = node_gyp_build_fixture(binding, files);
+        let analysis =
+            analyze_for_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
         assert!(
-            !analysis.files.contains(&PathBuf::from(path)),
-            "{path} was packed: {:?}",
+            analysis.files.contains(&PathBuf::from(included)),
+            "{:?}",
             analysis.files
         );
+        for path in excluded {
+            assert!(
+                !analysis.files.contains(&PathBuf::from(path)),
+                "{path}: {:?}",
+                analysis.files
+            );
+        }
+        assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
     }
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
 
-#[test]
-fn node_gyp_build_prefers_a_compatible_build_addon() {
-    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
-    let fs = node_gyp_build_fixture(
-        "module.exports = require('node-gyp-build')(__dirname);\n",
-        &[
-            (
-                "/app/node_modules/widget/build/Release/widget.node",
-                "release addon",
-            ),
-            (
-                "/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node",
-                "prebuild",
-            ),
-        ],
-    );
-    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    let missing = analyze(
+        Path::new("/app/main.cjs"),
+        &node_gyp_build_fixture(binding, &[]),
+    )
+    .unwrap();
+    let warning = missing
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("node-gyp-build"))
+        .unwrap_or_else(|| panic!("expected node-gyp-build warning: {:?}", missing.warnings));
+    assert!(!warning.strict, "{warning:?}");
     assert!(
-        analysis.files.contains(&PathBuf::from(
-            "/app/node_modules/widget/build/Release/widget.node"
-        )),
-        "{:?}",
-        analysis.files
+        warning
+            .message
+            .replace('\\', "/")
+            .contains("/app/node_modules/widget/prebuilds"),
+        "{warning:?}"
     );
+
+    let dynamic = analyze(
+        Path::new("/app/main.cjs"),
+        &node_gyp_build_fixture(
+            "const load = require('node-gyp-build');\nmodule.exports = load(process.argv[2]);\n",
+            &[],
+        ),
+    )
+    .unwrap();
     assert!(
-        !analysis.files.contains(&PathBuf::from(
-            "/app/node_modules/widget/prebuilds/linux-x64/node.napi.glibc.node"
-        )),
+        !dynamic
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("node-gyp-build")),
         "{:?}",
-        analysis.files
+        dynamic.warnings
     );
 }
 
@@ -551,85 +480,13 @@ fn compiled_typescript_node_gyp_build_binding_includes_prebuilds() {
         ),
         (addon.as_str(), "fake usb addon"),
     ]);
-    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    let analysis = analyze_for_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
     assert!(
         analysis.files.contains(&PathBuf::from(&addon)),
         "{addon} was not packed: {:?}",
         analysis.files
     );
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
-
-#[test]
-fn node_gyp_build_includes_build_release_addons() {
-    let fs = node_gyp_build_fixture(
-        "module.exports = require('node-gyp-build')(__dirname);\n",
-        &[
-            (
-                "/app/node_modules/widget/build/Release/widget.node",
-                "release addon",
-            ),
-            (
-                "/app/node_modules/widget/build/Release/widget.a",
-                "static library",
-            ),
-        ],
-    );
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        analysis.files.contains(&PathBuf::from(
-            "/app/node_modules/widget/build/Release/widget.node"
-        )),
-        "{:?}",
-        analysis.files
-    );
-    assert!(
-        !analysis.files.contains(&PathBuf::from(
-            "/app/node_modules/widget/build/Release/widget.a"
-        )),
-        "{:?}",
-        analysis.files
-    );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
-
-#[test]
-fn missing_node_gyp_build_addon_warns_with_the_expected_prebuild_path() {
-    let fs = node_gyp_build_fixture(
-        "module.exports = require('node-gyp-build')(__dirname);\n",
-        &[],
-    );
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    let warning = analysis
-        .warnings
-        .iter()
-        .find(|warning| warning.message.contains("node-gyp-build"))
-        .unwrap_or_else(|| panic!("expected node-gyp-build warning: {:?}", analysis.warnings));
-    assert!(!warning.strict, "{warning:?}");
-    assert!(
-        warning
-            .message
-            .replace('\\', "/")
-            .contains("/app/node_modules/widget/prebuilds"),
-        "{warning:?}"
-    );
-}
-
-#[test]
-fn a_dynamic_node_gyp_build_directory_is_not_guessed_or_warned() {
-    let fs = node_gyp_build_fixture(
-        "const load = require('node-gyp-build');\nmodule.exports = load(process.argv[2]);\n",
-        &[],
-    );
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        !analysis
-            .warnings
-            .iter()
-            .any(|warning| warning.message.contains("node-gyp-build")),
-        "{:?}",
-        analysis.warnings
-    );
 }
 
 fn bindings_fixture(binding: &str, addon_files: &[(&str, &str)]) -> MemoryFs {
@@ -656,33 +513,32 @@ fn bindings_fixture(binding: &str, addon_files: &[(&str, &str)]) -> MemoryFs {
 }
 
 #[test]
-fn bindings_includes_the_package_build_addon() {
+fn bindings_resolves_warns_or_ignores_dynamic_name() {
     let addon = "/app/node_modules/widget/build/Release/widget.node";
-    let fs = bindings_fixture(
-        "module.exports = require('bindings')('widget.node');\n",
-        &[(addon, "release addon")],
-    );
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        analysis.files.contains(&PathBuf::from(addon)),
-        "{addon} was not packed: {:?}",
-        analysis.files
-    );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
+    let static_binding = "module.exports = require('bindings')('widget.node');\n";
 
-#[test]
-fn missing_bindings_addon_warns_with_the_package_root() {
-    let fs = bindings_fixture(
-        "module.exports = require('bindings')('widget.node');\n",
-        &[],
+    let found = analyze(
+        Path::new("/app/main.cjs"),
+        &bindings_fixture(static_binding, &[(addon, "release addon")]),
+    )
+    .unwrap();
+    assert!(
+        found.files.contains(&PathBuf::from(addon)),
+        "{:?}",
+        found.files
     );
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    let warning = analysis
+    assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+
+    let missing = analyze(
+        Path::new("/app/main.cjs"),
+        &bindings_fixture(static_binding, &[]),
+    )
+    .unwrap();
+    let warning = missing
         .warnings
         .iter()
         .find(|warning| warning.message.contains("bindings package"))
-        .unwrap_or_else(|| panic!("expected bindings warning: {:?}", analysis.warnings));
+        .unwrap_or_else(|| panic!("expected bindings warning: {:?}", missing.warnings));
     assert!(!warning.strict, "{warning:?}");
     assert!(
         warning
@@ -691,22 +547,22 @@ fn missing_bindings_addon_warns_with_the_package_root() {
             .contains("/app/node_modules/widget"),
         "{warning:?}"
     );
-}
 
-#[test]
-fn a_dynamic_bindings_name_is_not_guessed_or_warned() {
-    let fs = bindings_fixture(
-        "const load = require('bindings');\nmodule.exports = load(process.argv[2]);\n",
-        &[],
-    );
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let dynamic = analyze(
+        Path::new("/app/main.cjs"),
+        &bindings_fixture(
+            "const load = require('bindings');\nmodule.exports = load(process.argv[2]);\n",
+            &[],
+        ),
+    )
+    .unwrap();
     assert!(
-        !analysis
+        !dynamic
             .warnings
             .iter()
             .any(|warning| warning.message.contains("bindings package")),
         "{:?}",
-        analysis.warnings
+        dynamic.warnings
     );
 }
 
@@ -734,71 +590,59 @@ fn require_addon_fixture(binding: &str, prebuild_files: &[(&str, &str)]) -> Memo
 }
 
 #[test]
-fn require_addon_includes_only_the_target_package_prebuild() {
+fn require_addon_handles_matching_direct_missing_and_dynamic_calls() {
     let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
-    let fs = require_addon_fixture(
-        "require.addon = require('require-addon');\nmodule.exports = require.addon('.', __filename);\n",
-        &[
-            (
-                "/app/node_modules/widget/prebuilds/linux-x64/widget.node",
-                "matching prebuild",
-            ),
-            (
-                "/app/node_modules/widget/prebuilds/linux-x64/other.node",
-                "other addon",
-            ),
-            (
-                "/app/node_modules/widget/prebuilds/darwin-arm64/widget.node",
-                "darwin prebuild",
-            ),
-        ],
-    );
-    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
-    let matching = PathBuf::from("/app/node_modules/widget/prebuilds/linux-x64/widget.node");
-    assert!(analysis.files.contains(&matching), "{:?}", analysis.files);
-    for omitted in [
+    let matching = "/app/node_modules/widget/prebuilds/linux-x64/widget.node";
+    let omitted = [
         "/app/node_modules/widget/prebuilds/linux-x64/other.node",
         "/app/node_modules/widget/prebuilds/darwin-arm64/widget.node",
-    ] {
+    ];
+    let assigned = "require.addon = require('require-addon');\nmodule.exports = require.addon('.', __filename);\n";
+
+    let fs = require_addon_fixture(
+        assigned,
+        &[
+            (matching, "matching prebuild"),
+            (omitted[0], "other addon"),
+            (omitted[1], "darwin prebuild"),
+        ],
+    );
+    let analysis = analyze_for_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from(matching)),
+        "{:?}",
+        analysis.files
+    );
+    for path in omitted {
         assert!(
-            !analysis.files.contains(&PathBuf::from(omitted)),
-            "{omitted} was packed: {:?}",
+            !analysis.files.contains(&PathBuf::from(path)),
+            "{path} was packed: {:?}",
             analysis.files
         );
     }
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
 
-#[test]
-fn direct_require_addon_call_includes_the_package_prebuild() {
-    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
-    let addon = "/app/node_modules/widget/prebuilds/linux-x64/widget.node";
-    let fs = require_addon_fixture(
+    let direct_fs = require_addon_fixture(
         "module.exports = require('require-addon')('.', __filename);\n",
-        &[(addon, "matching prebuild")],
+        &[(matching, "matching prebuild")],
     );
-    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    let direct =
+        analyze_for_target(Path::new("/app/main.cjs"), &direct_fs, linux_x64_glibc).unwrap();
     assert!(
-        analysis.files.contains(&PathBuf::from(addon)),
-        "{addon} was not packed: {:?}",
-        analysis.files
+        direct.files.contains(&PathBuf::from(matching)),
+        "{:?}",
+        direct.files
     );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
+    assert!(direct.warnings.is_empty(), "{:?}", direct.warnings);
 
-#[test]
-fn missing_require_addon_prebuild_warns_with_the_expected_path() {
-    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
-    let fs = require_addon_fixture(
-        "require.addon = require('require-addon');\nmodule.exports = require.addon('.', __filename);\n",
-        &[],
-    );
-    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
-    let warning = analysis
+    let missing_fs = require_addon_fixture(assigned, &[]);
+    let missing =
+        analyze_for_target(Path::new("/app/main.cjs"), &missing_fs, linux_x64_glibc).unwrap();
+    let warning = missing
         .warnings
         .iter()
         .find(|warning| warning.message.contains("require-addon"))
-        .unwrap_or_else(|| panic!("expected require-addon warning: {:?}", analysis.warnings));
+        .unwrap_or_else(|| panic!("expected require-addon warning: {:?}", missing.warnings));
     assert!(!warning.strict, "{warning:?}");
     assert!(
         warning
@@ -807,30 +651,22 @@ fn missing_require_addon_prebuild_warns_with_the_expected_path() {
             .contains("/app/node_modules/widget/prebuilds/linux-x64"),
         "{warning:?}"
     );
-}
 
-#[test]
-fn a_dynamic_require_addon_parent_is_not_guessed_or_warned() {
-    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
-    let fs = require_addon_fixture(
+    let dynamic_fs = require_addon_fixture(
         "require.addon = require('require-addon');\nmodule.exports = require.addon('.', process.argv[2]);\n",
-        &[(
-            "/app/node_modules/widget/prebuilds/linux-x64/widget.node",
-            "matching prebuild",
-        )],
+        &[(matching, "matching prebuild")],
     );
-    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    let dynamic =
+        analyze_for_target(Path::new("/app/main.cjs"), &dynamic_fs, linux_x64_glibc).unwrap();
     assert!(
-        !analysis
+        !dynamic
             .warnings
             .iter()
             .any(|warning| warning.message.contains("require-addon")),
         "{:?}",
-        analysis.warnings
+        dynamic.warnings
     );
-    assert!(!analysis.files.contains(&PathBuf::from(
-        "/app/node_modules/widget/prebuilds/linux-x64/widget.node"
-    )));
+    assert!(!dynamic.files.contains(&PathBuf::from(matching)));
 }
 
 #[test]
@@ -846,15 +682,8 @@ fn package_root_directory_scans_follow_nested_same_file_helpers() {
         ),
         ("/app/node_modules/scanner/skills/one/SKILL.md", "# one\n"),
     ]);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/node_modules/scanner/lib/index.js"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis =
+        analyze_with_dirs(Path::new("/app/node_modules/scanner/lib/index.js"), &fs).unwrap();
     assert!(
         analysis
             .static_dirs
@@ -1012,51 +841,80 @@ fn oclif_manifest_includes_commands_help_hooks_and_plugins() {
 
 #[test]
 fn target_platform_maps_rust_triples_and_evaluates_npm_constraints() {
-    assert_eq!(
-        TargetPlatform::from_triple("x86_64-unknown-linux-gnu"),
-        Some(TargetPlatform::new("linux", "x64", Some("glibc")))
-    );
-    assert_eq!(
-        TargetPlatform::from_triple("aarch64-unknown-linux-musl"),
-        Some(TargetPlatform::new("linux", "arm64", Some("musl")))
-    );
-    assert_eq!(
-        TargetPlatform::from_triple("aarch64-apple-darwin"),
-        Some(TargetPlatform::new("darwin", "arm64", None))
-    );
-    assert_eq!(
-        TargetPlatform::from_triple("x86_64-pc-windows-gnu"),
-        Some(TargetPlatform::new("win32", "x64", None))
-    );
-    assert_eq!(
-        TargetPlatform::from_triple("x86_64-pc-windows-msvc"),
-        Some(TargetPlatform::new("win32", "x64", None))
-    );
-    assert_eq!(
-        TargetPlatform::from_triple("i686-pc-windows-msvc"),
-        Some(TargetPlatform::new("win32", "ia32", None))
-    );
-    assert_eq!(TargetPlatform::from_triple("wasm32-unknown-unknown"), None);
+    for (triple, expected) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            Some(("linux", "x64", Some("glibc"))),
+        ),
+        (
+            "aarch64-unknown-linux-musl",
+            Some(("linux", "arm64", Some("musl"))),
+        ),
+        ("aarch64-apple-darwin", Some(("darwin", "arm64", None))),
+        ("x86_64-pc-windows-gnu", Some(("win32", "x64", None))),
+        ("x86_64-pc-windows-msvc", Some(("win32", "x64", None))),
+        ("i686-pc-windows-msvc", Some(("win32", "ia32", None))),
+        ("wasm32-unknown-unknown", None),
+    ] {
+        assert_eq!(
+            TargetPlatform::from_triple(triple),
+            expected.map(|(os, arch, libc)| TargetPlatform::new(os, arch, libc)),
+            "{triple}"
+        );
+    }
 
     let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
     let linux_arm64_musl = TargetPlatform::new("linux", "arm64", Some("musl"));
     let win_x64 = TargetPlatform::new("win32", "x64", None);
     let darwin_arm64 = TargetPlatform::new("darwin", "arm64", None);
-    let s = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let s = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| (*item).to_owned())
+            .collect::<Vec<_>>()
+    };
 
-    assert!(linux_x64_glibc.matches_constraints(&[], &[], &[]));
-    assert!(linux_x64_glibc.matches_constraints(&s(&["!win32"]), &[], &[]));
-    assert!(!win_x64.matches_constraints(&s(&["!win32"]), &[], &[]));
-    assert!(linux_x64_glibc.matches_constraints(
-        &s(&["linux", "darwin"]),
-        &s(&["x64"]),
-        &s(&["glibc"])
-    ));
-    assert!(!linux_arm64_musl.matches_constraints(&s(&["linux"]), &s(&["arm64"]), &s(&["glibc"])));
-    assert!(linux_arm64_musl.matches_constraints(&s(&["linux"]), &s(&["!x64"]), &s(&["!glibc"])));
-    assert!(!darwin_arm64.matches_constraints(&s(&["darwin", "!darwin"]), &[], &[]));
-    assert!(!darwin_arm64.matches_constraints(&[], &[], &s(&["glibc"])));
-    assert!(darwin_arm64.matches_constraints(&[], &[], &s(&["!musl"])));
+    for (platform, os, cpu, libc, expected) in [
+        (linux_x64_glibc, &[][..], &[][..], &[][..], true),
+        (linux_x64_glibc, &["!win32"][..], &[][..], &[][..], true),
+        (win_x64, &["!win32"][..], &[][..], &[][..], false),
+        (
+            linux_x64_glibc,
+            &["linux", "darwin"][..],
+            &["x64"][..],
+            &["glibc"][..],
+            true,
+        ),
+        (
+            linux_arm64_musl,
+            &["linux"][..],
+            &["arm64"][..],
+            &["glibc"][..],
+            false,
+        ),
+        (
+            linux_arm64_musl,
+            &["linux"][..],
+            &["!x64"][..],
+            &["!glibc"][..],
+            true,
+        ),
+        (
+            darwin_arm64,
+            &["darwin", "!darwin"][..],
+            &[][..],
+            &[][..],
+            false,
+        ),
+        (darwin_arm64, &[][..], &[][..], &["glibc"][..], false),
+        (darwin_arm64, &[][..], &[][..], &["!musl"][..], true),
+    ] {
+        assert_eq!(
+            platform.matches_constraints(&s(os), &s(cpu), &s(libc)),
+            expected,
+            "{platform:?} {os:?} {cpu:?} {libc:?}"
+        );
+    }
 }
 
 #[test]
@@ -1102,7 +960,7 @@ require('generic-optional');
         ),
     ]);
     let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
-    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    let analysis = analyze_for_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
 
     assert!(
         analysis.files.contains(&PathBuf::from(
@@ -1163,7 +1021,7 @@ fn computed_platform_resolve_checks_manifest_libc_even_when_name_matches() {
         ("/app/node_modules/@scope/linux-x64/cli-bin", "musl binary"),
     ]);
     let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
-    let analysis = analyze_roots_with_directories_for_target_for_test(
+    let analysis = analyze_target_with_dirs(
         Path::new("/app/node_modules/cli/bin.js"),
         &fs,
         linux_x64_glibc,
@@ -1226,7 +1084,7 @@ module.exports = require(binary.find(path.resolve(path.join(__dirname, './packag
             (darwin_addon, "darwin"),
         ],
     );
-    let analysis = analyze_target(
+    let analysis = analyze_for_target(
         Path::new("/app/main.cjs"),
         &fs,
         TargetPlatform::new("linux", "x64", Some("glibc")),
@@ -1254,7 +1112,7 @@ module.exports = require(find(path.resolve(__dirname, 'package.json')));
         destructured_code,
         &[(glibc_addon, "glibc"), (musl_addon, "musl")],
     );
-    let scanned = analyze_target(
+    let scanned = analyze_for_target(
         Path::new("/app/main.cjs"),
         &fs_scan,
         TargetPlatform::new("linux", "x64", Some("musl")),
@@ -1264,7 +1122,7 @@ module.exports = require(find(path.resolve(__dirname, 'package.json')));
     assert!(!scanned.files.contains(&PathBuf::from(glibc_addon)));
 
     let fs_missing = node_pre_gyp_fixture(manifest, code, &[]);
-    let missing = analyze_target(
+    let missing = analyze_for_target(
         Path::new("/app/main.cjs"),
         &fs_missing,
         TargetPlatform::new("linux", "x64", Some("glibc")),

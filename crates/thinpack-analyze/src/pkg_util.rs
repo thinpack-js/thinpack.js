@@ -45,11 +45,19 @@ pub(crate) fn installed_package_manifest(path: &Path) -> Option<PathBuf> {
     installed_package_root(path).map(|root| root.join("package.json"))
 }
 
+/// Whether `dir` is an installed package root under `node_modules` with a
+/// `package.json`.
+pub(crate) fn is_installed_package_root(dir: &Path, resolver: &Resolver<'_>) -> bool {
+    thinpack_resolve::is_under_node_modules(dir)
+        && resolver.is_dir(dir)
+        && resolver.is_file(&dir.join("package.json"))
+}
+
 /// The installed package root of `path` when it lives under `node_modules` and
 /// has a `package.json`.
 pub(crate) fn package_fallback_root(path: &Path, resolver: &Resolver<'_>) -> Option<PathBuf> {
     let root = installed_package_root(path)?;
-    (resolver.is_dir(&root) && resolver.is_file(&root.join("package.json"))).then_some(root)
+    is_installed_package_root(&root, resolver).then_some(root)
 }
 
 /// The package root containing `path`, including an application package outside

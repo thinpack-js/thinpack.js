@@ -8,6 +8,7 @@ use thinpack_analyze::{
     analyze_roots_with_directories_for_target, discover_babel_config_packages,
 };
 use thinpack_caps::Module;
+use thinpack_link::Target;
 use thinpack_resolve::{HostFs, normalize};
 use walkdir::WalkDir;
 
@@ -17,6 +18,7 @@ use crate::root::project_root;
 pub(crate) struct Analyzed {
     pub entry: PathBuf,
     pub root: PathBuf,
+    pub target: Option<Target>,
     pub analysis: Analysis,
     pub capabilities: Vec<&'static Module>,
 }
@@ -32,15 +34,16 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
     include_roots.extend(discover_babel_config_packages(&root));
     let included = expand_includes(&root, &include_roots)?;
     let directories = ProjectDirectories { root: &root };
-    let target = if pack {
+    let (target, platform) = if pack {
         let target = crate::link_kit::resolve_target(options.target, options.link_kit.as_deref())?;
-        TargetPlatform::new(
+        let platform = TargetPlatform::new(
             target.node_platform(),
             target.node_arch(),
             target.node_libc(),
-        )
+        );
+        (Some(target), platform)
     } else {
-        TargetPlatform::host()
+        (None, TargetPlatform::host())
     };
     let mut analysis = analyze_roots_with_directories_for_target(
         &entry,
@@ -49,7 +52,7 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
         &allow_missing,
         &options.conditions,
         &directories,
-        target,
+        platform,
     )?;
     if pack {
         // A module outside the root cannot be reached from the payload. Pack leaves
@@ -81,6 +84,7 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
     Ok(Analyzed {
         entry,
         root,
+        target,
         analysis,
         capabilities,
     })

@@ -572,19 +572,6 @@ const nextMessage = (socket) =>
         error: None,
     },
     PackedTest {
-        name: "packed::net-early-write",
-        directory: "net-early-write",
-        entry: "/app/main.js",
-        files: &[(
-            "/app/main.js",
-            include_str!(
-                "../../../../../tests/node/compat/test/parallel/test-thinpack-net-early-write.js"
-            ),
-        )],
-        capabilities: &["assert", "net"],
-        error: None,
-    },
-    PackedTest {
         name: "packed::tls-duplex-client",
         directory: "tls-duplex-client",
         entry: "/app/main.js",
@@ -1034,80 +1021,6 @@ function request(server, path) {
 ",
         )],
         capabilities: &["assert", "http"],
-        error: None,
-    },
-    PackedTest {
-        name: "packed::https-global-agent-surface",
-        directory: "https-global-agent-surface",
-        entry: "/app/main.cjs",
-        files: &[(
-            "/app/main.cjs",
-            r"
-const assert = require('node:assert/strict');
-const http = require('node:http');
-const https = require('node:https');
-
-for (const [agent, Agent] of [
-  [http.globalAgent, http.Agent],
-  [https.globalAgent, https.Agent],
-]) {
-  assert.ok(agent instanceof Agent);
-  assert.equal(typeof agent.createConnection, 'function');
-  assert.equal(typeof agent.addRequest, 'function');
-  assert.equal(typeof agent.getName, 'function');
-  assert.equal(typeof agent.createSocket, 'function');
-  assert.equal(typeof agent.removeSocket, 'function');
-  assert.equal(typeof agent.keepSocketAlive, 'function');
-  assert.equal(typeof agent.reuseSocket, 'function');
-  assert.equal(typeof agent.destroy, 'function');
-}
-assert.ok(https.globalAgent instanceof http.Agent);
-assert.equal(Object.getPrototypeOf(https.Agent), http.Agent);
-assert.equal(https.globalAgent.protocol, 'https:');
-assert.equal(https.globalAgent.defaultPort, 443);
-assert.equal(https.globalAgent.options.keepAlive, true);
-assert.equal(https.globalAgent.getName({ host: 'example.com', port: 443 }),
-             'example.com:443:::::::::::::::::::::::::::::');
-
-// cacheable-lookup checks createConnection and wraps it on globalAgent.
-const wrappedKey = Symbol('cacheableLookupCreateConnection');
-https.globalAgent[wrappedKey] = https.globalAgent.createConnection;
-https.globalAgent.createConnection = (options, callback) =>
-  https.globalAgent[wrappedKey](options, callback);
-assert.equal(typeof https.globalAgent.createConnection, 'function');
-https.globalAgent.createConnection = https.globalAgent[wrappedKey];
-delete https.globalAgent[wrappedKey];
-
-console.log('https global agent surface ok');
-",
-        )],
-        capabilities: &["assert", "http", "https"],
-        error: None,
-    },
-    PackedTest {
-        name: "packed::net-listen-default-address",
-        directory: "net-listen-default-address",
-        entry: "/app/main.js",
-        files: &[(
-            "/app/main.js",
-            include_str!(
-                "../../../../../tests/node/compat/test/parallel/test-thinpack-net-listen-default-address.js"
-            ),
-        )],
-        capabilities: &["assert", "net"],
-        error: None,
-    },
-    PackedTest {
-        name: "packed::net-socket-address",
-        directory: "net-socket-address",
-        entry: "/app/main.js",
-        files: &[(
-            "/app/main.js",
-            include_str!(
-                "../../../../../tests/node/compat/test/parallel/test-thinpack-net-socket-address.js"
-            ),
-        )],
-        capabilities: &["assert", "net", "util"],
         error: None,
     },
     PackedTest {

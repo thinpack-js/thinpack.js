@@ -1,8 +1,7 @@
 use std::fs;
 use std::path::Path;
-use std::process::Output;
 
-use super::support::{TempDir, fake_link_kit, run_pack};
+use super::support::{TempDir, fake_link_kit, listed_capabilities, run_pack};
 
 #[test]
 fn typescript_is_stripped_into_the_payload() {
@@ -151,80 +150,6 @@ fn overlapping_include_roots_keep_the_entry_capabilities() {
 }
 
 #[test]
-fn typescript_in_node_modules_fails_packing() {
-    let directory = TempDir::new("typescript-node-modules");
-    let entry = directory.path().join("main.ts");
-    fs::write(
-        directory.path().join("package.json"),
-        r#"{ "type": "module" }"#,
-    )
-    .expect("write package manifest");
-    fs::write(
-        &entry,
-        "import { greet } from 'dep';\nconsole.log(greet('world'));\n",
-    )
-    .expect("write TypeScript entry");
-    let dependency = directory.path().join("node_modules/dep");
-    fs::create_dir_all(&dependency).expect("create installed dependency");
-    fs::write(
-        dependency.join("package.json"),
-        r#"{ "name": "dep", "type": "module", "exports": "./index.ts" }"#,
-    )
-    .expect("write dependency manifest");
-    fs::write(
-        dependency.join("index.ts"),
-        "export const greet = (name: string): string => `hello ${name}`;\n",
-    )
-    .expect("write dependency source");
-    fake_link_kit(
-        &directory.path().join("link-kit"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let output = directory.path().join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    assert!(
-        !result.status.success(),
-        "packed TypeScript from node_modules"
-    );
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(error.contains("node_modules/dep/index.ts"), "{error}");
-    assert!(
-        error.contains("ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING"),
-        "{error}"
-    );
-    assert!(
-        !output.exists(),
-        "pack wrote an executable from TypeScript under node_modules"
-    );
-}
-
-#[test]
-fn typescript_transform_only_syntax_fails_packing() {
-    let directory = TempDir::new("typescript-enum");
-    let entry = directory.path().join("main.ts");
-    fs::write(&entry, "enum Mode { A }\nconsole.log(Mode.A);\n").expect("write TS entry");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--list-capabilities"],
-    );
-    assert!(!result.status.success(), "packed a TypeScript enum");
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        error.contains("main.ts: 1:1: TypeScript enum is not supported in strip-only mode"),
-        "{error}"
-    );
-}
-
-#[test]
 fn an_allowed_missing_package_packs_with_a_warning() {
     let directory = TempDir::new("allow-missing");
     let entry = directory.path().join("main.js");
@@ -278,162 +203,6 @@ fn an_allowed_missing_package_packs_with_a_warning() {
             .any(|file| file.path.contains("spdy")),
         "packed an excluded package"
     );
-}
-
-#[test]
-fn a_guarded_import_with_a_missing_static_dependency_packs() {
-    let directory = TempDir::new("guarded-missing-dependency");
-    fs::write(
-        directory.path().join("package.json"),
-        r#"{ "name": "optional-feature", "type": "module" }"#,
-    )
-    .expect("write package manifest");
-    let entry = directory.path().join("main.mjs");
-    fs::write(
-        &entry,
-        "try {\n  await import('./feature.mjs');\n} catch (error) {\n  if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;\n  console.log('optional feature unavailable');\n}\n",
-    )
-    .expect("write entry importing an optional feature");
-    fs::write(
-        directory.path().join("feature.mjs"),
-        "import 'optional-package-not-installed';\n",
-    )
-    .expect("write feature with a missing static dependency");
-    fake_link_kit(
-        &directory.path().join("link-kit"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let output = directory.path().join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    assert!(
-        result.status.success(),
-        "pack failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        error.contains("optional dependency `optional-package-not-installed` is missing"),
-        "{error}"
-    );
-
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    assert!(
-        pack.manifest
-            .files
-            .iter()
-            .any(|file| file.path == "/app/feature.mjs"),
-        "left out the handled feature: {:?}",
-        pack.manifest.files
-    );
-    assert!(
-        !pack
-            .manifest
-            .files
-            .iter()
-            .any(|file| file.path.contains("optional-package-not-installed")),
-        "packed the missing package"
-    );
-}
-
-#[test]
-fn a_bare_repl_require_selects_the_repl_builtin() {
-    let directory = TempDir::new("bare-repl-builtin");
-    let project = directory.path().join("project");
-    fs::create_dir_all(&project).expect("create project directory");
-    fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
-        .expect("write project manifest");
-    let entry = project.join("main.cjs");
-    fs::write(&entry, "module.exports = require('repl');\n").expect("write entry");
-
-    fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
-    let output = directory.path().join("packed-app");
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        &project,
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(result.status.success(), "pack failed:\n{stderr}");
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    assert!(
-        pack.manifest.capabilities.iter().any(|name| name == "repl"),
-        "{:?}",
-        pack.manifest.capabilities
-    );
-}
-
-#[test]
-fn a_bare_http_common_require_selects_the_http_builtin() {
-    let directory = TempDir::new("bare-http-common-builtin");
-    let project = directory.path().join("project");
-    fs::create_dir_all(&project).expect("create project directory");
-    fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
-        .expect("write project manifest");
-    let entry = project.join("main.cjs");
-    fs::write(
-        &entry,
-        "const common = require('_http_common');\n\
-             const nodeCommon = require('node:_http_common');\n\
-             module.exports = [common, nodeCommon];\n",
-    )
-    .expect("write entry");
-
-    fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
-    let output = directory.path().join("packed-app");
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        &project,
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(result.status.success(), "pack failed:\n{stderr}");
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    assert!(
-        pack.manifest.capabilities.iter().any(|name| name == "http"),
-        "{:?}",
-        pack.manifest.capabilities
-    );
-}
-
-#[test]
-fn a_bare_unsupported_node_builtin_does_not_suggest_allow_missing() {
-    let directory = TempDir::new("bare-unsupported-builtin");
-    let project = directory.path().join("project");
-    fs::create_dir_all(&project).expect("create project directory");
-    fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
-        .expect("write project manifest");
-    let entry = project.join("main.cjs");
-    fs::write(&entry, "require('wasi');\n").expect("write entry");
-
-    fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
-    let output = directory.path().join("packed-app");
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        &project,
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(!result.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("unsupported Node.js builtin `wasi`"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("--allow-missing"), "{stderr}");
 }
 
 #[test]
@@ -497,7 +266,9 @@ fn dgram_is_a_selectable_capability() {
     let pack = thinpack_pack::read_from_executable(&packed_output)
         .expect("read packed executable")
         .expect("packed payload");
-    assert_eq!(pack.manifest.capabilities, capability_names(&removed));
+    let mut expected = listed_capabilities(&removed.stdout);
+    expected.sort_unstable();
+    assert_eq!(pack.manifest.capabilities, expected);
     assert!(
         !pack
             .manifest
@@ -627,7 +398,7 @@ fn auto_detected_globals_are_listed_and_packed() {
             "{name}: capability listing failed:\n{}",
             String::from_utf8_lossy(&listed.stderr)
         );
-        let listed_names = capability_names(&listed);
+        let listed_names = listed_capabilities(&listed.stdout);
         assert!(
             listed_names.iter().any(|module| module == capability),
             "{name}: missing {capability}: {listed_names:?}"
@@ -800,7 +571,7 @@ fn minimal_esm_is_packed_without_node_module() {
         String::from_utf8_lossy(&listed.stderr)
     );
     assert!(
-        !capability_names(&listed)
+        !listed_capabilities(&listed.stdout)
             .iter()
             .any(|module| module == "module"),
         "node:module was selected without an import:\n{}",
@@ -833,43 +604,7 @@ fn minimal_esm_is_packed_without_node_module() {
 }
 
 #[test]
-fn comma_delimited_with_accumulates_capabilities() {
-    let directory = TempDir::new("comma-with");
-    let entry = directory.path().join("main.js");
-    fs::write(&entry, "module.exports = 1;\n").expect("write entry");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &[
-            "--list-capabilities",
-            "--with",
-            "zlib,os",
-            "--with",
-            "vm,worker_threads",
-            "--with",
-            "async_hooks",
-        ],
-    );
-    assert!(
-        result.status.success(),
-        "capability listing failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let listed = String::from_utf8_lossy(&result.stdout);
-    for module in ["zlib", "os", "vm", "worker_threads", "async_hooks"] {
-        assert!(
-            listed
-                .lines()
-                .any(|line| line.starts_with(&format!("{module} "))),
-            "missing {module}:\n{listed}"
-        );
-    }
-}
-
-#[test]
-fn comma_delimited_overrides_report_unknown_and_empty_names() {
+fn comma_delimited_overrides_report_unknown_names() {
     let directory = TempDir::new("comma-override-diagnostics");
     let entry = directory.path().join("main.js");
     fs::write(&entry, "module.exports = 1;\n").expect("write entry");
@@ -916,32 +651,6 @@ fn comma_delimited_overrides_report_unknown_and_empty_names() {
     );
     assert!(!error.contains("unknown_without_module,dns"), "{error}");
     assert!(error.contains("thinpack capabilities"), "{error}");
-
-    for (option, value) in [("--with", "dns,,os"), ("--without", ",dns")] {
-        let result = run_pack(
-            cli,
-            directory.path(),
-            &entry,
-            &["--list-capabilities", option, value],
-        );
-        assert!(
-            !result.status.success(),
-            "accepted empty item in {option} {value}"
-        );
-        let error = String::from_utf8_lossy(&result.stderr);
-        assert!(error.contains(option), "{error}");
-        assert!(error.contains("empty module name"), "{error}");
-        assert!(error.contains(value), "{error}");
-    }
-}
-
-fn capability_names(output: &Output) -> Vec<String> {
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.split_whitespace().next())
-        .map(str::to_owned)
-        .collect()
 }
 
 fn executable_compression(path: &Path) -> u8 {

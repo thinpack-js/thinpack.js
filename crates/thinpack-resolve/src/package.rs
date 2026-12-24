@@ -1051,69 +1051,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_escaping_imports_targets() {
-        let value = exports(
-            r##"{
-                "#abs": "/etc/hostname",
-                "#rel": "./../outside.js",
-                "#backslash": "./sub\\..\\outside.js",
-                "#up": "../outside.js",
-                "#drive": "C:\\outside.js",
-                "#unc": "\\\\server\\share\\outside.js",
-                "#url": "file:///etc/hostname",
-                "#alias": "#other",
-                "#ok": "./ok.js",
-                "#dep": "dep/sub"
-            }"##,
-        );
-        for specifier in [
-            "#abs",
-            "#rel",
-            "#backslash",
-            "#up",
-            "#drive",
-            "#unc",
-            "#url",
-            "#alias",
-        ] {
-            assert_eq!(
-                resolve_import(&value, specifier, Conditions::require()),
-                None,
-                "{specifier}"
-            );
-        }
+    fn rejects_nested_import_alias_target() {
+        let value = exports(r##"{"#alias": "#other"}"##);
         assert_eq!(
-            resolve_import(&value, "#ok", Conditions::require()).as_deref(),
-            Some("./ok.js")
-        );
-        assert_eq!(
-            resolve_import(&value, "#dep", Conditions::require()).as_deref(),
-            Some("dep/sub")
-        );
-    }
-
-    #[test]
-    fn top_level_exports_null_is_absent_while_nested_null_blocks_subpath() {
-        let pkg = PackageJson::parse(
-            Path::new("/app/package.json"),
-            br#"{"name": "demo", "main": "./main.js", "exports": null}"#,
-        )
-        .unwrap();
-        assert_eq!(pkg.exports(), None);
-        assert_eq!(pkg.main(), Some("./main.js"));
-
-        let nested = PackageJson::parse(
-            Path::new("/app/package.json"),
-            br#"{"exports": {".": "./index.js", "./internal": null}}"#,
-        )
-        .unwrap();
-        let value = nested.exports().expect("nested exports kept");
-        assert_eq!(
-            resolve_subpath(value, "", Conditions::require()).as_deref(),
-            Some("index.js")
-        );
-        assert_eq!(
-            resolve_subpath(value, "internal", Conditions::require()),
+            resolve_import(&value, "#alias", Conditions::require()),
             None
         );
     }

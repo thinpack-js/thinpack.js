@@ -530,7 +530,6 @@ fn run_test(root: &Path, test: &Test, serial: usize) -> Outcome {
             return Outcome::Failed(format!("cannot spawn thinpack-rt: {error}"));
         }
     };
-    let pid = child.id();
     let Some(stdout) = child.stdout.take() else {
         return Outcome::Failed("stdout is not piped".to_owned());
     };
@@ -540,62 +539,28 @@ fn run_test(root: &Path, test: &Test, serial: usize) -> Outcome {
     let stdout = thread::spawn(move || read_all(stdout));
     let stderr = thread::spawn(move || read_all(stderr));
 
-    let Some(deadline) = Instant::now().checked_add(test.timeout) else {
-        return Outcome::Failed(format!(
-            "timeout of {} ms is too large",
-            test.timeout.as_millis()
-        ));
-    };
-    let mut timed_out = false;
-    let mut poll = wait::PollDelay::new();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                return Outcome::Failed(format!("cannot wait for thinpack-rt: {error}"));
-            }
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            kill_process_group(pid);
-            if let Err(error) = child.kill() {
-                return Outcome::Failed(format!("cannot kill timed-out test: {error}"));
-            }
-            match child.wait() {
-                Ok(status) => break status,
-                Err(error) => {
-                    return Outcome::Failed(format!("cannot reap timed-out test: {error}"));
-                }
-            }
-        }
-        poll.sleep();
+    let run = match wait::wait_for_output(child, stdout, stderr, test.timeout, "thinpack-rt") {
+        Ok(run) => run,
+        Err(error) => return Outcome::Failed(error),
     };
 
-    // A successful primary can leave workers behind. They inherit the pipes,
-    // so the reader threads would block forever without this cleanup.
-    kill_process_group(pid);
-
-    let stdout = read(stdout);
-    let stderr = read(stderr);
-
-    if status.success() && !timed_out {
+    if run.status.success() && !run.timed_out {
         return Outcome::Passed;
     }
 
-    let reason = if timed_out {
+    let reason = if run.timed_out {
         format!("timed out after {} ms", test.timeout.as_millis())
     } else {
-        format!("exited with {}", describe_status(status))
+        format!("exited with {}", describe_status(run.status))
     };
     let mut report = format!("{reason}\n");
-    if !stdout.is_empty() {
+    if !run.stdout.is_empty() {
         report.push_str("\n----- stdout -----\n");
-        report.push_str(&truncate(&stdout));
+        report.push_str(&truncate(&run.stdout));
     }
-    if !stderr.is_empty() {
+    if !run.stderr.is_empty() {
         report.push_str("\n----- stderr -----\n");
-        report.push_str(&truncate(&stderr));
+        report.push_str(&truncate(&run.stderr));
     }
     if !report.ends_with('\n') {
         report.push('\n');

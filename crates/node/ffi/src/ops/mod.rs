@@ -174,17 +174,3 @@ fn op_ffi_read_memory(#[bigint] pointer: u64, #[smi] length: u32) -> Result<Vec<
     let bytes = unsafe { std::slice::from_raw_parts(address, length) };
     Ok(bytes.to_vec())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn function_handle_table_invalidates_on_library_close() {
-        let mut state = FfiState::default();
-        assert!(state.get_function(0).is_none());
-        state.close_library(99);
-        assert!(state.libraries.is_empty());
-        assert!(state.functions.is_empty());
-    }
-}

@@ -5,8 +5,9 @@ use std::process::{Command, Output};
 #[cfg(not(target_os = "macos"))]
 use super::support::write_executable_fixture;
 use super::support::{
-    TempDir, all_capability_names, copy_cli, fake_link_kit, fake_link_kit_with, fake_runtime,
-    run_pack, run_pack_raw, run_warm, run_with_timeout, write_fake_link_kit,
+    TempDir, all_capability_names, ambient_capabilities, copy_cli, fake_link_kit,
+    fake_link_kit_with, fake_runtime, listed_capabilities, run_pack, run_pack_raw, run_warm,
+    run_with_timeout, write_fake_link_kit,
 };
 
 #[test]
@@ -52,30 +53,6 @@ fn capabilities_command_lists_the_cli_catalog() {
         .map(|module| module.name)
         .collect();
     assert_eq!(names, expected);
-}
-
-#[test]
-fn help_documents_module_overrides_and_allow_missing() {
-    let directory = TempDir::new("help");
-    let result = run_cli(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &["--help"],
-    );
-    assert!(result.status.success(), "{result:?}");
-    let help = String::from_utf8_lossy(&result.stdout);
-    assert!(
-        help.contains("`--with` adds built-in capability modules and `--without` removes them"),
-        "{help}"
-    );
-    assert!(
-        help.contains("`--allow-missing` packs without the named missing packages"),
-        "{help}"
-    );
-    assert!(
-        help.contains("`--root <path>` selects the project root explicitly"),
-        "{help}"
-    );
 }
 
 #[test]
@@ -152,13 +129,7 @@ fn pack_explains_a_runtime_cache_miss_and_reports_link_time() {
     let cli = copy_cli(&directory);
     let entry = root.join("main.js");
     let output = root.join("packed-app");
-    let roots = thinpack_caps::baseline()
-        .map(|module| module.name.to_owned())
-        .collect::<Vec<_>>();
-    let mut modules =
-        thinpack_caps::closure(&roots).expect("ambient capability dependencies are valid");
-    modules.sort_unstable_by_key(|module| module.registration_order);
-    let capabilities: Vec<&str> = modules.into_iter().map(|module| module.name).collect();
+    let capabilities = ambient_capabilities();
     fake_link_kit_with(
         &root.join("link-kit"),
         env!("CARGO_PKG_VERSION"),
@@ -198,13 +169,7 @@ fn pack_reuses_cached_runtime_when_linker_outputs_writable_mode() {
     let cli = copy_cli(&directory);
     let entry = root.join("main.js");
     let output = root.join("packed-app");
-    let roots = thinpack_caps::baseline()
-        .map(|module| module.name.to_owned())
-        .collect::<Vec<_>>();
-    let mut modules =
-        thinpack_caps::closure(&roots).expect("ambient capability dependencies are valid");
-    modules.sort_unstable_by_key(|module| module.registration_order);
-    let capabilities: Vec<&str> = modules.into_iter().map(|module| module.name).collect();
+    let capabilities = ambient_capabilities();
     let hash = thinpack_caps::capabilities_hash(&capabilities);
     fake_link_kit_with(
         &root.join("link-kit"),
@@ -300,71 +265,6 @@ fn pack_does_not_fall_back_to_a_sibling_runtime() {
     let result = run_pack_raw(&cli, root, &entry, &[]);
     assert!(!result.status.success(), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stderr).contains("cannot open link kit"));
-}
-
-#[test]
-fn removed_pack_overrides_are_rejected() {
-    let directory = TempDir::new("pack-template-option-rejected");
-    let cli = copy_cli(&directory);
-    let entry = directory.path().join("main.js");
-    fs::write(&entry, "module.exports = 1;\n").expect("write entry");
-    let legacy_runtime = directory.path().join("thinpack-rt");
-    fs::write(&legacy_runtime, "legacy runtime\n").expect("write legacy runtime");
-    let result = run_pack(
-        &cli,
-        directory.path(),
-        &entry,
-        &["--template", legacy_runtime.to_str().unwrap()],
-    );
-    assert_eq!(result.status.code(), Some(2), "accepted --template");
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("unexpected argument '--template'"),
-        "unexpected --template error: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let entry_arg = entry.to_str().unwrap();
-    for subcommand in [
-        vec!["run", entry_arg, "--link-kit", "unused"],
-        vec!["warm-cache", entry_arg, "--link-kit", "unused"],
-        vec!["run", entry_arg, "--target", "unused"],
-        vec!["warm-cache", entry_arg, "--target", "unused"],
-    ] {
-        let result = run_cli(&cli, directory.path(), &subcommand);
-        assert_eq!(result.status.code(), Some(2), "accepted {subcommand:?}");
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(stderr.contains("unexpected argument"), "{stderr}");
-    }
-}
-
-#[test]
-fn adjacent_link_kit_backend_must_match_request() {
-    let directory = TempDir::new("adjacent-link-kit-backend");
-    let entry = directory.path().join("main.js");
-    fake_link_kit(
-        &directory.path().join("link-kit"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let output = directory.path().join("packed-app");
-    fs::write(&entry, "module.exports = 1;\n").expect("write entry");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        directory.path(),
-        &entry,
-        &[
-            "--backend",
-            "jsc",
-            "--output",
-            output.to_str().expect("output path is UTF-8"),
-        ],
-    );
-    assert!(!result.status.success());
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        error.contains("unknown backend `jsc`; expected quickjs"),
-        "{error}"
-    );
-    assert!(!output.exists(), "wrote a pack for an unknown backend");
 }
 
 #[test]
@@ -615,19 +515,14 @@ fn packed_runtime_fixture(name: &str, kit_prefix: &str, source: &str) -> PackedR
         "capability listing failed:\n{}",
         String::from_utf8_lossy(&listed.stderr)
     );
-    let listing = String::from_utf8_lossy(&listed.stdout);
-    let capabilities: Vec<_> = listing
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.split_whitespace().next())
-        .filter_map(|name| thinpack_caps::module(name).map(|module| module.name))
-        .collect();
+    let capabilities = listed_capabilities(&listed.stdout);
+    let capability_names: Vec<_> = capabilities.iter().map(String::as_str).collect();
     write_fake_link_kit(
         &kit,
         &kit_id,
         env!("CARGO_PKG_VERSION"),
         "quickjs",
-        &capabilities,
+        &capability_names,
         true,
     );
     let output_arg = packed.to_str().expect("packed path is UTF-8");

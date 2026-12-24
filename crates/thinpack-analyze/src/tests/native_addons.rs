@@ -43,6 +43,15 @@ fn addon_object(
     object.write().expect("write synthetic native addon")
 }
 
+fn legacy_elf_addon() -> Vec<u8> {
+    addon_object(
+        BinaryFormat::Elf,
+        Architecture::X86_64,
+        &["addon_init"],
+        &["node_module_register"],
+    )
+}
+
 #[test]
 fn legacy_v8_nan_addons_are_rejected_on_every_object_format() {
     let cases: &[(&str, BinaryFormat, &str, &str)] = &[
@@ -134,15 +143,7 @@ fn optional_legacy_addon_warns_and_is_omitted_from_payload() {
         "/app/main.js",
         "try { require('./addon.node'); } catch {}\n",
     )]);
-    fs.insert_bytes(
-        "/app/addon.node",
-        &addon_object(
-            BinaryFormat::Elf,
-            Architecture::X86_64,
-            &["addon_init"],
-            &["node_module_register"],
-        ),
-    );
+    fs.insert_bytes("/app/addon.node", &legacy_elf_addon());
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
     assert!(!analysis.files.contains(&PathBuf::from("/app/addon.node")));
     assert!(
@@ -188,15 +189,7 @@ fn guarded_resolve_only_legacy_addon_is_omitted_from_data_files() {
         "/app/main.js",
         "try { require.resolve('./addon.node'); } catch {}\n",
     )]);
-    fs.insert_bytes(
-        "/app/addon.node",
-        &addon_object(
-            BinaryFormat::Elf,
-            Architecture::X86_64,
-            &["addon_init"],
-            &["node_module_register"],
-        ),
-    );
+    fs.insert_bytes("/app/addon.node", &legacy_elf_addon());
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
     assert!(!analysis.data_files.contains(Path::new("/app/addon.node")));
     assert!(!analysis.files.contains(&PathBuf::from("/app/addon.node")));
@@ -216,15 +209,7 @@ fn guarded_resolve_only_legacy_addon_is_omitted_from_data_files() {
 #[test]
 fn unguarded_resolve_only_legacy_addon_fails_pack() {
     let mut fs = MemoryFs::new(&[("/app/main.js", "require.resolve('./addon.node');\n")]);
-    fs.insert_bytes(
-        "/app/addon.node",
-        &addon_object(
-            BinaryFormat::Elf,
-            Architecture::X86_64,
-            &["addon_init"],
-            &["node_module_register"],
-        ),
-    );
+    fs.insert_bytes("/app/addon.node", &legacy_elf_addon());
     let error = analyze(Path::new("/app/main.js"), &fs).unwrap_err();
     let message = error.to_string();
     assert!(
@@ -254,12 +239,7 @@ fn optional_dependency_addon_only_warns_and_is_omitted() {
     ]);
     fs.insert_bytes(
         "/app/node_modules/native-addon/build/addon.node",
-        &addon_object(
-            BinaryFormat::Elf,
-            Architecture::X86_64,
-            &["addon_init"],
-            &["node_module_register"],
-        ),
+        &legacy_elf_addon(),
     );
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
     let addon = PathBuf::from("/app/node_modules/native-addon/build/addon.node");
@@ -291,15 +271,7 @@ fn a_required_edge_promotes_a_guarded_legacy_addon_to_an_error() {
         ),
         ("/app/other.js", "require('./addon.node');\n"),
     ]);
-    fs.insert_bytes(
-        "/app/addon.node",
-        &addon_object(
-            BinaryFormat::Elf,
-            Architecture::X86_64,
-            &["addon_init"],
-            &["node_module_register"],
-        ),
-    );
+    fs.insert_bytes("/app/addon.node", &legacy_elf_addon());
     let error = analyze(Path::new("/app/main.js"), &fs).unwrap_err();
     assert!(
         matches!(
@@ -313,15 +285,7 @@ fn a_required_edge_promotes_a_guarded_legacy_addon_to_an_error() {
 #[test]
 fn explicitly_included_legacy_addon_is_rejected() {
     let mut fs = MemoryFs::new(&[("/app/main.js", "console.log('app');\n")]);
-    fs.insert_bytes(
-        "/app/addon.node",
-        &addon_object(
-            BinaryFormat::Elf,
-            Architecture::X86_64,
-            &["addon_init"],
-            &["node_module_register"],
-        ),
-    );
+    fs.insert_bytes("/app/addon.node", &legacy_elf_addon());
     let error = analyze_roots(
         Path::new("/app/main.js"),
         &[PathBuf::from("/app/addon.node")],

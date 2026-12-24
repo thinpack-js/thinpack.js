@@ -184,6 +184,25 @@ pub struct StaticDir {
     pub(crate) case_insensitive: bool,
 }
 
+pub(crate) fn path_matches_extensions<S: AsRef<str>>(
+    path: &Path,
+    extensions: impl IntoIterator<Item = S>,
+    case_insensitive: bool,
+) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extensions.into_iter().any(|candidate| {
+                let candidate = candidate.as_ref();
+                if case_insensitive {
+                    candidate.eq_ignore_ascii_case(extension)
+                } else {
+                    candidate == extension
+                }
+            })
+        })
+}
+
 impl StaticDir {
     pub(crate) const fn enumerated() -> Self {
         Self {
@@ -280,17 +299,7 @@ impl StaticDir {
     #[must_use]
     pub fn accepts(&self, path: &Path) -> bool {
         self.modules.as_ref().is_some_and(|extensions| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    extensions.iter().any(|candidate| {
-                        if self.case_insensitive {
-                            candidate.eq_ignore_ascii_case(extension)
-                        } else {
-                            candidate == extension
-                        }
-                    })
-                })
+            path_matches_extensions(path, extensions, self.case_insensitive)
         })
     }
 

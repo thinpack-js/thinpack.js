@@ -731,7 +731,6 @@ fn run_command(
             return super::Outcome::Failed(format!("cannot spawn packed executable: {error}"));
         }
     };
-    let pid = child.id();
     let writer = write_stdin.map(|write| {
         let input = child.stdin.take().expect("test stdin is piped");
         thread::spawn(move || write(input))
@@ -745,53 +744,27 @@ fn run_command(
     let stdout = thread::spawn(move || super::read_all(stdout));
     let stderr = thread::spawn(move || super::read_all(stderr));
 
-    let deadline = Instant::now() + TEST_TIMEOUT;
-    let mut timed_out = false;
-    let mut poll = super::wait::PollDelay::new();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                return super::Outcome::Failed(format!(
-                    "cannot wait for packed executable: {error}"
-                ));
-            }
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            super::kill_process_group(pid);
-            if let Err(error) = child.kill() {
-                return super::Outcome::Failed(format!(
-                    "cannot kill timed-out packed test: {error}"
-                ));
-            }
-            match child.wait() {
-                Ok(status) => break status,
-                Err(error) => {
-                    return super::Outcome::Failed(format!(
-                        "cannot reap timed-out packed test: {error}"
-                    ));
-                }
-            }
-        }
-        poll.sleep();
+    let run = match super::wait::wait_for_output(
+        child,
+        stdout,
+        stderr,
+        TEST_TIMEOUT,
+        "packed executable",
+    ) {
+        Ok(run) => run,
+        Err(error) => return super::Outcome::Failed(error),
     };
-
-    super::kill_process_group(pid);
-    let stdout = super::read(stdout);
-    let stderr = super::read(stderr);
-    let output = format!("{stdout}{stderr}");
-    if !timed_out {
+    let output = format!("{}{}", run.stdout, run.stderr);
+    if !run.timed_out {
         match expected {
             Some(fragments)
-                if !status.success()
+                if !run.status.success()
                     && fragments.iter().all(|fragment| output.contains(fragment)) =>
             {
                 return super::Outcome::Passed;
             }
-            None if status.success()
-                && expected_stdout.is_none_or(|fragment| stdout.contains(fragment)) =>
+            None if run.status.success()
+                && expected_stdout.is_none_or(|fragment| run.stdout.contains(fragment)) =>
             {
                 return finish_stdin(writer);
             }
@@ -799,26 +772,26 @@ fn run_command(
         }
     }
 
-    let reason = if timed_out {
+    let reason = if run.timed_out {
         format!("timed out after {} ms", TEST_TIMEOUT.as_millis())
     } else if let Some(fragments) = expected {
         format!(
             "expected a failure whose output contains {fragments:?}, got {}",
-            super::describe_status(status)
+            super::describe_status(run.status)
         )
-    } else if let Some(fragment) = expected_stdout.filter(|_| status.success()) {
+    } else if let Some(fragment) = expected_stdout.filter(|_| run.status.success()) {
         format!("expected stdout to contain {fragment:?}")
     } else {
-        format!("exited with {}", super::describe_status(status))
+        format!("exited with {}", super::describe_status(run.status))
     };
     let mut report = format!("{reason}\n");
-    if !stdout.is_empty() {
+    if !run.stdout.is_empty() {
         report.push_str("\n----- stdout -----\n");
-        report.push_str(&super::truncate(&stdout));
+        report.push_str(&super::truncate(&run.stdout));
     }
-    if !stderr.is_empty() {
+    if !run.stderr.is_empty() {
         report.push_str("\n----- stderr -----\n");
-        report.push_str(&super::truncate(&stderr));
+        report.push_str(&super::truncate(&run.stderr));
     }
     super::Outcome::Failed(report)
 }

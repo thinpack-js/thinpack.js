@@ -12,7 +12,10 @@ use std::sync::Mutex;
 
 use thinpack_resolve::{FileSystem, Format};
 
-use crate::{Analysis, DirectoryExpansion, Error, StaticDir, StaticDirPolicy, analyze};
+use crate::{
+    Analysis, DirectoryExpansion, Error, StaticDir, StaticDirPolicy, TargetPlatform, analyze,
+    analyze_roots_with_directories, analyze_roots_with_directories_for_target,
+};
 
 pub(super) struct MemoryFs {
     pub(super) files: BTreeMap<PathBuf, Vec<u8>>,
@@ -128,6 +131,33 @@ impl StaticDirPolicy for MemoryDirectories<'_> {
         }
         Ok(expansion)
     }
+}
+
+pub(super) fn analyze_with_dirs(entry: &Path, fs: &MemoryFs) -> Result<Analysis, Error> {
+    analyze_roots_with_directories(
+        entry,
+        &[],
+        fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs },
+    )
+}
+
+pub(super) fn analyze_target_with_dirs(
+    entry: &Path,
+    fs: &MemoryFs,
+    target: TargetPlatform,
+) -> Result<Analysis, Error> {
+    analyze_roots_with_directories_for_target(
+        entry,
+        &[],
+        fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs },
+        target,
+    )
 }
 
 pub(super) fn capabilities(analysis: &Analysis) -> Vec<String> {
@@ -318,63 +348,65 @@ fn mts_and_cts_fix_their_format() {
 }
 
 #[test]
-fn a_ts_file_loaded_as_commonjs_suggests_mts() {
-    let fs = MemoryFs::new(&[
-        ("/app/package.json", r#"{"type": "commonjs"}"#),
-        ("/app/main.ts", "import 'node:fs';\n"),
-    ]);
-    match analyze(Path::new("/app/main.ts"), &fs) {
-        Err(Error::Format { message, .. }) => {
-            assert!(message.contains("rename it to .mts"), "{message}");
-            assert!(!message.contains(".mjs"), "{message}");
-        }
-        other => panic!("expected a format error, got {other:?}"),
-    }
-}
-
-#[test]
-fn a_js_file_loaded_as_commonjs_cannot_use_es_module_syntax() {
-    let fs = MemoryFs::new(&[
+fn reports_format_mismatches_with_actionable_diagnostics() {
+    for (manifest, entry, source, required, forbidden) in [
         (
-            "/app/package.json",
-            r#"{"name": "esm-bundle", "type": "commonjs"}"#,
+            r#"{"type": "commonjs"}"#,
+            "/app/main.ts",
+            "import 'node:fs';\n",
+            &["rename it to .mts"][..],
+            &[".mjs"][..],
         ),
         (
+            r#"{"name": "esm-bundle", "type": "commonjs"}"#,
             "/app/main.js",
             "import { readFileSync } from 'node:fs';\nconsole.log(readFileSync);\n",
+            &[
+                "loaded as CommonJS",
+                "rename it to .mjs",
+                "\"type\": \"module\"",
+                "The analyzer does not run loader hooks",
+            ][..],
+            &[][..],
         ),
-    ]);
-    match analyze(Path::new("/app/main.js"), &fs) {
-        Err(Error::Format { path, message }) => {
-            assert_eq!(path, PathBuf::from("/app/main.js"));
-            assert!(message.contains("loaded as CommonJS"), "{message}");
-            assert!(message.contains("rename it to .mjs"), "{message}");
-            assert!(message.contains("\"type\": \"module\""), "{message}");
-            assert!(
-                message.contains("The analyzer does not run loader hooks"),
-                "{message}"
-            );
+        (
+            r#"{"type": "module"}"#,
+            "/app/main.js",
+            "return;\n",
+            &[
+                "loaded as an ES module",
+                "remove \"type\": \"module\"",
+                "The analyzer does not run loader hooks",
+            ][..],
+            &[][..],
+        ),
+        (
+            r#"{"type":"commonjs"}"#,
+            "/app/main.js",
+            "export const answer = 42;\n",
+            &[][..],
+            &[][..],
+        ),
+    ] {
+        let fs = MemoryFs::new(&[("/app/package.json", manifest), (entry, source)]);
+        match analyze(Path::new(entry), &fs) {
+            Err(Error::Format { path, message }) => {
+                assert_eq!(path, PathBuf::from(entry));
+                for expected in required {
+                    assert!(
+                        message.contains(expected),
+                        "{entry}: missing {expected:?} in {message}"
+                    );
+                }
+                for unexpected in forbidden {
+                    assert!(
+                        !message.contains(unexpected),
+                        "{entry}: unexpected {unexpected:?} in {message}"
+                    );
+                }
+            }
+            other => panic!("{entry}: expected a format error, got {other:?}"),
         }
-        other => panic!("expected a format error, got {other:?}"),
-    }
-}
-
-#[test]
-fn a_js_file_loaded_as_esm_cannot_use_commonjs_syntax() {
-    let fs = MemoryFs::new(&[
-        ("/app/package.json", r#"{"type": "module"}"#),
-        ("/app/main.js", "return;\n"),
-    ]);
-    match analyze(Path::new("/app/main.js"), &fs) {
-        Err(Error::Format { message, .. }) => {
-            assert!(message.contains("loaded as an ES module"), "{message}");
-            assert!(message.contains("remove \"type\": \"module\""), "{message}");
-            assert!(
-                message.contains("The analyzer does not run loader hooks"),
-                "{message}"
-            );
-        }
-        other => panic!("expected a format error, got {other:?}"),
     }
 }
 
@@ -406,16 +438,4 @@ fn detects_esm_syntax_in_a_typeless_js_file() {
         "{:?}",
         analysis.warnings
     );
-}
-
-#[test]
-fn an_explicit_commonjs_type_does_not_detect_esm_syntax() {
-    let fs = MemoryFs::new(&[
-        ("/app/package.json", r#"{"type":"commonjs"}"#),
-        ("/app/main.js", "export const answer = 42;\n"),
-    ]);
-    assert!(matches!(
-        analyze(Path::new("/app/main.js"), &fs),
-        Err(Error::Format { .. })
-    ));
 }

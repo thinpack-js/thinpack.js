@@ -21,13 +21,17 @@ struct HostTool {
     root: PathBuf,
 }
 
+fn executable_dir() -> Result<PathBuf> {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    executable
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| anyhow!("thinpack executable has no parent directory"))
+}
+
 impl HostTool {
     fn discover() -> Result<Self> {
-        let executable = std::env::current_exe()?.canonicalize()?;
-        let directory = executable
-            .parent()
-            .ok_or_else(|| anyhow!("thinpack executable has no parent directory"))?
-            .join("host");
+        let directory = executable_dir()?.join("host");
         let root = directory.canonicalize().with_context(|| {
             format!(
                 "{}: cannot open host linker tool; install a complete Thinpack distribution",
@@ -87,10 +91,7 @@ fn locate_kit(target: Target, explicit: Option<&Path>) -> Result<PathBuf> {
             .canonicalize()
             .with_context(|| format!("{}: cannot open link kit", root.display()));
     }
-    let executable = std::env::current_exe()?.canonicalize()?;
-    let directory = executable
-        .parent()
-        .ok_or_else(|| anyhow!("thinpack executable has no parent directory"))?;
+    let directory = executable_dir()?;
     let preferred = if Target::current() == Some(target) {
         directory.join("link-kit")
     } else {

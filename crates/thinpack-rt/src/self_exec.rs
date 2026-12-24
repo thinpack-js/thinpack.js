@@ -5,7 +5,7 @@ use thinpack_core::{Assets, Invocation};
 use thinpack_loader::{Main, ModuleFs};
 use thinpack_resolve::FileSystem;
 
-use crate::dotenv::EnvFile;
+use crate::dotenv::{EnvFile, parse_env_file_flag};
 use crate::esm_detect::is_esm_source;
 use crate::runtime::{NODE_VERSION, run, run_eval_module};
 
@@ -130,6 +130,13 @@ pub(crate) fn parse_self_exec_args(args: &[String]) -> Result<ParsedSelfExec, St
         if arg == "--" || !arg.starts_with('-') {
             break;
         }
+        if let Some((file, consumed)) = parse_env_file_flag(args, index)
+            .map_err(|flag| format!("missing argument for {flag}"))?
+        {
+            env_files.push(file);
+            index += consumed;
+            continue;
+        }
         match arg {
             "-v" | "--version" => {
                 return Ok(ParsedSelfExec::action(SelfExecAction::Version, env_files));
@@ -159,15 +166,6 @@ pub(crate) fn parse_self_exec_args(args: &[String]) -> Result<ParsedSelfExec, St
                 input_type = Some(parse_eval_mode(value)?);
                 index += 2;
             }
-            "--env-file" | "--env-file-if-exists" => {
-                let optional = arg == "--env-file-if-exists";
-                let path = args
-                    .get(index + 1)
-                    .ok_or_else(|| format!("missing argument for {arg}"))?
-                    .clone();
-                env_files.push(EnvFile { path, optional });
-                index += 2;
-            }
             _ => {
                 if let Some((print, source)) = arg
                     .strip_prefix("--eval=")
@@ -188,18 +186,6 @@ pub(crate) fn parse_self_exec_args(args: &[String]) -> Result<ParsedSelfExec, St
                 }
                 if let Some(value) = arg.strip_prefix("--input-type=") {
                     input_type = Some(parse_eval_mode(value)?);
-                    index += 1;
-                } else if let Some(path) = arg.strip_prefix("--env-file=") {
-                    env_files.push(EnvFile {
-                        path: path.to_owned(),
-                        optional: false,
-                    });
-                    index += 1;
-                } else if let Some(path) = arg.strip_prefix("--env-file-if-exists=") {
-                    env_files.push(EnvFile {
-                        path: path.to_owned(),
-                        optional: true,
-                    });
                     index += 1;
                 } else {
                     break;

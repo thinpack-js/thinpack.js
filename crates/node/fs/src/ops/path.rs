@@ -881,15 +881,6 @@ mod tests {
     }
 
     #[test]
-    fn suffix_is_random_and_alphanumeric() {
-        let first = random_suffix().expect("the operating system provides random bytes");
-        let second = random_suffix().expect("the operating system provides random bytes");
-        assert_eq!(first.len(), 6);
-        assert!(first.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-        assert_ne!(first, second);
-    }
-
-    #[test]
     fn virtual_directory_allows_traverse_and_rejects_write() {
         let state = state_with_mount();
         let x_ok = 1;

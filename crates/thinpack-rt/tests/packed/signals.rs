@@ -9,10 +9,11 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use std::os::unix::process::ExitStatusExt as _;
 
+use super::super::wait::PollDelay;
 use super::super::{
     Cli, Outcome, configure_process_group, describe_status, kill_process_group, truncate,
 };
@@ -413,6 +414,7 @@ fn wait_for_line(
 }
 
 fn wait_for_exit(child: &mut Child, deadline: Instant) -> Result<ExitStatus, String> {
+    let mut poll = PollDelay::new();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
@@ -422,7 +424,7 @@ fn wait_for_exit(child: &mut Child, deadline: Instant) -> Result<ExitStatus, Str
         if Instant::now() >= deadline {
             return Err(format!("timed out after {} ms", TEST_TIMEOUT.as_millis()));
         }
-        thread::sleep(Duration::from_millis(5));
+        poll.sleep();
     }
 }
 

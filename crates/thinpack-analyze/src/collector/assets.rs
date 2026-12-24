@@ -18,8 +18,8 @@ use thinpack_resolve::{Conditions, Resolver};
 use super::require_calls::module_target;
 use super::{SpecifierCollector, path_specifier};
 use crate::{
-    Reach, StaticDir, Warning, ast_util, constants, record_static_dir, require, semantic_util,
-    static_path,
+    Reach, StaticDir, Warning, ast_util, constants, pkg_util, record_static_dir, require,
+    semantic_util, static_path,
 };
 
 #[derive(Default)]
@@ -90,16 +90,6 @@ fn string_array(expression: &Expression<'_>) -> Option<Vec<String>> {
             literal.value.as_str().map(str::to_owned)
         })
         .collect()
-}
-
-pub(super) fn path_matches_extensions(path: &Path, extensions: &[String]) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extensions
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(extension))
-        })
 }
 
 /// Whether `call` reads an asset through `readFile`, `readFileSync`, or
@@ -836,9 +826,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !self.resolver.is_dir(&path) {
             return false;
         }
-        let filter = if thinpack_resolve::is_under_node_modules(&path)
-            && self.resolver.is_file(&path.join("package.json"))
-        {
+        let filter = if pkg_util::is_installed_package_root(&path, self.resolver) {
             StaticDir::package()
         } else {
             StaticDir::enumerated()
@@ -853,7 +841,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// runtime payload, matching an unanalyzed load in that package.
     fn record_computed_directory(&mut self, directory: PathBuf) -> bool {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-        let package_root = self.package_fallback_root();
+        let package_root = pkg_util::package_fallback_root(self.path, self.resolver);
         if package_root.as_deref() == Some(directory.as_path()) {
             let root = package_root.expect("the path was compared to the package root");
             record_static_dir(
@@ -912,7 +900,8 @@ impl<'a> SpecifierCollector<'a, '_> {
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .to_path_buf();
-        let root = self.package_fallback_root().unwrap_or_else(|| base.clone());
+        let root = pkg_util::package_fallback_root(self.path, self.resolver)
+            .unwrap_or_else(|| base.clone());
         for argument in &call.arguments {
             if let Some(expression) = argument.as_expression() {
                 self.record_static_argument_path(expression, &base, &root, 0);
@@ -1036,7 +1025,8 @@ impl<'a> SpecifierCollector<'a, '_> {
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .to_path_buf();
-        let root = self.package_fallback_root().unwrap_or_else(|| base.clone());
+        let root = pkg_util::package_fallback_root(self.path, self.resolver)
+            .unwrap_or_else(|| base.clone());
         let path = match static_path::evaluate(
             argument,
             &base,

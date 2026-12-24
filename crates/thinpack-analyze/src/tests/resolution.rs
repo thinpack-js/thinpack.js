@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::{Analysis, Error, analyze, analyze_roots, analyze_roots_with_directories};
+use crate::{Analysis, Error, analyze, analyze_roots};
 
-use super::{MemoryDirectories, MemoryFs, capabilities};
+use super::{MemoryFs, analyze_target_with_dirs, analyze_with_dirs, capabilities};
 
 #[test]
 fn missing_optional_dependency_only_warns() {
@@ -119,23 +119,6 @@ fn a_missing_dependency_under_a_guarded_import_only_warns() {
         "{:?}",
         analysis.warnings
     );
-}
-
-#[test]
-fn a_missing_dependency_under_an_unhandled_import_fails() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.mjs", "await import('./feature.mjs');\n"),
-        (
-            "/app/feature.mjs",
-            "import 'optional-package-not-installed';\n",
-        ),
-    ]);
-    match analyze(Path::new("/app/main.mjs"), &fs) {
-        Err(Error::Resolve { specifier, .. }) => {
-            assert_eq!(specifier, "optional-package-not-installed");
-        }
-        other => panic!("expected a resolve error, got {other:?}"),
-    }
 }
 
 #[test]
@@ -415,37 +398,63 @@ fn warns_about_dynamic_requires() {
 }
 
 #[test]
-fn an_unanalyzed_dependency_load_records_package_runtime_fallback() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.cjs", "require('widget');\n"),
+fn dependency_dynamic_load_records_package_runtime_fallback() {
+    for (package, main, body, expected_accept) in [
         (
-            "/app/node_modules/widget/package.json",
-            r#"{"name":"widget","main":"index.cjs"}"#,
-        ),
-        (
-            "/app/node_modules/widget/index.cjs",
+            "widget",
+            "index.cjs",
             "const name = process.argv[2];\nmodule.exports = () => require('./lib/' + name + '/index.cjs');\n",
+            Some("lib/rule/index.cjs"),
         ),
         (
-            "/app/node_modules/widget/lib/rule/index.cjs",
-            "module.exports = 1;\n",
+            "@scope/widget",
+            "index.cjs",
+            "const name = process.argv[2];\nmodule.exports = require('./lib/' + name + '/index.cjs');\n",
+            None,
         ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    let root = PathBuf::from("/app/node_modules/widget");
-    let filter = analysis
-        .static_dirs
-        .get(&root)
-        .expect("package fallback static directory");
-    assert!(filter.is_runtime_package());
-    assert!(filter.accepts(&root.join("lib/rule/index.cjs")));
-    assert!(analysis.warnings.iter().any(|warning| {
-        warning.strict
-            && warning
-                .message
-                .contains("including the runtime files of package")
-            && warning.message.contains("widget")
-    }));
+        (
+            "widget",
+            "index.cjs",
+            "const path = require('node:path');\nconst name = process.argv[2];\nmodule.exports = require(path.join(__dirname, name));\n",
+            None,
+        ),
+    ] {
+        let manifest = format!(r#"{{"name":"{package}","main":"{main}"}}"#);
+        let entry = format!("require('{package}');\n");
+        let manifest_path = format!("/app/node_modules/{package}/package.json");
+        let main_path = format!("/app/node_modules/{package}/{main}");
+        let mut files = vec![
+            ("/app/main.cjs", entry.as_str()),
+            (manifest_path.as_str(), manifest.as_str()),
+            (main_path.as_str(), body),
+        ];
+        let accepted_path = expected_accept.map(|rel| format!("/app/node_modules/{package}/{rel}"));
+        if let Some(ref path) = accepted_path {
+            files.push((path.as_str(), "module.exports = 1;\n"));
+        }
+        let fs = MemoryFs::new(&files);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        let root = PathBuf::from(format!("/app/node_modules/{package}"));
+        let filter = analysis
+            .static_dirs
+            .get(&root)
+            .unwrap_or_else(|| panic!("{package}: missing fallback dir"));
+        assert!(filter.is_runtime_package(), "{package}");
+        if let Some(rel) = expected_accept {
+            assert!(filter.accepts(&root.join(rel)), "{package}: {rel}");
+        }
+        assert!(
+            analysis.warnings.iter().any(|warning| {
+                warning.strict
+                    && warning
+                        .message
+                        .contains("including the runtime files of package")
+                    && warning.message.contains(package)
+            }),
+            "{package}: {:?}",
+            analysis.warnings
+        );
+    }
 }
 
 #[test]
@@ -531,28 +540,6 @@ fn a_nested_exports_package_does_not_fall_back_to_an_ancestor_package() {
 }
 
 #[test]
-fn a_scoped_dependency_fallback_uses_the_package_root() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.cjs", "require('@scope/widget');\n"),
-        (
-            "/app/node_modules/@scope/widget/package.json",
-            r#"{"name":"@scope/widget","main":"index.cjs"}"#,
-        ),
-        (
-            "/app/node_modules/@scope/widget/index.cjs",
-            "const name = process.argv[2];\nmodule.exports = require('./lib/' + name + '/index.cjs');\n",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    let root = PathBuf::from("/app/node_modules/@scope/widget");
-    let filter = analysis
-        .static_dirs
-        .get(&root)
-        .expect("scoped package fallback static directory");
-    assert!(filter.is_runtime_package());
-}
-
-#[test]
 fn a_non_local_dependency_dynamic_load_does_not_include_package_files() {
     let fs = MemoryFs::new(&[
         ("/app/main.cjs", "require('widget');\n"),
@@ -586,28 +573,6 @@ fn a_non_local_dependency_dynamic_load_does_not_include_package_files() {
             .files
             .contains(&PathBuf::from("/app/node_modules/widget/unused.cjs"))
     );
-}
-
-#[test]
-fn a_module_rooted_dependency_load_records_package_runtime_fallback() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.cjs", "require('widget');\n"),
-        (
-            "/app/node_modules/widget/package.json",
-            r#"{"name":"widget","main":"index.cjs"}"#,
-        ),
-        (
-            "/app/node_modules/widget/index.cjs",
-            "const path = require('node:path');\nconst name = process.argv[2];\nmodule.exports = require(path.join(__dirname, name));\n",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    let root = PathBuf::from("/app/node_modules/widget");
-    let filter = analysis
-        .static_dirs
-        .get(&root)
-        .expect("module-rooted package fallback static directory");
-    assert!(filter.is_runtime_package());
 }
 
 #[test]
@@ -655,15 +620,8 @@ fn a_package_root_computed_load_records_package_runtime_fallback() {
             "require('missing-test-package');\n",
         ),
     ]);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/node_modules/@scope/tool/bin/tool.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis =
+        analyze_with_dirs(Path::new("/app/node_modules/@scope/tool/bin/tool.cjs"), &fs).unwrap();
     let root = PathBuf::from("/app/node_modules/@scope/tool");
     let filter = analysis
         .static_dirs
@@ -745,7 +703,7 @@ fn a_static_template_require_inside_a_package_does_not_include_package_files() {
 }
 
 #[test]
-fn package_runtime_fallback_analyzes_files_with_optional_reachability() {
+fn package_runtime_fallback_packs_runtime_modules_optionally_and_skips_non_runtime_files() {
     let fs = MemoryFs::new(&[
         ("/app/main.cjs", "require('widget');\n"),
         (
@@ -759,43 +717,6 @@ fn package_runtime_fallback_analyzes_files_with_optional_reachability() {
         (
             "/app/node_modules/widget/unused.cjs",
             "module.exports = require('missing-dep');\n",
-        ),
-    ]);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/main.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
-    let unused = PathBuf::from("/app/node_modules/widget/unused.cjs");
-    assert!(analysis.files.contains(&unused));
-    assert!(!analysis.required.contains(&unused));
-    assert!(
-        analysis.warnings.iter().any(|warning| {
-            !warning.strict
-                && warning
-                    .message
-                    .contains("optional dependency `missing-dep` is missing")
-        }),
-        "{:?}",
-        analysis.warnings
-    );
-}
-
-#[test]
-fn package_runtime_fallback_packs_modules_and_skips_tests_docs_and_declarations() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.cjs", "require('widget');\n"),
-        (
-            "/app/node_modules/widget/package.json",
-            r#"{"name":"widget","main":"index.cjs"}"#,
-        ),
-        (
-            "/app/node_modules/widget/index.cjs",
-            "const name = process.argv[2];\nmodule.exports = () => require('./lib/' + name + '/index.cjs');\n",
         ),
         (
             "/app/node_modules/widget/lib/rule/index.cjs",
@@ -824,15 +745,20 @@ fn package_runtime_fallback_packs_modules_and_skips_tests_docs_and_declarations(
         ),
         ("/app/node_modules/widget/lib/rule/index.cjs.map", "{}\n"),
     ]);
-    let analysis = analyze_roots_with_directories(
-        Path::new("/app/main.cjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-    )
-    .unwrap();
+    let analysis = analyze_with_dirs(Path::new("/app/main.cjs"), &fs).unwrap();
+    let unused = PathBuf::from("/app/node_modules/widget/unused.cjs");
+    assert!(analysis.files.contains(&unused));
+    assert!(!analysis.required.contains(&unused));
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning
+                    .message
+                    .contains("optional dependency `missing-dep` is missing")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
     for path in [
         "/app/main.cjs",
         "/app/node_modules/widget/index.cjs",
@@ -865,14 +791,28 @@ fn package_runtime_fallback_packs_modules_and_skips_tests_docs_and_declarations(
 
 #[test]
 fn dynamic_import_is_required_unless_guarded() {
-    let fs = MemoryFs::new(&[("/app/main.js", "import('./missing.js');\n")]);
+    let direct = MemoryFs::new(&[("/app/main.js", "import('./missing.js');\n")]);
     assert!(matches!(
-        analyze(Path::new("/app/main.js"), &fs),
+        analyze(Path::new("/app/main.js"), &direct),
         Err(Error::Resolve { .. })
     ));
 
-    let fs = MemoryFs::new(&[("/app/main.js", "try { import('./missing.js'); } catch {}\n")]);
-    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    let transitive = MemoryFs::new(&[
+        ("/app/main.mjs", "await import('./feature.mjs');\n"),
+        (
+            "/app/feature.mjs",
+            "import 'optional-package-not-installed';\n",
+        ),
+    ]);
+    match analyze(Path::new("/app/main.mjs"), &transitive) {
+        Err(Error::Resolve { specifier, .. }) => {
+            assert_eq!(specifier, "optional-package-not-installed");
+        }
+        other => panic!("expected a resolve error, got {other:?}"),
+    }
+
+    let guarded = MemoryFs::new(&[("/app/main.js", "try { import('./missing.js'); } catch {}\n")]);
+    let analysis = analyze(Path::new("/app/main.js"), &guarded).unwrap();
     assert!(
         analysis
             .warnings
@@ -1078,72 +1018,53 @@ fn warns_about_function_constructed_imports() {
 }
 
 #[test]
-fn a_missing_dependency_undeclared_by_its_package_only_warns() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.cjs", "require('widget');\n"),
+fn missing_dependency_strictness_depends_on_declaration_and_top_level_reach() {
+    for (manifest, body, should_fail) in [
         (
-            "/app/node_modules/widget/package.json",
             r#"{"name":"widget","main":"index.cjs","dependencies":{}}"#,
-        ),
-        (
-            "/app/node_modules/widget/index.cjs",
             "module.exports = function spawnTerminal() { return require('pty.js'); };\n",
+            false,
         ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        analysis.warnings.iter().any(|warning| {
-            !warning.strict
-                && warning
-                    .message
-                    .contains("undeclared dependency `pty.js` is missing")
-        }),
-        "{:?}",
-        analysis.warnings
-    );
-    assert!(
-        analysis
-            .files
-            .contains(&PathBuf::from("/app/node_modules/widget/index.cjs"))
-    );
-}
-
-#[test]
-fn a_top_level_undeclared_missing_dependency_still_fails() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.cjs", "require('widget');\n"),
         (
-            "/app/node_modules/widget/package.json",
             r#"{"name":"widget","main":"index.cjs","dependencies":{}}"#,
-        ),
-        (
-            "/app/node_modules/widget/index.cjs",
             "module.exports = require('pty.js');\n",
+            true,
         ),
-    ]);
-    assert!(matches!(
-        analyze(Path::new("/app/main.cjs"), &fs),
-        Err(Error::Resolve { specifier, .. }) if specifier == "pty.js"
-    ));
-}
-
-#[test]
-fn a_declared_missing_dependency_still_fails_a_pack() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.cjs", "require('widget');\n"),
         (
-            "/app/node_modules/widget/package.json",
             r#"{"name":"widget","main":"index.cjs","dependencies":{"pty.js":"1.0.0"}}"#,
-        ),
-        (
-            "/app/node_modules/widget/index.cjs",
             "module.exports = require('pty.js');\n",
+            true,
         ),
-    ]);
-    assert!(matches!(
-        analyze(Path::new("/app/main.cjs"), &fs),
-        Err(Error::Resolve { specifier, .. }) if specifier == "pty.js"
-    ));
+    ] {
+        let fs = MemoryFs::new(&[
+            ("/app/main.cjs", "require('widget');\n"),
+            ("/app/node_modules/widget/package.json", manifest),
+            ("/app/node_modules/widget/index.cjs", body),
+        ]);
+        if should_fail {
+            assert!(matches!(
+                analyze(Path::new("/app/main.cjs"), &fs),
+                Err(Error::Resolve { specifier, .. }) if specifier == "pty.js"
+            ));
+        } else {
+            let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+            assert!(
+                analysis.warnings.iter().any(|warning| {
+                    !warning.strict
+                        && warning
+                            .message
+                            .contains("undeclared dependency `pty.js` is missing")
+                }),
+                "{:?}",
+                analysis.warnings
+            );
+            assert!(
+                analysis
+                    .files
+                    .contains(&PathBuf::from("/app/node_modules/widget/index.cjs"))
+            );
+        }
+    }
 }
 
 #[test]
@@ -1284,26 +1205,30 @@ fn follows_split_esbuild_require_for_builtin_calls_only() {
 }
 
 #[test]
-fn follows_exported_create_require_alias_for_builtin_calls() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/chunks/runtime.mjs",
-            "import { createRequire as e } from 'node:module';
-             const p = e(import.meta.url);
-             export { p as i };",
-        ),
-        (
-            "/app/main.mjs",
-            "import { i as load } from './chunks/runtime.mjs';
-             load('constants');",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    assert!(
-        analysis.builtins.contains_key("constants"),
-        "{:?}",
-        analysis.builtins
-    );
+fn follows_exported_create_require_aliases_for_builtin_calls() {
+    for runtime in [
+        "import { createRequire as e } from 'node:module';
+         const p = e(import.meta.url);
+         export { p as i };",
+        "import { createRequire as e } from 'node:module';
+         const p = (() => e(import.meta.url))();
+         export { p as i };",
+    ] {
+        let fs = MemoryFs::new(&[
+            ("/app/chunks/runtime.mjs", runtime),
+            (
+                "/app/main.mjs",
+                "import { i as load } from './chunks/runtime.mjs';
+                 load('constants');",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(
+            analysis.builtins.contains_key("constants"),
+            "{runtime}: {:?}",
+            analysis.builtins
+        );
+    }
 }
 
 #[test]
@@ -1359,29 +1284,6 @@ fn follows_a_create_require_result_alias_from_a_factory() {
     )]);
     let analysis = analyze(Path::new("/app/main.mjs"), &lookalike).unwrap();
     assert!(!analysis.builtins.contains_key("tty"));
-}
-
-#[test]
-fn follows_an_exported_create_require_factory_alias() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/chunks/runtime.mjs",
-            "import { createRequire as e } from 'node:module';
-             const p = (() => e(import.meta.url))();
-             export { p as i };",
-        ),
-        (
-            "/app/main.mjs",
-            "import { i as load } from './chunks/runtime.mjs';
-             load('constants');",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    assert!(
-        analysis.builtins.contains_key("constants"),
-        "{:?}",
-        analysis.builtins
-    );
 }
 
 #[test]
@@ -1460,42 +1362,33 @@ fn follows_umd_iife_require_parameter_receiving_runtime_require() {
 }
 
 #[test]
-fn a_conditional_umd_wrapper_parameter_must_receive_the_real_require() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.js",
-            "(function (require) {\n\
-               module.exports = require('./only-if-real.cjs');\n\
-             })(typeof require === 'function' ? () => 1 : null);\n",
-        ),
-        ("/app/only-if-real.cjs", "module.exports = 1;\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
-    assert!(
-        !analysis
-            .files
-            .contains(&PathBuf::from("/app/only-if-real.cjs"))
-    );
-}
-
-#[test]
-fn a_umd_wrapper_require_parameter_must_not_be_reassigned_unconditionally() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.js",
-            "(function (require) {\n\
-               require = function () { return 1; };\n\
-               module.exports = require('./only-if-real.cjs');\n\
-             })(typeof require === 'function' ? require : null);\n",
-        ),
-        ("/app/only-if-real.cjs", "module.exports = 1;\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
-    assert!(
-        !analysis
-            .files
-            .contains(&PathBuf::from("/app/only-if-real.cjs"))
-    );
+fn unproven_umd_require_parameters_are_not_followed() {
+    for source in [
+        "(function (require) {\n\
+           module.exports = require('./only-if-real.cjs');\n\
+         })(typeof require === 'function' ? () => 1 : null);\n",
+        "(function (require) {\n\
+           require = function () { return 1; };\n\
+           module.exports = require('./only-if-real.cjs');\n\
+         })(typeof require === 'function' ? require : null);\n",
+        "(function (factory) {\n\
+           if (typeof module === 'object') module.exports = factory(function () {});\n\
+         })(function (require) {\n\
+           module.exports = require('./only-if-real.cjs');\n\
+         });\n",
+    ] {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", source),
+            ("/app/only-if-real.cjs", "module.exports = 1;\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis
+                .files
+                .contains(&PathBuf::from("/app/only-if-real.cjs")),
+            "{source}"
+        );
+    }
 }
 
 #[test]
@@ -1533,27 +1426,6 @@ fn follows_import_lazy_factory_requires() {
         );
     }
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
-
-#[test]
-fn a_umd_factory_require_parameter_must_receive_the_real_require() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.js",
-            "(function (factory) {\n\
-               if (typeof module === 'object') module.exports = factory(function () {});\n\
-             })(function (require) {\n\
-               module.exports = require('./only-if-real.cjs');\n\
-             });\n",
-        ),
-        ("/app/only-if-real.cjs", "module.exports = 1;\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
-    assert!(
-        !analysis
-            .files
-            .contains(&PathBuf::from("/app/only-if-real.cjs"))
-    );
 }
 
 #[test]
@@ -2098,26 +1970,37 @@ fn a_factory_relative_path_cannot_leave_the_package() {
 }
 
 #[test]
-fn a_deferred_require_of_a_binary_asset_is_packed_as_data() {
-    let mut fs = MemoryFs::new(&[(
-        "/app/main.cjs",
-        "module.exports = function loadFont() { return require('./handlee.woff2'); };\n",
-    )]);
-    fs.insert_bytes("/app/handlee.woff2", &[0, 0x9f, 0x92, 0x96]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        analysis
-            .data_files
-            .contains(&PathBuf::from("/app/handlee.woff2")),
-        "{:?}",
-        analysis.data_files
-    );
-    assert!(
-        !analysis
-            .files
-            .contains(&PathBuf::from("/app/handlee.woff2"))
-    );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+fn deferred_require_of_a_binary_asset_is_packed_as_data() {
+    for (source, asset) in [
+        (
+            "module.exports = function loadFont() { return require('./handlee.woff2'); };\n",
+            "/app/handlee.woff2",
+        ),
+        (
+            "const getFontSources = () => ({ 'Handwriting': require('./handlee-regular.woff2') });\nmodule.exports = getFontSources;\n",
+            "/app/handlee-regular.woff2",
+        ),
+    ] {
+        let mut fs = MemoryFs::new(&[("/app/main.cjs", source)]);
+        fs.insert_bytes(asset, &[0, 0x9f, 0x92, 0x96]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        let font = PathBuf::from(asset);
+        assert!(
+            analysis.data_files.contains(&font),
+            "{asset}: {:?}",
+            analysis.data_files
+        );
+        assert!(
+            !analysis.files.contains(&font),
+            "{asset}: {:?}",
+            analysis.files
+        );
+        assert!(
+            analysis.warnings.is_empty(),
+            "{asset}: {:?}",
+            analysis.warnings
+        );
+    }
 }
 
 #[test]
@@ -2295,24 +2178,6 @@ fn a_deferred_bare_import_keeps_its_transitive_dependencies_optional() {
 }
 
 #[test]
-fn a_deferred_require_in_an_arrow_expression_is_packed_as_data() {
-    let mut fs = MemoryFs::new(&[(
-        "/app/main.cjs",
-        "const getFontSources = () => ({ 'Handwriting': require('./handlee-regular.woff2') });\nmodule.exports = getFontSources;\n",
-    )]);
-    fs.insert_bytes("/app/handlee-regular.woff2", &[0, 0x9f, 0x92, 0x96]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    let font = PathBuf::from("/app/handlee-regular.woff2");
-    assert!(
-        analysis.data_files.contains(&font),
-        "{:?}",
-        analysis.data_files
-    );
-    assert!(!analysis.files.contains(&font), "{:?}", analysis.files);
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
-
-#[test]
 fn computed_platform_resolve_includes_matching_optional_platform_package() {
     let mut fs = MemoryFs::new(&[
         (
@@ -2367,16 +2232,9 @@ execFileSync(getBinaryPath(), process.argv.slice(2), { stdio: "inherit" });
         &[0xcf, 0xfa, 0xed, 0xfe, 0, 1, 2],
     );
     let target = crate::TargetPlatform::new("linux", "x64", Some("glibc"));
-    let analysis = crate::analyze_roots_with_directories_for_target(
-        Path::new("/app/node_modules/memex-cli/bin.js"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-        target,
-    )
-    .unwrap();
+    let analysis =
+        analyze_target_with_dirs(Path::new("/app/node_modules/memex-cli/bin.js"), &fs, target)
+            .unwrap();
     assert!(
         analysis.data_files.contains(Path::new(
             "/app/node_modules/@memex-cli/linux-x64/memex-cli"
@@ -2573,16 +2431,7 @@ try {
         ),
     ]);
     let target = crate::TargetPlatform::new("linux", "x64", Some("glibc"));
-    let analysis = crate::analyze_roots_with_directories_for_target(
-        Path::new("/app/launcher.mjs"),
-        &[],
-        &fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs: &fs },
-        target,
-    )
-    .unwrap();
+    let analysis = analyze_target_with_dirs(Path::new("/app/launcher.mjs"), &fs, target).unwrap();
     assert!(
         analysis.warnings.iter().any(|warning| {
             !warning.strict

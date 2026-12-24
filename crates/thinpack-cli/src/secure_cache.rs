@@ -103,11 +103,11 @@ pub(crate) fn is_private_directory(directory: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn is_private_directory(directory: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(directory) else {
+fn is_private_entry(path: &Path, matches: impl FnOnce(&fs::Metadata) -> bool) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if metadata.file_type().is_symlink() || !matches(&metadata) {
         return false;
     }
     #[cfg(windows)]
@@ -119,6 +119,11 @@ pub(crate) fn is_private_directory(directory: &Path) -> bool {
         }
     }
     true
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_private_directory(directory: &Path) -> bool {
+    is_private_entry(directory, fs::Metadata::is_dir)
 }
 
 #[cfg(unix)]
@@ -133,21 +138,7 @@ pub(crate) fn is_private_cache_file(path: &Path) -> bool {
 
 #[cfg(not(unix))]
 pub(crate) fn is_private_cache_file(path: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    true
+    is_private_entry(path, fs::Metadata::is_file)
 }
 
 pub(crate) fn is_private_cache_descendant(root: &Path, path: &Path) -> bool {

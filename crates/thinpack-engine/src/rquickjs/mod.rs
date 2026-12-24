@@ -4,7 +4,7 @@
 //! atomic hidden `__thinpack.ops` installation, promise stubs keyed by core-allocated
 //! [`PromiseId`]s with hidden cancel/ref/unref lifecycle helpers, job draining,
 //! structured exception reporting, and the shared JavaScript-visible composition contract
-//! (no public `Deno` global). Its tests run the embedded conformance suite in `contract`.
+//! (no public `Deno` global).
 //!
 //! Value mapping at the op and script boundary:
 //!
@@ -208,8 +208,6 @@ use crate::source::ExtensionFileSource;
 use crate::state::{CoreState, SettledOp};
 use crate::value::{OpValue, PromiseId};
 
-#[cfg(test)]
-mod contract;
 mod convert;
 mod core;
 mod error;

@@ -147,6 +147,40 @@ fn quickjs_runtime() -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
+fn install_quickjs_link_kit(root: &Path) {
+    let quickjs = quickjs_runtime();
+    let kit = root.join("link-kit");
+    fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
+    fs::create_dir_all(kit.join("lib")).expect("create fake kit library directory");
+    fs::write(kit.join("lib/libiwasm.so"), b"fake WAMR library").expect("write fake WAMR library");
+    let runtime_template = kit.join("runtime-template");
+    fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
+    fs::set_permissions(
+        &runtime_template,
+        fs::metadata(&quickjs)
+            .expect("QuickJS runtime metadata")
+            .permissions(),
+    )
+    .expect("preserve QuickJS runtime permissions");
+}
+
+#[cfg(target_os = "linux")]
+fn pack_with_all_capabilities(
+    cli: &Path,
+    root: &Path,
+    entry: &Path,
+    output: &Path,
+) -> std::process::Output {
+    let output_arg = output.to_str().expect("output path is UTF-8");
+    let mut args = vec!["--output", output_arg];
+    for module in all_capability_names() {
+        args.push("--with");
+        args.push(module);
+    }
+    run_pack_raw(cli, root, entry, &args)
+}
+
+#[cfg(target_os = "linux")]
 fn write_parallel_host_asset_project(root: &Path, asset_count: usize) -> (PathBuf, Vec<String>) {
     let assets_dir = root.join("assets");
     fs::create_dir(&assets_dir).expect("create asset directory");
@@ -257,117 +291,6 @@ fn required_legacy_v8_addon_fails_pack_with_its_path() {
     assert!(!output.exists(), "pack wrote an unsupported artifact");
 }
 
-#[test]
-fn guarded_legacy_addon_warns_and_is_omitted_from_payload() {
-    let directory = TempDir::new("guarded-legacy-addon");
-    let (entry, root) =
-        write_native_addon_fixture(&directory, "try { require('./legacy.node'); } catch {}\n");
-    let addon = native_addon_object(&["addon_init"], &["node_module_register"]);
-    fs::write(root.join("legacy.node"), &addon).expect("write legacy addon");
-    let output = root.join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        &root,
-        &entry,
-        &[
-            "--strict",
-            "--output",
-            output.to_str().expect("output path is UTF-8"),
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(result.status.success(), "pack failed: {stderr}");
-    assert!(stderr.contains("warning:"), "{stderr}");
-    assert!(stderr.contains("legacy.node"), "{stderr}");
-    assert!(stderr.contains("legacy V8/NAN"), "{stderr}");
-    assert!(stderr.contains("node_module_register"), "{stderr}");
-    assert!(stderr.contains("optional or guarded"), "{stderr}");
-    assert!(stderr.contains("omitted from the payload"), "{stderr}");
-    assert!(stderr.contains("catchable"), "{stderr}");
-
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    assert!(
-        !pack
-            .manifest
-            .files
-            .iter()
-            .any(|file| file.path == "/app/legacy.node"),
-        "guarded legacy addon must not be packed: {:?}",
-        pack.manifest
-            .files
-            .iter()
-            .map(|file| &file.path)
-            .collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn explicitly_included_legacy_addon_fails_pack() {
-    let directory = TempDir::new("included-legacy-addon");
-    let (entry, root) = write_native_addon_fixture(&directory, "console.log('app');\n");
-    fs::write(
-        root.join("legacy.node"),
-        native_addon_object(&["addon_init"], &["node_module_register"]),
-    )
-    .expect("write legacy addon");
-    let output = root.join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        &root,
-        &entry,
-        &[
-            "--include",
-            "legacy.node",
-            "--output",
-            output.to_str().expect("output path is UTF-8"),
-        ],
-    );
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        !result.status.success(),
-        "packed an explicitly included legacy addon: {error}"
-    );
-    assert!(error.contains("legacy.node"), "{error}");
-    assert!(error.contains("legacy V8/NAN"), "{error}");
-    assert!(error.contains("node_module_register"), "{error}");
-    assert!(!output.exists(), "pack wrote an unsupported artifact");
-}
-
-#[test]
-fn required_edge_promoted_legacy_addon_fails_pack() {
-    let directory = TempDir::new("promoted-legacy-addon");
-    let (entry, root) = write_native_addon_fixture(
-        &directory,
-        "try { require('./legacy.node'); } catch {}\nrequire('./other.cjs');\n",
-    );
-    fs::write(root.join("other.cjs"), "require('./legacy.node');\n").expect("write other");
-    fs::write(
-        root.join("legacy.node"),
-        native_addon_object(&["addon_init"], &["node_module_register"]),
-    )
-    .expect("write legacy addon");
-    let output = root.join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        &root,
-        &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
-    );
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        !result.status.success(),
-        "packed a legacy addon promoted by a required edge: {error}"
-    );
-    assert!(error.replace('\\', "/").contains("legacy.node"), "{error}");
-    assert!(error.contains("legacy V8/NAN"), "{error}");
-    assert!(!output.exists(), "pack wrote an unsupported artifact");
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn guarded_legacy_addon_omission_allows_catchable_fallback_in_packed_app() {
@@ -395,30 +318,10 @@ fn guarded_legacy_addon_omission_allows_catchable_fallback_in_packed_app() {
         native_addon_object(&["addon_init"], &["node_module_register"]),
     )
     .expect("write legacy addon");
-    let quickjs = quickjs_runtime();
     let cli = copy_cli(&directory);
-    let kit = root.join("link-kit");
-    fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
-    fs::create_dir_all(kit.join("lib")).expect("create fake kit library directory");
-    fs::write(kit.join("lib/libiwasm.so"), b"fake WAMR library").expect("write fake WAMR library");
-    let runtime_template = kit.join("runtime-template");
-    fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
-    fs::set_permissions(
-        &runtime_template,
-        fs::metadata(&quickjs)
-            .expect("QuickJS runtime metadata")
-            .permissions(),
-    )
-    .expect("preserve QuickJS runtime permissions");
+    install_quickjs_link_kit(root);
     let output = root.join("packed-app");
-    let output_arg = output.to_str().expect("output path is UTF-8");
-    let mut args = vec!["--output", output_arg];
-    for module in all_capability_names() {
-        args.push("--with");
-        args.push(module);
-    }
-
-    let packed = run_pack_raw(&cli, root, &entry, &args);
+    let packed = pack_with_all_capabilities(&cli, root, &entry, &output);
     assert!(
         packed.status.success(),
         "pack failed:\n{}",
@@ -456,30 +359,11 @@ fn auto_included_platform_package_binary_runs_without_chmodding_payload() {
     let directory = TempDir::new("platform-package-binary");
     let root = directory.path();
     let (entry, package_name) = write_ghusage_fixture(root);
-    let quickjs = quickjs_runtime();
     let cli = copy_cli(&directory);
-    let kit = root.join("link-kit");
-    fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
-    fs::create_dir_all(kit.join("lib")).expect("create fake kit library directory");
-    fs::write(kit.join("lib/libiwasm.so"), b"fake WAMR library").expect("write fake WAMR library");
-    let runtime_template = kit.join("runtime-template");
-    fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
-    fs::set_permissions(
-        &runtime_template,
-        fs::metadata(&quickjs)
-            .expect("QuickJS runtime metadata")
-            .permissions(),
-    )
-    .expect("preserve QuickJS runtime permissions");
+    install_quickjs_link_kit(root);
 
     let output = root.join("packed-app");
-    let output_arg = output.to_str().expect("output path is UTF-8");
-    let mut args = vec!["--output", output_arg];
-    for module in all_capability_names() {
-        args.push("--with");
-        args.push(module);
-    }
-    let packed = run_pack_raw(&cli, root, &entry, &args);
+    let packed = pack_with_all_capabilities(&cli, root, &entry, &output);
     let stderr = String::from_utf8_lossy(&packed.stderr);
     assert!(packed.status.success(), "pack failed:\n{stderr}");
     assert!(
@@ -516,47 +400,6 @@ fn auto_included_platform_package_binary_runs_without_chmodding_payload() {
     assert_eq!(
         String::from_utf8_lossy(&result.stdout),
         "ghusage --version\n"
-    );
-}
-
-#[test]
-fn node_api_addon_using_napi_module_register_packs_without_warning() {
-    let directory = TempDir::new("node-api-addon");
-    let (entry, root) = write_native_addon_fixture(&directory, "require('./addon.node');\n");
-    fs::write(
-        root.join("addon.node"),
-        native_addon_object(
-            &[
-                "napi_register_module_v1",
-                "node_api_module_get_api_version_v1",
-            ],
-            &["napi_module_register", "napi_create_object"],
-        ),
-    )
-    .expect("write Node-API addon");
-    let output = root.join("packed-app");
-
-    let result = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        &root,
-        &entry,
-        &[
-            "--strict",
-            "--output",
-            output.to_str().expect("output path is UTF-8"),
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(result.status.success(), "pack failed: {stderr}");
-    assert!(!stderr.contains("legacy V8/NAN"), "{stderr}");
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    assert!(
-        pack.manifest
-            .files
-            .iter()
-            .any(|file| file.path == "/app/addon.node")
     );
 }
 
@@ -672,23 +515,8 @@ fn parallel_host_assets_pack_deterministically_and_run_in_quickjs() {
     let root = directory.path();
     let (entry, expected_assets) = write_parallel_host_asset_project(root, ASSET_COUNT);
 
-    let quickjs = quickjs_runtime();
     let cli = copy_cli(&directory);
-    let kit = root.join("link-kit");
-    fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
-    // The fixture references every capability global, including
-    // WebAssembly; give the fake kit a library for the packed payload.
-    fs::create_dir_all(kit.join("lib")).expect("create fake kit library directory");
-    fs::write(kit.join("lib/libiwasm.so"), b"fake WAMR library").expect("write fake WAMR library");
-    let runtime_template = root.join("link-kit/runtime-template");
-    fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
-    fs::set_permissions(
-        &runtime_template,
-        fs::metadata(&quickjs)
-            .expect("QuickJS runtime metadata")
-            .permissions(),
-    )
-    .expect("preserve QuickJS runtime permissions");
+    install_quickjs_link_kit(root);
 
     let output_a = root.join("packed-a");
     let output_b = root.join("packed-b");

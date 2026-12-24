@@ -1,59 +1,23 @@
 use std::fs;
-use std::path::{Path, PathBuf};
 
+use super::harness::{FixtureDir, eval_runtime, path_literal, run_event_loop, url_literal};
 use crate::{Main, ModuleFs, esm_loader, init, run};
-use thinpack_core::{BuiltinSources, Runtime, file_url, js_string_literal};
-
-struct FixtureDir(PathBuf);
-
-impl Drop for FixtureDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn fixture(name: &str) -> FixtureDir {
-    let directory = std::env::temp_dir().join(format!(
-        "thinpack-require-esm-{name}-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&directory);
-    fs::create_dir(&directory).expect("create a fixture directory");
-    FixtureDir(directory)
-}
-
-fn write(directory: &FixtureDir, name: &str, source: &str) -> PathBuf {
-    let path = directory.0.join(name);
-    fs::write(&path, source).expect("write fixture module");
-    path
-}
+use thinpack_core::{BuiltinSources, Runtime, file_url};
 
 fn runtime() -> Runtime {
-    let module_fs = ModuleFs::Host;
-    let main = Main::Eval(String::new());
-    let mut extensions = vec![init(main, module_fs.clone())];
-    let builtins = BuiltinSources::collect(&mut extensions);
-    let loader = esm_loader(module_fs, builtins.clone());
-    let mut runtime = Runtime::new(extensions, builtins, loader).expect("start QuickJS");
-    run(&mut runtime).expect("install the eval entry's require");
-    runtime
-}
-
-fn path_literal(path: &Path) -> String {
-    js_string_literal(path.to_str().expect("UTF-8 fixture path"))
+    eval_runtime(Vec::new())
 }
 
 #[test]
 fn require_esm_returns_namespace_and_shares_cache_with_dynamic_import() {
-    let directory = fixture("cache");
-    let dependency = write(
-        &directory,
+    let directory = FixtureDir::new("require-esm-cache");
+    let dependency = directory.write(
         "dependency.mjs",
         "globalThis.__esmEvals = (globalThis.__esmEvals || 0) + 1;\n\
          export const value = 7;\n",
     );
     let path = path_literal(&dependency);
-    let url = js_string_literal(file_url(&dependency).expect("file URL").as_str());
+    let url = url_literal(&dependency);
     let mut runtime = runtime();
     runtime
         .execute_script(
@@ -73,12 +37,7 @@ Promise.resolve(import({url})).then((namespace) => {{
             ),
         )
         .expect("require the ES module");
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("tokio runtime")
-        .block_on(runtime.run_event_loop())
-        .expect("run module event loop");
+    run_event_loop(&mut runtime, "run module event loop");
     runtime
         .execute_script(
             "<check-import-cache>",
@@ -94,25 +53,19 @@ if (globalThis.__esmEvals !== 1) throw new Error('import evaluated the module tw
 
 #[test]
 fn require_esm_honors_module_exports_export() {
-    let directory = fixture("module-exports");
-    let lib = write(
-        &directory,
+    let directory = FixtureDir::new("require-esm-module-exports");
+    let lib = directory.write(
         "lib.mjs",
         "const fn = (x) => x + 1;\n\
          fn.answer = 42;\n\
          export default fn;\n\
          export { fn as 'module.exports' };\n",
     );
-    let value = write(
-        &directory,
+    let value = directory.write(
         "value.mjs",
         "const value = { answer: 9 };\nexport { value as 'module.exports' };\n",
     );
-    let plain = write(
-        &directory,
-        "plain.mjs",
-        "export const value = 7;\nexport default 1;\n",
-    );
+    let plain = directory.write("plain.mjs", "export const value = 7;\nexport default 1;\n");
     let lib_path = path_literal(&lib);
     let value_path = path_literal(&value);
     let plain_path = path_literal(&plain);
@@ -154,14 +107,12 @@ if (require.cache[{plain_path}].exports !== plain) {{
 
 #[test]
 fn require_esm_reports_tla_and_caches_evaluation_failures() {
-    let directory = fixture("errors");
-    let tla = write(
-        &directory,
+    let directory = FixtureDir::new("require-esm-errors");
+    let tla = directory.write(
         "tla.mjs",
         "await Promise.resolve();\nexport const value = 1;\n",
     );
-    let throwing = write(
-        &directory,
+    let throwing = directory.write(
         "throw.mjs",
         "const error = new TypeError('esm boom');\nerror.code = 'ERR_ESM_BOOM';\nthrow error;\n",
     );
@@ -205,8 +156,8 @@ if (!(repeated instanceof TypeError) || repeated.code !== 'ERR_ESM_BOOM') {{
 
 #[test]
 fn require_esm_cleans_up_after_a_compile_failure() {
-    let directory = fixture("compile");
-    let module = write(&directory, "module.mjs", "export const = ;\n");
+    let directory = FixtureDir::new("require-esm-compile");
+    let module = directory.write("module.mjs", "export const = ;\n");
     let path = path_literal(&module);
     let mut runtime = runtime();
     runtime
@@ -239,16 +190,14 @@ if (namespace.value !== 5) throw new Error('repaired module was not loaded');
 
 #[test]
 fn require_esm_handles_a_cycle_through_commonjs() {
-    let directory = fixture("cycle");
-    let entry = write(
-        &directory,
+    let directory = FixtureDir::new("require-esm-cycle");
+    let entry = directory.write(
         "a.mjs",
         "import common from './b.cjs';\n\
          export const value = 'a';\n\
          export const seen = common.namespace;\n",
     );
-    let _b = write(
-        &directory,
+    let _b = directory.write(
         "b.cjs",
         "module.exports = { namespace: require('./a.mjs') };\n",
     );
@@ -270,16 +219,15 @@ if (namespace.seen !== namespace) throw new Error('cycle did not reuse the modul
 
 #[test]
 fn dynamic_import_then_require_shares_cache_and_reports_loader_error_fields() {
-    let directory = fixture("import-first");
-    let dependency = write(
-        &directory,
+    let directory = FixtureDir::new("require-esm-import-first");
+    let dependency = directory.write(
         "dependency.mjs",
         "globalThis.__importFirstEvals = (globalThis.__importFirstEvals || 0) + 1;\n\
          export const value = 11;\n",
     );
     let missing = directory.0.join("missing.mjs");
-    let url = js_string_literal(file_url(&dependency).expect("file URL").as_str());
-    let missing_url = js_string_literal(file_url(&missing).expect("missing URL").as_str());
+    let url = url_literal(&dependency);
+    let missing_url = url_literal(&missing);
     let path = path_literal(&dependency);
     let mut runtime = runtime();
     runtime
@@ -301,12 +249,7 @@ Promise.all([
             ),
         )
         .expect("start dynamic imports");
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("tokio runtime")
-        .block_on(runtime.run_event_loop())
-        .expect("run event loop");
+    run_event_loop(&mut runtime, "run event loop");
     runtime
         .execute_script(
             "<require-after-import>",
@@ -328,30 +271,24 @@ if (globalThis.__missingFailure !== 'Error|ERR_MODULE_NOT_FOUND|' + expectedUrl)
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one script checks the facade descriptor, live bindings, and Node interop branches together"
-)]
 fn require_esm_facade_matches_node_interop_and_live_bindings() {
-    let directory = fixture("facade");
-    let facade = write(
-        &directory,
+    let directory = FixtureDir::new("require-esm-facade");
+    let facade = directory.write(
         "facade.mjs",
         "export let count = 0;\n\
          export function bump() { count += 1; }\n\
          export default function greet(name) { return 'hello ' + name; }\n\
          export const named = 'value';\n",
     );
-    let nodefault = write(&directory, "nodefault.mjs", "export const value = 7;\n");
-    let overridden = write(
-        &directory,
+    let nodefault = directory.write("nodefault.mjs", "export const value = 7;\n");
+    let overridden = directory.write(
         "override.mjs",
         "export const __esModule = false;\nexport default 3;\n",
     );
     let facade_path = path_literal(&facade);
     let nodefault_path = path_literal(&nodefault);
     let override_path = path_literal(&overridden);
-    let facade_url = js_string_literal(file_url(&facade).expect("file URL").as_str());
+    let facade_url = url_literal(&facade);
     let mut runtime = runtime();
     runtime
         .execute_script(
@@ -418,12 +355,7 @@ Promise.resolve(import({facade_url})).then((namespace) => {{
             ),
         )
         .expect("require ES module facades");
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("tokio runtime")
-        .block_on(runtime.run_event_loop())
-        .expect("run module event loop");
+    run_event_loop(&mut runtime, "run module event loop");
     runtime
         .execute_script(
             "<check-require-esm-facade>",
@@ -444,16 +376,11 @@ if (importedFacade.default('z') !== 'hello z' || importedFacade.named !== 'value
         .expect("check import namespace stays separate from require facade");
 }
 
-#[test]
-fn esm_import_of_unmodified_host_commonjs_consumes_one_shot_source() {
-    let directory = fixture("cjs-one-shot");
-    let cjs = write(
-        &directory,
-        "dep.cjs",
-        "#!/usr/bin/env node\nexports.answer = 42;\n",
-    );
+fn assert_host_cjs_import(prefix: &str, overwrite: Option<&str>, expected: u32, reason: &str) {
+    let directory = FixtureDir::new(prefix);
+    let cjs = directory.write("dep.cjs", "#!/usr/bin/env node\nexports.answer = 42;\n");
     let url = file_url(&cjs).expect("cjs file URL");
-    let url_literal = js_string_literal(url.as_str());
+    let url_lit = url_literal(&cjs);
 
     let module_fs = ModuleFs::Host;
     let main = Main::Eval(String::new());
@@ -470,15 +397,18 @@ fn esm_import_of_unmodified_host_commonjs_consumes_one_shot_source() {
 
     // Precompiling the CJS module builds its ESM facade and stashes its source.
     runtime.precompile_esm(&cjs).expect("precompile CJS facade");
+    if let Some(updated) = overwrite {
+        fs::write(&cjs, updated).expect("overwrite host CJS file with updated source");
+    }
 
     runtime
         .execute_script(
-            "<import-cjs-one-shot>",
+            "<import-cjs>",
             &format!(
                 r"
 globalThis.__cjsAnswer = undefined;
 globalThis.__cjsDefault = undefined;
-import({url_literal}).then((namespace) => {{
+import({url_lit}).then((namespace) => {{
   globalThis.__cjsAnswer = namespace.answer;
   globalThis.__cjsDefault = namespace.default.answer;
 }});
@@ -486,92 +416,38 @@ import({url_literal}).then((namespace) => {{
             ),
         )
         .expect("start dynamic import of CJS module");
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("tokio runtime")
-        .block_on(runtime.run_event_loop())
-        .expect("evaluate CJS facade from stashed source");
+    run_event_loop(&mut runtime, "evaluate CJS facade");
     runtime
         .execute_script(
-            "<check-cjs-one-shot>",
-            r"
-if (globalThis.__cjsAnswer !== 42 || globalThis.__cjsDefault !== 42) {
+            "<check-cjs>",
+            &format!(
+                r"
+if (globalThis.__cjsAnswer !== {expected} || globalThis.__cjsDefault !== {expected}) {{
   throw new Error('unexpected CJS exports: ' + String(globalThis.__cjsAnswer) + '/' + String(globalThis.__cjsDefault));
-}
-",
+}}
+"
+            ),
         )
         .expect("CJS exports matched");
-    assert!(
-        loader.take_cjs_source(url.as_str()).is_none(),
-        "stashed CJS source must be removed once consumed"
+    assert!(loader.take_cjs_source(url.as_str()).is_none(), "{reason}");
+}
+
+#[test]
+fn esm_import_of_unmodified_host_commonjs_consumes_one_shot_source() {
+    assert_host_cjs_import(
+        "require-esm-cjs-one-shot",
+        None,
+        42,
+        "stashed CJS source must be removed once consumed",
     );
 }
 
 #[test]
 fn esm_import_of_modified_host_commonjs_does_not_serve_stale_source() {
-    let directory = fixture("cjs-stale-host");
-    let cjs = write(
-        &directory,
-        "dep.cjs",
-        "#!/usr/bin/env node\nexports.answer = 42;\n",
-    );
-    let url = file_url(&cjs).expect("cjs file URL");
-    let url_literal = js_string_literal(url.as_str());
-
-    let module_fs = ModuleFs::Host;
-    let main = Main::Eval(String::new());
-    let mut extensions = vec![init(main, module_fs.clone())];
-    let builtins = BuiltinSources::collect(&mut extensions);
-    let loader = esm_loader(module_fs, builtins.clone());
-    let state_loader = loader.clone();
-    let mut runtime =
-        Runtime::with_state_init(extensions, builtins, loader.clone(), move |state| {
-            state.put(state_loader);
-        })
-        .expect("start QuickJS");
-    run(&mut runtime).expect("install the eval entry's require");
-
-    // Precompiling stashes the original source with its host metadata fingerprint.
-    runtime.precompile_esm(&cjs).expect("precompile CJS facade");
-    // Modify the host file on disk before evaluation: the stale cache entry must
-    // be discarded so evaluation reads the updated source from disk.
-    fs::write(&cjs, "#!/usr/bin/env node\nexports.answer = 999;\n")
-        .expect("overwrite host CJS file with updated source");
-
-    runtime
-        .execute_script(
-            "<import-cjs-modified>",
-            &format!(
-                r"
-globalThis.__cjsAnswer = undefined;
-globalThis.__cjsDefault = undefined;
-import({url_literal}).then((namespace) => {{
-  globalThis.__cjsAnswer = namespace.answer;
-  globalThis.__cjsDefault = namespace.default.answer;
-}});
-"
-            ),
-        )
-        .expect("start dynamic import of modified CJS module");
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("tokio runtime")
-        .block_on(runtime.run_event_loop())
-        .expect("evaluate CJS facade with fresh disk source");
-    runtime
-        .execute_script(
-            "<check-cjs-modified>",
-            r"
-if (globalThis.__cjsAnswer !== 999 || globalThis.__cjsDefault !== 999) {
-  throw new Error('served stale CJS exports: ' + String(globalThis.__cjsAnswer) + '/' + String(globalThis.__cjsDefault));
-}
-",
-        )
-        .expect("CJS exports reflected the modified host file");
-    assert!(
-        loader.take_cjs_source(url.as_str()).is_none(),
-        "stale CJS source entry must have been discarded"
+    assert_host_cjs_import(
+        "require-esm-cjs-stale-host",
+        Some("#!/usr/bin/env node\nexports.answer = 999;\n"),
+        999,
+        "stale CJS source entry must have been discarded",
     );
 }

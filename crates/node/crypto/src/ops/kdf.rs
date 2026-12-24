@@ -229,16 +229,8 @@ pub(super) async fn op_crypto_hkdf_async(
 
 #[cfg(test)]
 mod tests {
+    use super::super::hex;
     use super::{hkdf_expand, pbkdf2_derive};
-
-    fn hex(bytes: &[u8]) -> String {
-        use std::fmt::Write as _;
-
-        bytes.iter().fold(String::new(), |mut output, byte| {
-            write!(&mut output, "{byte:02x}").expect("write to String");
-            output
-        })
-    }
 
     #[test]
     fn pbkdf2_and_hkdf_sha224_match_node_vectors() {

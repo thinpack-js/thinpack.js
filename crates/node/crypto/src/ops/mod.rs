@@ -22,7 +22,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     hash::op_crypto_hash_digest(),
     hash::op_crypto_hash_copy(),
     hash::op_crypto_hash_drop(),
-    hash::op_crypto_hmac(),
     hash::op_crypto_hmac_async(),
     op_crypto_timing_safe_equal(),
     sign::op_crypto_verify(),
@@ -30,7 +29,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     sign::op_crypto_sign(),
     sign::op_crypto_sign_async(),
     rsa_cipher::op_crypto_rsa_cipher(),
-    cipher::op_crypto_cipher(),
     cipher::op_crypto_cipher_async(),
     cipher::op_crypto_cipher_create(),
     cipher::op_crypto_cipher_update(),
@@ -153,4 +151,14 @@ fn op_crypto_random_fill(#[buffer] buffer: &mut [u8]) -> Result<(), JsErrorBox> 
 #[op2]
 fn op_crypto_timing_safe_equal(#[buffer] left: &[u8], #[buffer] right: &[u8]) -> bool {
     bool::from(left.ct_eq(right))
+}
+
+#[cfg(test)]
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    bytes.iter().fold(String::new(), |mut output, byte| {
+        write!(&mut output, "{byte:02x}").expect("write to String");
+        output
+    })
 }

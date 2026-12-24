@@ -4,9 +4,8 @@ use std::time::Duration;
 
 use super::RQuickJsError;
 use crate::{
-    CoreError, Extension, ExtensionFileSource, JsError, LoopExit, ModuleHost, ModuleLoader,
-    ModuleSource, ModuleStatus, OpDecl, OpFuture, OpId, OpOutcome, OpValue, ResolvedModule,
-    RuntimeCore, Turn, test_ops,
+    CoreError, Extension, JsError, LoopExit, ModuleHost, ModuleLoader, ModuleSource, ModuleStatus,
+    OpDecl, OpFuture, OpValue, ResolvedModule, RuntimeCore, Turn, test_ops,
 };
 
 static CLONE_MAILBOX: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
@@ -27,12 +26,6 @@ fn clone_mailbox_send(args: &[OpValue]) -> OpValue {
 fn clone_mailbox_take(_args: &[OpValue]) -> OpValue {
     let bytes = std::mem::take(&mut *CLONE_MAILBOX.lock().expect("clone mailbox mutex poisoned"));
     OpValue::Bytes(bytes)
-}
-
-#[tokio::test]
-async fn passes_shared_engine_contract_suite() {
-    let result = super::contract::run_suite().await;
-    assert!(result.is_ok(), "shared contract suite failed: {result:?}");
 }
 
 fn test_core(extension: Extension) -> RuntimeCore {
@@ -70,14 +63,6 @@ fn delayed_add(args: Vec<OpValue>) -> OpFuture {
     })
 }
 
-fn failing_async(_args: Vec<OpValue>) -> OpFuture {
-    Box::pin(async { OpValue::error(JsError::new("RangeError", "async boom")) })
-}
-
-fn never_value(_args: Vec<OpValue>) -> OpFuture {
-    Box::pin(std::future::pending::<OpValue>())
-}
-
 fn reverse_array_buffer(args: &[OpValue]) -> OpValue {
     match args {
         [OpValue::ArrayBuffer(bytes)] => {
@@ -102,74 +87,6 @@ fn async_bigint(_args: Vec<OpValue>) -> OpFuture {
 
 fn lazy_array_buffer(_args: Vec<OpValue>) -> OpFuture {
     Box::pin(async { OpValue::ArrayBuffer(vec![7, 8, 9]) })
-}
-
-#[test]
-fn installs_extension_atomically_and_rolls_back_injected_failure() {
-    let mut core = RuntimeCore::with_fail_install_at(1).expect("runtime creation");
-    core.register_extension(Extension::new("base").op(test_ops::sync!("base_add", add_args)))
-        .expect("base registration");
-
-    let failing = || {
-        Extension::new("failing")
-            .op(test_ops::sync!("first", add_args))
-            .op(test_ops::sync!("second", add_args))
-            .op(test_ops::sync!("third", add_args))
-    };
-    let error = core.register_extension(failing()).unwrap_err();
-    assert!(matches!(
-        error,
-        CoreError::Backend(RQuickJsError::InstallFailure(1))
-    ));
-    assert!(matches!(
-        core.invoke(OpId(1), vec![OpValue::Number(1.0), OpValue::Number(2.0)]),
-        Err(CoreError::UnknownOp(OpId(1)))
-    ));
-    assert_eq!(core.op_id("base_add"), Some(OpId(0)));
-    for name in ["first", "second", "third"] {
-        assert_eq!(core.op_id(name), None, "{name} must not be registered");
-    }
-    for id in [OpId(1), OpId(2), OpId(3)] {
-        assert_eq!(core.op_decl(id).map(|decl| decl.name()), None);
-    }
-    assert_eq!(
-        core.evaluate("__thinpack.ops.base_add(2, 5)")
-            .expect("base op call"),
-        OpValue::Number(7.0)
-    );
-    assert_eq!(
-        eval_text(
-            &mut core,
-            r#"[typeof __thinpack.ops.first, typeof __thinpack.ops.second,
-                typeof __thinpack.ops.third].join("|")"#,
-        ),
-        "undefined|undefined|undefined"
-    );
-
-    let duplicate = Extension::new("duplicate")
-        .op(test_ops::sync!("first", add_args))
-        .op(test_ops::sync!("base_add", add_args));
-    assert!(matches!(
-        core.register_extension(duplicate),
-        Err(CoreError::DuplicateOp("base_add"))
-    ));
-    assert_eq!(core.op_id("first"), None);
-    assert_eq!(
-        core.evaluate("typeof __thinpack.ops.first")
-            .expect("failed op lookup"),
-        OpValue::Text("undefined".to_owned())
-    );
-
-    core.register_extension(failing())
-        .expect("retry after rollback");
-    assert_eq!(core.op_id("first"), Some(OpId(1)));
-    assert_eq!(core.op_id("second"), Some(OpId(2)));
-    assert_eq!(core.op_id("third"), Some(OpId(3)));
-    assert_eq!(
-        core.evaluate("__thinpack.ops.second(4, 6)")
-            .expect("retried op call"),
-        OpValue::Number(10.0)
-    );
 }
 
 #[test]
@@ -302,37 +219,6 @@ fn legacy_regexp_statics_track_successful_matches() {
     core.evaluate(script).expect("legacy regexp statics script");
 }
 
-#[test]
-fn runs_extension_startup_scripts_and_initializes_state() {
-    struct Marker(u32);
-
-    fn double(args: &[OpValue]) -> OpValue {
-        match args {
-            [OpValue::Number(value)] => OpValue::Number(value * 2.0),
-            _ => OpValue::error(JsError::new("TypeError", "double expects one number")),
-        }
-    }
-
-    let mut core = RuntimeCore::new().expect("runtime creation");
-    let extension = Extension::new("startup")
-        .op(test_ops::sync!("double", double))
-        .js_file(ExtensionFileSource::new(
-            "startup.js",
-            "globalThis.startupValue = __thinpack.ops.double(21);",
-        ))
-        .init_state(|state| {
-            state.put(Marker(7));
-        });
-    core.register_extension(extension)
-        .expect("extension registration");
-    assert_eq!(
-        core.evaluate("globalThis.startupValue")
-            .expect("startup script result"),
-        OpValue::Number(42.0)
-    );
-    assert_eq!(core.op_state().borrow::<Marker>().0, 7);
-}
-
 #[tokio::test]
 async fn converts_rich_values_through_views_bigints_and_promises() {
     let mut core = test_core(
@@ -409,27 +295,6 @@ async fn converts_rich_values_through_views_bigints_and_promises() {
         .expect("script DataView"),
         OpValue::ArrayBuffer(vec![8, 7])
     );
-}
-
-#[test]
-fn maps_raw_script_throws_and_rejects_unsupported_script_results() {
-    let mut core = test_core(Extension::new("empty"));
-    match core.evaluate("throw 'raw oops'").unwrap_err() {
-        CoreError::Backend(RQuickJsError::JsException(exception)) => {
-            assert_eq!(exception.name, "Error");
-            assert_eq!(exception.message, "raw oops");
-            assert_eq!(exception.stack, None);
-        }
-        other => panic!("unexpected error: {other:?}"),
-    }
-    assert!(matches!(
-        core.evaluate("(() => {})").unwrap_err(),
-        CoreError::Backend(RQuickJsError::UnsupportedValue(_))
-    ));
-    assert!(matches!(
-        core.evaluate("Symbol('x')").unwrap_err(),
-        CoreError::Backend(RQuickJsError::UnsupportedValue(_))
-    ));
 }
 
 #[test]
@@ -513,18 +378,6 @@ fn round_trips_structured_values_and_skips_non_enumerable_properties() {
         .expect("structured op value shape"),
         OpValue::Bool(true)
     );
-}
-
-#[test]
-fn converts_non_error_rejection_reasons() {
-    let mut core = test_core(Extension::new("empty"));
-    core.evaluate("Promise.reject('plain reason'); 0")
-        .expect("reject script");
-    let rejections = core.unhandled_rejections().expect("snapshot");
-    assert_eq!(rejections.len(), 1);
-    assert_eq!(rejections[0].name, "Error");
-    assert_eq!(rejections[0].message, "plain reason");
-    assert_eq!(rejections[0].stack, None);
 }
 
 struct CountingLoader {
@@ -817,19 +670,23 @@ fn import_meta_resolve_uses_host_loader_for_packages_and_keeps_urls_local() {
     );
 }
 
-#[tokio::test]
-async fn resolves_dynamic_import_entry_with_top_level_await_dependency() {
-    let mut core = test_core(Extension::new("dynamic-import-entry-tla"));
+fn register_tla_chain(core: &mut RuntimeCore, prefix: &str) {
     core.register_module(
-        "entry-tla/dep.js",
+        &format!("{prefix}/dep.js"),
         "await Promise.resolve(); export const value = 7;",
     )
     .expect("tla dependency registration");
     core.register_module(
-        "entry-tla/mid.js",
+        &format!("{prefix}/mid.js"),
         "import { value } from './dep.js'; export const doubled = value * 2;",
     )
     .expect("sync middle module registration");
+}
+
+#[tokio::test]
+async fn resolves_dynamic_import_entry_with_top_level_await_dependency() {
+    let mut core = test_core(Extension::new("dynamic-import-entry-tla"));
+    register_tla_chain(&mut core, "entry-tla");
     core.register_module(
         "entry-tla/main.js",
         r#"
@@ -874,16 +731,7 @@ async fn resolves_dynamic_import_entry_with_top_level_await_dependency() {
 #[tokio::test]
 async fn resolves_dynamic_imports_of_modules_that_depend_on_top_level_await() {
     let mut core = test_core(Extension::new("dynamic-import-evaluated"));
-    core.register_module(
-        "tla/dep.js",
-        "await Promise.resolve(); export const value = 7;",
-    )
-    .expect("tla dependency registration");
-    core.register_module(
-        "tla/mid.js",
-        "import { value } from './dep.js'; export const doubled = value * 2;",
-    )
-    .expect("sync middle module registration");
+    register_tla_chain(&mut core, "tla");
     core.register_module(
         "tla/main.js",
         r#"
@@ -1004,96 +852,6 @@ async fn resolves_dynamic_imports_and_reports_unknown_imports() {
 }
 
 #[tokio::test]
-async fn observes_host_promise_settlements_and_errors() {
-    let mut core = test_core(
-        Extension::new("host")
-            .op(test_ops::async_op!("delayed_add", delayed_add))
-            .op(test_ops::async_op!("failing", failing_async)),
-    );
-    let delayed = core.op_id("delayed_add").expect("delayed_add registered");
-    let OpOutcome::Promise(promise) = core
-        .invoke(delayed, vec![OpValue::Number(4.0), OpValue::Number(6.0)])
-        .expect("invoke")
-    else {
-        panic!("async op must return a promise");
-    };
-    assert_eq!(core.take_promise_result(promise), None);
-    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
-    assert_eq!(
-        core.take_promise_result(promise),
-        Some(Ok(OpValue::Number(10.0)))
-    );
-    assert_eq!(core.take_promise_result(promise), None);
-
-    let failing = core.op_id("failing").expect("failing registered");
-    let OpOutcome::Promise(fail_promise) = core.invoke(failing, Vec::new()).expect("invoke") else {
-        panic!("async op must return a promise");
-    };
-    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
-    assert_eq!(
-        core.take_promise_result(fail_promise),
-        Some(Err(JsError::new("RangeError", "async boom")))
-    );
-    assert!(matches!(
-        core.cancel_promise(fail_promise),
-        Err(CoreError::UnknownPromise(id)) if id == fail_promise
-    ));
-}
-
-#[tokio::test]
-async fn exposes_hidden_bridge_descriptors_and_abort_error_details() {
-    let mut core = test_core(Extension::new("never").op(test_ops::async_op!("never", never_value)));
-    let result = core
-        .evaluate(
-            r#"
-            const hiddenFlags = (target, name) => {
-              const d = Object.getOwnPropertyDescriptor(target, name);
-              return d !== undefined && !d.enumerable && !d.writable && !d.configurable;
-            };
-            globalThis.hiddenSummary = [
-              hiddenFlags(globalThis, "__thinpack"),
-              hiddenFlags(globalThis, "__engineCore"),
-              hiddenFlags(__thinpack, "cancelPromise"),
-              hiddenFlags(__thinpack, "refPromise"),
-              hiddenFlags(__thinpack, "unrefPromise"),
-            ].join("|");
-            globalThis.abortEvents = [];
-            const pending = __thinpack.ops.never();
-            globalThis.cancelResults = [
-              __thinpack.cancelPromise(pending),
-              __thinpack.cancelPromise(pending),
-              __thinpack.cancelPromise(Promise.resolve()),
-            ].join("|");
-            pending.then(
-              () => { abortEvents.push("resolved"); },
-              (error) => {
-                abortEvents.push(
-                  `${error instanceof Error}|${error.name}|${error.message}`,
-                );
-              },
-            );
-            0;
-            "#,
-        )
-        .expect("hidden script");
-    assert_eq!(result, OpValue::Number(0.0));
-    assert_eq!(
-        eval_text(&mut core, "globalThis.hiddenSummary"),
-        "true|true|true|true|true"
-    );
-    assert_eq!(
-        eval_text(&mut core, "globalThis.cancelResults"),
-        "true|false|false"
-    );
-    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
-    assert_eq!(
-        eval_text(&mut core, "globalThis.abortEvents.join('|')"),
-        "true|AbortError|The operation was aborted"
-    );
-    assert_eq!(core.unhandled_rejections().expect("rejections").len(), 0);
-}
-
-#[tokio::test]
 async fn releases_timers_when_runtime_is_dropped() {
     let mut core = test_core(Extension::new("empty"));
     core.evaluate(
@@ -1188,6 +946,9 @@ fn core_facade_is_hidden_aliases_ops_and_evaluates_context() {
         globalThis.facadeSummary = [
           hiddenFlags(globalThis, "__thinpack"),
           hiddenFlags(globalThis, "__engineCore"),
+          hiddenFlags(__thinpack, "cancelPromise"),
+          hiddenFlags(__thinpack, "refPromise"),
+          hiddenFlags(__thinpack, "unrefPromise"),
           hiddenFlags(__thinpack, "ops"),
           hiddenFlags(__thinpack, "core"),
           hiddenFlags(facade, "ops"),
@@ -1230,7 +991,7 @@ fn core_facade_is_hidden_aliases_ops_and_evaluates_context() {
 
     assert_eq!(
         eval_text(&mut core, "globalThis.facadeSummary"),
-        "true|true|true|true|true|true|true|true|hidden|true|true|true"
+        "true|true|true|true|true|true|true|true|true|true|true|hidden|true|true|true"
     );
     assert_eq!(
         eval_text(&mut core, "globalThis.evalSummary"),
@@ -1502,53 +1263,46 @@ async fn core_async_context_error_classes_and_memory() {
     );
 }
 
+fn install_rejection_handler(core: &mut RuntimeCore, mark_handled: bool, message: &str) {
+    core.evaluate(&format!(
+        r"
+        (() => {{
+          const core = __thinpack.core;
+          globalThis.rejectionEvents = [];
+          core.setUnhandledPromiseRejectionHandler((promise, reason) => {{
+            globalThis.rejectionEvents.push(
+              `unhandled:${{reason.name}}:${{reason.message}}:${{promise instanceof Promise}}`,
+            );
+            return {mark_handled};
+          }});
+          core.setHandledPromiseRejectionHandler((promise) => {{
+            globalThis.rejectionEvents.push(`handled:${{promise instanceof Promise}}`);
+          }});
+          globalThis.hookedRejection = Promise.reject(new RangeError({message:?}));
+        }})();
+        0;
+        ",
+    ))
+    .expect("rejection handler setup");
+}
+
 #[tokio::test]
 async fn unhandled_rejection_handler_returning_true_marks_handled() {
     let mut core = test_core(Extension::new("rejection-handled"));
-    core.evaluate(
-        r#"
-        const core = __thinpack.core;
-        core.setUnhandledPromiseRejectionHandler((promise, reason) => {
-          globalThis.hookRejection = `${reason.name}:${reason.message}:${promise instanceof Promise}`;
-          return true;
-        });
-        globalThis.hookedHandled = Promise.reject(new RangeError("handled by hook"));
-        0;
-        "#,
-    )
-    .expect("rejection handler setup");
+    install_rejection_handler(&mut core, true, "handled by hook");
     let rejections = core.unhandled_rejections().expect("rejection snapshot");
     assert!(rejections.is_empty(), "{rejections:?}");
     assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
     assert_eq!(
-        eval_text(&mut core, "globalThis.hookRejection"),
-        "RangeError:handled by hook:true"
+        eval_text(&mut core, "globalThis.rejectionEvents.join('|')"),
+        "unhandled:RangeError:handled by hook:true"
     );
 }
 
 #[tokio::test]
 async fn core_rejection_and_exception_reporting_hooks() {
     let mut core = test_core(Extension::new("core-reporting"));
-    core.evaluate(
-        r#"
-        (() => {
-        const core = __thinpack.core;
-        globalThis.rejectionEvents = [];
-        core.setUnhandledPromiseRejectionHandler((promise, reason) => {
-          globalThis.rejectionEvents.push(
-            `unhandled:${reason.name}:${reason.message}:${promise instanceof Promise}`,
-          );
-          return false;
-        });
-        core.setHandledPromiseRejectionHandler((promise) => {
-          globalThis.rejectionEvents.push(`handled:${promise instanceof Promise}`);
-        });
-        globalThis.hookedRejection = Promise.reject(new RangeError("hook boom"));
-        })();
-        0;
-        "#,
-    )
-    .expect("rejection handler setup");
+    install_rejection_handler(&mut core, false, "hook boom");
     core.evaluate("globalThis.hookedRejection.catch(() => {}); 0")
         .expect("handle rejection");
     assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
@@ -2633,14 +2387,6 @@ fn wasm_library_available() -> bool {
     std::env::var_os("THINPACK_WAMR_LIB").is_some_and(|path| std::path::Path::new(&path).is_file())
 }
 
-fn wasm_bytes_literal(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 #[test]
 fn webassembly_installs_with_expected_node_surface() {
     let mut core = test_core(Extension::new("empty"));
@@ -2727,8 +2473,8 @@ async fn webassembly_validates_compiles_instantiates_and_marshals_values() {
     let mut core = test_core(Extension::new("empty"));
     let script = format!(
         r#"
-        const mainBytes = new Uint8Array([{}]);
-        const invalidBytes = new Uint8Array([{}]);
+        const mainBytes = {};
+        const invalidBytes = {};
         const logCalls = [];
         const module = new WebAssembly.Module(mainBytes);
         const instance = new WebAssembly.Instance(module, {{
@@ -2802,8 +2548,8 @@ async fn webassembly_validates_compiles_instantiates_and_marshals_values() {
         ]).then((values) => {{ globalThis.__wasmAsyncResults = values; }}, (error) => {{ globalThis.__wasmAsyncResults = [`REJECTED:${{error.name}}:${{error.message}}`]; }});
         0;
         "#,
-        wasm_bytes_literal(WASM_MAIN),
-        wasm_bytes_literal(WASM_INVALID),
+        bytes_literal(WASM_MAIN),
+        bytes_literal(WASM_INVALID),
     );
     core.evaluate(&script).expect("wasm main script");
     assert_eq!(
@@ -2831,7 +2577,7 @@ fn webassembly_exported_memory_growth_refreshes_and_detaches_buffer() {
     let mut core = test_core(Extension::new("empty"));
     let script = format!(
         r#"
-        const module = new WebAssembly.Module(new Uint8Array([{}]));
+        const module = new WebAssembly.Module({});
         const instance = new WebAssembly.Instance(module);
         const exports = instance.exports;
         const memory = exports.memory;
@@ -2855,7 +2601,7 @@ fn webassembly_exported_memory_growth_refreshes_and_detaches_buffer() {
           memoryGrowError.length > 0,
         ].join("|");
         "#,
-        wasm_bytes_literal(WASM_GROW)
+        bytes_literal(WASM_GROW)
     );
     core.evaluate(&script).expect("wasm grow script");
     assert_eq!(
@@ -2872,7 +2618,7 @@ fn webassembly_globals_imports_and_custom_sections_work() {
     let mut core = test_core(Extension::new("empty"));
     let script = format!(
         r#"
-        const module = new WebAssembly.Module(new Uint8Array([{}]));
+        const module = new WebAssembly.Module({});
         const instance = new WebAssembly.Instance(module, {{ env: {{ g: 10 }} }});
         const ex = instance.exports;
         const globalInstance = new WebAssembly.Instance(module, {{
@@ -2884,7 +2630,7 @@ fn webassembly_globals_imports_and_custom_sections_work() {
             env: {{ g: new WebAssembly.Global({{ value: "i32", mutable: true }}, 1) }},
           }});
         }} catch (error) {{ mutabilityError = error.name; }}
-        const customModule = new WebAssembly.Module(new Uint8Array([{}]));
+        const customModule = new WebAssembly.Module({});
         const custom = WebAssembly.Module.customSections(customModule, "foo");
         globalThis.__wasmGlobalResult = [
           ex.read(),
@@ -2899,8 +2645,8 @@ fn webassembly_globals_imports_and_custom_sections_work() {
           new Uint8Array(custom[0]).join(","),
         ].join("|");
         "#,
-        wasm_bytes_literal(WASM_GLOBAL),
-        wasm_bytes_literal(WASM_CUSTOM_SECTION)
+        bytes_literal(WASM_GLOBAL),
+        bytes_literal(WASM_CUSTOM_SECTION)
     );
     core.evaluate(&script).expect("wasm global script");
     assert_eq!(

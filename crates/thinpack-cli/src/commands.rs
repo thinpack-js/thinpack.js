@@ -17,7 +17,9 @@ pub(crate) fn pack_command(mut options: Options) -> Result<()> {
         return Ok(());
     }
 
-    let target = link_kit::resolve_target(options.target, options.link_kit.as_deref())?;
+    let target = analyzed
+        .target
+        .expect("pack analysis always resolves a target");
     let output = options
         .output
         .take()
@@ -26,11 +28,7 @@ pub(crate) fn pack_command(mut options: Options) -> Result<()> {
 
     let (runtime, wasm_library) =
         bundle::Runtime::resolve(&options, target, &analyzed.capabilities)?;
-    if analyzed
-        .capabilities
-        .iter()
-        .any(|module| module.name == "wasm")
-    {
+    if uses_wasm(&analyzed.capabilities) {
         let library = wasm_library.ok_or_else(|| {
             anyhow!(
                 "this app uses WebAssembly, but this link kit has no bundled WAMR shared \
@@ -87,10 +85,7 @@ pub(crate) fn warm_cache_command(packed: &Path) -> Result<i32> {
 pub(crate) fn run_command(options: &Options, rest: &[String]) -> Result<i32> {
     let analyzed = analyze_entry(options, false)?;
     let selection = Selection::open_host(options.backend, &analyzed.capabilities)?;
-    let wasm_library = analyzed
-        .capabilities
-        .iter()
-        .any(|module| module.name == "wasm")
+    let wasm_library = uses_wasm(&analyzed.capabilities)
         .then(|| selection.wasm_library())
         .flatten();
     let template = selection.resolve(&thinpack_pack::cache_root()?)?;
@@ -103,6 +98,10 @@ pub(crate) fn run_command(options: &Options, rest: &[String]) -> Result<i32> {
         .status()
         .with_context(|| template.path.display().to_string())?;
     Ok(exit_code(status))
+}
+
+fn uses_wasm(capabilities: &[&thinpack_caps::Module]) -> bool {
+    capabilities.iter().any(|module| module.name == "wasm")
 }
 
 /// Shells report a process killed by a signal as `128 + signal`.

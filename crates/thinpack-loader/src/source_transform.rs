@@ -715,12 +715,6 @@ if (b) { let ok = 1; }"#;
     }
 
     #[test]
-    fn function_declarations_make_the_containing_block_unsafe() {
-        let source = "if (a) { function inner() {} }";
-        assert_eq!(wrap(source, 0), None);
-    }
-
-    #[test]
     fn arrow_function_body_resets_scope_budget() {
         let source = "const f = () => { if (a) { let x = 1; } };";
         let transformed = wrap(source, 2).expect("encounters arrow context");

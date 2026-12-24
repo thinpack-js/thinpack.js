@@ -573,7 +573,7 @@ Run gates from `repo_root` with the default QuickJS feature set:
      (performance workflow);
    - `cargo xtask gen --check` to keep generated capability metadata clean.
    CI workflows `.github/workflows/ci.yml`, `size.yml`, `performance.yml`,
-   `pack-action.yml`, and `native-acceptance.yml` mirror these gates; the
+   and `pack-action.yml` mirror these gates; the
    Windows jobs run `cargo test --workspace --no-fail-fast` and the native
    release-kit verification is platform/target-specific.
 7. **No-patch guard in review:** confirm no new `quickjs-*.patch` files, no

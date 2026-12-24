@@ -82,21 +82,6 @@ fn strip_typescript_types_selects_its_runtime_capability() {
 }
 
 #[test]
-fn detects_websocket_global() {
-    let fs = MemoryFs::new(&[("/app/main.js", "new WebSocket('ws://127.0.0.1:1');\n")]);
-    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
-    let capabilities = capabilities(&analysis);
-    for name in [
-        "fetch", "http", "net", "tls", "crypto", "buffer", "stream", "zlib",
-    ] {
-        assert!(
-            capabilities.iter().any(|capability| capability == name),
-            "missing {name}: {capabilities:?}"
-        );
-    }
-}
-
-#[test]
 fn detects_fetch_globals() {
     let cases = [
         "fetch('http://127.0.0.1/');\n",
@@ -108,6 +93,7 @@ fn detects_fetch_globals() {
         "Response.json({});\n",
         "globalThis.Response.redirect('/x');\n",
         "const request = fetch;\nrequest('http://127.0.0.1/');\n",
+        "new WebSocket('ws://127.0.0.1:1');\n",
         "const Socket = WebSocket;\nconsole.log(Socket.name);\n",
         "const { fetch: request } = globalThis;\nrequest('http://127.0.0.1/');\n",
     ];

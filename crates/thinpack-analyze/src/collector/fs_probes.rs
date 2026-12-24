@@ -183,7 +183,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     fn record_candidate_probe(&mut self, candidate: &Path, probe: &Path) {
-        let boundary = self.package_boundary();
+        let boundary = pkg_util::package_boundary(self.path, self.resolver);
         if !candidate.starts_with(&boundary) || !probe.starts_with(&boundary) {
             return;
         }
@@ -212,7 +212,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     fn record_probed_tail(&mut self, base: &Path, suffix: &Path) {
-        let boundary = self.package_boundary();
+        let boundary = pkg_util::package_boundary(self.path, self.resolver);
         if !base.starts_with(&boundary) {
             return;
         }
@@ -251,7 +251,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             return;
         }
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-        let root = self.package_boundary();
+        let root = pkg_util::package_boundary(self.path, self.resolver);
         let static_path::PathEvaluation::Rooted(path) = static_path::evaluate(
             expression,
             base,
@@ -385,10 +385,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             .resolve_path_with_conditions(specifier, self.path, conditions)
             .ok()?;
         let root = resolved.parent()?.to_path_buf();
-        (thinpack_resolve::is_under_node_modules(&root)
-            && self.resolver.is_dir(&root)
-            && self.resolver.is_file(&root.join("package.json")))
-        .then_some(root)
+        pkg_util::is_installed_package_root(&root, self.resolver).then_some(root)
     }
 
     /// Whether `call` invokes a requested operation through a proven `fs`

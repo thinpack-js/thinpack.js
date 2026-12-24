@@ -1,31 +1,19 @@
 use std::fs;
-use std::path::PathBuf;
 
+use super::harness::{FixtureDir, path_literal};
 use crate::{Main, ModuleFs, esm_loader, init, run};
-use thinpack_core::{BuiltinSources, Runtime, js_string_literal};
-
-struct FixtureDir(PathBuf);
-
-impl Drop for FixtureDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use thinpack_core::{BuiltinSources, Runtime};
 
 #[test]
 fn cached_require_skips_reading_source_until_evicted() {
-    let directory = std::env::temp_dir().join(format!("thinpack-require-{}", std::process::id()));
-    fs::create_dir(&directory).expect("create a fixture directory");
-    let directory = FixtureDir(directory);
-    let path = directory.0.join("module #%25.cjs");
-    fs::write(
-        &path,
+    let directory = FixtureDir::new("require");
+    let path = directory.write(
+        "module #%25.cjs",
         "#!/usr/bin/env node\nmodule.exports = { version: 1 };",
-    )
-    .expect("write the first module version");
+    );
 
     let module_fs = ModuleFs::Host;
-    let filename = js_string_literal(path.to_str().expect("UTF-8 fixture path"));
+    let filename = path_literal(&path);
     let main = Main::Eval(format!("globalThis.filename = {filename};"));
     let mut extensions = vec![init(main, module_fs.clone())];
     let builtins = BuiltinSources::collect(&mut extensions);

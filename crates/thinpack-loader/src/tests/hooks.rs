@@ -1,36 +1,13 @@
 use std::borrow::Cow;
-use std::fs;
-use std::path::PathBuf;
 use std::rc::Rc;
 
+use super::harness::{FixtureDir, run_event_loop, url_literal};
 use crate::{
     EsmLoader, HookRuntimeParts, Main, ModuleFs, esm_loader, esm_loader_with_hooks, hooks_js, init,
     run,
 };
-use thinpack_core::{Assets, BuiltinSources, IsMainIsolate, Runtime, file_url, js_string_literal};
+use thinpack_core::{Assets, BuiltinSources, IsMainIsolate, Runtime, file_url};
 use thinpack_engine::{Extension, OpValue};
-
-struct FixtureDir(PathBuf);
-
-impl Drop for FixtureDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn fixture() -> FixtureDir {
-    let directory =
-        std::env::temp_dir().join(format!("thinpack-loader-hooks-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&directory);
-    fs::create_dir(&directory).expect("create fixture directory");
-    FixtureDir(directory)
-}
-
-fn write(directory: &FixtureDir, name: &str, source: &str) -> PathBuf {
-    let path = directory.0.join(name);
-    fs::write(&path, source).expect("write fixture file");
-    path
-}
 
 fn hooks_extension() -> Extension {
     Extension {
@@ -52,10 +29,6 @@ fn hook_parts(fs: ModuleFs) -> HookRuntimeParts {
         assets: Assets::host(),
         loader: esm_loader(fs, builtins),
     }
-}
-
-fn url_literal(path: &std::path::Path) -> String {
-    js_string_literal(file_url(path).expect("fixture file URL").as_str())
 }
 
 fn hook_source(hooked_url: &str) -> String {
@@ -164,12 +137,12 @@ if (globalThis.__hookFailure !== 'SyntaxError|the hook refused veto.mjs|stack|no
 
 #[test]
 fn hook_thread_resolves_and_loads_modules() {
-    let directory = fixture();
+    let directory = FixtureDir::new("loader-hooks");
     let hooked = directory.0.join("hooked.mjs");
     let hooked_url = file_url(&hooked).expect("hooked URL").to_string();
-    let hook = write(&directory, "hooks.mjs", &hook_source(&hooked_url));
-    let target = write(&directory, "target.mjs", "export const value = 'plain';\n");
-    let veto = write(&directory, "veto.mjs", "export const value = 'allowed';\n");
+    let hook = directory.write("hooks.mjs", &hook_source(&hooked_url));
+    let target = directory.write("target.mjs", "export const value = 'plain';\n");
+    let veto = directory.write("veto.mjs", "export const value = 'allowed';\n");
 
     let fs = ModuleFs::Host;
     let factory_fs = fs.clone();
@@ -191,11 +164,6 @@ fn hook_thread_resolves_and_loads_modules() {
     assert!(hooks.async_active());
 
     queue_hooked_imports(&mut runtime, &url_literal(&target), &url_literal(&veto));
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("tokio runtime")
-        .block_on(runtime.run_event_loop())
-        .expect("run hooked imports");
+    run_event_loop(&mut runtime, "run hooked imports");
     check_hooked_results(&mut runtime);
 }

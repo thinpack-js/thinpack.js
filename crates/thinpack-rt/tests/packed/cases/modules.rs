@@ -543,24 +543,6 @@ exports.captureStringStack = captureStringStack;
         error: None,
     },
     PackedTest {
-        name: "packed::esm-link-error",
-        directory: "esm-link-error",
-        entry: "/app/main.mjs",
-        files: &[
-            ("/app/main.mjs", "import './importer.mjs';"),
-            (
-                "/app/importer.mjs",
-                "import { missing } from './dependency.mjs';",
-            ),
-            ("/app/dependency.mjs", "export const present = 1;"),
-        ],
-        capabilities: &[],
-        error: Some(&[
-            "SyntaxError: The requested module './dependency.mjs' does not provide an export named 'missing'",
-            "file:///app/importer.mjs:1",
-        ]),
-    },
-    PackedTest {
         name: "packed::esm-large-bundle",
         directory: "esm-large-bundle",
         entry: "/app/main.mjs",
@@ -575,7 +557,7 @@ exports.captureStringStack = captureStringStack;
         files: LARGE_ESM_FILES,
         capabilities: &[],
         error: Some(&[
-            "The requested module './parts/part-15.mjs' does not provide an export named 'missingPart'",
+            "SyntaxError: The requested module './parts/part-15.mjs' does not provide an export named 'missingPart'",
             "file:///app/esm/missing-export.mjs:2",
         ]),
     },
@@ -593,41 +575,40 @@ exports.captureStringStack = captureStringStack;
         ]),
     },
     PackedTest {
-        name: "packed::esm-invalid-specifier-raw-nul",
-        directory: "esm-invalid-specifier-raw-nul",
+        name: "packed::esm-invalid-specifier-nul",
+        directory: "esm-invalid-specifier-nul",
         entry: "/app/main.mjs",
         files: &[
-            ("/app/main.mjs", "import './importer.mjs';"),
             (
-                "/app/importer.mjs",
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+
+for (const [specifier, location] of [
+  ['./raw.mjs', 'file:///app/raw.mjs:2'],
+  ['./escaped.mjs', 'file:///app/escaped.mjs:2'],
+]) {
+  await assert.rejects(import(specifier), (error) => {
+    assert.ok(error instanceof SyntaxError);
+    assert.ok(error.message.includes('Invalid ESM import specifier'), error.message);
+    assert.ok(error.message.includes(location), error.message);
+    return true;
+  });
+}
+",
+            ),
+            (
+                "/app/raw.mjs",
                 "// Keep the invalid import on line two.\nimport './dependency.mjs\0';",
             ),
             (
-                "/app/node_modules/undefined/index.js",
-                "module.exports = {};",
-            ),
-        ],
-        capabilities: &[],
-        error: Some(&["Invalid ESM import specifier", "file:///app/importer.mjs:2"]),
-    },
-    PackedTest {
-        name: "packed::esm-invalid-specifier-escaped-nul",
-        directory: "esm-invalid-specifier-escaped-nul",
-        entry: "/app/main.mjs",
-        files: &[
-            ("/app/main.mjs", "import './importer.mjs';"),
-            (
-                "/app/importer.mjs",
+                "/app/escaped.mjs",
                 r"// Keep the invalid import on line two.
 import './dependency.mjs\u0000';",
             ),
-            (
-                "/app/node_modules/undefined/index.js",
-                "module.exports = {};",
-            ),
         ],
-        capabilities: &[],
-        error: Some(&["Invalid ESM import specifier", "file:///app/importer.mjs:2"]),
+        capabilities: &["assert"],
+        error: None,
     },
     PackedTest {
         name: "packed::esm-valid-undefined-package",
@@ -716,6 +697,7 @@ assert.equal(globalThis.dependencyEvaluated, undefined);
                 "/app/main.mjs",
                 r"
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { depMain, nestedMain } from './dep.mjs';
 
 assert.equal(typeof import.meta.main, 'boolean');
@@ -724,6 +706,10 @@ assert.equal(depMain, false);
 assert.equal(nestedMain, false);
 const dynamic = await import('./dynamic.mjs');
 assert.equal(dynamic.main, false);
+
+const cjs = spawnSync(process.execPath, ['/app/cjs-entry.cjs'], { encoding: 'utf8' });
+assert.equal(cjs.status, 0, cjs.stderr);
+assert.equal(cjs.stdout.trim(), 'import meta cjs entry ok');
 console.log('import meta main ok');
 ",
             ),
@@ -740,23 +726,14 @@ export { nestedMain };
                 "/app/dynamic.mjs",
                 "export const main = import.meta.main;\n",
             ),
-        ],
-        capabilities: &["assert"],
-        error: None,
-    },
-    PackedTest {
-        name: "packed::import-meta-main-cjs",
-        directory: "import-meta-main-cjs",
-        entry: "/app/main.cjs",
-        files: &[
             (
-                "/app/main.cjs",
+                "/app/cjs-entry.cjs",
                 r"
 const assert = require('node:assert/strict');
 
-const required = require('./dep.mjs');
+const required = require('./nested.mjs');
 assert.equal(required.main, false);
-import('./dep.mjs').then((module) => {
+import('./nested.mjs').then((module) => {
   assert.equal(module.main, false);
   console.log('import meta cjs entry ok');
 }).catch((error) => {
@@ -765,9 +742,8 @@ import('./dep.mjs').then((module) => {
 });
 ",
             ),
-            ("/app/dep.mjs", "export const main = import.meta.main;\n"),
         ],
-        capabilities: &["assert"],
+        capabilities: &["assert", "child_process"],
         error: None,
     },
     PackedTest {
@@ -1414,37 +1390,6 @@ if (values.flag !== true) throw new Error('parseArgs mismatch');
         error: None,
     },
     PackedTest {
-        name: "packed::require-extensions",
-        directory: "require-extensions",
-        entry: "/app/main.js",
-        files: &[
-            (
-                "/app/main.js",
-                r"
-const assert = require('node:assert/strict');
-require.extensions['.foo'] = (module, filename) => {
-  module.exports = { kind: 'foo', filename };
-};
-const value = require('./data.foo');
-assert.equal(value.kind, 'foo');
-assert.equal(value.filename, '/app/data.foo');
-require.extensions['.js'] = (module) => {
-  module.exports = 'overridden';
-};
-assert.equal(require('./lib.js'), 'overridden');
-console.log('require.extensions ok');
-",
-            ),
-            (
-                "/app/data.foo",
-                "module.exports = 'the handler replaces this';\n",
-            ),
-            ("/app/lib.js", "module.exports = 'compiled';\n"),
-        ],
-        capabilities: &["assert"],
-        error: None,
-    },
-    PackedTest {
         name: "packed::node-scheme-only-builtin-aliases",
         directory: "node-scheme-only-builtin-aliases",
         entry: "/app/main.js",
@@ -1477,36 +1422,8 @@ console.log('node scheme only builtins ok');
         error: None,
     },
     PackedTest {
-        name: "packed::esm-dynamic-import-after-tla-dependency",
-        directory: "esm-dynamic-import-after-tla-dependency",
-        entry: "/app/main.mjs",
-        files: &[
-            (
-                "/app/dep.mjs",
-                "await Promise.resolve();\nexport const value = 7;\n",
-            ),
-            (
-                "/app/mid.mjs",
-                "import { value } from './dep.mjs';\nexport const doubled = value * 2;\n",
-            ),
-            (
-                "/app/main.mjs",
-                r"
-import assert from 'node:assert/strict';
-import { doubled } from './mid.mjs';
-assert.equal(doubled, 14);
-const module = await import('./mid.mjs');
-assert.equal(module.doubled, 14);
-console.log('esm dynamic tla ok');
-",
-            ),
-        ],
-        capabilities: &["assert"],
-        error: None,
-    },
-    PackedTest {
-        name: "packed::esm-dynamic-import-new-module-after-tla-graph",
-        directory: "esm-dynamic-import-new-module-after-tla-graph",
+        name: "packed::esm-dynamic-import-after-tla-graph",
+        directory: "esm-dynamic-import-after-tla-graph",
         entry: "/app/main.mjs",
         files: &[
             (
@@ -1527,9 +1444,11 @@ console.log('esm dynamic tla ok');
 import assert from 'node:assert/strict';
 import { doubled } from './mid.mjs';
 assert.equal(doubled, 14);
+const module = await import('./mid.mjs');
+assert.equal(module.doubled, 14);
 const later = await import('./later.mjs');
 assert.equal(later.value, 14);
-console.log('esm dynamic import new tla graph ok');
+console.log('esm dynamic import tla graph ok');
 ",
             ),
         ],
