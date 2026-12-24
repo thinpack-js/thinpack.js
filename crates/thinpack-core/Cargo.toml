@@ -10,7 +10,6 @@ default = ["backend-quickjs"]
 backend-quickjs = []
 
 [dependencies]
-percent-encoding = "2"
 rustc-hash.workspace = true
 serde.workspace = true
 thinpack-engine.workspace = true

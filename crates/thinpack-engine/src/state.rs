@@ -7,21 +7,13 @@ use std::task::{Context, Poll};
 use rustc_hash::FxHashMap;
 
 use crate::error::JsError;
-#[cfg(test)]
-use crate::extension::OpFuture;
 use crate::extension::{DirectOpFuture, DirectOpOutput, OpDecl, OpHandler};
 use crate::op_state::OpState;
 use crate::value::{OpId, OpValue, PromiseId};
 
-pub(crate) enum SettledValue {
-    #[cfg(test)]
-    Value(OpValue),
-    Direct(Result<DirectOpOutput, JsError>),
-}
-
 pub(crate) struct SettledOp {
     pub(crate) promise_id: PromiseId,
-    pub(crate) value: SettledValue,
+    pub(crate) value: Result<DirectOpOutput, JsError>,
     pub(crate) host: bool,
 }
 
@@ -30,15 +22,9 @@ pub(crate) struct PromiseState {
     pub(crate) host: bool,
 }
 
-pub(crate) enum PendingFuture {
-    #[cfg(test)]
-    Value(OpFuture),
-    Direct(DirectOpFuture),
-}
-
 pub(crate) struct PendingOp {
     pub(crate) promise_id: PromiseId,
-    pub(crate) future: PendingFuture,
+    pub(crate) future: DirectOpFuture,
 }
 
 pub(crate) struct CoreState {
@@ -85,7 +71,7 @@ impl CoreState {
         id
     }
 
-    pub(crate) fn register_pending_op(&mut self, promise_id: PromiseId, future: PendingFuture) {
+    pub(crate) fn register_pending_op(&mut self, promise_id: PromiseId, future: DirectOpFuture) {
         self.pending_ops.push(PendingOp { promise_id, future });
     }
 
@@ -96,16 +82,7 @@ impl CoreState {
         let mut settled_any = false;
         let mut index = 0;
         while index < self.pending_ops.len() {
-            #[cfg(test)]
-            let polled = match &mut self.pending_ops[index].future {
-                PendingFuture::Value(future) => future.as_mut().poll(cx).map(SettledValue::Value),
-                PendingFuture::Direct(future) => future.as_mut().poll(cx).map(SettledValue::Direct),
-            };
-            #[cfg(not(test))]
-            let polled = {
-                let PendingFuture::Direct(future) = &mut self.pending_ops[index].future;
-                future.as_mut().poll(cx).map(SettledValue::Direct)
-            };
+            let polled = self.pending_ops[index].future.as_mut().poll(cx);
             if let Poll::Ready(value) = polled {
                 let op = self.pending_ops.swap_remove(index);
                 self.queue_settlement(op.promise_id, value);
@@ -121,20 +98,14 @@ impl CoreState {
         }
     }
 
-    pub(crate) fn queue_settlement(&mut self, promise_id: PromiseId, value: SettledValue) {
+    pub(crate) fn queue_settlement(
+        &mut self,
+        promise_id: PromiseId,
+        value: Result<DirectOpOutput, JsError>,
+    ) {
         let host = if let Some(state) = self.pending_promises.remove(&promise_id) {
             if state.refed {
                 self.refed_promises -= 1;
-            }
-            #[cfg(test)]
-            if state.host
-                && let SettledValue::Value(ref op_value) = value
-            {
-                let result = match op_value {
-                    OpValue::Error(error) => Err((**error).clone()),
-                    val => Ok(val.clone()),
-                };
-                self.host_results.insert(promise_id, result);
             }
             state.host
         } else {
@@ -164,7 +135,7 @@ impl CoreState {
         }
         self.queue_settlement(
             promise,
-            SettledValue::Direct(Err(JsError::new("AbortError", "The operation was aborted"))),
+            Err(JsError::new("AbortError", "The operation was aborted")),
         );
         true
     }

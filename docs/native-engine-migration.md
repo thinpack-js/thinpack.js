@@ -3,8 +3,8 @@
 ## Status
 
 The rquickjs cutover is landed in this branch: `deno_core`, `v8x`, `deno_ffi` and
-`deno_error` are gone from the workspace, production crates use `thinpack-engine`/
-`thinpack-engine-rquickjs`, and `node:http`/fetch use a pure-JavaScript HTTP parser.
+`deno_error` are gone from the workspace, production crates use `thinpack-engine`
+(with its `rquickjs` backend module), and `node:http`/fetch use a pure-JavaScript HTTP parser.
 WebAssembly now loads an unmodified WAMR 2.4.6 shared library dynamically via
 `thinpack-wasm`; no WAMR code is linked into runtime templates. Link kits build the shared
 library from pinned upstream sources, and `thinpack pack` embeds it only in payloads whose
@@ -28,7 +28,7 @@ This was a runtime replacement, not a dependency edit: the starting production c
 ## Initial dependency inventory
 
 The engine crates
-(`thinpack-engine`, `thinpack-engine-rquickjs`, `thinpack-engine-contract`,
+(`thinpack-engine`, including its `rquickjs` backend and embedded `contract` suite,
 `thinpack-ops`, `thinpack-ops-macros`) have no `deno_core`/`v8x` dependency. The
 remaining production surface is:
 
@@ -106,7 +106,7 @@ library, so every binary carries it (~217 KB). For the rquickjs/template design,
 Current implementation chooses dynamic loading instead of static linking:
 `thinpack-wasm` resolves the upstream wasm-c-api symbols from a shared library
 (`THINPACK_WAMR_LIB`, an embedded payload copy, a library next to the executable, or the
-loader path) on first use, and `thinpack-engine-rquickjs` lazily installs the matching
+loader path) on first use, and `thinpack-engine`'s `rquickjs` backend lazily installs the matching
 `WebAssembly` binding. Link-kit builders compile the shared library from the pinned
 unmodified upstream WAMR/SIMDe sources and ship it in the kit; `thinpack pack` embeds it
 only when static analysis selects the `wasm` capability (a `WebAssembly` global reference

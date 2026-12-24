@@ -93,6 +93,6 @@ pub use serde;
 pub use serde_js::{from_serde_js, from_serde_qjs, to_serde_js, to_serde_qjs};
 pub use thinpack_engine::{
     CallbackId, DirectOpFuture, DirectOpOutput, HostCallbackError, HostCallbacks, JsError, OpDecl,
-    OpFuture, OpState, OpValue, SharedOpState, rquickjs, throw_js_error,
+    OpState, OpValue, SharedOpState, rquickjs, throw_js_error,
 };
 pub use thinpack_ops_macros::op2;

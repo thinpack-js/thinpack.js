@@ -3877,7 +3877,6 @@ name = "thinpack-core"
 version = "0.8.8"
 dependencies = [
  "libc",
- "percent-encoding",
  "rustc-hash",
  "serde",
  "socket2",
@@ -3896,6 +3895,7 @@ dependencies = [
  "brotli-decompressor",
  "getrandom 0.4.4",
  "libc",
+ "memchr",
  "percent-encoding",
  "rquickjs",
  "rustc-hash",

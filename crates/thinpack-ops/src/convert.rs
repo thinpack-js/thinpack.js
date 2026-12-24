@@ -2,8 +2,9 @@
 
 use thinpack_engine::JsError;
 
-const MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
-const MIN_SAFE_INTEGER: i128 = -MAX_SAFE_INTEGER;
+pub(crate) const MAX_SAFE_I64: i64 = 9_007_199_254_740_991;
+pub(crate) const MIN_SAFE_I64: i64 = -MAX_SAFE_I64;
+pub(crate) const MAX_SAFE_U64: u64 = 9_007_199_254_740_991;
 pub(crate) const MAX_SAFE_F64: f64 = 9_007_199_254_740_991.0;
 pub(crate) const MIN_SAFE_F64: f64 = -MAX_SAFE_F64;
 
@@ -22,9 +23,10 @@ pub(crate) fn parse_safe_integer(number: f64) -> Option<i64> {
     Some(number as i64)
 }
 
-/// Converts an integer into an exact `f64` when it is within JavaScript's safe range.
-pub(crate) fn safe_i128_to_f64(value: i128) -> Option<f64> {
-    if !(MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value) {
+/// Converts a signed 64-bit integer into an exact `f64` within JavaScript's safe range.
+#[inline]
+pub(crate) const fn safe_i64_to_f64(value: i64) -> Option<f64> {
+    if value < MIN_SAFE_I64 || value > MAX_SAFE_I64 {
         return None;
     }
     #[expect(
@@ -34,9 +36,27 @@ pub(crate) fn safe_i128_to_f64(value: i128) -> Option<f64> {
     Some(value as f64)
 }
 
+/// Converts an unsigned 64-bit integer into an exact `f64` within JavaScript's safe range.
+#[inline]
+pub(crate) const fn safe_u64_to_f64(value: u64) -> Option<f64> {
+    if value > MAX_SAFE_U64 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "value is within the exact JavaScript safe integer range"
+    )]
+    Some(value as f64)
+}
+
+/// Converts an integer into an exact `f64` when it is within JavaScript's safe range.
+pub(crate) fn safe_i128_to_f64(value: i128) -> Option<f64> {
+    i64::try_from(value).ok().and_then(safe_i64_to_f64)
+}
+
 /// Converts an unsigned integer into an exact `f64` when it is within JavaScript's safe range.
 pub(crate) fn safe_u128_to_f64(value: u128) -> Option<f64> {
-    safe_i128_to_f64(i128::try_from(value).ok()?)
+    u64::try_from(value).ok().and_then(safe_u64_to_f64)
 }
 
 /// Converts an op error into a [`JsError`] for a fallible `Result` return.

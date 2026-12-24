@@ -21,6 +21,10 @@ mod bootstrap;
 
 mod cache;
 
+mod dotenv;
+
+mod esm_detect;
+
 mod intl;
 
 mod navigator;
@@ -28,6 +32,8 @@ mod navigator;
 mod registry;
 
 mod runtime;
+
+mod self_exec;
 
 const USAGE: &str = "\
 Usage: thinpack-rt <script.js>

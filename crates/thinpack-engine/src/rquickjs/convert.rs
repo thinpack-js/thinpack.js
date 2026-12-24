@@ -1,21 +1,11 @@
-#[cfg(test)]
-use std::cell::RefCell;
 use std::ptr::NonNull;
 
-#[cfg(test)]
-use rquickjs::Exception;
 use rquickjs::object::Property;
 use rquickjs::{
     Array, ArrayBuffer, Ctx, Filter, Function, Object, String as JsString, TypedArray, Value, qjs,
 };
-#[cfg(test)]
-use smallvec::SmallVec;
 
-#[cfg(test)]
-use super::BridgeHelpers;
 use super::error::{RQuickJsError, describe_value_type, exception_details, map_engine_error};
-#[cfg(test)]
-use super::ops::OpHelpers;
 use crate::error::JsError;
 use crate::value::OpValue;
 
@@ -146,38 +136,6 @@ pub(crate) fn map_conversion_error(ctx: &Ctx<'_>, error: ConversionError) -> RQu
         ConversionError::Unsupported(message) => RQuickJsError::UnsupportedValue(message),
         ConversionError::QuickJs(error) => map_engine_error(ctx, error),
     }
-}
-
-#[cfg(test)]
-pub(crate) fn argument_error_to_js(ctx: &Ctx<'_>, error: ConversionError) -> rquickjs::Error {
-    match error {
-        ConversionError::Unsupported(message) => Exception::throw_type(ctx, &message),
-        ConversionError::QuickJs(error) => error,
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn convert_args_small<'js>(
-    values: Vec<Value<'js>>,
-    helpers: &OpHelpers<'js>,
-) -> Result<SmallVec<[OpValue; 4]>, ConversionError> {
-    let mut args = SmallVec::with_capacity(values.len());
-    for value in values {
-        args.push(js_value_to_op_value_with(value, Some(helpers))?);
-    }
-    Ok(args)
-}
-
-#[cfg(test)]
-pub(crate) fn convert_args_vec<'js>(
-    values: Vec<Value<'js>>,
-    helpers: &OpHelpers<'js>,
-) -> Result<Vec<OpValue>, ConversionError> {
-    let mut args = Vec::with_capacity(values.len());
-    for value in values {
-        args.push(js_value_to_op_value_with(value, Some(helpers))?);
-    }
-    Ok(args)
 }
 
 fn value_as_object<'a, 'js>(value: &'a Value<'js>) -> Option<&'a Object<'js>> {
@@ -412,63 +370,6 @@ fn js_string_into_rust(value: JsString<'_>) -> rquickjs::Result<String> {
 }
 
 pub(crate) fn js_value_to_op_value_raw(value: Value<'_>) -> Result<OpValue, ConversionError> {
-    js_value_to_op_value_with(
-        value,
-        #[cfg(test)]
-        None,
-    )
-}
-
-/// Converts a `QuickJS` value into an engine-neutral [`OpValue`].
-///
-/// # Errors
-/// Returns a [`JsError`] if the value is unsupported or conversion raises a JS exception.
-pub fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, JsError> {
-    let ctx = value.ctx().clone();
-    js_value_to_op_value_raw(value).map_err(|error| match error {
-        ConversionError::Unsupported(message) => JsError::type_error(message),
-        ConversionError::QuickJs(rquickjs::Error::Exception) => {
-            super::error::exception_details(&ctx.catch())
-        }
-        ConversionError::QuickJs(error) => JsError::generic(error.to_string()),
-    })
-}
-
-/// Converts an engine-neutral [`OpValue`] into a `QuickJS` value.
-///
-/// # Errors
-/// Returns an `rquickjs::Error` if JS allocation or conversion fails.
-pub fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<Value<'js>> {
-    op_value_to_js_with(
-        ctx,
-        value,
-        #[cfg(test)]
-        ToJsHelpers::None,
-    )
-}
-
-/// Transfers ownership of a [`Value`] into a raw owned [`qjs::JSValue`].
-#[must_use]
-pub fn value_into_raw(ctx: &Ctx<'_>, value: Value<'_>) -> qjs::JSValue {
-    // SAFETY: `JS_DupValue` increments the refcount before `value` drops its reference,
-    // leaving the caller with exactly one owned reference.
-    let raw = unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), value.as_raw()) };
-    drop(value);
-    raw
-}
-
-#[cfg_attr(
-    not(test),
-    allow(
-        single_use_lifetimes,
-        clippy::elidable_lifetime_names,
-        reason = "lifetime `'js` is shared with `helpers` in test builds"
-    )
-)]
-fn js_value_to_op_value_with<'js>(
-    value: Value<'js>,
-    #[cfg(test)] helpers: Option<&OpHelpers<'js>>,
-) -> Result<OpValue, ConversionError> {
     if value.is_undefined() {
         return Ok(OpValue::Void);
     }
@@ -488,18 +389,8 @@ fn js_value_to_op_value_with<'js>(
         return Ok(OpValue::Text(js_string_into_rust(string)?));
     }
     if value.is_big_int() {
-        #[cfg(test)]
-        let text = if let Some(helpers) = helpers {
-            big_int_to_string_with(value, &helpers.big_int_to_string)?
-        } else {
-            let ctx = value.ctx().clone();
-            big_int_to_string(&ctx, value)?
-        };
-        #[cfg(not(test))]
-        let text = {
-            let ctx = value.ctx().clone();
-            big_int_to_string(&ctx, value)?
-        };
+        let ctx = value.ctx().clone();
+        let text = big_int_to_string(&ctx, value)?;
         return Ok(OpValue::BigInt(text));
     }
     if value.is_array() {
@@ -508,11 +399,7 @@ fn js_value_to_op_value_with<'js>(
             .expect("array value converts to a JS array");
         let mut items = Vec::with_capacity(array.len());
         for item in array.iter::<Value<'_>>() {
-            items.push(js_value_to_op_value_with(
-                item?,
-                #[cfg(test)]
-                helpers,
-            )?);
+            items.push(js_value_to_op_value_raw(item?)?);
         }
         return Ok(OpValue::Array(items));
     }
@@ -561,20 +448,38 @@ fn js_value_to_op_value_with<'js>(
             let mut entries = Vec::new();
             for property in object.own_props::<String, Value<'_>>(Filter::default()) {
                 let (key, item) = property?;
-                entries.push((
-                    key,
-                    js_value_to_op_value_with(
-                        item,
-                        #[cfg(test)]
-                        helpers,
-                    )?,
-                ));
+                entries.push((key, js_value_to_op_value_raw(item)?));
             }
             return Ok(OpValue::Object(entries));
         }
     }
 
     Err(unsupported_value(&value))
+}
+
+/// Converts a `QuickJS` value into an engine-neutral [`OpValue`].
+///
+/// # Errors
+/// Returns a [`JsError`] if the value is unsupported or conversion raises a JS exception.
+pub fn js_value_to_op_value(value: Value<'_>) -> Result<OpValue, JsError> {
+    let ctx = value.ctx().clone();
+    js_value_to_op_value_raw(value).map_err(|error| match error {
+        ConversionError::Unsupported(message) => JsError::type_error(message),
+        ConversionError::QuickJs(rquickjs::Error::Exception) => {
+            super::error::exception_details(&ctx.catch())
+        }
+        ConversionError::QuickJs(error) => JsError::generic(error.to_string()),
+    })
+}
+
+/// Transfers ownership of a [`Value`] into a raw owned [`qjs::JSValue`].
+#[must_use]
+pub fn value_into_raw(ctx: &Ctx<'_>, value: Value<'_>) -> qjs::JSValue {
+    // SAFETY: `JS_DupValue` increments the refcount before `value` drops its reference,
+    // leaving the caller with exactly one owned reference.
+    let raw = unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), value.as_raw()) };
+    drop(value);
+    raw
 }
 
 fn unsupported_value(value: &Value<'_>) -> ConversionError {
@@ -620,14 +525,6 @@ pub fn is_plain_object(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<bool, JsError
     Ok(is_null)
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) enum ToJsHelpers<'a, 'js> {
-    None,
-    Op(&'a OpHelpers<'js>),
-    Bridge(&'a RefCell<BridgeHelpers>),
-}
-
 fn number_to_js<'js>(ctx: &Ctx<'js>, value: f64) -> Value<'js> {
     #[expect(
         clippy::cast_possible_truncation,
@@ -644,22 +541,17 @@ fn number_to_js<'js>(ctx: &Ctx<'js>, value: f64) -> Value<'js> {
     }
 }
 
-pub(crate) fn op_value_to_js_with<'js>(
-    ctx: &Ctx<'js>,
-    value: OpValue,
-    #[cfg(test)] helpers: ToJsHelpers<'_, 'js>,
-) -> rquickjs::Result<Value<'js>> {
+/// Converts an engine-neutral [`OpValue`] into a `QuickJS` value.
+///
+/// # Errors
+/// Returns an `rquickjs::Error` if JS allocation or conversion fails.
+pub fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<Value<'js>> {
     match value {
         OpValue::Void => Ok(Value::new_undefined(ctx.clone())),
         OpValue::Null => Ok(Value::new_null(ctx.clone())),
         OpValue::Bool(value) => Ok(Value::new_bool(ctx.clone(), value)),
         OpValue::Number(value) => Ok(number_to_js(ctx, value)),
-        OpValue::BigInt(text) => big_int_from_string_with(
-            ctx,
-            &text,
-            #[cfg(test)]
-            helpers,
-        ),
+        OpValue::BigInt(text) => big_int_from_string(ctx, &text),
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), &text)?.into_value()),
         OpValue::Bytes(bytes) => Ok(TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value()),
         OpValue::MutableBytes(bytes) => {
@@ -670,27 +562,14 @@ pub(crate) fn op_value_to_js_with<'js>(
         OpValue::Array(items) => {
             let array = Array::new(ctx.clone())?;
             for (index, item) in items.into_iter().enumerate() {
-                array.set(
-                    index,
-                    op_value_to_js_with(
-                        ctx,
-                        item,
-                        #[cfg(test)]
-                        helpers,
-                    )?,
-                )?;
+                array.set(index, op_value_to_js(ctx, item)?)?;
             }
             Ok(array.into_value())
         }
         OpValue::Object(entries) => {
             let object = Object::new(ctx.clone())?;
             for (key, item) in entries {
-                let item = op_value_to_js_with(
-                    ctx,
-                    item,
-                    #[cfg(test)]
-                    helpers,
-                )?;
+                let item = op_value_to_js(ctx, item)?;
                 object.prop(
                     key.as_str(),
                     Property::from(item).writable().enumerable().configurable(),
@@ -698,12 +577,7 @@ pub(crate) fn op_value_to_js_with<'js>(
             }
             Ok(object.into_value())
         }
-        OpValue::Error(error) => make_js_error_for_helpers(
-            ctx,
-            &error,
-            #[cfg(test)]
-            helpers,
-        ),
+        OpValue::Error(error) => make_js_error(ctx, &error),
     }
 }
 
@@ -711,30 +585,12 @@ pub(crate) fn op_value_ref_to_js<'js>(
     ctx: &Ctx<'js>,
     value: &OpValue,
 ) -> rquickjs::Result<Value<'js>> {
-    op_value_ref_to_js_with(
-        ctx,
-        value,
-        #[cfg(test)]
-        ToJsHelpers::None,
-    )
-}
-
-fn op_value_ref_to_js_with<'js>(
-    ctx: &Ctx<'js>,
-    value: &OpValue,
-    #[cfg(test)] helpers: ToJsHelpers<'_, 'js>,
-) -> rquickjs::Result<Value<'js>> {
     match value {
         OpValue::Void => Ok(Value::new_undefined(ctx.clone())),
         OpValue::Null => Ok(Value::new_null(ctx.clone())),
         OpValue::Bool(value) => Ok(Value::new_bool(ctx.clone(), *value)),
         OpValue::Number(value) => Ok(number_to_js(ctx, *value)),
-        OpValue::BigInt(text) => big_int_from_string_with(
-            ctx,
-            text,
-            #[cfg(test)]
-            helpers,
-        ),
+        OpValue::BigInt(text) => big_int_from_string(ctx, text),
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), text)?.into_value()),
         OpValue::Bytes(bytes) => {
             Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?.into_value())
@@ -749,27 +605,14 @@ fn op_value_ref_to_js_with<'js>(
         OpValue::Array(items) => {
             let array = Array::new(ctx.clone())?;
             for (index, item) in items.iter().enumerate() {
-                array.set(
-                    index,
-                    op_value_ref_to_js_with(
-                        ctx,
-                        item,
-                        #[cfg(test)]
-                        helpers,
-                    )?,
-                )?;
+                array.set(index, op_value_ref_to_js(ctx, item)?)?;
             }
             Ok(array.into_value())
         }
         OpValue::Object(entries) => {
             let object = Object::new(ctx.clone())?;
             for (key, item) in entries {
-                let item = op_value_ref_to_js_with(
-                    ctx,
-                    item,
-                    #[cfg(test)]
-                    helpers,
-                )?;
+                let item = op_value_ref_to_js(ctx, item)?;
                 object.prop(
                     key.as_str(),
                     Property::from(item).writable().enumerable().configurable(),
@@ -777,26 +620,12 @@ fn op_value_ref_to_js_with<'js>(
             }
             Ok(object.into_value())
         }
-        OpValue::Error(error) => make_js_error_for_helpers(
-            ctx,
-            error,
-            #[cfg(test)]
-            helpers,
-        ),
+        OpValue::Error(error) => make_js_error(ctx, error),
     }
 }
 
 pub(crate) fn engine_helpers<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     ctx.globals().get("__engineCore")
-}
-
-#[cfg(test)]
-fn big_int_to_string_with<'js>(
-    value: Value<'js>,
-    to_string: &Function<'js>,
-) -> Result<String, ConversionError> {
-    let text: JsString<'_> = to_string.call((value,))?;
-    Ok(text.to_string()?)
 }
 
 /// Formats a `QuickJS` `BigInt` value as a base-10 string via the engine helper.
@@ -819,19 +648,6 @@ pub fn big_int_to_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Re
 /// # Errors
 /// Returns an `rquickjs::Error` if conversion or helper lookup fails.
 pub fn big_int_from_string<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>> {
-    big_int_from_string_with(
-        ctx,
-        text,
-        #[cfg(test)]
-        ToJsHelpers::None,
-    )
-}
-
-fn big_int_from_string_with<'js>(
-    ctx: &Ctx<'js>,
-    text: &str,
-    #[cfg(test)] helpers: ToJsHelpers<'_, 'js>,
-) -> rquickjs::Result<Value<'js>> {
     if let Ok(number) = text.parse::<i64>() {
         return Value::new_big_int(ctx.clone(), number);
     }
@@ -845,23 +661,8 @@ fn big_int_from_string_with<'js>(
         // SAFETY: `raw` is an owned non-exception JSValue created in `ctx`.
         return Ok(unsafe { Value::from_raw(ctx.clone(), raw) });
     }
-    #[cfg(test)]
-    match helpers {
-        ToJsHelpers::Op(helpers) => helpers.big_int_from_string.call((text,)),
-        ToJsHelpers::Bridge(bridge) => {
-            let from_string = bridge.borrow().big_int_from_string(ctx)?;
-            from_string.call((text,))
-        }
-        ToJsHelpers::None => {
-            let from_string: Function<'js> = engine_helpers(ctx)?.get("bigIntFromString")?;
-            from_string.call((text,))
-        }
-    }
-    #[cfg(not(test))]
-    {
-        let from_string: Function<'js> = engine_helpers(ctx)?.get("bigIntFromString")?;
-        from_string.call((text,))
-    }
+    let from_string: Function<'js> = engine_helpers(ctx)?.get("bigIntFromString")?;
+    from_string.call((text,))
 }
 
 pub(crate) fn error_property_arguments(error: &JsError) -> Vec<String> {
@@ -894,41 +695,13 @@ pub(crate) fn make_js_error_with<'js>(
     ))
 }
 
-fn make_js_error_for_helpers<'js>(
-    ctx: &Ctx<'js>,
-    error: &JsError,
-    #[cfg(test)] helpers: ToJsHelpers<'_, 'js>,
-) -> rquickjs::Result<Value<'js>> {
-    #[cfg(test)]
-    match helpers {
-        ToJsHelpers::Op(helpers) => make_js_error_with(&helpers.make_error, error),
-        ToJsHelpers::Bridge(bridge) => {
-            let make_error = bridge.borrow().make_error(ctx)?;
-            make_js_error_with(&make_error, error)
-        }
-        ToJsHelpers::None => {
-            let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
-            make_js_error_with(&make_error, error)
-        }
-    }
-    #[cfg(not(test))]
-    {
-        let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
-        make_js_error_with(&make_error, error)
-    }
-}
-
 /// Constructs a JavaScript error object preserving [`JsError`] class, message, and properties.
 ///
 /// # Errors
 /// Returns an `rquickjs::Error` if the error factory fails.
 pub fn make_js_error<'js>(ctx: &Ctx<'js>, error: &JsError) -> rquickjs::Result<Value<'js>> {
-    make_js_error_for_helpers(
-        ctx,
-        error,
-        #[cfg(test)]
-        ToJsHelpers::None,
-    )
+    let make_error: Function<'js> = engine_helpers(ctx)?.get("makeError")?;
+    make_js_error_with(&make_error, error)
 }
 
 /// Throws `error` as a JavaScript exception in `ctx` and returns the resulting `rquickjs::Error`.
@@ -981,14 +754,4 @@ pub fn make_rejected_promise<'js>(ctx: &Ctx<'js>, error: &JsError) -> rquickjs::
         qjs::JS_FreeValue(ctx_ptr, res);
         Ok(Value::from_raw(ctx.clone(), promise))
     }
-}
-
-#[cfg(test)]
-pub(crate) fn throw_op_error<'js>(
-    ctx: &Ctx<'js>,
-    error: &JsError,
-    make_error: &Function<'js>,
-) -> rquickjs::Result<Value<'js>> {
-    let value = make_js_error_with(make_error, error)?;
-    Err(ctx.throw(value))
 }

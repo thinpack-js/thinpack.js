@@ -4,16 +4,16 @@ use super::super::support::{
     CaseResult, Engine, SHORT_IDLE, delayed_add, delayed_value, ensure, ensure_eq, failing_async,
     install_probe, is_unknown_promise, lazy_ready, never_value, probe_drops, ready_value,
 };
-use crate::{Extension, LoopExit, OpDecl, OpValue, PromiseId};
+use crate::{Extension, LoopExit, OpValue, PromiseId, test_ops};
 
 pub(crate) async fn promise_settlement_and_rejection() -> CaseResult {
     let mut engine = Engine::new()?;
     engine.install(
         Extension::new("promises")
-            .op(OpDecl::async_op("delayed_add", delayed_add))
-            .op(OpDecl::async_op("ready_value", ready_value))
-            .op(OpDecl::lazy_async("lazy_ready", lazy_ready))
-            .op(OpDecl::async_op("failing_async", failing_async)),
+            .op(test_ops::async_op!("delayed_add", delayed_add))
+            .op(test_ops::async_op!("ready_value", ready_value))
+            .op(test_ops::lazy_async!("lazy_ready", lazy_ready))
+            .op(test_ops::async_op!("failing_async", failing_async)),
     )?;
 
     engine.text_is(
@@ -43,8 +43,8 @@ pub(crate) async fn host_promise_ref_unref_and_cancellation() -> CaseResult {
     let mut engine = Engine::new()?;
     engine.install(
         Extension::new("host")
-            .op(OpDecl::async_op("never_eager", never_value))
-            .op(OpDecl::async_op("delayed_value", delayed_value)),
+            .op(test_ops::async_op!("never_eager", never_value))
+            .op(test_ops::async_op!("delayed_value", delayed_value)),
     )?;
     install_probe();
 
@@ -81,10 +81,10 @@ pub(crate) async fn js_promise_cancel_controls() -> CaseResult {
     let mut engine = Engine::new()?;
     engine.install(
         Extension::new("cancel")
-            .op(OpDecl::lazy_async("never_lazy", never_value))
-            .op(OpDecl::async_op("never_eager", never_value))
-            .op(OpDecl::async_op("ready_value", ready_value))
-            .op(OpDecl::async_op("delayed_value", delayed_value)),
+            .op(test_ops::lazy_async!("never_lazy", never_value))
+            .op(test_ops::async_op!("never_eager", never_value))
+            .op(test_ops::async_op!("ready_value", ready_value))
+            .op(test_ops::async_op!("delayed_value", delayed_value)),
     )?;
     install_probe();
 
@@ -130,7 +130,7 @@ pub(crate) async fn js_promise_cancel_controls() -> CaseResult {
 pub(crate) async fn js_promise_ref_unref_liveness() -> CaseResult {
     let mut engine = Engine::new()?;
     let extension = Extension::new("liveness");
-    let extension = extension.op(OpDecl::async_op("delayed_value", delayed_value));
+    let extension = extension.op(test_ops::async_op!("delayed_value", delayed_value));
     engine.install(extension)?;
 
     engine.text_is(
@@ -166,7 +166,7 @@ pub(crate) async fn js_promise_ref_unref_liveness() -> CaseResult {
 
 pub(crate) async fn exit_request_terminates_loop() -> CaseResult {
     let mut engine = Engine::new()?;
-    engine.install(Extension::new("exit").op(OpDecl::async_op("never_value", never_value)))?;
+    engine.install(Extension::new("exit").op(test_ops::async_op!("never_value", never_value)))?;
     engine.exec("void __thinpack.ops.never_value(); 0")?;
     engine.core.request_exit(7);
     let exit = engine.idle_exit(Duration::from_millis(200)).await?;

@@ -7,8 +7,6 @@ use std::time::Instant;
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
-#[cfg(test)]
-use crate::dispatch::{DispatchError, dispatch_with_origin};
 use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::{CoreError, JsError};
 use crate::extension::{Extension, OpDecl};
@@ -165,7 +163,7 @@ impl RuntimeCore {
             let dispatcher = OpDispatcher::new(Rc::clone(&self.state));
             let bindings: Vec<_> = (first_id..=last_id)
                 .zip(&ops)
-                .map(|(raw_id, decl)| InstalledOp::new(OpId(raw_id), decl, dispatcher.clone()))
+                .map(|(_, decl)| InstalledOp::new(decl, dispatcher.clone()))
                 .collect();
             self.runtime
                 .install_ops(&bindings)
@@ -207,34 +205,15 @@ impl RuntimeCore {
     /// # Errors
     /// Returns [`CoreError::UnknownOp`] or [`CoreError::Backend`].
     pub fn invoke(&mut self, op_id: OpId, args: Vec<OpValue>) -> Result<OpOutcome, CoreError> {
-        #[cfg(test)]
-        let outcome = match dispatch_with_origin(&self.state, op_id, args.clone(), true) {
-            Ok(outcome) => outcome,
-            Err(DispatchError::UnknownOp(id) | DispatchError::NotSync(id)) => {
-                return Err(CoreError::UnknownOp(id));
-            }
-            Err(DispatchError::DirectOp(id)) => {
-                let handler = self
-                    .state
-                    .borrow()
-                    .handler(id)
-                    .ok_or(CoreError::UnknownOp(id))?;
-                self.runtime
-                    .invoke_direct_host(&self.state, handler, args)
-                    .map_err(CoreError::Backend)?
-            }
-        };
-        #[cfg(not(test))]
-        let outcome = {
-            let handler = self
-                .state
-                .borrow()
-                .handler(op_id)
-                .ok_or(CoreError::UnknownOp(op_id))?;
-            self.runtime
-                .invoke_direct_host(&self.state, handler, args)
-                .map_err(CoreError::Backend)?
-        };
+        let handler = self
+            .state
+            .borrow()
+            .handler(op_id)
+            .ok_or(CoreError::UnknownOp(op_id))?;
+        let outcome = self
+            .runtime
+            .invoke_direct_host(&self.state, handler, args)
+            .map_err(CoreError::Backend)?;
         self.flush_settlements()?;
         Ok(outcome)
     }

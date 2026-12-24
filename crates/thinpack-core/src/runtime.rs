@@ -2,7 +2,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use percent_encoding::percent_decode_str;
 use thinpack_engine::{Extension, ModuleLoader, RuntimeCore, Turn};
 use thinpack_ops::JsErrorBox;
 use url::Url;
@@ -193,30 +192,7 @@ fn esm_specifier(path: &Path) -> Result<Url, Error> {
 /// Converts a host path or a drive-less virtual payload path to a file URL.
 #[must_use]
 pub fn file_url(path: &Path) -> Option<Url> {
-    Url::from_file_path(path)
-        .ok()
-        .or_else(|| virtual_file_url(path))
-}
-
-#[cfg(windows)]
-fn virtual_file_url(path: &Path) -> Option<Url> {
-    if !matches!(
-        path.components().next(),
-        Some(std::path::Component::RootDir)
-    ) {
-        return None;
-    }
-    // Use a drive to encode the path for Windows and then restore the portable URL.
-    let mut prefixed = std::ffi::OsString::from("C:");
-    prefixed.push(path.as_os_str());
-    let url = Url::from_file_path(Path::new(&prefixed)).ok()?;
-    let encoded_path = url.path().strip_prefix("/C:")?;
-    Url::parse(&format!("file://{encoded_path}")).ok()
-}
-
-#[cfg(not(windows))]
-const fn virtual_file_url(_path: &Path) -> Option<Url> {
-    None
+    thinpack_engine::file_url_from_path(path)
 }
 
 /// Inverse of [`file_url`]: the host or virtual path a `file:` URL names.
@@ -225,13 +201,7 @@ const fn virtual_file_url(_path: &Path) -> Option<Url> {
 /// drive-less virtual `/app/...` URL, which it rejects on Windows.
 #[must_use]
 pub fn path_from_url(url: &Url) -> Option<PathBuf> {
-    if let Ok(path) = url.to_file_path() {
-        return Some(path);
-    }
-    (url.scheme() == "file").then(|| {
-        let decoded = percent_decode_str(url.path()).decode_utf8_lossy();
-        PathBuf::from(decoded.as_ref())
-    })
+    thinpack_engine::path_from_file_url(url)
 }
 
 #[cfg(test)]

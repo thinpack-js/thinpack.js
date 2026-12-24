@@ -1,6 +1,5 @@
 //! Direct serde conversion over `rquickjs::Value` without an intermediate [`OpValue`] DOM.
 
-use std::ffi::c_char;
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -14,14 +13,16 @@ use ::serde::ser::{
 use thinpack_engine::rquickjs::{Ctx, Value, qjs};
 use thinpack_engine::{
     JsError, big_int_from_string, exception_details, is_plain_object, value_into_raw,
-    wtf8_to_string,
 };
 
-use crate::convert::{MAX_SAFE_F64, parse_safe_integer, safe_i128_to_f64, safe_u128_to_f64};
+use crate::convert::{
+    MAX_SAFE_I64, MAX_SAFE_U64, MIN_SAFE_I64, parse_safe_integer, safe_i64_to_f64,
+    safe_i128_to_f64, safe_u64_to_f64, safe_u128_to_f64,
+};
 use crate::qjs_convert::{
-    BigIntValue, JsStrGuard, MAX_SAFE_I64, MAX_SAFE_U64, MIN_SAFE_I64, any_buffer_raw,
-    bigint_as_any, is_nullish, number_to_js_raw, qjs_to_string, read_number, safe_i64_to_f64,
-    safe_u64_to_f64, value_tag,
+    BigIntValue, JsStrGuard, RawCStr, any_buffer_raw, bigint_as_any, is_nullish,
+    new_bigint_i64_raw, new_bigint_u64_raw, number_to_js_raw, qjs_to_string, read_number,
+    value_tag,
 };
 
 const DEFINE_PROP_FLAGS: qjs::c_int = (qjs::JS_PROP_C_W_E | qjs::JS_PROP_THROW).cast_signed();
@@ -230,28 +231,6 @@ impl Drop for OwnedValue<'_> {
     }
 }
 
-/// Owned `QuickJS` atom C string freed automatically on drop.
-struct AtomCStr<'ctx> {
-    ctx: *mut qjs::JSContext,
-    ptr: *const c_char,
-    len: usize,
-    _ctx: PhantomData<&'ctx ()>,
-}
-
-impl AtomCStr<'_> {
-    const fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `self.ptr` points to `self.len` live bytes owned until `Drop`.
-        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
-    }
-}
-
-impl Drop for AtomCStr<'_> {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was returned by `JS_AtomToCStringLen` for `self.ctx`.
-        unsafe { qjs::JS_FreeCString(self.ctx, self.ptr) };
-    }
-}
-
 /// Owned `QuickJS` enumerable string property table freed via `JS_FreePropertyEnum`.
 struct OwnProps<'ctx> {
     ctx: *mut qjs::JSContext,
@@ -313,7 +292,7 @@ impl Drop for OwnProps<'_> {
     }
 }
 
-fn atom_to_cstr<'ctx>(ctx: &'ctx Ctx<'_>, atom: qjs::JSAtom) -> BridgeResult<AtomCStr<'ctx>> {
+fn atom_to_cstr<'ctx>(ctx: &'ctx Ctx<'_>, atom: qjs::JSAtom) -> BridgeResult<RawCStr<'ctx>> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     let mut len: qjs::size_t = 0;
     // SAFETY: `ctx_ptr` is live and `atom` is owned by the caller's live `OwnProps`.
@@ -326,12 +305,8 @@ fn atom_to_cstr<'ctx>(ctx: &'ctx Ctx<'_>, atom: qjs::JSAtom) -> BridgeResult<Ato
         unsafe { qjs::JS_FreeCString(ctx_ptr, ptr) };
         return Err(BridgeError::generic("property key length exceeds usize"));
     };
-    Ok(AtomCStr {
-        ctx: ctx_ptr,
-        ptr,
-        len,
-        _ctx: PhantomData,
-    })
+    // SAFETY: `ptr` is non-null and returned by `JS_AtomToCStringLen` for `ctx_ptr`.
+    Ok(unsafe { RawCStr::from_parts(ctx_ptr, ptr, len) })
 }
 
 fn get_property_raw<'ctx>(
@@ -470,26 +445,6 @@ fn tagged(ctx: &Ctx<'_>, variant: &str, payload: qjs::JSValue) -> BridgeResult<q
     Ok(object.into_raw())
 }
 
-fn new_bigint_i64_raw(ctx: &Ctx<'_>, value: i64) -> BridgeResult<qjs::JSValue> {
-    // SAFETY: `ctx` is live and `JS_NewBigInt64` returns an owned JSValue or exception.
-    let raw = unsafe { qjs::JS_NewBigInt64(ctx.as_raw().as_ptr(), value) };
-    // SAFETY: `JS_IsException` only inspects the value tag.
-    if unsafe { qjs::JS_IsException(raw) } {
-        return Err(BridgeError::take_exception(ctx));
-    }
-    Ok(raw)
-}
-
-fn new_bigint_u64_raw(ctx: &Ctx<'_>, value: u64) -> BridgeResult<qjs::JSValue> {
-    // SAFETY: `ctx` is live and `JS_NewBigUint64` returns an owned JSValue or exception.
-    let raw = unsafe { qjs::JS_NewBigUint64(ctx.as_raw().as_ptr(), value) };
-    // SAFETY: `JS_IsException` only inspects the value tag.
-    if unsafe { qjs::JS_IsException(raw) } {
-        return Err(BridgeError::take_exception(ctx));
-    }
-    Ok(raw)
-}
-
 fn number_from_i64(ctx: &Ctx<'_>, value: i64) -> BridgeResult<qjs::JSValue> {
     if let Ok(int) = i32::try_from(value) {
         return Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, int));
@@ -497,7 +452,7 @@ fn number_from_i64(ctx: &Ctx<'_>, value: i64) -> BridgeResult<qjs::JSValue> {
     if let Some(number) = safe_i64_to_f64(value) {
         return Ok(number_to_js_raw(number));
     }
-    new_bigint_i64_raw(ctx, value)
+    new_bigint_i64_raw(ctx, value).ok_or_else(|| BridgeError::take_exception(ctx))
 }
 
 fn number_from_u64(ctx: &Ctx<'_>, value: u64) -> BridgeResult<qjs::JSValue> {
@@ -507,7 +462,7 @@ fn number_from_u64(ctx: &Ctx<'_>, value: u64) -> BridgeResult<qjs::JSValue> {
     if let Some(number) = safe_u64_to_f64(value) {
         return Ok(number_to_js_raw(number));
     }
-    new_bigint_u64_raw(ctx, value)
+    new_bigint_u64_raw(ctx, value).ok_or_else(|| BridgeError::take_exception(ctx))
 }
 
 fn number_from_i128(ctx: &Ctx<'_>, value: i128) -> BridgeResult<qjs::JSValue> {
@@ -515,7 +470,7 @@ fn number_from_i128(ctx: &Ctx<'_>, value: i128) -> BridgeResult<qjs::JSValue> {
         return Ok(number_to_js_raw(number));
     }
     if let Ok(narrow) = i64::try_from(value) {
-        return new_bigint_i64_raw(ctx, narrow);
+        return new_bigint_i64_raw(ctx, narrow).ok_or_else(|| BridgeError::take_exception(ctx));
     }
     big_int_from_string(ctx, &value.to_string())
         .map(|val| value_into_raw(ctx, val))
@@ -527,7 +482,7 @@ fn number_from_u128(ctx: &Ctx<'_>, value: u128) -> BridgeResult<qjs::JSValue> {
         return Ok(number_to_js_raw(number));
     }
     if let Ok(narrow) = u64::try_from(value) {
-        return new_bigint_u64_raw(ctx, narrow);
+        return new_bigint_u64_raw(ctx, narrow).ok_or_else(|| BridgeError::take_exception(ctx));
     }
     big_int_from_string(ctx, &value.to_string())
         .map(|val| value_into_raw(ctx, val))
@@ -799,36 +754,18 @@ impl Serializer for MapKeySerializer<'_, '_> {
     }
 
     fn serialize_f64(self, value: f64) -> BridgeResult<String> {
-        if value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_F64 {
-            if value == 0.0 {
-                return Ok("0".to_owned());
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "value is finite, integral, and within JS safe integer range"
-            )]
-            return Ok((value as i64).to_string());
+        if let Some(integer) = parse_safe_integer(value) {
+            return Ok(integer.to_string());
         }
         // Use QuickJS for NaN/Infinity/scientific notation so map keys match JS `String(n)`.
-        let raw = qjs::JS_NewFloat64(value);
-        let ctx_ptr = self.ctx.as_raw().as_ptr();
-        let mut len: usize = 0;
-        // SAFETY: `ctx_ptr` is live and `raw` is a non-refcounted JS float primitive.
-        let ptr = unsafe { qjs::JS_ToCStringLen(ctx_ptr, &raw mut len, raw) };
-        if ptr.is_null() {
-            return Err(BridgeError::take_exception(self.ctx));
-        }
-        // SAFETY: `ptr` points to `len` valid UTF-8 bytes owned until `JS_FreeCString`.
-        let text = unsafe {
-            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
-            let out = std::str::from_utf8(bytes).map_or_else(
-                |_| String::from_utf8_lossy(bytes).into_owned(),
-                str::to_owned,
-            );
-            qjs::JS_FreeCString(ctx_ptr, ptr);
-            out
-        };
-        Ok(text)
+        let raw = number_to_js_raw(value);
+        let cstr = RawCStr::from_value(self.ctx, raw)
+            .ok_or_else(|| BridgeError::take_exception(self.ctx))?;
+        let bytes = cstr.as_bytes();
+        Ok(std::str::from_utf8(bytes).map_or_else(
+            |_| String::from_utf8_lossy(bytes).into_owned(),
+            str::to_owned,
+        ))
     }
 
     fn serialize_char(self, value: char) -> BridgeResult<String> {
@@ -1317,17 +1254,9 @@ impl<'de> MapAccess<'de> for JsMapAccess<'_, '_> {
         let Some(atom) = self.props.next_atom() else {
             return Ok(None);
         };
-        let key_cstr = atom_to_cstr(self.ctx, atom)?;
+        let key = JsStrGuard::from_cstr(atom_to_cstr(self.ctx, atom)?);
         self.pending_atom = Some(atom);
-        let bytes = key_cstr.as_bytes();
-        let owned;
-        let key = if let Ok(text) = std::str::from_utf8(bytes) {
-            text
-        } else {
-            owned = wtf8_to_string(bytes);
-            &owned
-        };
-        seed.deserialize(StrDeserializer::<BridgeError>::new(key))
+        seed.deserialize(StrDeserializer::<BridgeError>::new(key.as_str()))
             .map(Some)
     }
 

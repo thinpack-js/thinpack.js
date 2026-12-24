@@ -11,34 +11,15 @@ use thinpack_engine::{
 };
 
 use crate::JsBuffer;
-use crate::convert::{MAX_SAFE_F64, MIN_SAFE_F64, range_error, type_error};
+use crate::convert::{
+    MAX_SAFE_F64, MIN_SAFE_F64, range_error, safe_i64_to_f64, safe_u64_to_f64, type_error,
+};
 
-pub(crate) const MAX_SAFE_I64: i64 = 9_007_199_254_740_991;
-pub(crate) const MIN_SAFE_I64: i64 = -MAX_SAFE_I64;
-pub(crate) const MAX_SAFE_U64: u64 = 9_007_199_254_740_991;
-
-#[inline]
-pub(crate) const fn safe_i64_to_f64(value: i64) -> Option<f64> {
-    if value < MIN_SAFE_I64 || value > MAX_SAFE_I64 {
-        return None;
+fn catch_alloc_error(ctx: &Ctx<'_>, message: &'static str) -> JsError {
+    if ctx.has_exception() {
+        let _ = ctx.catch();
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "value is within the exact JavaScript safe integer range"
-    )]
-    Some(value as f64)
-}
-
-#[inline]
-pub(crate) const fn safe_u64_to_f64(value: u64) -> Option<f64> {
-    if value > MAX_SAFE_U64 {
-        return None;
-    }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "value is within the exact JavaScript safe integer range"
-    )]
-    Some(value as f64)
+    JsError::generic(message)
 }
 
 /// Returns the JS argument at `index`, reading missing arguments as `undefined`.
@@ -100,7 +81,7 @@ pub(crate) fn read_safe_i64(raw: qjs::JSValue) -> Result<i64, JsError> {
 }
 
 /// Owned `QuickJS` UTF-8 C string freed automatically on drop.
-struct RawCStr<'ctx> {
+pub(crate) struct RawCStr<'ctx> {
     ctx: *mut qjs::JSContext,
     ptr: *const c_char,
     len: usize,
@@ -108,30 +89,46 @@ struct RawCStr<'ctx> {
 }
 
 impl<'ctx> RawCStr<'ctx> {
+    /// Wraps a non-null C string returned by `JS_ToCStringLen` or `JS_AtomToCStringLen`.
+    ///
+    /// # Safety
+    /// `ptr` must be non-null and point to `len` initialized bytes owned by `ctx`,
+    /// to be released with `JS_FreeCString`.
+    pub(crate) const unsafe fn from_parts(
+        ctx: *mut qjs::JSContext,
+        ptr: *const c_char,
+        len: usize,
+    ) -> Self {
+        Self {
+            ctx,
+            ptr,
+            len,
+            _ctx: PhantomData,
+        }
+    }
+
+    pub(crate) fn from_value(ctx: &'ctx Ctx<'_>, raw: qjs::JSValue) -> Option<Self> {
+        let ctx_ptr = ctx.as_raw().as_ptr();
+        let mut len: usize = 0;
+        // SAFETY: `ctx_ptr` is live and `raw` is a live JSValue in `ctx`.
+        let ptr = unsafe { qjs::JS_ToCStringLen(ctx_ptr, &raw mut len, raw) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is non-null and returned by `JS_ToCStringLen` for `ctx_ptr`.
+        Some(unsafe { Self::from_parts(ctx_ptr, ptr, len) })
+    }
+
     fn from_qjs(ctx: &'ctx Ctx<'_>, raw: qjs::JSValue) -> Result<Self, JsError> {
         // SAFETY: `JS_IsString` only inspects the value tag.
         if !unsafe { qjs::JS_IsString(raw) } {
             return Err(type_error("string"));
         }
-        let ctx_ptr = ctx.as_raw().as_ptr();
-        let mut len: usize = 0;
-        // SAFETY: `ctx_ptr` is live and `raw` is a rooted string value in `ctx`.
-        let ptr = unsafe { qjs::JS_ToCStringLen(ctx_ptr, &raw mut len, raw) };
-        if ptr.is_null() {
-            if ctx.has_exception() {
-                let _ = ctx.catch();
-            }
-            return Err(JsError::generic("failed to read JavaScript string"));
-        }
-        Ok(Self {
-            ctx: ctx_ptr,
-            ptr,
-            len,
-            _ctx: PhantomData,
-        })
+        Self::from_value(ctx, raw)
+            .ok_or_else(|| catch_alloc_error(ctx, "failed to read JavaScript string"))
     }
 
-    const fn as_bytes(&self) -> &[u8] {
+    pub(crate) const fn as_bytes(&self) -> &[u8] {
         // SAFETY: `self.ptr` points to `self.len` live bytes owned until `Drop`.
         unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
     }
@@ -139,7 +136,7 @@ impl<'ctx> RawCStr<'ctx> {
 
 impl Drop for RawCStr<'_> {
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` was returned by `JS_ToCStringLen` for `self.ctx`.
+        // SAFETY: `self.ptr` was returned by `JS_ToCStringLen` or `JS_AtomToCStringLen` for `self.ctx`.
         unsafe { qjs::JS_FreeCString(self.ctx, self.ptr) };
     }
 }
@@ -163,19 +160,22 @@ impl std::fmt::Debug for JsStrGuard<'_> {
 }
 
 impl<'ctx> JsStrGuard<'ctx> {
-    /// Reads a required JS string argument.
-    ///
-    /// # Errors
-    /// Returns `TypeError` when `raw` is not a string.
-    pub fn from_qjs(ctx: &'ctx Ctx<'_>, raw: qjs::JSValue) -> Result<Self, JsError> {
-        let cstr = RawCStr::from_qjs(ctx, raw)?;
+    pub(crate) fn from_cstr(cstr: RawCStr<'ctx>) -> Self {
         let storage = if std::str::from_utf8(cstr.as_bytes()).is_ok() {
             JsStrStorage::Borrowed(cstr)
         } else {
             let owned = wtf8_to_string(cstr.as_bytes());
             JsStrStorage::Owned(owned)
         };
-        Ok(Self { storage })
+        Self { storage }
+    }
+
+    /// Reads a required JS string argument.
+    ///
+    /// # Errors
+    /// Returns `TypeError` when `raw` is not a string.
+    pub fn from_qjs(ctx: &'ctx Ctx<'_>, raw: qjs::JSValue) -> Result<Self, JsError> {
+        RawCStr::from_qjs(ctx, raw).map(Self::from_cstr)
     }
 
     /// Reads an optional JS string argument (`undefined`/`null` -> `None`).
@@ -195,7 +195,7 @@ impl<'ctx> JsStrGuard<'ctx> {
     pub const fn as_str(&self) -> &str {
         match &self.storage {
             JsStrStorage::Borrowed(cstr) => {
-                // SAFETY: UTF-8 validity was verified in `from_qjs`.
+                // SAFETY: UTF-8 validity was verified in `from_cstr`.
                 unsafe { std::str::from_utf8_unchecked(cstr.as_bytes()) }
             }
             JsStrStorage::Owned(text) => text.as_str(),
@@ -215,10 +215,10 @@ fn qjs_str_to_raw(ctx: &Ctx<'_>, text: &str) -> Result<qjs::JSValue, JsError> {
     let raw = unsafe { qjs::JS_NewStringLen(ctx.as_raw().as_ptr(), text.as_ptr().cast(), len) };
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(raw) } {
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
-        return Err(JsError::generic("failed to allocate JavaScript string"));
+        return Err(catch_alloc_error(
+            ctx,
+            "failed to allocate JavaScript string",
+        ));
     }
     Ok(raw)
 }
@@ -432,24 +432,14 @@ fn try_bigint_i64(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<Option<i64>, JsErr
     let mut val = 0_i64;
     // SAFETY: `ctx_ptr` is live and `raw` is verified as a BigInt by callers.
     if unsafe { qjs::JS_ToBigInt64(ctx_ptr, &raw mut val, raw) } < 0 {
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
-        return Err(JsError::generic("failed to convert bigint"));
+        return Err(catch_alloc_error(ctx, "failed to convert bigint"));
     }
     if value_tag(raw) == qjs::JS_TAG_SHORT_BIG_INT {
         return Ok(Some(val));
     }
     // QuickJS `JS_ToBigInt64` truncates mod 2^64; compare round-trip for exactness.
-    // SAFETY: `ctx_ptr` is live and `JS_NewBigInt64` returns an owned JSValue or exception.
-    let check = unsafe { qjs::JS_NewBigInt64(ctx_ptr, val) };
-    // SAFETY: `JS_IsException` only inspects the value tag.
-    if unsafe { qjs::JS_IsException(check) } {
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
-        return Err(JsError::generic("failed to verify bigint range"));
-    }
+    let check = new_bigint_i64_raw(ctx, val)
+        .ok_or_else(|| catch_alloc_error(ctx, "failed to verify bigint range"))?;
     // SAFETY: `raw` and `check` are live JSValues in `ctx`.
     let exact = unsafe { qjs::JS_IsStrictEqual(ctx_ptr, raw, check) };
     // SAFETY: `check` is owned by this function.
@@ -462,24 +452,14 @@ fn try_bigint_u64(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<Option<u64>, JsErr
     let mut val = 0_u64;
     // SAFETY: `ctx_ptr` is live and `raw` is verified as a BigInt by callers.
     if unsafe { qjs::JS_ToBigUint64(ctx_ptr, &raw mut val, raw) } < 0 {
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
-        return Err(JsError::generic("failed to convert bigint"));
+        return Err(catch_alloc_error(ctx, "failed to convert bigint"));
     }
     if value_tag(raw) == qjs::JS_TAG_SHORT_BIG_INT {
         return Ok((val.cast_signed() >= 0).then_some(val));
     }
     // QuickJS `JS_ToBigUint64` truncates mod 2^64; compare round-trip for exactness.
-    // SAFETY: `ctx_ptr` is live and `JS_NewBigUint64` returns an owned JSValue or exception.
-    let check = unsafe { qjs::JS_NewBigUint64(ctx_ptr, val) };
-    // SAFETY: `JS_IsException` only inspects the value tag.
-    if unsafe { qjs::JS_IsException(check) } {
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
-        return Err(JsError::generic("failed to verify bigint range"));
-    }
+    let check = new_bigint_u64_raw(ctx, val)
+        .ok_or_else(|| catch_alloc_error(ctx, "failed to verify bigint range"))?;
     // SAFETY: `raw` and `check` are live JSValues in `ctx`.
     let exact = unsafe { qjs::JS_IsStrictEqual(ctx_ptr, raw, check) };
     // SAFETY: `check` is owned by this function.
@@ -585,55 +565,59 @@ impl FromQjsBigInt for usize {
     }
 }
 
-fn new_bigint_i64_raw(ctx: &Ctx<'_>, value: i64) -> Result<qjs::JSValue, JsError> {
+pub(crate) fn new_bigint_i64_raw(ctx: &Ctx<'_>, value: i64) -> Option<qjs::JSValue> {
     // SAFETY: `ctx` is live and `JS_NewBigInt64` returns an owned JSValue or exception.
     let raw = unsafe { qjs::JS_NewBigInt64(ctx.as_raw().as_ptr(), value) };
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(raw) } {
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
-        return Err(JsError::generic("failed to allocate bigint"));
+        return None;
     }
-    Ok(raw)
+    Some(raw)
 }
 
-fn new_bigint_u64_raw(ctx: &Ctx<'_>, value: u64) -> Result<qjs::JSValue, JsError> {
+pub(crate) fn new_bigint_u64_raw(ctx: &Ctx<'_>, value: u64) -> Option<qjs::JSValue> {
     // SAFETY: `ctx` is live and `JS_NewBigUint64` returns an owned JSValue or exception.
     let raw = unsafe { qjs::JS_NewBigUint64(ctx.as_raw().as_ptr(), value) };
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(raw) } {
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
-        return Err(JsError::generic("failed to allocate bigint"));
+        return None;
     }
-    Ok(raw)
+    Some(raw)
+}
+
+fn new_bigint_i64(ctx: &Ctx<'_>, value: i64) -> Result<qjs::JSValue, JsError> {
+    new_bigint_i64_raw(ctx, value)
+        .ok_or_else(|| catch_alloc_error(ctx, "failed to allocate bigint"))
+}
+
+fn new_bigint_u64(ctx: &Ctx<'_>, value: u64) -> Result<qjs::JSValue, JsError> {
+    new_bigint_u64_raw(ctx, value)
+        .ok_or_else(|| catch_alloc_error(ctx, "failed to allocate bigint"))
 }
 
 impl IntoQjsBigInt for i64 {
     fn into_qjs_bigint(self, ctx: &Ctx<'_>) -> Result<qjs::JSValue, JsError> {
-        new_bigint_i64_raw(ctx, self)
+        new_bigint_i64(ctx, self)
     }
 }
 
 impl IntoQjsBigInt for u64 {
     fn into_qjs_bigint(self, ctx: &Ctx<'_>) -> Result<qjs::JSValue, JsError> {
-        new_bigint_u64_raw(ctx, self)
+        new_bigint_u64(ctx, self)
     }
 }
 
 impl IntoQjsBigInt for isize {
     fn into_qjs_bigint(self, ctx: &Ctx<'_>) -> Result<qjs::JSValue, JsError> {
         let value = i64::try_from(self).map_err(|_| range_error("bigint out of range"))?;
-        new_bigint_i64_raw(ctx, value)
+        new_bigint_i64(ctx, value)
     }
 }
 
 impl IntoQjsBigInt for usize {
     fn into_qjs_bigint(self, ctx: &Ctx<'_>) -> Result<qjs::JSValue, JsError> {
         let value = u64::try_from(self).map_err(|_| range_error("bigint out of range"))?;
-        new_bigint_u64_raw(ctx, value)
+        new_bigint_u64(ctx, value)
     }
 }
 
@@ -940,13 +924,6 @@ extern "C" fn realloc_vec_u8(
         drop(Vec::from_raw_parts(ptr.cast::<u8>(), 0, cap));
     }
     std::ptr::null_mut()
-}
-
-fn catch_alloc_error(ctx: &Ctx<'_>, message: &'static str) -> JsError {
-    if ctx.has_exception() {
-        let _ = ctx.catch();
-    }
-    JsError::generic(message)
 }
 
 fn bytes_to_uint8_array_raw(ctx: &Ctx<'_>, bytes: Vec<u8>) -> Result<qjs::JSValue, JsError> {

@@ -6,7 +6,7 @@ use super::super::support::{
 };
 use crate::{
     CoreError, Extension, JsError, ModuleHost, ModuleId, ModuleLoader, ModuleSource, ModuleStatus,
-    OpDecl, OpValue, ResolvedModule,
+    OpValue, ResolvedModule, test_ops,
 };
 
 pub(crate) async fn modules_registration_and_evaluation() -> CaseResult {
@@ -328,9 +328,9 @@ pub(crate) async fn modules_top_level_await_and_rejection() -> CaseResult {
     let mut engine = Engine::new()?;
     engine.install(
         Extension::new("modules")
-            .op(OpDecl::async_op("delayed_value", delayed_value))
-            .op(OpDecl::lazy_async("lazy_ready", lazy_ready))
-            .op(OpDecl::async_op("failing_async", failing_async)),
+            .op(test_ops::async_op!("delayed_value", delayed_value))
+            .op(test_ops::lazy_async!("lazy_ready", lazy_ready))
+            .op(test_ops::async_op!("failing_async", failing_async)),
     )?;
 
     engine.register_module("tla/dep.js", "export const suffix = '!';")?;

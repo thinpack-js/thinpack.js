@@ -5,13 +5,13 @@ use super::super::support::{
     probe_eager, probe_lazy, probe_polls, ready_value, sync_add,
 };
 use crate::{
-    CoreError, Extension, JsError, OpDecl, OpFuture, OpId, OpMode, OpOutcome, OpState, OpValue,
-    ResourceId, Turn,
+    CoreError, Extension, JsError, OpFuture, OpId, OpMode, OpOutcome, OpState, OpValue, ResourceId,
+    Turn, test_ops,
 };
 
 pub(crate) async fn op_installation_and_hidden_namespace() -> CaseResult {
     let mut engine = Engine::new()?;
-    engine.install(Extension::new("base").op(OpDecl::sync("add", sync_add)))?;
+    engine.install(Extension::new("base").op(test_ops::sync!("add", sync_add)))?;
     ensure_eq!(engine.core.op_id("add"), Some(OpId(0)), "first op id");
     let Some(declaration) = engine.core.op_decl(OpId(0)) else {
         return Err("missing op declaration".into());
@@ -37,7 +37,7 @@ pub(crate) async fn op_installation_and_hidden_namespace() -> CaseResult {
         "object|object|function|true|hidden|undefined|true",
     )?;
 
-    let duplicate = Extension::new("duplicate").op(OpDecl::sync("add", sync_add));
+    let duplicate = Extension::new("duplicate").op(test_ops::sync!("add", sync_add));
     match engine.core.register_extension(duplicate) {
         Err(CoreError::DuplicateOp("add")) => {}
         other => return Err(format!("duplicate op must fail, got {other:?}")),
@@ -47,8 +47,8 @@ pub(crate) async fn op_installation_and_hidden_namespace() -> CaseResult {
     ensure!(decl.is_none(), "duplicate consumed id");
 
     let batch = Extension::new("duplicate-batch");
-    let batch = batch.op(OpDecl::sync("temp", sync_add));
-    let batch = batch.op(OpDecl::sync("temp", sync_add));
+    let batch = batch.op(test_ops::sync!("temp", sync_add));
+    let batch = batch.op(test_ops::sync!("temp", sync_add));
     match engine.core.register_extension(batch) {
         Err(CoreError::DuplicateOp("temp")) => {}
         other => return Err(format!("duplicate batch must fail, got {other:?}")),
@@ -57,7 +57,7 @@ pub(crate) async fn op_installation_and_hidden_namespace() -> CaseResult {
     ensure!(temp.is_none(), "failed batch registered op");
     engine.text_is("typeof __thinpack.ops.temp", "undefined")?;
     engine.install(Extension::new("empty"))?;
-    engine.install(Extension::new("after").op(OpDecl::sync("after_add", sync_add)))?;
+    engine.install(Extension::new("after").op(test_ops::sync!("after_add", sync_add)))?;
     let after = engine.core.op_id("after_add");
     ensure_eq!(after, Some(OpId(1)), "failed batch consumed id");
     engine.eval_is("__thinpack.ops.add(2, 5)", &OpValue::Number(7.0))?;
@@ -72,12 +72,12 @@ pub(crate) async fn op_dispatch_modes_and_host_invoke() -> CaseResult {
     let mut engine = Engine::new()?;
     engine.install(
         Extension::new("dispatch")
-            .op(OpDecl::sync("sync_add", sync_add))
-            .op(OpDecl::async_op("ready_value", ready_value))
-            .op(OpDecl::async_op("delayed_add", delayed_add))
-            .op(OpDecl::async_op("probe_eager", probe_eager))
-            .op(OpDecl::lazy_async("probe_lazy", probe_lazy))
-            .op(OpDecl::lazy_async("lazy_ready", lazy_ready)),
+            .op(test_ops::sync!("sync_add", sync_add))
+            .op(test_ops::async_op!("ready_value", ready_value))
+            .op(test_ops::async_op!("delayed_add", delayed_add))
+            .op(test_ops::async_op!("probe_eager", probe_eager))
+            .op(test_ops::lazy_async!("probe_lazy", probe_lazy))
+            .op(test_ops::lazy_async!("lazy_ready", lazy_ready)),
     )?;
     install_probe();
 
@@ -232,10 +232,13 @@ pub(crate) async fn op_state_resources_and_state_ops() -> CaseResult {
     let mut engine = Engine::new()?;
     engine.install(
         Extension::new("state")
-            .op(OpDecl::sync_with_state("increment", state_increment))
-            .op(OpDecl::sync_with_state("take_counter", state_take_counter))
-            .op(OpDecl::async_op_with_state("async_token", async_token))
-            .op(OpDecl::lazy_async_with_state("lazy_token", lazy_token)),
+            .op(test_ops::sync_with_state!("increment", state_increment))
+            .op(test_ops::sync_with_state!(
+                "take_counter",
+                state_take_counter
+            ))
+            .op(test_ops::async_op_with_state!("async_token", async_token))
+            .op(test_ops::lazy_async_with_state!("lazy_token", lazy_token)),
     )?;
     let (counter_id, async_id, lazy_id) = {
         let mut state = engine.core.op_state_mut();

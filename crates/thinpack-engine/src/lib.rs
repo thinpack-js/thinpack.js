@@ -35,6 +35,9 @@ mod dispatch;
 mod error;
 mod extension;
 mod host;
+#[doc(hidden)]
+pub mod js_lexer;
+mod js_util;
 mod loader;
 mod module;
 mod op_state;
@@ -46,15 +49,19 @@ mod state;
 mod value;
 
 #[cfg(test)]
+mod test_ops;
+#[cfg(test)]
 mod tests;
 
 pub use ::rquickjs;
-pub use dispatch::{DispatchError, InstalledOp, OpDispatcher};
 pub use error::{CoreError, JsError};
+#[cfg(test)]
+pub(crate) use extension::OpFuture;
 pub use extension::{
-    DirectOpFuture, DirectOpOutput, Extension, OpDecl, OpFuture, OpMode, OpStateFn, SharedOpState,
+    DirectOpFuture, DirectOpOutput, Extension, OpDecl, OpMode, OpStateFn, SharedOpState,
 };
 pub use host::{CallbackId, HostCallbackError, HostCallbacks};
+pub use js_util::{file_url_from_path, js_string_literal, path_from_file_url};
 pub use loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 pub use module::{ModuleId, ModuleStatus};
 pub use op_state::{OpState, ResourceId, ResourceTable};

@@ -16,7 +16,7 @@ Constraints:
 - WebAssembly uses a dynamically loaded unmodified upstream WAMR shared library; no WAMR
   code is linked into Thinpack templates. Link kits stage the library, and packed apps
   embed it only when the `wasm` capability is selected.
-- AOT (`tsn`/`scriptc`) is deferred and is not part of `EngineBackend`; any future AOT
+- AOT (`tsn`/`scriptc`) is deferred and is not part of `RuntimeCore`; any future AOT
   pipeline is a separate compile-time tool.
 - Keep strict workspace lints: no undocumented unsafe, no reasonless allowances, no new
   warnings under `cargo xtask lint`.
@@ -28,11 +28,11 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
                          │  Extension / OpDecl / #[op2] / OpState
                          ▼
                   thinpack-engine
-  OpState + resources, OpValue/OpError, Extension/OpDecl, dispatcher,
-  RuntimeCore event loop (Tokio), module registry, EngineBackend trait
+  OpState + resources, OpValue/JsError, Extension/OpDecl, dispatcher,
+  RuntimeCore event loop (Tokio), module registry, RQuickJsRuntime
                          │
                          ▼
-            thinpack-engine-rquickjs
+         thinpack-engine::rquickjs
   Runtime/Context, hidden __thinpack.core/ops/timers, values & serde ops,
   async promises, structured clone/SAB, module resolver/loader hooks
                          │
@@ -41,18 +41,18 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 
 - **`thinpack-engine`**: engine-neutral runtime core.
   - `OpValue` (including structured `Array`/`Object` and ephemeral `MutableBytes`),
-    `OpError` (name/message plus string properties), `OpState`/typed `ResourceTable`.
+    `JsError` (name/message plus string properties), `OpState`/typed `ResourceTable`.
   - `Extension`/`OpDecl` metadata with atomic op installation; sync, async and lazy
     handlers; sync/async shared `Rc<RefCell<OpState>>` handlers.
-  - `EngineBackend` seam: runtime creation, batch op install, script evaluation,
+  - `RQuickJsRuntime` boundary: runtime creation, batch op install, script evaluation,
     module registration/evaluation/status/loader hooks, promise settlement, job draining,
     timers/immediates and unhandled rejection snapshots.
-  - `RuntimeCore<B>`: owns op registry, promise/future state, module registry and the
+  - `RuntimeCore`: owns op registry, promise/future state, module registry and the
     Tokio-driven `turn`/`run_until_idle` loop (jobs, due timers before immediates, exit
     requests, ref/unref liveness, cancellation).
-  - `ModuleLoader`/`ModuleHost`/`ModuleError`: synchronous host resolution/loading and
+  - `ModuleLoader`/`ModuleHost`/`JsError`: synchronous host resolution/loading and
     same-realm JS helper calls for loader hooks.
-- **`thinpack-engine-rquickjs`**: `RQuickJsBackend` on `rquickjs = "=0.15.0"`.
+- **`thinpack-engine` (`rquickjs` backend module)**: `RQuickJsRuntime` on `rquickjs = "=0.15.0"`.
   - Hidden non-enumerable `__thinpack` and frozen `__thinpack.core` facade; no public
     `Deno` global. Facade covers ops alias, promise ref/unref/cancel, timers/immediates,
     `evalContext`, `getPromiseDetails`, async context slot, exception/rejection hooks,
@@ -84,7 +84,7 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
     flags are accepted for source compatibility.
   - `JsErrorBox`/`JsErrorClass` and `IntoOpError` preserve class/message and string
     properties (`code`, `url`, custom `stack`); NUL-delimited messages are preserved.
-- **`thinpack-engine-contract`**: shared behavioral cases exercised by the rquickjs
+- **Embedded `contract` suite (`crates/thinpack-engine/src/rquickjs/contract`)**: shared behavioral cases exercised by the rquickjs
   backend tests (hidden namespace, ops/state/resources, values/errors, promises/timers,
   modules/TLA, core facade and module host loader).
 - **`thinpack-wasm` + rquickjs WebAssembly binding**: safe wrapper over an external,
@@ -106,9 +106,9 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
   open. Exit requests win before work; unhandled rejections are exposed as snapshots.
 - Modules evaluate once and cache their `ModuleId`; unknown modules have distinct errors
   from conflicting/duplicate registration; host-loaded entries conflict with later
-  source registration. Module rejections expose `ExceptionInfo` (name/message/stack/code/
+  source registration. Module rejections expose `JsError` (name/message/stack/code/
   properties) and do not leak evaluation promises into unhandled rejections.
-- `OpError` and exceptions preserve additional string properties via
+- `JsError` and exceptions preserve additional string properties via
   `Symbol.for("errorAdditionalPropertyKeys")` and a `code` fallback.
 
 ## Current status and known gaps
@@ -130,7 +130,7 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 - Performance/size: `OpValue` copies buffer arguments/results across the seam; QuickJS
   and WAMR sources must stay unmodified, and unmodified QuickJS parses large lexical
   scopes quadratically (the packed 50k-declaration startup fixture documents this).
-- Error/property capture: `ExceptionInfo` carries `name`/`message`/`stack`/`code`/
+- Error/property capture: `JsError` carries `name`/`message`/`stack`/`code`/
   `properties`; rejections without a JS object still use best-effort string conversion.
 
 ## Migration phases (summary)

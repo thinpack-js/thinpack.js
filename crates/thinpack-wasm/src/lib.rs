@@ -129,6 +129,11 @@ mod value;
 
 pub use engine::{WasmEngine, WasmStore};
 pub use error::{Error, TrapFrame};
+#[cfg(unix)]
+#[doc(hidden)]
+pub use ffi::effective_uid;
+#[doc(hidden)]
+pub use ffi::prepare_private_directory;
 pub use ffi::{install_embedded_library, install_library_path};
 pub use function::Function;
 pub use global::Global;

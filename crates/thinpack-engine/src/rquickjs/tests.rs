@@ -6,7 +6,7 @@ use super::RQuickJsError;
 use crate::{
     CoreError, Extension, ExtensionFileSource, JsError, LoopExit, ModuleHost, ModuleLoader,
     ModuleSource, ModuleStatus, OpDecl, OpFuture, OpId, OpOutcome, OpValue, ResolvedModule,
-    RuntimeCore, Turn,
+    RuntimeCore, Turn, test_ops,
 };
 
 static CLONE_MAILBOX: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
@@ -107,14 +107,14 @@ fn lazy_array_buffer(_args: Vec<OpValue>) -> OpFuture {
 #[test]
 fn installs_extension_atomically_and_rolls_back_injected_failure() {
     let mut core = RuntimeCore::with_fail_install_at(1).expect("runtime creation");
-    core.register_extension(Extension::new("base").op(OpDecl::sync("base_add", add_args)))
+    core.register_extension(Extension::new("base").op(test_ops::sync!("base_add", add_args)))
         .expect("base registration");
 
     let failing = || {
         Extension::new("failing")
-            .op(OpDecl::sync("first", add_args))
-            .op(OpDecl::sync("second", add_args))
-            .op(OpDecl::sync("third", add_args))
+            .op(test_ops::sync!("first", add_args))
+            .op(test_ops::sync!("second", add_args))
+            .op(test_ops::sync!("third", add_args))
     };
     let error = core.register_extension(failing()).unwrap_err();
     assert!(matches!(
@@ -147,8 +147,8 @@ fn installs_extension_atomically_and_rolls_back_injected_failure() {
     );
 
     let duplicate = Extension::new("duplicate")
-        .op(OpDecl::sync("first", add_args))
-        .op(OpDecl::sync("base_add", add_args));
+        .op(test_ops::sync!("first", add_args))
+        .op(test_ops::sync!("base_add", add_args));
     assert!(matches!(
         core.register_extension(duplicate),
         Err(CoreError::DuplicateOp("base_add"))
@@ -315,7 +315,7 @@ fn runs_extension_startup_scripts_and_initializes_state() {
 
     let mut core = RuntimeCore::new().expect("runtime creation");
     let extension = Extension::new("startup")
-        .op(OpDecl::sync("double", double))
+        .op(test_ops::sync!("double", double))
         .js_file(ExtensionFileSource::new(
             "startup.js",
             "globalThis.startupValue = __thinpack.ops.double(21);",
@@ -337,10 +337,16 @@ fn runs_extension_startup_scripts_and_initializes_state() {
 async fn converts_rich_values_through_views_bigints_and_promises() {
     let mut core = test_core(
         Extension::new("rich")
-            .op(OpDecl::sync("reverse_array_buffer", reverse_array_buffer))
-            .op(OpDecl::sync("malformed_bigint", malformed_bigint))
-            .op(OpDecl::async_op("async_bigint", async_bigint))
-            .op(OpDecl::lazy_async("lazy_array_buffer", lazy_array_buffer)),
+            .op(test_ops::sync!(
+                "reverse_array_buffer",
+                reverse_array_buffer
+            ))
+            .op(test_ops::sync!("malformed_bigint", malformed_bigint))
+            .op(test_ops::async_op!("async_bigint", async_bigint))
+            .op(test_ops::lazy_async!(
+                "lazy_array_buffer",
+                lazy_array_buffer
+            )),
     );
 
     let result = core
@@ -435,7 +441,7 @@ fn round_trips_structured_values_and_skips_non_enumerable_properties() {
         }
     }
 
-    let mut core = test_core(Extension::new("structured").op(OpDecl::sync("echo", echo_value)));
+    let mut core = test_core(Extension::new("structured").op(test_ops::sync!("echo", echo_value)));
     let object = OpValue::Object(vec![
         ("answer".into(), OpValue::Number(42.0)),
         (
@@ -1001,8 +1007,8 @@ async fn resolves_dynamic_imports_and_reports_unknown_imports() {
 async fn observes_host_promise_settlements_and_errors() {
     let mut core = test_core(
         Extension::new("host")
-            .op(OpDecl::async_op("delayed_add", delayed_add))
-            .op(OpDecl::async_op("failing", failing_async)),
+            .op(test_ops::async_op!("delayed_add", delayed_add))
+            .op(test_ops::async_op!("failing", failing_async)),
     );
     let delayed = core.op_id("delayed_add").expect("delayed_add registered");
     let OpOutcome::Promise(promise) = core
@@ -1036,7 +1042,7 @@ async fn observes_host_promise_settlements_and_errors() {
 
 #[tokio::test]
 async fn exposes_hidden_bridge_descriptors_and_abort_error_details() {
-    let mut core = test_core(Extension::new("never").op(OpDecl::async_op("never", never_value)));
+    let mut core = test_core(Extension::new("never").op(test_ops::async_op!("never", never_value)));
     let result = core
         .evaluate(
             r#"
@@ -1147,7 +1153,7 @@ async fn releases_timers_when_runtime_is_dropped() {
 #[tokio::test]
 async fn timer_callbacks_drive_async_ops() {
     let mut core =
-        test_core(Extension::new("ops").op(OpDecl::async_op("delayed_add", delayed_add)));
+        test_core(Extension::new("ops").op(test_ops::async_op!("delayed_add", delayed_add)));
     core.evaluate(
         r#"
         globalThis.timerOpTrace = [];
@@ -1170,7 +1176,7 @@ async fn timer_callbacks_drive_async_ops() {
 
 #[test]
 fn core_facade_is_hidden_aliases_ops_and_evaluates_context() {
-    let mut core = test_core(Extension::new("facade").op(OpDecl::sync("add", add_args)));
+    let mut core = test_core(Extension::new("facade").op(test_ops::sync!("add", add_args)));
 
     core.evaluate(
         r#"
@@ -1360,8 +1366,9 @@ async fn core_immediate_controls_bridge_to_backend_store() {
 
 #[tokio::test]
 async fn core_promise_controls_and_details_match_lifecycle() {
-    let mut core =
-        test_core(Extension::new("core-promises").op(OpDecl::async_op("delayed_add", delayed_add)));
+    let mut core = test_core(
+        Extension::new("core-promises").op(test_ops::async_op!("delayed_add", delayed_add)),
+    );
     core.evaluate(
         r#"
         const core = __thinpack.core;
@@ -1429,7 +1436,7 @@ async fn core_promise_controls_and_details_match_lifecycle() {
 #[tokio::test]
 async fn core_async_context_error_classes_and_memory() {
     let mut core = test_core(
-        Extension::new("core-hooks").op(OpDecl::sync("fs_fail", |_args: &[OpValue]| {
+        Extension::new("core-hooks").op(test_ops::sync!("fs_fail", |_args: &[OpValue]| {
             OpValue::error(JsError::new("FsError", "forced fs failure"))
         })),
     );
@@ -2148,8 +2155,8 @@ fn core_structured_clone_shared_array_buffer_atomics_across_threads() {
 fn core_structured_clone_travels_through_ops_like_worker_threads() {
     let mailbox = || {
         Extension::new("clone-mailbox")
-            .op(OpDecl::sync("mailbox_send", clone_mailbox_send))
-            .op(OpDecl::sync("mailbox_take", clone_mailbox_take))
+            .op(test_ops::sync!("mailbox_send", clone_mailbox_send))
+            .op(test_ops::sync!("mailbox_take", clone_mailbox_take))
     };
     let mut main = test_core(mailbox());
     assert_eq!(
@@ -2394,7 +2401,7 @@ fn typed_array_views_round_trip_empty_generic_and_detached_cases() {
         }
     }
 
-    let mut core = test_core(Extension::new("typed-arrays").op(OpDecl::sync("mirror", mirror)));
+    let mut core = test_core(Extension::new("typed-arrays").op(test_ops::sync!("mirror", mirror)));
     assert_eq!(
         core.evaluate(
             r#"

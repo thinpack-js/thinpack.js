@@ -97,7 +97,7 @@ the V8 C ABI facade. Thinpack's rquickjs/runtime migration uses none of that V8
 C ABI and should not port the snapshot machinery. The production rquickjs
 serializer (`__thinpack.core.serialize`/`deserialize`, worker `postMessage`,
 loader hooks) is a Thinpack-owned Rust/JS implementation and is explicitly
-listed as missing stubs in `crates/thinpack-engine-rquickjs/src/core.rs` and
+listed as missing stubs in `crates/thinpack-engine/src/rquickjs/core/` and
 `docs/engine-agnostic-core.md`; it must be implemented separately without
 patching QuickJS.
 
@@ -109,7 +109,7 @@ patching QuickJS.
 | `quickjs-18-heap-object-enumeration.patch` | Adds `v82jsc_heap_objects`/`v82jsc_free_heap_objects` for V8 heap profiler snapshots. | Not upstream. | **(d)** V8 heap profiler glue; `memoryUsage` can use public `Runtime::memory_usage` (`rquickjs-core`), and there is no heap-snapshot Node feature in Thinpack's capability surface. | Drop |
 | `quickjs-21-host-function-state.patch` | Snapshot serialization of host/C-function state (skips builtin function props, avoids prototypes). | Not upstream. | **(d)** Snapshot-only; no production consumer. | Drop |
 | `quickjs-27-snapshot-builtin-helpers.patch` | Registers snapshot helper C functions (`call`, `hasOwnEnumProperty`, `getOwnPropertyKeys`) in the V8 intrinsic registry. | Not upstream. | **(d)** Snapshot-only. | Drop |
-| `quickjs-29-structured-clone-objects.patch` | Makes `JS_WriteObject` write a plain object when bytecode/reference flags are absent, for v8x's serializer. | **U** for the behavior used by 0.18: 0.18's `JS_WriteObjectTag` already writes `BC_TAG_OBJECT` enumerable own properties; the v8x snapshot-object path does not exist upstream. | Drop. Implement the rquickjs structured-clone serializer in Rust/JS (`crates/thinpack-engine-rquickjs`, `crates/node/worker-threads`, loader hook bridge) rather than relying on V8 flags. Existing stubs are explicit in `crates/thinpack-engine-rquickjs/src/core.rs`; packed worker/hook tests exercise this. | Drop for patch; serializer P0 (separate) |
+| `quickjs-29-structured-clone-objects.patch` | Makes `JS_WriteObject` write a plain object when bytecode/reference flags are absent, for v8x's serializer. | **U** for the behavior used by 0.18: 0.18's `JS_WriteObjectTag` already writes `BC_TAG_OBJECT` enumerable own properties; the v8x snapshot-object path does not exist upstream. | Drop. Implement the rquickjs structured-clone serializer in Rust/JS (`crates/thinpack-engine/src/rquickjs`, `crates/node/worker-threads`, loader hook bridge) rather than relying on V8 flags. Existing stubs are explicit in `crates/thinpack-engine/src/rquickjs/core/`; packed worker/hook tests exercise this. | Drop for patch; serializer P0 (separate) |
 | `quickjs-47-native-weakref.patch` | Adds `v82jsc_new_weak_ref` and `v82jsc_weak_ref_is_live` for V8 C-API WeakRef handles. | Not upstream. | **(d)** V8 shim-only API; native JS `WeakRef` exists. | Drop |
 | `quickjs-61-native-weakref-target.patch` | Adds `v82jsc_weak_ref_target` for the V8 shim. | Not upstream. | **(d)** V8 shim-only API. | Drop |
 | `quickjs-67-snapshot-native-function-state.patch` | Snapshot serialization of native C-function object properties. | Not upstream. | **(d)** Snapshot-only. | Drop |
@@ -125,7 +125,7 @@ Thinpack's current loader (`crates/thinpack-loader/src/esm.rs`,
 `crates/thinpack-loader/src/module.js`, `crates/thinpack-loader/src/module-hooks.js`,
 `crates/thinpack-loader/src/hooks.js`) is built around `deno_core`/V8 module APIs.
 The rquickjs backend already tracks module sources and `ModuleStatus` in
-`ModuleStore` (`crates/thinpack-engine-rquickjs/src/lib.rs`) and uses
+`ModuleStore` (`crates/thinpack-engine/src/rquickjs/modules/`) and uses
 `Module::declare`/`Module::eval`/`Module::import`. Packed tests that make module
 behavior a gate include `packed::esm-link-error`, `packed::esm-large-link-error`,
 `packed::esm-dynamic-link-error`, `packed::esm-resolution-error`,
@@ -138,12 +138,12 @@ behavior a gate include `packed::esm-link-error`, `packed::esm-large-link-error`
 | Patch | What it changes | Unmodified 0.18 | No-patch disposition / Thinpack evidence | Priority |
 | --- | --- | --- | --- | --- |
 | `quickjs-01-module-introspection.patch` | Adds `v82jsc_module_is_evaluated`, `v82jsc_module_eval_started`, `v82jsc_module_is_evaluating_async`, `has_loaded_module`, `get_loaded_module` for the v8x `Module::Evaluate` shim and stalled-TLA messages. | Helpers are absent; 0.18 has module status fields internally and `JS_GetModuleName`/`JS_GetModuleNamespace`, but no public "is evaluated" API. | **(a)** Do not port. Track module lifecycle in Thinpack/Rust `ModuleStore` from `Module::eval()` promises, `Promise::state()/result()`, and `Module::import` (the existing rquickjs backend already does this); declare each module once in the rquickjs loader to preserve the single-definition/no-rerun contract. Deduplicate loaded module requests in Thinpack's resolver/loader. | P1 |
-| `quickjs-08-dynamic-import-hook.patch` | Adds an embedder `v82jsc_dyn_import_hook` called by `import()` with function/basename/specifier/attributes/resolving functions. | **U as public API but different shape:** 0.18 has `JS_SetDynamicImportFunc` and `JS_FinishDynamicImport`. Both are in `quickjs/quickjs.h` and already declared in `rquickjs-sys`'s x86_64 binding. rquickjs's high-level `Loader` trait currently only returns a synchronous module; it does not expose an async host dynamic-import callback. | **(b)** Wire dynamic imports to Thinpack's loader using the public `JS_SetDynamicImportFunc`/`JS_FinishDynamicImport` path through `rquickjs::qjs` raw FFI in `thinpack-engine-rquickjs` (or a thin upstream rquickjs integration). This is needed for async `module.register` hooks and dynamic loader errors; do not add `JS_SetDynamicImportHook`. Existing at-risk tests include `packed::esm-hook-awaits-io`, `packed::esm-dynamic-resolution-error`, and `packed::esm-dynamic-link-error`. Fallback synchronous `JS_LoadModule` is enough only for simple imports without async host hooks. | P0 |
+| `quickjs-08-dynamic-import-hook.patch` | Adds an embedder `v82jsc_dyn_import_hook` called by `import()` with function/basename/specifier/attributes/resolving functions. | **U as public API but different shape:** 0.18 has `JS_SetDynamicImportFunc` and `JS_FinishDynamicImport`. Both are in `quickjs/quickjs.h` and already declared in `rquickjs-sys`'s x86_64 binding. rquickjs's high-level `Loader` trait currently only returns a synchronous module; it does not expose an async host dynamic-import callback. | **(b)** Wire dynamic imports to Thinpack's loader using the public `JS_SetDynamicImportFunc`/`JS_FinishDynamicImport` path through `rquickjs::qjs` raw FFI in `thinpack-engine`'s `rquickjs` backend (or a thin upstream rquickjs integration). This is needed for async `module.register` hooks and dynamic loader errors; do not add `JS_SetDynamicImportHook`. Existing at-risk tests include `packed::esm-hook-awaits-io`, `packed::esm-dynamic-resolution-error`, and `packed::esm-dynamic-link-error`. Fallback synchronous `JS_LoadModule` is enough only for simple imports without async host hooks. | P0 |
 | `quickjs-24-import-attribute-modules.patch` | Stops module-request dedup by name alone and respects import attributes in loaded-module identity; serializes attributes in module bytecode. | **Mostly U:** 0.18 has attribute-aware `js_module_attributes_equal`, `JSReqModuleEntry.attributes`, `js_find_loaded_module(name, attributes)`, `JS_SetModuleLoaderFunc2`, and `JS_SetModuleNormalizeFunc2`; rquickjs's `Resolver`/`Loader` traits already pass `ImportAttributes`. The one missing part is serializing `rme->attributes` in `JS_WriteModule`/`JS_ReadModule`. | **(b)/(a)** Use rquickjs's attribute-aware loader API. For the bytecode-cache edge case, skip QuickJS module bytecode caching for sources whose static imports carry non-default attributes, or make the cache key include attributes and redeclare from source; `Module::write` cannot represent per-request attributes in unmodified 0.18. Thinpack's loader already carries import attributes through its hook bridge (`encodeAttributes`/`parseAttributes` in `thinpack-loader/src/module-hooks.js`). | P1 (loader wiring); P2 cache caveat |
 | `quickjs-34-import-error-location.patch` | Reports V8-style "The requested module '…' does not provide an export named '…'" and marks the importer module for the link-error stack. | Not upstream; 0.18's `js_resolve_export_throw_error` still produces `Could not find export '…' in module '…'` and does not set the importer `fileName`. | **(a)** Implement Node-style module-graph validation in the Thinpack Rust loader before/around Compile/Link, producing the `SyntaxError` message, `fileName`, and importer stack frame. The loader already has source and resolver hooks; use an existing workspace parser (`thinpack-analyze` already depends on `oxc_parser`, or add the parser to `thinpack-loader`) or source-offset scanning to identify the original specifier/import line, then throw from JS/Rust with a constructed stack. This is required by `packed::esm-link-error`, `packed::esm-large-link-error`, `packed::esm-dynamic-link-error`, and `packed::fs-named-exports-missing` (which assert exact messages and `file:///app/importer.mjs:1`/`:2` locations). Also update `crates/thinpack-loader/src/module.js`'s CJS compile failure stack handling to use the facade. | P0 |
 | `quickjs-35-stalled-tla-location.patch` | Records the suspended async-module frame and exposes `v82jsc_module_stalled_location` for `GetStalledTopLevelAwaitMessages`. | Not upstream. | **(a)/(c)** Detect pending/stalled modules from the `Module::eval()` promise state in `ModuleStore` and report the module specifier (and TLA error) in JS/Rust. Exact source line/column of the stalled `await` is not available through public 0.18 APIs; accept less precise location if a message requires it, or document the gap. No current Thinpack test asserts the line/column. | P2 |
-| `quickjs-39-promise-mark-handled.patch` | Marks synchronous module evaluation rejection promises as handled (engine internal) and exposes `JS_PromiseMarkAsHandled`. | **U:** 0.18 has `JS_PromiseMarkAsHandled` and calls `js_promise_set_handled` in `js_execute_sync_module`; the public symbol is in `quickjs.h` and the rquickjs binding, and `rquickjs::Promise::result` already marks rejected promises handled. | Drop. Use `Promise::result()`/`JS_PromiseMarkAsHandled` in the rquickjs backend's module/evaluation plumbing; the existing `thinpack-engine-rquickjs` rejection tracking already removes handled rejections (`crates/thinpack-engine-rquickjs/src/lib.rs`). | Drop |
-| `quickjs-40-module-evaluation-exception.patch` | Exposes `v82jsc_module_get_exception` for reading `JSModuleDef.eval_exception`. | Not upstream; 0.18 stores `eval_exception` internally and surfaces it through the module's evaluation promise rejection. | **(a)** Use the `Module::eval()` promise's rejection result / `Promise::state()` in the Rust `ModuleStore` to populate `ModuleStatus::Rejected(ExceptionInfo)`; no C accessor needed. Existing contract tests in `crates/thinpack-engine-contract/src/cases/modules.rs` cover sync/TLA/syntax module rejection. | P1 |
+| `quickjs-39-promise-mark-handled.patch` | Marks synchronous module evaluation rejection promises as handled (engine internal) and exposes `JS_PromiseMarkAsHandled`. | **U:** 0.18 has `JS_PromiseMarkAsHandled` and calls `js_promise_set_handled` in `js_execute_sync_module`; the public symbol is in `quickjs.h` and the rquickjs binding, and `rquickjs::Promise::result` already marks rejected promises handled. | Drop. Use `Promise::result()`/`JS_PromiseMarkAsHandled` in the rquickjs backend's module/evaluation plumbing; the existing `thinpack-engine` `rquickjs` backend rejection tracking already removes handled rejections (`crates/thinpack-engine/src/rquickjs/error.rs`). | Drop |
+| `quickjs-40-module-evaluation-exception.patch` | Exposes `v82jsc_module_get_exception` for reading `JSModuleDef.eval_exception`. | Not upstream; 0.18 stores `eval_exception` internally and surfaces it through the module's evaluation promise rejection. | **(a)** Use the `Module::eval()` promise's rejection result / `Promise::state()` in the Rust `ModuleStore` to populate `ModuleStatus::Rejected(JsError)`; no C accessor needed. Existing contract tests in `crates/thinpack-engine/src/rquickjs/contract/cases/modules.rs` cover sync/TLA/syntax module rejection. | P1 |
 | `quickjs-42-module-namespace-constructor.patch` | Adds `v82jsc_new_module_namespace` and `v82jsc_module_namespace_set` to create/set exports on V8 synthetic module namespaces. | Not upstream. 0.18 has public C-module APIs `JS_NewCModule`/`JS_AddModuleExport`/`JS_SetModuleExport` (already bound), and rquickjs exposes `Module::declare_def`/`Module::namespace`; pure JS modules expose real `JS_GetModuleNamespace`. | **(a)/(b)** Do not create raw namespace objects. Continue Thinpack's existing pattern of generating JS facade module sources for CommonJS/builtin/JSON (`module_from_format` in `crates/thinpack-loader/src/esm.rs` already emits JS wrappers for `commonjs` and `builtin`; emit a JS module for `json`, or use `Module::declare_def`/`JS_NewCModule` through public API where a native module is cleaner). Check packed named-export tests (`builtin-named-exports`, `fs-named-exports`, `cjs-named-exports`) and module namespace identity/immutability. | P1 (loader migration) |
 | `quickjs-49-reexport-error-location.patch` | Refactors re-export missing-export errors to report the requesting module and specifier/import name. | Not upstream; 0.18 still reports the re-exported target module in `js_build_module_ns`/multi-level cases. | **(a)** Include re-exports in the Rust loader's ESM graph validation/error construction (same action as patch 34). This gives V8-style messages and importer locations without QuickJS source changes. | P1 |
 | `quickjs-50-v8-undefined-export-message.patch` | Changes missing local export compile error to V8's `"Export 'x' is not defined in module"`. | Not upstream; 0.18 uses `"exported variable '%s' does not exist"` in `add_module_variables`. | **(a)/(c)** Translate the message at the loader/compilation boundary when compiling Thinpack-managed modules (inspect the `SyntaxError.message` in Rust/JS and rethrow a Node-shaped `SyntaxError` before user code sees it), or accept/document as an engine wording difference if a user evaluates module source directly. No current packed/local test requires the new wording. | P2 |
@@ -160,10 +160,10 @@ behavior. Thinpack's old stack formatting was largely in v8x
 `src/quickjs/exception.rs` (V8 C-API callbacks, source-line column correction,
 CallSite formatting, host stack boundaries) plus these C patches. In the
 no-patch world, the replacement belongs in a Thinpack JS bootstrap
-(`crates/thinpack-engine-rquickjs/src/core.rs`'s injected scripts or a shared
+(`crates/thinpack-engine/src/rquickjs/core/`'s injected scripts or a shared
 runtime bootstrap) for JS-visible `Error.prototype.stack`/`prepareStackTrace` and
-in Rust exception conversion (`crates/thinpack-engine-rquickjs/src/lib.rs` and
-`crates/thinpack-engine`'s `ExceptionInfo`) for host-visible `ExceptionInfo`.
+in Rust exception conversion (`crates/thinpack-engine/src/rquickjs/error.rs` and
+`crates/thinpack-engine`'s `JsError`) for host-visible `JsError`.
 The JS bootstrap can obtain QuickJS's real CallSite prototype from a temporary
 `Error.prepareStackTrace = (_, frames) => frames` capture and add missing methods
 to that prototype; it must preserve user-defined `Error.prepareStackTrace`.
@@ -181,7 +181,7 @@ loader hook errors.
 | Patch | What it changes | Unmodified 0.18 | No-patch disposition / Thinpack evidence | Priority |
 | --- | --- | --- | --- | --- |
 | `quickjs-09-callsite-api.patch` | Captures `this_val` on frames and adds the remaining V8 CallSite surface (`getThis`, `getTypeName`, `getMethodName`, `getScriptNameOrSourceURL`, `getEvalOrigin`, `getPromiseIndex`, `getPosition`, enclosing line/column, `isEval`, `isToplevel`, `isAsync`, `isPromiseAll`, `toString`). | Base methods exist (`isNative`, `isConstructor`, `getFileName`, `getFunction`, `getFunctionName`, `getLineNumber`, `getColumnNumber`); the rest are absent. | **(a)/(c)** JS bootstrap can extend the CallSite prototype with faithful aliases/implementations for methods derivable from the base data (`getScriptNameOrSourceURL` → `getFileName`; JS `toString`; `getEvalOrigin`/`getPromiseIndex`/enclosing positions placeholders) and approximations for the rest. Data not exposed by native 0.18 (`this_val`, exact `isToplevel`/`isAsync`/`getMethodName`) is an accepted gap; Thinpack tests only consume `getFunctionName/getFileName/getLineNumber/getColumnNumber` in `crates/thinpack-node-internals/src/binding_util.js`'s `getCallSites`. | P1 |
-| `quickjs-11-error-stack-header.patch` | Prepends V8's `name: message` header to Error stacks (lazily for genuine Errors) and filters derived Error constructor frames. | Not upstream; 0.18's `js_error_get_stack` returns raw frames, and `js_error_constructor` skips only the first level. | **(a)** Wrap the `Error.prototype.stack` accessor in the JS bootstrap to compute/prepend `<name>: <message>` using the error's current `name`/`message`, without double-prefixing frames/prepared results and preserving assignment semantics; normalize host-boundary `ExceptionInfo.stack` in Rust too. This is needed by `test-events-uncaught-exception-stack.js`, console/assert output, and loader error formatting. Derived-constructor frame filtering cannot be done perfectly after capture; accept that minor frame difference. | P0 (existing Node stack test + basic output) |
+| `quickjs-11-error-stack-header.patch` | Prepends V8's `name: message` header to Error stacks (lazily for genuine Errors) and filters derived Error constructor frames. | Not upstream; 0.18's `js_error_get_stack` returns raw frames, and `js_error_constructor` skips only the first level. | **(a)** Wrap the `Error.prototype.stack` accessor in the JS bootstrap to compute/prepend `<name>: <message>` using the error's current `name`/`message`, without double-prefixing frames/prepared results and preserving assignment semantics; normalize host-boundary `JsError.stack` in Rust too. This is needed by `test-events-uncaught-exception-stack.js`, console/assert output, and loader error formatting. Derived-constructor frame filtering cannot be done perfectly after capture; accept that minor frame difference. | P0 (existing Node stack test + basic output) |
 | `quickjs-16-async-stack-frame.patch` | Injects synthetic `at async file:line:col` frames on rejected Errors propagated through `await`, appends synthetic CallSite data for deno_core's private symbol, and adds await keyword source locations. | Not upstream; `js_async_function_resolve_call`/parser have no async-frame stitching or await source-loc capture. | **(c)** No public 0.18 API exposes suspended async frames or opcode source locations; reconstructing V8 async stacks would require engine instrumentation (or source rewriting of async functions). Accept/document the absence of V8 async stack frames. Synchronous stacks and loader/link error stacks are handled by the facade. No current Thinpack test asserts `at async` frames; `test-util-callbackify` is already ignored for child stack-format differences. | P2 (accept/document) |
 | `quickjs-19-v8-property-errors.patch` | Changes null/undefined property read/write TypeError messages to V8's `"Cannot read properties of ..."` wording. | Not upstream; 0.18 still uses `"cannot read property ... of null"` / `"cannot set property ..."`. | **(c)** Engine-thrown errors caught by arbitrary user JS cannot be globally retranslated without a source transform or engine change. Translate only at host/loader/op boundaries where Thinpack owns the error object if a test requires it; otherwise document the wording gap. No current manifest entry asserts these exact messages. | P2 (accept/document) |
 | `quickjs-20-callsite-constructor.patch` | Returns `null` from CallSite `getLineNumber`/`getColumnNumber` when the frame has no source position. | **U:** 0.18's `js_callsite_getnumber` already returns `JS_NULL` when `*field < 0`. | Drop. | Drop |
@@ -189,7 +189,7 @@ loader hook errors.
 | `quickjs-26-eval-origin-filename.patch` | Makes JS `eval` inherit the calling frame's filename instead of `"<input>"`. | Not upstream (`JS_EvalObject` still passes `"<input>"`). | **(a)/(c)** Host-evaluated scripts via rquickjs `Ctx::eval_with_options` / `JS_Eval` already take a filename; Thinpack can pass the real filename from `core.evalContext`/`node:vm`. Direct JS `eval` calls inside functions will still show `<input>` unless we wrap `eval` (direct eval semantics make a global JS wrapper unsafe); accept/document that edge. | P2 |
 | `quickjs-30-error-stack-values.patch` | Lets `Error.prototype.stack` setter accept arbitrary values and sets an own property on the home `Error.prototype` object. | Not upstream; 0.18's setter rejects non-strings and setting the home object. | **(a)** Replacing the stack accessor in the JS bootstrap can accept arbitrary values (define/update own property where possible) for user code; home-object edge case can be documented. Existing `test-util-inspect.js` exercises `err.stack = value` and is currently ignored anyway. | P2 |
 | `quickjs-36-preserve-error-stack.patch` | Avoids rebuilding/overwriting an Error that already has a stack when thrown; adds `v82jsc_clear_error_backtrace`. | No explicit guard upstream, but 0.18's `can_store_error_stack` refuses to overwrite an Error with non-undefined `u.object_data`, so the main "don't clobber existing stack" outcome is mostly native behavior. The V8 clear helper is V8-glue specific. | **(a)** Verify with JS-bootstrap stack wrapper tests that rethrowing/catching an existing Error preserves its stack and custom stacks; avoid introducing a JS wrapper that overwrites own `stack` properties. Test `test-events-uncaught-exception-stack.js` and loader error stack propagation. | P1 |
-| `quickjs-37-embedder-prepare-stack.patch` | Adds a separate embedder `prepareStackTrace` callback and defers user prepare callback lazily until `.stack` is read; adds get/set callback APIs. | Not upstream as an embedder hook. 0.18 does expose the native JS `Error.prepareStackTrace` property and calls it eagerly during `build_backtrace`; it has no separate C callback. | **(a)/(c)** Use the native JS `Error.prepareStackTrace` behavior, wrapping it in the bootstrap as needed to format V8-style CallSites and to keep `getCallSites` from invoking unrelated user callbacks by temporarily swapping/restoring the property as `binding_util.js` already does. Exact V8 lazy-on-first-read timing and a native source-map-aware C callback are not available; implement Rust-side source-map/stack normalization in the `ExceptionInfo` path and document lazy timing differences. | P1 |
+| `quickjs-37-embedder-prepare-stack.patch` | Adds a separate embedder `prepareStackTrace` callback and defers user prepare callback lazily until `.stack` is read; adds get/set callback APIs. | Not upstream as an embedder hook. 0.18 does expose the native JS `Error.prepareStackTrace` property and calls it eagerly during `build_backtrace`; it has no separate C callback. | **(a)/(c)** Use the native JS `Error.prepareStackTrace` behavior, wrapping it in the bootstrap as needed to format V8-style CallSites and to keep `getCallSites` from invoking unrelated user callbacks by temporarily swapping/restoring the property as `binding_util.js` already does. Exact V8 lazy-on-first-read timing and a native source-map-aware C callback are not available; implement Rust-side source-map/stack normalization in the `JsError` path and document lazy timing differences. | P1 |
 | `quickjs-38-preserve-custom-async-stack.patch` | Preserves prototype stack accessor/custom stack when appending async frames. | Not upstream (no async frame appending). | **(c)** Async stack gap; accept/document. JS bootstrap stack wrappers must not overwrite custom own stack properties. | P2 |
 | `quickjs-41-call-expression-typeerror.patch` | Calls a Rust V8-error helper with the call expression source location to format/locate `"not a function"` TypeErrors. | Not upstream; 0.18 raises generic `TypeError: not a function`. | **(c)** Exact call-expression error location/wording for user-caught engine TypeErrors is engine-specific; Rust can normalize host-op errors, and loader/vm boundaries can wrap compile/eval errors, but arbitrary JS `x()` remains QuickJS wording. Accept/document. | P2 |
 | `quickjs-44-dynamic-import-location.patch` | Adds async-frame skip markers and object-literal source locations for dynamic import rejection stacks; adds `v82jsc_ensure_error_backtrace`. | Not upstream. | **(c)** Dynamic import errors surfaced by Thinpack's loader should carry Node-shaped messages/stacks via the Rust loader wrapper (P0 action for patch 34). Async importer stitching and object-literal locations remain V8-only gaps; accept/document. | P2 |
@@ -321,7 +321,7 @@ none should be copied into QuickJS-NG or used as a reason to patch QuickJS.
   - `src/quickjs/serializer.rs` — V8 `ValueSerializer`/`ValueDeserializer`
     implemented over `JS_WriteObject`/`JS_ReadObject` plus a custom graph/transfer
     format. Thinpack's rquickjs backend needs its own serializer (currently
-    explicit throwing stubs in `crates/thinpack-engine-rquickjs/src/core.rs`);
+    explicit throwing stubs in `crates/thinpack-engine/src/rquickjs/core/`);
     this is a Rust/JS implementation task, not a QuickJS patch.
   - `src/quickjs/snapshot.rs` — v8x V8 snapshot tape over the V8 C ABI and
     `JS_WriteObject`/`JS_ReadObject`. Thinpack's native rquickjs runtime does
@@ -361,10 +361,10 @@ rquickjs/QuickJS-NG APIs already in the vendored header/bindings.
 
 1. **Error/stack compatibility facade in JS bootstrap + Rust exception
    conversion.**
-   - Location: rquickjs bootstrap (extend `crates/thinpack-engine-rquickjs/src/core.rs`'s
+   - Location: rquickjs bootstrap (extend `crates/thinpack-engine/src/rquickjs/core/`'s
      injected scripts or share a production bootstrap in `crates/thinpack-core`/
      `thinpack-rt` so all contexts/realm contexts get it); host conversion in
-     `crates/thinpack-engine-rquickjs/src/lib.rs` and `ExceptionInfo` consumers.
+     `crates/thinpack-engine/src/rquickjs/error.rs` and `JsError` consumers.
    - Actions: wrap the native `Error.prototype.stack` getter to prepend
      `<name>: <message>` lazily and preserve existing/custom/null stacks; extend
      the native CallSite prototype (obtained via a temporary
@@ -383,7 +383,7 @@ rquickjs/QuickJS-NG APIs already in the vendored header/bindings.
 
 2. **Node-style ESM graph validation and link errors in the Thinpack loader.**
    - Location: `crates/thinpack-loader` ESM resolver/loader + rquickjs backend
-     module integration (`crates/thinpack-engine-rquickjs/src/lib.rs`); reuse
+     module integration (`crates/thinpack-engine/src/rquickjs/modules/`); reuse
      workspace parser infrastructure (`oxc_parser` already in
      `crates/thinpack-analyze`, or a small source-offset scanner) to record
      import/export names, original specifiers, reexports, and line/column
@@ -399,7 +399,7 @@ rquickjs/QuickJS-NG APIs already in the vendored header/bindings.
      assert exact messages and frames (`crates/thinpack-rt/tests/packed.rs`).
 
 3. **Populate `import.meta` through public rquickjs Module API.**
-   - Location: rquickjs loader integration in `crates/thinpack-engine-rquickjs`
+   - Location: rquickjs loader integration in `crates/thinpack-engine/src/rquickjs`
      / production `thinpack-loader`.
    - Actions: call `Module::meta()` on declared/loaded modules and set `url`,
      `filename`, `dirname`, `main`, and supported `resolve` fields before
@@ -411,7 +411,7 @@ rquickjs/QuickJS-NG APIs already in the vendored header/bindings.
 
 4. **Wire async dynamic import + async loader hooks through public
    `JS_SetDynamicImportFunc`/`JS_FinishDynamicImport`.**
-   - Location: `crates/thinpack-engine-rquickjs` rquickjs loader/raw `qjs`
+   - Location: `crates/thinpack-engine/src/rquickjs` rquickjs loader/raw `qjs`
      boundary; if high-level rquickjs lacks the hook, call the already-bound
      public symbols or contribute a generic rquickjs loader extension (not a
      QuickJS patch).
@@ -438,7 +438,7 @@ rquickjs/QuickJS-NG APIs already in the vendored header/bindings.
      `v82jsc_adjust_function_line_number`.
 
 6. **Deliver the Thinpack rquickjs structured-clone/transfer serializer.**
-   - Location: `crates/thinpack-engine-rquickjs/src/core.rs` (`serialize`/
+   - Location: `crates/thinpack-engine/src/rquickjs/core/` (`serialize`/
      `deserialize` currently throw), `crates/node/worker-threads`,
      `crates/thinpack-loader/src/module-hooks.js`/`hooks.js`, and
      `crates/thinpack-core/src/worker.rs`/SAB store integration.
@@ -463,13 +463,13 @@ rquickjs/QuickJS-NG APIs already in the vendored header/bindings.
    - Covers patches 01/24/39/40/42/49 and reinforces 34/63. Check
      `packed::builtin-named-exports`, `fs-named-exports`, `cjs-named-exports`,
      `module-paths`, `esm-js-in-module-package`, and module rejection contract
-     cases (`crates/thinpack-engine-contract/src/cases/modules.rs`).
+     cases (`crates/thinpack-engine/src/rquickjs/contract/cases/modules.rs`).
 
 8. **Promise hooks / async context best-effort.**
    - Wire `Runtime::set_promise_hook` through the rquickjs backend where
      Thinpack's `async_hooks.js` currently calls `op_set_promise_hooks`, and
      keep explicit async-context propagation in timers/immediates/op dispatch
-     (`async_context_frame.js`, `timers.js`, `crates/thinpack-engine-rquickjs`
+     (`async_context_frame.js`, `timers.js`, `crates/thinpack-engine/src/rquickjs`
      timer/op paths). Use the available `INIT`/`RESOLVE` and thenable hooks;
      document that unmodified 0.18 lacks per-reaction before/after and
      job-context hooks, so async-local propagation across native promise/`await`
@@ -537,9 +537,9 @@ Run gates from `repo_root` with the default QuickJS feature set:
 1. **Lint/commit gate:** `cargo xtask lint` (rustfmt + workspace
    `clippy --workspace --all-targets` over QuickJS).
 2. **Workspace/unit/contract suites:** `cargo test --workspace -- --test-threads 8`
-   (the CI job; includes `thinpack-engine`, `thinpack-engine-rquickjs`'s shared
-   contract suite, ops tests, packed/node suites, and capability tests). Narrow
-   iteration: `cargo test -p thinpack-engine -p thinpack-engine-rquickjs`,
+   (the CI job; includes `thinpack-engine` and its embedded `contract` suite,
+   ops tests, packed/node suites, and capability tests). Narrow
+   iteration: `cargo test -p thinpack-engine`,
    `cargo test -p thinpack-ops -p thinpack-ops-macros`.
 3. **Node compatibility suite:** `cargo test -p thinpack-rt --test node`
    (`crates/thinpack-rt/tests/node.rs` + `tests/node/config.toml`). Useful

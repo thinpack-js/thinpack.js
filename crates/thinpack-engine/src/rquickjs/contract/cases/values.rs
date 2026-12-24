@@ -1,5 +1,5 @@
 use super::super::support::{CaseResult, Engine, echo_value, ensure_eq, sync_fail};
-use crate::{Extension, JsError, OpDecl, OpOutcome, OpValue};
+use crate::{Extension, JsError, OpOutcome, OpValue, test_ops};
 
 fn normalize(value: &OpValue) -> OpValue {
     match value {
@@ -94,8 +94,8 @@ pub(crate) async fn value_round_trips_and_error_mapping() -> CaseResult {
     let mut engine = Engine::new()?;
     engine.install(
         Extension::new("values")
-            .op(OpDecl::sync("echo", echo_value))
-            .op(OpDecl::sync("fail_sync", sync_fail)),
+            .op(test_ops::sync!("echo", echo_value))
+            .op(test_ops::sync!("fail_sync", sync_fail)),
     )?;
 
     let big = "1234567890123456789012345678901234567890";

@@ -205,7 +205,7 @@ use crate::loader::ModuleLoader;
 use crate::module::ModuleStatus;
 use crate::runtime::OpOutcome;
 use crate::source::ExtensionFileSource;
-use crate::state::{CoreState, SettledOp, SettledValue};
+use crate::state::{CoreState, SettledOp};
 use crate::value::{OpValue, PromiseId};
 
 #[cfg(test)]
@@ -258,8 +258,6 @@ use self::ops::{
     PendingJsPromise, commit_op_functions, install_promise_bridge, invoke_direct_host_in_ctx,
     prepare_op_functions, resolve_direct_host_output_in_ctx, resolve_direct_promise_in_ctx,
 };
-#[cfg(test)]
-use self::ops::{reject_promise_in_ctx, resolve_promise_in_ctx};
 use self::timers::{TimerStore, fire_timer, install_timer_bridge};
 
 const BOOTSTRAP: ExtensionFileSource = ExtensionFileSource::new_compressed(
@@ -282,8 +280,6 @@ pub(crate) struct BridgeHelpers {
     promise_id_atom: Option<qjs::JSAtom>,
     invoke_timer: Option<qjs::JSValue>,
     make_error: Option<Persistent<Function<'static>>>,
-    #[cfg(test)]
-    big_int_from_string: Option<Persistent<Function<'static>>>,
     notify_unhandled_rejection: Option<Persistent<Function<'static>>>,
     notify_handled_rejection: Option<Persistent<Function<'static>>>,
     pub(crate) pending_js_promises: RefCell<FxHashMap<PromiseId, PendingJsPromise>>,
@@ -319,10 +315,6 @@ impl BridgeHelpers {
             Ok(Persistent::save(ctx, func))
         };
         loaded.make_error = Some(save_fn("makeError")?);
-        #[cfg(test)]
-        {
-            loaded.big_int_from_string = Some(save_fn("bigIntFromString")?);
-        }
         loaded.notify_unhandled_rejection = Some(save_fn("notifyUnhandledRejection")?);
         loaded.notify_handled_rejection = Some(save_fn("notifyHandledRejection")?);
         Ok(loaded)
@@ -349,10 +341,6 @@ impl BridgeHelpers {
             self.invoke_timer = None;
         }
         self.make_error = None;
-        #[cfg(test)]
-        {
-            self.big_int_from_string = None;
-        }
         self.notify_unhandled_rejection = None;
         self.notify_handled_rejection = None;
     }
@@ -370,18 +358,6 @@ impl BridgeHelpers {
         self.make_error
             .as_ref()
             .expect("makeError helper is installed")
-            .clone()
-            .restore(ctx)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn big_int_from_string<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-    ) -> rquickjs::Result<Function<'js>> {
-        self.big_int_from_string
-            .as_ref()
-            .expect("bigIntFromString helper is installed")
             .clone()
             .restore(ctx)
     }
@@ -738,36 +714,12 @@ impl RQuickJsRuntime {
                 else {
                     break;
                 };
-                #[cfg(test)]
-                match value {
-                    SettledValue::Value(OpValue::Error(error)) => {
-                        reject_promise_in_ctx(&ctx, &self.bridge, promise_id, &error)
-                            .map_err(|error| map_engine_error(&ctx, error))?;
-                    }
-                    SettledValue::Value(value) => {
-                        resolve_promise_in_ctx(&ctx, &self.bridge, promise_id, value)
-                            .map_err(|error| map_engine_error(&ctx, error))?;
-                    }
-                    SettledValue::Direct(output) => {
-                        if host {
-                            let result = resolve_direct_host_output_in_ctx(&ctx, output);
-                            state.borrow_mut().host_results.insert(promise_id, result);
-                        } else {
-                            resolve_direct_promise_in_ctx(&ctx, &self.bridge, promise_id, output)
-                                .map_err(|error| map_engine_error(&ctx, error))?;
-                        }
-                    }
-                }
-                #[cfg(not(test))]
-                {
-                    let SettledValue::Direct(output) = value;
-                    if host {
-                        let result = resolve_direct_host_output_in_ctx(&ctx, output);
-                        state.borrow_mut().host_results.insert(promise_id, result);
-                    } else {
-                        resolve_direct_promise_in_ctx(&ctx, &self.bridge, promise_id, output)
-                            .map_err(|error| map_engine_error(&ctx, error))?;
-                    }
+                if host {
+                    let result = resolve_direct_host_output_in_ctx(&ctx, value);
+                    state.borrow_mut().host_results.insert(promise_id, result);
+                } else {
+                    resolve_direct_promise_in_ctx(&ctx, &self.bridge, promise_id, value)
+                        .map_err(|error| map_engine_error(&ctx, error))?;
                 }
             }
             Ok(())

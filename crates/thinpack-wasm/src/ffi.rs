@@ -660,14 +660,26 @@ fn materialize_embedded_library(bytes: &[u8]) -> Result<PathBuf, String> {
     ))
 }
 
+/// Returns the effective user ID of the current process.
 #[cfg(unix)]
-fn effective_uid() -> u32 {
+#[must_use]
+pub fn effective_uid() -> u32 {
     // SAFETY: `geteuid` takes no arguments, has no preconditions, and always succeeds.
     unsafe { libc::geteuid() }
 }
 
+/// Ensures `directory` exists as a non-symlink directory private to the current user.
+///
+/// On Unix, existing directories owned by the current user with looser permissions
+/// are tightened to mode `0o700` only when `tighten_existing` is `true`.
+///
+/// # Errors
+///
+/// Returns an error if creating the directory fails, if the path is not a regular
+/// directory (or is a symlink/reparse point), or if Unix ownership or permissions
+/// are not private to the current user.
 #[cfg(unix)]
-fn prepare_private_directory(directory: &Path, tighten_existing: bool) -> io::Result<()> {
+pub fn prepare_private_directory(directory: &Path, tighten_existing: bool) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
     create_parent_directories(directory)?;
@@ -712,8 +724,14 @@ fn prepare_private_directory(directory: &Path, tighten_existing: bool) -> io::Re
     Ok(())
 }
 
+/// Ensures `directory` exists as a non-symlink directory private to the current user.
+///
+/// # Errors
+///
+/// Returns an error if creating the directory fails or if the path is not a regular
+/// directory (or is a symlink/reparse point).
 #[cfg(not(unix))]
-fn prepare_private_directory(directory: &Path, _tighten_existing: bool) -> io::Result<()> {
+pub fn prepare_private_directory(directory: &Path, _tighten_existing: bool) -> io::Result<()> {
     create_parent_directories(directory)?;
     match fs::create_dir(directory) {
         Ok(()) => {}

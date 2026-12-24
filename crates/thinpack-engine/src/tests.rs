@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use crate::OpValue::{Array, ArrayBuffer, BigInt, Bool, Bytes, Null, Number, Object, Text, Void};
 use crate::{
-    CoreError, DispatchError, Extension, ExtensionFileSource, JsError, LoopExit, ModuleHost,
-    ModuleId, ModuleLoader, ModuleSource, ModuleStatus, OpDecl, OpFuture, OpId, OpMode, OpOutcome,
-    OpState, OpValue, PromiseId, ResolvedModule, ResourceId, ResourceTable, RuntimeCore, Turn,
+    CoreError, Extension, ExtensionFileSource, JsError, LoopExit, ModuleHost, ModuleId,
+    ModuleLoader, ModuleSource, ModuleStatus, OpFuture, OpId, OpMode, OpOutcome, OpState, OpValue,
+    PromiseId, ResolvedModule, ResourceId, ResourceTable, RuntimeCore, Turn, test_ops,
 };
 
 fn test_core() -> RuntimeCore {
@@ -124,9 +124,9 @@ fn state_take(state: &mut OpState, _args: Vec<OpValue>) -> OpFuture {
 fn registers_ops_atomically_and_rolls_back_backend_failures() {
     let mut core = test_core();
     let ext = Extension::new("math")
-        .op(OpDecl::sync("add", sync_add))
-        .op(OpDecl::async_op("delayed_add", delayed_add))
-        .op(OpDecl::lazy_async("lazy_ready", ready_value));
+        .op(test_ops::sync!("add", sync_add))
+        .op(test_ops::async_op!("delayed_add", delayed_add))
+        .op(test_ops::lazy_async!("lazy_ready", ready_value));
     core.register_extension(ext).expect("register");
     for (name, mode) in [
         ("add", OpMode::Sync),
@@ -136,16 +136,16 @@ fn registers_ops_atomically_and_rolls_back_backend_failures() {
         assert_eq!(core.op_decl(op_id(&core, name)).expect("d").mode(), mode);
     }
     assert!(core.op_decl(OpId(99)).is_none());
-    let duplicate = Extension::new("dup").op(OpDecl::sync("add", sync_add));
+    let duplicate = Extension::new("dup").op(test_ops::sync!("add", sync_add));
     let error = core.register_extension(duplicate).unwrap_err();
     assert!(matches!(error, CoreError::DuplicateOp("add")));
 
     core.set_fail_install_after(1);
     let failing = || {
         Extension::new("fail")
-            .op(OpDecl::sync("a", sync_add))
-            .op(OpDecl::sync("b", sync_add))
-            .op(OpDecl::sync("c", sync_add))
+            .op(test_ops::sync!("a", sync_add))
+            .op(test_ops::sync!("b", sync_add))
+            .op(test_ops::sync!("c", sync_add))
     };
     let error = core.register_extension(failing()).unwrap_err();
     assert_eq!(error.exception(), None);
@@ -179,7 +179,7 @@ fn registers_ops_atomically_and_rolls_back_backend_failures() {
 fn registers_extension_state_and_startup_scripts() {
     let mut core = test_core();
     let extension = Extension::new("startup")
-        .op(OpDecl::sync("add", sync_add))
+        .op(test_ops::sync!("add", sync_add))
         .js_file(ExtensionFileSource::new(
             "first.js",
             "globalThis.first = 1;",
@@ -204,7 +204,7 @@ fn registers_extension_state_and_startup_scripts() {
 fn rejects_undecodable_extension_sources_before_side_effects() {
     let mut core = test_core();
     let extension = Extension::new("broken")
-        .op(OpDecl::sync("broken", sync_add))
+        .op(test_ops::sync!("broken", sync_add))
         .js_file(ExtensionFileSource::new_compressed(
             "broken.js",
             &[0, 1, 2, 3],
@@ -252,11 +252,11 @@ async fn dispatches_sync_async_lazy_and_tracks_host_results() {
     let mut core = test_core();
     core.register_extension(
         Extension::new("ops")
-            .op(OpDecl::sync("add", sync_add))
-            .op(OpDecl::async_op("ready", ready_value))
-            .op(OpDecl::lazy_async("lazy", ready_value))
-            .op(OpDecl::async_op("delayed", delayed_add))
-            .op(OpDecl::async_op("fail", failing_op)),
+            .op(test_ops::sync!("add", sync_add))
+            .op(test_ops::async_op!("ready", ready_value))
+            .op(test_ops::lazy_async!("lazy", ready_value))
+            .op(test_ops::async_op!("delayed", delayed_add))
+            .op(test_ops::async_op!("fail", failing_op)),
     )
     .expect("register");
     let sum = core
@@ -286,14 +286,10 @@ async fn flushes_dispatched_settlements_only_after_backend_calls() {
     let mut core = test_core();
     core.register_extension(
         Extension::new("ops")
-            .op(OpDecl::async_op("ready", ready_value))
-            .op(OpDecl::sync("add", sync_add)),
+            .op(test_ops::async_op!("ready", ready_value))
+            .op(test_ops::sync!("add", sync_add)),
     )
     .expect("register");
-    let dispatcher = core.dispatcher();
-    let error = dispatcher.invoke(OpId(99), vec![]).unwrap_err();
-    assert_eq!(error, DispatchError::UnknownOp(OpId(99)));
-    assert_eq!(error.to_string(), "op 99 is not registered");
 
     core.evaluate(
         r#"
@@ -314,8 +310,8 @@ async fn dispatcher_ref_unref_and_cancellation_lifecycle() {
     let mut core = test_core();
     core.register_extension(
         Extension::new("ops")
-            .op(OpDecl::async_op("delayed", delayed_value))
-            .op(OpDecl::async_op_with_state("never", state_take)),
+            .op(test_ops::async_op!("delayed", delayed_value))
+            .op(test_ops::async_op_with_state!("never", state_take)),
     )
     .expect("register");
     let dispatcher = core.dispatcher();
@@ -350,8 +346,8 @@ async fn cancels_promises_preserves_siblings_and_keeps_js_results_private() {
     let mut core = test_core();
     core.register_extension(
         Extension::new("ops")
-            .op(OpDecl::async_op("never", never_value))
-            .op(OpDecl::async_op("delayed", delayed_value)),
+            .op(test_ops::async_op!("never", never_value))
+            .op(test_ops::async_op!("delayed", delayed_value)),
     )
     .expect("register");
     let canceled = invoke_promise(&mut core, "never", vec![]);
@@ -390,7 +386,7 @@ async fn cancels_promises_preserves_siblings_and_keeps_js_results_private() {
 #[tokio::test]
 async fn exit_request_terminates_loop_ahead_of_work() {
     let mut core = test_core();
-    core.register_extension(Extension::new("slow").op(OpDecl::async_op("never", never_value)))
+    core.register_extension(Extension::new("slow").op(test_ops::async_op!("never", never_value)))
         .expect("register");
     let _ = invoke_promise(&mut core, "never", vec![]);
     core.evaluate(
@@ -483,8 +479,10 @@ async fn waits_for_deadline_and_unrefed_handles_do_not_hold_loop_open() {
 #[tokio::test]
 async fn unrefed_due_timer_runs_while_promise_waits_and_settles_race() {
     let mut core = test_core();
-    core.register_extension(Extension::new("ops").op(OpDecl::async_op("delayed", delayed_value)))
-        .expect("register");
+    core.register_extension(
+        Extension::new("ops").op(test_ops::async_op!("delayed", delayed_value)),
+    )
+    .expect("register");
     let promise = invoke_promise(&mut core, "delayed", vec![]);
     core.evaluate(
         r"
@@ -509,7 +507,7 @@ async fn unrefed_due_timer_runs_while_promise_waits_and_settles_race() {
     );
 
     let mut core = test_core();
-    core.register_extension(Extension::new("ops").op(OpDecl::async_op("add", delayed_add)))
+    core.register_extension(Extension::new("ops").op(test_ops::async_op!("add", delayed_add)))
         .expect("register");
     let promise = invoke_promise(&mut core, "add", vec![Number(2.0), Number(3.0)]);
     core.evaluate("globalThis.events = []; setTimeout(() => events.push('later'), 40); 0")
@@ -702,8 +700,8 @@ async fn state_aware_ops_move_and_drop_resources() {
     let mut core = test_core();
     core.register_extension(
         Extension::new("state")
-            .op(OpDecl::async_op_with_state("take", state_take))
-            .op(OpDecl::lazy_async_with_state("take_lazy", state_take)),
+            .op(test_ops::async_op_with_state!("take", state_take))
+            .op(test_ops::lazy_async_with_state!("take_lazy", state_take)),
     )
     .expect("register");
     let tracked_flag = Rc::new(Cell::new(false));
@@ -747,7 +745,7 @@ fn carries_value_and_error_variants() {
         "Error [ERR_BOOM]: boom\nat demo.js:1:1"
     );
     let mut core = test_core();
-    core.register_extension(Extension::new("values").op(OpDecl::sync("echo", echo_one)))
+    core.register_extension(Extension::new("values").op(test_ops::sync!("echo", echo_one)))
         .expect("register");
     let echo = op_id(&core, "echo");
     let values = [
@@ -808,33 +806,5 @@ fn js_error_properties_keep_code_synced() {
             .filter(|(k, _)| k == "code")
             .count(),
         1
-    );
-}
-
-#[test]
-fn dispatcher_invoke_sync_dispatches_borrowed_slices_and_rejects_async() {
-    let mut core = test_core();
-    core.register_extension(
-        Extension::new("sync")
-            .op(OpDecl::sync("add", sync_add))
-            .op(OpDecl::async_op("ready", ready_value)),
-    )
-    .expect("register");
-    let dispatcher = core.dispatcher();
-    let add = op_id(&core, "add");
-    let ready = op_id(&core, "ready");
-    assert_eq!(
-        dispatcher
-            .invoke_sync(add, &[Number(3.0), Number(4.0)])
-            .expect("sync"),
-        Number(7.0)
-    );
-    assert_eq!(
-        dispatcher.invoke_sync(ready, &[]).unwrap_err(),
-        DispatchError::NotSync(ready)
-    );
-    assert_eq!(
-        dispatcher.invoke_sync(OpId(99), &[]).unwrap_err(),
-        DispatchError::UnknownOp(OpId(99))
     );
 }

@@ -1,0 +1,164 @@
+use std::borrow::Cow;
+use std::ffi::CString;
+
+use thinpack_engine::rquickjs::qjs;
+
+fn contains_keyword(source: &str, keyword: &str) -> bool {
+    let bytes = source.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut start = 0;
+    while let Some(offset) = source[start..].find(keyword) {
+        let pos = start + offset;
+        let end = pos + keyword.len();
+        let before_ok = pos == 0 || !is_ident(bytes[pos - 1]);
+        let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Detects ESM syntax (`import`/`export` declarations, `import.meta`, or
+/// top-level `await`) by probing `QuickJS`'s own compile-only parser: valid CJS
+/// wrapper syntax stays `CommonJS`, and syntax that only parses as a module runs
+/// as ESM.
+pub(crate) fn is_esm_source(source: &str) -> bool {
+    struct RawContext {
+        rt: *mut qjs::JSRuntime,
+        ctx: *mut qjs::JSContext,
+    }
+    impl Drop for RawContext {
+        fn drop(&mut self) {
+            // SAFETY: `ctx` belongs to `rt` and both are uniquely owned here.
+            unsafe {
+                if !self.ctx.is_null() {
+                    qjs::JS_FreeContext(self.ctx);
+                }
+                if !self.rt.is_null() {
+                    qjs::JS_FreeRuntime(self.rt);
+                }
+            }
+        }
+    }
+
+    if !contains_keyword(source, "import")
+        && !contains_keyword(source, "export")
+        && !contains_keyword(source, "await")
+    {
+        return false;
+    }
+    let stripped = source
+        .strip_prefix("#!")
+        .map_or(Cow::Borrowed(source), |rest| {
+            Cow::Owned(format!("//{rest}"))
+        });
+    let wrapped =
+        format!("(function (exports, require, module, __filename, __dirname) {{{stripped}\n}})");
+    let (Ok(cjs), Ok(esm)) = (CString::new(wrapped), CString::new(stripped.as_ref())) else {
+        return false;
+    };
+
+    // SAFETY: mirrors QuickJS-NG's `JS_DetectModule` with an isolated raw
+    // runtime/context for compile-only parsing; `RawContext` frees both on drop.
+    unsafe {
+        let rt = qjs::JS_NewRuntime();
+        if rt.is_null() {
+            return false;
+        }
+        let ctx = qjs::JS_NewContextRaw(rt);
+        let guard = RawContext { rt, ctx };
+        if guard.ctx.is_null() {
+            return false;
+        }
+        if qjs::JS_AddIntrinsicEval(guard.ctx) < 0 {
+            return false;
+        }
+        qjs::JS_AddIntrinsicRegExpCompiler(guard.ctx);
+
+        let (Ok(cjs_len), Ok(esm_len)) = (
+            qjs::size_t::try_from(cjs.as_bytes().len()),
+            qjs::size_t::try_from(esm.as_bytes().len()),
+        ) else {
+            return false;
+        };
+        let filename = c"[worker eval]";
+        let cjs_flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY).cast_signed();
+        let cjs_val = qjs::JS_Eval(
+            guard.ctx,
+            cjs.as_ptr(),
+            cjs_len,
+            filename.as_ptr(),
+            cjs_flags,
+        );
+        let cjs_failed = qjs::JS_IsException(cjs_val);
+        qjs::JS_FreeValue(guard.ctx, cjs_val);
+        if !cjs_failed {
+            return false;
+        }
+        qjs::JS_FreeValue(guard.ctx, qjs::JS_GetException(guard.ctx));
+
+        let esm_flags = (qjs::JS_EVAL_TYPE_MODULE | qjs::JS_EVAL_FLAG_COMPILE_ONLY).cast_signed();
+        let esm_val = qjs::JS_Eval(
+            guard.ctx,
+            esm.as_ptr(),
+            esm_len,
+            filename.as_ptr(),
+            esm_flags,
+        );
+        if !qjs::JS_IsException(esm_val) {
+            qjs::JS_FreeValue(guard.ctx, esm_val);
+            return true;
+        }
+        qjs::JS_FreeValue(guard.ctx, esm_val);
+        let exc = qjs::JS_GetException(guard.ctx);
+        let mut len: qjs::size_t = 0;
+        let msg_ptr = qjs::JS_ToCStringLen2(guard.ctx, &raw mut len, exc, false);
+        let is_esm = if msg_ptr.is_null() {
+            false
+        } else {
+            let detected = usize::try_from(len).is_ok_and(|byte_len| {
+                let bytes = std::slice::from_raw_parts(msg_ptr.cast::<u8>(), byte_len);
+                std::str::from_utf8(bytes)
+                    .is_ok_and(|msg| msg.contains("ReferenceError: could not load module"))
+            });
+            qjs::JS_FreeCString(guard.ctx, msg_ptr);
+            detected
+        };
+        qjs::JS_FreeValue(guard.ctx, exc);
+        is_esm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_esm_source;
+
+    #[test]
+    fn detects_esm_syntax_in_eval_sources() {
+        assert!(!is_esm_source("const x = require('node:path');"));
+        assert!(!is_esm_source("import('node:path').then(console.log);"));
+        assert!(!is_esm_source(
+            "(async () => { await Promise.resolve(1); })();"
+        ));
+        assert!(!is_esm_source("const s = \"import x from 'y'\";"));
+        assert!(!is_esm_source(
+            "/* import 'node:fs' */ const r = /export default/;"
+        ));
+        assert!(!is_esm_source("const await = 7; const o = { import: 1 };"));
+        assert!(!is_esm_source("const x = 1; // trailing comment"));
+        assert!(!is_esm_source("import {;"));
+
+        assert!(is_esm_source(
+            "import { parentPort } from 'node:worker_threads';"
+        ));
+        assert!(is_esm_source("export const answer = 42;"));
+        assert!(is_esm_source("console.log(import.meta.url);"));
+        assert!(is_esm_source("function f() { return import.meta.url; }"));
+        assert!(is_esm_source("const value = await Promise.resolve(42);"));
+        assert!(is_esm_source("for await (const item of [1, 2]) {}"));
+        assert!(is_esm_source("await import('node:path');"));
+        assert!(is_esm_source("#!/usr/bin/env node\nimport 'node:fs';"));
+    }
+}

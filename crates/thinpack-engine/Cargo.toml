@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 brotli-decompressor = "6"
 getrandom = "0.4"
+memchr.workspace = true
 percent-encoding = "2"
 rustc-hash.workspace = true
 smallvec.workspace = true

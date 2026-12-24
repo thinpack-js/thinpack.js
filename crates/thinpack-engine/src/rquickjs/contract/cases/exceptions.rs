@@ -1,9 +1,9 @@
 use super::super::support::{CaseResult, Engine, check_exception, ensure, ensure_eq, sync_fail};
-use crate::{CoreError, Extension, OpDecl};
+use crate::{CoreError, Extension, test_ops};
 
 pub(crate) async fn structured_exceptions() -> CaseResult {
     let mut engine = Engine::new()?;
-    engine.install(Extension::new("exceptions").op(OpDecl::sync("fail_sync", sync_fail)))?;
+    engine.install(Extension::new("exceptions").op(test_ops::sync!("fail_sync", sync_fail)))?;
 
     let script_error = engine.eval_error("throw new SyntaxError('script boom')")?;
     ensure!(

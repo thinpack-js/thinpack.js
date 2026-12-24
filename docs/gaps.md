@@ -43,8 +43,8 @@ usage are documented in the [runtime reference](reference.md).
   that limitation. Without a compatible library, WebAssembly operations fail
   with a runtime-unavailable error while the `WebAssembly` object and standalone
   `Memory`/`Global`/`Table` still exist.
-- Upstream WAMR wasm-c-api limits remain: host-side memory grow is unsupported
-  (host table grow uses the bundled patched WAMR library), imported
+- Upstream WAMR wasm-c-api limits remain: host-side memory grow and table grow
+  are unsupported (both return failure stubs in upstream WAMR), imported
   memories/tables are rejected, imported globals are snapshotted,
   `v128`/`funcref` call/global marshalling is absent, and compile errors are
   generic (`crates/thinpack-wasm/README.md`). Trap stack frames are captured via
@@ -206,7 +206,7 @@ usage are documented in the [runtime reference](reference.md).
 
 - `readdir` returns entries sorted by byte order rather than the host directory
   order Node reports; this is deterministic but observable
-  (`crates/node/fs/src/ops.rs`).
+  (`crates/node/fs/src/ops/path.rs`).
 - The VFS mount `/app` is read-only: `fs` reads it while writes return `EROFS`;
   anything outside `/app` goes to the host file system, including modules the
   app computes at run time.
@@ -364,7 +364,7 @@ usage are documented in the [runtime reference](reference.md).
   engine tracks buffers created through the realm's ArrayBuffer, typed-array
   and SharedArrayBuffer constructors for the separate fields. On Unix platforms
   other than Linux and macOS, `rss` is the high-water mark from `getrusage`
-  (`crates/thinpack-engine-rquickjs/src/bootstrap.js`,
+  (`crates/thinpack-engine/src/rquickjs/bootstrap.js`,
   `crates/node/process/src/process.js`).
 - `v8.getHeapStatistics()` returns real usage where the engine reports it.
   `heap_size_limit` is the configured QuickJS memory limit when set, otherwise
@@ -411,7 +411,7 @@ usage are documented in the [runtime reference](reference.md).
   before user code. `options.execArgv` is exposed in `process.execArgv` but
   runtime flags are not interpreted
   (`crates/node/child-process/src/child_process.js`,
-  `crates/thinpack-rt/src/runtime.rs`).
+  `crates/thinpack-rt/src/self_exec.rs`, `crates/thinpack-rt/src/dotenv.rs`).
 - A packed executable file referenced directly as the command by `spawn`,
   `spawnSync`, `execFile` or `execFileSync` (an absolute `/app/...` path) is
   staged once to a private temporary tree with owner execute permission and then
@@ -467,7 +467,7 @@ usage are documented in the [runtime reference](reference.md).
   `type: 'module'` is given or when ESM syntax is detected automatically (when
   `type` is omitted); pass `{ eval: true, type: 'commonjs' }` to force CommonJS
   (`crates/node/worker-threads/src/worker_threads.js`,
-  `crates/thinpack-rt/src/runtime.rs`).
+  `crates/thinpack-rt/src/esm_detect.rs`).
 - `BroadcastChannel` is available from `node:worker_threads` and as a global
   when the `worker_threads` capability is selected. Messages cross worker
   isolates through the worker message queue and structured clone, so payloads
@@ -540,4 +540,4 @@ usage are documented in the [runtime reference](reference.md).
   own dynamic-import route on each run and implements `cachedData` /
   `produceCachedData` / `createCachedData()` with the same QuickJS bytecode
   cache format (`crates/node/vm/src/vm.js`,
-  `crates/thinpack-engine/src/rquickjs/core.rs`).
+  `crates/thinpack-engine/src/rquickjs/core/`).

@@ -7,11 +7,6 @@ use std::task::{Context, Poll, Waker};
 use smallvec::SmallVec;
 
 use super::BridgeHelpers;
-#[cfg(test)]
-use super::convert::{
-    ToJsHelpers, argument_error_to_js, convert_args_small, convert_args_vec, op_value_to_js_with,
-    throw_op_error,
-};
 use super::convert::{
     engine_helpers, js_value_to_op_value, make_js_error_with, make_rejected_promise,
     op_value_to_js, throw_js_error, value_into_raw,
@@ -20,37 +15,14 @@ use super::error::exception_details;
 use super::timers::js_u32_from_f64;
 use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::JsError;
-#[cfg(test)]
-use crate::extension::OpMode;
 use crate::extension::{
     DirectAsyncHandler, DirectAsyncSharedStateHandler, DirectOpFuture, DirectOpOutput,
     DirectSyncHandler, DirectSyncSharedStateHandler, OpHandler, SharedOpState,
 };
 use crate::runtime::OpOutcome;
-use crate::state::{CoreState, PendingFuture, SettledValue};
+use crate::state::CoreState;
 use crate::value::{OpValue, PromiseId};
-#[cfg(test)]
-use rquickjs::function::Rest;
 use rquickjs::{Ctx, Exception, Function, Object, Value, qjs};
-
-#[cfg(test)]
-pub(crate) struct OpHelpers<'js> {
-    pub(crate) make_error: Function<'js>,
-    pub(crate) big_int_to_string: Function<'js>,
-    pub(crate) big_int_from_string: Function<'js>,
-}
-
-#[cfg(test)]
-impl<'js> OpHelpers<'js> {
-    fn load(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
-        let helpers = engine_helpers(ctx)?;
-        Ok(Self {
-            make_error: helpers.get("makeError")?,
-            big_int_to_string: helpers.get("bigIntToString")?,
-            big_int_from_string: helpers.get("bigIntFromString")?,
-        })
-    }
-}
 
 pub(crate) struct PendingJsPromise {
     resolve: qjs::JSValue,
@@ -150,15 +122,11 @@ fn finish_direct_async(
     if !lazy {
         let mut cx = Context::from_waker(Waker::noop());
         if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
-            state
-                .borrow_mut()
-                .queue_settlement(promise_id, SettledValue::Direct(result));
+            state.borrow_mut().queue_settlement(promise_id, result);
             return;
         }
     }
-    state
-        .borrow_mut()
-        .register_pending_op(promise_id, PendingFuture::Direct(future));
+    state.borrow_mut().register_pending_op(promise_id, future);
 }
 
 fn make_settled_direct_promise<'js>(
@@ -266,7 +234,7 @@ fn direct_async_to_js<'js>(
     let promise_id = {
         let mut core = state.borrow_mut();
         let promise_id = core.allocate_promise(false);
-        core.register_pending_op(promise_id, PendingFuture::Direct(future));
+        core.register_pending_op(promise_id, future);
         promise_id
     };
     create_pending_js_promise(ctx, bridge, promise_id)
@@ -483,8 +451,8 @@ fn make_direct_op_function<'js>(
     bridge: &Rc<RefCell<BridgeHelpers>>,
 ) -> rquickjs::Result<Function<'js>> {
     match binding.handler() {
-        OpHandler::DirectSync(call) => make_direct_sync_function(ctx, call),
-        OpHandler::DirectSyncWithSharedState(call) => {
+        OpHandler::Sync(call) => make_direct_sync_function(ctx, call),
+        OpHandler::SyncWithSharedState(call) => {
             let state = binding.dispatcher().core_state();
             let op_state = Rc::clone(&state.borrow().op_state);
             new_c_closure_boxed(
@@ -494,7 +462,7 @@ fn make_direct_op_function<'js>(
                 DirectSyncSharedData { call, op_state },
             )
         }
-        OpHandler::DirectAsync(call, lazy) => {
+        OpHandler::Async(call, lazy) => {
             let state = binding.dispatcher().core_state();
             new_c_closure_boxed(
                 ctx,
@@ -507,7 +475,7 @@ fn make_direct_op_function<'js>(
                 },
             )
         }
-        OpHandler::DirectAsyncWithSharedState(call, lazy) => {
+        OpHandler::AsyncWithSharedState(call, lazy) => {
             let state = binding.dispatcher().core_state();
             let op_state = Rc::clone(&state.borrow().op_state);
             new_c_closure_boxed(
@@ -522,13 +490,6 @@ fn make_direct_op_function<'js>(
                 },
             )
         }
-        #[cfg(test)]
-        OpHandler::Sync(_)
-        | OpHandler::SyncWithState(_)
-        | OpHandler::SyncWithSharedState(_)
-        | OpHandler::Async(_, _)
-        | OpHandler::AsyncWithState(_, _)
-        | OpHandler::AsyncWithSharedState(_, _) => Err(rquickjs::Error::Unknown),
     }
 }
 
@@ -547,26 +508,15 @@ pub(crate) fn invoke_direct_host_in_ctx(
     }
     let _active = super::host::ActiveContextGuard::enter(ctx);
     let outcome = match handler {
-        OpHandler::DirectSync(call) => direct_sync_host_result(ctx, call(ctx, &raw_args)),
-        OpHandler::DirectSyncWithSharedState(call) => {
+        OpHandler::Sync(call) => direct_sync_host_result(ctx, call(ctx, &raw_args)),
+        OpHandler::SyncWithSharedState(call) => {
             let op_state = Rc::clone(&state.borrow().op_state);
             direct_sync_host_result(ctx, call(ctx, op_state, &raw_args))
         }
-        OpHandler::DirectAsync(call, lazy) => {
-            direct_async_host_result(state, call(ctx, &raw_args), lazy)
-        }
-        OpHandler::DirectAsyncWithSharedState(call, lazy) => {
+        OpHandler::Async(call, lazy) => direct_async_host_result(state, call(ctx, &raw_args), lazy),
+        OpHandler::AsyncWithSharedState(call, lazy) => {
             let op_state = Rc::clone(&state.borrow().op_state);
             direct_async_host_result(state, call(ctx, op_state, &raw_args), lazy)
-        }
-        #[cfg(test)]
-        OpHandler::Sync(_)
-        | OpHandler::SyncWithState(_)
-        | OpHandler::SyncWithSharedState(_)
-        | OpHandler::Async(_, _)
-        | OpHandler::AsyncWithState(_, _)
-        | OpHandler::AsyncWithSharedState(_, _) => {
-            return Err(rquickjs::Error::Unknown);
         }
     };
     drop(values);
@@ -593,9 +543,7 @@ fn direct_async_host_result(
     let promise_id = state.borrow_mut().allocate_promise(true);
     match result {
         Ok(future) => finish_direct_async(state, promise_id, future, lazy),
-        Err(error) => state
-            .borrow_mut()
-            .queue_settlement(promise_id, SettledValue::Direct(Err(error))),
+        Err(error) => state.borrow_mut().queue_settlement(promise_id, Err(error)),
     }
     OpOutcome::Promise(promise_id)
 }
@@ -605,105 +553,12 @@ pub(crate) fn prepare_op_functions<'js>(
     bindings: &[InstalledOp],
     bridge: &Rc<RefCell<BridgeHelpers>>,
 ) -> rquickjs::Result<Vec<(&'static str, Function<'js>)>> {
-    if bindings.is_empty() {
-        return Ok(Vec::new());
-    }
-    #[cfg(test)]
-    let mut helpers: Option<Rc<OpHelpers<'js>>> = None;
     let mut prepared = Vec::with_capacity(bindings.len());
     for op in bindings {
-        #[cfg(test)]
-        let function = match op.handler() {
-            OpHandler::DirectSync(_)
-            | OpHandler::DirectSyncWithSharedState(_)
-            | OpHandler::DirectAsync(_, _)
-            | OpHandler::DirectAsyncWithSharedState(_, _) => {
-                make_direct_op_function(ctx, op, bridge)?
-            }
-            _ => {
-                let helpers = if let Some(helpers) = &helpers {
-                    Rc::clone(helpers)
-                } else {
-                    let loaded = Rc::new(OpHelpers::load(ctx)?);
-                    helpers = Some(Rc::clone(&loaded));
-                    loaded
-                };
-                make_legacy_op_function(ctx, op, helpers, bridge)?
-            }
-        };
-        #[cfg(not(test))]
-        let function = match op.handler() {
-            OpHandler::DirectSync(_)
-            | OpHandler::DirectSyncWithSharedState(_)
-            | OpHandler::DirectAsync(_, _)
-            | OpHandler::DirectAsyncWithSharedState(_, _) => {
-                make_direct_op_function(ctx, op, bridge)?
-            }
-        };
+        let function = make_direct_op_function(ctx, op, bridge)?;
         prepared.push((op.name(), function));
     }
     Ok(prepared)
-}
-
-#[cfg(test)]
-fn make_legacy_op_function<'js>(
-    ctx: &Ctx<'js>,
-    op: &InstalledOp,
-    helpers: Rc<OpHelpers<'js>>,
-    bridge: &Rc<RefCell<BridgeHelpers>>,
-) -> rquickjs::Result<Function<'js>> {
-    let binding = op.clone();
-    if binding.mode() == OpMode::Sync {
-        Function::new(
-            ctx.clone(),
-            move |call_ctx: Ctx<'js>, raw_args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-                let args = convert_args_small(raw_args.0, &helpers)
-                    .map_err(|error| argument_error_to_js(&call_ctx, error))?;
-                let _active = super::host::ActiveContextGuard::enter(&call_ctx);
-                let outcome = binding.invoke_sync(&args);
-                match outcome {
-                    Ok(OpValue::Error(error)) => {
-                        throw_op_error(&call_ctx, &error, &helpers.make_error)
-                    }
-                    Ok(value) => {
-                        op_value_to_js_with(&call_ctx, value, ToJsHelpers::Op(helpers.as_ref()))
-                    }
-                    Err(error) => throw_op_error(
-                        &call_ctx,
-                        &JsError::generic(error.to_string()),
-                        &helpers.make_error,
-                    ),
-                }
-            },
-        )
-    } else {
-        let bridge = Rc::clone(bridge);
-        Function::new(
-            ctx.clone(),
-            move |call_ctx: Ctx<'js>, raw_args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-                let args = convert_args_vec(raw_args.0, &helpers)
-                    .map_err(|error| argument_error_to_js(&call_ctx, error))?;
-                let _active = super::host::ActiveContextGuard::enter(&call_ctx);
-                let outcome = binding.invoke(args);
-                match outcome {
-                    Ok(OpOutcome::Value(OpValue::Error(error))) => {
-                        throw_op_error(&call_ctx, &error, &helpers.make_error)
-                    }
-                    Ok(OpOutcome::Value(value)) => {
-                        op_value_to_js_with(&call_ctx, value, ToJsHelpers::Op(helpers.as_ref()))
-                    }
-                    Ok(OpOutcome::Promise(promise)) => {
-                        create_pending_js_promise(&call_ctx, &bridge, promise)
-                    }
-                    Err(error) => throw_op_error(
-                        &call_ctx,
-                        &JsError::generic(error.to_string()),
-                        &helpers.make_error,
-                    ),
-                }
-            },
-        )
-    }
 }
 
 struct AtomRollbackGuard {
@@ -909,25 +764,6 @@ fn take_pending_promise(
     Some(OwnedPending::new(ctx.as_raw().as_ptr(), entry))
 }
 
-#[cfg(test)]
-pub(crate) fn resolve_promise_in_ctx(
-    ctx: &Ctx<'_>,
-    bridge: &RefCell<BridgeHelpers>,
-    promise: PromiseId,
-    value: OpValue,
-) -> rquickjs::Result<()> {
-    if let OpValue::Error(error) = value {
-        return reject_promise_in_ctx(ctx, bridge, promise, &error);
-    }
-    // Host-invoked ops have core promise ids but no JS promise stub; skip
-    // converting the value to JS when no JS promise awaits settlement.
-    let Some(pending) = take_pending_promise(ctx, bridge, promise) else {
-        return Ok(());
-    };
-    let js_value = op_value_to_js_with(ctx, value, ToJsHelpers::Bridge(bridge))?;
-    pending.settle(false, js_value.as_raw())
-}
-
 pub(crate) fn resolve_direct_promise_in_ctx(
     ctx: &Ctx<'_>,
     bridge: &RefCell<BridgeHelpers>,
@@ -964,19 +800,6 @@ pub(crate) fn resolve_direct_host_output_in_ctx(
         Err(rquickjs::Error::Exception) => Err(exception_details(&ctx.catch())),
         Err(error) => Err(JsError::generic(error.to_string())),
     }
-}
-
-#[cfg(test)]
-pub(crate) fn reject_promise_in_ctx(
-    ctx: &Ctx<'_>,
-    bridge: &RefCell<BridgeHelpers>,
-    promise: PromiseId,
-    error: &JsError,
-) -> rquickjs::Result<()> {
-    let Some(pending) = take_pending_promise(ctx, bridge, promise) else {
-        return Ok(());
-    };
-    reject_pending(ctx, bridge, pending, error)
 }
 
 fn reject_pending(
