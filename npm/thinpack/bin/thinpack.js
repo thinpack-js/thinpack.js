@@ -4,6 +4,7 @@
 const { spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const http = require("node:http");
 const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
@@ -43,7 +44,11 @@ function parseReleaseManifest(text, platformPrefix, glibc, forceStatic) {
 
   function flush() {
     if (!entry.archive) return;
-    if (entry.backend === "quickjs" && entry.target && entry.target.startsWith(platformPrefix)) {
+    if (
+      entry.backend === "quickjs" &&
+      entry.target &&
+      (entry.target === platformPrefix || entry.target.startsWith(`${platformPrefix}-`))
+    ) {
       if (!entry.min_glibc) {
         fallback.push(entry.archive);
       } else if (!forceStatic && glibc && atLeast(glibc, entry.min_glibc)) {
@@ -78,7 +83,7 @@ function platformPrefix() {
     case "darwin:x64":
       return "x86_64-apple-darwin";
     case "win32:x64":
-      return "x86_64-pc-windows-msvc";
+      return "x86_64-pc-windows";
     default:
       fail(`unsupported platform ${key}; see https://github.com/${REPOSITORY}/releases`);
   }
@@ -100,23 +105,83 @@ function cacheRoot() {
   );
 }
 
-function fetchBuffer(url, redirects = 0) {
+function hostMatchesNoProxy(host, port, noProxy) {
+  if (!noProxy) return false;
+  const normalizedHost = host.toLowerCase();
+  for (const rawEntry of noProxy.split(",")) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return true;
+    const [entryHost, entryPort] = entry.includes(":") ? entry.split(/:(\d+)$/) : [entry, ""];
+    if (entryPort && entryPort !== port) continue;
+    const bare = entryHost.replace(/^\*?\./, "");
+    if (normalizedHost === bare || normalizedHost.endsWith(`.${bare}`)) return true;
+  }
+  return false;
+}
+
+function shouldUseProxy(urlString) {
+  const parsed = new URL(urlString);
+  const proxy =
+    parsed.protocol === "http:"
+      ? process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy
+      : process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy;
+  if (!proxy) return false;
+  const defaultPort = parsed.protocol === "http:" ? "80" : "443";
+  return !hostMatchesNoProxy(parsed.hostname, parsed.port || defaultPort, process.env.NO_PROXY || process.env.no_proxy);
+}
+
+function fetchWithCurl(url) {
+  const result = spawnSync(
+    "curl",
+    ["-fsSL", "-w", "\n%{http_code}", "-A", `thinpack-npm/${pkg.version}`, url],
+    { maxBuffer: 512 * 1024 * 1024 },
+  );
+  if (result.error) {
+    if (result.error.code === "ENOENT") return null;
+    throw result.error;
+  }
+  const stdout = result.stdout || Buffer.alloc(0);
+  const splitAt = stdout.lastIndexOf(0x0a);
+  const body = splitAt >= 0 ? stdout.subarray(0, splitAt) : Buffer.alloc(0);
+  const statusCode = splitAt >= 0 ? Number(stdout.subarray(splitAt + 1).toString("utf8").trim()) : 0;
+  if (result.status !== 0) {
+    const err = new Error(
+      statusCode >= 400
+        ? `HTTP ${statusCode} for ${url}`
+        : (result.stderr && result.stderr.toString("utf8").trim()) || `curl failed (${result.status}) for ${url}`,
+    );
+    if (statusCode >= 400) err.statusCode = statusCode;
+    throw err;
+  }
+  return body;
+}
+
+function fetchBufferDirect(url, redirects = 0) {
   if (redirects > 5) return Promise.reject(new Error(`too many redirects for ${url}`));
+  const parsed = new URL(url);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return Promise.reject(new Error(`unsupported URL protocol ${parsed.protocol} for ${url}`));
+  }
+  const client = parsed.protocol === "http:" ? http : https;
   return new Promise((resolve, reject) => {
-    https
-      .get(url, { headers: { "User-Agent": `thinpack-npm/${pkg.version}` } }, (res) => {
+    client
+      .get(parsed, { headers: { "User-Agent": `thinpack-npm/${pkg.version}` } }, (res) => {
         if (
           res.statusCode >= 300 &&
           res.statusCode < 400 &&
           res.headers.location
         ) {
           res.resume();
-          resolve(fetchBuffer(res.headers.location, redirects + 1));
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          resolve(fetchBuffer(nextUrl, redirects + 1));
           return;
         }
         if (res.statusCode !== 200) {
           res.resume();
-          reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+          const err = new Error(`HTTP ${res.statusCode} for ${url}`);
+          err.statusCode = res.statusCode;
+          reject(err);
           return;
         }
         const chunks = [];
@@ -126,6 +191,18 @@ function fetchBuffer(url, redirects = 0) {
       })
       .on("error", reject);
   });
+}
+
+function fetchBuffer(url, redirects = 0) {
+  if (shouldUseProxy(url)) {
+    try {
+      const buf = fetchWithCurl(url);
+      if (buf !== null) return Promise.resolve(buf);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
+  return fetchBufferDirect(url, redirects);
 }
 
 function sha256(buffer) {
@@ -143,6 +220,9 @@ function findExpectedChecksum(sumsText, archiveName) {
 }
 
 function defaultCandidates(prefix, glibc, forceStatic) {
+  if (prefix === "x86_64-pc-windows") {
+    return [`thinpack-${BARE_VERSION}-${prefix}-msvc.tar.gz`];
+  }
   if (!prefix.endsWith("linux")) {
     return [`thinpack-${BARE_VERSION}-${prefix}.tar.gz`];
   }
@@ -165,8 +245,19 @@ async function ensureBinary() {
   const preferredDirs = fs.existsSync(root)
     ? fs
         .readdirSync(root)
-        .filter((name) => name.startsWith(`thinpack-${BARE_VERSION}-${prefix}`))
-        .sort((a, b) => (forceStatic ? Number(b.includes("-musl")) - Number(a.includes("-musl")) : Number(b.includes("-gnu")) - Number(a.includes("-gnu"))))
+        .filter((name) => {
+          if (
+            name !== `thinpack-${BARE_VERSION}-${prefix}` &&
+            !name.startsWith(`thinpack-${BARE_VERSION}-${prefix}-`)
+          ) {
+            return false;
+          }
+          if (forceStatic && prefix.endsWith("linux")) {
+            return name.endsWith("-musl");
+          }
+          return true;
+        })
+        .sort((a, b) => (forceStatic ? Number(b.endsWith("-musl")) - Number(a.endsWith("-musl")) : Number(b.endsWith("-gnu")) - Number(a.endsWith("-gnu"))))
     : [];
   for (const dir of preferredDirs) {
     const candidate = path.join(root, dir, exeName);
@@ -179,8 +270,12 @@ async function ensureBinary() {
   try {
     const manifest = (await fetchBuffer(`${BASE_URL}/thinpack-release.toml`)).toString("utf8");
     candidates = parseReleaseManifest(manifest, prefix, glibc, forceStatic);
-  } catch {
-    candidates = defaultCandidates(prefix, glibc, forceStatic);
+  } catch (err) {
+    if (err && err.statusCode === 404) {
+      candidates = defaultCandidates(prefix, glibc, forceStatic);
+    } else {
+      throw err;
+    }
   }
   if (candidates.length === 0) {
     fail(`no compatible release archive found for ${prefix} in ${BASE_URL}`);
