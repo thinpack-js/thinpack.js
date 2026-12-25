@@ -45,7 +45,7 @@ impl Wake for SlotWaker {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
+        if !self.queued.swap(true, Ordering::SeqCst) {
             let task_waker = {
                 let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.ready.push(self.slot);
@@ -142,7 +142,7 @@ impl CoreState {
         let entry = &mut self.pending_slots[slot];
         entry.active = Some(ActiveOp { promise_id, future });
         self.promise_to_slot.insert(promise_id, slot);
-        if !entry.slot_waker.queued.swap(true, Ordering::AcqRel) {
+        if !entry.slot_waker.queued.swap(true, Ordering::SeqCst) {
             let mut guard = self
                 .ready_queue
                 .lock()
@@ -185,9 +185,9 @@ impl CoreState {
             let Some(pending) = self.pending_slots.get_mut(slot) else {
                 continue;
             };
-            // Clear `queued` BEFORE polling so wakes triggered during `poll`
-            // (including self-wakes like `yield_now`) re-enqueue the slot.
-            pending.slot_waker.queued.store(false, Ordering::Release);
+            // Clear `queued` BEFORE polling with a SeqCst RMW so StoreLoad
+            // reordering cannot hide a concurrent wake after `future.poll()`.
+            pending.slot_waker.queued.swap(false, Ordering::SeqCst);
             let Some(active) = pending.active.as_mut() else {
                 continue;
             };

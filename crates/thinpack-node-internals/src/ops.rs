@@ -405,6 +405,9 @@ fn base64_decode_into_slice(input: &[u8], out: &mut [u8]) -> usize {
         written += 3;
         index += 4;
     }
+    if written == out.len() {
+        return written;
+    }
     let mut accumulator: u32 = 0;
     let mut bits: u32 = 0;
     for &byte in &input[index..] {
@@ -1371,8 +1374,8 @@ pub(crate) fn op_net_blocklist_check(
 #[cfg(test)]
 mod tests {
     use super::{
-        ascii_slice, base64_decode, base64_slice, hex_decode, hex_slice, index_of, index_of_byte,
-        latin1_slice, latin1_write, string_length_utf8, utf8_write, utf8_write_into,
+        ascii_slice, base64_decode, base64_slice, base64_write, hex_decode, hex_slice, index_of,
+        index_of_byte, latin1_slice, latin1_write, string_length_utf8, utf8_write, utf8_write_into,
     };
 
     #[test]
@@ -1431,9 +1434,15 @@ mod tests {
 
         assert_eq!(base64_decode("SGVsbG8=", None), b"Hello");
         assert_eq!(base64_decode("SGVsbG8=", Some(2)), b"He");
+        assert_eq!(base64_decode("SGVsbG8=", Some(3)), b"Hel");
         assert_eq!(base64_decode("  \n SGVsbG8=", Some(2)), b"He");
         assert_eq!(base64_decode("SGVsbG8=", Some(0)), b"");
         assert_eq!(base64_decode("SGVs\nbG8=", None), b"Hello");
+        assert_eq!(base64_decode("SGVsbG8gV29ybGQh", Some(6)), b"Hello ");
+
+        let mut buf3 = [0u8; 3];
+        assert_eq!(base64_write(&mut buf3, "SGVsbG8="), 3);
+        assert_eq!(&buf3, b"Hel");
 
         let payload: Vec<u8> = (0u32..4097).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
         for len in [0, 1, 2, 3, 4, 15, 16, 17, 4096, 4097] {
