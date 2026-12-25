@@ -325,16 +325,43 @@ pub(crate) fn run(
     assets: Assets,
     invocation: Option<Invocation>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let eval_source = match &input {
+        Main::Eval(source) | Main::WorkerEval(source) => Some(source.clone()),
+        Main::File(_) => None,
+    };
+    run_with_eval_source(input, fs, assets, invocation, eval_source.as_deref())
+}
+
+pub(crate) fn run_print_eval(
+    source: String,
+    fs: ModuleFs,
+    assets: Assets,
+    invocation: Option<Invocation>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_eval_source(Main::Eval(source), fs, assets, invocation, None)
+}
+
+fn run_with_eval_source(
+    input: Main,
+    fs: ModuleFs,
+    assets: Assets,
+    invocation: Option<Invocation>,
+    eval_source: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     prepare_run(&fs, &assets);
     let entry = match &input {
         Main::File(path) => Some((path.clone(), thinpack_loader::is_esm(path, &fs))),
         Main::Eval(_) | Main::WorkerEval(_) => None,
     };
-    event_loop(registry::needs_io())?.block_on(async move {
-        let mut runtime = isolate_runtime(input, &fs, assets, true, true, invocation, None)?;
-        execute(&mut runtime, entry).await
-    })?;
-    Ok(())
+    let error_fs = fs.clone();
+    event_loop(registry::needs_io())?
+        .block_on(async move {
+            let mut runtime = isolate_runtime(input, &fs, assets, true, true, invocation, None)?;
+            execute(&mut runtime, entry).await
+        })
+        .map_err(|error| {
+            crate::error_format::format_uncaught_error(&error, &error_fs, eval_source).into()
+        })
 }
 
 pub(crate) fn run_eval_module(
@@ -345,22 +372,27 @@ pub(crate) fn run_eval_module(
 ) -> Result<(), Box<dyn std::error::Error>> {
     prepare_run(&fs, &assets);
     let source = source.to_owned();
-    event_loop(registry::needs_io())?.block_on(async move {
-        let mut runtime = isolate_runtime(
-            Main::Eval(source.clone()),
-            &fs,
-            assets,
-            true,
-            true,
-            invocation,
-            None,
-        )?;
-        let specifier = eval_module_specifier();
-        runtime.run_esm_source(&specifier, &source).await?;
-        runtime.execute_script("<finish>", "__thinpack_finish()")?;
-        Ok::<(), Error>(())
-    })?;
-    Ok(())
+    let eval_source = source.clone();
+    let error_fs = fs.clone();
+    event_loop(registry::needs_io())?
+        .block_on(async move {
+            let mut runtime = isolate_runtime(
+                Main::Eval(source.clone()),
+                &fs,
+                assets,
+                true,
+                true,
+                invocation,
+                None,
+            )?;
+            let specifier = eval_module_specifier();
+            runtime.run_esm_source(&specifier, &source).await?;
+            runtime.execute_script("<finish>", "__thinpack_finish()")?;
+            Ok::<(), Error>(())
+        })
+        .map_err(|error| {
+            crate::error_format::format_uncaught_error(&error, &error_fs, Some(&eval_source)).into()
+        })
 }
 
 fn event_loop(enable_io: bool) -> Result<tokio::runtime::Runtime, std::io::Error> {

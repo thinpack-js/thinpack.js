@@ -2912,3 +2912,82 @@ fn realm_run_enforces_timeout_and_restores_handler() {
         started.elapsed()
     );
 }
+
+#[test]
+fn cjs_wrapper_unshifts_line_one_columns_and_deduplicates_exception_display() {
+    let mut core = test_core(Extension::new("cjs-columns"));
+    let prefix = "(function (exports, require, module, __filename, __dirname) {";
+    let error = core
+        .evaluate_named("/app/raw.js", "throw new Error('raw boom')")
+        .expect_err("raw script throws");
+    let raw_display = error.exception().expect("js exception").to_string();
+    assert_eq!(
+        raw_display.matches("Error: raw boom").count(),
+        1,
+        "header must not repeat: {raw_display}"
+    );
+    assert!(
+        raw_display.contains("/app/raw.js:1:11"),
+        "expected unshifted raw column 11: {raw_display}"
+    );
+
+    let callsite_body = r#"const prev = Error.prepareStackTrace; try { Error.prepareStackTrace = (_, f) => f; return new Error("cs").stack; } finally { Error.prepareStackTrace = prev; }"#;
+    let expected_callsite_col = callsite_body.find("Error(\"cs\")").expect("find Error") + 1;
+    let result = eval_text(
+        &mut core,
+        &format!(
+            r#"
+            (() => {{
+              const prefix = "{prefix}";
+              const [fn, err] = __thinpack.core.evalContext(
+                prefix + 'return new Error("line1");\n}})',
+                "/app/cjs-line1.js",
+              );
+              if (err !== null) throw err.thrown;
+              const line1Stack = fn().stack;
+
+              const [fn2, err2] = __thinpack.core.evalContext(
+                prefix + '\nreturn new Error("line2");\n}})',
+                "/app/cjs-line2.js",
+              );
+              if (err2 !== null) throw err2.thrown;
+              const line2Stack = fn2().stack;
+
+              const [fnCallSite, errCallSite] = __thinpack.core.evalContext(
+                prefix + '{callsite_body}\n}})',
+                "/app/cjs-callsite.js",
+              );
+              if (errCallSite !== null) throw errCallSite.thrown;
+              const frames = fnCallSite();
+              const frame = frames.find((entry) => entry.getFileName() === "/app/cjs-callsite.js");
+
+              const [, syntaxErr] = __thinpack.core.evalContext(
+                prefix + 'const x = ;\n}})',
+                "/app/cjs-syntax.js",
+              );
+
+              return JSON.stringify({{
+                line1HasCol12: line1Stack.includes("/app/cjs-line1.js:1:12)"),
+                line1HasShifted: line1Stack.includes("/app/cjs-line1.js:1:73)"),
+                line2HasCol12: line2Stack.includes("/app/cjs-line2.js:2:12)"),
+                callSiteLine: frame.getLineNumber(),
+                callSiteCol: frame.getColumnNumber(),
+                syntaxStack: syntaxErr.thrown.stack,
+              }});
+            }})()
+            "#
+        ),
+    );
+    assert!(result.contains("\"line1HasCol12\":true"), "{result}");
+    assert!(result.contains("\"line1HasShifted\":false"), "{result}");
+    assert!(result.contains("\"line2HasCol12\":true"), "{result}");
+    assert!(result.contains("\"callSiteLine\":1"), "{result}");
+    assert!(
+        result.contains(&format!("\"callSiteCol\":{expected_callsite_col}")),
+        "expected unshifted callsite column {expected_callsite_col}: {result}"
+    );
+    assert!(
+        result.contains("/app/cjs-syntax.js:1:11"),
+        "expected unshifted line 1 syntax error column: {result}"
+    );
+}

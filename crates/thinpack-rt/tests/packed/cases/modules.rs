@@ -1720,4 +1720,66 @@ export default function envPaths(name) { return '/tmp/' + name; }
         capabilities: &["assert"],
         error: None,
     },
+    PackedTest {
+        name: "packed::uncaught-exception-formatting",
+        directory: "uncaught-exception-formatting",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r#"
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+
+const cjs = spawnSync(process.execPath, ['/app/boom.js'], { encoding: 'utf8' });
+assert.notEqual(cjs.status, 0);
+assert.equal(cjs.stderr.split('Error: boom').length - 1, 1, cjs.stderr);
+assert.match(
+  cjs.stderr,
+  /^\/app\/boom\.js:1\nthrow new Error\("boom"\)\n {10}\^\n\nError: boom\n    at <anonymous> \(\/app\/boom\.js:1:11\)/,
+  cjs.stderr,
+);
+
+const indented = spawnSync(process.execPath, ['/app/indented.js'], { encoding: 'utf8' });
+assert.notEqual(indented.status, 0);
+assert.equal(indented.stderr.split('Error: indented').length - 1, 1, indented.stderr);
+assert.match(
+  indented.stderr,
+  /^\/app\/indented\.js:2\n\t  throw new Error\("indented"\)\n\t {12}\^\n\nError: indented\n    at <anonymous> \(\/app\/indented\.js:2:14\)/,
+  indented.stderr,
+);
+
+const esm = spawnSync(process.execPath, ['/app/boom.mjs'], { encoding: 'utf8' });
+assert.notEqual(esm.status, 0);
+assert.equal(esm.stderr.split('Error: esm boom').length - 1, 1, esm.stderr);
+assert.match(
+  esm.stderr,
+  /^file:\/\/\/app\/boom\.mjs:1\nthrow new Error\("esm boom"\)\n {10}\^\n\nError: esm boom\n    at <anonymous> \(file:\/\/\/app\/boom\.mjs:1:11\)/,
+  esm.stderr,
+);
+
+const evalRun = spawnSync(process.execPath, ['-e', 'throw new Error("eval boom")'], {
+  encoding: 'utf8',
+});
+assert.notEqual(evalRun.status, 0);
+assert.equal(evalRun.stderr.split('Error: eval boom').length - 1, 1, evalRun.stderr);
+assert.match(
+  evalRun.stderr,
+  /^\[eval\]:1\nthrow new Error\("eval boom"\)\n {10}\^\n\nError: eval boom\n    at <anonymous> \(\[eval\]:1:11\)/,
+  evalRun.stderr,
+);
+
+console.log('uncaught exception formatting ok');
+"#,
+            ),
+            ("/app/boom.js", "throw new Error(\"boom\")\n"),
+            (
+                "/app/indented.js",
+                "const ok = true;\n\t  throw new Error(\"indented\")\n",
+            ),
+            ("/app/boom.mjs", "throw new Error(\"esm boom\")\n"),
+        ],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
 ];

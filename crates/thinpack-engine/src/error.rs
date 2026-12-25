@@ -109,16 +109,48 @@ impl JsError {
 
 impl fmt::Display for JsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(code) = self.code.as_deref().or_else(|| self.property("code")) {
-            write!(f, "{} [{code}]: {}", self.name, self.message)?;
-        } else {
-            write!(f, "{}: {}", self.name, self.message)?;
-        }
+        let plain_header = format_header(&self.name, None, &self.message);
+        let code = self.code.as_deref().or_else(|| self.property("code"));
+        let coded_header = code.map(|code| format_header(&self.name, Some(code), &self.message));
+        let display_header = coded_header.as_deref().unwrap_or(&plain_header);
+        f.write_str(display_header)?;
         if let Some(stack) = &self.stack {
-            write!(f, "\n{stack}")?;
+            let body =
+                strip_redundant_header(stack, display_header, &plain_header).trim_end_matches('\n');
+            if !body.is_empty() {
+                write!(f, "\n{body}")?;
+            }
         }
         Ok(())
     }
+}
+
+fn format_header(name: &str, code: Option<&str>, message: &str) -> String {
+    match (name, code, message) {
+        (name, Some(code), "") => format!("{name} [{code}]"),
+        (name, Some(code), message) => format!("{name} [{code}]: {message}"),
+        (name, None, "") => name.to_owned(),
+        ("", None, message) => message.to_owned(),
+        (name, None, message) => format!("{name}: {message}"),
+    }
+}
+
+fn strip_redundant_header<'a>(stack: &'a str, display_header: &str, plain_header: &str) -> &'a str {
+    for header in [display_header, plain_header] {
+        if header.is_empty() {
+            continue;
+        }
+        if stack == header {
+            return "";
+        }
+        if let Some(rest) = stack
+            .strip_prefix(header)
+            .and_then(|rest| rest.strip_prefix('\n'))
+        {
+            return rest;
+        }
+    }
+    stack
 }
 
 impl std::error::Error for JsError {}

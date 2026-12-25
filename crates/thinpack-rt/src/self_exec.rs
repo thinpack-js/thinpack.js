@@ -7,7 +7,7 @@ use thinpack_resolve::FileSystem;
 
 use crate::dotenv::{EnvFile, parse_env_file_flag};
 use crate::esm_detect::is_esm_source;
-use crate::runtime::{NODE_VERSION, run, run_eval_module};
+use crate::runtime::{NODE_VERSION, run, run_eval_module, run_print_eval};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EvalMode {
@@ -53,13 +53,10 @@ pub(crate) fn run_self_exec_eval(
     };
     let result = if effective_mode == Some(EvalMode::Module) {
         run_eval_module(&source, fs, assets, Some(invocation))
+    } else if print {
+        run_print_eval(wrap_print_eval(&source), fs, assets, Some(invocation))
     } else {
-        let code = if print {
-            wrap_print_eval(&source)
-        } else {
-            source
-        };
-        run(Main::Eval(code), fs, assets, Some(invocation))
+        run(Main::Eval(source), fs, assets, Some(invocation))
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

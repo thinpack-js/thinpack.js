@@ -606,7 +606,12 @@
     const id = promiseIdOfCore(promise);
     return id === null ? false : unrefPromiseCore(id);
   });
-  hidden(core, "evalContext", engineCore.coreEvalContext);
+  const nativeEvalContext = engineCore.coreEvalContext;
+  const recordEvalSource = engineCore.recordEvalSource;
+  hidden(core, "evalContext", (source, specifier) => {
+    recordEvalSource(source, specifier);
+    return nativeEvalContext(source, specifier);
+  });
   hidden(core, "requireEsm", (specifier) =>
     engineCore.coreRequireEsm(String(specifier)));
   hidden(core, "loadNativeAddon", (filename, bytes) =>

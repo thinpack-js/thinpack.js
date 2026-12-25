@@ -69,3 +69,10 @@ pub fn path_from_file_url(url: &Url) -> Option<PathBuf> {
         PathBuf::from(decoded.as_ref())
     })
 }
+
+/// Parses a `file:` URL string into its host or virtual path.
+#[must_use]
+pub fn path_from_file_url_str(url: &str) -> Option<PathBuf> {
+    let parsed = Url::parse(url).ok()?;
+    path_from_file_url(&parsed)
+}

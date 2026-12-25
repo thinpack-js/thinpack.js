@@ -61,7 +61,9 @@ pub use extension::{
     DirectOpFuture, DirectOpOutput, Extension, OpDecl, OpMode, OpStateFn, SharedOpState,
 };
 pub use host::{CallbackId, HostCallbackError, HostCallbacks};
-pub use js_util::{file_url_from_path, js_string_literal, path_from_file_url};
+pub use js_util::{
+    file_url_from_path, js_string_literal, path_from_file_url, path_from_file_url_str,
+};
 pub use loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 pub use module::{ModuleId, ModuleStatus};
 pub use op_state::{OpState, ResourceId, ResourceTable};

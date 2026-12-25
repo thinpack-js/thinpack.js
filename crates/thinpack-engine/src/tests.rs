@@ -1810,3 +1810,39 @@ fn js_error_properties_keep_code_synced() {
         1
     );
 }
+
+#[test]
+fn js_error_display_deduplicates_header_already_present_in_stack() {
+    assert_eq!(
+        JsError::generic("boom")
+            .with_stack("Error: boom\n    at <anonymous> (/app/boom.js:1:11)")
+            .to_string(),
+        "Error: boom\n    at <anonymous> (/app/boom.js:1:11)"
+    );
+    assert_eq!(
+        JsError::generic("boom")
+            .with_stack("Error: boom")
+            .to_string(),
+        "Error: boom"
+    );
+    assert_eq!(
+        JsError::generic("")
+            .with_stack("Error\n    at <anonymous> (/app/boom.js:1:11)")
+            .to_string(),
+        "Error\n    at <anonymous> (/app/boom.js:1:11)"
+    );
+    assert_eq!(
+        JsError::generic("Cannot find module 'x'")
+            .with_code("MODULE_NOT_FOUND")
+            .with_stack("Error: Cannot find module 'x'\n    at load (thinpack:loader:1:1)\n")
+            .to_string(),
+        "Error [MODULE_NOT_FOUND]: Cannot find module 'x'\n    at load (thinpack:loader:1:1)"
+    );
+    assert_eq!(
+        JsError::generic("boom")
+            .with_code("ERR_BOOM")
+            .with_stack("Error [ERR_BOOM]: boom\n    at main.js:2:3")
+            .to_string(),
+        "Error [ERR_BOOM]: boom\n    at main.js:2:3"
+    );
+}

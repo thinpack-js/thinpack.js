@@ -29,6 +29,49 @@
     hiddenDescriptor.value = undefined;
     return result;
   };
+  const CJS_WRAPPER_PREFIX =
+    "(function (exports, require, module, __filename, __dirname) {";
+  const CJS_WRAPPER_OFFSET = CJS_WRAPPER_PREFIX.length;
+  const cjsWrappedFiles = new Set();
+  const adjustCjsFrameLine = (line) => {
+    if (!line.startsWith("    at ") || !line.includes(":1:")) return line;
+    let prefixEnd = 7;
+    let suffix = "";
+    let end = line.length;
+    if (line.endsWith(")")) {
+      const open = line.indexOf(" (", 7);
+      if (open === -1) return line;
+      prefixEnd = open + 2;
+      suffix = ")";
+      end -= 1;
+    }
+    const lastColon = line.lastIndexOf(":", end - 1);
+    if (lastColon <= prefixEnd) return line;
+    const prevColon = line.lastIndexOf(":", lastColon - 1);
+    if (prevColon <= prefixEnd) return line;
+    if (line.slice(prevColon + 1, lastColon) !== "1") return line;
+    const file = line.slice(prefixEnd, prevColon);
+    if (!cjsWrappedFiles.has(file)) return line;
+    const colText = line.slice(lastColon + 1, end);
+    const col = NumberCtor(colText);
+    if (!numberIsFinite(col) || col <= CJS_WRAPPER_OFFSET || StringCtor(col) !== colText) {
+      return line;
+    }
+    return line.slice(0, lastColon + 1) + (col - CJS_WRAPPER_OFFSET) + suffix;
+  };
+  const adjustCjsLine1Columns = (frames) => {
+    if (cjsWrappedFiles.size === 0 || !frames.includes(":1:")) return frames;
+    const lines = frames.split("\n");
+    let changed = false;
+    for (let index = 0; index < lines.length; index++) {
+      const adjusted = adjustCjsFrameLine(lines[index]);
+      if (adjusted !== lines[index]) {
+        lines[index] = adjusted;
+        changed = true;
+      }
+    }
+    return changed ? lines.join("\n") : frames;
+  };
   const errorStackHeader = (error) => {
     const rawName = error.name;
     const name = rawName === undefined
@@ -45,7 +88,8 @@
   const normalizeErrorStack = (error, stack) => {
     if (typeof stack !== "string") return stack;
     if (stack !== "" && !stack.startsWith("    at ")) return stack;
-    const frames = stack.endsWith("\n") ? stack.slice(0, -1) : stack;
+    const rawFrames = stack.endsWith("\n") ? stack.slice(0, -1) : stack;
+    const frames = rawFrames === "" ? "" : adjustCjsLine1Columns(rawFrames);
     const header = errorStackHeader(error);
     return frames === "" ? header : header + "\n" + frames;
   };
@@ -198,6 +242,13 @@
   hidden(core, "promiseIdOf", promiseIdOf);
   hidden(core, "timerIdSymbol", timerIdSymbol);
   hidden(core, "timerKindSymbol", timerKindSymbol);
+  hidden(core, "recordEvalSource", (source, specifier) => {
+    if (typeof specifier === "string" &&
+        typeof source === "string" &&
+        source.startsWith(CJS_WRAPPER_PREFIX)) {
+      cjsWrappedFiles.add(specifier);
+    }
+  });
   hidden(core, "registerTimerCallback", (id, callback, args, handle) => {
     timerCallbacks.set(id, { callback, args, handle });
   });
@@ -487,6 +538,24 @@
         });
       }
     };
+    const nativeGetColumnNumber = callSitePrototype.getColumnNumber;
+    if (typeof nativeGetColumnNumber === "function") {
+      Object.defineProperty(callSitePrototype, "getColumnNumber", {
+        value: function getColumnNumber() {
+          const column = nativeGetColumnNumber.call(this);
+          if (typeof column === "number" &&
+              column > CJS_WRAPPER_OFFSET &&
+              this.getLineNumber() === 1 &&
+              cjsWrappedFiles.has(this.getFileName())) {
+            return column - CJS_WRAPPER_OFFSET;
+          }
+          return column;
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
     defineCallSite("getScriptNameOrSourceURL", function() { return this.getFileName(); });
     defineCallSite("getEvalOrigin", function() {
       const file = this.getFileName();
