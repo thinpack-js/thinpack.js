@@ -4,12 +4,16 @@ mod path;
 mod stat;
 mod watch;
 
-use std::ffi::{OsStr, c_int};
+use std::borrow::Cow;
+#[cfg(any(not(windows), test))]
+use std::ffi::OsStr;
+use std::ffi::c_int;
 use std::io;
+#[cfg(any(not(windows), test))]
 use std::path::{Component, Path};
 
 use thinpack_core::uv::io_error_to_uv;
-use thinpack_ops::{JsErrorBox, OpDecl, OpState};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 
 use crate::virtual_mount::VirtualMount;
 
@@ -75,6 +79,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     path::op_fs_access(),
     path::op_fs_access_async(),
     path::op_fs_exists(),
+    op_fs_is_virtual_path(),
     path::op_fs_link(),
     path::op_fs_link_async(),
     path::op_fs_chown(),
@@ -114,17 +119,16 @@ pub(super) fn mount(state: &OpState) -> Option<&VirtualMount> {
     state.try_borrow::<VirtualMount>()
 }
 
-/// Whether `path` lexically names the payload mounted at [`thinpack_vfs::ROOT`].
-///
-/// Classification is component-aware and runs before any filesystem lookup:
-/// `..` cancels the directory before it, so `/__thinpack__/../etc` is a host path while
-/// `/__thinpack__/lib/../data.txt` stays in the payload. The original spelling is still
-/// handed to `VirtualMount`, whose resolver rejects `..` through directories
-/// the payload does not contain.
-pub(super) fn in_virtual_root(path: &str) -> bool {
+#[op2]
+fn op_fs_is_virtual_path(state: &OpState, #[string] path: &str) -> bool {
+    is_virtual_path(state, path)
+}
+
+#[cfg(any(not(windows), test))]
+fn normalize_unix_virtual_path(path: &str) -> Option<Cow<'_, str>> {
     let raw = Path::new(path);
     if !raw.has_root() {
-        return false;
+        return None;
     }
     let root_segment = OsStr::new(thinpack_vfs::ROOT_SEGMENT);
     // Fast path: without `..`, no component can cancel a previous one, so the first
@@ -132,18 +136,20 @@ pub(super) fn in_virtual_root(path: &str) -> bool {
     if !path.contains("..") {
         for component in raw.components() {
             match component {
-                Component::Prefix(_) => return false,
+                Component::Prefix(_) => return None,
                 Component::RootDir | Component::CurDir => {}
-                Component::Normal(name) => return name == root_segment,
+                Component::Normal(name) => {
+                    return (name == root_segment).then_some(Cow::Borrowed(path));
+                }
                 Component::ParentDir => unreachable!("path contains no `..`"),
             }
         }
-        return false;
+        return None;
     }
     let mut components: Vec<&OsStr> = Vec::new();
     for component in raw.components() {
         match component {
-            Component::Prefix(_) => return false,
+            Component::Prefix(_) => return None,
             Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
                 components.pop();
@@ -151,13 +157,150 @@ pub(super) fn in_virtual_root(path: &str) -> bool {
             Component::Normal(name) => components.push(name),
         }
     }
-    components.first().is_some_and(|name| *name == root_segment)
+    components
+        .first()
+        .is_some_and(|name| *name == root_segment)
+        .then_some(Cow::Borrowed(path))
 }
 
-/// Returns the payload mount when `path` belongs to [`thinpack_vfs::ROOT`] in a packed runtime.
-pub(super) fn payload_mount<'a>(state: &'a OpState, path: &str) -> Option<&'a VirtualMount> {
+#[cfg(any(windows, test))]
+fn normalize_windows_virtual_path(path: &str) -> Option<Cow<'_, str>> {
+    // Peel optional drive prefix (`C:\...`, `C:/...`, or verbatim `\\?\C:\...`).
+    // Reject UNC paths (`\\server\...`, `//server/...`, `\\?\UNC\...`) and
+    // drive-relative paths (`C:foo`).
+    let (had_prefix, after_prefix) = if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\')
+        {
+            (true, &rest[2..])
+        } else {
+            return None;
+        }
+    } else if path.starts_with(r"\\") || path.starts_with("//") {
+        return None;
+    } else {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            if bytes.get(2).is_some_and(|b| matches!(b, b'/' | b'\\')) {
+                (true, &path[2..])
+            } else {
+                return None;
+            }
+        } else {
+            (false, path)
+        }
+    };
+
+    if !after_prefix.starts_with(['/', '\\']) {
+        return None;
+    }
+    // Collapse redundant leading separators (e.g. `C:\\__thinpack__\...`) so the
+    // normalized POSIX path starts with a single `/` and never looks like a UNC
+    // path to `std::path::Path` on Windows.
+    let body = after_prefix.trim_start_matches(['/', '\\']);
+    if body.is_empty() {
+        return None;
+    }
+
+    let in_root = if body.contains("..") {
+        let mut components: Vec<&str> = Vec::new();
+        for seg in body.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    components.pop();
+                }
+                normal => components.push(normal),
+            }
+        }
+        components
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case(thinpack_vfs::ROOT_SEGMENT))
+    } else {
+        body.split(['/', '\\'])
+            .find(|seg| !seg.is_empty() && *seg != ".")
+            .is_some_and(|first| first.eq_ignore_ascii_case(thinpack_vfs::ROOT_SEGMENT))
+    };
+    if !in_root {
+        return None;
+    }
+
+    let has_exact_root = body == thinpack_vfs::ROOT_SEGMENT
+        || body
+            .strip_prefix(thinpack_vfs::ROOT_SEGMENT)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if after_prefix.starts_with('/')
+        && has_exact_root
+        && !body.contains('\\')
+        && after_prefix.len() == body.len() + 1
+    {
+        return Some(Cow::Borrowed(if had_prefix { after_prefix } else { path }));
+    }
+
+    // Rewrite separators to `/` while preserving `.`, `..`, and any trailing `/`
+    // so `Vfs` handles `lstat`, `readlink`, and symlink-aware `..` identically to
+    // POSIX, and canonicalize the root segment casing to `ROOT_SEGMENT`.
+    let mut normalized = String::with_capacity(body.len() + 1);
+    normalized.push('/');
+    let mut fixed_root = false;
+    let mut start = 0usize;
+    for (idx, ch) in body.char_indices() {
+        if ch == '/' || ch == '\\' {
+            let seg = &body[start..idx];
+            if !fixed_root && !seg.is_empty() && seg != "." {
+                fixed_root = true;
+                if seg.eq_ignore_ascii_case(thinpack_vfs::ROOT_SEGMENT) {
+                    normalized.push_str(thinpack_vfs::ROOT_SEGMENT);
+                } else {
+                    normalized.push_str(seg);
+                }
+            } else {
+                normalized.push_str(seg);
+            }
+            normalized.push('/');
+            start = idx + ch.len_utf8();
+        }
+    }
+    let tail = &body[start..];
+    if !fixed_root && tail.eq_ignore_ascii_case(thinpack_vfs::ROOT_SEGMENT) {
+        normalized.push_str(thinpack_vfs::ROOT_SEGMENT);
+    } else {
+        normalized.push_str(tail);
+    }
+    Some(Cow::Owned(normalized))
+}
+
+/// Classifies `path` lexically against [`thinpack_vfs::ROOT`] and returns the
+/// POSIX virtual path spelling to hand to [`VirtualMount`].
+///
+/// Classification is component-aware and runs before any filesystem lookup:
+/// `..` cancels the directory before it, so `/__thinpack__/../etc` is a host path while
+/// `/__thinpack__/lib/../data.txt` stays in the payload. `.` and `..` segments and
+/// trailing separators are preserved so `VirtualMount` resolves symlinks, `lstat`,
+/// `readlink`, and `..` through missing directories with POSIX semantics.
+pub(super) fn normalize_virtual_path(path: &str) -> Option<Cow<'_, str>> {
+    #[cfg(windows)]
+    {
+        normalize_windows_virtual_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        normalize_unix_virtual_path(path)
+    }
+}
+
+/// Returns the payload mount and normalized virtual path when `path` belongs to
+/// [`thinpack_vfs::ROOT`] in a packed runtime.
+pub(super) fn payload_mount<'s, 'p>(
+    state: &'s OpState,
+    path: &'p str,
+) -> Option<(&'s VirtualMount, Cow<'p, str>)> {
     let mount = mount(state)?;
-    in_virtual_root(path).then_some(mount)
+    let virtual_path = normalize_virtual_path(path)?;
+    Some((mount, virtual_path))
 }
 
 pub(super) fn is_virtual_path(state: &OpState, path: &str) -> bool {
@@ -166,7 +309,7 @@ pub(super) fn is_virtual_path(state: &OpState, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::in_virtual_root;
+    use super::{normalize_unix_virtual_path, normalize_windows_virtual_path};
 
     #[test]
     fn virtual_root_classification_is_lexical() {
@@ -179,8 +322,9 @@ mod tests {
             "/__thinpack__/../__thinpack__/data.txt",
             "/../__thinpack__/data.txt",
         ] {
-            assert!(
-                in_virtual_root(path),
+            assert_eq!(
+                normalize_unix_virtual_path(path).as_deref(),
+                Some(path),
                 "{path} must belong to {}",
                 thinpack_vfs::ROOT
             );
@@ -199,7 +343,76 @@ mod tests {
             "/app/foo.txt",
             "/app/data.txt",
         ] {
-            assert!(!in_virtual_root(path), "{path} must belong to the host");
+            assert!(
+                normalize_unix_virtual_path(path).is_none(),
+                "{path} must belong to the host"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_virtual_path_normalization_handles_separators_drives_and_edges() {
+        for (input, expected) in [
+            ("/__thinpack__", "/__thinpack__"),
+            ("/__thinpack__/", "/__thinpack__/"),
+            ("/__thinpack__/link.txt", "/__thinpack__/link.txt"),
+            (r"\__thinpack__", "/__thinpack__"),
+            (r"\__thinpack__\", "/__thinpack__/"),
+            (r"\__thinpack__\link.txt", "/__thinpack__/link.txt"),
+            (r"C:\__thinpack__", "/__thinpack__"),
+            (r"C:\__thinpack__\", "/__thinpack__/"),
+            (r"C:\__thinpack__\link.txt", "/__thinpack__/link.txt"),
+            ("c:/__thinpack__/link.txt", "/__thinpack__/link.txt"),
+            (r"D:\__THINPACK__\link.txt", "/__thinpack__/link.txt"),
+            (r"C:\\__thinpack__\link.txt", "/__thinpack__/link.txt"),
+            (r"\\?\C:\__thinpack__\link.txt", "/__thinpack__/link.txt"),
+            (
+                r"C:\__thinpack__\node_modules\pkg\",
+                "/__thinpack__/node_modules/pkg/",
+            ),
+            (
+                r"\__thinpack__\node_modules\pkg\..\sibling.txt",
+                "/__thinpack__/node_modules/pkg/../sibling.txt",
+            ),
+            (r"C:\__thinpack__\link.txt\.", "/__thinpack__/link.txt/."),
+            (
+                r"C:\__thinpack__\missing\..\data.txt",
+                "/__thinpack__/missing/../data.txt",
+            ),
+            (r"C:\.\__THINPACK__\data.txt", "/./__thinpack__/data.txt"),
+            (
+                r"C:\__thinpack__\..\__thinpack__\data.txt",
+                "/__thinpack__/../__thinpack__/data.txt",
+            ),
+        ] {
+            assert_eq!(
+                normalize_windows_virtual_path(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+
+        for host in [
+            "/",
+            r"\",
+            r"C:\",
+            r"C:\__thinpack__\..",
+            r"C:\__thinpack__\..\etc",
+            r"\__thinpack__\..\etc",
+            r"C:\__thinpack__extra\a",
+            r"C:\tmp\__thinpack__\a",
+            r"C:__thinpack__\a",
+            r"\\server\share\__thinpack__\a",
+            r"//server/share/__thinpack__/a",
+            r"\\?\UNC\server\share\__thinpack__\a",
+            r"\\?\Volume{1234}\__thinpack__\a",
+            "__thinpack__/a",
+            r".\__thinpack__\a",
+        ] {
+            assert!(
+                normalize_windows_virtual_path(host).is_none(),
+                "{host} must belong to the host"
+            );
         }
     }
 }

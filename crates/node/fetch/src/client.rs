@@ -1192,7 +1192,7 @@ async fn exchange_buffered_http1(
 fn is_stale_error(err: &FetchError) -> bool {
     matches!(
         err.code,
-        "ECONNRESET" | "EPIPE" | "EOF" | "ERR_HTTP_EMPTY_RESPONSE"
+        "ECONNRESET" | "ECONNABORTED" | "EPIPE" | "EOF" | "ERR_HTTP_EMPTY_RESPONSE"
     )
 }
 
@@ -2089,6 +2089,68 @@ mod tests {
         .unwrap();
         assert_eq!(collect_body(r2.body.unwrap(), &cancel).await, b"second");
         server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn treats_connection_aborted_as_retryable_stale_pooled_error() {
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct AbortingReader;
+        impl AsyncRead for AbortingReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "An established connection was aborted by the software in your host machine.",
+                )))
+            }
+        }
+
+        for kind in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let err = super::FetchError::io(&io::Error::from(kind));
+            assert!(
+                super::is_stale_error(&err),
+                "{kind:?} ({}) must be treated as retryable on reused pooled connections",
+                err.code
+            );
+        }
+        assert!(super::is_stale_error(&super::FetchError::new(
+            "ERR_HTTP_EMPTY_RESPONSE",
+            "socket closed before response headers",
+        )));
+
+        for non_stale in [
+            super::FetchError::io(&io::Error::from(io::ErrorKind::ConnectionRefused)),
+            super::FetchError::io(&io::Error::from(io::ErrorKind::TimedOut)),
+            super::FetchError::new("ERR_HTTP_PREMATURE_CLOSE", "partial headers"),
+            super::FetchError::aborted(),
+        ] {
+            assert!(
+                !super::is_stale_error(&non_stale),
+                "{} must not be treated as a stale-connection retry",
+                non_stale.code
+            );
+        }
+
+        let cancel = CancelToken::default();
+        let mut reader = AbortingReader;
+        let err = super::read_response_head(&mut reader, &cancel)
+            .await
+            .err()
+            .expect("aborting reader must fail");
+        assert_eq!(err.code, "ECONNABORTED");
+        assert!(super::is_stale_error(&err));
     }
 
     #[tokio::test(flavor = "current_thread")]

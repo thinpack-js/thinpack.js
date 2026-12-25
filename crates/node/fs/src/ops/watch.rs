@@ -39,8 +39,8 @@ pub(super) fn op_fs_watch_start(
     #[string] path: &str,
     recursive: bool,
 ) -> Result<u32, JsErrorBox> {
-    if let Some(mount) = payload_mount(state, path) {
-        return if mount.stat(path).is_some() {
+    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+        return if mount.stat(&virtual_path).is_some() {
             Err(errno_error(UV_ENOTSUP))
         } else {
             Err(errno_error(UV_ENOENT))

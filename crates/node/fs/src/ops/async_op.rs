@@ -454,6 +454,9 @@ async function expectReject(promise, expectedName, expectedMsg) {{
   }
 
   // Virtual root enforcement & reads.
+  if (!ops.op_fs_is_virtual_path("/__thinpack__/hello.txt")) throw new Error("expected virtual path");
+  if (ops.op_fs_is_virtual_path("/__thinpack__/../etc")) throw new Error("expected escaped path to be host");
+  if (ops.op_fs_is_virtual_path(keepPath)) throw new Error("expected host path");
   await expectReject(ops.op_fs_unlink_async("/__thinpack__/hello.txt"), "FsError", UV_EROFS);
   await expectReject(ops.op_fs_rmdir_async("/__thinpack__"), "FsError", UV_EROFS);
   await expectReject(ops.op_fs_rename_async(keepPath, "/__thinpack__/x"), "FsError", UV_EROFS);

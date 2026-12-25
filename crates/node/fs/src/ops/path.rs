@@ -171,8 +171,8 @@ pub(super) fn op_fs_readdir(
     #[string] path: &str,
     with_types: bool,
 ) -> Result<String, JsErrorBox> {
-    if let Some(mount) = payload_mount(state, path) {
-        return read_virtual_directory(mount, path, with_types);
+    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+        return read_virtual_directory(mount, &virtual_path, with_types);
     }
     read_directory(path, with_types)
 }
@@ -184,9 +184,10 @@ pub(super) const fn op_fs_readdir_async() -> OpDecl {
             let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
             let with_types = bool::from_qjs(ctx, qjs_arg(args, 1))?;
             Ok(lazy_op(state, move |state| {
-                if let Some(mount) = payload_mount(state, &path) {
+                if let Some((mount, virtual_path)) = payload_mount(state, &path) {
                     return Ok(FsStep::Ready(
-                        read_virtual_directory(mount, &path, with_types).map(FsOutput::String),
+                        read_virtual_directory(mount, &virtual_path, with_types)
+                            .map(FsOutput::String),
                     ));
                 }
                 Ok(FsStep::blocking_string(move || {
@@ -248,8 +249,8 @@ fn mkdir_virtual(
     path: &str,
     recursive: bool,
 ) -> Option<Result<String, JsErrorBox>> {
-    let mount = payload_mount(state, path)?;
-    Some(match mount.stat(path) {
+    let (mount, virtual_path) = payload_mount(state, path)?;
+    Some(match mount.stat(&virtual_path) {
         Some(entry) if recursive && entry.is_dir => Ok(String::new()),
         Some(_) => Err(errno_error(UV_EEXIST)),
         None => Err(errno_error(UV_EROFS)),
@@ -435,11 +436,11 @@ fn resolve_virtual_copy_cow<'a>(
     if is_virtual_path(state, destination) {
         return Err(errno_error(UV_EROFS));
     }
-    let Some(mount) = payload_mount(state, source) else {
+    let Some((mount, virtual_source)) = payload_mount(state, source) else {
         return Ok(None);
     };
     mount
-        .read_cow(source)
+        .read_cow(&virtual_source)
         .map(Some)
         .ok_or_else(|| errno_error(UV_ENOENT))
 }
@@ -802,8 +803,8 @@ fn readlink_virtual(mount: &VirtualMount, path: &str) -> Result<String, JsErrorB
 #[op2]
 #[string]
 pub(super) fn op_fs_readlink(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if let Some(mount) = payload_mount(state, path) {
-        return readlink_virtual(mount, path);
+    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+        return readlink_virtual(mount, &virtual_path);
     }
     std::fs::read_link(path)
         .map(|target: PathBuf| target.to_string_lossy().into_owned())
@@ -816,9 +817,9 @@ pub(super) const fn op_fs_readlink_async() -> OpDecl {
         |ctx, state, args| {
             let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
             Ok(lazy_op(state, move |state| {
-                if let Some(mount) = payload_mount(state, &path) {
+                if let Some((mount, virtual_path)) = payload_mount(state, &path) {
                     return Ok(FsStep::Ready(
-                        readlink_virtual(mount, &path).map(FsOutput::String),
+                        readlink_virtual(mount, &virtual_path).map(FsOutput::String),
                     ));
                 }
                 Ok(FsStep::blocking_string(move || {
@@ -859,7 +860,7 @@ pub(super) fn op_fs_symlink(
     {
         let target_is_dir = payload_mount(state, target).map_or_else(
             || Path::new(target).is_dir(),
-            |mount| mount.stat(target).is_some_and(|stat| stat.is_dir),
+            |(mount, virtual_target)| mount.stat(&virtual_target).is_some_and(|stat| stat.is_dir),
         );
         symlink(target, path, target_is_dir).map_err(fs_error)
     }
@@ -878,8 +879,9 @@ pub(super) const fn op_fs_symlink_async() -> OpDecl {
                     return Err(errno_error(UV_EROFS));
                 }
                 #[cfg(windows)]
-                let virtual_dir = payload_mount(state, &target)
-                    .map(|mount| mount.stat(&target).is_some_and(|stat| stat.is_dir));
+                let virtual_dir = payload_mount(state, &target).map(|(mount, virtual_target)| {
+                    mount.stat(&virtual_target).is_some_and(|stat| stat.is_dir)
+                });
                 Ok(FsStep::blocking_unit(move || {
                     #[cfg(windows)]
                     {
@@ -970,8 +972,10 @@ fn realpath(path: &str) -> Result<String, JsErrorBox> {
 #[op2]
 #[string]
 pub(super) fn op_fs_realpath(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if let Some(mount) = payload_mount(state, path) {
-        return mount.realpath(path).ok_or_else(|| errno_error(UV_ENOENT));
+    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+        return mount
+            .realpath(&virtual_path)
+            .ok_or_else(|| errno_error(UV_ENOENT));
     }
     realpath(path)
 }
@@ -982,9 +986,9 @@ pub(super) const fn op_fs_realpath_async() -> OpDecl {
         |ctx, state, args| {
             let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
             Ok(lazy_op(state, move |state| {
-                if let Some(mount) = payload_mount(state, &path) {
+                if let Some((mount, virtual_path)) = payload_mount(state, &path) {
                     return mount
-                        .realpath(&path)
+                        .realpath(&virtual_path)
                         .map(|resolved| FsStep::ready_ok(FsOutput::String(resolved)))
                         .ok_or_else(|| errno_error(UV_ENOENT));
                 }
@@ -996,8 +1000,8 @@ pub(super) const fn op_fs_realpath_async() -> OpDecl {
 }
 
 fn access_virtual(state: &OpState, path: &str, mode: u32) -> Option<Result<(), JsErrorBox>> {
-    let mount = payload_mount(state, path)?;
-    if mount.stat(path).is_none() {
+    let (mount, virtual_path) = payload_mount(state, path)?;
+    if mount.stat(&virtual_path).is_none() {
         return Some(Err(errno_error(UV_ENOENT)));
     }
     let wants_write = mode & W_OK != 0;
@@ -1064,8 +1068,8 @@ pub(super) const fn op_fs_access_async() -> OpDecl {
 
 #[op2]
 pub(super) fn op_fs_exists(state: &OpState, #[string] path: &str) -> bool {
-    if let Some(mount) = payload_mount(state, path) {
-        return mount.stat(path).is_some();
+    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+        return mount.stat(&virtual_path).is_some();
     }
     Path::new(path).exists()
 }
@@ -1520,12 +1524,12 @@ mod tests {
             .expect_err("creating in the payload must fail");
         assert_eq!(missing_mkdir.get_message(), UV_EROFS.to_string());
 
-        let mount = payload_mount(&state, "/__thinpack__/missing").expect("mount");
+        let (mount, _) = payload_mount(&state, "/__thinpack__/missing").expect("mount");
         let missing_readdir = read_virtual_directory(mount, "/__thinpack__/missing", false)
             .expect_err("missing virtual directory must fail");
         assert_eq!(missing_readdir.get_message(), UV_ENOENT.to_string());
 
-        let mount = payload_mount(&state, "/__thinpack__/hello.txt").expect("mount");
+        let (mount, _) = payload_mount(&state, "/__thinpack__/hello.txt").expect("mount");
         let file_readdir = read_virtual_directory(mount, "/__thinpack__/hello.txt", false)
             .expect_err("a virtual file is not a directory");
         assert_eq!(file_readdir.get_message(), UV_ENOTDIR.to_string());
@@ -1547,7 +1551,7 @@ mod tests {
     #[test]
     fn virtual_symlinks_answer_readlink_realpath_lstat_and_readdir() {
         let state = state_with_mount();
-        let mount = payload_mount(&state, "/__thinpack__/link.txt").expect("mount");
+        let (mount, _) = payload_mount(&state, "/__thinpack__/link.txt").expect("mount");
 
         assert_eq!(
             readlink_virtual(mount, "/__thinpack__/link.txt").expect("symlink target"),

@@ -223,11 +223,11 @@ fn stat_path_sync(
     bigint: bool,
     out: &mut [u8],
 ) -> Result<(), JsErrorBox> {
-    let fields = if let Some(mount) = payload_mount(state, path) {
+    let fields = if let Some((mount, virtual_path)) = payload_mount(state, path) {
         let stat = if follow_links {
-            mount.stat(path)
+            mount.stat(&virtual_path)
         } else {
-            mount.lstat(path)
+            mount.lstat(&virtual_path)
         }
         .ok_or_else(|| errno_error(UV_ENOENT))?;
         StatFields::from_virtual(&stat)
@@ -246,11 +246,11 @@ fn stat_path_async(
     let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
     let bigint = bool::from_qjs(ctx, qjs_arg(args, 1))?;
     Ok(lazy_op(state, move |state| {
-        if let Some(mount) = payload_mount(state, &path) {
+        if let Some((mount, virtual_path)) = payload_mount(state, &path) {
             let stat = if follow_links {
-                mount.stat(&path)
+                mount.stat(&virtual_path)
             } else {
-                mount.lstat(&path)
+                mount.lstat(&virtual_path)
             }
             .ok_or_else(|| errno_error(UV_ENOENT))?;
             return Ok(FsStep::ready_ok(FsOutput::Bytes(
@@ -440,8 +440,10 @@ fn statfs_host(path: &str) -> Result<String, JsErrorBox> {
 #[op2]
 #[string]
 pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if let Some(mount) = payload_mount(state, path) {
-        mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
+    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+        mount
+            .stat(&virtual_path)
+            .ok_or_else(|| errno_error(UV_ENOENT))?;
         return Ok(virtual_statfs());
     }
     statfs_host(path)
@@ -453,8 +455,10 @@ pub(super) const fn op_fs_statfs_async() -> OpDecl {
         |ctx, state, args| {
             let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
             Ok(lazy_op(state, move |state| {
-                if let Some(mount) = payload_mount(state, &path) {
-                    mount.stat(&path).ok_or_else(|| errno_error(UV_ENOENT))?;
+                if let Some((mount, virtual_path)) = payload_mount(state, &path) {
+                    mount
+                        .stat(&virtual_path)
+                        .ok_or_else(|| errno_error(UV_ENOENT))?;
                     return Ok(FsStep::ready_ok(FsOutput::String(virtual_statfs())));
                 }
                 Ok(FsStep::blocking_string(move || statfs_host(&path)))

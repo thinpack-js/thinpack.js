@@ -17,6 +17,7 @@
     op_fs_copy_file,
     op_fs_copy_file_async,
     op_fs_exists,
+    op_fs_is_virtual_path,
     op_fs_fchmod,
     op_fs_fchmod_async,
     op_fs_fchown,
@@ -204,8 +205,11 @@
     }
   };
 
-  const encodePath = (value, encoding) =>
-    encoding === "buffer" ? Buffer.from(value) : value;
+  const encodePath = (value, encoding) => {
+    if (encoding === "buffer") return Buffer.from(value);
+    if (!encoding || encoding === "utf8" || encoding === "utf-8") return value;
+    return Buffer.from(value).toString(encoding);
+  };
 
   const decodeStatfs = (raw, bigint) => {
     const fields = raw.split(kSep);
@@ -457,6 +461,10 @@
 
     existsSync(path) {
       return op_fs_exists(toPath(path));
+    },
+
+    isVirtualPath(path) {
+      return op_fs_is_virtual_path(toPath(path));
     },
 
     open(path, flags, mode_, req) {

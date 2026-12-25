@@ -410,13 +410,13 @@ const fn opens_readonly(flags: i32) -> bool {
 }
 
 fn open_virtual(state: &OpState, path: &str, flags: i32) -> Option<Result<i32, JsErrorBox>> {
-    let mount = payload_mount(state, path)?;
+    let (mount, virtual_path) = payload_mount(state, path)?;
     if !opens_readonly(flags) {
         return Some(Err(errno_error(UV_EROFS)));
     }
-    Some(mount.stat(path).map_or_else(
+    Some(mount.stat(&virtual_path).map_or_else(
         || Err(errno_error(UV_ENOENT)),
-        |_| mount.open(path).ok_or_else(|| errno_error(UV_EIO)),
+        |_| mount.open(&virtual_path).ok_or_else(|| errno_error(UV_EIO)),
     ))
 }
 
@@ -464,6 +464,24 @@ fn into_fd(state: &OpState, file: File) -> Result<i32, JsErrorBox> {
     }
 }
 
+/// Win32 `ReadFile`/`WriteFile` with an `OVERLAPPED` offset updates the file
+/// pointer on synchronous handles, whereas POSIX `pread`/`pwrite` and Node's
+/// positioned `fs.read`/`fs.write` leave the sequential file offset unchanged.
+#[cfg(any(windows, test))]
+fn with_preserved_position<T>(
+    mut file: &File,
+    op: impl FnOnce(&File) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::io::{Seek as _, SeekFrom};
+
+    let saved = file.stream_position().ok();
+    let result = op(file);
+    if let Some(pos) = saved {
+        let _ = file.seek(SeekFrom::Start(pos));
+    }
+    result
+}
+
 fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     #[cfg(unix)]
     {
@@ -471,7 +489,9 @@ fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::FileExt::seek_read(file, buffer, offset)
+        with_preserved_position(file, |f| {
+            std::os::windows::fs::FileExt::seek_read(f, buffer, offset)
+        })
     }
 }
 
@@ -482,7 +502,9 @@ fn write_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::FileExt::seek_write(file, buffer, offset)
+        with_preserved_position(file, |f| {
+            std::os::windows::fs::FileExt::seek_write(f, buffer, offset)
+        })
     }
 }
 
@@ -1141,8 +1163,8 @@ pub(super) fn op_fs_read_file_utf8(
     #[string] path: &str,
     flags: i32,
 ) -> Result<String, JsErrorBox> {
-    if let Some(mount) = payload_mount(state, path) {
-        return read_virtual_utf8(mount, path, flags);
+    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+        return read_virtual_utf8(mount, &virtual_path, flags);
     }
     let file = open(path, flags, 0o666).map_err(fs_error)?;
     read_all_utf8(&file).map_err(fs_read_error)
@@ -1155,12 +1177,12 @@ pub(super) const fn op_fs_read_file_async() -> OpDecl {
             let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
             let flags = i32::from_qjs(ctx, qjs_arg(args, 1))?;
             Ok(lazy_op(state, move |state| {
-                if let Some(mount) = payload_mount(state, &path) {
+                if let Some((mount, virtual_path)) = payload_mount(state, &path) {
                     if !opens_readonly(flags) {
                         return Err(errno_error(UV_EROFS));
                     }
                     let bytes = mount
-                        .read_cow(&path)
+                        .read_cow(&virtual_path)
                         .map(Cow::into_owned)
                         .ok_or_else(|| errno_error(UV_ENOENT))?;
                     return Ok(FsStep::ready_ok(FsOutput::Bytes(bytes)));
@@ -1506,6 +1528,53 @@ mod tests {
             8
         );
         assert_eq!(&verify, b"IOVEC!ed");
+
+        drop(file);
+        std::fs::remove_file(&path).expect("cleanup temp file");
+    }
+
+    #[test]
+    fn positional_read_write_and_cursor_guard_preserve_file_offset() {
+        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+        let path = std::env::temp_dir().join(format!("thinpack-pos-io-{}", std::process::id()));
+        #[cfg(unix)]
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC;
+        #[cfg(windows)]
+        let flags = 2 | 0x0100 | 0x0200;
+
+        let file = open(path.to_str().expect("utf8 path"), flags, 0o666).expect("open temp file");
+
+        assert_eq!(super::write_fd(&file, b"abcd", 0.0).expect("pwrite 0"), 4);
+        assert_eq!(super::write_fd(&file, b"efgh", 4.0).expect("pwrite 4"), 4);
+        assert_eq!((&file).stream_position().expect("cursor after pwrite"), 0);
+
+        let mut part = [0u8; 4];
+        assert_eq!(super::read_fd(&file, &mut part, 2.0).expect("pread 2"), 4);
+        assert_eq!(&part, b"cdef");
+        assert_eq!((&file).stream_position().expect("cursor after pread"), 0);
+
+        let mut all = Vec::new();
+        (&file).read_to_end(&mut all).expect("read_to_end");
+        assert_eq!(all, b"abcdefgh");
+
+        // Verify `with_preserved_position` restores the cursor on both Ok and Err even
+        // when the inner operation advances the handle's file pointer (as Win32 does).
+        (&file).seek(SeekFrom::Start(3)).expect("seek to 3");
+        let n = super::with_preserved_position(&file, |mut f| {
+            f.seek(SeekFrom::Start(0))?;
+            f.write(b"XY")
+        })
+        .expect("guarded write");
+        assert_eq!(n, 2);
+        assert_eq!((&file).stream_position().expect("restored after Ok"), 3);
+
+        let err = super::with_preserved_position(&file, |mut f| -> std::io::Result<()> {
+            f.seek(SeekFrom::End(0))?;
+            Err(std::io::Error::other("simulated failure"))
+        });
+        assert!(err.is_err());
+        assert_eq!((&file).stream_position().expect("restored after Err"), 3);
 
         drop(file);
         std::fs::remove_file(&path).expect("cleanup temp file");

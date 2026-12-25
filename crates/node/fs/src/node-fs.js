@@ -4,6 +4,9 @@
 //   and checks fs.read permission up front so the lstat walk cannot probe
 //   outside the granted set.
 // Patched: mkdtemp() drops the Buffer-prefix encoding override.
+// Patched: realpathSync() and realpath() route packed virtual paths directly to
+//   binding.realpath() before path.resolve() so Windows does not turn
+//   `/__thinpack__/...` into `C:\__thinpack__\...`.
 
 // Copyright Joyent, Inc. and other Node contributors.
 //
@@ -3368,6 +3371,24 @@ function realpathSync(p, options) {
     p += '';
   }
   validatePath(p);
+  if (binding.isVirtualPath(p)) {
+    if (permission.isEnabled() && !permission.has('fs.read', p) &&
+        !permission.isAuditMode()) {
+      throw new ERR_ACCESS_DENIED(
+        'Access to this API has been restricted. Use --allow-fs-read to manage permissions.',
+        'FileSystemRead',
+        p,
+      );
+    }
+    const cache = options[realpathCacheKey];
+    const maybeCachedResult = cache?.get(p);
+    if (maybeCachedResult) {
+      return maybeCachedResult;
+    }
+    const resolved = binding.realpath(p, 'utf8');
+    cache?.set(p, resolved);
+    return encodeRealpathResult(resolved, options);
+  }
   p = lazyLoadPath().resolve(p);
 
   // Check the resolved input path up front so that the lstat walk below cannot
@@ -3558,6 +3579,15 @@ function realpath(p, options, callback) {
     p += '';
   }
   validatePath(p);
+  if (binding.isVirtualPath(p)) {
+    const req = new FSReqCallback();
+    req.oncomplete = (err, resolved) => {
+      if (err) return callback(err);
+      callback(null, encodeRealpathResult(resolved, options));
+    };
+    binding.realpath(p, 'utf8', req);
+    return;
+  }
   p = lazyLoadPath().resolve(p);
 
   const seenLinks = new SafeMap();
