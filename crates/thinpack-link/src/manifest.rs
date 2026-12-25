@@ -40,6 +40,11 @@ pub struct LinkRequest<'a> {
 }
 
 impl Linker {
+    /// Mach-O header padding (hex bytes: `0x400` = 1024 bytes) reserved on
+    /// payload-less Darwin runtime templates so post-link injection can insert
+    /// the `__THINPACK,__thinpack` load command without shifting `__TEXT`.
+    pub const DARWIN_TEMPLATE_HEADERPAD: &str = "400";
+
     /// Prepare the host linker for a target kit.
     ///
     /// The target kit owns the relocatable `link.args` and target inputs; the host tool owns
@@ -107,6 +112,8 @@ impl Linker {
             command
                 .args(["-sectcreate", MACHO_PAYLOAD_SEGMENT, MACHO_PAYLOAD_SECTION])
                 .arg(payload);
+        } else if request.target.platform == Platform::Darwin {
+            command.args(["-headerpad", Self::DARWIN_TEMPLATE_HEADERPAD]);
         }
         if request.target.platform == Platform::Darwin {
             command.arg("-adhoc_codesign");
@@ -257,8 +264,57 @@ fn glibc_version() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{KitManifest, Linker, version_pair};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{KitManifest, LinkRequest, Linker, version_pair};
     use crate::{Error, KIT_FORMAT, Target, VersionMismatch};
+
+    static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let serial = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "thinpack-link-manifest-{}-{serial}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_host_tool(root: &std::path::Path) -> PathBuf {
+        let host = root.join("host");
+        let bin = host.join("bin");
+        fs::create_dir_all(&bin).expect("create fake host bin");
+        let lld = bin.join(format!("lld{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&lld, b"").expect("create fake lld");
+        host
+    }
+
+    fn fake_kit(root: &std::path::Path, link_args: &str) -> PathBuf {
+        let kit = root.join("kit");
+        fs::create_dir_all(&kit).expect("create fake kit");
+        fs::write(kit.join("link.args"), link_args).expect("write link.args");
+        kit
+    }
+
+    fn command_args(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
 
     fn sample_manifest() -> KitManifest {
         KitManifest {
@@ -347,5 +403,112 @@ mod tests {
             .expect_err("missing capability");
         assert_eq!(error, Error::MissingCapabilities(vec!["path"]));
         assert_eq!(error.to_string(), "link kit is missing capabilities: path");
+    }
+
+    #[test]
+    fn darwin_payloadless_template_reserves_headerpad_without_sectcreate() {
+        let temp = TempDir::new();
+        let host = fake_host_tool(&temp.0);
+        let kit = fake_kit(&temp.0, "-dead_strip\n-S\n-x\n");
+        let selection = temp.0.join("selection.o");
+        let output = temp.0.join("thinpack-rt");
+
+        for triple in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+            let target = Target::parse(triple).expect("darwin target");
+            let command = Linker::Lld
+                .command(&LinkRequest {
+                    target_kit: &kit,
+                    host_tool: &host,
+                    target,
+                    scratch: &temp.0,
+                    selection: &selection,
+                    payload: None,
+                    output: &output,
+                })
+                .expect("build darwin template link command");
+            let args = command_args(&command);
+            assert_eq!(&args[..2], ["-flavor", "darwin"]);
+            assert!(!args.iter().any(|arg| arg == "-sectcreate"), "{args:?}");
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["-headerpad", Linker::DARWIN_TEMPLATE_HEADERPAD]),
+                "{args:?}"
+            );
+            assert!(args.iter().any(|arg| arg == "-adhoc_codesign"), "{args:?}");
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["-o", &output.to_string_lossy()]),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn darwin_legacy_payload_link_keeps_sectcreate_and_non_darwin_skips_headerpad() {
+        let temp = TempDir::new();
+        let host = fake_host_tool(&temp.0);
+        let kit = fake_kit(&temp.0, "-dead_strip\n");
+        let selection = temp.0.join("selection.o");
+        let payload = temp.0.join("payload");
+        let output = temp.0.join("app");
+
+        let darwin = Target::parse("aarch64-apple-darwin").expect("darwin target");
+        let legacy = Linker::Lld
+            .command(&LinkRequest {
+                target_kit: &kit,
+                host_tool: &host,
+                target: darwin,
+                scratch: &temp.0,
+                selection: &selection,
+                payload: Some(&payload),
+                output: &output,
+            })
+            .expect("build legacy darwin command");
+        let legacy_args = command_args(&legacy);
+        assert!(
+            legacy_args.windows(4).any(|slice| slice
+                == [
+                    "-sectcreate",
+                    "__DATA_CONST",
+                    "__thinpack",
+                    &payload.to_string_lossy()
+                ]),
+            "{legacy_args:?}"
+        );
+        assert!(
+            !legacy_args.iter().any(|arg| arg == "-headerpad"),
+            "{legacy_args:?}"
+        );
+        assert!(
+            legacy_args.iter().any(|arg| arg == "-adhoc_codesign"),
+            "{legacy_args:?}"
+        );
+
+        let linux = Target::parse("x86_64-unknown-linux-gnu").expect("linux target");
+        let elf = Linker::Lld
+            .command(&LinkRequest {
+                target_kit: &kit,
+                host_tool: &host,
+                target: linux,
+                scratch: &temp.0,
+                selection: &selection,
+                payload: None,
+                output: &output,
+            })
+            .expect("build linux template command");
+        let elf_args = command_args(&elf);
+        assert_eq!(&elf_args[..2], ["-flavor", "gnu"]);
+        assert!(
+            !elf_args.iter().any(|arg| arg == "-headerpad"),
+            "{elf_args:?}"
+        );
+        assert!(
+            !elf_args.iter().any(|arg| arg == "-adhoc_codesign"),
+            "{elf_args:?}"
+        );
+        assert!(
+            !elf_args.iter().any(|arg| arg == "-sectcreate"),
+            "{elf_args:?}"
+        );
     }
 }

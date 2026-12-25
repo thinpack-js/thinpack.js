@@ -10,6 +10,8 @@ use std::ops::Range;
 use std::path::Path;
 
 mod chunked;
+#[cfg(any(target_os = "macos", feature = "encode", test))]
+mod macho;
 
 use chunked::ChunkedBlob;
 #[cfg(feature = "encode")]
@@ -80,6 +82,9 @@ fn check_chunked_blob_len_u64(length: u64) -> Result<(), Error> {
 pub const TEMPLATE_API: &str = "3";
 
 pub const TRAILER_LEN: usize = 24;
+/// Dedicated Mach-O segment created by post-link payload injection.
+pub const MACHO_INJECTED_SEGMENT: &str = "__THINPACK";
+/// Legacy Mach-O segment populated by linker `-sectcreate`.
 pub const MACHO_PAYLOAD_SEGMENT: &str = "__DATA_CONST";
 pub const MACHO_PAYLOAD_SECTION: &str = "__thinpack";
 
@@ -675,18 +680,26 @@ pub fn append_to_binary(runtime: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error
     Ok(binary)
 }
 
-/// Writes a runtime template, its payload and the trailer to `output` without
-/// buffering either file. A [`Compression::Brotli`] blob must be a framed
-/// stream from [`compress_brotli`].
+/// Writes a runtime template and its payload to `output` without buffering the
+/// runtime binary. A [`Compression::Brotli`] blob must be a framed stream from
+/// [`compress_brotli`].
 ///
-/// `output` may name the template itself, including through a symbolic or hard
-/// link. In that case the existing template bytes are kept in place.
+/// For 64-bit Mach-O templates (`MH_MAGIC_64`), the payload is injected into a
+/// dedicated `__THINPACK,__thinpack` segment immediately before `__LINKEDIT`,
+/// all `__LINKEDIT` load-command offsets are updated, a fresh SHA-256 ad-hoc
+/// `LC_CODE_SIGNATURE` is appended, and the result is written atomically.
+///
+/// For ELF, PE, and other templates, the payload and trailer are appended after
+/// the template bytes. `output` may name the template itself, including through
+/// a symbolic or hard link; in that case the existing template bytes are kept
+/// in place.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when the manifest or blob does not fit the payload
 /// format, an uncompressed [`Compression::None`] blob exceeds [`MAX_BLOB_LEN`],
-/// or when a file cannot be opened, read, resized or written.
+/// a Mach-O template is malformed or lacks header padding, or when a file cannot
+/// be opened, read, resized or written.
 #[cfg(feature = "encode")]
 pub fn write_artifact(
     template: &Path,
@@ -703,6 +716,21 @@ pub fn write_artifact(
             template.display()
         ))
     })?;
+    if is_macho_64_file(&mut template_file, template)? {
+        let slices = [
+            IoSlice::new(&prepared.header),
+            IoSlice::new(&prepared.manifest),
+            IoSlice::new(&prepared.blob_len),
+            IoSlice::new(blob),
+        ];
+        return macho::write_artifact_atomic(
+            template,
+            template_file,
+            &slices,
+            prepared.payload_len,
+            output,
+        );
+    }
     let mut output_file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -763,6 +791,72 @@ pub fn write_artifact(
     })
 }
 
+/// Writes a signed 64-bit Mach-O executable with an embedded payload.
+///
+/// Injects `payload` into a dedicated `__THINPACK,__thinpack` segment, shifts
+/// all `__LINKEDIT` offsets, appends a pure-Rust SHA-256 ad-hoc
+/// `LC_CODE_SIGNATURE`, and writes the result atomically to `output`.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when `template` is not a supported 64-bit Mach-O
+/// executable, lacks sufficient header padding for the new load command, or
+/// cannot be read or written.
+#[cfg(feature = "encode")]
+pub fn write_macho_artifact(
+    template: &Path,
+    payload: &[u8],
+    output: &Path,
+) -> Result<ArtifactSize, Error> {
+    let payload_len =
+        u64::try_from(payload.len()).map_err(|_| Error::Invalid("payload too large".to_owned()))?;
+    let template_file = File::open(template).map_err(|error| {
+        Error::Invalid(format!(
+            "cannot open template {}: {error}",
+            template.display()
+        ))
+    })?;
+    let slices = [IoSlice::new(payload)];
+    macho::write_artifact_atomic(template, template_file, &slices, payload_len, output)
+}
+
+/// Pure-Rust in-memory Mach-O 64-bit payload injection and SHA-256 ad-hoc
+/// signing.
+///
+/// Inserts a read-only `__THINPACK,__thinpack` segment right before
+/// `__LINKEDIT`, strips any existing trailing `LC_CODE_SIGNATURE`, updates all
+/// `__LINKEDIT` offsets across load commands, and appends a fresh SHA-256
+/// ad-hoc `LC_CODE_SIGNATURE` using `identifier` as the `CodeDirectory`
+/// identifier.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when `template` is not a supported 64-bit Mach-O
+/// binary, already contains a thinpack payload, or lacks header padding.
+#[cfg(feature = "encode")]
+pub fn inject_macho_payload(
+    template: &[u8],
+    payload: &[u8],
+    identifier: &str,
+) -> Result<Vec<u8>, Error> {
+    macho::inject_bytes(template, payload, identifier)
+}
+
+#[cfg(feature = "encode")]
+fn is_macho_64_file(file: &mut File, path: &Path) -> Result<bool, Error> {
+    let read_error = |error: std::io::Error| {
+        Error::Invalid(format!("cannot read template {}: {error}", path.display()))
+    };
+    let len = file.metadata().map_err(read_error)?.len();
+    if len < 4 {
+        return Ok(false);
+    }
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).map_err(read_error)?;
+    file.rewind().map_err(read_error)?;
+    Ok(u32::from_le_bytes(magic) == macho::MH_MAGIC_64)
+}
+
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when the executable cannot be opened or read, when
@@ -804,8 +898,15 @@ pub fn read_manifest_summary_from_file(
     file_len: u64,
 ) -> Result<(Manifest, u64), Error> {
     let io_error = |error: &std::io::Error| Error::Invalid(error.to_string());
-    let payload = read_trailer_payload_location(file, file_len, io_error)?
-        .ok_or_else(|| Error::Invalid("no thinpack trailer".to_owned()))?;
+    let payload = if let Some(payload) = read_trailer_payload_location(file, file_len, io_error)? {
+        payload
+    } else {
+        #[cfg(any(target_os = "macos", feature = "encode", test))]
+        let macho_payload = macho::payload_location(file, file_len, io_error)?;
+        #[cfg(not(any(target_os = "macos", feature = "encode", test)))]
+        let macho_payload = None;
+        macho_payload.ok_or_else(|| Error::Invalid("no thinpack trailer".to_owned()))?
+    };
     let (_, manifest, _, _) = read_payload_header(file, payload, io_error)?;
     Ok((manifest, payload.len))
 }
@@ -962,7 +1063,7 @@ fn decompress_brotli(
     Ok(output)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct PayloadLocation {
     start: u64,
     len: u64,
@@ -1000,9 +1101,9 @@ fn open_executable(path: &Path) -> Result<(File, Option<PayloadLocation>), Error
         return Ok((file, None));
     }
     let Some(payload) = read_trailer_payload_location(&mut file, length, io_error)? else {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", feature = "encode", test))]
         let payload = macho_payload_location(&mut file, length, path)?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", feature = "encode", test)))]
         let payload = None;
         return Ok((file, payload));
     };
@@ -1013,38 +1114,13 @@ fn executable_error(path: &Path, error: &std::io::Error) -> Error {
     Error::Invalid(format!("{}: {error}", path.display()))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", feature = "encode", test))]
 fn macho_payload_location(
     mut file: impl Read + Seek,
     length: u64,
     path: &Path,
 ) -> Result<Option<PayloadLocation>, Error> {
-    use object::read::macho::MachOFile64;
-    use object::{Object, ObjectSection, ReadCache};
-
-    let io_error = |error| executable_error(path, &error);
-    let mut magic = [0; 4];
-    file.rewind()
-        .and_then(|()| file.read_exact(&mut magic))
-        .map_err(io_error)?;
-    if u32::from_le_bytes(magic) != object::macho::MH_MAGIC_64 {
-        return Ok(None);
-    }
-
-    let cached = ReadCache::new(file);
-    let object = MachOFile64::<object::LittleEndian, _>::parse(&cached)
-        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
-    let Some(section) = object.sections().find(|section| {
-        section.name() == Ok(MACHO_PAYLOAD_SECTION)
-            && section.segment_name() == Ok(Some(MACHO_PAYLOAD_SEGMENT))
-    }) else {
-        return Ok(None);
-    };
-    let (start, len) = section
-        .file_range()
-        .filter(|(start, len)| start.checked_add(*len).is_some_and(|end| end <= length))
-        .ok_or_else(|| Error::Invalid("Mach-O payload exceeds the executable size".to_owned()))?;
-    Ok(Some(PayloadLocation { start, len }))
+    macho::payload_location(&mut file, length, |error| executable_error(path, error))
 }
 
 fn split_payload(payload: &[u8]) -> Result<(PayloadCompression, &[u8], &[u8]), Error> {
@@ -1322,6 +1398,38 @@ mod tests {
         use object::write::Object;
         use object::{Architecture, BinaryFormat, Endianness, SectionKind};
 
+        for segment in [MACHO_INJECTED_SEGMENT, MACHO_PAYLOAD_SEGMENT] {
+            let payload = b"macho-payload-bytes";
+            let mut object = Object::new(
+                BinaryFormat::MachO,
+                Architecture::Aarch64,
+                Endianness::Little,
+            );
+            let section = object.add_section(
+                segment.as_bytes().to_vec(),
+                MACHO_PAYLOAD_SECTION.as_bytes().to_vec(),
+                SectionKind::ReadOnlyData,
+            );
+            object.append_section_data(section, payload, 8);
+            let file = object.write().unwrap();
+            let location = macho_payload_location(
+                std::io::Cursor::new(&file),
+                file.len() as u64,
+                Path::new("app"),
+            )
+            .unwrap()
+            .unwrap();
+            let start = usize::try_from(location.start).unwrap();
+            assert_eq!(location.len, payload.len() as u64);
+            assert_eq!(&file[start..start + payload.len()], payload);
+        }
+    }
+
+    #[test]
+    fn macho_payload_reader_validates_bounds_alignment_and_section_type() {
+        use object::write::Object;
+        use object::{Architecture, BinaryFormat, Endianness, SectionKind};
+
         let payload = b"macho-payload-bytes";
         let mut object = Object::new(
             BinaryFormat::MachO,
@@ -1329,22 +1437,65 @@ mod tests {
             Endianness::Little,
         );
         let section = object.add_section(
-            MACHO_PAYLOAD_SEGMENT.as_bytes().to_vec(),
+            MACHO_INJECTED_SEGMENT.as_bytes().to_vec(),
             MACHO_PAYLOAD_SECTION.as_bytes().to_vec(),
             SectionKind::ReadOnlyData,
         );
         object.append_section_data(section, payload, 8);
-        let file = object.write().unwrap();
+        let valid = object.write().unwrap();
         let location = macho_payload_location(
-            std::io::Cursor::new(&file),
-            file.len() as u64,
+            std::io::Cursor::new(&valid),
+            valid.len() as u64,
             Path::new("app"),
         )
         .unwrap()
         .unwrap();
-        let start = usize::try_from(location.start).unwrap();
-        assert_eq!(location.len, payload.len() as u64);
-        assert_eq!(&file[start..start + payload.len()], payload);
+
+        // Truncated executable cutting into the payload section must fail bounds validation.
+        let cut = usize::try_from(location.start + location.len - 4).unwrap();
+        let truncated = &valid[..cut];
+        let err = macho_payload_location(
+            std::io::Cursor::new(truncated),
+            truncated.len() as u64,
+            Path::new("app"),
+        )
+        .expect_err("truncated Mach-O payload must be rejected")
+        .to_string();
+        assert!(err.contains("exceeds the executable size"), "{err}");
+
+        // Misaligned offset inside the section_64 header must be rejected.
+        // Locate the section_64 entry for "__thinpack" inside LC_SEGMENT_64.
+        let sect_pos = valid
+            .windows(MACHO_PAYLOAD_SECTION.len())
+            .position(|window| window == MACHO_PAYLOAD_SECTION.as_bytes())
+            .expect("section name in Mach-O");
+        let mut misaligned = valid.clone();
+        let old_offset =
+            u32::from_le_bytes(misaligned[sect_pos + 48..sect_pos + 52].try_into().unwrap());
+        misaligned[sect_pos + 48..sect_pos + 52].copy_from_slice(&(old_offset + 1).to_le_bytes());
+        // Keep size within segment bounds so alignment check specifically triggers.
+        misaligned[sect_pos + 40..sect_pos + 48]
+            .copy_from_slice(&((payload.len() - 1) as u64).to_le_bytes());
+        let align_err = macho_payload_location(
+            std::io::Cursor::new(&misaligned),
+            misaligned.len() as u64,
+            Path::new("app"),
+        )
+        .expect_err("misaligned Mach-O payload must be rejected")
+        .to_string();
+        assert!(align_err.contains("aligned"), "{align_err}");
+
+        // Zerofill payload section must be rejected.
+        let mut zerofill = valid;
+        zerofill[sect_pos + 64..sect_pos + 68].copy_from_slice(&1u32.to_le_bytes()); // S_ZEROFILL
+        let zf_err = macho_payload_location(
+            std::io::Cursor::new(&zerofill),
+            zerofill.len() as u64,
+            Path::new("app"),
+        )
+        .expect_err("zerofill Mach-O payload must be rejected")
+        .to_string();
+        assert!(zf_err.contains("zerofill"), "{zf_err}");
     }
 
     #[cfg(feature = "encode")]
