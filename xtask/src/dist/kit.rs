@@ -31,11 +31,10 @@ use super::{HOST_DIR, KIT_DIR};
 const EXPECTED_GNU_GLIBC: &str = "glibc 2.36";
 const EXPECTED_GNU_LLVM_VERSION: &str = "LLVM version: 23.1.1";
 
-const GNU_RUSTFLAGS: &str = "-C linker-plugin-lto -C embed-bitcode=yes -C force-unwind-tables=no";
 const UNWIND_RUSTFLAGS: &str = "-C force-unwind-tables=no";
 
-/// `-g0` overrides `ring`'s `-g3`: debug info in the merged LTO module forces LLVM to emit CFI
-/// for every function.
+/// `-g0` overrides `ring`'s `-g3` so debug info does not bloat native objects or force CFI
+/// emission.
 const LINUX_CFLAGS: &str = "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables";
 const LINUX_CXXFLAGS: &str =
     "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions";
@@ -163,8 +162,7 @@ impl KitBuildPlan {
             .as_ref()
             .ok_or_else(|| anyhow!("missing Rust sysroot for {}", target.triple))?;
         env.insert("THINPACK_KIT_SYSROOT".to_owned(), path_string(sysroot));
-        env.insert("RUSTFLAGS".to_owned(), GNU_RUSTFLAGS.to_owned());
-        env.insert("CARGO_PROFILE_RELEASE_LTO".to_owned(), "off".to_owned());
+        env.insert("RUSTFLAGS".to_owned(), UNWIND_RUSTFLAGS.to_owned());
 
         let mut cflags = LINUX_CFLAGS.to_owned();
         let mut target_dir = host.target_root.join(KIT_DIR);

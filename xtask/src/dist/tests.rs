@@ -260,14 +260,9 @@ mod kit_plan {
         assert!(plan.windows_package.is_none());
         assert_eq!(
             plan.env.get("RUSTFLAGS").map(String::as_str),
-            Some("-C linker-plugin-lto -C embed-bitcode=yes -C force-unwind-tables=no")
+            Some("-C force-unwind-tables=no")
         );
-        assert_eq!(
-            plan.env
-                .get("CARGO_PROFILE_RELEASE_LTO")
-                .map(String::as_str),
-            Some("off")
-        );
+        assert!(!plan.env.contains_key("CARGO_PROFILE_RELEASE_LTO"));
         assert_eq!(
             plan.env.get("CFLAGS").map(String::as_str),
             Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables")
@@ -313,6 +308,11 @@ mod kit_plan {
             plan.cargo_target_dir,
             Some(host.target_root.join("link-kit").join("inline-atomics"))
         );
+        assert_eq!(
+            plan.env.get("RUSTFLAGS").map(String::as_str),
+            Some("-C force-unwind-tables=no")
+        );
+        assert!(!plan.env.contains_key("CARGO_PROFILE_RELEASE_LTO"));
         assert_eq!(
             plan.env.get("CFLAGS").map(String::as_str),
             Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-outline-atomics")
@@ -531,6 +531,56 @@ mod kit_plan {
             "0000000000000040 T clock_gettime64_extra\n",
             "clock_gettime64"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gnu_link_driver_omits_pack_time_lto_and_rejects_plugin_opt() {
+        let scripts = crate::repo_root().join("scripts/link-kit");
+        let output = std::process::Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                r"
+import sys
+sys.path.insert(0, sys.argv[1])
+import link
+
+assert not hasattr(link, 'premerge')
+for x64 in (True, False):
+    flags = link.gnu_flags(x64)
+    assert '--gc-sections' in flags
+    assert '--icf=safe' in flags
+    assert '--strip-all' in flags
+    assert '--as-needed' in flags
+    assert 'pack-relative-relocs' in flags
+    assert not any(f.startswith('--lto-') or f == '-mllvm' for f in flags)
+
+inputs, libs, out = link.rust_inputs([
+    '-flavor', 'gnu', 'a.o', 'b.rlib', '-lstdc++', '-ldl', '-lc', '-ldl',
+    '--gc-sections', '-pie', '--strip-all', '-o', 'out.bin',
+    '--thinpack-kit-stage=/tmp/stage',
+])
+assert [p.name for p in inputs] == ['a.o', 'b.rlib']
+assert libs == ['libdl.so.2', 'libc.so.6']
+assert out.name == 'out.bin'
+
+try:
+    link.rust_inputs(['-plugin-opt=O2', '-o', 'out.bin'])
+except ValueError:
+    pass
+else:
+    raise AssertionError('expected -plugin-opt to be rejected')
+",
+            ])
+            .arg(&scripts)
+            .output()
+            .expect("run python3 link.py unit check");
+        assert!(
+            output.status.success(),
+            "link.py check failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
