@@ -480,7 +480,7 @@ const runThinpackLifetime = async (files) => {
   assert.deepEqual(bufferedErrors, []);
 };
 
-const main = async (root = process.argv[2] ?? '/app') => {
+const main = async (root = process.argv[2] ?? '/__thinpack__') => {
   const files = {
     ca: readFileSync(`${root}/ca.pem`),
     key: readFileSync(`${root}/server.key`),
