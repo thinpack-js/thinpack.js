@@ -4,9 +4,9 @@ pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
         name: "packed::dns-flags",
         directory: "dns-flags",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import dns, { promises, lookup, V4MAPPED, ADDRCONFIG, ALL } from 'node:dns';
@@ -30,9 +30,9 @@ console.log('dns flags ok');
     PackedTest {
         name: "packed::dns-promisify",
         directory: "dns-promisify",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const dns = require('node:dns');
@@ -69,9 +69,9 @@ promisify(dns.lookup)('localhost', { family: 4 }).then((result) => {
     PackedTest {
         name: "packed::dns-lookup-hints",
         directory: "dns-lookup-hints",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const dns = require('node:dns');
@@ -156,9 +156,9 @@ const dns = require('node:dns');
     PackedTest {
         name: "packed::fetch-request-body",
         directory: "fetch-request-body",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 
@@ -194,9 +194,9 @@ const assert = require('node:assert/strict');
     PackedTest {
         name: "packed::fetch-content-encoding",
         directory: "fetch-content-encoding",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -251,10 +251,10 @@ const routes = {
     PackedTest {
         name: "packed::fetch-http2-secure",
         directory: "fetch-http2-secure",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -265,12 +265,12 @@ const tls = require('node:tls');
 // connector the same `ca` the fixture uses.
 const connectTls = tls.connect;
 tls.connect = (options, ...rest) =>
-  connectTls({ ca: fs.readFileSync('/app/ca.pem'), ...options }, ...rest);
+  connectTls({ ca: fs.readFileSync('/__thinpack__/ca.pem'), ...options }, ...rest);
 
 (async () => {
   const server = http2.createSecureServer({
-    key: fs.readFileSync('/app/server.key'),
-    cert: fs.readFileSync('/app/server.pem'),
+    key: fs.readFileSync('/__thinpack__/server.key'),
+    cert: fs.readFileSync('/__thinpack__/server.pem'),
   });
   const sessions = new Set();
   server.on('session', (session) => {
@@ -301,15 +301,15 @@ tls.connect = (options, ...rest) =>
 ",
             ),
             (
-                "/app/ca.pem",
+                "/__thinpack__/ca.pem",
                 include_str!("../../../../../tests/fixtures/tls/ca.pem"),
             ),
             (
-                "/app/server.pem",
+                "/__thinpack__/server.pem",
                 include_str!("../../../../../tests/fixtures/tls/server.pem"),
             ),
             (
-                "/app/server.key",
+                "/__thinpack__/server.key",
                 include_str!("../../../../../tests/fixtures/tls/server.key"),
             ),
         ],
@@ -319,9 +319,9 @@ tls.connect = (options, ...rest) =>
     PackedTest {
         name: "packed::websocket-undici",
         directory: "websocket-undici",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"const http = require('node:http');
 const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
@@ -404,9 +404,9 @@ server.listen(0, '127.0.0.1', async () => {
     PackedTest {
         name: "packed::dgram-roundtrip",
         directory: "dgram-roundtrip",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"const assert = require('node:assert/strict');
 // The bare name is what aws-sdk and Node-RED use.
 const dgram = require('dgram');
@@ -441,9 +441,9 @@ server.bind(0, '127.0.0.1', () => {
     PackedTest {
         name: "packed::dgram-sync-blocklist-diagnostics",
         directory: "dgram-sync-blocklist-diagnostics",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const dgram = require('node:dgram');
@@ -483,7 +483,7 @@ const nextMessage = (socket) =>
     { code: 'ERR_INVALID_ARG_TYPE' },
   );
 
-  const fileFd = fs.openSync('/app/main.js', 'r');
+  const fileFd = fs.openSync('/__thinpack__/main.js', 'r');
   const invalidFd = dgram.createSocket('udp4');
   let fdError;
   try {
@@ -574,32 +574,32 @@ const nextMessage = (socket) =>
     PackedTest {
         name: "packed::tls-duplex-client",
         directory: "tls-duplex-client",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const { main } = require('./duplex.cjs');
-main('/app').catch((error) => {
+main('/__thinpack__').catch((error) => {
   console.error(error);
   process.exit(1);
 });
 ",
             ),
             (
-                "/app/duplex.cjs",
+                "/__thinpack__/duplex.cjs",
                 include_str!("../../../../../tests/fixtures/tls/duplex.cjs"),
             ),
             (
-                "/app/ca.pem",
+                "/__thinpack__/ca.pem",
                 include_str!("../../../../../tests/fixtures/tls/ca.pem"),
             ),
             (
-                "/app/server.key",
+                "/__thinpack__/server.key",
                 include_str!("../../../../../tests/fixtures/tls/server.key"),
             ),
             (
-                "/app/server.pem",
+                "/__thinpack__/server.pem",
                 include_str!("../../../../../tests/fixtures/tls/server.pem"),
             ),
         ],
@@ -609,9 +609,9 @@ main('/app').catch((error) => {
     PackedTest {
         name: "packed::http2-exports",
         directory: "http2-exports",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r#"const assert = require('node:assert/strict');
 const http = require('node:http');
 const http2 = require('node:http2');
@@ -684,9 +684,9 @@ server.listen(0, '127.0.0.1', () => {
     PackedTest {
         name: "packed::http2-large-flow-control",
         directory: "http2-large-flow-control",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const { Buffer } = require('node:buffer');
@@ -777,9 +777,9 @@ new Promise((resolve, reject) => {
     PackedTest {
         name: "packed::http-agent-response-surface",
         directory: "http-agent-response-surface",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -829,9 +829,9 @@ const http = require('node:http');
     PackedTest {
         name: "packed::http-common-header-validation",
         directory: "http-common-header-validation",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r#"
 const assert = require('node:assert/strict');
 const httpCommon = require('_http_common');
@@ -902,9 +902,9 @@ console.log('http common header validation ok');
     PackedTest {
         name: "packed::http-writehead-headers",
         directory: "http-writehead-headers",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -1026,9 +1026,9 @@ function request(server, path) {
     PackedTest {
         name: "packed::net-block-list",
         directory: "net-block-list",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const { BlockList } = require('node:net');
@@ -1065,10 +1065,10 @@ console.log('net block list ok');
     PackedTest {
         name: "packed::http-exports-and-https-isolation",
         directory: "http-exports-and-https-isolation",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1091,8 +1091,8 @@ outgoing.destroy();
 
 (async () => {
   const server = https.createServer({
-    key: fs.readFileSync('/app/server.key'),
-    cert: fs.readFileSync('/app/server.pem'),
+    key: fs.readFileSync('/__thinpack__/server.key'),
+    cert: fs.readFileSync('/__thinpack__/server.pem'),
   }, (req, res) => res.end(req.url));
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -1111,7 +1111,7 @@ outgoing.destroy();
         port,
         path: '/secure',
         servername: 'localhost',
-        ca: fs.readFileSync('/app/ca.pem'),
+        ca: fs.readFileSync('/__thinpack__/ca.pem'),
       }, (res) => {
         let text = '';
         res.setEncoding('utf8');
@@ -1134,15 +1134,15 @@ outgoing.destroy();
 ",
             ),
             (
-                "/app/ca.pem",
+                "/__thinpack__/ca.pem",
                 include_str!("../../../../../tests/fixtures/tls/ca.pem"),
             ),
             (
-                "/app/server.pem",
+                "/__thinpack__/server.pem",
                 include_str!("../../../../../tests/fixtures/tls/server.pem"),
             ),
             (
-                "/app/server.key",
+                "/__thinpack__/server.key",
                 include_str!("../../../../../tests/fixtures/tls/server.key"),
             ),
         ],
@@ -1152,9 +1152,9 @@ outgoing.destroy();
     PackedTest {
         name: "packed::http-node26-exports",
         directory: "http-node26-exports",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r#"
 import assert from 'node:assert/strict';
 import http, {
@@ -1286,9 +1286,9 @@ console.log('http node26 exports ok');
     PackedTest {
         name: "packed::net-ready-state",
         directory: "net-ready-state",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const net = require('node:net');
@@ -1349,9 +1349,9 @@ const net = require('node:net');
     PackedTest {
         name: "packed::http-proxy-routing",
         directory: "http-proxy-routing",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const http = require('node:http');

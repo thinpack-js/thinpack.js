@@ -271,7 +271,7 @@ pub(crate) fn warm_from_executable(path: &Path) -> Result<usize, Box<dyn std::er
 
 pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>> {
     validate_pack(pack)?;
-    prepare_bytecode_cache();
+    prepare_bytecode_cache(pack.manifest.bytecode_cache);
     let input = Main::File(PathBuf::from(&pack.manifest.entry));
     let (fs, assets) = packed_parts(pack)?;
     let mut scripts = Vec::new();
@@ -308,10 +308,27 @@ pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>
     Ok(compiled)
 }
 
-fn prepare_bytecode_cache() {
-    if std::env::var_os("THINPACK_NO_BC_CACHE").is_some()
-        || std::env::var_os("THINPACK_BC_CACHE_DIR").is_some()
+fn is_env_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    let Some(text) = raw.to_str() else {
+        return true;
+    };
+    let trimmed = text.trim();
+    !(trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off"))
+}
+
+fn prepare_bytecode_cache(manifest_enabled: bool) {
+    if !manifest_enabled
+        || is_env_flag_enabled(std::env::var_os("THINPACK_NO_BC_CACHE").as_deref())
+        || std::env::var_os("THINPACK_BC_CACHE_DIR").is_some_and(|value| !value.is_empty())
     {
+        thinpack_core::set_bytecode_cache_dir(None);
         return;
     }
     let Ok(root) = thinpack_secure_fs::cache_root() else {
@@ -321,7 +338,7 @@ fn prepare_bytecode_cache() {
 }
 
 fn prepare_run(fs: &ModuleFs, assets: &Assets) {
-    prepare_bytecode_cache();
+    prepare_bytecode_cache(fs.bytecode_cache_enabled());
     #[cfg(feature = "node-worker-threads")]
     if registry::selected("worker_threads") {
         let worker_fs = fs.clone();
@@ -606,4 +623,30 @@ fn packed_parts(pack: &Arc<Pack>) -> Result<(ModuleFs, Assets), thinpack_pack::E
     let assets = Assets::from_pack(Arc::clone(pack))?;
     let fs = ModuleFs::Packed(Arc::new(Vfs::from_shared(Arc::clone(pack))?));
     Ok((fs, assets))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::is_env_flag_enabled;
+
+    #[test]
+    fn parses_no_bc_cache_env_flag_as_boolean() {
+        assert!(!is_env_flag_enabled(None));
+        for falsy in [
+            "", "   ", "0", " 0 ", "false", "FALSE", "False", "no", "NO", "off", "OFF",
+        ] {
+            assert!(
+                !is_env_flag_enabled(Some(OsStr::new(falsy))),
+                "{falsy:?} must not disable bytecode cache"
+            );
+        }
+        for truthy in ["1", " 1 ", "true", "TRUE", "True", "yes", "on", "custom"] {
+            assert!(
+                is_env_flag_enabled(Some(OsStr::new(truthy))),
+                "{truthy:?} must disable bytecode cache"
+            );
+        }
+    }
 }

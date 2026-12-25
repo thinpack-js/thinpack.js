@@ -4,9 +4,9 @@ pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
         name: "packed::node-test-late-registration",
         directory: "node-test-late-registration",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const test = require('node:test');
 
@@ -29,9 +29,9 @@ setTimeout(() => {
     PackedTest {
         name: "packed::node-test-only",
         directory: "node-test-only",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const test = require('node:test');
 
@@ -48,10 +48,10 @@ test('skipped sibling', () => {
     PackedTest {
         name: "packed::node-test-runner-api",
         directory: "node-test-runner-api",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r#"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -60,8 +60,8 @@ const { test, run } = require('node:test');
 const { junit, tap } = require('node:test/reporters');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 
-assert.strictEqual(pathToFileURL('/app/child.cjs').href, 'file:///app/child.cjs');
-assert.strictEqual(fileURLToPath(pathToFileURL('/app/child.cjs')), '/app/child.cjs');
+assert.strictEqual(pathToFileURL('/__thinpack__/child.cjs').href, 'file:///__thinpack__/child.cjs');
+assert.strictEqual(fileURLToPath(pathToFileURL('/__thinpack__/child.cjs')), '/__thinpack__/child.cjs');
 
 test('packed context and mock trackers', async (t) => {
   t.plan(4);
@@ -82,7 +82,7 @@ test('packed context and mock trackers', async (t) => {
   t.mock.timers.reset();
   assert.strictEqual(fired.mock.callCount(), 1);
 
-  const stream = run({ files: ['/app/child.cjs'] });
+  const stream = run({ files: ['/__thinpack__/child.cjs'] });
   let passed = 0;
   let failed = 0;
   stream.on('test:pass', () => passed++);
@@ -131,7 +131,7 @@ test('filters junit and globalSetup', async () => {
 "#,
             ),
             (
-                "/app/child.cjs",
+                "/__thinpack__/child.cjs",
                 r"
 const { test } = require('node:test');
 test('child pass', (t) => { t.plan(1); t.assert.strictEqual(2 + 2, 4); });
@@ -144,9 +144,9 @@ test('child pass', (t) => { t.plan(1); t.assert.strictEqual(2 + 2, 4); });
     PackedTest {
         name: "packed::repl",
         directory: "repl",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -313,9 +313,9 @@ const nodeRepl = require('node:repl');
     PackedTest {
         name: "packed::vm",
         directory: "vm",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r#"
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
@@ -443,7 +443,7 @@ const vm = require('node:vm');
     const compiled = vm.compileFunction(
       'module.exports = [frameworkMarker, this === globalThis, Object, globalThis, __filename, typeof jest];',
       params,
-      { filename: '/app/example.test.js', parsingContext: context },
+      { filename: '/__thinpack__/example.test.js', parsingContext: context },
     );
     assert.equal(compiled.length, params.length);
     assert.equal(
@@ -452,13 +452,13 @@ const vm = require('node:vm');
     );
 
     const wrapper = { exports: undefined };
-    compiled(wrapper, {}, require, '/app', '/app/example.test.js', { marker: true });
+    compiled(wrapper, {}, require, '/__thinpack__', '/__thinpack__/example.test.js', { marker: true });
     const [marker, globalThisIsRealm, object, global, filename, jestType] = wrapper.exports;
     assert.equal(marker, 'from-context');
     assert.equal(globalThisIsRealm, true);
     assert.equal(object, vm.runInContext('Object', context));
     assert.equal(global, vm.runInContext('this', context));
-    assert.equal(filename, '/app/example.test.js');
+    assert.equal(filename, '/__thinpack__/example.test.js');
     assert.equal(jestType, 'object');
 
     let syntaxError;
@@ -488,7 +488,7 @@ const vm = require('node:vm');
     );
 
     const thrower = vm.compileFunction('throw new Error("boom")', [], {
-      filename: '/app/example.test.js',
+      filename: '/__thinpack__/example.test.js',
       lineOffset: 10,
       parsingContext: context,
     });
@@ -500,7 +500,7 @@ const vm = require('node:vm');
     }
     assert.equal(runtimeError instanceof Error, false);
     assert.equal(runtimeError instanceof vm.runInContext('Error', context), true);
-    assert.match(runtimeError.stack, /\/app\/example\.test\.js:11/);
+    assert.match(runtimeError.stack, /\/__thinpack__\/example\.test\.js:11/);
   }
 
   // compileFunction cachedData hit, view offsets, lineOffset, mismatch rejection, and validation.
@@ -513,14 +513,14 @@ const vm = require('node:vm');
       'return [marker, ext * 2, filename]',
       ['filename'],
       {
-        filename: '/app/cached.js',
+        filename: '/__thinpack__/cached.js',
         lineOffset: 3,
         produceCachedData: true,
         parsingContext: context,
         contextExtensions: [extension],
       },
     );
-    assert.equal(first('/app/x.js').join('|'), 'cached|42|/app/x.js');
+    assert.equal(first('/__thinpack__/x.js').join('|'), 'cached|42|/__thinpack__/x.js');
     assert.equal(first.cachedDataProduced, true);
     assert.equal(Object.prototype.hasOwnProperty.call(first, 'cachedDataRejected'), false);
     assert.ok(Buffer.isBuffer(first.cachedData));
@@ -531,7 +531,7 @@ const vm = require('node:vm');
         overrides.code ?? 'return [marker, ext * 2, filename]',
         overrides.params ?? ['filename'],
         {
-          filename: overrides.filename ?? '/app/cached.js',
+          filename: overrides.filename ?? '/__thinpack__/cached.js',
           lineOffset: 3,
           cachedData: overrides.cachedData ?? cachedData,
           parsingContext: context,
@@ -543,7 +543,7 @@ const vm = require('node:vm');
     const second = compileWithCache();
     assert.equal(second.cachedDataRejected, false);
     assert.equal(Object.prototype.hasOwnProperty.call(second, 'cachedDataProduced'), false);
-    assert.equal(second('/app/y.js').join('|'), 'cached|42|/app/y.js');
+    assert.equal(second('/__thinpack__/y.js').join('|'), 'cached|42|/__thinpack__/y.js');
     assert.equal(
       Object.getPrototypeOf(second),
       vm.runInContext('Function.prototype', context),
@@ -568,13 +568,13 @@ const vm = require('node:vm');
     assert.equal(dataView.cachedDataRejected, false);
 
     const thrower = vm.compileFunction('throw new Error("cached boom")', [], {
-      filename: '/app/cached-throw.js',
+      filename: '/__thinpack__/cached-throw.js',
       lineOffset: 5,
       produceCachedData: true,
       parsingContext: context,
     });
     const throwerCached = vm.compileFunction('throw new Error("cached boom")', [], {
-      filename: '/app/cached-throw.js',
+      filename: '/__thinpack__/cached-throw.js',
       lineOffset: 5,
       cachedData: thrower.cachedData,
       parsingContext: context,
@@ -588,7 +588,7 @@ const vm = require('node:vm');
     }
     assert.equal(cachedError instanceof Error, false);
     assert.equal(cachedError instanceof vm.runInContext('Error', context), true);
-    assert.match(cachedError.stack, /\/app\/cached-throw\.js:6/);
+    assert.match(cachedError.stack, /\/__thinpack__\/cached-throw\.js:6/);
 
     const acceptedWithProduce = compileWithCache({
       extra: { produceCachedData: true },
@@ -604,7 +604,7 @@ const vm = require('node:vm');
     assert.equal(changedSource.cachedDataRejected, true);
     assert.equal(changedSource(), 'fresh');
     const mismatches = [
-      compileWithCache({ filename: '/app/other.js' }),
+      compileWithCache({ filename: '/__thinpack__/other.js' }),
       compileWithCache({ params: ['other'] }),
       compileWithCache({ extra: { contextExtensions: [extension, extension] } }),
       compileWithCache({ cachedData: Buffer.from('not bytecode') }),
@@ -625,7 +625,7 @@ const vm = require('node:vm');
       cachedData: rejectedWithProduce.cachedData,
     });
     assert.equal(roundTrip.cachedDataRejected, false);
-    assert.equal(roundTrip('/app/z.js').join('|'), 'cached|42|/app/z.js');
+    assert.equal(roundTrip('/__thinpack__/z.js').join('|'), 'cached|42|/__thinpack__/z.js');
 
     assert.throws(
       () => vm.compileFunction('1', [], { cachedData: 'not a buffer' }),
@@ -650,7 +650,7 @@ const vm = require('node:vm');
       'return import("virtual:thing", { with: { type: "json" } })',
       [],
       {
-        filename: '/app/vm-callback.js',
+        filename: '/__thinpack__/vm-callback.js',
         parsingContext: context,
         importModuleDynamically: async (specifier, referrer, attributes) => {
           calls += 1;
@@ -698,12 +698,12 @@ const vm = require('node:vm');
 
     const source = 'return import("cached:module")';
     const cachedCompiled = vm.compileFunction(source, [], {
-      filename: '/app/vm-cached-callback.js',
+      filename: '/__thinpack__/vm-cached-callback.js',
       importModuleDynamically: () => ({ fromCached: true }),
       produceCachedData: true,
     });
     const restored = vm.compileFunction(source, [], {
-      filename: '/app/vm-cached-callback.js',
+      filename: '/__thinpack__/vm-cached-callback.js',
       cachedData: cachedCompiled.cachedData,
       importModuleDynamically: () => ({ restored: true }),
     });
@@ -711,7 +711,7 @@ const vm = require('node:vm');
     assert.equal((await restored()).restored, true);
 
     const missing = vm.compileFunction('return import("missing:callback")', [], {
-      filename: '/app/vm-missing-callback.js',
+      filename: '/__thinpack__/vm-missing-callback.js',
       parsingContext: context,
     });
     await assert.rejects(missing(), (error) => {
@@ -795,9 +795,9 @@ const vm = require('node:vm');
     PackedTest {
         name: "packed::readline",
         directory: "readline",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const readline = require('node:readline');

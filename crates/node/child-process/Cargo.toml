@@ -10,6 +10,7 @@ thinpack-js.workspace = true
 thinpack-child.workspace = true
 thinpack-engine.workspace = true
 thinpack-ops.workspace = true
+thinpack-vfs.workspace = true
 
 [lints]
 workspace = true

@@ -1104,24 +1104,27 @@ mod tests {
         let mut cache = CjsSourceCache::default();
         for index in 0..(MAX_CJS_SOURCE_ENTRIES + 10) {
             cache.insert(
-                format!("file:///app/m{index}.cjs"),
+                format!("file:///__thinpack__/m{index}.cjs"),
                 format!("v{index}"),
                 None,
             );
         }
         assert_eq!(cache.entries.len(), MAX_CJS_SOURCE_ENTRIES);
-        assert!(cache.take("file:///app/m0.cjs").is_none());
+        assert!(cache.take("file:///__thinpack__/m0.cjs").is_none());
         assert_eq!(
             cache
-                .take(&format!("file:///app/m{}.cjs", MAX_CJS_SOURCE_ENTRIES + 9))
+                .take(&format!(
+                    "file:///__thinpack__/m{}.cjs",
+                    MAX_CJS_SOURCE_ENTRIES + 9
+                ))
                 .as_deref(),
             Some(format!("v{}", MAX_CJS_SOURCE_ENTRIES + 9).as_str())
         );
 
         // Oversized entries are skipped without poisoning existing state.
         let oversized = "x".repeat(MAX_CJS_SOURCE_BYTES + 1);
-        cache.insert("file:///app/huge.cjs".to_owned(), oversized, None);
-        assert!(cache.take("file:///app/huge.cjs").is_none());
+        cache.insert("file:///__thinpack__/huge.cjs".to_owned(), oversized, None);
+        assert!(cache.take("file:///__thinpack__/huge.cjs").is_none());
     }
 
     #[test]
@@ -1132,12 +1135,12 @@ mod tests {
 
         let mut cache = CjsSourceCache::default();
         cache.insert(
-            "file:///app/packed.cjs".to_owned(),
+            "file:///__thinpack__/packed.cjs".to_owned(),
             "exports.packed = true;\n".to_owned(),
             None,
         );
         assert_eq!(
-            cache.take("file:///app/packed.cjs").as_deref(),
+            cache.take("file:///__thinpack__/packed.cjs").as_deref(),
             Some("exports.packed = true;\n")
         );
 

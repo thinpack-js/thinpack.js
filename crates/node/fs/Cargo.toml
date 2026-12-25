@@ -10,6 +10,7 @@ thinpack-js.workspace = true
 thinpack-core.workspace = true
 thinpack-engine.workspace = true
 thinpack-ops.workspace = true
+thinpack-vfs.workspace = true
 getrandom = "0.4"
 libc = "0.2"
 notify = "9.0"

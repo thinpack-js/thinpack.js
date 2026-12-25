@@ -61,10 +61,11 @@ pub fn host_conditions() -> &'static [String] {
 /// Where the module system finds the files it loads.
 ///
 /// `Host` is the unpacked runtime, and every path is the machine's. `Packed`
-/// mounts the executable's payload at `/app` and keeps the host file system for
-/// everything else, the split the `fs` module already exposes. A packed app
-/// therefore loads its own modules from the payload and files that exist on the
-/// machine (a project `ESLint` config, say) from their real paths, as Node would.
+/// mounts the executable's payload at `/__thinpack__` and keeps the host file
+/// system for everything else, the split the `fs` module already exposes. A
+/// packed app therefore loads its own modules from the payload and files that
+/// exist on the machine (a project `ESLint` config, say) from their real paths,
+/// as Node would.
 #[derive(Clone, Debug)]
 pub enum ModuleFs {
     Host,
@@ -124,13 +125,23 @@ impl ModuleFs {
         matches!(self, Self::Packed(_)) && path.starts_with(thinpack_vfs::ROOT)
     }
 
+    /// Whether on-disk `.qbc` bytecode caching is enabled by default for this runtime.
+    #[must_use]
+    pub fn bytecode_cache_enabled(&self) -> bool {
+        match self {
+            Self::Host => true,
+            Self::Packed(vfs) => vfs.bytecode_cache_enabled(),
+        }
+    }
+
     /// Renders a resolved module path the way JS names it.
     ///
-    /// Payload paths are POSIX paths rooted at `/app` on every platform, and JS
-    /// receives them as module ids. Windows would print the native separators a
-    /// payload never records, so a packed module would report a filename the
-    /// manifest does not contain and lose the `/app` root in `__dirname`. Host
-    /// paths keep the platform's rendering, as they do in an unpacked runtime.
+    /// Payload paths are POSIX paths rooted at `/__thinpack__` on every platform,
+    /// and JS receives them as module ids. Windows would print the native
+    /// separators a payload never records, so a packed module would report a
+    /// filename the manifest does not contain and lose the `/__thinpack__` root
+    /// in `__dirname`. Host paths keep the platform's rendering, as they do in
+    /// an unpacked runtime.
     #[must_use]
     pub fn js_path(&self, path: &Path) -> String {
         let rendered = path.display().to_string();
@@ -285,11 +296,11 @@ mod tests {
     #[test]
     fn commonjs_script_strips_the_hashbang_and_wraps_once() {
         let (name, script) = commonjs_script(
-            Path::new("/app/main.js"),
+            Path::new("/__thinpack__/main.js"),
             "#!/usr/bin/env node\nconsole.log(1);\n",
         )
         .expect("the path becomes the engine script name");
-        assert_eq!(name, "/app/main.js");
+        assert_eq!(name, "/__thinpack__/main.js");
         assert!(
             script.starts_with("(function (exports, require, module, __filename, __dirname) {//")
         );

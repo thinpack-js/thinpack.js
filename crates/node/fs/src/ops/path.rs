@@ -1192,7 +1192,7 @@ mod tests {
 
     impl VirtualFiles for TestVirtualFiles {
         fn read(&self, path: &str) -> Option<Vec<u8>> {
-            (path == "/app/hello.txt").then(|| b"virtual payload".to_vec())
+            (path == "/__thinpack__/hello.txt").then(|| b"virtual payload".to_vec())
         }
 
         fn read_cow(&self, path: &str) -> Option<Cow<'_, [u8]>> {
@@ -1201,12 +1201,12 @@ mod tests {
 
         fn stat(&self, path: &str) -> Option<VirtualStat> {
             match path {
-                "/app" => Some(VirtualStat {
+                "/__thinpack__" => Some(VirtualStat {
                     len: 0,
                     is_file: false,
                     is_dir: true,
                 }),
-                "/app/hello.txt" => Some(VirtualStat {
+                "/__thinpack__/hello.txt" => Some(VirtualStat {
                     len: 15,
                     is_file: true,
                     is_dir: false,
@@ -1216,7 +1216,7 @@ mod tests {
         }
 
         fn entries(&self, path: &str) -> Option<Vec<VirtualEntry>> {
-            (path == "/app").then(|| {
+            (path == "/__thinpack__").then(|| {
                 vec![VirtualEntry {
                     name: "hello.txt".to_owned(),
                     is_dir: false,
@@ -1237,16 +1237,16 @@ mod tests {
         let x_ok = 1;
         let r_ok = 4;
         assert!(
-            access_virtual(&state, "/app", x_ok)
+            access_virtual(&state, "/__thinpack__", x_ok)
                 .expect("virtual dir exists")
                 .is_ok()
         );
         assert!(
-            access_virtual(&state, "/app", r_ok | x_ok)
+            access_virtual(&state, "/__thinpack__", r_ok | x_ok)
                 .expect("virtual dir exists")
                 .is_ok()
         );
-        let write_error = access_virtual(&state, "/app", W_OK)
+        let write_error = access_virtual(&state, "/__thinpack__", W_OK)
             .expect("virtual dir exists")
             .expect_err("write access to virtual dir must fail");
         assert_eq!(write_error.get_message(), UV_EROFS.to_string());
@@ -1256,18 +1256,19 @@ mod tests {
     fn virtual_mkdir_and_copy_helpers_match_async_semantics() {
         let state = state_with_mount();
         assert_eq!(
-            mkdir_virtual(&state, "/app", true)
+            mkdir_virtual(&state, "/__thinpack__", true)
                 .expect("virtual dir")
                 .expect("recursive mkdir on existing virtual dir succeeds"),
             ""
         );
-        let non_recursive = mkdir_virtual(&state, "/app", false)
+        let non_recursive = mkdir_virtual(&state, "/__thinpack__", false)
             .expect("virtual dir")
             .expect_err("non-recursive mkdir on existing virtual dir fails");
         assert_eq!(non_recursive.get_message(), UV_EEXIST.to_string());
 
-        let ro_dest = resolve_virtual_copy(&state, "/app/hello.txt", "/app/hello.txt")
-            .expect_err("copying onto virtual destination must fail");
+        let ro_dest =
+            resolve_virtual_copy(&state, "/__thinpack__/hello.txt", "/__thinpack__/hello.txt")
+                .expect_err("copying onto virtual destination must fail");
         assert_eq!(ro_dest.get_message(), UV_EROFS.to_string());
 
         let temp_dir = std::env::temp_dir().join(format!(
@@ -1278,10 +1279,10 @@ mod tests {
         let dest = temp_dir.join("copied.txt");
         let dest_str = dest.to_string_lossy().into_owned();
 
-        let contents = resolve_virtual_copy(&state, "/app/hello.txt", &dest_str)
+        let contents = resolve_virtual_copy(&state, "/__thinpack__/hello.txt", &dest_str)
             .expect("virtual source resolves");
         assert_eq!(contents.as_deref(), Some(b"virtual payload".as_slice()));
-        copy_file_bytes("/app/hello.txt", &dest_str, 0, contents.as_deref())
+        copy_file_bytes("/__thinpack__/hello.txt", &dest_str, 0, contents.as_deref())
             .expect("copy virtual file to host");
         assert_eq!(
             std::fs::read(&dest).expect("read copied file"),
@@ -1299,38 +1300,40 @@ mod tests {
     #[test]
     fn missing_virtual_paths_are_answered_by_the_mount() {
         let state = state_with_mount();
-        assert!(payload_mount(&state, "/app/missing").is_some());
-        assert!(payload_mount(&state, "/app/missing/../data.txt").is_some());
-        assert!(payload_mount(&state, "/app/../etc").is_none());
+        assert!(payload_mount(&state, "/__thinpack__/missing").is_some());
+        assert!(payload_mount(&state, "/__thinpack__/missing/../data.txt").is_some());
+        assert!(payload_mount(&state, "/__thinpack__/../etc").is_none());
+        assert!(payload_mount(&state, "/app/foo.txt").is_none());
         assert!(payload_mount(&state, "/etc/passwd").is_none());
 
-        let missing_access = access_virtual(&state, "/app/missing", 0)
+        let missing_access = access_virtual(&state, "/__thinpack__/missing", 0)
             .expect("the path is in the virtual root")
             .expect_err("missing virtual path must fail");
         assert_eq!(missing_access.get_message(), UV_ENOENT.to_string());
 
-        let missing_mkdir = mkdir_virtual(&state, "/app/new", true)
+        let missing_mkdir = mkdir_virtual(&state, "/__thinpack__/new", true)
             .expect("the path is in the virtual root")
             .expect_err("creating in the payload must fail");
         assert_eq!(missing_mkdir.get_message(), UV_EROFS.to_string());
 
-        let mount = payload_mount(&state, "/app/missing").expect("mount");
-        let missing_readdir = read_virtual_directory(mount, "/app/missing", false)
+        let mount = payload_mount(&state, "/__thinpack__/missing").expect("mount");
+        let missing_readdir = read_virtual_directory(mount, "/__thinpack__/missing", false)
             .expect_err("missing virtual directory must fail");
         assert_eq!(missing_readdir.get_message(), UV_ENOENT.to_string());
 
-        let mount = payload_mount(&state, "/app/hello.txt").expect("mount");
-        let file_readdir = read_virtual_directory(mount, "/app/hello.txt", false)
+        let mount = payload_mount(&state, "/__thinpack__/hello.txt").expect("mount");
+        let file_readdir = read_virtual_directory(mount, "/__thinpack__/hello.txt", false)
             .expect_err("a virtual file is not a directory");
         assert_eq!(file_readdir.get_message(), UV_ENOTDIR.to_string());
 
-        let virtual_destination = resolve_virtual_copy(&state, "/app/hello.txt", "/app/new")
-            .expect_err("copying into the payload must fail");
+        let virtual_destination =
+            resolve_virtual_copy(&state, "/__thinpack__/hello.txt", "/__thinpack__/new")
+                .expect_err("copying into the payload must fail");
         assert_eq!(virtual_destination.get_message(), UV_EROFS.to_string());
 
         let missing_source = resolve_virtual_copy(
             &state,
-            "/app/missing",
+            "/__thinpack__/missing",
             "/tmp/thinpack-fs-unused-destination",
         )
         .expect_err("missing virtual source must fail");

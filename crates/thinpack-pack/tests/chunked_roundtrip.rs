@@ -244,15 +244,15 @@ fn legacy_solid_brotli_payloads_remain_readable() {
     let mut binary = append_to_binary(b"thinpack runtime template", &payload)
         .expect("append legacy payload to runtime");
     let trailer = binary.len() - thinpack_pack::TRAILER_LEN;
-    binary[trailer + 16..trailer + 20].copy_from_slice(&6u32.to_le_bytes());
+    binary[trailer + 16..trailer + 20].copy_from_slice(&7u32.to_le_bytes());
     let artifact = directory.path().join("packed-legacy");
     fs::write(&artifact, binary).expect("write legacy artifact");
-    let pack = read_from_executable(&artifact)
-        .expect("read legacy artifact")
-        .expect("legacy artifact has a payload");
-    assert_eq!(
-        pack.read_range(0..bytes.len()).as_deref(),
-        Some(bytes.as_slice())
+    let error = read_from_executable(&artifact)
+        .expect_err("older trailer format version must be rejected with a diagnostic")
+        .to_string();
+    assert!(
+        error.contains("unsupported payload format version 7 (expected 8)"),
+        "{error}"
     );
 }
 
@@ -324,7 +324,7 @@ fn fixture_bytes() -> Vec<u8> {
 
 fn fixture_manifest() -> Manifest {
     Manifest {
-        entry: "/app/main.js".to_owned(),
+        entry: "/__thinpack__/main.js".to_owned(),
         capabilities: vec!["console".to_owned()],
         conditions: Vec::new(),
         template: Template {
@@ -333,7 +333,7 @@ fn fixture_manifest() -> Manifest {
             capabilities_hash: 42,
         },
         files: vec![FileRecord {
-            path: "/app/boundary.bin".to_owned(),
+            path: "/__thinpack__/boundary.bin".to_owned(),
             offset: u64::try_from(BOUNDARY_OFFSET).expect("fixture offset fits in u64"),
             length: u32::try_from(BOUNDARY_LENGTH).expect("fixture length fits in u32"),
         }],
@@ -343,5 +343,6 @@ fn fixture_manifest() -> Manifest {
             offset: u64::try_from(SECOND_CHUNK_OFFSET).expect("fixture offset fits in u64"),
             length: u32::try_from(SECOND_CHUNK_LENGTH).expect("fixture length fits in u32"),
         }],
+        bytecode_cache: true,
     }
 }

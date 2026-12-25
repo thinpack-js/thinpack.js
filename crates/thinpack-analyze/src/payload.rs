@@ -101,7 +101,7 @@ impl Analysis {
 }
 
 /// The virtual root a packed payload is mounted at at run time.
-pub(crate) const VIRTUAL_ROOT: &str = "/app";
+pub(crate) const VIRTUAL_ROOT: &str = thinpack_resolve::VIRTUAL_ROOT;
 
 /// Map a reachable project path into the runtime's normalized app tree.
 #[must_use]
@@ -113,8 +113,8 @@ pub fn virtual_path(root: &Path, path: &Path) -> Option<String> {
     ))
 }
 
-/// If `path` lies strictly beneath the virtual `/app` root, return its
-/// normalized relative path (for example `/app/data.txt` -> `data.txt`).
+/// If `path` lies strictly beneath the virtual payload root, return its
+/// normalized relative path (for example `/__thinpack__/data.txt` -> `data.txt`).
 pub(crate) fn strip_virtual_root(path: &Path) -> Option<PathBuf> {
     let normalized = normalize(path);
     let relative = normalized.strip_prefix(VIRTUAL_ROOT).ok()?;

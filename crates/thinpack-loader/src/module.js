@@ -6,6 +6,7 @@
   const builtinRecords = Object.create(null);
   const builtinCache = new Map();
   const isPacked = ops.op_loader_is_packed();
+  const virtualRootPrefix = `${ops.op_loader_virtual_root()}/`;
   const packedTargetCache = isPacked ? new Map() : null;
   const split = (raw) => {
     const first = raw.indexOf("\0");
@@ -20,7 +21,7 @@
   };
 
   // Module ids are native host paths when the app runs from disk, and POSIX
-  // `/app/...` payload paths when it runs from a packed binary.
+  // `/__thinpack__/...` payload paths when it runs from a packed binary.
   const lastSeparator = (filename) => filename[0] === "/"
     ? filename.lastIndexOf("/")
     : Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\"));
@@ -276,9 +277,9 @@
   };
 
   // In a packed payload the native unrs-resolver binding only sees the host
-  // file system, not the virtual `/app` tree. Jest's packed configuration
-  // resolution must continue to work through the runtime's own resolver; an
-  // unpacked runtime loads the real N-API addon above instead.
+  // file system, not the virtual `/__thinpack__` tree. Jest's packed
+  // configuration resolution must continue to work through the runtime's own
+  // resolver; an unpacked runtime loads the real N-API addon above instead.
   let unrsResolverFallback;
   const loadUnrsResolverFallback = () => {
     if (unrsResolverFallback !== undefined) return unrsResolverFallback;
@@ -394,7 +395,7 @@
       return loadTarget({ kind: "b", id: builtin, url: builtin }, parent, stack, isMain);
     }
 
-    const key = packedTargetCache !== null && parent.startsWith("/app/")
+    const key = packedTargetCache !== null && parent.startsWith(virtualRootPrefix)
       ? parent + "\0" + request
       : null;
     if (key !== null) {
@@ -425,7 +426,7 @@
     if (kind === "b") builtinCache.set(request, id);
     const target = { kind, id, url };
     const exports = loadTarget(target, parent, stack, isMain);
-    if (key !== null && id.startsWith("/app/") && packedTargetCache.size < 16384) {
+    if (key !== null && id.startsWith(virtualRootPrefix) && packedTargetCache.size < 16384) {
       packedTargetCache.set(key, target);
     }
     cacheLocal(localCache, request, kind, id);

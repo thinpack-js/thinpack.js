@@ -139,8 +139,8 @@ pub(super) fn run_test(test: &SignalTest) -> Outcome {
 fn build(slot: &str, source: &str) -> Result<(TempDir, std::path::PathBuf), String> {
     let directory =
         TempDir::new(slot).map_err(|error| format!("cannot create test dir: {error}"))?;
-    let files = [("/app/main.js", source)];
-    let binary = build_packed_payload("/app/main.js", &files, &[], directory.path())
+    let files = [("/__thinpack__/main.js", source)];
+    let binary = build_packed_payload("/__thinpack__/main.js", &files, &[], directory.path())
         .map_err(|error| format!("cannot build packed test executable: {error}"))?;
     Ok((directory, binary))
 }

@@ -113,11 +113,11 @@ pub(super) fn mount(state: &OpState) -> Option<&VirtualMount> {
     state.try_borrow::<VirtualMount>()
 }
 
-/// Whether `path` lexically names the payload mounted at `/app`.
+/// Whether `path` lexically names the payload mounted at [`thinpack_vfs::ROOT`].
 ///
 /// Classification is component-aware and runs before any filesystem lookup:
-/// `..` cancels the directory before it, so `/app/../etc` is a host path while
-/// `/app/lib/../data.txt` stays in the payload. The original spelling is still
+/// `..` cancels the directory before it, so `/__thinpack__/../etc` is a host path while
+/// `/__thinpack__/lib/../data.txt` stays in the payload. The original spelling is still
 /// handed to `VirtualMount`, whose resolver rejects `..` through directories
 /// the payload does not contain.
 pub(super) fn in_virtual_root(path: &str) -> bool {
@@ -125,6 +125,7 @@ pub(super) fn in_virtual_root(path: &str) -> bool {
     if !raw.has_root() {
         return false;
     }
+    let root_segment = OsStr::new(thinpack_vfs::ROOT_SEGMENT);
     // Fast path: without `..`, no component can cancel a previous one, so the first
     // normal component decides without any heap allocation.
     if !path.contains("..") {
@@ -132,7 +133,7 @@ pub(super) fn in_virtual_root(path: &str) -> bool {
             match component {
                 Component::Prefix(_) => return false,
                 Component::RootDir | Component::CurDir => {}
-                Component::Normal(name) => return name == OsStr::new("app"),
+                Component::Normal(name) => return name == root_segment,
                 Component::ParentDir => unreachable!("path contains no `..`"),
             }
         }
@@ -149,12 +150,10 @@ pub(super) fn in_virtual_root(path: &str) -> bool {
             Component::Normal(name) => components.push(name),
         }
     }
-    components
-        .first()
-        .is_some_and(|name| *name == OsStr::new("app"))
+    components.first().is_some_and(|name| *name == root_segment)
 }
 
-/// Returns the payload mount when `path` belongs to `/app` in a packed runtime.
+/// Returns the payload mount when `path` belongs to [`thinpack_vfs::ROOT`] in a packed runtime.
 pub(super) fn payload_mount<'a>(state: &'a OpState, path: &str) -> Option<&'a VirtualMount> {
     let mount = mount(state)?;
     in_virtual_root(path).then_some(mount)
@@ -171,25 +170,33 @@ mod tests {
     #[test]
     fn virtual_root_classification_is_lexical() {
         for path in [
-            "/app",
-            "/app/",
-            "/app/data.txt",
-            "/app/lib/../data.txt",
-            "/app/missing/../data.txt",
-            "/app/../app/data.txt",
-            "/../app/data.txt",
+            "/__thinpack__",
+            "/__thinpack__/",
+            "/__thinpack__/data.txt",
+            "/__thinpack__/lib/../data.txt",
+            "/__thinpack__/missing/../data.txt",
+            "/__thinpack__/../__thinpack__/data.txt",
+            "/../__thinpack__/data.txt",
         ] {
-            assert!(in_virtual_root(path), "{path} must belong to /app");
+            assert!(
+                in_virtual_root(path),
+                "{path} must belong to {}",
+                thinpack_vfs::ROOT
+            );
         }
         for path in [
             "/",
-            "/app/..",
-            "/app/../etc",
-            "/app/../etc/passwd",
-            "/application",
-            "/etc/app",
-            "app/data.txt",
-            "./app/data.txt",
+            "/__thinpack__/..",
+            "/__thinpack__/../etc",
+            "/__thinpack__/../etc/passwd",
+            "/__thinpack__extra",
+            "/etc/__thinpack__",
+            "__thinpack__/data.txt",
+            "./__thinpack__/data.txt",
+            "/app",
+            "/app/",
+            "/app/foo.txt",
+            "/app/data.txt",
         ] {
             assert!(!in_virtual_root(path), "{path} must belong to the host");
         }

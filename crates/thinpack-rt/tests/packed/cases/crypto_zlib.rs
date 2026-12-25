@@ -4,9 +4,9 @@ pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
         name: "packed::crypto-key-formats",
         directory: "crypto-key-formats",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 (async () => {
   const assert = require('node:assert/strict');
@@ -160,16 +160,16 @@ pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
         name: "packed::crypto-x509-certificate",
         directory: "crypto-x509-certificate",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 
-const x509 = new crypto.X509Certificate(fs.readFileSync('/app/cert.pem'));
+const x509 = new crypto.X509Certificate(fs.readFileSync('/__thinpack__/cert.pem'));
 const subject = [
   'C=US',
   'ST=California',
@@ -213,7 +213,7 @@ assert.equal(x509.raw[0], 0x30);
 assert.ok(x509.toString().startsWith('-----BEGIN CERTIFICATE-----\n'));
 assert.equal(x509.toLegacyObject().subject.CN, 'rich.example.com');
 for (const width of [64, 72, 76, 80]) {
-  const body = fs.readFileSync('/app/cert.pem', 'utf8')
+  const body = fs.readFileSync('/__thinpack__/cert.pem', 'utf8')
     .split(/\r?\n/)
     .filter((line) => line && !line.startsWith('-----'))
     .join('');
@@ -229,7 +229,7 @@ console.log('crypto X509Certificate packed ok');
 ",
             ),
             (
-                "/app/cert.pem",
+                "/__thinpack__/cert.pem",
                 include_str!("../../../../../tests/fixtures/crypto/rich.pem"),
             ),
         ],
@@ -239,9 +239,9 @@ console.log('crypto X509Certificate packed ok');
     PackedTest {
         name: "packed::crypto-signing-algorithms",
         directory: "crypto-signing-algorithms",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -320,10 +320,10 @@ assert.throws(
     PackedTest {
         name: "packed::crypto-secret-key-commonjs",
         directory: "crypto-secret-key-commonjs",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -379,7 +379,7 @@ import('./esm.mjs').catch((error) => {
 ",
             ),
             (
-                "/app/esm.mjs",
+                "/__thinpack__/esm.mjs",
                 r"
 import assert from 'node:assert/strict';
 import { KeyObject, createHmac, createSecretKey } from 'node:crypto';
@@ -403,9 +403,9 @@ assert.equal(
     PackedTest {
         name: "packed::crypto-rsa-cipher-and-blake2",
         directory: "crypto-rsa-cipher-and-blake2",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import {
@@ -674,9 +674,9 @@ console.log('crypto rsa cipher and blake2 ok');
     PackedTest {
         name: "packed::crypto-hash-streams",
         directory: "crypto-hash-streams",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -796,9 +796,9 @@ process.on('exit', () => {
     PackedTest {
         name: "packed::crypto-random-bytes-alias",
         directory: "crypto-random-bytes-alias",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -835,9 +835,9 @@ crypto.pseudoRandomBytes(8, (error, value) => {
     PackedTest {
         name: "packed::zlib-constructors",
         directory: "zlib-constructors",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const zlib = require('node:zlib');
@@ -944,9 +944,9 @@ gunzip.end(gzip);
     PackedTest {
         name: "packed::zlib-crc32-async-compression",
         directory: "zlib-crc32-async-compression",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const { Buffer } = require('node:buffer');
@@ -979,9 +979,9 @@ const zlib = require('node:zlib');
     PackedTest {
         name: "packed::crypto-cipher-streaming",
         directory: "crypto-cipher-streaming",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -1228,9 +1228,9 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
     PackedTest {
         name: "packed::crypto-format-support",
         directory: "crypto-format-support",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -1433,9 +1433,9 @@ console.log('crypto format support ok');
     PackedTest {
         name: "packed::zlib-streaming",
         directory: "zlib-streaming",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const zlib = require('node:zlib');
@@ -1661,9 +1661,9 @@ async function streamRoundTrip(compressFactory, decompressFactory, input, chunkS
     PackedTest {
         name: "packed::crypto-sha224-and-rsa-pss",
         directory: "crypto-sha224-and-rsa-pss",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -1726,9 +1726,9 @@ console.log('crypto sha224 and rsa-pss ok');
     PackedTest {
         name: "packed::atomics-wait-async-notify-and-zlib-finish-flush",
         directory: "atomics-wait-async-notify-and-zlib-finish-flush",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const zlib = require('node:zlib');

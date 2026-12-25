@@ -11,7 +11,7 @@ use thinpack_engine::{Extension, ExtensionFileSource};
 
 use crate::ops::OPS;
 
-/// Builds the file-system extension and, for a packed isolate, mounts its payload at `/app`.
+/// Builds the file-system extension and, for a packed isolate, mounts its payload at `/__thinpack__`.
 #[must_use]
 pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
     const BUILTINS: &[ExtensionFileSource] = &[

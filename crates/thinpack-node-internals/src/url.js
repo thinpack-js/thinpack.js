@@ -26,10 +26,10 @@
   const isURL = (self) =>
     Boolean(self?.href && self.protocol && self.auth === undefined && self.path === undefined);
 
-  // Payload paths are POSIX paths rooted at `/app` on every platform (see
-  // `thinpack_vfs::ROOT`); a drive-less file URL under that root names the
-  // virtual file system, not a host path.
-  const VIRTUAL_ROOT = "/app";
+  // Payload paths are POSIX paths rooted at `thinpack_vfs::ROOT` on every
+  // platform; a drive-less file URL under that root names the virtual file
+  // system, not a host path.
+  const VIRTUAL_ROOT = globalThis.__thinpack.core.ops.op_thinpack_virtual_root();
   const isVirtualFileURL = (fileURL) =>
     fileURL.hostname === "" &&
     (fileURL.pathname === VIRTUAL_ROOT ||
@@ -108,10 +108,10 @@
     result.pathname = pathname;
     return result;
   };
-  // Inverse of isVirtualFileURL for payload paths. A drive-less POSIX `/app`
-  // path names the packed VFS on Windows too, where path.resolve/win32 would
-  // otherwise turn it into a `C:\app\...` host path (see
-  // `thinpack_vfs::ROOT` and `thinpack_core::file_url`).
+  // Inverse of isVirtualFileURL for payload paths. A drive-less POSIX path
+  // under `VIRTUAL_ROOT` names the packed VFS on Windows too, where
+  // path.resolve/win32 would otherwise turn it into a `C:\__thinpack__\...`
+  // host path (see `thinpack_vfs::ROOT` and `thinpack_core::file_url`).
   const virtualPathname = (filepath) => {
     const candidate = filepath.replace(/\\/g, "/");
     if (!candidate.startsWith("/") || candidate.startsWith("//")) return null;

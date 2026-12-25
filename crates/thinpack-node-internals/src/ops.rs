@@ -79,6 +79,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_text_decoder_decode(),
     op_text_decoder_decode_once(),
     op_text_decoder_label(),
+    op_thinpack_virtual_root(),
 ];
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -852,6 +853,12 @@ macro_rules! errno_entries {
 #[string]
 pub(crate) fn op_binding_errnos() -> String {
     format_constants(&errnos())
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_thinpack_virtual_root() -> String {
+    thinpack_resolve::VIRTUAL_ROOT.to_owned()
 }
 
 #[rustfmt::skip]

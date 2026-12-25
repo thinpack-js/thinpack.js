@@ -12,10 +12,10 @@ use crate::ChildError;
 
 /// Payload files staged to a private temporary directory for this isolate.
 ///
-/// The payload is mounted at the virtual `/app` path, which the host kernel
-/// cannot execute and a native child cannot read. Each file is written once
-/// under the temporary directory at its payload-relative path
-/// (`<temp>/app/...`) and reused by later spawns.
+/// The payload is mounted at the virtual `/__thinpack__` path, which the host
+/// kernel cannot execute and a native child cannot read. Each file is written
+/// once under the temporary directory at its payload-relative path
+/// (`<temp>/__thinpack__/...`) and reused by later spawns.
 #[derive(Default)]
 pub(crate) struct StagedPayload {
     staged: RefCell<Staged>,
@@ -87,8 +87,8 @@ impl StagedPayload {
     }
 
     /// Materializes `package.json` manifests from every payload ancestor of
-    /// `virtual_path`, from its immediate parent up through `/app`, so a staged
-    /// script's package-root lookup sees the same package metadata.
+    /// `virtual_path`, from its immediate parent up through `/__thinpack__`,
+    /// so a staged script's package-root lookup sees the same package metadata.
     fn stage_ancestor_packages(
         &self,
         files: &VirtualFilesRef,
@@ -123,7 +123,7 @@ fn payload_path(argument: &str) -> Option<String> {
     }
 }
 
-/// Splits a payload path into single normal components below `/app`.
+/// Splits a payload path into single normal components below `/__thinpack__`.
 ///
 /// Rejecting `..`, prefixes, extra separators, and the root itself guarantees
 /// that joining the result under the temporary directory stays inside it.
@@ -143,7 +143,7 @@ fn payload_segments(virtual_path: &str) -> Option<Vec<&str>> {
 }
 
 fn payload_relative_path(virtual_path: &str) -> Option<PathBuf> {
-    let mut relative = PathBuf::from(thinpack_vfs::ROOT.trim_start_matches('/'));
+    let mut relative = PathBuf::from(thinpack_vfs::ROOT_SEGMENT);
     for segment in payload_segments(virtual_path)? {
         relative.push(segment);
     }
@@ -224,31 +224,39 @@ mod tests {
 
     #[test]
     fn payload_paths_only_match_the_payload_root() {
-        assert_eq!(payload_path("/app"), Some("/app".to_owned()));
         assert_eq!(
-            payload_path("/app/bin/tool.exe"),
-            Some("/app/bin/tool.exe".to_owned())
+            payload_path("/__thinpack__"),
+            Some("/__thinpack__".to_owned())
         );
-        assert_eq!(payload_path("/application/tool"), None);
-        assert_eq!(payload_path("app/bin/tool"), None);
         assert_eq!(
-            payload_path("/app/data/input.txt"),
-            Some("/app/data/input.txt".to_owned())
+            payload_path("/__thinpack__/bin/tool.exe"),
+            Some("/__thinpack__/bin/tool.exe".to_owned())
+        );
+        assert_eq!(payload_path("/__thinpack__extra/tool"), None);
+        assert_eq!(payload_path("__thinpack__/bin/tool"), None);
+        assert_eq!(payload_path("/app/bin/tool"), None);
+        assert_eq!(
+            payload_path("/__thinpack__/data/input.txt"),
+            Some("/__thinpack__/data/input.txt".to_owned())
         );
     }
 
     #[test]
     fn staged_relative_paths_stay_under_the_temporary_root() {
         assert_eq!(
-            payload_relative_path("/app/bin/tool"),
-            Some(PathBuf::from("app").join("bin").join("tool"))
+            payload_relative_path("/__thinpack__/bin/tool"),
+            Some(PathBuf::from("__thinpack__").join("bin").join("tool"))
         );
-        assert_eq!(payload_relative_path("/app"), None);
-        assert_eq!(payload_relative_path("/application/tool"), None);
-        assert_eq!(payload_relative_path("/app/../escape"), None);
-        assert_eq!(payload_relative_path("/app/bin/../../escape"), None);
-        assert_eq!(payload_relative_path("/app/bin/./tool"), None);
-        assert_eq!(payload_relative_path("/app//bin/tool"), None);
-        assert_eq!(payload_relative_path("/app/bin/"), None);
+        assert_eq!(payload_relative_path("/__thinpack__"), None);
+        assert_eq!(payload_relative_path("/__thinpack__extra/tool"), None);
+        assert_eq!(payload_relative_path("/app/bin/tool"), None);
+        assert_eq!(payload_relative_path("/__thinpack__/../escape"), None);
+        assert_eq!(
+            payload_relative_path("/__thinpack__/bin/../../escape"),
+            None
+        );
+        assert_eq!(payload_relative_path("/__thinpack__/bin/./tool"), None);
+        assert_eq!(payload_relative_path("/__thinpack__//bin/tool"), None);
+        assert_eq!(payload_relative_path("/__thinpack__/bin/"), None);
     }
 }
