@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -668,6 +669,10 @@ pub(crate) trait Pass {
         self.fs().entry_kind(path)
     }
 
+    fn realpath(&self, path: &Path) -> io::Result<PathBuf> {
+        self.fs().realpath(path)
+    }
+
     /// Calls `read` with the parsed manifest at `path`, if the file exists.
     fn with_package<T>(
         &self,
@@ -760,6 +765,13 @@ pub(crate) struct ManifestCache {
 }
 
 impl ManifestCache {
+    fn canonical_key<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathBuf> {
+        if !pass.is_file(path) {
+            return None;
+        }
+        Some(pass.realpath(path).unwrap_or_else(|_| path.to_path_buf()))
+    }
+
     fn read_entry<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<CachedManifest, Error> {
         let bytes = read_manifest_cow(path, pass)?;
         let package = bytes
@@ -783,11 +795,19 @@ impl ManifestCache {
         if let Some(cached) = self.packages.read().unwrap().get(path) {
             return cached.package.clone();
         }
-        let cached = Self::read_entry(path, pass)?;
+        let Some(key) = Self::canonical_key(path, pass) else {
+            return Ok(None);
+        };
+        if key != path
+            && let Some(cached) = self.packages.read().unwrap().get(&key)
+        {
+            return cached.package.clone();
+        }
+        let cached = Self::read_entry(&key, pass)?;
         self.packages
             .write()
             .unwrap()
-            .entry(path.to_path_buf())
+            .entry(key)
             .or_insert(cached)
             .package
             .clone()
@@ -811,12 +831,20 @@ impl ManifestCache {
         if let Some(cached) = self.packages.read().unwrap().get(path) {
             return Ok(cached.bytes.clone());
         }
-        let cached = Self::read_entry(path, pass)?;
+        let Some(key) = Self::canonical_key(path, pass) else {
+            return Ok(None);
+        };
+        if key != path
+            && let Some(cached) = self.packages.read().unwrap().get(&key)
+        {
+            return Ok(cached.bytes.clone());
+        }
+        let cached = Self::read_entry(&key, pass)?;
         Ok(self
             .packages
             .write()
             .unwrap()
-            .entry(path.to_path_buf())
+            .entry(key)
             .or_insert(cached)
             .bytes
             .clone())
@@ -861,6 +889,10 @@ impl<'a> Pass for crate::Resolver<'a> {
         crate::Resolver::entry_kind(self, path)
     }
 
+    fn realpath(&self, path: &Path) -> io::Result<PathBuf> {
+        crate::Resolver::realpath(self, path)
+    }
+
     fn with_package<T>(
         &self,
         path: &Path,
@@ -876,7 +908,7 @@ pub(crate) fn with_package_scope<T, P: Pass + ?Sized>(
     read: impl Fn(&Path, &PackageJson) -> T,
 ) -> Result<Option<T>, Error> {
     for ancestor in directory.ancestors() {
-        if ancestor.file_name().is_some_and(crate::is_node_modules) {
+        if ancestor.file_name().is_some_and(crate::is_scope_boundary) {
             break;
         }
         let manifest = ancestor.join("package.json");
@@ -1219,7 +1251,7 @@ pub(crate) fn package_type_in<P: Pass + ?Sized>(
     pass: &P,
 ) -> Result<Option<bool>, Error> {
     for ancestor in directory.ancestors() {
-        if ancestor.file_name().is_some_and(crate::is_node_modules) {
+        if ancestor.file_name().is_some_and(crate::is_scope_boundary) {
             break;
         }
         let manifest = ancestor.join("package.json");

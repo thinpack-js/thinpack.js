@@ -2575,3 +2575,250 @@ loadGyp(path.join(__dirname, 'native'));
         analysis.warnings
     );
 }
+
+#[cfg(unix)]
+struct TempDirGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn temp_host_dir(label: &str) -> (TempDirGuard, PathBuf) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thinpack_resolve::{FileSystem as _, HostFs};
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "thinpack-analyze-{label}-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = HostFs.realpath(&dir).unwrap();
+    (TempDirGuard(dir), root)
+}
+
+#[cfg(unix)]
+fn write_host_file(root: &Path, rel: &str, text: &str) -> PathBuf {
+    let full = root.join(rel);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(&full, text).unwrap();
+    full
+}
+
+#[cfg(unix)]
+#[test]
+fn pnpm_symlinks_deduplicate_physical_files_and_preserve_peer_deps() {
+    use std::os::unix::fs::symlink;
+    use thinpack_resolve::HostFs;
+
+    let (_guard, root) = temp_host_dir("pnpm");
+    write_host_file(&root, "package.json", r#"{"name":"app","type":"commonjs"}"#);
+    let entry = write_host_file(
+        &root,
+        "main.js",
+        "const a = require('shared-pkg');\nconst b = require('pkg-a');\nconsole.log(a, b);\n",
+    );
+    for (rel, body) in [
+        (
+            "node_modules/.pnpm/shared-pkg@1.0.0/node_modules/shared-pkg/package.json",
+            r#"{"name":"shared-pkg","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/.pnpm/shared-pkg@1.0.0/node_modules/shared-pkg/index.js",
+            "class Token {}\nmodule.exports = { Token };\n",
+        ),
+        (
+            "node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-a/package.json",
+            r#"{"name":"pkg-a","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-a/index.js",
+            "module.exports = [require('shared-pkg'), require('peer-only')];\n",
+        ),
+        (
+            "node_modules/.pnpm/peer-only@1.0.0/node_modules/peer-only/package.json",
+            r#"{"name":"peer-only","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/.pnpm/peer-only@1.0.0/node_modules/peer-only/index.js",
+            "module.exports = 'peer';\n",
+        ),
+        (
+            "node_modules/.pnpm/unused@1.0.0/node_modules/unused/index.js",
+            "module.exports = 'unused';\n",
+        ),
+    ] {
+        write_host_file(&root, rel, body);
+    }
+    for (target, link) in [
+        (
+            ".pnpm/shared-pkg@1.0.0/node_modules/shared-pkg",
+            "node_modules/shared-pkg",
+        ),
+        (".pnpm/pkg-a@1.0.0/node_modules/pkg-a", "node_modules/pkg-a"),
+        (
+            ".pnpm/unused@1.0.0/node_modules/unused",
+            "node_modules/unused",
+        ),
+        (
+            "../../shared-pkg@1.0.0/node_modules/shared-pkg",
+            "node_modules/.pnpm/pkg-a@1.0.0/node_modules/shared-pkg",
+        ),
+        (
+            "../../peer-only@1.0.0/node_modules/peer-only",
+            "node_modules/.pnpm/pkg-a@1.0.0/node_modules/peer-only",
+        ),
+    ] {
+        symlink(target, root.join(link)).unwrap();
+    }
+
+    let analysis = analyze(&entry, &HostFs).unwrap();
+    let layout = analysis.payload_layout(&root, &HostFs, |_| {}).unwrap();
+    assert_eq!(layout.entry, "/__thinpack__/main.js");
+
+    let paths: Vec<&str> = layout.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|path| path.ends_with("/shared-pkg/index.js"))
+            .count(),
+        1,
+        "shared-pkg must be packed once: {paths:?}"
+    );
+    assert!(paths.contains(
+        &"/__thinpack__/node_modules/.pnpm/shared-pkg@1.0.0/node_modules/shared-pkg/index.js"
+    ));
+    assert!(paths.contains(
+        &"/__thinpack__/node_modules/.pnpm/peer-only@1.0.0/node_modules/peer-only/index.js"
+    ));
+    assert!(paths.iter().all(|path| !path.contains("unused")));
+
+    let symlinks: BTreeMap<&str, &str> = layout
+        .symlinks
+        .iter()
+        .map(|link| (link.path.as_str(), link.target.as_str()))
+        .collect();
+    assert_eq!(
+        symlinks.get("/__thinpack__/node_modules/shared-pkg"),
+        Some(&"/__thinpack__/node_modules/.pnpm/shared-pkg@1.0.0/node_modules/shared-pkg")
+    );
+    assert_eq!(
+        symlinks.get("/__thinpack__/node_modules/.pnpm/pkg-a@1.0.0/node_modules/peer-only"),
+        Some(&"/__thinpack__/node_modules/.pnpm/peer-only@1.0.0/node_modules/peer-only")
+    );
+    assert!(!symlinks.contains_key("/__thinpack__/node_modules/unused"));
+}
+
+#[cfg(unix)]
+fn build_monorepo_fixture(label: &str, direct_escape: bool) -> (TempDirGuard, PathBuf, PathBuf) {
+    use std::os::unix::fs::symlink;
+
+    let (guard, root) = temp_host_dir(label);
+    let app_root = root.join("apps/web");
+    let escape_line = if direct_escape {
+        "require('../../outside-direct.js');\n"
+    } else {
+        ""
+    };
+    let entry = write_host_file(
+        &root,
+        "apps/web/main.js",
+        &format!("require('shared-pkg');\nrequire('pkg-a');\n{escape_line}"),
+    );
+    for (rel, body) in [
+        (
+            "apps/web/package.json",
+            r#"{"name":"web","type":"commonjs"}"#,
+        ),
+        ("outside-direct.js", "module.exports = 'escape';\n"),
+        (
+            "apps/web/node_modules/pkg-a/package.json",
+            r#"{"name":"pkg-a"}"#,
+        ),
+        (
+            "apps/web/node_modules/pkg-a/index.js",
+            "module.exports = require('shared-pkg');\n",
+        ),
+        (
+            "packages/shared/package.json",
+            r#"{"name":"shared-pkg","main":"index.js"}"#,
+        ),
+        (
+            "packages/shared/index.js",
+            "import dep from 'hoisted-leaf';\nexport default dep;\n",
+        ),
+        (
+            "node_modules/hoisted-leaf/package.json",
+            r#"{"name":"hoisted-leaf"}"#,
+        ),
+        (
+            "node_modules/hoisted-leaf/index.js",
+            "module.exports = 'leaf';\n",
+        ),
+    ] {
+        write_host_file(&root, rel, body);
+    }
+    symlink(
+        root.join("packages/shared"),
+        app_root.join("node_modules/shared-pkg"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(app_root.join("node_modules/pkg-a/node_modules")).unwrap();
+    symlink(
+        root.join("packages/shared"),
+        app_root.join("node_modules/pkg-a/node_modules/shared-pkg"),
+    )
+    .unwrap();
+    (guard, app_root, entry)
+}
+
+#[cfg(unix)]
+#[test]
+fn out_of_root_monorepo_symlinks_mount_deterministically_and_still_reject_direct_escapes() {
+    use thinpack_resolve::{Format, HostFs};
+
+    let (_guard_a, app_a, entry_a) = build_monorepo_fixture("alpha-host-dir", false);
+    let (_guard_b, app_b, entry_b) = build_monorepo_fixture("beta-completely-different", false);
+
+    let analysis_a = analyze(&entry_a, &HostFs).unwrap();
+    let layout_a = analysis_a.payload_layout(&app_a, &HostFs, |_| {}).unwrap();
+    let analysis_b = analyze(&entry_b, &HostFs).unwrap();
+    let layout_b = analysis_b.payload_layout(&app_b, &HostFs, |_| {}).unwrap();
+
+    let paths_a: Vec<&str> = layout_a.files.iter().map(|f| f.path.as_str()).collect();
+    let paths_b: Vec<&str> = layout_b.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths_a, paths_b);
+    assert_eq!(layout_a.symlinks, layout_b.symlinks);
+    assert_eq!(layout_a.formats, layout_b.formats);
+    assert!(paths_a.iter().all(|path| !path.contains("alpha-host-dir")));
+    assert_eq!(
+        paths_a
+            .iter()
+            .filter(|path| path.ends_with("/packages/shared/index.js"))
+            .count(),
+        1
+    );
+    assert!(
+        paths_a.contains(&"/__thinpack__/.thinpack-external/0/node_modules/hoisted-leaf/index.js")
+    );
+    assert_eq!(
+        layout_a.formats,
+        vec![(
+            "/__thinpack__/.thinpack-external/0/packages/shared/index.js".to_owned(),
+            Format::Esm
+        )]
+    );
+
+    let (_guard_c, app_c, entry_c) = build_monorepo_fixture("escape-check", true);
+    let analysis_c = analyze(&entry_c, &HostFs).unwrap();
+    assert!(matches!(
+        analysis_c.payload_layout(&app_c, &HostFs, |_| {}),
+        Err(Error::OutsideRoot { .. })
+    ));
+}

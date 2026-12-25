@@ -1,7 +1,13 @@
 use std::fs;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 
 use super::support::{TempDir, fake_link_kit, run_pack};
+#[cfg(target_os = "linux")]
+use super::support::{all_capability_names, copy_cli, run_pack_raw, run_with_timeout};
 
 #[test]
 fn cjs_top_level_return_can_be_packed() {
@@ -275,16 +281,33 @@ fn a_pnpm_workspace_packs_a_hoisted_symlinked_dependency() {
         .map(|file| file.path.as_str())
         .collect();
     assert!(
-        files.contains(&"/__thinpack__/node_modules/hoisted/index.js"),
+        files.contains(
+            &"/__thinpack__/node_modules/.pnpm/hoisted@1.0.0/node_modules/hoisted/index.js"
+        ),
         "{files:?}"
     );
     assert!(
-        files.contains(&"/__thinpack__/node_modules/hoisted/package.json"),
+        files.contains(
+            &"/__thinpack__/node_modules/.pnpm/hoisted@1.0.0/node_modules/hoisted/package.json"
+        ),
         "{files:?}"
     );
     assert!(
-        files.iter().all(|path| !path.contains(".pnpm")),
-        "packed the pnpm store path instead of the workspace symlink: {files:?}"
+        files
+            .iter()
+            .all(|path| !path.starts_with("/__thinpack__/node_modules/hoisted/")),
+        "packed duplicate files under the symlink path instead of canonical pnpm store: {files:?}"
+    );
+    assert!(
+        pack.manifest
+            .symlinks
+            .contains(&thinpack_pack::SymlinkRecord {
+                path: "/__thinpack__/node_modules/hoisted".to_owned(),
+                target: "/__thinpack__/node_modules/.pnpm/hoisted@1.0.0/node_modules/hoisted"
+                    .to_owned(),
+            }),
+        "missing virtual symlink record: {:?}",
+        pack.manifest.symlinks
     );
 }
 
@@ -792,13 +815,23 @@ fn a_symlinked_package_manifest_is_packed() {
         pack.manifest
             .files
             .iter()
-            .any(|file| file.path == "/__thinpack__/node_modules/linked/package.json"),
-        "missing linked manifest: {:?}",
+            .any(|file| file.path == "/__thinpack__/.thinpack-external/0/linked/package.json"),
+        "missing canonical linked manifest: {:?}",
         pack.manifest
             .files
             .iter()
             .map(|file| &file.path)
             .collect::<Vec<_>>()
+    );
+    assert!(
+        pack.manifest
+            .symlinks
+            .contains(&thinpack_pack::SymlinkRecord {
+                path: "/__thinpack__/node_modules/linked".to_owned(),
+                target: "/__thinpack__/.thinpack-external/0/linked".to_owned(),
+            }),
+        "missing external symlink record: {:?}",
+        pack.manifest.symlinks
     );
 }
 
@@ -971,5 +1004,280 @@ fn truly_dynamic_require_remains_a_strict_error() {
     assert!(
         error.contains("--strict turns this warning into an error"),
         "{error}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn quickjs_runtime_for_resolution() -> PathBuf {
+    let current_exe = std::env::current_exe().expect("test executable path");
+    let test_target = current_exe
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "debug"))
+        .map(|dir| dir.join("thinpack-rt"));
+    let env_target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|dir| PathBuf::from(dir).join("debug/thinpack-rt"));
+    let workspace_target =
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt"));
+    [test_target, env_target, workspace_target]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+        .expect("QuickJS runtime built by `cargo build -p thinpack-rt` or `cargo xtask lint`")
+}
+
+#[cfg(target_os = "linux")]
+fn install_quickjs_kit_for_resolution(root: &Path) {
+    let quickjs = quickjs_runtime_for_resolution();
+    let kit = root.join("link-kit");
+    fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
+    fs::create_dir_all(kit.join("lib")).expect("create fake kit library directory");
+    fs::write(kit.join("lib/libiwasm.so"), b"fake WAMR library").expect("write fake WAMR library");
+    let runtime_template = kit.join("runtime-template");
+    fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
+    fs::set_permissions(
+        &runtime_template,
+        fs::metadata(&quickjs)
+            .expect("QuickJS runtime metadata")
+            .permissions(),
+    )
+    .expect("preserve QuickJS runtime permissions");
+}
+
+#[cfg(target_os = "linux")]
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (rel, text) in files {
+        let full = root.join(rel);
+        fs::create_dir_all(full.parent().expect("parent")).expect("create parent");
+        fs::write(&full, text).expect("write fixture");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pack_and_run_quickjs(
+    directory: &TempDir,
+    entry: &Path,
+    output: &Path,
+) -> (thinpack_pack::Pack, String) {
+    let root = directory.path();
+    let cli = copy_cli(directory);
+    install_quickjs_kit_for_resolution(root);
+    let output_arg = output.to_str().expect("UTF-8 output");
+    let mut args = vec!["--output", output_arg];
+    for module in all_capability_names() {
+        args.push("--with");
+        args.push(module);
+    }
+    let packed = run_pack_raw(&cli, root, entry, &args);
+    assert!(
+        packed.status.success(),
+        "pack failed:\n{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    let pack = thinpack_pack::read_from_executable(output)
+        .expect("read packed executable")
+        .expect("packed payload");
+    let run = run_with_timeout(&mut Command::new(output));
+    assert!(
+        run.status.success(),
+        "packed binary failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    (pack, String::from_utf8_lossy(&run.stdout).trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pnpm_symlinks_preserve_singleton_identity_and_peer_deps_in_packed_binary() {
+    let directory = TempDir::new("pnpm-symlinks-runtime");
+    let root = directory.path();
+    write_files(
+        root,
+        &[
+            ("package.json", r#"{ "name": "app", "type": "commonjs" }"#),
+            (
+                "node_modules/.pnpm/shared-pkg@1.0.0/node_modules/shared-pkg/package.json",
+                r#"{ "name": "shared-pkg", "version": "1.0.0", "exports": { ".": "./index.js" } }"#,
+            ),
+            (
+                "node_modules/.pnpm/shared-pkg@1.0.0/node_modules/shared-pkg/index.js",
+                "globalThis.__sharedLoads = (globalThis.__sharedLoads || 0) + 1;\n\
+                 class SharedToken {}\n\
+                 module.exports = { SharedToken, count: globalThis.__sharedLoads, token: new SharedToken() };\n",
+            ),
+            (
+                "node_modules/.pnpm/peer-only@1.0.0/node_modules/peer-only/package.json",
+                r#"{ "name": "peer-only", "version": "1.0.0" }"#,
+            ),
+            (
+                "node_modules/.pnpm/peer-only@1.0.0/node_modules/peer-only/index.js",
+                "module.exports = 'peer-ok';\n",
+            ),
+            (
+                "node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-a/package.json",
+                r#"{ "name": "pkg-a", "version": "1.0.0" }"#,
+            ),
+            (
+                "node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-a/index.js",
+                "const shared = require('shared-pkg');\n\
+                 const peer = require('peer-only');\n\
+                 module.exports = { shared, peer };\n",
+            ),
+            (
+                "esm-consumer.mjs",
+                "import shared from 'shared-pkg';\nexport default shared;\n",
+            ),
+            (
+                "real/target.js",
+                "globalThis.__linkLoads = (globalThis.__linkLoads || 0) + 1;\n\
+                 module.exports = { dir: __dirname, loads: globalThis.__linkLoads };\n",
+            ),
+            (
+                "main.js",
+                "const shared = require('shared-pkg');\n\
+                 const pkgA = require('pkg-a');\n\
+                 const esmShared = require('./esm-consumer.mjs').default;\n\
+                 const viaLink = require('./link.js');\n\
+                 const viaReal = require('./real/target.js');\n\
+                 console.log(JSON.stringify({\n\
+                   sameInstanceOf: pkgA.shared.token instanceof shared.SharedToken,\n\
+                   sharedCount: shared.count,\n\
+                   pkgACount: pkgA.shared.count,\n\
+                   esmSame: esmShared === shared,\n\
+                   peer: pkgA.peer,\n\
+                   linkDirEndsReal: viaLink.dir.endsWith('/real'),\n\
+                   linkSame: viaLink === viaReal && viaLink.loads === 1,\n\
+                 }));\n",
+            ),
+        ],
+    );
+    for (target, link) in [
+        (
+            ".pnpm/shared-pkg@1.0.0/node_modules/shared-pkg",
+            "node_modules/shared-pkg",
+        ),
+        (".pnpm/pkg-a@1.0.0/node_modules/pkg-a", "node_modules/pkg-a"),
+        (
+            "../../shared-pkg@1.0.0/node_modules/shared-pkg",
+            "node_modules/.pnpm/pkg-a@1.0.0/node_modules/shared-pkg",
+        ),
+        (
+            "../../peer-only@1.0.0/node_modules/peer-only",
+            "node_modules/.pnpm/pkg-a@1.0.0/node_modules/peer-only",
+        ),
+        ("real/target.js", "link.js"),
+    ] {
+        std::os::unix::fs::symlink(target, root.join(link)).expect("create pnpm symlink");
+    }
+
+    let (pack, stdout) =
+        pack_and_run_quickjs(&directory, &root.join("main.js"), &root.join("packed-pnpm"));
+    let count_ending = |suffix: &str| {
+        pack.manifest
+            .files
+            .iter()
+            .filter(|file| file.path.ends_with(suffix))
+            .count()
+    };
+    assert_eq!(count_ending("/shared-pkg/index.js"), 1);
+    assert_eq!(count_ending("/target.js"), 1);
+    assert_eq!(
+        stdout,
+        r#"{"sameInstanceOf":true,"sharedCount":1,"pkgACount":1,"esmSame":true,"peer":"peer-ok","linkDirEndsReal":true,"linkSame":true}"#
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn out_of_root_monorepo_symlinks_share_single_instance_in_packed_binary() {
+    let directory = TempDir::new("monorepo-external-symlinks-runtime");
+    let root = directory.path();
+    let app_root = root.join("apps/cli");
+    write_files(
+        root,
+        &[
+            (
+                "apps/cli/package.json",
+                r#"{ "name": "cli", "type": "commonjs" }"#,
+            ),
+            (
+                "apps/cli/node_modules/pkg-a/package.json",
+                r#"{ "name": "pkg-a" }"#,
+            ),
+            (
+                "apps/cli/node_modules/pkg-a/index.js",
+                "module.exports = require('shared-pkg');\n",
+            ),
+            (
+                "packages/shared/package.json",
+                r#"{ "name": "shared-pkg", "version": "1.0.0" }"#,
+            ),
+            ("packages/shared/data.txt", "shared-data"),
+            (
+                "packages/shared/index.js",
+                "const fs = require('node:fs');\n\
+                 const path = require('node:path');\n\
+                 const leaf = require('hoisted-leaf');\n\
+                 globalThis.__monoLoads = (globalThis.__monoLoads || 0) + 1;\n\
+                 class MonoToken {}\n\
+                 const asset = fs.readFileSync(path.join(__dirname, 'data.txt'), 'utf8');\n\
+                 module.exports = { MonoToken, token: new MonoToken(), count: globalThis.__monoLoads, leaf, asset };\n",
+            ),
+            (
+                "node_modules/hoisted-leaf/package.json",
+                r#"{ "name": "hoisted-leaf" }"#,
+            ),
+            (
+                "node_modules/hoisted-leaf/index.js",
+                "module.exports = 'leaf-ok';\n",
+            ),
+            (
+                "apps/cli/main.js",
+                "const direct = require('shared-pkg');\n\
+                 const indirect = require('pkg-a');\n\
+                 console.log(JSON.stringify({\n\
+                   sameInstanceOf: indirect.token instanceof direct.MonoToken,\n\
+                   sharedCount: direct.count,\n\
+                   pkgACount: indirect.count,\n\
+                   leaf: direct.leaf,\n\
+                   asset: direct.asset,\n\
+                 }));\n",
+            ),
+        ],
+    );
+    std::os::unix::fs::symlink(
+        root.join("packages/shared"),
+        app_root.join("node_modules/shared-pkg"),
+    )
+    .expect("link shared-pkg in app");
+    fs::create_dir_all(app_root.join("node_modules/pkg-a/node_modules"))
+        .expect("create nested node_modules");
+    std::os::unix::fs::symlink(
+        root.join("packages/shared"),
+        app_root.join("node_modules/pkg-a/node_modules/shared-pkg"),
+    )
+    .expect("link shared-pkg in pkg-a");
+
+    let (pack, stdout) = pack_and_run_quickjs(
+        &directory,
+        &app_root.join("main.js"),
+        &root.join("packed-monorepo"),
+    );
+    assert_eq!(
+        pack.manifest
+            .files
+            .iter()
+            .filter(|file| file.path.ends_with("/packages/shared/index.js"))
+            .count(),
+        1
+    );
+    assert!(pack.manifest.files.iter().all(|file| {
+        !file
+            .path
+            .contains(root.file_name().unwrap().to_str().unwrap())
+    }));
+    assert_eq!(
+        stdout,
+        r#"{"sameInstanceOf":true,"sharedCount":1,"pkgACount":1,"leaf":"leaf-ok","asset":"shared-data"}"#
     );
 }

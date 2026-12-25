@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
 use rayon::prelude::*;
-use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
+use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, PayloadSymlink};
 use thinpack_caps::Module;
-use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest};
+use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest, SymlinkRecord};
 use thinpack_resolve::{HostFs, normalize};
 
 use crate::link_kit::Selection;
@@ -57,7 +57,7 @@ pub(crate) struct Bundle {
 )]
 pub(crate) fn build(
     root: &Path,
-    entry: &Path,
+    _entry: &Path,
     capabilities: &[&'static Module],
     info: &TemplateInfo,
     analysis: Analysis,
@@ -68,17 +68,17 @@ pub(crate) fn build(
     bytecode_cache: bool,
 ) -> Result<Bundle> {
     let mut warnings = Vec::new();
-    let files = analysis.payload_files(root, &HostFs, |message| warnings.push(message))?;
+    let layout = analysis.payload_layout(root, &HostFs, |message| warnings.push(message))?;
     for message in &warnings {
         crate::capabilities::report_warning(message, strict)?;
     }
     let (manifest, blob) = build_manifest(
-        root,
-        entry,
+        layout.entry,
         capabilities,
         info,
-        files,
-        &analysis,
+        layout.files,
+        layout.symlinks,
+        layout.formats,
         assets,
         conditions,
         level,
@@ -419,12 +419,12 @@ fn pack_blob(
     reason = "internal manifest builder keeps all bundle inputs explicit without an extra wrapper struct"
 )]
 fn build_manifest(
-    root: &Path,
-    entry: &Path,
+    entry: String,
     capabilities: &[&'static Module],
     info: &TemplateInfo,
     files: Vec<PayloadFile<'_>>,
-    analysis: &Analysis,
+    symlinks: Vec<PayloadSymlink>,
+    formats: Vec<(String, thinpack_resolve::Format)>,
     assets: &[AssetInput],
     conditions: &[String],
     level: CompressionLevel,
@@ -432,7 +432,7 @@ fn build_manifest(
 ) -> Result<(Manifest, Vec<u8>)> {
     let (records, asset_records, blob) = pack_blob(files, assets, level)?;
     let manifest = Manifest {
-        entry: virtual_path(root, entry).expect("the project root contains the entry"),
+        entry,
         capabilities: capabilities
             .iter()
             .map(|module| module.name.to_owned())
@@ -444,22 +444,26 @@ fn build_manifest(
             capabilities_hash: info.capabilities_hash,
         },
         files: records,
-        formats: analysis
-            .formats
-            .iter()
-            .filter_map(|(path, format)| {
-                virtual_path(root, path).map(|path| FormatRecord {
-                    path,
-                    format: match *format {
-                        thinpack_resolve::Format::CommonJs => thinpack_pack::Format::CommonJs,
-                        thinpack_resolve::Format::Esm => thinpack_pack::Format::Esm,
-                        thinpack_resolve::Format::Json => thinpack_pack::Format::Json,
-                        thinpack_resolve::Format::Native => thinpack_pack::Format::Native,
-                    },
-                })
+        formats: formats
+            .into_iter()
+            .map(|(path, format)| FormatRecord {
+                path,
+                format: match format {
+                    thinpack_resolve::Format::CommonJs => thinpack_pack::Format::CommonJs,
+                    thinpack_resolve::Format::Esm => thinpack_pack::Format::Esm,
+                    thinpack_resolve::Format::Json => thinpack_pack::Format::Json,
+                    thinpack_resolve::Format::Native => thinpack_pack::Format::Native,
+                },
             })
             .collect(),
         assets: asset_records,
+        symlinks: symlinks
+            .into_iter()
+            .map(|symlink| SymlinkRecord {
+                path: symlink.path,
+                target: symlink.target,
+            })
+            .collect(),
         bytecode_cache,
     };
     Ok((manifest, blob))
@@ -506,7 +510,6 @@ mod tests {
         let root = directory.path();
         let entry = root.join("main.cjs");
         fs::write(&entry, b"entry").unwrap();
-        let analysis = thinpack_analyze::analyze(&entry, &HostFs).unwrap();
         let mut files = vec![PayloadFile {
             path: "/__thinpack__/main.cjs".to_owned(),
             source: PayloadSource::Bytes(b"entry"),
@@ -521,12 +524,12 @@ mod tests {
         }
         let info = test_info();
         let (manifest, blob) = build_manifest(
-            root,
-            &entry,
+            "/__thinpack__/main.cjs".to_owned(),
             &[],
             &info,
             files,
-            &analysis,
+            Vec::new(),
+            Vec::new(),
             &[],
             &[],
             CompressionLevel::Balanced,
@@ -562,7 +565,6 @@ mod tests {
         let asset_b = root.join("b.bin");
         fs::write(&asset_a, b"alpha").unwrap();
         fs::write(&asset_b, b"beta-data").unwrap();
-        let analysis = thinpack_analyze::analyze(&entry, &HostFs).unwrap();
         let info = test_info();
 
         let files = vec![PayloadFile {
@@ -580,12 +582,12 @@ mod tests {
             },
         ];
         let (manifest, blob) = build_manifest(
-            root,
-            &entry,
+            "/__thinpack__/main.cjs".to_owned(),
             &[],
             &info,
             files,
-            &analysis,
+            Vec::new(),
+            Vec::new(),
             &assets,
             &[],
             CompressionLevel::Balanced,
@@ -615,12 +617,12 @@ mod tests {
             },
         ];
         let err = build_manifest(
-            root,
-            &entry,
+            "/__thinpack__/main.cjs".to_owned(),
             &[],
             &info,
             Vec::new(),
-            &analysis,
+            Vec::new(),
+            Vec::new(),
             &dup,
             &[],
             CompressionLevel::Balanced,
@@ -654,6 +656,7 @@ mod tests {
                 files: Vec::new(),
                 formats: Vec::new(),
                 assets: Vec::new(),
+                symlinks: Vec::new(),
                 bytecode_cache: true,
             };
             let runtime = Runtime(ResolvedTemplate {
@@ -791,6 +794,7 @@ mod tests {
             files: Vec::new(),
             formats: Vec::new(),
             assets: Vec::new(),
+            symlinks: Vec::new(),
             bytecode_cache: true,
         };
         let runtime = Runtime(ResolvedTemplate {

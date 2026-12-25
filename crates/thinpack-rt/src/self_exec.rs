@@ -519,6 +519,7 @@ mod tests {
             }],
             formats: Vec::new(),
             assets: Vec::new(),
+            symlinks: Vec::new(),
             bytecode_cache: true,
         };
         let payload =

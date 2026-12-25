@@ -343,6 +343,7 @@ fn fixture_manifest() -> Manifest {
             offset: u64::try_from(SECOND_CHUNK_OFFSET).expect("fixture offset fits in u64"),
             length: u32::try_from(SECOND_CHUNK_LENGTH).expect("fixture length fits in u32"),
         }],
+        symlinks: Vec::new(),
         bytecode_cache: true,
     }
 }

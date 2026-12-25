@@ -27,7 +27,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 pub use manifest::discover_babel_config_packages;
-pub use payload::{PayloadFile, PayloadSource, virtual_path};
+pub use payload::{PayloadFile, PayloadLayout, PayloadSource, PayloadSymlink, virtual_path};
 
 use session::{AnalysisSession, NoStaticDirs};
 use thinpack_resolve::{FileSystem, Format, HostFs};
@@ -486,6 +486,8 @@ pub trait StaticDirPolicy {
 
 #[derive(Debug)]
 pub struct Analysis {
+    /// The canonicalized entry file path.
+    pub entry: PathBuf,
     pub files: Vec<PathBuf>,
     /// Every file the entry reaches without crossing an optional edge: a guarded
     /// `require`/`import()` (inside `try`) or an `optionalDependencies` entry. Always a
@@ -495,6 +497,13 @@ pub struct Analysis {
     /// while analyzing. The loader reads the same ones at run time, so the payload
     /// has to carry them.
     pub manifests: BTreeSet<PathBuf>,
+    /// Symbolic links traversed while resolving the module graph, mapping each
+    /// link path (with a canonical parent directory) to its canonical target.
+    pub symlinks: BTreeMap<PathBuf, PathBuf>,
+    /// Non-symlink edges `(from, to)` recorded so external symlink mounts widen
+    /// to preserve relative or hoisted `node_modules` lookups without merging
+    /// unrelated host trees.
+    pub(crate) direct_edges: BTreeSet<(PathBuf, PathBuf)>,
     pub builtins: BTreeMap<String, BTreeSet<PathBuf>>,
     /// Capability modules selected by a global reference, including modules
     /// that provide no Node builtin (`WebAssembly` selects `wasm`).

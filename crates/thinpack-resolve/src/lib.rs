@@ -1,8 +1,8 @@
 mod package;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +22,10 @@ pub const VIRTUAL_ROOT: &str = "/__thinpack__";
 
 /// The single path segment naming [`VIRTUAL_ROOT`] without its leading `/`.
 pub const VIRTUAL_ROOT_SEGMENT: &str = "__thinpack__";
+
+/// The directory segment under [`VIRTUAL_ROOT`] that mounts canonical targets
+/// reached through symbolic links pointing outside the project root.
+pub const EXTERNAL_MOUNT_SEGMENT: &str = ".thinpack-external";
 
 const _: () = {
     let root = VIRTUAL_ROOT.as_bytes();
@@ -52,6 +56,36 @@ pub trait FileSystem: Sync {
     /// never enters the payload.
     fn is_symlink(&self, _path: &Path) -> bool {
         false
+    }
+
+    /// Reads the target stored inside a symbolic link without following further
+    /// links.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::Unsupported`] when this file system does not
+    /// support symbolic links, or the underlying OS error when `path` is not a
+    /// link.
+    fn read_link(&self, _path: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symbolic links are not supported by this file system",
+        ))
+    }
+
+    /// Resolves all symbolic links in `path` and returns its canonical path,
+    /// matching Node.js's default module resolution (without
+    /// `--preserve-symlinks`).
+    ///
+    /// File systems without symbolic links inherit this default implementation,
+    /// which returns `Ok(normalize(path))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`io::Error`] when `path` does not exist or a
+    /// symbolic link cannot be resolved.
+    fn realpath(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(normalize(path))
     }
 
     /// Classifies `path` as a file, directory, or neither. Implementors backed
@@ -119,6 +153,14 @@ impl<T: FileSystem + ?Sized> FileSystem for &T {
         (*self).is_symlink(path)
     }
 
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        (*self).read_link(path)
+    }
+
+    fn realpath(&self, path: &Path) -> io::Result<PathBuf> {
+        (*self).realpath(path)
+    }
+
     fn entry_kind(&self, path: &Path) -> EntryKind {
         (*self).entry_kind(path)
     }
@@ -160,6 +202,14 @@ impl FileSystem for HostFs {
         std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
     }
 
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        std::fs::read_link(path)
+    }
+
+    fn realpath(&self, path: &Path) -> io::Result<PathBuf> {
+        std::fs::canonicalize(path).map(strip_windows_verbatim_prefix)
+    }
+
     fn entry_kind(&self, path: &Path) -> EntryKind {
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => EntryKind::File,
@@ -190,6 +240,8 @@ pub struct Resolver<'a> {
     fs: &'a dyn FileSystem,
     manifests: ManifestCache,
     entries: RwLock<FxHashMap<PathBuf, EntryKind>>,
+    realpaths: RwLock<FxHashMap<PathBuf, Option<PathBuf>>>,
+    symlinks: RwLock<BTreeMap<PathBuf, PathBuf>>,
 }
 
 impl fmt::Debug for Resolver<'_> {
@@ -209,6 +261,8 @@ impl<'a> Resolver<'a> {
             fs,
             manifests: ManifestCache::default(),
             entries: RwLock::default(),
+            realpaths: RwLock::default(),
+            symlinks: RwLock::default(),
         }
     }
 
@@ -216,6 +270,16 @@ impl<'a> Resolver<'a> {
     #[must_use]
     pub fn manifests(&self) -> BTreeSet<PathBuf> {
         self.manifests.manifests()
+    }
+
+    /// Symbolic links traversed by this resolver, mapping each link path (with
+    /// a canonical parent directory) to its canonical target path.
+    #[must_use]
+    pub fn symlinks(&self) -> BTreeMap<PathBuf, PathBuf> {
+        self.symlinks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The original bytes of every `package.json` this resolver read.
@@ -261,6 +325,100 @@ impl<'a> Resolver<'a> {
         self.entry_kind(path) == EntryKind::Dir
     }
 
+    /// Resolves symbolic links in `path`, caching the canonical result and
+    /// recording each symbolic link component traversed along the way.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`io::Error`] when `path` cannot be resolved.
+    pub fn realpath(&self, path: &Path) -> io::Result<PathBuf> {
+        let has_parent_dir = path
+            .components()
+            .any(|component| component == Component::ParentDir);
+        let lookup = if has_parent_dir {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(normalize(path))
+        };
+        if let Some(cached) = self
+            .realpaths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(lookup.as_ref())
+        {
+            return cached
+                .clone()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+        }
+        match self.fs.realpath(lookup.as_ref()) {
+            Ok(canonical) => {
+                let canonical = normalize(&canonical);
+                if has_parent_dir || canonical != lookup.as_ref() {
+                    self.record_symlinks_along(lookup.as_ref());
+                }
+                let mut map = self
+                    .realpaths
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.entry(lookup.into_owned())
+                    .or_insert_with(|| Some(canonical.clone()));
+                map.entry(canonical.clone())
+                    .or_insert_with(|| Some(canonical.clone()));
+                Ok(canonical)
+            }
+            Err(error) => {
+                if error.kind() == io::ErrorKind::NotFound {
+                    self.realpaths
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry(lookup.into_owned())
+                        .or_insert(None);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn record_symlinks_along(&self, path: &Path) {
+        const MAX_SYMLINK_HOPS: usize = 40;
+
+        let mut current = PathBuf::new();
+        let mut remaining: VecDeque<OsString> = VecDeque::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+                Component::RootDir => current.push(component.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => remaining.push_back(OsString::from("..")),
+                Component::Normal(part) => remaining.push_back(part.to_os_string()),
+            }
+        }
+
+        let mut hops = 0usize;
+        while let Some(part) = remaining.pop_front() {
+            if part == ".." {
+                current.pop();
+                continue;
+            }
+            current.push(&part);
+            if self.fs.is_symlink(&current) {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    break;
+                }
+                let Ok(target) = self.fs.realpath(&current) else {
+                    break;
+                };
+                let target = normalize(&target);
+                self.symlinks
+                    .write()
+                    .unwrap()
+                    .insert(current.clone(), target.clone());
+                current = target;
+            }
+        }
+    }
+
     /// Resolves `specifier` from `parent` using `require` conditions and this
     /// pass's manifest and stat caches.
     ///
@@ -285,6 +443,23 @@ impl<'a> Resolver<'a> {
         parent: &Path,
         conditions: Conditions<'_>,
     ) -> Result<PathBuf, Error> {
+        self.resolve_path_traced(specifier, parent, conditions)
+            .map(|(path, _)| path)
+    }
+
+    /// Resolves `specifier` from `parent` with explicit package conditions,
+    /// returning both the canonical path and whether resolution traversed a
+    /// symbolic link.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::resolve_path`].
+    pub fn resolve_path_traced(
+        &self,
+        specifier: &str,
+        parent: &Path,
+        conditions: Conditions<'_>,
+    ) -> Result<(PathBuf, bool), Error> {
         resolve_with(specifier, parent, None, self, conditions)
     }
 
@@ -307,6 +482,8 @@ impl<'a> Resolver<'a> {
     ///
     /// Returns the manifest read and parse errors from the package scope walk.
     pub fn package_type(&self, path: &Path) -> Result<Option<bool>, Error> {
+        let canonical = self.realpath(path).ok();
+        let path = canonical.as_deref().unwrap_or(path);
         path.parent().map_or(Ok(None), |directory| {
             package::package_type_in(directory, self)
         })
@@ -316,7 +493,8 @@ impl<'a> Resolver<'a> {
     /// above `path`, reusing this pass's manifest cache.
     #[must_use]
     pub fn optional_dependencies(&self, path: &Path) -> Vec<String> {
-        package::optional_dependencies_in(path, self)
+        let canonical = self.realpath(path).ok();
+        package::optional_dependencies_in(canonical.as_deref().unwrap_or(path), self)
     }
 
     /// Whether `specifier` is declared by the nearest package manifest above
@@ -324,7 +502,8 @@ impl<'a> Resolver<'a> {
     /// package scope was found.
     #[must_use]
     pub fn declared_dependency(&self, path: &Path, specifier: &str) -> Option<bool> {
-        package::declared_dependency_in(path, specifier, self)
+        let canonical = self.realpath(path).ok();
+        package::declared_dependency_in(canonical.as_deref().unwrap_or(path), specifier, self)
     }
 
     /// The executable target declared as `name` by the package manifest at
@@ -513,14 +692,14 @@ pub fn resolve_from_directory(
     conditions: Conditions<'_>,
 ) -> Result<Resolved, Error> {
     let pass = Live::new(fs);
-    let path = if Path::new(specifier).is_absolute() || specifier.starts_with('/') {
+    let (path, _) = if Path::new(specifier).is_absolute() || specifier.starts_with('/') {
         load_path(&normalize(Path::new(specifier)), &pass)?
     } else if is_relative_specifier(specifier) {
         load_path(&normalize(&directory.join(specifier)), &pass)?
     } else {
         load_package_at(directory, specifier, &pass, conditions)?
     };
-    let format = format_of_in(&path, &pass)?;
+    let format = format_of_canonical_in(&path, &pass)?;
     Ok(Resolved { path, format })
 }
 
@@ -531,9 +710,27 @@ fn resolve_full<P: Pass + ?Sized>(
     pass: &P,
     conditions: Conditions<'_>,
 ) -> Result<Resolved, Error> {
-    let path = resolve_with(specifier, parent, search, pass, conditions)?;
-    let format = format_of_in(&path, pass)?;
+    let (path, _) = resolve_with(specifier, parent, search, pass, conditions)?;
+    let format = format_of_canonical_in(&path, pass)?;
     Ok(Resolved { path, format })
+}
+
+fn canonicalize_existing<P: Pass + ?Sized>(
+    path: &Path,
+    pass: &P,
+) -> Result<(PathBuf, bool), Error> {
+    let canonical = pass.realpath(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            Error::NotFound
+        } else {
+            Error::Io {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            }
+        }
+    })?;
+    let crossed = canonical != path;
+    Ok((canonical, crossed))
 }
 
 fn resolve_with<P: Pass + ?Sized>(
@@ -542,7 +739,7 @@ fn resolve_with<P: Pass + ?Sized>(
     search: Option<&[PathBuf]>,
     pass: &P,
     conditions: Conditions<'_>,
-) -> Result<PathBuf, Error> {
+) -> Result<(PathBuf, bool), Error> {
     if specifier.starts_with('#') {
         return resolve_package_import(specifier, parent, pass, conditions);
     }
@@ -556,7 +753,7 @@ fn resolve_with<P: Pass + ?Sized>(
         if let Some(paths) = search {
             for path in paths {
                 match load_path(&normalize(&path.join(specifier)), pass) {
-                    Ok(path) => return Ok(path),
+                    Ok(resolved) => return Ok(resolved),
                     Err(Error::NotFound) => {}
                     Err(error) => return Err(error),
                 }
@@ -574,7 +771,7 @@ fn resolve_package_import<P: Pass + ?Sized>(
     parent: &Path,
     pass: &P,
     conditions: Conditions<'_>,
-) -> Result<PathBuf, Error> {
+) -> Result<(PathBuf, bool), Error> {
     let base = parent.parent().unwrap_or_else(|| Path::new("/"));
     package::with_package_scope(base, pass, |directory, manifest| {
         let target = manifest
@@ -597,7 +794,7 @@ fn load_package<P: Pass + ?Sized>(
     search: Option<&[PathBuf]>,
     pass: &P,
     conditions: Conditions<'_>,
-) -> Result<PathBuf, Error> {
+) -> Result<(PathBuf, bool), Error> {
     let (name, subpath) = package::split_package(specifier);
     let base = parent.parent().unwrap_or_else(|| Path::new("/"));
     // A package can resolve its own name through the nearest scope's exports.
@@ -623,24 +820,31 @@ fn load_package<P: Pass + ?Sized>(
         if !pass.is_dir(&directory) {
             continue;
         }
-        let (has_exports, result) = resolve_package_dir(&directory, subpath, conditions, pass)?;
+        let (canonical_dir, dir_crossed) = match canonicalize_existing(&directory, pass) {
+            Ok(resolved) => resolved,
+            Err(Error::NotFound) => continue,
+            Err(error) => return Err(error),
+        };
+        let (has_exports, result) = resolve_package_dir(&canonical_dir, subpath, conditions, pass)?;
         // A legacy miss in this directory falls through to the next
         // `node_modules` entry, as Node's loader does. A package with
         // `exports` owns its resolution result instead of probing ancestors.
         if !has_exports && matches!(result, Err(Error::NotFound)) {
             continue;
         }
-        return result;
+        return result.map(|(path, file_crossed)| (path, dir_crossed || file_crossed));
     }
     Err(Error::NotFound)
 }
+
+type TracedResolution = Result<(PathBuf, bool), Error>;
 
 fn resolve_package_dir<P: Pass + ?Sized>(
     directory: &Path,
     subpath: &str,
     conditions: Conditions<'_>,
     pass: &P,
-) -> Result<(bool, Result<PathBuf, Error>), Error> {
+) -> Result<(bool, TracedResolution), Error> {
     pass.with_package(&directory.join("package.json"), |manifest| {
         manifest.and_then(PackageJson::exports).map_or_else(
             || {
@@ -665,13 +869,16 @@ fn load_package_at<P: Pass + ?Sized>(
     specifier: &str,
     pass: &P,
     conditions: Conditions<'_>,
-) -> Result<PathBuf, Error> {
+) -> Result<(PathBuf, bool), Error> {
     let (name, subpath) = package::split_package(specifier);
     let package = normalize(&directory.join(name));
     if !pass.is_dir(&package) {
         return Err(Error::NotFound);
     }
-    resolve_package_dir(&package, subpath, conditions, pass)?.1
+    let (canonical_dir, dir_crossed) = canonicalize_existing(&package, pass)?;
+    resolve_package_dir(&canonical_dir, subpath, conditions, pass)?
+        .1
+        .map(|(path, file_crossed)| (path, dir_crossed || file_crossed))
 }
 
 fn resolve_export<P: Pass + ?Sized>(
@@ -680,7 +887,7 @@ fn resolve_export<P: Pass + ?Sized>(
     subpath: &str,
     conditions: Conditions<'_>,
     pass: &P,
-) -> Result<PathBuf, Error> {
+) -> Result<(PathBuf, bool), Error> {
     let target = match package::resolve_subpath(exports, subpath, conditions) {
         SubpathResolution::Resolved(target) => target,
         SubpathResolution::NotExported => {
@@ -698,7 +905,8 @@ fn resolve_export<P: Pass + ?Sized>(
     // Export targets may carry `.` segments, and the payload's virtual file
     // system only knows normalized paths.
     let path = normalize(&directory.join(target));
-    load_file(&path, pass).ok_or(Error::NotFound)
+    let resolved = load_file(&path, pass).ok_or(Error::NotFound)?;
+    canonicalize_existing(&resolved, pass)
 }
 
 fn resolve_legacy_package<P: Pass + ?Sized>(
@@ -706,16 +914,19 @@ fn resolve_legacy_package<P: Pass + ?Sized>(
     main: Option<&str>,
     subpath: &str,
     pass: &P,
-) -> Result<PathBuf, Error> {
+) -> Result<(PathBuf, bool), Error> {
     if subpath.is_empty() {
-        return load_package_entry(directory, main, pass).ok_or(Error::NotFound);
+        let resolved = load_package_entry(directory, main, pass).ok_or(Error::NotFound)?;
+        return canonicalize_existing(&resolved, pass);
     }
 
     load_path(&normalize(&directory.join(subpath)), pass)
 }
 
-fn load_path<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<PathBuf, Error> {
-    load_file_or_directory(path, pass)?.ok_or(Error::NotFound)
+fn load_path<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<(PathBuf, bool), Error> {
+    let (resolved, dir_crossed) = load_file_or_directory(path, pass)?.ok_or(Error::NotFound)?;
+    let (canonical, file_crossed) = canonicalize_existing(&resolved, pass)?;
+    Ok((canonical, dir_crossed || file_crossed))
 }
 
 /// Loads an already-normalized path as a file (with optional extension) or a
@@ -723,16 +934,16 @@ fn load_path<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<PathBuf, Error> 
 fn load_file_or_directory<P: Pass + ?Sized>(
     path: &Path,
     pass: &P,
-) -> Result<Option<PathBuf>, Error> {
+) -> Result<Option<(PathBuf, bool)>, Error> {
     match pass.entry_kind(path) {
-        EntryKind::File => Ok(Some(path.to_path_buf())),
+        EntryKind::File => Ok(Some((path.to_path_buf(), false))),
         EntryKind::Dir => {
             if let Some(file) = load_file_extensions(path, pass) {
-                return Ok(Some(file));
+                return Ok(Some((file, false)));
             }
             load_directory(path, pass)
         }
-        EntryKind::Missing => Ok(load_file_extensions(path, pass)),
+        EntryKind::Missing => Ok(load_file_extensions(path, pass).map(|file| (file, false))),
     }
 }
 
@@ -767,9 +978,14 @@ fn load_file_extensions<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathB
     None
 }
 
-fn load_directory<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Result<Option<PathBuf>, Error> {
-    pass.with_package(&directory.join("package.json"), |manifest| {
-        load_package_entry(directory, manifest.and_then(PackageJson::main), pass)
+fn load_directory<P: Pass + ?Sized>(
+    directory: &Path,
+    pass: &P,
+) -> Result<Option<(PathBuf, bool)>, Error> {
+    let (canonical_dir, dir_crossed) = canonicalize_existing(directory, pass)?;
+    pass.with_package(&canonical_dir.join("package.json"), |manifest| {
+        load_package_entry(&canonical_dir, manifest.and_then(PackageJson::main), pass)
+            .map(|file| (file, dir_crossed))
     })
 }
 
@@ -855,6 +1071,30 @@ fn is_node_modules(component: &OsStr) -> bool {
     component == "node_modules"
 }
 
+fn is_external_mount(component: &OsStr) -> bool {
+    component == EXTERNAL_MOUNT_SEGMENT
+}
+
+pub(crate) fn is_scope_boundary(component: &OsStr) -> bool {
+    is_node_modules(component) || is_external_mount(component)
+}
+
+#[cfg(not(windows))]
+const fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\")
+        && !rest.starts_with("UNC\\")
+    {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 /// # Errors
 ///
 /// Returns the manifest errors raised while looking for the nearest
@@ -864,6 +1104,11 @@ pub fn format_of(path: &Path, fs: &impl FileSystem) -> Result<Format, Error> {
 }
 
 fn format_of_in<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<Format, Error> {
+    let canonical = pass.realpath(path).ok();
+    format_of_canonical_in(canonical.as_deref().unwrap_or(path), pass)
+}
+
+fn format_of_canonical_in<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<Format, Error> {
     if let Some(format) = pass.fs().format_override(path) {
         return Ok(format);
     }
@@ -900,6 +1145,10 @@ fn iter_node_module_paths(from: &Path) -> impl Iterator<Item = PathBuf> {
     std::iter::from_fn(move || {
         while !done {
             if current.as_os_str().is_empty() {
+                done = true;
+                return None;
+            }
+            if current.file_name().is_some_and(is_external_mount) {
                 done = true;
                 return None;
             }
@@ -2081,6 +2330,241 @@ mod tests {
             Err(Error::NotExported {
                 subpath: String::new(),
             })
+        );
+    }
+
+    #[test]
+    fn external_mount_segment_isolates_package_scope_and_node_modules_walk() {
+        let fs = MemoryFs::new(&[
+            ("/__thinpack__/package.json", r#"{"type":"module"}"#),
+            (
+                "/__thinpack__/node_modules/app-only/package.json",
+                r#"{"name":"app-only"}"#,
+            ),
+            ("/__thinpack__/node_modules/app-only/index.js", ""),
+            (
+                "/__thinpack__/.thinpack-external/0/packages/shared/index.js",
+                "",
+            ),
+            (
+                "/__thinpack__/.thinpack-external/0/node_modules/ext-dep/index.js",
+                "",
+            ),
+        ]);
+        let ext_file = Path::new("/__thinpack__/.thinpack-external/0/packages/shared/index.js");
+        // Must not inherit `/__thinpack__/package.json`'s `"type": "module"`.
+        assert_eq!(format_of(ext_file, &fs), Ok(Format::CommonJs));
+        // Must find `ext-dep` inside mount 0 without walking past `.thinpack-external`.
+        assert_eq!(
+            resolve_from(&fs, "ext-dep", ext_file.to_str().unwrap())
+                .unwrap()
+                .path,
+            PathBuf::from("/__thinpack__/.thinpack-external/0/node_modules/ext-dep/index.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "app-only", ext_file.to_str().unwrap()),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            node_module_paths(ext_file.parent().unwrap()),
+            vec![
+                PathBuf::from("/__thinpack__/.thinpack-external/0/packages/shared/node_modules"),
+                PathBuf::from("/__thinpack__/.thinpack-external/0/packages/node_modules"),
+                PathBuf::from("/__thinpack__/.thinpack-external/0/node_modules"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    struct TempDirGuard(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_temp_dir(label: &str) -> (TempDirGuard, PathBuf) {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "thinpack-resolve-{label}-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = HostFs.realpath(&dir).unwrap();
+        (TempDirGuard(dir), root)
+    }
+
+    #[cfg(unix)]
+    fn write_fixture(root: &Path, rel: &str, text: &str) -> PathBuf {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, text).unwrap();
+        full
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalizes_pnpm_symlinks_and_peer_deps() {
+        use std::os::unix::fs::symlink;
+
+        let (_guard, root) = make_temp_dir("pnpm");
+        let main = write_fixture(&root, "main.js", "");
+        let shared_dir = root.join("node_modules/.pnpm/shared-pkg@1.0.0/node_modules/shared-pkg");
+        write_fixture(
+            &root,
+            "node_modules/.pnpm/shared-pkg@1.0.0/node_modules/shared-pkg/package.json",
+            r#"{"name":"shared-pkg","exports":{".":"./index.js"}}"#,
+        );
+        let shared_index = write_fixture(
+            &root,
+            "node_modules/.pnpm/shared-pkg@1.0.0/node_modules/shared-pkg/index.js",
+            "",
+        );
+        let pkg_a_dir = root.join("node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-a");
+        write_fixture(
+            &root,
+            "node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-a/package.json",
+            r#"{"name":"pkg-a"}"#,
+        );
+        let pkg_a_index = write_fixture(
+            &root,
+            "node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-a/index.js",
+            "",
+        );
+        let peer_dir = root.join("node_modules/.pnpm/peer-only@1.0.0/node_modules/peer-only");
+        write_fixture(
+            &root,
+            "node_modules/.pnpm/peer-only@1.0.0/node_modules/peer-only/package.json",
+            r#"{"name":"peer-only"}"#,
+        );
+        let peer_index = write_fixture(
+            &root,
+            "node_modules/.pnpm/peer-only@1.0.0/node_modules/peer-only/index.js",
+            "",
+        );
+
+        for (target, link) in [
+            (
+                ".pnpm/shared-pkg@1.0.0/node_modules/shared-pkg",
+                "node_modules/shared-pkg",
+            ),
+            (".pnpm/pkg-a@1.0.0/node_modules/pkg-a", "node_modules/pkg-a"),
+            (
+                "../../shared-pkg@1.0.0/node_modules/shared-pkg",
+                "node_modules/.pnpm/pkg-a@1.0.0/node_modules/shared-pkg",
+            ),
+            (
+                "../../peer-only@1.0.0/node_modules/peer-only",
+                "node_modules/.pnpm/pkg-a@1.0.0/node_modules/peer-only",
+            ),
+        ] {
+            symlink(target, root.join(link)).unwrap();
+        }
+
+        let resolver = Resolver::new(&HostFs);
+        let (from_main, crossed_main) = resolver
+            .resolve_path_traced("shared-pkg", &main, Conditions::require())
+            .unwrap();
+        assert_eq!(from_main, shared_index);
+        assert!(crossed_main);
+
+        let (resolved_pkg_a, _) = resolver
+            .resolve_path_traced("pkg-a", &main, Conditions::require())
+            .unwrap();
+        assert_eq!(resolved_pkg_a, pkg_a_index);
+
+        let (from_pkg_a, crossed_pkg_a) = resolver
+            .resolve_path_traced("shared-pkg", &resolved_pkg_a, Conditions::require())
+            .unwrap();
+        assert_eq!(from_pkg_a, shared_index);
+        assert!(crossed_pkg_a);
+        assert_eq!(
+            resolver.resolve_path("peer-only", &resolved_pkg_a).unwrap(),
+            peer_index
+        );
+        assert!(
+            resolver
+                .manifests()
+                .contains(&shared_dir.join("package.json"))
+        );
+        assert!(
+            !resolver
+                .manifests()
+                .contains(&root.join("node_modules/shared-pkg/package.json"))
+        );
+
+        let symlinks = resolver.symlinks();
+        assert_eq!(
+            symlinks.get(&root.join("node_modules/shared-pkg")),
+            Some(&shared_dir)
+        );
+        assert_eq!(
+            symlinks.get(&root.join("node_modules/pkg-a")),
+            Some(&pkg_a_dir)
+        );
+        assert_eq!(
+            symlinks.get(&root.join("node_modules/.pnpm/pkg-a@1.0.0/node_modules/shared-pkg")),
+            Some(&shared_dir)
+        );
+        assert_eq!(
+            symlinks.get(&root.join("node_modules/.pnpm/pkg-a@1.0.0/node_modules/peer-only")),
+            Some(&peer_dir)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalizes_file_and_manifest_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (_guard, root) = make_temp_dir("files");
+        let main = write_fixture(&root, "main.js", "");
+
+        write_fixture(&root, "cjs/package.json", r#"{"type":"commonjs"}"#);
+        let cjs_caller = write_fixture(&root, "cjs/caller.js", "");
+        write_fixture(&root, "esm/package.json", r#"{"type":"module"}"#);
+        let esm_target = write_fixture(&root, "esm/mod.js", "");
+        symlink("../esm/mod.js", root.join("cjs/link.js")).unwrap();
+
+        write_fixture(&root, "pj-other/package.json", r#"{"main":"./m.js"}"#);
+        write_fixture(&root, "pj-other/m.js", "");
+        let pj_real_m = write_fixture(&root, "pj-real/m.js", "");
+        symlink(
+            "../pj-other/package.json",
+            root.join("pj-real/package.json"),
+        )
+        .unwrap();
+
+        let live_esm =
+            resolve_with_conditions("./link.js", &cjs_caller, &HostFs, Conditions::import())
+                .unwrap();
+        assert_eq!(
+            live_esm,
+            Resolved {
+                path: esm_target,
+                format: Format::Esm,
+            }
+        );
+
+        let resolver = Resolver::new(&HostFs);
+        assert_eq!(
+            resolver.resolve_path("./pj-real", &main).unwrap(),
+            pj_real_m
+        );
+        assert!(
+            resolver
+                .manifests()
+                .contains(&root.join("pj-other/package.json"))
+        );
+        assert!(
+            !resolver
+                .manifests()
+                .contains(&root.join("pj-real/package.json"))
         );
     }
 }

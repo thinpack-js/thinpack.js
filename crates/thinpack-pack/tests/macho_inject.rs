@@ -375,6 +375,7 @@ fn manifest_for(len: usize) -> Manifest {
         files,
         formats: Vec::new(),
         assets,
+        symlinks: Vec::new(),
         bytecode_cache: true,
     }
 }

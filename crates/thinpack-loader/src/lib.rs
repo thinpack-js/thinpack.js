@@ -81,6 +81,18 @@ impl FileSystem for ModuleFs {
         self.files(path).is_dir(path)
     }
 
+    fn is_symlink(&self, path: &Path) -> bool {
+        self.files(path).is_symlink(path)
+    }
+
+    fn read_link(&self, path: &Path) -> std::io::Result<PathBuf> {
+        self.files(path).read_link(path)
+    }
+
+    fn realpath(&self, path: &Path) -> std::io::Result<PathBuf> {
+        self.files(path).realpath(path)
+    }
+
     fn entry_kind(&self, path: &Path) -> thinpack_resolve::EntryKind {
         self.files(path).entry_kind(path)
     }

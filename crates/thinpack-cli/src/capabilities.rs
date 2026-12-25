@@ -58,7 +58,11 @@ pub(crate) fn analyze_entry(
     let mut include_roots = pack.map(|pack| pack.include.clone()).unwrap_or_default();
     include_roots.extend(discover_babel_config_packages(&root));
     let included = expand_includes(&root, &include_roots)?;
-    let directories = ProjectDirectories { root: &root };
+    let canonical_root =
+        thinpack_resolve::FileSystem::realpath(&HostFs, &root).unwrap_or_else(|_| root.clone());
+    let directories = ProjectDirectories {
+        root: &canonical_root,
+    };
     let (target, platform) = if let Some(pack) = pack {
         let target = crate::link_kit::resolve_target(pack.target, pack.link_kit.as_deref())?;
         let platform = TargetPlatform::new(
@@ -79,21 +83,21 @@ pub(crate) fn analyze_entry(
     let mut analysis = analyze_with(&entry, &HostFs, &analyze_options)
         .map_err(|error| anyhow!(format_analysis_error(&error)))?;
     if pack.is_some() {
-        // A module outside the root cannot be reached from the payload. Pack leaves
-        // optional ones out; the warning belongs with the other optional warnings so
-        // `--strict` and `--list-capabilities` treat it like the rest.
-        for path in &analysis.files {
-            if !path.starts_with(&root) && !analysis.required.contains(path) {
-                analysis.warnings.push(Warning {
-                    message: format!(
-                        "{}: optional module resolves outside the project root {}; it is left out of the payload and the app must handle its absence (pass --root <path> to include it)",
-                        path.display(),
-                        root.display()
-                    ),
-                    strict: false,
-                    hint: None,
-                });
-            }
+        // A module outside the root (and not reached through an in-root
+        // symbolic link) cannot be reached from the payload. Pack leaves
+        // optional ones out; the warning belongs with the other optional
+        // warnings so `--strict` and `--list-capabilities` treat it like the
+        // rest.
+        for path in analysis.outside_root_optional_files(&root, &HostFs) {
+            analysis.warnings.push(Warning {
+                message: format!(
+                    "{}: optional module resolves outside the project root {}; it is left out of the payload and the app must handle its absence (pass --root <path> to include it)",
+                    path.display(),
+                    root.display()
+                ),
+                strict: false,
+                hint: None,
+            });
         }
     }
     for warning in &analysis.warnings {

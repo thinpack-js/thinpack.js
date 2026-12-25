@@ -85,6 +85,7 @@ fn reads_the_summary_and_measures_a_payload() {
         }],
         formats: Vec::new(),
         assets: Vec::new(),
+        symlinks: Vec::new(),
         bytecode_cache: true,
     };
     let payload = thinpack_pack::assemble(

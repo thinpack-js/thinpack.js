@@ -32,6 +32,12 @@ impl StaticDirPolicy for NoStaticDirs {
     }
 }
 
+struct ManifestCollection {
+    manifests: BTreeSet<PathBuf>,
+    symlinks: BTreeMap<PathBuf, PathBuf>,
+    contents: BTreeMap<PathBuf, Vec<u8>>,
+}
+
 /// A module first reached through an optional edge. Its resolution warnings are
 /// kept aside so a later required edge can replace them with the required ones.
 struct OptionalModule {
@@ -92,6 +98,7 @@ pub(crate) struct AnalysisSession<'a> {
     manifest_roots: FxHashMap<PathBuf, Option<PathBuf>>,
     builtins: BTreeMap<String, BTreeSet<PathBuf>>,
     formats: BTreeMap<PathBuf, Format>,
+    direct_edges: BTreeSet<(PathBuf, PathBuf)>,
     output: WalkOutput,
 }
 
@@ -132,13 +139,20 @@ impl<'a> AnalysisSession<'a> {
         is_host_fs: bool,
         options: &AnalyzeOptions<'a>,
     ) -> Self {
-        let normalized_entry = thinpack_resolve::normalize(entry);
+        let resolver = Resolver::new(fs);
+        let normalized_entry = resolver
+            .realpath(entry)
+            .unwrap_or_else(|_| thinpack_resolve::normalize(entry));
         let explicit_roots: Vec<PathBuf> = options
             .roots
             .iter()
-            .map(|root| thinpack_resolve::normalize(root))
+            .map(|root| {
+                resolver
+                    .realpath(root)
+                    .unwrap_or_else(|_| thinpack_resolve::normalize(root))
+            })
             .collect();
-        let roots: BTreeSet<PathBuf> = options.roots.iter().cloned().collect();
+        let roots: BTreeSet<PathBuf> = explicit_roots.iter().cloned().collect();
         let mut data_roots = FxHashMap::default();
         let mut module_roots = Vec::new();
         for root in roots {
@@ -149,12 +163,12 @@ impl<'a> AnalysisSession<'a> {
             }
         }
         let mut pending_required = VecDeque::with_capacity(module_roots.len() + 1);
-        pending_required.push_back(entry.to_path_buf());
+        pending_required.push_back(normalized_entry.clone());
         pending_required.extend(module_roots);
         Self {
             fs,
             is_host_fs,
-            resolver: Resolver::new(fs),
+            resolver,
             modules: ModuleCache::default(),
             entry: normalized_entry,
             explicit_roots,
@@ -181,7 +195,19 @@ impl<'a> AnalysisSession<'a> {
             manifest_roots: FxHashMap::default(),
             builtins: BTreeMap::new(),
             formats: BTreeMap::new(),
+            direct_edges: BTreeSet::new(),
             output: WalkOutput::default(),
+        }
+    }
+
+    fn canonicalize_path(&self, path: &Path) -> (PathBuf, bool) {
+        let normalized = thinpack_resolve::normalize(path);
+        match self.resolver.realpath(&normalized) {
+            Ok(canonical) => {
+                let crossed = canonical != normalized;
+                (canonical, crossed)
+            }
+            Err(_) => (normalized, false),
         }
     }
 
@@ -266,20 +292,11 @@ impl<'a> AnalysisSession<'a> {
             &required_addons,
             &mut warnings,
         )?;
-        let mut manifests = self.resolver.manifests();
-        let mut contents = self.resolver.into_manifest_contents();
-        for path in files.iter().chain(&data_files) {
-            let Some(manifest) = pkg_util::installed_package_manifest(path) else {
-                continue;
-            };
-            if manifests.contains(&manifest) {
-                continue;
-            }
-            if let Ok(bytes) = self.fs.read(&manifest) {
-                manifests.insert(manifest.clone());
-                contents.insert(manifest, bytes);
-            }
-        }
+        let ManifestCollection {
+            manifests,
+            symlinks,
+            mut contents,
+        } = Self::collect_manifests_and_symlinks(self.fs, self.resolver, &files, &data_files);
         let root_manifest = package_root
             .as_deref()
             .map(|root| root.join("package.json"))
@@ -312,9 +329,12 @@ impl<'a> AnalysisSession<'a> {
             }
         }
         Ok(Analysis {
+            entry: self.entry,
             files: files.into_iter().collect(),
             required,
             manifests,
+            symlinks,
+            direct_edges: self.direct_edges,
             builtins: self.builtins,
             global_modules,
             formats: self.formats,
@@ -324,6 +344,41 @@ impl<'a> AnalysisSession<'a> {
             contents,
             warnings,
         })
+    }
+
+    fn collect_manifests_and_symlinks(
+        fs: &dyn FileSystem,
+        resolver: Resolver<'_>,
+        files: &BTreeSet<PathBuf>,
+        data_files: &BTreeSet<PathBuf>,
+    ) -> ManifestCollection {
+        let mut manifests = resolver.manifests();
+        let mut extra_manifests = Vec::new();
+        for path in files.iter().chain(data_files) {
+            let Some(manifest) = pkg_util::installed_package_manifest(path) else {
+                continue;
+            };
+            let manifest = resolver
+                .realpath(&manifest)
+                .unwrap_or_else(|_| thinpack_resolve::normalize(&manifest));
+            if manifests.contains(&manifest) {
+                continue;
+            }
+            if let Ok(bytes) = fs.read(&manifest) {
+                manifests.insert(manifest.clone());
+                extra_manifests.push((manifest, bytes));
+            }
+        }
+        let symlinks = resolver.symlinks();
+        let mut contents = resolver.into_manifest_contents();
+        for (manifest, bytes) in extra_manifests {
+            contents.insert(manifest, bytes);
+        }
+        ManifestCollection {
+            manifests,
+            symlinks,
+            contents,
+        }
     }
 
     fn check_native_addons(
@@ -459,7 +514,7 @@ impl<'a> AnalysisSession<'a> {
                     return Ok(());
                 };
                 self.walk_dependencies(&path, &module.parsed, reach)?;
-                return self.expand_module_dirs(&module.parsed, reach);
+                return self.expand_module_dirs(&path, &module.parsed, reach);
             }
             Some(_) => return Ok(()),
             None => {}
@@ -491,14 +546,20 @@ impl<'a> AnalysisSession<'a> {
         };
         self.output.warnings.extend(output.warnings);
         self.output.missing_assets.extend(output.missing_assets);
-        self.output.data_files.extend(output.data_files);
+        for file in output.data_files {
+            let (canonical, crossed) = self.canonicalize_path(&file);
+            if !crossed {
+                self.direct_edges.insert((path.clone(), canonical.clone()));
+            }
+            self.output.data_files.insert(canonical);
+        }
         self.output.global_modules.extend(output.global_modules);
         self.discover_package_manifest(&path, reach);
         let warnings = self.output.warnings.len();
         self.walk_dependencies(&path, &parsed, reach)?;
         let optional_warnings =
             (reach == Reach::Optional).then(|| self.output.warnings.split_off(warnings));
-        self.expand_module_dirs(&parsed, reach)?;
+        self.expand_module_dirs(&path, &parsed, reach)?;
         if let Some(warnings) = optional_warnings {
             self.optional_modules
                 .insert(path, OptionalModule { parsed, warnings });
@@ -582,9 +643,9 @@ impl<'a> AnalysisSession<'a> {
                     thinpack_resolve::package_name(specifier),
                     self.target,
                 );
-            let resolved = match self
+            let (resolved, crossed_symlink) = match self
                 .resolver
-                .resolve_path_with_conditions(specifier, path, conditions)
+                .resolve_path_traced(specifier, path, conditions)
             {
                 Ok(resolved) => resolved,
                 Err(error)
@@ -604,6 +665,10 @@ impl<'a> AnalysisSession<'a> {
                     continue;
                 }
             };
+            if !crossed_symlink {
+                self.direct_edges
+                    .insert((path.to_path_buf(), resolved.clone()));
+            }
             if (optional_edge || usage.conditional) && self.is_excluded_platform_package(&resolved)
             {
                 continue;
@@ -625,37 +690,48 @@ impl<'a> AnalysisSession<'a> {
             // passed to a later require, so carry its dependency graph too
             // (Jest loads the runner it located with require.resolve).
             if usage.resolve_only {
-                if resolved
-                    .file_name()
-                    .is_some_and(|name| name == "package.json")
-                    && let Some(bins) = parsed.bin_selections.get(specifier)
-                {
-                    self.include_selected_bins(&resolved, bins, optional_edge)?;
-                } else if thinpack_resolve::is_javascript(&resolved)
-                    && !specifier.starts_with('.')
-                    && !Path::new(specifier).is_absolute()
-                    && let Some(bins) = parsed.bin_selections.get(specifier)
-                    && let Some(manifest) = self.package_manifest_path(&resolved)
-                {
-                    self.include_selected_bins(&manifest, bins, optional_edge)?;
-                }
-                if thinpack_resolve::is_javascript(&resolved) {
-                    if optional_edge {
-                        self.queue_optional(resolved);
-                    } else {
-                        self.queue_required(resolved);
-                    }
-                } else {
-                    if !optional_edge {
-                        self.required_data.insert(resolved.clone());
-                    }
-                    self.output.data_files.insert(resolved);
-                }
+                self.record_resolve_only(specifier, parsed, resolved, optional_edge)?;
             } else if target_optional {
                 self.queue_optional(resolved);
             } else {
                 self.queue_required(resolved);
             }
+        }
+        Ok(())
+    }
+
+    fn record_resolve_only(
+        &mut self,
+        specifier: &str,
+        parsed: &ParsedModule,
+        resolved: PathBuf,
+        optional_edge: bool,
+    ) -> Result<(), Error> {
+        if resolved
+            .file_name()
+            .is_some_and(|name| name == "package.json")
+            && let Some(bins) = parsed.bin_selections.get(specifier)
+        {
+            self.include_selected_bins(&resolved, bins, optional_edge)?;
+        } else if thinpack_resolve::is_javascript(&resolved)
+            && !specifier.starts_with('.')
+            && !Path::new(specifier).is_absolute()
+            && let Some(bins) = parsed.bin_selections.get(specifier)
+            && let Some(manifest) = self.package_manifest_path(&resolved)
+        {
+            self.include_selected_bins(&manifest, bins, optional_edge)?;
+        }
+        if thinpack_resolve::is_javascript(&resolved) {
+            if optional_edge {
+                self.queue_optional(resolved);
+            } else {
+                self.queue_required(resolved);
+            }
+        } else {
+            if !optional_edge {
+                self.required_data.insert(resolved.clone());
+            }
+            self.output.data_files.insert(resolved);
         }
         Ok(())
     }
@@ -692,6 +768,7 @@ impl<'a> AnalysisSession<'a> {
         let Some(bin) = bin else {
             return Ok(());
         };
+        let (bin, crossed) = self.canonicalize_path(&bin);
         if !self.resolver.is_file(&bin) {
             self.output.warnings.push(Warning::new(
                 format!(
@@ -702,6 +779,10 @@ impl<'a> AnalysisSession<'a> {
                 false,
             ));
             return Ok(());
+        }
+        if !crossed {
+            self.direct_edges
+                .insert((manifest.to_path_buf(), bin.clone()));
         }
         if thinpack_resolve::is_javascript(&bin) {
             if optional {
@@ -746,11 +827,14 @@ impl<'a> AnalysisSession<'a> {
             return;
         };
         if !parsed.pkg_assets.is_empty() {
-            self.output.data_files.extend(manifest::pkg_asset_files(
-                self.fs,
-                package_root,
-                &parsed.pkg_assets,
-            ));
+            for asset in manifest::pkg_asset_files(self.fs, package_root, &parsed.pkg_assets) {
+                let (canonical, crossed) = self.canonicalize_path(&asset);
+                if !crossed {
+                    self.direct_edges
+                        .insert((manifest_path.clone(), canonical.clone()));
+                }
+                self.output.data_files.insert(canonical);
+            }
         }
         if let Some(oclif) = &parsed.oclif {
             let package_root = package_root.to_path_buf();
@@ -857,16 +941,26 @@ impl<'a> AnalysisSession<'a> {
         reach: Reach,
         conditions: Conditions<'_>,
     ) -> bool {
-        let Some(path) = self.oclif_target_path(package_root, manifest_path, target, conditions)
+        let Some((path, target_crossed)) =
+            self.oclif_target_path(package_root, manifest_path, target, conditions)
         else {
             return false;
         };
         if self.resolver.is_dir(&path) {
             for file in manifest::oclif_command_files(self.fs, &path) {
-                self.queue_module(file, reach);
+                let (canonical, file_crossed) = self.canonicalize_path(&file);
+                if !target_crossed && !file_crossed {
+                    self.direct_edges
+                        .insert((manifest_path.to_path_buf(), canonical.clone()));
+                }
+                self.queue_module(canonical, reach);
             }
             true
         } else if thinpack_resolve::is_javascript(&path) {
+            if !target_crossed {
+                self.direct_edges
+                    .insert((manifest_path.to_path_buf(), path.clone()));
+            }
             self.queue_module(path, reach);
             true
         } else {
@@ -880,30 +974,36 @@ impl<'a> AnalysisSession<'a> {
         manifest_path: &Path,
         target: &str,
         conditions: Conditions<'_>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, bool)> {
         if target.starts_with('.') || target.starts_with('/') || Path::new(target).is_absolute() {
             let relative = target.strip_prefix("./").unwrap_or(target);
             let candidate = thinpack_resolve::normalize(&package_root.join(relative));
             if candidate.starts_with(package_root)
                 && (self.resolver.is_dir(&candidate) || self.resolver.is_file(&candidate))
             {
-                return Some(candidate);
+                return Some(self.canonicalize_path(&candidate));
             }
         }
         self.resolver
-            .resolve_path_with_conditions(target, manifest_path, conditions)
+            .resolve_path_traced(target, manifest_path, conditions)
             .ok()
     }
 
     fn include_package_runtime(&mut self, root: &Path, reach: Reach) {
+        let manifest = root.join("package.json");
         for file in manifest::runtime_package_files(self.fs, root) {
-            if thinpack_resolve::is_javascript(&file) {
-                self.queue_module(file, reach);
+            let (canonical, crossed) = self.canonicalize_path(&file);
+            if !crossed {
+                self.direct_edges
+                    .insert((manifest.clone(), canonical.clone()));
+            }
+            if thinpack_resolve::is_javascript(&canonical) {
+                self.queue_module(canonical, reach);
             } else {
-                self.output.data_files.insert(file);
+                self.output.data_files.insert(canonical);
             }
         }
-        self.discover_package_manifest(&root.join("package.json"), reach);
+        self.discover_package_manifest(&manifest, reach);
     }
 
     fn queue_module(&mut self, path: PathBuf, reach: Reach) {
@@ -913,22 +1013,29 @@ impl<'a> AnalysisSession<'a> {
         }
     }
 
-    fn expand_module_dirs(&mut self, parsed: &ParsedModule, reach: Reach) -> Result<(), Error> {
-        self.expand_static_dirs(&parsed.static_dirs, reach)?;
-        self.expand_static_dirs(&parsed.guarded_dirs, Reach::Optional)
+    fn expand_module_dirs(
+        &mut self,
+        from: &Path,
+        parsed: &ParsedModule,
+        reach: Reach,
+    ) -> Result<(), Error> {
+        self.expand_static_dirs(from, &parsed.static_dirs, reach)?;
+        self.expand_static_dirs(from, &parsed.guarded_dirs, Reach::Optional)
     }
 
     fn expand_static_dirs(
         &mut self,
+        from: &Path,
         dirs: &BTreeMap<PathBuf, StaticDir>,
         reach: Reach,
     ) -> Result<(), Error> {
-        for (directory, filter) in dirs {
+        for (raw_directory, filter) in dirs {
+            let (directory, dir_crossed) = self.canonicalize_path(raw_directory);
             record_static_dir(&mut self.static_dirs, directory.clone(), filter.clone());
-            if self.skipped.contains(directory) {
+            if self.skipped.contains(&directory) {
                 continue;
             }
-            let collect_data = filter.is_enumerated() && !self.expanded_data.contains(directory);
+            let collect_data = filter.is_enumerated() && !self.expanded_data.contains(&directory);
             let previously_expanded = self.expanded_extensions.get(directory.as_path());
             let extensions: BTreeSet<_> = filter
                 .module_extensions()
@@ -955,7 +1062,7 @@ impl<'a> AnalysisSession<'a> {
 
             let expansion = self
                 .policy
-                .expand(directory, &filter, collect_data, collect_modules)
+                .expand(&directory, &filter, collect_data, collect_modules)
                 .map_err(|error| Error::Scan {
                     directory: directory.clone(),
                     message: error.to_string(),
@@ -971,7 +1078,14 @@ impl<'a> AnalysisSession<'a> {
             }
             if collect_data {
                 self.expanded_data.insert(directory.clone());
-                self.scanned_data.extend(expansion.data);
+                for file in expansion.data {
+                    let (canonical, file_crossed) = self.canonicalize_path(&file);
+                    if !dir_crossed && !file_crossed {
+                        self.direct_edges
+                            .insert((from.to_path_buf(), canonical.clone()));
+                    }
+                    self.scanned_data.insert(canonical);
+                }
             }
             if collect_modules {
                 let entry = self
@@ -986,6 +1100,10 @@ impl<'a> AnalysisSession<'a> {
                 modules.sort();
                 modules.dedup();
                 for path in modules {
+                    let (path, file_crossed) = self.canonicalize_path(&path);
+                    if !dir_crossed && !file_crossed {
+                        self.direct_edges.insert((from.to_path_buf(), path.clone()));
+                    }
                     if thinpack_resolve::is_javascript(&path) {
                         match reach {
                             Reach::Optional => self.queue_optional(path),

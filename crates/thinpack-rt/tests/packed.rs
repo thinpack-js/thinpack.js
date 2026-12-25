@@ -836,6 +836,7 @@ fn build_packed_payload_with_options(
         files,
         formats: Vec::new(),
         assets,
+        symlinks: Vec::new(),
         bytecode_cache,
     };
     #[cfg(windows)]

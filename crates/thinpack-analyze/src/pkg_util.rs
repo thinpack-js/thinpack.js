@@ -120,7 +120,7 @@ pub(crate) fn resolve_package_root(
     for lookup in thinpack_resolve::node_module_paths(from) {
         let root = lookup.join(package);
         if resolver.is_dir(&root) && resolver.is_file(&root.join("package.json")) {
-            return Some(root);
+            return Some(resolver.realpath(&root).unwrap_or(root));
         }
     }
     None
